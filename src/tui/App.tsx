@@ -59,6 +59,17 @@ import {
   ConversationViewport,
 } from "./ConversationView.js";
 import {
+  AgentAutocompletePopup,
+  applyAgentAutocomplete,
+  computeInteractionCardRows,
+  computePlanStripRows,
+  extractAgentAutocompleteQuery,
+  filterAgentAutocompleteCandidates,
+  formatContextUsageBadge,
+  InteractionCard,
+  PinnedPlanStrip,
+} from "./ConversationOverlays.js";
+import {
   filterThreadLines,
   findMatchingLineIndices,
   findNextMatch,
@@ -94,6 +105,15 @@ export interface Hq2TuiBackend {
     input: string,
     options?: { literal?: boolean; enter?: boolean },
   ): Promise<void>;
+  interruptSession?(sessionId: string): Promise<{ interrupted: boolean }>;
+  steerSession?(sessionId: string, input: string): Promise<{ steered: boolean; queued: boolean }>;
+  respondInteraction?(
+    params: import("../shared/protocol.js").RespondInteractionParams,
+  ): Promise<{ ok: boolean }>;
+  manageQueue?(
+    sessionId: string,
+    action: "pop" | "clear",
+  ): Promise<{ popped?: string | null; cleared?: number; remaining: number }>;
   createSession(params: CreateSessionParams): Promise<AgentSession>;
   createTeam(params: CreateTeamParams): Promise<{ team: Team; sessions: AgentSession[] }>;
   updateTeamContext?(target: string, context?: string): Promise<Team>;
@@ -1179,13 +1199,22 @@ export function Hq2App(props: Hq2AppProps) {
     updateMentionDismissedStart(null);
   }, [activeDraftKey]);
 
-  // Inline `@...` autocomplete candidates for Board & Team composers (teams + agents)
+  // Inline `@...` autocomplete for Board/Team + `/` slash commands & `@file` autocomplete for Agent/Assistant!
   const isMentionComposer =
     composerFocused &&
     (effectiveComposerMode === "board-reply" ||
       effectiveComposerMode === "board-post" ||
       effectiveComposerMode === "team-post") &&
     !composerEditingChannel;
+  const isAgentAutocompleteComposer =
+    composerFocused &&
+    (effectiveComposerMode === "agent" || effectiveComposerMode === "assistant") &&
+    !composerEditingChannel;
+  const activeConversationTranscript =
+    activeTab === "assistant" ? effectiveAssistantTranscript : effectiveTranscript;
+  const activeConversationSession =
+    activeTab === "assistant" ? snapshot.assistant?.session ?? null : visibleAgentSession;
+  const activeInteraction = activeConversationTranscript.pendingInteraction ?? null;
   const mentionTargetChannel =
     effectiveComposerMode === "board-reply"
       ? selectedThreadSummary?.channel
@@ -1205,6 +1234,33 @@ export function Hq2App(props: Hq2AppProps) {
     if (mentionDismissedStart === activeMentionQuery.startIdx) return [];
     return filterMentionCandidates(mentionCandidates, activeMentionQuery.query, 6);
   }, [activeMentionQuery, mentionDismissedStart, mentionCandidates]);
+  const activeAgentAcQuery = useMemo(
+    () => (isAgentAutocompleteComposer ? extractAgentAutocompleteQuery(composerText) : null),
+    [isAgentAutocompleteComposer, composerText],
+  );
+  const agentAcSuggestions = useMemo(() => {
+    if (!activeAgentAcQuery) return [];
+    if (mentionDismissedStart === activeAgentAcQuery.startIdx) return [];
+    return filterAgentAutocompleteCandidates(activeAgentAcQuery, {
+      discoveredCommands: activeConversationTranscript.availableCommands,
+      cwd: activeConversationSession?.cwd ?? props.cwd,
+      limit: 6,
+    });
+  }, [
+    activeAgentAcQuery,
+    mentionDismissedStart,
+    activeConversationTranscript.availableCommands,
+    activeConversationSession?.cwd,
+    props.cwd,
+  ]);
+  const agentAutocompleteState =
+    activeAgentAcQuery && agentAcSuggestions.length > 0
+      ? {
+          kind: activeAgentAcQuery.kind,
+          candidates: agentAcSuggestions,
+          selectedIdx: mentionSelectedIdx,
+        }
+      : null;
 
   useEffect(() => {
     if (!activeMentionQuery && mentionDismissedStartRef.current !== null) {
@@ -1595,6 +1651,70 @@ export function Hq2App(props: Hq2AppProps) {
         }
       }
 
+      // Structured Permission & Question Card instant selection (1..N, y, a, n) when composer is empty!
+      if (
+        activeInteraction &&
+        activeConversationSession &&
+        props.backend.respondInteraction &&
+        !(
+          activeTab === "assistant" &&
+          (snapshot.assistant?.pendingCodeEditRequest || snapshot.assistant?.pendingBugReportRequest)
+        )
+      ) {
+        const digitIdx = /^[1-9]$/.test(key.sequence ?? "")
+          ? Number.parseInt(key.sequence!, 10) - 1
+          : -1;
+        if (digitIdx >= 0 && digitIdx < activeInteraction.options.length) {
+          const chosen = activeInteraction.options[digitIdx]!;
+          void props.backend
+            .respondInteraction({
+              sessionId: activeConversationSession.id,
+              interactionId: activeInteraction.id,
+              optionId: chosen.id,
+              decision: chosen.decision,
+              ...(activeInteraction.kind === "question" && activeInteraction.questions?.[0]
+                ? { answers: { [activeInteraction.questions[0].id]: [chosen.label] } }
+                : {}),
+            })
+            .then(() =>
+              setNotice({
+                level: "info",
+                text: `Selected "${chosen.label}" for ${activeConversationSession.name}`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+          return;
+        }
+        if (
+          activeInteraction.kind === "permission" &&
+          (key.sequence === "y" || key.sequence === "a" || key.sequence === "n")
+        ) {
+          const decision =
+            key.sequence === "y" ? "allow" : key.sequence === "a" ? "allow_session" : "deny";
+          void props.backend
+            .respondInteraction({
+              sessionId: activeConversationSession.id,
+              interactionId: activeInteraction.id,
+              decision,
+            })
+            .then(() =>
+              setNotice({
+                level: "info",
+                text:
+                  decision === "deny"
+                    ? `Denied ${activeInteraction.toolName ?? "tool"} for ${activeConversationSession.name}`
+                    : `Approved ${activeInteraction.toolName ?? "tool"} (${decision === "allow_session" ? "session" : "once"})`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+          return;
+        }
+      }
+
       const waitingAgentTarget =
         activeTab === "agents"
           ? (focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : undefined))
@@ -1633,8 +1753,13 @@ export function Hq2App(props: Hq2AppProps) {
       const liveIsMentionMode =
         (activeMode === "board-reply" || activeMode === "board-post" || activeMode === "team-post") &&
         !editingChannel;
+      const liveIsAgentAcMode =
+        (activeMode === "agent" || activeMode === "assistant") && !editingChannel;
       const liveMentionQuery = liveIsMentionMode
         ? extractActiveMentionQuery(composerTextRef.current)
+        : null;
+      const liveAgentAcQuery = liveIsAgentAcMode
+        ? extractAgentAutocompleteQuery(composerTextRef.current)
         : null;
       const liveMentionTargetCh =
         activeMode === "board-reply"
@@ -1650,13 +1775,25 @@ export function Hq2App(props: Hq2AppProps) {
               6,
             )
           : [];
+      const liveAgentAcSuggestions =
+        liveAgentAcQuery && mentionDismissedStartRef.current !== liveAgentAcQuery.startIdx
+          ? filterAgentAutocompleteCandidates(liveAgentAcQuery, {
+              discoveredCommands: activeConversationTranscript.availableCommands,
+              cwd: activeConversationSession?.cwd ?? props.cwd,
+              limit: 6,
+            })
+          : [];
 
       const applyComposerText = (next: string) => {
         updateComposerText(next);
         updateMentionSelectedIdx(0);
         mentionNavigatedRef.current = false;
         if (mentionDismissedStartRef.current !== null) {
-          const nextQ = extractActiveMentionQuery(next);
+          const nextQ = liveIsMentionMode
+            ? extractActiveMentionQuery(next)
+            : liveIsAgentAcMode
+              ? extractAgentAutocompleteQuery(next)
+              : null;
           if (!nextQ || nextQ.startIdx !== mentionDismissedStartRef.current) {
             updateMentionDismissedStart(null);
           }
@@ -1718,8 +1855,88 @@ export function Hq2App(props: Hq2AppProps) {
           updateComposerEditingChannel(false);
         } else if (composerTextRef.current.length > 0) {
           clearComposerDraft();
+        } else if (
+          (activeMode === "agent" || activeMode === "assistant") &&
+          activeConversationSession?.status === "working" &&
+          props.backend.interruptSession
+        ) {
+          void props.backend
+            .interruptSession(activeConversationSession.id)
+            .then((res) =>
+              setNotice({
+                level: "info",
+                text: res.interrupted
+                  ? `Interrupt sent to ${activeConversationSession.name}`
+                  : `${activeConversationSession.name} is not interruptible right now.`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
         } else {
           app.exit();
+        }
+        return;
+      }
+
+      if (key.ctrl && key.name === "p" && (activeMode === "agent" || activeMode === "assistant")) {
+        if (activeConversationSession && props.backend.manageQueue) {
+          void props.backend
+            .manageQueue(activeConversationSession.id, "pop")
+            .then((res) => {
+              if (res.popped) {
+                const combined = composerTextRef.current
+                  ? `${res.popped}\n${composerTextRef.current}`
+                  : res.popped;
+                applyComposerText(combined);
+                setNotice({
+                  level: "info",
+                  text: `Pulled last queued message into composer (${res.remaining} remaining).`,
+                });
+              } else {
+                setNotice({ level: "info", text: "No queued messages to edit." });
+              }
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+
+      if (key.ctrl && key.name === "x" && (activeMode === "agent" || activeMode === "assistant")) {
+        if (activeConversationSession && props.backend.manageQueue) {
+          void props.backend
+            .manageQueue(activeConversationSession.id, "clear")
+            .then((res) =>
+              setNotice({
+                level: "info",
+                text:
+                  res.cleared && res.cleared > 0
+                    ? `Cleared ${res.cleared} queued message${res.cleared === 1 ? "" : "s"}.`
+                    : "Queue is already empty.",
+              }),
+            )
+            .catch(() => {});
+        }
+        return;
+      }
+
+      if (key.ctrl && key.name === "g" && (activeMode === "agent" || activeMode === "assistant")) {
+        const steerText = composerTextRef.current.trim();
+        if (steerText && activeConversationSession && props.backend.steerSession) {
+          clearComposerDraft();
+          void props.backend
+            .steerSession(activeConversationSession.id, steerText)
+            .then((res) =>
+              setNotice({
+                level: "info",
+                text: res.steered
+                  ? `Steering ${activeConversationSession.name} immediately`
+                  : `Queued steer message for ${activeConversationSession.name}`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
         }
         return;
       }
@@ -1729,10 +1946,38 @@ export function Hq2App(props: Hq2AppProps) {
           updateComposerEditingChannel(false);
         } else if (liveMentionQuery && liveMentionSuggestions.length > 0) {
           updateMentionDismissedStart(liveMentionQuery.startIdx);
+        } else if (liveAgentAcQuery && liveAgentAcSuggestions.length > 0) {
+          updateMentionDismissedStart(liveAgentAcQuery.startIdx);
         } else {
           unfocusComposer();
         }
         return;
+      }
+
+      if (liveAgentAcQuery && liveAgentAcSuggestions.length > 0) {
+        if (key.name === "up") {
+          const cur = Math.max(0, Math.min(liveAgentAcSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const next = (cur - 1 + liveAgentAcSuggestions.length) % liveAgentAcSuggestions.length;
+          updateMentionSelectedIdx(next);
+          mentionNavigatedRef.current = true;
+          return;
+        }
+        if (key.name === "down") {
+          const cur = Math.max(0, Math.min(liveAgentAcSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const next = (cur + 1) % liveAgentAcSuggestions.length;
+          updateMentionSelectedIdx(next);
+          mentionNavigatedRef.current = true;
+          return;
+        }
+        if (key.name === "tab") {
+          const idx = Math.max(0, Math.min(liveAgentAcSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const chosen = liveAgentAcSuggestions[idx]!;
+          applyComposerText(
+            applyAgentAutocomplete(composerTextRef.current, liveAgentAcQuery.startIdx, chosen),
+          );
+          updateMentionDismissedStart(null);
+          return;
+        }
       }
 
       if (liveMentionQuery && liveMentionSuggestions.length > 0) {
@@ -1951,6 +2196,21 @@ export function Hq2App(props: Hq2AppProps) {
             return;
           }
         }
+        if (liveAgentAcQuery && liveAgentAcSuggestions.length > 0) {
+          const idx = Math.max(0, Math.min(liveAgentAcSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const chosen = liveAgentAcSuggestions[idx]!;
+          const isExactMatch =
+            liveAgentAcQuery.query.length > 0 &&
+            (chosen.insert.toLowerCase() === composerTextRef.current.trim().toLowerCase() ||
+              liveAgentAcQuery.query.toLowerCase() === chosen.insert.slice(1).toLowerCase());
+          if (mentionNavigatedRef.current || !isExactMatch) {
+            applyComposerText(
+              applyAgentAutocomplete(composerTextRef.current, liveAgentAcQuery.startIdx, chosen),
+            );
+            updateMentionDismissedStart(null);
+            return;
+          }
+        }
         const text = composerTextRef.current.trim();
         const targetCh = composerChannelRef.current.trim().replace(/^#/, "") || postTargetChannel;
 
@@ -1977,6 +2237,76 @@ export function Hq2App(props: Hq2AppProps) {
             }
           }
           return;
+        }
+
+        // If an interactive Permission/Question card is pending, Enter submits free-text comment / custom answer!
+        if (
+          (activeMode === "agent" || activeMode === "assistant") &&
+          activeInteraction &&
+          activeConversationSession &&
+          props.backend.respondInteraction
+        ) {
+          clearComposerDraft();
+          const isPerm = activeInteraction.kind === "permission";
+          void props.backend
+            .respondInteraction({
+              sessionId: activeConversationSession.id,
+              interactionId: activeInteraction.id,
+              decision: isPerm ? "deny" : "allow",
+              comment: text,
+              ...(!isPerm && activeInteraction.questions?.[0]
+                ? { answers: { [activeInteraction.questions[0].id]: [text] } }
+                : {}),
+            })
+            .then(() =>
+              setNotice({
+                level: "info",
+                text: isPerm
+                  ? `Denied ${activeInteraction.toolName ?? "tool"} with note`
+                  : `Sent answer to ${activeConversationSession.name}`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+          return;
+        }
+
+        // Built-in conversation slash commands (`/interrupt`, `/steer <msg>`)
+        if ((activeMode === "agent" || activeMode === "assistant") && activeConversationSession) {
+          if (text === "/interrupt" && props.backend.interruptSession) {
+            clearComposerDraft();
+            void props.backend
+              .interruptSession(activeConversationSession.id)
+              .then((res) =>
+                setNotice({
+                  level: "info",
+                  text: res.interrupted
+                    ? `Interrupt sent to ${activeConversationSession.name}`
+                    : `${activeConversationSession.name} is idle.`,
+                }),
+              )
+              .catch(() => {});
+            return;
+          }
+          if (text.startsWith("/steer ") && props.backend.steerSession) {
+            const steerBody = text.slice("/steer ".length).trim();
+            if (steerBody) {
+              clearComposerDraft();
+              void props.backend
+                .steerSession(activeConversationSession.id, steerBody)
+                .then((res) =>
+                  setNotice({
+                    level: "info",
+                    text: res.steered
+                      ? `Steering ${activeConversationSession.name} immediately`
+                      : `Queued steer for ${activeConversationSession.name}`,
+                  }),
+                )
+                .catch(() => {});
+              return;
+            }
+          }
         }
 
         clearComposerDraft();
@@ -3601,12 +3931,34 @@ export function Hq2App(props: Hq2AppProps) {
   );
   const agentComposerExtraRows =
     effectiveComposerMode === "agent" ? rightComposerDisplay.lines.length + 3 : 0;
+  const previewInteraction =
+    selectedRow?.kind === "agent" ? effectiveTranscript.pendingInteraction ?? null : null;
+  const previewPlanRows =
+    selectedRow?.kind === "agent" ? computePlanStripRows(effectiveTranscript.plan, verboseTranscript) : 0;
+  const previewInteractionRows = previewInteraction
+    ? computeInteractionCardRows(previewInteraction, Math.max(24, columns - leftWidth - 4))
+    : 0;
+  const previewAcRows =
+    effectiveComposerMode === "agent" && !focusedSession && agentAutocompleteState
+      ? agentAutocompleteState.candidates.length + 3
+      : 0;
   const agentWaitingBannerRows =
-    selectedRow?.kind === "agent" && selectedRow.session.status === "waiting_for_input" ? 3 : 0;
+    selectedRow?.kind === "agent" && !previewInteraction && selectedRow.session.status === "waiting_for_input"
+      ? 3
+      : 0;
   const previewMaxLines = Math.max(
-    6,
-    rows - headerRows - 6 - agentComposerExtraRows - agentWaitingBannerRows,
+    4,
+    rows -
+      headerRows -
+      6 -
+      agentComposerExtraRows -
+      agentWaitingBannerRows -
+      previewPlanRows -
+      previewInteractionRows -
+      previewAcRows,
   );
+  const previewCtxBadge =
+    selectedRow?.kind === "agent" ? formatContextUsageBadge(effectiveTranscript.contextUsage) : null;
   const availableHarnesses = useMemo(
     () => snapshot.harnesses.filter((h) => h.available).map((h) => h.id),
     [snapshot.harnesses],
@@ -4019,6 +4371,10 @@ export function Hq2App(props: Hq2AppProps) {
           composerText={composerText}
           pendingAttachAfterTurn={pendingAttachAfterTurn?.sessionId === focusedSession.id}
           handoffConfirmOpen={handoffConfirm?.session.id === focusedSession.id}
+          pendingInteraction={effectiveTranscript.pendingInteraction ?? null}
+          plan={effectiveTranscript.plan ?? null}
+          contextUsage={effectiveTranscript.contextUsage ?? null}
+          autocomplete={agentAutocompleteState}
           columns={columns}
           rows={rows}
           headerRows={headerRows}
@@ -4291,6 +4647,9 @@ export function Hq2App(props: Hq2AppProps) {
                         : ""}
                       {verboseTranscript ? " · verbose" : ""}
                     </span>
+                    {previewCtxBadge ? (
+                      <span fg={previewCtxBadge.color}> · {previewCtxBadge.text}</span>
+                    ) : null}
                   </text>
                   <text fg={animatedStatusGlyph(selectedRow.session.status, spinnerFrame).color}>
                     {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).glyph}{" "}
@@ -4307,8 +4666,20 @@ export function Hq2App(props: Hq2AppProps) {
                   emptyText="Session ready — type below and press Enter, or press Enter while empty for full view."
                 />
 
-                {/* Waiting-for-Input Direct Passthrough Bar */}
-                {selectedRow.session.status === "waiting_for_input" ? (
+                {/* Pinned Live Plan Progress Strip */}
+                <PinnedPlanStrip
+                  plan={effectiveTranscript.plan}
+                  verbose={verboseTranscript}
+                  width={Math.max(24, columns - leftWidth - 4)}
+                />
+
+                {/* Structured Permission / Question Card OR Legacy Waiting-for-Input Bar */}
+                {previewInteraction ? (
+                  <InteractionCard
+                    interaction={previewInteraction}
+                    width={Math.max(24, columns - leftWidth - 4)}
+                  />
+                ) : selectedRow.session.status === "waiting_for_input" ? (
                   <box
                     backgroundColor={T.elevated}
                     border
@@ -4324,6 +4695,16 @@ export function Hq2App(props: Hq2AppProps) {
                       — [1]/[y]/[a]/[n] · [Enter] full view · [Esc → t] tmux
                     </text>
                   </box>
+                ) : null}
+
+                {/* Inline `/` Slash Command & `@file` Autocomplete Popup */}
+                {composerFocused && agentAutocompleteState ? (
+                  <AgentAutocompletePopup
+                    kind={agentAutocompleteState.kind}
+                    candidates={agentAutocompleteState.candidates}
+                    selectedIdx={agentAutocompleteState.selectedIdx}
+                    width={Math.max(24, columns - leftWidth - 4)}
+                  />
                 ) : null}
 
                 {/* Always-Open Inline Message / Queue Composer */}
@@ -4352,7 +4733,7 @@ export function Hq2App(props: Hq2AppProps) {
                     </text>
                     <text fg={T.muted} wrapMode="none" height={1}>
                       {composerFocused
-                        ? "Enter send · ^E editor · Esc hotkeys"
+                        ? "/ cmd · @ file · ^G steer · Esc hotkeys"
                         : "Hotkeys · Space type · Enter full view"}
                     </text>
                   </box>
@@ -4441,6 +4822,10 @@ export function Hq2App(props: Hq2AppProps) {
           spinnerFrame={spinnerFrame}
           composerFocused={composerFocused}
           composerText={composerText}
+          pendingInteraction={effectiveAssistantTranscript.pendingInteraction ?? null}
+          plan={effectiveAssistantTranscript.plan ?? null}
+          contextUsage={effectiveAssistantTranscript.contextUsage ?? null}
+          autocomplete={agentAutocompleteState}
           columns={columns}
           rows={rows}
           headerRows={headerRows}

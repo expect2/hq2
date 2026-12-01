@@ -1,0 +1,597 @@
+import type { ChildProcess } from "node:child_process";
+import type {
+  InteractionOption,
+  PendingInteraction,
+  PlanStep,
+  SlashCommandInfo,
+} from "../../shared/protocol.js";
+import type { AcpProtocolConfig } from "../harnesses/types.js";
+import {
+  JsonRpcStdioTransport,
+  type JsonRpcNotificationMessage,
+  type JsonRpcRequestMessage,
+} from "./jsonrpc.js";
+import {
+  extractPlanFromToolInput,
+  killProcessTree,
+  parseUnifiedDiffPreview,
+  type InteractionResponsePayload,
+  type ProtocolDriver,
+  type ProtocolDriverCallbacks,
+  type SpawnProcessFn,
+} from "./types.js";
+
+interface PendingAcpPermission {
+  rpcId: string | number;
+  options: Array<{ optionId: string; name: string; kind: string }>;
+}
+
+export interface AcpProtocolDriverOptions {
+  argv: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  resumeSessionId?: string;
+  acpConfig?: AcpProtocolConfig;
+  spawnProcess: SpawnProcessFn;
+  callbacks: ProtocolDriverCallbacks;
+}
+
+function mapAcpOptionKind(kind: string): "allow" | "allow_session" | "deny" {
+  const lower = kind.toLowerCase();
+  if (lower === "allow_always" || lower === "allow_session") return "allow_session";
+  if (lower.startsWith("allow")) return "allow";
+  return "deny";
+}
+
+function extractAcpContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!content) return "";
+  if (Array.isArray(content)) {
+    return content.map(extractAcpContentText).filter(Boolean).join("\n");
+  }
+  if (typeof content === "object") {
+    const rec = content as Record<string, unknown>;
+    if (typeof rec.text === "string") return rec.text;
+    if (rec.content !== undefined) return extractAcpContentText(rec.content);
+  }
+  return "";
+}
+
+/**
+ * Persistent Agent Client Protocol (ACP v1) stdio JSON-RPC 2.0 driver.
+ * Powers `agy acp --stdio` and any future ACP-compliant CLI harness.
+ */
+export class AcpProtocolDriver implements ProtocolDriver {
+  readonly transport = "persistent-acp" as const;
+  readonly persistent = true;
+  readonly supportsInterrupt = true;
+  readonly supportsSteer = false;
+
+  private child: ChildProcess | null = null;
+  private rpc: JsonRpcStdioTransport | null = null;
+  private acpSessionId: string | null = null;
+  private initPromise: Promise<void> | null = null;
+  private turnActive = false;
+  private turnStartedMs = 0;
+  private readonly pendingPermissions = new Map<string, PendingAcpPermission>();
+  private readonly startedTools = new Set<string>();
+  private stopping = false;
+
+  constructor(private readonly opts: AcpProtocolDriverOptions) {}
+
+  isAlive(): boolean {
+    return Boolean(this.child && this.rpc && !this.rpc.isClosed);
+  }
+
+  private ensureProcess(): void {
+    if (this.isAlive()) return;
+    const [bin, ...args] = this.opts.argv;
+    if (!bin) throw new Error("ACP driver requires a binary in argv");
+
+    this.stopping = false;
+    this.acpSessionId = null;
+    this.initPromise = null;
+    this.pendingPermissions.clear();
+    this.startedTools.clear();
+
+    const child = this.opts.spawnProcess(bin, args, {
+      cwd: this.opts.cwd,
+      env: this.opts.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    this.child = child;
+    this.rpc = new JsonRpcStdioTransport(child, {
+      onNotification: (msg) => this.handleNotification(msg),
+      onServerRequest: (msg) => this.handleServerRequest(msg),
+      onExit: (code, signal, stderrLines) => {
+        this.turnActive = false;
+        this.pendingPermissions.clear();
+        this.acpSessionId = null;
+        this.initPromise = null;
+        this.child = null;
+        this.rpc = null;
+        if (!this.stopping) {
+          this.opts.callbacks.onProcessExit(code, signal, stderrLines);
+        }
+      },
+    });
+  }
+
+  private async ensureSession(): Promise<string> {
+    this.ensureProcess();
+    if (this.acpSessionId) return this.acpSessionId;
+    if (!this.initPromise) {
+      this.initPromise = this.runHandshake().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    await this.initPromise;
+    if (!this.acpSessionId) {
+      throw new Error("ACP handshake completed without a sessionId");
+    }
+    return this.acpSessionId;
+  }
+
+  private async runHandshake(): Promise<void> {
+    if (!this.rpc) throw new Error("ACP transport unavailable");
+
+    await this.rpc.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "hq2", version: "0.1.0" },
+    }, 15_000);
+
+    const cfg = this.opts.acpConfig;
+    const metaPayload = cfg?.systemPromptAppend
+      ? {
+          antigravity: {
+            systemPrompt: { append: cfg.systemPromptAppend },
+          },
+        }
+      : undefined;
+
+    let sessionResp: Record<string, unknown> | null = null;
+    if (this.opts.resumeSessionId) {
+      try {
+        const loaded = await this.rpc.request<Record<string, unknown>>(
+          "session/load",
+          {
+            sessionId: this.opts.resumeSessionId,
+            cwd: this.opts.cwd,
+            mcpServers: [],
+            ...(metaPayload ? { _meta: metaPayload } : {}),
+          },
+          20_000,
+        );
+        sessionResp = loaded ?? { sessionId: this.opts.resumeSessionId };
+        this.acpSessionId =
+          (typeof sessionResp.sessionId === "string" && sessionResp.sessionId) ||
+          this.opts.resumeSessionId;
+      } catch {
+        try {
+          const resumed = await this.rpc.request<Record<string, unknown>>(
+            "session/resume",
+            {
+              sessionId: this.opts.resumeSessionId,
+              cwd: this.opts.cwd,
+              mcpServers: [],
+            },
+            20_000,
+          );
+          sessionResp = resumed ?? { sessionId: this.opts.resumeSessionId };
+          this.acpSessionId =
+            (typeof sessionResp.sessionId === "string" && sessionResp.sessionId) ||
+            this.opts.resumeSessionId;
+        } catch {
+          // Fall back to starting a fresh ACP session
+          this.acpSessionId = null;
+        }
+      }
+    }
+
+    if (!this.acpSessionId) {
+      const created = await this.rpc.request<Record<string, unknown>>(
+        "session/new",
+        {
+          cwd: this.opts.cwd,
+          mcpServers: [],
+          ...(metaPayload ? { _meta: metaPayload } : {}),
+        },
+        20_000,
+      );
+      sessionResp = created ?? {};
+      const sid = typeof sessionResp.sessionId === "string" ? sessionResp.sessionId : "";
+      if (!sid) {
+        throw new Error("ACP session/new returned no sessionId");
+      }
+      this.acpSessionId = sid;
+    }
+
+    this.opts.callbacks.onSessionId(this.acpSessionId);
+
+    // Inspect discovered model / modes / commands if returned
+    const modelsObj = sessionResp?.models as Record<string, unknown> | undefined;
+    const currentModel =
+      (typeof modelsObj?.currentModelId === "string" && modelsObj.currentModelId) ||
+      (typeof sessionResp?.model === "string" && sessionResp.model) ||
+      undefined;
+    if (currentModel) {
+      this.opts.callbacks.onModel(currentModel);
+    }
+
+    // Best-effort mode & model configuration (only when advertised by the ACP server)
+    if (cfg?.mode && sessionResp?.modes) {
+      await this.rpc
+        .request("session/set_mode", { sessionId: this.acpSessionId, modeId: cfg.mode }, 2_000)
+        .catch(() => {});
+    }
+    if (cfg?.model && sessionResp?.models) {
+      await this.rpc
+        .request("session/set_model", { sessionId: this.acpSessionId, modelId: cfg.model }, 2_000)
+        .catch(() => {});
+    }
+  }
+
+  async startTurn(prompt: string): Promise<void> {
+    const sessionId = await this.ensureSession();
+    if (!this.rpc) throw new Error("ACP transport closed");
+
+    this.turnActive = true;
+    this.turnStartedMs = Date.now();
+    this.startedTools.clear();
+    this.opts.callbacks.onActiveAction("Thinking");
+
+    try {
+      const res = (await this.rpc.request<Record<string, unknown>>("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: prompt }],
+      })) ?? {};
+
+      this.turnActive = false;
+      const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
+      const usage = res.usage as Record<string, unknown> | undefined;
+      const inputTokens =
+        typeof usage?.inputTokens === "number"
+          ? usage.inputTokens
+          : typeof usage?.input_tokens === "number"
+            ? usage.input_tokens
+            : undefined;
+      const outputTokens =
+        typeof usage?.outputTokens === "number"
+          ? usage.outputTokens
+          : typeof usage?.output_tokens === "number"
+            ? usage.output_tokens
+            : undefined;
+
+      this.opts.callbacks.onTurnCompleted({
+        durationMs: Math.max(0, Date.now() - this.turnStartedMs),
+        inputTokens,
+        outputTokens,
+        interrupted: stopReason === "cancelled",
+      });
+    } catch (err) {
+      this.turnActive = false;
+      if (!this.stopping) {
+        this.opts.callbacks.onError(err instanceof Error ? err.message : String(err));
+        this.opts.callbacks.onTurnCompleted({
+          durationMs: Math.max(0, Date.now() - this.turnStartedMs),
+        });
+      }
+    }
+  }
+
+  async interruptTurn(): Promise<boolean> {
+    if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
+    return this.rpc.notify("session/cancel", { sessionId: this.acpSessionId });
+  }
+
+  respondInteraction(
+    interactionId: string,
+    response: InteractionResponsePayload,
+  ): boolean {
+    const pending = this.pendingPermissions.get(interactionId);
+    if (!pending || !this.rpc) return false;
+    this.pendingPermissions.delete(interactionId);
+
+    let chosenOptionId = response.optionId;
+    if (!chosenOptionId && response.decision) {
+      const match = pending.options.find(
+        (o) => mapAcpOptionKind(o.kind) === response.decision,
+      );
+      if (match) {
+        chosenOptionId = match.optionId;
+      } else if (response.decision === "allow_session") {
+        chosenOptionId = pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow")?.optionId;
+      } else if (response.decision === "deny") {
+        chosenOptionId = pending.options.find((o) => mapAcpOptionKind(o.kind) === "deny")?.optionId;
+      }
+    }
+
+    const ok = chosenOptionId
+      ? this.rpc.respondResult(pending.rpcId, {
+          outcome: {
+            outcome: "selected",
+            optionId: chosenOptionId,
+            ...(response.comment ? { comment: response.comment } : {}),
+          },
+        })
+      : this.rpc.respondResult(pending.rpcId, {
+          outcome: { outcome: "cancelled" },
+        });
+
+    const chosenOpt = pending.options.find((o) => o.optionId === chosenOptionId);
+    const approved = chosenOpt ? mapAcpOptionKind(chosenOpt.kind) !== "deny" : false;
+    this.opts.callbacks.onInteractionResolved(
+      interactionId,
+      approved ? "approved" : "denied",
+      response.comment,
+    );
+    return ok;
+  }
+
+  async stop(force = false): Promise<void> {
+    this.stopping = true;
+    if (this.turnActive && this.rpc && this.acpSessionId && !force) {
+      this.rpc.notify("session/cancel", { sessionId: this.acpSessionId });
+    }
+    const child = this.child;
+    if (!child) return;
+    try {
+      child.stdin?.end();
+    } catch {
+      // ignore
+    }
+    killProcessTree(child, force ? "SIGKILL" : "SIGTERM");
+    this.child = null;
+    this.rpc = null;
+    this.acpSessionId = null;
+    this.initPromise = null;
+    this.turnActive = false;
+    this.pendingPermissions.clear();
+  }
+
+  private handleNotification(msg: JsonRpcNotificationMessage): void {
+    if (msg.method !== "session/update") return;
+    const params = msg.params as Record<string, unknown> | undefined;
+    const update = (params?.update as Record<string, unknown> | undefined) ?? params;
+    if (!update || typeof update !== "object") return;
+
+    const kind =
+      (typeof update.sessionUpdate === "string" && update.sessionUpdate) ||
+      (typeof update.type === "string" && update.type) ||
+      "";
+
+    if (kind === "agent_message_chunk") {
+      const text = extractAcpContentText(update.content ?? update.text);
+      if (text) this.opts.callbacks.onAssistantDelta(text);
+      return;
+    }
+
+    if (kind === "agent_thought_chunk") {
+      const text = extractAcpContentText(update.content ?? update.text);
+      if (text) this.opts.callbacks.onThinkingDelta(text);
+      return;
+    }
+
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      const callId =
+        (typeof update.toolCallId === "string" && update.toolCallId) ||
+        (typeof update.id === "string" && update.id) ||
+        undefined;
+      const rawTitle =
+        (typeof update.title === "string" && update.title.trim()) ||
+        (typeof update.name === "string" && update.name.trim()) ||
+        (typeof update.kind === "string" && update.kind.trim()) ||
+        "Tool";
+      const rawInput = update.rawInput ?? update.input ?? update.arguments;
+      const status = typeof update.status === "string" ? update.status.toLowerCase() : "";
+
+      if (callId && !this.startedTools.has(callId)) {
+        this.startedTools.add(callId);
+        const planFromTool = extractPlanFromToolInput(rawTitle, rawInput);
+        if (planFromTool) {
+          this.opts.callbacks.onPlanUpdate(planFromTool);
+        }
+        const locations = Array.isArray(update.locations)
+          ? (update.locations as Array<{ path?: string }>)
+              .map((l) => l.path)
+              .filter(Boolean)
+              .join(", ")
+          : undefined;
+        this.opts.callbacks.onToolStart({
+          callId,
+          name: rawTitle,
+          input: rawInput,
+          target: locations || undefined,
+        });
+      }
+
+      if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
+        const contentArr = Array.isArray(update.content) ? update.content : [];
+        let diffText = "";
+        const textParts: string[] = [];
+        for (const c of contentArr) {
+          if (c && typeof c === "object") {
+            const rec = c as Record<string, unknown>;
+            if (rec.type === "diff" && typeof rec.newText === "string") {
+              const oldLines = typeof rec.oldText === "string" ? rec.oldText.split("\n") : [];
+              const newLines = rec.newText.split("\n");
+              diffText = [
+                ...oldLines.map((l) => `-${l}`),
+                ...newLines.map((l) => `+${l}`),
+              ].join("\n");
+            } else {
+              const t = extractAcpContentText(rec);
+              if (t) textParts.push(t);
+            }
+          }
+        }
+        const rawOut = update.rawOutput ?? (textParts.length > 0 ? textParts.join("\n") : undefined);
+        this.opts.callbacks.onToolResult({
+          callId,
+          output: rawOut,
+          isError: status === "failed" || status === "error" || status === "cancelled",
+          diff: diffText ? parseUnifiedDiffPreview(diffText) : undefined,
+        });
+      }
+      return;
+    }
+
+    if (kind === "plan") {
+      const entries = Array.isArray(update.entries) ? update.entries : [];
+      const steps: PlanStep[] = [];
+      for (const e of entries) {
+        if (!e || typeof e !== "object") continue;
+        const rec = e as Record<string, unknown>;
+        const text = typeof rec.content === "string" ? rec.content.trim() : "";
+        if (!text) continue;
+        const st = typeof rec.status === "string" ? rec.status.toLowerCase() : "pending";
+        steps.push({
+          step: text,
+          status:
+            st === "completed" || st === "done"
+              ? "completed"
+              : st === "in_progress" || st === "inprogress"
+                ? "in_progress"
+                : "pending",
+        });
+      }
+      if (steps.length > 0) {
+        this.opts.callbacks.onPlanUpdate({
+          steps,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      return;
+    }
+
+    if (kind === "available_commands_update") {
+      const rawCmds = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+      const commands: SlashCommandInfo[] = [];
+      for (const c of rawCmds) {
+        if (!c || typeof c !== "object") continue;
+        const rec = c as Record<string, unknown>;
+        const name = typeof rec.name === "string" ? rec.name.replace(/^\//, "").trim() : "";
+        if (!name) continue;
+        commands.push({
+          name,
+          description: typeof rec.description === "string" ? rec.description.trim() : undefined,
+        });
+      }
+      if (commands.length > 0) {
+        this.opts.callbacks.onCommandsDiscovered(commands);
+      }
+      return;
+    }
+
+    if (kind === "usage_update") {
+      const used = typeof update.used === "number" ? update.used : undefined;
+      const size = typeof update.size === "number" ? update.size : undefined;
+      if (used !== undefined || size !== undefined) {
+        this.opts.callbacks.onContextUsage({
+          usedTokens: used,
+          contextWindow: size,
+          percentUsed: used !== undefined && size && size > 0 ? Math.min(100, Math.round((used / size) * 100)) : undefined,
+        });
+      }
+      return;
+    }
+
+    if (kind === "context_compacted" || kind === "compaction") {
+      this.opts.callbacks.onCompaction({
+        preTokens: typeof update.preTokens === "number" ? update.preTokens : undefined,
+        postTokens: typeof update.postTokens === "number" ? update.postTokens : undefined,
+        trigger: typeof update.trigger === "string" ? update.trigger : "auto",
+      });
+    }
+  }
+
+  private handleServerRequest(req: JsonRpcRequestMessage): void {
+    if (req.method !== "session/request_permission") {
+      this.rpc?.respondError(req.id, -32601, `Unsupported client method: ${req.method}`);
+      return;
+    }
+
+    const params = (req.params as Record<string, unknown> | undefined) ?? {};
+    const toolCall = (params.toolCall as Record<string, unknown> | undefined) ?? {};
+    const rawOptions = Array.isArray(params.options) ? params.options : [];
+    const acpOptions = rawOptions
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+      .map((o, idx) => ({
+        optionId: typeof o.optionId === "string" ? o.optionId : `opt-${idx + 1}`,
+        name: typeof o.name === "string" ? o.name : `Option ${idx + 1}`,
+        kind: typeof o.kind === "string" ? o.kind : "allow_once",
+      }));
+
+    // Auto-approve only when explicitly configured with bypass permissions
+    if (this.opts.acpConfig?.bypassPermissions) {
+      const allowOpt =
+        acpOptions.find((o) => mapAcpOptionKind(o.kind) === "allow") ??
+        acpOptions.find((o) => mapAcpOptionKind(o.kind) === "allow_session") ??
+        acpOptions[0];
+      if (allowOpt) {
+        this.rpc?.respondResult(req.id, {
+          outcome: { outcome: "selected", optionId: allowOpt.optionId },
+        });
+        return;
+      }
+    }
+
+    const interactionId = `acp-perm-${String(req.id)}`;
+    this.pendingPermissions.set(interactionId, {
+      rpcId: req.id,
+      options: acpOptions,
+    });
+
+    const toolName =
+      (typeof toolCall.title === "string" && toolCall.title.trim()) ||
+      (typeof toolCall.kind === "string" && toolCall.kind.trim()) ||
+      "Tool";
+    const rawInput = toolCall.rawInput;
+    const detail =
+      typeof rawInput === "string"
+        ? rawInput
+        : rawInput && typeof rawInput === "object"
+          ? (() => {
+              const rec = rawInput as Record<string, unknown>;
+              if (typeof rec.command === "string") return rec.command;
+              if (typeof rec.CommandLine === "string") return rec.CommandLine;
+              if (typeof rec.path === "string") return rec.path;
+              if (typeof rec.file_path === "string") return rec.file_path;
+              try {
+                return JSON.stringify(rawInput);
+              } catch {
+                return undefined;
+              }
+            })()
+          : undefined;
+
+    const options: InteractionOption[] =
+      acpOptions.length > 0
+        ? acpOptions.map((o) => ({
+            id: o.optionId,
+            label: o.name,
+            decision: mapAcpOptionKind(o.kind),
+          }))
+        : [
+            { id: "allow", label: "Allow once", decision: "allow" },
+            { id: "allow_session", label: "Allow for session", decision: "allow_session" },
+            { id: "deny", label: "Deny", decision: "deny" },
+          ];
+
+    const interaction: PendingInteraction = {
+      id: interactionId,
+      kind: "permission",
+      toolName,
+      title: `Allow ${toolName}?`,
+      detail,
+      options,
+      allowComment: true,
+      requestedAt: new Date().toISOString(),
+    };
+
+    this.opts.callbacks.onInteractionRequest(interaction);
+  }
+}

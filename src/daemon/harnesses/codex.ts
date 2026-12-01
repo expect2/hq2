@@ -233,55 +233,20 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     const session = ctx.session;
     const settings = session.settings;
     const env: Record<string, string> = { ...(settings.env ?? {}) };
-    const commonExecArgs: string[] = [];
+    const serverArgs: string[] = [];
 
-    if (settings.model) commonExecArgs.push("-m", settings.model);
-    if (settings.effort) {
-      commonExecArgs.push("-c", `model_reasoning_effort="${settings.effort}"`);
-    }
-
-    switch (settings.permissions) {
-      case "auto":
-        commonExecArgs.push("-c", 'approval_policy="never"', "-c", 'sandbox_mode="workspace-write"');
-        break;
-      case "accept-edits":
-        commonExecArgs.push(
-          "-c",
-          'approval_policy="on-request"',
-          "-c",
-          'sandbox_mode="workspace-write"',
-        );
-        break;
-      case "plan":
-        commonExecArgs.push("-c", 'approval_policy="on-request"', "-c", 'sandbox_mode="read-only"');
-        break;
-      case "bypass":
-        commonExecArgs.push("--dangerously-bypass-approvals-and-sandbox");
-        break;
-      default:
-        break;
-    }
-
-    if (settings.sandbox === "read-only") {
-      commonExecArgs.push("-c", 'sandbox_mode="read-only"');
-    } else if (settings.sandbox === "workspace") {
-      commonExecArgs.push("-c", 'sandbox_mode="workspace-write"');
-    } else if (settings.sandbox === "off") {
-      commonExecArgs.push("-c", 'sandbox_mode="danger-full-access"');
-    }
-
-    appendCodexWorkspaceWriteSandboxArgs(commonExecArgs, settings, {
+    appendCodexWorkspaceWriteSandboxArgs(serverArgs, settings, {
       homeDir: this.homeDir,
       socketPath: ctx.socketPath,
     });
 
     if (settings.subagents === "off") {
-      commonExecArgs.push("--disable", "multi_agent", "-c", "agents.enabled=false");
+      serverArgs.push("--disable", "multi_agent", "-c", "agents.enabled=false");
     }
     if (settings.swarmsAndWorkflows === "on") {
-      commonExecArgs.push("--enable", "multi_agent_v2", "--enable", "goals");
+      serverArgs.push("--enable", "multi_agent_v2", "--enable", "goals");
     } else if (settings.swarmsAndWorkflows === "off") {
-      commonExecArgs.push("--disable", "multi_agent_v2", "--disable", "goals");
+      serverArgs.push("--disable", "multi_agent_v2", "--disable", "goals");
     }
 
     const rulesParts: string[] = [
@@ -298,41 +263,44 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     if (effectiveRules) {
       rulesParts.push(effectiveRules);
     }
-    if (rulesParts.length > 0) {
-      commonExecArgs.push("-c", `developer_instructions=${JSON.stringify(rulesParts.join("\n\n"))}`);
+
+    const approvalPolicy: "never" | "on-request" =
+      settings.permissions === "bypass" || settings.permissions === "auto"
+        ? "never"
+        : "on-request";
+    const sandbox: "read-only" | "workspace-write" | "danger-full-access" =
+      settings.permissions === "bypass" || settings.sandbox === "off"
+        ? "danger-full-access"
+        : settings.permissions === "plan" || settings.sandbox === "read-only"
+          ? "read-only"
+          : "workspace-write";
+
+    const configOverrides: Record<string, unknown> = {};
+    if (shouldConfigureWorkspaceWriteSandbox(settings)) {
+      const writableRoots = resolveCodexWorkspaceWritableRoots(this.homeDir, ctx.socketPath);
+      configOverrides.sandbox_workspace_write = {
+        network_access: true,
+        ...(writableRoots.length > 0 ? { writable_roots: writableRoots } : {}),
+      };
     }
 
-    const argv = session.harnessSessionId
-      ? [
-          this.binary,
-          "exec",
-          "resume",
-          session.harnessSessionId,
-          "--json",
-          "--skip-git-repo-check",
-          ...commonExecArgs,
-          ctx.prompt,
-        ]
-      : [
-          this.binary,
-          "exec",
-          "--json",
-          "--skip-git-repo-check",
-          "-C",
-          session.cwd,
-          ...commonExecArgs,
-          ctx.prompt,
-        ];
-
     return {
-      transport: "turn-codex-exec-json",
-      argv,
+      transport: "persistent-codex-app-server",
+      argv: [this.binary, "app-server", ...serverArgs],
       env: {
         ...env,
         HQ2_SESSION_ID: session.id,
         HQ2_SOCKET: ctx.socketPath,
       },
       preassignedSessionId: session.harnessSessionId,
+      codexAppServerConfig: {
+        model: settings.model,
+        effort: settings.effort,
+        approvalPolicy,
+        sandbox,
+        developerInstructions: rulesParts.join("\n\n"),
+        ...(Object.keys(configOverrides).length > 0 ? { config: configOverrides } : {}),
+      },
     };
   }
 

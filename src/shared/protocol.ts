@@ -564,11 +564,76 @@ export interface ToolDiffPreview {
   lines: ToolDiffLine[];
 }
 
+export interface UserMessageSource {
+  kind: "human" | "peer" | "board" | "system";
+  label?: string;
+  channel?: string;
+}
+
+export interface PlanStep {
+  step: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export interface SessionPlanState {
+  explanation?: string;
+  steps: PlanStep[];
+  updatedAt?: string;
+}
+
+export interface ContextUsage {
+  usedTokens?: number;
+  contextWindow?: number;
+  percentUsed?: number;
+}
+
+export interface SlashCommandInfo {
+  name: string;
+  description?: string;
+}
+
+export interface InteractionOption {
+  id: string;
+  label: string;
+  description?: string;
+  decision?: "allow" | "allow_session" | "deny";
+}
+
+export interface InteractionQuestion {
+  id: string;
+  header?: string;
+  question: string;
+  options?: Array<{ label: string; description?: string }>;
+  isOther?: boolean;
+}
+
+export interface PendingInteraction {
+  id: string;
+  kind: "permission" | "question";
+  toolName?: string;
+  title: string;
+  detail?: string;
+  options: InteractionOption[];
+  allowComment?: boolean;
+  questions?: InteractionQuestion[];
+  requestedAt: string;
+}
+
+export interface RespondInteractionParams {
+  sessionId: string;
+  interactionId?: string;
+  optionId?: string;
+  decision?: "allow" | "allow_session" | "deny";
+  comment?: string;
+  answers?: Record<string, string[]>;
+}
+
 export type ConversationItem =
   | {
       id: string;
       kind: "user";
       text: string;
+      source?: UserMessageSource;
       timestamp?: string;
       queued?: boolean;
     }
@@ -593,6 +658,11 @@ export type ConversationItem =
       diff?: ToolDiffPreview;
       exitCode?: number;
       durationMs?: number;
+      subagent?: {
+        role?: string;
+        description?: string;
+        toolCount?: number;
+      };
       timestamp?: string;
     }
   | {
@@ -608,6 +678,15 @@ export type ConversationItem =
       toolName: string;
       summary?: string;
       status: "pending" | "approved" | "denied";
+      comment?: string;
+      timestamp?: string;
+    }
+  | {
+      id: string;
+      kind: "compaction";
+      preTokens?: number;
+      postTokens?: number;
+      trigger?: string;
       timestamp?: string;
     }
   | {
@@ -633,6 +712,12 @@ export interface SessionTranscriptSnapshot {
   turnStartedAt?: string;
   queuedMessages: string[];
   model?: string;
+  pendingInteraction?: PendingInteraction | null;
+  plan?: SessionPlanState | null;
+  contextUsage?: ContextUsage | null;
+  availableCommands?: SlashCommandInfo[];
+  supportsInterrupt?: boolean;
+  supportsSteer?: boolean;
 }
 
 export type DaemonEvent =

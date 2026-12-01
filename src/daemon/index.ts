@@ -2606,7 +2606,11 @@ export class Hq2Daemon {
   async sendInputToSession(
     sessionIdOrName: string,
     input: string,
-    options?: { literal?: boolean; enter?: boolean },
+    options?: {
+      literal?: boolean;
+      enter?: boolean;
+      source?: import("../shared/protocol.js").UserMessageSource;
+    },
   ): Promise<void> {
     const resolved = this.findSession(sessionIdOrName);
     if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
@@ -2625,12 +2629,16 @@ export class Hq2Daemon {
     // 1. Structured permission approval/denial in protocol mode (1/y/a or n/Escape)
     if (this.protocolManager.hasPendingPermission(session.id)) {
       const lowered = input.trim().toLowerCase();
-      if (lowered === "1" || lowered === "y" || lowered === "a") {
-        this.protocolManager.respondPermission(session.id, "allow");
+      if (lowered === "1" || lowered === "y") {
+        this.protocolManager.respondInteraction(session.id, { decision: "allow" });
+        return;
+      }
+      if (lowered === "a") {
+        this.protocolManager.respondInteraction(session.id, { decision: "allow_session" });
         return;
       }
       if (lowered === "n" || lowered === "escape") {
-        this.protocolManager.respondPermission(session.id, "deny");
+        this.protocolManager.respondInteraction(session.id, { decision: "deny" });
         return;
       }
     }
@@ -2648,7 +2656,7 @@ export class Hq2Daemon {
       input.trim().length > 0
     ) {
       if (session.runtimeMode === "protocol") {
-        await this.protocolManager.sendMessage(session, input);
+        await this.protocolManager.sendMessage(session, input, { source: options?.source });
         return;
       }
       // Seamlessly hand back an idle unattached interactive tmux TUI to protocol mode
@@ -2660,7 +2668,7 @@ export class Hq2Daemon {
         session.runtimeMode = "protocol";
         this.saveState();
         this.broadcast({ type: "session.updated", session });
-        await this.protocolManager.sendMessage(session, input);
+        await this.protocolManager.sendMessage(session, input, { source: options?.source });
         return;
       }
     }
@@ -2680,6 +2688,89 @@ export class Hq2Daemon {
       this.saveState();
       this.broadcast({ type: "session.updated", session });
     }
+  }
+
+  async interruptSession(sessionIdOrName: string): Promise<{ interrupted: boolean }> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<{ interrupted: boolean }>("session.interrupt", {
+        target: resolved.session.id,
+      });
+    }
+    const session = resolved.session;
+    if (session.runtimeMode === "protocol") {
+      const interrupted = await this.protocolManager.interruptTurn(session.id);
+      return { interrupted };
+    }
+    await this.tmux.sendKey(session.tmuxSession, "C-c");
+    return { interrupted: true };
+  }
+
+  async steerSession(
+    sessionIdOrName: string,
+    input: string,
+  ): Promise<{ steered: boolean; queued: boolean }> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<{ steered: boolean; queued: boolean }>("session.steer", {
+        target: resolved.session.id,
+        input,
+      });
+    }
+    const session = resolved.session;
+    if (session.runtimeMode === "protocol" && this.supportsProtocol(session.harness)) {
+      return await this.protocolManager.steerTurn(session, input);
+    }
+    await this.sendInputToSession(session.id, input, { literal: true, enter: true });
+    return { steered: true, queued: false };
+  }
+
+  async respondSessionInteraction(
+    params: import("../shared/protocol.js").RespondInteractionParams,
+  ): Promise<{ ok: boolean }> {
+    const resolved = this.findSession(params.sessionId);
+    if (!resolved) throw new Error(`Session "${params.sessionId}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<{ ok: boolean }>("session.respondInteraction", {
+        ...params,
+        sessionId: resolved.session.id,
+      });
+    }
+    const ok = this.protocolManager.respondInteraction(resolved.session.id, {
+      interactionId: params.interactionId,
+      optionId: params.optionId,
+      decision: params.decision,
+      comment: params.comment,
+      answers: params.answers,
+    });
+    return { ok };
+  }
+
+  async manageSessionQueue(
+    sessionIdOrName: string,
+    action: "pop" | "clear",
+  ): Promise<{ popped?: string | null; cleared?: number; remaining: number }> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<{ popped?: string | null; cleared?: number; remaining: number }>(
+        "session.queueManage",
+        { target: resolved.session.id, action },
+      );
+    }
+    const session = resolved.session;
+    if (action === "pop") {
+      const popped = this.protocolManager.popQueuedMessage(session.id);
+      return { popped, remaining: this.protocolManager.getQueuedCount(session.id) };
+    }
+    const cleared = this.protocolManager.clearQueuedMessages(session.id);
+    return { cleared, remaining: 0 };
   }
 
   /**
@@ -2820,7 +2911,9 @@ export class Hq2Daemon {
 
     if (inProtocol) {
       session.statusDetail = `Wakeup: ${event.threadId}`;
-      await this.protocolManager.sendMessage(session, promptText);
+      await this.protocolManager.sendMessage(session, promptText, {
+        source: { kind: "board", channel: ch, label: event.reason },
+      });
       return { delivered: true, queued: false };
     }
 
@@ -2830,7 +2923,9 @@ export class Hq2Daemon {
       session.statusDetail = `Wakeup: ${event.threadId}`;
       this.saveState();
       this.broadcast({ type: "session.updated", session });
-      await this.protocolManager.sendMessage(session, promptText);
+      await this.protocolManager.sendMessage(session, promptText, {
+        source: { kind: "board", channel: ch, label: event.reason },
+      });
       return { delivered: true, queued: false };
     }
 
@@ -3311,6 +3406,10 @@ export class Hq2Daemon {
     await this.sendInputToSession(recipient.id, formattedPrompt, {
       literal: true,
       enter: true,
+      source: {
+        kind: "peer",
+        label: sender ? sender.name : "peer",
+      },
     });
 
     return {
@@ -3420,7 +3519,15 @@ export class Hq2Daemon {
         continue;
       }
       const busy = r.runtimeMode === "protocol" && this.protocolManager.isBusy(r.id);
-      await this.sendInputToSession(r.id, prompt, { literal: true, enter: true });
+      await this.sendInputToSession(r.id, prompt, {
+        literal: true,
+        enter: true,
+        source: {
+          kind: "peer",
+          label: sender ? sender.name : "broadcast",
+          channel,
+        },
+      });
       if (busy) queuedIds.push(r.id);
       else deliveredIds.push(r.id);
     }
@@ -4435,9 +4542,28 @@ export class Hq2Daemon {
         await this.sendInputToSession(
           String(p.target),
           String(p.input ?? ""),
-          p.options as { literal?: boolean; enter?: boolean } | undefined,
+          p.options as
+            | {
+                literal?: boolean;
+                enter?: boolean;
+                source?: import("../shared/protocol.js").UserMessageSource;
+              }
+            | undefined,
         );
         return { ok: true };
+      case "session.interrupt":
+        return this.interruptSession(String(p.target));
+      case "session.steer":
+        return this.steerSession(String(p.target), String(p.input ?? ""));
+      case "session.respondInteraction":
+        return this.respondSessionInteraction(
+          params as import("../shared/protocol.js").RespondInteractionParams,
+        );
+      case "session.queueManage":
+        return this.manageSessionQueue(
+          String(p.target),
+          p.action === "clear" ? "clear" : "pop",
+        );
       case "session.prepareAttach":
         return this.prepareAttachSession(String(p.target), {
           allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),

@@ -136,10 +136,9 @@ describe("Protocol-first harness command builders", () => {
       prompt: "Check logs",
       socketPath: "/tmp/hq2d.sock",
     });
-    expect(agyTurn.transport).toBe("turn-agy-stream-json");
-    expect(agyTurn.argv).toEqual(
-      expect.arrayContaining(["agy", "--output-format", "stream-json", "-r", "conv-123", "-p", "Check logs"]),
-    );
+    expect(agyTurn.transport).toBe("persistent-acp");
+    expect(agyTurn.argv).toEqual(expect.arrayContaining(["agy", "acp", "--stdio"]));
+    expect(agyTurn.acpConfig?.mode).toBe("auto");
 
     const codex = new CodexHarnessAdapter("/tmp/fake-home");
     const codexStart = codex.buildProtocolCommand({
@@ -147,37 +146,23 @@ describe("Protocol-first harness command builders", () => {
       prompt: "Run tests",
       socketPath: "/tmp/hq2-home/hq2d.sock",
     });
-    expect(codexStart.transport).toBe("turn-codex-exec-json");
-    expect(codexStart.argv.slice(0, 6)).toEqual([
-      "codex",
-      "exec",
-      "--json",
-      "--skip-git-repo-check",
-      "-C",
-      "/work/repo",
-    ]);
+    expect(codexStart.transport).toBe("persistent-codex-app-server");
+    expect(codexStart.argv.slice(0, 2)).toEqual(["codex", "app-server"]);
     expect(codexStart.argv).toContain("sandbox_workspace_write.network_access=true");
     const codexWritable = codexStart.argv.find((a) => a.startsWith("sandbox_workspace_write.writable_roots="));
     expect(codexWritable).toBeDefined();
     expect(codexWritable).toContain("/tmp/hq2-home");
     expect(codexWritable).toContain("com.vercel.cli");
-    expect(codexStart.argv[codexStart.argv.length - 1]).toBe("Run tests");
+    expect(codexStart.codexAppServerConfig?.sandbox).toBe("workspace-write");
+    expect(codexStart.codexAppServerConfig?.approvalPolicy).toBe("never");
 
-    const codexResume = codex.buildProtocolCommand({
-      session: makeSession({ harness: "codex", harnessSessionId: "thread-99" }),
-      prompt: "Follow up",
+    const codexAcceptEdits = codex.buildProtocolCommand({
+      session: makeSession({ harness: "codex", settings: { permissions: "accept-edits" } }),
+      prompt: "Interactive approval",
       socketPath: "/tmp/hq2-home/hq2d.sock",
     });
-    expect(codexResume.argv.slice(0, 6)).toEqual([
-      "codex",
-      "exec",
-      "resume",
-      "thread-99",
-      "--json",
-      "--skip-git-repo-check",
-    ]);
-    expect(codexResume.argv).toContain("sandbox_workspace_write.network_access=true");
-    expect(codexResume.argv[codexResume.argv.length - 1]).toBe("Follow up");
+    expect(codexAcceptEdits.codexAppServerConfig?.approvalPolicy).toBe("on-request");
+    expect(codexAcceptEdits.codexAppServerConfig?.sandbox).toBe("workspace-write");
 
     const codexBypass = codex.buildProtocolCommand({
       session: makeSession({ harness: "codex", settings: { permissions: "bypass" } }),
@@ -185,6 +170,7 @@ describe("Protocol-first harness command builders", () => {
       socketPath: "/tmp/hq2-home/hq2d.sock",
     });
     expect(codexBypass.argv).not.toContain("sandbox_workspace_write.network_access=true");
+    expect(codexBypass.codexAppServerConfig?.sandbox).toBe("danger-full-access");
 
     const codexReadOnly = codex.buildProtocolCommand({
       session: makeSession({ harness: "codex", settings: { permissions: "plan" } }),
@@ -192,6 +178,8 @@ describe("Protocol-first harness command builders", () => {
       socketPath: "/tmp/hq2-home/hq2d.sock",
     });
     expect(codexReadOnly.argv).not.toContain("sandbox_workspace_write.network_access=true");
+    expect(codexReadOnly.codexAppServerConfig?.sandbox).toBe("read-only");
+    expect(codexReadOnly.codexAppServerConfig?.approvalPolicy).toBe("on-request");
 
     const grok = new GrokHarnessAdapter();
     const grokTurn = grok.buildProtocolCommand({
@@ -386,11 +374,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-proto-all-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
 
-    const codex = new CodexHarnessAdapter();
-    const agy = new AgyHarnessAdapter();
     const grok = new GrokHarnessAdapter();
-    const adapters = { codex, agy, grok };
-
     const discovered = new Map<string, string>();
     const spawnProcess: SpawnProcessFn = (cmd) => {
       const child = new FakeChildProcess(false);
@@ -425,9 +409,28 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     const manager = new ProtocolSessionManager(
       {
         buildCommand: async (session, prompt) => {
-          const adapter = adapters[session.harness as keyof typeof adapters];
+          if (session.harness === "grok") {
+            return {
+              built: grok.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+              env: {},
+            };
+          }
+          if (session.harness === "codex") {
+            return {
+              built: {
+                transport: "turn-codex-exec-json",
+                argv: ["codex", "exec", "--json", prompt],
+                env: {},
+              },
+              env: {},
+            };
+          }
           return {
-            built: adapter.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+            built: {
+              transport: "turn-agy-stream-json",
+              argv: ["agy", "--output-format", "stream-json", "-p", prompt],
+              env: {},
+            },
             env: {},
           };
         },
@@ -671,7 +674,11 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
           built:
             session.harness === "claude"
               ? claude.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" })
-              : agy.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+              : {
+                  transport: "turn-agy-stream-json",
+                  argv: ["agy", "--output-format", "stream-json", "-p", prompt],
+                  env: {},
+                },
           env: {},
         }),
         onSessionIdDiscovered: () => {},
@@ -743,10 +750,10 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     expect(statuses.at(-1)?.status).toBe("completed");
   });
 
-  it("pre-allows Assistant diagnostic commands in agy and surfaces headless permission denials instead of silent completion", async () => {
-    // 1. AgyHarnessAdapter pre-allows hq2, vercel board, gh, and read-only git commands for Assistant sessions
+  it("pre-allows Assistant diagnostic commands in agy interactive mode and surfaces headless permission denials instead of silent completion", async () => {
+    // 1. AgyHarnessAdapter pre-allows hq2, vercel board, gh, and read-only git commands for Assistant resume/interactive mode
     const agy = new AgyHarnessAdapter();
-    const asstCmd = agy.buildProtocolCommand({
+    const asstCmd = agy.buildResumeCommand({
       session: makeSession({
         id: "asst-1",
         name: "hq2-assistant",
@@ -754,7 +761,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
         harness: "agy",
         settings: { permissions: "auto", env: { HQ2_SESSION_KIND: "assistant" } },
       }),
-      prompt: "Debug codex board access",
+      nudgePrompt: "Debug codex board access",
       socketPath: "/tmp/hq2d.sock",
     });
     const settingsIdx = asstCmd.argv.indexOf("--settings");
@@ -771,7 +778,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       ]),
     );
 
-    // 2. Headless agy permission denial on stderr (even with exit code 0) surfaces an error item & sets waiting_for_input
+    // 2. Headless turn-agy-stream-json permission denial on stderr (even with exit code 0) surfaces an error item & sets waiting_for_input
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-proto-perm-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
     const spawned: FakeChildProcess[] = [];
@@ -779,8 +786,12 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
 
     const manager = new ProtocolSessionManager(
       {
-        buildCommand: async (session, prompt) => ({
-          built: agy.buildProtocolCommand({ session, prompt, socketPath: "/tmp/hq2d.sock" }),
+        buildCommand: async (_session, prompt) => ({
+          built: {
+            transport: "turn-agy-stream-json",
+            argv: ["agy", "--output-format", "stream-json", "-p", prompt],
+            env: {},
+          },
           env: {},
         }),
         onSessionIdDiscovered: () => {},
@@ -839,5 +850,299 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     );
     expect(errItems2.length).toBeGreaterThanOrEqual(2);
     expect(errItems2.at(-1)!.text).toContain("NOT_FOUND (code 404)");
+  });
+
+  it("drives persistent ACP (agy acp) with bidirectional permissions, plan updates, slash commands, queue isolation, and session/cancel", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-acp-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    let proc!: FakeChildProcess;
+    const rpcLog: Array<Record<string, unknown>> = [];
+    let activePromptReqId: number | null = null;
+
+    const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
+      proc = new FakeChildProcess(opts.stdio[0] === "pipe");
+      proc.on("stdin-line", (line: string) => {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        rpcLog.push(msg);
+        if (msg.method === "initialize") {
+          proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "acp-conv-42", models: { currentModelId: "gemini-3-pro" } },
+          });
+        } else if (msg.method === "session/prompt") {
+          activePromptReqId = msg.id as number;
+          // Emit commands, plan, thinking, tool call, and permission request
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "acp-conv-42",
+              update: {
+                sessionUpdate: "available_commands_update",
+                availableCommands: [{ name: "compact", description: "Compact context" }],
+              },
+            },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "acp-conv-42",
+              update: {
+                sessionUpdate: "plan",
+                entries: [
+                  { content: "Inspect daemon logs", status: "completed" },
+                  { content: "Patch ACP driver", status: "in_progress" },
+                ],
+              },
+            },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            id: 901,
+            method: "session/request_permission",
+            params: {
+              sessionId: "acp-conv-42",
+              toolCall: { title: "Bash", rawInput: { command: "vercel board read" } },
+              options: [
+                { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+                { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+              ],
+            },
+          });
+        } else if (msg.id === 901 && msg.result) {
+          // Permission answered -> emit assistant chunk and finish prompt
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "acp-conv-42",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "ACP turn complete." },
+              },
+            },
+          });
+          if (activePromptReqId !== null) {
+            proc.emitStdout({
+              jsonrpc: "2.0",
+              id: activePromptReqId,
+              result: { stopReason: "end_turn" },
+            });
+            activePromptReqId = null;
+          }
+        }
+      });
+      return proc as unknown as ChildProcess;
+    };
+
+    const agy = new AgyHarnessAdapter();
+    const discoveredIds: string[] = [];
+    const discoveredModels: string[] = [];
+    const manager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session, prompt) => ({
+          built: agy.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+          env: {},
+        }),
+        onSessionIdDiscovered: (_id, hid) => discoveredIds.push(hid),
+        onModelDiscovered: (_id, m) => discoveredModels.push(m),
+        onSessionPersisted: () => {},
+        onStatusChange: () => {},
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+      },
+      { hq2Home, spawnProcess },
+    );
+
+    const session = makeSession({ id: "s-acp-1", name: "assistant", harness: "agy" });
+    const sendPromise = manager.sendMessage(session, "Check board status");
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(discoveredIds).toContain("acp-conv-42");
+    expect(discoveredModels).toContain("gemini-3-pro");
+
+    // Permission is pending; queuing a follow-up MUST NOT auto-deny the pending permission!
+    const snapWaiting = manager.getTranscript(session);
+    expect(snapWaiting.pendingInteraction?.kind).toBe("permission");
+    expect(snapWaiting.pendingInteraction?.detail).toContain("vercel board read");
+    expect(snapWaiting.plan?.steps).toHaveLength(2);
+    expect(snapWaiting.availableCommands?.[0]?.name).toBe("compact");
+
+    const queuedRes = await manager.sendMessage(session, "Follow-up queued message");
+    expect(queuedRes.queued).toBe(true);
+    expect(manager.hasPendingPermission(session.id)).toBe(true);
+
+    // Pop queued message back out cleanly before approving permission
+    expect(manager.popQueuedMessage(session.id)).toBe("Follow-up queued message");
+    expect(manager.getQueuedCount(session.id)).toBe(0);
+
+    // Approve ACP permission via respondInteraction -> finishes turn cleanly!
+    expect(manager.respondInteraction(session.id, { optionId: "allow_once", decision: "allow" })).toBe(true);
+    await sendPromise;
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(manager.getStreamTail(session.id)).toContain("ACP turn complete.");
+    const permReply = rpcLog.find((m) => m.id === 901);
+    expect(permReply?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+
+    await manager.stopAll();
+  });
+
+  it("drives persistent Codex app-server (JSON-RPC 2.0) with approvals, questions, steer, interrupt, diffs, plan, context %, and compaction", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-codex-rpc-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    let proc!: FakeChildProcess;
+    const rpcLog: Array<Record<string, unknown>> = [];
+
+    const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
+      proc = new FakeChildProcess(opts.stdio[0] === "pipe");
+      proc.on("stdin-line", (line: string) => {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        rpcLog.push(msg);
+        if (msg.method === "initialize") {
+          proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "codex/1.0" } });
+        } else if (msg.method === "thread/start") {
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { thread: { id: "codex-thread-7" }, model: "gpt-5.4" },
+          });
+        } else if (msg.method === "turn/start") {
+          proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn-1" } } });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "turn/plan/updated",
+            params: {
+              threadId: "codex-thread-7",
+              turnId: "turn-1",
+              explanation: "Fixing billing",
+              plan: [
+                { step: "Read billing.ts", status: "completed" },
+                { step: "Update retry loop", status: "inProgress" },
+              ],
+            },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "thread/tokenUsage/updated",
+            params: {
+              threadId: "codex-thread-7",
+              turnId: "turn-1",
+              tokenUsage: {
+                last: { totalTokens: 164_000 },
+                total: { inputTokens: 160_000, outputTokens: 4_000 },
+                modelContextWindow: 200_000,
+              },
+            },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "thread/compacted",
+            params: { threadId: "codex-thread-7", preTokens: 164_000, postTokens: 28_000 },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              item: {
+                id: "fc-1",
+                type: "fileChange",
+                status: "completed",
+                changes: [
+                  { path: "src/billing.ts", kind: "update", diff: "-const retries = 1;\n+const retries = 3;" },
+                ],
+              },
+            },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            id: 501,
+            method: "item/commandExecution/requestApproval",
+            params: {
+              kind: "command",
+              threadId: "codex-thread-7",
+              turnId: "turn-1",
+              itemId: "cmd-1",
+              command: "bun test",
+            },
+          });
+        } else if (msg.method === "turn/steer") {
+          proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn-1" } });
+        } else if (msg.method === "turn/interrupt") {
+          proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.id === 501 && msg.result) {
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "item/agentMessage/delta",
+            params: { itemId: "msg-1", delta: "Patched billing retries." },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "turn/completed",
+            params: { threadId: "codex-thread-7", turn: { id: "turn-1", status: "completed" } },
+          });
+        }
+      });
+      return proc as unknown as ChildProcess;
+    };
+
+    const codex = new CodexHarnessAdapter("/tmp/fake-home");
+    const manager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session, prompt) => ({
+          built: codex.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onModelDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: () => {},
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+      },
+      { hq2Home, spawnProcess },
+    );
+
+    const session = makeSession({
+      id: "s-codex-rpc",
+      name: "coltrane",
+      harness: "codex",
+      settings: { permissions: "accept-edits" },
+    });
+
+    await manager.sendMessage(session, "Fix billing retries");
+    await new Promise((r) => setTimeout(r, 30));
+
+    const snap = manager.getTranscript(session);
+    expect(snap.plan?.steps[1]?.step).toBe("Update retry loop");
+    expect(snap.contextUsage?.percentUsed).toBe(82);
+    expect(snap.items.some((i) => i.kind === "compaction")).toBe(true);
+    expect(snap.items.some((i) => i.kind === "tool" && i.diff?.added === 1 && i.diff?.removed === 1)).toBe(true);
+    expect(snap.pendingInteraction?.toolName).toBe("Bash");
+    expect(snap.supportsSteer).toBe(true);
+    expect(snap.supportsInterrupt).toBe(true);
+
+    // Live mid-turn steer sends `turn/steer` over JSON-RPC!
+    const steerRes = await manager.steerTurn(session, "Focus on unit tests only");
+    expect(steerRes.steered).toBe(true);
+    expect(rpcLog.some((m) => m.method === "turn/steer")).toBe(true);
+
+    // Approve command execution -> finishes turn cleanly
+    expect(manager.respondInteraction(session.id, { optionId: "acceptForSession", decision: "allow_session" })).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const approvalResp = rpcLog.find((m) => m.id === 501);
+    expect(approvalResp?.result).toEqual({ decision: "acceptForSession" });
+    expect(manager.getStreamTail(session.id)).toContain("Patched billing retries.");
+
+    await manager.stopAll();
   });
 });

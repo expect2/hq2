@@ -2487,4 +2487,232 @@ describe("Pure-black OpenTUI cockpit", () => {
 
     await tui.unmount();
   });
+
+  it("renders Paseo-inspired conversation UI: tool-burst grouping, pinned plan, compaction & context %, provenance dividers, interactive permission/question cards, queue controls, and / + @file autocomplete", async () => {
+    const fx = createFixtureState();
+    const agent: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-paseo-ui",
+      name: "miles",
+      title: "Miles",
+      teamId: undefined,
+      cwd: "/Users/meir/git/hq",
+      status: "working",
+      queuedMessagesCount: 1,
+    };
+    const snap: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [],
+      sessions: [agent],
+      boardConfigured: true,
+      boardAuth: {
+        state: "ready",
+        vercelCliAvailable: true,
+        availableTeams: [],
+        boardName: "hq2",
+        checkedAt: "2026-12-01T12:00:00.000Z",
+      },
+    };
+
+    const richTranscript: import("../src/shared/protocol.js").SessionTranscriptSnapshot = {
+      sessionId: agent.id,
+      activeAction: "Running Bash(bun test)",
+      turnStartedAt: new Date(Date.now() - 2000).toISOString(),
+      queuedMessages: ["queued follow-up task"],
+      plan: {
+        explanation: "Refactor protocol layer",
+        steps: [
+          { step: "Build ACP driver", status: "completed" },
+          { step: "Wire interaction card", status: "in_progress" },
+          { step: "Run test suite", status: "pending" },
+        ],
+      },
+      contextUsage: { usedTokens: 164_000, contextWindow: 200_000, percentUsed: 82 },
+      availableCommands: [
+        { name: "compact", description: "Compact context window" },
+        { name: "review", description: "Review staged git diff" },
+      ],
+      pendingInteraction: {
+        id: "int-1",
+        kind: "permission",
+        toolName: "Bash",
+        title: "Approve command execution?",
+        detail: "bun --bun vitest run tests/tui.test.tsx",
+        options: [
+          { id: "allow", label: "Allow once", decision: "allow" },
+          { id: "allow_session", label: "Allow for session", decision: "allow_session" },
+          { id: "deny", label: "Deny", decision: "deny" },
+        ],
+        allowComment: true,
+        requestedAt: "2026-12-01T12:00:00.000Z",
+      },
+      items: [
+        {
+          id: "u-peer",
+          kind: "user",
+          text: "Please verify the ACP handshake",
+          source: { kind: "peer", label: "coltrane" },
+        },
+        {
+          id: "t-r1",
+          kind: "tool",
+          name: "Read",
+          category: "read",
+          target: "src/daemon/protocol/acp-driver.ts",
+          status: "ok",
+          outputLines: [],
+          totalOutputLines: 0,
+        },
+        {
+          id: "t-r2",
+          kind: "tool",
+          name: "Grep",
+          category: "search",
+          target: "session/request_permission",
+          status: "ok",
+          outputLines: [],
+          totalOutputLines: 0,
+        },
+        {
+          id: "t-r3",
+          kind: "tool",
+          name: "Read",
+          category: "read",
+          target: "src/daemon/protocol-runner.ts",
+          status: "ok",
+          outputLines: [],
+          totalOutputLines: 0,
+        },
+        {
+          id: "cmp-1",
+          kind: "compaction",
+          preTokens: 164_000,
+          postTokens: 28_000,
+          trigger: "auto",
+        },
+        {
+          id: "t-sub",
+          kind: "tool",
+          name: "Agent",
+          category: "agent",
+          target: "Audit protocol tests",
+          status: "ok",
+          outputLines: [],
+          totalOutputLines: 0,
+          subagent: { role: "Codebase Researcher", description: "Audit protocol tests", toolCount: 5 },
+        },
+      ],
+    };
+
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const interruptSession = vi.fn(async () => ({ interrupted: true }));
+    const steerSession = vi.fn(async () => ({ steered: true, queued: false }));
+    const manageQueue = vi.fn(async (_id: string, action: "pop" | "clear") =>
+      action === "pop"
+        ? { popped: "queued follow-up task", remaining: 0 }
+        : { cleared: 1, remaining: 0 },
+    );
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snap,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      getTranscript: async () => richTranscript,
+      sendInput: async () => {},
+      interruptSession,
+      steerSession,
+      respondInteraction,
+      manageQueue,
+      createSession: async () => agent,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => agent,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => agent,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/Users/meir/git/hq" initialSnapshot={snap} captureIntervalMs={60_000} />,
+      { columns: 116, rows: 38 },
+    );
+    await tui.settle();
+
+    const frame = tui.lastFrame();
+    // 1. Header shows ctx 82% badge
+    expect(frame).toContain("ctx 82%");
+    // 2. Peer provenance divider, collapsed exploration burst, compaction divider, and subagent row
+    expect(frame).toContain("From @coltrane");
+    expect(frame).toContain("Explored 3 steps");
+    expect(frame).toContain("Context compacted");
+    expect(frame).toContain("Subagent (Codebase Researcher)");
+    // 3. Pinned Plan strip & Interactive Permission Card visible
+    expect(frame).toContain("Plan 1/3");
+    expect(frame).toContain("Wire interaction card");
+    expect(frame).toContain("PERMISSION REQUIRED");
+    expect(frame).toContain("bun --bun vitest run tests/tui.test.tsx");
+    expect(frame).toContain("[1] Allow once");
+
+    // 4. Typing text + Enter while permission card is active submits deny-with-comment!
+    tui.stdin.write("use targeted test");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(respondInteraction).toHaveBeenCalledWith({
+      sessionId: agent.id,
+      interactionId: "int-1",
+      decision: "deny",
+      comment: "use targeted test",
+    });
+    respondInteraction.mockClear();
+
+    // 5. Pressing [2] when composer is empty picks option #2 (Allow for session)
+    tui.stdin.write("2");
+    await tui.settle();
+    expect(respondInteraction).toHaveBeenCalledWith({
+      sessionId: agent.id,
+      interactionId: "int-1",
+      optionId: "allow_session",
+      decision: "allow_session",
+    });
+
+    // 6. Ctrl+P pops queued message into composer; Ctrl+G steers immediately!
+    tui.stdin.write("\x10"); // Ctrl+P
+    await tui.settle();
+    expect(manageQueue).toHaveBeenCalledWith(agent.id, "pop");
+    expect(tui.lastFrame()).toContain("queued follow-up task");
+    tui.stdin.write("\x07"); // Ctrl+G
+    await tui.settle();
+    expect(steerSession).toHaveBeenCalledWith(agent.id, "queued follow-up task");
+
+    // 7. Ctrl+C while working & composer empty triggers graceful interrupt (NOT exit!)
+    tui.stdin.write("\x03"); // Ctrl+C
+    await tui.settle();
+    expect(interruptSession).toHaveBeenCalledWith(agent.id);
+
+    // 8. Typing `/re` opens Slash Command autocomplete popup (with discovered `/review`)
+    tui.stdin.write("/re");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Slash commands");
+    expect(tui.lastFrame()).toContain("/review");
+    tui.stdin.write("\t"); // Tab completes `/review `
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("/review");
+
+    await tui.unmount();
+  });
 });

@@ -1,14 +1,29 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getHq2Paths } from "../shared/paths.js";
 import type {
   AgentSession,
+  ContextUsage,
   ConversationItem,
+  PendingInteraction,
+  SessionPlanState,
   SessionRuntimeStatus,
   SessionTranscriptSnapshot,
+  SlashCommandInfo,
+  UserMessageSource,
 } from "../shared/protocol.js";
-import type { BuiltProtocolCommand, ProtocolTransportKind } from "./harnesses/types.js";
+import type { BuiltProtocolCommand } from "./harnesses/types.js";
+import { AcpProtocolDriver } from "./protocol/acp-driver.js";
+import { ClaudeStreamDriver } from "./protocol/claude-stream-driver.js";
+import { CodexAppServerDriver } from "./protocol/codex-app-server-driver.js";
+import { TurnCliDriver } from "./protocol/turn-cli-driver.js";
+import {
+  defaultSpawnProcess,
+  type InteractionResponsePayload,
+  type ProtocolDriver,
+  type ProtocolDriverCallbacks,
+  type SpawnProcessFn,
+} from "./protocol/types.js";
 import {
   buildDiffPreviewFromInput,
   classifyToolCategory,
@@ -19,15 +34,7 @@ import {
   truncateSingleLine,
 } from "./transcript-reader.js";
 
-export type SpawnProcessFn = (
-  command: string,
-  args: string[],
-  options: {
-    cwd: string;
-    env: NodeJS.ProcessEnv;
-    stdio: ["pipe" | "ignore", "pipe", "pipe"];
-  },
-) => ChildProcess;
+export type { InteractionResponsePayload, ProtocolDriver, SpawnProcessFn } from "./protocol/types.js";
 
 export interface ProtocolRunnerHooks {
   buildCommand(session: AgentSession, prompt: string): Promise<{
@@ -43,35 +50,34 @@ export interface ProtocolRunnerHooks {
   onLog?(level: "info" | "warn" | "error", message: string): void;
 }
 
-interface PendingPermissionRequest {
-  requestId: string;
-  toolName: string;
-  summary: string;
-  permissionItemId?: string;
-  input?: Record<string, unknown>;
+interface QueuedPrompt {
+  text: string;
+  source?: UserMessageSource;
 }
 
 interface ProtocolRuntimeEntry {
   sessionId: string;
   session: AgentSession;
-  child: ChildProcess | null;
-  transport: ProtocolTransportKind | null;
+  driver: ProtocolDriver | null;
   busy: boolean;
-  queue: string[];
+  queue: QueuedPrompt[];
   closingForAttach: boolean;
   closingForStop: boolean;
-  pendingPermission: PendingPermissionRequest | null;
+  pendingInteraction: PendingInteraction | null;
+  pendingPermissionItemId: string | null;
+  plan: SessionPlanState | null;
+  contextUsage: ContextUsage | null;
+  availableCommands: SlashCommandInfo[];
   streamedAssistantInTurn: boolean;
+  turnCompletedInRun: boolean;
   activeAssistantId: string | null;
   activeThinkingId: string | null;
   activeThinkingStartedAt: number | null;
   activeAction?: string;
   turnStartedAt?: string;
-  renderedItemIds: Set<string>;
   toolsByCallId: Map<string, Extract<ConversationItem, { kind: "tool" }>>;
   turnFailedError: string | null;
   headlessPermissionDenied: string | null;
-  stderrErrors: string[];
 }
 
 const MAX_MEMORY_ITEMS = 240;
@@ -155,14 +161,11 @@ class SessionItemStore {
     this.ensureLoaded();
     let changed = false;
     for (const item of this.items) {
-      if (item.kind === "tool" && (item.status === "running" || item.status === "waiting_permission")) {
+      if (
+        item.kind === "tool" &&
+        (item.status === "running" || item.status === "waiting_permission")
+      ) {
         item.status = status;
-        changed = true;
-      } else if (item.kind === "thinking" && item.active) {
-        item.active = false;
-        changed = true;
-      } else if (item.kind === "assistant" && item.streaming) {
-        item.streaming = false;
         changed = true;
       }
     }
@@ -170,10 +173,11 @@ class SessionItemStore {
   }
 
   persist(): void {
+    this.ensureLoaded();
     try {
-      mkdirSync(join(this.filePath, ".."), { recursive: true });
-      const body = this.items.map((item) => JSON.stringify(item)).join("\n");
-      writeFileSync(this.filePath, body ? `${body}\n` : "", "utf8");
+      const content =
+        this.items.length > 0 ? `${this.items.map((it) => JSON.stringify(it)).join("\n")}\n` : "";
+      writeFileSync(this.filePath, content, "utf8");
     } catch {
       // non-fatal
     }
@@ -181,46 +185,45 @@ class SessionItemStore {
 
   getItems(maxItems = 120): ConversationItem[] {
     this.ensureLoaded();
-    return this.items.slice(-maxItems);
+    return this.items.slice(-Math.max(1, maxItems));
   }
 }
 
-const defaultSpawnProcess: SpawnProcessFn = (command, args, options) =>
-  spawn(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    stdio: options.stdio,
-  });
-
 /**
- * Paseo-style structured protocol execution engine for `hq2d`.
- * - Runs Claude Code via persistent bidirectional `stream-json` (multi-turn, structured `control_request` permissions).
- * - Runs Antigravity (`agy`), Codex (`codex exec --json`), and Grok (`grok --output-format streaming-json`) turn-by-turn.
- * - Maintains structured `ConversationItem[]` (tool trees, diffs, thinking, Markdown, turn telemetry)
- *   and hydrates from disk transcripts so the UI ALWAYS renders a unified Protocol/Conversation View (never raw PTY).
+ * Unified provider-agnostic protocol session orchestrator.
+ *
+ * Delegates wire framing and bidirectional RPCs to per-provider `ProtocolDriver`
+ * implementations (`ClaudeStreamDriver`, `AcpProtocolDriver`, `CodexAppServerDriver`,
+ * and `TurnCliDriver`) while maintaining persistent JSONL transcripts, FIFO message queues,
+ * interactive permissions/questions, live plans, context usage, and graceful interrupts/steering.
  */
 export class ProtocolSessionManager {
-  private readonly entries = new Map<string, ProtocolRuntimeEntry>();
-  private readonly stores = new Map<string, SessionItemStore>();
   private readonly streamsDir: string;
-  private readonly spawnFn: SpawnProcessFn;
+  private readonly spawnProcess: SpawnProcessFn;
   private readonly diskReader: DiskTranscriptReader;
+  private readonly stores = new Map<string, SessionItemStore>();
+  private readonly entries = new Map<string, ProtocolRuntimeEntry>();
 
   constructor(
     private readonly hooks: ProtocolRunnerHooks,
-    options?: { hq2Home?: string; spawnProcess?: SpawnProcessFn; homeDir?: string },
+    options?: {
+      hq2Home?: string;
+      homeDir?: string;
+      spawnProcess?: SpawnProcessFn;
+    },
   ) {
     const paths = getHq2Paths(options?.hq2Home);
     this.streamsDir = join(paths.home, "streams");
     mkdirSync(this.streamsDir, { recursive: true });
-    this.spawnFn = options?.spawnProcess ?? defaultSpawnProcess;
+    this.spawnProcess = options?.spawnProcess ?? defaultSpawnProcess;
     this.diskReader = new DiskTranscriptReader(options?.homeDir);
   }
 
   private getStore(sessionId: string): SessionItemStore {
     let store = this.stores.get(sessionId);
     if (!store) {
-      store = new SessionItemStore(join(this.streamsDir, `${sessionId}.items.jsonl`));
+      const safeId = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
+      store = new SessionItemStore(join(this.streamsDir, `${safeId}.items.jsonl`));
       this.stores.set(sessionId, store);
     }
     return store;
@@ -232,24 +235,24 @@ export class ProtocolSessionManager {
       entry = {
         sessionId: session.id,
         session,
-        child: null,
-        transport: null,
+        driver: null,
         busy: false,
         queue: [],
         closingForAttach: false,
         closingForStop: false,
-        pendingPermission: null,
+        pendingInteraction: null,
+        pendingPermissionItemId: null,
+        plan: null,
+        contextUsage: null,
+        availableCommands: [],
         streamedAssistantInTurn: false,
+        turnCompletedInRun: false,
         activeAssistantId: null,
         activeThinkingId: null,
         activeThinkingStartedAt: null,
-        activeAction: undefined,
-        turnStartedAt: undefined,
-        renderedItemIds: new Set(),
         toolsByCallId: new Map(),
         turnFailedError: null,
         headlessPermissionDenied: null,
-        stderrErrors: [],
       };
       this.entries.set(session.id, entry);
     } else {
@@ -280,10 +283,6 @@ export class ProtocolSessionManager {
     });
   }
 
-  /**
-   * Refreshes a session's persisted protocol stream store from its native harness disk transcript
-   * (used when handing an interactive tmux session back to protocol mode so tmux turns stay visible).
-   */
   syncFromDisk(session: AgentSession, maxItems = 160): boolean {
     if (!session.harnessSessionId) return false;
     const disk = this.diskReader.readForSession(session, maxItems);
@@ -292,15 +291,10 @@ export class ProtocolSessionManager {
     return true;
   }
 
-  /**
-   * Returns structured `ConversationItem[]` for ANY session (protocol, interactive/tmux, imported, or stopped).
-   * Never returns raw PTY/tmux escape dumps.
-   */
   getTranscript(session: AgentSession, maxItems = 120): SessionTranscriptSnapshot {
     const entry = this.entries.get(session.id);
     const store = this.getStore(session.id);
 
-    // If running in interactive (tmux) mode, always read live structured disk transcript first!
     if (session.runtimeMode !== "protocol") {
       const disk = this.diskReader.readForSession(session, maxItems);
       const items = disk && disk.items.length > 0 ? disk.items : store.getItems(maxItems);
@@ -316,12 +310,14 @@ export class ProtocolSessionManager {
         sessionId: session.id,
         items,
         activeAction,
-        queuedMessages: entry?.queue ? [...entry.queue] : [],
+        queuedMessages: entry?.queue.map((q) => q.text) ?? [],
         model: disk?.model ?? session.model ?? session.settings.model,
+        plan: entry?.plan ?? null,
+        contextUsage: entry?.contextUsage ?? null,
+        availableCommands: entry?.availableCommands.length ? [...entry.availableCommands] : undefined,
       };
     }
 
-    // Protocol mode: hydrate from disk transcript if memory store has no turns yet (e.g. imported / after restart)
     if (!store.hasItems() && session.harnessSessionId) {
       const disk = this.diskReader.readForSession(session, maxItems);
       if (disk && disk.items.length > 0) {
@@ -330,10 +326,8 @@ export class ProtocolSessionManager {
     }
 
     const items = store.getItems(maxItems);
-    const queuedMessages = entry?.queue ? [...entry.queue] : [];
-    const activeAction = entry?.busy
-      ? entry.activeAction ?? "Working"
-      : undefined;
+    const queuedMessages = entry?.queue.map((q) => q.text) ?? [];
+    const activeAction = entry?.busy ? (entry.activeAction ?? "Working") : undefined;
 
     return {
       sessionId: session.id,
@@ -342,12 +336,15 @@ export class ProtocolSessionManager {
       turnStartedAt: entry?.busy ? entry.turnStartedAt : undefined,
       queuedMessages,
       model: session.model ?? session.settings.model,
+      pendingInteraction: entry?.pendingInteraction ?? null,
+      plan: entry?.plan ?? null,
+      contextUsage: entry?.contextUsage ?? null,
+      availableCommands: entry?.availableCommands.length ? [...entry.availableCommands] : undefined,
+      supportsInterrupt: entry?.driver?.supportsInterrupt ?? false,
+      supportsSteer: entry?.driver?.supportsSteer ?? false,
     };
   }
 
-  /**
-   * Clean plain-text representation of the structured transcript (used by `hq2 peek` and tests).
-   */
   getStreamTail(sessionId: string, lines = 80, session?: AgentSession): string {
     if (session) {
       return formatTranscriptForPeek(this.getTranscript(session, 120), lines);
@@ -359,14 +356,14 @@ export class ProtocolSessionManager {
       items: store.getItems(120),
       activeAction: entry?.busy ? entry.activeAction : undefined,
       turnStartedAt: entry?.busy ? entry.turnStartedAt : undefined,
-      queuedMessages: entry?.queue ? [...entry.queue] : [],
+      queuedMessages: entry?.queue.map((q) => q.text) ?? [],
     };
     return formatTranscriptForPeek(snap, lines);
   }
 
   isActive(sessionId: string): boolean {
     const entry = this.entries.get(sessionId);
-    return Boolean(entry && (entry.busy || entry.child !== null));
+    return Boolean(entry && (entry.busy || entry.driver?.isAlive()));
   }
 
   isBusy(sessionId: string): boolean {
@@ -374,19 +371,53 @@ export class ProtocolSessionManager {
   }
 
   hasPendingPermission(sessionId: string): boolean {
-    return Boolean(this.entries.get(sessionId)?.pendingPermission);
+    return Boolean(this.entries.get(sessionId)?.pendingInteraction);
+  }
+
+  getPendingInteraction(sessionId: string): PendingInteraction | null {
+    return this.entries.get(sessionId)?.pendingInteraction ?? null;
   }
 
   getQueuedCount(sessionId: string): number {
     return this.entries.get(sessionId)?.queue.length ?? 0;
   }
 
+  getQueuedMessages(sessionId: string): string[] {
+    return this.entries.get(sessionId)?.queue.map((q) => q.text) ?? [];
+  }
+
   /**
-   * Enqueues and delivers a user/system message reliably via the harness's structured protocol.
-   * If a turn is currently running, the message is queued deterministically and sent immediately
-   * when the active turn completes.
+   * Pops the most recently queued message back out (e.g. so the user can edit it in the composer).
    */
-  async sendMessage(session: AgentSession, prompt: string): Promise<{ queued: boolean }> {
+  popQueuedMessage(sessionId: string): string | null {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.queue.length === 0) return null;
+    const popped = entry.queue.pop()!;
+    this.hooks.onQueueChanged(sessionId, entry.queue.length);
+    return popped.text;
+  }
+
+  /**
+   * Clears all pending queued follow-up messages (does NOT touch pending permissions!).
+   */
+  clearQueuedMessages(sessionId: string): number {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.queue.length === 0) return 0;
+    const count = entry.queue.length;
+    entry.queue.length = 0;
+    this.hooks.onQueueChanged(sessionId, 0);
+    return count;
+  }
+
+  /**
+   * Enqueues and delivers a user/peer/board message reliably via the harness's structured protocol.
+   * Note: NEVER auto-denies a pending permission prompt when a follow-up message is queued!
+   */
+  async sendMessage(
+    session: AgentSession,
+    prompt: string,
+    options?: { source?: UserMessageSource },
+  ): Promise<{ queued: boolean }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { queued: false };
 
@@ -395,75 +426,125 @@ export class ProtocolSessionManager {
     entry.closingForStop = false;
 
     if (entry.busy) {
-      entry.queue.push(trimmed);
+      entry.queue.push({ text: trimmed, source: options?.source });
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { queued: true };
     }
 
-    await this.dispatchTurn(entry, trimmed);
+    await this.dispatchTurn(entry, trimmed, options?.source);
     return { queued: false };
   }
 
   /**
-   * Responds to an active structured permission request (e.g. Claude `control_request`).
+   * Gracefully interrupts the currently running turn without tearing down persistent drivers.
    */
-  respondPermission(sessionId: string, decision: "allow" | "deny"): boolean {
+  async interruptTurn(sessionId: string): Promise<boolean> {
     const entry = this.entries.get(sessionId);
-    if (!entry || !entry.pendingPermission || !entry.child || !entry.child.stdin?.writable) {
-      return false;
+    if (!entry || !entry.busy || !entry.driver?.interruptTurn) return false;
+    entry.activeAction = "Interrupting…";
+    const ok = await entry.driver.interruptTurn();
+    if (ok) {
+      this.appendNotice(sessionId, "Interrupt requested");
     }
-    const req = entry.pendingPermission;
-    entry.pendingPermission = null;
+    return ok;
+  }
 
-    const payload =
-      decision === "allow"
-        ? {
-            type: "control_response",
-            response: {
-              subtype: "success",
-              request_id: req.requestId,
-              response: {
-                behavior: "allow",
-                updatedInput: req.input ?? {},
-              },
-            },
-          }
-        : {
-            type: "control_response",
-            response: {
-              subtype: "success",
-              request_id: req.requestId,
-              response: {
-                behavior: "deny",
-                message: "Denied by user in hq2",
-              },
-            },
-          };
+  /**
+   * Steers an active turn immediately:
+   * - If the driver natively supports `steerTurn` (e.g. Codex `turn/steer`), delivers in-flight.
+   * - Otherwise interrupts the active turn and places the steering prompt at the front of the queue.
+   * - If idle, starts the turn immediately.
+   */
+  async steerTurn(
+    session: AgentSession,
+    prompt: string,
+    options?: { source?: UserMessageSource },
+  ): Promise<{ steered: boolean; queued: boolean }> {
+    const trimmed = prompt.trim();
+    if (!trimmed) return { steered: false, queued: false };
 
-    try {
-      entry.child.stdin.write(`${JSON.stringify(payload)}\n`);
-    } catch {
-      return false;
+    const entry = this.getOrCreateEntry(session);
+    if (!entry.busy) {
+      await this.dispatchTurn(entry, trimmed, options?.source);
+      return { steered: true, queued: false };
     }
 
-    const store = this.getStore(sessionId);
-    if (req.permissionItemId) {
-      const permItem = store.findById(req.permissionItemId);
-      if (permItem?.kind === "permission") {
-        permItem.status = decision === "allow" ? "approved" : "denied";
-        store.persist();
+    if (entry.driver?.supportsSteer && entry.driver.steerTurn) {
+      const ok = await entry.driver.steerTurn(trimmed);
+      if (ok) {
+        const store = this.getStore(entry.sessionId);
+        store.push({
+          id: store.nextId("u"),
+          kind: "user",
+          text: trimmed,
+          source: options?.source,
+          timestamp: new Date().toISOString(),
+        });
+        this.appendNotice(entry.sessionId, "Steered active turn");
+        return { steered: true, queued: false };
       }
     }
-    entry.activeAction =
-      decision === "allow" ? `Running ${req.toolName}` : "Continuing after denial";
+
+    // Fallback: interrupt active turn and front-load steering prompt so it executes next
+    entry.queue.unshift({ text: trimmed, source: options?.source });
+    this.hooks.onQueueChanged(session.id, entry.queue.length);
+    if (entry.driver?.interruptTurn) {
+      await entry.driver.interruptTurn();
+      return { steered: true, queued: true };
+    }
+    return { steered: false, queued: true };
+  }
+
+  /**
+   * Responds to an active structured permission or question interaction.
+   */
+  respondInteraction(
+    sessionId: string,
+    response: InteractionResponsePayload & { interactionId?: string },
+  ): boolean {
+    const entry = this.entries.get(sessionId);
+    if (!entry || !entry.pendingInteraction || !entry.driver) return false;
+    const interaction = entry.pendingInteraction;
+    if (response.interactionId && response.interactionId !== interaction.id) {
+      return false;
+    }
+
+    const ok = entry.driver.respondInteraction(interaction.id, response);
+    if (!ok) return false;
+
+    entry.pendingInteraction = null;
+    const isDeny =
+      response.decision === "deny" ||
+      response.optionId === "deny" ||
+      response.optionId === "decline";
+
+    const store = this.getStore(sessionId);
+    if (entry.pendingPermissionItemId) {
+      const permItem = store.findById(entry.pendingPermissionItemId);
+      if (permItem?.kind === "permission") {
+        permItem.status = isDeny ? "denied" : "approved";
+        if (response.comment?.trim()) permItem.comment = response.comment.trim();
+        store.persist();
+      }
+      entry.pendingPermissionItemId = null;
+    }
+
+    entry.activeAction = isDeny
+      ? "Continuing after denial"
+      : interaction.toolName
+        ? `Running ${interaction.toolName}`
+        : "Continuing";
     this.hooks.onStatusChange(sessionId, "working");
     return true;
   }
 
   /**
-   * Gracefully stops any running protocol child process for `sessionId` (e.g. before stepping
-   * into an interactive tmux TUI or stopping the session).
+   * Backwards-compatible shorthand for approving/denying an active permission request.
    */
+  respondPermission(sessionId: string, decision: "allow" | "deny", comment?: string): boolean {
+    return this.respondInteraction(sessionId, { decision, comment });
+  }
+
   async stopSession(
     sessionId: string,
     options?: { forAttach?: boolean; clearQueue?: boolean },
@@ -480,378 +561,565 @@ export class ProtocolSessionManager {
       entry.queue.length = 0;
       this.hooks.onQueueChanged(sessionId, 0);
     }
-    entry.pendingPermission = null;
+    entry.pendingInteraction = null;
+    entry.pendingPermissionItemId = null;
     entry.activeAction = undefined;
     entry.turnStartedAt = undefined;
-
-    const child = entry.child;
-    if (!child) {
-      entry.busy = false;
-      return;
-    }
-
-    await new Promise<void>((resolveStop) => {
-      let done = false;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        if (killTimer) clearTimeout(killTimer);
-        if (fallbackTimer) clearTimeout(fallbackTimer);
-        resolveStop();
-      };
-
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-        fallbackTimer = setTimeout(finish, 250);
-        fallbackTimer.unref?.();
-      }, 1500);
-      killTimer.unref?.();
-
-      child.once("close", finish);
-      child.once("exit", finish);
-
-      try {
-        if (child.stdin && !child.stdin.destroyed) {
-          child.stdin.end();
-        }
-      } catch {
-        // ignore
-      }
-
-      try {
-        child.kill("SIGINT");
-      } catch {
-        // ignore
-      }
-    });
-
-    entry.child = null;
     entry.busy = false;
-    this.getStore(sessionId).markRunningToolsFinished("ok");
+
+    const driver = entry.driver;
+    entry.driver = null;
+    if (driver) {
+      await driver.stop(false);
+    }
+  }
+
+  async stopAll(): Promise<void> {
+    const ids = [...this.entries.keys()];
+    await Promise.all(ids.map((id) => this.stopSession(id, { clearQueue: true })));
   }
 
   async shutdownAll(): Promise<void> {
-    const ids = [...this.entries.keys()];
-    await Promise.all(ids.map((id) => this.stopSession(id, { clearQueue: true })));
-    this.entries.clear();
+    await this.stopAll();
   }
 
-  private async dispatchTurn(entry: ProtocolRuntimeEntry, prompt: string): Promise<void> {
-    const session = entry.session;
-    const store = this.getStore(session.id);
-
-    // Hydrate prior history from disk before pushing the new turn so conversation context is intact
-    if (!store.hasItems() && session.harnessSessionId) {
-      const disk = this.diskReader.readForSession(session, 160);
-      if (disk && disk.items.length > 0) {
-        store.seedIfEmpty(disk.items);
-      }
-    }
+  private async dispatchTurn(
+    entry: ProtocolRuntimeEntry,
+    prompt: string,
+    source?: UserMessageSource,
+  ): Promise<void> {
+    const store = this.getStore(entry.sessionId);
+    store.push({
+      id: store.nextId("u"),
+      kind: "user",
+      text: prompt,
+      source,
+      timestamp: new Date().toISOString(),
+    });
 
     entry.busy = true;
     entry.streamedAssistantInTurn = false;
+    entry.turnCompletedInRun = false;
     entry.activeAssistantId = null;
     entry.activeThinkingId = null;
     entry.activeThinkingStartedAt = null;
     entry.activeAction = "Thinking";
     entry.turnStartedAt = new Date().toISOString();
-    entry.renderedItemIds.clear();
     entry.toolsByCallId.clear();
     entry.turnFailedError = null;
     entry.headlessPermissionDenied = null;
-    entry.stderrErrors = [];
-    entry.pendingPermission = null;
+    this.hooks.onStatusChange(entry.sessionId, "working");
 
-    store.push({
-      id: store.nextId("u"),
-      kind: "user",
-      text: prompt,
-      timestamp: entry.turnStartedAt,
-    });
-    this.hooks.onStatusChange(session.id, "working");
-
-    // Fast path: persistent Claude stream-json process already alive!
-    if (
-      entry.transport === "persistent-claude-stream-json" &&
-      entry.child &&
-      entry.child.exitCode === null &&
-      !entry.child.killed &&
-      entry.child.stdin?.writable
-    ) {
-      const written = this.writeClaudeUserMessage(entry, prompt);
-      if (written) return;
-      entry.child = null;
+    // Reuse an already-alive persistent driver!
+    if (entry.driver && entry.driver.persistent && entry.driver.isAlive()) {
+      try {
+        await entry.driver.startTurn(prompt);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.hooks.onLog?.("warn", `Persistent driver write failed (${msg}); respawning driver`);
+        await entry.driver.stop(true).catch(() => {});
+        entry.driver = null;
+      }
     }
 
     let built: BuiltProtocolCommand;
-    let env: Record<string, string>;
+    let extraEnv: Record<string, string>;
     try {
-      const builtRes = await this.hooks.buildCommand(session, prompt);
-      built = builtRes.built;
-      env = builtRes.env;
+      const res = await this.hooks.buildCommand(entry.session, prompt);
+      built = res.built;
+      extraEnv = res.env;
     } catch (err) {
-      entry.busy = false;
-      entry.activeAction = undefined;
-      entry.turnStartedAt = undefined;
       const msg = err instanceof Error ? err.message : String(err);
-      store.push({
-        id: store.nextId("err"),
-        kind: "error",
-        text: `Failed to build protocol command: ${msg}`,
-        timestamp: new Date().toISOString(),
-      });
-      this.hooks.onStatusChange(session.id, "crashed", msg);
-      return;
-    }
-
-    if (built.preassignedSessionId && !session.harnessSessionId) {
-      this.hooks.onSessionIdDiscovered(session.id, built.preassignedSessionId);
-    }
-
-    entry.transport = built.transport;
-    const [bin, ...args] = built.argv;
-    if (!bin) {
-      entry.busy = false;
-      entry.activeAction = undefined;
-      entry.turnStartedAt = undefined;
-      this.hooks.onStatusChange(session.id, "crashed", "Empty protocol argv");
-      return;
-    }
-
-    const isPersistent = built.transport === "persistent-claude-stream-json";
-    const child = this.spawnFn(bin, args, {
-      cwd: session.cwd,
-      env: { ...process.env, ...env },
-      stdio: [isPersistent ? "pipe" : "ignore", "pipe", "pipe"],
-    });
-    entry.child = child;
-
-    if (child.stdin) {
-      child.stdin.on("error", (err) => {
-        this.hooks.onLog?.("warn", `Protocol stdin error (${session.id}): ${err.message}`);
-      });
-    }
-
-    let stdoutBuf = "";
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdoutBuf += chunk.toString();
-      const lines = stdoutBuf.split("\n");
-      stdoutBuf = lines.pop() ?? "";
-      for (const line of lines) {
-        this.processStdoutLine(entry, line);
-      }
-    });
-
-    let stderrBuf = "";
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderrBuf += chunk.toString();
-      const lines = stderrBuf.split("\n");
-      stderrBuf = lines.pop() ?? "";
-      for (const line of lines) {
-        this.processStderrLine(entry, line);
-      }
-    });
-
-    child.on("error", (err) => {
-      if (entry.child === child) entry.child = null;
       entry.busy = false;
       entry.activeAction = undefined;
       entry.turnStartedAt = undefined;
       store.push({
         id: store.nextId("err"),
         kind: "error",
-        text: `Process error: ${err.message}`,
+        text: `Failed to launch protocol turn: ${msg}`,
         timestamp: new Date().toISOString(),
       });
-      if (!entry.closingForAttach && !entry.closingForStop) {
-        this.hooks.onStatusChange(session.id, "crashed", err.message);
-      }
+      this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
+      return;
+    }
+
+    if (built.preassignedSessionId && !entry.session.harnessSessionId) {
+      entry.session.harnessSessionId = built.preassignedSessionId;
+      this.hooks.onSessionIdDiscovered(entry.sessionId, built.preassignedSessionId);
+    }
+
+    const mergedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...extraEnv,
+      ...built.env,
+    };
+
+    const driver = this.createDriver(entry, built, mergedEnv);
+    entry.driver = driver;
+
+    try {
+      await driver.startTurn(prompt);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      entry.busy = false;
+      entry.activeAction = undefined;
+      entry.turnStartedAt = undefined;
+      store.push({
+        id: store.nextId("err"),
+        kind: "error",
+        text: `Protocol turn failed: ${msg}`,
+        timestamp: new Date().toISOString(),
+      });
+      this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
+    }
+  }
+
+  private createDriver(
+    entry: ProtocolRuntimeEntry,
+    built: BuiltProtocolCommand,
+    env: NodeJS.ProcessEnv,
+  ): ProtocolDriver {
+    const callbacks = this.buildDriverCallbacks(entry);
+
+    if (built.transport === "persistent-claude-stream-json") {
+      return new ClaudeStreamDriver({
+        argv: built.argv,
+        cwd: entry.session.cwd,
+        env,
+        spawnProcess: this.spawnProcess,
+        callbacks,
+      });
+    }
+
+    if (built.transport === "persistent-acp") {
+      return new AcpProtocolDriver({
+        argv: built.argv,
+        cwd: entry.session.cwd,
+        env,
+        resumeSessionId:
+          entry.session.harnessSessionId &&
+          (entry.session.harnessSessionPersisted || entry.session.importedFrom)
+            ? entry.session.harnessSessionId
+            : undefined,
+        acpConfig: built.acpConfig,
+        spawnProcess: this.spawnProcess,
+        callbacks,
+      });
+    }
+
+    if (built.transport === "persistent-codex-app-server") {
+      return new CodexAppServerDriver({
+        argv: built.argv,
+        cwd: entry.session.cwd,
+        env,
+        resumeThreadId:
+          entry.session.harnessSessionId &&
+          (entry.session.harnessSessionPersisted || entry.session.importedFrom)
+            ? entry.session.harnessSessionId
+            : undefined,
+        config: built.codexAppServerConfig,
+        spawnProcess: this.spawnProcess,
+        callbacks,
+      });
+    }
+
+    return new TurnCliDriver({
+      transport: built.transport,
+      argv: built.argv,
+      cwd: entry.session.cwd,
+      env,
+      spawnProcess: this.spawnProcess,
+      callbacks,
     });
+  }
 
-    child.on("close", (code, signal) => {
-      if (stdoutBuf.trim()) {
-        this.processStdoutLine(entry, stdoutBuf);
-        stdoutBuf = "";
-      }
-      if (stderrBuf.trim()) {
-        this.processStderrLine(entry, stderrBuf);
-        stderrBuf = "";
-      }
+  private buildDriverCallbacks(entry: ProtocolRuntimeEntry): ProtocolDriverCallbacks {
+    const store = this.getStore(entry.sessionId);
 
-      if (entry.child === child) {
-        entry.child = null;
-      }
+    return {
+      onSessionId: (hid) => {
+        if (hid && hid !== entry.session.harnessSessionId) {
+          entry.session.harnessSessionId = hid;
+        }
+        this.hooks.onSessionIdDiscovered(entry.sessionId, hid);
+      },
 
-      if (entry.closingForAttach || entry.closingForStop) {
+      onModel: (model) => {
+        if (model) {
+          entry.session.model = model;
+          this.hooks.onModelDiscovered?.(entry.sessionId, model);
+        }
+      },
+
+      onActiveAction: (label) => {
+        if (entry.busy) {
+          entry.activeAction = label;
+          if (label && /waiting for .*background task/i.test(label)) {
+            store.markRunningToolsFinished("ok");
+            this.hooks.onStatusChange(entry.sessionId, "working", label);
+          }
+        }
+      },
+
+      onThinkingDelta: (delta) => {
+        this.ensureBusyForSpontaneousActivity(entry, "Thinking");
+        this.appendThinkingDelta(entry, delta);
+      },
+
+      onThinkingComplete: (text, durationMs) => {
+        if (entry.activeThinkingId) {
+          this.finishActiveThinking(entry);
+          return;
+        }
+        store.push({
+          id: store.nextId("th"),
+          kind: "thinking",
+          text,
+          durationMs,
+          timestamp: new Date().toISOString(),
+        });
+      },
+
+      onAssistantDelta: (delta) => {
+        this.ensureBusyForSpontaneousActivity(entry, "Writing response");
+        store.markRunningToolsFinished("ok");
+        this.appendAssistantDelta(entry, delta);
+      },
+
+      onAssistantMessage: (text) => {
+        this.ensureBusyForSpontaneousActivity(entry, "Writing response");
+        this.finishActiveThinking(entry);
+        this.finishActiveAssistant(entry);
+        store.markRunningToolsFinished("ok");
+        entry.streamedAssistantInTurn = true;
+        store.push({
+          id: store.nextId("a"),
+          kind: "assistant",
+          text,
+          timestamp: new Date().toISOString(),
+        });
+      },
+
+      onToolStart: ({ callId, name, input, target, subagent }) => {
+        const { displayName, category } = classifyToolCategory(name);
+        this.ensureBusyForSpontaneousActivity(entry, `Running ${displayName}`);
+        this.finishActiveThinking(entry);
+        this.finishActiveAssistant(entry);
+
+        const resolvedTarget = target ?? extractToolTarget(displayName, input);
+        const diff = buildDiffPreviewFromInput(input);
+        const item: Extract<ConversationItem, { kind: "tool" }> = {
+          id: store.nextId("t"),
+          kind: "tool",
+          callId,
+          name: displayName,
+          category,
+          target: resolvedTarget,
+          status: "running",
+          outputLines: [],
+          totalOutputLines: 0,
+          diff,
+          subagent,
+          timestamp: new Date().toISOString(),
+        };
+        store.push(item);
+        if (callId) entry.toolsByCallId.set(callId, item);
+        entry.activeAction = resolvedTarget
+          ? `Running ${displayName}(${truncateSingleLine(resolvedTarget, 42)})`
+          : `Running ${displayName}`;
+      },
+
+      onToolOutputDelta: (callId, chunk) => {
+        const item = entry.toolsByCallId.get(callId);
+        if (!item) return;
+        const lines = chunk.replace(/\r\n/g, "\n").split("\n").filter((l) => l.length > 0);
+        if (lines.length === 0) return;
+        item.outputLines = [...item.outputLines, ...lines].slice(-40);
+        item.totalOutputLines += lines.length;
+        store.persist();
+      },
+
+      onToolResult: ({ callId, output, exitCode, isError, diff }) => {
+        const item = callId ? entry.toolsByCallId.get(callId) : undefined;
+        if (!item) return;
+        const extracted = extractOutputLines(output);
+        if (extracted.outputLines.length > 0) {
+          item.outputLines = extracted.outputLines;
+          item.totalOutputLines = extracted.totalOutputLines;
+        }
+        if (diff && !item.diff) item.diff = diff;
+        const finalExitCode = exitCode ?? extracted.exitCode;
+        if (finalExitCode !== undefined) item.exitCode = finalExitCode;
+        item.status =
+          isError || (finalExitCode !== undefined && finalExitCode !== 0) ? "error" : "ok";
+        store.persist();
+      },
+
+      onPlanUpdate: (plan) => {
+        entry.plan = plan;
+      },
+
+      onContextUsage: (usage) => {
+        entry.contextUsage = usage;
+      },
+
+      onCompaction: (info) => {
+        store.push({
+          id: store.nextId("cmp"),
+          kind: "compaction",
+          preTokens: info.preTokens,
+          postTokens: info.postTokens,
+          trigger: info.trigger,
+          timestamp: new Date().toISOString(),
+        });
+      },
+
+      onCommandsDiscovered: (commands) => {
+        entry.availableCommands = commands;
+      },
+
+      onInteractionRequest: (interaction) => {
+        entry.pendingInteraction = interaction;
+        const permItem = store.push({
+          id: store.nextId("perm"),
+          kind: "permission",
+          toolName: interaction.toolName ?? (interaction.kind === "question" ? "Question" : "Tool"),
+          summary: interaction.detail
+            ? truncateSingleLine(interaction.detail, 140)
+            : interaction.title,
+          status: "pending",
+          timestamp: interaction.requestedAt,
+        });
+        entry.pendingPermissionItemId = permItem.id;
+        entry.activeAction =
+          interaction.kind === "question"
+            ? `Question: ${truncateSingleLine(interaction.title, 48)}`
+            : `Permission required: ${interaction.toolName ?? "Tool"}`;
+        this.hooks.onStatusChange(
+          entry.sessionId,
+          "waiting_for_input",
+          interaction.detail
+            ? `${interaction.toolName ?? interaction.title}: ${truncateSingleLine(interaction.detail, 80)}`
+            : interaction.title,
+        );
+      },
+
+      onInteractionResolved: (_id, status, comment) => {
+        if (entry.pendingPermissionItemId) {
+          const permItem = store.findById(entry.pendingPermissionItemId);
+          if (permItem?.kind === "permission") {
+            permItem.status = status;
+            if (comment?.trim()) permItem.comment = comment.trim();
+            store.persist();
+          }
+          entry.pendingPermissionItemId = null;
+        }
+        entry.pendingInteraction = null;
+      },
+
+      onTurnCompleted: (meta) => {
+        entry.turnCompletedInRun = true;
+        this.finishActiveThinking(entry);
+        this.finishActiveAssistant(entry);
+        store.markRunningToolsFinished(entry.turnFailedError ? "error" : "ok");
+
+        if (
+          meta &&
+          (meta.durationMs !== undefined ||
+            meta.inputTokens !== undefined ||
+            meta.outputTokens !== undefined)
+        ) {
+          store.push({
+            id: store.nextId("meta"),
+            kind: "turn_meta",
+            durationMs: meta.durationMs,
+            inputTokens: meta.inputTokens,
+            outputTokens: meta.outputTokens,
+            model: meta.model ?? entry.session.model,
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        if (meta?.interrupted) {
+          store.push({
+            id: store.nextId("n"),
+            kind: "notice",
+            text: "Turn interrupted",
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        const hadError = Boolean(entry.turnFailedError);
+        const errDetail = entry.turnFailedError ?? undefined;
         entry.busy = false;
-        entry.pendingPermission = null;
+        entry.pendingInteraction = null;
+        entry.pendingPermissionItemId = null;
         entry.activeAction = undefined;
         entry.turnStartedAt = undefined;
-        store.markRunningToolsFinished("ok");
-        return;
-      }
+        this.hooks.onSessionPersisted(entry.sessionId);
+        this.hooks.onStatusChange(
+          entry.sessionId,
+          hadError ? "crashed" : "completed",
+          errDetail,
+        );
+        this.hooks.onTurnCompleted(entry.sessionId);
+        this.drainNextQueued(entry);
+      },
 
-      const wasBusy = entry.busy;
-      entry.busy = false;
-      entry.pendingPermission = null;
-      entry.activeAction = undefined;
-      entry.turnStartedAt = undefined;
-
-      if (wasBusy) {
-        if (entry.turnFailedError) {
-          store.markRunningToolsFinished("error");
-          this.hooks.onStatusChange(session.id, "crashed", entry.turnFailedError);
-        } else if (entry.headlessPermissionDenied) {
-          store.markRunningToolsFinished("error");
-          store.push({
-            id: store.nextId("err"),
-            kind: "error",
-            text: `${entry.headlessPermissionDenied} — press [Esc → t] to continue in interactive tmux, or add the command to permissions.allow.`,
-            timestamp: new Date().toISOString(),
-          });
-          this.hooks.onSessionPersisted(session.id);
-          this.hooks.onStatusChange(
-            session.id,
-            "waiting_for_input",
-            "Headless permission denied — press [Esc → t] for tmux",
-          );
-        } else if (code && code !== 0) {
-          const stderrSummary = entry.stderrErrors.join(" | ");
-          const reason = stderrSummary
-            ? `Exited with code ${code}: ${stderrSummary}`
-            : `Exited with code ${code}${signal ? ` (${signal})` : ""}`;
-          store.markRunningToolsFinished("error");
-          store.push({
-            id: store.nextId("err"),
-            kind: "error",
-            text: reason,
-            timestamp: new Date().toISOString(),
-          });
-          this.hooks.onStatusChange(session.id, "crashed", reason);
-        } else if (!entry.streamedAssistantInTurn && entry.stderrErrors.length > 0) {
-          const reason = entry.stderrErrors.join(" | ");
-          store.markRunningToolsFinished("error");
-          store.push({
-            id: store.nextId("err"),
-            kind: "error",
-            text: `Turn ended without a response: ${reason}`,
-            timestamp: new Date().toISOString(),
-          });
-          this.hooks.onSessionPersisted(session.id);
-          this.hooks.onStatusChange(session.id, "completed", reason);
-          this.hooks.onTurnCompleted(session.id);
-          this.drainNextQueued(entry);
-        } else {
-          store.markRunningToolsFinished("ok");
-          this.hooks.onSessionPersisted(session.id);
-          this.hooks.onStatusChange(session.id, "completed");
-          this.hooks.onTurnCompleted(session.id);
-          this.drainNextQueued(entry);
+      onError: (message, options) => {
+        entry.turnFailedError = message;
+        if (options?.headlessPermissionDenied) {
+          entry.headlessPermissionDenied = options.headlessPermissionDenied;
         }
-      }
-    });
+        store.markRunningToolsFinished("error");
+        store.push({
+          id: store.nextId("err"),
+          kind: "error",
+          text: message,
+          timestamp: new Date().toISOString(),
+        });
+      },
 
-    if (isPersistent) {
-      this.writeClaudeUserMessage(entry, prompt);
-    }
+      onNotice: (message) => {
+        store.push({
+          id: store.nextId("n"),
+          kind: "notice",
+          text: message,
+          timestamp: new Date().toISOString(),
+        });
+      },
+
+      onProcessExit: (code, signal, stderrLines) => {
+        const wasPersistent = entry.driver?.persistent ?? false;
+        entry.driver = null;
+        if (entry.closingForAttach || entry.closingForStop) {
+          entry.busy = false;
+          entry.activeAction = undefined;
+          entry.turnStartedAt = undefined;
+          return;
+        }
+
+        // If a turn-by-turn driver already fired onTurnCompleted cleanly, nothing left to do
+        if (!wasPersistent && entry.turnCompletedInRun) {
+          return;
+        }
+
+        this.finishActiveThinking(entry);
+        this.finishActiveAssistant(entry);
+        entry.pendingInteraction = null;
+        entry.pendingPermissionItemId = null;
+        entry.activeAction = undefined;
+        entry.turnStartedAt = undefined;
+
+        const wasBusy = entry.busy;
+        entry.busy = false;
+
+        if (!wasBusy && wasPersistent) return;
+
+        const failed = (code !== null && code !== 0) || Boolean(signal);
+        if (entry.headlessPermissionDenied) {
+          store.markRunningToolsFinished("error");
+          const denied = entry.headlessPermissionDenied;
+          const detail = `Blocked by "${denied}" permission — press [Esc → t] to approve in native CLI`;
+          this.hooks.onSessionPersisted(entry.sessionId);
+          this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", detail);
+          this.hooks.onTurnCompleted(entry.sessionId);
+          return;
+        }
+
+        if (failed) {
+          store.markRunningToolsFinished("error");
+          const tail = stderrLines.slice(-4).join(" | ");
+          const msg =
+            entry.turnFailedError ||
+            tail ||
+            `Process exited with ${signal ? `signal ${signal}` : `code ${code}`}`;
+          if (!entry.turnFailedError) {
+            store.push({
+              id: store.nextId("err"),
+              kind: "error",
+              text: msg,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
+          this.hooks.onTurnCompleted(entry.sessionId);
+          return;
+        }
+
+        // Exit 0 with no assistant response & stderr error lines
+        const errStderr = stderrLines.filter(
+          (l) => /\b(error|failed|denied|refused|no output produced|unauthorized|forbidden)\b/i.test(l),
+        );
+        if (!entry.streamedAssistantInTurn && !entry.turnFailedError && errStderr.length > 0) {
+          const msg = errStderr.slice(-3).join(" | ");
+          store.markRunningToolsFinished("error");
+          store.push({
+            id: store.nextId("err"),
+            kind: "error",
+            text: msg,
+            timestamp: new Date().toISOString(),
+          });
+          this.hooks.onSessionPersisted(entry.sessionId);
+          this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
+          this.hooks.onTurnCompleted(entry.sessionId);
+          return;
+        }
+
+        store.markRunningToolsFinished(entry.turnFailedError ? "error" : "ok");
+        this.hooks.onSessionPersisted(entry.sessionId);
+        this.hooks.onStatusChange(
+          entry.sessionId,
+          entry.turnFailedError ? "crashed" : "completed",
+          entry.turnFailedError ?? undefined,
+        );
+        this.hooks.onTurnCompleted(entry.sessionId);
+        this.drainNextQueued(entry);
+      },
+    };
   }
 
-  private writeClaudeUserMessage(entry: ProtocolRuntimeEntry, prompt: string): boolean {
-    if (!entry.child?.stdin?.writable) return false;
-    try {
-      const payload = {
-        type: "user",
-        message: { role: "user", content: prompt },
-      };
-      entry.child.stdin.write(`${JSON.stringify(payload)}\n`);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private drainNextQueued(entry: ProtocolRuntimeEntry): void {
-    if (entry.closingForAttach || entry.closingForStop || entry.busy) return;
-    const next = entry.queue.shift();
-    if (!next) return;
-    this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
-    void this.dispatchTurn(entry, next);
-  }
-
-  private appendAssistantDelta(entry: ProtocolRuntimeEntry, delta: string): void {
-    if (!delta) return;
-    const store = this.getStore(entry.sessionId);
-    this.finishActiveThinking(entry);
-    entry.streamedAssistantInTurn = true;
-    entry.activeAction = "Writing response";
-
-    if (entry.activeAssistantId) {
-      const existing = store.findById(entry.activeAssistantId);
-      if (existing?.kind === "assistant") {
-        existing.text += delta;
-        existing.streaming = true;
-        return;
-      }
-    }
-    const created = store.push({
-      id: store.nextId("a"),
-      kind: "assistant",
-      text: delta,
-      streaming: true,
-      timestamp: new Date().toISOString(),
-    });
-    entry.activeAssistantId = created.id;
-  }
-
-  private finishActiveAssistant(entry: ProtocolRuntimeEntry): void {
-    if (!entry.activeAssistantId) return;
-    const store = this.getStore(entry.sessionId);
-    const existing = store.findById(entry.activeAssistantId);
-    if (existing?.kind === "assistant") {
-      existing.streaming = false;
-      store.persist();
-    }
-    entry.activeAssistantId = null;
+  private ensureBusyForSpontaneousActivity(entry: ProtocolRuntimeEntry, action: string): void {
+    if (entry.busy) return;
+    entry.busy = true;
+    entry.streamedAssistantInTurn = false;
+    entry.turnCompletedInRun = false;
+    entry.turnStartedAt = new Date().toISOString();
+    entry.activeAction = action;
+    this.hooks.onStatusChange(entry.sessionId, "working");
   }
 
   private appendThinkingDelta(entry: ProtocolRuntimeEntry, delta: string): void {
     if (!delta) return;
     const store = this.getStore(entry.sessionId);
-    entry.activeAction = "Thinking";
-
-    if (entry.activeThinkingId) {
-      const existing = store.findById(entry.activeThinkingId);
-      if (existing?.kind === "thinking") {
-        existing.text += delta;
-        existing.active = true;
-        return;
-      }
+    let item = entry.activeThinkingId ? store.findById(entry.activeThinkingId) : undefined;
+    if (!item || item.kind !== "thinking") {
+      entry.activeThinkingStartedAt = Date.now();
+      item = store.push({
+        id: store.nextId("th"),
+        kind: "thinking",
+        text: delta,
+        active: true,
+        timestamp: new Date().toISOString(),
+      });
+      entry.activeThinkingId = item.id;
+    } else {
+      item.text += delta;
+      item.active = true;
+      store.persist();
     }
-    entry.activeThinkingStartedAt = Date.now();
-    const created = store.push({
-      id: store.nextId("th"),
-      kind: "thinking",
-      text: delta,
-      active: true,
-      timestamp: new Date().toISOString(),
-    });
-    entry.activeThinkingId = created.id;
+    entry.activeAction = "Thinking";
   }
 
   private finishActiveThinking(entry: ProtocolRuntimeEntry): void {
     if (!entry.activeThinkingId) return;
     const store = this.getStore(entry.sessionId);
-    const existing = store.findById(entry.activeThinkingId);
-    if (existing?.kind === "thinking") {
-      existing.active = false;
+    const item = store.findById(entry.activeThinkingId);
+    if (item && item.kind === "thinking") {
+      item.active = false;
       if (entry.activeThinkingStartedAt) {
-        existing.durationMs = Math.max(0, Date.now() - entry.activeThinkingStartedAt);
+        item.durationMs = Math.max(0, Date.now() - entry.activeThinkingStartedAt);
       }
       store.persist();
     }
@@ -859,661 +1127,45 @@ export class ProtocolSessionManager {
     entry.activeThinkingStartedAt = null;
   }
 
-  private recordToolStart(
-    entry: ProtocolRuntimeEntry,
-    rawName: string,
-    input: unknown,
-    callId?: string,
-  ): Extract<ConversationItem, { kind: "tool" }> {
-    const store = this.getStore(entry.sessionId);
+  private appendAssistantDelta(entry: ProtocolRuntimeEntry, delta: string): void {
+    if (!delta) return;
     this.finishActiveThinking(entry);
-    this.finishActiveAssistant(entry);
-
-    if (callId && entry.toolsByCallId.has(callId)) {
-      return entry.toolsByCallId.get(callId)!;
-    }
-
-    const { displayName, category } = classifyToolCategory(rawName);
-    const target = extractToolTarget(rawName, input, entry.session.cwd);
-    const diff =
-      category === "edit" || category === "write"
-        ? buildDiffPreviewFromInput(input)
-        : undefined;
-
-    const item: Extract<ConversationItem, { kind: "tool" }> = {
-      id: store.nextId("t"),
-      kind: "tool",
-      callId,
-      name: displayName,
-      category,
-      target,
-      status: "running",
-      outputLines: [],
-      totalOutputLines: 0,
-      diff,
-      timestamp: new Date().toISOString(),
-    };
-    store.push(item);
-    if (callId) {
-      entry.toolsByCallId.set(callId, item);
-    }
-    entry.activeAction = target
-      ? `Running ${displayName}(${truncateSingleLine(target, 42)})`
-      : `Running ${displayName}`;
-    return item;
-  }
-
-  private recordToolResult(
-    entry: ProtocolRuntimeEntry,
-    callId: string | undefined,
-    rawContent: unknown,
-    options?: { isError?: boolean; exitCode?: number },
-  ): void {
     const store = this.getStore(entry.sessionId);
-    let targetTool = callId ? entry.toolsByCallId.get(callId) : undefined;
-    if (!targetTool) {
-      // Fall back to the most recent running tool
-      const items = store.getItems(20);
-      for (let i = items.length - 1; i >= 0; i--) {
-        const it = items[i]!;
-        if (it.kind === "tool" && (it.status === "running" || it.status === "waiting_permission")) {
-          targetTool = it;
-          break;
-        }
-      }
-    }
-    if (!targetTool) return;
-
-    const out = extractOutputLines(rawContent, { category: targetTool.category });
-    targetTool.outputLines = out.outputLines;
-    targetTool.totalOutputLines = out.totalOutputLines;
-    const code = options?.exitCode ?? out.exitCode;
-    if (code !== undefined) targetTool.exitCode = code;
-    targetTool.status =
-      options?.isError || (code !== undefined && code !== 0) ? "error" : "ok";
-    store.persist();
-  }
-
-  private ensureBusyForSpontaneousActivity(entry: ProtocolRuntimeEntry, action: string): void {
-    if (entry.closingForAttach || entry.closingForStop) return;
-    if (!entry.busy) {
-      entry.busy = true;
-      entry.streamedAssistantInTurn = false;
-      entry.activeAssistantId = null;
-      entry.activeThinkingId = null;
-      entry.activeThinkingStartedAt = null;
-      entry.turnStartedAt = new Date().toISOString();
-      entry.activeAction = action;
-      this.hooks.onStatusChange(entry.sessionId, "working", action);
-    } else if (!entry.activeAction) {
-      entry.activeAction = action;
-    }
-  }
-
-  private processStderrLine(entry: ProtocolRuntimeEntry, rawLine: string): void {
-    const trimmed = rawLine.trim();
-    if (!trimmed) return;
-    // Antigravity background task status (`root agent idle; waiting for N background task(s) to finish`)
-    const bgTaskMatch = /waiting for (\d+) background task/i.exec(trimmed);
-    if (bgTaskMatch) {
-      const count = bgTaskMatch[1]!;
-      const label = `Waiting for ${count} background task${count === "1" ? "" : "s"}`;
-      this.getStore(entry.sessionId).markRunningToolsFinished("ok");
-      entry.busy = true;
-      entry.activeAction = label;
-      if (!entry.turnStartedAt) entry.turnStartedAt = new Date().toISOString();
-      this.hooks.onStatusChange(entry.sessionId, "working", label);
-      return;
-    }
-    if (
-      /^warning:/i.test(trimmed) ||
-      /rmcp::transport::worker/i.test(trimmed) ||
-      /clamping .* hook timeout/i.test(trimmed) ||
-      /^Reading additional input from stdin/i.test(trimmed)
-    ) {
-      return;
-    }
-    const permMatch =
-      /no output produced\s*[—–-]\s*a tool required the ["']?([^"']+)["']?\s+permission/i.exec(
-        trimmed,
-      );
-    if (permMatch || /headless mode cannot prompt for.*auto-denied/i.test(trimmed)) {
-      const permName = permMatch?.[1] ?? "tool";
-      entry.headlessPermissionDenied = `Tool auto-denied in headless mode (required "${permName}" permission)`;
-      this.hooks.onLog?.("warn", `protocol stderr (${entry.sessionId}): ${trimmed.slice(0, 240)}`);
-      return;
-    }
-    if (entry.stderrErrors.length < 4 && !/^AGY_ERROR:/i.test(trimmed)) {
-      entry.stderrErrors.push(trimmed.slice(0, 240));
-    }
-    this.hooks.onLog?.("warn", `protocol stderr (${entry.sessionId}): ${trimmed.slice(0, 240)}`);
-  }
-
-  private processStdoutLine(entry: ProtocolRuntimeEntry, rawLine: string): void {
-    const trimmed = rawLine.trim();
-    if (!trimmed || !trimmed.startsWith("{")) return;
-
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-
-    switch (entry.transport) {
-      case "persistent-claude-stream-json":
-        this.handleClaudeEvent(entry, obj);
-        break;
-      case "turn-agy-stream-json":
-        this.handleAgyEvent(entry, obj);
-        break;
-      case "turn-codex-exec-json":
-        this.handleCodexEvent(entry, obj);
-        break;
-      case "turn-grok-stream-json":
-        this.handleGrokEvent(entry, obj);
-        break;
-      default:
-        break;
-    }
-  }
-
-  private handleClaudeEvent(entry: ProtocolRuntimeEntry, obj: Record<string, unknown>): void {
-    const store = this.getStore(entry.sessionId);
-    if (typeof obj.session_id === "string" && obj.session_id.trim()) {
-      this.hooks.onSessionIdDiscovered(entry.sessionId, obj.session_id.trim());
-    }
-
-    const type = typeof obj.type === "string" ? obj.type : "";
-
-    if (type === "system" && typeof obj.model === "string" && obj.model.trim()) {
-      this.hooks.onModelDiscovered?.(entry.sessionId, obj.model.trim());
-    }
-
-    if (type === "stream_event") {
-      const event = obj.event as Record<string, unknown> | undefined;
-      if (event?.type === "content_block_delta") {
-        const delta = event.delta as Record<string, unknown> | undefined;
-        if (delta?.type === "text_delta" && typeof delta.text === "string") {
-          this.ensureBusyForSpontaneousActivity(entry, "Writing response");
-          this.appendAssistantDelta(entry, delta.text);
-        } else if (delta?.type === "thinking_delta" && typeof delta.thinking === "string") {
-          this.ensureBusyForSpontaneousActivity(entry, "Thinking");
-          this.appendThinkingDelta(entry, delta.thinking);
-        }
-      } else if (event?.type === "content_block_stop") {
-        this.finishActiveThinking(entry);
-        this.finishActiveAssistant(entry);
-      }
-      return;
-    }
-
-    if (type === "assistant") {
-      const message = obj.message as {
-        model?: string;
-        content?: Array<Record<string, unknown>>;
-      } | undefined;
-      if (typeof message?.model === "string" && message.model.trim() && message.model !== "<synthetic>") {
-        this.hooks.onModelDiscovered?.(entry.sessionId, message.model.trim());
-      }
-      const blocks = Array.isArray(message?.content) ? message.content : [];
-      if (blocks.length > 0) {
-        this.ensureBusyForSpontaneousActivity(entry, "Working");
-      }
-      for (const block of blocks) {
-        if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
-          if (!entry.activeThinkingId) {
-            store.push({
-              id: store.nextId("th"),
-              kind: "thinking",
-              text: block.thinking.trim(),
-              timestamp: new Date().toISOString(),
-            });
-          } else {
-            this.finishActiveThinking(entry);
-          }
-        } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-          if (!entry.streamedAssistantInTurn) {
-            this.finishActiveThinking(entry);
-            store.push({
-              id: store.nextId("a"),
-              kind: "assistant",
-              text: block.text.trim(),
-              timestamp: new Date().toISOString(),
-            });
-          } else {
-            this.finishActiveAssistant(entry);
-          }
-        } else if (block.type === "tool_use" && typeof block.name === "string") {
-          const callId = typeof block.id === "string" ? block.id : undefined;
-          this.recordToolStart(entry, block.name, block.input, callId);
-        }
-      }
-      return;
-    }
-
-    if (type === "user") {
-      // Claude stream-json emits `tool_result` blocks inside synthetic `user` messages!
-      const message = obj.message as { content?: Array<Record<string, unknown>> } | undefined;
-      const blocks = Array.isArray(message?.content) ? message.content : [];
-      for (const block of blocks) {
-        if (block && typeof block === "object" && block.type === "tool_result") {
-          const callId = typeof block.tool_use_id === "string" ? block.tool_use_id : undefined;
-          this.recordToolResult(entry, callId, block.content, {
-            isError: block.is_error === true,
-          });
-        }
-      }
-      return;
-    }
-
-    if (type === "control_request") {
-      const requestId = typeof obj.request_id === "string" ? obj.request_id : "";
-      const request = obj.request as Record<string, unknown> | undefined;
-      if (requestId && request?.subtype === "can_use_tool") {
-        const rawToolName = typeof request.tool_name === "string" ? request.tool_name : "tool";
-        const input =
-          request.input && typeof request.input === "object"
-            ? (request.input as Record<string, unknown>)
-            : undefined;
-        const { displayName } = classifyToolCategory(rawToolName);
-        const summary = extractToolTarget(rawToolName, input, entry.session.cwd) ?? "";
-        this.finishActiveThinking(entry);
-        this.finishActiveAssistant(entry);
-
-        const permItem = store.push({
-          id: store.nextId("perm"),
-          kind: "permission",
-          toolName: displayName,
-          summary: summary || undefined,
-          status: "pending",
-          timestamp: new Date().toISOString(),
-        });
-
-        entry.pendingPermission = {
-          requestId,
-          toolName: displayName,
-          summary,
-          permissionItemId: permItem.id,
-          input,
-        };
-        entry.activeAction = `Permission: ${displayName}`;
-        this.hooks.onStatusChange(
-          entry.sessionId,
-          "waiting_for_input",
-          summary ? `${displayName}: ${summary}` : displayName,
-        );
-      }
-      return;
-    }
-
-    if (type === "result") {
-      this.finishActiveThinking(entry);
-      this.finishActiveAssistant(entry);
-      const isError = obj.is_error === true || obj.subtype === "error";
-      const resultText = typeof obj.result === "string" ? obj.result.trim() : "";
-      if (isError) {
-        const errMsg = resultText || "Claude turn failed";
-        store.markRunningToolsFinished("error");
-        store.push({
-          id: store.nextId("err"),
-          kind: "error",
-          text: errMsg,
-          timestamp: new Date().toISOString(),
-        });
-        entry.busy = false;
-        entry.pendingPermission = null;
-        entry.activeAction = undefined;
-        entry.turnStartedAt = undefined;
-        this.hooks.onStatusChange(entry.sessionId, "crashed", errMsg);
-        return;
-      }
-
-      if (resultText && !entry.streamedAssistantInTurn) {
-        store.push({
-          id: store.nextId("a"),
-          kind: "assistant",
-          text: resultText,
-          timestamp: new Date().toISOString(),
-        });
-      }
-
-      store.markRunningToolsFinished("ok");
-      const durationMs = typeof obj.duration_ms === "number" ? obj.duration_ms : undefined;
-      const usage = obj.usage as Record<string, unknown> | undefined;
-      const inputTokens =
-        typeof usage?.input_tokens === "number"
-          ? usage.input_tokens +
-            (typeof usage.cache_read_input_tokens === "number" ? usage.cache_read_input_tokens : 0) +
-            (typeof usage.cache_creation_input_tokens === "number"
-              ? usage.cache_creation_input_tokens
-              : 0)
-          : undefined;
-      const outputTokens =
-        typeof usage?.output_tokens === "number" ? usage.output_tokens : undefined;
-      if (durationMs !== undefined || inputTokens !== undefined || outputTokens !== undefined) {
-        store.push({
-          id: store.nextId("meta"),
-          kind: "turn_meta",
-          durationMs,
-          inputTokens,
-          outputTokens,
-          model: entry.session.model,
-          timestamp: new Date().toISOString(),
-        });
-      }
-
-      entry.busy = false;
-      entry.pendingPermission = null;
-      entry.activeAction = undefined;
-      entry.turnStartedAt = undefined;
-      this.hooks.onSessionPersisted(entry.sessionId);
-      this.hooks.onStatusChange(entry.sessionId, "completed");
-      this.hooks.onTurnCompleted(entry.sessionId);
-      this.drainNextQueued(entry);
-    }
-  }
-
-  private handleAgyEvent(entry: ProtocolRuntimeEntry, obj: Record<string, unknown>): void {
-    const store = this.getStore(entry.sessionId);
-    const event = typeof obj.event === "string" ? obj.event : "";
-
-    const convId =
-      (typeof obj.conversation_id === "string" && obj.conversation_id) ||
-      (typeof (obj.step_update as Record<string, unknown> | undefined)?.conversation_id === "string" &&
-        ((obj.step_update as Record<string, unknown>).conversation_id as string)) ||
-      (typeof (obj.result as Record<string, unknown> | undefined)?.conversation_id === "string" &&
-        ((obj.result as Record<string, unknown>).conversation_id as string)) ||
-      "";
-    if (convId) {
-      this.hooks.onSessionIdDiscovered(entry.sessionId, convId);
-    }
-    const agyModel =
-      (typeof obj.model === "string" && obj.model.trim()) ||
-      (typeof (obj.result as Record<string, unknown> | undefined)?.model === "string" &&
-        ((obj.result as Record<string, unknown>).model as string).trim()) ||
-      "";
-    if (agyModel) {
-      this.hooks.onModelDiscovered?.(entry.sessionId, agyModel);
-    }
-
-    if (event === "step_update") {
-      const su = obj.step_update as Record<string, unknown> | undefined;
-      if (!su) return;
-      const stepType = typeof su.step_type === "string" ? su.step_type : "";
-      const stepTypeLower = stepType.toLowerCase();
-      if (typeof su.thinking_delta === "string" && su.thinking_delta.length > 0) {
-        this.ensureBusyForSpontaneousActivity(entry, "Thinking");
-        this.appendThinkingDelta(entry, su.thinking_delta);
-      } else if (typeof su.text_delta === "string" && su.text_delta.length > 0) {
-        this.ensureBusyForSpontaneousActivity(entry, "Writing response");
-        store.markRunningToolsFinished("ok");
-        this.appendAssistantDelta(entry, su.text_delta);
-      } else if (
-        stepType &&
-        stepTypeLower !== "user_input" &&
-        stepTypeLower !== "agent_response" &&
-        stepTypeLower !== "system_message"
-      ) {
-        const key = `agy:${String(su.step_index ?? stepType)}:${stepType}`;
-        const rawToolName = typeof su.tool_name === "string" ? su.tool_name : stepType;
-        if (!entry.renderedItemIds.has(key)) {
-          // Close any earlier sequential running tool steps before starting the next step
-          store.markRunningToolsFinished("ok");
-          entry.renderedItemIds.add(key);
-          this.ensureBusyForSpontaneousActivity(entry, `Running ${rawToolName}`);
-          this.recordToolStart(
-            entry,
-            rawToolName,
-            su.tool_input ?? su.args ?? su.arguments ?? su.input ?? su.metadata,
-            key,
-          );
-        }
-        const statusUpper = typeof su.status === "string" ? su.status.toUpperCase() : "";
-        const isDone =
-          statusUpper === "DONE" ||
-          statusUpper === "COMPLETED" ||
-          statusUpper === "SUCCESS" ||
-          statusUpper === "SUCCEEDED";
-        const isError =
-          statusUpper === "ERROR" ||
-          statusUpper === "FAILED" ||
-          statusUpper === "CANCELED" ||
-          statusUpper === "CANCELLED";
-        if (su.output !== undefined || su.result !== undefined || isDone || isError) {
-          this.recordToolResult(entry, key, su.output ?? su.result ?? "", {
-            isError,
-          });
-        }
-      }
-      return;
-    }
-
-    if (event === "result") {
-      this.finishActiveThinking(entry);
-      this.finishActiveAssistant(entry);
-      const res = obj.result as Record<string, unknown> | undefined;
-      const status = typeof res?.status === "string" ? res.status.toUpperCase() : "SUCCESS";
-      if (status === "ERROR") {
-        const errMsg = typeof res?.error === "string" && res.error ? res.error : "Antigravity turn failed";
-        entry.turnFailedError = errMsg;
-        store.markRunningToolsFinished("error");
-        store.push({
-          id: store.nextId("err"),
-          kind: "error",
-          text: errMsg,
-          timestamp: new Date().toISOString(),
-        });
-        return;
-      }
-      const response = typeof res?.response === "string" ? res.response.trim() : "";
-      if (response && !entry.streamedAssistantInTurn) {
-        entry.streamedAssistantInTurn = true;
-        store.push({
-          id: store.nextId("a"),
-          kind: "assistant",
-          text: response,
-          timestamp: new Date().toISOString(),
-        });
-      }
-      store.markRunningToolsFinished("ok");
-      const durSec = typeof res?.duration_seconds === "number" ? res.duration_seconds : undefined;
-      if (durSec !== undefined) {
-        store.push({
-          id: store.nextId("meta"),
-          kind: "turn_meta",
-          durationMs: Math.round(durSec * 1000),
-          model: agyModel || entry.session.model,
-          timestamp: new Date().toISOString(),
-        });
-      }
-    }
-  }
-
-  private handleCodexEvent(entry: ProtocolRuntimeEntry, obj: Record<string, unknown>): void {
-    const store = this.getStore(entry.sessionId);
-    const type = typeof obj.type === "string" ? obj.type : "";
-    if (typeof obj.model === "string" && obj.model.trim()) {
-      this.hooks.onModelDiscovered?.(entry.sessionId, obj.model.trim());
-    }
-
-    if (type === "thread.started" && typeof obj.thread_id === "string" && obj.thread_id.trim()) {
-      this.hooks.onSessionIdDiscovered(entry.sessionId, obj.thread_id.trim());
-      return;
-    }
-
-    if (type === "item.started" || type === "item.updated" || type === "item.completed") {
-      const item = obj.item as Record<string, unknown> | undefined;
-      if (!item) return;
-      const itemId = typeof item.id === "string" ? item.id : "";
-      const itemType = typeof item.type === "string" ? item.type : "";
-
-      if (itemType === "agent_message" && type === "item.completed" && typeof item.text === "string") {
-        if (itemId && entry.renderedItemIds.has(itemId)) return;
-        if (itemId) entry.renderedItemIds.add(itemId);
-        this.finishActiveThinking(entry);
-        entry.streamedAssistantInTurn = true;
-        store.push({
-          id: store.nextId("a"),
-          kind: "assistant",
-          text: item.text.trim(),
-          timestamp: new Date().toISOString(),
-        });
-      } else if (itemType === "command_execution") {
-        const key = itemId || `cmd:${String(item.command ?? "")}`;
-        const cmd = typeof item.command === "string" ? item.command : "";
-        if (!entry.toolsByCallId.has(key)) {
-          this.recordToolStart(entry, "Bash", { command: cmd }, key);
-        }
-        if (type === "item.completed") {
-          const exitCode = typeof item.exit_code === "number" ? item.exit_code : undefined;
-          this.recordToolResult(
-            entry,
-            key,
-            item.aggregated_output ?? item.output ?? "",
-            {
-              exitCode,
-              isError: item.status === "failed" || (exitCode !== undefined && exitCode !== 0),
-            },
-          );
-        }
-      } else if (itemType === "file_change" && type === "item.completed") {
-        if (itemId && entry.renderedItemIds.has(itemId)) return;
-        if (itemId) entry.renderedItemIds.add(itemId);
-        const changes = Array.isArray(item.changes)
-          ? (item.changes as Array<{ path?: string; kind?: string }>)
-          : [];
-        const paths = changes.map((c) => c.path).filter(Boolean).join(", ");
-        const toolItem = this.recordToolStart(entry, "Edit", { path: paths }, itemId || undefined);
-        toolItem.status = item.status === "failed" ? "error" : "ok";
-        if (changes.length > 0) {
-          toolItem.outputLines = changes.map(
-            (c) => `${c.kind ?? "update"} ${c.path ?? ""}`.trim(),
-          );
-          toolItem.totalOutputLines = changes.length;
-        }
-        store.persist();
-      } else if (itemType === "reasoning" && type === "item.completed" && typeof item.text === "string") {
-        if (itemId && entry.renderedItemIds.has(itemId)) return;
-        if (itemId) entry.renderedItemIds.add(itemId);
-        store.push({
-          id: store.nextId("th"),
-          kind: "thinking",
-          text: item.text.trim(),
-          timestamp: new Date().toISOString(),
-        });
-      } else if (itemType === "error" && typeof item.message === "string") {
-        if (!/clamping .* hook timeout/i.test(item.message)) {
-          store.push({
-            id: store.nextId("err"),
-            kind: "error",
-            text: item.message.trim(),
-            timestamp: new Date().toISOString(),
-          });
-        }
-      }
-      return;
-    }
-
-    if (type === "turn.completed") {
-      this.finishActiveThinking(entry);
-      this.finishActiveAssistant(entry);
-      store.markRunningToolsFinished("ok");
-      const usage = obj.usage as Record<string, unknown> | undefined;
-      const inputTokens = typeof usage?.input_tokens === "number" ? usage.input_tokens : undefined;
-      const outputTokens = typeof usage?.output_tokens === "number" ? usage.output_tokens : undefined;
-      const durationMs = entry.turnStartedAt
-        ? Math.max(0, Date.now() - Date.parse(entry.turnStartedAt))
-        : undefined;
-      store.push({
-        id: store.nextId("meta"),
-        kind: "turn_meta",
-        durationMs,
-        inputTokens,
-        outputTokens,
-        model: entry.session.model,
+    entry.streamedAssistantInTurn = true;
+    let item = entry.activeAssistantId ? store.findById(entry.activeAssistantId) : undefined;
+    if (!item || item.kind !== "assistant") {
+      item = store.push({
+        id: store.nextId("a"),
+        kind: "assistant",
+        text: delta,
+        streaming: true,
         timestamp: new Date().toISOString(),
       });
-      return;
+      entry.activeAssistantId = item.id;
+    } else {
+      item.text += delta;
+      item.streaming = true;
+      store.persist();
     }
-
-    if (type === "turn.failed" || type === "error") {
-      const errMsg =
-        typeof obj.message === "string"
-          ? obj.message
-          : typeof (obj.error as Record<string, unknown> | undefined)?.message === "string"
-            ? ((obj.error as Record<string, unknown>).message as string)
-            : "Codex turn failed";
-      entry.turnFailedError = errMsg;
-      store.markRunningToolsFinished("error");
-      store.push({
-        id: store.nextId("err"),
-        kind: "error",
-        text: errMsg,
-        timestamp: new Date().toISOString(),
-      });
-    }
+    entry.activeAction = "Writing response";
   }
 
-  private handleGrokEvent(entry: ProtocolRuntimeEntry, obj: Record<string, unknown>): void {
+  private finishActiveAssistant(entry: ProtocolRuntimeEntry): void {
+    if (!entry.activeAssistantId) return;
     const store = this.getStore(entry.sessionId);
-    const type = typeof obj.type === "string" ? obj.type : "";
-
-    if (typeof obj.sessionId === "string" && obj.sessionId.trim()) {
-      this.hooks.onSessionIdDiscovered(entry.sessionId, obj.sessionId.trim());
+    const item = store.findById(entry.activeAssistantId);
+    if (item && item.kind === "assistant") {
+      item.streaming = false;
+      store.persist();
     }
+    entry.activeAssistantId = null;
+  }
 
-    if (type === "text" && typeof obj.data === "string") {
-      this.appendAssistantDelta(entry, obj.data);
-      return;
-    }
-
-    if ((type === "tool_use" || type === "tool_call") && typeof obj.name === "string") {
-      const callId = typeof obj.id === "string" ? obj.id : undefined;
-      this.recordToolStart(entry, obj.name, obj.input ?? obj.args, callId);
-      return;
-    }
-
-    if (type === "tool_result") {
-      const callId = typeof obj.id === "string" ? obj.id : undefined;
-      this.recordToolResult(entry, callId, obj.output ?? obj.data ?? obj.result, {
-        isError: obj.is_error === true || obj.error === true,
-      });
-      return;
-    }
-
-    if (type === "error") {
-      const errMsg =
-        typeof obj.message === "string"
-          ? obj.message
-          : typeof obj.data === "string"
-            ? obj.data
-            : "Grok turn failed";
-      entry.turnFailedError = errMsg;
-      store.markRunningToolsFinished("error");
-      store.push({
-        id: store.nextId("err"),
-        kind: "error",
-        text: errMsg,
-        timestamp: new Date().toISOString(),
-      });
-      return;
-    }
-
-    if (type === "end") {
-      this.finishActiveThinking(entry);
-      this.finishActiveAssistant(entry);
-      store.markRunningToolsFinished("ok");
-      const durationMs = entry.turnStartedAt
-        ? Math.max(0, Date.now() - Date.parse(entry.turnStartedAt))
-        : undefined;
-      store.push({
-        id: store.nextId("meta"),
-        kind: "turn_meta",
-        durationMs,
-        model: entry.session.model,
-        timestamp: new Date().toISOString(),
-      });
-    }
+  private drainNextQueued(entry: ProtocolRuntimeEntry): void {
+    if (entry.busy || entry.closingForAttach || entry.closingForStop) return;
+    const next = entry.queue.shift();
+    if (!next) return;
+    this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+    void this.dispatchTurn(entry, next.text, next.source);
   }
 }

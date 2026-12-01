@@ -1,6 +1,21 @@
-import type { AgentSession, Team } from "../shared/protocol.js";
+import type {
+  AgentSession,
+  ContextUsage,
+  PendingInteraction,
+  SessionPlanState,
+  Team,
+} from "../shared/protocol.js";
 import { animatedStatusGlyph, brailleSpinner, buildPulseBarSpans } from "./animations.js";
 import { buildComposerDisplayLines } from "./BoardView.js";
+import {
+  AgentAutocompletePopup,
+  computeInteractionCardRows,
+  computePlanStripRows,
+  formatContextUsageBadge,
+  InteractionCard,
+  PinnedPlanStrip,
+  type AgentAutocompleteCandidate,
+} from "./ConversationOverlays.js";
 import {
   ConversationViewport,
   type ConversationRenderLine,
@@ -19,6 +34,14 @@ export interface SessionViewProps {
   composerText: string;
   pendingAttachAfterTurn: boolean;
   handoffConfirmOpen: boolean;
+  pendingInteraction?: PendingInteraction | null;
+  plan?: SessionPlanState | null;
+  contextUsage?: ContextUsage | null;
+  autocomplete?: {
+    kind: "command" | "file";
+    candidates: AgentAutocompleteCandidate[];
+    selectedIdx: number;
+  } | null;
   columns: number;
   rows: number;
   headerRows?: number;
@@ -31,6 +54,7 @@ export function computeSessionViewLayout(params: {
   composerFocused?: boolean;
   composerText: string;
   hasStatusBanner: boolean;
+  extraOverlayRows?: number;
 }): {
   contentWidth: number;
   composerTextWidth: number;
@@ -48,8 +72,12 @@ export function computeSessionViewLayout(params: {
   const composerLineCount = composerDisplay.lines.length;
   const composerRows = composerLineCount + 3;
   const bannerRows = params.hasStatusBanner ? 3 : 0;
+  const overlayRows = params.extraOverlayRows ?? 0;
   // rows - headerRows (top masthead) - 1 (footer) - 2 (outer border) - 2 (session header + margin)
-  const bodyRows = Math.max(6, params.rows - params.headerRows - 5 - composerRows - bannerRows);
+  const bodyRows = Math.max(
+    4,
+    params.rows - params.headerRows - 5 - composerRows - bannerRows - overlayRows,
+  );
   return {
     contentWidth,
     composerTextWidth,
@@ -76,8 +104,20 @@ export function SessionView(props: SessionViewProps) {
 
   const headerRows = props.headerRows ?? 1;
   const isBusy = session.status === "working" || session.status === "waiting_for_input";
+  const hasInteractionCard =
+    Boolean(props.pendingInteraction) && !pendingAttachAfterTurn && !handoffConfirmOpen;
   const hasStatusBanner =
-    pendingAttachAfterTurn || handoffConfirmOpen || session.status === "waiting_for_input";
+    pendingAttachAfterTurn ||
+    handoffConfirmOpen ||
+    (!hasInteractionCard && session.status === "waiting_for_input");
+  const planRows = computePlanStripRows(props.plan, verbose);
+  const interactionRows = hasInteractionCard
+    ? computeInteractionCardRows(props.pendingInteraction, columns - 4)
+    : 0;
+  const autocompleteRows =
+    composerFocused && props.autocomplete && props.autocomplete.candidates.length > 0
+      ? props.autocomplete.candidates.length + 3
+      : 0;
 
   const { composerTextWidth, maxStreamLines } = computeSessionViewLayout({
     columns,
@@ -86,7 +126,10 @@ export function SessionView(props: SessionViewProps) {
     composerFocused,
     composerText,
     hasStatusBanner,
+    extraOverlayRows: planRows + interactionRows + autocompleteRows,
   });
+
+  const ctxBadge = formatContextUsageBadge(props.contextUsage);
 
   const composerDisplay = buildComposerDisplayLines(
     composerText,
@@ -137,6 +180,7 @@ export function SessionView(props: SessionViewProps) {
               : ""}
             {verbose ? " · verbose" : ""}
           </span>
+          {ctxBadge ? <span fg={ctxBadge.color}> · {ctxBadge.text}</span> : null}
         </text>
         <text fg={st.color} wrapMode="none" height={1}>
           {st.glyph} {st.label}
@@ -155,7 +199,10 @@ export function SessionView(props: SessionViewProps) {
         emptyText="Session ready — type below and press Enter, or press Esc then [t] for native CLI in tmux."
       />
 
-      {/* Pending Attach-After-Turn Banner */}
+      {/* Pinned Live Plan Progress Strip */}
+      <PinnedPlanStrip plan={props.plan} verbose={verbose} width={Math.max(24, columns - 4)} />
+
+      {/* Pending Attach-After-Turn / Handoff / Structured Interaction Card */}
       {pendingAttachAfterTurn ? (
         <box
           backgroundColor={T.elevated}
@@ -187,6 +234,8 @@ export function SessionView(props: SessionViewProps) {
             open tmux now · [Space] queue msg · [Esc] cancel
           </text>
         </box>
+      ) : hasInteractionCard ? (
+        <InteractionCard interaction={props.pendingInteraction} width={Math.max(24, columns - 4)} />
       ) : session.status === "waiting_for_input" ? (
         <box
           backgroundColor={T.elevated}
@@ -201,6 +250,16 @@ export function SessionView(props: SessionViewProps) {
             allow · [n] deny · [t] open tmux
           </text>
         </box>
+      ) : null}
+
+      {/* Inline `/` Slash Command & `@file` Autocomplete Popup */}
+      {composerFocused && props.autocomplete && props.autocomplete.candidates.length > 0 ? (
+        <AgentAutocompletePopup
+          kind={props.autocomplete.kind}
+          candidates={props.autocomplete.candidates}
+          selectedIdx={props.autocomplete.selectedIdx}
+          width={Math.max(24, columns - 4)}
+        />
       ) : null}
 
       {/* Persistent Always-Open Multi-line Wrapping Message / Queue Composer */}
@@ -220,7 +279,7 @@ export function SessionView(props: SessionViewProps) {
                 : `Message → ${session.name}`}
             </b>
             {isBusy && session.runtimeMode === "protocol" ? (
-              <span fg={T.dim}> (delivers after current turn)</span>
+              <span fg={T.dim}> (^G steer · ^C interrupt)</span>
             ) : null}
             {composerDisplay.paragraphCount > 1 ? (
               <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
@@ -230,7 +289,7 @@ export function SessionView(props: SessionViewProps) {
           </text>
           <text fg={T.muted} wrapMode="none" height={1}>
             {composerFocused
-              ? "Enter send · ^E editor · Esc hotkeys"
+              ? "/ cmd · @ file · Enter send · Esc hotkeys"
               : "Hotkeys · Space type · Esc back"}
           </text>
         </box>

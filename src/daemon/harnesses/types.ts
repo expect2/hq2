@@ -44,9 +44,27 @@ export interface HarnessImportContext extends HarnessBuildContext {
 
 export type ProtocolTransportKind =
   | "persistent-claude-stream-json"
+  | "persistent-acp"
+  | "persistent-codex-app-server"
   | "turn-agy-stream-json"
   | "turn-codex-exec-json"
   | "turn-grok-stream-json";
+
+export interface AcpProtocolConfig {
+  systemPromptAppend?: string;
+  mode?: string;
+  model?: string;
+  bypassPermissions?: boolean;
+}
+
+export interface CodexAppServerProtocolConfig {
+  model?: string;
+  effort?: string;
+  approvalPolicy?: "never" | "on-request" | "untrusted" | "on-failure";
+  sandbox?: "read-only" | "workspace-write" | "danger-full-access";
+  developerInstructions?: string;
+  config?: Record<string, unknown>;
+}
 
 export interface BuiltProtocolCommand {
   transport: ProtocolTransportKind;
@@ -54,6 +72,8 @@ export interface BuiltProtocolCommand {
   env: Record<string, string>;
   preassignedSessionId?: string;
   preLaunchFiles?: Array<{ relativePath: string; content: string; gitExclude?: boolean }>;
+  acpConfig?: AcpProtocolConfig;
+  codexAppServerConfig?: CodexAppServerProtocolConfig;
 }
 
 export interface HarnessProtocolContext {

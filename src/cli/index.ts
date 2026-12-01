@@ -626,6 +626,20 @@ async function launchTui(): Promise<void> {
     sendInput: async (sessionId, input, options) => {
       await client.call("session.sendInput", { target: sessionId, input, options });
     },
+    interruptSession: (sessionId) =>
+      client.call<{ interrupted: boolean }>("session.interrupt", { target: sessionId }),
+    steerSession: (sessionId, input) =>
+      client.call<{ steered: boolean; queued: boolean }>("session.steer", {
+        target: sessionId,
+        input,
+      }),
+    respondInteraction: (params) =>
+      client.call<{ ok: boolean }>("session.respondInteraction", params),
+    manageQueue: (sessionId, action) =>
+      client.call<{ popped?: string | null; cleared?: number; remaining: number }>(
+        "session.queueManage",
+        { target: sessionId, action },
+      ),
     createSession: (params) => client.call<AgentSession>("session.create", params),
     createTeam: (params) => client.call("team.create", params),
     updateTeamContext: (target, context) =>

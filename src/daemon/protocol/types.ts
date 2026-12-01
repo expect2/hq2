@@ -1,0 +1,237 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import type {
+  ContextUsage,
+  PendingInteraction,
+  PlanStep,
+  SessionPlanState,
+  SlashCommandInfo,
+  ToolDiffLine,
+  ToolDiffPreview,
+} from "../../shared/protocol.js";
+import type { ProtocolTransportKind } from "../harnesses/types.js";
+
+export type SpawnProcessFn = (
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    stdio: ["pipe" | "ignore", "pipe", "pipe"];
+    detached?: boolean;
+  },
+) => ChildProcess;
+
+export interface InteractionResponsePayload {
+  optionId?: string;
+  decision?: "allow" | "allow_session" | "deny";
+  comment?: string;
+  answers?: Record<string, string[]>;
+}
+
+export interface ProtocolDriverCallbacks {
+  onSessionId(harnessSessionId: string): void;
+  onModel(model: string): void;
+  onActiveAction(label: string | undefined): void;
+  onThinkingDelta(delta: string): void;
+  onThinkingComplete(text: string, durationMs?: number): void;
+  onAssistantDelta(delta: string): void;
+  onAssistantMessage(text: string): void;
+  onToolStart(params: {
+    callId?: string;
+    name: string;
+    input?: unknown;
+    target?: string;
+    subagent?: { role?: string; description?: string; toolCount?: number };
+  }): void;
+  onToolOutputDelta(callId: string, chunk: string): void;
+  onToolResult(params: {
+    callId?: string;
+    output?: unknown;
+    exitCode?: number;
+    isError?: boolean;
+    diff?: ToolDiffPreview;
+  }): void;
+  onPlanUpdate(plan: SessionPlanState): void;
+  onContextUsage(usage: ContextUsage): void;
+  onCompaction(info: { preTokens?: number; postTokens?: number; trigger?: string }): void;
+  onCommandsDiscovered(commands: SlashCommandInfo[]): void;
+  onInteractionRequest(interaction: PendingInteraction): void;
+  onInteractionResolved(
+    interactionId: string,
+    status: "approved" | "denied",
+    comment?: string,
+  ): void;
+  onTurnCompleted(meta?: {
+    durationMs?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    model?: string;
+    interrupted?: boolean;
+  }): void;
+  onError(message: string, options?: { fatal?: boolean; headlessPermissionDenied?: string }): void;
+  onNotice(message: string): void;
+  onProcessExit(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    stderrLines: string[],
+  ): void;
+}
+
+export interface ProtocolDriver {
+  readonly transport: ProtocolTransportKind;
+  readonly persistent: boolean;
+  readonly supportsInterrupt: boolean;
+  readonly supportsSteer: boolean;
+  isAlive(): boolean;
+  startTurn(prompt: string): Promise<void>;
+  steerTurn?(prompt: string): Promise<boolean>;
+  interruptTurn?(): Promise<boolean>;
+  respondInteraction(
+    interactionId: string,
+    response: InteractionResponsePayload,
+  ): boolean;
+  stop(force?: boolean): Promise<void>;
+}
+
+export function defaultSpawnProcess(
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    stdio: ["pipe" | "ignore", "pipe", "pipe"];
+    detached?: boolean;
+  },
+): ChildProcess {
+  return spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: options.stdio,
+    detached: options.detached ?? process.platform !== "win32",
+  });
+}
+
+/**
+ * Reaps the entire spawned process group (`-pid` on POSIX) so descendant MCP servers,
+ * test runners, and dev servers never leak as zombies when a protocol session stops.
+ */
+export function killProcessTree(
+  child: ChildProcess | null | undefined,
+  signal: NodeJS.Signals = "SIGTERM",
+): void {
+  if (!child) return;
+  const pid = child.pid;
+  if (pid && pid > 0 && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Process may not be a group leader (e.g. unit-test mock or already exited); fall back below.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // ignore already-exited child
+  }
+}
+
+/**
+ * Extracts a structured `SessionPlanState` from Claude `TodoWrite` / Codex `update_plan` tool inputs.
+ */
+export function extractPlanFromToolInput(
+  toolName: string,
+  input: unknown,
+): SessionPlanState | null {
+  const lower = toolName.toLowerCase();
+  if (
+    lower !== "todowrite" &&
+    lower !== "update_plan" &&
+    lower !== "update_steps" &&
+    lower !== "plan"
+  ) {
+    return null;
+  }
+  if (!input || typeof input !== "object") return null;
+  const rec = input as Record<string, unknown>;
+  const rawList = Array.isArray(rec.todos)
+    ? rec.todos
+    : Array.isArray(rec.plan)
+      ? rec.plan
+      : Array.isArray(rec.steps)
+        ? rec.steps
+        : null;
+  if (!rawList || rawList.length === 0) return null;
+
+  const steps: PlanStep[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const text =
+      (typeof row.content === "string" && row.content.trim()) ||
+      (typeof row.step === "string" && row.step.trim()) ||
+      (typeof row.title === "string" && row.title.trim()) ||
+      (typeof row.activeForm === "string" && row.activeForm.trim()) ||
+      "";
+    if (!text) continue;
+    const rawStatus = typeof row.status === "string" ? row.status.toLowerCase() : "pending";
+    const status: PlanStep["status"] =
+      rawStatus === "completed" || rawStatus === "done"
+        ? "completed"
+        : rawStatus === "in_progress" || rawStatus === "inprogress" || rawStatus === "active"
+          ? "in_progress"
+          : "pending";
+    steps.push({ step: text, status });
+  }
+  if (steps.length === 0) return null;
+  const explanation = typeof rec.explanation === "string" ? rec.explanation.trim() : undefined;
+  return {
+    explanation: explanation || undefined,
+    steps,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Parses a unified diff string (e.g. from Codex `FileUpdateChange.diff`) into `ToolDiffPreview`.
+ */
+export function parseUnifiedDiffPreview(diffText: string): ToolDiffPreview | undefined {
+  if (!diffText || !diffText.trim()) return undefined;
+  const lines: ToolDiffLine[] = [];
+  let added = 0;
+  let removed = 0;
+  for (const raw of diffText.replace(/\r\n/g, "\n").split("\n")) {
+    if (
+      raw.startsWith("diff --git ") ||
+      raw.startsWith("index ") ||
+      raw.startsWith("--- ") ||
+      raw.startsWith("+++ ") ||
+      raw.startsWith("@@ ")
+    ) {
+      continue;
+    }
+    if (raw.startsWith("+")) {
+      added += 1;
+      lines.push({ kind: "add", text: raw.slice(1) });
+    } else if (raw.startsWith("-")) {
+      removed += 1;
+      lines.push({ kind: "del", text: raw.slice(1) });
+    } else if (raw.startsWith(" ")) {
+      lines.push({ kind: "ctx", text: raw.slice(1) });
+    }
+  }
+  if (added === 0 && removed === 0) return undefined;
+  return { added, removed, lines: lines.slice(0, 60) };
+}
+
+export function estimateModelContextWindow(model?: string): number | undefined {
+  if (!model) return undefined;
+  const lower = model.toLowerCase();
+  if (lower.includes("claude")) return 200_000;
+  if (lower.includes("gemini")) return 1_000_000;
+  if (lower.includes("gpt-5") || lower.includes("codex") || lower.includes("o3") || lower.includes("o4")) {
+    return 200_000;
+  }
+  if (lower.includes("grok")) return 131_072;
+  return undefined;
+}

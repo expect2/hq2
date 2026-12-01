@@ -1,9 +1,21 @@
 import type {
   AssistantStateSnapshot,
+  ContextUsage,
   HarnessProbeResult,
+  PendingInteraction,
+  SessionPlanState,
 } from "../shared/protocol.js";
 import { animatedStatusGlyph } from "./animations.js";
 import { buildComposerDisplayLines } from "./BoardView.js";
+import {
+  AgentAutocompletePopup,
+  computeInteractionCardRows,
+  computePlanStripRows,
+  formatContextUsageBadge,
+  InteractionCard,
+  PinnedPlanStrip,
+  type AgentAutocompleteCandidate,
+} from "./ConversationOverlays.js";
 import {
   ConversationViewport,
   type ConversationRenderLine,
@@ -21,6 +33,14 @@ export interface AssistantViewProps {
   spinnerFrame: number;
   composerFocused: boolean;
   composerText: string;
+  pendingInteraction?: PendingInteraction | null;
+  plan?: SessionPlanState | null;
+  contextUsage?: ContextUsage | null;
+  autocomplete?: {
+    kind: "command" | "file";
+    candidates: AgentAutocompleteCandidate[];
+    selectedIdx: number;
+  } | null;
   columns: number;
   rows: number;
   headerRows: number;
@@ -31,6 +51,7 @@ export function computeAssistantViewportRows(params: {
   headerRows: number;
   composerLineCount: number;
   hasAuthBanner: boolean;
+  extraOverlayRows?: number;
 }): number {
   const bodyRows = Math.max(8, params.rows - params.headerRows - 1);
   // marginTop(1) + border(2) + header(1) + composer lines
@@ -38,7 +59,10 @@ export function computeAssistantViewportRows(params: {
   // marginTop(1) + border(2) + 2 content lines
   const bannerReserve = params.hasAuthBanner ? 5 : 0;
   // outer border(2) + Assistant header(1) + header marginBottom(1) = 4
-  return Math.max(4, bodyRows - 4 - composerReserve - bannerReserve);
+  return Math.max(
+    4,
+    bodyRows - 4 - composerReserve - bannerReserve - (params.extraOverlayRows ?? 0),
+  );
 }
 
 export function AssistantView(props: AssistantViewProps) {
@@ -165,12 +189,23 @@ export function AssistantView(props: AssistantViewProps) {
 
   const composerWidth = Math.max(16, columns - 10);
   const composerDisplay = buildComposerDisplayLines(composerText, composerWidth, 4, composerFocused);
+  const hasInteractionCard = Boolean(props.pendingInteraction) && !pendingReq && !pendingBug;
+  const planRows = computePlanStripRows(props.plan, verbose);
+  const interactionRows = hasInteractionCard
+    ? computeInteractionCardRows(props.pendingInteraction, columns - 4)
+    : 0;
+  const autocompleteRows =
+    composerFocused && props.autocomplete && props.autocomplete.candidates.length > 0
+      ? props.autocomplete.candidates.length + 3
+      : 0;
   const maxLines = computeAssistantViewportRows({
     rows,
     headerRows,
     composerLineCount: composerDisplay.lines.length,
     hasAuthBanner: Boolean(pendingReq) || Boolean(pendingBug),
+    extraOverlayRows: planRows + interactionRows + autocompleteRows,
   });
+  const ctxBadge = formatContextUsageBadge(props.contextUsage);
 
   const codeEditBadge =
     policy === "read-only"
@@ -199,6 +234,7 @@ export function AssistantView(props: AssistantViewProps) {
           </span>{" "}
           <span fg={codeEditBadge.color}>· {codeEditBadge.text}</span>
           {verbose ? <span fg={T.dim}> · verbose</span> : null}
+          {ctxBadge ? <span fg={ctxBadge.color}> · {ctxBadge.text}</span> : null}
         </text>
         <text fg={st.color} wrapMode="none" height={1}>
           {st.glyph} {st.label}
@@ -214,6 +250,9 @@ export function AssistantView(props: AssistantViewProps) {
         followMode={followMode}
         emptyText="hq2 Assistant ready — ask about hq2 logs, configure teams/settings, file a bug report, or plan an hq2 change."
       />
+
+      {/* Pinned Live Plan Progress Strip */}
+      <PinnedPlanStrip plan={props.plan} verbose={verbose} width={Math.max(24, columns - 4)} />
 
       {/* Explicit Code-Edit Authorization Banner */}
       {pendingReq ? (
@@ -261,6 +300,21 @@ export function AssistantView(props: AssistantViewProps) {
             <span fg={T.danger}>[n/Esc] Cancel</span>
           </text>
         </box>
+      ) : null}
+
+      {/* Structured ACP / Codex / Claude Permission or Question Card */}
+      {hasInteractionCard ? (
+        <InteractionCard interaction={props.pendingInteraction} width={Math.max(24, columns - 4)} />
+      ) : null}
+
+      {/* Inline `/` Slash Command & `@file` Autocomplete Popup */}
+      {composerFocused && props.autocomplete && props.autocomplete.candidates.length > 0 ? (
+        <AgentAutocompletePopup
+          kind={props.autocomplete.kind}
+          candidates={props.autocomplete.candidates}
+          selectedIdx={props.autocomplete.selectedIdx}
+          width={Math.max(24, columns - 4)}
+        />
       ) : null}
 
       {/* Always-Open Inline Assistant Composer */}

@@ -231,22 +231,34 @@ export class AgyHarnessAdapter implements HarnessAdapter {
 
   buildProtocolCommand(ctx: HarnessProtocolContext): BuiltProtocolCommand {
     const session = ctx.session;
+    const settings = session.settings;
     const hq2Bin = ctx.hq2Bin ?? "hq2";
-    const { args, env, preLaunchFiles } = buildAgyCommon(session.settings, {
+    const { env, preLaunchFiles } = buildAgyCommon(settings, {
       isTeamSession: Boolean(session.teamId),
       isAssistantSession: session.kind === "assistant",
       persistentRules: ctx.persistentRules ?? session.persistentRules,
       hq2Bin,
     });
 
-    const argv = [this.binary, "--output-format", "stream-json"];
-    if (session.harnessSessionId) {
-      argv.push("-r", session.harnessSessionId);
+    const argv = [this.binary, "acp", "--stdio"];
+    if (settings.permissions === "bypass") {
+      argv.push("--dangerously-skip-permissions");
     }
-    argv.push(...args, "-p", ctx.prompt);
+    if (settings.sandbox === "workspace" || settings.sandbox === "read-only") {
+      argv.push("--sandbox");
+    }
+
+    const mode =
+      settings.permissions === "auto"
+        ? "auto"
+        : settings.permissions === "accept-edits"
+          ? "accept-edits"
+          : settings.permissions === "plan"
+            ? "plan"
+            : undefined;
 
     return {
-      transport: "turn-agy-stream-json",
+      transport: "persistent-acp",
       argv,
       env: {
         ...env,
@@ -255,6 +267,12 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       },
       preassignedSessionId: session.harnessSessionId,
       preLaunchFiles,
+      acpConfig: {
+        systemPromptAppend: ctx.persistentRules ?? session.persistentRules,
+        mode,
+        model: settings.model,
+        bypassPermissions: settings.permissions === "bypass",
+      },
     };
   }
 

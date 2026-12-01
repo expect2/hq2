@@ -253,10 +253,71 @@ export function buildConversationRenderLines(
     lines.push({ key, spans: [{ text: " " }] });
   };
 
-  for (const item of transcript.items) {
+  const isCollapsibleExploreTool = (
+    it: SessionTranscriptSnapshot["items"][number],
+  ): it is Extract<SessionTranscriptSnapshot["items"][number], { kind: "tool" }> =>
+    it.kind === "tool" &&
+    it.status === "ok" &&
+    !it.diff &&
+    !it.subagent &&
+    (it.category === "read" || it.category === "search" || it.category === "web");
+
+  const items = transcript.items;
+  for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
+    const item = items[itemIdx]!;
+
+    // Collapse bursts of 2+ consecutive completed read/search/web exploration tools in compact mode
+    if (!verbose && isCollapsibleExploreTool(item)) {
+      let endIdx = itemIdx;
+      while (endIdx + 1 < items.length && isCollapsibleExploreTool(items[endIdx + 1]!)) {
+        endIdx += 1;
+      }
+      const burstCount = endIdx - itemIdx + 1;
+      if (burstCount >= 2) {
+        const counts = new Map<string, number>();
+        for (let k = itemIdx; k <= endIdx; k++) {
+          const tool = items[k] as Extract<SessionTranscriptSnapshot["items"][number], { kind: "tool" }>;
+          counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+        }
+        const breakdown = [...counts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([name, n]) => `${n} ${name}`)
+          .join(" · ");
+        const summaryText = `Explored ${burstCount} steps (${breakdown})`;
+        lines.push({
+          key: `burst:${item.id}:${burstCount}`,
+          spans: [
+            { text: "● ", fg: T.working, bold: true },
+            { text: truncate(summaryText, Math.max(16, safeW - 14)), fg: T.dim },
+            { text: " · [v] expand", fg: T.muted },
+          ],
+        });
+        itemIdx = endIdx;
+        continue;
+      }
+    }
+
     switch (item.kind) {
       case "user": {
         pushSpacer(`sp:u:${item.id}`);
+        if (item.source && item.source.kind !== "human") {
+          const provLabel =
+            item.source.kind === "peer"
+              ? `⇄ From @${item.source.label ?? "peer"}${item.source.channel ? ` via #${item.source.channel}` : " (hq2 send)"}`
+              : item.source.kind === "board"
+                ? `#${item.source.channel ?? "board"} ${item.source.label ?? "wakeup"}`
+                : `System${item.source.label ? ` · ${item.source.label}` : ""}`;
+          lines.push({
+            key: `${item.id}:src`,
+            spans: [
+              {
+                text: `── ${truncate(provLabel, Math.max(12, safeW - 8))} ──`,
+                fg: item.source.kind === "board" ? T.warn : T.muted,
+              },
+            ],
+          });
+        }
         const wrapped = wrapTextLines(item.text, Math.max(12, safeW - 3));
         wrapped.forEach((wLine, idx) => {
           lines.push({
@@ -339,15 +400,42 @@ export function buildConversationRenderLines(
         const targetBudget = Math.max(8, safeW - item.name.length - exitTag.length - 6);
         const targetText = item.target ? `(${truncate(item.target, targetBudget)})` : "";
 
-        lines.push({
-          key: `${item.id}:tl:h`,
-          spans: [
-            { text: `${glyph} `, fg: glyphColor, bold: true },
-            { text: item.name, fg: T.ink, bold: true },
-            ...(targetText ? [{ text: targetText, fg: T.dim }] : []),
-            ...(exitTag ? [{ text: exitTag, fg: T.danger, bold: true }] : []),
-          ],
-        });
+        if (item.subagent) {
+          const role = item.subagent.role || item.name;
+          const desc = item.subagent.description || item.target || "";
+          const countTag =
+            item.subagent.toolCount && item.subagent.toolCount > 0
+              ? ` · ${item.subagent.toolCount} tools`
+              : "";
+          const statusTag = item.status === "running" ? " · running…" : "";
+          lines.push({
+            key: `${item.id}:tl:sub`,
+            spans: [
+              { text: `↳ ${glyph} `, fg: glyphColor, bold: true },
+              { text: `Subagent (${role})`, fg: T.ink, bold: true },
+              ...(desc
+                ? [
+                    {
+                      text: ` · ${truncate(desc, Math.max(10, safeW - role.length - countTag.length - statusTag.length - 18))}`,
+                      fg: T.dim,
+                    },
+                  ]
+                : []),
+              ...(countTag ? [{ text: countTag, fg: T.muted }] : []),
+              ...(statusTag ? [{ text: statusTag, fg: T.warn }] : []),
+            ],
+          });
+        } else {
+          lines.push({
+            key: `${item.id}:tl:h`,
+            spans: [
+              { text: `${glyph} `, fg: glyphColor, bold: true },
+              { text: item.name, fg: T.ink, bold: true },
+              ...(targetText ? [{ text: targetText, fg: T.dim }] : []),
+              ...(exitTag ? [{ text: exitTag, fg: T.danger, bold: true }] : []),
+            ],
+          });
+        }
 
         // Diff preview for Edit / Write
         if (item.diff) {
@@ -463,6 +551,38 @@ export function buildConversationRenderLines(
             ...(detail ? [{ text: detail, fg: T.dim }] : []),
           ],
         });
+        if (item.comment) {
+          lines.push({
+            key: `${item.id}:perm:note`,
+            spans: [
+              { text: "  ⎿  note: ", fg: T.muted },
+              { text: truncate(item.comment, Math.max(12, safeW - 12)), fg: T.dim },
+            ],
+          });
+        }
+        break;
+      }
+
+      case "compaction": {
+        pushSpacer(`sp:cmp:${item.id}`);
+        const tokenPart =
+          item.preTokens !== undefined && item.postTokens !== undefined
+            ? ` · ${formatCompactTokens(item.preTokens)} → ${formatCompactTokens(item.postTokens)} tokens`
+            : item.preTokens !== undefined
+              ? ` · from ${formatCompactTokens(item.preTokens)} tokens`
+              : item.trigger
+                ? ` (${item.trigger})`
+                : "";
+        lines.push({
+          key: `${item.id}:cmp`,
+          spans: [
+            {
+              text: `── Context compacted${tokenPart} ──`,
+              fg: T.warn,
+            },
+          ],
+        });
+        pushSpacer(`sp:cmpa:${item.id}`);
         break;
       }
 
@@ -516,7 +636,7 @@ export function buildConversationRenderLines(
     }
   }
 
-  // Render queued messages visibly at the bottom of the conversation
+  // Render queued messages visibly at the bottom of the conversation with editable hint
   if (transcript.queuedMessages.length > 0) {
     pushSpacer("sp:queued");
     transcript.queuedMessages.forEach((msg, idx) => {
@@ -531,6 +651,18 @@ export function buildConversationRenderLines(
           ],
         });
       });
+    });
+    lines.push({
+      key: "queued:hint",
+      spans: [
+        {
+          text: truncate(
+            "  ^P edit last queued · ^X clear queue · ^G steer now",
+            Math.max(16, safeW - 2),
+          ),
+          fg: T.muted,
+        },
+      ],
     });
   }
 
