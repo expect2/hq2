@@ -396,4 +396,62 @@ describe("hq2 Assistant & code-edit authorization gate", () => {
     );
     expect(daemon.getSnapshot().assistant?.pendingBugReportRequest).toBeNull();
   });
+
+  it("continues the existing Assistant session across daemon restarts/stops and never lets a superseded daemon unlink a newer daemon's socket", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hq2-asst-persist-"));
+    tempDirs.push(tmp);
+    const hq2Home = join(tmp, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({ assistant: { enabled: true, harness: "claude" } }, null, 2),
+      "utf8",
+    );
+
+    // 1. Daemon 1 creates the assistant session and persists harnessSessionId
+    const d1 = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    daemons.push(d1);
+    const created = await d1.ensureAssistantSession();
+    created.harnessSessionId = "persisted-conv-999";
+    created.harnessSessionPersisted = true;
+    created.desiredState = "stopped";
+    created.status = "stopped";
+    (d1 as unknown as { saveState(): void }).saveState();
+
+    // Even when stopped, ensureAssistantSession MUST continue the existing session (never reset/recreate!)
+    const resumedSame = await d1.ensureAssistantSession();
+    expect(resumedSame.id).toBe(created.id);
+    expect(resumedSame.harnessSessionId).toBe("persisted-conv-999");
+    expect(resumedSame.desiredState).toBe("running");
+    expect(resumedSame.status).toBe("completed");
+
+    // 2. Simulate daemon restart (new Hq2Daemon instance loading same state.json) -> continues exact same assistant session!
+    const d2 = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    daemons.push(d2);
+    const continued = await d2.ensureAssistantSession();
+    expect(continued.id).toBe(created.id);
+    expect(continued.harnessSessionId).toBe("persisted-conv-999");
+
+    // 3. Simulate superseded daemon shutdown: pidPath belongs to a DIFFERENT pid -> MUST NOT delete socketPath or pidPath!
+    const fakeSock = join(hq2Home, "hq2d.sock");
+    const fakePid = join(hq2Home, "hq2d.pid");
+    writeFileSync(fakeSock, "live-newer-socket", "utf8");
+    writeFileSync(fakePid, `${process.pid + 12345}\n`, "utf8");
+    (d1 as unknown as { ownsPidFile: boolean }).ownsPidFile = true;
+    await d1.shutdown({ stopSessions: false });
+    expect(existsSync(fakeSock)).toBe(true);
+    expect(existsSync(fakePid)).toBe(true);
+  });
 });

@@ -581,20 +581,25 @@ export class Hq2Daemon {
     }
 
     const paths = getHq2Paths(this.hq2Home);
-    if (existsSync(paths.socketPath)) {
-      try {
-        unlinkSync(paths.socketPath);
-      } catch {
-        // ignore
+    // Only unlink socket/pid if THIS process still owns hq2d.pid!
+    // Otherwise a superseded daemon shutting down would delete the newer daemon's live socket.
+    if (this.ownsPidFile && this.isPidFileOwnedBySelf()) {
+      if (existsSync(paths.socketPath)) {
+        try {
+          unlinkSync(paths.socketPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (existsSync(paths.pidPath)) {
+        try {
+          unlinkSync(paths.pidPath);
+        } catch {
+          // ignore
+        }
       }
     }
-    if (existsSync(paths.pidPath)) {
-      try {
-        unlinkSync(paths.pidPath);
-      } catch {
-        // ignore
-      }
-    }
+    this.ownsPidFile = false;
   }
 
   // --- Public RPC / Control Operations ---
@@ -728,7 +733,21 @@ export class Hq2Daemon {
     }
 
     const existing = this.getAssistantSession();
-    if (existing && existing.harness === cfg.harness && existing.desiredState === "running") {
+    if (existing && existing.harness === cfg.harness) {
+      let dirty = false;
+      if (existing.desiredState !== "running") {
+        existing.desiredState = "running";
+        dirty = true;
+      }
+      if (existing.status === "stopped" || existing.status === "crashed") {
+        existing.status = "completed";
+        existing.statusDetail = undefined;
+        dirty = true;
+      }
+      if (dirty) {
+        this.saveState();
+        this.broadcastSnapshot();
+      }
       return existing;
     }
     if (existing) {
@@ -2635,6 +2654,8 @@ export class Hq2Daemon {
       // Seamlessly hand back an idle unattached interactive tmux TUI to protocol mode
       // so messages NEVER get stuck in a TUI textarea!
       if (session.harnessSessionId) {
+        // Sync any turns that happened in interactive tmux from disk before switching to protocol mode
+        this.protocolManager.syncFromDisk(session, 160);
         await this.tmux.killSession(session.tmuxSession);
         session.runtimeMode = "protocol";
         this.saveState();
@@ -4826,6 +4847,17 @@ export class Hq2Daemon {
       teams: [],
       hosts: this.config.hosts ?? [],
     };
+  }
+
+  private isPidFileOwnedBySelf(): boolean {
+    const paths = getHq2Paths(this.hq2Home);
+    if (!existsSync(paths.pidPath)) return false;
+    try {
+      const ownerPid = Number.parseInt(readFileSync(paths.pidPath, "utf8").trim(), 10);
+      return Number.isFinite(ownerPid) && ownerPid === process.pid;
+    } catch {
+      return false;
+    }
   }
 
   private isStillPidOwner(): boolean {

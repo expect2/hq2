@@ -125,6 +125,14 @@ class SessionItemStore {
     this.seq = Math.max(this.seq, this.items.length);
   }
 
+  replaceFromDisk(items: ConversationItem[]): void {
+    this.ensureLoaded();
+    if (items.length === 0) return;
+    this.items = items.slice(-MAX_MEMORY_ITEMS).map((item) => ({ ...item }));
+    this.seq = Math.max(this.seq, this.items.length);
+    this.persist();
+  }
+
   push(item: ConversationItem): ConversationItem {
     this.ensureLoaded();
     this.items.push(item);
@@ -270,6 +278,18 @@ export class ProtocolSessionManager {
       text: message,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  /**
+   * Refreshes a session's persisted protocol stream store from its native harness disk transcript
+   * (used when handing an interactive tmux session back to protocol mode so tmux turns stay visible).
+   */
+  syncFromDisk(session: AgentSession, maxItems = 160): boolean {
+    if (!session.harnessSessionId) return false;
+    const disk = this.diskReader.readForSession(session, maxItems);
+    if (!disk || disk.items.length === 0) return false;
+    this.getStore(session.id).replaceFromDisk(disk.items);
+    return true;
   }
 
   /**
