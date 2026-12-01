@@ -1,0 +1,620 @@
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type {
+  AgentSession,
+  ExternalSessionCandidate,
+  HarnessProbeResult,
+  HarnessSettings,
+} from "../../shared/protocol.js";
+import { shellQuote } from "../tmux.js";
+import { isProcessAlive, probeBinary } from "./probe.js";
+import type {
+  BuiltHarnessCommand,
+  BuiltProtocolCommand,
+  HarnessAdapter,
+  HarnessBuildContext,
+  HarnessImportContext,
+  HarnessProtocolContext,
+  HarnessResumeContext,
+} from "./types.js";
+
+function buildClaudeHooksObject(hq2Bin: string): Record<string, unknown[]> {
+  const events = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "Notification",
+    "PostToolUse",
+    "Stop",
+    "SessionEnd",
+  ];
+  const hooks: Record<string, unknown[]> = {};
+  for (const event of events) {
+    hooks[event] = [
+      {
+        hooks: [
+          {
+            type: "command",
+            command: `${shellQuote(hq2Bin)} internal hook-event --harness claude --event ${event}`,
+          },
+        ],
+      },
+    ];
+  }
+  return hooks;
+}
+
+function buildCommonClaudeFlags(
+  settings: HarnessSettings,
+  options: {
+    isTeamSession: boolean;
+    persistentRules?: string;
+    hq2Bin: string;
+    includeHooks?: boolean;
+  },
+): { args: string[]; env: Record<string, string> } {
+  const args: string[] = [];
+  const env: Record<string, string> = { ...(settings.env ?? {}) };
+
+  if (settings.model) args.push("--model", settings.model);
+  if (settings.effort) args.push("--effort", settings.effort);
+
+  switch (settings.permissions) {
+    case "auto":
+      args.push("--permission-mode", "auto");
+      break;
+    case "accept-edits":
+      args.push("--permission-mode", "acceptEdits");
+      break;
+    case "plan":
+      args.push("--permission-mode", "plan");
+      break;
+    case "bypass":
+      args.push("--dangerously-skip-permissions");
+      break;
+    default:
+      break;
+  }
+
+  if (settings.subagents === "off") {
+    args.push("--disallowedTools", "Agent");
+  }
+
+  if (settings.swarmsAndWorkflows === "on") {
+    env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1";
+  } else if (settings.swarmsAndWorkflows === "off") {
+    env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "0";
+    env.CLAUDE_CODE_DISABLE_WORKFLOWS = "1";
+  }
+
+  const safeHq2Rules = [
+    "Bash(hq2 whoami*)",
+    "Bash(hq2 peers*)",
+    "Bash(hq2 send*)",
+    "Bash(hq2 broadcast*)",
+    "Bash(hq2 peek*)",
+    "Bash(hq2 decision*)",
+    "Bash(hq2 x *)",
+  ];
+  for (const rule of safeHq2Rules) {
+    args.push("--allowedTools", rule);
+  }
+  if (options.isTeamSession) {
+    args.push("--allowedTools", "Bash(vercel board *)");
+  }
+
+  if (options.persistentRules) {
+    args.push("--append-system-prompt", options.persistentRules);
+  }
+
+  const inlineSettings: Record<string, unknown> = {};
+  if (options.includeHooks !== false) {
+    inlineSettings.hooks = buildClaudeHooksObject(options.hq2Bin);
+  }
+  if (settings.sandbox === "workspace" || settings.sandbox === "read-only") {
+    inlineSettings.sandbox = { enabled: true };
+  } else if (settings.sandbox === "off") {
+    inlineSettings.sandbox = { enabled: false };
+  }
+  if (Object.keys(inlineSettings).length > 0) {
+    args.push("--settings", JSON.stringify(inlineSettings));
+  }
+
+  if (settings.extraArgs?.length) {
+    args.push(...settings.extraArgs);
+  }
+
+  return { args, env };
+}
+
+export class ClaudeHarnessAdapter implements HarnessAdapter {
+  readonly id = "claude" as const;
+  readonly name = "Claude Code";
+  readonly binary = "claude";
+  readonly source = "builtin" as const;
+
+  constructor(private readonly homeDir = homedir()) {}
+
+  probe(): Promise<HarnessProbeResult> {
+    return probeBinary({ id: this.id, name: this.name, binary: this.binary });
+  }
+
+  buildStartCommand(ctx: HarnessBuildContext): BuiltHarnessCommand {
+    const sessionUuid = randomUUID();
+    const hq2Bin = ctx.hq2Bin ?? "hq2";
+    const { args, env } = buildCommonClaudeFlags(ctx.settings, {
+      isTeamSession: ctx.isTeamSession,
+      persistentRules: ctx.persistentRules,
+      hq2Bin,
+    });
+
+    const argv = [this.binary, "--session-id", sessionUuid, "-n", ctx.name, ...args];
+    if (ctx.prompt) argv.push(ctx.prompt);
+
+    return {
+      argv,
+      env: {
+        ...env,
+        HQ2_SESSION_ID: ctx.hq2SessionId,
+        HQ2_SOCKET: ctx.socketPath,
+      },
+      preassignedSessionId: sessionUuid,
+    };
+  }
+
+  /**
+   * Claude Code only creates `<sessionId>.jsonl` under `~/.claude/projects/` after the
+   * first turn is submitted. Calling `--resume <id>` before any turn has been persisted
+   * exits immediately with "No conversation found with session ID".
+   */
+  private findTranscriptFile(sessionId: string, cwd?: string): string | null {
+    const projectsDir = join(this.homeDir, ".claude", "projects");
+    if (!existsSync(projectsDir)) return null;
+    const targetFile = `${sessionId}.jsonl`;
+    if (cwd) {
+      const encoded = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
+      const direct = join(projectsDir, encoded, targetFile);
+      if (existsSync(direct)) return direct;
+    }
+    for (const projDir of safeReaddir(projectsDir)) {
+      const candidate = join(projectsDir, projDir, targetFile);
+      if (existsSync(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  private hasPersistedTranscript(sessionId: string, cwd?: string): boolean {
+    const projectsDir = join(this.homeDir, ".claude", "projects");
+    if (!existsSync(projectsDir)) {
+      // No local Claude projects directory (e.g. isolated unit tests); trust metadata.
+      return true;
+    }
+    return this.findTranscriptFile(sessionId, cwd) !== null;
+  }
+
+  detectSessionMetadata(session: AgentSession): { model?: string; lastMessageAt?: string } | null {
+    if (!session.harnessSessionId) return null;
+    const filePath = this.findTranscriptFile(session.harnessSessionId, session.cwd);
+    if (!filePath) return null;
+    try {
+      const st = statSync(filePath);
+      const lastMessageAt = st.mtime.toISOString();
+      const tailBytes = Math.min(st.size, 64 * 1024);
+      const fd = openSync(filePath, "r");
+      let tailText = "";
+      try {
+        const buf = Buffer.alloc(tailBytes);
+        readSync(fd, buf, 0, tailBytes, Math.max(0, st.size - tailBytes));
+        tailText = buf.toString("utf8");
+      } finally {
+        closeSync(fd);
+      }
+      let model: string | undefined;
+      const lines = tailText.split("\n").reverse();
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as { message?: { model?: string }; model?: string };
+          const found = parsed.message?.model ?? parsed.model;
+          if (typeof found === "string" && found.trim() && found !== "<synthetic>") {
+            model = found.trim();
+            break;
+          }
+        } catch {
+          // skip truncated line
+        }
+      }
+      return { model, lastMessageAt };
+    } catch {
+      return null;
+    }
+  }
+
+  buildResumeCommand(ctx: HarnessResumeContext): BuiltHarnessCommand {
+    const hq2Bin = ctx.hq2Bin ?? "hq2";
+    const { args, env } = buildCommonClaudeFlags(ctx.session.settings, {
+      isTeamSession: Boolean(ctx.session.teamId),
+      persistentRules: ctx.session.persistentRules,
+      hq2Bin,
+    });
+
+    const argv = [this.binary];
+    let preassignedSessionId = ctx.session.harnessSessionId;
+    const canResume =
+      Boolean(ctx.session.harnessSessionId) &&
+      (ctx.session.harnessSessionPersisted || Boolean(ctx.session.importedFrom)) &&
+      this.hasPersistedTranscript(ctx.session.harnessSessionId!, ctx.session.cwd);
+    if (canResume && ctx.session.harnessSessionId) {
+      argv.push("--resume", ctx.session.harnessSessionId);
+    } else {
+      preassignedSessionId = ctx.session.harnessSessionId ?? randomUUID();
+      argv.push("--session-id", preassignedSessionId);
+    }
+    argv.push("-n", ctx.session.title ?? ctx.session.name, ...args);
+    if (ctx.nudgePrompt) argv.push(ctx.nudgePrompt);
+
+    return {
+      argv,
+      env: {
+        ...env,
+        HQ2_SESSION_ID: ctx.session.id,
+        HQ2_SOCKET: ctx.socketPath,
+      },
+      preassignedSessionId,
+    };
+  }
+
+  buildImportCommand(ctx: HarnessImportContext): BuiltHarnessCommand {
+    const hq2Bin = ctx.hq2Bin ?? "hq2";
+    const { args, env } = buildCommonClaudeFlags(ctx.settings, {
+      isTeamSession: ctx.isTeamSession,
+      persistentRules: ctx.persistentRules,
+      hq2Bin,
+    });
+
+    const newSessionId = ctx.fork ? randomUUID() : ctx.originalSessionId;
+    const argv = [this.binary, "--resume", ctx.originalSessionId];
+    if (ctx.fork) {
+      argv.push("--fork-session", "--session-id", newSessionId);
+    }
+    const label = ctx.title?.trim() || (ctx.fork ? ctx.name : undefined);
+    if (label) {
+      argv.push("-n", label);
+    }
+    argv.push(...args);
+    if (ctx.prompt) argv.push(ctx.prompt);
+
+    return {
+      argv,
+      env: {
+        ...env,
+        HQ2_SESSION_ID: ctx.hq2SessionId,
+        HQ2_SOCKET: ctx.socketPath,
+      },
+      preassignedSessionId: newSessionId,
+    };
+  }
+
+  buildProtocolCommand(ctx: HarnessProtocolContext): BuiltProtocolCommand {
+    const session = ctx.session;
+    const hq2Bin = ctx.hq2Bin ?? "hq2";
+    const { args, env } = buildCommonClaudeFlags(session.settings, {
+      isTeamSession: Boolean(session.teamId),
+      persistentRules: ctx.persistentRules ?? session.persistentRules,
+      hq2Bin,
+      includeHooks: false,
+    });
+
+    const argv = [
+      this.binary,
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+      "--permission-prompts",
+      "host",
+    ];
+
+    let preassignedSessionId = session.harnessSessionId;
+    if (session.importedFrom?.forked && !session.harnessSessionPersisted) {
+      preassignedSessionId = session.harnessSessionId ?? randomUUID();
+      argv.push(
+        "--resume",
+        session.importedFrom.originalSessionId,
+        "--fork-session",
+        "--session-id",
+        preassignedSessionId,
+      );
+      const label = session.title?.trim() || session.name;
+      if (label) argv.push("-n", label);
+    } else if (
+      session.harnessSessionId &&
+      (session.harnessSessionPersisted || session.importedFrom) &&
+      this.hasPersistedTranscript(session.harnessSessionId, session.cwd)
+    ) {
+      argv.push("--resume", session.harnessSessionId);
+    } else {
+      preassignedSessionId = session.harnessSessionId ?? randomUUID();
+      argv.push("--session-id", preassignedSessionId, "-n", session.title?.trim() || session.name);
+    }
+
+    argv.push(...args);
+
+    return {
+      transport: "persistent-claude-stream-json",
+      argv,
+      env: {
+        ...env,
+        HQ2_SESSION_ID: session.id,
+        HQ2_SOCKET: ctx.socketPath,
+      },
+      preassignedSessionId,
+    };
+  }
+
+  async discoverExternalSessions(options?: {
+    host?: string;
+    managedIds?: Set<string>;
+  }): Promise<ExternalSessionCandidate[]> {
+    const host = options?.host ?? "local";
+    const managed = options?.managedIds ?? new Set<string>();
+    const claudeDir = join(this.homeDir, ".claude");
+    const projectsDir = join(claudeDir, "projects");
+    const sessionsDir = join(claudeDir, "sessions");
+
+    // Detect live PIDs and session names from ~/.claude/sessions/*.json
+    const liveSessionPids = new Map<string, { pid: number; isBg?: boolean }>();
+    const sessionFileNames = new Map<string, string>();
+    if (existsSync(sessionsDir)) {
+      for (const file of safeReaddir(sessionsDir)) {
+        if (!file.endsWith(".json")) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(join(sessionsDir, file), "utf8")) as {
+            pid?: number;
+            sessionId?: string;
+            kind?: string;
+            name?: string;
+          };
+          if (parsed.sessionId && typeof parsed.name === "string" && parsed.name.trim()) {
+            sessionFileNames.set(parsed.sessionId, cleanSingleLine(parsed.name));
+          }
+          if (parsed.sessionId && typeof parsed.pid === "number" && isProcessAlive(parsed.pid)) {
+            liveSessionPids.set(parsed.sessionId, {
+              pid: parsed.pid,
+              isBg: parsed.kind === "bg" || parsed.kind === "background",
+            });
+          }
+        } catch {
+          // ignore unreadable session file
+        }
+      }
+    }
+
+    const candidates: ExternalSessionCandidate[] = [];
+    if (!existsSync(projectsDir)) return candidates;
+
+    for (const projDir of safeReaddir(projectsDir)) {
+      const fullProjDir = join(projectsDir, projDir);
+      if (!isDirectory(fullProjDir)) continue;
+      for (const file of safeReaddir(fullProjDir)) {
+        if (!file.endsWith(".jsonl")) continue;
+        const sessionId = file.slice(0, -".jsonl".length);
+        if (managed.has(sessionId)) continue;
+        const fullPath = join(fullProjDir, file);
+        const meta = parseClaudeJsonlMeta(fullPath, sessionFileNames.get(sessionId));
+        if (!meta?.cwd) continue;
+        const live = liveSessionPids.get(sessionId);
+        candidates.push({
+          harness: "claude",
+          host,
+          sessionId,
+          cwd: meta.cwd,
+          gitBranch: meta.gitBranch,
+          title: meta.title,
+          promptPreview: meta.promptPreview,
+          updatedAt: meta.updatedAt,
+          isLiveElsewhere: Boolean(live),
+          isBackgroundRunner: live?.isBg,
+          pid: live?.pid,
+          supportsFork: true,
+        });
+      }
+    }
+
+    return candidates.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+}
+
+function isSyntheticClaudePrompt(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  return (
+    /^<(?:local-command-caveat|command-name|command-message|local-command-stdout|system-reminder|teammate-message)/i.test(
+      t,
+    ) || t.startsWith("This session is being continued from a previous conversation")
+  );
+}
+
+function cleanSingleLine(text: string, maxLen = 140): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+function readHeadAndTailLines(
+  filePath: string,
+  fileSize: number,
+  headBytes = 64 * 1024,
+  tailBytes = 128 * 1024,
+): string[] {
+  if (fileSize <= headBytes + tailBytes) {
+    return readFileSync(filePath, "utf8").split(/\r?\n/);
+  }
+  const fd = openSync(filePath, "r");
+  try {
+    const headBuf = Buffer.allocUnsafe(headBytes);
+    const headRead = readSync(fd, headBuf, 0, headBytes, 0);
+    const headText = headBuf.subarray(0, headRead).toString("utf8");
+    const headLines = headText.split(/\r?\n/);
+    headLines.pop(); // drop potentially truncated final line
+
+    const tailOffset = Math.max(0, fileSize - tailBytes);
+    const tailBuf = Buffer.allocUnsafe(tailBytes);
+    const tailRead = readSync(fd, tailBuf, 0, tailBytes, tailOffset);
+    const tailText = tailBuf.subarray(0, tailRead).toString("utf8");
+    const tailLines = tailText.split(/\r?\n/);
+    if (tailOffset > 0) tailLines.shift(); // drop potentially truncated first line
+
+    return [...headLines, ...tailLines];
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseClaudeJsonlMeta(
+  filePath: string,
+  sessionFileName?: string,
+): {
+  cwd?: string;
+  gitBranch?: string;
+  title?: string;
+  promptPreview?: string;
+  updatedAt: string;
+} | null {
+  try {
+    const stat = statSync(filePath);
+    const updatedAt = stat.mtime.toISOString();
+    const lines = readHeadAndTailLines(filePath, stat.size);
+    let cwd: string | undefined;
+    let gitBranch: string | undefined;
+    let customTitle: string | undefined;
+    let agentName: string | undefined;
+    let aiTitle: string | undefined;
+    let summary: string | undefined;
+    let promptPreview: string | undefined;
+    let fallbackPrompt: string | undefined;
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line) as Record<string, unknown>;
+        if (!cwd && typeof entry.cwd === "string") cwd = entry.cwd;
+        if (!gitBranch && typeof entry.gitBranch === "string") gitBranch = entry.gitBranch;
+        if (entry.type === "custom-title" && typeof entry.customTitle === "string" && entry.customTitle.trim()) {
+          customTitle = cleanSingleLine(entry.customTitle);
+        } else if (entry.type === "agent-name" && typeof entry.agentName === "string" && entry.agentName.trim()) {
+          agentName = cleanSingleLine(entry.agentName);
+        } else if (entry.type === "ai-title" && typeof entry.aiTitle === "string" && entry.aiTitle.trim()) {
+          aiTitle = cleanSingleLine(entry.aiTitle);
+        } else if (typeof entry.summary === "string" && entry.summary.trim()) {
+          summary = cleanSingleLine(entry.summary);
+        }
+        if (!promptPreview && entry.type === "user" && entry.isMeta !== true) {
+          const msg = entry.message as Record<string, unknown> | undefined;
+          const content = msg?.content;
+          let candidate: string | undefined;
+          if (typeof content === "string" && content.trim()) {
+            candidate = content.trim();
+          } else if (Array.isArray(content)) {
+            const textBlock = content.find(
+              (b) => b && typeof b === "object" && (b as Record<string, unknown>).type === "text",
+            ) as { text?: string } | undefined;
+            if (textBlock?.text) candidate = textBlock.text.trim();
+          }
+          if (candidate) {
+            if (!fallbackPrompt) fallbackPrompt = cleanSingleLine(candidate);
+            if (!isSyntheticClaudePrompt(candidate)) {
+              promptPreview = cleanSingleLine(candidate);
+            }
+          }
+        }
+      } catch {
+        // ignore malformed jsonl line
+      }
+    }
+    const chosenPrompt = promptPreview ?? fallbackPrompt;
+    const title = customTitle ?? agentName ?? aiTitle ?? sessionFileName ?? summary ?? chosenPrompt;
+    return { cwd, gitBranch, title, promptPreview: chosenPrompt, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+function safeReaddir(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function isDirectory(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export interface ClaudeLiveSessionState {
+  pid: number;
+  sessionId: string;
+  tmuxSession?: string;
+  name?: string;
+  status?: string;
+  updatedAt?: number;
+}
+
+/**
+ * Reads live Claude Code runtime files (`~/.claude/sessions/<pid>.json`) for active PIDs.
+ * Exposes Claude's own live `status` ("busy"/"blocked"/"idle") and live `name` (including `/rename` updates).
+ */
+export function readClaudeLiveSessionStates(homeDir = homedir()): {
+  byTmux: Map<string, ClaudeLiveSessionState>;
+  bySessionId: Map<string, ClaudeLiveSessionState>;
+} {
+  const byTmux = new Map<string, ClaudeLiveSessionState>();
+  const bySessionId = new Map<string, ClaudeLiveSessionState>();
+  const sessionsDir = join(homeDir, ".claude", "sessions");
+  if (!existsSync(sessionsDir)) return { byTmux, bySessionId };
+
+  for (const file of safeReaddir(sessionsDir)) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(join(sessionsDir, file), "utf8")) as {
+        pid?: number;
+        sessionId?: string;
+        tmux?: string;
+        name?: string;
+        status?: string;
+        updatedAt?: number;
+      };
+      if (!parsed.sessionId || typeof parsed.pid !== "number" || !isProcessAlive(parsed.pid)) {
+        continue;
+      }
+      const tmuxSession =
+        typeof parsed.tmux === "string" ? parsed.tmux.split(":")[0]?.trim() || undefined : undefined;
+      const entry: ClaudeLiveSessionState = {
+        pid: parsed.pid,
+        sessionId: parsed.sessionId,
+        tmuxSession,
+        name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : undefined,
+        status: typeof parsed.status === "string" ? parsed.status.toLowerCase() : undefined,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : undefined,
+      };
+      bySessionId.set(entry.sessionId, entry);
+      if (tmuxSession) {
+        byTmux.set(tmuxSession, entry);
+      }
+    } catch {
+      // ignore unreadable/in-flight file
+    }
+  }
+
+  return { byTmux, bySessionId };
+}

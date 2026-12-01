@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.hq2-build/
+*.log
+.DS_Store

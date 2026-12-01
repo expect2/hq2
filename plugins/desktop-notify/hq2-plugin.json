@@ -1,0 +1,17 @@
+{
+  "id": "desktop-notify",
+  "name": "Desktop Attention Alerts",
+  "version": "0.1.0",
+  "description": "Reference hq2 plugin that sends desktop notifications when an agent needs permission or crashes, and exposes `hq2 x notify`.",
+  "host": "daemon",
+  "permissions": ["exec"],
+  "server": "./src/server.ts",
+  "contributes": {
+    "cli": [
+      {
+        "subcommand": "notify",
+        "description": "Send a local desktop notification from an agent or script"
+      }
+    ]
+  }
+}

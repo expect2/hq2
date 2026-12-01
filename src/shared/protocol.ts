@@ -1,0 +1,646 @@
+export type HarnessId = "claude" | "agy" | "grok" | "codex" | (string & {});
+
+export type SessionRuntimeStatus =
+  | "working"
+  | "waiting_for_input"
+  | "completed"
+  | "stopped"
+  | "crashed";
+
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type PermissionMode = "inherit" | "auto" | "accept-edits" | "plan" | "bypass";
+export type SandboxMode = "inherit" | "workspace" | "read-only" | "off";
+export type TriStateToggle = "inherit" | "on" | "off";
+
+export interface HarnessSettings {
+  model?: string;
+  effort?: EffortLevel;
+  permissions?: PermissionMode;
+  sandbox?: SandboxMode;
+  subagents?: TriStateToggle;
+  swarmsAndWorkflows?: TriStateToggle;
+  extraArgs?: string[];
+  env?: Record<string, string>;
+}
+
+export interface WakeupEvent {
+  id: string;
+  threadId: string;
+  channel: string;
+  reason: "mention" | "human_reply" | "plugin" | "manual";
+  summary: string;
+  author?: string;
+  receivedAt: string;
+}
+
+export interface ImportedSessionProvenance {
+  originalSessionId: string;
+  forked: boolean;
+  importedAt: string;
+}
+
+export type SessionRuntimeMode = "protocol" | "interactive";
+
+export interface AgentSession {
+  id: string;
+  name: string;
+  /** `"assistant"` marks the dedicated hq2 control-plane assistant session (excluded from work fleet & peers). */
+  kind?: "agent" | "assistant";
+  /** Optional cooperation-model role decoupled from callsign (e.g. `driver`, `breaker`, `reviewer`). */
+  role?: string;
+  title?: string;
+  teamId?: string;
+  boardProfile?: string;
+  host: "local" | string;
+  harness: HarnessId;
+  settings: HarnessSettings;
+  /** Detected active LLM model for this session (e.g. `claude-opus-5-5`, `Gemini 4 Neon`). */
+  model?: string;
+  repoRoot?: string;
+  repoOriginUrl?: string;
+  cwd: string;
+  branch?: string;
+  tmuxSession: string;
+  harnessSessionId?: string;
+  /** Active execution mode: structured stdio protocol (default) or interactive tmux TUI. */
+  runtimeMode?: SessionRuntimeMode;
+  /** True once at least one turn or import has persisted the harness session ID on disk. */
+  harnessSessionPersisted?: boolean;
+  /** Number of messages queued in the daemon waiting for the current protocol turn to complete. */
+  queuedMessagesCount?: number;
+  importedFrom?: ImportedSessionProvenance;
+  desiredState: "running" | "stopped";
+  status: SessionRuntimeStatus;
+  statusDetail?: string;
+  attachedClients: number;
+  queuedWakeups: WakeupEvent[];
+  restartCountWindow: number[];
+  initialPrompt?: string;
+  persistentRules?: string;
+  createdAt: string;
+  lastActivityAt: string;
+  /** Timestamp of the most recent user/assistant message or input-wait event (used for sidebar recency sorting). */
+  lastMessageAt?: string;
+}
+
+export interface Team {
+  id: string;
+  name: string;
+  templateName?: string;
+  task?: string;
+  /** One-off shared context/instructions injected into every teammate's persistent rules. */
+  context?: string;
+  boardChannel: string;
+  cwd?: string;
+  repoRoot?: string;
+  repoOriginUrl?: string;
+  baseRef?: string;
+  createdAt: string;
+}
+
+export interface Ide2RepoCandidate {
+  host: string;
+  path: string;
+  name: string;
+  branch?: string;
+  dirtyCount: number;
+}
+
+export interface ResolveIde2TargetsParams {
+  host?: string;
+  cwd?: string;
+  repoRoot?: string;
+  sessionId?: string;
+  teamId?: string;
+}
+
+export interface HostConfig {
+  alias: string;
+  target: string; // e.g. "alice@mini.tailnet" or "mini"
+  sshOptions?: string[];
+  platform?: NodeJS.Platform;
+  bootMethod?: "launchd" | "systemd" | "crontab" | "none";
+  addedAt: string;
+}
+
+export interface HostRuntimeState {
+  alias: string;
+  target: string;
+  status: "connected" | "connecting" | "offline" | "error";
+  rttMs?: number;
+  lastError?: string;
+  harnesses: HarnessProbeResult[];
+  lastSeenAt?: string;
+}
+
+export interface HarnessProbeResult {
+  id: HarnessId;
+  name: string;
+  available: boolean;
+  binary: string;
+  version?: string;
+  source: "builtin" | "plugin";
+  pluginId?: string;
+}
+
+export interface ExternalSessionCandidate {
+  harness: HarnessId;
+  host: string;
+  sessionId: string;
+  cwd: string;
+  gitBranch?: string;
+  title?: string;
+  promptPreview?: string;
+  updatedAt: string;
+  isLiveElsewhere: boolean;
+  isBackgroundRunner?: boolean;
+  pid?: number;
+  supportsFork: boolean;
+}
+
+export interface BoardConfig {
+  scope?: string;
+  name?: string;
+  url?: string;
+  pollIntervalMs?: number;
+}
+
+export type BoardAuthState =
+  | "ready"
+  | "missing_cli"
+  | "unauthenticated"
+  | "unconfigured"
+  | "error";
+
+export interface VercelTeamInfo {
+  slug: string;
+  name: string;
+}
+
+export interface BoardAuthStatus {
+  state: BoardAuthState;
+  vercelCliAvailable: boolean;
+  vercelUser?: string;
+  scope?: string;
+  boardName?: string;
+  boardUrl?: string;
+  availableTeams: VercelTeamInfo[];
+  error?: string;
+  checkedAt: string;
+}
+
+export interface ConfigureBoardParams {
+  scope?: string;
+  name?: string;
+  url?: string;
+  ensure?: boolean;
+  saveTarget?: "global" | "repo";
+  repoRoot?: string;
+}
+
+export type AssistantCodeEditPolicy = "ask" | "read-only";
+
+export interface AssistantConfig {
+  enabled?: boolean;
+  harness?: HarnessId;
+  model?: string;
+  effort?: EffortLevel;
+  codeEditPolicy?: AssistantCodeEditPolicy;
+  sourceRepoPath?: string;
+  /** Target GitHub repo (`owner/repo`) for Assistant bug reports (defaults to `expect2/hq2`). */
+  bugReportRepo?: string;
+}
+
+export interface AssistantCodeEditGrant {
+  scope: "once" | "session";
+  grantedAt: string;
+  reason?: string;
+}
+
+export interface AssistantCodeEditRequest {
+  id: string;
+  reason: string;
+  requestedAt: string;
+  sourceRepoPath: string;
+}
+
+export interface AssistantBugReportRequest {
+  id: string;
+  repo: string;
+  title: string;
+  body: string;
+  filePath: string;
+  labels: string[];
+  requestedAt: string;
+}
+
+export interface AssistantStateSnapshot {
+  config: AssistantConfig;
+  session?: AgentSession;
+  sourceRepoPath?: string;
+  bugReportRepo: string;
+  codeEditGrant?: AssistantCodeEditGrant | null;
+  pendingCodeEditRequest?: AssistantCodeEditRequest | null;
+  pendingBugReportRequest?: AssistantBugReportRequest | null;
+}
+
+export interface Hq2Config {
+  board?: BoardConfig;
+  defaultHarness?: HarnessId;
+  assistant?: AssistantConfig;
+  callsigns?: string[];
+  hosts?: HostConfig[];
+  chatterLimit?: {
+    maxWakeups: number;
+    windowMs: number;
+  };
+}
+
+export interface UpdateHq2ConfigParams {
+  defaultHarness?: HarnessId | null;
+  assistant?: Partial<AssistantConfig> | null;
+}
+
+export interface RosterPresetMember {
+  name?: string;
+  role?: string;
+  harness: HarnessId;
+  host?: string;
+  model?: string;
+  effort?: EffortLevel;
+  permissions?: PermissionMode;
+  sandbox?: SandboxMode;
+  subagents?: TriStateToggle;
+  swarmsAndWorkflows?: TriStateToggle;
+}
+
+export interface RosterPreset {
+  name: string;
+  description?: string;
+  template: string;
+  members: RosterPresetMember[];
+}
+
+export interface BoardActor {
+  handle?: string;
+  name?: string;
+  profile?: string;
+  email?: string;
+}
+
+export interface BoardMessage {
+  id: string;
+  channel: string;
+  threadId?: string;
+  parentId?: string;
+  text: string;
+  createdAt: string;
+  by?: BoardActor;
+  labels?: Record<string, string>;
+  replyCount?: number;
+}
+
+export interface BoardThreadSummary {
+  id: string;
+  channel: string;
+  title: string;
+  preview: string;
+  authorLabel: string;
+  isHuman: boolean;
+  labels: Record<string, string>;
+  replyCount: number;
+  updatedAt: string;
+  createdAt: string;
+  unread?: boolean;
+}
+
+export interface BoardThread {
+  root: BoardMessage;
+  replies: BoardMessage[];
+}
+
+export interface Hq2DaemonState {
+  version: 1;
+  sessions: AgentSession[];
+  teams: Team[];
+  hosts: HostConfig[];
+  boardCursor?: string;
+  boardSeenMessageIds?: string[];
+}
+
+export interface DaemonSnapshot {
+  daemonPid: number;
+  hostAlias: string;
+  sessions: AgentSession[];
+  teams: Team[];
+  hosts: HostRuntimeState[];
+  harnesses: HarnessProbeResult[];
+  defaultHarness?: HarnessId;
+  assistant?: AssistantStateSnapshot;
+  boardConfigured: boolean;
+  boardStatus?: string;
+  boardAuth?: BoardAuthStatus;
+  pluginViews: PluginViewRegistration[];
+  plugins: InstalledPluginStatus[];
+}
+
+export interface PluginViewRegistration {
+  pluginId: string;
+  viewId: string;
+  title: string;
+  shortcut?: string;
+  clientBundlePath?: string;
+}
+
+export interface InstalledPluginStatus {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  host: "daemon" | "client";
+  enabled: boolean;
+  linked: boolean;
+  source: string;
+  commitSha?: string;
+  permissions: string[];
+  state: "active" | "disabled" | "error";
+  error?: string;
+  contributes?: {
+    harnesses: string[];
+    views: string[];
+    cli: string[];
+    templates: number;
+    systemTemplates?: number;
+  };
+}
+
+export type HookEventKind =
+  | "SessionStart"
+  | "UserPromptSubmit"
+  | "PreInvocation"
+  | "PreToolUse"
+  | "PermissionRequest"
+  | "PermissionDenied"
+  | "Notification"
+  | "PostToolUse"
+  | "Stop"
+  | "SessionEnd";
+
+export interface HookEventPayload {
+  hq2SessionId: string;
+  harness: HarnessId;
+  event: HookEventKind;
+  harnessSessionId?: string;
+  notificationType?: string;
+  toolName?: string;
+  toolInputSummary?: string;
+  toolInputPath?: string;
+  toolCommand?: string;
+  message?: string;
+  timestamp?: string;
+}
+
+export interface HookEventResponse {
+  ok: boolean;
+  decision?: "allow" | "deny";
+  reason?: string;
+}
+
+export interface CreateSessionParams {
+  name?: string;
+  kind?: "agent" | "assistant";
+  role?: string;
+  harness: HarnessId;
+  host?: string;
+  cwd: string;
+  repoRoot?: string;
+  repoOriginUrl?: string;
+  baseRef?: string;
+  prompt?: string;
+  persistentRules?: string;
+  settings?: HarnessSettings;
+  teamId?: string;
+  boardProfile?: string;
+}
+
+export interface CreateTeamSlotInput {
+  name?: string;
+  role?: string;
+  harness: HarnessId;
+  host?: string;
+  settings?: HarnessSettings;
+  importSession?: {
+    sessionId: string;
+    fork?: boolean;
+    stopBackground?: boolean;
+  };
+}
+
+export interface CreateTeamParams {
+  name: string;
+  templateName?: string;
+  task?: string;
+  /** Optional one-off shared context for all members of this team. */
+  context?: string;
+  /** Optional team ID or name to copy shared context from. */
+  copyContextFromTeam?: string;
+  cwd: string;
+  baseRef?: string;
+  slots: CreateTeamSlotInput[];
+}
+
+export interface UpdateTeamContextParams {
+  target: string;
+  context?: string;
+}
+
+export interface UpdateTeamTemplateParams {
+  target: string;
+  /** Cooperation model template name, or null/empty/"none" to clear. */
+  templateName?: string | null;
+}
+
+export interface ImportSessionParams {
+  harness: HarnessId;
+  host?: string;
+  sessionId: string;
+  cwd: string;
+  name?: string;
+  title?: string;
+  fork?: boolean;
+  stopBackground?: boolean;
+  intoTeamId?: string;
+  roleName?: string;
+  settings?: HarnessSettings;
+}
+
+export interface TeamAddMemberParams {
+  teamId: string;
+  name?: string;
+  role?: string;
+  harness: HarnessId;
+  host?: string;
+  settings?: HarnessSettings;
+  importSession?: {
+    sessionId: string;
+    cwd?: string;
+    fork?: boolean;
+    stopBackground?: boolean;
+  };
+}
+
+export interface MoveSessionParams {
+  target: string;
+  /** Target team ID or name; null/undefined moves the agent to Standalone. */
+  intoTeamId?: string | null;
+  /** Whether to restart the harness via --resume so launch flags & rules update cleanly. */
+  restart?: boolean;
+}
+
+export interface AgentSendParams {
+  senderSessionId?: string;
+  target: string;
+  message: string;
+  mirrorToBoard?: boolean;
+}
+
+export interface AgentSendResult {
+  delivered: boolean;
+  queued: boolean;
+  recipientId: string;
+  recipientLabel: string;
+  recipientProfile?: string;
+  boardThreadId?: string;
+  chatterBlocked?: boolean;
+}
+
+export interface AgentBroadcastParams {
+  senderSessionId?: string;
+  teamId?: string;
+  channel?: string;
+  message: string;
+}
+
+export interface AgentBroadcastResult {
+  channel: string;
+  deliveredIds: string[];
+  queuedIds: string[];
+  boardThreadId?: string;
+  chatterBlocked?: boolean;
+}
+
+export interface AgentDecisionParams {
+  senderSessionId?: string;
+  question: string;
+  context?: string;
+  teamName?: string;
+}
+
+export interface AgentDecisionResult {
+  channel: string;
+  threadId?: string;
+  posted: boolean;
+}
+
+export type ToolCategory =
+  | "read"
+  | "edit"
+  | "write"
+  | "bash"
+  | "search"
+  | "agent"
+  | "web"
+  | "mcp"
+  | "other";
+
+export interface ToolDiffLine {
+  kind: "ctx" | "add" | "del";
+  text: string;
+}
+
+export interface ToolDiffPreview {
+  added: number;
+  removed: number;
+  lines: ToolDiffLine[];
+}
+
+export type ConversationItem =
+  | {
+      id: string;
+      kind: "user";
+      text: string;
+      timestamp?: string;
+      queued?: boolean;
+    }
+  | {
+      id: string;
+      kind: "thinking";
+      text: string;
+      active?: boolean;
+      durationMs?: number;
+      timestamp?: string;
+    }
+  | {
+      id: string;
+      kind: "tool";
+      callId?: string;
+      name: string;
+      category: ToolCategory;
+      target?: string;
+      status: "running" | "ok" | "error" | "waiting_permission";
+      outputLines: string[];
+      totalOutputLines: number;
+      diff?: ToolDiffPreview;
+      exitCode?: number;
+      durationMs?: number;
+      timestamp?: string;
+    }
+  | {
+      id: string;
+      kind: "assistant";
+      text: string;
+      streaming?: boolean;
+      timestamp?: string;
+    }
+  | {
+      id: string;
+      kind: "permission";
+      toolName: string;
+      summary?: string;
+      status: "pending" | "approved" | "denied";
+      timestamp?: string;
+    }
+  | {
+      id: string;
+      kind: "turn_meta";
+      durationMs?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+      model?: string;
+      timestamp?: string;
+    }
+  | {
+      id: string;
+      kind: "error" | "notice";
+      text: string;
+      timestamp?: string;
+    };
+
+export interface SessionTranscriptSnapshot {
+  sessionId: string;
+  items: ConversationItem[];
+  activeAction?: string;
+  turnStartedAt?: string;
+  queuedMessages: string[];
+  model?: string;
+}
+
+export type DaemonEvent =
+  | { type: "snapshot"; snapshot: DaemonSnapshot }
+  | { type: "session.updated"; session: AgentSession }
+  | { type: "session.removed"; sessionId: string }
+  | { type: "team.updated"; team: Team }
+  | { type: "team.removed"; teamId: string }
+  | { type: "host.updated"; host: HostRuntimeState }
+  | { type: "board.activity"; channel: string; threadId: string }
+  | { type: "notice"; level: "info" | "warn" | "error"; text: string };

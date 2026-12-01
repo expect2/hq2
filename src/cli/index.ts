@@ -1,0 +1,2188 @@
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createElement } from "react";
+import { installBootPersistence } from "../daemon/boot.js";
+import { Hq2Client } from "../daemon/client.js";
+import { loadRosterPresets } from "../daemon/config.js";
+import { runDaemonCli } from "../daemon/entry.js";
+import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
+import {
+  installPlugin,
+  loadPluginLockfile,
+  readPluginManifest,
+  removePlugin,
+  scaffoldPluginStarter,
+  setPluginEnabled,
+  updatePlugin,
+} from "../daemon/plugins/installer.js";
+import { buildSshAttachArgs } from "../daemon/ssh-host.js";
+import { ensureHq2AgentSkills } from "../daemon/skill-install.js";
+import { TmuxController } from "../daemon/tmux.js";
+import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
+import { getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
+import { getHq2Paths } from "../shared/paths.js";
+import type {
+  AgentBroadcastParams,
+  AgentBroadcastResult,
+  AgentDecisionParams,
+  AgentDecisionResult,
+  AgentSendParams,
+  AgentSendResult,
+  AgentSession,
+  AssistantCodeEditPolicy,
+  AssistantStateSnapshot,
+  BoardAuthStatus,
+  BoardMessage,
+  BoardThread,
+  BoardThreadSummary,
+  ConfigureBoardParams,
+  CreateSessionParams,
+  CreateTeamParams,
+  DaemonSnapshot,
+  EffortLevel,
+  ExternalSessionCandidate,
+  HarnessId,
+  HookEventPayload,
+  HookEventResponse,
+  HostConfig,
+  Ide2RepoCandidate,
+  ImportSessionParams,
+  MoveSessionParams,
+  PermissionMode,
+  ResolveIde2TargetsParams,
+  SandboxMode,
+  Team,
+  TeamAddMemberParams,
+  UpdateHq2ConfigParams,
+  UpdateTeamContextParams,
+  UpdateTeamTemplateParams,
+} from "../shared/protocol.js";
+import {
+  isSystemPromptMarkdown,
+  loadAllTemplates,
+  loadAllTemplatesAndPrompts,
+  prepareTemplateForEdit,
+  resetTemplateOverride,
+  type AllTemplatesResult,
+  type PluginTemplateEntry,
+  type TeamTemplate,
+} from "../shared/templates.js";
+import { Hq2App, type Hq2TuiBackend } from "../tui/App.js";
+import { mount } from "../tui/session.js";
+
+export async function runCli(argv: string[]): Promise<void> {
+  const [cmd, ...rest] = argv;
+
+  if (!cmd) {
+    assertNotBlockedInAgentSession("tui");
+    await launchTui();
+    return;
+  }
+
+  if (cmd === "-h" || cmd === "--help" || cmd === "help") {
+    printHelp();
+    return;
+  }
+
+  if (cmd === "-v" || cmd === "--version") {
+    console.log("hq2 0.1.0");
+    return;
+  }
+
+  if (cmd === "install-skill") {
+    const flags = parseFlags(rest);
+    if (flags.has("help") || rest.includes("-h")) {
+      console.log(
+        [
+          "hq2 install-skill — install the built-in hq2 multi-agent coordination skill",
+          "",
+          "Usage:",
+          "  hq2 install-skill                 Install to ~/.agents/skills/hq2/SKILL.md (+ symlink ~/.claude/skills/hq2)",
+          "  hq2 install-skill --claude        Install directly to ~/.claude/skills/hq2/SKILL.md",
+          "  hq2 install-skill --dir <path>    Install to a custom skill directory",
+        ].join("\n"),
+      );
+      return;
+    }
+    const res = ensureHq2AgentSkills({
+      targetDir: flags.get("dir"),
+      claudeDirect: flags.has("claude"),
+    });
+    console.log(`Installed hq2 agent skill to ${res.primarySkillPath}`);
+    for (const linked of res.linkedPaths) {
+      console.log(`Linked skill at ${linked}`);
+    }
+    for (const plugSkill of res.pluginSkillPaths) {
+      console.log(`Installed plugin skill at ${plugSkill}`);
+    }
+    return;
+  }
+
+  if (cmd === "daemon") {
+    await runDaemonCli(rest);
+    return;
+  }
+
+  if (cmd === "internal") {
+    await handleInternal(rest);
+    return;
+  }
+
+  if (cmd === "template") {
+    await handleTemplate(rest);
+    return;
+  }
+
+  if (cmd === "plugin") {
+    await handlePlugin(rest);
+    return;
+  }
+
+  if (cmd === "logs") {
+    const flags = parseFlags(rest);
+    const maxLines = Number.parseInt(flags.get("lines") ?? "80", 10) || 80;
+    const grepPat = flags.get("grep")?.trim().toLowerCase();
+    const streamTarget = flags.get("stream")?.trim();
+
+    let targetPath = flags.has("tui") ? getTuiLogPath() : getDaemonLogPath();
+    if (streamTarget) {
+      const paths = getHq2Paths();
+      const streamsDir = join(paths.home, "streams");
+      let resolvedId = streamTarget;
+      if (!existsSync(join(streamsDir, `${resolvedId}.items.jsonl`))) {
+        try {
+          const stateRaw = existsSync(paths.statePath)
+            ? (JSON.parse(readFileSync(paths.statePath, "utf8")) as { sessions?: AgentSession[] })
+            : null;
+          const found = stateRaw?.sessions?.find(
+            (s) =>
+              s.id === streamTarget ||
+              s.name === streamTarget ||
+              s.boardProfile === streamTarget ||
+              s.title === streamTarget,
+          );
+          if (found) resolvedId = found.id;
+        } catch {
+          // fall back to literal streamTarget
+        }
+      }
+      targetPath = join(streamsDir, `${resolvedId}.items.jsonl`);
+    }
+
+    let lines = readRecentLogLines(targetPath, grepPat ? Math.max(maxLines * 20, 2000) : maxLines);
+    if (grepPat) {
+      lines = lines.filter((l) => l.toLowerCase().includes(grepPat)).slice(-maxLines);
+    }
+    console.log(
+      `=== ${targetPath} (${lines.length} lines${grepPat ? ` matching "${grepPat}"` : ""}) ===`,
+    );
+    if (lines.length === 0) {
+      console.log("(no matching log entries)");
+    } else {
+      console.log(lines.join("\n"));
+    }
+    return;
+  }
+
+  const client = new Hq2Client();
+  try {
+    switch (cmd) {
+      case "diag": {
+        const flags = parseFlags(rest);
+        const diag = await client.call<Record<string, unknown>>("daemon.diag");
+        if (flags.has("json")) {
+          console.log(JSON.stringify(diag, null, 2));
+        } else {
+          printDiagnosticsSummary(diag);
+        }
+        break;
+      }
+
+      case "assistant": {
+        await handleAssistant(client, rest);
+        break;
+      }
+
+      case "bug-report": {
+        await handleAssistant(client, ["bug-report", ...rest]);
+        break;
+      }
+
+      case "ls":
+      case "list": {
+        const snap = await client.snapshot();
+        if (rest.includes("--json")) {
+          console.log(JSON.stringify(snap, null, 2));
+        } else {
+          printSnapshotTable(snap);
+        }
+        break;
+      }
+
+      case "whoami": {
+        const flags = parseFlags(rest);
+        const snap = await client.snapshot();
+        const callerId = resolveCallerSessionId(snap);
+        const self = callerId ? snap.sessions.find((s) => s.id === callerId) : undefined;
+        if (!self) {
+          console.log(
+            "Not running inside an hq2-managed agent session (no matching $HQ2_SESSION_ID). Run `hq2 peers` to inspect the org chart.",
+          );
+          break;
+        }
+        const team = self.teamId ? snap.teams.find((t) => t.id === self.teamId) : undefined;
+        const info = {
+          id: self.id,
+          name: self.name,
+          title: self.title ?? null,
+          handle: team ? `${team.name}/${self.name}` : (self.title || self.name),
+          boardProfile: self.boardProfile ? `@${self.boardProfile}` : null,
+          team: team?.name ?? null,
+          boardChannel: team ? `#${team.boardChannel}` : null,
+          harness: self.harness,
+          host: self.host,
+          runtimeMode: self.runtimeMode ?? "interactive",
+          status: self.status,
+          branch: self.branch ?? null,
+          cwd: self.cwd,
+        };
+        if (flags.has("json")) {
+          console.log(JSON.stringify(info, null, 2));
+        } else {
+          console.log(`HANDLE:   ${info.handle}`);
+          console.log(`PROFILE:  ${info.boardProfile ?? "-"}`);
+          console.log(`ID:       ${info.id}`);
+          console.log(`TEAM:     ${info.team ? `${info.team} (${info.boardChannel})` : "standalone"}`);
+          console.log(`HARNESS:  ${info.harness} (${info.runtimeMode})`);
+          console.log(`HOST:     ${info.host}`);
+          console.log(`BRANCH:   ${info.branch ?? "-"}`);
+          console.log(`CWD:      ${info.cwd}`);
+          console.log(`STATUS:   ${info.status}`);
+        }
+        break;
+      }
+
+      case "peers":
+      case "org": {
+        const flags = parseFlags(rest);
+        const snap = await client.snapshot();
+        const callerId = resolveCallerSessionId(snap);
+        printOrgChart(snap, callerId, flags.has("json"));
+        break;
+      }
+
+      case "send": {
+        const flags = parseFlags(rest);
+        const target = flags.positionals[0];
+        const message = flags.positionals.slice(1).join(" ").trim();
+        if (!target || !message) {
+          throw new Error('Usage: hq2 send <target> "<message>" [--no-board]');
+        }
+        const snap = await client.snapshot();
+        const senderSessionId = resolveCallerSessionId(snap);
+        const res = await client.call<AgentSendResult>("agent.send", {
+          senderSessionId,
+          target,
+          message,
+          mirrorToBoard: !flags.has("no-board"),
+        } satisfies AgentSendParams);
+        if (res.chatterBlocked) {
+          console.log(
+            `Blocked by hq2 anti-loop chatter circuit breaker for ${res.recipientLabel}. Wait before sending more messages.`,
+          );
+          process.exitCode = 2;
+          break;
+        }
+        const profileTag = res.recipientProfile ? ` (@${res.recipientProfile})` : "";
+        const deliveryState = res.queued ? "queued (recipient busy)" : "delivered";
+        const boardTag = res.boardThreadId ? ` · board:${res.boardThreadId}` : "";
+        console.log(`Sent to ${res.recipientLabel}${profileTag} [${deliveryState}${boardTag}]`);
+        break;
+      }
+
+      case "broadcast": {
+        const flags = parseFlags(rest);
+        const message = flags.positionals.join(" ").trim();
+        if (!message) {
+          throw new Error('Usage: hq2 broadcast "<message>" [--team <team>] [--channel <ch>]');
+        }
+        const snap = await client.snapshot();
+        const senderSessionId = resolveCallerSessionId(snap);
+        const res = await client.call<AgentBroadcastResult>("agent.broadcast", {
+          senderSessionId,
+          teamId: flags.get("team"),
+          channel: flags.get("channel"),
+          message,
+        } satisfies AgentBroadcastParams);
+        if (res.chatterBlocked) {
+          console.log(`Blocked by hq2 anti-loop chatter circuit breaker on #${res.channel}.`);
+          process.exitCode = 2;
+          break;
+        }
+        console.log(
+          `Broadcast to #${res.channel}: ${res.deliveredIds.length} delivered, ${res.queuedIds.length} queued${res.boardThreadId ? ` (board:${res.boardThreadId})` : ""}.`,
+        );
+        break;
+      }
+
+      case "peek": {
+        const flags = parseFlags(rest);
+        const target = flags.positionals[0];
+        if (!target) {
+          throw new Error("Usage: hq2 peek <target> [--lines 40]");
+        }
+        const lines = Number.parseInt(flags.get("lines") ?? "40", 10) || 40;
+        const snap = await client.snapshot();
+        const callerId = resolveCallerSessionId(snap);
+        const caller = callerId ? snap.sessions.find((s) => s.id === callerId) : undefined;
+        const resolved = findPeerInSnapshot(snap, target, caller);
+        if (!resolved) {
+          throw new Error(`Peer "${target}" not found. Run \`hq2 peers\` to see active sessions.`);
+        }
+        const raw = await client.call<string>("session.capture", {
+          target: resolved.id,
+          lines,
+        });
+        const stripped = stripAnsiCodes(raw).trimEnd();
+        const team = resolved.teamId ? snap.teams.find((t) => t.id === resolved.teamId) : undefined;
+        const headerLabel = team
+          ? `${team.name}/${resolved.name}`
+          : (resolved.title || resolved.name);
+        console.log(
+          `=== ${headerLabel} (${resolved.harness} · ${resolved.status}) ===`,
+        );
+        console.log(stripped || "(no output yet)");
+        break;
+      }
+
+      case "decision": {
+        const flags = parseFlags(rest);
+        const question = flags.positionals.join(" ").trim();
+        if (!question) {
+          throw new Error('Usage: hq2 decision "<question>" [--context "..."] [--team <team>]');
+        }
+        const snap = await client.snapshot();
+        const senderSessionId = resolveCallerSessionId(snap);
+        const res = await client.call<AgentDecisionResult>("agent.decision", {
+          senderSessionId,
+          question,
+          context: flags.get("context"),
+          teamName: flags.get("team"),
+        } satisfies AgentDecisionParams);
+        console.log(
+          `Posted open decision to #${res.channel}${res.threadId ? ` (thread ${res.threadId})` : ""}.`,
+        );
+        break;
+      }
+
+      case "new": {
+        assertNotBlockedInAgentSession("new");
+        const flags = parseFlags(rest);
+        const prompt = flags.positionals.join(" ").trim() || undefined;
+        const session = await client.call<AgentSession>("session.create", {
+          name: flags.get("name"),
+          harness: (flags.get("harness") ?? "claude") as HarnessId,
+          host: flags.get("host") ?? "local",
+          cwd: resolve(flags.get("cwd") ?? process.cwd()),
+          prompt,
+          settings: {
+            model: flags.get("model"),
+            effort: flags.get("effort") as EffortLevel | undefined,
+            permissions: flags.get("permissions") as PermissionMode | undefined,
+            sandbox: flags.get("sandbox") as SandboxMode | undefined,
+          },
+        } satisfies CreateSessionParams);
+        console.log(
+          `Started ${session.name} (${session.harness} on ${session.host}) — attach with: hq2 attach ${session.name}`,
+        );
+        break;
+      }
+
+      case "import": {
+        assertNotBlockedInAgentSession("import");
+        const flags = parseFlags(rest);
+        const sessionId = flags.positionals[0];
+        if (!sessionId) {
+          const candidates = await client.call<ExternalSessionCandidate[]>("import.discover", {
+            host: flags.get("host"),
+            harness: flags.get("harness"),
+          });
+          if (flags.has("json")) {
+            console.log(JSON.stringify(candidates, null, 2));
+          } else if (candidates.length === 0) {
+            console.log("No unmanaged external sessions found.");
+          } else {
+            for (const c of candidates) {
+              const live = c.isLiveElsewhere ? " [live→fork]" : "";
+              console.log(
+                `${c.harness.padEnd(7)} ${c.host.padEnd(8)} ${c.sessionId}  ${c.cwd}  ${c.title ?? ""}${live}`,
+              );
+            }
+          }
+          break;
+        }
+        const harness = (flags.get("harness") ?? "claude") as HarnessId;
+        const imported = await client.call<AgentSession>("import.session", {
+          harness,
+          host: flags.get("host") ?? "local",
+          sessionId,
+          cwd: resolve(flags.get("cwd") ?? process.cwd()),
+          name: flags.get("name"),
+          roleName: flags.get("role"),
+          intoTeamId: flags.get("into-team"),
+          fork: flags.has("fork"),
+          stopBackground: flags.has("stop-bg"),
+        } satisfies ImportSessionParams);
+        console.log(`Imported ${imported.name} (${imported.harness} · ${imported.id})`);
+        break;
+      }
+
+      case "team": {
+        assertNotBlockedInAgentSession("team");
+        await handleTeam(client, rest);
+        break;
+      }
+
+      case "attach": {
+        assertNotBlockedInAgentSession("attach");
+        const flags = parseFlags(rest);
+        const target = flags.positionals[0];
+        if (!target) throw new Error("Usage: hq2 attach <agent-or-team/agent> [--wait | --force]");
+        let snap = await client.snapshot();
+        const session = findSessionInSnapshot(snap, target);
+        if (!session) throw new Error(`Session "${target}" not found.`);
+
+        const isBusyStream =
+          session.runtimeMode === "protocol" &&
+          (session.status === "working" || session.status === "waiting_for_input");
+        if (flags.has("wait") && isBusyStream) {
+          console.log(
+            `Waiting for "${session.title || session.name}" to finish its current turn before attaching...`,
+          );
+          await new Promise<void>((resolveWait) => {
+            const unsub = client.onEvent((evt) => {
+              const updated =
+                evt.type === "session.updated" && evt.session.id === session.id
+                  ? evt.session
+                  : evt.type === "snapshot"
+                    ? evt.snapshot.sessions.find((s) => s.id === session.id)
+                    : undefined;
+              if (
+                updated &&
+                (updated.runtimeMode !== "protocol" ||
+                  (updated.status !== "working" && updated.status !== "waiting_for_input"))
+              ) {
+                unsub();
+                resolveWait();
+              }
+            });
+          });
+          snap = await client.snapshot();
+        }
+
+        const prepared = await client.call<{
+          session: AgentSession;
+          tmuxSession: string;
+          host: string;
+        }>("session.prepareAttach", {
+          target: session.id,
+          allowInterrupt: flags.has("force"),
+        });
+        await runInteractiveAttach(snap, prepared.session);
+        break;
+      }
+
+      case "stop": {
+        assertNotBlockedInAgentSession("stop");
+        const target = rest[0];
+        if (!target) throw new Error("Usage: hq2 stop <session-or-team>");
+        const snap = await client.snapshot();
+        if (snap.teams.some((t) => t.name === target || t.id === target)) {
+          await client.call("team.stop", { target });
+          console.log(`Stopped team "${target}".`);
+        } else {
+          await client.call("session.stop", { target });
+          console.log(`Stopped session "${target}".`);
+        }
+        break;
+      }
+
+      case "start": {
+        assertNotBlockedInAgentSession("start");
+        const target = rest[0];
+        if (!target) throw new Error("Usage: hq2 start <session-or-team>");
+        const snap = await client.snapshot();
+        if (snap.teams.some((t) => t.name === target || t.id === target)) {
+          await client.call("team.start", { target });
+          console.log(`Resumed team "${target}".`);
+        } else {
+          await client.call("session.start", { target });
+          console.log(`Resumed session "${target}".`);
+        }
+        break;
+      }
+
+      case "rm": {
+        assertNotBlockedInAgentSession("rm");
+        const flags = parseFlags(rest);
+        const target = flags.positionals[0];
+        if (!target) throw new Error("Usage: hq2 rm <session-or-team>");
+        const snap = await client.snapshot();
+        if (snap.teams.some((t) => t.name === target || t.id === target)) {
+          await client.call("team.remove", { target });
+          console.log(`Removed team "${target}".`);
+        } else {
+          await client.call("session.remove", { target });
+          console.log(`Removed session "${target}".`);
+        }
+        break;
+      }
+
+      case "move":
+      case "mv": {
+        assertNotBlockedInAgentSession("move");
+        const flags = parseFlags(rest);
+        const target = flags.positionals[0];
+        const teamArg = flags.get("team") ?? flags.get("to") ?? flags.positionals[1];
+        const toStandalone = flags.has("standalone") || flags.has("solo") || teamArg === "standalone";
+        if (!target || (!toStandalone && !teamArg)) {
+          throw new Error(
+            "Usage: hq2 move <agent> (--standalone | --team <team>) [--restart | --no-restart]",
+          );
+        }
+        const restart = flags.has("restart")
+          ? true
+          : flags.has("no-restart")
+            ? false
+            : undefined;
+        const moved = await client.call<AgentSession>("session.move", {
+          target,
+          intoTeamId: toStandalone ? null : teamArg,
+          restart,
+        } satisfies MoveSessionParams);
+        console.log(
+          toStandalone
+            ? `Moved ${moved.title || moved.name} to Standalone.`
+            : `Moved ${moved.name} into team "${teamArg}".`,
+        );
+        break;
+      }
+
+      case "host": {
+        await handleHost(client, rest);
+        break;
+      }
+
+      case "board": {
+        await handleBoard(client, rest);
+        break;
+      }
+
+      case "x": {
+        const [subcommand, ...subArgs] = rest;
+        if (!subcommand) throw new Error("Usage: hq2 x <subcommand> [args...]");
+        const res = await client.call<{ exitCode: number; stdout: string; stderr: string }>(
+          "plugin.cli",
+          { subcommand, args: subArgs },
+        );
+        if (res.stdout) process.stdout.write(`${res.stdout}${res.stdout.endsWith("\n") ? "" : "\n"}`);
+        if (res.stderr) process.stderr.write(`${res.stderr}${res.stderr.endsWith("\n") ? "" : "\n"}`);
+        if (res.exitCode !== 0) process.exitCode = res.exitCode;
+        break;
+      }
+
+      case "down": {
+        assertNotBlockedInAgentSession("down");
+        await client.call("daemon.down");
+        console.log("Stopped all local sessions and shut down hq2d.");
+        break;
+      }
+
+      default:
+        throw new Error(`Unknown command "${cmd}". Run \`hq2 --help\` for usage.`);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+async function launchTui(): Promise<void> {
+  const client = new Hq2Client();
+  await client.connect();
+  const initialSnapshot = await client.snapshot();
+
+  const backend: Hq2TuiBackend = {
+    getSnapshot: () => client.snapshot(),
+    subscribe: (listener) => client.onEvent(listener),
+    capturePane: (sessionId, lines) =>
+      client.call<string>("session.capture", { target: sessionId, lines }),
+    getTranscript: (sessionId, maxItems) =>
+      client.call<import("../shared/protocol.js").SessionTranscriptSnapshot>(
+        "session.getTranscript",
+        { target: sessionId, maxItems },
+      ),
+    sendInput: async (sessionId, input, options) => {
+      await client.call("session.sendInput", { target: sessionId, input, options });
+    },
+    createSession: (params) => client.call<AgentSession>("session.create", params),
+    createTeam: (params) => client.call("team.create", params),
+    updateTeamContext: (target, context) =>
+      client.call<Team>("team.updateContext", { target, context } satisfies UpdateTeamContextParams),
+    updateTeamTemplate: (target, templateName) =>
+      client.call<Team>("team.updateTemplate", {
+        target,
+        templateName,
+      } satisfies UpdateTeamTemplateParams),
+    updateConfig: (params) => client.call<DaemonSnapshot>("config.update", params),
+    sendAssistantMessage: (text) => client.call<AgentSession>("assistant.send", { text }),
+    resetAssistant: () => client.call<AssistantStateSnapshot>("assistant.reset", {}),
+    getAssistantTranscript: (maxItems) =>
+      client.call<import("../shared/protocol.js").SessionTranscriptSnapshot>(
+        "assistant.getTranscript",
+        { maxItems },
+      ),
+    respondAssistantCodeEdit: (decision, reason) =>
+      client.call<AssistantStateSnapshot>("assistant.respondCodeEdit", { decision, reason }),
+    revokeAssistantCodeEdit: () =>
+      client.call<AssistantStateSnapshot>("assistant.revokeCodeEdit"),
+    respondAssistantBugReport: (decision) =>
+      client.call<{
+        snapshot: AssistantStateSnapshot;
+        result?: { ok: boolean; method: "gh" | "browser" | "url-only"; url: string; message: string };
+      }>("assistant.respondBugReport", { decision }),
+    attachAssistant: async (options) => {
+      const prepared = await client.call<{
+        session: AgentSession;
+        tmuxSession: string;
+        host: string;
+      }>("assistant.prepareAttach", {
+        allowInterrupt: options?.allowInterrupt ?? false,
+      });
+      const snap = await client.snapshot();
+      await runInteractiveAttach(snap, prepared.session);
+    },
+    addTeamMember: (params) => client.call<AgentSession>("team.addMember", params),
+    stopSession: async (target) => {
+      await client.call("session.stop", { target });
+    },
+    startSession: async (target) => {
+      await client.call("session.start", { target });
+    },
+    removeSession: async (target) => {
+      await client.call("session.remove", { target });
+    },
+    stopTeam: async (target) => {
+      await client.call("team.stop", { target });
+    },
+    startTeam: async (target) => {
+      await client.call("team.start", { target });
+    },
+    removeTeam: async (target) => {
+      await client.call("team.remove", { target });
+    },
+    moveSession: (params) => client.call<AgentSession>("session.move", params),
+    discoverExternalSessions: () => client.call<ExternalSessionCandidate[]>("import.discover"),
+    importSession: (params) => client.call<AgentSession>("import.session", params),
+    listTemplates: (repoRoot) => client.call<TeamTemplate[]>("templates.list", { repoRoot }),
+    listAllTemplates: (repoRoot) =>
+      client.call<AllTemplatesResult>("templates.listAll", { repoRoot }),
+    prepareTemplateForEdit: (params) =>
+      client.call<{ filePath: string; created: boolean }>("templates.prepareEdit", params),
+    resetTemplateOverride: (params) =>
+      client.call<{ deleted: boolean; filePath: string }>("templates.reset", params),
+    openInEditor: async (filePath) => {
+      openFileInEditor(filePath);
+    },
+    editTextInEditor: async (initialText, filenameHint) => {
+      return editTextInTempFile(initialText, filenameHint);
+    },
+    listBoardChannels: () => client.call<string[]>("board.listChannels"),
+    listBoardThreads: (channel) =>
+      client.call<BoardThreadSummary[]>("board.listThreads", { channel }),
+    readBoardThread: (threadId) => client.call<BoardThread | null>("board.readThread", { threadId }),
+    replyBoardThread: async (threadId, text) => {
+      return await client.call<BoardMessage | null>("board.reply", { threadId, text });
+    },
+    postBoardMessage: async (channel, text) => {
+      return await client.call<BoardMessage | null>("board.post", { channel, text });
+    },
+    checkBoardStatus: (includeTeams) =>
+      client.call<BoardAuthStatus>("board.status", { includeTeams }),
+    configureBoard: (params) => client.call<BoardAuthStatus>("board.configure", params),
+    runVercelLogin: async () => {
+      spawnSync("vercel", ["login"], { stdio: "inherit" });
+    },
+    addHost: async (host) => {
+      await client.call("host.add", { host });
+    },
+    removeHost: async (alias) => {
+      await client.call("host.remove", { alias });
+    },
+    togglePlugin: async (id, enabled) => {
+      await client.call("plugin.setEnabled", { id, enabled });
+    },
+    removePlugin: async (id) => {
+      await client.call("plugin.remove", { id });
+    },
+    installPlugin: async (spec) => {
+      await client.call("plugin.install", { spec, approvePermissions: true });
+    },
+    invokePluginRpc: (pluginId, method, params) =>
+      client.call("plugin.rpc", { pluginId, method, params }),
+    attachSession: async (session, options) => {
+      const prepared = await client.call<{
+        session: AgentSession;
+        tmuxSession: string;
+        host: string;
+      }>("session.prepareAttach", {
+        target: session.id,
+        allowInterrupt: options?.allowInterrupt ?? false,
+      });
+      const snap = await client.snapshot();
+      await runInteractiveAttach(snap, prepared.session);
+    },
+    resolveIde2Targets: (params) =>
+      client.call<Ide2RepoCandidate[]>("ide2.resolveTargets", params),
+    openInIde2: async (target) => {
+      const targetPath = target.repoRoot || target.cwd;
+      if (!targetPath) {
+        throw new Error("No workspace directory is associated with this item.");
+      }
+      if (target.host === "local") {
+        const gitInfo = await inspectGitRepo(targetPath);
+        if (!gitInfo) {
+          throw new Error(`Cannot open ${targetPath} in ide2: not inside a Git repository.`);
+        }
+      }
+      let args: string[];
+      if (target.host === "local") {
+        args = [targetPath];
+      } else {
+        const snap = await client.snapshot().catch(() => null);
+        const hostEntry = snap?.hosts.find((h) => h.alias === target.host);
+        const sshTarget = hostEntry?.target ?? target.host;
+        args = ["ssh", `${sshTarget}:${targetPath}`];
+      }
+      if (target.diff) {
+        args.push("--diff");
+      }
+      await launchIde2Binary(args);
+    },
+  };
+
+  const mounted = await mount(
+    createElement(Hq2App, { backend, cwd: process.cwd(), initialSnapshot }),
+  );
+  await mounted.waitUntilExit();
+  client.close();
+}
+
+async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (sub === "start" || sub === "create") {
+    const flags = parseFlags(rest);
+    const name = flags.positionals[0];
+    if (!name) {
+      throw new Error(
+        "Usage: hq2 team create|start <name> [--template <template>] [--agents N] [task...]",
+      );
+    }
+    const task = flags.positionals.slice(1).join(" ").trim() || undefined;
+    const copyContextFromTeam =
+      flags.get("copy-context-from")?.trim() || flags.get("from-team")?.trim() || undefined;
+    const contextFile = flags.get("context-file");
+    let context = flags.get("context")?.trim() || undefined;
+    if (contextFile) {
+      context = readFileSync(resolve(contextFile), "utf8").trim() || undefined;
+    }
+    const presetName = flags.get("preset");
+
+    const rawTemplate = flags.get("template")?.trim();
+    let templateName: string | undefined =
+      rawTemplate && rawTemplate.toLowerCase() !== "none" ? rawTemplate : undefined;
+    let slots: CreateTeamParams["slots"];
+
+    if (presetName) {
+      const preset = loadRosterPresets().find((p) => p.name === presetName);
+      if (!preset) throw new Error(`Roster preset "${presetName}" not found in ~/.hq2/presets/`);
+      templateName = templateName ?? preset.template;
+      slots = preset.members.map((m) => ({
+        name: m.name,
+        harness: m.harness,
+        host: m.host,
+        settings: {
+          model: m.model,
+          effort: m.effort,
+          permissions: m.permissions,
+          sandbox: m.sandbox,
+          subagents: m.subagents,
+          swarmsAndWorkflows: m.swarmsAndWorkflows,
+        },
+      }));
+    } else {
+      const agentsFlag = flags.get("agents");
+      const defaultCount = templateName ? 3 : 0;
+      const parsedCount =
+        agentsFlag !== undefined ? Number.parseInt(agentsFlag, 10) : defaultCount;
+      const count = Number.isFinite(parsedCount) && parsedCount >= 0 ? parsedCount : defaultCount;
+      const harness = (flags.get("harness") ?? "claude") as HarnessId;
+      const host = flags.get("host") ?? "local";
+      const roles = templateName
+        ? (loadAllTemplates({ repoRoot: process.cwd() }).find((t) => t.name === templateName)
+            ?.suggestedRoles ?? [])
+        : [];
+      slots = Array.from({ length: count }, (_, idx) => ({
+        name: roles[idx],
+        harness,
+        host,
+      }));
+    }
+
+    const res = await client.call<{ team: Team; sessions: AgentSession[] }>("team.create", {
+      name,
+      templateName,
+      task,
+      context,
+      copyContextFromTeam,
+      cwd: resolve(flags.get("cwd") ?? process.cwd()),
+      slots,
+    } satisfies CreateTeamParams);
+    const tplLabel = res.team.templateName ? ` (${res.team.templateName})` : "";
+    const agentSummary =
+      res.sessions.length > 0
+        ? `with ${res.sessions.length} agents: ${res.sessions.map((s) => s.name).join(", ")}`
+        : "(0 agents — add with `hq2 team add` or `hq2 move`)";
+    console.log(
+      `Created team "${res.team.name}"${tplLabel} (#${res.team.boardChannel}) ${agentSummary}`,
+    );
+    return;
+  }
+
+  if (sub === "add") {
+    const flags = parseFlags(rest);
+    const teamId = flags.positionals[0];
+    const name = flags.positionals[1];
+    if (!teamId) throw new Error("Usage: hq2 team add <team> [name] [--role <role>] [--harness claude] [--host mini]");
+    const importId = flags.get("import");
+    const role = flags.get("role");
+    const added = await client.call<AgentSession>("team.addMember", {
+      teamId,
+      name,
+      role,
+      harness: (flags.get("harness") ?? "claude") as HarnessId,
+      host: flags.get("host") ?? "local",
+      settings: {
+        model: flags.get("model"),
+        effort: flags.get("effort") as EffortLevel | undefined,
+      },
+      importSession: importId
+        ? { sessionId: importId, fork: flags.has("fork") }
+        : undefined,
+    } satisfies TeamAddMemberParams);
+    const roleTag = added.role ? ` [${added.role}]` : "";
+    console.log(`Added teammate "${added.name}"${roleTag} (${added.harness} on ${added.host}) to "${teamId}".`);
+    return;
+  }
+
+  if (sub === "mode" || sub === "template") {
+    const flags = parseFlags(rest);
+    const teamTarget = flags.positionals[0];
+    const nextModel = flags.positionals[1];
+    if (!teamTarget) {
+      throw new Error("Usage: hq2 team mode <team> [<model> | none]");
+    }
+    const snap = await client.snapshot();
+    const team = snap.teams.find((t) => t.id === teamTarget || t.name === teamTarget);
+    if (!team) throw new Error(`Team "${teamTarget}" not found.`);
+    if (!nextModel) {
+      console.log(
+        `Team "${team.name}" cooperation model: ${team.templateName ?? "none"}`,
+      );
+      return;
+    }
+    const updated = await client.call<Team>("team.updateTemplate", {
+      target: team.id,
+      templateName: nextModel.toLowerCase() === "none" ? null : nextModel,
+    } satisfies UpdateTeamTemplateParams);
+    console.log(
+      `Updated cooperation model for team "${updated.name}": ${updated.templateName ?? "none"}`,
+    );
+    return;
+  }
+
+  if (sub === "context") {
+    const flags = parseFlags(rest);
+    const teamTarget = flags.positionals[0];
+    if (!teamTarget) {
+      throw new Error(
+        'Usage: hq2 team context <team> ["<text>" | --file <path> | --edit | --clear]',
+      );
+    }
+    const snap = await client.snapshot();
+    const team = snap.teams.find((t) => t.id === teamTarget || t.name === teamTarget);
+    if (!team) throw new Error(`Team "${teamTarget}" not found.`);
+
+    const inlineText = flags.positionals.slice(1).join(" ").trim();
+    const fileFlag = flags.get("file");
+    if (flags.has("clear")) {
+      await client.call<Team>("team.updateContext", {
+        target: team.id,
+        context: undefined,
+      } satisfies UpdateTeamContextParams);
+      console.log(`Cleared shared context for team "${team.name}".`);
+      return;
+    }
+    if (flags.has("edit")) {
+      const edited = editTextInTempFile(team.context ?? "", `team-${team.name}-context`);
+      if (edited === null) {
+        console.log("Canceled.");
+        return;
+      }
+      const updated = await client.call<Team>("team.updateContext", {
+        target: team.id,
+        context: edited || undefined,
+      } satisfies UpdateTeamContextParams);
+      console.log(
+        updated.context
+          ? `Updated shared context for team "${team.name}".`
+          : `Cleared shared context for team "${team.name}".`,
+      );
+      return;
+    }
+    if (fileFlag || inlineText) {
+      const nextContext = fileFlag
+        ? readFileSync(resolve(fileFlag), "utf8").trim()
+        : inlineText;
+      await client.call<Team>("team.updateContext", {
+        target: team.id,
+        context: nextContext || undefined,
+      } satisfies UpdateTeamContextParams);
+      console.log(`Updated shared context for team "${team.name}".`);
+      return;
+    }
+
+    if (team.context) {
+      console.log(team.context);
+    } else {
+      console.log(
+        `Team "${team.name}" has no shared context yet. Set with: hq2 team context ${team.name} --edit`,
+      );
+    }
+    return;
+  }
+
+  throw new Error(
+    "Usage: hq2 team create|start <name> ... | hq2 team add <team> ... | hq2 team mode <team> <model|none> | hq2 team context <team> ...",
+  );
+}
+
+async function handleHost(client: Hq2Client, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (sub === "add") {
+    const flags = parseFlags(rest);
+    const [alias, target] = flags.positionals;
+    if (!alias || !target) {
+      throw new Error("Usage: hq2 host add <alias> <user@host> [--ssh-opt ...]");
+    }
+    const sshOpt = flags.get("ssh-opt");
+    const host: HostConfig = {
+      alias,
+      target,
+      sshOptions: sshOpt ? sshOpt.split(/\s+/).filter(Boolean) : undefined,
+      addedAt: new Date().toISOString(),
+    };
+    const state = await client.call("host.add", {
+      host,
+      skipBootstrap: flags.has("skip-bootstrap"),
+    });
+    console.log(`Added host "${alias}" (${target}):`, state);
+    return;
+  }
+  if (sub === "ls" || sub === "list" || !sub) {
+    const snap = await client.snapshot();
+    for (const h of snap.hosts) {
+      const avail = h.harnesses
+        .filter((p) => p.available)
+        .map((p) => p.id)
+        .join(", ");
+      console.log(
+        `${h.alias.padEnd(12)} ${h.target.padEnd(24)} ${h.status.padEnd(11)} ${h.rttMs !== undefined ? `${h.rttMs}ms` : "-"}  [${avail}]`,
+      );
+    }
+    return;
+  }
+  if (sub === "doctor") {
+    const alias = rest[0];
+    if (!alias) throw new Error("Usage: hq2 host doctor <alias>");
+    const report = await client.call("host.doctor", { alias });
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  if (sub === "rm" || sub === "remove") {
+    const alias = rest[0];
+    if (!alias) throw new Error("Usage: hq2 host rm <alias>");
+    await client.call("host.remove", { alias });
+    console.log(`Removed host "${alias}".`);
+    return;
+  }
+  throw new Error("Usage: hq2 host add | ls | doctor | rm");
+}
+
+async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === "status") {
+    const status = await client.call<BoardAuthStatus>("board.status", { includeTeams: true });
+    if (rest.includes("--json")) {
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    console.log(`State:        ${status.state}`);
+    console.log(`Vercel CLI:   ${status.vercelCliAvailable ? "installed" : "missing"}`);
+    if (status.vercelUser) console.log(`Vercel User:  ${status.vercelUser}`);
+    if (status.scope) console.log(`Team Scope:   ${status.scope}`);
+    if (status.boardName) console.log(`Board Name:   ${status.boardName}`);
+    if (status.boardUrl) console.log(`Board URL:    ${status.boardUrl}`);
+    if (status.availableTeams.length > 0) {
+      console.log(`Teams:        ${status.availableTeams.map((t) => t.slug).join(", ")}`);
+    }
+    if (status.error) console.log(`Detail:       ${status.error}`);
+    return;
+  }
+
+  if (sub === "login") {
+    const res = spawnSync("vercel", ["login"], { stdio: "inherit" });
+    if (res.status !== 0) {
+      throw new Error("vercel login did not complete.");
+    }
+    const status = await client.call<BoardAuthStatus>("board.status", { includeTeams: true });
+    console.log(
+      `Vercel auth status: ${status.state}${status.vercelUser ? ` (${status.vercelUser})` : ""}`,
+    );
+    return;
+  }
+
+  if (sub === "setup" || sub === "connect") {
+    const flags = parseFlags(rest);
+    const url = flags.get("url");
+
+    let status = await client.call<BoardAuthStatus>("board.status", { includeTeams: true });
+    if (!url && status.state === "missing_cli") {
+      throw new Error("Vercel CLI is not installed. Install with: npm i -g vercel");
+    }
+    if (!url && status.state === "unauthenticated") {
+      console.log("Not logged in to Vercel — launching `vercel login`...");
+      const loginRes = spawnSync("vercel", ["login"], { stdio: "inherit" });
+      if (loginRes.status !== 0) {
+        throw new Error("vercel login cancelled or failed.");
+      }
+      status = await client.call<BoardAuthStatus>("board.status", { includeTeams: true });
+    }
+
+    const scope = flags.get("scope") ?? status.scope ?? status.availableTeams[0]?.slug;
+    const name = flags.get("name")?.trim() || undefined;
+    const saveTarget = flags.has("repo") ? "repo" : "global";
+
+    const configured = await client.call<BoardAuthStatus>("board.configure", {
+      scope,
+      name,
+      url,
+      ensure: flags.has("ensure"),
+      saveTarget,
+      repoRoot: process.cwd(),
+    } satisfies ConfigureBoardParams);
+
+    const displayLabel = configured.boardName
+      ? `${configured.scope ? `${configured.scope}/` : ""}${configured.boardName}`
+      : configured.scope
+        ? `${configured.scope} (default)`
+        : configured.boardUrl ?? "ok";
+    console.log(
+      `Connected Vercel Board (${displayLabel}) — saved to ${saveTarget === "repo" ? ".hq2/config.json" : "~/.hq2/config.json"}.`,
+    );
+    return;
+  }
+
+  if (sub === "channels" || sub === "ls") {
+    const channels = await client.call<string[]>("board.listChannels");
+    if (rest.includes("--json")) {
+      console.log(JSON.stringify(channels, null, 2));
+      return;
+    }
+    if (channels.length === 0) {
+      console.log("No Board channels found.");
+      return;
+    }
+    for (const ch of channels) {
+      console.log(`#${ch.replace(/^#/, "")}`);
+    }
+    return;
+  }
+
+  if (sub === "post") {
+    const flags = parseFlags(rest);
+    const channel = flags.positionals[0]?.trim().replace(/^#/, "");
+    if (!channel) {
+      throw new Error(
+        'Usage: hq2 board post <channel> "<message>" [--file <path>] [--edit] [--label k=v]',
+      );
+    }
+    const fileFlag = flags.get("file");
+    let text = "";
+    if (flags.has("edit")) {
+      const edited = editTextInTempFile(
+        flags.positionals.slice(1).join(" ").trim(),
+        `board-post-${channel.replace(/[^a-zA-Z0-9_-]/g, "-")}`,
+      );
+      if (edited === null) {
+        console.log("Canceled.");
+        return;
+      }
+      text = edited.trim();
+    } else if (fileFlag) {
+      text =
+        fileFlag === "-"
+          ? (await readAllStdin()).trim()
+          : readFileSync(resolve(fileFlag), "utf8").trim();
+    } else {
+      text = flags.positionals.slice(1).join(" ").trim();
+      if (!text && !process.stdin.isTTY) {
+        text = (await readAllStdin()).trim();
+      }
+    }
+    if (!text) {
+      throw new Error("Message text is required (pass inline, --file <path>, stdin, or --edit).");
+    }
+    const labels: Record<string, string> = {};
+    const labelArg = flags.get("label");
+    if (labelArg) {
+      for (const pair of labelArg.split(",")) {
+        const eq = pair.indexOf("=");
+        if (eq > 0) {
+          labels[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+        }
+      }
+    }
+    const msg = await client.call<BoardMessage | null>("board.post", {
+      channel,
+      text,
+      labels: Object.keys(labels).length > 0 ? labels : undefined,
+    });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(msg, null, 2));
+      return;
+    }
+    console.log(
+      `Posted to #${msg?.channel ?? channel}${msg?.id ? ` (${msg.id})` : ""}.`,
+    );
+    return;
+  }
+
+  if (sub === "reply") {
+    const flags = parseFlags(rest);
+    const threadId = flags.positionals[0]?.trim();
+    if (!threadId) {
+      throw new Error('Usage: hq2 board reply <thread-id> "<message>" [--file <path>] [--edit]');
+    }
+    const fileFlag = flags.get("file");
+    let text = "";
+    if (flags.has("edit")) {
+      const edited = editTextInTempFile(
+        flags.positionals.slice(1).join(" ").trim(),
+        `board-reply-${threadId.replace(/[^a-zA-Z0-9_-]/g, "-")}`,
+      );
+      if (edited === null) {
+        console.log("Canceled.");
+        return;
+      }
+      text = edited.trim();
+    } else if (fileFlag) {
+      text =
+        fileFlag === "-"
+          ? (await readAllStdin()).trim()
+          : readFileSync(resolve(fileFlag), "utf8").trim();
+    } else {
+      text = flags.positionals.slice(1).join(" ").trim();
+      if (!text && !process.stdin.isTTY) {
+        text = (await readAllStdin()).trim();
+      }
+    }
+    if (!text) {
+      throw new Error("Reply text is required (pass inline, --file <path>, stdin, or --edit).");
+    }
+    const msg = await client.call<BoardMessage | null>("board.reply", {
+      threadId,
+      text,
+    });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(msg, null, 2));
+      return;
+    }
+    console.log(
+      `Replied to ${threadId}${msg?.channel ? ` in #${msg.channel}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
+    );
+    return;
+  }
+
+  throw new Error(
+    'Usage: hq2 board status | login | setup | channels | post <channel> "<msg>" | reply <thread-id> "<msg>"',
+  );
+}
+
+function collectInstalledPluginTemplateEntries(): {
+  pluginTemplateFiles: PluginTemplateEntry[];
+  pluginSystemTemplateFiles: PluginTemplateEntry[];
+} {
+  const lock = loadPluginLockfile();
+  const pluginTemplateFiles: PluginTemplateEntry[] = [];
+  const pluginSystemTemplateFiles: PluginTemplateEntry[] = [];
+  for (const entry of Object.values(lock.plugins).sort((a, b) => a.id.localeCompare(b.id))) {
+    if (!entry.enabled) continue;
+    try {
+      const manifest = readPluginManifest(entry.installDir);
+      const seenSys = new Set<string>();
+      for (const rel of manifest.templates ?? []) {
+        const full = resolve(entry.installDir, rel);
+        if (!existsSync(full)) continue;
+        try {
+          if (isSystemPromptMarkdown(readFileSync(full, "utf8"))) {
+            if (!seenSys.has(full)) {
+              seenSys.add(full);
+              pluginSystemTemplateFiles.push({ pluginId: manifest.id, filePath: full });
+            }
+            continue;
+          }
+        } catch {
+          // ignore
+        }
+        pluginTemplateFiles.push({ pluginId: manifest.id, filePath: full });
+      }
+      for (const rel of manifest.systemTemplates ?? []) {
+        const full = resolve(entry.installDir, rel);
+        if (!existsSync(full) || seenSys.has(full)) continue;
+        seenSys.add(full);
+        pluginSystemTemplateFiles.push({ pluginId: manifest.id, filePath: full });
+      }
+    } catch {
+      // ignore malformed plugin
+    }
+  }
+  return { pluginTemplateFiles, pluginSystemTemplateFiles };
+}
+
+function openFileInEditor(filePath: string): void {
+  const editorCmd = (process.env.VISUAL || process.env.EDITOR || "vi").trim();
+  const tokens = editorCmd.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? ["vi"];
+  const bin = tokens[0]!.replace(/^["']|["']$/g, "");
+  const args = tokens.slice(1).map((t) => t.replace(/^["']|["']$/g, ""));
+  const res = spawnSync(bin, [...args, filePath], { stdio: "inherit" });
+  if (res.error) {
+    throw new Error(`Failed to launch editor "${editorCmd}": ${res.error.message}`);
+  }
+}
+
+function editTextInTempFile(initialText: string, filenameHint: string): string | null {
+  const safeHint = filenameHint.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 48) || "context";
+  const tmpPath = join(tmpdir(), `hq2-${safeHint}-${Date.now()}.md`);
+  const guide =
+    "<!-- Shared context for all members of this team (not saved as a reusable template). Lines starting with <!-- are stripped. -->\n";
+  const initialContent = initialText.trim() ? `${initialText.trim()}\n` : `${guide}\n`;
+  writeFileSync(tmpPath, initialContent, "utf8");
+  try {
+    openFileInEditor(tmpPath);
+    if (!existsSync(tmpPath)) return null;
+    const raw = readFileSync(tmpPath, "utf8");
+    const cleaned = raw
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("<!--"))
+      .join("\n")
+      .trim();
+    return cleaned;
+  } finally {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function handleTemplate(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const flags = parseFlags(rest);
+  const name = flags.positionals[0];
+  const repoRoot = findWorkspaceRoot(process.cwd()) ?? undefined;
+  const { pluginTemplateFiles, pluginSystemTemplateFiles } = collectInstalledPluginTemplateEntries();
+
+  if (!sub || sub === "ls" || sub === "list") {
+    const all = loadAllTemplatesAndPrompts({
+      repoRoot,
+      pluginTemplateFiles,
+      pluginSystemTemplateFiles,
+    });
+    console.log("TEAM TEMPLATES");
+    for (const t of all.team) {
+      const src = t.source === "plugin" && t.pluginId ? `plugin:${t.pluginId}` : t.source;
+      console.log(
+        `  ${t.name.padEnd(23)} ${src.padEnd(16)} task:${t.taskRequirement.padEnd(9)} ${t.description}`,
+      );
+    }
+    console.log("\nSYSTEM PROMPTS");
+    for (const s of all.system) {
+      const src = s.source === "plugin" && s.pluginId ? `plugin:${s.pluginId}` : s.source;
+      console.log(`  ${s.name.padEnd(23)} ${src.padEnd(16)} ${s.description}`);
+    }
+    return;
+  }
+
+  if (sub === "init") {
+    if (!name) throw new Error("Usage: hq2 template init <name> [--system] [--user]");
+    const kind = flags.has("system") ? "system" : "team";
+    const scope = flags.has("user") || !repoRoot ? "user" : "repo";
+    const prepared = prepareTemplateForEdit({
+      kind,
+      name,
+      scope,
+      repoRoot,
+      pluginTemplateFiles,
+      pluginSystemTemplateFiles,
+    });
+    console.log(`${prepared.created ? "Created" : "Exists"} ${kind} template: ${prepared.filePath}`);
+    if (flags.has("edit")) {
+      openFileInEditor(prepared.filePath);
+    }
+    return;
+  }
+
+  if (sub === "edit") {
+    if (!name) throw new Error("Usage: hq2 template edit <name> [--system] [--repo]");
+    const all = loadAllTemplatesAndPrompts({
+      repoRoot,
+      pluginTemplateFiles,
+      pluginSystemTemplateFiles,
+    });
+    const lower = name.trim().toLowerCase();
+    const kind: "team" | "system" = flags.has("system")
+      ? "system"
+      : all.system.some((s) => s.name === lower) && !all.team.some((t) => t.name === lower)
+        ? "system"
+        : "team";
+    const scope = flags.has("repo") ? "repo" : "user";
+    const prepared = prepareTemplateForEdit({
+      kind,
+      name: lower,
+      scope,
+      repoRoot,
+      pluginTemplateFiles,
+      pluginSystemTemplateFiles,
+    });
+    openFileInEditor(prepared.filePath);
+    console.log(`Edited ${scope} ${kind} template: ${prepared.filePath}`);
+    return;
+  }
+
+  if (sub === "reset") {
+    if (!name) throw new Error("Usage: hq2 template reset <name> [--system] [--repo]");
+    const all = loadAllTemplatesAndPrompts({
+      repoRoot,
+      pluginTemplateFiles,
+      pluginSystemTemplateFiles,
+    });
+    const lower = name.trim().toLowerCase();
+    const kind: "team" | "system" = flags.has("system")
+      ? "system"
+      : all.system.some((s) => s.name === lower) && !all.team.some((t) => t.name === lower)
+        ? "system"
+        : "team";
+    const scope = flags.has("repo") ? "repo" : "user";
+    const res = resetTemplateOverride({ kind, name: lower, scope, repoRoot });
+    console.log(
+      res.deleted
+        ? `Reset ${scope} override: deleted ${res.filePath}`
+        : `No ${scope} override existed at ${res.filePath}`,
+    );
+    return;
+  }
+
+  throw new Error("Usage: hq2 template ls | edit <name> [--system] [--repo] | init <name> [--system] [--user] | reset <name> [--system] [--repo]");
+}
+
+async function handlePlugin(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === "list" || sub === "ls") {
+    const lock = loadPluginLockfile();
+    const entries = Object.values(lock.plugins);
+    if (entries.length === 0) {
+      console.log("No plugins installed.");
+      return;
+    }
+    for (const e of entries) {
+      const rev = e.commitSha ? e.commitSha.slice(0, 7) : e.linked ? "linked" : "local";
+      console.log(
+        `${e.id.padEnd(20)} ${(e.enabled ? "enabled" : "disabled").padEnd(9)} ${rev.padEnd(9)} ${e.source}`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "init") {
+    const flags = parseFlags(rest);
+    const dir = flags.positionals[0] ?? "./my-hq2-plugin";
+    const id = flags.get("id") ?? resolve(dir).split("/").pop() ?? "my-plugin";
+    const created = scaffoldPluginStarter(dir, id);
+    console.log(`Scaffolded plugin "${id}" at ${created}`);
+    console.log(`Link for live hot-reload: hq2 plugin install ${dir} --link`);
+    return;
+  }
+
+  if (sub === "install") {
+    assertNotBlockedInAgentSession("plugin install");
+    const flags = parseFlags(rest);
+    const spec = flags.positionals[0];
+    if (!spec) throw new Error("Usage: hq2 plugin install <owner/repo|./path> [--link] [--yes]");
+    const res = await installPlugin(spec, {
+      link: flags.has("link"),
+      approvePermissions: flags.has("yes") || flags.has("y"),
+    });
+    // Notify running daemon if present
+    await notifyDaemonPluginReload();
+    console.log(
+      `Installed plugin "${res.manifest.id}" v${res.manifest.version}${res.entry.commitSha ? ` @ ${res.entry.commitSha.slice(0, 12)}` : res.entry.linked ? " (linked)" : ""}`,
+    );
+    return;
+  }
+
+  if (sub === "update") {
+    assertNotBlockedInAgentSession("plugin update");
+    const flags = parseFlags(rest);
+    const results = await updatePlugin(flags.positionals[0], {
+      approvePermissions: flags.has("yes") || flags.has("y"),
+    });
+    await notifyDaemonPluginReload();
+    for (const r of results) {
+      console.log(`Updated "${r.manifest.id}" v${r.manifest.version}`);
+    }
+    return;
+  }
+
+  if (sub === "disable" || sub === "enable") {
+    assertNotBlockedInAgentSession(`plugin ${sub}`);
+    const id = rest[0];
+    if (!id) throw new Error(`Usage: hq2 plugin ${sub} <id>`);
+    setPluginEnabled(id, sub === "enable");
+    await notifyDaemonPluginReload();
+    console.log(`${sub === "enable" ? "Enabled" : "Disabled"} plugin "${id}".`);
+    return;
+  }
+
+  if (sub === "remove" || sub === "rm") {
+    assertNotBlockedInAgentSession("plugin remove");
+    const id = rest[0];
+    if (!id) throw new Error("Usage: hq2 plugin remove <id>");
+    removePlugin(id);
+    await notifyDaemonPluginReload();
+    console.log(`Removed plugin "${id}".`);
+    return;
+  }
+
+  throw new Error("Usage: hq2 plugin install | init | list | update | disable | enable | remove");
+}
+
+async function notifyDaemonPluginReload(): Promise<void> {
+  try {
+    ensureHq2AgentSkills();
+  } catch {
+    // ignore
+  }
+  const client = new Hq2Client({ autoStart: false });
+  try {
+    await client.connect();
+    await client.call("plugin.list");
+  } catch {
+    // Daemon not running yet
+  } finally {
+    client.close();
+  }
+}
+
+async function handleInternal(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (sub === "hook-event") {
+    const flags = parseFlags(rest);
+    const harness = flags.get("harness") ?? "claude";
+    const hq2SessionId = flags.get("session-id") ?? process.env.HQ2_SESSION_ID;
+    const emitAgyAck = () => {
+      if (harness === "agy") process.stdout.write("{}\n");
+    };
+    if (!hq2SessionId) {
+      emitAgyAck();
+      return;
+    }
+    const event = (flags.get("event") ?? "PreToolUse") as HookEventPayload["event"];
+    const stdinText = await readAllStdin();
+    const payload = parseRawHookStdin({ hq2SessionId, harness, event, stdinText });
+
+    const client = new Hq2Client({ autoStart: false });
+    let emittedCustomOutput = false;
+    try {
+      const res = await client.call<HookEventResponse>("hook.event", payload, 3_000);
+      if (res?.decision === "deny") {
+        const denyReason = res.reason ?? "Blocked by hq2 policy.";
+        if (harness === "agy") {
+          process.stdout.write(`${JSON.stringify({ decision: "deny", reason: denyReason })}\n`);
+        } else {
+          process.stdout.write(
+            `${JSON.stringify({
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                permissionDecisionReason: denyReason,
+              },
+            })}\n`,
+          );
+        }
+        emittedCustomOutput = true;
+      }
+    } catch {
+      // Never block or fail a harness hook if daemon is momentarily unavailable
+    } finally {
+      client.close();
+      if (!emittedCustomOutput) emitAgyAck();
+    }
+    return;
+  }
+
+  if (sub === "next-waiting") {
+    const client = new Hq2Client({ autoStart: false });
+    try {
+      await client.call("session.nextWaiting", undefined, 3_000);
+    } catch {
+      // ignore
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
+  if (sub === "install-boot") {
+    const binDir = process.env.HQ2_BIN_DIR?.trim() || join(homedir(), ".local", "bin");
+    const installedBin = join(binDir, "hq2");
+    const hq2Bin = existsSync(installedBin) ? installedBin : resolve(process.argv[1] ?? installedBin);
+    const res = await installBootPersistence({ hq2Bin });
+    console.log(res.message);
+    return;
+  }
+
+  throw new Error(`Unknown internal command "${sub ?? ""}"`);
+}
+
+async function runInteractiveAttach(snap: DaemonSnapshot, session: AgentSession): Promise<void> {
+  if (session.host === "local" || session.host === snap.hostAlias) {
+    const tmux = new TmuxController();
+    spawnSync(tmux.tmuxBin, tmux.buildAttachArgs(session.tmuxSession), {
+      stdio: "inherit",
+    });
+    return;
+  }
+
+  const hostEntry = snap.hosts.find((h) => h.alias === session.host);
+  const target = hostEntry?.target ?? session.host;
+  const sshArgs = buildSshAttachArgs(
+    { alias: session.host, target, addedAt: "" },
+    session.id,
+  );
+  spawnSync("ssh", sshArgs, { stdio: "inherit" });
+}
+
+function findSessionInSnapshot(snap: DaemonSnapshot, target: string): AgentSession | undefined {
+  const clean = target.trim();
+  const direct = snap.sessions.find(
+    (s) => s.id === clean || s.tmuxSession === clean || s.name === clean || s.boardProfile === clean,
+  );
+  if (direct) return direct;
+  if (clean.includes("/")) {
+    const [teamName, agentName] = clean.split("/");
+    const team = snap.teams.find((t) => t.name === teamName);
+    if (team) {
+      return snap.sessions.find((s) => s.teamId === team.id && s.name === agentName);
+    }
+  }
+  return undefined;
+}
+
+const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set(["tui", "attach", "down"]);
+
+function assertNotBlockedInAgentSession(commandLabel: string): void {
+  const agentSessionId = process.env.HQ2_SESSION_ID?.trim();
+  if (!agentSessionId) return;
+  const isAssistant = process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "assistant";
+  if (isAssistant && !ALWAYS_BLOCKED_IN_ANY_SESSION.has(commandLabel)) {
+    return;
+  }
+  throw new Error(
+    isAssistant
+      ? `Refused to run \`hq2 ${commandLabel}\` from inside the hq2 Assistant session. Use \`hq2 assistant reload-daemon\` instead of \`hq2 down\`.`
+      : `Refused to run \`hq2 ${commandLabel}\` from inside an agent session ($HQ2_SESSION_ID=${agentSessionId}). Lifecycle & fleet management commands are reserved for the human operator.`,
+  );
+}
+
+export function resolveCallerSessionId(snap: DaemonSnapshot, env = process.env): string | undefined {
+  const explicitId = env.HQ2_SESSION_ID?.trim();
+  if (explicitId) {
+    const matched = snap.sessions.find((s) => s.id === explicitId);
+    if (matched) return matched.id;
+  }
+
+  const profileEnv = (env.HQ2_BOARD_PROFILE ?? env.BOARD_PROFILE)?.trim().replace(/^@/, "");
+  if (profileEnv) {
+    const matched = snap.sessions.find(
+      (s) => s.boardProfile?.toLowerCase() === profileEnv.toLowerCase(),
+    );
+    if (matched) return matched.id;
+  }
+
+  // Fallback for interactive tmux subshells that scrubbed HQ2_SESSION_ID
+  if (env.TMUX) {
+    try {
+      const tmux = new TmuxController();
+      const res = spawnSync(
+        tmux.tmuxBin,
+        ["-L", tmux.socketName, "display-message", "-p", "#S"],
+        { encoding: "utf8" },
+      );
+      const tmuxName = res.stdout?.trim();
+      if (tmuxName) {
+        const matched = snap.sessions.find((s) => s.tmuxSession === tmuxName);
+        if (matched) return matched.id;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return undefined;
+}
+
+function findPeerInSnapshot(
+  snap: DaemonSnapshot,
+  targetRaw: string,
+  caller?: AgentSession,
+): AgentSession | undefined {
+  const clean = targetRaw.trim().replace(/^@/, "");
+  if (!clean) return undefined;
+  const lower = clean.toLowerCase();
+
+  if (caller?.teamId && !clean.includes("/")) {
+    const sameTeam = snap.sessions.find(
+      (s) => s.id !== caller.id && s.teamId === caller.teamId && s.name.toLowerCase() === lower,
+    );
+    if (sameTeam) return sameTeam;
+  }
+
+  if (clean.includes("/")) {
+    const [teamName, agentName] = clean.split("/");
+    if ((teamName ?? "").toLowerCase() === "hq2" && agentName) {
+      const byHq2Prof = snap.sessions.find(
+        (s) => s.boardProfile?.toLowerCase() === agentName.toLowerCase(),
+      );
+      if (byHq2Prof) return byHq2Prof;
+    }
+    const team = snap.teams.find(
+      (t) => t.name.toLowerCase() === (teamName ?? "").toLowerCase() || t.id === teamName,
+    );
+    if (team && agentName) {
+      const m = snap.sessions.find(
+        (s) => s.teamId === team.id && s.name.toLowerCase() === agentName.toLowerCase(),
+      );
+      if (m) return m;
+    }
+  }
+
+  return (
+    snap.sessions.find((s) => s.boardProfile?.toLowerCase() === lower) ??
+    snap.sessions.find((s) => s.id === clean || s.tmuxSession === clean) ??
+    snap.sessions.find((s) => s.title?.trim().toLowerCase() === lower) ??
+    snap.sessions.find((s) => s.name.toLowerCase() === lower)
+  );
+}
+
+export function formatOrgChart(
+  snap: DaemonSnapshot,
+  callerId?: string,
+): { text: string; json: Record<string, unknown> } {
+  const self = callerId ? snap.sessions.find((s) => s.id === callerId) : undefined;
+  const selfTeam = self?.teamId ? snap.teams.find((t) => t.id === self.teamId) : undefined;
+
+  const teamsData = snap.teams.map((team) => {
+    const members = snap.sessions.filter((s) => s.teamId === team.id);
+    return {
+      id: team.id,
+      name: team.name,
+      templateName: team.templateName ?? null,
+      boardChannel: `#${team.boardChannel}`,
+      task: team.task ?? null,
+      cwd: team.repoRoot ?? team.cwd ?? null,
+      members: members.map((m) => ({
+        id: m.id,
+        name: m.name,
+        role: m.role ?? null,
+        title: m.title ?? null,
+        handle: `${team.name}/${m.name}`,
+        boardProfile: m.boardProfile ? `@${m.boardProfile}` : null,
+        harness: m.harness,
+        host: m.host,
+        status: m.status,
+        branch: m.branch ?? null,
+        cwd: m.cwd,
+        isSelf: m.id === callerId,
+      })),
+    };
+  });
+
+  const standaloneSessions = snap.sessions
+    .filter((s) => !s.teamId)
+    .map((s) => ({
+      id: s.id,
+      name: s.name,
+      title: s.title ?? null,
+      label: s.title?.trim() || s.name,
+      boardProfile: s.boardProfile ? `@${s.boardProfile}` : null,
+      harness: s.harness,
+      host: s.host,
+      status: s.status,
+      branch: s.branch ?? null,
+      cwd: s.cwd,
+      isSelf: s.id === callerId,
+    }));
+
+  const json = {
+    self: self
+      ? {
+          id: self.id,
+          handle: selfTeam ? `${selfTeam.name}/${self.name}` : (self.title || self.name),
+          boardProfile: self.boardProfile ? `@${self.boardProfile}` : null,
+          team: selfTeam?.name ?? null,
+          boardChannel: selfTeam ? `#${selfTeam.boardChannel}` : null,
+        }
+      : null,
+    teams: teamsData,
+    standalone: standaloneSessions,
+  };
+
+  const lines: string[] = [];
+  if (self) {
+    const handle = selfTeam ? `${selfTeam.name}/${self.name}` : (self.title || self.name);
+    const prof = self.boardProfile ? `@${self.boardProfile}` : "-";
+    const scope = selfTeam ? `team:${selfTeam.name} (#${selfTeam.boardChannel})` : "standalone";
+    lines.push(`SELF: ${handle} (${prof} · ${scope})`);
+    lines.push("");
+  }
+
+  if (snap.teams.length === 0 && standaloneSessions.length === 0) {
+    lines.push("No active hq2 teams or sessions.");
+    return { text: lines.join("\n"), json };
+  }
+
+  if (teamsData.length > 0) {
+    lines.push("TEAMS");
+    for (const t of teamsData) {
+      const goalSnippet = t.task
+        ? ` — Goal: ${t.task.replace(/\s+/g, " ").slice(0, 72)}`
+        : "";
+      const modeTag = t.templateName ? ` [${t.templateName}]` : "";
+      lines.push(`  ${t.name} (${t.boardChannel})${goalSnippet}${modeTag}`);
+      if (t.members.length === 0) {
+        lines.push("    (no members)");
+      } else {
+        for (const m of t.members) {
+          const roleSuffix = m.role ? ` [${m.role}]` : "";
+          const nameCol = `${m.name}${roleSuffix}${m.isSelf ? " (you)" : ""}`.padEnd(20);
+          const profCol = (m.boardProfile ?? "-").padEnd(26);
+          const meta = `${m.harness.padEnd(7)} · ${m.host.padEnd(6)} · ${m.status}${m.branch ? ` · ${m.branch}` : ""}`;
+          lines.push(`    ${nameCol} ${profCol} ${meta}`);
+        }
+      }
+    }
+    if (standaloneSessions.length > 0) lines.push("");
+  }
+
+  if (standaloneSessions.length > 0) {
+    lines.push("STANDALONE");
+    for (const s of standaloneSessions) {
+      const rawTitle = `${s.label}${s.isSelf ? " (you)" : ""}`;
+      const titleCol = (rawTitle.length > 34 ? `${rawTitle.slice(0, 33)}…` : rawTitle).padEnd(35);
+      const profCol = (s.boardProfile ?? "-").padEnd(34);
+      const meta = `${s.harness.padEnd(7)} · ${s.host.padEnd(6)} · ${s.status.padEnd(10)} · ${s.cwd}`;
+      lines.push(`  ${titleCol} ${profCol} ${meta}`);
+    }
+  }
+
+  return { text: lines.join("\n"), json };
+}
+
+function printOrgChart(snap: DaemonSnapshot, callerId: string | undefined, asJson: boolean): void {
+  const { text, json } = formatOrgChart(snap, callerId);
+  if (asJson) {
+    console.log(JSON.stringify(json, null, 2));
+  } else {
+    console.log(text);
+  }
+}
+
+function stripAnsiCodes(input: string): string {
+  // Strip CSI escape sequences so agents inspecting `hq2 peek` receive clean plain text
+  return input.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+}
+
+function printSnapshotTable(snap: DaemonSnapshot): void {
+  const teamsById = new Map(snap.teams.map((t) => [t.id, t]));
+  if (snap.sessions.length === 0) {
+    console.log("No hq2 sessions. Run `hq2` to open the cockpit or `hq2 new` to launch one.");
+    return;
+  }
+  console.log("SESSION                        PROFILE                       HARNESS  HOST     STATUS             BRANCH");
+  for (const s of snap.sessions) {
+    const team = s.teamId ? teamsById.get(s.teamId) : undefined;
+    const rawLabel = team ? `${team.name}/${s.name}` : (s.title || s.name);
+    const label = rawLabel.length > 29 ? `${rawLabel.slice(0, 28)}…` : rawLabel;
+    const rawProf = s.boardProfile ? `@${s.boardProfile}` : "-";
+    const prof = rawProf.length > 29 ? `${rawProf.slice(0, 28)}…` : rawProf;
+    console.log(
+      `${label.padEnd(30)} ${prof.padEnd(30)} ${s.harness.padEnd(8)} ${s.host.padEnd(8)} ${s.status.padEnd(18)} ${s.branch ?? "-"}`,
+    );
+  }
+}
+
+async function launchIde2Binary(args: string[]): Promise<void> {
+  const localBin = join(homedir(), ".local", "bin");
+  const currentPath = process.env.PATH ?? "";
+  const pathEnv = currentPath.split(":").includes(localBin)
+    ? currentPath
+    : `${localBin}:${currentPath}`;
+
+  await new Promise<void>((resolveLaunch, rejectLaunch) => {
+    let settled = false;
+    let stderr = "";
+    const child = spawn("ide2", args, {
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+      env: { ...process.env, PATH: pathEnv },
+    });
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stderr?.removeAllListeners();
+      child.stderr?.destroy();
+      child.unref();
+      if (err) rejectLaunch(err);
+      else resolveLaunch();
+    };
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("error", (err) => {
+      const msg =
+        (err as NodeJS.ErrnoException).code === "ENOENT"
+          ? "Could not find `ide2` on PATH (checked ~/.local/bin)."
+          : `Failed to launch ide2: ${err.message}`;
+      finish(new Error(msg));
+    });
+    child.once("exit", (code) => {
+      if (code && code !== 0) {
+        finish(new Error(stderr.trim() || `ide2 exited with code ${code}`));
+      } else {
+        finish();
+      }
+    });
+    // ide2 CLI spawns Electron detached and exits 0 quickly; don't block if it stays alive
+    const timer = setTimeout(() => finish(), 2_000);
+  });
+}
+
+function parseFlags(args: string[]) {
+  const values = new Map<string, string>();
+  const bools = new Set<string>();
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 0) {
+        values.set(a.slice(2, eq), a.slice(eq + 1));
+      } else {
+        const key = a.slice(2);
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith("-")) {
+          values.set(key, next);
+          i += 1;
+        } else {
+          bools.add(key);
+        }
+      }
+    } else if (a === "-y") {
+      bools.add("y");
+    } else {
+      positionals.push(a);
+    }
+  }
+
+  return {
+    positionals,
+    get: (k: string) => values.get(k),
+    has: (k: string) => bools.has(k) || values.has(k),
+  };
+}
+
+async function readAllStdin(): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function handleAssistant(client: Hq2Client, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === "status") {
+    const flags = parseFlags(sub ? rest : args);
+    const snap = await client.snapshot();
+    const assistant = snap.assistant;
+    if (flags.has("json")) {
+      console.log(JSON.stringify(assistant ?? null, null, 2));
+      return;
+    }
+    const cfg = assistant?.config ?? {};
+    console.log(`HARNESS:      ${cfg.harness ?? "(unconfigured — run \`hq2 assistant set-harness <harness>\` or open [S] Settings)"}`);
+    console.log(`ENABLED:      ${cfg.enabled === false ? "no" : cfg.harness ? "yes" : "no"}`);
+    console.log(`MODEL:        ${cfg.model ?? assistant?.session?.model ?? "default"}`);
+    console.log(`CODE EDITS:   policy=${cfg.codeEditPolicy ?? "ask"} · grant=${assistant?.codeEditGrant ? assistant.codeEditGrant.scope : "locked"}`);
+    console.log(`SOURCE REPO:  ${assistant?.sourceRepoPath ?? "(not detected)"}`);
+    console.log(`SESSION:      ${assistant?.session ? `${assistant.session.id} (${assistant.session.status})` : "(idle — starts on first message)"}`);
+    return;
+  }
+
+  if (sub === "set-harness" || sub === "config") {
+    const flags = parseFlags(rest);
+    const harnessArg = flags.positionals[0] ?? flags.get("harness");
+    const model = flags.get("model");
+    const effort = flags.get("effort") as EffortLevel | undefined;
+    const policy = flags.get("policy") as AssistantCodeEditPolicy | undefined;
+    const sourceRepoPath = flags.get("source");
+    if (!harnessArg && !model && !effort && !policy && !sourceRepoPath) {
+      throw new Error(
+        "Usage: hq2 assistant set-harness <harness|none> [--model <m>] [--effort <e>] [--policy ask|read-only] [--source <path>]",
+      );
+    }
+    const assistantPatch: NonNullable<UpdateHq2ConfigParams["assistant"]> = {};
+    if (harnessArg) {
+      if (harnessArg.toLowerCase() === "none" || harnessArg.toLowerCase() === "off") {
+        assistantPatch.enabled = false;
+        assistantPatch.harness = "" as HarnessId;
+      } else {
+        assistantPatch.enabled = true;
+        assistantPatch.harness = harnessArg as HarnessId;
+      }
+    }
+    if (model !== undefined) assistantPatch.model = model;
+    if (effort !== undefined) assistantPatch.effort = effort;
+    if (policy !== undefined) assistantPatch.codeEditPolicy = policy;
+    if (sourceRepoPath !== undefined) assistantPatch.sourceRepoPath = resolve(sourceRepoPath);
+
+    const updated = await client.call<DaemonSnapshot>("config.update", {
+      assistant: assistantPatch,
+    } satisfies UpdateHq2ConfigParams);
+    const nextCfg = updated.assistant?.config;
+    console.log(
+      `Updated hq2 Assistant config: harness=${nextCfg?.harness ?? "none"}, policy=${nextCfg?.codeEditPolicy ?? "ask"}.`,
+    );
+    return;
+  }
+
+  if (sub === "send") {
+    const message = rest.join(" ").trim();
+    if (!message) throw new Error('Usage: hq2 assistant send "<message>"');
+    const session = await client.call<AgentSession>("assistant.send", { text: message });
+    console.log(`Sent message to hq2 Assistant (${session.harness} · ${session.id}).`);
+    return;
+  }
+
+  if (sub === "reset") {
+    await client.call("assistant.reset", {});
+    console.log("Reset hq2 Assistant conversation.");
+    return;
+  }
+
+  if (sub === "request-code-edit") {
+    const flags = parseFlags(rest);
+    const reason =
+      flags.get("reason")?.trim() || flags.positionals.join(" ").trim() || "Modify hq2 source code";
+    const res = await client.call<{
+      approved: boolean;
+      scope?: "once" | "session";
+      message: string;
+    }>("assistant.requestCodeEdit", { reason }, 10 * 60_000 + 5_000);
+    console.log(res.message);
+    if (!res.approved) {
+      process.exitCode = 2;
+    }
+    return;
+  }
+
+  if (sub === "reload-daemon") {
+    const res = await client.call<{ ok: boolean; message: string }>("assistant.reloadDaemon");
+    console.log(res.message);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === "bug-report") {
+    const flags = parseFlags(rest);
+    const title = flags.get("title")?.trim() || flags.positionals[0]?.trim();
+    const summary = flags.get("summary")?.trim() || flags.positionals.slice(1).join(" ").trim();
+    const filePath = flags.get("file")?.trim();
+    if (!title && !filePath) {
+      throw new Error(
+        'Usage: hq2 assistant bug-report --title "<title>" --summary "<summary>" [--steps "..."] [--expected "..."] [--actual "..."] [--code "file:line"] [--logs "..."] [--draft-only] [--repo owner/repo]',
+      );
+    }
+    const labelsRaw = flags.get("labels");
+    const labels = labelsRaw
+      ? labelsRaw.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const payload = {
+      title: title ?? "Bug report",
+      summary: summary || title || "",
+      stepsToReproduce: flags.get("steps"),
+      expectedBehavior: flags.get("expected"),
+      actualBehavior: flags.get("actual"),
+      codePointer: flags.get("code"),
+      logExcerpt: flags.get("logs"),
+      includeRecentErrors: !flags.has("no-logs"),
+      labels,
+      repo: flags.get("repo"),
+      filePath,
+    };
+
+    if (flags.has("draft-only")) {
+      const draft = await client.call<{
+        repo: string;
+        title: string;
+        body: string;
+        filePath: string;
+      }>("assistant.draftBugReport", payload);
+      console.log(`Saved redacted bug report draft to: ${draft.filePath}`);
+      console.log(`Target repo: https://github.com/${draft.repo}/issues`);
+      console.log(`Title: ${draft.title}`);
+      return;
+    }
+
+    const res = await client.call<{
+      submitted: boolean;
+      method?: "gh" | "browser" | "url-only";
+      url?: string;
+      filePath: string;
+      message: string;
+    }>("assistant.submitBugReport", payload, 10 * 60_000 + 5_000);
+    console.log(res.message);
+    if (res.url) {
+      console.log(`URL: ${res.url}`);
+    }
+    if (!res.submitted) {
+      process.exitCode = 2;
+    }
+    return;
+  }
+
+  throw new Error(
+    "Usage: hq2 assistant status | set-harness <harness|none> | send \"<msg>\" | reset | request-code-edit --reason \"...\" | reload-daemon | bug-report --title \"...\" --summary \"...\"",
+  );
+}
+
+function printDiagnosticsSummary(diag: Record<string, unknown>): void {
+  const logs = (diag.logs ?? {}) as Record<string, string>;
+  const board = (diag.board ?? {}) as { configured?: boolean; target?: string };
+  const harnesses = (diag.harnesses ?? []) as Array<{ id: string; available: boolean; version?: string | null }>;
+  const sessions = (diag.sessionsSummary ?? []) as Array<{
+    name: string;
+    harness: string;
+    status: string;
+    runtimeMode: string;
+  }>;
+  const daemonErrs = (diag.recentDaemonErrors ?? []) as string[];
+  const tuiErrs = (diag.recentTuiErrors ?? []) as string[];
+
+  console.log(`hq2 Diagnostics (hq2d pid=${String(diag.daemonPid ?? "?")} · host=${String(diag.hostAlias ?? "local")})`);
+  console.log(`  home:        ${String(diag.hq2Home ?? "")}`);
+  console.log(`  socket:      ${String(diag.socketPath ?? "")}`);
+  console.log(`  sourceRepo:  ${String(diag.sourceRepoPath ?? "(not detected)")}`);
+  console.log(`  daemonLog:   ${logs.daemonLogPath ?? ""}`);
+  console.log(`  tuiLog:      ${logs.tuiLogPath ?? ""}`);
+  console.log(`  state:       ${logs.statePath ?? ""}`);
+  console.log(`  streams:     ${logs.streamsDir ?? ""}`);
+  console.log(`  board:       ${board.configured ? (board.target ?? "configured") : "unconfigured"}`);
+  console.log(
+    `  harnesses:   ${harnesses.map((h) => `${h.id}:${h.available ? h.version || "ok" : "missing"}`).join(" · ")}`,
+  );
+  console.log(`  fleet:       ${String(diag.teamsCount ?? 0)} teams · ${sessions.length} sessions`);
+  for (const s of sessions) {
+    console.log(`    - ${s.name} (${s.harness}/${s.runtimeMode}) — ${s.status}`);
+  }
+  if (daemonErrs.length > 0) {
+    console.log(`  recent hq2d errors (${daemonErrs.length}):`);
+    for (const line of daemonErrs) console.log(`    ${line}`);
+  }
+  if (tuiErrs.length > 0) {
+    console.log(`  recent tui errors (${tuiErrs.length}):`);
+    for (const line of tuiErrs) console.log(`    ${line}`);
+  }
+}
+
+function printHelp(): void {
+  console.log(`hq2 — Terminal-native headquarters for coding agents & multi-agent teams
+
+Usage:
+  hq2                                                  Open the interactive pure-black TUI
+  hq2 new [prompt] [--harness claude] [--host mini]    Launch a standalone agent session
+  hq2 import [session-id] [--harness claude] [--fork]  Discover or import an existing session
+  hq2 team create|start <name> [--template <tpl>]      Create a team (cooperation model + optional --context)
+  hq2 team mode <team> [<model> | none]                View or switch a team's cooperation model anytime
+  hq2 team context <team> ["<text>" | --edit | --file] View or update a team's shared domain context
+  hq2 team add <team> [name] [--role <r>] [--harness]  Add (or import) a teammate mid-flight
+  hq2 assistant status | set-harness <h> | send | reset Manage the built-in hq2 Assistant
+  hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
+  hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
+  hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
+  hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
+  hq2 ls [--json]                                      List teams, sessions, profiles, and statuses
+  hq2 whoami [--json]                                  Show calling agent's hq2 identity & profile
+  hq2 peers [--json]                                   Show complete org chart (teams & standalone)
+  hq2 send <target> "<message>" [--no-board]           Send direct message to a teammate or peer
+  hq2 broadcast "<message>" [--team <name>]            Broadcast message to team channel & members
+  hq2 peek <target> [--lines 40]                       Read-only tail of a peer's recent output
+  hq2 decision "<question>" [--context "..."]          Escalate an open decision to #decisions
+  hq2 install-skill [--dir <path>] [--claude]          Install built-in hq2 + plugin agent skills
+  hq2 stop | start | rm <target>                       Manage session or team lifecycle
+  hq2 host add <alias> <user@host> | ls | doctor | rm  Manage remote SSH hosts
+  hq2 board status | login | setup [--scope --name]    Authenticate & connect Vercel Board
+  hq2 board channels | post <ch> "<msg>" | reply <id>  List channels, post new message, or reply to a thread
+  hq2 template ls | edit | init | reset <name>         Manage team templates & system prompts
+  hq2 plugin install <spec> [--link] [--yes]           Install GitHub/local plugin (40-char SHA)
+  hq2 plugin init | list | update | disable | remove   Manage plugins
+  hq2 x <subcommand> [args...]                         Run plugin-contributed agent CLI command
+  hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
+  hq2 daemon [--stdio]                                 Run the hq2d supervisor daemon
+  hq2 down                                             Stop local sessions and shut down hq2d`);
+}
+
+if (import.meta.main) {
+  runCli(process.argv.slice(2)).catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

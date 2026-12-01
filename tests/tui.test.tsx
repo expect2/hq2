@@ -1,0 +1,2133 @@
+import { describe, expect, it, vi } from "vitest";
+import type {
+  AgentSession,
+  BoardMessage,
+  BoardThread,
+  BoardThreadSummary,
+  DaemonSnapshot,
+  ExternalSessionCandidate,
+  Team,
+} from "../src/shared/protocol.js";
+import { loadAllTemplates, loadAllTemplatesAndPrompts } from "../src/shared/templates.js";
+import { Hq2App, type Hq2TuiBackend } from "../src/tui/App.js";
+import { compareSessionsForSidebar, formatCompactModel } from "../src/tui/tokens.js";
+import { renderTui } from "./helpers/tui.js";
+
+function createFixtureState(): {
+  snapshot: DaemonSnapshot;
+  team: Team;
+  agentWorking: AgentSession;
+  agentWaiting: AgentSession;
+  threads: BoardThreadSummary[];
+  threadDetail: BoardThread;
+  externalCandidates: ExternalSessionCandidate[];
+} {
+  const team: Team = {
+    id: "team-1",
+    name: "billing-v2",
+    templateName: "feature",
+    task: "Add metered Stripe billing",
+    boardChannel: "hq/billing-v2",
+    createdAt: "2026-11-28T10:00:00Z",
+  };
+  const agentWorking: AgentSession = {
+    id: "sess-1",
+    name: "lead",
+    teamId: team.id,
+    boardProfile: "billing-v2-lead",
+    host: "local",
+    harness: "claude",
+    settings: { model: "opus", effort: "high" },
+    cwd: "/repo/wt/lead",
+    branch: "hq/billing-v2/lead",
+    tmuxSession: "hq2-billing-lead",
+    desiredState: "running",
+    status: "working",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: "2026-11-28T10:00:00Z",
+    lastActivityAt: "2026-11-28T10:05:00Z",
+  };
+  const agentWaiting: AgentSession = {
+    id: "sess-2",
+    name: "miles",
+    teamId: team.id,
+    boardProfile: "billing-v2-miles",
+    host: "mini",
+    harness: "codex",
+    settings: { model: "gpt-5.4" },
+    cwd: "/repo/wt/miles",
+    branch: "hq/billing-v2/miles",
+    tmuxSession: "hq2-billing-miles",
+    desiredState: "running",
+    status: "waiting_for_input",
+    statusDetail: "git push -u origin hq/billing-v2/miles",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: "2026-11-28T10:01:00Z",
+    lastActivityAt: "2026-11-28T10:06:00Z",
+  };
+
+  const threads: BoardThreadSummary[] = [
+    {
+      id: "msg_dec1",
+      channel: "hq/billing-v2",
+      title: "Should metered usage aggregate hourly or daily?",
+      preview: "@billing-v2-lead proposes hourly rollup for Stripe.",
+      authorLabel: "@billing-v2-lead",
+      isHuman: false,
+      labels: { status: "open" },
+      replyCount: 1,
+      createdAt: "2026-11-28T10:02:00Z",
+      updatedAt: "2026-11-28T10:04:00Z",
+    },
+  ];
+  const threadDetail: BoardThread = {
+    root: {
+      id: "msg_dec1",
+      channel: "hq/billing-v2",
+      text: "Should metered usage aggregate hourly or daily?",
+      createdAt: "2026-11-28T10:02:00Z",
+      by: { profile: "billing-v2-lead" },
+      labels: { status: "open" },
+    },
+    replies: [
+      {
+        id: "msg_rep1",
+        channel: "hq/billing-v2",
+        threadId: "msg_dec1",
+        text: "Hourly matches our webhook cadence.",
+        createdAt: "2026-11-28T10:04:00Z",
+        by: { profile: "billing-v2-miles" },
+      },
+    ],
+  };
+
+  const externalCandidates: ExternalSessionCandidate[] = [
+    {
+      harness: "claude",
+      host: "local",
+      sessionId: "ext-uuid-999",
+      cwd: "/work/existing",
+      title: "Existing architecture chat",
+      updatedAt: "2026-11-28T09:50:00Z",
+      isLiveElsewhere: true,
+      supportsFork: true,
+    },
+    ...Array.from({ length: 24 }, (_, idx) => ({
+      harness: "codex" as const,
+      host: "local",
+      sessionId: `ext-scroll-${idx + 1}`,
+      cwd: "/work/existing",
+      title: `Session item #${idx + 2}`,
+      updatedAt: "2026-11-28T09:00:00Z",
+      isLiveElsewhere: false,
+      supportsFork: true,
+    })),
+  ];
+
+  const snapshot: DaemonSnapshot = {
+    daemonPid: 1234,
+    hostAlias: "local",
+    sessions: [agentWorking, agentWaiting],
+    teams: [team],
+    hosts: [
+      { alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] },
+      { alias: "mini", target: "dev@mini", status: "connected", rttMs: 14, harnesses: [] },
+    ],
+    harnesses: [
+      { id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" },
+      { id: "codex", name: "Codex CLI", available: true, binary: "codex", source: "builtin" },
+    ],
+    boardConfigured: true,
+    boardStatus: "eng-board",
+    pluginViews: [],
+    plugins: [],
+  };
+
+  return { snapshot, team, agentWorking, agentWaiting, threads, threadDetail, externalCandidates };
+}
+
+describe("Pure-black OpenTUI cockpit", () => {
+  it("renders Team Row Board Peek, Agent terminal preview, permission key passthrough, Board inline reply, and modals", async () => {
+    const fx = createFixtureState();
+    const sendInput = vi.fn(async () => {});
+    const replyBoardThread = vi.fn(async () => {});
+    const postBoardMessage = vi.fn(async () => {});
+    const attachSession = vi.fn(async () => {});
+    const openInIde2 = vi.fn(async () => {});
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => fx.snapshot,
+      subscribe: () => () => {},
+      capturePane: async (id) =>
+        id === "sess-2"
+          ? "\x1b[33mAllow command: git push -u origin hq/billing-v2/miles?\x1b[0m\n1. Yes, allow once"
+          : "\x1b[32m● Running vitest suite...\x1b[0m",
+      sendInput,
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [fx.agentWorking] }),
+      addTeamMember: async () => fx.agentWaiting,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => fx.externalCandidates,
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => loadAllTemplates(),
+      listBoardChannels: async () => ["decisions", "hq/billing-v2", "general"],
+      listBoardThreads: async () => fx.threads,
+      readBoardThread: async () => fx.threadDetail,
+      replyBoardThread,
+      postBoardMessage,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession,
+      openInIde2,
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={fx.snapshot} captureIntervalMs={60_000} />,
+    );
+
+    // 1. Row 0 is Team header -> displays pixel hq2 wordmark masthead, Team Row Board Peek & pure-black surface!
+    const initialFrame = tui.lastFrame();
+    expect(initialFrame).toContain("hq2");
+    expect(initialFrame).toContain("█▀▀▀█▄");
+    expect(initialFrame).toContain("Team billing-v2");
+    expect(initialFrame).toContain("Team Board Peek");
+    expect(initialFrame).toContain("Should metered usage aggregate hourly or daily?");
+    expect(initialFrame).toContain("⚠ 1 waiting for input");
+
+    // Verify pure-black ground token (`paper` / `pane`) is used
+    const allBgs = new Set(tui.spans().flat().map((s) => s.bg).filter(Boolean));
+    expect(allBgs.has("paper") || allBgs.has("pane")).toBe(true);
+
+    // 2. Waiting-for-input agents sort FIRST (`miles` is row 1, `lead` is row 2)
+    tui.stdin.write("j");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("WAITING FOR INPUT");
+    expect(tui.lastFrame()).toContain("git push -u origin hq/billing-v2/miles");
+
+    // Direct permission key passthrough `1`
+    tui.stdin.write("1");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith("sess-2", "1", { literal: true, enter: true });
+
+    // Press Enter on agent row -> opens full-screen ConversationView (never interrupts!), Esc returns, [t] attaches to tmux
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(attachSession).not.toHaveBeenCalled();
+    expect(tui.lastFrame()).toContain("FOLLOW");
+    tui.stdin.write("\x1b");
+    await tui.settle();
+
+    tui.stdin.write("t");
+    await tui.settle();
+    expect(attachSession).toHaveBeenCalledWith(fx.agentWaiting);
+
+    // Move down to `lead` (working, row 2) -> live ANSI capture + `i` opens in ide2
+    tui.stdin.write("j");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Running vitest suite...");
+    tui.stdin.write("i");
+    await tui.settle();
+    expect(openInIde2).toHaveBeenCalledWith(fx.agentWorking);
+
+    // 3. Switch to Slack-style 3-pane Board (`b`), verify Channels / Conversations / Thread, reply (`r`), and post (`p`)
+    tui.stdin.write("b");
+    await tui.settle();
+    const boardFrame = tui.lastFrame();
+    expect(boardFrame).toContain("Channels");
+    expect(boardFrame).toContain("All channels");
+    expect(boardFrame).toContain("Open decisions");
+    expect(boardFrame).toContain("Thread · #hq/billing-v2");
+    expect(boardFrame).toContain("Hourly matches our webhook cadence.");
+
+    // Switch focus left to Channels (`h`), move down to Open decisions (`j`), back to Messages (`l`)
+    tui.stdin.write("h");
+    await tui.settle();
+    tui.stdin.write("j");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Open decisions (1)");
+    tui.stdin.write("l");
+    await tui.settle();
+
+    tui.stdin.write("r");
+    await tui.settle();
+    tui.stdin.write("Go with hourly");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(replyBoardThread).toHaveBeenCalledWith("msg_dec1", "Go with hourly");
+
+    // Post a new message (`p`)
+    tui.stdin.write("p");
+    await tui.settle();
+    tui.stdin.write("New decision topic");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(postBoardMessage).toHaveBeenCalledWith("decisions", "New decision topic");
+
+    // 4. Open New Team modal (`n`), then close (`Esc`), then open Import modal (`m`)
+    tui.stdin.write("n");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("New Team");
+    tui.stdin.write("\x1b");
+    await tui.settle();
+
+    tui.stdin.write("m");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Import Existing Session");
+    expect(tui.lastFrame()).toContain("(1/25)");
+    expect(tui.lastFrame()).toContain("Existing architecture chat");
+    expect(tui.lastFrame()).toContain("[live→fork]");
+    expect(tui.lastFrame()).toContain("more below");
+
+    // Scroll down past the bottom of the visible window -> list scrolls smoothly!
+    for (let k = 0; k < 22; k++) {
+      tui.stdin.write("j");
+    }
+    await tui.settle();
+    const scrolledFrame = tui.lastFrame();
+    expect(scrolledFrame).toContain("(23/25)");
+    expect(scrolledFrame).toContain("Session item #23");
+    expect(scrolledFrame).toContain("more above");
+    expect(scrolledFrame).not.toContain("Existing architecture chat");
+
+    // Close Import modal and press + on Team row -> opens Add Teammate modal
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("a");
+    await tui.settle();
+    tui.stdin.write("+");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Add Teammate");
+    tui.stdin.write("\x1b");
+    await tui.settle();
+
+    // Press B -> opens Connect Vercel Board modal
+    tui.stdin.write("B");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Connect Vercel Board");
+
+    await tui.unmount();
+  });
+
+  it("opens Connect Vercel Board automatically on launch when Board is not configured yet", async () => {
+    const fx = createFixtureState();
+    const unconfiguredSnapshot: DaemonSnapshot = {
+      ...fx.snapshot,
+      boardConfigured: false,
+      boardStatus: undefined,
+      boardAuth: {
+        state: "unconfigured",
+        vercelCliAvailable: true,
+        vercelUser: "alice",
+        availableTeams: [{ slug: "acme", name: "Acme" }],
+        checkedAt: "2026-11-29T08:00:00Z",
+      },
+    };
+
+    const configureBoard = vi.fn(async (p) => ({
+      state: "ready" as const,
+      vercelCliAvailable: true,
+      vercelUser: "alice",
+      scope: p.scope,
+      boardName: p.name,
+      availableTeams: [{ slug: "acme", name: "Acme" }],
+      checkedAt: "2026-11-29T08:01:00Z",
+    }));
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => unconfiguredSnapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [fx.agentWorking] }),
+      addTeamMember: async () => fx.agentWaiting,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => loadAllTemplates(),
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      checkBoardStatus: async () => unconfiguredSnapshot.boardAuth!,
+      configureBoard,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App
+        backend={backend}
+        cwd="/repo"
+        initialSnapshot={unconfiguredSnapshot}
+        captureIntervalMs={60_000}
+      />,
+    );
+    await tui.settle();
+
+    // Board setup modal opens immediately on launch and suggests creating a new board automatically
+    expect(tui.lastFrame()).toContain("Connect Vercel Board");
+    expect(tui.lastFrame()).toContain("Quick start:");
+    expect(tui.lastFrame()).toContain("Ctrl+N");
+    expect(tui.lastFrame()).toContain("acme/repo");
+
+    // Pressing Ctrl+N creates & connects the suggested board automatically with ensure: true
+    tui.stdin.write("\x0e");
+    await tui.settle();
+    expect(configureBoard).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "acme",
+        name: "repo",
+        ensure: true,
+      }),
+    );
+
+    // Re-open with B and verify Esc dismisses cleanly without re-opening
+    tui.stdin.write("B");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Connect Vercel Board");
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("Connect Vercel Board");
+    expect(tui.lastFrame()).toContain("⚠ Board setup [B]");
+
+    await tui.unmount();
+  });
+
+  it("supports less keybindings in Thread reader: counts (10j, 50%), / and ? search, &filter, F follow, h/? Help, and q back", async () => {
+    const fx = createFixtureState();
+    let listeners: Array<(evt: import("../src/shared/protocol.js").DaemonEvent) => void> = [];
+    let currentThread: BoardThread = {
+      root: {
+        id: "msg_long",
+        channel: "decisions",
+        text: "ALPHA_START root decision message",
+        createdAt: "2026-11-28T10:00:00Z",
+        by: { profile: "lead" },
+        labels: { status: "open" },
+      },
+      replies: Array.from({ length: 30 }, (_, idx) => ({
+        id: `msg_r_${idx + 1}`,
+        channel: "decisions",
+        threadId: "msg_long",
+        text:
+          idx === 14
+            ? "MIDDLE_NEEDLE critical finding here"
+            : idx === 29
+              ? "OMEGA_END final reply in thread"
+              : `Reply number ${idx + 1} discussing rollout step`,
+        createdAt: `2026-11-28T10:${String(idx + 1).padStart(2, "0")}:00Z`,
+        by: { profile: idx % 2 === 0 ? "miles" : "jerry" },
+      })),
+    };
+
+    const longSummary: BoardThreadSummary = {
+      id: "msg_long",
+      channel: "decisions",
+      title: "ALPHA_START root decision message",
+      preview: "OMEGA_END final reply in thread",
+      authorLabel: "@lead",
+      isHuman: false,
+      labels: { status: "open" },
+      replyCount: 30,
+      createdAt: "2026-11-28T10:00:00Z",
+      updatedAt: "2026-11-28T10:30:00Z",
+    };
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => fx.snapshot,
+      subscribe: (cb) => {
+        listeners.push(cb);
+        return () => {
+          listeners = listeners.filter((l) => l !== cb);
+        };
+      },
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [fx.agentWorking] }),
+      addTeamMember: async () => fx.agentWaiting,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => loadAllTemplates(),
+      listBoardChannels: async () => ["decisions"],
+      listBoardThreads: async () => [longSummary],
+      readBoardThread: async () => currentThread,
+      replyBoardThread: async () => {},
+      postBoardMessage: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={fx.snapshot} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    // `?` outside Thread reader opens full hq2 Help summary
+    tui.stdin.write("?");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("hq2 Help — Keybindings Summary");
+    expect(tui.lastFrame()).toContain("Thread Reader (less keybindings)");
+    tui.stdin.write("\x1b");
+    await tui.settle();
+
+    // Switch to Board (`b`) and Enter into Thread reader
+    tui.stdin.write("b");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("ALPHA_START");
+    expect(tui.lastFrame()).toContain("(0%)");
+    expect(tui.lastFrame()).not.toContain("Reply number 29");
+
+    // `G` jumps to bottom (100%), then `k` scrolls up by 1 immediately (exact clamping!)
+    tui.stdin.write("G");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Reply number 29");
+    expect(tui.lastFrame()).toContain("(100%)");
+    tui.stdin.write("k");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("(100%)");
+
+    // `g` jumps back to top (0%), `50%` jumps to middle, `10j` scrolls 10 lines
+    tui.stdin.write("g");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("ALPHA_START");
+    tui.stdin.write("50%");
+    await tui.settle();
+    expect(tui.lastFrame()).toMatch(/\(5[01]%\)/);
+    tui.stdin.write("g");
+    await tui.settle();
+    tui.stdin.write("10j");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("11-");
+
+    // Forward search `/` finds MIDDLE_NEEDLE
+    tui.stdin.write("g");
+    await tui.settle();
+    tui.stdin.write("/MIDDLE_NEEDLE\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("MIDDLE_NEEDLE");
+    expect(tui.lastFrame()).toContain("match 1/1");
+
+    // Backward search `?` from bottom finds MIDDLE_NEEDLE going upward
+    tui.stdin.write("G");
+    await tui.settle();
+    tui.stdin.write("?MIDDLE_NEEDLE\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("MIDDLE_NEEDLE");
+    expect(tui.lastFrame()).toContain("?MIDDLE_NEEDLE");
+
+    // `&pattern` filters thread to only matching lines, `&` + Enter clears filter (exact `man less` behavior)
+    tui.stdin.write("&MIDDLE_NEEDLE\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("& Thread · #decisions");
+    expect(tui.lastFrame()).toContain("1-1/1/95");
+    expect(tui.lastFrame()).toContain("MIDDLE_NEEDLE");
+    expect(tui.lastFrame()).not.toContain("Reply number 1");
+    tui.stdin.write("&\r");
+    await tui.settle();
+    tui.stdin.write("g");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Reply number 1");
+
+    // `F` Follow mode auto-scrolls when a new reply arrives via `board.activity`
+    tui.stdin.write("F");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("FOLLOW");
+    currentThread = {
+      ...currentThread,
+      replies: [
+        ...currentThread.replies,
+        {
+          id: "msg_r_live",
+          channel: "decisions",
+          threadId: "msg_long",
+          text: "LIVE_FOLLOW_REPLY just landed!",
+          createdAt: "2026-11-28T11:00:00Z",
+          by: { profile: "lead" },
+        },
+      ],
+    };
+    for (const cb of listeners) {
+      cb({ type: "board.activity", channel: "decisions", threadId: "msg_long" });
+    }
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("LIVE_FOLLOW_REPLY");
+
+    // `q` stops Follow mode first, second `q` returns to Conversations (does NOT quit hq2!)
+    tui.stdin.write("q");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Follow mode stopped");
+    expect(tui.lastFrame()).not.toContain("#decisions FOLLOW");
+    // `h` inside Thread reader opens full hq2 Help summary
+    tui.stdin.write("h");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("hq2 Help — Keybindings Summary");
+    tui.stdin.write("q");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("hq2 Help — Keybindings Summary");
+
+    // `q` in Thread reader exits back to Conversations without closing hq2
+    tui.stdin.write("q");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("[Enter/→] open less reader");
+
+    await tui.unmount();
+  });
+
+  it("supports inline arrow-based Move Mode (M + arrows) and opening ide2 on Team rows", async () => {
+    const fx = createFixtureState();
+    const teamWithRepo: Team = { ...fx.team, repoRoot: "/repo" };
+    const snapshot: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [teamWithRepo],
+    };
+    const moveSession = vi.fn(async (params) => ({
+      ...fx.agentWorking,
+      teamId: params.intoTeamId ?? undefined,
+    }));
+    const openInIde2 = vi.fn(async () => {});
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: teamWithRepo, sessions: [fx.agentWorking] }),
+      addTeamMember: async () => fx.agentWaiting,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      moveSession,
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => loadAllTemplates(),
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2,
+    };
+
+    const tui = await renderTui(
+      <Hq2App
+        backend={backend}
+        cwd="/repo"
+        initialSnapshot={snapshot}
+        captureIntervalMs={60_000}
+      />,
+    );
+    await tui.settle();
+
+    // Row 0 is the team row `billing-v2`; pressing `i` opens team.repoRoot in ide2
+    tui.stdin.write("i");
+    await tui.settle();
+    expect(openInIde2).toHaveBeenCalledWith({
+      host: "local",
+      cwd: "/repo",
+      repoRoot: "/repo",
+    });
+
+    // Move down to first agent row (`miles`, waiting_for_input sorts first) and press `M` to enter inline Move Mode
+    tui.stdin.write("j");
+    await tui.settle();
+    tui.stdin.write("M");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Move: ↑/↓ team or solo");
+    expect(tui.lastFrame()).toContain("↕");
+
+    // Press Left arrow (`h`) to pull out to Standalone -> shows `→ solo` and `restart:off`
+    tui.stdin.write("h");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("→ solo");
+    expect(tui.lastFrame()).toContain("restart:off");
+
+    // Confirm with Enter
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(moveSession).toHaveBeenCalledWith({
+      target: "sess-2",
+      intoTeamId: null,
+      restart: undefined,
+    });
+
+    await tui.unmount();
+  });
+
+  it("opens Templates & System Prompts modal via [T] and supports editing & resetting overrides", async () => {
+    const fx = createFixtureState();
+    const prepareTemplateForEdit = vi.fn(async (params: { name: string }) => ({
+      filePath: `/tmp/${params.name}.md`,
+      created: true,
+    }));
+    const openInEditor = vi.fn(async () => {});
+    const resetTemplateOverride = vi.fn(async (params: { name: string }) => ({
+      deleted: true,
+      filePath: `/tmp/${params.name}.md`,
+    }));
+
+    const all = loadAllTemplatesAndPrompts();
+    const customizedSystem = all.system.map((s) =>
+      s.name === "board-wakeup" ? { ...s, source: "user" as const } : s,
+    );
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => fx.snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => fx.agentWorking,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => all.team,
+      listAllTemplates: async () => ({ team: all.team, system: customizedSystem }),
+      prepareTemplateForEdit,
+      resetTemplateOverride,
+      openInEditor,
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App
+        backend={backend}
+        cwd="/repo"
+        initialSnapshot={fx.snapshot}
+        captureIntervalMs={60_000}
+      />,
+    );
+    await tui.settle();
+
+    // Press `T` to open Templates & System Prompts modal
+    tui.stdin.write("T");
+    await tui.settle();
+    const frame = tui.lastFrame();
+    expect(frame).toContain("Templates & System Prompts");
+    expect(frame).toContain("TEAM TEMPLATES");
+    expect(frame).toContain("SYSTEM PROMPTS");
+    expect(frame).toContain("jam");
+    expect(frame).toContain("spotlight");
+
+    // Press `e` on selected team template -> prepares edit & opens editor
+    tui.stdin.write("e");
+    await tui.settle();
+    expect(prepareTemplateForEdit).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "team", name: all.team[0]!.name, scope: "user" }),
+    );
+    expect(openInEditor).toHaveBeenCalledWith(`/tmp/${all.team[0]!.name}.md`);
+
+    await tui.unmount();
+  });
+
+  it("opens Ide2 Repo Picker modal on [i] when a multi-repo folder has multiple repos and supports [d] diff", async () => {
+    const fx = createFixtureState();
+    const openInIde2 = vi.fn(async () => {});
+    const resolveIde2Targets = vi.fn(async () => [
+      { host: "local", path: "/workspace/api", name: "api", branch: "feat/pay", dirtyCount: 3 },
+      { host: "local", path: "/workspace/web", name: "web", branch: "main", dirtyCount: 0 },
+    ]);
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => fx.snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => fx.agentWorking,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => loadAllTemplates(),
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      resolveIde2Targets,
+      openInIde2,
+    };
+
+    const tui = await renderTui(
+      <Hq2App
+        backend={backend}
+        cwd="/workspace"
+        initialSnapshot={fx.snapshot}
+        captureIntervalMs={60_000}
+      />,
+    );
+    await tui.settle();
+
+    // Press `i` on Team row -> opens Repo Picker modal sorted dirty-first
+    tui.stdin.write("i");
+    await tui.settle();
+    const frame = tui.lastFrame();
+    expect(frame).toContain("Open in ide2");
+    expect(frame).toContain("api");
+    expect(frame).toContain("● 3 modified");
+    expect(frame).toContain("web");
+
+    // Press `d` -> launches ide2 in --diff mode on selected repo (`api`)
+    tui.stdin.write("d");
+    await tui.settle();
+    expect(openInIde2).toHaveBeenCalledWith({
+      host: "local",
+      cwd: "/workspace/api",
+      repoRoot: "/workspace/api",
+      diff: true,
+    });
+
+    await tui.unmount();
+  });
+
+  it("creates a blank team with shared context via [n] modal and edits team context via [e]", async () => {
+    const fx = createFixtureState();
+    fx.snapshot.teams.push({
+      id: "team-blank",
+      name: "infra",
+      context: "Use Terraform 1.9 modules only.",
+      boardChannel: "hq/infra",
+      cwd: "/workspace",
+      createdAt: new Date().toISOString(),
+    });
+    const createTeam = vi.fn(async () => ({ team: fx.team, sessions: [] }));
+    const updateTeamContext = vi.fn(async (_target: string, context?: string) => ({
+      ...fx.team,
+      context,
+    }));
+    const editTextInEditor = vi.fn(async () => "Updated team brief from $EDITOR");
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => fx.snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam,
+      updateTeamContext,
+      addTeamMember: async () => fx.agentWorking,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => loadAllTemplates(),
+      editTextInEditor,
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App
+        backend={backend}
+        cwd="/workspace"
+        initialSnapshot={fx.snapshot}
+        captureIntervalMs={60_000}
+      />,
+    );
+    await tui.settle();
+
+    // Template-free team row renders cleanly without "undefined"
+    expect(tui.lastFrame()).toContain("infra");
+    expect(tui.lastFrame()).not.toContain("undefined");
+
+    // Pressing `e` on selected Team row opens editor & saves updated shared context
+    tui.stdin.write("e");
+    await tui.settle();
+    expect(editTextInEditor).toHaveBeenCalledWith("", "team-billing-v2-context");
+    expect(updateTeamContext).toHaveBeenCalledWith("team-1", "Updated team brief from $EDITOR");
+
+    // Press `n` -> opens New Team modal defaulting to `none` (no template) with Context field
+    tui.stdin.write("n");
+    await tui.settle();
+    const modalFrame = tui.lastFrame();
+    expect(modalFrame).toContain("New Team");
+    expect(modalFrame).toContain("none");
+    expect(modalFrame).toContain("(no template)");
+    expect(modalFrame).toContain("Context");
+    expect(modalFrame).toContain("optional shared context");
+
+    // Type team name `core-api`, advance to Context, type inline shared context, and submit
+    tui.stdin.write("core-api");
+    await tui.settle();
+    tui.stdin.write("\r"); // -> Template (none)
+    await tui.settle();
+    tui.stdin.write("\r"); // -> Directory
+    await tui.settle();
+    tui.stdin.write("\r"); // -> Context (optional)
+    await tui.settle();
+    tui.stdin.write("Do not break v1 REST contracts");
+    await tui.settle();
+    tui.stdin.write("\r"); // -> submit!
+    await tui.settle();
+
+    expect(createTeam).toHaveBeenCalledWith({
+      name: "core-api",
+      templateName: undefined,
+      task: undefined,
+      context: "Do not break v1 REST contracts",
+      cwd: "/workspace",
+      slots: [],
+    });
+
+    // Open New Team modal again and copy shared context from existing team `infra`
+    createTeam.mockClear();
+    tui.stdin.write("n");
+    await tui.settle();
+    tui.stdin.write("infra-eu");
+    await tui.settle();
+    tui.stdin.write("\r"); // -> Start From (`none`)
+    await tui.settle();
+    tui.stdin.write(" "); // -> cycles to `copy: infra`
+    await tui.settle();
+    const copyFrame = tui.lastFrame();
+    expect(copyFrame).toContain("copy: infra");
+    expect(copyFrame).toContain("Use Terraform 1.9 modules only.");
+    tui.stdin.write("\r"); // -> Directory
+    await tui.settle();
+    tui.stdin.write("\r"); // -> Context (pre-filled)
+    await tui.settle();
+    tui.stdin.write("\r"); // -> submit!
+    await tui.settle();
+
+    expect(createTeam).toHaveBeenCalledWith({
+      name: "infra-eu",
+      templateName: undefined,
+      task: undefined,
+      context: "Use Terraform 1.9 modules only.",
+      cwd: "/workspace",
+      slots: [],
+    });
+
+    await tui.unmount();
+  });
+
+  it("displays compact model badges in left panel and sorts agents by waiting status then recent message time", async () => {
+    expect(formatCompactModel("claude-opus-5-5", "claude")).toBe("opus-5.5");
+    expect(formatCompactModel("claude-sonnet-4-6-20260101", "claude")).toBe("sonnet-4.6");
+    expect(formatCompactModel("Gemini 4 Neon", "agy")).toBe("gemini-4-neon");
+    expect(formatCompactModel("GPT-6.2-Astra", "codex")).toBe("gpt-6.2-astra");
+    expect(formatCompactModel(undefined, "claude")).toBe("claude");
+
+    const mk = (overrides: Partial<AgentSession>): AgentSession => ({
+      id: overrides.id ?? "s",
+      name: overrides.name ?? "s",
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: "/workspace",
+      tmuxSession: "hq2-s",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-11-30T08:00:00.000Z",
+      lastActivityAt: "2026-11-30T08:00:00.000Z",
+      ...overrides,
+    });
+
+    const olderCompleted = mk({
+      id: "solo-old",
+      name: "older-agent",
+      title: "Older Agent",
+      model: "claude-sonnet-4-6",
+      status: "completed",
+      lastMessageAt: "2026-11-30T09:00:00.000Z",
+    });
+    const newerCompleted = mk({
+      id: "solo-new",
+      name: "newer-agent",
+      title: "Newer Agent",
+      harness: "agy",
+      model: "Gemini 4 Neon",
+      status: "completed",
+      lastMessageAt: "2026-11-30T12:00:00.000Z",
+    });
+    const workingAgent = mk({
+      id: "solo-work",
+      name: "working-agent",
+      title: "Working Agent",
+      harness: "codex",
+      model: "GPT-6.2-Astra",
+      status: "working",
+      lastMessageAt: "2026-11-30T10:00:00.000Z",
+    });
+    const waitingAgent = mk({
+      id: "solo-wait",
+      name: "waiting-agent",
+      title: "Waiting Agent",
+      model: "claude-opus-5-5",
+      status: "waiting_for_input",
+      lastMessageAt: "2026-11-30T08:30:00.000Z",
+    });
+
+    const sorted = [olderCompleted, newerCompleted, workingAgent, waitingAgent].sort(
+      compareSessionsForSidebar,
+    );
+    expect(sorted.map((s) => s.id)).toEqual([
+      "solo-wait",
+      "solo-work",
+      "solo-new",
+      "solo-old",
+    ]);
+
+    const snapshot: DaemonSnapshot = {
+      daemonPid: 1,
+      hostAlias: "local",
+      teams: [],
+      sessions: [olderCompleted, newerCompleted, workingAgent, waitingAgent],
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [],
+      boardConfigured: true,
+      pluginViews: [],
+      plugins: [],
+    };
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => waitingAgent,
+      createTeam: async () => ({
+        team: { id: "t", name: "t", boardChannel: "hq/t", createdAt: "" },
+        sessions: [],
+      }),
+      addTeamMember: async () => waitingAgent,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => waitingAgent,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/workspace" initialSnapshot={snapshot} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    const frame = tui.lastFrame();
+    expect(frame).toContain("opus-5.5");
+    expect(frame).toContain("gpt-6.2-astra");
+    expect(frame).toContain("gemini-4-neon");
+    expect(frame).toContain("sonnet-4.6");
+
+    // Verify rendered order in left pane: Waiting -> Working -> Newer Completed -> Older Completed
+    const iWait = frame.indexOf("Waiting Agent");
+    const iWork = frame.indexOf("Working Agent");
+    const iNew = frame.indexOf("Newer Agent");
+    const iOld = frame.indexOf("Older Agent");
+    expect(iWait).toBeGreaterThan(-1);
+    expect(iWait).toBeLessThan(iWork);
+    expect(iWork).toBeLessThan(iNew);
+    expect(iNew).toBeLessThan(iOld);
+
+    await tui.unmount();
+  });
+
+  it("enforces 2-step stop-then-delete with confirmation on [d] in Agents view", async () => {
+    const fx = createFixtureState();
+    const stoppedSolo: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-stopped",
+      name: "barlow",
+      title: "Barlow",
+      teamId: undefined,
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    fx.snapshot.sessions.push(stoppedSolo);
+
+    const removeSession = vi.fn(async () => {});
+    const removeTeam = vi.fn(async () => {});
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => fx.snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => fx.agentWorking,
+      stopSession: async () => {},
+      startSession: async () => {},
+      removeSession,
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      removeTeam,
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App
+        backend={backend}
+        cwd="/workspace"
+        initialSnapshot={fx.snapshot}
+        captureIntervalMs={60_000}
+      />,
+    );
+    await tui.settle();
+
+    // Row 1 is running agent `miles` -> pressing `d` warns to stop first with [x]
+    tui.stdin.write("j");
+    await tui.settle();
+    tui.stdin.write("d");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain('Stop "miles" first with [x]');
+    expect(removeSession).not.toHaveBeenCalled();
+
+    // Move down to stopped agent `Barlow` (row 3: team -> miles -> lead -> Barlow)
+    tui.stdin.write("j");
+    await tui.settle();
+    tui.stdin.write("j");
+    await tui.settle();
+
+    // Pressing `d` on stopped agent asks for confirmation; `n` cancels
+    tui.stdin.write("d");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain('Delete stopped agent "Barlow"?');
+    tui.stdin.write("n");
+    await tui.settle();
+    expect(removeSession).not.toHaveBeenCalled();
+
+    // Pressing `d` then `y` confirms and calls removeSession
+    tui.stdin.write("d");
+    await tui.settle();
+    tui.stdin.write("y");
+    await tui.settle();
+    expect(removeSession).toHaveBeenCalledWith("sess-stopped");
+
+    await tui.unmount();
+  });
+
+  it("supports human messaging: team channel post from Agents view, channel cycling/custom channel & $EDITOR in Board post, and thread replies", async () => {
+    const fx = createFixtureState();
+    const postBoardMessage = vi.fn(async () => {});
+    const replyBoardThread = vi.fn(async () => {});
+    const editTextInEditor = vi.fn(async (initial: string) => `${initial}\nSecond line from editor`);
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => fx.snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => fx.agentWorking,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => [],
+      listBoardChannels: async () => ["general", "decisions", "hq/billing-v2"],
+      listBoardThreads: async () => fx.threads,
+      readBoardThread: async () => fx.threadDetail,
+      replyBoardThread,
+      postBoardMessage,
+      editTextInEditor,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App
+        backend={backend}
+        cwd="/workspace"
+        initialSnapshot={fx.snapshot}
+        captureIntervalMs={60_000}
+      />,
+    );
+    await tui.settle();
+
+    // 1. Row 0 is Team `billing-v2`: press `Space` to post directly to `#hq/billing-v2`
+    tui.stdin.write(" ");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Post → #hq/billing-v2");
+    tui.stdin.write("Heads up @all — deploy window at 5pm");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(postBoardMessage).toHaveBeenCalledWith(
+      "hq/billing-v2",
+      "Heads up @all — deploy window at 5pm",
+    );
+
+    // 2. Press Enter on Team row -> opens Board tab directly on `#hq/billing-v2`
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("#hq/billing-v2");
+
+    // 3. Press `p` -> opens Post composer; Tab cycles channel; Ctrl+K lets user type a custom channel
+    tui.stdin.write("p");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Post → #hq/billing-v2");
+
+    // Tab cycles to next channel (`decisions`)
+    tui.stdin.write("\t");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Post → #decisions");
+
+    // Ctrl+K edits channel directly, Ctrl+U clears it, type custom channel `ops/alerts`, Enter confirms channel
+    tui.stdin.write("\x0b");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Channel → #decisions_");
+    tui.stdin.write("\x15");
+    await tui.settle();
+    tui.stdin.write("ops/alerts");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Post → #ops/alerts");
+
+    // Type first line, press Ctrl+E to append multi-line text via $EDITOR, then Enter to post
+    tui.stdin.write("First line");
+    await tui.settle();
+    tui.stdin.write("\x05");
+    await tui.settle();
+    expect(editTextInEditor).toHaveBeenCalledWith("First line", "board-post-ops-alerts");
+    expect(tui.lastFrame()).toContain("[2 lines]");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(postBoardMessage).toHaveBeenCalledWith(
+      "ops/alerts",
+      "First line\nSecond line from editor",
+    );
+
+    // 4. Switch to All channels and reply (`r`) to the thread
+    tui.stdin.write("h");
+    await tui.settle();
+    tui.stdin.write("k");
+    await tui.settle();
+    tui.stdin.write("k");
+    await tui.settle();
+    tui.stdin.write("k");
+    await tui.settle();
+    tui.stdin.write("l");
+    await tui.settle();
+    tui.stdin.write("r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Reply → #hq/billing-v2");
+    const longReply =
+      "This is a very long reply message that spans many lines inside the narrow Board thread pane so we can verify wrapping and automatic tail scrolling all the way to the very end where the user is typing TAIL_END_VISIBLE";
+    tui.stdin.write(longReply);
+    await tui.settle();
+    const longFrame = tui.lastFrame();
+    expect(longFrame).toContain("TAIL_END_VISIBLE_");
+    expect(longFrame).toContain("[↑");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(replyBoardThread).toHaveBeenCalledWith("msg_dec1", longReply);
+
+    await tui.unmount();
+  });
+
+  it("opens full-screen Native Session Stream View on Enter for protocol sessions and guards tmux handoff with [t] / [w] / [!]", async () => {
+    const fx = createFixtureState();
+    const busyStream: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-stream-busy",
+      name: "keith",
+      title: "Keith",
+      teamId: undefined,
+      runtimeMode: "protocol",
+      status: "working",
+      queuedMessagesCount: 0,
+    };
+    const idleStream: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-stream-idle",
+      name: "donna",
+      title: "Donna",
+      teamId: undefined,
+      runtimeMode: "protocol",
+      status: "completed",
+      lastMessageAt: "2026-11-28T09:00:00Z",
+    };
+
+    const snap: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [],
+      sessions: [busyStream, idleStream],
+    };
+
+    let listeners: Array<(evt: import("../src/shared/protocol.js").DaemonEvent) => void> = [];
+    const sendInput = vi.fn(async () => {});
+    const attachSession = vi.fn(async () => {});
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snap,
+      subscribe: (listener) => {
+        listeners.push(listener);
+        return () => {
+          listeners = listeners.filter((l) => l !== listener);
+        };
+      },
+      capturePane: async (id) =>
+        id === busyStream.id
+          ? "Running tests...\n\x1b[32m✓ step 1 complete\x1b[0m\nAnalyzing next file..."
+          : "Idle stream output",
+      sendInput,
+      createSession: async () => busyStream,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => busyStream,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => busyStream,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession,
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    // 1. Row 0 is `keith` (working, protocol mode). Pressing Enter opens full-screen Native Session View WITHOUT calling attachSession!
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(attachSession).not.toHaveBeenCalled();
+    const streamFrame = tui.lastFrame();
+    expect(streamFrame).toContain("Analyzing next file...");
+    expect(streamFrame).toContain("FOLLOW");
+
+    // 2. Pressing Space inside SessionView opens the Queue composer (delivers after current turn)
+    tui.stdin.write(" ");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Queue → keith");
+    tui.stdin.write("Also check edge cases");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith("sess-stream-busy", "Also check edge cases", {
+      literal: true,
+      enter: true,
+    });
+
+    // 3. Pressing `t` while working triggers Guarded Handoff (does NOT interrupt!)
+    tui.stdin.write("t");
+    await tui.settle();
+    expect(attachSession).not.toHaveBeenCalled();
+    expect(tui.lastFrame()).toContain("WORKING IN STREAM MODE");
+    expect(tui.lastFrame()).toContain("[w] wait & attach after turn");
+
+    // 4. Pressing `w` arms ATTACH QUEUED; when session finishes turn -> auto-attaches cleanly!
+    tui.stdin.write("w");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("ATTACH QUEUED");
+    expect(attachSession).not.toHaveBeenCalled();
+
+    const finishedKeith: AgentSession = { ...busyStream, status: "completed" };
+    for (const l of listeners) {
+      l({ type: "session.updated", session: finishedKeith });
+    }
+    await tui.settle();
+    expect(attachSession).toHaveBeenCalledWith(finishedKeith);
+    attachSession.mockClear();
+
+    // 5. Mark Keith working again, press `t` then `!` -> explicitly interrupts with allowInterrupt: true
+    for (const l of listeners) {
+      l({ type: "session.updated", session: busyStream });
+    }
+    await tui.settle();
+    tui.stdin.write("t");
+    await tui.settle();
+    expect(attachSession).not.toHaveBeenCalled();
+    tui.stdin.write("!");
+    await tui.settle();
+    expect(attachSession).toHaveBeenCalledWith(busyStream, { allowInterrupt: true });
+    attachSession.mockClear();
+
+    // 6. Move down to idle protocol session `donna` -> pressing `t` attaches immediately with no prompt!
+    tui.stdin.write("j");
+    await tui.settle();
+    tui.stdin.write("t");
+    await tui.settle();
+    expect(attachSession).toHaveBeenCalledWith(idleStream);
+
+    await tui.unmount();
+  });
+
+  it("renders Claude-Code-style ConversationView in right preview and full-screen view with tool trees, diffs, Markdown, and [v] verbose toggle", async () => {
+    const fx = createFixtureState();
+    const interactiveAgent: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-rich-1",
+      name: "keith",
+      title: "Keith",
+      teamId: undefined,
+      runtimeMode: "interactive",
+      status: "working",
+      model: "claude-opus-5-5",
+    };
+
+    const snap: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [],
+      sessions: [interactiveAgent],
+    };
+
+    const richTranscript: import("../src/shared/protocol.js").SessionTranscriptSnapshot = {
+      sessionId: interactiveAgent.id,
+      activeAction: "Running Bash(bun test)",
+      turnStartedAt: new Date(Date.now() - 2500).toISOString(),
+      queuedMessages: ["Check lint after tests"],
+      items: [
+        { id: "u-1", kind: "user", text: "Fix the polling cadence in BoardRouter" },
+        {
+          id: "th-1",
+          kind: "thinking",
+          text: "Line one of deep reasoning\nSECRET_VERBOSE_THOUGHT_LINE",
+          durationMs: 1400,
+        },
+        {
+          id: "t-1",
+          kind: "tool",
+          name: "Edit",
+          category: "edit",
+          target: "src/daemon/board-router.ts",
+          status: "ok",
+          outputLines: [],
+          totalOutputLines: 0,
+          diff: {
+            added: 2,
+            removed: 1,
+            lines: [
+              { kind: "del", text: "const interval = 30_000;" },
+              { kind: "add", text: "const interval = 2_000;" },
+              { kind: "add", text: "const fullSync = 300_000;" },
+            ],
+          },
+        },
+        {
+          id: "t-2",
+          kind: "tool",
+          name: "Bash",
+          category: "bash",
+          target: "bun --bun vitest run",
+          status: "ok",
+          outputLines: ["line 1", "line 2", "line 3", "HIDDEN_COMPACT_LINE_4"],
+          totalOutputLines: 4,
+        },
+        {
+          id: "a-1",
+          kind: "assistant",
+          text: "Updated **BoardRouter** to poll every `2s`.\n```ts\nconst pollMs = 2_000;\n```",
+        },
+      ],
+    };
+
+    const attachSession = vi.fn(async () => {});
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snap,
+      subscribe: () => () => {},
+      capturePane: async () => "RAW_PTY_SHOULD_NEVER_APPEAR",
+      getTranscript: async () => richTranscript,
+      sendInput: async () => {},
+      createSession: async () => interactiveAgent,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => interactiveAgent,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => interactiveAgent,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession,
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    // 1. Right-hand preview renders unified ConversationView (even for interactive tmux session!), NEVER raw PTY!
+    const preview = tui.lastFrame();
+    expect(preview).not.toContain("RAW_PTY_SHOULD_NEVER_APPEAR");
+    expect(preview).toContain("Edit(src/daemon/board-router.ts)");
+    expect(preview).toContain("+2 -1 lines");
+    expect(preview).toContain("Bash(bun --bun vitest run)");
+    expect(preview).toContain("⎿");
+    expect(preview).toContain("+1 lines ([v] expand)");
+    expect(preview).not.toContain("HIDDEN_COMPACT_LINE_4");
+    expect(preview).toContain("const pollMs = 2_000;");
+    expect(preview).toContain("[queued #1]");
+    expect(preview).toContain("Running Bash(bun test)");
+
+    // 2. Pressing Enter on an interactive session opens full-screen ConversationView (NOT tmux attach!)
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(attachSession).not.toHaveBeenCalled();
+    expect(tui.lastFrame()).toContain("FOLLOW");
+
+    // 3. Pressing `v` expands verbose mode -> reveals hidden tool output line & full thinking text!
+    tui.stdin.write("v");
+    await tui.settle();
+    const verboseFrame = tui.lastFrame();
+    expect(verboseFrame).toContain("verbose");
+    expect(verboseFrame).toContain("HIDDEN_COMPACT_LINE_4");
+
+    // 4. Pressing `t` opens native CLI in tmux
+    tui.stdin.write("t");
+    await tui.settle();
+    expect(attachSession).toHaveBeenCalledWith(interactiveAgent);
+
+    await tui.unmount();
+  });
+
+  it("supports @mention autocomplete (teams & agents) and optimistic eventually-consistent Board replies & posts", async () => {
+    const fx = createFixtureState();
+    const qaTeam: Team = {
+      id: "team-qa",
+      name: "web-e2e-tests",
+      boardChannel: "hq/web-e2e-tests",
+      createdAt: "2026-11-28T10:00:00Z",
+    };
+    const snapshot: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [fx.team, qaTeam],
+      sessions: [fx.agentWorking, fx.agentWaiting],
+    };
+
+    const baseRoot: BoardMessage = {
+      id: "msg_opt_1",
+      channel: "hq/billing-v2",
+      text: "Initial billing rollout discussion",
+      createdAt: "2026-11-28T10:00:00Z",
+      by: { profile: "billing-v2-miles" },
+    };
+    let serverThreads: BoardThreadSummary[] = [
+      {
+        id: "msg_opt_1",
+        channel: "hq/billing-v2",
+        title: "Initial billing rollout discussion",
+        preview: "Initial billing rollout discussion",
+        authorLabel: "@billing-v2-miles",
+        isHuman: false,
+        labels: {},
+        replyCount: 0,
+        createdAt: "2026-11-28T10:00:00Z",
+        updatedAt: "2026-11-28T10:00:00Z",
+      },
+    ];
+    let serverThreadDetail: BoardThread = { root: baseRoot, replies: [] };
+
+    let resolveReply!: (msg: BoardMessage) => void;
+    const replyBoardThread = vi.fn(
+      (_threadId: string, text: string) =>
+        new Promise<BoardMessage>((resolve) => {
+          resolveReply = (msg) => {
+            serverThreadDetail = {
+              ...serverThreadDetail,
+              replies: [...serverThreadDetail.replies, msg],
+            };
+            serverThreads = serverThreads.map((t) =>
+              t.id === "msg_opt_1" ? { ...t, replyCount: 1, preview: text } : t,
+            );
+            resolve(msg);
+          };
+        }),
+    );
+
+    let resolvePost!: (msg: BoardMessage) => void;
+    const postBoardMessage = vi.fn(
+      (channel: string, text: string) =>
+        new Promise<BoardMessage>((resolve) => {
+          resolvePost = (msg) => {
+            serverThreads = [
+              {
+                id: msg.id,
+                channel,
+                title: text,
+                preview: text,
+                authorLabel: "you",
+                isHuman: true,
+                labels: {},
+                replyCount: 0,
+                createdAt: msg.createdAt,
+                updatedAt: msg.createdAt,
+              },
+              ...serverThreads,
+            ];
+            resolve(msg);
+          };
+        }),
+    );
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [fx.agentWorking] }),
+      addTeamMember: async () => fx.agentWaiting,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => [],
+      listBoardChannels: async () => ["hq/billing-v2", "general"],
+      listBoardThreads: async () => serverThreads,
+      readBoardThread: async (id) => (id === "msg_opt_1" ? serverThreadDetail : null),
+      replyBoardThread,
+      postBoardMessage,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snapshot} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    // Switch to Board (`b`) and open reply composer (`r`)
+    tui.stdin.write("b");
+    await tui.settle();
+    tui.stdin.write("r");
+    await tui.settle();
+
+    // 1. Typing `@` opens the autocomplete popup listing teams (@all, @billing-v2, @web-e2e-tests) & agents!
+    tui.stdin.write("Hey @");
+    await tui.settle();
+    const popupFrame = tui.lastFrame();
+    expect(popupFrame).toContain("Tag team or agent");
+    expect(popupFrame).toContain("@all");
+    expect(popupFrame).toContain("@billing-v2");
+    expect(popupFrame).toContain("@web-e2e-tests");
+
+    // 2. Filter to `@web` -> highlights `@web-e2e-tests`, Tab inserts `@web-e2e-tests `!
+    tui.stdin.write("web");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("@web-e2e-tests");
+    tui.stdin.write("\t");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Hey @web-e2e-tests ");
+    expect(tui.lastFrame()).not.toContain("Tag team or agent");
+
+    // 3. Finish typing and submit (`Enter`): reply appears IMMEDIATELY with `sending…` BEFORE backend resolves!
+    tui.stdin.write("please run smoke tests");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(replyBoardThread).toHaveBeenCalledWith(
+      "msg_opt_1",
+      "Hey @web-e2e-tests please run smoke tests",
+    );
+    const optimisticReplyFrame = tui.lastFrame();
+    expect(optimisticReplyFrame).toContain("Hey @web-e2e-tests please run smoke tests");
+    expect(optimisticReplyFrame).toContain("sending");
+
+    // 4. Resolve backend reply -> reconciles cleanly (message stays visible, `sending` indicator clears!)
+    resolveReply({
+      id: "msg_rep_confirmed",
+      channel: "hq/billing-v2",
+      threadId: "msg_opt_1",
+      text: "Hey @web-e2e-tests please run smoke tests",
+      createdAt: "2026-11-28T10:05:00Z",
+      by: { handle: "meir" },
+    });
+    await tui.settle();
+    const confirmedReplyFrame = tui.lastFrame();
+    expect(confirmedReplyFrame).toContain("Hey @web-e2e-tests please run smoke tests");
+    expect(confirmedReplyFrame).not.toContain("sending…");
+
+    // 5. Open new post composer (`p`), tag `@billing-v2` via arrow + Tab, and submit -> appears IMMEDIATELY before resolve!
+    tui.stdin.write("p");
+    await tui.settle();
+    tui.stdin.write("@");
+    await tui.settle();
+    // Move down from `@all` to `@billing-v2` and insert via Tab
+    tui.stdin.write("\x1b[B");
+    tui.stdin.write("\t");
+    tui.stdin.write("deploying now");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(postBoardMessage).toHaveBeenCalledWith("hq/billing-v2", "@billing-v2 deploying now");
+    const optimisticPostFrame = tui.lastFrame();
+    expect(optimisticPostFrame).toContain("@billing-v2 deploying now");
+    expect(optimisticPostFrame).toContain("sending");
+
+    // 6. Resolve backend post -> stays visible cleanly without `sending`
+    resolvePost({
+      id: "msg_post_confirmed",
+      channel: "hq/billing-v2",
+      text: "@billing-v2 deploying now",
+      createdAt: "2026-11-28T10:10:00Z",
+      by: { handle: "meir" },
+    });
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("@billing-v2 deploying now");
+    expect(tui.lastFrame()).not.toContain("sending…");
+
+    await tui.unmount();
+  });
+
+  it("switches a team's cooperation model with [c] and supports decoupled role selection in Add Teammate [+]", async () => {
+    const fx = createFixtureState();
+    const standingTeam: Team = {
+      ...fx.team,
+      name: "formal-verification",
+      templateName: "jam",
+      boardChannel: "hq/formal-verification",
+    };
+    const snapshot: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [standingTeam],
+      sessions: [],
+    };
+    const updateTeamTemplate = vi.fn(async (_target: string, templateName: string | null) => ({
+      ...standingTeam,
+      templateName: templateName ?? undefined,
+    }));
+    const addTeamMember = vi.fn(async () => ({
+      ...fx.agentWorking,
+      name: "hunter",
+      role: "driver",
+      teamId: standingTeam.id,
+    }));
+
+    const builtinTemplates = loadAllTemplates({ hq2Home: "/tmp/nonexistent-hq2-home" });
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: standingTeam, sessions: [] }),
+      updateTeamTemplate,
+      addTeamMember,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => builtinTemplates,
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snapshot} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    // Team header shows current cooperation model (`jam`) and `[c] mode`
+    expect(tui.lastFrame()).toContain("formal-verification");
+    expect(tui.lastFrame()).toContain("jam");
+    expect(tui.lastFrame()).toContain("[c] mode");
+
+    // 1. Press `c` on the team row -> opens Cooperation Model switcher modal
+    tui.stdin.write("c");
+    await tui.settle();
+    const modeFrame = tui.lastFrame();
+    expect(modeFrame).toContain("Cooperation Model → formal-verification");
+    expect(modeFrame).toContain("jam");
+    expect(modeFrame).toContain("spotlight");
+    expect(modeFrame).toContain("red-team");
+    expect(modeFrame).toContain("delivery");
+    expect(modeFrame).toContain("investigate");
+
+    // Current selection is `jam`; navigate to `spotlight` and press Enter
+    const jamPos = builtinTemplates.findIndex((t) => t.name === "jam");
+    const spotlightPos = builtinTemplates.findIndex((t) => t.name === "spotlight");
+    const steps = spotlightPos - jamPos;
+    for (let i = 0; i < Math.abs(steps); i++) {
+      tui.stdin.write(steps > 0 ? "\x1b[B" : "\x1b[A");
+    }
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(updateTeamTemplate).toHaveBeenCalledWith(standingTeam.id, "spotlight");
+
+    // 2. Update snapshot to spotlight team and press `+` -> AddTeammateModal offers decoupled Role cycler (`driver`)
+    standingTeam.templateName = "spotlight";
+    tui.stdin.write("+");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Role:");
+    expect(tui.lastFrame()).toContain("none (fluid)");
+
+    // Move down to Role field, select `driver` (first suggested role), leave Name blank for callsign, press Enter!
+    tui.stdin.write("\x1b[B");
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("driver");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(addTeamMember).toHaveBeenCalledWith(
+      expect.objectContaining({
+        teamId: standingTeam.id,
+        name: undefined,
+        role: "driver",
+      }),
+    );
+
+    await tui.unmount();
+  });
+
+  it("supports unified [S] Settings modal and [s] Assistant tab with inline harness setup, chat, and code-edit approval", async () => {
+    const fx = createFixtureState();
+    let currentSnapshot: DaemonSnapshot = {
+      ...fx.snapshot,
+      harnesses: [
+        { id: "claude", name: "Claude Code", available: true, binary: "claude", version: "2.1.0", source: "builtin" },
+        { id: "codex", name: "Codex", available: true, binary: "codex", version: "0.9.0", source: "builtin" },
+        { id: "grok", name: "Grok CLI", available: false, binary: "grok", source: "builtin" },
+      ],
+      assistant: {
+        config: { enabled: false, codeEditPolicy: "ask" },
+        sourceRepoPath: "/repo/hq2",
+        bugReportRepo: "expect2/hq2",
+        codeEditGrant: null,
+        pendingCodeEditRequest: null,
+        pendingBugReportRequest: null,
+      },
+    };
+
+    const updateConfig = vi.fn(async (params: import("../src/shared/protocol.js").UpdateHq2ConfigParams) => {
+      const nextAssistantCfg = {
+        ...(currentSnapshot.assistant?.config ?? {}),
+        ...(params.assistant ?? {}),
+      };
+      currentSnapshot = {
+        ...currentSnapshot,
+        defaultHarness: params.defaultHarness ?? currentSnapshot.defaultHarness,
+        assistant: {
+          ...currentSnapshot.assistant!,
+          config: nextAssistantCfg,
+        },
+      };
+      return currentSnapshot;
+    });
+    const sendAssistantMessage = vi.fn(async () => ({
+      ...fx.agentWorking,
+      id: "asst-1",
+      name: "hq2-assistant",
+      kind: "assistant" as const,
+      harness: "codex",
+    }));
+    const respondAssistantCodeEdit = vi.fn(async (decision: "once" | "session" | "deny") => ({
+      ...currentSnapshot.assistant!,
+      pendingCodeEditRequest: null,
+      codeEditGrant:
+        decision === "deny"
+          ? null
+          : { scope: decision, grantedAt: new Date().toISOString(), reason: "Add feature" },
+    }));
+
+    const respondAssistantBugReport = vi.fn(async (decision: "submit" | "cancel") => ({
+      snapshot: { ...currentSnapshot.assistant!, pendingBugReportRequest: null },
+      result:
+        decision === "submit"
+          ? {
+              ok: true,
+              method: "gh" as const,
+              url: "https://github.com/expect2/hq2/issues/7",
+              message: "Created GitHub issue: https://github.com/expect2/hq2/issues/7",
+            }
+          : undefined,
+    }));
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => currentSnapshot,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      updateConfig,
+      sendAssistantMessage,
+      getAssistantTranscript: async () => ({
+        sessionId: "asst-1",
+        items: [
+          { id: "u1", kind: "user", text: "Why did board polling stall?" },
+          { id: "a1", kind: "assistant", text: "Checked hq2d.log: Vercel Board returned HTTP 502 once." },
+        ],
+        queuedMessages: [],
+      }),
+      respondAssistantCodeEdit,
+      revokeAssistantCodeEdit: async () => currentSnapshot.assistant!,
+      respondAssistantBugReport,
+      addTeamMember: async () => fx.agentWorking,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => [],
+      listAllTemplates: async () => ({ team: [], system: [] }),
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={currentSnapshot} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    // 1. Top bar shows `[s] Assistant` and `[S] settings`
+    expect(tui.lastFrame()).toContain("[s] Assistant");
+    expect(tui.lastFrame()).toContain("[S] settings");
+
+    // 2. Press `s` -> opens Assistant tab showing inline installed-harness setup picker (excludes unavailable `grok`)
+    tui.stdin.write("s");
+    await tui.settle();
+    const setupFrame = tui.lastFrame();
+    expect(setupFrame).toContain("Set Up hq2 Assistant");
+    expect(setupFrame).toContain("claude");
+    expect(setupFrame).toContain("codex");
+    expect(setupFrame).not.toContain("Grok CLI");
+
+    // Select `codex` (down + Enter) -> saves config and activates Assistant view!
+    tui.stdin.write("\x1b[B");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(updateConfig).toHaveBeenCalledWith({
+      assistant: { enabled: true, harness: "codex" },
+    });
+    expect(tui.lastFrame()).toContain("hq2 Assistant");
+    expect(tui.lastFrame()).toContain("codex");
+    expect(tui.lastFrame()).toContain("Checked hq2d.log");
+
+    // 3. Press Space, type question, Enter -> calls sendAssistantMessage!
+    tui.stdin.write(" ");
+    await tui.settle();
+    tui.stdin.write("Inspect board logs");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendAssistantMessage).toHaveBeenCalledWith("Inspect board logs");
+
+    // 4. Press `S` -> opens unified 2-pane Settings modal with Assistant, Board, Templates, Plugins, Hosts
+    tui.stdin.write("S");
+    await tui.settle();
+    const settingsFrame = tui.lastFrame();
+    expect(settingsFrame).toContain("hq2 Settings");
+    expect(settingsFrame).toContain("Assistant & General Settings");
+    expect(settingsFrame).toContain("Board");
+    expect(settingsFrame).toContain("Templates");
+    expect(settingsFrame).toContain("Plugins");
+    expect(settingsFrame).toContain("Hosts");
+
+    // Cycle code-edit policy or harness and press Enter to save, then Esc twice to close Settings
+    tui.stdin.write("\x1b"); // back to nav
+    tui.stdin.write("\x1b"); // close Settings
+    await tui.settle();
+
+    // 5. Simulate pending code-edit authorization request -> amber banner appears, `y` approves once!
+    currentSnapshot = {
+      ...currentSnapshot,
+      assistant: {
+        ...currentSnapshot.assistant!,
+        pendingCodeEditRequest: {
+          id: "req-1",
+          reason: "Add quick filter hotkey",
+          requestedAt: new Date().toISOString(),
+          sourceRepoPath: "/repo/hq2",
+        },
+      },
+    };
+    // Trigger snapshot update via Settings save or re-render via `S` -> `Esc` -> `Esc`
+    const tui2 = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={currentSnapshot} captureIntervalMs={60_000} />,
+    );
+    await tui2.settle();
+    tui2.stdin.write("s");
+    await tui2.settle();
+    expect(tui2.lastFrame()).toContain("CODE EDIT AUTHORIZATION REQUESTED");
+    expect(tui2.lastFrame()).toContain("Add quick filter hotkey");
+    tui2.stdin.write("y");
+    await tui2.settle();
+    expect(respondAssistantCodeEdit).toHaveBeenCalledWith("once");
+
+    // 6. Pending bug report review banner appears -> pressing `y` submits to expect2/hq2!
+    currentSnapshot = {
+      ...currentSnapshot,
+      assistant: {
+        ...currentSnapshot.assistant!,
+        pendingCodeEditRequest: null,
+        pendingBugReportRequest: {
+          id: "bug-1",
+          repo: "expect2/hq2",
+          title: "Board poller stalls on 502",
+          body: "## Summary\nRedacted",
+          filePath: "/tmp/bug-1.md",
+          labels: ["bug"],
+          requestedAt: new Date().toISOString(),
+        },
+      },
+    };
+    const tui3 = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={currentSnapshot} captureIntervalMs={60_000} />,
+    );
+    await tui3.settle();
+    tui3.stdin.write("s");
+    await tui3.settle();
+    expect(tui3.lastFrame()).toContain("BUG REPORT READY → github.com/expect2/hq2");
+    expect(tui3.lastFrame()).toContain("Board poller stalls on 502");
+    tui3.stdin.write("y");
+    await tui3.settle();
+    expect(respondAssistantBugReport).toHaveBeenCalledWith("submit");
+
+    await tui.unmount();
+    await tui2.unmount();
+    await tui3.unmount();
+  });
+});

@@ -1,0 +1,1222 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+import type {
+  AgentSession,
+  BoardAuthStatus,
+  BoardConfig,
+  BoardMessage,
+  BoardThread,
+  BoardThreadSummary,
+  Team,
+  VercelTeamInfo,
+  WakeupEvent,
+} from "../shared/protocol.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface CommandRunnerResult {
+  stdout: string;
+  stderr: string;
+}
+
+export type CommandRunner = (
+  cmd: string,
+  args: string[],
+  options?: { cwd?: string; env?: Record<string, string | undefined>; timeoutMs?: number },
+) => Promise<CommandRunnerResult>;
+
+export const defaultCommandRunner: CommandRunner = async (cmd, args, options) => {
+  const { stdout, stderr } = await execFileAsync(cmd, args, {
+    cwd: options?.cwd,
+    env: options?.env ? { ...process.env, ...options.env } : process.env,
+    timeout: options?.timeoutMs ?? 20_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return { stdout, stderr };
+};
+
+export interface ResolvedBoardTarget {
+  configured: boolean;
+  flags: string[];
+  flagsString: string;
+  env: Record<string, string>;
+  label: string;
+}
+
+/**
+ * Resolves Vercel Board connection target with zero hardcoding:
+ * 1. Explicit config (`<repo>/.hq2/config.json` or `~/.hq2/config.json`)
+ * 2. `BOARD_URL` environment variable
+ * 3. Repo's `vercel link` context (no extra flags needed)
+ */
+export function resolveBoardTarget(
+  boardConfig?: BoardConfig,
+  env: Record<string, string | undefined> = process.env,
+): ResolvedBoardTarget {
+  const flags: string[] = [];
+  const extraEnv: Record<string, string> = {};
+
+  if (boardConfig?.url) {
+    extraEnv.BOARD_URL = boardConfig.url;
+  } else if (env.BOARD_URL) {
+    extraEnv.BOARD_URL = env.BOARD_URL;
+  }
+
+  if (boardConfig?.scope) {
+    flags.push("--scope", boardConfig.scope);
+  }
+  if (boardConfig?.name) {
+    flags.push("--name", boardConfig.name);
+  }
+
+  const configured = Boolean(
+    boardConfig?.url || boardConfig?.name || boardConfig?.scope || env.BOARD_URL,
+  );
+
+  const label = boardConfig?.name
+    ? `${boardConfig.scope ? `${boardConfig.scope}/` : ""}${boardConfig.name}`
+    : boardConfig?.scope
+      ? `${boardConfig.scope} (default)`
+      : extraEnv.BOARD_URL
+        ? extraEnv.BOARD_URL
+        : "unconfigured";
+
+  return {
+    configured,
+    flags,
+    flagsString: flags.join(" "),
+    env: extraEnv,
+    label,
+  };
+}
+
+export interface WakeupDecision {
+  sessionId: string;
+  event: WakeupEvent;
+}
+
+export interface ChatterBucket {
+  timestamps: number[];
+  pausedUntil?: number;
+}
+
+export interface BoardRouterOptions {
+  boardConfig?: BoardConfig;
+  cwd?: string;
+  runner?: CommandRunner;
+  chatterMaxWakeups?: number;
+  chatterWindowMs?: number;
+  pollIntervalMs?: number;
+}
+
+/**
+ * Single serialized Vercel Board CLI client & wakeup router for one `hq2d` host.
+ * - Polls with cursor (`--after`) and runs full sync every 10th cycle.
+ * - Wakes an agent ONLY on explicit `@mention` (or `@all`) or human reply (`!by.profile`)
+ *   in a thread that agent started or participated in.
+ * - Enforces an anti-loop chatter circuit breaker per channel.
+ */
+export class BoardRouter {
+  private readonly runner: CommandRunner;
+  private readonly chatterMaxWakeups: number;
+  private readonly chatterWindowMs: number;
+  private readonly pollIntervalMs: number;
+  private readonly chatterByChannel = new Map<string, ChatterBucket>();
+  private readonly threadParticipants = new Map<string, Set<string>>(); // threadId -> Set<boardProfile>
+  private readonly seenMessageIds = new Set<string>();
+  private cachedMessages: BoardMessage[] = [];
+  private cursor?: string;
+  private lastFullSyncAtMs = 0;
+  private polling = false;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private boardConfig?: BoardConfig;
+  private cwd?: string;
+
+  constructor(options?: BoardRouterOptions) {
+    this.runner = options?.runner ?? defaultCommandRunner;
+    this.boardConfig = options?.boardConfig;
+    this.cwd = options?.cwd;
+    this.chatterMaxWakeups = options?.chatterMaxWakeups ?? 8;
+    this.chatterWindowMs = options?.chatterWindowMs ?? 5 * 60_000;
+    this.pollIntervalMs = options?.pollIntervalMs ?? options?.boardConfig?.pollIntervalMs ?? 2_000;
+  }
+
+  setConfig(boardConfig?: BoardConfig, cwd?: string): void {
+    const prevTarget = resolveBoardTarget(this.boardConfig);
+    const nextTarget = resolveBoardTarget(boardConfig);
+    this.boardConfig = boardConfig;
+    if (cwd) this.cwd = cwd;
+    if (
+      prevTarget.flagsString !== nextTarget.flagsString ||
+      prevTarget.env.BOARD_URL !== nextTarget.env.BOARD_URL
+    ) {
+      this.cachedMessages = [];
+      this.seenMessageIds.clear();
+      this.threadParticipants.clear();
+      this.cursor = undefined;
+      this.lastFullSyncAtMs = 0;
+    }
+  }
+
+  setCursor(cursor?: string): void {
+    this.cursor = cursor;
+  }
+
+  getCursor(): string | undefined {
+    return this.cursor;
+  }
+
+  seedSeenMessageIds(ids: Iterable<string>): void {
+    for (const id of ids) {
+      if (typeof id === "string" && id) {
+        this.seenMessageIds.add(id);
+      }
+    }
+  }
+
+  getSeenMessageIds(limit = 500): string[] {
+    const all = [...this.seenMessageIds];
+    return all.length > limit ? all.slice(all.length - limit) : all;
+  }
+
+  getResolvedTarget(): ResolvedBoardTarget {
+    return resolveBoardTarget(this.boardConfig);
+  }
+
+  async checkWhoami(): Promise<{ ok: boolean; raw?: string; error?: string }> {
+    const target = this.getResolvedTarget();
+    try {
+      const { stdout } = await this.runner(
+        "vercel",
+        ["board", "whoami", "--json", ...target.flags],
+        { cwd: this.cwd, env: target.env, timeoutMs: 8_000 },
+      );
+      const cliErr = extractJsonErrorStatus(stdout);
+      if (cliErr) return { ok: false, error: cliErr };
+      return { ok: true, raw: stdout.trim() };
+    } catch (err) {
+      return { ok: false, error: extractCliError(err) };
+    }
+  }
+
+  /**
+   * Lists the Vercel teams the currently authenticated user belongs to.
+   */
+  async listVercelTeams(): Promise<VercelTeamInfo[]> {
+    try {
+      const { stdout } = await this.runner("vercel", ["teams", "list", "--json"], {
+        cwd: this.cwd,
+        timeoutMs: 10_000,
+      });
+      return parseVercelTeamsJson(stdout);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Inspects full Vercel CLI + auth + Board readiness so CLI and TUI can guide setup cleanly.
+   */
+  async inspectAuthStatus(options?: { includeTeams?: boolean }): Promise<BoardAuthStatus> {
+    const checkedAt = new Date().toISOString();
+    const target = this.getResolvedTarget();
+
+    // 1. Check vercel binary presence
+    try {
+      await this.runner("vercel", ["--version"], { cwd: this.cwd, timeoutMs: 5_000 });
+    } catch {
+      return {
+        state: "missing_cli",
+        vercelCliAvailable: false,
+        availableTeams: [],
+        error: "Vercel CLI (`vercel`) is not installed. Install with: npm i -g vercel",
+        checkedAt,
+      };
+    }
+
+    // 2. If BOARD_URL is explicitly set, check board directly (local `vb serve` needs no Vercel login!)
+    const boardUrl = this.boardConfig?.url ?? process.env.BOARD_URL;
+    if (boardUrl) {
+      const who = await this.checkWhoami();
+      if (who.ok) {
+        return {
+          state: "ready",
+          vercelCliAvailable: true,
+          boardUrl,
+          scope: this.boardConfig?.scope,
+          boardName: this.boardConfig?.name,
+          availableTeams: [],
+          checkedAt,
+        };
+      }
+      return {
+        state: "error",
+        vercelCliAvailable: true,
+        boardUrl,
+        scope: this.boardConfig?.scope,
+        boardName: this.boardConfig?.name,
+        availableTeams: [],
+        error: who.error ?? `Unable to reach board at ${boardUrl}`,
+        checkedAt,
+      };
+    }
+
+    // 3. Check `vercel whoami` authentication
+    let vercelUser: string | undefined;
+    try {
+      const { stdout } = await this.runner("vercel", ["whoami"], {
+        cwd: this.cwd,
+        timeoutMs: 8_000,
+      });
+      vercelUser = stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && !s.startsWith("Vercel CLI"))
+        .pop();
+    } catch (err) {
+      return {
+        state: "unauthenticated",
+        vercelCliAvailable: true,
+        scope: this.boardConfig?.scope,
+        boardName: this.boardConfig?.name,
+        availableTeams: [],
+        error: extractCliError(err) || "Not logged in to Vercel. Run `vercel login`.",
+        checkedAt,
+      };
+    }
+
+    const availableTeams = options?.includeTeams ? await this.listVercelTeams() : [];
+
+    // 4. Require explicit Board configuration (`~/.hq2/config.json`, `<repo>/.hq2/config.json`, or `BOARD_URL`)
+    //    so first-run hq2 prompts the user instead of silently attaching to an empty default board.
+    if (!target.configured) {
+      return {
+        state: "unconfigured",
+        vercelCliAvailable: true,
+        vercelUser,
+        availableTeams,
+        error: "Configure a Vercel Board so agents can coordinate (choose a team and default or named board).",
+        checkedAt,
+      };
+    }
+
+    // 5. Verify live board access (`vercel board whoami --json`)
+    const boardWho = await this.checkWhoami();
+    if (boardWho.ok) {
+      const parsed = parseBoardWhoamiMeta(boardWho.raw ?? "");
+      return {
+        state: "ready",
+        vercelCliAvailable: true,
+        vercelUser,
+        scope: this.boardConfig?.scope ?? parsed.scope,
+        boardName: this.boardConfig?.name ?? parsed.boardName,
+        boardUrl: parsed.boardUrl,
+        availableTeams,
+        checkedAt,
+      };
+    }
+
+    const errMsg = boardWho.error ?? "";
+    const looksUnconfigured =
+      /no board|not linked|specify --name|unknown board|not found/i.test(errMsg);
+
+    return {
+      state: looksUnconfigured ? "unconfigured" : "error",
+      vercelCliAvailable: true,
+      vercelUser,
+      scope: this.boardConfig?.scope,
+      boardName: this.boardConfig?.name,
+      availableTeams,
+      error: errMsg || "No Vercel Board configured yet. Run `hq2 board setup` or press B.",
+      checkedAt,
+    };
+  }
+
+  /**
+   * Verifies (and with `ensure: true`, creates if absent) a Vercel Board connection.
+   */
+  async ensureAndVerifyBoard(params: {
+    scope?: string;
+    name?: string;
+    url?: string;
+    ensure?: boolean;
+  }): Promise<{ ok: boolean; raw?: string; error?: string }> {
+    const args = ["board", "whoami", "--json"];
+    const env: Record<string, string> = {};
+    if (params.url) {
+      args.push("--url", params.url);
+      env.BOARD_URL = params.url;
+    }
+    if (params.scope) args.push("--scope", params.scope);
+    if (params.name) {
+      args.push("--name", params.name);
+      if (params.ensure === true) args.push("--ensure");
+    }
+
+    try {
+      const { stdout } = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env,
+        timeoutMs: 15_000,
+      });
+      const cliErr = extractJsonErrorStatus(stdout);
+      if (cliErr) return { ok: false, error: cliErr };
+      return { ok: true, raw: stdout.trim() };
+    } catch (err) {
+      return { ok: false, error: extractCliError(err) };
+    }
+  }
+
+  /**
+   * Lists channels on the configured Vercel Board (`vercel board channels --json`).
+   */
+  async listChannels(): Promise<string[]> {
+    const target = this.getResolvedTarget();
+    const args = ["board", "channels", "--json", ...target.flags];
+    try {
+      const { stdout } = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env: target.env,
+        timeoutMs: 12_000,
+      });
+      if (extractJsonErrorStatus(stdout)) {
+        throw new Error(extractJsonErrorStatus(stdout)!);
+      }
+      const parsed = parseJsonFromCli(stdout);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const channelsRaw = (parsed as Record<string, unknown>).channels;
+        if (Array.isArray(channelsRaw)) {
+          const paths = channelsRaw
+            .map((entry) => {
+              if (typeof entry === "string") return normalizeChannel(entry);
+              if (entry && typeof entry === "object") {
+                const p = (entry as Record<string, unknown>).path ?? (entry as Record<string, unknown>).name;
+                if (typeof p === "string") return normalizeChannel(p);
+              }
+              return "";
+            })
+            .filter(Boolean);
+          return [...new Set(paths)].sort((a, b) => a.localeCompare(b));
+        }
+      }
+    } catch {
+      // Fallback to channels seen in cached messages
+    }
+    return [...new Set(this.cachedMessages.map((m) => normalizeChannel(m.channel)).filter(Boolean))].sort(
+      (a, b) => a.localeCompare(b),
+    );
+  }
+
+  /**
+   * Lists threads across the board or for a specific channel.
+   */
+  async listThreads(options?: { channel?: string; limit?: number }): Promise<BoardThreadSummary[]> {
+    const target = this.getResolvedTarget();
+    const args = ["board", "read"];
+    if (options?.channel) {
+      args.push(normalizeChannel(options.channel));
+    }
+    args.push("--json", "--limit", String(options?.limit ?? 200), ...target.flags);
+
+    try {
+      const { stdout } = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env: target.env,
+      });
+      if (extractJsonErrorStatus(stdout)) {
+        throw new Error(extractJsonErrorStatus(stdout)!);
+      }
+      const messages = parseBoardMessagesJson(stdout);
+      if (!options?.channel) {
+        this.mergeCachedMessages(messages);
+      }
+      return buildThreadSummaries(messages);
+    } catch {
+      // On team boards where channel-less `board read` is disallowed, fan out across known channels.
+      if (!options?.channel) {
+        try {
+          const channels = (await this.listChannels()).slice(0, 16);
+          if (channels.length > 0) {
+            const perChannelLimit = String(Math.min(options?.limit ?? 40, 50));
+            const results = await Promise.allSettled(
+              channels.map(async (ch) => {
+                const { stdout } = await this.runner(
+                  "vercel",
+                  ["board", "read", normalizeChannel(ch), "--json", "--limit", perChannelLimit, ...target.flags],
+                  { cwd: this.cwd, env: target.env },
+                );
+                if (extractJsonErrorStatus(stdout)) return [] as BoardMessage[];
+                return parseBoardMessagesJson(stdout);
+              }),
+            );
+            const collected: BoardMessage[] = [];
+            for (const r of results) {
+              if (r.status === "fulfilled" && r.value.length > 0) {
+                collected.push(...r.value);
+              }
+            }
+            if (collected.length > 0) {
+              this.mergeCachedMessages(collected);
+              return buildThreadSummaries(collected);
+            }
+          }
+        } catch {
+          // Fall through to cached messages
+        }
+      }
+      // Fallback to cached messages if CLI is offline or unconfigured
+      const filtered = options?.channel
+        ? this.cachedMessages.filter(
+            (m) => normalizeChannel(m.channel) === normalizeChannel(options.channel!),
+          )
+        : this.cachedMessages;
+      return buildThreadSummaries(filtered);
+    }
+  }
+
+  async readThread(threadId: string): Promise<BoardThread | null> {
+    const target = this.getResolvedTarget();
+    try {
+      const { stdout } = await this.runner(
+        "vercel",
+        ["board", "read", threadId, "--json", ...target.flags],
+        { cwd: this.cwd, env: target.env },
+      );
+      if (!extractJsonErrorStatus(stdout)) {
+        const messages = parseBoardMessagesJson(stdout);
+        if (messages.length > 0) {
+          this.mergeCachedMessages(messages);
+          const root = messages.find((m) => m.id === threadId) ?? messages[0]!;
+          const replies = messages
+            .filter((m) => m.id !== root.id)
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+          return { root, replies };
+        }
+      }
+    } catch {
+      // fall back to cache
+    }
+
+    const root = this.cachedMessages.find((m) => m.id === threadId);
+    if (!root) return null;
+    const replies = this.cachedMessages
+      .filter((m) => m.id !== root.id && (m.threadId === root.id || m.parentId === root.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return { root, replies };
+  }
+
+  async postMessage(params: {
+    channel: string;
+    text: string;
+    asProfile?: string;
+    labels?: Record<string, string>;
+  }): Promise<BoardMessage | null> {
+    const channel = normalizeChannel(params.channel);
+    const text = params.text.trim();
+    if (!channel) throw new Error("Channel name is required.");
+    if (!text) throw new Error("Message text cannot be empty.");
+
+    const target = this.getResolvedTarget();
+    const args = ["board", "post", channel, text, "--json"];
+    if (params.asProfile) {
+      args.push("--as", params.asProfile);
+    }
+    if (params.labels) {
+      for (const [k, v] of Object.entries(params.labels)) {
+        args.push("--label", `${k}=${v}`);
+      }
+    }
+    args.push(...target.flags);
+
+    let stdout: string;
+    try {
+      const res = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env: target.env,
+      });
+      stdout = res.stdout;
+    } catch (err) {
+      throw new Error(extractCliError(err) || "Failed to post message to Vercel Board");
+    }
+    const cliErr = extractJsonErrorStatus(stdout);
+    if (cliErr) throw new Error(cliErr);
+    const parsed = parseBoardMessagesJson(stdout);
+    const raw = parsed[0] ?? null;
+    const msg: BoardMessage | null = raw
+      ? { ...raw, channel: normalizeChannel(raw.channel || channel) }
+      : null;
+    if (msg) {
+      this.seenMessageIds.add(msg.id);
+      this.mergeCachedMessages([msg]);
+    }
+    return msg;
+  }
+
+  async replyToThread(params: {
+    threadId: string;
+    text: string;
+    asProfile?: string;
+  }): Promise<BoardMessage | null> {
+    const threadId = params.threadId.trim();
+    const text = params.text.trim();
+    if (!threadId) throw new Error("Thread ID is required.");
+    if (!text) throw new Error("Reply text cannot be empty.");
+
+    const target = this.getResolvedTarget();
+    const args = ["board", "reply", threadId, text, "--json"];
+    if (params.asProfile) {
+      args.push("--as", params.asProfile);
+    }
+    args.push(...target.flags);
+
+    let stdout: string;
+    try {
+      const res = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env: target.env,
+      });
+      stdout = res.stdout;
+    } catch (err) {
+      throw new Error(extractCliError(err) || "Failed to reply to Vercel Board thread");
+    }
+    const cliErr = extractJsonErrorStatus(stdout);
+    if (cliErr) throw new Error(cliErr);
+    const parsed = parseBoardMessagesJson(stdout);
+    const raw = parsed[0] ?? null;
+    const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
+    const msg: BoardMessage | null = raw
+      ? {
+          ...raw,
+          channel: normalizeChannel(
+            raw.channel && raw.channel !== "general"
+              ? raw.channel
+              : cachedRoot?.channel || raw.channel || "general",
+          ),
+          threadId: raw.threadId ?? threadId,
+          parentId: raw.parentId ?? threadId,
+        }
+      : null;
+    if (msg) {
+      this.seenMessageIds.add(msg.id);
+      this.mergeCachedMessages([msg]);
+    }
+    return msg;
+  }
+
+  /**
+   * Executes one serialized poll cycle and computes targeted wakeup decisions.
+   */
+  async pollOnce(
+    sessions: AgentSession[],
+    teams: Team[],
+    nowMs = Date.now(),
+  ): Promise<{ messages: BoardMessage[]; wakeups: WakeupDecision[]; cursor?: string }> {
+    if (this.polling) {
+      return { messages: [], wakeups: [], cursor: this.cursor };
+    }
+    this.polling = true;
+    try {
+      const target = this.getResolvedTarget();
+      const fullSyncIntervalMs = 5 * 60_000;
+      const isFullSync =
+        !this.cursor || (this.lastFullSyncAtMs > 0 && nowMs - this.lastFullSyncAtMs >= fullSyncIntervalMs);
+      const args = ["board", "read", "--json"];
+      if (isFullSync) {
+        args.push("--limit", "500");
+      } else if (this.cursor) {
+        args.push("--after", this.cursor);
+      }
+      args.push(...target.flags);
+
+      const { stdout } = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env: target.env,
+      });
+
+      const cliErr = extractJsonErrorStatus(stdout);
+      if (cliErr) {
+        throw new Error(cliErr);
+      }
+
+      if (isFullSync) {
+        this.lastFullSyncAtMs = nowMs;
+      } else if (this.lastFullSyncAtMs === 0) {
+        this.lastFullSyncAtMs = nowMs;
+      }
+
+      const fetched = parseBoardMessagesJson(stdout);
+      const nextCursor = extractCursorFromJson(stdout) ?? fetched.at(-1)?.id ?? this.cursor;
+
+      // Record participation from all fetched messages first
+      this.mergeCachedMessages(fetched);
+
+      // Filter strictly to newly observed messages
+      const hadPriorCursor = Boolean(this.cursor);
+      const hadSeededSeenIds = this.seenMessageIds.size > 0;
+      const newlySeen = fetched.filter((m) => !this.seenMessageIds.has(m.id));
+      for (const m of fetched) {
+        this.seenMessageIds.add(m.id);
+      }
+      if (nextCursor) {
+        this.cursor = nextCursor;
+      }
+
+      // First poll (no prior cursor) OR a full-sync when seenMessageIds wasn't seeded yet
+      // only seeds the cursor/seen set without re-firing historical wakeups!
+      if (!hadPriorCursor || (isFullSync && !hadSeededSeenIds)) {
+        return { messages: newlySeen, wakeups: [], cursor: this.cursor };
+      }
+
+      const wakeups = this.evaluateWakeups(newlySeen, sessions, teams, nowMs);
+      return { messages: newlySeen, wakeups, cursor: this.cursor };
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  /**
+   * Pure wakeup matching logic + anti-loop chatter circuit breaker.
+   * Exposed publicly so unit tests can verify every rule deterministically.
+   */
+  evaluateWakeups(
+    newMessages: BoardMessage[],
+    sessions: AgentSession[],
+    teams: Team[],
+    nowMs = Date.now(),
+  ): WakeupDecision[] {
+    const teamsById = new Map(teams.map((t) => [t.id, t]));
+    const decisions: WakeupDecision[] = [];
+
+    for (const msg of newMessages) {
+      const channel = normalizeChannel(msg.channel);
+      const threadId = msg.threadId ?? msg.parentId ?? msg.id;
+      const authorProfile = msg.by?.profile?.toLowerCase();
+      const isHuman = !authorProfile;
+
+      // Update thread participation map
+      let participants = this.threadParticipants.get(threadId);
+      if (!participants) {
+        participants = new Set<string>();
+        this.threadParticipants.set(threadId, participants);
+      }
+      if (authorProfile) {
+        participants.add(authorProfile);
+      }
+
+      const mentions = extractMentions(msg.text);
+
+      for (const session of sessions) {
+        if (session.desiredState !== "running") continue;
+        if (!session.boardProfile) continue;
+
+        const profileLower = session.boardProfile.toLowerCase();
+        // Rule: Never wake an agent for its own post!
+        if (authorProfile && authorProfile === profileLower) continue;
+
+        const team = session.teamId ? teamsById.get(session.teamId) : undefined;
+        const teamChannel = team ? normalizeChannel(team.boardChannel) : undefined;
+        const inOwnTeamChannel = teamChannel === channel;
+        const teamNameLower = team?.name.toLowerCase();
+
+        const teamMention = Boolean(
+          teamNameLower &&
+            (mentions.has(teamNameLower) || mentions.has(`team/${teamNameLower}`)),
+        );
+
+        const explicitMention =
+          mentions.has(profileLower) ||
+          teamMention ||
+          (inOwnTeamChannel && (mentions.has(session.name.toLowerCase()) || mentions.has("all")));
+
+        const humanReplyInAgentThread =
+          isHuman &&
+          (msg.threadId !== undefined || msg.parentId !== undefined) &&
+          participants.has(profileLower);
+
+        if (!explicitMention && !humanReplyInAgentThread) continue;
+
+        // Anti-loop chatter circuit breaker (human replies always bypass!)
+        if (!isHuman && this.isChannelChatterTripped(channel, nowMs)) {
+          continue;
+        }
+        if (!isHuman) {
+          this.recordChannelWakeup(channel, nowMs);
+        }
+
+        decisions.push({
+          sessionId: session.id,
+          event: {
+            id: randomUUID(),
+            threadId,
+            channel,
+            reason: explicitMention ? "mention" : "human_reply",
+            summary: msg.text.trim().slice(0, 140),
+            author: msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human",
+            receivedAt: new Date(nowMs).toISOString(),
+          },
+        });
+      }
+    }
+
+    return decisions;
+  }
+
+  /**
+   * Resets a channel's chatter counter (e.g. when a session commits or edits files).
+   */
+  resetChannelChatter(channel: string): void {
+    this.chatterByChannel.delete(normalizeChannel(channel));
+  }
+
+  isChannelChatterTripped(channel: string, nowMs = Date.now()): boolean {
+    const key = normalizeChannel(channel);
+    const bucket = this.chatterByChannel.get(key);
+    if (!bucket) return false;
+    bucket.timestamps = bucket.timestamps.filter((t) => nowMs - t <= this.chatterWindowMs);
+    return bucket.timestamps.length >= this.chatterMaxWakeups;
+  }
+
+  /**
+   * Checks and records a chatter budget slot for direct agent-to-agent messaging.
+   * Returns `false` if the pair/channel has exceeded `chatterMaxWakeups` within `chatterWindowMs`.
+   */
+  tryConsumeChatterBudget(key: string, nowMs = Date.now()): boolean {
+    if (this.isChannelChatterTripped(key, nowMs)) return false;
+    this.recordChannelWakeup(key, nowMs);
+    return true;
+  }
+
+  private recordChannelWakeup(channel: string, nowMs: number): void {
+    const key = normalizeChannel(channel);
+    const bucket = this.chatterByChannel.get(key) ?? { timestamps: [] };
+    bucket.timestamps = bucket.timestamps.filter((t) => nowMs - t <= this.chatterWindowMs);
+    bucket.timestamps.push(nowMs);
+    this.chatterByChannel.set(key, bucket);
+  }
+
+  startPolling(
+    getState: () => { sessions: AgentSession[]; teams: Team[] },
+    onResult: (result: {
+      messages: BoardMessage[];
+      wakeups: WakeupDecision[];
+      cursor?: string;
+    }) => void,
+  ): void {
+    this.stopPolling();
+    const tick = async () => {
+      try {
+        const { sessions, teams } = getState();
+        if (teams.length === 0 && !this.getResolvedTarget().configured) return;
+        const res = await this.pollOnce(sessions, teams);
+        if (res.messages.length > 0 || res.wakeups.length > 0) {
+          onResult(res);
+        }
+      } catch {
+        // Board CLI temporarily offline — retry next tick
+      }
+    };
+    this.timer = setInterval(() => void tick(), this.pollIntervalMs);
+    this.timer.unref?.();
+  }
+
+  stopPolling(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  hasThreadParticipants(threadId: string): boolean {
+    const set = this.threadParticipants.get(threadId);
+    return Boolean(set && set.size > 0);
+  }
+
+  seedThreadParticipation(threadId: string, boardProfile: string): void {
+    let set = this.threadParticipants.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.threadParticipants.set(threadId, set);
+    }
+    set.add(boardProfile.toLowerCase());
+  }
+
+  private mergeCachedMessages(messages: BoardMessage[]): void {
+    const byId = new Map(this.cachedMessages.map((m) => [m.id, m]));
+    for (const msg of messages) {
+      byId.set(msg.id, msg);
+      const threadId = msg.threadId ?? msg.parentId ?? msg.id;
+      if (msg.by?.profile) {
+        this.seedThreadParticipation(threadId, msg.by.profile);
+      }
+    }
+    this.cachedMessages = [...byId.values()].sort((a, b) =>
+      a.createdAt.localeCompare(b.createdAt),
+    );
+  }
+}
+
+export function formatWakeupPrompt(event: WakeupEvent, boardFlags?: string): string {
+  const ch = event.channel.startsWith("#") ? event.channel : `#${event.channel}`;
+  const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
+  return `New activity on Vercel Board in thread ${event.threadId} (${ch}). Read the thread with \`vercel board read ${event.threadId}${flagSuffix}\` and act on it if needed. When mentioning hq2 agents in \`vercel board post\` / \`reply\`, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`;
+}
+
+export function normalizeChannel(channel: string): string {
+  return channel.trim().replace(/^#/, "");
+}
+
+export function extractMentions(text: string): Set<string> {
+  const mentions = new Set<string>();
+
+  // 1. Vercel Board canonical actor mentions: `@[vercel:user:<principal>+<profile>]`
+  const canonicalRe = /@\[[^\]\s]+\+([a-zA-Z0-9][a-zA-Z0-9_-]*)\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = canonicalRe.exec(text)) !== null) {
+    mentions.add(match[1]!.toLowerCase());
+  }
+
+  // 2. Qualified handle/profile mentions: `@alice/red-team-keith`
+  const qualifiedRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_.-]*)\/([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
+  while ((match = qualifiedRe.exec(text)) !== null) {
+    const handle = match[1]!.toLowerCase();
+    const profile = match[2]!.toLowerCase();
+    mentions.add(`${handle}/${profile}`);
+    mentions.add(profile);
+  }
+
+  // 3. Plain mentions: `@red-team-keith`, `@keith`, `@all`
+  const plainRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
+  while ((match = plainRe.exec(text)) !== null) {
+    mentions.add(match[1]!.toLowerCase());
+  }
+  return mentions;
+}
+
+function parseJsonFromCli(rawStdout: string): unknown | undefined {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Strip leading CLI banners or hints (e.g. `Vercel CLI ...` or `<claude-code-hint ... />`)
+    const objIdx = trimmed.indexOf("{");
+    const arrIdx = trimmed.indexOf("[");
+    let start = -1;
+    if (objIdx >= 0 && arrIdx >= 0) start = Math.min(objIdx, arrIdx);
+    else start = Math.max(objIdx, arrIdx);
+    if (start < 0) return undefined;
+    try {
+      return JSON.parse(trimmed.slice(start));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function extractJsonErrorStatus(rawStdout: string): string | undefined {
+  const parsed = parseJsonFromCli(rawStdout);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.status !== "error") return undefined;
+  if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+  if (typeof obj.reason === "string" && obj.reason.trim()) return obj.reason.trim();
+  return "Vercel Board CLI returned an error";
+}
+
+function normalizeRawMessage(
+  raw: unknown,
+  options?: { fallbackThreadId?: string; replyCountOverride?: number },
+): BoardMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const m = raw as Record<string, unknown>;
+  const id = typeof m.id === "string" ? m.id : undefined;
+  if (!id) return null;
+
+  const byObj = m.by && typeof m.by === "object" ? (m.by as Record<string, unknown>) : undefined;
+  const authorObj =
+    m.author && typeof m.author === "object" ? (m.author as Record<string, unknown>) : undefined;
+
+  const labelsRaw = m.labels;
+  const labels: Record<string, string> = {};
+  if (labelsRaw && typeof labelsRaw === "object" && !Array.isArray(labelsRaw)) {
+    for (const [k, v] of Object.entries(labelsRaw as Record<string, unknown>)) {
+      if (v !== undefined) labels[k] = String(v);
+    }
+  } else if (Array.isArray(labelsRaw)) {
+    for (const entry of labelsRaw) {
+      if (typeof entry === "string") {
+        const [k, ...rest] = entry.split("=");
+        if (k) labels[k] = rest.join("=") || "true";
+      }
+    }
+  }
+
+  const reId = typeof m.re === "string" && m.re ? m.re : undefined;
+  const replyToId = typeof m.replyTo === "string" && m.replyTo ? m.replyTo : undefined;
+  const threadId =
+    typeof m.threadId === "string"
+      ? m.threadId
+      : typeof m.thread_id === "string"
+        ? m.thread_id
+        : reId ?? options?.fallbackThreadId;
+  const parentId =
+    typeof m.parentId === "string"
+      ? m.parentId
+      : typeof m.parent_id === "string"
+        ? m.parent_id
+        : replyToId ?? reId;
+
+  const profile =
+    typeof byObj?.profile === "string" && byObj.profile.trim()
+      ? byObj.profile.trim()
+      : undefined;
+  const handle =
+    typeof byObj?.handle === "string"
+      ? byObj.handle
+      : typeof authorObj?.handle === "string"
+        ? authorObj.handle
+        : undefined;
+  const name =
+    typeof byObj?.name === "string"
+      ? byObj.name
+      : typeof authorObj?.name === "string"
+        ? authorObj.name
+        : undefined;
+  const email = typeof byObj?.email === "string" ? byObj.email : undefined;
+
+  const replyCount =
+    options?.replyCountOverride !== undefined
+      ? options.replyCountOverride
+      : typeof m.replyCount === "number"
+        ? m.replyCount
+        : undefined;
+
+  return {
+    id,
+    channel: normalizeChannel(String(m.channel ?? "general")),
+    threadId,
+    parentId,
+    text: String(m.text ?? m.body ?? m.content ?? ""),
+    createdAt: String(m.createdAt ?? m.created_at ?? new Date().toISOString()),
+    by:
+      byObj || authorObj
+        ? {
+            handle,
+            name,
+            profile,
+            email,
+          }
+        : undefined,
+    labels,
+    replyCount,
+  };
+}
+
+export function parseBoardMessagesJson(rawStdout: string): BoardMessage[] {
+  const parsed = parseJsonFromCli(rawStdout);
+  if (!parsed) return [];
+
+  const out: BoardMessage[] = [];
+  const pushMsg = (raw: unknown, opts?: { fallbackThreadId?: string; replyCountOverride?: number }) => {
+    const normalized = normalizeRawMessage(raw, opts);
+    if (normalized) out.push(normalized);
+    return normalized;
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) pushMsg(item);
+    return out;
+  }
+
+  if (typeof parsed !== "object") return [];
+  const obj = parsed as Record<string, unknown>;
+  if (obj.status === "error") return [];
+
+  if (Array.isArray(obj.threads)) {
+    // Vercel Board listing: `{ threads: [{ message, replies: number, last: Message | null }], cursor }`
+    for (const item of obj.threads) {
+      if (!item || typeof item !== "object") continue;
+      const entry = item as Record<string, unknown>;
+      if (entry.message && typeof entry.message === "object") {
+        const replyCount = typeof entry.replies === "number" ? entry.replies : undefined;
+        const root = pushMsg(entry.message, { replyCountOverride: replyCount });
+        if (entry.last && typeof entry.last === "object") {
+          const lastObj = entry.last as Record<string, unknown>;
+          if (!root || lastObj.id !== root.id) {
+            pushMsg(lastObj, { fallbackThreadId: root?.id });
+          }
+        }
+      } else {
+        // Legacy flat thread objects
+        pushMsg(entry);
+      }
+    }
+    return out;
+  }
+
+  if (obj.message && typeof obj.message === "object") {
+    // Single thread read (`{ message, replies: [...] }`) or post/reply result (`{ message }`)
+    const root = pushMsg(obj.message);
+    if (Array.isArray(obj.replies)) {
+      for (const rep of obj.replies) {
+        pushMsg(rep, { fallbackThreadId: root?.id });
+      }
+    }
+    return out;
+  }
+
+  if (obj.root && typeof obj.root === "object") {
+    const root = pushMsg(obj.root);
+    if (Array.isArray(obj.replies)) {
+      for (const rep of obj.replies) {
+        pushMsg(rep, { fallbackThreadId: root?.id });
+      }
+    }
+    return out;
+  }
+
+  if (Array.isArray(obj.messages)) {
+    for (const item of obj.messages) pushMsg(item);
+    return out;
+  }
+
+  if (Array.isArray(obj.items)) {
+    for (const item of obj.items) pushMsg(item);
+    return out;
+  }
+
+  if (typeof obj.id === "string") {
+    pushMsg(obj);
+  }
+  return out;
+}
+
+function extractCursorFromJson(rawStdout: string): string | undefined {
+  const parsed = parseJsonFromCli(rawStdout);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.cursor === "string") return obj.cursor;
+  if (typeof obj.nextCursor === "string") return obj.nextCursor;
+  return undefined;
+}
+
+export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSummary[] {
+  const roots = new Map<string, BoardMessage>();
+  const repliesByThread = new Map<string, BoardMessage[]>();
+
+  for (const m of messages) {
+    const parent = m.threadId ?? m.parentId;
+    if (!parent || parent === m.id) {
+      roots.set(m.id, m);
+    } else {
+      const list = repliesByThread.get(parent) ?? [];
+      list.push(m);
+      repliesByThread.set(parent, list);
+    }
+  }
+
+  // Synthesize roots for orphan replies if needed
+  for (const [threadId, replies] of repliesByThread.entries()) {
+    if (!roots.has(threadId) && replies[0]) {
+      roots.set(threadId, replies[0]);
+    }
+  }
+
+  const summaries: BoardThreadSummary[] = [];
+  for (const root of roots.values()) {
+    const replies = (repliesByThread.get(root.id) ?? []).sort((a, b) =>
+      a.createdAt.localeCompare(b.createdAt),
+    );
+    const latest = replies.at(-1) ?? root;
+    const firstLine = root.text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? root.id;
+    const authorLabel = root.by?.profile
+      ? `@${root.by.profile}`
+      : root.by?.handle ?? root.by?.name ?? "human";
+
+    summaries.push({
+      id: root.id,
+      channel: normalizeChannel(root.channel),
+      title: firstLine.slice(0, 96),
+      preview: latest.text.replace(/\s+/g, " ").trim().slice(0, 140),
+      authorLabel,
+      isHuman: !root.by?.profile,
+      labels: root.labels ?? {},
+      replyCount: Math.max(replies.length, root.replyCount ?? 0),
+      createdAt: root.createdAt,
+      updatedAt: latest.createdAt,
+    });
+  }
+
+  return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function extractCliError(err: unknown): string {
+  const e = err as { stderr?: string; stdout?: string; message?: string };
+  const raw = (e.stderr || e.stdout || e.message || String(err)).trim();
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart)) as Record<string, unknown>;
+      if (typeof parsed.error === "string") return parsed.error;
+      if (parsed.error && typeof parsed.error === "object") {
+        const msg = (parsed.error as Record<string, unknown>).message;
+        if (typeof msg === "string") return msg;
+      }
+      if (typeof parsed.message === "string") return parsed.message;
+    } catch {
+      // fall through
+    }
+  }
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("Vercel CLI"));
+  return lines[0] ?? raw.slice(0, 180);
+}
+
+export function parseVercelTeamsJson(rawStdout: string): VercelTeamInfo[] {
+  const parsed = parseJsonFromCli(rawStdout);
+  if (!parsed) return [];
+  const arr = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).teams)
+      ? ((parsed as Record<string, unknown>).teams as unknown[])
+      : [];
+  const out: VercelTeamInfo[] = [];
+  for (const item of arr) {
+    if (!item || typeof item !== "object") continue;
+    const t = item as Record<string, unknown>;
+    const slug = typeof t.slug === "string" ? t.slug : undefined;
+    if (!slug) continue;
+    out.push({
+      slug,
+      name: typeof t.name === "string" && t.name.trim() ? t.name.trim() : slug,
+    });
+  }
+  return out;
+}
+
+function parseBoardWhoamiMeta(rawStdout: string): {
+  scope?: string;
+  boardName?: string;
+  boardUrl?: string;
+} {
+  const parsed = parseJsonFromCli(rawStdout);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const obj = parsed as Record<string, unknown>;
+  const board =
+    obj.board && typeof obj.board === "object"
+      ? (obj.board as Record<string, unknown>)
+      : obj;
+  return {
+    scope: typeof board.scope === "string" ? board.scope : typeof board.team === "string" ? board.team : undefined,
+    boardName: typeof board.name === "string" ? board.name : undefined,
+    boardUrl:
+      typeof board.url === "string"
+        ? board.url
+        : typeof obj.board === "string"
+          ? obj.board
+          : undefined,
+  };
+}

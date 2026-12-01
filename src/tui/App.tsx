@@ -1,0 +1,3889 @@
+import { useKeyboard } from "@opentui/react";
+import { type ComponentType, createElement, useEffect, useMemo, useRef, useState } from "react";
+import type { PluginViewProps } from "../plugin-sdk/client.js";
+import type {
+  AgentSession,
+  AssistantStateSnapshot,
+  BoardAuthStatus,
+  BoardMessage,
+  BoardThread,
+  BoardThreadSummary,
+  ConfigureBoardParams,
+  CreateSessionParams,
+  CreateTeamParams,
+  DaemonEvent,
+  DaemonSnapshot,
+  ExternalSessionCandidate,
+  HostConfig,
+  Ide2RepoCandidate,
+  ImportSessionParams,
+  MoveSessionParams,
+  PluginViewRegistration,
+  ResolveIde2TargetsParams,
+  SessionTranscriptSnapshot,
+  Team,
+  TeamAddMemberParams,
+  UpdateHq2ConfigParams,
+} from "../shared/protocol.js";
+import type { AllTemplatesResult, TeamTemplate } from "../shared/templates.js";
+import {
+  animatedStatusGlyph,
+  brailleSpinner,
+} from "./animations.js";
+import { AssistantView, computeAssistantViewportRows } from "./AssistantView.js";
+import {
+  applyMentionCompletion,
+  BOARD_CHANNEL_ALL,
+  BoardView,
+  buildChannelItems,
+  buildComposerDisplayLines,
+  buildMentionCandidates,
+  buildThreadRenderLines,
+  computeBoardLayout,
+  extractActiveMentionQuery,
+  filterMentionCandidates,
+  filterThreadsForChannel,
+  MentionAutocompletePopup,
+  OPTIMISTIC_ID_PREFIX,
+  resolvePostTargetChannel,
+  type BoardFocusPane,
+  type ThreadPromptMode,
+} from "./BoardView.js";
+import {
+  buildConversationRenderLines,
+  ConversationViewport,
+} from "./ConversationView.js";
+import {
+  filterThreadLines,
+  findMatchingLineIndices,
+  findNextMatch,
+  type SearchDirection,
+} from "./less-pager.js";
+import { AddTeammateModal } from "./modals/AddTeammateModal.js";
+import { HelpModal } from "./modals/HelpModal.js";
+import { Ide2RepoPickerModal } from "./modals/Ide2RepoPickerModal.js";
+import { ImportSessionModal } from "./modals/ImportSessionModal.js";
+import { NewTeamModal } from "./modals/NewTeamModal.js";
+import { SettingsModal, type SettingsSection } from "./modals/SettingsModal.js";
+import { TeamModeModal } from "./modals/TeamModeModal.js";
+import { loadPluginViewComponent, PluginFaultBoundary } from "./plugin-runtime.js";
+import { computeSessionViewLayout, SessionView } from "./SessionView.js";
+import { useApp, useWindowSize } from "./session.js";
+import {
+  compareSessionsForSidebar,
+  formatCompactModel,
+  getSessionLastMessageMs,
+  statusGlyph,
+  T,
+  truncate,
+} from "./tokens.js";
+import { Hq2CompactBadge, Hq2Wordmark, WORDMARK_ROWS_WITH_TRAIL } from "./wordmark.js";
+
+export interface Hq2TuiBackend {
+  getSnapshot(): Promise<DaemonSnapshot>;
+  subscribe(listener: (event: DaemonEvent) => void): () => void;
+  capturePane(sessionId: string, lines?: number): Promise<string>;
+  getTranscript?(sessionId: string, maxItems?: number): Promise<SessionTranscriptSnapshot>;
+  sendInput(
+    sessionId: string,
+    input: string,
+    options?: { literal?: boolean; enter?: boolean },
+  ): Promise<void>;
+  createSession(params: CreateSessionParams): Promise<AgentSession>;
+  createTeam(params: CreateTeamParams): Promise<{ team: Team; sessions: AgentSession[] }>;
+  updateTeamContext?(target: string, context?: string): Promise<Team>;
+  updateTeamTemplate?(target: string, templateName: string | null): Promise<Team>;
+  updateConfig?(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot>;
+  sendAssistantMessage?(text: string): Promise<AgentSession>;
+  resetAssistant?(): Promise<AssistantStateSnapshot>;
+  getAssistantTranscript?(maxItems?: number): Promise<SessionTranscriptSnapshot>;
+  respondAssistantCodeEdit?(
+    decision: "once" | "session" | "deny",
+    reason?: string,
+  ): Promise<AssistantStateSnapshot>;
+  revokeAssistantCodeEdit?(): Promise<AssistantStateSnapshot>;
+  respondAssistantBugReport?(decision: "submit" | "cancel"): Promise<{
+    snapshot: AssistantStateSnapshot;
+    result?: { ok: boolean; method: "gh" | "browser" | "url-only"; url: string; message: string };
+  }>;
+  attachAssistant?(options?: { allowInterrupt?: boolean }): Promise<void>;
+  addTeamMember(params: TeamAddMemberParams): Promise<AgentSession>;
+  stopSession(target: string): Promise<void>;
+  startSession(target: string): Promise<void>;
+  removeSession?(target: string): Promise<void>;
+  stopTeam(target: string): Promise<void>;
+  startTeam(target: string): Promise<void>;
+  removeTeam?(target: string): Promise<void>;
+  moveSession?(params: MoveSessionParams): Promise<AgentSession>;
+  discoverExternalSessions(): Promise<ExternalSessionCandidate[]>;
+  importSession(params: ImportSessionParams): Promise<AgentSession>;
+  listTemplates(repoRoot?: string): Promise<TeamTemplate[]>;
+  listAllTemplates?(repoRoot?: string): Promise<AllTemplatesResult>;
+  prepareTemplateForEdit?(params: {
+    kind: "team" | "system";
+    name: string;
+    scope: "user" | "repo";
+    repoRoot?: string;
+  }): Promise<{ filePath: string; created: boolean }>;
+  resetTemplateOverride?(params: {
+    kind: "team" | "system";
+    name: string;
+    scope: "user" | "repo";
+    repoRoot?: string;
+  }): Promise<{ deleted: boolean; filePath: string }>;
+  openInEditor?(filePath: string): Promise<void>;
+  editTextInEditor?(initialText: string, filenameHint: string): Promise<string | null>;
+  listBoardChannels?(): Promise<string[]>;
+  listBoardThreads(channel?: string): Promise<BoardThreadSummary[]>;
+  readBoardThread(threadId: string): Promise<BoardThread | null>;
+  replyBoardThread(threadId: string, text: string): Promise<BoardMessage | null | void>;
+  postBoardMessage?(channel: string, text: string): Promise<BoardMessage | null | void>;
+  checkBoardStatus?(includeTeams?: boolean): Promise<BoardAuthStatus>;
+  configureBoard?(params: ConfigureBoardParams): Promise<BoardAuthStatus>;
+  runVercelLogin?(): Promise<void>;
+  addHost(host: HostConfig): Promise<void>;
+  removeHost(alias: string): Promise<void>;
+  togglePlugin(id: string, enabled: boolean): Promise<void>;
+  removePlugin(id: string): Promise<void>;
+  installPlugin(spec: string): Promise<void>;
+  invokePluginRpc(pluginId: string, method: string, params?: unknown): Promise<unknown>;
+  attachSession(session: AgentSession, options?: { allowInterrupt?: boolean }): Promise<void>;
+  resolveIde2Targets?(params: ResolveIde2TargetsParams): Promise<Ide2RepoCandidate[]>;
+  openInIde2(target: {
+    host: string;
+    cwd: string;
+    repoRoot?: string;
+    diff?: boolean;
+  }): Promise<void>;
+}
+
+type MoveModeState = {
+  sessionId: string;
+  originalTeamId: string | null;
+  targetTeamId: string | null;
+  restartOverride?: boolean;
+};
+
+type LeftRow =
+  | { kind: "team"; id: string; team: Team; memberCount: number; waitingCount: number }
+  | { kind: "agent"; id: string; session: AgentSession; team?: Team; indented: boolean };
+
+type ActiveModal =
+  | null
+  | { kind: "new" }
+  | { kind: "import" }
+  | { kind: "add-member"; team: Team }
+  | { kind: "team-mode"; team: Team }
+  | { kind: "settings"; section: SettingsSection; focus?: "nav" | "content" }
+  | { kind: "ide2-picker"; label: string; repos: Ide2RepoCandidate[] }
+  | { kind: "help" };
+
+type ActiveTab = "agents" | "board" | "assistant" | { pluginId: string; viewId: string; title: string };
+
+type OptimisticBoardPost = {
+  tempId: string;
+  summary: BoardThreadSummary;
+  root: BoardMessage;
+};
+
+function buildOptimisticBoardEntry(params: {
+  channel: string;
+  text: string;
+  threadId?: string;
+}): { tempId: string; message: BoardMessage; summary: BoardThreadSummary } {
+  const now = new Date().toISOString();
+  const tempId = `${OPTIMISTIC_ID_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const cleanChannel = params.channel.trim().replace(/^#/, "") || "general";
+  const firstLine =
+    params.text
+      .split("\n")
+      .find((line) => line.trim().length > 0)
+      ?.trim() ?? params.text.trim();
+  const message: BoardMessage = {
+    id: tempId,
+    channel: cleanChannel,
+    threadId: params.threadId ?? tempId,
+    text: params.text,
+    createdAt: now,
+    by: { handle: "you" },
+  };
+  const summary: BoardThreadSummary = {
+    id: tempId,
+    channel: cleanChannel,
+    title: firstLine.slice(0, 88),
+    preview: params.text.replace(/\s+/g, " ").trim().slice(0, 140),
+    authorLabel: "you",
+    isHuman: true,
+    labels: {},
+    replyCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  return { tempId, message, summary };
+}
+
+function boardMessageToSummary(msg: BoardMessage): BoardThreadSummary {
+  const firstLine =
+    msg.text
+      .split("\n")
+      .find((line) => line.trim().length > 0)
+      ?.trim() ?? msg.text.trim();
+  const authorLabel = msg.by?.profile
+    ? `@${msg.by.profile}`
+    : msg.by?.handle || msg.by?.name || "you";
+  return {
+    id: msg.threadId || msg.id,
+    channel: msg.channel,
+    title: firstLine.slice(0, 88),
+    preview: msg.text.replace(/\s+/g, " ").trim().slice(0, 140),
+    authorLabel,
+    isHuman: !msg.by?.profile,
+    labels: msg.labels ?? {},
+    replyCount: msg.replyCount ?? 0,
+    createdAt: msg.createdAt,
+    updatedAt: msg.createdAt,
+  };
+}
+
+export interface Hq2AppProps {
+  backend: Hq2TuiBackend;
+  cwd: string;
+  initialSnapshot?: DaemonSnapshot;
+  captureIntervalMs?: number;
+}
+
+export function Hq2App(props: Hq2AppProps) {
+  const app = useApp();
+  const { columns, rows } = useWindowSize();
+  const captureIntervalMs = props.captureIntervalMs ?? 700;
+
+  const [snapshot, setSnapshot] = useState<DaemonSnapshot>(
+    props.initialSnapshot ?? {
+      daemonPid: 0,
+      hostAlias: "local",
+      sessions: [],
+      teams: [],
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [],
+      boardConfigured: false,
+      pluginViews: [],
+      plugins: [],
+    },
+  );
+  const [templates, setTemplates] = useState<TeamTemplate[]>([]);
+  const [allTemplates, setAllTemplates] = useState<AllTemplatesResult>({ team: [], system: [] });
+  const [activeTab, setActiveTab] = useState<ActiveTab>("agents");
+  const [selectedRowIdx, setSelectedRowIdx] = useState(0);
+  const selectedRowIdRef = useRef<string | null>(null);
+  const [activeTranscript, setActiveTranscript] = useState<SessionTranscriptSnapshot | null>(null);
+  const [verboseTranscript, setVerboseTranscript] = useState(false);
+  const [spinnerFrame, setSpinnerFrame] = useState(0);
+  const [teamPeekThreads, setTeamPeekThreads] = useState<BoardThreadSummary[]>([]);
+  const [boardChannels, setBoardChannels] = useState<string[]>([]);
+  const [boardThreads, setBoardThreads] = useState<BoardThreadSummary[]>([]);
+  const [selectedChannelKeyState, setSelectedChannelKeyState] = useState<string>(BOARD_CHANNEL_ALL);
+  const [selectedThreadIdx, setSelectedThreadIdx] = useState(0);
+  const [boardFocus, setBoardFocus] = useState<BoardFocusPane>("messages");
+  const [threadScrollOffset, setThreadScrollOffset] = useState(0);
+  const [threadCountPrefix, setThreadCountPrefix] = useState("");
+  const threadCountPrefixRef = useRef("");
+  const [threadPromptMode, setThreadPromptMode] = useState<ThreadPromptMode>("none");
+  const threadPromptModeRef = useRef<ThreadPromptMode>("none");
+  const [threadPromptText, setThreadPromptText] = useState("");
+  const threadPromptTextRef = useRef("");
+  const [threadSearchQuery, setThreadSearchQuery] = useState<string | null>(null);
+  const [threadSearchDirection, setThreadSearchDirection] = useState<SearchDirection>("forward");
+  const [threadSearchHighlightOn, setThreadSearchHighlightOn] = useState(true);
+  const [threadActiveMatchLine, setThreadActiveMatchLine] = useState<number | null>(null);
+  const [threadFilterPattern, setThreadFilterPattern] = useState<string | null>(null);
+  const [threadFollowMode, setThreadFollowMode] = useState(false);
+  const [threadStatusMessage, setThreadStatusMessage] = useState<string | null>(null);
+  const [loadingBoard, setLoadingBoard] = useState(false);
+  const [loadingThread, setLoadingThread] = useState(false);
+  const [activeThread, setActiveThread] = useState<BoardThread | null>(null);
+  const [optimisticPosts, setOptimisticPosts] = useState<OptimisticBoardPost[]>([]);
+  const [optimisticReplies, setOptimisticReplies] = useState<Record<string, BoardMessage[]>>({});
+  const activeThreadIdRef = useRef<string | null>(null);
+  const threadFollowModeRef = useRef(false);
+
+  const updateThreadCountPrefix = (next: string) => {
+    threadCountPrefixRef.current = next;
+    setThreadCountPrefix(next);
+  };
+  const updateThreadPromptMode = (next: ThreadPromptMode) => {
+    threadPromptModeRef.current = next;
+    setThreadPromptMode(next);
+  };
+  const updateThreadPromptText = (next: string) => {
+    threadPromptTextRef.current = next;
+    setThreadPromptText(next);
+  };
+
+  const [filterMode, setFilterMode] = useState(false);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [moveMode, setMoveMode] = useState<MoveModeState | null>(null);
+  const moveModeRef = useRef<MoveModeState | null>(null);
+  const followSessionIdRef = useRef<string | null>(null);
+  const updateMoveMode = (next: MoveModeState | null) => {
+    moveModeRef.current = next;
+    setMoveMode(next);
+  };
+  const [confirmDelete, setConfirmDelete] = useState<{
+    kind: "agent" | "team";
+    id: string;
+    label: string;
+  } | null>(null);
+  const confirmDeleteRef = useRef<{
+    kind: "agent" | "team";
+    id: string;
+    label: string;
+  } | null>(null);
+  const updateConfirmDelete = (
+    next: { kind: "agent" | "team"; id: string; label: string } | null,
+  ) => {
+    confirmDeleteRef.current = next;
+    setConfirmDelete(next);
+  };
+  const [composerMode, setComposerMode] = useState<
+    "none" | "agent" | "assistant" | "team-post" | "board-reply" | "board-post"
+  >("none");
+  const composerModeRef = useRef<
+    "none" | "agent" | "assistant" | "team-post" | "board-reply" | "board-post"
+  >("none");
+  const [assistantTranscript, setAssistantTranscript] = useState<SessionTranscriptSnapshot | null>(
+    null,
+  );
+  const [assistantScrollOffset, setAssistantScrollOffset] = useState(0);
+  const [assistantFollowMode, setAssistantFollowMode] = useState(true);
+  const [assistantSetupIdx, setAssistantSetupIdx] = useState(0);
+  const assistantSetupIdxRef = useRef(0);
+  const [composerText, setComposerText] = useState("");
+  const composerTextRef = useRef("");
+  const [composerChannel, setComposerChannel] = useState("general");
+  const composerChannelRef = useRef("general");
+  const [composerEditingChannel, setComposerEditingChannel] = useState(false);
+  const composerEditingChannelRef = useRef(false);
+  const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
+  const mentionSelectedIdxRef = useRef(0);
+  const mentionNavigatedRef = useRef(false);
+  const [mentionDismissedStart, setMentionDismissedStart] = useState<number | null>(null);
+  const mentionDismissedStartRef = useRef<number | null>(null);
+
+  // Full-screen Native Session View (`Enter` on any session) + Guarded tmux Handoff (`t`)
+  const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
+  const focusedSessionIdRef = useRef<string | null>(null);
+  const [sessionViewScrollOffset, setSessionViewScrollOffset] = useState(0);
+  const [sessionViewFollowMode, setSessionViewFollowMode] = useState(true);
+  const [handoffConfirm, setHandoffConfirm] = useState<{
+    session: AgentSession;
+    label: string;
+  } | null>(null);
+  const handoffConfirmRef = useRef<{ session: AgentSession; label: string } | null>(null);
+  const [pendingAttachAfterTurn, setPendingAttachAfterTurn] = useState<{
+    sessionId: string;
+    label: string;
+  } | null>(null);
+  const pendingAttachAfterTurnRef = useRef<{ sessionId: string; label: string } | null>(null);
+  const autoAttachingRef = useRef(false);
+
+  const updateFocusedSessionId = (next: string | null) => {
+    focusedSessionIdRef.current = next;
+    setFocusedSessionId(next);
+  };
+  const updateHandoffConfirm = (next: { session: AgentSession; label: string } | null) => {
+    handoffConfirmRef.current = next;
+    setHandoffConfirm(next);
+  };
+  const updatePendingAttachAfterTurn = (next: { sessionId: string; label: string } | null) => {
+    pendingAttachAfterTurnRef.current = next;
+    setPendingAttachAfterTurn(next);
+  };
+
+  const updateComposerMode = (
+    next: "none" | "agent" | "assistant" | "team-post" | "board-reply" | "board-post",
+  ) => {
+    composerModeRef.current = next;
+    setComposerMode(next);
+  };
+  const updateComposerText = (next: string) => {
+    composerTextRef.current = next;
+    setComposerText(next);
+  };
+  const updateComposerChannel = (next: string) => {
+    composerChannelRef.current = next;
+    setComposerChannel(next);
+  };
+  const updateComposerEditingChannel = (next: boolean) => {
+    composerEditingChannelRef.current = next;
+    setComposerEditingChannel(next);
+  };
+  const updateMentionSelectedIdx = (next: number) => {
+    mentionSelectedIdxRef.current = next;
+    setMentionSelectedIdx(next);
+  };
+  const updateMentionDismissedStart = (next: number | null) => {
+    mentionDismissedStartRef.current = next;
+    setMentionDismissedStart(next);
+  };
+  const closeComposer = () => {
+    updateComposerMode("none");
+    updateComposerText("");
+    updateComposerEditingChannel(false);
+    updateMentionSelectedIdx(0);
+    mentionNavigatedRef.current = false;
+    updateMentionDismissedStart(null);
+  };
+  const [modal, setModal] = useState<ActiveModal>(null);
+  const promptedInitialBoardSetupRef = useRef(false);
+  const [notice, setNotice] = useState<{ level: "info" | "warn" | "error"; text: string } | null>(
+    null,
+  );
+
+  // Auto-dismiss transient footer notices so shortcuts return automatically
+  useEffect(() => {
+    if (!notice) return;
+    const ms = notice.level === "info" ? 4_000 : 6_000;
+    const timer = setTimeout(() => setNotice(null), ms);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  const [pluginComponent, setPluginComponent] = useState<ComponentType<PluginViewProps> | null>(
+    null,
+  );
+
+  // Prompt for Vercel Board setup automatically on hq2 launch if no board is configured yet
+  useEffect(() => {
+    if (promptedInitialBoardSetupRef.current) return;
+    if (snapshot.boardConfigured) {
+      promptedInitialBoardSetupRef.current = true;
+      return;
+    }
+    if (snapshot.boardAuth && snapshot.boardAuth.state !== "ready") {
+      promptedInitialBoardSetupRef.current = true;
+      setModal((prev) => prev ?? { kind: "settings", section: "board", focus: "content" });
+    }
+  }, [snapshot.boardConfigured, snapshot.boardAuth]);
+
+  const refreshTemplates = async (repoRootOverride?: string) => {
+    const targetRepo = repoRootOverride ?? props.cwd;
+    if (props.backend.listAllTemplates) {
+      const res = await props.backend.listAllTemplates(targetRepo);
+      setAllTemplates(res);
+      setTemplates(res.team);
+      return;
+    }
+    const list = await props.backend.listTemplates(targetRepo);
+    setTemplates(list);
+    setAllTemplates({ team: list, system: [] });
+  };
+
+  // Initial load + live event subscription
+  useEffect(() => {
+    let alive = true;
+    const refresh = () => {
+      void props.backend
+        .getSnapshot()
+        .then((snap) => {
+          if (alive) setSnapshot(snap);
+        })
+        .catch(() => {});
+    };
+
+    refresh();
+    void refreshTemplates().catch(() => {});
+
+    const unsub = props.backend.subscribe((evt) => {
+      if (!alive) return;
+      if (evt.type === "snapshot") {
+        setSnapshot(evt.snapshot);
+      } else if (evt.type === "session.updated") {
+        setSnapshot((prev) => {
+          if (evt.session.kind === "assistant") {
+            return {
+              ...prev,
+              assistant: prev.assistant
+                ? { ...prev.assistant, session: evt.session }
+                : {
+                    config: { harness: evt.session.harness, enabled: true },
+                    bugReportRepo: "expect2/hq2",
+                    session: evt.session,
+                  },
+            };
+          }
+          const exists = prev.sessions.some((s) => s.id === evt.session.id);
+          const sessions = exists
+            ? prev.sessions.map((s) => (s.id === evt.session.id ? evt.session : s))
+            : [...prev.sessions, evt.session];
+          return { ...prev, sessions };
+        });
+      } else if (evt.type === "session.removed") {
+        setSnapshot((prev) => ({
+          ...prev,
+          sessions: prev.sessions.filter((s) => s.id !== evt.sessionId),
+        }));
+      } else if (evt.type === "team.updated") {
+        setSnapshot((prev) => {
+          const exists = prev.teams.some((t) => t.id === evt.team.id);
+          const teams = exists
+            ? prev.teams.map((t) => (t.id === evt.team.id ? evt.team : t))
+            : [...prev.teams, evt.team];
+          return { ...prev, teams };
+        });
+      } else if (evt.type === "team.removed") {
+        setSnapshot((prev) => ({
+          ...prev,
+          teams: prev.teams.filter((t) => t.id !== evt.teamId),
+        }));
+      } else if (evt.type === "notice") {
+        setNotice({ level: evt.level, text: evt.text });
+      } else if (evt.type === "board.activity") {
+        void props.backend
+          .listBoardThreads()
+          .then((list) => {
+            if (alive) setBoardThreads(list);
+          })
+          .catch(() => {});
+        const curThreadId = activeThreadIdRef.current;
+        if (
+          curThreadId &&
+          !curThreadId.startsWith(OPTIMISTIC_ID_PREFIX) &&
+          (threadFollowModeRef.current || evt.threadId === curThreadId)
+        ) {
+          void props.backend
+            .readBoardThread(curThreadId)
+            .then((thread) => {
+              if (alive && thread) setActiveThread(thread);
+            })
+            .catch(() => {});
+        }
+      }
+    });
+
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, [props.backend, props.cwd]);
+
+  // Build unified left pane rows (Team header row + sorted members + sorted Standalone agents)
+  const leftRows = useMemo<LeftRow[]>(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const matchesFilter = (s: AgentSession, teamName?: string) => {
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        (s.title?.toLowerCase().includes(q) ?? false) ||
+        s.harness.toLowerCase().includes(q) ||
+        (s.model?.toLowerCase().includes(q) ?? false) ||
+        (s.settings.model?.toLowerCase().includes(q) ?? false) ||
+        s.host.toLowerCase().includes(q) ||
+        (s.branch?.toLowerCase().includes(q) ?? false) ||
+        (teamName?.toLowerCase().includes(q) ?? false)
+      );
+    };
+
+    const effectiveTeamId = (s: AgentSession): string | undefined =>
+      moveMode && moveMode.sessionId === s.id
+        ? (moveMode.targetTeamId ?? undefined)
+        : s.teamId;
+
+    const teamBlocks = snapshot.teams
+      .map((team) => {
+        const members = snapshot.sessions
+          .filter((s) => effectiveTeamId(s) === team.id)
+          .sort(compareSessionsForSidebar);
+        const visibleMembers = members.filter((m) => matchesFilter(m, team.name));
+        const waitingCount = members.filter((m) => m.status === "waiting_for_input").length;
+        const workingCount = members.filter((m) => m.status === "working").length;
+        const latestMessageMs =
+          members.length > 0
+            ? Math.max(...members.map(getSessionLastMessageMs))
+            : Date.parse(team.createdAt) || 0;
+        return { team, members, visibleMembers, waitingCount, workingCount, latestMessageMs };
+      })
+      .filter((b) => !q || b.team.name.toLowerCase().includes(q) || b.visibleMembers.length > 0)
+      .sort((a, b) => {
+        const waitDiff = (b.waitingCount > 0 ? 1 : 0) - (a.waitingCount > 0 ? 1 : 0);
+        if (waitDiff !== 0) return waitDiff;
+        const workDiff = (b.workingCount > 0 ? 1 : 0) - (a.workingCount > 0 ? 1 : 0);
+        if (workDiff !== 0) return workDiff;
+        if (b.latestMessageMs !== a.latestMessageMs) return b.latestMessageMs - a.latestMessageMs;
+        return a.team.name.localeCompare(b.team.name);
+      });
+
+    const rowsOut: LeftRow[] = [];
+    for (const block of teamBlocks) {
+      rowsOut.push({
+        kind: "team",
+        id: `team:${block.team.id}`,
+        team: block.team,
+        memberCount: block.members.length,
+        waitingCount: block.waitingCount,
+      });
+      for (const m of block.visibleMembers) {
+        rowsOut.push({
+          kind: "agent",
+          id: `agent:${m.id}`,
+          session: m,
+          team: block.team,
+          indented: true,
+        });
+      }
+    }
+
+    const soloSessions = snapshot.sessions
+      .filter((s) => !effectiveTeamId(s) && matchesFilter(s))
+      .sort(compareSessionsForSidebar);
+    for (const s of soloSessions) {
+      rowsOut.push({
+        kind: "agent",
+        id: `agent:${s.id}`,
+        session: s,
+        indented: false,
+      });
+    }
+
+    return rowsOut;
+  }, [snapshot.teams, snapshot.sessions, filterQuery, moveMode]);
+
+  // Keep selection following a recently moved agent or pinned across background re-sorts
+  useEffect(() => {
+    const followId = followSessionIdRef.current;
+    if (followId) {
+      const idx = leftRows.findIndex((r) => r.kind === "agent" && r.session.id === followId);
+      if (idx >= 0) {
+        selectedRowIdRef.current = leftRows[idx]!.id;
+        setSelectedRowIdx(idx);
+        followSessionIdRef.current = null;
+        return;
+      }
+    }
+    if (moveMode) return;
+    const pinnedId = selectedRowIdRef.current;
+    if (pinnedId) {
+      const idx = leftRows.findIndex((r) => r.id === pinnedId);
+      if (idx >= 0 && idx !== selectedRowIdx) {
+        setSelectedRowIdx(idx);
+      }
+    }
+  }, [leftRows, moveMode]);
+
+  const showPixelMasthead = rows >= 26 && columns >= 64;
+  const headerRows = showPixelMasthead ? WORDMARK_ROWS_WITH_TRAIL : 1;
+
+  const moveRowIdx = moveMode
+    ? leftRows.findIndex((r) => r.kind === "agent" && r.session.id === moveMode.sessionId)
+    : -1;
+  const clampedRowIdx =
+    moveRowIdx >= 0 ? moveRowIdx : Math.min(selectedRowIdx, Math.max(0, leftRows.length - 1));
+  const selectedRow = leftRows[clampedRowIdx];
+  const selectRowIndex = (nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(Math.max(0, leftRows.length - 1), nextIdx));
+    selectedRowIdRef.current = leftRows[clamped]?.id ?? null;
+    setSelectedRowIdx(clamped);
+  };
+  const leftVisibleRows = Math.max(6, rows - headerRows - 5);
+  const leftScrollOffset = computeScrollWindow(leftRows.length, clampedRowIdx, leftVisibleRows);
+  const visibleLeftRows = leftRows.slice(leftScrollOffset, leftScrollOffset + leftVisibleRows);
+
+  const focusedSession = useMemo(
+    () => (focusedSessionId ? snapshot.sessions.find((s) => s.id === focusedSessionId) ?? null : null),
+    [focusedSessionId, snapshot.sessions],
+  );
+  const focusedSessionTeam = useMemo(
+    () =>
+      focusedSession?.teamId
+        ? snapshot.teams.find((t) => t.id === focusedSession.teamId)
+        : undefined,
+    [focusedSession, snapshot.teams],
+  );
+
+  // Close SessionView if the session was removed
+  useEffect(() => {
+    if (focusedSessionId && !focusedSession) {
+      updateFocusedSessionId(null);
+    }
+  }, [focusedSessionId, focusedSession]);
+
+  // Helper: safely open native CLI in tmux (guards busy stream sessions from accidental interruption!)
+  const runTmuxAttach = (session: AgentSession, allowInterrupt?: boolean) => {
+    updateHandoffConfirm(null);
+    updatePendingAttachAfterTurn(null);
+    updateFocusedSessionId(null);
+    const callAttach = allowInterrupt
+      ? () => props.backend.attachSession(session, { allowInterrupt: true })
+      : () => props.backend.attachSession(session);
+    void app.suspendTerminal(callAttach).catch((err) => {
+      setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    });
+  };
+
+  const requestTmuxAttach = (session: AgentSession) => {
+    const isBusyStream =
+      session.runtimeMode === "protocol" &&
+      (session.status === "working" || session.status === "waiting_for_input");
+    if (!isBusyStream) {
+      runTmuxAttach(session);
+      return;
+    }
+    updateHandoffConfirm({
+      session,
+      label: session.title || session.name,
+    });
+  };
+
+  // Auto-attach to native tmux CLI the instant a waited-on turn finishes
+  useEffect(() => {
+    const pending = pendingAttachAfterTurn;
+    if (!pending) return;
+    const target = snapshot.sessions.find((s) => s.id === pending.sessionId);
+    if (!target) {
+      updatePendingAttachAfterTurn(null);
+      return;
+    }
+    const stillBusy =
+      target.runtimeMode === "protocol" &&
+      (target.status === "working" || target.status === "waiting_for_input");
+    if (stillBusy || autoAttachingRef.current) return;
+
+    autoAttachingRef.current = true;
+    updatePendingAttachAfterTurn(null);
+    updateHandoffConfirm(null);
+    updateFocusedSessionId(null);
+    setNotice({
+      level: "info",
+      text: `Turn finished — opening native CLI for "${target.title || target.name}"...`,
+    });
+    void app
+      .suspendTerminal(() => props.backend.attachSession(target))
+      .catch((err) => {
+        setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+      })
+      .finally(() => {
+        autoAttachingRef.current = false;
+      });
+  }, [snapshot.sessions, pendingAttachAfterTurn, app, props.backend]);
+
+  const visibleAgentSession = focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : null);
+
+  // Unified Protocol/Conversation Transcript polling (ALWAYS structured view, NEVER raw PTY!)
+  useEffect(() => {
+    if (activeTab !== "agents" || !visibleAgentSession) {
+      setActiveTranscript(null);
+      return;
+    }
+    let alive = true;
+    const sessionId = visibleAgentSession.id;
+    const maxItems = focusedSession ? 200 : 80;
+
+    const pull = () => {
+      if (props.backend.getTranscript) {
+        void props.backend
+          .getTranscript(sessionId, maxItems)
+          .then((snap) => {
+            if (alive) setActiveTranscript(snap);
+          })
+          .catch(() => {});
+      } else {
+        // Fallback adapter for legacy/mock backends that only provide `capturePane`
+        void props.backend
+          .capturePane(sessionId, focusedSession ? 400 : Math.max(24, rows - 8))
+          .then((text) => {
+            if (!alive) return;
+            const cleaned = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim();
+            setActiveTranscript({
+              sessionId,
+              items: cleaned
+                ? [{ id: "legacy-1", kind: "assistant", text: cleaned }]
+                : [],
+              queuedMessages: [],
+            });
+          })
+          .catch(() => {});
+      }
+    };
+    pull();
+    const timer = setInterval(pull, captureIntervalMs);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [activeTab, visibleAgentSession?.id, Boolean(focusedSession), captureIntervalMs, rows, props.backend]);
+
+  // Assistant transcript polling when Assistant tab is active
+  useEffect(() => {
+    if (activeTab !== "assistant" || !props.backend.getAssistantTranscript) {
+      return;
+    }
+    let alive = true;
+    const pull = () => {
+      void props.backend
+        .getAssistantTranscript!(160)
+        .then((snap) => {
+          if (alive) setAssistantTranscript(snap);
+        })
+        .catch(() => {});
+    };
+    pull();
+    const timer = setInterval(pull, captureIntervalMs);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [activeTab, snapshot.assistant?.session?.id, captureIntervalMs, props.backend]);
+
+  // Single shared animation clock (110ms) — runs ONLY while something on screen is actively animating!
+  const hasPendingOptimisticBoard =
+    optimisticPosts.length > 0 || Object.values(optimisticReplies).some((list) => list.length > 0);
+  const hasAnyAnimation =
+    Boolean(activeTranscript?.activeAction) ||
+    Boolean(assistantTranscript?.activeAction) ||
+    snapshot.sessions.some((s) => s.status === "working") ||
+    snapshot.assistant?.session?.status === "working" ||
+    Boolean(pendingAttachAfterTurn) ||
+    hasPendingOptimisticBoard ||
+    (activeTab === "board" && (loadingBoard || loadingThread));
+  useEffect(() => {
+    if (!hasAnyAnimation) return;
+    const timer = setInterval(() => {
+      setSpinnerFrame((f) => (f + 1) % 240);
+    }, 110);
+    return () => clearInterval(timer);
+  }, [hasAnyAnimation]);
+
+  const effectiveTranscript = useMemo<SessionTranscriptSnapshot>(() => {
+    const base: SessionTranscriptSnapshot =
+      activeTranscript && visibleAgentSession && activeTranscript.sessionId === visibleAgentSession.id
+        ? activeTranscript
+        : {
+            sessionId: visibleAgentSession?.id ?? "",
+            items: [],
+            queuedMessages: [],
+          };
+    if (visibleAgentSession?.status === "working" && !base.activeAction) {
+      return {
+        ...base,
+        activeAction: "Working",
+        turnStartedAt: base.turnStartedAt ?? visibleAgentSession.lastActivityAt,
+      };
+    }
+    return base;
+  }, [activeTranscript, visibleAgentSession]);
+
+  const leftWidth = Math.max(34, Math.min(48, Math.floor(columns * 0.36)));
+  const previewContentWidth = Math.max(20, columns - leftWidth - 4);
+  const fullScreenContentWidth = Math.max(20, columns - 4);
+
+  const previewConversationLines = useMemo(
+    () =>
+      !focusedSession && visibleAgentSession
+        ? buildConversationRenderLines(effectiveTranscript, previewContentWidth, {
+            verbose: verboseTranscript,
+            spinnerFrame,
+          })
+        : [],
+    [focusedSession, visibleAgentSession, effectiveTranscript, previewContentWidth, verboseTranscript, spinnerFrame],
+  );
+
+  const sessionViewLines = useMemo(
+    () =>
+      focusedSession
+        ? buildConversationRenderLines(effectiveTranscript, fullScreenContentWidth, {
+            verbose: verboseTranscript,
+            spinnerFrame,
+          })
+        : [],
+    [focusedSession, effectiveTranscript, fullScreenContentWidth, verboseTranscript, spinnerFrame],
+  );
+
+  const effectiveAssistantTranscript = useMemo<SessionTranscriptSnapshot>(() => {
+    const asstSession = snapshot.assistant?.session;
+    const base: SessionTranscriptSnapshot =
+      assistantTranscript && (!asstSession || assistantTranscript.sessionId === asstSession.id || assistantTranscript.items.length > 0)
+        ? assistantTranscript
+        : {
+            sessionId: asstSession?.id ?? "",
+            items: [],
+            queuedMessages: [],
+          };
+    if (asstSession?.status === "working" && !base.activeAction) {
+      return {
+        ...base,
+        activeAction: "Working",
+        turnStartedAt: base.turnStartedAt ?? asstSession.lastActivityAt,
+      };
+    }
+    return base;
+  }, [assistantTranscript, snapshot.assistant?.session]);
+
+  const assistantViewLines = useMemo(
+    () =>
+      activeTab === "assistant"
+        ? buildConversationRenderLines(effectiveAssistantTranscript, fullScreenContentWidth, {
+            verbose: verboseTranscript,
+            spinnerFrame,
+          })
+        : [],
+    [activeTab, effectiveAssistantTranscript, fullScreenContentWidth, verboseTranscript, spinnerFrame],
+  );
+
+  // Team Row Board Peek when a Team header row is selected
+  useEffect(() => {
+    if (activeTab !== "agents" || selectedRow?.kind !== "team") return;
+    let alive = true;
+    const channel = selectedRow.team.boardChannel;
+    void props.backend
+      .listBoardThreads(channel)
+      .then((list) => {
+        if (alive) setTeamPeekThreads(list);
+      })
+      .catch(() => {
+        if (alive) setTeamPeekThreads([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, selectedRow?.id, props.backend]);
+
+  // Load Board channels & threads when Board tab is active
+  const refreshBoardData = () => {
+    setLoadingBoard(true);
+    const channelsPromise = props.backend.listBoardChannels
+      ? props.backend.listBoardChannels().catch(() => [] as string[])
+      : Promise.resolve([] as string[]);
+    const threadsPromise = props.backend.listBoardThreads().catch(() => [] as BoardThreadSummary[]);
+    return Promise.all([channelsPromise, threadsPromise]).then(([chs, list]) => {
+      setBoardChannels(chs);
+      setBoardThreads(list);
+      setLoadingBoard(false);
+    });
+  };
+
+  useEffect(() => {
+    if (activeTab !== "board") return;
+    let alive = true;
+    setLoadingBoard(true);
+    const channelsPromise = props.backend.listBoardChannels
+      ? props.backend.listBoardChannels().catch(() => [] as string[])
+      : Promise.resolve([] as string[]);
+    const threadsPromise = props.backend.listBoardThreads().catch(() => [] as BoardThreadSummary[]);
+    void Promise.all([channelsPromise, threadsPromise]).then(([chs, list]) => {
+      if (!alive) return;
+      setBoardChannels(chs);
+      setBoardThreads(list);
+      setLoadingBoard(false);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, props.backend]);
+
+  const mergedBoardThreads = useMemo<BoardThreadSummary[]>(() => {
+    const serverWithPendingReplies = boardThreads.map((th) => {
+      const pending = optimisticReplies[th.id];
+      if (!pending || pending.length === 0) return th;
+      const latest = pending[pending.length - 1]!;
+      return {
+        ...th,
+        replyCount: th.replyCount + pending.length,
+        preview: latest.text.replace(/\s+/g, " ").trim().slice(0, 140),
+        updatedAt: latest.createdAt,
+      };
+    });
+    if (optimisticPosts.length === 0) return serverWithPendingReplies;
+    return [...optimisticPosts.map((p) => p.summary), ...serverWithPendingReplies];
+  }, [boardThreads, optimisticPosts, optimisticReplies]);
+
+  const mergedTeamPeekThreads = useMemo<BoardThreadSummary[]>(() => {
+    if (selectedRow?.kind !== "team") return teamPeekThreads;
+    const teamCh = selectedRow.team.boardChannel.trim().replace(/^#/, "");
+    const pendingForTeam = optimisticPosts
+      .filter((p) => p.summary.channel.trim().replace(/^#/, "") === teamCh)
+      .map((p) => p.summary);
+    if (pendingForTeam.length === 0) return teamPeekThreads;
+    return [...pendingForTeam, ...teamPeekThreads];
+  }, [selectedRow, teamPeekThreads, optimisticPosts]);
+
+  const knownBoardChannels = useMemo(
+    () => [...boardChannels, ...snapshot.teams.map((t) => t.boardChannel)],
+    [boardChannels, snapshot.teams],
+  );
+  const channelItems = useMemo(
+    () => buildChannelItems(knownBoardChannels, mergedBoardThreads),
+    [knownBoardChannels, mergedBoardThreads],
+  );
+  const postableChannels = useMemo(() => {
+    const set = new Set<string>(["general", "decisions"]);
+    for (const ch of knownBoardChannels) {
+      const clean = ch.trim().replace(/^#/, "");
+      if (clean) set.add(clean);
+    }
+    for (const th of mergedBoardThreads) {
+      const clean = th.channel.trim().replace(/^#/, "");
+      if (clean) set.add(clean);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [knownBoardChannels, mergedBoardThreads]);
+
+  const foundChannelIdx = channelItems.findIndex((item) => item.key === selectedChannelKeyState);
+  const clampedChannelIdx = foundChannelIdx >= 0 ? foundChannelIdx : 0;
+  const selectedChannelKey = channelItems[clampedChannelIdx]?.key ?? BOARD_CHANNEL_ALL;
+  const visibleBoardThreads = useMemo(
+    () => filterThreadsForChannel(mergedBoardThreads, selectedChannelKey),
+    [mergedBoardThreads, selectedChannelKey],
+  );
+  const clampedThreadIdx = Math.min(selectedThreadIdx, Math.max(0, visibleBoardThreads.length - 1));
+  const selectedThreadSummary = visibleBoardThreads[clampedThreadIdx];
+  const postTargetChannel = resolvePostTargetChannel(selectedChannelKey, selectedThreadSummary);
+
+  const mergedActiveThread = useMemo<BoardThread | null>(() => {
+    if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+      const opt = optimisticPosts.find((p) => p.tempId === selectedThreadSummary.id);
+      if (!opt) return null;
+      return {
+        root: opt.root,
+        replies: optimisticReplies[opt.tempId] ?? [],
+      };
+    }
+    if (!activeThread) return null;
+    const pending = optimisticReplies[activeThread.root.id];
+    if (!pending || pending.length === 0) return activeThread;
+    return {
+      ...activeThread,
+      replies: [...activeThread.replies, ...pending],
+    };
+  }, [selectedThreadSummary?.id, activeThread, optimisticPosts, optimisticReplies]);
+
+  // Inline `@...` autocomplete candidates for Board & Team composers (teams + agents)
+  const isMentionComposer =
+    (composerMode === "board-reply" ||
+      composerMode === "board-post" ||
+      composerMode === "team-post") &&
+    !composerEditingChannel;
+  const mentionTargetChannel =
+    composerMode === "board-reply"
+      ? selectedThreadSummary?.channel
+      : composerMode === "team-post" && selectedRow?.kind === "team"
+        ? selectedRow.team.boardChannel
+        : composerChannel;
+  const mentionCandidates = useMemo(
+    () => buildMentionCandidates(snapshot.teams, snapshot.sessions, mentionTargetChannel),
+    [snapshot.teams, snapshot.sessions, mentionTargetChannel],
+  );
+  const activeMentionQuery = useMemo(
+    () => (isMentionComposer ? extractActiveMentionQuery(composerText) : null),
+    [isMentionComposer, composerText],
+  );
+  const mentionSuggestions = useMemo(() => {
+    if (!activeMentionQuery) return [];
+    if (mentionDismissedStart === activeMentionQuery.startIdx) return [];
+    return filterMentionCandidates(mentionCandidates, activeMentionQuery.query, 6);
+  }, [activeMentionQuery, mentionDismissedStart, mentionCandidates]);
+
+  useEffect(() => {
+    if (!activeMentionQuery && mentionDismissedStartRef.current !== null) {
+      updateMentionDismissedStart(null);
+    } else if (
+      activeMentionQuery &&
+      mentionDismissedStartRef.current !== null &&
+      mentionDismissedStartRef.current !== activeMentionQuery.startIdx
+    ) {
+      updateMentionDismissedStart(null);
+    }
+  }, [activeMentionQuery?.startIdx, activeMentionQuery?.query]);
+
+  useEffect(() => {
+    activeThreadIdRef.current = selectedThreadSummary?.id ?? null;
+    setThreadScrollOffset(0);
+    updateThreadCountPrefix("");
+    updateThreadPromptMode("none");
+    updateThreadPromptText("");
+    setThreadActiveMatchLine(null);
+    setThreadFilterPattern(null);
+    setThreadFollowMode(false);
+    setThreadStatusMessage(null);
+    if (activeTab !== "board" || !selectedThreadSummary) {
+      setActiveThread(null);
+      setLoadingThread(false);
+      return;
+    }
+    if (selectedThreadSummary.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+      setLoadingThread(false);
+      return;
+    }
+    let alive = true;
+    setLoadingThread(true);
+    void props.backend
+      .readBoardThread(selectedThreadSummary.id)
+      .then((thread) => {
+        if (!alive) return;
+        setActiveThread(thread);
+        setLoadingThread(false);
+      })
+      .catch(() => {
+        if (alive) setLoadingThread(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, selectedThreadSummary?.id, props.backend]);
+
+  useEffect(() => {
+    threadFollowModeRef.current = threadFollowMode;
+  }, [threadFollowMode]);
+
+  // Compute wrapped & filtered thread lines once so scrolling, search, and rendering stay 100% in sync
+  const hasThreadInputBar =
+    composerMode === "board-reply" || composerMode === "board-post" || threadPromptMode !== "none";
+  const boardLayout = useMemo(() => {
+    const base = computeBoardLayout(columns, rows, hasThreadInputBar, headerRows);
+    const isBoardComposer =
+      (composerMode === "board-reply" || composerMode === "board-post") && !composerEditingChannel;
+    if (!isBoardComposer) return base;
+    const composerLines = buildComposerDisplayLines(
+      composerText,
+      Math.max(12, base.threadWidth - 6),
+      4,
+    ).lines.length;
+    const mentionPopupRows = mentionSuggestions.length > 0 ? mentionSuggestions.length + 3 : 0;
+    return computeBoardLayout(
+      columns,
+      rows,
+      hasThreadInputBar,
+      headerRows,
+      Math.max(0, composerLines - 1) + mentionPopupRows,
+    );
+  }, [
+    columns,
+    rows,
+    hasThreadInputBar,
+    headerRows,
+    composerMode,
+    composerEditingChannel,
+    composerText,
+    mentionSuggestions.length,
+  ]);
+  const rawThreadLines = useMemo(
+    () => (mergedActiveThread ? buildThreadRenderLines(mergedActiveThread, boardLayout.threadWidth - 2) : []),
+    [mergedActiveThread, boardLayout.threadWidth],
+  );
+  const filteredThreadLines = useMemo(
+    () => filterThreadLines(rawThreadLines, threadFilterPattern),
+    [rawThreadLines, threadFilterPattern],
+  );
+  const maxThreadScroll = Math.max(0, filteredThreadLines.length - boardLayout.maxThreadLines);
+  const clampedThreadScroll = Math.min(threadScrollOffset, maxThreadScroll);
+  const threadMatchIndices = useMemo(
+    () => findMatchingLineIndices(filteredThreadLines, threadSearchQuery),
+    [filteredThreadLines, threadSearchQuery],
+  );
+  const threadMatchLineSet = useMemo(
+    () => new Set(threadMatchIndices),
+    [threadMatchIndices],
+  );
+
+  // Auto-scroll to bottom when new replies arrive in Follow mode (`F`)
+  useEffect(() => {
+    if (threadFollowMode) {
+      setThreadScrollOffset(maxThreadScroll);
+    }
+  }, [threadFollowMode, maxThreadScroll, filteredThreadLines.length]);
+
+  // Load plugin client view component when a plugin tab is active
+  useEffect(() => {
+    if (typeof activeTab === "string") {
+      setPluginComponent(null);
+      return;
+    }
+    const reg = snapshot.pluginViews.find(
+      (v) => v.pluginId === activeTab.pluginId && v.viewId === activeTab.viewId,
+    );
+    if (!reg) {
+      setPluginComponent(null);
+      return;
+    }
+    let alive = true;
+    void loadPluginViewComponent(reg)
+      .then((comp) => {
+        if (alive) setPluginComponent(() => comp);
+      })
+      .catch(() => {
+        if (alive) setPluginComponent(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, snapshot.pluginViews]);
+
+  const waitingSessions = useMemo(
+    () => snapshot.sessions.filter((s) => s.status === "waiting_for_input"),
+    [snapshot.sessions],
+  );
+
+  // Main keyboard handler (inactive while any modal is open)
+  useKeyboard((key) => {
+    if (modal !== null) return;
+
+    // Filter input mode (`/`)
+    if (filterMode) {
+      if (key.name === "escape" || key.name === "return") {
+        setFilterMode(false);
+        if (key.name === "escape") setFilterQuery("");
+      } else if (key.name === "backspace") {
+        setFilterQuery((q) => q.slice(0, -1));
+      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+        setFilterQuery((q) => `${q}${key.sequence}`);
+      }
+      return;
+    }
+
+    // Inline message / board reply / channel post composer
+    if (composerModeRef.current !== "none") {
+      const activeMode = composerModeRef.current;
+      const editingChannel = composerEditingChannelRef.current;
+      const liveIsMentionMode =
+        (activeMode === "board-reply" || activeMode === "board-post" || activeMode === "team-post") &&
+        !editingChannel;
+      const liveMentionQuery = liveIsMentionMode
+        ? extractActiveMentionQuery(composerTextRef.current)
+        : null;
+      const liveMentionTargetCh =
+        activeMode === "board-reply"
+          ? selectedThreadSummary?.channel
+          : activeMode === "team-post" && selectedRow?.kind === "team"
+            ? selectedRow.team.boardChannel
+            : composerChannelRef.current;
+      const liveMentionSuggestions =
+        liveMentionQuery && mentionDismissedStartRef.current !== liveMentionQuery.startIdx
+          ? filterMentionCandidates(
+              buildMentionCandidates(snapshot.teams, snapshot.sessions, liveMentionTargetCh),
+              liveMentionQuery.query,
+              6,
+            )
+          : [];
+
+      const applyComposerText = (next: string) => {
+        updateComposerText(next);
+        updateMentionSelectedIdx(0);
+        mentionNavigatedRef.current = false;
+        if (mentionDismissedStartRef.current !== null) {
+          const nextQ = extractActiveMentionQuery(next);
+          if (!nextQ || nextQ.startIdx !== mentionDismissedStartRef.current) {
+            updateMentionDismissedStart(null);
+          }
+        }
+      };
+
+      if (key.name === "escape") {
+        if (editingChannel) {
+          updateComposerEditingChannel(false);
+        } else if (liveMentionQuery && liveMentionSuggestions.length > 0) {
+          updateMentionDismissedStart(liveMentionQuery.startIdx);
+        } else {
+          closeComposer();
+        }
+        return;
+      }
+
+      if (liveMentionQuery && liveMentionSuggestions.length > 0) {
+        if (key.name === "up") {
+          const cur = Math.max(0, Math.min(liveMentionSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const next = (cur - 1 + liveMentionSuggestions.length) % liveMentionSuggestions.length;
+          updateMentionSelectedIdx(next);
+          mentionNavigatedRef.current = true;
+          return;
+        }
+        if (key.name === "down") {
+          const cur = Math.max(0, Math.min(liveMentionSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const next = (cur + 1) % liveMentionSuggestions.length;
+          updateMentionSelectedIdx(next);
+          mentionNavigatedRef.current = true;
+          return;
+        }
+        if (key.name === "tab") {
+          const idx = Math.max(0, Math.min(liveMentionSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const chosen = liveMentionSuggestions[idx]!;
+          applyComposerText(
+            applyMentionCompletion(composerTextRef.current, liveMentionQuery.startIdx, chosen),
+          );
+          updateMentionDismissedStart(null);
+          return;
+        }
+      }
+
+      if (key.name === "tab" && activeMode === "board-post") {
+        if (editingChannel) {
+          const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
+          updateComposerChannel(clean);
+          updateComposerEditingChannel(false);
+        } else if (postableChannels.length > 0) {
+          const cur = composerChannelRef.current.trim().replace(/^#/, "");
+          const idx = postableChannels.indexOf(cur);
+          const delta = key.shift ? -1 : 1;
+          const nextIdx =
+            idx < 0
+              ? 0
+              : (idx + delta + postableChannels.length) % postableChannels.length;
+          updateComposerChannel(postableChannels[nextIdx]!);
+        }
+        return;
+      }
+
+      if (key.ctrl && key.name === "k" && activeMode === "board-post") {
+        if (editingChannel) {
+          const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
+          updateComposerChannel(clean);
+          updateComposerEditingChannel(false);
+        } else {
+          updateComposerEditingChannel(true);
+        }
+        return;
+      }
+
+      if (key.ctrl && key.name === "e" && !editingChannel) {
+        if (!props.backend.editTextInEditor) {
+          setNotice({ level: "warn", text: "External editor is unavailable in this backend." });
+        } else {
+          const initial = composerTextRef.current;
+          const hint =
+            activeMode === "board-reply"
+              ? "board-reply"
+              : activeMode === "board-post" || activeMode === "team-post"
+                ? `board-post-${composerChannelRef.current.replace(/[^a-zA-Z0-9_-]/g, "-")}`
+                : "agent-message";
+          void (async () => {
+            try {
+              let edited: string | null = null;
+              await app.suspendTerminal(async () => {
+                edited = await props.backend.editTextInEditor!(initial, hint);
+              });
+              if (edited !== null) {
+                applyComposerText(edited);
+              }
+            } catch (err) {
+              setNotice({
+                level: "error",
+                text: `Editor failed: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            }
+          })();
+        }
+        return;
+      }
+
+      if (key.ctrl && key.name === "u") {
+        if (editingChannel) updateComposerChannel("");
+        else applyComposerText("");
+        return;
+      }
+
+      if (key.ctrl && key.name === "w") {
+        if (editingChannel) {
+          updateComposerChannel(composerChannelRef.current.replace(/[^/]+\/?$/, ""));
+        } else {
+          applyComposerText(composerTextRef.current.replace(/\S+\s*$/, ""));
+        }
+        return;
+      }
+
+      if (key.name === "return") {
+        if (editingChannel) {
+          const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
+          updateComposerChannel(clean);
+          updateComposerEditingChannel(false);
+          return;
+        }
+        if (liveMentionQuery && liveMentionSuggestions.length > 0) {
+          const idx = Math.max(0, Math.min(liveMentionSuggestions.length - 1, mentionSelectedIdxRef.current));
+          const chosen = liveMentionSuggestions[idx]!;
+          const isExactMatch =
+            liveMentionQuery.query.length > 0 &&
+            liveMentionQuery.query.toLowerCase() === chosen.insert.toLowerCase();
+          if (mentionNavigatedRef.current || !isExactMatch) {
+            applyComposerText(
+              applyMentionCompletion(composerTextRef.current, liveMentionQuery.startIdx, chosen),
+            );
+            updateMentionDismissedStart(null);
+            return;
+          }
+        }
+        const text = composerTextRef.current.trim();
+        const targetCh = composerChannelRef.current.trim().replace(/^#/, "") || postTargetChannel;
+        closeComposer();
+        if (!text) return;
+        if (activeMode === "assistant") {
+          if (!props.backend.sendAssistantMessage) {
+            setNotice({ level: "error", text: "Assistant messaging is unavailable in this backend." });
+            return;
+          }
+          setAssistantFollowMode(true);
+          void props.backend
+            .sendAssistantMessage(text)
+            .then(() => {
+              if (props.backend.getAssistantTranscript) {
+                void props.backend
+                  .getAssistantTranscript(160)
+                  .then((snap) => setAssistantTranscript(snap))
+                  .catch(() => {});
+              }
+            })
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+        } else if (activeMode === "agent") {
+          const targetSession =
+            focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : undefined);
+          if (!targetSession) return;
+          const willQueue =
+            targetSession.runtimeMode === "protocol" &&
+            (targetSession.status === "working" || targetSession.status === "waiting_for_input");
+          void props.backend
+            .sendInput(targetSession.id, text, { literal: true, enter: true })
+            .then(() =>
+              setNotice({
+                level: "info",
+                text: willQueue
+                  ? `Queued message for ${targetSession.name} (delivers after current turn)`
+                  : `Sent message to ${targetSession.name}`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+        } else if (
+          activeMode === "team-post" &&
+          selectedRow?.kind === "team" &&
+          props.backend.postBoardMessage
+        ) {
+          const teamCh = selectedRow.team.boardChannel.trim().replace(/^#/, "");
+          const opt = buildOptimisticBoardEntry({ channel: teamCh, text });
+          setOptimisticPosts((prev) => [{ tempId: opt.tempId, summary: opt.summary, root: opt.message }, ...prev]);
+          void props.backend
+            .postBoardMessage(teamCh, text)
+            .then(async (created) => {
+              const updated = await props.backend.listBoardThreads(teamCh).catch(() => null);
+              if (updated) {
+                const withCreated =
+                  created && !updated.some((t) => t.id === (created.threadId || created.id))
+                    ? [boardMessageToSummary(created), ...updated]
+                    : updated;
+                setTeamPeekThreads(withCreated);
+              } else if (created) {
+                setTeamPeekThreads((prev) => [boardMessageToSummary(created), ...prev]);
+              }
+              setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
+              setNotice({ level: "info", text: `Posted new message in #${teamCh}` });
+            })
+            .catch((err) => {
+              setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+            });
+        } else if (activeMode === "board-reply" && selectedThreadSummary) {
+          const targetThread = selectedThreadSummary;
+          if (targetThread.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+            setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
+            return;
+          }
+          const opt = buildOptimisticBoardEntry({
+            channel: targetThread.channel,
+            text,
+            threadId: targetThread.id,
+          });
+          setOptimisticReplies((prev) => ({
+            ...prev,
+            [targetThread.id]: [...(prev[targetThread.id] ?? []), opt.message],
+          }));
+          setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+          void props.backend
+            .replyBoardThread(targetThread.id, text)
+            .then(async (created) => {
+              const updated = await props.backend.readBoardThread(targetThread.id).catch(() => null);
+              if (updated) {
+                const merged: BoardThread =
+                  created && !updated.replies.some((r) => r.id === created.id)
+                    ? { ...updated, replies: [...updated.replies, created] }
+                    : updated;
+                if (activeThreadIdRef.current === targetThread.id) {
+                  setActiveThread(merged);
+                  setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+                }
+              } else if (created && activeThreadIdRef.current === targetThread.id) {
+                setActiveThread((prev) =>
+                  prev && prev.root.id === targetThread.id
+                    ? { ...prev, replies: [...prev.replies, created] }
+                    : prev,
+                );
+              }
+              setOptimisticReplies((prev) => {
+                const remaining = (prev[targetThread.id] ?? []).filter((m) => m.id !== opt.tempId);
+                if (remaining.length === 0) {
+                  const next = { ...prev };
+                  delete next[targetThread.id];
+                  return next;
+                }
+                return { ...prev, [targetThread.id]: remaining };
+              });
+              void refreshBoardData();
+              setNotice({ level: "info", text: `Replied in #${targetThread.channel}` });
+            })
+            .catch((err) => {
+              setOptimisticReplies((prev) => {
+                const remaining = (prev[targetThread.id] ?? []).filter((m) => m.id !== opt.tempId);
+                if (remaining.length === 0) {
+                  const next = { ...prev };
+                  delete next[targetThread.id];
+                  return next;
+                }
+                return { ...prev, [targetThread.id]: remaining };
+              });
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+            });
+        } else if (activeMode === "board-post" && props.backend.postBoardMessage) {
+          const opt = buildOptimisticBoardEntry({ channel: targetCh, text });
+          setOptimisticPosts((prev) => [{ tempId: opt.tempId, summary: opt.summary, root: opt.message }, ...prev]);
+          if (selectedChannelKey !== BOARD_CHANNEL_ALL && selectedChannelKey !== targetCh) {
+            setSelectedChannelKeyState(targetCh);
+          }
+          setSelectedThreadIdx(0);
+          void props.backend
+            .postBoardMessage(targetCh, text)
+            .then(async (created) => {
+              const channelsPromise = props.backend.listBoardChannels
+                ? props.backend.listBoardChannels().catch(() => [] as string[])
+                : Promise.resolve([] as string[]);
+              const threadsPromise = props.backend
+                .listBoardThreads()
+                .catch(() => [] as BoardThreadSummary[]);
+              const [chs, list] = await Promise.all([channelsPromise, threadsPromise]);
+              const confirmedId = created ? created.threadId || created.id : null;
+              const finalThreads =
+                created && confirmedId && !list.some((t) => t.id === confirmedId)
+                  ? [boardMessageToSummary(created), ...list]
+                  : list;
+              setBoardChannels(chs);
+              setBoardThreads(finalThreads);
+              if (created && activeThreadIdRef.current === opt.tempId) {
+                setActiveThread({ root: created, replies: [] });
+              }
+              setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
+              setNotice({ level: "info", text: `Posted new conversation in #${targetCh}` });
+            })
+            .catch((err) => {
+              setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+            });
+        }
+        return;
+      }
+
+      if (key.name === "backspace") {
+        if (editingChannel) {
+          updateComposerChannel(composerChannelRef.current.slice(0, -1));
+        } else {
+          applyComposerText(composerTextRef.current.slice(0, -1));
+        }
+      } else if (key.sequence && !key.ctrl && !key.meta) {
+        const sanitized = key.sequence
+          .replace(/\r\n/g, "\n")
+          .replace(/\r/g, "\n")
+          .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+        if (!sanitized) return;
+        if (editingChannel) {
+          const cleanChunk = sanitized.replace(/[\s#]+/g, "");
+          if (cleanChunk) updateComposerChannel(`${composerChannelRef.current}${cleanChunk}`);
+        } else {
+          applyComposerText(`${composerTextRef.current}${sanitized}`);
+        }
+      }
+      return;
+    }
+
+    // `less` search (`/`, `?`) and filter (`&`) prompt input inside Board Thread reader
+    if (activeTab === "board" && boardFocus === "thread" && threadPromptModeRef.current !== "none") {
+      if (key.name === "escape") {
+        updateThreadPromptMode("none");
+        updateThreadPromptText("");
+        return;
+      }
+      if (key.name === "return") {
+        const rawInput = threadPromptTextRef.current;
+        const mode = threadPromptModeRef.current;
+        updateThreadPromptMode("none");
+        updateThreadPromptText("");
+
+        if (mode === "filter") {
+          const nextFilter = rawInput.trim() || null;
+          setThreadFilterPattern(nextFilter);
+          setThreadScrollOffset(0);
+          setThreadActiveMatchLine(null);
+          setThreadStatusMessage(nextFilter ? `Filtered: &${nextFilter}` : "Filter cleared");
+          return;
+        }
+
+        const direction: SearchDirection = mode === "search-fwd" ? "forward" : "backward";
+        const query = rawInput || threadSearchQuery || "";
+        if (!query) {
+          setThreadStatusMessage("No previous search pattern");
+          return;
+        }
+        setThreadSearchQuery(query);
+        setThreadSearchDirection(direction);
+        setThreadSearchHighlightOn(true);
+        const matches = findMatchingLineIndices(filteredThreadLines, query);
+        const fromLine =
+          direction === "forward"
+            ? clampedThreadScroll
+            : Math.min(filteredThreadLines.length - 1, clampedThreadScroll + boardLayout.maxThreadLines - 1);
+        const hit = findNextMatch({
+          matchIndices: matches,
+          fromLine,
+          direction,
+          inclusive: true,
+        });
+        if (!hit) {
+          setThreadActiveMatchLine(null);
+          setThreadStatusMessage(`Pattern not found: ${query}`);
+        } else {
+          setThreadFollowMode(false);
+          setThreadActiveMatchLine(hit.lineIndex);
+          setThreadScrollOffset(Math.min(maxThreadScroll, Math.max(0, hit.lineIndex)));
+          setThreadStatusMessage(
+            `${direction === "forward" ? "/" : "?"}${query} · match ${hit.matchPos + 1}/${matches.length}${hit.wrapped ? " (wrapped)" : ""}`,
+          );
+        }
+        return;
+      }
+      if (key.name === "backspace") {
+        if (threadPromptTextRef.current.length === 0) {
+          updateThreadPromptMode("none");
+        } else {
+          updateThreadPromptText(threadPromptTextRef.current.slice(0, -1));
+        }
+      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+        updateThreadPromptText(`${threadPromptTextRef.current}${key.sequence}`);
+      }
+      return;
+    }
+
+    // Authentic `less` pager keybindings when focused on the Board Thread pane
+    if (activeTab === "board" && boardFocus === "thread") {
+      // Ctrl+C stops Follow mode first (just like `less F`), otherwise exits client
+      if (key.ctrl && key.name === "c") {
+        if (threadFollowMode) {
+          setThreadFollowMode(false);
+          setThreadStatusMessage("Follow mode stopped");
+        } else {
+          app.exit();
+        }
+        return;
+      }
+
+      // Accumulate numeric count prefix (e.g. `10j`, `50%`, `20g`, `2n`)
+      if (
+        !key.ctrl &&
+        !key.meta &&
+        key.sequence &&
+        /^[0-9]$/.test(key.sequence) &&
+        (threadCountPrefixRef.current.length > 0 || key.sequence !== "0")
+      ) {
+        if (threadCountPrefixRef.current.length < 5) {
+          updateThreadCountPrefix(`${threadCountPrefixRef.current}${key.sequence}`);
+        }
+        return;
+      }
+
+      const consumeCount = (): number | undefined => {
+        const raw = threadCountPrefixRef.current;
+        if (!raw) return undefined;
+        updateThreadCountPrefix("");
+        const n = Number.parseInt(raw, 10);
+        return Number.isFinite(n) && n > 0 ? n : undefined;
+      };
+
+      const clampScroll = (next: number) => Math.max(0, Math.min(maxThreadScroll, next));
+      const fullPage = Math.max(1, boardLayout.maxThreadLines - 1);
+      const halfPage = Math.max(1, Math.floor(boardLayout.maxThreadLines / 2));
+
+      // `h` opens full hq2 Help summary (just like `man less`)
+      if (key.sequence === "h" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        setModal({ kind: "help" });
+        return;
+      }
+
+      // `Esc`: stop follow -> clear count -> clear search highlight -> exit Thread pane
+      if (key.name === "escape") {
+        if (threadFollowMode) {
+          setThreadFollowMode(false);
+          setThreadStatusMessage("Follow mode stopped");
+        } else if (threadCountPrefixRef.current) {
+          updateThreadCountPrefix("");
+        } else if (threadSearchQuery && threadSearchHighlightOn) {
+          setThreadSearchHighlightOn(false);
+          setThreadActiveMatchLine(null);
+          setThreadStatusMessage("Search highlight cleared");
+        } else {
+          setThreadStatusMessage(null);
+          setBoardFocus("messages");
+        }
+        return;
+      }
+
+      // `Alt+u` (`ESC-u` in less): toggle search highlight
+      if (key.meta && key.name === "u") {
+        updateThreadCountPrefix("");
+        if (threadSearchQuery) {
+          setThreadSearchHighlightOn((v) => !v);
+        }
+        return;
+      }
+
+      // `q` / `Q`: stop follow mode, or exit Thread reader back to Conversations (like quitting `less`)
+      if ((key.sequence === "q" || key.sequence === "Q") && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        if (threadFollowMode) {
+          setThreadFollowMode(false);
+          setThreadStatusMessage("Follow mode stopped");
+        } else {
+          setThreadStatusMessage(null);
+          setBoardFocus("messages");
+        }
+        return;
+      }
+
+      // Pane switching out of Thread reader
+      if (key.name === "left") {
+        updateThreadCountPrefix("");
+        setThreadFollowMode(false);
+        setThreadStatusMessage(null);
+        setBoardFocus("messages");
+        return;
+      }
+      if (key.name === "tab") {
+        updateThreadCountPrefix("");
+        setThreadFollowMode(false);
+        setThreadStatusMessage(null);
+        setBoardFocus("channels");
+        return;
+      }
+
+      // Search (`/`, `?`) and line filtering (`&`)
+      if (key.sequence === "/" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        updateThreadPromptMode("search-fwd");
+        updateThreadPromptText("");
+        return;
+      }
+      if (key.sequence === "?" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        updateThreadPromptMode("search-bwd");
+        updateThreadPromptText("");
+        return;
+      }
+      if (key.sequence === "&" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        updateThreadPromptMode("filter");
+        updateThreadPromptText("");
+        return;
+      }
+
+      // Repeat search (`n` same direction, `N` reverse direction)
+      if ((key.sequence === "n" || key.sequence === "N") && !key.ctrl && !key.meta) {
+        const count = consumeCount() ?? 1;
+        if (!threadSearchQuery) {
+          setThreadStatusMessage("No previous search pattern (press / or ?)");
+          return;
+        }
+        const dir: SearchDirection =
+          key.sequence === "n"
+            ? threadSearchDirection
+            : threadSearchDirection === "forward"
+              ? "backward"
+              : "forward";
+        setThreadSearchHighlightOn(true);
+        const anchor = threadActiveMatchLine ?? clampedThreadScroll;
+        const hit = findNextMatch({
+          matchIndices: threadMatchIndices,
+          fromLine: anchor,
+          direction: dir,
+          count,
+          inclusive: false,
+        });
+        if (!hit) {
+          setThreadStatusMessage(`Pattern not found: ${threadSearchQuery}`);
+        } else {
+          setThreadFollowMode(false);
+          setThreadActiveMatchLine(hit.lineIndex);
+          setThreadScrollOffset(clampScroll(hit.lineIndex));
+          setThreadStatusMessage(
+            `${dir === "forward" ? "/" : "?"}${threadSearchQuery} · match ${hit.matchPos + 1}/${threadMatchIndices.length}${hit.wrapped ? " (wrapped)" : ""}`,
+          );
+        }
+        return;
+      }
+
+      // Follow mode (`F` in `less`)
+      if (key.sequence === "F" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        setThreadFollowMode(true);
+        setThreadScrollOffset(maxThreadScroll);
+        setThreadStatusMessage("FOLLOW: waiting for new replies · Esc / q / Ctrl+C to stop");
+        return;
+      }
+
+      // Scroll down 1 line (or N): j, ↓, Enter, e, ^E, ^N, ^J
+      if (
+        key.name === "down" ||
+        key.name === "return" ||
+        key.sequence === "j" ||
+        key.sequence === "e" ||
+        (key.ctrl && (key.name === "e" || key.name === "n" || key.name === "j"))
+      ) {
+        const step = consumeCount() ?? 1;
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(clampedThreadScroll + step));
+        return;
+      }
+
+      // Scroll up 1 line (or N): k, ↑, y, ^Y, ^P, ^K
+      if (
+        key.name === "up" ||
+        key.sequence === "k" ||
+        key.sequence === "y" ||
+        (key.ctrl && (key.name === "y" || key.name === "p" || key.name === "k"))
+      ) {
+        const step = consumeCount() ?? 1;
+        setThreadFollowMode(false);
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(clampedThreadScroll - step));
+        return;
+      }
+
+      // Half-page down: d, ^D (if count N specified, scroll N lines like `man less`)
+      if (key.sequence === "d" || (key.ctrl && key.name === "d")) {
+        const step = consumeCount() ?? halfPage;
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(clampedThreadScroll + step));
+        return;
+      }
+
+      // Half-page up: u, ^U
+      if (key.sequence === "u" || (key.ctrl && key.name === "u")) {
+        const step = consumeCount() ?? halfPage;
+        setThreadFollowMode(false);
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(clampedThreadScroll - step));
+        return;
+      }
+
+      // Full-page down: Space, f, ^F, ^V, z, PgDn
+      if (
+        key.name === "space" ||
+        key.name === "pagedown" ||
+        key.sequence === "f" ||
+        key.sequence === "z" ||
+        (key.ctrl && (key.name === "f" || key.name === "v"))
+      ) {
+        const step = consumeCount() ?? fullPage;
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(clampedThreadScroll + step));
+        return;
+      }
+
+      // Full-page up: b, ^B, w, PgUp, Alt+v
+      if (
+        key.name === "pageup" ||
+        key.sequence === "b" ||
+        key.sequence === "w" ||
+        (key.ctrl && key.name === "b") ||
+        (key.meta && key.name === "v")
+      ) {
+        const step = consumeCount() ?? fullPage;
+        setThreadFollowMode(false);
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(clampedThreadScroll - step));
+        return;
+      }
+
+      // Top / line N: g, <
+      if ((key.sequence === "g" || key.sequence === "<") && !key.ctrl) {
+        const lineNum = consumeCount();
+        setThreadFollowMode(false);
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(lineNum ? lineNum - 1 : 0));
+        return;
+      }
+
+      // Bottom / line N: G, >
+      if ((key.sequence === "G" || key.sequence === ">") && !key.ctrl) {
+        const lineNum = consumeCount();
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(lineNum ? lineNum - 1 : maxThreadScroll));
+        return;
+      }
+
+      // Percent jump: N% (default 0%)
+      if (key.sequence === "%" && !key.ctrl && !key.meta) {
+        const pctVal = Math.max(0, Math.min(100, consumeCount() ?? 0));
+        setThreadFollowMode(false);
+        setThreadStatusMessage(null);
+        setThreadScrollOffset(clampScroll(Math.round((pctVal / 100) * maxThreadScroll)));
+        return;
+      }
+
+      // hq2 Board actions kept active inside Thread reader
+      if (key.sequence === "r" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+          setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
+        } else if (selectedThreadSummary) {
+          updateComposerMode("board-reply");
+          updateComposerText("");
+          updateComposerEditingChannel(false);
+        } else {
+          setNotice({
+            level: "warn",
+            text: "No conversation selected to reply to — press [p] to post a new message.",
+          });
+        }
+        return;
+      }
+      if (key.sequence === "p" && props.backend.postBoardMessage && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        updateComposerChannel(postTargetChannel);
+        updateComposerEditingChannel(false);
+        updateComposerText("");
+        updateComposerMode("board-post");
+        return;
+      }
+      if (key.sequence === "R" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        setThreadStatusMessage("Reloading thread...");
+        void refreshBoardData().then(() => {
+          if (selectedThreadSummary && !selectedThreadSummary.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+            void props.backend
+              .readBoardThread(selectedThreadSummary.id)
+              .then((t) => {
+                setActiveThread(t);
+                setThreadStatusMessage("Thread reloaded");
+              })
+              .catch(() => {});
+          }
+        });
+        return;
+      }
+      if (key.sequence === "B" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        setModal({ kind: "settings", section: "board", focus: "content" });
+        return;
+      }
+      if (key.sequence === "a" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        setThreadFollowMode(false);
+        setActiveTab("agents");
+        return;
+      }
+      // Consume unrecognized keys in Thread reader so they don't accidentally open unrelated modals
+      if (threadCountPrefixRef.current) updateThreadCountPrefix("");
+      return;
+    }
+
+    // Inline delete confirmation mode (`d` on stopped agent or team -> y/Enter to confirm, n/Esc to cancel)
+    const pendingDelete = confirmDeleteRef.current;
+    if (pendingDelete) {
+      if (key.name === "return" || key.sequence === "y" || key.sequence === "Y") {
+        updateConfirmDelete(null);
+        if (pendingDelete.kind === "agent") {
+          if (!props.backend.removeSession) {
+            setNotice({ level: "error", text: "Delete is unavailable in this backend." });
+            return;
+          }
+          void props.backend
+            .removeSession(pendingDelete.id)
+            .then(() => {
+              setNotice({ level: "info", text: `Deleted agent "${pendingDelete.label}".` });
+            })
+            .catch((err) => {
+              setNotice({
+                level: "error",
+                text: err instanceof Error ? err.message : String(err),
+              });
+            });
+        } else {
+          if (!props.backend.removeTeam) {
+            setNotice({ level: "error", text: "Delete team is unavailable in this backend." });
+            return;
+          }
+          void props.backend
+            .removeTeam(pendingDelete.id)
+            .then(() => {
+              setNotice({ level: "info", text: `Deleted team "${pendingDelete.label}".` });
+            })
+            .catch((err) => {
+              setNotice({
+                level: "error",
+                text: err instanceof Error ? err.message : String(err),
+              });
+            });
+        }
+        return;
+      }
+      updateConfirmDelete(null);
+      return;
+    }
+
+    // Inline arrow-based Move Mode: move the grabbed agent across teams or to Standalone
+    const activeMove = moveModeRef.current;
+    if (activeMove) {
+      const moveTargets: Array<string | null> = [...snapshot.teams.map((t) => t.id), null];
+      const curTargetIdx = Math.max(0, moveTargets.indexOf(activeMove.targetTeamId));
+
+      if (key.name === "escape" || key.sequence === "M" || key.sequence === "q") {
+        const sid = activeMove.sessionId;
+        followSessionIdRef.current = sid;
+        updateMoveMode(null);
+        setNotice({ level: "info", text: "Move cancelled." });
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        const nextIdx = Math.max(0, curTargetIdx - 1);
+        updateMoveMode({ ...activeMove, targetTeamId: moveTargets[nextIdx] ?? null });
+        return;
+      }
+      if (key.name === "down" || key.sequence === "j") {
+        const nextIdx = Math.min(moveTargets.length - 1, curTargetIdx + 1);
+        updateMoveMode({ ...activeMove, targetTeamId: moveTargets[nextIdx] ?? null });
+        return;
+      }
+      if (key.name === "left" || key.sequence === "h") {
+        // Outdent directly to Standalone
+        updateMoveMode({ ...activeMove, targetTeamId: null });
+        return;
+      }
+      if (key.name === "right" || key.sequence === "l") {
+        if (snapshot.teams.length > 0) {
+          if (activeMove.targetTeamId === null) {
+            updateMoveMode({
+              ...activeMove,
+              targetTeamId: snapshot.teams[snapshot.teams.length - 1]!.id,
+            });
+          } else {
+            const teamIdx = snapshot.teams.findIndex((t) => t.id === activeMove.targetTeamId);
+            const nextTeam = snapshot.teams[(teamIdx + 1) % snapshot.teams.length]!;
+            updateMoveMode({ ...activeMove, targetTeamId: nextTeam.id });
+          }
+        }
+        return;
+      }
+      if (key.sequence === "r") {
+        const currentEffectiveRestart =
+          activeMove.restartOverride ?? Boolean(activeMove.targetTeamId);
+        updateMoveMode({ ...activeMove, restartOverride: !currentEffectiveRestart });
+        return;
+      }
+      if (key.name === "return") {
+        const { sessionId, originalTeamId, targetTeamId, restartOverride } = activeMove;
+        const movingSession = snapshot.sessions.find((s) => s.id === sessionId);
+        followSessionIdRef.current = sessionId;
+        updateMoveMode(null);
+
+        if (targetTeamId === originalTeamId) {
+          setNotice({ level: "info", text: "Agent stayed in its current location." });
+          return;
+        }
+        if (!props.backend.moveSession) {
+          setNotice({ level: "error", text: "Move is unavailable in this backend." });
+          return;
+        }
+        const destTeam = targetTeamId
+          ? snapshot.teams.find((t) => t.id === targetTeamId)
+          : undefined;
+        const label = movingSession?.title || movingSession?.name || sessionId;
+        const destLabel = destTeam ? `team ${destTeam.name}` : "Standalone";
+        setNotice({ level: "info", text: `Moving ${label} to ${destLabel}...` });
+        void props.backend
+          .moveSession({
+            target: sessionId,
+            intoTeamId: targetTeamId,
+            restart: restartOverride,
+          })
+          .then(() => {
+            setNotice({ level: "info", text: `Moved ${label} to ${destLabel}` });
+          })
+          .catch((err) => {
+            setNotice({
+              level: "error",
+              text: err instanceof Error ? err.message : String(err),
+            });
+          });
+        return;
+      }
+      return;
+    }
+
+    // Guarded tmux handoff prompt (when user presses [t] on a busy `stream` session)
+    const activeHandoff = handoffConfirmRef.current;
+    if (activeHandoff) {
+      if (key.sequence === "w" || key.sequence === "W") {
+        updateHandoffConfirm(null);
+        updatePendingAttachAfterTurn({
+          sessionId: activeHandoff.session.id,
+          label: activeHandoff.label,
+        });
+        setNotice({
+          level: "warn",
+          text: `Will open native CLI for "${activeHandoff.label}" once its turn finishes (Esc to cancel).`,
+        });
+        return;
+      }
+      if (key.sequence === "!") {
+        runTmuxAttach(activeHandoff.session, true);
+        return;
+      }
+      if (key.name === "space") {
+        updateHandoffConfirm(null);
+        updateComposerMode("agent");
+        updateComposerText("");
+        updateComposerEditingChannel(false);
+        return;
+      }
+      if (key.name === "return" && !focusedSessionIdRef.current) {
+        updateHandoffConfirm(null);
+        setSessionViewFollowMode(true);
+        setSessionViewScrollOffset(0);
+        updateFocusedSessionId(activeHandoff.session.id);
+        return;
+      }
+      if (key.name === "escape" || key.sequence === "n" || key.sequence === "N") {
+        updateHandoffConfirm(null);
+        return;
+      }
+      return;
+    }
+
+    // Full-screen Native Session Stream View (`Enter` on `protocol` sessions — zero interruption!)
+    if (activeTab === "agents" && focusedSessionIdRef.current && focusedSession) {
+      const svLayout = computeSessionViewLayout({
+        columns,
+        rows,
+        headerRows,
+        composerOpen: false,
+        composerText: "",
+        hasStatusBanner:
+          pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
+          focusedSession.status === "waiting_for_input",
+      });
+      const svMaxScroll = Math.max(0, sessionViewLines.length - svLayout.maxStreamLines);
+      const svCurrentScroll = sessionViewFollowMode
+        ? svMaxScroll
+        : Math.max(0, Math.min(sessionViewScrollOffset, svMaxScroll));
+      const svHalfPage = Math.max(4, Math.floor(svLayout.maxStreamLines / 2));
+
+      if (key.name === "escape" || key.sequence === "q") {
+        if (pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id) {
+          updatePendingAttachAfterTurn(null);
+          setNotice({ level: "info", text: "Canceled queued tmux attach." });
+        } else {
+          updateFocusedSessionId(null);
+        }
+        return;
+      }
+      if (key.ctrl && key.name === "c") {
+        app.exit();
+        return;
+      }
+      if (key.sequence === "v") {
+        setVerboseTranscript((v) => !v);
+        return;
+      }
+      if (key.name === "space") {
+        updateComposerMode("agent");
+        updateComposerText("");
+        updateComposerEditingChannel(false);
+        return;
+      }
+      if (key.sequence === "t") {
+        requestTmuxAttach(focusedSession);
+        return;
+      }
+      if (
+        key.sequence === "!" &&
+        pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id
+      ) {
+        runTmuxAttach(focusedSession, true);
+        return;
+      }
+      if (
+        focusedSession.status === "waiting_for_input" &&
+        (key.sequence === "1" ||
+          key.sequence === "y" ||
+          key.sequence === "a" ||
+          key.sequence === "n")
+      ) {
+        void props.backend.sendInput(focusedSession.id, key.sequence, {
+          literal: true,
+          enter: true,
+        });
+        setNotice({
+          level: "info",
+          text: `Sent "${key.sequence}" to ${focusedSession.title || focusedSession.name}`,
+        });
+        return;
+      }
+      if (
+        key.sequence === "r" &&
+        (focusedSession.status === "stopped" || focusedSession.status === "crashed")
+      ) {
+        void props.backend.startSession(focusedSession.id).catch(() => {});
+        return;
+      }
+      if (key.sequence === "i") {
+        void props.backend
+          .openInIde2({
+            host: focusedSession.host,
+            cwd: focusedSession.cwd,
+            repoRoot: focusedSession.repoRoot,
+          })
+          .then(() =>
+            setNotice({
+              level: "info",
+              text: `Opened ${focusedSession.repoRoot || focusedSession.cwd} in ide2`,
+            }),
+          )
+          .catch((err) =>
+            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+          );
+        return;
+      }
+      if (key.sequence === "?") {
+        setModal({ kind: "help" });
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        setSessionViewFollowMode(false);
+        setSessionViewScrollOffset(Math.max(0, svCurrentScroll - 1));
+        return;
+      }
+      if (key.name === "down" || key.sequence === "j") {
+        const next = Math.min(svMaxScroll, svCurrentScroll + 1);
+        setSessionViewScrollOffset(next);
+        if (next >= svMaxScroll) setSessionViewFollowMode(true);
+        return;
+      }
+      if (key.name === "pageup" || key.sequence === "u" || (key.ctrl && key.name === "u")) {
+        setSessionViewFollowMode(false);
+        setSessionViewScrollOffset(Math.max(0, svCurrentScroll - svHalfPage));
+        return;
+      }
+      if (key.name === "pagedown" || key.sequence === "d" || (key.ctrl && key.name === "d")) {
+        const next = Math.min(svMaxScroll, svCurrentScroll + svHalfPage);
+        setSessionViewScrollOffset(next);
+        if (next >= svMaxScroll) setSessionViewFollowMode(true);
+        return;
+      }
+      if (key.sequence === "g") {
+        setSessionViewFollowMode(false);
+        setSessionViewScrollOffset(0);
+        return;
+      }
+      if (key.sequence === "G") {
+        setSessionViewScrollOffset(svMaxScroll);
+        setSessionViewFollowMode(true);
+        return;
+      }
+      return;
+    }
+
+    // Quit client only (hq2d & agents stay running!)
+    if (key.sequence === "q" || (key.ctrl && key.name === "c")) {
+      app.exit();
+      return;
+    }
+
+    // Direct key passthrough (1 / y / a / n / Esc) when selected agent is waiting_for_input!
+    if (
+      activeTab === "agents" &&
+      selectedRow?.kind === "agent" &&
+      selectedRow.session.status === "waiting_for_input"
+    ) {
+      if (key.name === "escape") {
+        void props.backend.sendInput(selectedRow.session.id, "Escape", { literal: false });
+        setNotice({ level: "info", text: `Sent Esc to ${selectedRow.session.title || selectedRow.session.name}` });
+        return;
+      }
+      if (
+        key.sequence === "1" ||
+        key.sequence === "y" ||
+        key.sequence === "a" ||
+        key.sequence === "n"
+      ) {
+        void props.backend.sendInput(selectedRow.session.id, key.sequence, {
+          literal: true,
+          enter: true,
+        });
+        setNotice({
+          level: "info",
+          text: `Sent "${key.sequence}" to ${selectedRow.session.title || selectedRow.session.name}`,
+        });
+        return;
+      }
+    }
+
+    // Pending hq2 Assistant code-edit authorization prompt (handled before global `a` tab key!)
+    if (activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest) {
+      if (key.sequence === "y" || key.sequence === "Y") {
+        void props.backend
+          .respondAssistantCodeEdit?.("once")
+          .then(() =>
+            setNotice({
+              level: "info",
+              text: "Authorized hq2 code edit for this task (auto-relocks when done).",
+            }),
+          )
+          .catch((err) =>
+            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+          );
+        return;
+      }
+      if (key.sequence === "a" || key.sequence === "A") {
+        void props.backend
+          .respondAssistantCodeEdit?.("session")
+          .then(() =>
+            setNotice({
+              level: "warn",
+              text: "Authorized hq2 code edits for this session (press [g] to revoke anytime).",
+            }),
+          )
+          .catch((err) =>
+            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+          );
+        return;
+      }
+      if (key.sequence === "n" || key.sequence === "N" || key.name === "escape") {
+        void props.backend
+          .respondAssistantCodeEdit?.("deny")
+          .then(() => setNotice({ level: "info", text: "Denied hq2 code-edit request." }))
+          .catch(() => {});
+        return;
+      }
+    }
+
+    // Pending hq2 Assistant bug-report review prompt (handled before global keys!)
+    if (activeTab === "assistant" && snapshot.assistant?.pendingBugReportRequest) {
+      const pendingBug = snapshot.assistant.pendingBugReportRequest;
+      if (key.sequence === "y" || key.sequence === "Y") {
+        void props.backend
+          .respondAssistantBugReport?.("submit")
+          .then((res) =>
+            setNotice({
+              level: "info",
+              text: res?.result?.message ?? `Submitted bug report to ${pendingBug.repo}.`,
+            }),
+          )
+          .catch((err) =>
+            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+          );
+        return;
+      }
+      if (key.sequence === "e" || key.sequence === "E") {
+        if (props.backend.openInEditor) {
+          void app
+            .suspendTerminal(() => props.backend.openInEditor!(pendingBug.filePath))
+            .then(() =>
+              setNotice({
+                level: "info",
+                text: "Updated draft — press [y] to submit to GitHub or [n] to cancel.",
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+        } else {
+          setNotice({ level: "warn", text: `Draft file: ${pendingBug.filePath}` });
+        }
+        return;
+      }
+      if (key.sequence === "n" || key.sequence === "N" || key.name === "escape") {
+        void props.backend
+          .respondAssistantBugReport?.("cancel")
+          .then(() => setNotice({ level: "info", text: "Canceled GitHub bug report (draft kept locally)." }))
+          .catch(() => {});
+        return;
+      }
+    }
+
+    // Jump to next waiting agent (Ctrl+]) — also jumps to pending Assistant approvals!
+    if (key.ctrl && (key.name === "]" || key.sequence === "\x1d")) {
+      if (
+        (snapshot.assistant?.pendingCodeEditRequest || snapshot.assistant?.pendingBugReportRequest) &&
+        activeTab !== "assistant"
+      ) {
+        setActiveTab("assistant");
+        return;
+      }
+      const nextIdx = leftRows.findIndex(
+        (r, i) => i > clampedRowIdx && r.kind === "agent" && r.session.status === "waiting_for_input",
+      );
+      const wrapIdx =
+        nextIdx >= 0
+          ? nextIdx
+          : leftRows.findIndex(
+              (r) => r.kind === "agent" && r.session.status === "waiting_for_input",
+            );
+      if (wrapIdx >= 0) {
+        setActiveTab("agents");
+        selectRowIndex(wrapIdx);
+      }
+      return;
+    }
+
+    // Global tab switching & unified Settings modal
+    if (key.sequence === "a") {
+      setActiveTab("agents");
+      return;
+    }
+    if (key.sequence === "b") {
+      setActiveTab("board");
+      return;
+    }
+    if (key.sequence === "s") {
+      setActiveTab("assistant");
+      return;
+    }
+    if (key.sequence === "n") {
+      setModal({ kind: "new" });
+      return;
+    }
+    if (key.sequence === "m") {
+      setModal({ kind: "import" });
+      return;
+    }
+    if (key.sequence === "S") {
+      void refreshTemplates(props.cwd).catch(() => {});
+      setModal({ kind: "settings", section: "assistant", focus: "content" });
+      return;
+    }
+    if (key.sequence === "H") {
+      setModal({ kind: "settings", section: "hosts", focus: "content" });
+      return;
+    }
+    if (key.sequence === "P") {
+      setModal({ kind: "settings", section: "plugins", focus: "content" });
+      return;
+    }
+    if (key.sequence === "T") {
+      const activeRepoRoot =
+        selectedRow?.kind === "team"
+          ? selectedRow.team.repoRoot
+          : selectedRow?.kind === "agent"
+            ? selectedRow.session.repoRoot
+            : undefined;
+      void refreshTemplates(activeRepoRoot ?? props.cwd).catch(() => {});
+      setModal({ kind: "settings", section: "templates", focus: "content" });
+      return;
+    }
+    if (key.sequence === "B") {
+      setModal({ kind: "settings", section: "board", focus: "content" });
+      return;
+    }
+    if (key.sequence === "?") {
+      setModal({ kind: "help" });
+      return;
+    }
+    if (key.sequence === "L" && activeTab === "board" && props.backend.runVercelLogin) {
+      void app
+        .suspendTerminal(() => props.backend.runVercelLogin!())
+        .then(() => props.backend.checkBoardStatus?.(true))
+        .then(() => props.backend.listBoardThreads())
+        .then((list) => setBoardThreads(list))
+        .catch(() => {});
+      return;
+    }
+    if (key.sequence === "/") {
+      setFilterMode(true);
+      return;
+    }
+
+    // Plugin view shortcuts
+    for (const pv of snapshot.pluginViews) {
+      if (pv.shortcut && key.sequence === pv.shortcut) {
+        setActiveTab({ pluginId: pv.pluginId, viewId: pv.viewId, title: pv.title });
+        return;
+      }
+    }
+
+    if (activeTab === "agents") {
+      if (key.name === "escape") {
+        if (pendingAttachAfterTurnRef.current) {
+          updatePendingAttachAfterTurn(null);
+          setNotice({ level: "info", text: "Canceled queued tmux attach." });
+        } else if (notice) {
+          setNotice(null);
+        }
+      } else if (key.name === "up" || key.sequence === "k") {
+        if (notice) setNotice(null);
+        selectRowIndex(clampedRowIdx - 1);
+      } else if (key.name === "down" || key.sequence === "j") {
+        if (notice) setNotice(null);
+        selectRowIndex(clampedRowIdx + 1);
+      } else if (key.name === "return") {
+        if (selectedRow?.kind === "team") {
+          setSelectedChannelKeyState(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
+          setSelectedThreadIdx(0);
+          setThreadScrollOffset(0);
+          setBoardFocus("messages");
+          setActiveTab("board");
+        } else if (selectedRow?.kind === "agent") {
+          const targetSession = selectedRow.session;
+          setSessionViewFollowMode(true);
+          setSessionViewScrollOffset(0);
+          updateFocusedSessionId(targetSession.id);
+        }
+      } else if (key.sequence === "t" && selectedRow?.kind === "agent") {
+        requestTmuxAttach(selectedRow.session);
+      } else if (key.sequence === "v" && selectedRow?.kind === "agent") {
+        setVerboseTranscript((v) => !v);
+      } else if (key.name === "space" && selectedRow?.kind === "agent") {
+        updateComposerMode("agent");
+        updateComposerText("");
+        updateComposerEditingChannel(false);
+      } else if (
+        (key.name === "space" || key.sequence === "p") &&
+        selectedRow?.kind === "team" &&
+        props.backend.postBoardMessage
+      ) {
+        updateComposerChannel(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
+        updateComposerEditingChannel(false);
+        updateComposerText("");
+        updateComposerMode("team-post");
+      } else if (key.sequence === "+" || key.name === "+") {
+        const team =
+          selectedRow?.kind === "team"
+            ? selectedRow.team
+            : selectedRow?.kind === "agent"
+              ? selectedRow.team
+              : undefined;
+        if (team) {
+          setModal({ kind: "add-member", team });
+        } else {
+          setModal({ kind: "new" });
+        }
+      } else if (key.sequence === "x" && selectedRow) {
+        if (selectedRow.kind === "agent") {
+          void props.backend.stopSession(selectedRow.session.id).catch(() => {});
+        } else {
+          void props.backend.stopTeam(selectedRow.team.id).catch(() => {});
+        }
+      } else if (key.sequence === "d" && selectedRow) {
+        if (selectedRow.kind === "agent") {
+          const s = selectedRow.session;
+          const label = s.title || s.name;
+          if (s.status !== "stopped" && s.desiredState !== "stopped") {
+            setNotice({
+              level: "warn",
+              text: `Stop "${label}" first with [x], then press [d] to delete.`,
+            });
+          } else {
+            updateConfirmDelete({ kind: "agent", id: s.id, label });
+          }
+        } else {
+          const team = selectedRow.team;
+          const activeMembers = snapshot.sessions.filter(
+            (s) => s.teamId === team.id && s.status !== "stopped" && s.desiredState !== "stopped",
+          );
+          if (activeMembers.length > 0) {
+            setNotice({
+              level: "warn",
+              text: `Stop team "${team.name}" first with [x], then press [d] to delete.`,
+            });
+          } else {
+            updateConfirmDelete({ kind: "team", id: team.id, label: team.name });
+          }
+        }
+      } else if (key.sequence === "r" && selectedRow) {
+        if (selectedRow.kind === "agent") {
+          void props.backend.startSession(selectedRow.session.id).catch(() => {});
+        } else {
+          void props.backend.startTeam(selectedRow.team.id).catch(() => {});
+        }
+      } else if (key.sequence === "c" && selectedRow?.kind === "team") {
+        if (!props.backend.updateTeamTemplate) {
+          setNotice({ level: "warn", text: "Switching cooperation model is unavailable in this backend." });
+        } else {
+          void refreshTemplates(selectedRow.team.repoRoot ?? props.cwd).catch(() => {});
+          setModal({ kind: "team-mode", team: selectedRow.team });
+        }
+      } else if (key.sequence === "e" && selectedRow?.kind === "team") {
+        if (!props.backend.editTextInEditor || !props.backend.updateTeamContext) {
+          setNotice({ level: "warn", text: "Editing team context requires an editor backend." });
+        } else {
+          const team = selectedRow.team;
+          void (async () => {
+            try {
+              let edited: string | null = null;
+              await app.suspendTerminal(async () => {
+                edited = await props.backend.editTextInEditor!(
+                  team.context ?? "",
+                  `team-${team.name}-context`,
+                );
+              });
+              if (edited !== null) {
+                const updated = await props.backend.updateTeamContext!(team.id, edited);
+                setNotice({
+                  level: "info",
+                  text: updated.context
+                    ? `Updated shared context for team "${team.name}".`
+                    : `Cleared shared context for team "${team.name}".`,
+                });
+              }
+            } catch (err) {
+              setNotice({
+                level: "error",
+                text: `Context edit failed: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            }
+          })();
+        }
+      } else if (key.sequence === "M" && selectedRow?.kind === "agent") {
+        if (!props.backend.moveSession) {
+          setNotice({ level: "error", text: "Move is unavailable in this backend." });
+        } else if (snapshot.teams.length === 0 && !selectedRow.session.teamId) {
+          setNotice({
+            level: "warn",
+            text: "No teams available to move into. Press [n] to create a team first.",
+          });
+        } else {
+          updateMoveMode({
+            sessionId: selectedRow.session.id,
+            originalTeamId: selectedRow.session.teamId ?? null,
+            targetTeamId: selectedRow.session.teamId ?? null,
+          });
+          setNotice(null);
+        }
+      } else if (key.sequence === "i" && selectedRow) {
+        const label =
+          selectedRow.kind === "agent"
+            ? selectedRow.session.title || selectedRow.session.name
+            : `Team ${selectedRow.team.name}`;
+        if (props.backend.resolveIde2Targets) {
+          const resolveParams: ResolveIde2TargetsParams =
+            selectedRow.kind === "agent"
+              ? {
+                  sessionId: selectedRow.session.id,
+                  host: selectedRow.session.host,
+                  cwd: selectedRow.session.cwd,
+                  repoRoot: selectedRow.session.repoRoot,
+                }
+              : {
+                  teamId: selectedRow.team.id,
+                  cwd: selectedRow.team.cwd,
+                  repoRoot: selectedRow.team.repoRoot,
+                };
+          void props.backend
+            .resolveIde2Targets(resolveParams)
+            .then(async (repos) => {
+              if (repos.length === 0) {
+                const hintPath =
+                  selectedRow.kind === "agent"
+                    ? selectedRow.session.cwd
+                    : selectedRow.team.repoRoot ?? selectedRow.team.cwd ?? label;
+                setNotice({
+                  level: "warn",
+                  text: `Cannot open ${hintPath} in ide2: no Git repository found.`,
+                });
+                return;
+              }
+              if (repos.length === 1) {
+                const only = repos[0]!;
+                await props.backend.openInIde2({
+                  host: only.host,
+                  cwd: only.path,
+                  repoRoot: only.path,
+                });
+                setNotice({ level: "info", text: `Opened ${only.path} in ide2` });
+                return;
+              }
+              setModal({ kind: "ide2-picker", label, repos });
+            })
+            .catch((err) =>
+              setNotice({
+                level: "error",
+                text: err instanceof Error ? err.message : String(err),
+              }),
+            );
+        } else {
+          const ideTarget =
+            selectedRow.kind === "agent"
+              ? selectedRow.session
+              : selectedRow.team.repoRoot
+                ? {
+                    host: "local",
+                    cwd: selectedRow.team.repoRoot,
+                    repoRoot: selectedRow.team.repoRoot,
+                  }
+                : null;
+          if (!ideTarget) {
+            setNotice({
+              level: "error",
+              text: `Team ${selectedRow.kind === "team" ? selectedRow.team.name : ""} has no repository path.`,
+            });
+          } else {
+            const displayPath = ideTarget.repoRoot || ideTarget.cwd;
+            void props.backend
+              .openInIde2(ideTarget)
+              .then(() => setNotice({ level: "info", text: `Opened ${displayPath} in ide2` }))
+              .catch((err) =>
+                setNotice({
+                  level: "error",
+                  text: err instanceof Error ? err.message : String(err),
+                }),
+              );
+          }
+        }
+      }
+      return;
+    }
+
+    if (activeTab === "board") {
+      // Pane switching: Tab cycles Channels → Messages → Thread; ←/→ (h/l) moves left/right
+      if (key.name === "tab") {
+        setBoardFocus((cur) =>
+          cur === "channels" ? "messages" : cur === "messages" ? "thread" : "channels",
+        );
+        return;
+      }
+      if (key.name === "left" || key.sequence === "h") {
+        setBoardFocus((cur) => (cur === "thread" ? "messages" : "channels"));
+        return;
+      }
+      if (key.name === "right" || key.sequence === "l") {
+        setBoardFocus((cur) => (cur === "channels" ? "messages" : "thread"));
+        return;
+      }
+      if (key.name === "escape" && boardFocus === "thread") {
+        setBoardFocus("messages");
+        return;
+      }
+      if (key.sequence === "R") {
+        setNotice({ level: "info", text: "Refreshing Vercel Board..." });
+        void refreshBoardData().then(() => {
+          if (selectedThreadSummary && !selectedThreadSummary.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+            void props.backend.readBoardThread(selectedThreadSummary.id).then((t) => setActiveThread(t)).catch(() => {});
+          }
+          setNotice({ level: "info", text: "Board refreshed" });
+        });
+        return;
+      }
+      if (key.sequence === "r") {
+        if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+          setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
+        } else if (selectedThreadSummary) {
+          updateComposerMode("board-reply");
+          updateComposerText("");
+          updateComposerEditingChannel(false);
+        } else {
+          setNotice({
+            level: "warn",
+            text: "No conversation selected to reply to — press [p] to post a new message.",
+          });
+        }
+        return;
+      }
+      if (key.sequence === "p" && props.backend.postBoardMessage) {
+        updateComposerChannel(postTargetChannel);
+        updateComposerEditingChannel(false);
+        updateComposerText("");
+        updateComposerMode("board-post");
+        return;
+      }
+
+      if (boardFocus === "channels") {
+        if (key.name === "up" || key.sequence === "k") {
+          const nextIdx = Math.max(0, clampedChannelIdx - 1);
+          setSelectedChannelKeyState(channelItems[nextIdx]?.key ?? BOARD_CHANNEL_ALL);
+          setSelectedThreadIdx(0);
+          setThreadScrollOffset(0);
+        } else if (key.name === "down" || key.sequence === "j") {
+          const nextIdx = Math.min(Math.max(0, channelItems.length - 1), clampedChannelIdx + 1);
+          setSelectedChannelKeyState(channelItems[nextIdx]?.key ?? BOARD_CHANNEL_ALL);
+          setSelectedThreadIdx(0);
+          setThreadScrollOffset(0);
+        } else if (key.name === "return") {
+          setBoardFocus("messages");
+        }
+        return;
+      }
+
+      if (boardFocus === "messages") {
+        if (key.name === "up" || key.sequence === "k") {
+          setSelectedThreadIdx((i) => Math.max(0, i - 1));
+        } else if (key.name === "down" || key.sequence === "j") {
+          setSelectedThreadIdx((i) => Math.min(Math.max(0, visibleBoardThreads.length - 1), i + 1));
+        } else if (key.name === "pageup" || (key.ctrl && key.name === "u")) {
+          setSelectedThreadIdx((i) => Math.max(0, i - 6));
+        } else if (key.name === "pagedown" || (key.ctrl && key.name === "d")) {
+          setSelectedThreadIdx((i) => Math.min(Math.max(0, visibleBoardThreads.length - 1), i + 6));
+        } else if (key.name === "return" && selectedThreadSummary) {
+          setBoardFocus("thread");
+        } else if (key.name === "space" && selectedThreadSummary) {
+          updateComposerMode("board-reply");
+          updateComposerText("");
+          updateComposerEditingChannel(false);
+        }
+        return;
+      }
+    }
+
+    if (activeTab === "assistant") {
+      const asst = snapshot.assistant;
+      const isConfigured = Boolean(asst?.config.harness && asst.config.enabled !== false);
+      const installedProbes = snapshot.harnesses.filter((h) => h.available);
+
+      if (!isConfigured) {
+        if (installedProbes.length > 0) {
+          if (key.name === "up" || key.sequence === "k") {
+            const next =
+              (assistantSetupIdxRef.current - 1 + installedProbes.length) % installedProbes.length;
+            assistantSetupIdxRef.current = next;
+            setAssistantSetupIdx(next);
+            return;
+          }
+          if (key.name === "down" || key.sequence === "j") {
+            const next = (assistantSetupIdxRef.current + 1) % installedProbes.length;
+            assistantSetupIdxRef.current = next;
+            setAssistantSetupIdx(next);
+            return;
+          }
+          if (key.name === "return" && props.backend.updateConfig) {
+            const chosen = installedProbes[assistantSetupIdxRef.current % installedProbes.length];
+            if (chosen) {
+              void props.backend
+                .updateConfig({
+                  assistant: { enabled: true, harness: chosen.id },
+                })
+                .then((nextSnap) => {
+                  setSnapshot(nextSnap);
+                  setNotice({
+                    level: "info",
+                    text: `hq2 Assistant enabled with ${chosen.id}. Press [Space] or [Enter] to chat.`,
+                  });
+                })
+                .catch((err) =>
+                  setNotice({
+                    level: "error",
+                    text: err instanceof Error ? err.message : String(err),
+                  }),
+                );
+            }
+            return;
+          }
+        }
+        return;
+      }
+
+      const asstMaxRows = computeAssistantViewportRows({
+        rows,
+        headerRows,
+        composerOpen: false,
+        composerLineCount: 1,
+        hasAuthBanner: Boolean(asst?.pendingCodeEditRequest),
+      });
+      const asstMaxScroll = Math.max(0, assistantViewLines.length - asstMaxRows);
+      const asstCurScroll = assistantFollowMode
+        ? asstMaxScroll
+        : Math.min(assistantScrollOffset, asstMaxScroll);
+      const asstHalfPage = Math.max(1, Math.floor(asstMaxRows / 2));
+
+      if (key.name === "space" || key.name === "return") {
+        updateComposerMode("assistant");
+        updateComposerText("");
+        updateComposerEditingChannel(false);
+        return;
+      }
+      if (key.sequence === "v") {
+        setVerboseTranscript((v) => !v);
+        return;
+      }
+      if (key.sequence === "g") {
+        if (asst?.config.codeEditPolicy === "read-only") {
+          setNotice({
+            level: "warn",
+            text: 'Code-edit policy is "read-only" — change it in [S] Settings first.',
+          });
+        } else if (asst?.codeEditGrant) {
+          void props.backend
+            .revokeAssistantCodeEdit?.()
+            .then(() => setNotice({ level: "info", text: "Revoked hq2 Assistant code-edit access." }))
+            .catch(() => {});
+        } else {
+          void props.backend
+            .respondAssistantCodeEdit?.("session", "Granted manually from Assistant view")
+            .then(() =>
+              setNotice({
+                level: "warn",
+                text: "Granted hq2 Assistant code-edit access for this session ([g] to revoke).",
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+        }
+        return;
+      }
+      if (key.sequence === "N" && props.backend.resetAssistant) {
+        void props.backend
+          .resetAssistant()
+          .then(() => {
+            setAssistantTranscript(null);
+            setAssistantScrollOffset(0);
+            setAssistantFollowMode(true);
+            setNotice({ level: "info", text: "Started a fresh hq2 Assistant conversation." });
+          })
+          .catch((err) =>
+            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+          );
+        return;
+      }
+      if (key.sequence === "t" && props.backend.attachAssistant) {
+        void app
+          .suspendTerminal(() => props.backend.attachAssistant!({ allowInterrupt: false }))
+          .catch((err) =>
+            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+          );
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        setAssistantFollowMode(false);
+        setAssistantScrollOffset(Math.max(0, asstCurScroll - 1));
+        return;
+      }
+      if (key.name === "down" || key.sequence === "j") {
+        const next = Math.min(asstMaxScroll, asstCurScroll + 1);
+        setAssistantScrollOffset(next);
+        if (next >= asstMaxScroll) setAssistantFollowMode(true);
+        return;
+      }
+      if (key.name === "pageup" || key.sequence === "u" || (key.ctrl && key.name === "u")) {
+        setAssistantFollowMode(false);
+        setAssistantScrollOffset(Math.max(0, asstCurScroll - asstHalfPage));
+        return;
+      }
+      if (key.name === "pagedown" || key.sequence === "d" || (key.ctrl && key.name === "d")) {
+        const next = Math.min(asstMaxScroll, asstCurScroll + asstHalfPage);
+        setAssistantScrollOffset(next);
+        if (next >= asstMaxScroll) setAssistantFollowMode(true);
+        return;
+      }
+      if (key.sequence === "G") {
+        setAssistantScrollOffset(asstMaxScroll);
+        setAssistantFollowMode(true);
+        return;
+      }
+    }
+  });
+
+  const rightComposerWidth = Math.max(12, columns - leftWidth - 10);
+  const rightComposerDisplay = useMemo(
+    () =>
+      composerMode === "agent" || composerMode === "team-post"
+        ? buildComposerDisplayLines(composerText, rightComposerWidth, 4)
+        : { lines: [""], hiddenAbove: 0, totalLines: 1, paragraphCount: 1 },
+    [composerMode, composerText, rightComposerWidth],
+  );
+  const agentComposerExtraRows =
+    composerMode === "agent" ? rightComposerDisplay.lines.length + 3 : 0;
+  const agentWaitingBannerRows =
+    selectedRow?.kind === "agent" && selectedRow.session.status === "waiting_for_input" ? 3 : 0;
+  const previewMaxLines = Math.max(
+    6,
+    rows - headerRows - 6 - agentComposerExtraRows - agentWaitingBannerRows,
+  );
+  const availableHarnesses = useMemo(
+    () => snapshot.harnesses.filter((h) => h.available).map((h) => h.id),
+    [snapshot.harnesses],
+  );
+
+  return (
+    <box
+      flexDirection="column"
+      width="100%"
+      height="100%"
+      backgroundColor={T.paper}
+    >
+      {/* Top Masthead / Bar */}
+      {showPixelMasthead ? (
+        <box
+          flexDirection="row"
+          backgroundColor={T.pane}
+          paddingLeft={1}
+          paddingRight={1}
+          height={WORDMARK_ROWS_WITH_TRAIL}
+          gap={3}
+        >
+          <Hq2Wordmark trail ground={T.pane} />
+
+          <box flexDirection="column" flexGrow={1} justifyContent="center" gap={1}>
+            {/* Row 1: Navigation tabs + Help hint */}
+            <box flexDirection="row" justifyContent="space-between" height={1}>
+              <box flexDirection="row" gap={2}>
+                <text fg={activeTab === "agents" ? T.ink : T.dim} wrapMode="none" height={1}>
+                  {activeTab === "agents" ? <b>[a] Agents</b> : "[a] Agents"}
+                </text>
+                <text fg={activeTab === "board" ? T.ink : T.dim} wrapMode="none" height={1}>
+                  {activeTab === "board" ? <b>[b] Board</b> : "[b] Board"}
+                </text>
+                <text fg={activeTab === "assistant" ? T.ink : T.dim} wrapMode="none" height={1}>
+                  {activeTab === "assistant" ? <b>[s] Assistant</b> : "[s] Assistant"}
+                  {snapshot.assistant?.pendingCodeEditRequest ||
+                  snapshot.assistant?.pendingBugReportRequest ? (
+                    <span fg={T.warn}> ⚠</span>
+                  ) : snapshot.assistant?.session?.status === "working" ? (
+                    <span fg={T.working}> {brailleSpinner(spinnerFrame)}</span>
+                  ) : null}
+                </text>
+                {snapshot.pluginViews.map((pv) => {
+                  const isSel =
+                    typeof activeTab !== "string" &&
+                    activeTab.pluginId === pv.pluginId &&
+                    activeTab.viewId === pv.viewId;
+                  return (
+                    <text
+                      key={`${pv.pluginId}:${pv.viewId}`}
+                      fg={isSel ? T.ink : T.dim}
+                      wrapMode="none"
+                      height={1}
+                    >
+                      {pv.shortcut ? `[${pv.shortcut}] ` : ""}
+                      {pv.title}
+                    </text>
+                  );
+                })}
+              </box>
+              <text fg={T.muted} wrapMode="none" height={1}>
+                hq2 · [S] settings · [?] help
+              </text>
+            </box>
+
+            {/* Row 2: Board status + Fleet counts */}
+            <box flexDirection="row" justifyContent="space-between" height={1}>
+              <box flexDirection="row" gap={2}>
+                {!snapshot.boardConfigured || (snapshot.boardAuth && snapshot.boardAuth.state !== "ready") ? (
+                  <text fg={T.warn} wrapMode="none" height={1}>
+                    ⚠ Board setup [B]
+                  </text>
+                ) : snapshot.boardStatus ? (
+                  <text fg={T.dim} wrapMode="none" height={1}>
+                    board:{snapshot.boardStatus} [B]
+                  </text>
+                ) : null}
+                <text fg={T.muted} wrapMode="none" height={1}>
+                  {snapshot.sessions.length} agents · {snapshot.hosts.length} host
+                  {snapshot.hosts.length === 1 ? "" : "s"}
+                </text>
+              </box>
+
+              {waitingSessions.length > 0 ? (
+                <text fg={T.warn} wrapMode="none" height={1}>
+                  <b>⚠ {waitingSessions.length} waiting for input</b>
+                </text>
+              ) : null}
+            </box>
+          </box>
+        </box>
+      ) : (
+        <box
+          flexDirection="row"
+          justifyContent="space-between"
+          backgroundColor={T.pane}
+          paddingLeft={1}
+          paddingRight={1}
+          height={1}
+        >
+          <box flexDirection="row" gap={2}>
+            <Hq2CompactBadge ground={T.pane} />
+            <text fg={activeTab === "agents" ? T.ink : T.dim}>
+              {activeTab === "agents" ? <b>[a] Agents</b> : "[a] Agents"}
+            </text>
+            <text fg={activeTab === "board" ? T.ink : T.dim}>
+              {activeTab === "board" ? <b>[b] Board</b> : "[b] Board"}
+            </text>
+            <text fg={activeTab === "assistant" ? T.ink : T.dim}>
+              {activeTab === "assistant" ? <b>[s] Assistant</b> : "[s] Assistant"}
+              {snapshot.assistant?.pendingCodeEditRequest ||
+              snapshot.assistant?.pendingBugReportRequest ? (
+                <span fg={T.warn}> ⚠</span>
+              ) : snapshot.assistant?.session?.status === "working" ? (
+                <span fg={T.working}> {brailleSpinner(spinnerFrame)}</span>
+              ) : null}
+            </text>
+            {snapshot.pluginViews.map((pv) => {
+              const isSel =
+                typeof activeTab !== "string" &&
+                activeTab.pluginId === pv.pluginId &&
+                activeTab.viewId === pv.viewId;
+              return (
+                <text key={`${pv.pluginId}:${pv.viewId}`} fg={isSel ? T.ink : T.dim}>
+                  {pv.shortcut ? `[${pv.shortcut}] ` : ""}
+                  {pv.title}
+                </text>
+              );
+            })}
+          </box>
+
+          <box flexDirection="row" gap={2}>
+            {waitingSessions.length > 0 ? (
+              <text fg={T.warn}>
+                <b>⚠ {waitingSessions.length} waiting for input</b>
+              </text>
+            ) : null}
+            {!snapshot.boardConfigured || (snapshot.boardAuth && snapshot.boardAuth.state !== "ready") ? (
+              <text fg={T.warn}>⚠ Board setup [B]</text>
+            ) : snapshot.boardStatus ? (
+              <text fg={T.dim}>board:{snapshot.boardStatus} [B]</text>
+            ) : null}
+            <text fg={T.muted}>
+              {snapshot.sessions.length} agents · {snapshot.hosts.length} host
+              {snapshot.hosts.length === 1 ? "" : "s"}
+            </text>
+          </box>
+        </box>
+      )}
+
+      {/* Main Content Area */}
+      {modal ? (
+        <box
+          flexGrow={1}
+          justifyContent="center"
+          alignItems="center"
+          backgroundColor={T.paper}
+        >
+          {modal.kind === "new" ? (
+            <NewTeamModal
+              cwd={props.cwd}
+              templates={templates}
+              teams={snapshot.teams}
+              hosts={snapshot.hosts}
+              availableHarnesses={availableHarnesses}
+              onCreateTeam={async (p) => {
+                await props.backend.createTeam(p);
+              }}
+              onCreateSession={async (p) => {
+                await props.backend.createSession(p);
+              }}
+              onEditTemplate={
+                props.backend.prepareTemplateForEdit && props.backend.openInEditor
+                  ? async (templateName) => {
+                      const prepared = await props.backend.prepareTemplateForEdit!({
+                        kind: "team",
+                        name: templateName,
+                        scope: "user",
+                        repoRoot: props.cwd,
+                      });
+                      await app.suspendTerminal(() =>
+                        props.backend.openInEditor!(prepared.filePath),
+                      );
+                      await refreshTemplates(props.cwd);
+                    }
+                  : undefined
+              }
+              onEditContextInEditor={
+                props.backend.editTextInEditor
+                  ? async (initialText, hint) => {
+                      let edited: string | null = null;
+                      await app.suspendTerminal(async () => {
+                        edited = await props.backend.editTextInEditor!(
+                          initialText,
+                          `team-${hint}-context`,
+                        );
+                      });
+                      return edited;
+                    }
+                  : undefined
+              }
+              onClose={() => setModal(null)}
+            />
+          ) : modal.kind === "import" ? (
+            <ImportSessionModal
+              teams={snapshot.teams}
+              initialTeamId={
+                selectedRow?.kind === "team"
+                  ? selectedRow.team.id
+                  : selectedRow?.kind === "agent"
+                    ? selectedRow.team?.id
+                    : undefined
+              }
+              loadCandidates={() => props.backend.discoverExternalSessions()}
+              onImport={async (p) => {
+                await props.backend.importSession(p);
+              }}
+              onClose={() => setModal(null)}
+            />
+          ) : modal.kind === "add-member" ? (
+            <AddTeammateModal
+              team={modal.team}
+              suggestedRoles={
+                modal.team.templateName
+                  ? templates.find((t) => t.name === modal.team.templateName)?.suggestedRoles
+                  : undefined
+              }
+              hosts={snapshot.hosts}
+              availableHarnesses={availableHarnesses}
+              onAdd={async (p) => {
+                await props.backend.addTeamMember(p);
+              }}
+              onClose={() => setModal(null)}
+            />
+          ) : modal.kind === "team-mode" ? (
+            <TeamModeModal
+              team={modal.team}
+              templates={templates}
+              onSelect={async (templateName) => {
+                if (!props.backend.updateTeamTemplate) {
+                  throw new Error("Switching cooperation model is unavailable in this backend.");
+                }
+                const updated = await props.backend.updateTeamTemplate(
+                  modal.team.id,
+                  templateName,
+                );
+                setNotice({
+                  level: "info",
+                  text: `Team "${updated.name}" cooperation model → ${updated.templateName ?? "none"}`,
+                });
+              }}
+              onClose={() => setModal(null)}
+            />
+          ) : modal.kind === "settings" ? (
+            <SettingsModal
+              initialSection={modal.section}
+              initialFocus={modal.focus ?? "content"}
+              cwd={props.cwd}
+              repoRoot={
+                (selectedRow?.kind === "team"
+                  ? selectedRow.team.repoRoot
+                  : selectedRow?.kind === "agent"
+                    ? selectedRow.session.repoRoot
+                    : undefined) ?? props.cwd
+              }
+              height={Math.max(18, rows - headerRows - 1)}
+              harnesses={snapshot.harnesses}
+              defaultHarness={snapshot.defaultHarness}
+              assistant={snapshot.assistant}
+              boardAuth={snapshot.boardAuth}
+              templates={allTemplates}
+              plugins={snapshot.plugins}
+              hosts={snapshot.hosts}
+              onUpdateConfig={async (p) => {
+                if (!props.backend.updateConfig) {
+                  throw new Error("Settings updates are unavailable in this backend.");
+                }
+                const nextSnap = await props.backend.updateConfig(p);
+                setSnapshot(nextSnap);
+                setNotice({ level: "info", text: "Saved hq2 settings." });
+              }}
+              loadBoardStatus={() =>
+                props.backend.checkBoardStatus
+                  ? props.backend.checkBoardStatus(true)
+                  : Promise.resolve(
+                      snapshot.boardAuth ?? {
+                        state: "unconfigured",
+                        vercelCliAvailable: true,
+                        availableTeams: [],
+                        checkedAt: new Date().toISOString(),
+                      },
+                    )
+              }
+              onRunVercelLogin={() =>
+                props.backend.runVercelLogin ? props.backend.runVercelLogin() : Promise.resolve()
+              }
+              onConfigureBoard={async (p) => {
+                if (!props.backend.configureBoard) {
+                  throw new Error("Board configuration is unavailable in this backend.");
+                }
+                const next = await props.backend.configureBoard(p);
+                const threads = await props.backend.listBoardThreads();
+                setBoardThreads(threads);
+                setNotice({ level: "info", text: `Connected Vercel Board (${next.boardName ?? next.boardUrl ?? "ok"})` });
+                return next;
+              }}
+              onEditTemplate={async (p) => {
+                if (!props.backend.prepareTemplateForEdit || !props.backend.openInEditor) {
+                  throw new Error("Template editing is unavailable in this backend.");
+                }
+                const activeRepo =
+                  (selectedRow?.kind === "team"
+                    ? selectedRow.team.repoRoot
+                    : selectedRow?.kind === "agent"
+                      ? selectedRow.session.repoRoot
+                      : undefined) ?? props.cwd;
+                const prepared = await props.backend.prepareTemplateForEdit({
+                  ...p,
+                  repoRoot: activeRepo,
+                });
+                await app.suspendTerminal(() => props.backend.openInEditor!(prepared.filePath));
+              }}
+              onResetTemplate={async (p) => {
+                if (!props.backend.resetTemplateOverride) {
+                  throw new Error("Template reset is unavailable in this backend.");
+                }
+                const activeRepo =
+                  (selectedRow?.kind === "team"
+                    ? selectedRow.team.repoRoot
+                    : selectedRow?.kind === "agent"
+                      ? selectedRow.session.repoRoot
+                      : undefined) ?? props.cwd;
+                await props.backend.resetTemplateOverride({
+                  ...p,
+                  repoRoot: activeRepo,
+                });
+              }}
+              onRefreshTemplates={() => {
+                const activeRepo =
+                  (selectedRow?.kind === "team"
+                    ? selectedRow.team.repoRoot
+                    : selectedRow?.kind === "agent"
+                      ? selectedRow.session.repoRoot
+                      : undefined) ?? props.cwd;
+                return refreshTemplates(activeRepo);
+              }}
+              onTogglePlugin={async (id, enabled) => {
+                await props.backend.togglePlugin(id, enabled);
+                await refreshTemplates().catch(() => {});
+              }}
+              onRemovePlugin={async (id) => {
+                await props.backend.removePlugin(id);
+                await refreshTemplates().catch(() => {});
+              }}
+              onInstallPlugin={async (spec) => {
+                await props.backend.installPlugin(spec);
+                await refreshTemplates().catch(() => {});
+              }}
+              onAddHost={(h) => props.backend.addHost(h)}
+              onRemoveHost={(alias) => props.backend.removeHost(alias)}
+              onClose={() => setModal(null)}
+            />
+          ) : modal.kind === "ide2-picker" ? (
+            <Ide2RepoPickerModal
+              label={modal.label}
+              repos={modal.repos}
+              height={Math.max(16, rows - headerRows - 1)}
+              onOpen={async (repo, opts) => {
+                await props.backend.openInIde2({
+                  host: repo.host,
+                  cwd: repo.path,
+                  repoRoot: repo.path,
+                  diff: opts?.diff,
+                });
+                setNotice({
+                  level: "info",
+                  text: `Opened ${repo.name}${opts?.diff ? " (--diff)" : ""} in ide2`,
+                });
+              }}
+              onOpenMany={async (repos) => {
+                for (const repo of repos) {
+                  await props.backend.openInIde2({
+                    host: repo.host,
+                    cwd: repo.path,
+                    repoRoot: repo.path,
+                  });
+                }
+                setNotice({
+                  level: "info",
+                  text: `Opened ${repos.length} repos in ide2`,
+                });
+              }}
+              onClose={() => setModal(null)}
+            />
+          ) : (
+            <HelpModal onClose={() => setModal(null)} />
+          )}
+        </box>
+      ) : activeTab === "agents" && focusedSession ? (
+        <SessionView
+          session={focusedSession}
+          team={focusedSessionTeam}
+          lines={sessionViewLines}
+          scrollOffset={sessionViewScrollOffset}
+          followMode={sessionViewFollowMode}
+          verbose={verboseTranscript}
+          spinnerFrame={spinnerFrame}
+          composerOpen={composerMode === "agent"}
+          composerText={composerText}
+          pendingAttachAfterTurn={pendingAttachAfterTurn?.sessionId === focusedSession.id}
+          handoffConfirmOpen={handoffConfirm?.session.id === focusedSession.id}
+          columns={columns}
+          rows={rows}
+          headerRows={headerRows}
+        />
+      ) : activeTab === "agents" ? (
+        <box flexDirection="row" flexGrow={1} backgroundColor={T.paper}>
+          {/* Left Pane: Teams & Agents */}
+          <box
+            flexDirection="column"
+            width={leftWidth}
+            backgroundColor={T.pane}
+            border
+            borderColor={T.border}
+            paddingLeft={1}
+            paddingRight={1}
+          >
+            {filterMode || filterQuery ? (
+              <box marginBottom={1}>
+                <text fg={filterMode ? T.ink : T.dim}>/{filterQuery || "_"}</text>
+              </box>
+            ) : null}
+
+            {leftRows.length === 0 ? (
+              <box flexDirection="column" paddingTop={1}>
+                <text fg={T.dim}>No active agents or teams.</text>
+                <text fg={T.muted}>Press [n] New Team/Agent or [m] Import.</text>
+              </box>
+            ) : (
+              visibleLeftRows.map((row, offsetIdx) => {
+                const idx = leftScrollOffset + offsetIdx;
+                const isSelected = idx === clampedRowIdx;
+                if (row.kind === "team") {
+                  return (
+                    <box
+                      key={row.id}
+                      flexDirection="row"
+                      justifyContent="space-between"
+                      backgroundColor={isSelected ? T.selection : T.pane}
+                      paddingLeft={0}
+                      paddingRight={0}
+                    >
+                      <text fg={isSelected ? T.ink : T.dim}>
+                        <b>
+                          {isSelected ? "▸ " : "  "}
+                          {truncate(row.team.name, leftWidth - 14)}
+                        </b>
+                      </text>
+                      <text fg={row.waitingCount > 0 ? T.warn : T.muted}>
+                        {row.waitingCount > 0
+                          ? `⚠ ${row.waitingCount}`
+                          : row.team.templateName
+                            ? `${row.memberCount} · ${row.team.templateName}`
+                            : `${row.memberCount}`}
+                      </text>
+                    </box>
+                  );
+                }
+
+                const s = row.session;
+                const st = animatedStatusGlyph(s.status, spinnerFrame);
+                const prefix = row.indented ? "  " : "";
+                const hostTag = s.host !== "local" ? `@${s.host}` : "";
+                const modelBadge = formatCompactModel(s.model ?? s.settings.model, s.harness);
+                const rowLabel = row.team
+                  ? s.role
+                    ? `${s.name} [${s.role}]`
+                    : s.name
+                  : (s.title || s.name);
+                const isMoving = moveMode?.sessionId === s.id;
+                const moveDestTag = isMoving
+                  ? moveMode.targetTeamId === moveMode.originalTeamId
+                    ? "↕ move"
+                    : moveMode.targetTeamId
+                      ? `→ ${row.team?.name ?? "team"}`
+                      : "→ solo"
+                  : null;
+                const rightBadge = moveDestTag ?? `${modelBadge}${hostTag}`;
+                const nameMaxCols = Math.max(
+                  8,
+                  leftWidth - rightBadge.length - (row.indented ? 9 : 7),
+                );
+                return (
+                  <box
+                    key={row.id}
+                    flexDirection="row"
+                    justifyContent="space-between"
+                    backgroundColor={isSelected ? T.selection : T.pane}
+                  >
+                    <text fg={isMoving ? T.warn : isSelected ? T.ink : T.dim} wrapMode="none">
+                      {isMoving ? "↕ " : isSelected ? "▸ " : "  "}
+                      {prefix}
+                      <span fg={isMoving ? T.warn : st.color}>{st.glyph}</span>{" "}
+                      {truncate(rowLabel, nameMaxCols)}
+                    </text>
+                    <text fg={isMoving ? T.warn : T.muted} wrapMode="none">
+                      {rightBadge}
+                    </text>
+                  </box>
+                );
+              })
+            )}
+          </box>
+
+          {/* Right Pane: Live Terminal Preview OR Team Row Board Peek */}
+          <box
+            flexDirection="column"
+            flexGrow={1}
+            backgroundColor={T.paper}
+            border
+            borderColor={T.border}
+            paddingLeft={1}
+            paddingRight={1}
+          >
+            {selectedRow?.kind === "team" ? (
+              <box flexDirection="column" flexGrow={1}>
+                <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
+                  <text fg={T.ink}>
+                    <b>
+                      Team {selectedRow.team.name} · #{selectedRow.team.boardChannel}
+                    </b>
+                    {selectedRow.team.templateName ? (
+                      <span fg={T.working}> · {selectedRow.team.templateName}</span>
+                    ) : null}
+                  </text>
+                  <text fg={T.dim}>[Space/p] post · [+] add · [c] mode · [e] context · [Enter/b] Board</text>
+                </box>
+                {selectedRow.team.task ? (
+                  <box marginBottom={1}>
+                    <text fg={T.dim}>Goal: {selectedRow.team.task}</text>
+                  </box>
+                ) : null}
+                {selectedRow.team.context ? (
+                  <box flexDirection="column" marginBottom={1}>
+                    <text fg={T.muted}>Shared Context ([e] edit)</text>
+                    {selectedRow.team.context
+                      .split("\n")
+                      .slice(0, 4)
+                      .map((line, idx) => (
+                        <text key={idx} fg={T.dim}>
+                          {truncate(line, Math.max(20, columns - leftWidth - 8))}
+                        </text>
+                      ))}
+                    {selectedRow.team.context.split("\n").length > 4 ? (
+                      <text fg={T.muted}>
+                        +{selectedRow.team.context.split("\n").length - 4} more lines · press [e] to edit
+                      </text>
+                    ) : null}
+                  </box>
+                ) : null}
+                {selectedRow.memberCount === 0 ? (
+                  <box marginBottom={1}>
+                    <text fg={T.warn}>
+                      No teammates yet — press [+] to spawn a teammate or [m] to import an existing session.
+                    </text>
+                  </box>
+                ) : null}
+                <box flexDirection="column" flexGrow={1}>
+                  <text fg={T.muted}>Team Board Peek</text>
+                  {mergedTeamPeekThreads.length === 0 ? (
+                    <text fg={T.dim}>
+                      No threads yet in #{selectedRow.team.boardChannel}. Press [Space] or [p] to post.
+                    </text>
+                  ) : (
+                    mergedTeamPeekThreads.slice(0, 12).map((th) => {
+                      const isPending = th.id.startsWith(OPTIMISTIC_ID_PREFIX);
+                      return (
+                        <box key={th.id} flexDirection="column" marginTop={1}>
+                          <text fg={isPending ? T.dim : T.ink}>
+                            <b>{truncate(th.title, Math.max(20, columns - leftWidth - 18))}</b>
+                            {isPending ? (
+                              <span fg={T.working}> {brailleSpinner(spinnerFrame)} sending…</span>
+                            ) : null}
+                          </text>
+                          <text fg={T.dim}>
+                            {th.authorLabel} · {th.replyCount} repl{th.replyCount === 1 ? "y" : "ies"} ·{" "}
+                            {truncate(th.preview, Math.max(20, columns - leftWidth - 28))}
+                          </text>
+                        </box>
+                      );
+                    })
+                  )}
+                </box>
+                {composerMode === "team-post" ? (
+                  <box flexDirection="column">
+                    {mentionSuggestions.length > 0 ? (
+                      <MentionAutocompletePopup
+                        candidates={mentionSuggestions}
+                        selectedIdx={mentionSelectedIdx}
+                        maxWidth={Math.max(24, columns - leftWidth - 6)}
+                      />
+                    ) : null}
+                    <box
+                      flexDirection="column"
+                      backgroundColor={T.elevated}
+                      border
+                      borderColor={T.working}
+                      paddingLeft={1}
+                      paddingRight={1}
+                    >
+                      <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
+                        <text fg={T.working} wrapMode="none" height={1}>
+                          <b>Post → #{selectedRow.team.boardChannel}</b>
+                          {rightComposerDisplay.paragraphCount > 1 ? (
+                            <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
+                          ) : rightComposerDisplay.hiddenAbove > 0 ? (
+                            <span fg={T.dim}> [↑{rightComposerDisplay.hiddenAbove}]</span>
+                          ) : null}
+                        </text>
+                        <text fg={T.muted} wrapMode="none" height={1}>
+                          @ tag · Enter send · ^E editor · Esc
+                        </text>
+                      </box>
+                      {rightComposerDisplay.lines.map((line, idx) => (
+                        <text key={idx} fg={T.ink} wrapMode="none" height={1}>
+                          <span fg={idx === 0 ? T.working : T.muted}>
+                            {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
+                          </span>
+                          {line}
+                        </text>
+                      ))}
+                    </box>
+                  </box>
+                ) : null}
+              </box>
+            ) : selectedRow?.kind === "agent" ? (
+              <box flexDirection="column" flexGrow={1}>
+                {/* Agent Header */}
+                <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
+                  <text fg={T.ink}>
+                    <b>
+                      {selectedRow.team
+                        ? `${selectedRow.team.name}/${selectedRow.session.name}${selectedRow.session.role ? ` [${selectedRow.session.role}]` : ""}`
+                        : truncate(
+                            selectedRow.session.title || selectedRow.session.name,
+                            Math.max(24, columns - leftWidth - 40),
+                          )}
+                    </b>{" "}
+                    <span fg={T.dim}>
+                      {selectedRow.team &&
+                      selectedRow.session.title &&
+                      selectedRow.session.title !== selectedRow.session.name
+                        ? `· ${truncate(selectedRow.session.title, 28)} `
+                        : !selectedRow.team &&
+                            selectedRow.session.title &&
+                            selectedRow.session.title !== selectedRow.session.name
+                          ? `· ${selectedRow.session.name} `
+                          : ""}
+                      · {selectedRow.session.harness}
+                      {selectedRow.session.model ?? selectedRow.session.settings.model
+                        ? ` (${selectedRow.session.model ?? selectedRow.session.settings.model})`
+                        : ""}{" "}
+                      · {selectedRow.session.host}
+                      {selectedRow.session.branch ? ` · ${selectedRow.session.branch}` : ""}
+                      {selectedRow.session.runtimeMode === "interactive" ? " · tmux" : " · stream"}
+                      {(selectedRow.session.queuedMessagesCount ?? 0) > 0
+                        ? ` · ${selectedRow.session.queuedMessagesCount} queued`
+                        : ""}
+                      {verboseTranscript ? " · verbose" : ""}
+                    </span>
+                  </text>
+                  <text fg={animatedStatusGlyph(selectedRow.session.status, spinnerFrame).color}>
+                    {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).glyph}{" "}
+                    {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).label}
+                  </text>
+                </box>
+
+                {/* Unified Protocol / Conversation Preview (never raw PTY) */}
+                <ConversationViewport
+                  lines={previewConversationLines}
+                  scrollOffset={Number.MAX_SAFE_INTEGER}
+                  maxVisibleLines={previewMaxLines}
+                  followMode={true}
+                  emptyText="Session ready — press [Enter] for full view, [Space] to send a message, or [t] for native CLI in tmux."
+                />
+
+                {/* Waiting-for-Input Direct Passthrough Bar */}
+                {selectedRow.session.status === "waiting_for_input" ? (
+                  <box
+                    backgroundColor={T.elevated}
+                    border
+                    borderColor={T.warn}
+                    paddingLeft={1}
+                    paddingRight={1}
+                  >
+                    <text fg={T.warn}>
+                      <b>⚠ WAITING FOR INPUT</b>
+                      {selectedRow.session.statusDetail
+                        ? ` · ${truncate(selectedRow.session.statusDetail, 46)}`
+                        : ""}{" "}
+                      — [1]/[y]/[a]/[n]/[Esc] · [Enter] full view · [t] tmux
+                    </text>
+                  </box>
+                ) : null}
+
+                {/* Inline Quick Message Composer */}
+                {composerMode === "agent" ? (
+                  <box
+                    flexDirection="column"
+                    backgroundColor={T.elevated}
+                    border
+                    borderColor={T.working}
+                    paddingLeft={1}
+                    paddingRight={1}
+                  >
+                    <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
+                      <text fg={T.working} wrapMode="none" height={1}>
+                        <b>Message → {selectedRow.session.name}</b>
+                        {rightComposerDisplay.paragraphCount > 1 ? (
+                          <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
+                        ) : rightComposerDisplay.hiddenAbove > 0 ? (
+                          <span fg={T.dim}> [↑{rightComposerDisplay.hiddenAbove}]</span>
+                        ) : null}
+                      </text>
+                      <text fg={T.muted} wrapMode="none" height={1}>
+                        Enter send · ^E editor · Esc
+                      </text>
+                    </box>
+                    {rightComposerDisplay.lines.map((line, idx) => (
+                      <text key={idx} fg={T.ink} wrapMode="none" height={1}>
+                        <span fg={idx === 0 ? T.working : T.muted}>
+                          {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
+                        </span>
+                        {line}
+                      </text>
+                    ))}
+                  </box>
+                ) : null}
+              </box>
+            ) : (
+              <box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1}>
+                <text fg={T.dim}>Select an agent or team, or press [n] to start.</text>
+              </box>
+            )}
+          </box>
+        </box>
+      ) : activeTab === "board" ? (
+        <BoardView
+          boardStatus={snapshot.boardStatus}
+          boardAuth={snapshot.boardAuth}
+          channelItems={channelItems}
+          selectedChannelIdx={clampedChannelIdx}
+          visibleThreads={visibleBoardThreads}
+          selectedThreadIdx={clampedThreadIdx}
+          activeThread={mergedActiveThread}
+          threadLines={filteredThreadLines}
+          totalUnfilteredThreadLines={rawThreadLines.length}
+          loadingThread={loadingThread}
+          loadingBoard={loadingBoard}
+          spinnerFrame={spinnerFrame}
+          focusedPane={boardFocus}
+          threadScrollOffset={clampedThreadScroll}
+          threadSearchQuery={threadSearchQuery}
+          threadSearchHighlightOn={threadSearchHighlightOn}
+          threadMatchLineSet={threadMatchLineSet}
+          threadActiveMatchLine={threadActiveMatchLine}
+          threadFilterPattern={threadFilterPattern}
+          threadFollowMode={threadFollowMode}
+          threadPromptMode={threadPromptMode}
+          threadPromptText={threadPromptText}
+          threadCountPrefix={threadCountPrefix}
+          threadStatusMessage={threadStatusMessage}
+          composerMode={composerMode === "board-reply" || composerMode === "board-post" ? composerMode : "none"}
+          composerText={composerText}
+          composerEditingChannel={composerEditingChannel}
+          mentionSuggestions={mentionSuggestions}
+          mentionSelectedIdx={mentionSelectedIdx}
+          postTargetChannel={composerMode === "board-post" ? composerChannel : postTargetChannel}
+          replyTargetChannel={selectedThreadSummary?.channel}
+          replyTargetTitle={selectedThreadSummary?.title}
+          columns={columns}
+          rows={rows}
+          headerRows={headerRows}
+        />
+      ) : activeTab === "assistant" ? (
+        <AssistantView
+          assistant={snapshot.assistant}
+          installedHarnesses={snapshot.harnesses.filter((h) => h.available)}
+          setupSelectedIdx={assistantSetupIdx}
+          lines={assistantViewLines}
+          scrollOffset={assistantScrollOffset}
+          followMode={assistantFollowMode}
+          verbose={verboseTranscript}
+          spinnerFrame={spinnerFrame}
+          composerOpen={composerMode === "assistant"}
+          composerText={composerText}
+          columns={columns}
+          rows={rows}
+          headerRows={headerRows}
+        />
+      ) : (
+        <box flexGrow={1} backgroundColor={T.paper} padding={1}>
+          <PluginFaultBoundary pluginId={activeTab.pluginId}>
+            {pluginComponent ? (
+              createElement(pluginComponent, {
+                snapshot,
+                rpc: <T = unknown,>(method: string, params?: unknown) =>
+                  props.backend.invokePluginRpc(
+                    activeTab.pluginId,
+                    method,
+                    params,
+                  ) as Promise<T>,
+                width: columns - 2,
+                height: rows - 4,
+              })
+            ) : (
+              <text fg={T.dim}>Loading plugin view {activeTab.title}...</text>
+            )}
+          </PluginFaultBoundary>
+        </box>
+      )}
+
+      {/* Bottom Footer / Key Hints */}
+      <box
+        flexDirection="row"
+        justifyContent="space-between"
+        backgroundColor={T.pane}
+        paddingLeft={1}
+        paddingRight={1}
+        height={1}
+      >
+        <text
+          fg={
+            confirmDelete
+              ? T.danger
+              : handoffConfirm || pendingAttachAfterTurn || moveMode
+                ? T.warn
+                : notice
+                  ? notice.level === "error"
+                    ? T.danger
+                    : notice.level === "warn"
+                      ? T.warn
+                      : T.ink
+                  : T.muted
+          }
+        >
+          {confirmDelete
+            ? `Delete ${confirmDelete.kind === "agent" ? "stopped agent" : "team"} "${confirmDelete.label}"? [y/Enter] confirm · [n/Esc] cancel`
+            : handoffConfirm
+              ? `"${handoffConfirm.label}" is working in stream mode: [w] attach after turn · [!] interrupt & open tmux · [Space] queue msg · [Esc] cancel`
+              : pendingAttachAfterTurn
+                ? `${brailleSpinner(spinnerFrame)} Waiting for "${pendingAttachAfterTurn.label}" turn to finish before opening tmux · [Esc] cancel wait`
+                : moveMode
+                  ? `Move: ↑/↓ team or solo · ← standalone · → team · r restart:${
+                      (moveMode.restartOverride ?? Boolean(moveMode.targetTeamId)) ? "on" : "off"
+                    } · Enter confirm · Esc cancel`
+                  : notice
+                    ? notice.text
+                    : activeTab === "assistant"
+                      ? snapshot.assistant?.pendingCodeEditRequest
+                        ? "⚠ Code-edit request: [y] approve once · [a] approve session · [n/Esc] deny"
+                        : snapshot.assistant?.pendingBugReportRequest
+                          ? "⚠ Bug report ready: [y] submit to GitHub · [e] view/edit draft · [n/Esc] cancel"
+                          : "Space/Enter message · g code-edit auth · N new chat · v verbose · t tmux · S settings · ? help · q quit"
+                      : activeTab === "board"
+                      ? boardFocus === "thread"
+                        ? "j/k line · d/u half · Space/b page · / ? search · & filter · F follow · r reply · p post · q back"
+                        : "Tab/←/→ pane · ↑/↓ navigate · Enter read · r reply · p new post · R refresh · B board · ? help · q quit"
+                      : focusedSession
+                        ? "Esc/q back · Space msg/queue · t tmux CLI · v verbose · j/k/d/u/g/G scroll · i ide2 · ? help"
+                        : selectedRow?.kind === "team"
+                          ? "Enter Board · Space/p post · + add · c mode · e context · x stop · d del · ? help · q quit"
+                          : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
+                            ? "Enter view · t tmux · v verbose · d delete · r resume · M move · n new · ? help · q quit"
+                            : "Enter full view · t tmux CLI · Space msg · v verbose · n new · M move · x stop · d del · ? help · q quit"}
+        </text>
+        <text fg={T.muted}>Shift+← / Ctrl+\ detach · Ctrl+] next waiting</text>
+      </box>
+    </box>
+  );
+}
+
+function computeScrollWindow(total: number, selectedIdx: number, visibleCount: number): number {
+  if (total <= visibleCount) return 0;
+  const maxOffset = Math.max(0, total - visibleCount);
+  // Keep selection comfortably inside the viewport
+  if (selectedIdx < visibleCount - 1) return 0;
+  return Math.min(maxOffset, selectedIdx - visibleCount + 1);
+}

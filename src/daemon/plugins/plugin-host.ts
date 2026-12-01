@@ -1,0 +1,720 @@
+import { existsSync, mkdirSync, readFileSync, watch, type FSWatcher } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import type { PromptTransformContext } from "../../plugin-sdk/server.js";
+import { getHq2Paths } from "../../shared/paths.js";
+import type {
+  AgentSession,
+  CreateTeamParams,
+  DaemonEvent,
+  ExternalSessionCandidate,
+  InstalledPluginStatus,
+  PluginViewRegistration,
+  Team,
+} from "../../shared/protocol.js";
+import {
+  isSystemPromptMarkdown,
+  loadAllSystemPrompts,
+  loadAllTemplatesAndPrompts,
+  renderSystemPromptBody,
+  type AllTemplatesResult,
+  type PluginTemplateEntry,
+} from "../../shared/templates.js";
+import type {
+  HarnessBuildContext,
+  HarnessImportContext,
+  HarnessResumeContext,
+} from "../harnesses/types.js";
+import type { Hq2PluginManifest, PluginLockEntry } from "../../shared/plugin-protocol.js";
+import { readJsonFile, writeJsonAtomic } from "../config.js";
+import { probeBinary } from "../harnesses/probe.js";
+import type { HarnessRegistry } from "../harnesses/registry.js";
+import type { BuiltHarnessCommand, HarnessAdapter } from "../harnesses/types.js";
+import { bundlePluginDirectory } from "./bundler.js";
+import { loadPluginLockfile, readPluginManifest } from "./installer.js";
+
+export interface PluginHostBridge {
+  listSessions(): AgentSession[];
+  listTeams(): Team[];
+  wakeSession(sessionId: string, message: string): Promise<void>;
+  sendKeys(
+    sessionId: string,
+    keys: string,
+    options?: { literal?: boolean; enter?: boolean },
+  ): Promise<void>;
+  spawnTeam(params: CreateTeamParams): Promise<Team>;
+  postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;
+  onPluginsChanged?: () => void;
+}
+
+interface ActivePluginRecord {
+  entry: PluginLockEntry;
+  manifest: Hq2PluginManifest;
+  state: "active" | "disabled" | "error";
+  error?: string;
+  worker?: Worker;
+  watcher?: FSWatcher;
+  reloadTimer?: ReturnType<typeof setTimeout>;
+  cliSubcommands: Set<string>;
+  harnessIds: Set<string>;
+  promptTransformTargets: Set<string>;
+  clientBundlePath?: string;
+  templateFiles: string[];
+  systemTemplateFiles: string[];
+  pendingCalls: Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
+  nextCallId: number;
+}
+
+/**
+ * Supervises all installed `hq2` plugins inside `hq2d`:
+ * - Spawns isolated `worker_threads` workers for `"daemon"` plugins
+ * - Watches `--link` plugins for live hot-reload (auto re-bundle + worker restart)
+ * - Registers plugin-contributed harnesses into `HarnessRegistry`
+ * - Exposes plugin views, templates, and `hq2 x <subcommand>` handlers
+ */
+export class PluginHost {
+  private readonly records = new Map<string, ActivePluginRecord>();
+  private readonly hq2Home?: string;
+  private readonly runnerPath: string;
+
+  constructor(
+    private readonly registry: HarnessRegistry,
+    private readonly bridge: PluginHostBridge,
+    options?: { hq2Home?: string; runnerPath?: string },
+  ) {
+    this.hq2Home = options?.hq2Home;
+    this.runnerPath = options?.runnerPath ?? resolveRunnerPath();
+  }
+
+  async startAll(): Promise<void> {
+    const lock = loadPluginLockfile(this.hq2Home);
+    for (const entry of Object.values(lock.plugins)) {
+      await this.loadEntry(entry);
+    }
+  }
+
+  async reloadPlugin(pluginId: string): Promise<void> {
+    await this.stopPlugin(pluginId);
+    const lock = loadPluginLockfile(this.hq2Home);
+    const entry = lock.plugins[pluginId];
+    if (entry) {
+      await this.loadEntry(entry);
+    }
+    this.bridge.onPluginsChanged?.();
+  }
+
+  async stopPlugin(pluginId: string): Promise<void> {
+    const rec = this.records.get(pluginId);
+    if (!rec) return;
+    if (rec.reloadTimer) clearTimeout(rec.reloadTimer);
+    if (rec.watcher) {
+      try {
+        rec.watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.registry.unregisterPluginHarnesses(pluginId);
+    if (rec.worker) {
+      for (const [, p] of rec.pendingCalls) {
+        p.reject(new Error(`Plugin "${pluginId}" stopped`));
+      }
+      rec.pendingCalls.clear();
+      try {
+        rec.worker.postMessage({ kind: "shutdown" });
+        await rec.worker.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    this.records.delete(pluginId);
+  }
+
+  async shutdown(): Promise<void> {
+    for (const id of [...this.records.keys()]) {
+      await this.stopPlugin(id);
+    }
+  }
+
+  broadcastEvent(event: DaemonEvent): void {
+    for (const rec of this.records.values()) {
+      if (rec.state === "active" && rec.worker) {
+        try {
+          rec.worker.postMessage({ kind: "event", event });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  listStatuses(): InstalledPluginStatus[] {
+    const lock = loadPluginLockfile(this.hq2Home);
+    const out: InstalledPluginStatus[] = [];
+    for (const entry of Object.values(lock.plugins)) {
+      const rec = this.records.get(entry.id);
+      if (rec) {
+        out.push({
+          id: rec.manifest.id,
+          name: rec.manifest.name,
+          version: rec.manifest.version,
+          description: rec.manifest.description,
+          host: rec.manifest.host,
+          enabled: entry.enabled,
+          linked: entry.linked,
+          source: entry.source,
+          commitSha: entry.commitSha,
+          permissions: entry.approvedPermissions,
+          state: rec.state,
+          error: rec.error,
+          contributes: {
+            harnesses: [...rec.harnessIds],
+            views: rec.manifest.contributes?.views?.map((v) => v.id) ?? [],
+            cli: [...rec.cliSubcommands],
+            templates: rec.templateFiles.length,
+            systemTemplates: rec.systemTemplateFiles.length,
+          },
+        });
+      } else {
+        out.push({
+          id: entry.id,
+          name: entry.id,
+          version: "0.0.0",
+          host: "daemon",
+          enabled: entry.enabled,
+          linked: entry.linked,
+          source: entry.source,
+          commitSha: entry.commitSha,
+          permissions: entry.approvedPermissions,
+          state: entry.enabled ? "error" : "disabled",
+        });
+      }
+    }
+    return out.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  getPluginTemplateFiles(): string[] {
+    return this.getPluginTemplateEntries().map((e) => e.filePath);
+  }
+
+  getPluginTemplateEntries(): PluginTemplateEntry[] {
+    const out: PluginTemplateEntry[] = [];
+    const sorted = [...this.records.values()].sort((a, b) =>
+      a.manifest.id.localeCompare(b.manifest.id),
+    );
+    for (const rec of sorted) {
+      if (rec.state === "active") {
+        for (const filePath of rec.templateFiles) {
+          out.push({ pluginId: rec.manifest.id, filePath });
+        }
+      }
+    }
+    return out;
+  }
+
+  getPluginSystemTemplateEntries(): PluginTemplateEntry[] {
+    const out: PluginTemplateEntry[] = [];
+    const sorted = [...this.records.values()].sort((a, b) =>
+      a.manifest.id.localeCompare(b.manifest.id),
+    );
+    for (const rec of sorted) {
+      if (rec.state === "active") {
+        for (const filePath of rec.systemTemplateFiles) {
+          out.push({ pluginId: rec.manifest.id, filePath });
+        }
+      }
+    }
+    return out;
+  }
+
+  async applyPromptTransforms(input: PromptTransformContext): Promise<string> {
+    const matchKeys = new Set<string>(["*"]);
+    if (input.kind === "system") {
+      matchKeys.add(input.name.toLowerCase());
+    } else {
+      matchKeys.add(`team:${input.name.toLowerCase()}`);
+      matchKeys.add("team:*");
+    }
+
+    const sorted = [...this.records.values()].sort((a, b) =>
+      a.manifest.id.localeCompare(b.manifest.id),
+    );
+    let text = input.text;
+    for (const rec of sorted) {
+      if (rec.state !== "active" || !rec.worker || rec.promptTransformTargets.size === 0) continue;
+      const matches = [...matchKeys].some((k) => rec.promptTransformTargets.has(k));
+      if (!matches) continue;
+      try {
+        const next = await this.callWorker(rec, "prompt.transform", { ...input, text });
+        if (typeof next === "string") {
+          text = next;
+        }
+      } catch {
+        // Isolate prompt transform failures so a buggy plugin cannot break agent launches/wakeups
+      }
+    }
+    return text;
+  }
+
+  getPluginViews(): PluginViewRegistration[] {
+    const out: PluginViewRegistration[] = [];
+    for (const rec of this.records.values()) {
+      if (rec.state !== "active") continue;
+      for (const view of rec.manifest.contributes?.views ?? []) {
+        out.push({
+          pluginId: rec.manifest.id,
+          viewId: view.id,
+          title: view.title,
+          shortcut: view.shortcut,
+          clientBundlePath: rec.clientBundlePath,
+        });
+      }
+    }
+    return out;
+  }
+
+  async invokeCli(
+    subcommand: string,
+    args: string[],
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    for (const rec of this.records.values()) {
+      if (rec.state === "active" && rec.cliSubcommands.has(subcommand)) {
+        const res = await this.callWorker(rec, "cli", { subcommand, args });
+        if (typeof res === "string") {
+          return { exitCode: 0, stdout: res, stderr: "" };
+        }
+        if (res && typeof res === "object") {
+          const obj = res as { exitCode?: number; stdout?: string; stderr?: string };
+          return {
+            exitCode: obj.exitCode ?? 0,
+            stdout: obj.stdout ?? "",
+            stderr: obj.stderr ?? "",
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+    }
+    throw new Error(`No active plugin handles "hq2 x ${subcommand}".`);
+  }
+
+  async invokePluginRpc(pluginId: string, method: string, params: unknown): Promise<unknown> {
+    const rec = this.records.get(pluginId);
+    if (!rec || rec.state !== "active" || !rec.worker) {
+      throw new Error(`Plugin "${pluginId}" is not active on daemon.`);
+    }
+    return this.callWorker(rec, "rpc", { method, params });
+  }
+
+  private async loadEntry(entry: PluginLockEntry): Promise<void> {
+    let manifest: Hq2PluginManifest;
+    try {
+      manifest = readPluginManifest(entry.installDir);
+    } catch (err) {
+      this.records.set(entry.id, {
+        entry,
+        manifest: {
+          id: entry.id,
+          name: entry.id,
+          version: "0.0.0",
+          host: "daemon",
+          permissions: [],
+        },
+        state: "error",
+        error: err instanceof Error ? err.message : String(err),
+        cliSubcommands: new Set(),
+        harnessIds: new Set(),
+        promptTransformTargets: new Set(),
+        templateFiles: [],
+        systemTemplateFiles: [],
+        pendingCalls: new Map(),
+        nextCallId: 1,
+      });
+      return;
+    }
+
+    const templateFiles: string[] = [];
+    const systemTemplateFiles: string[] = [];
+    const seenSystem = new Set<string>();
+
+    for (const rel of manifest.templates ?? []) {
+      const full = resolve(entry.installDir, rel);
+      if (!existsSync(full)) continue;
+      try {
+        const raw = readFileSync(full, "utf8");
+        if (isSystemPromptMarkdown(raw)) {
+          if (!seenSystem.has(full)) {
+            seenSystem.add(full);
+            systemTemplateFiles.push(full);
+          }
+          continue;
+        }
+      } catch {
+        // ignore read errors
+      }
+      templateFiles.push(full);
+    }
+
+    for (const rel of manifest.systemTemplates ?? []) {
+      const full = resolve(entry.installDir, rel);
+      if (!existsSync(full) || seenSystem.has(full)) continue;
+      seenSystem.add(full);
+      systemTemplateFiles.push(full);
+    }
+
+    const rec: ActivePluginRecord = {
+      entry,
+      manifest,
+      state: entry.enabled ? "active" : "disabled",
+      cliSubcommands: new Set(),
+      harnessIds: new Set(),
+      promptTransformTargets: new Set(),
+      templateFiles,
+      systemTemplateFiles,
+      pendingCalls: new Map(),
+      nextCallId: 1,
+    };
+    this.records.set(entry.id, rec);
+
+    if (!entry.enabled) return;
+
+    try {
+      const built = await bundlePluginDirectory(entry.installDir, manifest);
+      rec.clientBundlePath = built.clientOutPath;
+
+      if (manifest.server && built.serverOutPath) {
+        await this.spawnPluginWorker(rec, built.serverOutPath);
+      }
+
+      if (entry.linked) {
+        this.attachLinkWatcher(rec);
+      }
+    } catch (err) {
+      rec.state = "error";
+      rec.error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  private async spawnPluginWorker(rec: ActivePluginRecord, serverBundlePath: string): Promise<void> {
+    const worker = new Worker(this.runnerPath, {
+      workerData: {
+        pluginId: rec.manifest.id,
+        manifest: rec.manifest,
+        approvedPermissions: rec.entry.approvedPermissions,
+        serverBundlePath,
+      },
+    });
+    rec.worker = worker;
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => {
+        rejectReady(new Error(`Plugin "${rec.manifest.id}" timed out during activation`));
+      }, 10_000);
+
+      worker.on("message", async (msg: Record<string, unknown>) => {
+        if (msg.kind === "ready") {
+          clearTimeout(timer);
+          resolveReady();
+          return;
+        }
+        if (msg.kind === "init-error") {
+          clearTimeout(timer);
+          rejectReady(new Error(String(msg.error ?? "Plugin activation failed")));
+          return;
+        }
+        if (msg.kind === "register-cli" && typeof msg.subcommand === "string") {
+          rec.cliSubcommands.add(msg.subcommand);
+          return;
+        }
+        if (msg.kind === "register-harness" && msg.harness && typeof msg.harness === "object") {
+          const h = msg.harness as { id: string; name: string; binary: string };
+          rec.harnessIds.add(h.id);
+          this.registerWorkerHarnessProxy(rec, h);
+          return;
+        }
+        if (msg.kind === "register-prompt-transform" && typeof msg.target === "string") {
+          rec.promptTransformTargets.add(msg.target);
+          return;
+        }
+        if (msg.kind === "unregister-prompt-transform" && typeof msg.target === "string") {
+          rec.promptTransformTargets.delete(msg.target);
+          return;
+        }
+        if (msg.kind === "worker-res" && typeof msg.id === "string") {
+          const pending = rec.pendingCalls.get(msg.id);
+          if (!pending) return;
+          rec.pendingCalls.delete(msg.id);
+          if (msg.ok) pending.resolve(msg.result);
+          else pending.reject(new Error(String(msg.error ?? "Plugin call error")));
+          return;
+        }
+        if (msg.kind === "worker-call" && typeof msg.id === "string" && typeof msg.method === "string") {
+          try {
+            const result = await this.handleWorkerCall(rec.manifest.id, msg.method, msg.params);
+            worker.postMessage({ kind: "host-res", id: msg.id, ok: true, result });
+          } catch (err) {
+            worker.postMessage({
+              kind: "host-res",
+              id: msg.id,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      });
+
+      worker.on("error", (err: unknown) => {
+        clearTimeout(timer);
+        rec.state = "error";
+        rec.error = err instanceof Error ? err.message : String(err);
+        rejectReady(err instanceof Error ? err : new Error(String(err)));
+      });
+    });
+  }
+
+  private registerWorkerHarnessProxy(
+    rec: ActivePluginRecord,
+    info: { id: string; name: string; binary: string },
+  ): void {
+    const adapter: HarnessAdapter = {
+      id: info.id,
+      name: info.name,
+      binary: info.binary,
+      source: "plugin",
+      pluginId: rec.manifest.id,
+      probe: () =>
+        probeBinary({
+          id: info.id,
+          name: info.name,
+          binary: info.binary,
+          source: "plugin",
+          pluginId: rec.manifest.id,
+        }),
+      // Synchronous interface wrapper: for plugin harnesses, start/resume/import default to binary invocation
+      // while async builder is also exposed via buildPluginHarnessCommand().
+      buildStartCommand: (ctx: HarnessBuildContext): BuiltHarnessCommand => ({
+        argv: ctx.prompt ? [info.binary, ctx.prompt] : [info.binary],
+        env: {
+          ...(ctx.settings.env ?? {}),
+          HQ2_SESSION_ID: ctx.hq2SessionId,
+          HQ2_SOCKET: ctx.socketPath,
+        },
+      }),
+      buildResumeCommand: (ctx: HarnessResumeContext): BuiltHarnessCommand => ({
+        argv: ctx.session.harnessSessionId
+          ? [info.binary, "--resume", ctx.session.harnessSessionId]
+          : [info.binary],
+        env: {
+          ...(ctx.session.settings.env ?? {}),
+          HQ2_SESSION_ID: ctx.session.id,
+          HQ2_SOCKET: ctx.socketPath,
+        },
+      }),
+      buildImportCommand: (ctx: HarnessImportContext): BuiltHarnessCommand => ({
+        argv: [info.binary, "--resume", ctx.originalSessionId],
+        env: {
+          ...(ctx.settings.env ?? {}),
+          HQ2_SESSION_ID: ctx.hq2SessionId,
+          HQ2_SOCKET: ctx.socketPath,
+        },
+      }),
+      discoverExternalSessions: async (options) => {
+        if (!rec.worker || rec.state !== "active") return [];
+        const res = await this.callWorker(rec, "harness.discoverExternalSessions", {
+          harnessId: info.id,
+          options: {
+            host: options?.host,
+            managedIds: options?.managedIds ? [...options.managedIds] : [],
+          },
+        }).catch(() => []);
+        return Array.isArray(res) ? (res as ExternalSessionCandidate[]) : [];
+      },
+    };
+    this.registry.register(adapter);
+  }
+
+  async buildPluginHarnessCommand(
+    pluginId: string,
+    harnessId: string,
+    kind: "start" | "resume" | "import",
+    ctx: HarnessBuildContext | HarnessResumeContext | HarnessImportContext,
+  ): Promise<BuiltHarnessCommand | null> {
+    const rec = this.records.get(pluginId);
+    if (!rec || rec.state !== "active" || !rec.worker) return null;
+    const method =
+      kind === "start"
+        ? "harness.buildStartCommand"
+        : kind === "resume"
+          ? "harness.buildResumeCommand"
+          : "harness.buildImportCommand";
+    const result = (await this.callWorker(rec, method, { harnessId, ctx })) as {
+      argv: string[];
+      env?: Record<string, string>;
+      preassignedSessionId?: string;
+    };
+    return {
+      argv: result.argv,
+      env: result.env ?? {},
+      preassignedSessionId: result.preassignedSessionId,
+    };
+  }
+
+  private async handleWorkerCall(pluginId: string, method: string, params: unknown): Promise<unknown> {
+    switch (method) {
+      case "listSessions":
+        return this.bridge.listSessions();
+      case "listTeams":
+        return this.bridge.listTeams();
+      case "wakeSession": {
+        const p = params as { sessionId: string; message: string };
+        await this.bridge.wakeSession(p.sessionId, p.message);
+        return { ok: true };
+      }
+      case "sendKeys": {
+        const p = params as {
+          sessionId: string;
+          keys: string;
+          options?: { literal?: boolean; enter?: boolean };
+        };
+        await this.bridge.sendKeys(p.sessionId, p.keys, p.options);
+        return { ok: true };
+      }
+      case "spawnTeam":
+        return await this.bridge.spawnTeam(params as CreateTeamParams);
+      case "postBoard": {
+        const p = params as { channel: string; text: string; labels?: Record<string, string> };
+        await this.bridge.postBoard(p.channel, p.text, p.labels);
+        return { ok: true };
+      }
+      case "templates.list": {
+        const p = (params ?? {}) as { repoRoot?: string };
+        const result: AllTemplatesResult = loadAllTemplatesAndPrompts({
+          repoRoot: p.repoRoot,
+          hq2Home: this.hq2Home,
+          pluginTemplateFiles: this.getPluginTemplateEntries(),
+          pluginSystemTemplateFiles: this.getPluginSystemTemplateEntries(),
+        });
+        return result;
+      }
+      case "templates.renderSystemPrompt": {
+        const p = params as {
+          name: string;
+          variables?: Record<string, string | number | undefined>;
+          options?: { repoRoot?: string };
+        };
+        const targetName = p.name.trim().toLowerCase();
+        const prompts = loadAllSystemPrompts({
+          repoRoot: p.options?.repoRoot,
+          hq2Home: this.hq2Home,
+          pluginSystemTemplateFiles: this.getPluginSystemTemplateEntries(),
+        });
+        const tpl = prompts.find((t) => t.name === targetName);
+        if (!tpl) {
+          throw new Error(`System prompt template "${p.name}" not found.`);
+        }
+        const vars = p.variables ?? {};
+        const rendered = renderSystemPromptBody(tpl.body, vars);
+        const flatVars: Record<string, string> = {};
+        for (const [k, v] of Object.entries(vars)) {
+          if (v !== undefined) flatVars[k] = String(v);
+        }
+        return await this.applyPromptTransforms({
+          kind: "system",
+          name: targetName,
+          text: rendered,
+          variables: flatVars,
+          repoRoot: p.options?.repoRoot,
+        });
+      }
+      case "storage.get": {
+        const p = params as { key: string };
+        const store = this.readPluginStorage(pluginId);
+        return store[p.key];
+      }
+      case "storage.set": {
+        const p = params as { key: string; value: unknown };
+        const store = this.readPluginStorage(pluginId);
+        store[p.key] = p.value;
+        this.writePluginStorage(pluginId, store);
+        return { ok: true };
+      }
+      case "storage.delete": {
+        const p = params as { key: string };
+        const store = this.readPluginStorage(pluginId);
+        delete store[p.key];
+        this.writePluginStorage(pluginId, store);
+        return { ok: true };
+      }
+      default:
+        throw new Error(`Unsupported host bridge method "${method}"`);
+    }
+  }
+
+  private readPluginStorage(pluginId: string): Record<string, unknown> {
+    const file = join(getHq2Paths(this.hq2Home).pluginStorageDir, `${pluginId}.json`);
+    return readJsonFile<Record<string, unknown>>(file) ?? {};
+  }
+
+  private writePluginStorage(pluginId: string, data: Record<string, unknown>): void {
+    const paths = getHq2Paths(this.hq2Home);
+    mkdirSync(paths.pluginStorageDir, { recursive: true });
+    writeJsonAtomic(join(paths.pluginStorageDir, `${pluginId}.json`), data);
+  }
+
+  private callWorker(rec: ActivePluginRecord, method: string, params?: unknown): Promise<unknown> {
+    if (!rec.worker) {
+      return Promise.reject(new Error(`Plugin "${rec.manifest.id}" has no running worker`));
+    }
+    const id = `h${rec.nextCallId++}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        rec.pendingCalls.delete(id);
+        reject(new Error(`Plugin "${rec.manifest.id}" timed out on "${method}"`));
+      }, 15_000);
+      rec.pendingCalls.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      rec.worker!.postMessage({ kind: "host-call", id, method, params });
+    });
+  }
+
+  private attachLinkWatcher(rec: ActivePluginRecord): void {
+    try {
+      const watcher = watch(rec.entry.installDir, { recursive: true }, (_evt, filename) => {
+        if (!filename) return;
+        const rel = String(filename);
+        if (rel.startsWith(".hq2-build") || rel.includes("/.hq2-build") || rel.startsWith(".git")) {
+          return;
+        }
+        if (rec.reloadTimer) clearTimeout(rec.reloadTimer);
+        rec.reloadTimer = setTimeout(() => {
+          void this.reloadPlugin(rec.manifest.id);
+        }, 250);
+      });
+      rec.watcher = watcher;
+    } catch {
+      // Recursive fs.watch unavailable on some platforms
+    }
+  }
+}
+
+function resolveRunnerPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "runner.ts"),
+    resolve(here, "runner.js"),
+    resolve(here, "..", "..", "..", "dist", "plugin-runner.mjs"),
+    resolve(here, "plugin-runner.mjs"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return candidates[0]!;
+}

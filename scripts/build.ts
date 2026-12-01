@@ -1,0 +1,61 @@
+import { chmodSync, mkdirSync } from "node:fs";
+import { resolve } from "node:path";
+import * as esbuild from "esbuild";
+
+const rootDir = resolve(import.meta.dirname, "..");
+const distDir = resolve(rootDir, "dist");
+mkdirSync(distDir, { recursive: true });
+
+// 1. Build daemon bundle (self-contained ESM for fast startup & remote SSH deployment)
+await esbuild.build({
+  entryPoints: [resolve(rootDir, "src/daemon/entry.ts")],
+  outfile: resolve(distDir, "hq2d.mjs"),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node20",
+  external: ["esbuild", "typescript", "@opentui/core", "@opentui/react", "react"],
+  banner: {
+    js: "#!/usr/bin/env bun\n",
+  },
+});
+
+// 2. Build plugin worker runner bundle
+await esbuild.build({
+  entryPoints: [resolve(rootDir, "src/daemon/plugins/runner.ts")],
+  outfile: resolve(distDir, "plugin-runner.mjs"),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node20",
+});
+
+// 3. Build CLI/TUI entry bundle (externals for native OpenTUI/React/esbuild)
+await esbuild.build({
+  entryPoints: [resolve(rootDir, "src/cli/index.ts")],
+  outfile: resolve(distDir, "cli.mjs"),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node20",
+  jsx: "automatic",
+  jsxImportSource: "@opentui/react",
+  external: [
+    "@opentui/core",
+    "@opentui/react",
+    "react",
+    "react/jsx-runtime",
+    "react/jsx-dev-runtime",
+    "string-width",
+    "esbuild",
+    "typescript",
+  ],
+});
+
+try {
+  chmodSync(resolve(distDir, "hq2d.mjs"), 0o755);
+} catch {
+  // ignore
+}
+
+console.log("Built dist/hq2d.mjs, dist/plugin-runner.mjs, dist/cli.mjs");

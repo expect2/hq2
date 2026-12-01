@@ -1,0 +1,44 @@
+{
+  "name": "hq2",
+  "version": "0.1.0",
+  "description": "Terminal-native headquarters for long-lived coding agents and multi-agent teams across Claude Code, Antigravity, Grok Build, and Codex CLI.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/expect2/hq2.git"
+  },
+  "bugs": {
+    "url": "https://github.com/expect2/hq2/issues"
+  },
+  "type": "module",
+  "bin": {
+    "hq2": "./bin/hq2.mjs"
+  },
+  "exports": {
+    "./plugin/server": "./src/plugin-sdk/server.ts",
+    "./plugin/client": "./src/plugin-sdk/client.tsx"
+  },
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "scripts": {
+    "dev": "bun run bin/hq2.mjs",
+    "typecheck": "bun x tsc --noEmit",
+    "build": "bun run scripts/build.ts",
+    "test": "bun --bun vitest run",
+    "test:watch": "bun --bun vitest"
+  },
+  "dependencies": {
+    "@opentui/core": "0.9.2",
+    "@opentui/react": "0.9.2",
+    "esbuild": "^0.25.0",
+    "react": "19.3.1",
+    "string-width": "8.3.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "@types/node": "26.6.6",
+    "@types/react": "19.3.0",
+    "typescript": "7.0.2",
+    "vitest": "4.1.12"
+  }
+}

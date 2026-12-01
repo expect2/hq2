@@ -1,0 +1,664 @@
+import { describe, expect, it } from "vitest";
+import {
+  BoardRouter,
+  extractMentions,
+  formatWakeupPrompt,
+  resolveBoardTarget,
+} from "../src/daemon/board-router.js";
+import type { AgentSession, BoardMessage, Team } from "../src/shared/protocol.js";
+
+function makeSession(overrides: Partial<AgentSession>): AgentSession {
+  return {
+    id: overrides.id ?? "s1",
+    name: overrides.name ?? "miles",
+    teamId: overrides.teamId ?? "t1",
+    boardProfile: overrides.boardProfile ?? "billing-miles",
+    host: "local",
+    harness: "claude",
+    settings: {},
+    cwd: "/repo",
+    tmuxSession: "hq2-billing-miles",
+    desiredState: "running",
+    status: "completed",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: new Date().toISOString(),
+    lastActivityAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+describe("Vercel Board resolution, wakeup triggers & anti-loop circuit breaker", () => {
+  it("resolves Board target with zero hardcoded defaults", () => {
+    const unconfigured = resolveBoardTarget(undefined, {});
+    expect(unconfigured.configured).toBe(false);
+    expect(unconfigured.flags).toEqual([]);
+
+    const fromEnv = resolveBoardTarget(undefined, { BOARD_URL: "http://127.0.0.1:4321" });
+    expect(fromEnv.configured).toBe(true);
+    expect(fromEnv.env.BOARD_URL).toBe("http://127.0.0.1:4321");
+
+    const fromCfg = resolveBoardTarget({ scope: "acme", name: "eng-board" }, {});
+    expect(fromCfg.configured).toBe(true);
+    expect(fromCfg.flags).toEqual(["--scope", "acme", "--name", "eng-board"]);
+  });
+
+  it("wakes only on @mention or human reply in agent's thread, and never on self-posts", () => {
+    const team: Team = {
+      id: "t1",
+      name: "billing",
+      templateName: "feature",
+      boardChannel: "hq/billing",
+      createdAt: new Date().toISOString(),
+    };
+    const miles = makeSession({ id: "s1", name: "miles", boardProfile: "billing-miles" });
+    const jerry = makeSession({ id: "s2", name: "jerry", boardProfile: "billing-jerry" });
+
+    const router = new BoardRouter({ chatterMaxWakeups: 8, chatterWindowMs: 300_000 });
+    router.seedThreadParticipation("msg_1", "billing-miles");
+
+    const messages: BoardMessage[] = [
+      // Self-post mentioning self -> ignored!
+      {
+        id: "msg_self",
+        channel: "hq/billing",
+        text: "Note to @billing-miles",
+        createdAt: "2026-11-28T10:00:00Z",
+        by: { profile: "billing-miles" },
+      },
+      // Teammate @mentioning jerry -> wakes jerry only
+      {
+        id: "msg_mention",
+        channel: "hq/billing",
+        text: "@jerry please review branch hq/billing/miles",
+        createdAt: "2026-11-28T10:01:00Z",
+        by: { profile: "billing-miles" },
+      },
+      // Human reply (no by.profile) in msg_1 where miles participated -> wakes miles only
+      {
+        id: "msg_human",
+        channel: "decisions",
+        threadId: "msg_1",
+        text: "Go with option A",
+        createdAt: "2026-11-28T10:02:00Z",
+        by: { handle: "dev" },
+      },
+      // Unrelated chatter with no @mention -> wakes nobody
+      {
+        id: "msg_noise",
+        channel: "hq/billing",
+        text: "Running test suite now",
+        createdAt: "2026-11-28T10:03:00Z",
+        by: { profile: "billing-lead" },
+      },
+    ];
+
+    const wakeups = router.evaluateWakeups(messages, [miles, jerry], [team], 1_000_000);
+    expect(wakeups).toHaveLength(2);
+    expect(wakeups[0]!.sessionId).toBe("s2");
+    expect(wakeups[0]!.event.reason).toBe("mention");
+    expect(wakeups[1]!.sessionId).toBe("s1");
+    expect(wakeups[1]!.event.reason).toBe("human_reply");
+    expect(formatWakeupPrompt(wakeups[1]!.event)).toContain("vercel board read msg_1");
+  });
+
+  it("trips anti-loop chatter circuit breaker after >8 rapid agent wakeups, while still passing human replies", () => {
+    const team: Team = {
+      id: "t1",
+      name: "billing",
+      templateName: "feature",
+      boardChannel: "hq/billing",
+      createdAt: new Date().toISOString(),
+    };
+    const miles = makeSession({ id: "s1", name: "miles", boardProfile: "billing-miles" });
+    const router = new BoardRouter({ chatterMaxWakeups: 3, chatterWindowMs: 60_000 });
+    router.seedThreadParticipation("msg_root", "billing-miles");
+
+    const now = 5_000_000;
+    const rapidBotMessages: BoardMessage[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `m_${i}`,
+      channel: "hq/billing",
+      text: `@miles ping ${i}`,
+      createdAt: new Date(now + i * 1000).toISOString(),
+      by: { profile: "billing-jerry" },
+    }));
+
+    const botWakeups = router.evaluateWakeups(rapidBotMessages, [miles], [team], now);
+    expect(botWakeups).toHaveLength(3);
+    expect(router.isChannelChatterTripped("hq/billing", now)).toBe(true);
+
+    // Human reply still bypasses chatter breaker!
+    const humanWakeups = router.evaluateWakeups(
+      [
+        {
+          id: "m_human",
+          channel: "hq/billing",
+          threadId: "msg_root",
+          text: "Human override",
+          createdAt: new Date(now + 6000).toISOString(),
+          by: { handle: "dev" },
+        },
+      ],
+      [miles],
+      [team],
+      now + 6000,
+    );
+    expect(humanWakeups).toHaveLength(1);
+  });
+
+  it("inspects Vercel CLI / auth / board states and verifies boards with --ensure", async () => {
+    // 1. Missing CLI
+    const missingRouter = new BoardRouter({
+      runner: async () => {
+        throw new Error("ENOENT");
+      },
+    });
+    expect((await missingRouter.inspectAuthStatus()).state).toBe("missing_cli");
+
+    // 2. Unauthenticated (`vercel whoami` fails)
+    const unauthRouter = new BoardRouter({
+      runner: async (_cmd, args) => {
+        if (args[0] === "--version") return { stdout: "Vercel CLI 66.2.0", stderr: "" };
+        throw new Error("Error: No existing credentials found. Please run `vercel login`");
+      },
+    });
+    const unauth = await unauthRouter.inspectAuthStatus();
+    expect(unauth.state).toBe("unauthenticated");
+
+    // 3. Authenticated + teams listed + --ensure verify
+    const calls: string[][] = [];
+    const readyRouter = new BoardRouter({
+      boardConfig: { scope: "acme", name: "hq2" },
+      runner: async (_cmd, args) => {
+        calls.push(args);
+        if (args[0] === "--version") return { stdout: "Vercel CLI 66.2.0", stderr: "" };
+        if (args[0] === "whoami") return { stdout: "alice\n", stderr: "" };
+        if (args[0] === "teams") {
+          return { stdout: JSON.stringify({ teams: [{ slug: "acme", name: "Acme" }] }), stderr: "" };
+        }
+        if (args[0] === "board" && args[1] === "whoami") {
+          return { stdout: JSON.stringify({ board: { scope: "acme", name: "hq2" } }), stderr: "" };
+        }
+        return { stdout: "[]", stderr: "" };
+      },
+    });
+
+    const status = await readyRouter.inspectAuthStatus({ includeTeams: true });
+    expect(status.state).toBe("ready");
+    expect(status.vercelUser).toBe("alice");
+    expect(status.availableTeams).toEqual([{ slug: "acme", name: "Acme" }]);
+
+    const ensured = await readyRouter.ensureAndVerifyBoard({ scope: "acme", name: "hq2", ensure: true });
+    expect(ensured.ok).toBe(true);
+    expect(calls.some((c) => c.includes("--ensure") && c.includes("hq2"))).toBe(true);
+
+    // 4. Logged in to Vercel but no board configured yet -> returns `unconfigured` (never silently ready!)
+    const unconfCalls: string[][] = [];
+    const unconfRouter = new BoardRouter({
+      runner: async (_cmd, args) => {
+        unconfCalls.push(args);
+        if (args[0] === "--version") return { stdout: "Vercel CLI 66.2.0", stderr: "" };
+        if (args[0] === "whoami") return { stdout: "alice\n", stderr: "" };
+        if (args[0] === "teams") {
+          return { stdout: JSON.stringify({ teams: [{ slug: "acme", name: "Acme" }] }), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const unconfStatus = await unconfRouter.inspectAuthStatus({ includeTeams: true });
+    expect(unconfStatus.state).toBe("unconfigured");
+    expect(unconfStatus.vercelUser).toBe("alice");
+    expect(unconfStatus.availableTeams).toEqual([{ slug: "acme", name: "Acme" }]);
+    // ensure defaults to false (no --ensure flag unless explicitly requested)
+    await unconfRouter.ensureAndVerifyBoard({ scope: "acme", name: "existing-board" });
+    const verifyCall = unconfCalls.find((c) => c[0] === "board" && c[1] === "whoami");
+    expect(verifyCall).toBeDefined();
+    expect(verifyCall).not.toContain("--ensure");
+  });
+
+  it("parses real Vercel Board thread listings, single-thread reads, CLI banners, and uses positional channel args", async () => {
+    const calls: string[][] = [];
+    const router = new BoardRouter({
+      boardConfig: { scope: "acme-projects", name: "demo" },
+      runner: async (_cmd, args) => {
+        calls.push(args);
+        if (args[0] === "board" && args[1] === "read" && args[2] === "msg_root_1") {
+          return {
+            stdout: [
+              '<claude-code-hint v="1" type="plugin" value="vercel@claude-plugins-official" />',
+              JSON.stringify({
+                message: {
+                  id: "msg_root_1",
+                  channel: "decisions",
+                  text: "Ship v2?",
+                  re: null,
+                  replyTo: null,
+                  labels: { status: "open" },
+                  by: { actor: "u+lead", profile: "lead" },
+                  author: { handle: "alice/lead", name: "lead" },
+                  createdAt: "2026-11-28T10:00:00.000Z",
+                },
+                replies: [
+                  {
+                    id: "msg_root_2",
+                    channel: "decisions",
+                    text: "Yes, ship it.",
+                    re: "msg_root_1",
+                    replyTo: null,
+                    labels: {},
+                    by: { actor: "u", profile: null },
+                    author: { handle: "alice", name: "alice" },
+                    createdAt: "2026-11-28T10:05:00.000Z",
+                  },
+                ],
+                cursor: "cur_2",
+              }),
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "read") {
+          return {
+            stdout: JSON.stringify({
+              threads: [
+                {
+                  message: {
+                    id: "msg_root_1",
+                    channel: "decisions",
+                    text: "Ship v2?",
+                    re: null,
+                    replyTo: null,
+                    labels: { status: "open" },
+                    by: { actor: "u+lead", profile: "lead" },
+                    author: { handle: "alice/lead", name: "lead" },
+                    createdAt: "2026-11-28T10:00:00.000Z",
+                  },
+                  replies: 1,
+                  last: {
+                    id: "msg_root_2",
+                    channel: "decisions",
+                    text: "Yes, ship it.",
+                    re: "msg_root_1",
+                    replyTo: null,
+                    labels: {},
+                    by: { actor: "u", profile: null },
+                    author: { handle: "alice", name: "alice" },
+                    createdAt: "2026-11-28T10:05:00.000Z",
+                  },
+                },
+              ],
+              cursor: "cur_1",
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "channels") {
+          return {
+            stdout: JSON.stringify({
+              channels: [{ path: "decisions" }, { path: "cli" }, { path: "general" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "post") {
+          return {
+            stdout: JSON.stringify({
+              message: {
+                id: "msg_new_1",
+                channel: "decisions",
+                text: "Posted!",
+                createdAt: "2026-11-28T10:10:00.000Z",
+                by: { profile: "hq2" },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "whoami") {
+          return {
+            stdout: JSON.stringify({
+              status: "error",
+              reason: "board_not_found",
+              message: "no board named nope on this team",
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const threads = await router.listThreads({ channel: "#decisions" });
+    expect(threads).toHaveLength(1);
+    expect(threads[0]!.id).toBe("msg_root_1");
+    expect(threads[0]!.title).toBe("Ship v2?");
+    expect(threads[0]!.preview).toBe("Yes, ship it.");
+    expect(threads[0]!.replyCount).toBe(1);
+    expect(threads[0]!.authorLabel).toBe("@lead");
+    // Channel must be passed positionally, never as --channel
+    expect(calls[0]).toEqual([
+      "board",
+      "read",
+      "decisions",
+      "--json",
+      "--limit",
+      "200",
+      "--scope",
+      "acme-projects",
+      "--name",
+      "demo",
+    ]);
+
+    const thread = await router.readThread("msg_root_1");
+    expect(thread).not.toBeNull();
+    expect(thread!.root.id).toBe("msg_root_1");
+    expect(thread!.replies).toHaveLength(1);
+    expect(thread!.replies[0]!.by?.handle).toBe("alice");
+    expect(thread!.replies[0]!.by?.profile).toBeUndefined();
+
+    const posted = await router.postMessage({ channel: "decisions", text: "Posted!", asProfile: "hq2" });
+    expect(posted?.id).toBe("msg_new_1");
+    expect(calls[2]).toEqual([
+      "board",
+      "post",
+      "decisions",
+      "Posted!",
+      "--json",
+      "--as",
+      "hq2",
+      "--scope",
+      "acme-projects",
+      "--name",
+      "demo",
+    ]);
+
+    const channels = await router.listChannels();
+    expect(channels).toEqual(["cli", "decisions", "general"]);
+
+    const missing = await router.ensureAndVerifyBoard({ scope: "acme-projects", name: "nope", ensure: false });
+    expect(missing.ok).toBe(false);
+    expect(missing.error).toContain("no board named nope");
+  });
+
+  it("matches Vercel Board canonical @[vercel:user:...+profile] mentions, @handle/profile mentions, and standalone boardProfiles without re-firing stale wakeups after restart", async () => {
+    const extracted = extractMentions(
+      "Audit request: @[vercel:user:FakeUser1234567890abcdef+red-team-keith] @[vercel:user:FakeUser1234567890abcdef+red-team-donna] @alice/red-team-brent and cc @expect2-dogfooding-strategy",
+    );
+    expect(extracted.has("red-team-keith")).toBe(true);
+    expect(extracted.has("red-team-donna")).toBe(true);
+    expect(extracted.has("red-team-brent")).toBe(true);
+    expect(extracted.has("alice/red-team-brent")).toBe(true);
+    expect(extracted.has("expect2-dogfooding-strategy")).toBe(true);
+
+    const team: Team = {
+      id: "t-rt",
+      name: "red-team",
+      templateName: "red-team",
+      boardChannel: "hq/red-team",
+      createdAt: "2026-11-29T11:00:00Z",
+    };
+    const keith = makeSession({ id: "s-k", name: "keith", teamId: team.id, boardProfile: "red-team-keith" });
+    const donna = makeSession({ id: "s-d", name: "donna", teamId: team.id, boardProfile: "red-team-donna" });
+    const brent = makeSession({ id: "s-b", name: "brent", teamId: team.id, boardProfile: "red-team-brent" });
+    const vince = makeSession({
+      id: "s-v",
+      name: "vince",
+      teamId: undefined,
+      boardProfile: "expect2-dogfooding-strategy",
+    });
+
+    const router = new BoardRouter();
+    const wakeups = router.evaluateWakeups(
+      [
+        {
+          id: "msg_eval",
+          channel: "hq/red-team",
+          text: "@[vercel:user:FakeUser1234567890abcdef+red-team-keith] @[vercel:user:FakeUser1234567890abcdef+red-team-donna] @[vercel:user:FakeUser1234567890abcdef+red-team-brent] audit please",
+          createdAt: "2026-11-29T15:10:27Z",
+          by: { profile: "expect2-dogfooding-strategy" },
+        },
+        // Reply tagging back the standalone sender by its unique boardProfile!
+        {
+          id: "msg_reply_back",
+          channel: "hq/red-team",
+          threadId: "msg_eval",
+          text: "@[vercel:user:FakeUser1234567890abcdef+expect2-dogfooding-strategy] findings posted!",
+          createdAt: "2026-11-29T15:15:00Z",
+          by: { profile: "red-team-keith" },
+        },
+      ],
+      [keith, donna, brent, vince],
+      [team],
+    );
+
+    expect(wakeups.map((w) => w.sessionId)).toEqual(["s-k", "s-d", "s-b", "s-v"]);
+    expect(formatWakeupPrompt(wakeups[0]!.event, "--scope acme --name eng")).toContain(
+      "vercel board read msg_eval --scope acme --name eng",
+    );
+
+    // Persisted cursor + empty seenMessageIds across daemon restart must NOT fire duplicate wakeups on full sync!
+    const restartedRouter = new BoardRouter({
+      runner: async () => ({
+        stdout: JSON.stringify({
+          threads: [
+            {
+              message: {
+                id: "msg_old_1",
+                channel: "hq/red-team",
+                text: "@red-team-keith old thread",
+                createdAt: "2026-11-29T11:25:00Z",
+                by: { profile: "red-team-donna" },
+              },
+              replies: 0,
+              last: null,
+            },
+          ],
+          cursor: "cur_after_full_sync",
+        }),
+        stderr: "",
+      }),
+    });
+    restartedRouter.setCursor("cur_restored_from_disk");
+    // Simulate persisted seen IDs preventing duplicate wakeup even on incremental poll
+    restartedRouter.seedSeenMessageIds(["msg_old_1"]);
+    const pollRes = await restartedRouter.pollOnce([keith], [team]);
+    expect(pollRes.wakeups).toHaveLength(0);
+  });
+
+  it("falls back to per-channel reads when channel-less read fails, and handles human post/reply wakeups without --as", async () => {
+    const calls: string[][] = [];
+    const team: Team = {
+      id: "t1",
+      name: "billing",
+      boardChannel: "hq/billing",
+      createdAt: "2026-11-30T10:00:00Z",
+    };
+    const miles = makeSession({ id: "s1", name: "miles", teamId: "t1", boardProfile: "billing-miles" });
+
+    const router = new BoardRouter({
+      boardConfig: { scope: "acme", name: "eng" },
+      runner: async (_cmd, args) => {
+        calls.push(args);
+        // Channel-less `board read` rejected on hosted team board
+        if (args[0] === "board" && args[1] === "read" && args[2] === "--json") {
+          return {
+            stdout: JSON.stringify({ status: "error", message: "Channel is required" }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "channels") {
+          return {
+            stdout: JSON.stringify({ channels: [{ path: "hq/billing" }] }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "read" && args[2] === "hq/billing") {
+          return {
+            stdout: JSON.stringify({
+              threads: [
+                {
+                  message: {
+                    id: "msg_root",
+                    channel: "hq/billing",
+                    text: "Ready for review",
+                    by: { profile: "billing-miles" },
+                    createdAt: "2026-11-30T10:05:00Z",
+                  },
+                  replies: 0,
+                  last: null,
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "reply") {
+          return {
+            stdout: JSON.stringify({
+              message: {
+                id: "msg_human_reply",
+                channel: "hq/billing",
+                text: "Looks good, ship it!",
+                by: { handle: "meir" },
+                createdAt: "2026-11-30T10:10:00Z",
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "post") {
+          return {
+            stdout: JSON.stringify({
+              message: {
+                id: "msg_human_post",
+                channel: "hq/billing",
+                text: "@miles please check invoices",
+                by: { handle: "meir" },
+                createdAt: "2026-11-30T10:12:00Z",
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // 1. listThreads() fans out to channels when global read fails
+    const threads = await router.listThreads();
+    expect(threads).toHaveLength(1);
+    expect(threads[0]!.id).toBe("msg_root");
+    expect(router.hasThreadParticipants("msg_root")).toBe(true);
+
+    // 2. Human reply posts without --as, sets threadId, marks seen, and wakes thread participant
+    const replyMsg = await router.replyToThread({
+      threadId: "msg_root",
+      text: "Looks good, ship it!",
+    });
+    expect(replyMsg?.threadId).toBe("msg_root");
+    const replyCall = calls.find((c) => c[0] === "board" && c[1] === "reply");
+    expect(replyCall).toBeDefined();
+    expect(replyCall).not.toContain("--as");
+    expect(router.getSeenMessageIds()).toContain("msg_human_reply");
+
+    const replyWakeups = router.evaluateWakeups([replyMsg!], [miles], [team]);
+    expect(replyWakeups).toHaveLength(1);
+    expect(replyWakeups[0]!.sessionId).toBe("s1");
+    expect(replyWakeups[0]!.event.reason).toBe("human_reply");
+
+    // 3. Human channel post posts without --as and wakes mentioned teammate
+    const postMsg = await router.postMessage({
+      channel: "#hq/billing",
+      text: "@miles please check invoices",
+    });
+    expect(postMsg?.channel).toBe("hq/billing");
+    const postCall = calls.find((c) => c[0] === "board" && c[1] === "post");
+    expect(postCall).toBeDefined();
+    expect(postCall).not.toContain("--as");
+    expect(postCall![2]).toBe("hq/billing");
+
+    const postWakeups = router.evaluateWakeups([postMsg!], [miles], [team]);
+    expect(postWakeups).toHaveLength(1);
+    expect(postWakeups[0]!.sessionId).toBe("s1");
+    expect(postWakeups[0]!.event.reason).toBe("mention");
+  });
+
+  it("wakes all running members of a team when @<team-name> or @team/<team-name> is tagged in any channel (never waking self)", () => {
+    const teamBilling: Team = {
+      id: "t-billing",
+      name: "billing-v2",
+      boardChannel: "hq/billing-v2",
+      createdAt: "2026-11-30T10:00:00Z",
+    };
+    const teamQa: Team = {
+      id: "t-qa",
+      name: "web-e2e-tests",
+      boardChannel: "hq/web-e2e-tests",
+      createdAt: "2026-11-30T10:00:00Z",
+    };
+
+    const miles = makeSession({
+      id: "s-miles",
+      name: "miles",
+      teamId: "t-billing",
+      boardProfile: "billing-v2-miles",
+    });
+    const jerry = makeSession({
+      id: "s-jerry",
+      name: "jerry",
+      teamId: "t-billing",
+      boardProfile: "billing-v2-jerry",
+    });
+    const stoppedMember = makeSession({
+      id: "s-stopped",
+      name: "old",
+      teamId: "t-billing",
+      boardProfile: "billing-v2-old",
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const qaAgent = makeSession({
+      id: "s-qa",
+      name: "scout",
+      teamId: "t-qa",
+      boardProfile: "web-e2e-tests-scout",
+    });
+
+    const router = new BoardRouter({});
+
+    // 1. Human tags `@billing-v2` inside `#general` (NOT the team's own channel!) -> wakes all running members of billing-v2, NOT qaAgent or stoppedMember
+    const crossChannelWakeups = router.evaluateWakeups(
+      [
+        {
+          id: "m-team-1",
+          channel: "general",
+          text: "Hey @billing-v2 please review the deploy checklist",
+          createdAt: "2026-11-30T12:00:00Z",
+          by: { handle: "meir" },
+        },
+      ],
+      [miles, jerry, stoppedMember, qaAgent],
+      [teamBilling, teamQa],
+    );
+    expect(crossChannelWakeups.map((w) => w.sessionId).sort()).toEqual(["s-jerry", "s-miles"]);
+    expect(crossChannelWakeups.every((w) => w.event.reason === "mention")).toBe(true);
+
+    // 2. `@team/web-e2e-tests` also works and suppresses self-wakeup if a member tags their own team
+    const selfTeamWakeups = router.evaluateWakeups(
+      [
+        {
+          id: "m-team-2",
+          channel: "decisions",
+          text: "@billing-v2 and @team/web-e2e-tests sync up here",
+          createdAt: "2026-11-30T12:05:00Z",
+          by: { profile: "billing-v2-miles" },
+        },
+      ],
+      [miles, jerry, stoppedMember, qaAgent],
+      [teamBilling, teamQa],
+    );
+    // miles authored the message so miles is NOT woken; jerry + qaAgent ARE woken
+    expect(selfTeamWakeups.map((w) => w.sessionId).sort()).toEqual(["s-jerry", "s-qa"]);
+  });
+});

@@ -1,0 +1,87 @@
+import type {
+  AgentSession,
+  ExternalSessionCandidate,
+  HarnessId,
+  HarnessProbeResult,
+  HarnessSettings,
+} from "../../shared/protocol.js";
+
+export interface BuiltHarnessCommand {
+  argv: string[];
+  env: Record<string, string>;
+  preassignedSessionId?: string;
+  /** Optional files written into cwd before launch (e.g. agy rules / hooks). */
+  preLaunchFiles?: Array<{ relativePath: string; content: string; gitExclude?: boolean }>;
+}
+
+export interface HarnessBuildContext {
+  hq2SessionId: string;
+  name: string;
+  title?: string;
+  cwd: string;
+  settings: HarnessSettings;
+  prompt?: string;
+  persistentRules?: string;
+  /** Optional harness-specific team board rule override (rendered from `codex-team-rules.md`). */
+  teamBoardRule?: string;
+  isTeamSession: boolean;
+  socketPath: string;
+  hq2Bin?: string;
+}
+
+export interface HarnessResumeContext {
+  session: AgentSession;
+  nudgePrompt?: string;
+  teamBoardRule?: string;
+  socketPath: string;
+  hq2Bin?: string;
+}
+
+export interface HarnessImportContext extends HarnessBuildContext {
+  originalSessionId: string;
+  fork: boolean;
+}
+
+export type ProtocolTransportKind =
+  | "persistent-claude-stream-json"
+  | "turn-agy-stream-json"
+  | "turn-codex-exec-json"
+  | "turn-grok-stream-json";
+
+export interface BuiltProtocolCommand {
+  transport: ProtocolTransportKind;
+  argv: string[];
+  env: Record<string, string>;
+  preassignedSessionId?: string;
+  preLaunchFiles?: Array<{ relativePath: string; content: string; gitExclude?: boolean }>;
+}
+
+export interface HarnessProtocolContext {
+  session: AgentSession;
+  /** Prompt text for turn-by-turn protocols (ignored by persistent-claude-stream-json which writes to stdin). */
+  prompt: string;
+  /** Effective persistent rules (team rules + standalone board rules). */
+  persistentRules?: string;
+  /** Optional harness-specific team board rule override (`codex-team-rules.md`). */
+  teamBoardRule?: string;
+  socketPath: string;
+  hq2Bin?: string;
+}
+
+export interface HarnessAdapter {
+  readonly id: HarnessId;
+  readonly name: string;
+  readonly binary: string;
+  readonly source: "builtin" | "plugin";
+  readonly pluginId?: string;
+
+  probe(): Promise<HarnessProbeResult>;
+  buildStartCommand(ctx: HarnessBuildContext): BuiltHarnessCommand;
+  buildResumeCommand(ctx: HarnessResumeContext): BuiltHarnessCommand;
+  buildImportCommand(ctx: HarnessImportContext): BuiltHarnessCommand;
+  /** Optional Paseo-style structured stdio protocol command builder for reliable headless turns. */
+  buildProtocolCommand?(ctx: HarnessProtocolContext): BuiltProtocolCommand;
+  /** Optional disk-based inspection of a session's latest active model & last message timestamp. */
+  detectSessionMetadata?(session: AgentSession): { model?: string; lastMessageAt?: string } | null;
+  discoverExternalSessions(options?: { host?: string; managedIds?: Set<string> }): Promise<ExternalSessionCandidate[]>;
+}

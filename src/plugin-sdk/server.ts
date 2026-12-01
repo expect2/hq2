@@ -1,0 +1,109 @@
+import type {
+  AgentSession,
+  CreateTeamParams,
+  DaemonEvent,
+  ExternalSessionCandidate,
+  Team,
+} from "../shared/protocol.js";
+import type {
+  HarnessBuildContext,
+  HarnessImportContext,
+  HarnessResumeContext,
+} from "../daemon/harnesses/types.js";
+import type { Hq2PluginManifest, Hq2PluginPermission } from "../shared/plugin-protocol.js";
+import type { AllTemplatesResult } from "../shared/templates.js";
+
+export interface PromptTransformContext {
+  kind: "team" | "system";
+  /** System prompt name (e.g. "board-wakeup") or team template name (e.g. "feature"). */
+  name: string;
+  /** Rendered text before this transform (for team templates, initialPrompt or persistentRules). */
+  text: string;
+  /** For team templates, distinguishes `persistentRules` vs `initialPrompt`. */
+  section?: "persistentRules" | "initialPrompt";
+  /** Variables passed during rendering. */
+  variables: Record<string, string>;
+  repoRoot?: string;
+}
+
+export type PromptTransformHandler = (
+  input: PromptTransformContext,
+) => Promise<string | void | undefined> | string | void | undefined;
+
+export interface PluginHarnessSpec {
+  id: string;
+  name: string;
+  binary: string;
+  buildStartCommand(ctx: HarnessBuildContext): {
+    argv: string[];
+    env?: Record<string, string>;
+    preassignedSessionId?: string;
+  };
+  buildResumeCommand(ctx: HarnessResumeContext): {
+    argv: string[];
+    env?: Record<string, string>;
+    preassignedSessionId?: string;
+  };
+  buildImportCommand?(ctx: HarnessImportContext): {
+    argv: string[];
+    env?: Record<string, string>;
+    preassignedSessionId?: string;
+  };
+  discoverExternalSessions?(options?: {
+    host?: string;
+    managedIds?: string[];
+  }): Promise<ExternalSessionCandidate[]> | ExternalSessionCandidate[];
+}
+
+export interface PluginStorage {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  set(key: string, value: unknown): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+export interface ServerPluginContext {
+  readonly pluginId: string;
+  readonly manifest: Hq2PluginManifest;
+  readonly permissions: readonly Hq2PluginPermission[];
+  registerHarness(adapter: PluginHarnessSpec): void;
+  onSessionEvent(handler: (event: DaemonEvent) => void | Promise<void>): () => void;
+  listSessions(): Promise<AgentSession[]>;
+  listTeams(): Promise<Team[]>;
+  wakeSession(sessionId: string, message: string): Promise<void>;
+  sendKeys(sessionId: string, keys: string, options?: { literal?: boolean; enter?: boolean }): Promise<void>;
+  spawnTeam(params: CreateTeamParams): Promise<Team>;
+  postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;
+  handleCli(
+    subcommand: string,
+    handler: (args: string[]) => Promise<{ exitCode?: number; stdout?: string; stderr?: string } | string | void> | string | void,
+  ): void;
+  registerRpc(method: string, handler: (params: unknown) => Promise<unknown> | unknown): void;
+  /** Lists all resolved team and system prompt templates (repo > user > plugin > builtin). */
+  listTemplates(options?: { repoRoot?: string }): Promise<AllTemplatesResult>;
+  /** Renders a built-in or plugin-contributed system prompt template through hq2's override pipeline. */
+  renderSystemPrompt(
+    name: string,
+    variables?: Record<string, string | number | undefined>,
+    options?: { repoRoot?: string },
+  ): Promise<string>;
+  /**
+   * Registers a prompt transform hook for a specific system prompt name (e.g. "board-wakeup"),
+   * a team template ("team:feature" or "team:*"), or "*" for all rendered prompts.
+   */
+  registerPromptTransform(target: string, handler: PromptTransformHandler): () => void;
+  exec(
+    cmd: string,
+    args?: string[],
+    options?: { cwd?: string; timeoutMs?: number },
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  storage: PluginStorage;
+  log(message: string): void;
+}
+
+export type ServerPluginActivate = (
+  ctx: ServerPluginContext,
+) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>;
+
+export function defineServerPlugin(activate: ServerPluginActivate): ServerPluginActivate {
+  return activate;
+}

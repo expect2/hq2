@@ -1,0 +1,91 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { getHq2Paths } from "../shared/paths.js";
+import type { AssistantConfig, BoardConfig, Hq2Config, RosterPreset } from "../shared/protocol.js";
+
+export function readJsonFile<T>(filePath: string): T | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function writeJsonAtomic(filePath: string, data: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  renameSync(tmpPath, filePath);
+}
+
+export function loadHq2Config(options?: { hq2Home?: string; repoRoot?: string }): Hq2Config {
+  const paths = getHq2Paths(options?.hq2Home);
+  const globalCfg = readJsonFile<Hq2Config>(paths.configPath) ?? {};
+  const repoCfg = options?.repoRoot
+    ? readJsonFile<Hq2Config>(join(options.repoRoot, ".hq2", "config.json")) ?? {}
+    : {};
+
+  return {
+    ...globalCfg,
+    ...repoCfg,
+    board: mergeBoardConfig(globalCfg.board, repoCfg.board),
+    assistant: mergeAssistantConfig(globalCfg.assistant, repoCfg.assistant),
+    chatterLimit: repoCfg.chatterLimit ?? globalCfg.chatterLimit,
+  };
+}
+
+export function saveGlobalHq2Config(config: Hq2Config, hq2Home?: string): void {
+  const paths = getHq2Paths(hq2Home);
+  writeJsonAtomic(paths.configPath, config);
+}
+
+function mergeBoardConfig(a?: BoardConfig, b?: BoardConfig): BoardConfig | undefined {
+  if (!a && !b) return undefined;
+  return {
+    ...(a ?? {}),
+    ...(b ?? {}),
+  };
+}
+
+function mergeAssistantConfig(
+  a?: AssistantConfig,
+  b?: AssistantConfig,
+): AssistantConfig | undefined {
+  if (!a && !b) return undefined;
+  return {
+    ...(a ?? {}),
+    ...(b ?? {}),
+  };
+}
+
+export function loadRosterPresets(hq2Home?: string): RosterPreset[] {
+  const paths = getHq2Paths(hq2Home);
+  if (!existsSync(paths.presetsDir)) return [];
+  let files: string[];
+  try {
+    files = readdirSync(paths.presetsDir).filter((f) => f.endsWith(".json")).sort();
+  } catch {
+    return [];
+  }
+
+  const presets: RosterPreset[] = [];
+  for (const file of files) {
+    const parsed = readJsonFile<RosterPreset>(join(paths.presetsDir, file));
+    if (parsed && Array.isArray(parsed.members) && parsed.template) {
+      presets.push({
+        ...parsed,
+        name: parsed.name || basename(file, ".json"),
+      });
+    }
+  }
+  return presets;
+}
+
+export function saveRosterPreset(preset: RosterPreset, hq2Home?: string): string {
+  const paths = getHq2Paths(hq2Home);
+  mkdirSync(paths.presetsDir, { recursive: true });
+  const filePath = join(paths.presetsDir, `${preset.name}.json`);
+  writeJsonAtomic(filePath, preset);
+  return filePath;
+}

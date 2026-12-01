@@ -1,0 +1,4932 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { allocateCallsign, sanitizeAgentName, sanitizeSlug } from "../shared/callsigns.js";
+import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
+import { getHq2Paths } from "../shared/paths.js";
+import type {
+  AgentBroadcastParams,
+  AgentBroadcastResult,
+  AgentDecisionParams,
+  AgentDecisionResult,
+  AgentSendParams,
+  AgentSendResult,
+  AgentSession,
+  AssistantBugReportRequest,
+  AssistantCodeEditGrant,
+  AssistantCodeEditRequest,
+  AssistantStateSnapshot,
+  BoardAuthStatus,
+  BoardThread,
+  BoardThreadSummary,
+  ConfigureBoardParams,
+  CreateSessionParams,
+  CreateTeamParams,
+  DaemonEvent,
+  DaemonSnapshot,
+  ExternalSessionCandidate,
+  HarnessId,
+  HarnessProbeResult,
+  HarnessSettings,
+  HookEventPayload,
+  HookEventResponse,
+  HostConfig,
+  HostRuntimeState,
+  Hq2Config,
+  Hq2DaemonState,
+  Ide2RepoCandidate,
+  ImportSessionParams,
+  MoveSessionParams,
+  ResolveIde2TargetsParams,
+  Team,
+  TeamAddMemberParams,
+  UpdateHq2ConfigParams,
+  UpdateTeamContextParams,
+  UpdateTeamTemplateParams,
+  WakeupEvent,
+} from "../shared/protocol.js";
+import { NdjsonRpcPeer } from "../shared/rpc-stdio.js";
+import {
+  loadAllSystemPrompts,
+  loadAllTemplates,
+  loadAllTemplatesAndPrompts,
+  prepareTemplateForEdit as prepareTemplateFileForEdit,
+  renderSystemPromptBody,
+  renderTeamTemplateForAgent,
+  resetTemplateOverride as resetTemplateOverrideFile,
+  type AllTemplatesResult,
+  type RenderTemplateContext,
+  type RenderedAgentPrompt,
+  type SystemPromptTemplate,
+  type TeamTemplate,
+} from "../shared/templates.js";
+import {
+  detectHq2SourceRepoPath,
+  ensureAssistantGuides,
+  evaluateAssistantCodeEditGuard,
+} from "./assistant-guides.js";
+import {
+  buildAndSaveBugReportDraft,
+  redactBugReportText,
+  resolveBugReportRepo,
+  submitBugReportToGitHub,
+  type BugReportDraftResult,
+  type ExecGhFn,
+  type SubmitBugReportResult,
+} from "./bug-report.js";
+import { BoardRouter, formatWakeupPrompt, normalizeChannel } from "./board-router.js";
+import { loadHq2Config, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
+import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
+import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
+import { HarnessRegistry } from "./harnesses/registry.js";
+import type { BuiltHarnessCommand } from "./harnesses/types.js";
+import {
+  applyHookEventToSession,
+  inferModelFromPane,
+  inferSessionStateFromPane,
+} from "./hooks-receiver.js";
+import { discoverAllExternalSessions, resolveImportCollisionPolicy } from "./importer.js";
+import { PluginHost } from "./plugins/plugin-host.js";
+import { ProtocolSessionManager, type SpawnProcessFn } from "./protocol-runner.js";
+import { ensureHq2AgentSkills } from "./skill-install.js";
+import {
+  installPlugin,
+  removePlugin,
+  setPluginEnabled,
+  updatePlugin,
+} from "./plugins/installer.js";
+import {
+  bootstrapSshHost,
+  doctorSshHost,
+  RemoteHostProxy,
+  type RemoteHostConnectionOptions,
+} from "./ssh-host.js";
+import { formatShellCommand, TmuxController } from "./tmux.js";
+import {
+  discoverIde2Repos,
+  ensureGitInfoExclude,
+  ensureRemoteRepoClone,
+  findWorkspaceRoot,
+  inspectGitRepo,
+  sortIde2RepoCandidates,
+} from "./worktree.js";
+
+export const HQ2_VERSION = "0.1.0";
+export const CRASH_LOOP_THRESHOLD = 4;
+export const CRASH_LOOP_WINDOW_MS = 120_000;
+export const WAKEUP_FLUSH_DELAY_MS = 1_500;
+
+export interface Hq2DaemonOptions {
+  hq2Home?: string;
+  hostAlias?: string;
+  tmux?: TmuxController;
+  registry?: HarnessRegistry;
+  boardRouter?: BoardRouter;
+  hq2Bin?: string;
+  watchdogIntervalMs?: number;
+  wakeupFlushDelayMs?: number;
+  enableBoardPolling?: boolean;
+  enablePlugins?: boolean;
+  installGlobalHooks?: boolean;
+  spawnRemoteTransport?: RemoteHostConnectionOptions["spawnTransport"];
+  spawnProtocolProcess?: SpawnProcessFn;
+  execGh?: ExecGhFn;
+  openBrowser?: (url: string) => boolean;
+}
+
+/**
+ * Persistent `hq2d` host supervisor.
+ * Owns `~/.hq2/state.json`, private `tmux -L hq2` sessions, crash/reboot `--resume` recovery,
+ * native lifecycle hooks, Vercel Board wakeup routing, SSH host proxies, and the Plugin Host.
+ */
+export class Hq2Daemon {
+  readonly hq2Home: string;
+  readonly hostAlias: string;
+  readonly tmux: TmuxController;
+  readonly registry: HarnessRegistry;
+  readonly boardRouter: BoardRouter;
+  readonly pluginHost: PluginHost;
+  readonly protocolManager: ProtocolSessionManager;
+
+  private readonly hq2Bin: string;
+  private readonly watchdogIntervalMs: number;
+  private readonly wakeupFlushDelayMs: number;
+  private readonly enableBoardPolling: boolean;
+  private readonly enablePlugins: boolean;
+  private readonly installGlobalHooks: boolean;
+  private readonly spawnRemoteTransport?: RemoteHostConnectionOptions["spawnTransport"];
+  private readonly execGh?: ExecGhFn;
+  private readonly openBrowser?: (url: string) => boolean;
+
+  private state: Hq2DaemonState;
+  private config: Hq2Config;
+  private server: Server | null = null;
+  private readonly clientPeers = new Set<NdjsonRpcPeer>();
+  private readonly remoteProxies = new Map<string, RemoteHostProxy>();
+  private readonly remoteSnapshots = new Map<string, DaemonSnapshot>();
+  private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly preToolUseSince = new Map<string, number>();
+  private readonly attachingSessions = new Set<string>();
+  private assistantCodeEditGrant: AssistantCodeEditGrant | null = null;
+  private pendingAssistantCodeEditRequest: AssistantCodeEditRequest | null = null;
+  private readonly assistantCodeEditWaiters = new Map<
+    string,
+    (res: { approved: boolean; scope?: "once" | "session" }) => void
+  >();
+  private pendingAssistantBugReport: AssistantBugReportRequest | null = null;
+  private readonly assistantBugReportWaiters = new Map<
+    string,
+    (res: { submitted: boolean; method?: "gh" | "browser" | "url-only"; url?: string; message: string }) => void
+  >();
+  private previousAssistantTranscriptPath: string | undefined;
+  private cachedProbes: HarnessProbeResult[] = [];
+  private cachedBoardAuth?: BoardAuthStatus;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private started = false;
+  private shuttingDown = false;
+  private ownsPidFile = false;
+
+  constructor(options?: Hq2DaemonOptions) {
+    this.hq2Home = getHq2Paths(options?.hq2Home).home;
+    this.hostAlias = options?.hostAlias ?? "local";
+    this.hq2Bin = options?.hq2Bin ?? resolveDefaultHq2Bin();
+    this.watchdogIntervalMs = options?.watchdogIntervalMs ?? 2_000;
+    this.wakeupFlushDelayMs = options?.wakeupFlushDelayMs ?? WAKEUP_FLUSH_DELAY_MS;
+    this.enableBoardPolling = options?.enableBoardPolling ?? true;
+    this.enablePlugins = options?.enablePlugins ?? true;
+    this.installGlobalHooks = options?.installGlobalHooks ?? !process.env.VITEST;
+    this.spawnRemoteTransport = options?.spawnRemoteTransport;
+    this.execGh = options?.execGh;
+    this.openBrowser = options?.openBrowser;
+
+    this.tmux = options?.tmux ?? new TmuxController({ hq2Home: this.hq2Home });
+    this.registry = options?.registry ?? new HarnessRegistry();
+    this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    this.boardRouter =
+      options?.boardRouter ??
+      new BoardRouter({
+        boardConfig: this.config.board,
+        chatterMaxWakeups: this.config.chatterLimit?.maxWakeups,
+        chatterWindowMs: this.config.chatterLimit?.windowMs,
+      });
+
+    this.state = this.loadStateFromDisk();
+    if (this.state.boardCursor) {
+      this.boardRouter.setCursor(this.state.boardCursor);
+    }
+    if (this.state.boardSeenMessageIds?.length) {
+      this.boardRouter.seedSeenMessageIds(this.state.boardSeenMessageIds);
+    }
+    // Backfill unique taggable boardProfile for any existing standalone sessions
+    let backfilledProfiles = false;
+    for (const s of this.state.sessions) {
+      if (!s.boardProfile) {
+        const team = s.teamId ? this.state.teams.find((t) => t.id === s.teamId) : undefined;
+        s.boardProfile = team
+          ? `${sanitizeSlug(team.name)}-${sanitizeSlug(s.name)}`
+          : this.allocateStandaloneBoardProfile(s.name, s.title, s.id);
+        backfilledProfiles = true;
+      }
+    }
+    if (backfilledProfiles) {
+      this.saveState();
+    }
+
+    this.pluginHost = new PluginHost(
+      this.registry,
+      {
+        listSessions: () => this.getMergedSessions(),
+        listTeams: () => this.getMergedTeams(),
+        wakeSession: async (sessionId, message) => {
+          await this.sendWakeupToSession(sessionId, {
+            id: randomUUID(),
+            threadId: "plugin",
+            channel: "plugin",
+            reason: "plugin",
+            summary: message,
+            receivedAt: new Date().toISOString(),
+          }, message);
+        },
+        sendKeys: async (sessionId, keys, opts) => {
+          await this.sendInputToSession(sessionId, keys, opts);
+        },
+        spawnTeam: async (params) => (await this.createTeam(params)).team,
+        postBoard: async (channel, text, labels) => {
+          await this.boardRouter.postMessage({ channel, text, asProfile: "hq2", labels });
+        },
+        onPluginsChanged: () => {
+          if (this.installGlobalHooks) {
+            try {
+              ensureHq2AgentSkills({ hq2Home: this.hq2Home });
+            } catch {
+              // ignore
+            }
+          }
+          void this.refreshProbes().then(() => this.broadcastSnapshot());
+        },
+      },
+      { hq2Home: this.hq2Home },
+    );
+
+    this.protocolManager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session, prompt) => {
+          const adapter = this.registry.get(session.harness);
+          if (!adapter.buildProtocolCommand) {
+            throw new Error(`Harness "${session.harness}" does not support protocol mode.`);
+          }
+          const effectivePersistentRules = await this.buildEffectivePersistentRules(session);
+          const codexTeamRule =
+            session.harness === "codex" && session.teamId
+              ? await this.renderSystemPrompt(
+                  "codex-team-rules",
+                  {
+                    "agent.name": session.name,
+                    "agent.profile": session.boardProfile ?? session.name,
+                    "board.flags": this.boardRouter.getResolvedTarget().flagsString,
+                  },
+                  {
+                    repoRoot: session.repoRoot,
+                    fallback:
+                      "You are permitted to run `vercel board` commands to read and post team updates on Vercel Board.",
+                  },
+                )
+              : undefined;
+          const built = adapter.buildProtocolCommand({
+            session,
+            prompt,
+            persistentRules: effectivePersistentRules,
+            teamBoardRule: codexTeamRule,
+            socketPath: this.socketPath,
+            hq2Bin: this.hq2Bin,
+          });
+          await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+          const boardTarget = this.boardRouter.getResolvedTarget();
+          const env: Record<string, string> = {
+            ...boardTarget.env,
+            ...(session.boardProfile
+              ? {
+                  BOARD_PROFILE: session.boardProfile,
+                  HQ2_BOARD_PROFILE: session.boardProfile,
+                }
+              : {}),
+            ...built.env,
+          };
+          return { built, env };
+        },
+        onSessionIdDiscovered: (sessionId, harnessSessionId) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s || s.harnessSessionId === harnessSessionId) return;
+          s.harnessSessionId = harnessSessionId;
+          this.refreshSessionMetadataFromDisk(s);
+          this.saveState();
+          this.broadcast({ type: "session.updated", session: s });
+        },
+        onModelDiscovered: (sessionId, model) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s || !model || s.model === model) return;
+          s.model = model;
+          this.saveState();
+          this.broadcast({ type: "session.updated", session: s });
+        },
+        onSessionPersisted: (sessionId) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s || s.harnessSessionPersisted) return;
+          s.harnessSessionPersisted = true;
+          this.saveState();
+        },
+        onStatusChange: (sessionId, status, detail) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s) return;
+          const now = new Date().toISOString();
+          s.status = status;
+          s.statusDetail = detail;
+          s.lastActivityAt = now;
+          if (status === "working" || status === "waiting_for_input" || status === "completed") {
+            s.lastMessageAt = now;
+          }
+          if (
+            s.kind === "assistant" &&
+            status === "completed" &&
+            this.assistantCodeEditGrant?.scope === "once"
+          ) {
+            this.assistantCodeEditGrant = null;
+          }
+          this.saveState();
+          this.updateWaitingBanner();
+          this.broadcast({ type: "session.updated", session: s });
+          if (s.kind === "assistant") {
+            this.broadcastSnapshot();
+          }
+        },
+        onQueueChanged: (sessionId, queuedCount) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s) return;
+          s.queuedMessagesCount = queuedCount;
+          this.broadcast({ type: "session.updated", session: s });
+        },
+        onTurnCompleted: (sessionId) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s) return;
+          s.lastMessageAt = new Date().toISOString();
+          if (this.refreshSessionMetadataFromDisk(s)) {
+            this.saveState();
+            this.broadcast({ type: "session.updated", session: s });
+          }
+          if (s.queuedWakeups.length > 0 && s.attachedClients === 0) {
+            this.scheduleWakeupFlush(sessionId);
+          }
+        },
+        onLog: (level, message) => this.log(level, message),
+      },
+      { hq2Home: this.hq2Home, spawnProcess: options?.spawnProtocolProcess },
+    );
+  }
+
+  private supportsProtocol(harness: HarnessId): boolean {
+    if (!this.registry.has(harness)) return false;
+    const adapter = this.registry.get(harness);
+    return typeof adapter.buildProtocolCommand === "function";
+  }
+
+  get socketPath(): string {
+    return getHq2Paths(this.hq2Home).socketPath;
+  }
+
+  async start(options?: { listenSocket?: boolean }): Promise<void> {
+    if (this.started) return;
+    const paths = getHq2Paths(this.hq2Home);
+    if (options?.listenSocket !== false && existsSync(paths.pidPath)) {
+      try {
+        const existingPid = Number.parseInt(readFileSync(paths.pidPath, "utf8").trim(), 10);
+        if (Number.isFinite(existingPid) && existingPid > 0 && existingPid !== process.pid) {
+          let alive = false;
+          try {
+            process.kill(existingPid, 0);
+            alive = true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EPERM") {
+              throw new Error(
+                `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${existingPid}).`,
+              );
+            }
+          }
+          if (alive) {
+            try {
+              process.kill(existingPid, "SIGTERM");
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Refusing to start sandboxed hq2d")) {
+          throw err;
+        }
+      }
+    }
+    this.started = true;
+    mkdirSync(paths.home, { recursive: true });
+    if (options?.listenSocket !== false) {
+      writeFileSync(paths.pidPath, `${process.pid}\n`, "utf8");
+      this.ownsPidFile = true;
+    }
+    this.log("info", `hq2d started (pid=${process.pid}, host=${this.hostAlias})`);
+
+    if (this.installGlobalHooks) {
+      ensureGlobalHarnessHooks(this.hq2Bin);
+      try {
+        ensureHq2AgentSkills({ hq2Home: this.hq2Home });
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to install hq2 agent skill: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (this.enablePlugins) {
+      await this.pluginHost.startAll();
+    }
+
+    await this.refreshProbes();
+    if (this.enableBoardPolling) {
+      void this.refreshBoardAuthStatus({ includeTeams: false }).catch(() => {});
+    }
+
+    // Backfill detected models & transcript last-message timestamps before boot reconcile
+    this.backfillAllSessionMetadata();
+
+    // Reconcile persisted sessions (boot/crash recovery via --resume!)
+    await this.reconcileTmuxAndRecover({ isBoot: true });
+
+    // Start remote SSH host proxies
+    for (const host of this.state.hosts) {
+      this.ensureRemoteProxy(host);
+    }
+
+    if (options?.listenSocket !== false) {
+      await this.startUnixSocketServer();
+    }
+
+    // Start tmux watchdog
+    this.watchdogTimer = setInterval(() => {
+      void this.reconcileTmuxAndRecover({ isBoot: false });
+    }, this.watchdogIntervalMs);
+    this.watchdogTimer.unref?.();
+
+    // Start Board poller
+    if (this.enableBoardPolling) {
+      this.boardRouter.startPolling(
+        () => ({ sessions: this.state.sessions, teams: this.state.teams }),
+        (res) => {
+          let stateDirty = false;
+          if (res.cursor && res.cursor !== this.state.boardCursor) {
+            this.state.boardCursor = res.cursor;
+            stateDirty = true;
+          }
+          const seenIds = this.boardRouter.getSeenMessageIds(500);
+          if (seenIds.length > 0) {
+            this.state.boardSeenMessageIds = seenIds;
+            stateDirty = true;
+          }
+          if (stateDirty) {
+            this.saveState();
+          }
+          for (const msg of res.messages) {
+            this.broadcast({
+              type: "board.activity",
+              channel: msg.channel,
+              threadId: msg.threadId ?? msg.parentId ?? msg.id,
+            });
+          }
+          for (const w of res.wakeups) {
+            void this.sendWakeupToSession(w.sessionId, w.event);
+          }
+        },
+      );
+    }
+  }
+
+  /**
+   * Attaches a framing-safe stdio RPC peer (used by `hq2 daemon --stdio` over SSH).
+   */
+  attachStdioPeer(readable: NodeJS.ReadableStream, writable: NodeJS.WritableStream): NdjsonRpcPeer {
+    const peer = new NdjsonRpcPeer(readable as import("node:stream").Readable, writable as import("node:stream").Writable, {
+      role: "server",
+      onRequest: (method, params) => this.handleRpcRequest(method, params),
+    });
+    this.clientPeers.add(peer);
+    peer.onClose(() => {
+      this.clientPeers.delete(peer);
+    });
+    peer.sendHandshake({
+      version: HQ2_VERSION,
+      protocolVersion: 1,
+      pid: process.pid,
+      platform: process.platform,
+      hostAlias: this.hostAlias,
+    });
+    return peer;
+  }
+
+  async shutdown(options?: { stopSessions?: boolean }): Promise<void> {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    for (const t of this.flushTimers.values()) clearTimeout(t);
+    this.flushTimers.clear();
+    this.boardRouter.stopPolling();
+
+    if (options?.stopSessions) {
+      await this.protocolManager.shutdownAll();
+      for (const session of this.state.sessions) {
+        session.desiredState = "stopped";
+        session.status = "stopped";
+        await this.tmux.killSession(session.tmuxSession);
+      }
+      this.saveState();
+    } else {
+      // Graceful daemon reload: stop protocol child runners without marking sessions crashed
+      await Promise.all(
+        this.state.sessions.map((s) =>
+          this.protocolManager.stopSession(s.id, { forAttach: true }),
+        ),
+      );
+    }
+
+    for (const proxy of this.remoteProxies.values()) {
+      proxy.dispose();
+    }
+    this.remoteProxies.clear();
+
+    await this.pluginHost.shutdown();
+
+    for (const peer of [...this.clientPeers]) {
+      peer.dispose(new Error("hq2d shutting down"));
+    }
+    this.clientPeers.clear();
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+    }
+
+    const paths = getHq2Paths(this.hq2Home);
+    if (existsSync(paths.socketPath)) {
+      try {
+        unlinkSync(paths.socketPath);
+      } catch {
+        // ignore
+      }
+    }
+    if (existsSync(paths.pidPath)) {
+      try {
+        unlinkSync(paths.pidPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // --- Public RPC / Control Operations ---
+
+  getSnapshot(): DaemonSnapshot {
+    const target = this.boardRouter.getResolvedTarget();
+    return {
+      daemonPid: process.pid,
+      hostAlias: this.hostAlias,
+      sessions: this.getMergedSessions(),
+      teams: this.getMergedTeams(),
+      hosts: this.getHostRuntimeStates(),
+      harnesses: this.cachedProbes,
+      defaultHarness: this.config.defaultHarness,
+      assistant: this.getAssistantSnapshot(),
+      boardConfigured: target.configured && this.cachedBoardAuth?.state !== "error" && this.cachedBoardAuth?.state !== "unauthenticated" && this.cachedBoardAuth?.state !== "missing_cli",
+      boardStatus: target.configured
+        ? this.cachedBoardAuth?.boardName
+          ? `${this.cachedBoardAuth.scope ? `${this.cachedBoardAuth.scope}/` : ""}${this.cachedBoardAuth.boardName}`
+          : target.label
+        : undefined,
+      boardAuth: this.cachedBoardAuth,
+      pluginViews: this.pluginHost.getPluginViews(),
+      plugins: this.pluginHost.listStatuses(),
+    };
+  }
+
+  getAssistantSession(): AgentSession | undefined {
+    return this.state.sessions.find((s) => s.kind === "assistant");
+  }
+
+  getResolvedAssistantSourceRepo(): string | undefined {
+    return detectHq2SourceRepoPath(this.config.assistant?.sourceRepoPath);
+  }
+
+  getResolvedBugReportRepo(): string {
+    return resolveBugReportRepo(
+      this.config.assistant?.bugReportRepo,
+      this.getResolvedAssistantSourceRepo(),
+    );
+  }
+
+  getAssistantSnapshot(): AssistantStateSnapshot {
+    const cfg = this.config.assistant ?? {};
+    return {
+      config: {
+        enabled: cfg.enabled ?? Boolean(cfg.harness),
+        harness: cfg.harness,
+        model: cfg.model,
+        effort: cfg.effort,
+        codeEditPolicy: cfg.codeEditPolicy ?? "ask",
+        sourceRepoPath: cfg.sourceRepoPath,
+        bugReportRepo: cfg.bugReportRepo,
+      },
+      session: this.getAssistantSession(),
+      sourceRepoPath: this.getResolvedAssistantSourceRepo(),
+      bugReportRepo: this.getResolvedBugReportRepo(),
+      codeEditGrant: this.assistantCodeEditGrant,
+      pendingCodeEditRequest: this.pendingAssistantCodeEditRequest,
+      pendingBugReportRequest: this.pendingAssistantBugReport,
+    };
+  }
+
+  async updateConfig(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot> {
+    const paths = getHq2Paths(this.hq2Home);
+    const existingGlobal = readJsonFile<Hq2Config>(paths.configPath) ?? {};
+    const prevAssistant = this.config.assistant ?? {};
+    const nextConfig: Hq2Config = { ...existingGlobal };
+
+    if (params.defaultHarness !== undefined) {
+      nextConfig.defaultHarness = params.defaultHarness ?? undefined;
+    }
+
+    let shouldResetAssistantSession = false;
+    if (params.assistant !== undefined) {
+      if (params.assistant === null) {
+        delete nextConfig.assistant;
+        shouldResetAssistantSession = true;
+      } else {
+        const merged = {
+          ...(existingGlobal.assistant ?? {}),
+          ...params.assistant,
+        };
+        if (merged.harness === ("" as HarnessId)) delete merged.harness;
+        if (merged.model === "") delete merged.model;
+        if (merged.sourceRepoPath === "") delete merged.sourceRepoPath;
+        if (merged.bugReportRepo === "") delete merged.bugReportRepo;
+        if (merged.enabled === undefined && merged.harness) {
+          merged.enabled = true;
+        }
+        nextConfig.assistant = merged;
+
+        if (
+          merged.harness !== prevAssistant.harness ||
+          merged.enabled === false ||
+          merged.model !== prevAssistant.model ||
+          merged.effort !== prevAssistant.effort
+        ) {
+          shouldResetAssistantSession = true;
+        }
+        if (merged.codeEditPolicy === "read-only") {
+          this.revokeAssistantCodeEdit();
+        }
+      }
+    }
+
+    saveGlobalHq2Config(nextConfig, this.hq2Home);
+    this.config = loadHq2Config({ hq2Home: this.hq2Home });
+
+    if (shouldResetAssistantSession) {
+      await this.resetAssistantSession({ preserveTranscriptHint: true });
+    }
+
+    ensureAssistantGuides({
+      hq2Home: this.hq2Home,
+      sourceRepoPath: this.getResolvedAssistantSourceRepo(),
+      bugReportRepo: this.getResolvedBugReportRepo(),
+      boardFlags: this.boardRouter.getResolvedTarget().flagsString,
+    });
+
+    this.broadcastSnapshot();
+    return this.getSnapshot();
+  }
+
+  async ensureAssistantSession(): Promise<AgentSession> {
+    const cfg = this.config.assistant ?? {};
+    if (cfg.enabled === false || !cfg.harness) {
+      throw new Error(
+        "No assistant harness is configured. Open [S] Settings (or pick a harness in the Assistant tab) to choose an installed harness.",
+      );
+    }
+
+    const existing = this.getAssistantSession();
+    if (existing && existing.harness === cfg.harness && existing.desiredState === "running") {
+      return existing;
+    }
+    if (existing) {
+      await this.resetAssistantSession({ preserveTranscriptHint: true });
+    }
+
+    const paths = getHq2Paths(this.hq2Home);
+    mkdirSync(paths.home, { recursive: true });
+    const session = await this.createSession({
+      name: "hq2-assistant",
+      kind: "assistant",
+      harness: cfg.harness,
+      host: "local",
+      cwd: paths.home,
+      settings: {
+        permissions: "auto",
+        model: cfg.model,
+        effort: cfg.effort,
+        env: { HQ2_SESSION_KIND: "assistant" },
+      },
+    });
+    session.title = "hq2 Assistant";
+    this.saveState();
+    this.broadcastSnapshot();
+    return session;
+  }
+
+  async sendAssistantMessage(text: string): Promise<AgentSession> {
+    const clean = text.trim();
+    if (!clean) throw new Error("Message cannot be empty.");
+    const session = await this.ensureAssistantSession();
+    await this.sendInputToSession(session.id, clean, { literal: true, enter: true });
+    this.broadcastSnapshot();
+    return session;
+  }
+
+  async resetAssistantSession(options?: {
+    preserveTranscriptHint?: boolean;
+  }): Promise<AssistantStateSnapshot> {
+    const existing = this.getAssistantSession();
+    if (existing) {
+      if (options?.preserveTranscriptHint) {
+        const streamFile = join(this.hq2Home, "streams", `${existing.id}.items.jsonl`);
+        if (existsSync(streamFile)) {
+          this.previousAssistantTranscriptPath = streamFile;
+        }
+      } else {
+        this.previousAssistantTranscriptPath = undefined;
+      }
+      await this.protocolManager.stopSession(existing.id).catch(() => {});
+      await this.tmux.killSession(existing.tmuxSession).catch(() => {});
+      this.state.sessions = this.state.sessions.filter((s) => s.id !== existing.id);
+      this.saveState();
+    }
+    if (this.assistantCodeEditGrant?.scope === "once") {
+      this.assistantCodeEditGrant = null;
+    }
+    this.denyPendingAssistantCodeEdit();
+    this.cancelPendingAssistantBugReport();
+    this.broadcastSnapshot();
+    return this.getAssistantSnapshot();
+  }
+
+  private getBugReportSensitiveValues(): Array<{ value: string; replacement: string }> {
+    const out: Array<{ value: string; replacement: string }> = [];
+    const seen = new Set<string>();
+    const add = (value: string | undefined, replacement: string) => {
+      const clean = value?.trim();
+      if (!clean || clean.length < 3 || seen.has(clean)) return;
+      seen.add(clean);
+      out.push({ value: clean, replacement });
+    };
+    add(this.config.board?.scope, "<redacted-board-scope>");
+    add(this.config.board?.name, "<redacted-board-name>");
+    add(this.config.board?.url, "<redacted-board-url>");
+    for (const h of this.state.hosts) {
+      add(h.target, "<redacted-ssh-host>");
+    }
+    const sourceRepo = this.getResolvedAssistantSourceRepo();
+    for (const t of this.state.teams) {
+      if (t.repoRoot && t.repoRoot !== sourceRepo) {
+        add(t.repoRoot, "<redacted-repo-path>");
+        const base = basename(t.repoRoot);
+        if (base !== "hq" && base !== "hq2") add(base, "<redacted-repo>");
+      }
+    }
+    for (const s of this.getMergedSessions()) {
+      if (s.repoRoot && s.repoRoot !== sourceRepo) {
+        add(s.repoRoot, "<redacted-repo-path>");
+      }
+    }
+    return out;
+  }
+
+  draftAssistantBugReport(params: {
+    title: string;
+    summary: string;
+    stepsToReproduce?: string;
+    expectedBehavior?: string;
+    actualBehavior?: string;
+    codePointer?: string;
+    logExcerpt?: string;
+    includeRecentErrors?: boolean;
+    labels?: string[];
+    repo?: string;
+  }): BugReportDraftResult {
+    return buildAndSaveBugReportDraft({
+      ...params,
+      hq2Home: this.hq2Home,
+      harnesses: this.cachedProbes,
+      repo: params.repo ?? this.getResolvedBugReportRepo(),
+      sourceRepoPath: this.getResolvedAssistantSourceRepo(),
+      sensitiveValues: this.getBugReportSensitiveValues(),
+    });
+  }
+
+  async requestAssistantBugReportSubmit(params: {
+    title: string;
+    summary?: string;
+    stepsToReproduce?: string;
+    expectedBehavior?: string;
+    actualBehavior?: string;
+    codePointer?: string;
+    logExcerpt?: string;
+    includeRecentErrors?: boolean;
+    labels?: string[];
+    repo?: string;
+    filePath?: string;
+    timeoutMs?: number;
+  }): Promise<{
+    submitted: boolean;
+    method?: "gh" | "browser" | "url-only";
+    url?: string;
+    filePath: string;
+    message: string;
+  }> {
+    let draft: BugReportDraftResult;
+    if (params.filePath && existsSync(params.filePath)) {
+      const raw = readFileSync(params.filePath, "utf8");
+      const sensitiveValues = this.getBugReportSensitiveValues();
+      const parsed = parseDraftFileContent(raw, params.title);
+      const repo = resolveBugReportRepo(
+        params.repo ?? this.config.assistant?.bugReportRepo,
+        this.getResolvedAssistantSourceRepo(),
+      );
+      draft = {
+        repo,
+        title: redactBugReportText(parsed.title, { sensitiveValues }),
+        body: redactBugReportText(parsed.body, { sensitiveValues }),
+        labels: params.labels && params.labels.length > 0 ? params.labels : ["bug"],
+        filePath: params.filePath,
+      };
+    } else {
+      draft = this.draftAssistantBugReport({
+        title: params.title,
+        summary: params.summary ?? params.title,
+        stepsToReproduce: params.stepsToReproduce,
+        expectedBehavior: params.expectedBehavior,
+        actualBehavior: params.actualBehavior,
+        codePointer: params.codePointer,
+        logExcerpt: params.logExcerpt,
+        includeRecentErrors: params.includeRecentErrors,
+        labels: params.labels,
+        repo: params.repo,
+      });
+    }
+
+    const req: AssistantBugReportRequest = {
+      id: randomUUID(),
+      repo: draft.repo,
+      title: draft.title,
+      body: draft.body,
+      filePath: draft.filePath,
+      labels: draft.labels,
+      requestedAt: new Date().toISOString(),
+    };
+    this.pendingAssistantBugReport = req;
+    const assistant = this.getAssistantSession();
+    if (assistant) {
+      assistant.status = "waiting_for_input";
+      assistant.statusDetail = `Review bug report: ${req.title.slice(0, 72)}`;
+      assistant.lastActivityAt = req.requestedAt;
+      this.saveState();
+    }
+    this.broadcastSnapshot();
+    appendLog(
+      getDaemonLogPath(this.hq2Home),
+      "info",
+      "assistant",
+      `Bug report queued for user review (${req.repo}): ${req.title}`,
+    );
+
+    const timeoutMs = params.timeoutMs ?? 10 * 60_000;
+    return await new Promise((resolveReq) => {
+      const timer = setTimeout(() => {
+        if (this.pendingAssistantBugReport?.id === req.id) {
+          this.pendingAssistantBugReport = null;
+          this.assistantBugReportWaiters.delete(req.id);
+          if (assistant && assistant.status === "waiting_for_input") {
+            assistant.status = this.protocolManager.isBusy(assistant.id) ? "working" : "completed";
+            assistant.statusDetail = undefined;
+          }
+          this.broadcastSnapshot();
+          resolveReq({
+            submitted: false,
+            filePath: req.filePath,
+            message: `Timed out waiting for bug-report review in the hq2 TUI. Redacted draft remains saved at ${req.filePath}.`,
+          });
+        }
+      }, timeoutMs);
+
+      this.assistantBugReportWaiters.set(req.id, (decision) => {
+        clearTimeout(timer);
+        resolveReq({
+          ...decision,
+          filePath: req.filePath,
+        });
+      });
+    });
+  }
+
+  respondAssistantBugReport(params: {
+    decision: "submit" | "cancel";
+  }): { snapshot: AssistantStateSnapshot; result?: SubmitBugReportResult } {
+    const pending = this.pendingAssistantBugReport;
+    const assistant = this.getAssistantSession();
+    if (!pending) {
+      return { snapshot: this.getAssistantSnapshot() };
+    }
+
+    this.pendingAssistantBugReport = null;
+    const waiter = this.assistantBugReportWaiters.get(pending.id);
+    this.assistantBugReportWaiters.delete(pending.id);
+
+    if (assistant && assistant.status === "waiting_for_input") {
+      assistant.status = this.protocolManager.isBusy(assistant.id) ? "working" : "completed";
+      assistant.statusDetail = undefined;
+      this.saveState();
+    }
+
+    if (params.decision === "cancel") {
+      this.broadcastSnapshot();
+      waiter?.({
+        submitted: false,
+        message: `Bug report canceled by user. Draft saved locally at ${pending.filePath}.`,
+      });
+      return { snapshot: this.getAssistantSnapshot() };
+    }
+
+    // Re-read draft file in case user edited it in $EDITOR, and re-redact for safety!
+    let finalTitle = pending.title;
+    let finalBody = pending.body;
+    if (existsSync(pending.filePath)) {
+      const parsed = parseDraftFileContent(readFileSync(pending.filePath, "utf8"), pending.title);
+      const sensitiveValues = this.getBugReportSensitiveValues();
+      finalTitle = redactBugReportText(parsed.title, { sensitiveValues });
+      finalBody = redactBugReportText(parsed.body, { sensitiveValues });
+    }
+
+    const submitRes = submitBugReportToGitHub({
+      repo: pending.repo,
+      title: finalTitle,
+      body: finalBody,
+      labels: pending.labels,
+      filePath: pending.filePath,
+      execGh: this.execGh,
+      openBrowser: this.openBrowser,
+    });
+    appendLog(
+      getDaemonLogPath(this.hq2Home),
+      "info",
+      "assistant",
+      `Bug report submitted (${submitRes.method}) → ${submitRes.url}`,
+    );
+    this.broadcastSnapshot();
+    waiter?.({
+      submitted: true,
+      method: submitRes.method,
+      url: submitRes.url,
+      message: submitRes.message,
+    });
+    return { snapshot: this.getAssistantSnapshot(), result: submitRes };
+  }
+
+  private cancelPendingAssistantBugReport(): void {
+    const pending = this.pendingAssistantBugReport;
+    if (!pending) return;
+    this.pendingAssistantBugReport = null;
+    const waiter = this.assistantBugReportWaiters.get(pending.id);
+    this.assistantBugReportWaiters.delete(pending.id);
+    waiter?.({ submitted: false, message: "Bug report canceled (assistant reset)." });
+  }
+
+  async requestAssistantCodeEdit(
+    reason: string,
+    timeoutMs = 10 * 60_000,
+  ): Promise<{ approved: boolean; scope?: "once" | "session"; message: string }> {
+    const sourceRepoPath = this.getResolvedAssistantSourceRepo();
+    if (!sourceRepoPath) {
+      return {
+        approved: false,
+        message: "No editable hq2 source repository path is configured (set it in [S] Settings).",
+      };
+    }
+    const policy = this.config.assistant?.codeEditPolicy ?? "ask";
+    if (policy === "read-only") {
+      return {
+        approved: false,
+        message: `Denied: assistant code-edit policy is set to "read-only" in [S] Settings.`,
+      };
+    }
+    if (this.assistantCodeEditGrant) {
+      return {
+        approved: true,
+        scope: this.assistantCodeEditGrant.scope,
+        message: `Already authorized (${this.assistantCodeEditGrant.scope}) for ${sourceRepoPath}.`,
+      };
+    }
+
+    const req: AssistantCodeEditRequest = {
+      id: randomUUID(),
+      reason: reason.trim() || "Modify hq2 source code",
+      requestedAt: new Date().toISOString(),
+      sourceRepoPath,
+    };
+    this.pendingAssistantCodeEditRequest = req;
+    const assistant = this.getAssistantSession();
+    if (assistant) {
+      assistant.status = "waiting_for_input";
+      assistant.statusDetail = `Authorize hq2 code edit: ${req.reason.slice(0, 80)}`;
+      assistant.lastActivityAt = req.requestedAt;
+      this.saveState();
+    }
+    this.broadcastSnapshot();
+    appendLog(getDaemonLogPath(this.hq2Home), "info", "assistant", `Code-edit authorization requested: ${req.reason}`);
+
+    return await new Promise((resolveReq) => {
+      const timer = setTimeout(() => {
+        if (this.pendingAssistantCodeEditRequest?.id === req.id) {
+          this.pendingAssistantCodeEditRequest = null;
+          this.assistantCodeEditWaiters.delete(req.id);
+          if (assistant && assistant.status === "waiting_for_input") {
+            assistant.status = "working";
+            assistant.statusDetail = undefined;
+          }
+          this.broadcastSnapshot();
+          resolveReq({
+            approved: false,
+            message: "Timed out waiting for human code-edit authorization in the hq2 TUI.",
+          });
+        }
+      }, timeoutMs);
+
+      this.assistantCodeEditWaiters.set(req.id, (decision) => {
+        clearTimeout(timer);
+        if (decision.approved) {
+          resolveReq({
+            approved: true,
+            scope: decision.scope,
+            message: `APPROVED (${decision.scope}) — you may now edit ${sourceRepoPath}. Remember to run typecheck/build/tests and reload via \`hq2 assistant reload-daemon\`.`,
+          });
+        } else {
+          resolveReq({
+            approved: false,
+            message: "DENIED by user — do not modify hq2 source code.",
+          });
+        }
+      });
+    });
+  }
+
+  respondAssistantCodeEdit(params: {
+    decision: "once" | "session" | "deny";
+    reason?: string;
+  }): AssistantStateSnapshot {
+    const pending = this.pendingAssistantCodeEditRequest;
+    const assistant = this.getAssistantSession();
+
+    if (params.decision === "deny") {
+      this.assistantCodeEditGrant = null;
+      this.pendingAssistantCodeEditRequest = null;
+      if (pending) {
+        const waiter = this.assistantCodeEditWaiters.get(pending.id);
+        this.assistantCodeEditWaiters.delete(pending.id);
+        waiter?.({ approved: false });
+      }
+      if (assistant && assistant.status === "waiting_for_input") {
+        assistant.status = this.protocolManager.isBusy(assistant.id) ? "working" : "completed";
+        assistant.statusDetail = undefined;
+      }
+      appendLog(getDaemonLogPath(this.hq2Home), "info", "assistant", "Code-edit authorization denied.");
+    } else {
+      const policy = this.config.assistant?.codeEditPolicy ?? "ask";
+      if (policy === "read-only") {
+        throw new Error('Cannot grant code-edit authorization while codeEditPolicy is "read-only".');
+      }
+      this.assistantCodeEditGrant = {
+        scope: params.decision,
+        grantedAt: new Date().toISOString(),
+        reason: params.reason ?? pending?.reason,
+      };
+      this.pendingAssistantCodeEditRequest = null;
+      if (pending) {
+        const waiter = this.assistantCodeEditWaiters.get(pending.id);
+        this.assistantCodeEditWaiters.delete(pending.id);
+        waiter?.({ approved: true, scope: params.decision });
+      }
+      if (assistant && assistant.status === "waiting_for_input") {
+        assistant.status = this.protocolManager.isBusy(assistant.id) ? "working" : "completed";
+        assistant.statusDetail = undefined;
+      }
+      appendLog(
+        getDaemonLogPath(this.hq2Home),
+        "info",
+        "assistant",
+        `Code-edit authorization granted (${params.decision}).`,
+      );
+    }
+
+    this.saveState();
+    this.broadcastSnapshot();
+    return this.getAssistantSnapshot();
+  }
+
+  revokeAssistantCodeEdit(): AssistantStateSnapshot {
+    this.assistantCodeEditGrant = null;
+    this.denyPendingAssistantCodeEdit();
+    this.broadcastSnapshot();
+    return this.getAssistantSnapshot();
+  }
+
+  private denyPendingAssistantCodeEdit(): void {
+    const pending = this.pendingAssistantCodeEditRequest;
+    if (!pending) return;
+    this.pendingAssistantCodeEditRequest = null;
+    const waiter = this.assistantCodeEditWaiters.get(pending.id);
+    this.assistantCodeEditWaiters.delete(pending.id);
+    waiter?.({ approved: false });
+    const assistant = this.getAssistantSession();
+    if (assistant && assistant.status === "waiting_for_input") {
+      assistant.status = this.protocolManager.isBusy(assistant.id) ? "working" : "completed";
+      assistant.statusDetail = undefined;
+    }
+  }
+
+  async reloadDaemonFromAssistant(): Promise<{ ok: boolean; message: string }> {
+    if (!this.assistantCodeEditGrant) {
+      throw new Error(
+        "Reloading hq2d requires an active code-edit authorization grant. Request approval with `hq2 assistant request-code-edit` first.",
+      );
+    }
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+    appendLog(
+      getDaemonLogPath(this.hq2Home),
+      "info",
+      "assistant",
+      "Scheduling safe hq2d service reload requested by authorized assistant.",
+    );
+    if (process.platform === "darwin") {
+      setTimeout(() => {
+        try {
+          const child = spawn("launchctl", ["kickstart", "-k", `gui/${uid}/dev.expect2.hq2d`], {
+            detached: true,
+            stdio: "ignore",
+          });
+          child.unref();
+        } catch {
+          // ignore
+        }
+      }, 350);
+      return {
+        ok: true,
+        message: `Scheduled LaunchAgent reload (launchctl kickstart -k gui/${uid}/dev.expect2.hq2d). Running sessions stay alive.`,
+      };
+    }
+    if (process.platform === "linux") {
+      setTimeout(() => {
+        try {
+          const child = spawn("systemctl", ["--user", "restart", "hq2d"], {
+            detached: true,
+            stdio: "ignore",
+          });
+          child.unref();
+        } catch {
+          // ignore
+        }
+      }, 350);
+      return {
+        ok: true,
+        message: "Scheduled systemd user service reload (systemctl --user restart hq2d).",
+      };
+    }
+    return {
+      ok: false,
+      message: `Automatic OS service reload is unsupported on platform ${process.platform}.`,
+    };
+  }
+
+  getDiagnostics(): Record<string, unknown> {
+    const paths = getHq2Paths(this.hq2Home);
+    const daemonLogTail = readRecentLogLines(paths.logPath, 40);
+    const tuiLogTail = readRecentLogLines(getTuiLogPath(this.hq2Home), 25);
+    const recentDaemonErrors = daemonLogTail.filter((l) => /\[(ERROR|WARN)\]/i.test(l)).slice(-15);
+    const recentTuiErrors = tuiLogTail.filter((l) => /\[(ERROR|WARN)\]/i.test(l)).slice(-10);
+
+    return {
+      daemonPid: process.pid,
+      hostAlias: this.hostAlias,
+      hq2Home: paths.home,
+      socketPath: paths.socketPath,
+      sourceRepoPath: this.getResolvedAssistantSourceRepo() ?? null,
+      logs: {
+        daemonLogPath: paths.logPath,
+        tuiLogPath: getTuiLogPath(this.hq2Home),
+        statePath: paths.statePath,
+        configPath: paths.configPath,
+        streamsDir: join(paths.home, "streams"),
+      },
+      board: {
+        configured: this.boardRouter.getResolvedTarget().configured,
+        target: this.boardRouter.getResolvedTarget().label,
+        auth: this.cachedBoardAuth ?? null,
+      },
+      harnesses: this.cachedProbes.map((h) => ({
+        id: h.id,
+        available: h.available,
+        binary: h.binary,
+        version: h.version ?? null,
+      })),
+      assistant: this.getAssistantSnapshot(),
+      teamsCount: this.state.teams.length,
+      sessionsSummary: this.getMergedSessions().map((s) => ({
+        id: s.id,
+        name: s.name,
+        role: s.role ?? null,
+        teamId: s.teamId ?? null,
+        harness: s.harness,
+        model: s.model ?? null,
+        runtimeMode: s.runtimeMode ?? "interactive",
+        status: s.status,
+        statusDetail: s.statusDetail ?? null,
+        boardProfile: s.boardProfile ?? null,
+        lastActivityAt: s.lastActivityAt,
+      })),
+      recentDaemonErrors,
+      recentTuiErrors,
+    };
+  }
+
+  async createSession(params: CreateSessionParams): Promise<AgentSession> {
+    const targetHost = params.host?.trim() || "local";
+    if (targetHost !== "local" && targetHost !== this.hostAlias) {
+      const proxy = this.requireRemoteProxy(targetHost);
+      const remoteSession = await proxy.call<AgentSession>("session.create", {
+        ...params,
+        host: targetHost,
+      });
+      await this.refreshRemoteSnapshot(targetHost);
+      return remoteSession;
+    }
+
+    const activeNames = this.state.sessions
+      .filter((s) => s.desiredState === "running")
+      .map((s) => s.name);
+    const chosenName = params.name?.trim()
+      ? sanitizeAgentName(params.name)
+      : allocateCallsign(activeNames, this.config.callsigns);
+
+    let effectiveCwd = resolve(params.cwd);
+    let repoRoot = params.repoRoot ? resolve(params.repoRoot) : undefined;
+    let repoOriginUrl = params.repoOriginUrl;
+    let branch: string | undefined;
+
+    // Cross-host auto-clone when cwd doesn't exist locally but repoOriginUrl is provided
+    if (!existsSync(effectiveCwd) && repoOriginUrl) {
+      repoRoot = await ensureRemoteRepoClone({
+        originUrl: repoOriginUrl,
+        hq2Home: this.hq2Home,
+      });
+      effectiveCwd = repoRoot;
+    }
+
+    if (!repoRoot && existsSync(effectiveCwd)) {
+      const repoInfo = await inspectGitRepo(effectiveCwd);
+      if (repoInfo) {
+        repoRoot = repoInfo.repoRoot;
+        repoOriginUrl = repoOriginUrl ?? repoInfo.originUrl;
+        branch = repoInfo.currentBranch;
+      }
+    }
+
+    const team = params.teamId ? this.state.teams.find((t) => t.id === params.teamId) : undefined;
+    const scope = team ? team.name : "solo";
+
+    const isAssistant = params.kind === "assistant";
+    const id = randomUUID();
+    const tmuxSession = buildTmuxSessionName(isAssistant ? "assistant" : scope, chosenName, id);
+    const boardProfile = isAssistant
+      ? undefined
+      : params.boardProfile ??
+        (team
+          ? `${sanitizeSlug(team.name)}-${sanitizeSlug(chosenName)}`
+          : this.allocateStandaloneBoardProfile(chosenName, undefined, id));
+
+    const useProtocol = this.supportsProtocol(params.harness);
+    const session: AgentSession = {
+      id,
+      name: chosenName,
+      ...(isAssistant ? { kind: "assistant" as const } : {}),
+      ...(params.role?.trim() ? { role: params.role.trim().toLowerCase() } : {}),
+      teamId: isAssistant ? undefined : params.teamId,
+      boardProfile,
+      host: this.hostAlias,
+      harness: params.harness,
+      settings: params.settings ?? {},
+      repoRoot,
+      repoOriginUrl,
+      cwd: effectiveCwd,
+      branch,
+      tmuxSession,
+      runtimeMode: useProtocol ? "protocol" : "interactive",
+      harnessSessionPersisted: false,
+      desiredState: "running",
+      status: params.prompt ? "working" : "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      initialPrompt: params.prompt,
+      persistentRules: params.persistentRules,
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+    this.refreshSessionMetadataFromDisk(session);
+
+    if (useProtocol) {
+      this.state.sessions.push(session);
+      if (params.prompt?.trim()) {
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        this.broadcastSnapshot();
+        void this.protocolManager.sendMessage(session, params.prompt.trim());
+      } else {
+        this.protocolManager.seedInfo(
+          session.id,
+          `Ready (${params.harness} · protocol mode) — press [Space] to send a message or [Enter] to open the native TUI.`,
+        );
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        this.broadcastSnapshot();
+      }
+      return session;
+    }
+
+    const built = await this.buildHarnessLaunch(session, "start", {
+      prompt: params.prompt,
+    });
+    if (built.preassignedSessionId) {
+      session.harnessSessionId = built.preassignedSessionId;
+    }
+
+    await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+    await this.spawnInTmux(session, built);
+
+    this.state.sessions.push(session);
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    this.broadcastSnapshot();
+    return session;
+  }
+
+  private async buildUntemplatedTeamContext(params: {
+    team: Team;
+    agentName: string;
+    role?: string;
+    profile: string;
+    host: string;
+    requireJoinPrompt?: boolean;
+  }): Promise<{ persistentRules: string; initialPrompt?: string }> {
+    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
+    const flagPart = boardFlags ? ` (${boardFlags})` : "";
+    const rolePart = params.role?.trim() ? `, role \`${params.role.trim().toLowerCase()}\`` : "";
+    const ruleLines = [
+      `You are \`${params.agentName}\` on team \`${params.team.name}\` (channel \`#${params.team.boardChannel}\`, profile \`${params.profile}\`, Board mention \`@hq2/${params.profile}\`${rolePart}, host \`${params.host}\`).`,
+      `Coordinate updates on Vercel Board in \`#${params.team.boardChannel}\` with \`--as ${params.profile}\`${flagPart} (always mention hq2 agents on Board as \`@hq2/<profile>\`, never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`). Run \`hq2 peers\` anytime to see active teammates, roles, and standalone agents, and use \`hq2 send\` for direct pings.`,
+    ];
+    if (params.team.task?.trim()) {
+      ruleLines.push(`Team goal: ${params.team.task.trim()}`);
+    }
+
+    let initialPrompt: string | undefined;
+    if (params.team.task?.trim() || params.requireJoinPrompt) {
+      const joinLine = await this.renderSystemPrompt(
+        "join-team-fallback",
+        {
+          "team.name": params.team.name,
+          "team.channel": `#${params.team.boardChannel}`,
+          "agent.name": params.agentName,
+          "agent.profile": params.profile,
+        },
+        {
+          repoRoot: params.team.repoRoot,
+          fallback: `Coordinate with team \`${params.team.name}\` in \`#${params.team.boardChannel}\` using \`--as ${params.profile}\`.`,
+        },
+      );
+      initialPrompt = params.team.task?.trim()
+        ? `${joinLine}\n\n${params.team.task.trim()}`
+        : joinLine;
+    }
+
+    return {
+      persistentRules: ruleLines.join("\n"),
+      initialPrompt,
+    };
+  }
+
+  async createTeam(params: CreateTeamParams): Promise<{ team: Team; sessions: AgentSession[] }> {
+    const teamSlug = sanitizeSlug(params.name);
+    if (!teamSlug) throw new Error("Team name is required.");
+
+    const absCwd = resolve(params.cwd);
+    const repoInfo = existsSync(absCwd) ? await inspectGitRepo(absCwd) : null;
+    const workspaceRoot = repoInfo?.repoRoot ?? findWorkspaceRoot(absCwd) ?? undefined;
+    const rawTemplateName = params.templateName?.trim().toLowerCase();
+    const useTemplate = Boolean(rawTemplateName && rawTemplateName !== "none");
+    const copyFromRef = params.copyContextFromTeam?.trim();
+
+    let template: TeamTemplate | undefined;
+    if (useTemplate) {
+      const templates = this.listTemplates(workspaceRoot);
+      template = templates.find((t) => t.name === rawTemplateName);
+      if (!template) {
+        throw new Error(
+          `Unknown template "${params.templateName}". Available: ${templates.map((t) => t.name).join(", ")}`,
+        );
+      }
+      if (template.taskRequirement === "required" && !params.task?.trim()) {
+        throw new Error(`Template "${template.name}" requires a task prompt.`);
+      }
+    }
+
+    let resolvedContext = params.context?.trim() || undefined;
+    if (copyFromRef) {
+      const sourceTeam = this.getMergedTeams().find(
+        (t) => t.id === copyFromRef || t.name === copyFromRef,
+      );
+      if (!sourceTeam) {
+        throw new Error(`Source team "${copyFromRef}" not found.`);
+      }
+      if (!sourceTeam.context?.trim()) {
+        throw new Error(`Team "${sourceTeam.name}" has no shared context to copy.`);
+      }
+      resolvedContext = resolvedContext ?? sourceTeam.context.trim();
+    }
+
+    const team: Team = {
+      id: randomUUID(),
+      name: teamSlug,
+      ...(template ? { templateName: template.name } : {}),
+      task: params.task?.trim() || undefined,
+      context: resolvedContext,
+      boardChannel: `hq/${teamSlug}`,
+      cwd: absCwd,
+      repoRoot: repoInfo?.repoRoot,
+      repoOriginUrl: repoInfo?.originUrl,
+      baseRef: params.baseRef ?? repoInfo?.defaultBaseRef ?? "HEAD",
+      createdAt: new Date().toISOString(),
+    };
+
+    this.state.teams.push(team);
+    this.saveState();
+
+    // Assign callsigns for blank slot names deterministically across the roster first
+    const usedNames = new Set(
+      this.getMergedSessions()
+        .filter((s) => s.desiredState === "running")
+        .map((s) => s.name.toLowerCase()),
+    );
+
+    const plannedSlots = params.slots.map((slot) => {
+      let agentName: string;
+      if (slot.name?.trim()) {
+        agentName = sanitizeAgentName(slot.name);
+      } else {
+        agentName = allocateCallsign(usedNames, this.config.callsigns);
+      }
+      usedNames.add(agentName.toLowerCase());
+      const host = slot.host?.trim() || "local";
+      const branch = repoInfo?.currentBranch ?? team.baseRef ?? "HEAD";
+      const profile = `${team.name}-${sanitizeSlug(agentName)}`;
+      const role = slot.role?.trim().toLowerCase() || undefined;
+      return { slot, agentName, role, host, branch, profile };
+    });
+
+    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
+    const repoName = repoInfo?.repoName ?? basename(resolve(params.cwd));
+    const createdSessions: AgentSession[] = [];
+
+    for (const planned of plannedSlots) {
+      const mergedSettings: HarnessSettings = template
+        ? {
+            permissions: template.defaults.permissions,
+            subagents: template.defaults.subagents,
+            swarmsAndWorkflows: template.defaults.swarmsAndWorkflows,
+            ...(planned.slot.settings ?? {}),
+          }
+        : {
+            permissions: "auto",
+            ...(planned.slot.settings ?? {}),
+          };
+
+      const rendered = template
+        ? await this.renderTeamTemplateWithTransforms(
+            template,
+            {
+              team: {
+                name: team.name,
+                channel: `#${team.boardChannel}`,
+                baseRef: team.baseRef ?? "HEAD",
+              },
+              agent: {
+                name: planned.agentName,
+                role: planned.role,
+                profile: planned.profile,
+                branch: planned.branch,
+                host: planned.host,
+                cwd: params.cwd,
+                harness: planned.slot.harness,
+              },
+              repo: {
+                name: repoName,
+                root: repoInfo?.repoRoot ?? params.cwd,
+              },
+              board: { flags: boardFlags },
+              task: team.task,
+            },
+            { repoRoot: team.repoRoot },
+          )
+        : await this.buildUntemplatedTeamContext({
+            team,
+            agentName: planned.agentName,
+            role: planned.role,
+            profile: planned.profile,
+            host: planned.host,
+          });
+
+      if (planned.slot.importSession) {
+        const imported = await this.importExternalSession({
+          harness: planned.slot.harness,
+          host: planned.host,
+          sessionId: planned.slot.importSession.sessionId,
+          cwd: params.cwd,
+          name: planned.agentName,
+          fork: planned.slot.importSession.fork,
+          stopBackground: planned.slot.importSession.stopBackground,
+          intoTeamId: team.id,
+          roleName: planned.role ?? planned.agentName,
+          settings: mergedSettings,
+        });
+        createdSessions.push(imported);
+      } else {
+        const session = await this.createSession({
+          name: planned.agentName,
+          role: planned.role,
+          harness: planned.slot.harness,
+          host: planned.host,
+          cwd: params.cwd,
+          repoRoot: team.repoRoot,
+          repoOriginUrl: team.repoOriginUrl,
+          baseRef: team.baseRef,
+          prompt: rendered.initialPrompt,
+          persistentRules: rendered.persistentRules,
+          settings: mergedSettings,
+          teamId: team.id,
+          boardProfile: planned.profile,
+        });
+        createdSessions.push(session);
+      }
+    }
+
+    this.broadcast({ type: "team.updated", team });
+    this.broadcastSnapshot();
+    return { team, sessions: createdSessions };
+  }
+
+  async addTeamMember(params: TeamAddMemberParams): Promise<AgentSession> {
+    const team = this.state.teams.find((t) => t.id === params.teamId || t.name === params.teamId);
+    if (!team) throw new Error(`Team "${params.teamId}" not found.`);
+
+    const teamWorkspace =
+      team.repoRoot ?? (team.cwd ? findWorkspaceRoot(team.cwd) ?? undefined : undefined);
+    const templates = team.templateName ? this.listTemplates(teamWorkspace) : [];
+    const template = team.templateName
+      ? templates.find((t) => t.name === team.templateName)
+      : undefined;
+    const teamSessions = this.getMergedSessions().filter((s) => s.teamId === team.id);
+    const activeNames = this.getMergedSessions()
+      .filter((s) => s.desiredState === "running")
+      .map((s) => s.name);
+
+    const agentName = params.name?.trim()
+      ? sanitizeAgentName(params.name)
+      : allocateCallsign(activeNames, this.config.callsigns);
+    const role = params.role?.trim().toLowerCase() || undefined;
+    const host = params.host?.trim() || "local";
+    const profile = `${team.name}-${sanitizeSlug(agentName)}`;
+    const branch = team.baseRef ?? "HEAD";
+
+    const cwdBase = team.repoRoot ?? team.cwd ?? teamSessions[0]?.cwd ?? process.cwd();
+    const rendered = template
+      ? await this.renderTeamTemplateWithTransforms(
+          template,
+          {
+            team: {
+              name: team.name,
+              channel: `#${team.boardChannel}`,
+              baseRef: team.baseRef ?? "HEAD",
+            },
+            agent: {
+              name: agentName,
+              role,
+              profile,
+              branch,
+              host,
+              cwd: cwdBase,
+              harness: params.harness,
+            },
+            repo: {
+              name: basename(cwdBase),
+              root: team.repoRoot ?? cwdBase,
+            },
+            board: { flags: this.boardRouter.getResolvedTarget().flagsString },
+            task: team.task,
+          },
+          { midFlightJoiner: true, repoRoot: team.repoRoot },
+        )
+      : await this.buildUntemplatedTeamContext({
+          team,
+          agentName,
+          role,
+          profile,
+          host,
+        });
+
+    let session: AgentSession;
+    if (params.importSession) {
+      session = await this.importExternalSession({
+        harness: params.harness,
+        host,
+        sessionId: params.importSession.sessionId,
+        cwd: params.importSession.cwd ?? cwdBase,
+        name: agentName,
+        fork: params.importSession.fork,
+        stopBackground: params.importSession.stopBackground,
+        intoTeamId: team.id,
+        roleName: role,
+        settings: params.settings,
+      });
+    } else {
+      session = await this.createSession({
+        name: agentName,
+        role,
+        harness: params.harness,
+        host,
+        cwd: cwdBase,
+        repoRoot: team.repoRoot,
+        repoOriginUrl: team.repoOriginUrl,
+        baseRef: team.baseRef,
+        prompt: rendered.initialPrompt,
+        persistentRules: rendered.persistentRules,
+        settings: params.settings,
+        teamId: team.id,
+        boardProfile: profile,
+      });
+    }
+
+    // Best-effort 1-line join notice on Vercel Board (`--as hq2`)
+    const joinNoticeText = await this.renderSystemPrompt(
+      "board-notice-joined",
+      {
+        "agent.name": agentName,
+        "agent.profile": profile,
+        "agent.harness": params.harness,
+        "agent.host": host,
+        "agent.branch": session.branch ?? "in-place",
+        "team.name": team.name,
+      },
+      {
+        repoRoot: team.repoRoot,
+        fallback: `Joined team: @${profile} (${params.harness} on ${host}, branch \`${session.branch ?? "in-place"}\`)`,
+      },
+    );
+    if (joinNoticeText) {
+      void this.boardRouter
+        .postMessage({
+          channel: team.boardChannel,
+          asProfile: "hq2",
+          text: joinNoticeText,
+        })
+        .catch(() => {});
+    }
+
+    return session;
+  }
+
+  async discoverExternalSessions(options?: {
+    host?: string;
+    harness?: HarnessId;
+  }): Promise<ExternalSessionCandidate[]> {
+    const managedIds = new Set(
+      this.getMergedSessions()
+        .map((s) => s.harnessSessionId)
+        .filter((id): id is string => Boolean(id)),
+    );
+
+    const results: ExternalSessionCandidate[] = [];
+
+    if (!options?.host || options.host === "local" || options.host === this.hostAlias) {
+      const localFound = await discoverAllExternalSessions(this.registry, {
+        host: this.hostAlias,
+        harness: options?.harness,
+        managedSessionIds: managedIds,
+      });
+      results.push(...localFound);
+    }
+
+    for (const [alias, proxy] of this.remoteProxies.entries()) {
+      if (options?.host && options.host !== alias) continue;
+      if (proxy.state.status !== "connected") continue;
+      try {
+        const remoteFound = await proxy.call<ExternalSessionCandidate[]>("import.discover", {
+          harness: options?.harness,
+        });
+        results.push(...remoteFound.map((c) => ({ ...c, host: alias })));
+      } catch {
+        // ignore offline host
+      }
+    }
+
+    return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async importExternalSession(params: ImportSessionParams): Promise<AgentSession> {
+    const targetHost = params.host?.trim() || "local";
+    if (targetHost !== "local" && targetHost !== this.hostAlias) {
+      const proxy = this.requireRemoteProxy(targetHost);
+      const remoteSession = await proxy.call<AgentSession>("import.session", {
+        ...params,
+        host: targetHost,
+      });
+      await this.refreshRemoteSnapshot(targetHost);
+      return remoteSession;
+    }
+
+    // Look up external metadata for live-PID collision protection
+    const discovered = await discoverAllExternalSessions(this.registry, {
+      host: this.hostAlias,
+      harness: params.harness,
+    });
+    const candidate = discovered.find((c) => c.sessionId === params.sessionId);
+
+    const collision = resolveImportCollisionPolicy({
+      candidate,
+      requestedFork: params.fork,
+      stopBackground: params.stopBackground,
+    });
+
+    if (collision.requiresStopBackground && candidate?.pid) {
+      try {
+        process.kill(candidate.pid, "SIGTERM");
+      } catch {
+        // ignore if already gone
+      }
+    }
+
+    const activeNames = this.state.sessions
+      .filter((s) => s.desiredState === "running")
+      .map((s) => s.name);
+    const chosenName = (params.roleName ?? params.name)?.trim()
+      ? sanitizeAgentName((params.roleName ?? params.name)!)
+      : allocateCallsign(activeNames, this.config.callsigns);
+
+    const effectiveCwd = resolve(params.cwd || candidate?.cwd || process.cwd());
+    const repoInfo = existsSync(effectiveCwd) ? await inspectGitRepo(effectiveCwd) : null;
+    const branch = candidate?.gitBranch ?? repoInfo?.currentBranch;
+
+    const team = params.intoTeamId
+      ? this.state.teams.find((t) => t.id === params.intoTeamId || t.name === params.intoTeamId)
+      : undefined;
+    const scope = team ? team.name : "solo";
+
+    const rawImportedTitle = (params.title ?? candidate?.title ?? "").replace(/\s+/g, " ").trim();
+    const isShortIdFallback =
+      rawImportedTitle.length > 0 &&
+      params.sessionId.toLowerCase().startsWith(rawImportedTitle.toLowerCase()) &&
+      rawImportedTitle.length <= 12;
+    const importedTitle =
+      rawImportedTitle && !isShortIdFallback ? rawImportedTitle.slice(0, 120) : undefined;
+
+    const id = randomUUID();
+    const boardProfile = team
+      ? `${sanitizeSlug(team.name)}-${sanitizeSlug(chosenName)}`
+      : this.allocateStandaloneBoardProfile(chosenName, importedTitle, id);
+
+    let prompt: string | undefined;
+    let persistentRules: string | undefined;
+
+    if (team) {
+      const templates = team.templateName
+        ? this.listTemplates(team.repoRoot ?? repoInfo?.repoRoot)
+        : [];
+      const template = team.templateName
+        ? templates.find((t) => t.name === team.templateName)
+        : undefined;
+      const importedRole = params.roleName?.trim().toLowerCase() || undefined;
+      if (template) {
+        const rendered = await this.renderTeamTemplateWithTransforms(
+          template,
+          {
+            team: {
+              name: team.name,
+              channel: `#${team.boardChannel}`,
+              baseRef: team.baseRef ?? "HEAD",
+            },
+            agent: {
+              name: chosenName,
+              role: importedRole,
+              profile: boardProfile,
+              branch: branch ?? "main",
+              host: this.hostAlias,
+              cwd: effectiveCwd,
+              harness: params.harness,
+            },
+            repo: {
+              name: repoInfo?.repoName ?? basename(effectiveCwd),
+              root: repoInfo?.repoRoot ?? effectiveCwd,
+            },
+            board: { flags: this.boardRouter.getResolvedTarget().flagsString },
+            task: team.task,
+          },
+          { midFlightJoiner: true, repoRoot: team.repoRoot ?? repoInfo?.repoRoot },
+        );
+        prompt = rendered.initialPrompt;
+        persistentRules = rendered.persistentRules;
+      } else {
+        const rendered = await this.buildUntemplatedTeamContext({
+          team,
+          agentName: chosenName,
+          role: importedRole,
+          profile: boardProfile,
+          host: this.hostAlias,
+        });
+        prompt = rendered.initialPrompt;
+        persistentRules = rendered.persistentRules;
+      }
+    } else {
+      const standaloneImportPrompt = await this.renderSystemPrompt(
+        "import-standalone",
+        {
+          "agent.name": chosenName,
+          "agent.title": importedTitle ?? chosenName,
+          "agent.profile": boardProfile ?? chosenName,
+          "agent.branch": branch ?? "",
+          "agent.host": this.hostAlias,
+          "agent.cwd": effectiveCwd,
+          "agent.harness": params.harness,
+          "repo.name": repoInfo?.repoName ?? basename(effectiveCwd),
+        },
+        { repoRoot: repoInfo?.repoRoot, fallback: "" },
+      );
+      if (standaloneImportPrompt) {
+        prompt = standaloneImportPrompt;
+      }
+    }
+
+    const useProtocol = this.supportsProtocol(params.harness);
+    const session: AgentSession = {
+      id,
+      name: chosenName,
+      ...(team && params.roleName?.trim() ? { role: params.roleName.trim().toLowerCase() } : {}),
+      title: importedTitle,
+      teamId: team?.id,
+      boardProfile,
+      host: this.hostAlias,
+      harness: params.harness,
+      settings: params.settings ?? {},
+      repoRoot: repoInfo?.repoRoot,
+      repoOriginUrl: repoInfo?.originUrl,
+      cwd: effectiveCwd,
+      branch,
+      tmuxSession: buildTmuxSessionName(scope, chosenName, id),
+      harnessSessionId: collision.shouldFork ? undefined : params.sessionId,
+      runtimeMode: useProtocol ? "protocol" : "interactive",
+      harnessSessionPersisted: !collision.shouldFork,
+      importedFrom: {
+        originalSessionId: params.sessionId,
+        forked: collision.shouldFork,
+        importedAt: new Date().toISOString(),
+      },
+      desiredState: "running",
+      status: prompt ? "working" : "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      initialPrompt: prompt,
+      persistentRules,
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+    this.refreshSessionMetadataFromDisk(session);
+
+    if (useProtocol) {
+      this.protocolManager.seedInfo(
+        session.id,
+        `Imported ${params.harness} session (${params.sessionId.slice(0, 8)}…${collision.shouldFork ? ", forked" : ""}) · protocol mode. Press [Space] to message or [Enter] to open native TUI.`,
+      );
+      this.state.sessions.push(session);
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+      this.broadcastSnapshot();
+      if (collision.warning) {
+        this.broadcast({ type: "notice", level: "warn", text: collision.warning });
+      }
+      if (prompt?.trim()) {
+        void this.protocolManager.sendMessage(session, prompt.trim());
+      }
+      return session;
+    }
+
+    const built = await this.buildHarnessLaunch(session, "import", {
+      prompt,
+      originalSessionId: params.sessionId,
+      fork: collision.shouldFork,
+    });
+    if (built.preassignedSessionId) {
+      session.harnessSessionId = built.preassignedSessionId;
+    }
+
+    await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+    await this.spawnInTmux(session, built);
+
+    this.state.sessions.push(session);
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    this.broadcastSnapshot();
+    if (collision.warning) {
+      this.broadcast({ type: "notice", level: "warn", text: collision.warning });
+    }
+    return session;
+  }
+
+  async stopSession(sessionIdOrName: string): Promise<AgentSession> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      const updated = await proxy.call<AgentSession>("session.stop", { target: resolved.session.id });
+      await this.refreshRemoteSnapshot(resolved.remoteHost);
+      return updated;
+    }
+
+    const session = resolved.session;
+    session.desiredState = "stopped";
+    session.status = "stopped";
+    session.statusDetail = undefined;
+    session.queuedMessagesCount = 0;
+    session.lastActivityAt = new Date().toISOString();
+    this.clearFlushTimer(session.id);
+    await this.protocolManager.stopSession(session.id, { clearQueue: true });
+    await this.tmux.killSession(session.tmuxSession);
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    this.broadcastSnapshot();
+    return session;
+  }
+
+  async startSession(sessionIdOrName: string, nudgePrompt?: string): Promise<AgentSession> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      const updated = await proxy.call<AgentSession>("session.start", {
+        target: resolved.session.id,
+        nudgePrompt,
+      });
+      await this.refreshRemoteSnapshot(resolved.remoteHost);
+      return updated;
+    }
+
+    const session = resolved.session;
+    session.desiredState = "running";
+    session.restartCountWindow = [];
+    session.status = nudgePrompt ? "working" : "completed";
+    session.statusDetail = undefined;
+    session.lastActivityAt = new Date().toISOString();
+
+    const aliveInTmux = await this.tmux.hasSession(session.tmuxSession);
+    if (!aliveInTmux && (session.runtimeMode === "protocol" || this.supportsProtocol(session.harness))) {
+      session.runtimeMode = "protocol";
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+      this.broadcastSnapshot();
+      if (nudgePrompt?.trim()) {
+        void this.protocolManager.sendMessage(session, nudgePrompt.trim());
+      }
+      return session;
+    }
+
+    if (!aliveInTmux) {
+      const built = await this.buildHarnessLaunch(session, "resume", { nudgePrompt });
+      await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+      await this.spawnInTmux(session, built);
+    }
+
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    this.broadcastSnapshot();
+    return session;
+  }
+
+  async removeSession(sessionIdOrName: string): Promise<void> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      await proxy.call("session.remove", {
+        target: resolved.session.id,
+      });
+      await this.refreshRemoteSnapshot(resolved.remoteHost);
+      return;
+    }
+
+    const session = resolved.session;
+    this.clearFlushTimer(session.id);
+    await this.protocolManager.stopSession(session.id, { clearQueue: true });
+    await this.tmux.killSession(session.tmuxSession);
+
+    if (session.teamId) {
+      const team = this.state.teams.find((t) => t.id === session.teamId);
+      if (team) {
+        const removeText = await this.renderSystemPrompt(
+          "board-notice-removed",
+          {
+            "agent.profile": session.boardProfile ?? session.name,
+            "agent.name": session.name,
+          },
+          {
+            repoRoot: team.repoRoot,
+            fallback: `Removed teammate: @${session.boardProfile ?? session.name}`,
+          },
+        );
+        if (removeText) {
+          void this.boardRouter
+            .postMessage({
+              channel: team.boardChannel,
+              asProfile: "hq2",
+              text: removeText,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    this.state.sessions = this.state.sessions.filter((s) => s.id !== session.id);
+    this.saveState();
+    this.broadcast({ type: "session.removed", sessionId: session.id });
+    this.broadcastSnapshot();
+  }
+
+  async moveSession(params: MoveSessionParams): Promise<AgentSession> {
+    const resolved = this.findSession(params.target);
+    if (!resolved) throw new Error(`Session "${params.target}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      const updated = await proxy.call<AgentSession>("session.move", {
+        ...params,
+        target: resolved.session.id,
+      });
+      await this.refreshRemoteSnapshot(resolved.remoteHost);
+      return updated;
+    }
+
+    const session = resolved.session;
+    const rawTargetTeam = typeof params.intoTeamId === "string" ? params.intoTeamId.trim() : "";
+    const targetTeam = rawTargetTeam
+      ? this.state.teams.find((t) => t.id === rawTargetTeam || t.name === rawTargetTeam)
+      : undefined;
+    if (rawTargetTeam && !targetTeam) {
+      throw new Error(`Team "${rawTargetTeam}" not found.`);
+    }
+
+    const oldTeam = session.teamId
+      ? this.state.teams.find((t) => t.id === session.teamId)
+      : undefined;
+
+    if ((oldTeam?.id ?? undefined) === (targetTeam?.id ?? undefined)) {
+      return session;
+    }
+
+    const oldProfile = session.boardProfile ?? session.name;
+    const wasRunning = session.desiredState === "running";
+    this.clearFlushTimer(session.id);
+    session.queuedWakeups = [];
+
+    let joinPrompt: string | undefined;
+
+    if (!targetTeam) {
+      // Pull out to Standalone, keeping a unique taggable boardProfile
+      session.teamId = undefined;
+      session.role = undefined;
+      session.boardProfile = this.allocateStandaloneBoardProfile(
+        session.name,
+        session.title,
+        session.id,
+      );
+      session.persistentRules = undefined;
+      session.initialPrompt = undefined;
+    } else {
+      const newProfile = `${sanitizeSlug(targetTeam.name)}-${sanitizeSlug(session.name)}`;
+      const templates = targetTeam.templateName
+        ? this.listTemplates(targetTeam.repoRoot ?? session.repoRoot)
+        : [];
+      const template = targetTeam.templateName
+        ? templates.find((t) => t.name === targetTeam.templateName)
+        : undefined;
+
+      const rendered = template
+        ? await this.renderTeamTemplateWithTransforms(
+            template,
+            {
+              team: {
+                name: targetTeam.name,
+                channel: `#${targetTeam.boardChannel}`,
+                baseRef: targetTeam.baseRef ?? "HEAD",
+              },
+              agent: {
+                name: session.name,
+                role: session.role,
+                profile: newProfile,
+                branch: session.branch ?? targetTeam.baseRef ?? "main",
+                host: session.host,
+                cwd: session.cwd,
+                harness: session.harness,
+              },
+              repo: {
+                name: basename(targetTeam.repoRoot ?? session.repoRoot ?? session.cwd),
+                root: targetTeam.repoRoot ?? session.repoRoot ?? session.cwd,
+              },
+              board: { flags: this.boardRouter.getResolvedTarget().flagsString },
+              task: targetTeam.task,
+            },
+            { midFlightJoiner: true, repoRoot: targetTeam.repoRoot ?? session.repoRoot },
+          )
+        : await this.buildUntemplatedTeamContext({
+            team: targetTeam,
+            agentName: session.name,
+            role: session.role,
+            profile: newProfile,
+            host: session.host,
+            requireJoinPrompt: true,
+          });
+
+      session.teamId = targetTeam.id;
+      session.boardProfile = newProfile;
+      session.persistentRules = rendered.persistentRules;
+      session.initialPrompt = rendered.initialPrompt;
+      joinPrompt = rendered.initialPrompt;
+    }
+
+    session.lastActivityAt = new Date().toISOString();
+
+    // Post Board updates (best-effort)
+    if (oldTeam) {
+      const oldNotice = targetTeam
+        ? await this.renderSystemPrompt(
+            "board-notice-moved",
+            {
+              oldProfile: oldProfile ?? session.name,
+              targetTeam: targetTeam.name,
+              "agent.name": session.name,
+            },
+            {
+              repoRoot: oldTeam.repoRoot,
+              fallback: `Moved teammate @${oldProfile} to team ${targetTeam.name}`,
+            },
+          )
+        : await this.renderSystemPrompt(
+            "board-notice-left",
+            {
+              oldProfile: oldProfile ?? session.name,
+              "agent.name": session.name,
+            },
+            {
+              repoRoot: oldTeam.repoRoot,
+              fallback: `Left team: @${oldProfile} (moved to standalone)`,
+            },
+          );
+      if (oldNotice) {
+        void this.boardRouter
+          .postMessage({
+            channel: oldTeam.boardChannel,
+            asProfile: "hq2",
+            text: oldNotice,
+          })
+          .catch(() => {});
+      }
+    }
+    if (targetTeam) {
+      const joinNotice = await this.renderSystemPrompt(
+        "board-notice-joined",
+        {
+          "agent.name": session.name,
+          "agent.profile": session.boardProfile ?? session.name,
+          "agent.harness": session.harness,
+          "agent.host": session.host,
+          "agent.branch": session.branch ?? "in-place",
+          "team.name": targetTeam.name,
+        },
+        {
+          repoRoot: targetTeam.repoRoot ?? session.repoRoot,
+          fallback: `Joined team: @${session.boardProfile ?? session.name} (${session.harness} on ${session.host}, branch \`${session.branch ?? "in-place"}\`)`,
+        },
+      );
+      if (joinNotice) {
+        void this.boardRouter
+          .postMessage({
+            channel: targetTeam.boardChannel,
+            asProfile: "hq2",
+            text: joinNotice,
+          })
+          .catch(() => {});
+      }
+    }
+
+    // Default: keep live when pulling out to Standalone; restart via --resume when joining a Team
+    const shouldRestart = params.restart ?? Boolean(targetTeam);
+
+    this.saveState();
+
+    if (wasRunning) {
+      if (shouldRestart) {
+        await this.protocolManager.stopSession(session.id, { forAttach: true });
+        await this.tmux.killSession(session.tmuxSession);
+        await this.startSession(session.id, joinPrompt);
+      } else {
+        const displayTitle = session.title?.trim() || session.name;
+        const label = targetTeam
+          ? `${targetTeam.name}/${session.name}`
+          : displayTitle.slice(0, 48);
+        if (await this.tmux.hasSession(session.tmuxSession)) {
+          await this.tmux.setSessionOption(session.tmuxSession, "@hq2_label", label);
+          if (session.boardProfile) {
+            await this.tmux.setSessionEnv(session.tmuxSession, "BOARD_PROFILE", session.boardProfile);
+            await this.tmux.setSessionEnv(
+              session.tmuxSession,
+              "HQ2_BOARD_PROFILE",
+              session.boardProfile,
+            );
+          }
+        }
+        if (joinPrompt) {
+          await this.sendInputToSession(session.id, joinPrompt, {
+            literal: true,
+            enter: true,
+          }).catch(() => {});
+        }
+      }
+    }
+
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    this.broadcastSnapshot();
+    return session;
+  }
+
+  async updateTeamContext(params: UpdateTeamContextParams): Promise<Team> {
+    const team = this.state.teams.find(
+      (t) => t.id === params.target || t.name === params.target,
+    );
+    if (!team) throw new Error(`Team "${params.target}" not found.`);
+    const nextContext = params.context?.trim() || undefined;
+    team.context = nextContext;
+    this.saveState();
+
+    // Recycle idle warm protocol workers on this team so their next turn loads the updated context
+    const members = this.state.sessions.filter((s) => s.teamId === team.id);
+    for (const s of members) {
+      if (s.runtimeMode === "protocol" && !this.protocolManager.isBusy(s.id)) {
+        await this.protocolManager.stopSession(s.id, { forAttach: true });
+      }
+    }
+
+    this.broadcast({ type: "team.updated", team });
+    this.broadcastSnapshot();
+    return team;
+  }
+
+  async updateTeamTemplate(params: UpdateTeamTemplateParams): Promise<Team> {
+    const team = this.state.teams.find(
+      (t) => t.id === params.target || t.name === params.target,
+    );
+    if (!team) throw new Error(`Team "${params.target}" not found.`);
+
+    const prevTemplateName = team.templateName;
+    const rawNext = params.templateName?.trim().toLowerCase();
+    const useTemplate = Boolean(rawNext && rawNext !== "none");
+    const teamWorkspace =
+      team.repoRoot ?? (team.cwd ? findWorkspaceRoot(team.cwd) ?? undefined : undefined);
+
+    let nextTemplate: TeamTemplate | undefined;
+    if (useTemplate) {
+      const templates = this.listTemplates(teamWorkspace);
+      nextTemplate = templates.find((t) => t.name === rawNext);
+      if (!nextTemplate) {
+        throw new Error(
+          `Unknown cooperation model "${params.templateName}". Available: ${templates.map((t) => t.name).join(", ")}`,
+        );
+      }
+      if (nextTemplate.taskRequirement === "required" && !team.task?.trim()) {
+        throw new Error(`Template "${nextTemplate.name}" requires a task prompt.`);
+      }
+    }
+
+    team.templateName = nextTemplate?.name;
+    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
+    const members = this.state.sessions.filter((s) => s.teamId === team.id);
+
+    for (const s of members) {
+      const profile = s.boardProfile ?? `${team.name}-${sanitizeSlug(s.name)}`;
+      const rendered = nextTemplate
+        ? await this.renderTeamTemplateWithTransforms(
+            nextTemplate,
+            {
+              team: {
+                name: team.name,
+                channel: `#${team.boardChannel}`,
+                baseRef: team.baseRef ?? "HEAD",
+              },
+              agent: {
+                name: s.name,
+                role: s.role,
+                profile,
+                branch: s.branch ?? team.baseRef ?? "HEAD",
+                host: s.host,
+                cwd: s.cwd,
+                harness: s.harness,
+              },
+              repo: {
+                name: basename(team.repoRoot ?? s.repoRoot ?? s.cwd),
+                root: team.repoRoot ?? s.repoRoot ?? s.cwd,
+              },
+              board: { flags: boardFlags },
+              task: team.task,
+            },
+            { repoRoot: team.repoRoot ?? s.repoRoot },
+          )
+        : await this.buildUntemplatedTeamContext({
+            team,
+            agentName: s.name,
+            role: s.role,
+            profile,
+            host: s.host,
+          });
+      s.persistentRules = rendered.persistentRules;
+      // Recycle idle warm protocol workers so the next turn loads the new cooperation model rules
+      if (s.runtimeMode === "protocol" && !this.protocolManager.isBusy(s.id)) {
+        await this.protocolManager.stopSession(s.id, { forAttach: true });
+      }
+      this.broadcast({ type: "session.updated", session: s });
+    }
+
+    this.saveState();
+    this.broadcast({ type: "team.updated", team });
+    this.broadcastSnapshot();
+
+    if (prevTemplateName !== team.templateName) {
+      const fromLabel = prevTemplateName ?? "none";
+      const toLabel = team.templateName ?? "none";
+      const desc = nextTemplate?.description ? ` — ${nextTemplate.description}` : "";
+      void this.boardRouter
+        .postMessage({
+          channel: team.boardChannel,
+          asProfile: "hq2",
+          text: `Cooperation model changed: ${fromLabel} → ${toLabel}${desc}`,
+        })
+        .catch(() => {});
+    }
+
+    return team;
+  }
+
+  async stopTeam(teamIdOrName: string): Promise<void> {
+    const team = this.state.teams.find((t) => t.id === teamIdOrName || t.name === teamIdOrName);
+    if (!team) throw new Error(`Team "${teamIdOrName}" not found.`);
+    const members = this.getMergedSessions().filter((s) => s.teamId === team.id);
+    for (const s of members) {
+      await this.stopSession(s.id);
+    }
+  }
+
+  async startTeam(teamIdOrName: string): Promise<void> {
+    const team = this.state.teams.find((t) => t.id === teamIdOrName || t.name === teamIdOrName);
+    if (!team) throw new Error(`Team "${teamIdOrName}" not found.`);
+    const members = this.getMergedSessions().filter((s) => s.teamId === team.id);
+    for (const s of members) {
+      await this.startSession(s.id);
+    }
+  }
+
+  async removeTeam(teamIdOrName: string): Promise<void> {
+    const team = this.state.teams.find((t) => t.id === teamIdOrName || t.name === teamIdOrName);
+    if (!team) throw new Error(`Team "${teamIdOrName}" not found.`);
+    const members = this.getMergedSessions().filter((s) => s.teamId === team.id);
+    for (const s of members) {
+      await this.removeSession(s.id);
+    }
+    this.state.teams = this.state.teams.filter((t) => t.id !== team.id);
+    this.saveState();
+    this.broadcast({ type: "team.removed", teamId: team.id });
+    this.broadcastSnapshot();
+  }
+
+  /**
+   * Prepares a session for interactive terminal attachment (`Enter` in TUI or `hq2 attach`):
+   * - If running in protocol mode, gracefully stops the headless runner and spawns the
+   *   real native interactive CLI TUI in `tmux` using `--resume <harnessSessionId>`.
+   * - If already alive in `tmux`, returns immediately.
+   */
+  async prepareAttachSession(
+    sessionIdOrName: string,
+    options?: { allowInterrupt?: boolean },
+  ): Promise<{ session: AgentSession; tmuxSession: string; host: string }> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<{ session: AgentSession; tmuxSession: string; host: string }>(
+        "session.prepareAttach",
+        {
+          target: resolved.session.id,
+          ...(options?.allowInterrupt !== undefined
+            ? { allowInterrupt: options.allowInterrupt }
+            : {}),
+        },
+      );
+    }
+
+    const session = resolved.session;
+    const aliveInTmux = await this.tmux.hasSession(session.tmuxSession);
+
+    if (session.runtimeMode === "protocol" || !aliveInTmux) {
+      const isBusyProtocol =
+        session.runtimeMode === "protocol" &&
+        (this.protocolManager.isBusy(session.id) ||
+          this.protocolManager.hasPendingPermission(session.id));
+      if (options?.allowInterrupt === false && isBusyProtocol) {
+        throw new Error(
+          `Session "${session.name}" is busy in stream mode. Wait for its current turn to finish (--wait) or interrupt explicitly (--force).`,
+        );
+      }
+
+      this.attachingSessions.add(session.id);
+      try {
+        await this.protocolManager.stopSession(session.id, { forAttach: true });
+        session.desiredState = "running";
+
+        let built: BuiltHarnessCommand;
+        let launchedExisting = false;
+        if (session.importedFrom?.forked && !session.harnessSessionPersisted) {
+          built = await this.buildHarnessLaunch(session, "import", {
+            originalSessionId: session.importedFrom.originalSessionId,
+            fork: true,
+          });
+          launchedExisting = true;
+        } else if (
+          session.harnessSessionId &&
+          (session.harnessSessionPersisted || session.importedFrom)
+        ) {
+          built = await this.buildHarnessLaunch(session, "resume");
+          launchedExisting = true;
+        } else {
+          built = await this.buildHarnessLaunch(session, "start");
+        }
+
+        if (built.preassignedSessionId && !session.harnessSessionId) {
+          session.harnessSessionId = built.preassignedSessionId;
+        }
+        if (launchedExisting) {
+          session.harnessSessionPersisted = true;
+        }
+        session.restartCountWindow = [];
+        session.statusDetail = undefined;
+        if (session.status === "crashed" || session.status === "stopped") {
+          session.status = "completed";
+        }
+        session.lastActivityAt = new Date().toISOString();
+
+        await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+        if (!(await this.tmux.hasSession(session.tmuxSession))) {
+          await this.spawnInTmux(session, built);
+        }
+        session.runtimeMode = "interactive";
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        this.broadcastSnapshot();
+      } finally {
+        this.attachingSessions.delete(session.id);
+      }
+    }
+
+    return {
+      session,
+      tmuxSession: session.tmuxSession,
+      host: session.host,
+    };
+  }
+
+  async getSessionTranscript(
+    sessionIdOrName: string,
+    maxItems = 120,
+  ): Promise<import("../shared/protocol.js").SessionTranscriptSnapshot> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) {
+      return {
+        sessionId: sessionIdOrName,
+        items: [],
+        queuedMessages: [],
+      };
+    }
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<import("../shared/protocol.js").SessionTranscriptSnapshot>(
+        "session.getTranscript",
+        {
+          target: resolved.session.id,
+          maxItems,
+        },
+      );
+    }
+    return this.protocolManager.getTranscript(resolved.session, maxItems);
+  }
+
+  async captureSessionPane(sessionIdOrName: string, lines = 80): Promise<string> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) return "";
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<string>("session.capture", {
+        target: resolved.session.id,
+        lines,
+      });
+    }
+    const session = resolved.session;
+    return this.protocolManager.getStreamTail(session.id, lines, session);
+  }
+
+  async sendInputToSession(
+    sessionIdOrName: string,
+    input: string,
+    options?: { literal?: boolean; enter?: boolean },
+  ): Promise<void> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      await proxy.call("session.sendInput", {
+        target: resolved.session.id,
+        input,
+        options,
+      });
+      return;
+    }
+
+    const session = resolved.session;
+
+    // 1. Structured permission approval/denial in protocol mode (1/y/a or n/Escape)
+    if (this.protocolManager.hasPendingPermission(session.id)) {
+      const lowered = input.trim().toLowerCase();
+      if (lowered === "1" || lowered === "y" || lowered === "a") {
+        this.protocolManager.respondPermission(session.id, "allow");
+        return;
+      }
+      if (lowered === "n" || lowered === "escape") {
+        this.protocolManager.respondPermission(session.id, "deny");
+        return;
+      }
+    }
+
+    // 2. Protocol-first delivery for programmatic text messages (Space composer, plugins, moves)
+    const isPermissionKey =
+      options?.literal === false ||
+      (session.status === "waiting_for_input" &&
+        input.length <= 2 &&
+        session.runtimeMode === "interactive");
+    if (
+      !isPermissionKey &&
+      this.supportsProtocol(session.harness) &&
+      session.attachedClients === 0 &&
+      input.trim().length > 0
+    ) {
+      if (session.runtimeMode === "protocol") {
+        await this.protocolManager.sendMessage(session, input);
+        return;
+      }
+      // Seamlessly hand back an idle unattached interactive tmux TUI to protocol mode
+      // so messages NEVER get stuck in a TUI textarea!
+      if (session.harnessSessionId) {
+        await this.tmux.killSession(session.tmuxSession);
+        session.runtimeMode = "protocol";
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        await this.protocolManager.sendMessage(session, input);
+        return;
+      }
+    }
+
+    // 3. Interactive tmux passthrough (while attached, for TUI permission prompts, or plugin harnesses)
+    if (options?.literal === false) {
+      await this.tmux.sendKey(session.tmuxSession, input);
+    } else {
+      await this.tmux.sendText(session.tmuxSession, input, options?.enter ?? true);
+    }
+
+    // Direct key passthrough optimistically clears waiting_for_input to working
+    if (session.status === "waiting_for_input") {
+      session.status = "working";
+      session.statusDetail = undefined;
+      session.lastActivityAt = new Date().toISOString();
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+    }
+  }
+
+  /**
+   * Receives native lifecycle hook events from `hq2 internal hook-event`.
+   */
+  handleHookEvent(payload: HookEventPayload): HookEventResponse {
+    const session = this.state.sessions.find((s) => s.id === payload.hq2SessionId);
+    if (!session) return { ok: false };
+
+    if (session.kind === "assistant" && payload.event === "PreToolUse") {
+      const guard = evaluateAssistantCodeEditGuard({
+        payload,
+        sourceRepoPath: this.getResolvedAssistantSourceRepo(),
+        policy: this.config.assistant?.codeEditPolicy ?? "ask",
+        grant: this.assistantCodeEditGrant,
+        sessionCwd: session.cwd,
+      });
+      if (guard.decision === "deny") {
+        appendLog(
+          getDaemonLogPath(this.hq2Home),
+          "warn",
+          "assistant",
+          `Blocked PreToolUse (${payload.toolName ?? "tool"}: ${payload.toolInputSummary ?? ""}) — ${guard.reason}`,
+        );
+        return { ok: true, decision: "deny", reason: guard.reason };
+      }
+    }
+
+    if (payload.event === "PreToolUse") {
+      this.preToolUseSince.set(session.id, Date.now());
+    } else if (payload.event === "PostToolUse" || payload.event === "Stop" || payload.event === "PermissionRequest") {
+      this.preToolUseSince.delete(session.id);
+    }
+
+    // While a protocol child process is actively running (e.g. Agy waiting on background tasks
+    // or Claude streaming a turn), never let an intermediate `Stop` / `idle_prompt` hook
+    // prematurely flip the session to `completed`!
+    const isIdleHook =
+      payload.event === "Stop" ||
+      (payload.event === "Notification" &&
+        payload.notificationType?.toLowerCase() === "idle_prompt");
+    if (
+      isIdleHook &&
+      session.runtimeMode === "protocol" &&
+      (this.protocolManager.isBusy(session.id) ||
+        this.protocolManager.hasPendingPermission(session.id))
+    ) {
+      if (payload.harnessSessionId && payload.harnessSessionId !== session.harnessSessionId) {
+        session.harnessSessionId = payload.harnessSessionId;
+        session.harnessSessionPersisted = true;
+        this.saveState();
+      } else if (session.harnessSessionId && !session.harnessSessionPersisted) {
+        session.harnessSessionPersisted = true;
+        this.saveState();
+      }
+      return { ok: true };
+    }
+
+    const res = applyHookEventToSession(session, payload);
+    if (
+      session.kind === "assistant" &&
+      session.status === "completed" &&
+      this.assistantCodeEditGrant?.scope === "once"
+    ) {
+      this.assistantCodeEditGrant = null;
+    }
+    if (res.changed) {
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+      if (session.kind === "assistant") {
+        this.broadcastSnapshot();
+      }
+      this.updateWaitingBanner();
+    }
+
+    if (res.shouldScheduleWakeupFlush) {
+      this.scheduleWakeupFlush(session.id);
+    }
+    if (res.sessionEnded && session.desiredState === "running") {
+      void this.reconcileTmuxAndRecover({ isBoot: false });
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * Queues or immediately delivers a Board/plugin wakeup while strictly respecting
+   * `waiting_for_input`, `working`, and `attachedClients > 0` safety guards!
+   */
+  async sendWakeupToSession(
+    sessionId: string,
+    event: WakeupEvent,
+    customPromptText?: string,
+  ): Promise<{ delivered: boolean; queued: boolean }> {
+    const session = this.state.sessions.find((s) => s.id === sessionId);
+    if (!session || session.desiredState !== "running") {
+      return { delivered: false, queued: false };
+    }
+
+    const inProtocol = session.runtimeMode === "protocol";
+    const canDeliverNow = inProtocol
+      ? session.status === "completed" && !this.protocolManager.isBusy(session.id)
+      : session.status === "completed" &&
+        session.attachedClients === 0 &&
+        (await this.tmux.hasSession(session.tmuxSession));
+
+    if (!canDeliverNow) {
+      session.queuedWakeups.push(event);
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+      return { delivered: false, queued: true };
+    }
+
+    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
+    const ch = event.channel.startsWith("#") ? event.channel : `#${event.channel}`;
+    const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
+    const promptText =
+      customPromptText ??
+      (await this.renderSystemPrompt(
+        "board-wakeup",
+        {
+          "event.threadId": event.threadId,
+          "event.channel": ch,
+          "event.reason": event.reason,
+          "board.flags": boardFlags,
+          "board.flagSuffix": flagSuffix,
+          "agent.name": session.name,
+          "agent.profile": session.boardProfile ?? session.name,
+        },
+        {
+          repoRoot: session.repoRoot,
+          fallback: formatWakeupPrompt(event, boardFlags),
+        },
+      ));
+    if (!promptText) {
+      return { delivered: false, queued: false };
+    }
+
+    if (inProtocol) {
+      session.statusDetail = `Wakeup: ${event.threadId}`;
+      await this.protocolManager.sendMessage(session, promptText);
+      return { delivered: true, queued: false };
+    }
+
+    if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+      await this.tmux.killSession(session.tmuxSession);
+      session.runtimeMode = "protocol";
+      session.statusDetail = `Wakeup: ${event.threadId}`;
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+      await this.protocolManager.sendMessage(session, promptText);
+      return { delivered: true, queued: false };
+    }
+
+    await this.tmux.sendText(session.tmuxSession, promptText, true);
+    session.status = "working";
+    session.statusDetail = `Wakeup: ${event.threadId}`;
+    session.lastActivityAt = new Date().toISOString();
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    return { delivered: true, queued: false };
+  }
+
+  // --- Host Management ---
+
+  async addHost(host: HostConfig, options?: { skipBootstrap?: boolean }): Promise<HostRuntimeState> {
+    const existingIdx = this.state.hosts.findIndex((h) => h.alias === host.alias);
+    if (existingIdx >= 0) {
+      this.state.hosts[existingIdx] = host;
+    } else {
+      this.state.hosts.push(host);
+    }
+    this.saveState();
+
+    // Persist to global config as well
+    this.config.hosts = [...this.state.hosts];
+    saveGlobalHq2Config(this.config, this.hq2Home);
+
+    if (!options?.skipBootstrap) {
+      await bootstrapSshHost(host);
+    }
+
+    const proxy = this.ensureRemoteProxy(host, false);
+    try {
+      const snap = await proxy.connect();
+      this.remoteSnapshots.set(host.alias, snap);
+    } catch {
+      // Proxy records error state & schedules exponential-backoff reconnect
+    }
+    this.broadcastSnapshot();
+    return proxy.state;
+  }
+
+  async removeHost(alias: string): Promise<void> {
+    const proxy = this.remoteProxies.get(alias);
+    if (proxy) {
+      proxy.dispose();
+      this.remoteProxies.delete(alias);
+    }
+    this.remoteSnapshots.delete(alias);
+    this.state.hosts = this.state.hosts.filter((h) => h.alias !== alias);
+    this.saveState();
+    this.broadcastSnapshot();
+  }
+
+  async doctorHost(alias: string) {
+    const host = this.state.hosts.find((h) => h.alias === alias);
+    if (!host) throw new Error(`Host "${alias}" not found.`);
+    return doctorSshHost(host);
+  }
+
+  // --- Templates & Board ---
+
+  private resolveWorkspaceDir(dir?: string): string | undefined {
+    if (!dir) return undefined;
+    return findWorkspaceRoot(dir) ?? (existsSync(dir) ? resolve(dir) : dir);
+  }
+
+  listTemplates(repoRoot?: string): TeamTemplate[] {
+    return loadAllTemplates({
+      repoRoot: this.resolveWorkspaceDir(repoRoot),
+      hq2Home: this.hq2Home,
+      pluginTemplateFiles: this.pluginHost.getPluginTemplateEntries(),
+    });
+  }
+
+  listSystemPrompts(repoRoot?: string): SystemPromptTemplate[] {
+    return loadAllSystemPrompts({
+      repoRoot: this.resolveWorkspaceDir(repoRoot),
+      hq2Home: this.hq2Home,
+      pluginSystemTemplateFiles: this.pluginHost.getPluginSystemTemplateEntries(),
+    });
+  }
+
+  listAllTemplates(repoRoot?: string): AllTemplatesResult {
+    return loadAllTemplatesAndPrompts({
+      repoRoot: this.resolveWorkspaceDir(repoRoot),
+      hq2Home: this.hq2Home,
+      pluginTemplateFiles: this.pluginHost.getPluginTemplateEntries(),
+      pluginSystemTemplateFiles: this.pluginHost.getPluginSystemTemplateEntries(),
+    });
+  }
+
+  prepareTemplateForEdit(params: {
+    kind: "team" | "system";
+    name: string;
+    scope: "user" | "repo";
+    repoRoot?: string;
+  }): { filePath: string; created: boolean } {
+    return prepareTemplateFileForEdit({
+      ...params,
+      repoRoot: this.resolveWorkspaceDir(params.repoRoot),
+      hq2Home: this.hq2Home,
+      pluginTemplateFiles: this.pluginHost.getPluginTemplateEntries(),
+      pluginSystemTemplateFiles: this.pluginHost.getPluginSystemTemplateEntries(),
+    });
+  }
+
+  resetTemplateOverride(params: {
+    kind: "team" | "system";
+    name: string;
+    scope: "user" | "repo";
+    repoRoot?: string;
+  }): { deleted: boolean; filePath: string } {
+    return resetTemplateOverrideFile({
+      ...params,
+      repoRoot: this.resolveWorkspaceDir(params.repoRoot),
+      hq2Home: this.hq2Home,
+    });
+  }
+
+  /**
+   * Resolves one or more Git repositories suitable for launching `ide2`:
+   * - Single repo or worktree -> `[repo]`
+   * - Multi-repo parent folder -> child repos sorted dirty-first
+   * - Team row -> aggregates repos across `team.repoRoot`, `team.cwd`, and member sessions
+   * - Agent row -> checks `repoRoot`/`cwd`, then live tmux `#{pane_current_path}`
+   * - Remote SSH sessions -> delegates over `RemoteHostProxy`
+   */
+  async resolveIde2Targets(params: ResolveIde2TargetsParams): Promise<Ide2RepoCandidate[]> {
+    const collected: Ide2RepoCandidate[] = [];
+
+    if (params.teamId) {
+      const team = this.state.teams.find(
+        (t) => t.id === params.teamId || t.name === params.teamId,
+      );
+      if (!team) return [];
+
+      const members = this.getMergedSessions().filter((s) => s.teamId === team.id);
+      const localDirs = new Set<string>();
+      if (team.repoRoot) localDirs.add(team.repoRoot);
+      if (team.cwd) localDirs.add(team.cwd);
+
+      const remoteSessionsByHost = new Map<string, AgentSession[]>();
+      for (const m of members) {
+        if (m.host !== this.hostAlias && m.host !== "local") {
+          const list = remoteSessionsByHost.get(m.host) ?? [];
+          list.push(m);
+          remoteSessionsByHost.set(m.host, list);
+          continue;
+        }
+        if (m.repoRoot) localDirs.add(m.repoRoot);
+        if (m.cwd) localDirs.add(m.cwd);
+        const livePanePath = await this.tmux.getPaneCurrentPath(m.tmuxSession).catch(() => null);
+        if (livePanePath) localDirs.add(livePanePath);
+      }
+
+      for (const dir of localDirs) {
+        const found = await discoverIde2Repos(dir, { host: this.hostAlias });
+        collected.push(...found);
+      }
+
+      for (const [hostAlias, remoteSessions] of remoteSessionsByHost.entries()) {
+        const proxy = this.remoteProxies.get(hostAlias);
+        if (!proxy) continue;
+        for (const rs of remoteSessions) {
+          try {
+            const remoteFound = await proxy.call<Ide2RepoCandidate[]>("ide2.resolveTargets", {
+              sessionId: rs.id,
+              cwd: rs.cwd,
+              repoRoot: rs.repoRoot,
+            } satisfies ResolveIde2TargetsParams);
+            if (Array.isArray(remoteFound)) {
+              collected.push(
+                ...remoteFound.map((c) => ({
+                  ...c,
+                  host: c.host === "local" ? hostAlias : c.host,
+                })),
+              );
+            }
+          } catch {
+            // Remote host unreachable; skip
+          }
+        }
+      }
+
+      return sortIde2RepoCandidates(collected);
+    }
+
+    if (params.sessionId) {
+      const resolved = this.findSession(params.sessionId);
+      if (resolved) {
+        if (resolved.remoteHost) {
+          const proxy = this.remoteProxies.get(resolved.remoteHost);
+          if (proxy) {
+            const remoteFound = await proxy
+              .call<Ide2RepoCandidate[]>("ide2.resolveTargets", {
+                sessionId: resolved.session.id,
+                cwd: resolved.session.cwd,
+                repoRoot: resolved.session.repoRoot,
+              } satisfies ResolveIde2TargetsParams)
+              .catch(() => []);
+            return sortIde2RepoCandidates(
+              remoteFound.map((c) => ({
+                ...c,
+                host: c.host === "local" ? resolved.remoteHost! : c.host,
+              })),
+            );
+          }
+          return [];
+        }
+
+        const primaryDir = resolved.session.repoRoot || resolved.session.cwd;
+        if (primaryDir) {
+          collected.push(...(await discoverIde2Repos(primaryDir, { host: this.hostAlias })));
+        }
+        if (collected.length === 0) {
+          const livePanePath = await this.tmux
+            .getPaneCurrentPath(resolved.session.tmuxSession)
+            .catch(() => null);
+          if (livePanePath && livePanePath !== primaryDir) {
+            collected.push(...(await discoverIde2Repos(livePanePath, { host: this.hostAlias })));
+          }
+        }
+        return sortIde2RepoCandidates(collected);
+      }
+    }
+
+    if (params.host && params.host !== "local" && params.host !== this.hostAlias) {
+      const proxy = this.remoteProxies.get(params.host);
+      if (!proxy) return [];
+      const remoteFound = await proxy
+        .call<Ide2RepoCandidate[]>("ide2.resolveTargets", {
+          cwd: params.cwd,
+          repoRoot: params.repoRoot,
+        } satisfies ResolveIde2TargetsParams)
+        .catch(() => []);
+      return sortIde2RepoCandidates(
+        remoteFound.map((c) => ({
+          ...c,
+          host: c.host === "local" ? params.host! : c.host,
+        })),
+      );
+    }
+
+    const dir = params.repoRoot || params.cwd;
+    if (!dir) return [];
+    return await discoverIde2Repos(dir, { host: this.hostAlias });
+  }
+
+  // --- Agent-to-Agent Coordination (hq2 send / broadcast / decision) ---
+
+  private resolvePeerSession(
+    targetRaw: string,
+    sender?: AgentSession,
+  ): { session: AgentSession; remoteHost?: string } | null {
+    const clean = targetRaw.trim().replace(/^@/, "");
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    const allSessions = this.getMergedSessions();
+    const allTeams = this.getMergedTeams();
+
+    const wrap = (session: AgentSession) => ({
+      session,
+      remoteHost:
+        session.host !== "local" && session.host !== this.hostAlias ? session.host : undefined,
+    });
+
+    // 1. If sender is in a team, prefer a teammate matching short `name` inside that same team
+    if (sender?.teamId && !clean.includes("/")) {
+      const sameTeam = allSessions.find(
+        (s) =>
+          s.id !== sender.id &&
+          s.teamId === sender.teamId &&
+          s.name.toLowerCase() === lower,
+      );
+      if (sameTeam) return wrap(sameTeam);
+    }
+
+    // 2. Qualified `team/name` or `@hq2/<profile>`
+    if (clean.includes("/")) {
+      const [teamPart, agentPart] = clean.split("/");
+      if ((teamPart ?? "").toLowerCase() === "hq2" && agentPart) {
+        const byHq2Prof = allSessions.find(
+          (s) => s.boardProfile?.toLowerCase() === agentPart.toLowerCase(),
+        );
+        if (byHq2Prof) return wrap(byHq2Prof);
+      }
+      const team = allTeams.find(
+        (t) => t.name.toLowerCase() === (teamPart ?? "").toLowerCase() || t.id === teamPart,
+      );
+      if (team && agentPart) {
+        const match = allSessions.find(
+          (s) => s.teamId === team.id && s.name.toLowerCase() === agentPart.toLowerCase(),
+        );
+        if (match) return wrap(match);
+      }
+    }
+
+    // 3. Exact `boardProfile`, `id`, `tmuxSession`, `name`, or `title` (case-insensitive)
+    const exactProfile = allSessions.find((s) => s.boardProfile?.toLowerCase() === lower);
+    if (exactProfile) return wrap(exactProfile);
+
+    const exactIdOrTmux = allSessions.find(
+      (s) => s.id === clean || s.tmuxSession === clean,
+    );
+    if (exactIdOrTmux) return wrap(exactIdOrTmux);
+
+    const exactTitle = allSessions.find((s) => s.title?.trim().toLowerCase() === lower);
+    if (exactTitle) return wrap(exactTitle);
+
+    const exactName = allSessions.find((s) => s.name.toLowerCase() === lower);
+    if (exactName) return wrap(exactName);
+
+    return null;
+  }
+
+  private formatSessionPeerLabel(session: AgentSession): string {
+    const team = session.teamId
+      ? this.getMergedTeams().find((t) => t.id === session.teamId)
+      : undefined;
+    if (team) return `${team.name}/${session.name}`;
+    return session.title?.trim() || session.name;
+  }
+
+  async agentSend(params: AgentSendParams): Promise<AgentSendResult> {
+    const text = params.message.trim();
+    if (!text) throw new Error("Message cannot be empty.");
+
+    const sender = params.senderSessionId
+      ? this.getMergedSessions().find((s) => s.id === params.senderSessionId)
+      : undefined;
+
+    const resolved = this.resolvePeerSession(params.target, sender);
+    if (!resolved) {
+      // Allow `hq2 send <team-name> "<msg>"` shorthand to message an entire team
+      const teamQuery = params.target.trim().replace(/^(?:team:|#hq\/|#)/i, "").toLowerCase();
+      const matchedTeam = this.getMergedTeams().find(
+        (t) => t.id.toLowerCase() === teamQuery || t.name.toLowerCase() === teamQuery,
+      );
+      if (matchedTeam) {
+        const bres = await this.agentBroadcast({
+          senderSessionId: params.senderSessionId,
+          teamId: matchedTeam.id,
+          message: text,
+        });
+        const total = bres.deliveredIds.length + bres.queuedIds.length;
+        return {
+          delivered: bres.deliveredIds.length > 0,
+          queued: bres.deliveredIds.length === 0 && bres.queuedIds.length > 0,
+          recipientId: matchedTeam.id,
+          recipientLabel: `team ${matchedTeam.name} (${total} member${total === 1 ? "" : "s"})`,
+          boardThreadId: bres.boardThreadId,
+          chatterBlocked: bres.chatterBlocked,
+        };
+      }
+      throw new Error(
+        `Peer or team "${params.target}" not found. Run \`hq2 peers\` to see active teams and agents.`,
+      );
+    }
+
+    const recipient = resolved.session;
+    if (sender && recipient.id === sender.id) {
+      throw new Error("Cannot send a message to yourself.");
+    }
+    if (recipient.desiredState !== "running") {
+      throw new Error(
+        `Peer "${this.formatSessionPeerLabel(recipient)}" is currently stopped.`,
+      );
+    }
+
+    const recipientLabel = this.formatSessionPeerLabel(recipient);
+
+    // Anti-loop chatter circuit breaker when invoked by an agent session
+    if (sender) {
+      const pairKey = `direct:${[sender.id, recipient.id].sort().join(":")}`;
+      if (!this.boardRouter.tryConsumeChatterBudget(pairKey)) {
+        return {
+          delivered: false,
+          queued: false,
+          recipientId: recipient.id,
+          recipientLabel,
+          recipientProfile: recipient.boardProfile,
+          chatterBlocked: true,
+        };
+      }
+    }
+
+    const senderLabel = sender
+      ? `${this.formatSessionPeerLabel(sender)}${sender.boardProfile ? ` (@${sender.boardProfile})` : ""}`
+      : "operator";
+    const replyHandle = sender
+      ? sender.boardProfile
+        ? `@${sender.boardProfile}`
+        : this.formatSessionPeerLabel(sender)
+      : null;
+
+    const formattedPrompt = replyHandle
+      ? `Message from ${senderLabel}:\n${text}\n\n(If a reply is needed, run: \`hq2 send ${replyHandle} "<reply>"\`)`
+      : `Message from operator:\n${text}`;
+
+    // Best-effort mirror to Vercel Board when configured (and suppress duplicate wakeup!)
+    let boardThreadId: string | undefined;
+    if (params.mirrorToBoard !== false && this.boardRouter.getResolvedTarget().configured) {
+      const teams = this.getMergedTeams();
+      const senderTeam = sender?.teamId ? teams.find((t) => t.id === sender.teamId) : undefined;
+      const recipientTeam = recipient.teamId
+        ? teams.find((t) => t.id === recipient.teamId)
+        : undefined;
+      const mirrorChannel =
+        recipientTeam?.boardChannel ?? senderTeam?.boardChannel ?? "hq/messages";
+      const asProfile = sender?.boardProfile ?? "hq2";
+      const mentionPrefix = recipient.boardProfile
+        ? `@hq2/${recipient.boardProfile}: `
+        : `@${recipient.name}: `;
+      try {
+        const posted = await this.boardRouter.postMessage({
+          channel: mirrorChannel,
+          text: `${mentionPrefix}${text}`,
+          asProfile,
+        });
+        if (posted?.id) {
+          boardThreadId = posted.id;
+          this.boardRouter.seedSeenMessageIds([posted.id]);
+          this.broadcast({
+            type: "board.activity",
+            channel: posted.channel || mirrorChannel,
+            threadId: posted.id,
+          });
+        }
+      } catch {
+        // Non-fatal if Board is temporarily unreachable
+      }
+    }
+
+    // Remote recipient: forward via RemoteHostProxy
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      await proxy.call("session.sendInput", {
+        target: recipient.id,
+        input: formattedPrompt,
+        options: { literal: true, enter: true },
+      });
+      return {
+        delivered: true,
+        queued: false,
+        recipientId: recipient.id,
+        recipientLabel,
+        recipientProfile: recipient.boardProfile,
+        boardThreadId,
+      };
+    }
+
+    // If human is currently attached to recipient's interactive PTY, hold until detach
+    if (recipient.attachedClients > 0) {
+      recipient.queuedWakeups.push({
+        id: randomUUID(),
+        threadId: boardThreadId ?? "direct",
+        channel: "direct",
+        reason: "mention",
+        summary: text.slice(0, 140),
+        author: sender?.boardProfile ?? "operator",
+        receivedAt: new Date().toISOString(),
+      });
+      this.saveState();
+      this.broadcast({ type: "session.updated", session: recipient });
+      return {
+        delivered: false,
+        queued: true,
+        recipientId: recipient.id,
+        recipientLabel,
+        recipientProfile: recipient.boardProfile,
+        boardThreadId,
+      };
+    }
+
+    const willQueue =
+      recipient.runtimeMode === "protocol" && this.protocolManager.isBusy(recipient.id);
+    await this.sendInputToSession(recipient.id, formattedPrompt, {
+      literal: true,
+      enter: true,
+    });
+
+    return {
+      delivered: !willQueue,
+      queued: willQueue,
+      recipientId: recipient.id,
+      recipientLabel,
+      recipientProfile: recipient.boardProfile,
+      boardThreadId,
+    };
+  }
+
+  async agentBroadcast(params: AgentBroadcastParams): Promise<AgentBroadcastResult> {
+    const text = params.message.trim();
+    if (!text) throw new Error("Broadcast message cannot be empty.");
+
+    const sender = params.senderSessionId
+      ? this.getMergedSessions().find((s) => s.id === params.senderSessionId)
+      : undefined;
+    const teams = this.getMergedTeams();
+    let targetTeam: Team | undefined;
+    if (params.teamId) {
+      const q = params.teamId.trim().replace(/^(?:team:|#hq\/|#)/i, "").toLowerCase();
+      targetTeam = teams.find(
+        (t) => t.id.toLowerCase() === q || t.name.toLowerCase() === q,
+      );
+      if (!targetTeam) {
+        throw new Error(
+          `Team "${params.teamId}" not found. Run \`hq2 peers\` to see active teams.`,
+        );
+      }
+    } else if (sender?.teamId) {
+      targetTeam = teams.find((t) => t.id === sender.teamId);
+    }
+
+    if (!targetTeam && !params.channel?.trim()) {
+      throw new Error(
+        "No target team specified. Pass `--team <team>` (or `--channel <channel>`) to broadcast.",
+      );
+    }
+
+    const channel = normalizeChannel(
+      params.channel ?? targetTeam?.boardChannel ?? "general",
+    );
+
+    if (sender && !this.boardRouter.tryConsumeChatterBudget(`broadcast:${channel}`)) {
+      return {
+        channel,
+        deliveredIds: [],
+        queuedIds: [],
+        chatterBlocked: true,
+      };
+    }
+
+    let boardThreadId: string | undefined;
+    if (this.boardRouter.getResolvedTarget().configured) {
+      try {
+        const posted = await this.boardRouter.postMessage({
+          channel,
+          text,
+          asProfile: sender?.boardProfile ?? "hq2",
+        });
+        if (posted?.id) {
+          boardThreadId = posted.id;
+          this.boardRouter.seedSeenMessageIds([posted.id]);
+          this.broadcast({ type: "board.activity", channel, threadId: posted.id });
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const recipients = this.getMergedSessions().filter((s) => {
+      if (s.desiredState !== "running") return false;
+      if (sender && s.id === sender.id) return false;
+      if (targetTeam) return s.teamId === targetTeam.id;
+      return false;
+    });
+
+    const senderLabel = sender
+      ? `${this.formatSessionPeerLabel(sender)}${sender.boardProfile ? ` (@${sender.boardProfile})` : ""}`
+      : "operator";
+    const prompt = boardThreadId
+      ? `Team broadcast from ${senderLabel} in #${channel} (thread ${boardThreadId}):\n${text}`
+      : `Team broadcast from ${senderLabel} in #${channel}:\n${text}`;
+
+    const deliveredIds: string[] = [];
+    const queuedIds: string[] = [];
+
+    for (const r of recipients) {
+      if (r.host !== "local" && r.host !== this.hostAlias) {
+        const proxy = this.remoteProxies.get(r.host);
+        if (proxy) {
+          await proxy
+            .call("session.sendInput", {
+              target: r.id,
+              input: prompt,
+              options: { literal: true, enter: true },
+            })
+            .then(() => deliveredIds.push(r.id))
+            .catch(() => {});
+        }
+        continue;
+      }
+      if (r.attachedClients > 0) {
+        queuedIds.push(r.id);
+        continue;
+      }
+      const busy = r.runtimeMode === "protocol" && this.protocolManager.isBusy(r.id);
+      await this.sendInputToSession(r.id, prompt, { literal: true, enter: true });
+      if (busy) queuedIds.push(r.id);
+      else deliveredIds.push(r.id);
+    }
+
+    return { channel, deliveredIds, queuedIds, boardThreadId };
+  }
+
+  async agentDecision(params: AgentDecisionParams): Promise<AgentDecisionResult> {
+    const question = params.question.trim();
+    if (!question) throw new Error("Decision question cannot be empty.");
+
+    const sender = params.senderSessionId
+      ? this.getMergedSessions().find((s) => s.id === params.senderSessionId)
+      : undefined;
+    const team = params.teamName
+      ? this.getMergedTeams().find((t) => t.name === params.teamName || t.id === params.teamName)
+      : sender?.teamId
+        ? this.getMergedTeams().find((t) => t.id === sender.teamId)
+        : undefined;
+
+    const fullText = params.context?.trim()
+      ? `${question}\n\nContext:\n${params.context.trim()}`
+      : question;
+
+    if (!this.boardRouter.getResolvedTarget().configured) {
+      throw new Error(
+        "Vercel Board is not configured yet. Ask the user directly or configure Board via `hq2 board setup`.",
+      );
+    }
+
+    const labels: Record<string, string> = { status: "open" };
+    if (team) labels.team = team.name;
+
+    const posted = await this.boardRouter.postMessage({
+      channel: "decisions",
+      text: fullText,
+      asProfile: sender?.boardProfile ?? "hq2",
+      labels,
+    });
+    if (posted?.id) {
+      this.boardRouter.seedSeenMessageIds([posted.id]);
+      this.broadcast({ type: "board.activity", channel: "decisions", threadId: posted.id });
+    }
+    return {
+      channel: "decisions",
+      threadId: posted?.id,
+      posted: Boolean(posted),
+    };
+  }
+
+  private getSystemPromptTemplate(name: string, repoRoot?: string): SystemPromptTemplate | undefined {
+    const key = name.trim().toLowerCase();
+    return this.listSystemPrompts(repoRoot).find((t) => t.name === key);
+  }
+
+  private async renderSystemPrompt(
+    name: string,
+    variables: Record<string, string | number | undefined>,
+    options?: { repoRoot?: string; fallback?: string },
+  ): Promise<string> {
+    const tpl = this.getSystemPromptTemplate(name, options?.repoRoot);
+    const body = tpl ? tpl.body : (options?.fallback ?? "");
+    const rendered = renderSystemPromptBody(body, variables);
+    const flatVars: Record<string, string> = {};
+    for (const [k, v] of Object.entries(variables)) {
+      if (v !== undefined) flatVars[k] = String(v);
+    }
+    return await this.pluginHost.applyPromptTransforms({
+      kind: "system",
+      name: name.trim().toLowerCase(),
+      text: rendered,
+      variables: flatVars,
+      repoRoot: options?.repoRoot,
+    });
+  }
+
+  private async renderTeamTemplateWithTransforms(
+    template: TeamTemplate,
+    ctx: RenderTemplateContext,
+    options?: { midFlightJoiner?: boolean; repoRoot?: string },
+  ): Promise<RenderedAgentPrompt> {
+    const joinTpl = this.getSystemPromptTemplate("join-team", options?.repoRoot);
+    const fallbackTpl = this.getSystemPromptTemplate("join-team-fallback", options?.repoRoot);
+    const base = renderTeamTemplateForAgent(template, ctx, {
+      midFlightJoiner: options?.midFlightJoiner,
+      joinTeamBody: joinTpl?.body,
+      fallbackBody: fallbackTpl?.body,
+    });
+    const flatVars: Record<string, string> = {
+      "team.name": ctx.team.name,
+      "team.channel": ctx.team.channel,
+      "team.baseRef": ctx.team.baseRef,
+      "team.roster": ctx.team.roster ?? "",
+      "agent.name": ctx.agent.name,
+      "agent.role": ctx.agent.role ?? "",
+      "agent.profile": ctx.agent.profile,
+      "agent.branch": ctx.agent.branch,
+      "agent.host": ctx.agent.host,
+      "agent.cwd": ctx.agent.cwd,
+      "agent.harness": ctx.agent.harness,
+      "repo.name": ctx.repo.name,
+      "repo.root": ctx.repo.root,
+      "board.flags": ctx.board.flags,
+      task: ctx.task?.trim() ?? "",
+    };
+    const [persistentRules, initialPrompt] = await Promise.all([
+      this.pluginHost.applyPromptTransforms({
+        kind: "team",
+        name: template.name,
+        section: "persistentRules",
+        text: base.persistentRules,
+        variables: flatVars,
+        repoRoot: options?.repoRoot,
+      }),
+      this.pluginHost.applyPromptTransforms({
+        kind: "team",
+        name: template.name,
+        section: "initialPrompt",
+        text: base.initialPrompt,
+        variables: flatVars,
+        repoRoot: options?.repoRoot,
+      }),
+    ]);
+    return { persistentRules, initialPrompt };
+  }
+
+  listBoardChannels(): Promise<string[]> {
+    return this.boardRouter.listChannels();
+  }
+
+  listBoardThreads(channel?: string): Promise<BoardThreadSummary[]> {
+    return this.boardRouter.listThreads({ channel });
+  }
+
+  readBoardThread(threadId: string): Promise<BoardThread | null> {
+    return this.boardRouter.readThread(threadId);
+  }
+
+  async replyBoardThread(threadId: string, text: string) {
+    if (!this.boardRouter.hasThreadParticipants(threadId)) {
+      await this.boardRouter.readThread(threadId).catch(() => null);
+    }
+    const msg = await this.boardRouter.replyToThread({ threadId, text });
+    if (msg) {
+      this.dispatchImmediateBoardWakeups(msg);
+      this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
+    } else {
+      this.broadcast({ type: "board.activity", channel: "", threadId });
+    }
+    return msg;
+  }
+
+  async postBoardMessage(channel: string, text: string, labels?: Record<string, string>) {
+    const msg = await this.boardRouter.postMessage({ channel, text, labels });
+    if (msg) {
+      this.dispatchImmediateBoardWakeups(msg);
+      this.broadcast({ type: "board.activity", channel: msg.channel, threadId: msg.id });
+    }
+    return msg;
+  }
+
+  private dispatchImmediateBoardWakeups(msg: import("../shared/protocol.js").BoardMessage): void {
+    const seenIds = this.boardRouter.getSeenMessageIds(500);
+    if (seenIds.length > 0) {
+      this.state.boardSeenMessageIds = seenIds;
+      this.saveState();
+    }
+    const wakeups = this.boardRouter.evaluateWakeups(
+      [msg],
+      this.state.sessions,
+      this.state.teams,
+    );
+    for (const w of wakeups) {
+      void this.sendWakeupToSession(w.sessionId, w.event);
+    }
+  }
+
+  async refreshBoardAuthStatus(options?: { includeTeams?: boolean }): Promise<BoardAuthStatus> {
+    this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    this.boardRouter.setConfig(this.config.board);
+    const status = await this.boardRouter.inspectAuthStatus(options);
+    this.cachedBoardAuth = status;
+    this.broadcastSnapshot();
+    return status;
+  }
+
+  async configureBoard(params: ConfigureBoardParams): Promise<BoardAuthStatus> {
+    const cleanScope = params.scope?.trim() || undefined;
+    const cleanName = params.name?.trim() || undefined;
+    const cleanUrl = params.url?.trim() || undefined;
+
+    const verified = await this.boardRouter.ensureAndVerifyBoard({
+      scope: cleanScope,
+      name: cleanName,
+      url: cleanUrl,
+      ensure: params.ensure === true,
+    });
+    if (!verified.ok) {
+      throw new Error(verified.error || "Failed to verify Vercel Board connection");
+    }
+
+    const nextBoard = {
+      ...(cleanScope ? { scope: cleanScope } : {}),
+      ...(cleanName ? { name: cleanName } : {}),
+      ...(cleanUrl ? { url: cleanUrl } : {}),
+    };
+
+    if (params.saveTarget === "repo" && params.repoRoot) {
+      const repoCfgPath = resolve(params.repoRoot, ".hq2", "config.json");
+      const existing = readJsonFile<Hq2Config>(repoCfgPath) ?? {};
+      writeJsonAtomic(repoCfgPath, { ...existing, board: nextBoard });
+    } else {
+      const existing = readJsonFile<Hq2Config>(getHq2Paths(this.hq2Home).configPath) ?? {};
+      saveGlobalHq2Config({ ...existing, board: nextBoard }, this.hq2Home);
+    }
+
+    this.config = { ...this.config, board: nextBoard };
+    this.state.boardCursor = undefined;
+    this.saveState();
+    this.boardRouter.setConfig(nextBoard);
+    this.log("info", `Configured Vercel Board (${cleanUrl ?? `${cleanScope ?? ""}/${cleanName ?? ""}`})`);
+    return this.refreshBoardAuthStatus({ includeTeams: true });
+  }
+
+  // --- Internal Reconciler, Crash Recovery & Wakeup Flush ---
+
+  async reconcileTmuxAndRecover(options: { isBoot: boolean; nowMs?: number }): Promise<void> {
+    if (!this.isStillPidOwner()) return;
+    const nowMs = options.nowMs ?? Date.now();
+    const liveList = await this.tmux.listSessions();
+    const liveByName = new Map(liveList.map((s) => [s.name, s]));
+    const hasClaude = this.state.sessions.some((s) => s.harness === "claude");
+    const claudeLive = hasClaude ? readClaudeLiveSessionStates() : null;
+    let anyChanged = false;
+
+    for (const session of this.state.sessions) {
+      if (this.attachingSessions.has(session.id)) {
+        continue;
+      }
+      const live = liveByName.get(session.tmuxSession);
+
+      // Protocol-mode sessions do not require a live tmux pane — reconcile strictly against
+      // live ProtocolSessionManager state + Claude's authoritative live session file.
+      if (session.runtimeMode === "protocol") {
+        if (session.desiredState === "running") {
+          const protoPendingPerm = this.protocolManager.hasPendingPermission(session.id);
+          const protoBusy = this.protocolManager.isBusy(session.id);
+          const claudeMeta =
+            session.harness === "claude" && claudeLive && session.harnessSessionId
+              ? claudeLive.bySessionId.get(session.harnessSessionId)
+              : undefined;
+
+          if (claudeMeta?.name && claudeMeta.name !== session.title) {
+            session.title = claudeMeta.name;
+            anyChanged = true;
+          }
+
+          const claudeBlocked =
+            claudeMeta?.status === "blocked" || claudeMeta?.status === "waiting";
+          const claudeBusy =
+            claudeMeta?.status === "busy" || claudeMeta?.status === "working";
+
+          if (protoPendingPerm || claudeBlocked) {
+            if (session.status !== "waiting_for_input") {
+              session.status = "waiting_for_input";
+              session.lastActivityAt = new Date(nowMs).toISOString();
+              session.lastMessageAt = session.lastActivityAt;
+              anyChanged = true;
+            }
+          } else if (protoBusy || claudeBusy) {
+            if (session.status !== "working") {
+              session.status = "working";
+              if (!protoBusy && claudeBusy) {
+                session.statusDetail = "Background task running";
+              }
+              session.lastActivityAt = new Date(nowMs).toISOString();
+              session.lastMessageAt = session.lastActivityAt;
+              anyChanged = true;
+            }
+          } else if (
+            session.status === "working" ||
+            session.status === "waiting_for_input"
+          ) {
+            session.status = "completed";
+            session.statusDetail = undefined;
+            session.lastActivityAt = new Date(nowMs).toISOString();
+            session.lastMessageAt = session.lastActivityAt;
+            anyChanged = true;
+          }
+
+          if (
+            session.status === "completed" &&
+            !protoBusy &&
+            !claudeBusy &&
+            session.queuedWakeups.length > 0 &&
+            !this.flushTimers.has(session.id)
+          ) {
+            this.scheduleWakeupFlush(session.id);
+          }
+        }
+        continue;
+      }
+
+      if (live && !live.paneDead) {
+        // Preserve pre-existing live tmux sessions on daemon upgrade without disrupting them
+        if (!session.runtimeMode) {
+          session.runtimeMode = "interactive";
+          if (session.harnessSessionId) session.harnessSessionPersisted = true;
+          anyChanged = true;
+        }
+        let justDetached = false;
+        if (session.attachedClients !== live.attachedClients) {
+          const prevAttached = session.attachedClients;
+          session.attachedClients = live.attachedClients;
+          anyChanged = true;
+          if (prevAttached > 0 && live.attachedClients === 0) {
+            justDetached = true;
+            if (session.status === "completed" && session.queuedWakeups.length > 0) {
+              this.scheduleWakeupFlush(session.id);
+            }
+          }
+        }
+
+        // Authoritative live sync for Claude Code via ~/.claude/sessions/<pid>.json
+        let handledByClaudeLive = false;
+        if (session.harness === "claude" && claudeLive) {
+          const liveMeta =
+            claudeLive.byTmux.get(session.tmuxSession) ??
+            (session.harnessSessionId
+              ? claudeLive.bySessionId.get(session.harnessSessionId)
+              : undefined);
+
+          if (liveMeta) {
+            handledByClaudeLive = Boolean(liveMeta.status);
+            // Live title sync (picks up `/rename` & Claude auto-titles)
+            if (liveMeta.name && liveMeta.name !== session.title) {
+              session.title = liveMeta.name;
+              const team = session.teamId
+                ? this.state.teams.find((t) => t.id === session.teamId)
+                : undefined;
+              const label = team ? `${team.name}/${session.name}` : liveMeta.name.slice(0, 48);
+              void this.tmux.setSessionOption(session.tmuxSession, "@hq2_label", label);
+              anyChanged = true;
+            }
+
+            if (liveMeta.status === "blocked" || liveMeta.status === "waiting") {
+              if (session.status !== "waiting_for_input") {
+                session.status = "waiting_for_input";
+                session.lastActivityAt = new Date(nowMs).toISOString();
+                anyChanged = true;
+              }
+            } else if (liveMeta.status === "busy" || liveMeta.status === "working") {
+              if (session.status === "waiting_for_input") {
+                // Verify whether the blocking prompt is still on screen; if user answered it in tmux, resume `working`!
+                const pane = await this.tmux.capturePane(session.tmuxSession, {
+                  lines: 24,
+                  ansi: false,
+                });
+                const inferred = inferSessionStateFromPane(pane);
+                if (inferred.status !== "waiting_for_input") {
+                  session.status = "working";
+                  session.statusDetail = undefined;
+                  session.lastActivityAt = new Date(nowMs).toISOString();
+                  session.lastMessageAt = session.lastActivityAt;
+                  anyChanged = true;
+                }
+              } else if (session.status !== "working") {
+                session.status = "working";
+                session.statusDetail = undefined;
+                session.lastActivityAt = new Date(nowMs).toISOString();
+                session.lastMessageAt = session.lastActivityAt;
+                anyChanged = true;
+              }
+            } else if (liveMeta.status === "idle" || liveMeta.status === "done") {
+              const pane = await this.tmux.capturePane(session.tmuxSession, {
+                lines: 24,
+                ansi: false,
+              });
+              const inferred = inferSessionStateFromPane(pane);
+              if (inferred.status === "waiting_for_input") {
+                if (
+                  session.status !== "waiting_for_input" ||
+                  session.statusDetail !== inferred.detail
+                ) {
+                  session.status = "waiting_for_input";
+                  session.statusDetail = inferred.detail;
+                  session.lastActivityAt = new Date(nowMs).toISOString();
+                  anyChanged = true;
+                }
+            } else if (session.status !== "completed") {
+                session.status = "completed";
+                session.statusDetail = undefined;
+                session.lastActivityAt = new Date(nowMs).toISOString();
+                anyChanged = true;
+              }
+              if (
+                session.status === "completed" &&
+                session.queuedWakeups.length > 0 &&
+                session.attachedClients === 0 &&
+                !this.flushTimers.has(session.id)
+              ) {
+                this.scheduleWakeupFlush(session.id);
+              }
+            }
+          }
+        }
+
+        // Pane state reconciliation for non-Claude harnesses (and Claude before sessions/<pid>.json exists).
+        // Inspects ALL active states (including `completed`) so `completed -> working` and
+        // `working -> completed` transitions are always caught even when a hook isn't active.
+        if (!handledByClaudeLive) {
+      const pane = await this.tmux.capturePane(session.tmuxSession, {
+        lines: 24,
+        ansi: false,
+      });
+      const paneModel = inferModelFromPane(pane, session.harness);
+      if (paneModel && paneModel !== session.model) {
+        session.model = paneModel;
+        anyChanged = true;
+      }
+      const inferred = inferSessionStateFromPane(pane);
+
+      if (inferred.status === "waiting_for_input") {
+        if (
+          session.status !== "waiting_for_input" ||
+          session.statusDetail !== inferred.detail
+        ) {
+          session.status = "waiting_for_input";
+          session.statusDetail = inferred.detail;
+          session.lastActivityAt = new Date(nowMs).toISOString();
+          session.lastMessageAt = session.lastActivityAt;
+          this.preToolUseSince.delete(session.id);
+          anyChanged = true;
+        }
+      } else if (inferred.status === "working") {
+        if (session.status !== "working") {
+          session.status = "working";
+          session.statusDetail = undefined;
+          session.lastActivityAt = new Date(nowMs).toISOString();
+          session.lastMessageAt = session.lastActivityAt;
+          anyChanged = true;
+        }
+      } else if (inferred.status === "completed") {
+        if (session.status !== "completed") {
+          const wasWorking = session.status === "working";
+          session.status = "completed";
+          session.statusDetail = undefined;
+          session.lastActivityAt = new Date(nowMs).toISOString();
+          if (wasWorking) session.lastMessageAt = session.lastActivityAt;
+          anyChanged = true;
+        }
+            if (
+              session.queuedWakeups.length > 0 &&
+              session.attachedClients === 0 &&
+              !this.flushTimers.has(session.id)
+            ) {
+              this.scheduleWakeupFlush(session.id);
+            }
+          } else if (justDetached && session.status === "waiting_for_input") {
+            session.status = "completed";
+            session.statusDetail = undefined;
+            session.lastActivityAt = new Date(nowMs).toISOString();
+            anyChanged = true;
+          } else if (
+            session.desiredState === "running" &&
+            (session.status === "crashed" || session.status === "stopped")
+          ) {
+            session.status = "completed";
+            session.statusDetail = undefined;
+            session.lastActivityAt = new Date(nowMs).toISOString();
+            anyChanged = true;
+          }
+        }
+        continue;
+      }
+
+      // Session tmux pane is NOT running!
+      if (session.desiredState !== "running") {
+        if (session.status !== "stopped") {
+          session.status = "stopped";
+          anyChanged = true;
+        }
+        continue;
+      }
+
+      if (session.status === "crashed") {
+        continue; // Circuit breaker tripped; wait for manual `r` / `hq2 start`
+      }
+
+      // Boot recovery does not penalize the crash-loop window
+      if (!options.isBoot) {
+        session.restartCountWindow = session.restartCountWindow.filter(
+          (t) => nowMs - t <= CRASH_LOOP_WINDOW_MS,
+        );
+        session.restartCountWindow.push(nowMs);
+
+        if (session.restartCountWindow.length >= CRASH_LOOP_THRESHOLD) {
+          session.status = "crashed";
+          session.statusDetail = `Crashed ${CRASH_LOOP_THRESHOLD} times within ${Math.round(CRASH_LOOP_WINDOW_MS / 1000)}s`;
+          session.lastActivityAt = new Date(nowMs).toISOString();
+          anyChanged = true;
+          this.broadcast({
+            type: "notice",
+            level: "error",
+            text: `Session "${session.name}" tripped crash-loop circuit breaker; press r to resume manually.`,
+          });
+          continue;
+        }
+      }
+
+      // Respawn via native `--resume`
+      try {
+        session.status = "working";
+        session.statusDetail = options.isBoot ? "Restoring after reboot" : "Resuming after exit";
+        session.lastActivityAt = new Date(nowMs).toISOString();
+        const teamName = session.teamId
+          ? (this.state.teams.find((t) => t.id === session.teamId)?.name ?? "")
+          : "";
+        const nudgePrompt = await this.renderSystemPrompt(
+          options.isBoot ? "resume-boot" : "resume-crash",
+          {
+            "agent.name": session.name,
+            "agent.profile": session.boardProfile ?? session.name,
+            "agent.branch": session.branch ?? "",
+            "agent.host": session.host,
+            "agent.cwd": session.cwd,
+            "agent.harness": session.harness,
+            "team.name": teamName,
+          },
+          {
+            repoRoot: session.repoRoot,
+            fallback: options.isBoot
+              ? "Session restored after machine restart. Check git status and continue if work remains."
+              : "Session restarted after unexpected exit. Check current state and continue.",
+          },
+        );
+        const built = await this.buildHarnessLaunch(session, "resume", {
+          nudgePrompt: nudgePrompt || undefined,
+        });
+        await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+        await this.spawnInTmux(session, built);
+        anyChanged = true;
+      } catch (err) {
+        session.status = "crashed";
+        session.statusDetail = err instanceof Error ? err.message : String(err);
+        anyChanged = true;
+      }
+    }
+
+    if (anyChanged) {
+      this.saveState();
+      this.updateWaitingBanner();
+      this.broadcastSnapshot();
+    }
+  }
+
+  private scheduleWakeupFlush(sessionId: string): void {
+    this.clearFlushTimer(sessionId);
+    const timer = setTimeout(() => {
+      this.flushTimers.delete(sessionId);
+      void this.flushQueuedWakeups(sessionId);
+    }, this.wakeupFlushDelayMs);
+    timer.unref?.();
+    this.flushTimers.set(sessionId, timer);
+  }
+
+  private clearFlushTimer(sessionId: string): void {
+    const existing = this.flushTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+      this.flushTimers.delete(sessionId);
+    }
+  }
+
+  async flushQueuedWakeups(sessionId: string): Promise<boolean> {
+    const session = this.state.sessions.find((s) => s.id === sessionId);
+    if (!session) return false;
+    if (session.queuedWakeups.length === 0) return false;
+    const inProtocol = session.runtimeMode === "protocol";
+    if (inProtocol) {
+      if (session.status !== "completed" || this.protocolManager.isBusy(session.id)) return false;
+    } else {
+      if (session.status !== "completed" || session.attachedClients > 0) return false;
+      if (!(await this.tmux.hasSession(session.tmuxSession))) return false;
+    }
+
+    const batch = session.queuedWakeups.splice(0, session.queuedWakeups.length);
+    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
+    const flagSuffix = boardFlags ? ` ${boardFlags}` : "";
+    let promptText: string;
+    if (batch.length === 1) {
+      const evt = batch[0]!;
+      const ch = evt.channel.startsWith("#") ? evt.channel : `#${evt.channel}`;
+      promptText = await this.renderSystemPrompt(
+        "board-wakeup",
+        {
+          "event.threadId": evt.threadId,
+          "event.channel": ch,
+          "event.reason": evt.reason,
+          "board.flags": boardFlags,
+          "board.flagSuffix": flagSuffix,
+          "agent.name": session.name,
+          "agent.profile": session.boardProfile ?? session.name,
+        },
+        {
+          repoRoot: session.repoRoot,
+          fallback: formatWakeupPrompt(evt, boardFlags),
+        },
+      );
+    } else {
+      const uniqueThreads = [...new Set(batch.map((w) => w.threadId))].join(", ");
+      const uniqueChannels = [
+        ...new Set(batch.map((w) => (w.channel.startsWith("#") ? w.channel : `#${w.channel}`))),
+      ].join(", ");
+      promptText = await this.renderSystemPrompt(
+        "board-wakeup-batch",
+        {
+          count: batch.length,
+          threadIds: uniqueThreads,
+          channels: uniqueChannels,
+          "board.flags": boardFlags,
+          "board.flagSuffix": flagSuffix,
+          "agent.name": session.name,
+          "agent.profile": session.boardProfile ?? session.name,
+        },
+        {
+          repoRoot: session.repoRoot,
+          fallback: `New activity on Vercel Board across ${batch.length} threads (${uniqueThreads}). Read those threads with \`vercel board read <id>${flagSuffix}\` and act on them if needed. When mentioning hq2 agents in \`vercel board post\` / \`reply\`, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
+        },
+      );
+    }
+
+    if (!promptText) {
+      this.saveState();
+      return false;
+    }
+
+    if (inProtocol) {
+      session.statusDetail = `Wakeup (${batch.length})`;
+      await this.protocolManager.sendMessage(session, promptText);
+      return true;
+    }
+
+    if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+      await this.tmux.killSession(session.tmuxSession);
+      session.runtimeMode = "protocol";
+      session.statusDetail = `Wakeup (${batch.length})`;
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+      await this.protocolManager.sendMessage(session, promptText);
+      return true;
+    }
+
+    await this.tmux.sendText(session.tmuxSession, promptText, true);
+    session.status = "working";
+    session.statusDetail = `Wakeup (${batch.length})`;
+    session.lastActivityAt = new Date().toISOString();
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    return true;
+  }
+
+  private async buildHarnessLaunch(
+    session: AgentSession,
+    mode: "start" | "resume" | "import",
+    extra?: { prompt?: string; nudgePrompt?: string; originalSessionId?: string; fork?: boolean },
+  ): Promise<BuiltHarnessCommand> {
+    const adapter = this.registry.get(session.harness);
+    const effectivePersistentRules = await this.buildEffectivePersistentRules(session);
+
+    if (adapter.source === "plugin" && adapter.pluginId) {
+      const ctx =
+        mode === "resume"
+          ? {
+              session: {
+                ...session,
+                persistentRules: effectivePersistentRules,
+              },
+              nudgePrompt: extra?.nudgePrompt,
+              socketPath: this.socketPath,
+              hq2Bin: this.hq2Bin,
+            }
+          : mode === "import"
+            ? {
+                hq2SessionId: session.id,
+                name: session.name,
+                title: session.title,
+                cwd: session.cwd,
+                settings: session.settings,
+                prompt: extra?.prompt,
+                persistentRules: effectivePersistentRules,
+                isTeamSession: Boolean(session.teamId),
+                socketPath: this.socketPath,
+                hq2Bin: this.hq2Bin,
+                originalSessionId: extra?.originalSessionId ?? session.harnessSessionId ?? "",
+                fork: Boolean(extra?.fork),
+              }
+            : {
+                hq2SessionId: session.id,
+                name: session.name,
+                title: session.title,
+                cwd: session.cwd,
+                settings: session.settings,
+                prompt: extra?.prompt,
+                persistentRules: effectivePersistentRules,
+                isTeamSession: Boolean(session.teamId),
+                socketPath: this.socketPath,
+                hq2Bin: this.hq2Bin,
+              };
+      const pluginBuilt = await this.pluginHost.buildPluginHarnessCommand(
+        adapter.pluginId,
+        adapter.id,
+        mode,
+        ctx,
+      );
+      if (pluginBuilt) return pluginBuilt;
+    }
+
+    const codexTeamRule =
+      session.harness === "codex" && session.teamId
+        ? await this.renderSystemPrompt(
+            "codex-team-rules",
+            {
+              "agent.name": session.name,
+              "agent.profile": session.boardProfile ?? session.name,
+              "board.flags": this.boardRouter.getResolvedTarget().flagsString,
+            },
+            {
+              repoRoot: session.repoRoot,
+              fallback:
+                "You are permitted to run `vercel board` commands to read and post team updates on Vercel Board.",
+            },
+          )
+        : undefined;
+
+    if (mode === "resume") {
+      return adapter.buildResumeCommand({
+        session: {
+          ...session,
+          persistentRules: effectivePersistentRules,
+        },
+        nudgePrompt: extra?.nudgePrompt,
+        teamBoardRule: codexTeamRule,
+        socketPath: this.socketPath,
+        hq2Bin: this.hq2Bin,
+      });
+    }
+    if (mode === "import") {
+      return adapter.buildImportCommand({
+        hq2SessionId: session.id,
+        name: session.name,
+        title: session.title,
+        cwd: session.cwd,
+        settings: session.settings,
+        prompt: extra?.prompt,
+        persistentRules: effectivePersistentRules,
+        teamBoardRule: codexTeamRule,
+        isTeamSession: Boolean(session.teamId),
+        socketPath: this.socketPath,
+        hq2Bin: this.hq2Bin,
+        originalSessionId: extra?.originalSessionId ?? "",
+        fork: Boolean(extra?.fork),
+      });
+    }
+    return adapter.buildStartCommand({
+      hq2SessionId: session.id,
+      name: session.name,
+      title: session.title,
+      cwd: session.cwd,
+      settings: session.settings,
+      prompt: extra?.prompt,
+      persistentRules: effectivePersistentRules,
+      teamBoardRule: codexTeamRule,
+      isTeamSession: Boolean(session.teamId),
+      socketPath: this.socketPath,
+      hq2Bin: this.hq2Bin,
+    });
+  }
+
+  private async buildEffectivePersistentRules(session: AgentSession): Promise<string | undefined> {
+    if (session.kind === "assistant") {
+      const paths = getHq2Paths(this.hq2Home);
+      const sourceRepo = this.getResolvedAssistantSourceRepo();
+      const bugReportRepo = this.getResolvedBugReportRepo();
+      const guides = ensureAssistantGuides({
+        hq2Home: this.hq2Home,
+        sourceRepoPath: sourceRepo,
+        bugReportRepo,
+        boardFlags: this.boardRouter.getResolvedTarget().flagsString,
+      });
+      const rendered = await this.renderSystemPrompt(
+        "assistant",
+        {
+          "hq2.home": paths.home,
+          "hq2.logPath": paths.logPath,
+          "hq2.tuiLogPath": getTuiLogPath(this.hq2Home),
+          "hq2.statePath": paths.statePath,
+          "hq2.configPath": paths.configPath,
+          "hq2.sourceRepo": sourceRepo ?? "(not configured — set in [S] Settings)",
+          "hq2.bugReportRepo": bugReportRepo,
+          "guides.logs": guides.logsGuidePath,
+          "guides.ops": guides.opsGuidePath,
+          "guides.dev": guides.devGuidePath,
+        },
+        {
+          repoRoot: sourceRepo,
+          fallback: `You are the hq2 Assistant. Logs: ${paths.logPath}, ${getTuiLogPath(this.hq2Home)}. State: ${paths.statePath}. Source repo: ${sourceRepo ?? "unconfigured"}. Always request authorization via \`hq2 assistant request-code-edit --reason "..."\` before modifying hq2 source code.`,
+        },
+      );
+      const extras: string[] = [];
+      if (rendered) extras.push(rendered);
+      if (this.previousAssistantTranscriptPath && existsSync(this.previousAssistantTranscriptPath)) {
+        extras.push(
+          `Previous assistant session transcript (from before harness switch): \`${this.previousAssistantTranscriptPath}\` (read only if the user references prior context).`,
+        );
+      }
+      return extras.join("\n\n").trim() || undefined;
+    }
+
+    const target = this.boardRouter.getResolvedTarget();
+    const parts: string[] = [];
+    const team = session.teamId
+      ? this.state.teams.find((t) => t.id === session.teamId)
+      : undefined;
+    const handleLabel = team ? `${team.name}/${session.name}` : (session.title?.trim() || session.name);
+    const rawProfile = session.boardProfile ?? session.name;
+    const roleSnippet = session.role ? `, role \`${session.role}\`` : "";
+    const modeSnippet = team?.templateName ? `, mode \`${team.templateName}\`` : "";
+    parts.push(
+      `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}). Load the \`hq2\` skill (\`hq2 peers\`, \`hq2 send\`, \`hq2 broadcast\`, \`hq2 peek\`, \`hq2 decision\`) whenever you need to inspect the org chart or message other agents. On Vercel Board (\`vercel board post\` / \`reply\`), always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
+    );
+    if (team?.context?.trim()) {
+      parts.push(`## Shared Team Context (${team.name})\n\n${team.context.trim()}`);
+    }
+    if (session.persistentRules?.trim()) {
+      parts.push(session.persistentRules.trim());
+    }
+    if (target.configured && session.boardProfile && !session.teamId) {
+      const flagPart = target.flagsString ? ` (${target.flagsString})` : "";
+      const standaloneRules = await this.renderSystemPrompt(
+        "standalone-board-rules",
+        {
+          "agent.name": session.name,
+          "agent.profile": session.boardProfile,
+          "board.flags": target.flagsString,
+          "board.flagPart": flagPart,
+        },
+        {
+          repoRoot: session.repoRoot,
+          fallback: `Your hq2 Vercel Board profile is \`${session.boardProfile}\` (env \`BOARD_PROFILE=${session.boardProfile}\`, Board mention \`@hq2/${session.boardProfile}\`). Whenever you post or reply on Vercel Board${flagPart}, always use \`--as ${session.boardProfile}\` (never generic harness names like \`antigravity\`, \`claude\`, or \`codex\`) so teammates can mention you back as \`@hq2/${session.boardProfile}\`. When mentioning other hq2 agents on Vercel Board, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
+        },
+      );
+      if (standaloneRules) {
+        parts.push(standaloneRules);
+      }
+    }
+    return parts.length > 0 ? parts.join("\n\n") : undefined;
+  }
+
+  private allocateStandaloneBoardProfile(
+    name: string,
+    title?: string,
+    excludeSessionId?: string,
+  ): string {
+    const used = new Set(
+      this.state.sessions
+        .filter((s) => s.id !== excludeSessionId && s.boardProfile)
+        .map((s) => s.boardProfile!.toLowerCase()),
+    );
+    const rawBase =
+      (title?.trim() ? sanitizeSlug(title) : sanitizeSlug(name)) || sanitizeSlug(name) || "agent";
+    const base = rawBase.slice(0, 36).replace(/-+$/, "") || sanitizeSlug(name) || "agent";
+    if (!used.has(base)) return base;
+    const withName = `${base.slice(0, 24)}-${sanitizeSlug(name)}`.replace(/-+$/, "");
+    if (!used.has(withName)) return withName;
+    for (let i = 2; i < 100; i += 1) {
+      const candidate = `${base.slice(0, 32)}-${i}`;
+      if (!used.has(candidate)) return candidate;
+    }
+    return `${base.slice(0, 28)}-${randomUUID().slice(0, 6)}`;
+  }
+
+  private async writePreLaunchFiles(
+    cwd: string,
+    files?: Array<{ relativePath: string; content: string; gitExclude?: boolean }>,
+  ): Promise<void> {
+    if (!files || files.length === 0) return;
+    for (const f of files) {
+      const fullPath = resolve(cwd, f.relativePath);
+      if (f.relativePath === ".agents/hooks.json") {
+        mergeAgyHooksFile(fullPath, this.hq2Bin);
+      } else {
+        mkdirSync(dirname(fullPath), { recursive: true });
+        writeFileSync(fullPath, f.content, "utf8");
+      }
+      if (f.gitExclude) {
+        await ensureGitInfoExclude(cwd, f.relativePath);
+      }
+    }
+  }
+
+  private async spawnInTmux(session: AgentSession, built: BuiltHarnessCommand): Promise<void> {
+    const team = session.teamId ? this.state.teams.find((t) => t.id === session.teamId) : undefined;
+    const displayTitle = session.title?.trim() || session.name;
+    const label = team ? `${team.name}/${session.name}` : displayTitle.slice(0, 48);
+    const modelPart = [session.settings.model, session.settings.effort].filter(Boolean).join(" · ");
+    const meta = [
+      modelPart ? `${session.harness} (${modelPart})` : session.harness,
+      session.host,
+      session.branch,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const boardTarget = this.boardRouter.getResolvedTarget();
+    const mergedEnv: Record<string, string> = {
+      ...boardTarget.env,
+      ...(session.boardProfile
+        ? {
+            BOARD_PROFILE: session.boardProfile,
+            HQ2_BOARD_PROFILE: session.boardProfile,
+          }
+        : {}),
+      ...built.env,
+    };
+
+    const command = formatShellCommand(built.argv);
+    await this.tmux.createSession({
+      name: session.tmuxSession,
+      cwd: session.cwd,
+      command,
+      env: mergedEnv,
+      label,
+      meta,
+    });
+    this.updateWaitingBanner();
+  }
+
+  private updateWaitingBanner(): void {
+    const waitingCount = this.getMergedSessions().filter(
+      (s) => s.status === "waiting_for_input",
+    ).length;
+    void this.tmux.setWaitingBanner(waitingCount);
+  }
+
+  // --- Unix Socket Server & RPC Dispatcher ---
+
+  private async startUnixSocketServer(): Promise<void> {
+    const sock = this.socketPath;
+    mkdirSync(dirname(sock), { recursive: true });
+    if (existsSync(sock)) {
+      try {
+        unlinkSync(sock);
+      } catch {
+        // ignore
+      }
+    }
+
+    const server = createServer((socket: Socket) => {
+      const peer = new NdjsonRpcPeer(socket, socket, {
+        role: "server",
+        onRequest: (method, params) => this.handleRpcRequest(method, params),
+      });
+      this.clientPeers.add(peer);
+      peer.onClose(() => {
+        this.clientPeers.delete(peer);
+      });
+      peer.sendHandshake({
+        version: HQ2_VERSION,
+        protocolVersion: 1,
+        pid: process.pid,
+        platform: process.platform,
+        hostAlias: this.hostAlias,
+      });
+    });
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(sock, () => {
+        server.off("error", rejectListen);
+        resolveListen();
+      });
+    });
+
+    this.server = server;
+  }
+
+  async handleRpcRequest(method: string, params: unknown): Promise<unknown> {
+    const p = (params ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "snapshot":
+        return this.getSnapshot();
+      case "session.create":
+        return this.createSession(params as CreateSessionParams);
+      case "session.stop":
+        return this.stopSession(String(p.target));
+      case "session.start":
+        return this.startSession(String(p.target), typeof p.nudgePrompt === "string" ? p.nudgePrompt : undefined);
+      case "session.remove":
+        await this.removeSession(String(p.target));
+        return { ok: true };
+      case "session.move":
+        return this.moveSession(params as MoveSessionParams);
+      case "session.capture":
+        return this.captureSessionPane(String(p.target), typeof p.lines === "number" ? p.lines : 80);
+      case "session.getTranscript":
+        return this.getSessionTranscript(
+          String(p.target),
+          typeof p.maxItems === "number" ? p.maxItems : 120,
+        );
+      case "session.sendInput":
+        await this.sendInputToSession(
+          String(p.target),
+          String(p.input ?? ""),
+          p.options as { literal?: boolean; enter?: boolean } | undefined,
+        );
+        return { ok: true };
+      case "session.prepareAttach":
+        return this.prepareAttachSession(String(p.target), {
+          allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),
+        });
+      case "session.nextWaiting": {
+        const next = this.state.sessions.find((s) => s.status === "waiting_for_input");
+        if (next) {
+          await this.tmux.switchClient(next.tmuxSession);
+        }
+        return next ?? null;
+      }
+      case "team.create":
+        return this.createTeam(params as CreateTeamParams);
+      case "team.updateContext":
+        return this.updateTeamContext(params as UpdateTeamContextParams);
+      case "team.updateTemplate":
+        return this.updateTeamTemplate(params as UpdateTeamTemplateParams);
+      case "config.update":
+        return this.updateConfig(params as UpdateHq2ConfigParams);
+      case "assistant.send":
+        return this.sendAssistantMessage(String(p.text ?? ""));
+      case "assistant.reset":
+        return this.resetAssistantSession({
+          preserveTranscriptHint: Boolean(p.preserveTranscriptHint),
+        });
+      case "assistant.getTranscript": {
+        const assistant = this.getAssistantSession();
+        if (!assistant) {
+          return { sessionId: "", items: [], queuedMessages: [] };
+        }
+        return this.protocolManager.getTranscript(
+          assistant,
+          typeof p.maxItems === "number" ? p.maxItems : 160,
+        );
+      }
+      case "assistant.requestCodeEdit":
+        return this.requestAssistantCodeEdit(
+          String(p.reason ?? "Modify hq2 source code"),
+          typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
+        );
+      case "assistant.respondCodeEdit":
+        return this.respondAssistantCodeEdit({
+          decision: (p.decision as "once" | "session" | "deny") ?? "deny",
+          reason: typeof p.reason === "string" ? p.reason : undefined,
+        });
+      case "assistant.revokeCodeEdit":
+        return this.revokeAssistantCodeEdit();
+      case "assistant.reloadDaemon":
+        return this.reloadDaemonFromAssistant();
+      case "assistant.draftBugReport":
+        return this.draftAssistantBugReport({
+          title: String(p.title ?? "Bug report"),
+          summary: String(p.summary ?? ""),
+          stepsToReproduce: typeof p.stepsToReproduce === "string" ? p.stepsToReproduce : undefined,
+          expectedBehavior: typeof p.expectedBehavior === "string" ? p.expectedBehavior : undefined,
+          actualBehavior: typeof p.actualBehavior === "string" ? p.actualBehavior : undefined,
+          codePointer: typeof p.codePointer === "string" ? p.codePointer : undefined,
+          logExcerpt: typeof p.logExcerpt === "string" ? p.logExcerpt : undefined,
+          includeRecentErrors: p.includeRecentErrors === undefined ? true : Boolean(p.includeRecentErrors),
+          labels: Array.isArray(p.labels) ? p.labels.map(String) : undefined,
+          repo: typeof p.repo === "string" ? p.repo : undefined,
+        });
+      case "assistant.submitBugReport":
+        return this.requestAssistantBugReportSubmit({
+          title: String(p.title ?? "Bug report"),
+          summary: typeof p.summary === "string" ? p.summary : undefined,
+          stepsToReproduce: typeof p.stepsToReproduce === "string" ? p.stepsToReproduce : undefined,
+          expectedBehavior: typeof p.expectedBehavior === "string" ? p.expectedBehavior : undefined,
+          actualBehavior: typeof p.actualBehavior === "string" ? p.actualBehavior : undefined,
+          codePointer: typeof p.codePointer === "string" ? p.codePointer : undefined,
+          logExcerpt: typeof p.logExcerpt === "string" ? p.logExcerpt : undefined,
+          includeRecentErrors: p.includeRecentErrors === undefined ? true : Boolean(p.includeRecentErrors),
+          labels: Array.isArray(p.labels) ? p.labels.map(String) : undefined,
+          repo: typeof p.repo === "string" ? p.repo : undefined,
+          filePath: typeof p.filePath === "string" ? p.filePath : undefined,
+          timeoutMs: typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
+        });
+      case "assistant.respondBugReport":
+        return this.respondAssistantBugReport({
+          decision: p.decision === "submit" ? "submit" : "cancel",
+        });
+      case "assistant.prepareAttach": {
+        const assistant = await this.ensureAssistantSession();
+        return this.prepareAttachSession(assistant.id, {
+          allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),
+        });
+      }
+      case "daemon.diag":
+        return this.getDiagnostics();
+      case "team.addMember":
+        return this.addTeamMember(params as TeamAddMemberParams);
+      case "team.stop":
+        await this.stopTeam(String(p.target));
+        return { ok: true };
+      case "team.start":
+        await this.startTeam(String(p.target));
+        return { ok: true };
+      case "team.remove":
+        await this.removeTeam(String(p.target));
+        return { ok: true };
+      case "import.discover":
+        return this.discoverExternalSessions({
+          host: typeof p.host === "string" ? p.host : undefined,
+          harness: typeof p.harness === "string" ? p.harness : undefined,
+        });
+      case "import.session":
+        return this.importExternalSession(params as ImportSessionParams);
+      case "hook.event":
+        return this.handleHookEvent(params as HookEventPayload);
+      case "board.listChannels":
+        return this.listBoardChannels();
+      case "board.listThreads":
+        return this.listBoardThreads(typeof p.channel === "string" ? p.channel : undefined);
+      case "board.readThread":
+        return this.readBoardThread(String(p.threadId));
+      case "board.reply":
+        return this.replyBoardThread(String(p.threadId), String(p.text));
+      case "board.post":
+        return this.postBoardMessage(
+          String(p.channel),
+          String(p.text),
+          p.labels as Record<string, string> | undefined,
+        );
+      case "board.status":
+        return this.refreshBoardAuthStatus({ includeTeams: Boolean(p.includeTeams) });
+      case "board.configure":
+        return this.configureBoard(params as ConfigureBoardParams);
+      case "templates.list":
+        return this.listTemplates(typeof p.repoRoot === "string" ? p.repoRoot : undefined);
+      case "templates.listAll":
+        return this.listAllTemplates(typeof p.repoRoot === "string" ? p.repoRoot : undefined);
+      case "templates.prepareEdit":
+        return this.prepareTemplateForEdit({
+          kind: p.kind === "system" ? "system" : "team",
+          name: String(p.name ?? ""),
+          scope: p.scope === "repo" ? "repo" : "user",
+          repoRoot: typeof p.repoRoot === "string" ? p.repoRoot : undefined,
+        });
+      case "templates.reset":
+        return this.resetTemplateOverride({
+          kind: p.kind === "system" ? "system" : "team",
+          name: String(p.name ?? ""),
+          scope: p.scope === "repo" ? "repo" : "user",
+          repoRoot: typeof p.repoRoot === "string" ? p.repoRoot : undefined,
+        });
+      case "ide2.resolveTargets":
+        return this.resolveIde2Targets(params as ResolveIde2TargetsParams);
+      case "agent.send":
+        return this.agentSend(params as AgentSendParams);
+      case "agent.broadcast":
+        return this.agentBroadcast(params as AgentBroadcastParams);
+      case "agent.decision":
+        return this.agentDecision(params as AgentDecisionParams);
+      case "host.add":
+        return this.addHost(p.host as HostConfig, { skipBootstrap: Boolean(p.skipBootstrap) });
+      case "host.remove":
+        await this.removeHost(String(p.alias));
+        return { ok: true };
+      case "host.doctor":
+        return this.doctorHost(String(p.alias));
+      case "plugin.list":
+        return this.pluginHost.listStatuses();
+      case "plugin.install": {
+        const res = await installPlugin(String(p.spec), {
+          hq2Home: this.hq2Home,
+          link: Boolean(p.link),
+          approvePermissions: Boolean(p.approvePermissions),
+        });
+        await this.pluginHost.reloadPlugin(res.entry.id);
+        return res;
+      }
+      case "plugin.update": {
+        const res = await updatePlugin(typeof p.id === "string" ? p.id : undefined, {
+          hq2Home: this.hq2Home,
+          approvePermissions: Boolean(p.approvePermissions),
+        });
+        for (const r of res) await this.pluginHost.reloadPlugin(r.entry.id);
+        return res;
+      }
+      case "plugin.setEnabled": {
+        const entry = setPluginEnabled(String(p.id), Boolean(p.enabled), this.hq2Home);
+        await this.pluginHost.reloadPlugin(entry.id);
+        return entry;
+      }
+      case "plugin.remove":
+        await this.pluginHost.stopPlugin(String(p.id));
+        removePlugin(String(p.id), this.hq2Home);
+        this.broadcastSnapshot();
+        return { ok: true };
+      case "plugin.cli":
+        return this.pluginHost.invokeCli(String(p.subcommand), Array.isArray(p.args) ? (p.args as string[]) : []);
+      case "plugin.rpc":
+        return this.pluginHost.invokePluginRpc(String(p.pluginId), String(p.method), p.params);
+      case "daemon.down":
+        this.log("info", "Received daemon.down request");
+        setTimeout(() => void this.shutdown({ stopSessions: true }), 50);
+        return { ok: true };
+      default:
+        this.log("warn", `Unknown RPC method "${method}"`);
+        throw new Error(`Unknown hq2d RPC method "${method}"`);
+    }
+  }
+
+  private log(level: "info" | "warn" | "error", message: string): void {
+    appendLog(getDaemonLogPath(this.hq2Home), level, "hq2d", message);
+  }
+
+  // --- Helpers ---
+
+  private ensureRemoteProxy(host: HostConfig, autoConnect = true): RemoteHostProxy {
+    const existing = this.remoteProxies.get(host.alias);
+    if (existing) return existing;
+
+    const proxy = new RemoteHostProxy({
+      host,
+      spawnTransport: this.spawnRemoteTransport,
+      onStateChange: (state) => {
+        this.broadcast({ type: "host.updated", host: state });
+      },
+      onRemoteEvent: (alias, evt) => {
+        if (evt.type === "snapshot") {
+          this.remoteSnapshots.set(alias, evt.snapshot);
+        }
+        this.broadcastSnapshot();
+      },
+    });
+
+    this.remoteProxies.set(host.alias, proxy);
+    if (autoConnect) {
+      void proxy
+        .connect()
+        .then((snap) => {
+          this.remoteSnapshots.set(host.alias, snap);
+          this.broadcastSnapshot();
+        })
+        .catch(() => {});
+    }
+
+    return proxy;
+  }
+
+  private requireRemoteProxy(alias: string): RemoteHostProxy {
+    const proxy = this.remoteProxies.get(alias);
+    if (!proxy) {
+      throw new Error(`SSH host "${alias}" is not registered. Run \`hq2 host add ${alias} <user@host>\`.`);
+    }
+    return proxy;
+  }
+
+  private async refreshRemoteSnapshot(alias: string): Promise<void> {
+    const proxy = this.remoteProxies.get(alias);
+    if (!proxy) return;
+    try {
+      const snap = await proxy.call<DaemonSnapshot>("snapshot");
+      this.remoteSnapshots.set(alias, snap);
+      this.broadcastSnapshot();
+    } catch {
+      // ignore
+    }
+  }
+
+  private getMergedSessions(): AgentSession[] {
+    const merged: AgentSession[] = this.state.sessions.filter((s) => s.kind !== "assistant");
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      for (const s of snap.sessions) {
+        if (s.kind !== "assistant") {
+          merged.push({ ...s, host: alias });
+        }
+      }
+    }
+    return merged;
+  }
+
+  private getMergedTeams(): Team[] {
+    const byId = new Map<string, Team>();
+    for (const t of this.state.teams) byId.set(t.id, t);
+    for (const snap of this.remoteSnapshots.values()) {
+      for (const t of snap.teams) {
+        if (!byId.has(t.id)) byId.set(t.id, t);
+      }
+    }
+    return [...byId.values()];
+  }
+
+  private getHostRuntimeStates(): HostRuntimeState[] {
+    const localState: HostRuntimeState = {
+      alias: this.hostAlias,
+      target: "local",
+      status: "connected",
+      rttMs: 0,
+      harnesses: this.cachedProbes,
+      lastSeenAt: new Date().toISOString(),
+    };
+    const remotes = this.state.hosts.map((h) => {
+      const proxy = this.remoteProxies.get(h.alias);
+      return (
+        proxy?.state ?? {
+          alias: h.alias,
+          target: h.target,
+          status: "offline" as const,
+          harnesses: [],
+        }
+      );
+    });
+    return [localState, ...remotes];
+  }
+
+  private findSession(
+    idOrName: string,
+  ): { session: AgentSession; remoteHost?: string } | null {
+    // 1. Exact ID or name or team/name on local host
+    const localMatch = matchSessionInList(this.state.sessions, this.state.teams, idOrName);
+    if (localMatch) return { session: localMatch };
+
+    // 2. Check remote hosts
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      const remoteMatch = matchSessionInList(snap.sessions, [...this.state.teams, ...snap.teams], idOrName);
+      if (remoteMatch) return { session: { ...remoteMatch, host: alias }, remoteHost: alias };
+    }
+    return null;
+  }
+
+  private refreshSessionMetadataFromDisk(session: AgentSession): boolean {
+    let changed = false;
+    if (this.registry.has(session.harness)) {
+      const adapter = this.registry.get(session.harness);
+      const meta = adapter.detectSessionMetadata?.(session);
+      if (meta?.model && meta.model !== session.model) {
+        session.model = meta.model;
+        changed = true;
+      }
+      if (meta?.lastMessageAt) {
+        const curMs = session.lastMessageAt ? Date.parse(session.lastMessageAt) : 0;
+        const diskMs = Date.parse(meta.lastMessageAt);
+        if (Number.isFinite(diskMs) && (!session.lastMessageAt || diskMs > curMs)) {
+          session.lastMessageAt = meta.lastMessageAt;
+          changed = true;
+        }
+      }
+    }
+    if (!session.model) {
+      const streamTail = this.protocolManager.getStreamTail(session.id, 30);
+      const inferred = inferModelFromPane(streamTail, session.harness);
+      if (inferred) {
+        session.model = inferred;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private backfillAllSessionMetadata(): void {
+    let changed = false;
+    for (const s of this.state.sessions) {
+      if (this.refreshSessionMetadataFromDisk(s)) {
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.saveState();
+    }
+  }
+
+  private async refreshProbes(): Promise<void> {
+    this.cachedProbes = await this.registry.probeAll();
+  }
+
+  private broadcast(event: DaemonEvent): void {
+    for (const peer of this.clientPeers) {
+      peer.emitEvent(event);
+    }
+    this.pluginHost.broadcastEvent(event);
+  }
+
+  private broadcastSnapshot(): void {
+    const snapshot = this.getSnapshot();
+    const evt: DaemonEvent = { type: "snapshot", snapshot };
+    for (const peer of this.clientPeers) {
+      peer.emitEvent(evt);
+    }
+  }
+
+  private loadStateFromDisk(): Hq2DaemonState {
+    const paths = getHq2Paths(this.hq2Home);
+    const parsed = readJsonFile<Hq2DaemonState>(paths.statePath);
+    if (parsed && parsed.version === 1) {
+      const migratedSessions = Array.isArray(parsed.sessions)
+        ? parsed.sessions.map((s) => ({
+            ...s,
+            status: normalizeLegacyStatus(s.status),
+          }))
+        : [];
+      return {
+        version: 1,
+        sessions: migratedSessions,
+        teams: Array.isArray(parsed.teams) ? parsed.teams : [],
+        hosts: Array.isArray(parsed.hosts) ? parsed.hosts : this.config.hosts ?? [],
+        boardCursor: parsed.boardCursor,
+        boardSeenMessageIds: Array.isArray(parsed.boardSeenMessageIds)
+          ? parsed.boardSeenMessageIds
+          : undefined,
+      };
+    }
+    return {
+      version: 1,
+      sessions: [],
+      teams: [],
+      hosts: this.config.hosts ?? [],
+    };
+  }
+
+  private isStillPidOwner(): boolean {
+    if (!this.ownsPidFile) return true;
+    const paths = getHq2Paths(this.hq2Home);
+    if (!existsSync(paths.pidPath)) return true;
+    try {
+      const ownerPid = Number.parseInt(readFileSync(paths.pidPath, "utf8").trim(), 10);
+      if (Number.isFinite(ownerPid) && ownerPid > 0 && ownerPid !== process.pid) {
+        if (!this.shuttingDown) {
+          this.log("warn", `Superseded by newer hq2d (pid=${ownerPid}); shutting down.`);
+          void this.shutdown({ stopSessions: false });
+        }
+        return false;
+      }
+    } catch {
+      // ignore transient read errors
+    }
+    return true;
+  }
+
+  private saveState(): void {
+    if (!this.isStillPidOwner()) return;
+    const paths = getHq2Paths(this.hq2Home);
+    writeJsonAtomic(paths.statePath, this.state);
+  }
+}
+
+function normalizeLegacyStatus(raw: string): AgentSession["status"] {
+  if (raw === "needs_permission") return "waiting_for_input";
+  if (raw === "idle") return "completed";
+  if (raw === "starting") return "working";
+  if (
+    raw === "working" ||
+    raw === "waiting_for_input" ||
+    raw === "completed" ||
+    raw === "stopped" ||
+    raw === "crashed"
+  ) {
+    return raw;
+  }
+  return "completed";
+}
+
+function matchSessionInList(
+  sessions: AgentSession[],
+  teams: Team[],
+  target: string,
+): AgentSession | undefined {
+  const clean = target.trim();
+  const byId = sessions.find((s) => s.id === clean || s.tmuxSession === clean);
+  if (byId) return byId;
+
+  if (clean.includes("/")) {
+    const [teamName, agentName] = clean.split("/");
+    const team = teams.find((t) => t.name === teamName);
+    if (team) {
+      const exact = sessions.find((s) => s.teamId === team.id && s.name === agentName);
+      if (exact) return exact;
+    }
+  }
+
+  return sessions.find((s) => s.name === clean || s.boardProfile === clean);
+}
+
+function buildTmuxSessionName(scope: string, agentName: string, id: string): string {
+  const shortId = id.replace(/-/g, "").slice(0, 6);
+  return `hq2-${sanitizeSlug(scope)}-${sanitizeSlug(agentName)}-${shortId}`;
+}
+
+function parseDraftFileContent(
+  raw: string,
+  fallbackTitle: string,
+): { title: string; body: string } {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  let title = fallbackTitle;
+  let bodyStartIdx = 0;
+  if (lines[0]?.startsWith("# ")) {
+    title = lines[0].slice(2).trim() || fallbackTitle;
+    bodyStartIdx = 1;
+    while (
+      bodyStartIdx < lines.length &&
+      (lines[bodyStartIdx]!.trim() === "" || /^<!--.*-->$/.test(lines[bodyStartIdx]!.trim()))
+    ) {
+      bodyStartIdx += 1;
+    }
+  }
+  return {
+    title,
+    body: lines.slice(bodyStartIdx).join("\n").trim(),
+  };
+}
+
+function resolveDefaultHq2Bin(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "..", "..", "bin", "hq2.mjs"),
+    resolve(here, "..", "bin", "hq2.mjs"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return "hq2";
+}
