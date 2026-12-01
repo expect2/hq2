@@ -246,38 +246,48 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(openInIde2).toHaveBeenCalledWith(fx.agentWorking);
 
-    // 3. Switch to Slack-style 3-pane Board (`b`), verify Channels / Conversations / Thread, reply immediately, and post (`Esc` + `p`)
+    // 3. Switch to Slack-style 2-pane Board (`b`): Channels | Wide Channel Feed (Thread Drawer closed by default!)
     tui.stdin.write("b");
     await tui.settle();
     const boardFrame = tui.lastFrame();
     expect(boardFrame).toContain("Channels");
-    expect(boardFrame).toContain("All channels");
+    expect(boardFrame).toContain("All activity");
     expect(boardFrame).toContain("Open decisions");
-    expect(boardFrame).toContain("Thread · #hq/billing-v2");
-    expect(boardFrame).toContain("Hourly matches our webhook cadence.");
-    expect(boardFrame).toContain("Reply → #hq/billing-v2");
+    expect(boardFrame).toContain("Message #hq/billing-v2");
+    expect(boardFrame).not.toContain("Thread · #hq/billing-v2");
 
-    // Switch focus left to Channels (`←`), move down to Open decisions (`↓`), back to Messages (`→`) — all while composer stays open!
+    // Switch focus left to Channels (`←`), move down to Open decisions (`↓`), back to Feed (`→`)
     tui.stdin.write("\x1b[D");
     await tui.settle();
     tui.stdin.write("\x1b[B");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Open decisions (1)");
+    expect(tui.lastFrame()).toContain("Open decisions (1 message)");
     tui.stdin.write("\x1b[C");
     await tui.settle();
 
-    // Type reply immediately without pressing `r`!
+    // Press empty Enter to open the Slack Thread Drawer (auto-collapses Channels sidebar!)
+    tui.stdin.write("\r");
+    await tui.settle();
+    const threadOpenFrame = tui.lastFrame();
+    expect(threadOpenFrame).toContain("Thread · #hq/billing-v2");
+    expect(threadOpenFrame).toContain("Hourly matches our webhook cadence.");
+    expect(threadOpenFrame).toContain("Reply in thread · #hq/billing-v2");
+    expect(threadOpenFrame).not.toContain("All activity");
+
+    // Type reply immediately inside the open Thread Drawer!
     tui.stdin.write("Go with hourly");
     await tui.settle();
     tui.stdin.write("\r");
     await tui.settle();
     expect(replyBoardThread).toHaveBeenCalledWith("msg_dec1", "Go with hourly");
 
-    // Enter hotkey mode (`Esc`) and switch to new post (`p`)
+    // Close Thread Drawer (`Esc` to Reader -> `q` closes drawer) -> returns cleanly to 2-pane Channel View!
     tui.stdin.write("\x1b");
     await tui.settle();
-    tui.stdin.write("p");
+    tui.stdin.write("q");
     await tui.settle();
+    expect(tui.lastFrame()).toContain("All activity");
+    expect(tui.lastFrame()).toContain("Message #");
     tui.stdin.write("New decision topic");
     await tui.settle();
     tui.stdin.write("\r");
@@ -616,10 +626,11 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(tui.lastFrame()).not.toContain("hq2 Help — Keybindings Summary");
 
-    // `q` in Thread reader exits back to Conversations without closing hq2
+    // `q` in Thread reader closes Thread Drawer back to 2-pane Slack Channel Feed without closing hq2!
     tui.stdin.write("q");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("HOTKEYS · Tab/←/→ pane");
+    expect(tui.lastFrame()).toContain("Channels");
+    expect(tui.lastFrame()).not.toContain("Thread · #decisions");
 
     await tui.unmount();
   });
@@ -1279,34 +1290,22 @@ describe("Pure-black OpenTUI cockpit", () => {
       "Heads up @all — deploy window at 5pm",
     );
 
-    // 2. Empty Enter on Team row -> opens Board tab directly on `#hq/billing-v2`
+    // 2. Empty Enter on Team row -> opens Slack 2-pane Board directly on `#hq/billing-v2` with `Message #hq/billing-v2` composer ready!
     tui.stdin.write("\r");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("#hq/billing-v2");
+    expect(tui.lastFrame()).toContain("Message #hq/billing-v2");
 
-    // 3. Press `Esc` -> `p` switches to Post composer; Tab cycles channel; Ctrl+K lets user type a custom channel
-    tui.stdin.write("\x1b");
-    await tui.settle();
-    tui.stdin.write("p");
-    await tui.settle();
-    expect(tui.lastFrame()).toContain("Post → #hq/billing-v2");
-
-    // Tab cycles to next channel (`decisions`)
-    tui.stdin.write("\t");
-    await tui.settle();
-    expect(tui.lastFrame()).toContain("Post → #decisions");
-
-    // Ctrl+K edits channel directly, Ctrl+U clears it, type custom channel `ops/alerts`, Enter confirms channel
+    // 3. Ctrl+K edits channel directly, Ctrl+U clears it, type custom channel `ops/alerts`, Enter confirms channel
     tui.stdin.write("\x0b");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Channel → #decisions_");
+    expect(tui.lastFrame()).toContain("Channel → #hq/billing-v2_");
     tui.stdin.write("\x15");
     await tui.settle();
     tui.stdin.write("ops/alerts");
     await tui.settle();
     tui.stdin.write("\r");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Post → #ops/alerts");
+    expect(tui.lastFrame()).toContain("Message #ops/alerts");
 
     // Type first line, press Ctrl+E to append multi-line text via $EDITOR, then Enter to post
     tui.stdin.write("First line");
@@ -1322,7 +1321,7 @@ describe("Pure-black OpenTUI cockpit", () => {
       "First line\nSecond line from editor",
     );
 
-    // 4. Switch to All channels with arrow keys and reply immediately (composer is already open on `Reply → #hq/billing-v2`)!
+    // 4. Switch to All activity with arrow keys, then press empty Enter to open Thread Drawer and reply!
     tui.stdin.write("\x1b[D");
     await tui.settle();
     tui.stdin.write("\x1b[A");
@@ -1333,7 +1332,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     tui.stdin.write("\x1b[C");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Reply → #hq/billing-v2");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Reply in thread · #hq/billing-v2");
     const longReply =
       "This is a very long reply message that spans many lines inside the narrow Board thread pane so we can verify wrapping and automatic tail scrolling all the way to the very end where the user is typing TAIL_END_VISIBLE";
     tui.stdin.write(longReply);
@@ -1743,10 +1744,12 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // Switch to Board (`Esc` -> `b`) — reply composer is ALREADY open & focused!
+    // Switch to Board (`Esc` -> `b`) and press empty Enter to open the Slack Thread Drawer for `msg_opt_1`!
     tui.stdin.write("\x1b");
     await tui.settle();
     tui.stdin.write("b");
+    await tui.settle();
+    tui.stdin.write("\r");
     await tui.settle();
 
     // 1. Typing `@` opens the autocomplete popup listing teams (@all, @billing-v2, @web-e2e-tests) & agents!
@@ -2449,26 +2452,55 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(tui.lastFrame()).toContain("assistant question draft");
 
-    // 8. Switch to Board tab (Esc -> b) -> verify per-thread reply draft isolation!
+    // 8. Switch to Board tab (Esc -> b) -> verify BOTH channel draft AND per-thread reply draft isolation!
     tui.stdin.write("\x1b");
     await tui.settle();
     tui.stdin.write("b");
     await tui.settle();
     expect(tui.lastFrame()).not.toContain("assistant question draft");
+    // Channel composer (`Message #general`) holds its own channel draft
+    tui.stdin.write("channel post draft");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("channel post draft");
+    // Clear temporarily? No — let's keep it! Switch to Hotkey mode -> `r` opens Thread Drawer on newest thread (`thread1`, 12:00)
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("r");
+    await tui.settle();
+    // Thread Drawer composer is EMPTY (does NOT bleed `channel post draft`!)
+    expect(tui.lastFrame()).not.toContain("channel post draft");
     tui.stdin.write("reply for thread one");
     await tui.settle();
     expect(tui.lastFrame()).toContain("reply for thread one");
 
-    // Arrow down to thread 2 -> composer is empty!
-    tui.stdin.write("\x1b[B");
+    // Close Thread Drawer (`Esc` -> `q`), arrow up to older thread (`thread2`, 11:00), press `r` -> empty thread composer!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("q");
+    await tui.settle();
+    // Channel draft `channel post draft` reappeared cleanly in the channel feed!
+    expect(tui.lastFrame()).toContain("channel post draft");
+    tui.stdin.write("\x1b[A"); // Select older message (`thread2`)
+    await tui.settle();
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("r");
     await tui.settle();
     expect(tui.lastFrame()).not.toContain("reply for thread one");
     tui.stdin.write("reply for thread two");
     await tui.settle();
     expect(tui.lastFrame()).toContain("reply for thread two");
 
-    // Arrow back up to thread 1 -> thread 1 draft reappears!
-    tui.stdin.write("\x1b[A");
+    // Close Thread Drawer (`Esc` -> `q`), arrow down back to `thread1`, press `r` -> `reply for thread one` reappears!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("q");
+    await tui.settle();
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("r");
     await tui.settle();
     expect(tui.lastFrame()).toContain("reply for thread one");
 

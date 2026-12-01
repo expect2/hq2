@@ -35,12 +35,12 @@ const SECTIONS: Array<{ title: string; rows: Array<[string, string]> }> = [
   {
     title: "Board Navigation (Slack-style)",
     rows: [
-      ["Tab / ← / →", "Move focus: Channels ↔ Conversations ↔ Thread"],
-      ["↑/↓ (j/k)", "Browse channels or conversations"],
-      ["Enter", "Open channel conversations or focus Thread reader"],
-      ["r / p / R", "Reply in thread / New channel post / Refresh"],
+      ["Type + Enter", "Post directly to #channel (or reply when Thread is open)"],
+      ["↑/↓ (j/k)", "Browse messages (newest at bottom) or channels"],
+      ["Enter / → / r", "Open Thread drawer for selected message (auto-collapses sidebar)"],
+      ["← / Tab", "Focus Channels sidebar (or close Thread drawer)"],
       ["@ (↑/↓ · Tab)", "Autocomplete @team, @agent, or @all in composer"],
-      ["Tab / Ctrl+K / ^E", "In post composer: cycle # / custom # / open $EDITOR"],
+      ["^K / Tab / ^E", "Custom #channel / cycle # (in All) / open $EDITOR · [R] refresh"],
     ],
   },
   {

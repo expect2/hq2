@@ -34,6 +34,7 @@ import { AssistantView, computeAssistantViewportRows } from "./AssistantView.js"
 import {
   applyMentionCompletion,
   BOARD_CHANNEL_ALL,
+  BOARD_CHANNEL_DECISIONS,
   BoardView,
   buildChannelItems,
   buildComposerDisplayLines,
@@ -307,8 +308,10 @@ export function Hq2App(props: Hq2AppProps) {
   const [boardChannels, setBoardChannels] = useState<string[]>([]);
   const [boardThreads, setBoardThreads] = useState<BoardThreadSummary[]>([]);
   const [selectedChannelKeyState, setSelectedChannelKeyState] = useState<string>(BOARD_CHANNEL_ALL);
-  const [selectedThreadIdx, setSelectedThreadIdx] = useState(0);
+  const [selectedThreadIdx, setSelectedThreadIdx] = useState(Number.MAX_SAFE_INTEGER);
   const [boardFocus, setBoardFocus] = useState<BoardFocusPane>("messages");
+  const [boardThreadOpen, setBoardThreadOpen] = useState(false);
+  const boardThreadOpenRef = useRef(false);
   const [threadScrollOffset, setThreadScrollOffset] = useState(0);
   const [threadCountPrefix, setThreadCountPrefix] = useState("");
   const threadCountPrefixRef = useRef("");
@@ -433,6 +436,28 @@ export function Hq2App(props: Hq2AppProps) {
   const updateBoardComposerKind = (next: "board-reply" | "board-post") => {
     boardComposerKindRef.current = next;
     setBoardComposerKind(next);
+  };
+  const updateBoardThreadOpen = (next: boolean) => {
+    boardThreadOpenRef.current = next;
+    setBoardThreadOpen(next);
+  };
+  const openBoardThreadDrawer = (focusComposer = true) => {
+    updateBoardThreadOpen(true);
+    setBoardFocus("thread");
+    updateBoardComposerKind("board-reply");
+    updateComposerEditingChannel(false);
+    updateComposerFocused(focusComposer);
+  };
+  const closeBoardThreadDrawer = (focusComposer = true) => {
+    updateBoardThreadOpen(false);
+    setBoardFocus("messages");
+    setThreadFollowMode(false);
+    setThreadStatusMessage(null);
+    updateThreadPromptMode("none");
+    updateThreadPromptText("");
+    updateBoardComposerKind("board-post");
+    updateComposerEditingChannel(false);
+    updateComposerFocused(focusComposer);
   };
   const updateComposerText = (next: string, keyOverride?: string | null) => {
     const key = keyOverride !== undefined ? keyOverride : activeDraftKeyRef.current;
@@ -1117,6 +1142,25 @@ export function Hq2App(props: Hq2AppProps) {
   const clampedThreadIdx = Math.min(selectedThreadIdx, Math.max(0, visibleBoardThreads.length - 1));
   const selectedThreadSummary = visibleBoardThreads[clampedThreadIdx];
   const postTargetChannel = resolvePostTargetChannel(selectedChannelKey, selectedThreadSummary);
+  const isSpecificBoardChannel =
+    selectedChannelKey !== BOARD_CHANNEL_ALL && selectedChannelKey !== BOARD_CHANNEL_DECISIONS;
+
+  // Keep composerChannel synced whenever switching channels or when default postTargetChannel resolves
+  useEffect(() => {
+    if (isSpecificBoardChannel) {
+      updateComposerChannel(selectedChannelKey);
+    } else {
+      updateComposerChannel(postTargetChannel);
+    }
+  }, [selectedChannelKey, isSpecificBoardChannel, postTargetChannel]);
+
+  // Close Thread Drawer automatically if the open channel has no messages left
+  useEffect(() => {
+    if (boardThreadOpen && !selectedThreadSummary) {
+      updateBoardThreadOpen(false);
+      setBoardFocus("messages");
+    }
+  }, [boardThreadOpen, selectedThreadSummary]);
 
   const mergedActiveThread = useMemo<BoardThread | null>(() => {
     if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
@@ -1162,16 +1206,19 @@ export function Hq2App(props: Hq2AppProps) {
           ? "assistant"
           : "none"
         : activeTab === "board" && isBoardReady
-          ? boardComposerKind === "board-post" && props.backend.postBoardMessage
-            ? "board-post"
-            : selectedThreadSummary
-              ? "board-reply"
-              : props.backend.postBoardMessage
-                ? "board-post"
+          ? boardThreadOpen && selectedThreadSummary
+            ? "board-reply"
+            : props.backend.postBoardMessage
+              ? "board-post"
+              : selectedThreadSummary
+                ? "board-reply"
                 : "none"
           : "none";
 
-  // Per-conversation persistent draft key — switching agents/teams/threads/tabs
+  const activeBoardPostChannel =
+    (composerChannel.trim().replace(/^#/, "") || postTargetChannel);
+
+  // Per-conversation persistent draft key — switching agents/teams/channels/threads/tabs
   // automatically saves & restores each conversation's own independent draft text!
   const activeDraftKey: string | null =
     effectiveComposerMode === "agent"
@@ -1185,7 +1232,7 @@ export function Hq2App(props: Hq2AppProps) {
           : effectiveComposerMode === "board-reply" && selectedThreadSummary
             ? `board-reply:${selectedThreadSummary.id}`
             : effectiveComposerMode === "board-post"
-              ? "board-post"
+              ? `board-post:${selectedChannelKey}`
               : null;
   activeDraftKeyRef.current = activeDraftKey;
   const composerText = activeDraftKey ? (composerDrafts[activeDraftKey] ?? "") : "";
@@ -1320,15 +1367,23 @@ export function Hq2App(props: Hq2AppProps) {
     effectiveComposerMode === "board-post" ||
     threadPromptMode !== "none";
   const boardLayout = useMemo(() => {
-    const base = computeBoardLayout(columns, rows, hasThreadInputBar, headerRows);
+    const base = computeBoardLayout(
+      columns,
+      rows,
+      hasThreadInputBar,
+      headerRows,
+      0,
+      boardThreadOpen,
+    );
     const isBoardComposer =
       threadPromptMode === "none" &&
       (effectiveComposerMode === "board-reply" || effectiveComposerMode === "board-post") &&
       !composerEditingChannel;
     if (!isBoardComposer) return base;
+    const composerPaneW = boardThreadOpen ? base.threadWidth : base.messagesWidth;
     const composerLines = buildComposerDisplayLines(
       composerText,
-      Math.max(12, base.threadWidth - 6),
+      Math.max(12, composerPaneW - 6),
       4,
       composerFocused,
     ).lines.length;
@@ -1340,12 +1395,14 @@ export function Hq2App(props: Hq2AppProps) {
       hasThreadInputBar,
       headerRows,
       Math.max(0, composerLines - 1) + mentionPopupRows,
+      boardThreadOpen,
     );
   }, [
     columns,
     rows,
     hasThreadInputBar,
     headerRows,
+    boardThreadOpen,
     threadPromptMode,
     effectiveComposerMode,
     composerFocused,
@@ -1354,7 +1411,10 @@ export function Hq2App(props: Hq2AppProps) {
     mentionSuggestions.length,
   ]);
   const rawThreadLines = useMemo(
-    () => (mergedActiveThread ? buildThreadRenderLines(mergedActiveThread, boardLayout.threadWidth - 2) : []),
+    () =>
+      mergedActiveThread
+        ? buildThreadRenderLines(mergedActiveThread, Math.max(20, boardLayout.threadWidth - 2))
+        : [],
     [mergedActiveThread, boardLayout.threadWidth],
   );
   const filteredThreadLines = useMemo(
@@ -2019,8 +2079,12 @@ export function Hq2App(props: Hq2AppProps) {
           const nextCh = channelItems[nextIdx];
           if (nextCh) {
             setSelectedChannelKeyState(nextCh.key);
-            setSelectedThreadIdx(0);
+            setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
             setThreadScrollOffset(0);
+            if (nextCh.kind === "channel") {
+              updateComposerChannel(nextCh.key);
+              syncActiveDraftKey(`board-post:${nextCh.key}`);
+            }
           }
           return;
         }
@@ -2029,7 +2093,7 @@ export function Hq2App(props: Hq2AppProps) {
             0,
             Math.min(Math.max(0, visibleBoardThreads.length - 1), clampedThreadIdx + dir),
           );
-          if (boardComposerKindRef.current === "board-reply") {
+          if (boardThreadOpenRef.current) {
             const nextThread = visibleBoardThreads[nextIdx];
             syncActiveDraftKey(nextThread ? `board-reply:${nextThread.id}` : null);
           }
@@ -2055,7 +2119,14 @@ export function Hq2App(props: Hq2AppProps) {
           const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
           updateComposerChannel(clean);
           updateComposerEditingChannel(false);
-        } else if (postableChannels.length > 0) {
+          return;
+        }
+        // In All activity / Open decisions (or when composer has text), Tab cycles target `#channel`;
+        // on an empty specific channel, Tab switches between Channels sidebar and Channel Feed!
+        if (
+          (!isSpecificBoardChannel || composerTextRef.current.length > 0) &&
+          postableChannels.length > 0
+        ) {
           const cur = composerChannelRef.current.trim().replace(/^#/, "");
           const idx = postableChannels.indexOf(cur);
           const delta = key.shift ? -1 : 1;
@@ -2064,28 +2135,39 @@ export function Hq2App(props: Hq2AppProps) {
               ? 0
               : (idx + delta + postableChannels.length) % postableChannels.length;
           updateComposerChannel(postableChannels[nextIdx]!);
+          return;
         }
-        return;
       }
 
-      // Pane switching in Board when composer is empty (Tab / ← / →)
+      // Slack-style pane switching in Board when composer is empty (Tab / ← / →)
       if (
         activeTab === "board" &&
         !editingChannel &&
         composerTextRef.current === ""
       ) {
         if (key.name === "tab") {
-          setBoardFocus((cur) =>
-            cur === "channels" ? "messages" : cur === "messages" ? "thread" : "channels",
-          );
+          if (boardThreadOpenRef.current) {
+            closeBoardThreadDrawer(true);
+            setBoardFocus("channels");
+          } else {
+            setBoardFocus((cur) => (cur === "channels" ? "messages" : "channels"));
+          }
           return;
         }
         if (key.name === "left") {
-          setBoardFocus((cur) => (cur === "thread" ? "messages" : "channels"));
+          if (boardThreadOpenRef.current) {
+            closeBoardThreadDrawer(true);
+          } else {
+            setBoardFocus("channels");
+          }
           return;
         }
         if (key.name === "right") {
-          setBoardFocus((cur) => (cur === "channels" ? "messages" : "thread"));
+          if (boardFocus === "channels") {
+            setBoardFocus("messages");
+          } else if (!boardThreadOpenRef.current && selectedThreadSummary) {
+            openBoardThreadDrawer(true);
+          }
           return;
         }
       }
@@ -2214,15 +2296,16 @@ export function Hq2App(props: Hq2AppProps) {
         const text = composerTextRef.current.trim();
         const targetCh = composerChannelRef.current.trim().replace(/^#/, "") || postTargetChannel;
 
-        // Empty Enter drills into full-screen Session View / Team Board / Board thread!
+        // Empty Enter drills into full-screen Session View / Team Board / Board Thread Drawer!
         if (!text) {
           if (activeTab === "agents" && !focusedSession) {
             if (selectedRow?.kind === "team") {
-              setSelectedChannelKeyState(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
-              setSelectedThreadIdx(0);
+              const teamCh = selectedRow.team.boardChannel.trim().replace(/^#/, "");
+              setSelectedChannelKeyState(teamCh);
+              setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
               setThreadScrollOffset(0);
-              setBoardFocus("messages");
-              updateBoardComposerKind("board-reply");
+              updateComposerChannel(teamCh);
+              closeBoardThreadDrawer(true);
               setActiveTab("board");
             } else if (selectedRow?.kind === "agent") {
               setSessionViewFollowMode(true);
@@ -2232,8 +2315,8 @@ export function Hq2App(props: Hq2AppProps) {
           } else if (activeTab === "board") {
             if (boardFocus === "channels") {
               setBoardFocus("messages");
-            } else if (boardFocus === "messages" && selectedThreadSummary) {
-              setBoardFocus("thread");
+            } else if (boardFocus === "messages" && !boardThreadOpenRef.current && selectedThreadSummary) {
+              openBoardThreadDrawer(true);
             }
           }
           return;
@@ -2310,9 +2393,6 @@ export function Hq2App(props: Hq2AppProps) {
         }
 
         clearComposerDraft();
-        if (activeMode === "board-post") {
-          updateBoardComposerKind("board-reply");
-        }
         if (activeMode === "assistant") {
           if (!props.backend.sendAssistantMessage) {
             setNotice({ level: "error", text: "Assistant messaging is unavailable in this backend." });
@@ -2446,7 +2526,7 @@ export function Hq2App(props: Hq2AppProps) {
           if (selectedChannelKey !== BOARD_CHANNEL_ALL && selectedChannelKey !== targetCh) {
             setSelectedChannelKeyState(targetCh);
           }
-          setSelectedThreadIdx(0);
+          setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
           void props.backend
             .postBoardMessage(targetCh, text)
             .then(async (created) => {
@@ -2572,8 +2652,8 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Authentic `less` pager keybindings when focused on the Board Thread pane
-    if (activeTab === "board" && boardFocus === "thread") {
+    // Authentic `less` pager keybindings when Thread Drawer is open in Reader/Hotkey mode
+    if (activeTab === "board" && boardThreadOpen && boardFocus === "thread") {
       // Ctrl+C stops Follow mode first (just like `less F`), otherwise exits client
       if (key.ctrl && key.name === "c") {
         if (threadFollowMode) {
@@ -2618,7 +2698,7 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
 
-      // `Esc`: stop follow -> clear count -> clear search highlight -> exit Thread pane
+      // `Esc`: stop follow -> clear count -> clear search highlight -> close Thread Drawer
       if (key.name === "escape") {
         if (threadFollowMode) {
           setThreadFollowMode(false);
@@ -2630,8 +2710,7 @@ export function Hq2App(props: Hq2AppProps) {
           setThreadActiveMatchLine(null);
           setThreadStatusMessage("Search highlight cleared");
         } else {
-          setThreadStatusMessage(null);
-          setBoardFocus("messages");
+          closeBoardThreadDrawer(true);
         }
         return;
       }
@@ -2645,31 +2724,27 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
 
-      // `q` / `Q`: stop follow mode, or exit Thread reader back to Conversations (like quitting `less`)
+      // `q` / `Q`: stop follow mode, or close Thread Drawer back to Channel Feed (like quitting `less`)
       if ((key.sequence === "q" || key.sequence === "Q") && !key.ctrl && !key.meta) {
         updateThreadCountPrefix("");
         if (threadFollowMode) {
           setThreadFollowMode(false);
           setThreadStatusMessage("Follow mode stopped");
         } else {
-          setThreadStatusMessage(null);
-          setBoardFocus("messages");
+          closeBoardThreadDrawer(true);
         }
         return;
       }
 
-      // Pane switching out of Thread reader
+      // Close Thread Drawer (`←` returns to Channel Feed; `Tab` opens Channels sidebar)
       if (key.name === "left") {
         updateThreadCountPrefix("");
-        setThreadFollowMode(false);
-        setThreadStatusMessage(null);
-        setBoardFocus("messages");
+        closeBoardThreadDrawer(true);
         return;
       }
       if (key.name === "tab") {
         updateThreadCountPrefix("");
-        setThreadFollowMode(false);
-        setThreadStatusMessage(null);
+        closeBoardThreadDrawer(false);
         setBoardFocus("channels");
         return;
       }
@@ -2858,9 +2933,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "p" && props.backend.postBoardMessage && !key.ctrl && !key.meta) {
         updateThreadCountPrefix("");
         updateComposerChannel(postTargetChannel);
-        updateComposerEditingChannel(false);
-        updateBoardComposerKind("board-post");
-        updateComposerFocused(true);
+        closeBoardThreadDrawer(true);
         return;
       }
       if (key.sequence === "c" && !key.ctrl && !key.meta) {
@@ -2893,6 +2966,14 @@ export function Hq2App(props: Hq2AppProps) {
         updateThreadCountPrefix("");
         setThreadFollowMode(false);
         setActiveTab("agents");
+        updateComposerFocused(true);
+        return;
+      }
+      if (key.sequence === "s" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        setThreadFollowMode(false);
+        setActiveTab("assistant");
+        updateComposerFocused(true);
         return;
       }
       // Consume unrecognized keys in Thread reader so they don't accidentally open unrelated modals
@@ -3365,8 +3446,7 @@ export function Hq2App(props: Hq2AppProps) {
     }
     if (key.sequence === "b") {
       setActiveTab("board");
-      updateBoardComposerKind("board-reply");
-      updateComposerFocused(true);
+      closeBoardThreadDrawer(true);
       return;
     }
     if (key.sequence === "s") {
@@ -3462,13 +3542,13 @@ export function Hq2App(props: Hq2AppProps) {
         selectRowIndex(clampedRowIdx + 1);
       } else if (key.name === "return") {
         if (selectedRow?.kind === "team") {
-          setSelectedChannelKeyState(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
-          setSelectedThreadIdx(0);
+          const teamCh = selectedRow.team.boardChannel.trim().replace(/^#/, "");
+          setSelectedChannelKeyState(teamCh);
+          setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
           setThreadScrollOffset(0);
-          setBoardFocus("messages");
-          updateBoardComposerKind("board-reply");
+          updateComposerChannel(teamCh);
+          closeBoardThreadDrawer(true);
           setActiveTab("board");
-          updateComposerFocused(true);
         } else if (selectedRow?.kind === "agent") {
           const targetSession = selectedRow.session;
           setSessionViewFollowMode(true);
@@ -3680,23 +3760,33 @@ export function Hq2App(props: Hq2AppProps) {
     }
 
     if (activeTab === "board") {
-      // Pane switching: Tab cycles Channels → Messages → Thread; ←/→ (h/l) moves left/right
+      // Slack 2-pane Hotkey navigation: Tab toggles Channels ↔ Feed; ← Channels; →/Enter opens Thread Drawer
       if (key.name === "tab") {
-        setBoardFocus((cur) =>
-          cur === "channels" ? "messages" : cur === "messages" ? "thread" : "channels",
-        );
+        setBoardFocus((cur) => (cur === "channels" ? "messages" : "channels"));
         return;
       }
       if (key.name === "left" || key.sequence === "h") {
-        setBoardFocus((cur) => (cur === "thread" ? "messages" : "channels"));
+        if (boardThreadOpenRef.current) {
+          closeBoardThreadDrawer(false);
+        } else {
+          setBoardFocus("channels");
+        }
         return;
       }
       if (key.name === "right" || key.sequence === "l") {
-        setBoardFocus((cur) => (cur === "channels" ? "messages" : "thread"));
+        if (boardFocus === "channels") {
+          setBoardFocus("messages");
+        } else if (selectedThreadSummary) {
+          openBoardThreadDrawer(false);
+        }
         return;
       }
-      if (key.name === "escape" && boardFocus === "thread") {
-        setBoardFocus("messages");
+      if (key.name === "escape") {
+        if (boardThreadOpenRef.current) {
+          closeBoardThreadDrawer(true);
+        } else {
+          updateComposerFocused(true);
+        }
         return;
       }
       if (key.sequence === "R") {
@@ -3713,56 +3803,62 @@ export function Hq2App(props: Hq2AppProps) {
         if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
           setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
         } else if (selectedThreadSummary) {
-          updateBoardComposerKind("board-reply");
-          updateComposerEditingChannel(false);
-          updateComposerFocused(true);
+          openBoardThreadDrawer(true);
         } else {
           setNotice({
             level: "warn",
-            text: "No conversation selected to reply to — press [p] to post a new message.",
+            text: "No message selected to reply to — press [Space] or [p] to post in channel.",
           });
         }
         return;
       }
       if (key.sequence === "p" && props.backend.postBoardMessage) {
         updateComposerChannel(postTargetChannel);
-        updateComposerEditingChannel(false);
-        updateBoardComposerKind("board-post");
-        updateComposerFocused(true);
+        closeBoardThreadDrawer(true);
         return;
       }
 
       if (boardFocus === "channels") {
         if (key.name === "up" || key.sequence === "k") {
           const nextIdx = Math.max(0, clampedChannelIdx - 1);
-          setSelectedChannelKeyState(channelItems[nextIdx]?.key ?? BOARD_CHANNEL_ALL);
-          setSelectedThreadIdx(0);
+          const nextCh = channelItems[nextIdx];
+          setSelectedChannelKeyState(nextCh?.key ?? BOARD_CHANNEL_ALL);
+          setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
           setThreadScrollOffset(0);
+          if (nextCh?.kind === "channel") updateComposerChannel(nextCh.key);
         } else if (key.name === "down" || key.sequence === "j") {
           const nextIdx = Math.min(Math.max(0, channelItems.length - 1), clampedChannelIdx + 1);
-          setSelectedChannelKeyState(channelItems[nextIdx]?.key ?? BOARD_CHANNEL_ALL);
-          setSelectedThreadIdx(0);
+          const nextCh = channelItems[nextIdx];
+          setSelectedChannelKeyState(nextCh?.key ?? BOARD_CHANNEL_ALL);
+          setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
           setThreadScrollOffset(0);
+          if (nextCh?.kind === "channel") updateComposerChannel(nextCh.key);
         } else if (key.name === "return") {
           setBoardFocus("messages");
+          updateComposerFocused(true);
+        } else if (key.name === "space") {
+          setBoardFocus("messages");
+          updateComposerFocused(true);
         }
         return;
       }
 
       if (boardFocus === "messages") {
         if (key.name === "up" || key.sequence === "k") {
-          setSelectedThreadIdx((i) => Math.max(0, i - 1));
+          setSelectedThreadIdx(Math.max(0, clampedThreadIdx - 1));
         } else if (key.name === "down" || key.sequence === "j") {
-          setSelectedThreadIdx((i) => Math.min(Math.max(0, visibleBoardThreads.length - 1), i + 1));
+          setSelectedThreadIdx(
+            Math.min(Math.max(0, visibleBoardThreads.length - 1), clampedThreadIdx + 1),
+          );
         } else if (key.name === "pageup" || (key.ctrl && key.name === "u")) {
-          setSelectedThreadIdx((i) => Math.max(0, i - 6));
+          setSelectedThreadIdx(Math.max(0, clampedThreadIdx - 6));
         } else if (key.name === "pagedown" || (key.ctrl && key.name === "d")) {
-          setSelectedThreadIdx((i) => Math.min(Math.max(0, visibleBoardThreads.length - 1), i + 6));
+          setSelectedThreadIdx(
+            Math.min(Math.max(0, visibleBoardThreads.length - 1), clampedThreadIdx + 6),
+          );
         } else if (key.name === "return" && selectedThreadSummary) {
-          setBoardFocus("thread");
-        } else if (key.name === "space" && selectedThreadSummary) {
-          updateBoardComposerKind("board-reply");
-          updateComposerEditingChannel(false);
+          openBoardThreadDrawer(false);
+        } else if (key.name === "space") {
           updateComposerFocused(true);
         }
         return;
@@ -4773,6 +4869,7 @@ export function Hq2App(props: Hq2AppProps) {
           selectedChannelIdx={clampedChannelIdx}
           visibleThreads={visibleBoardThreads}
           selectedThreadIdx={clampedThreadIdx}
+          threadDrawerOpen={boardThreadOpen}
           activeThread={mergedActiveThread}
           threadLines={filteredThreadLines}
           totalUnfilteredThreadLines={rawThreadLines.length}

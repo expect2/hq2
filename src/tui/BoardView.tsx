@@ -245,7 +245,7 @@ export function buildChannelItems(
     {
       kind: "all",
       key: BOARD_CHANNEL_ALL,
-      label: "All channels",
+      label: "All activity",
       count: threads.length,
     },
     {
@@ -274,12 +274,25 @@ export function filterThreadsForChannel(
   threads: BoardThreadSummary[],
   channelKey: string,
 ): BoardThreadSummary[] {
-  if (channelKey === BOARD_CHANNEL_ALL) return threads;
-  if (channelKey === BOARD_CHANNEL_DECISIONS) {
-    return threads.filter((t) => t.labels.status === "open");
+  let list: BoardThreadSummary[];
+  if (channelKey === BOARD_CHANNEL_ALL) {
+    list = [...threads];
+  } else if (channelKey === BOARD_CHANNEL_DECISIONS) {
+    list = threads.filter((t) => t.labels.status === "open");
+  } else {
+    const clean = channelKey.trim().replace(/^#/, "");
+    list = threads.filter((t) => t.channel.trim().replace(/^#/, "") === clean);
   }
-  const clean = channelKey.trim().replace(/^#/, "");
-  return threads.filter((t) => t.channel.trim().replace(/^#/, "") === clean);
+  // Slack chronological order: oldest at top -> newest anchored at the bottom right above the composer!
+  return list.sort((a, b) => {
+    const aOpt = a.id.startsWith(OPTIMISTIC_ID_PREFIX) ? 1 : 0;
+    const bOpt = b.id.startsWith(OPTIMISTIC_ID_PREFIX) ? 1 : 0;
+    if (aOpt !== bOpt) return aOpt - bOpt;
+    const aTs = Date.parse(a.createdAt || a.updatedAt) || 0;
+    const bTs = Date.parse(b.createdAt || b.updatedAt) || 0;
+    if (aTs !== bTs) return aTs - bTs;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 export function resolvePostTargetChannel(
@@ -445,6 +458,7 @@ export interface BoardLayoutMetrics {
   channelsWidth: number;
   messagesWidth: number;
   threadWidth: number;
+  maxFeedLines: number;
   maxThreadLines: number;
 }
 
@@ -511,14 +525,38 @@ export function computeBoardLayout(
   hasActiveInputBar: boolean,
   headerRows = 1,
   extraInputRows = 0,
+  threadDrawerOpen = false,
 ): BoardLayoutMetrics {
-  const channelsWidth = Math.max(24, Math.min(28, Math.floor(columns * 0.22)));
-  const messagesWidth = Math.max(30, Math.min(48, Math.floor(columns * 0.34)));
-  const threadWidth = Math.max(24, columns - channelsWidth - messagesWidth - 4);
-  const inputReserve = hasActiveInputBar ? 5 + Math.max(0, extraInputRows) : 1;
   const bodyRows = Math.max(8, rows - headerRows - 1);
+  const inputReserve = hasActiveInputBar ? 5 + Math.max(0, extraInputRows) : 1;
+
+  if (threadDrawerOpen) {
+    // Slack Thread Drawer open: auto-collapse Channels sidebar into 2 clean wide panes (Feed | Thread)
+    const messagesWidth = Math.max(28, Math.floor(columns * 0.44));
+    const threadWidth = Math.max(30, columns - messagesWidth - 2);
+    const maxFeedLines = Math.max(4, bodyRows - 4);
+    const maxThreadLines = Math.max(4, bodyRows - 4 - inputReserve);
+    return {
+      channelsWidth: 0,
+      messagesWidth,
+      threadWidth,
+      maxFeedLines,
+      maxThreadLines,
+    };
+  }
+
+  // Default 2-pane Slack Channel View: Channels sidebar | Wide Channel Feed + bottom Message composer
+  const channelsWidth = Math.max(22, Math.min(26, Math.floor(columns * 0.22)));
+  const messagesWidth = Math.max(30, columns - channelsWidth - 2);
+  const maxFeedLines = Math.max(4, bodyRows - 4 - inputReserve);
   const maxThreadLines = Math.max(4, bodyRows - 4 - inputReserve);
-  return { channelsWidth, messagesWidth, threadWidth, maxThreadLines };
+  return {
+    channelsWidth,
+    messagesWidth,
+    threadWidth: 0,
+    maxFeedLines,
+    maxThreadLines,
+  };
 }
 
 export type ThreadPromptMode = "none" | "search-fwd" | "search-bwd" | "filter";
@@ -530,6 +568,7 @@ export interface BoardViewProps {
   selectedChannelIdx: number;
   visibleThreads: BoardThreadSummary[];
   selectedThreadIdx: number;
+  threadDrawerOpen: boolean;
   activeThread: BoardThread | null;
   threadLines: ThreadRenderLine[];
   totalUnfilteredThreadLines: number;
@@ -562,12 +601,93 @@ export interface BoardViewProps {
   headerRows?: number;
 }
 
+interface SlackFeedBlock {
+  thread: BoardThreadSummary;
+  actualIdx: number;
+  height: number;
+  bodyLines: string[];
+  hasMoreBody: boolean;
+  labelTags: string;
+}
+
+function buildSlackFeedBlocks(
+  threads: BoardThreadSummary[],
+  feedInnerWidth: number,
+  maxBodyLinesPerPost: number,
+): SlackFeedBlock[] {
+  const safeW = Math.max(16, feedInnerWidth - 2);
+  return threads.map((th, actualIdx) => {
+    const rawText = th.title?.trim() || th.preview?.trim() || "(empty message)";
+    const wrapped = wrapTextLines(rawText, safeW);
+    const hasMoreBody = wrapped.length > maxBodyLinesPerPost;
+    const bodyLines = wrapped.slice(0, maxBodyLinesPerPost);
+    if (hasMoreBody && bodyLines.length > 0) {
+      const last = bodyLines[bodyLines.length - 1]!;
+      bodyLines[bodyLines.length - 1] = truncate(`${last}…`, safeW);
+    }
+    const labelTags = Object.entries(th.labels)
+      .slice(0, 3)
+      .map(([k, v]) => `[${k}:${v}]`)
+      .join(" ");
+    // 1 header + bodyLines + (1 thread pill / subtle reply hint) + 1 bottom spacing row
+    const hasFooterRow = th.replyCount > 0 || true;
+    const height = 1 + bodyLines.length + (hasFooterRow ? 1 : 0) + 1;
+    return {
+      thread: th,
+      actualIdx,
+      height,
+      bodyLines,
+      hasMoreBody,
+      labelTags,
+    };
+  });
+}
+
+function sliceSlackFeedWindow(
+  blocks: SlackFeedBlock[],
+  selectedIdx: number,
+  maxLines: number,
+): { visible: SlackFeedBlock[]; hiddenAbove: number; hiddenBelow: number } {
+  if (blocks.length === 0) return { visible: [], hiddenAbove: 0, hiddenBelow: 0 };
+  const clampedSel = Math.max(0, Math.min(blocks.length - 1, selectedIdx));
+  // Reserve up to 2 lines for potential scroll indicators ("↑ N older" / "↓ N newer")
+  const budget = Math.max(4, maxLines - 2);
+
+  // Start with the selected block and expand upward first (Slack newest-at-bottom feel), then downward
+  let start = clampedSel;
+  let end = clampedSel;
+  let used = blocks[clampedSel]!.height;
+
+  // Prefer filling upward (older context above the selected message)
+  while (start > 0 && used + blocks[start - 1]!.height <= budget) {
+    start -= 1;
+    used += blocks[start]!.height;
+  }
+  // Then fill downward (newer messages below if user scrolled up)
+  while (end + 1 < blocks.length && used + blocks[end + 1]!.height <= budget) {
+    end += 1;
+    used += blocks[end]!.height;
+  }
+  // Second upward pass if space remains
+  while (start > 0 && used + blocks[start - 1]!.height <= budget) {
+    start -= 1;
+    used += blocks[start]!.height;
+  }
+
+  return {
+    visible: blocks.slice(start, end + 1),
+    hiddenAbove: start,
+    hiddenBelow: blocks.length - 1 - end,
+  };
+}
+
 export function BoardView(props: BoardViewProps) {
   const {
     channelItems,
     selectedChannelIdx,
     visibleThreads,
     selectedThreadIdx,
+    threadDrawerOpen,
     activeThread,
     threadLines,
     totalUnfilteredThreadLines,
@@ -598,27 +718,43 @@ export function BoardView(props: BoardViewProps) {
   const bodyRows = Math.max(8, rows - headerRows - 1);
   const showComposerBox = composerMode !== "none" && threadPromptMode === "none";
   const hasActiveInputBar = showComposerBox || threadPromptMode !== "none";
-  const baseLayout = computeBoardLayout(columns, rows, hasActiveInputBar, headerRows);
-  const composerTextWidth = Math.max(12, baseLayout.threadWidth - 6);
+  const baseLayout = computeBoardLayout(
+    columns,
+    rows,
+    hasActiveInputBar,
+    headerRows,
+    0,
+    threadDrawerOpen,
+  );
+  const activeComposerPaneWidth = threadDrawerOpen
+    ? baseLayout.threadWidth
+    : baseLayout.messagesWidth;
+  const composerTextWidth = Math.max(12, activeComposerPaneWidth - 6);
   const composerDisplay =
     showComposerBox && !composerEditingChannel
       ? buildComposerDisplayLines(composerText, composerTextWidth, 4, composerFocused)
       : { lines: [""], hiddenAbove: 0, totalLines: 1, paragraphCount: 1 };
   const mentionRows =
-    showComposerBox && composerFocused && !composerEditingChannel && mentionSuggestions && mentionSuggestions.length > 0
+    showComposerBox &&
+    composerFocused &&
+    !composerEditingChannel &&
+    mentionSuggestions &&
+    mentionSuggestions.length > 0
       ? mentionSuggestions.length + 3
       : 0;
   const extraInputRows =
     showComposerBox && !composerEditingChannel
       ? Math.max(0, composerDisplay.lines.length - 1) + mentionRows
       : 0;
-  const { channelsWidth, messagesWidth, threadWidth, maxThreadLines } = computeBoardLayout(
-    columns,
-    rows,
-    hasActiveInputBar,
-    headerRows,
-    extraInputRows,
-  );
+  const { channelsWidth, messagesWidth, threadWidth, maxFeedLines, maxThreadLines } =
+    computeBoardLayout(
+      columns,
+      rows,
+      hasActiveInputBar,
+      headerRows,
+      extraInputRows,
+      threadDrawerOpen,
+    );
 
   const selectedChannel = channelItems[selectedChannelIdx] ?? channelItems[0];
   const isAllOrDecisions =
@@ -629,12 +765,18 @@ export function BoardView(props: BoardViewProps) {
   const channelOffset = computeWindow(channelItems.length, selectedChannelIdx, maxChannelRows);
   const shownChannels = channelItems.slice(channelOffset, channelOffset + maxChannelRows);
 
-  // Message cards scroll window (each card is 3 rows tall)
-  const maxMessageCards = Math.max(3, Math.floor((bodyRows - 5) / 3));
-  const messageOffset = computeWindow(visibleThreads.length, selectedThreadIdx, maxMessageCards);
-  const shownThreads = visibleThreads.slice(messageOffset, messageOffset + maxMessageCards);
-  const hiddenThreadsAbove = messageOffset;
-  const hiddenThreadsBelow = Math.max(0, visibleThreads.length - (messageOffset + shownThreads.length));
+  // Slack chronological message blocks for the Channel Feed
+  const feedInnerWidth = Math.max(20, messagesWidth - 4);
+  const feedBlocks = buildSlackFeedBlocks(
+    visibleThreads,
+    feedInnerWidth,
+    threadDrawerOpen ? 2 : 4,
+  );
+  const {
+    visible: shownFeedBlocks,
+    hiddenAbove: hiddenOlderAbove,
+    hiddenBelow: hiddenNewerBelow,
+  } = sliceSlackFeedWindow(feedBlocks, selectedThreadIdx, maxFeedLines);
 
   // Thread reader scroll clamping
   const maxThreadScroll = Math.max(0, threadLines.length - maxThreadLines);
@@ -654,79 +796,172 @@ export function BoardView(props: BoardViewProps) {
   const channelHeaderLabel =
     selectedChannel?.kind === "channel"
       ? `#${selectedChannel.label}`
-      : selectedChannel?.label ?? "All channels";
+      : selectedChannel?.label ?? "All activity";
+
+  const showNotReadyState =
+    props.boardAuth &&
+    props.boardAuth.state !== "ready" &&
+    !activeThread &&
+    visibleThreads.length === 0;
+
+  const renderChannelComposer = () => {
+    if (!showComposerBox || composerMode !== "board-post") return null;
+    const w = activeComposerPaneWidth;
+    const isAllMode = isAllOrDecisions;
+    return (
+      <box flexDirection="column">
+        {composerFocused &&
+        !composerEditingChannel &&
+        mentionSuggestions &&
+        mentionSuggestions.length > 0 ? (
+          <MentionAutocompletePopup
+            candidates={mentionSuggestions}
+            selectedIdx={mentionSelectedIdx ?? 0}
+            maxWidth={w}
+          />
+        ) : null}
+        <box
+          flexDirection="column"
+          backgroundColor={composerFocused ? T.elevated : T.pane}
+          border
+          borderColor={
+            !composerFocused ? T.border : composerEditingChannel ? T.warn : T.working
+          }
+          paddingLeft={1}
+          paddingRight={1}
+        >
+          <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
+            <text
+              fg={!composerFocused ? T.dim : composerEditingChannel ? T.warn : T.working}
+              wrapMode="none"
+              height={1}
+            >
+              <b>
+                {composerEditingChannel
+                  ? `Channel → #${tailSlice(postTargetChannel, Math.max(12, w - 28))}_`
+                  : `Message #${truncate(postTargetChannel, Math.max(14, w - 34))}`}
+              </b>
+              {!composerEditingChannel && composerDisplay.paragraphCount > 1 ? (
+                <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
+              ) : !composerEditingChannel && composerDisplay.hiddenAbove > 0 ? (
+                <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
+              ) : null}
+            </text>
+            <text fg={T.muted} wrapMode="none" height={1}>
+              {!composerFocused
+                ? "Hotkeys · Space/p type · Enter thread"
+                : composerEditingChannel
+                  ? "Enter/Tab done · Esc"
+                  : isAllMode
+                    ? w >= 78
+                      ? "Tab # · ^K custom # · @ tag · Enter send · Esc"
+                      : "Tab # · ^K · Enter · Esc"
+                    : w >= 78
+                      ? "@ tag · Enter send (empty → thread) · ^K # · Esc"
+                      : "@ tag · Enter · ^K # · Esc"}
+            </text>
+          </box>
+          {composerEditingChannel ? (
+            <text fg={T.dim} wrapMode="none" height={1}>
+              <span fg={T.muted}>▸ </span>
+              {truncate(
+                composerText.replace(/\s+/g, " ") || "(type channel name above, then press Enter)",
+                composerTextWidth,
+              )}
+            </text>
+          ) : !composerFocused && !composerText ? (
+            <text fg={T.muted} wrapMode="none" height={1}>
+              ▸ Message #{postTargetChannel}… (press Space to focus)
+            </text>
+          ) : (
+            composerDisplay.lines.map((line, idx) => (
+              <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
+                <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+                  {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
+                </span>
+                {line}
+              </text>
+            ))
+          )}
+        </box>
+      </box>
+    );
+  };
 
   return (
     <box flexDirection="row" flexGrow={1} backgroundColor={T.paper}>
-      {/* Pane 1: Channels Sidebar */}
-      <box
-        flexDirection="column"
-        width={channelsWidth}
-        backgroundColor={T.pane}
-        border
-        borderColor={paneBorder("channels")}
-        paddingLeft={1}
-        paddingRight={1}
-      >
-        <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-          <text fg={focusedPane === "channels" ? T.ink : T.dim} wrapMode="none" height={1}>
-            <b>Channels</b>
-          </text>
-          <text fg={T.muted} wrapMode="none" height={1}>
-            [B]
-          </text>
-        </box>
+      {/* Pane 1 (Default 2-pane mode): Channels Sidebar — auto-collapses when Thread Drawer opens */}
+      {!threadDrawerOpen ? (
+        <box
+          flexDirection="column"
+          width={channelsWidth}
+          backgroundColor={T.pane}
+          border
+          borderColor={paneBorder("channels")}
+          paddingLeft={1}
+          paddingRight={1}
+        >
+          <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
+            <text fg={focusedPane === "channels" ? T.ink : T.dim} wrapMode="none" height={1}>
+              <b>Channels</b>
+            </text>
+            <text fg={T.muted} wrapMode="none" height={1}>
+              [B]
+            </text>
+          </box>
 
-        {shownChannels.map((item, offsetIdx) => {
-          const actualIdx = channelOffset + offsetIdx;
-          const isSel = actualIdx === selectedChannelIdx;
-          const showDividerBefore = item.kind === "channel" && actualIdx === 2;
-          const prefix =
-            item.kind === "all" ? "★ " : item.kind === "decisions" ? "! " : "# ";
-          const countStr = String(item.count);
-          const nameAvail = Math.max(8, channelsWidth - 9 - countStr.length);
-          const textColor = isSel
-            ? T.ink
-            : item.highlightWarn
-              ? T.warn
-              : T.dim;
+          {shownChannels.map((item, offsetIdx) => {
+            const actualIdx = channelOffset + offsetIdx;
+            const isSel = actualIdx === selectedChannelIdx;
+            const showDividerBefore = item.kind === "channel" && actualIdx === 2;
+            const prefix =
+              item.kind === "all" ? "★ " : item.kind === "decisions" ? "! " : "# ";
+            const countStr = String(item.count);
+            const nameAvail = Math.max(8, channelsWidth - 9 - countStr.length);
+            const textColor = isSel
+              ? T.ink
+              : item.highlightWarn
+                ? T.warn
+                : T.dim;
 
-          return (
-            <box key={item.key} flexDirection="column">
-              {showDividerBefore ? (
-                <text fg={T.border} wrapMode="none" height={1}>
-                  {"─".repeat(Math.max(4, channelsWidth - 4))}
-                </text>
-              ) : null}
-              <box
-                flexDirection="row"
-                justifyContent="space-between"
-                backgroundColor={isSel ? T.selection : T.pane}
-                height={1}
-              >
-                <text fg={textColor} wrapMode="none" height={1}>
-                  {isSel ? "▸ " : "  "}
-                  {prefix}
-                  {truncate(item.label, nameAvail)}
-                </text>
-                <text
-                  fg={item.highlightWarn ? T.warn : isSel ? T.dim : T.muted}
-                  wrapMode="none"
+            return (
+              <box key={item.key} flexDirection="column">
+                {showDividerBefore ? (
+                  <text fg={T.border} wrapMode="none" height={1}>
+                    {"─".repeat(Math.max(4, channelsWidth - 4))}
+                  </text>
+                ) : null}
+                <box
+                  flexDirection="row"
+                  justifyContent="space-between"
+                  backgroundColor={isSel ? T.selection : T.pane}
                   height={1}
                 >
-                  {countStr}
-                </text>
+                  <text fg={textColor} wrapMode="none" height={1}>
+                    {isSel ? "▸ " : "  "}
+                    {prefix}
+                    {truncate(item.label, nameAvail)}
+                  </text>
+                  <text
+                    fg={item.highlightWarn ? T.warn : isSel ? T.dim : T.muted}
+                    wrapMode="none"
+                    height={1}
+                  >
+                    {countStr}
+                  </text>
+                </box>
               </box>
-            </box>
-          );
-        })}
-      </box>
+            );
+          })}
+        </box>
+      ) : null}
 
-      {/* Pane 2: Channel Conversations / Messages */}
+      {/* Pane 2: Slack-style Channel Feed (wide in default view, left 44% when Thread Drawer is open) */}
       <box
         flexDirection="column"
-        width={messagesWidth}
-        backgroundColor={T.pane}
+        width={threadDrawerOpen ? messagesWidth : undefined}
+        flexGrow={threadDrawerOpen ? 0 : 1}
+        backgroundColor={T.paper}
         border
         borderColor={paneBorder("messages")}
         paddingLeft={1}
@@ -734,450 +969,403 @@ export function BoardView(props: BoardViewProps) {
       >
         <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
           <text fg={focusedPane === "messages" ? T.ink : T.dim} wrapMode="none" height={1}>
-            <b>{truncate(channelHeaderLabel, Math.max(10, messagesWidth - 16))}</b>{" "}
-            <span fg={T.muted}>({visibleThreads.length})</span>
+            <b>{truncate(channelHeaderLabel, Math.max(12, messagesWidth - 28))}</b>{" "}
+            <span fg={T.muted}>
+              ({visibleThreads.length} {visibleThreads.length === 1 ? "message" : "messages"})
+            </span>
           </text>
           <text fg={T.muted} wrapMode="none" height={1}>
-            [p] new post
+            {threadDrawerOpen
+              ? "← close thread"
+              : "↑/↓ select · Enter thread · ← channels · [R] refresh"}
           </text>
         </box>
 
-        {props.loadingBoard && visibleThreads.length === 0 ? (
-          <text fg={T.dim} wrapMode="none" height={1}>
-            <span fg={T.working}>{brailleSpinner(props.spinnerFrame ?? 0)} </span>
-            Loading conversations…{" "}
-            {buildPulseBarSpans(props.spinnerFrame ?? 0, 8, T.working).map((sp, i) => (
-              <span key={i} fg={sp.fg}>
-                {sp.bold ? <b>{sp.text}</b> : sp.text}
-              </span>
-            ))}
-          </text>
-        ) : visibleThreads.length === 0 ? (
-          <box flexDirection="column" gap={1}>
-            <text fg={T.muted}>No messages in {channelHeaderLabel}.</text>
-            <text fg={T.dim}>Press [p] to start a conversation, or [R] to refresh.</text>
-          </box>
-        ) : (
-          <box flexDirection="column" flexGrow={1}>
-            {hiddenThreadsAbove > 0 ? (
-              <text fg={T.muted} wrapMode="none" height={1}>
-                ↑ {hiddenThreadsAbove} newer above
-              </text>
-            ) : null}
-            {shownThreads.map((th, offsetIdx) => {
-              const actualIdx = messageOffset + offsetIdx;
-              const isSel = actualIdx === selectedThreadIdx;
-              const isPendingThread = th.id.startsWith(OPTIMISTIC_ID_PREFIX);
-              const age = isPendingThread
-                ? `${brailleSpinner(props.spinnerFrame ?? 0)} sending`
-                : formatRelativeAge(th.updatedAt);
-              const replyTag =
-                th.replyCount > 0 ? `${th.replyCount}r` : "";
-              const labelTags = Object.entries(th.labels)
-                .slice(0, 3)
-                .map(([k, v]) => `${k}=${v}`)
-                .join(" ");
-              const hasOpenDecision = th.labels.status === "open" || th.labels.blocks === "merge";
-              const innerW = Math.max(16, messagesWidth - 6);
-              const metaBudget = Math.max(12, innerW - (replyTag ? replyTag.length + 2 : 0));
-              const agePart = age ? ` · ${age}` : "";
-              const chPart = isAllOrDecisions ? ` #${th.channel}` : "";
-              const authorBudget = Math.max(6, Math.min(16, metaBudget - agePart.length - Math.min(chPart.length, 12)));
-              const authorText = truncate(th.authorLabel, authorBudget);
-              const chAvail = Math.max(0, metaBudget - authorText.length - agePart.length);
-              const chText = isAllOrDecisions && chAvail >= 3 ? truncate(chPart, chAvail) : "";
-              const subLine =
-                th.replyCount > 0 && th.preview && th.preview !== th.title
-                  ? `↳ ${th.preview}`
-                  : labelTags;
-
-              return (
-                <box
-                  key={th.id}
-                  flexDirection="column"
-                  backgroundColor={isSel ? T.selection : T.pane}
-                  marginBottom={0}
-                >
-                  {/* Line 1: Author · Age · #channel · replies */}
-                  <box flexDirection="row" justifyContent="space-between" height={1}>
-                    <text fg={isSel ? T.ink : T.dim} wrapMode="none" height={1}>
-                      {isSel ? "▸ " : "  "}
-                      <span fg={th.isHuman ? T.warn : T.working}>
-                        <b>{authorText}</b>
-                      </span>
-                      {agePart ? <span fg={T.muted}>{agePart}</span> : null}
-                      {chText ? (
-                        <span fg={hasOpenDecision ? T.warn : T.muted}>{chText}</span>
-                      ) : null}
-                    </text>
-                    {replyTag ? (
-                      <text fg={T.dim} wrapMode="none" height={1}>
-                        {replyTag}
-                      </text>
-                    ) : null}
-                  </box>
-                  {/* Line 2: Message first line */}
-                  <text fg={isSel ? T.ink : T.dim} wrapMode="none" height={1}>
-                    {"  "}
-                    {isSel ? <b>{truncate(th.title, innerW)}</b> : truncate(th.title, innerW)}
-                  </text>
-                  {/* Line 3: Latest reply preview or labels */}
-                  <text
-                    fg={hasOpenDecision && !th.replyCount ? T.warn : T.muted}
-                    wrapMode="none"
-                    height={1}
-                  >
-                    {"  "}
-                    {subLine ? truncate(subLine, innerW) : " "}
-                  </text>
-                </box>
-              );
-            })}
-            {hiddenThreadsBelow > 0 ? (
-              <text fg={T.muted} wrapMode="none" height={1}>
-                ↓ {hiddenThreadsBelow} older below
-              </text>
-            ) : null}
-          </box>
-        )}
-      </box>
-
-      {/* Pane 3: Full Thread Reader + Composer */}
-      <box
-        flexDirection="column"
-        flexGrow={1}
-        backgroundColor={T.paper}
-        border
-        borderColor={paneBorder("thread")}
-        paddingLeft={1}
-        paddingRight={1}
-      >
-        {props.boardAuth && props.boardAuth.state !== "ready" && !activeThread && visibleThreads.length === 0 ? (
+        {showNotReadyState ? (
           <box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1} gap={1}>
             <text fg={T.warn}>
               <b>
-                {props.boardAuth.state === "missing_cli"
+                {props.boardAuth!.state === "missing_cli"
                   ? "Vercel CLI not installed"
-                  : props.boardAuth.state === "unauthenticated"
+                  : props.boardAuth!.state === "unauthenticated"
                     ? "Vercel login required for Vercel Board"
                     : "Vercel Board not configured"}
               </b>
             </text>
-            {props.boardAuth.error ? <text fg={T.dim}>{props.boardAuth.error}</text> : null}
+            {props.boardAuth!.error ? <text fg={T.dim}>{props.boardAuth!.error}</text> : null}
             <text fg={T.ink}>
-              {props.boardAuth.state === "unauthenticated"
+              {props.boardAuth!.state === "unauthenticated"
                 ? "Press [L] to run `vercel login`, or [B] to open Board setup."
                 : "Press [B] to connect or create a Vercel Board (or run `hq2 board setup`)."}
             </text>
           </box>
-        ) : activeThread ? (
-          <box flexDirection="column" flexGrow={1}>
-            {/* Thread Header */}
-            <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-              <text fg={focusedPane === "thread" ? T.ink : T.dim} wrapMode="none" height={1}>
-                {threadFilterPattern ? (
-                  <span fg={T.warn}>
-                    <b>&amp; </b>
-                  </span>
-                ) : null}
-                <b>Thread · #{activeThread.root.channel}</b>
-                {threadFollowMode ? (
-                  <span fg={T.working}>
-                    {" "}
-                    <b>FOLLOW</b>
-                  </span>
-                ) : null}
-              </text>
-              <text fg={T.muted} wrapMode="none" height={1}>
-                {threadLines.length > 0
-                  ? `${clampedThreadScroll + 1}-${Math.min(threadLines.length, clampedThreadScroll + maxThreadLines)}/${threadLines.length}${threadFilterPattern ? `/${totalUnfilteredThreadLines}` : ""} (${pct}%)`
-                  : "[r] reply"}
-              </text>
-            </box>
-
-            {/* Scrollable Messages */}
-            <box flexDirection="column" flexGrow={1}>
-              {threadLines.length === 0 && threadFilterPattern ? (
-                <text fg={T.warn} wrapMode="none" height={1}>
-                  No lines match filter &amp;{threadFilterPattern} — press &amp; then Enter to clear.
-                </text>
-              ) : (
-                shownThreadLines.map((line, localIdx) => {
-                  const globalLineIdx = clampedThreadScroll + localIdx;
-                  const isMatch = threadSearchHighlightOn && threadMatchLineSet.has(globalLineIdx);
-                  const isActiveMatch =
-                    threadSearchHighlightOn && threadActiveMatchLine === globalLineIdx;
-                  const rowBg = isActiveMatch || isMatch ? T.selection : T.paper;
-
-                  if (line.kind === "spacer") {
-                    return (
-                      <text key={line.key} fg={T.paper} height={1}>
-                        {" "}
-                      </text>
-                    );
-                  }
-                  if (line.kind === "divider") {
-                    const pad = Math.max(2, threadWidth - line.label.length - 6);
-                    return (
-                      <box key={line.key} backgroundColor={rowBg} height={1}>
-                        <text fg={isActiveMatch ? T.warn : T.muted} wrapMode="none" height={1}>
-                          ── {line.label} {"─".repeat(pad)}
-                        </text>
-                      </box>
-                    );
-                  }
-                  if (line.kind === "header") {
-                    return (
-                      <box key={line.key} backgroundColor={rowBg} height={1}>
-                        <text fg={T.ink} wrapMode="none" height={1}>
-                          {isActiveMatch ? <span fg={T.warn}>▸ </span> : null}
-                          <span fg={line.isAgent ? T.working : T.warn}>
-                            <b>{line.author}</b>
-                          </span>
-                          {line.pending ? (
-                            <span fg={T.working}>
-                              {"  "}
-                              {brailleSpinner(props.spinnerFrame ?? 0)} sending…
-                            </span>
-                          ) : line.timestamp ? (
-                            <span fg={T.muted}>  {line.timestamp}</span>
-                          ) : null}
-                        </text>
-                      </box>
-                    );
-                  }
-                  if (line.kind === "labels") {
-                    return (
-                      <box key={line.key} backgroundColor={rowBg} height={1}>
-                        <text fg={T.muted} wrapMode="none" height={1}>
-                          {isActiveMatch ? <span fg={T.warn}>▸ </span> : null}
-                          {line.entries.map(([k, v], idx) => {
-                            const warn = (k === "status" && v === "open") || (k === "blocks" && v === "merge");
-                            return (
-                              <span key={`${k}=${v}`} fg={warn ? T.warn : T.dim}>
-                                {idx > 0 ? " " : ""}[{k}={v}]
-                              </span>
-                            );
-                          })}
-                        </text>
-                      </box>
-                    );
-                  }
-                  return (
-                    <box key={line.key} backgroundColor={rowBg} height={1}>
-                      <text fg={isActiveMatch ? T.warn : T.ink} wrapMode="none" height={1}>
-                        {isActiveMatch ? "▸ " : ""}
-                        {line.text || " "}
-                      </text>
-                    </box>
-                  );
-                })
-              )}
-            </box>
-
-            {/* `less` Search / Filter Prompt or Thread Status Bar */}
-            {threadPromptMode !== "none" ? (
-              <box
-                backgroundColor={T.elevated}
-                border
-                borderColor={T.warn}
-                paddingLeft={1}
-                paddingRight={1}
-              >
-                <text fg={T.ink}>
-                  <span fg={T.warn}>
-                    <b>
-                      {threadPromptMode === "search-fwd"
-                        ? "/"
-                        : threadPromptMode === "search-bwd"
-                          ? "?"
-                          : "&"}
-                    </b>
-                  </span>
-                  {threadPromptText}_
-                  <span fg={T.muted}>
-                    {" "}
-                    {threadPromptMode === "filter"
-                      ? "(Enter filter, empty clears · ! negates)"
-                      : "(Enter search · ! negates · Esc cancel)"}
-                  </span>
-                </text>
-              </box>
-            ) : !showComposerBox || threadCountPrefix || threadStatusMessage || threadFollowMode ? (
-              <text
-                fg={
-                  threadCountPrefix || threadStatusMessage || threadFollowMode
-                    ? threadFollowMode
-                      ? T.working
-                      : T.warn
-                    : T.muted
-                }
-                wrapMode="none"
-                height={1}
-              >
-                {truncate(
-                  threadCountPrefix
-                    ? `count: ${threadCountPrefix}  (j/k/d/u/g/G/%/n)`
-                    : threadFollowMode
-                      ? "FOLLOW: waiting for new replies · Esc / q / Ctrl+C to stop"
-                      : threadStatusMessage
-                        ? threadStatusMessage
-                        : focusedPane === "thread"
-                          ? `${threadFilterPattern ? `&${threadFilterPattern} · ` : ""}r reply · p post · Space/b page · / search · & filter · F follow · q back`
-                          : "[Enter/→] open less reader · [r] reply · [p] new post · [R] refresh",
-                  Math.max(12, threadWidth - 2),
-                )}
-              </text>
-            ) : null}
-          </box>
-        ) : props.loadingThread ? (
+        ) : props.loadingBoard && visibleThreads.length === 0 ? (
           <box flexGrow={1} justifyContent="center" alignItems="center">
             <text fg={T.dim} wrapMode="none" height={1}>
               <span fg={T.working}>{brailleSpinner(props.spinnerFrame ?? 0)} </span>
-              Loading thread…{" "}
-              {buildPulseBarSpans(props.spinnerFrame ?? 0, 10, T.working).map((sp, i) => (
+              Loading {channelHeaderLabel}…{" "}
+              {buildPulseBarSpans(props.spinnerFrame ?? 0, 8, T.working).map((sp, i) => (
                 <span key={i} fg={sp.fg}>
                   {sp.bold ? <b>{sp.text}</b> : sp.text}
                 </span>
               ))}
             </text>
           </box>
+        ) : visibleThreads.length === 0 ? (
+          <box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1} gap={1}>
+            <text fg={T.dim}>No messages in {channelHeaderLabel} yet.</text>
+            <text fg={T.muted}>Type below and press Enter to post, or press [R] to refresh.</text>
+          </box>
         ) : (
-          <box flexGrow={1} justifyContent="center" alignItems="center">
-            <text fg={T.dim}>Select a conversation to read its thread, or type below to post.</text>
+          <box flexDirection="column" flexGrow={1} justifyContent="flex-end">
+            {hiddenOlderAbove > 0 ? (
+              <text fg={T.muted} wrapMode="none" height={1}>
+                ↑ {hiddenOlderAbove} older {hiddenOlderAbove === 1 ? "message" : "messages"} above
+              </text>
+            ) : null}
+            {shownFeedBlocks.map((blk) => {
+              const th = blk.thread;
+              const isSel = blk.actualIdx === selectedThreadIdx;
+              const isPendingThread = th.id.startsWith(OPTIMISTIC_ID_PREFIX);
+              const tsLabel = isPendingThread
+                ? `${brailleSpinner(props.spinnerFrame ?? 0)} sending…`
+                : formatTimestamp(th.createdAt) || formatRelativeAge(th.updatedAt);
+              const lastReplyAge = th.replyCount > 0 ? formatRelativeAge(th.updatedAt) : "";
+              const hasOpenDecision =
+                th.labels.status === "open" || th.labels.blocks === "merge";
+              const chPart = isAllOrDecisions ? ` in #${th.channel}` : "";
+              const cardBg = isSel ? T.selection : T.paper;
+
+              return (
+                <box
+                  key={th.id}
+                  flexDirection="column"
+                  backgroundColor={cardBg}
+                  marginBottom={1}
+                >
+                  {/* Line 1: Author · timestamp · #channel (when All/Decisions) · labels */}
+                  <box flexDirection="row" justifyContent="space-between" height={1}>
+                    <text fg={isSel ? T.ink : T.dim} wrapMode="none" height={1}>
+                      {isSel ? "▸ " : "  "}
+                      <span fg={th.isHuman ? T.warn : T.working}>
+                        <b>{th.authorLabel}</b>
+                      </span>
+                      {chPart ? (
+                        <span fg={hasOpenDecision ? T.warn : T.dim}>{chPart}</span>
+                      ) : null}
+                      {tsLabel ? (
+                        <span fg={isPendingThread ? T.working : T.muted}>  {tsLabel}</span>
+                      ) : null}
+                      {blk.labelTags ? (
+                        <span fg={hasOpenDecision ? T.warn : T.dim}>  {blk.labelTags}</span>
+                      ) : null}
+                    </text>
+                  </box>
+                  {/* Wrapped Message Body (up to 4 lines in wide mode, 2 when thread drawer is open) */}
+                  {blk.bodyLines.map((lineText, idx) => (
+                    <text
+                      key={`${th.id}:b:${idx}`}
+                      fg={isSel ? T.ink : T.dim}
+                      wrapMode="none"
+                      height={1}
+                    >
+                      {"  "}
+                      {lineText || " "}
+                    </text>
+                  ))}
+                  {/* Slack Thread Pill */}
+                  {th.replyCount > 0 ? (
+                    <text fg={isSel ? T.working : T.dim} wrapMode="none" height={1}>
+                      {"  "}
+                      <b>
+                        ↳ {th.replyCount} {th.replyCount === 1 ? "reply" : "replies"}
+                      </b>
+                      {lastReplyAge ? <span fg={T.muted}> · last {lastReplyAge} ago</span> : null}
+                      {!threadDrawerOpen && th.preview && th.preview !== th.title && feedInnerWidth >= 56 ? (
+                        <span fg={T.muted}>
+                          {" "}
+                          · {truncate(th.preview, Math.max(10, feedInnerWidth - 46))}
+                        </span>
+                      ) : null}
+                      {isSel && !threadDrawerOpen ? (
+                        <span fg={T.muted}>  [Enter → thread]</span>
+                      ) : null}
+                    </text>
+                  ) : isSel && !threadDrawerOpen ? (
+                    <text fg={T.muted} wrapMode="none" height={1}>
+                      {"  "}↳ Start thread [Enter]
+                    </text>
+                  ) : (
+                    <text fg={cardBg} height={1}>
+                      {" "}
+                    </text>
+                  )}
+                </box>
+              );
+            })}
+            {hiddenNewerBelow > 0 ? (
+              <text fg={T.muted} wrapMode="none" height={1}>
+                ↓ {hiddenNewerBelow} newer {hiddenNewerBelow === 1 ? "message" : "messages"} below
+              </text>
+            ) : null}
           </box>
         )}
 
-        {/* `@mention` Autocomplete Popup (teams, @all, and agents) */}
-        {showComposerBox &&
-        composerFocused &&
-        !composerEditingChannel &&
-        mentionSuggestions &&
-        mentionSuggestions.length > 0 ? (
-          <MentionAutocompletePopup
-            candidates={mentionSuggestions}
-            selectedIdx={mentionSelectedIdx ?? 0}
-            maxWidth={threadWidth}
-          />
-        ) : null}
-
-        {/* Persistent Always-Open Composer Box (Reply or New Channel Post) */}
-        {showComposerBox && composerMode === "board-reply" ? (
-          <box
-            flexDirection="column"
-            backgroundColor={composerFocused ? T.elevated : T.pane}
-            border
-            borderColor={composerFocused ? T.working : T.border}
-            paddingLeft={1}
-            paddingRight={1}
-          >
-            <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-              <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
-                <b>
-                  Reply → #{replyTargetChannel ?? activeThread?.root.channel ?? postTargetChannel}
-                </b>
-                {composerDisplay.paragraphCount > 1 ? (
-                  <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
-                ) : composerDisplay.hiddenAbove > 0 ? (
-                  <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
-                ) : replyTargetTitle && threadWidth >= 70 ? (
-                  <span fg={T.dim}> · {truncate(replyTargetTitle, Math.max(8, threadWidth - 54))}</span>
-                ) : null}
-              </text>
-              <text fg={T.muted} wrapMode="none" height={1}>
-                {composerFocused
-                  ? threadWidth >= 66
-                    ? "Enter send · ^E editor · Esc hotkeys"
-                    : "Enter · ^E · Esc"
-                  : threadWidth >= 60
-                    ? "Hotkeys · r reply · p post"
-                    : "Hotkeys · r · p"}
-              </text>
-            </box>
-            {!composerFocused && !composerText ? (
-              <text fg={T.muted} wrapMode="none" height={1}>
-                ▸ Type a reply… (press r to focus)
-              </text>
-            ) : (
-              composerDisplay.lines.map((line, idx) => (
-                <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-                  <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
-                    {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                  </span>
-                  {line}
-                </text>
-              ))
-            )}
-          </box>
-        ) : showComposerBox && composerMode === "board-post" ? (
-          <box
-            flexDirection="column"
-            backgroundColor={composerFocused ? T.elevated : T.pane}
-            border
-            borderColor={
-              !composerFocused ? T.border : composerEditingChannel ? T.warn : T.working
-            }
-            paddingLeft={1}
-            paddingRight={1}
-          >
-            <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-              <text
-                fg={!composerFocused ? T.dim : composerEditingChannel ? T.warn : T.working}
-                wrapMode="none"
-                height={1}
-              >
-                <b>
-                  {composerEditingChannel
-                    ? `Channel → #${tailSlice(postTargetChannel, Math.max(12, threadWidth - 28))}_`
-                    : `Post → #${truncate(postTargetChannel, Math.max(14, threadWidth - 26))}`}
-                </b>
-                {!composerEditingChannel && composerDisplay.paragraphCount > 1 ? (
-                  <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
-                ) : !composerEditingChannel && composerDisplay.hiddenAbove > 0 ? (
-                  <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
-                ) : null}
-              </text>
-              <text fg={T.muted} wrapMode="none" height={1}>
-                {!composerFocused
-                  ? threadWidth >= 60
-                    ? "Hotkeys · p post · r reply"
-                    : "Hotkeys · p · r"
-                  : composerEditingChannel
-                    ? threadWidth >= 56
-                      ? "Enter/Tab done · Esc"
-                      : "Enter · Esc"
-                    : threadWidth >= 82
-                      ? "Tab # · ^K custom # · ^E editor · Enter send · Esc hotkeys"
-                      : threadWidth >= 60
-                        ? "Tab # · ^K · ^E · Enter · Esc"
-                        : "Tab # · ^K · ^E"}
-              </text>
-            </box>
-            {composerEditingChannel ? (
-              <text fg={T.dim} wrapMode="none" height={1}>
-                <span fg={T.muted}>▸ </span>
-                {truncate(
-                  composerText.replace(/\s+/g, " ") || "(type channel name above, then press Enter)",
-                  composerTextWidth,
-                )}
-              </text>
-            ) : !composerFocused && !composerText ? (
-              <text fg={T.muted} wrapMode="none" height={1}>
-                ▸ Start a new conversation… (press p to focus)
-              </text>
-            ) : (
-              composerDisplay.lines.map((line, idx) => (
-                <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-                  <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
-                    {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                  </span>
-                  {line}
-                </text>
-              ))
-            )}
-          </box>
-        ) : null}
+        {/* Default 2-pane Channel Composer (`Message #channel`) anchored right under the feed! */}
+        {!threadDrawerOpen ? renderChannelComposer() : null}
       </box>
+
+      {/* Pane 3 (On-Demand): Slack Thread Drawer + Reply Composer */}
+      {threadDrawerOpen ? (
+        <box
+          flexDirection="column"
+          flexGrow={1}
+          backgroundColor={T.paper}
+          border
+          borderColor={paneBorder("thread")}
+          paddingLeft={1}
+          paddingRight={1}
+        >
+          {activeThread ? (
+            <box flexDirection="column" flexGrow={1}>
+              {/* Thread Header */}
+              <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
+                <text fg={focusedPane === "thread" ? T.ink : T.dim} wrapMode="none" height={1}>
+                  {threadFilterPattern ? (
+                    <span fg={T.warn}>
+                      <b>&amp; </b>
+                    </span>
+                  ) : null}
+                  <b>Thread · #{activeThread.root.channel}</b>
+                  {threadFollowMode ? (
+                    <span fg={T.working}>
+                      {" "}
+                      <b>FOLLOW</b>
+                    </span>
+                  ) : null}
+                </text>
+                <text fg={T.muted} wrapMode="none" height={1}>
+                  {threadLines.length > 0
+                    ? `${clampedThreadScroll + 1}-${Math.min(threadLines.length, clampedThreadScroll + maxThreadLines)}/${threadLines.length}${threadFilterPattern ? `/${totalUnfilteredThreadLines}` : ""} (${pct}%) · [Esc] close`
+                    : "[Esc] close"}
+                </text>
+              </box>
+
+              {/* Scrollable Thread Messages */}
+              <box flexDirection="column" flexGrow={1}>
+                {threadLines.length === 0 && threadFilterPattern ? (
+                  <text fg={T.warn} wrapMode="none" height={1}>
+                    No lines match filter &amp;{threadFilterPattern} — press &amp; then Enter to clear.
+                  </text>
+                ) : (
+                  shownThreadLines.map((line, localIdx) => {
+                    const globalLineIdx = clampedThreadScroll + localIdx;
+                    const isMatch = threadSearchHighlightOn && threadMatchLineSet.has(globalLineIdx);
+                    const isActiveMatch =
+                      threadSearchHighlightOn && threadActiveMatchLine === globalLineIdx;
+                    const rowBg = isActiveMatch || isMatch ? T.selection : T.paper;
+
+                    if (line.kind === "spacer") {
+                      return (
+                        <text key={line.key} fg={T.paper} height={1}>
+                          {" "}
+                        </text>
+                      );
+                    }
+                    if (line.kind === "divider") {
+                      const pad = Math.max(2, threadWidth - line.label.length - 6);
+                      return (
+                        <box key={line.key} backgroundColor={rowBg} height={1}>
+                          <text fg={isActiveMatch ? T.warn : T.muted} wrapMode="none" height={1}>
+                            ── {line.label} {"─".repeat(pad)}
+                          </text>
+                        </box>
+                      );
+                    }
+                    if (line.kind === "header") {
+                      return (
+                        <box key={line.key} backgroundColor={rowBg} height={1}>
+                          <text fg={T.ink} wrapMode="none" height={1}>
+                            {isActiveMatch ? <span fg={T.warn}>▸ </span> : null}
+                            <span fg={line.isAgent ? T.working : T.warn}>
+                              <b>{line.author}</b>
+                            </span>
+                            {line.pending ? (
+                              <span fg={T.working}>
+                                {"  "}
+                                {brailleSpinner(props.spinnerFrame ?? 0)} sending…
+                              </span>
+                            ) : line.timestamp ? (
+                              <span fg={T.muted}>  {line.timestamp}</span>
+                            ) : null}
+                          </text>
+                        </box>
+                      );
+                    }
+                    if (line.kind === "labels") {
+                      return (
+                        <box key={line.key} backgroundColor={rowBg} height={1}>
+                          <text fg={T.muted} wrapMode="none" height={1}>
+                            {isActiveMatch ? <span fg={T.warn}>▸ </span> : null}
+                            {line.entries.map(([k, v], idx) => {
+                              const warn =
+                                (k === "status" && v === "open") ||
+                                (k === "blocks" && v === "merge");
+                              return (
+                                <span key={`${k}=${v}`} fg={warn ? T.warn : T.dim}>
+                                  {idx > 0 ? " " : ""}[{k}={v}]
+                                </span>
+                              );
+                            })}
+                          </text>
+                        </box>
+                      );
+                    }
+                    return (
+                      <box key={line.key} backgroundColor={rowBg} height={1}>
+                        <text fg={isActiveMatch ? T.warn : T.ink} wrapMode="none" height={1}>
+                          {isActiveMatch ? "▸ " : ""}
+                          {line.text || " "}
+                        </text>
+                      </box>
+                    );
+                  })
+                )}
+              </box>
+
+              {/* `less` Search / Filter Prompt or Thread Status Bar */}
+              {threadPromptMode !== "none" ? (
+                <box
+                  backgroundColor={T.elevated}
+                  border
+                  borderColor={T.warn}
+                  paddingLeft={1}
+                  paddingRight={1}
+                >
+                  <text fg={T.ink}>
+                    <span fg={T.warn}>
+                      <b>
+                        {threadPromptMode === "search-fwd"
+                          ? "/"
+                          : threadPromptMode === "search-bwd"
+                            ? "?"
+                            : "&"}
+                      </b>
+                    </span>
+                    {threadPromptText}_
+                    <span fg={T.muted}>
+                      {" "}
+                      {threadPromptMode === "filter"
+                        ? "(Enter filter, empty clears · ! negates)"
+                        : "(Enter search · ! negates · Esc cancel)"}
+                    </span>
+                  </text>
+                </box>
+              ) : !showComposerBox || threadCountPrefix || threadStatusMessage || threadFollowMode ? (
+                <text
+                  fg={
+                    threadCountPrefix || threadStatusMessage || threadFollowMode
+                      ? threadFollowMode
+                        ? T.working
+                        : T.warn
+                      : T.muted
+                  }
+                  wrapMode="none"
+                  height={1}
+                >
+                  {truncate(
+                    threadCountPrefix
+                      ? `count: ${threadCountPrefix}  (j/k/d/u/g/G/%/n)`
+                      : threadFollowMode
+                        ? "FOLLOW: waiting for new replies · Esc / q / Ctrl+C to stop"
+                        : threadStatusMessage
+                          ? threadStatusMessage
+                          : `${threadFilterPattern ? `&${threadFilterPattern} · ` : ""}r reply · / search · & filter · F follow · c copy · Esc/q close`,
+                    Math.max(12, threadWidth - 2),
+                  )}
+                </text>
+              ) : null}
+            </box>
+          ) : props.loadingThread ? (
+            <box flexGrow={1} justifyContent="center" alignItems="center">
+              <text fg={T.dim} wrapMode="none" height={1}>
+                <span fg={T.working}>{brailleSpinner(props.spinnerFrame ?? 0)} </span>
+                Loading thread…{" "}
+                {buildPulseBarSpans(props.spinnerFrame ?? 0, 10, T.working).map((sp, i) => (
+                  <span key={i} fg={sp.fg}>
+                    {sp.bold ? <b>{sp.text}</b> : sp.text}
+                  </span>
+                ))}
+              </text>
+            </box>
+          ) : (
+            <box flexGrow={1} justifyContent="center" alignItems="center">
+              <text fg={T.dim}>Loading thread…</text>
+            </box>
+          )}
+
+          {/* `@mention` Autocomplete Popup inside Thread Drawer */}
+          {showComposerBox &&
+          composerFocused &&
+          !composerEditingChannel &&
+          mentionSuggestions &&
+          mentionSuggestions.length > 0 ? (
+            <MentionAutocompletePopup
+              candidates={mentionSuggestions}
+              selectedIdx={mentionSelectedIdx ?? 0}
+              maxWidth={threadWidth}
+            />
+          ) : null}
+
+          {/* Thread Reply Composer (ALWAYS `Reply in thread` while Thread Drawer is open!) */}
+          {showComposerBox && composerMode === "board-reply" ? (
+            <box
+              flexDirection="column"
+              backgroundColor={composerFocused ? T.elevated : T.pane}
+              border
+              borderColor={composerFocused ? T.working : T.border}
+              paddingLeft={1}
+              paddingRight={1}
+            >
+              <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
+                <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
+                  <b>
+                    Reply in thread · #{replyTargetChannel ?? activeThread?.root.channel ?? postTargetChannel}
+                  </b>
+                  {composerDisplay.paragraphCount > 1 ? (
+                    <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
+                  ) : composerDisplay.hiddenAbove > 0 ? (
+                    <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
+                  ) : replyTargetTitle && threadWidth >= 74 ? (
+                    <span fg={T.dim}> · {truncate(replyTargetTitle, Math.max(8, threadWidth - 58))}</span>
+                  ) : null}
+                </text>
+                <text fg={T.muted} wrapMode="none" height={1}>
+                  {composerFocused
+                    ? threadWidth >= 60
+                      ? "@ tag · Enter send · Esc reader"
+                      : "Enter · Esc"
+                    : "Reader · r reply · Esc/q close"}
+                </text>
+              </box>
+              {!composerFocused && !composerText ? (
+                <text fg={T.muted} wrapMode="none" height={1}>
+                  ▸ Reply in thread… (press r to focus · Esc/q to close)
+                </text>
+              ) : (
+                composerDisplay.lines.map((line, idx) => (
+                  <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
+                    <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+                      {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
+                    </span>
+                    {line}
+                  </text>
+                ))
+              )}
+            </box>
+          ) : null}
+        </box>
+      ) : null}
     </box>
   );
 }
