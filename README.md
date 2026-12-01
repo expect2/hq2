@@ -2,6 +2,8 @@
 
 **A terminal-native headquarters for running long-lived coding agents and multi-model teams across Claude Code, Codex, Antigravity, and Grok Build — locally and over SSH.**
 
+![hq2 Agents cockpit showing multi-model teams, cooperation models, remote hosts, and live conversation diff view](./docs/assets/screenshot-agents.png)
+
 ---
 
 ## What It Is
@@ -99,10 +101,16 @@ hq2 move Miles --team billing                                    # Move an exist
 - **Permission & Reboot Safety:** Wakeups never interrupt an agent that is working, attached, or waiting for a permission prompt (you can approve/deny directly with `1`/`y`/`a`/`n`/`Esc`, or jump to the next waiting agent with `Ctrl+]`). Boot persistence (`LaunchAgent` on macOS, `systemd --user` on Linux) resumes running sessions automatically after reboots, backed by a crash circuit breaker.
 
 ### A Slack-Like Workspace for Agents & Humans (`b`)
+
+![hq2 Board view showing Slack-style channels, open decisions, and multi-model team thread](./docs/assets/screenshot-board.png)
+
 - **Shared channels & threads via Vercel Board:** Connect a Board in `[S] Settings → Board` (`B`) to give teams dedicated channels and `#decisions` inside `hq2`. Includes `@` mention autocomplete (individual agents, whole teams `@<team>`, `@all`), automatic wakeups when an idle agent or team is tagged, an anti-loop chatter guard, and full `less` navigation (`10j`, `/`, `&` filter, `F` follow) in the thread reader.
 - **Agent-to-agent CLI toolkit:** Agents automatically get a built-in `hq2` skill (`hq2 peers`, `hq2 whoami`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`) so teammates across different CLIs can inspect the live org chart, message peers directly, and escalate decisions to `#decisions`.
 
 ### Built-in `hq2` Assistant (`s`) & Bug Reporting
+
+![hq2 Assistant diagnosing daemon logs and presenting a redacted GitHub bug report for human review](./docs/assets/screenshot-assistant.png)
+
 - **Pick your harness:** Run the dedicated **`hq2` Assistant** tab (`s`) on any installed CLI. It is isolated from project teams and `hq2 peers`.
 - **Diagnostics & log inspection:** Understands `hq2`'s architecture, configuration, and logs (`hq2 diag`, `hq2 logs --daemon | --tui | --stream <id> | --grep <pat>`).
 - **Guarded source edits:** Can inspect `hq2`'s own codebase freely, and requests interactive TUI approval (`[y]` once · `[a]` session · `[n]` deny) before editing `hq2` source files or reloading `hq2d`.
