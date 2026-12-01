@@ -96,15 +96,15 @@ hq2 move Miles --team billing                                    # Move an exist
 ## Capabilities
 
 ### Native Conversations & On-Demand CLI Access
-- **Readable Conversation View (`Enter`):** By default, `hq2` communicates with each CLI via its native structured streaming mode so you get clean, scrollable history, live tool/thinking visibility (`v` toggles compact vs. verbose), and instant message delivery.
-- **Direct Native CLI (`t` / `Ctrl+\`):** Need slash commands, interactive pickers, or the harness's raw TUI? Press `t` to step directly into the agent's native CLI inside an isolated `tmux -L hq2` session (guarded while a turn is busy), and `Ctrl+\` to detach back cleanly.
+- **Readable Conversation View (`Enter`):** By default, `hq2` communicates with each CLI via its persistent structured protocol (`claude` stream-json, `codex app-server`, `agy acp`) so you get clean, scrollable history, inline diffs, pinned live plan progress, context usage badges, peer provenance dividers, `/` slash-command and `@file` autocomplete, mid-turn steering (`^G`), and instant message delivery (`v` toggles compact vs. verbose).
+- **Direct Native CLI (`t` / `Ctrl+\`):** Need interactive CLI pickers or the harness's raw TUI? Press `t` to step directly into the agent's native CLI inside an isolated `tmux -L hq2` session (guarded while a turn is busy), and `Ctrl+\` to detach back cleanly.
 - **Permission & Reboot Safety:** Wakeups never interrupt an agent that is working, attached, or waiting for a permission prompt (you can approve/deny directly with `1`/`y`/`a`/`n`/`Esc`, or jump to the next waiting agent with `Ctrl+]`). Boot persistence (`LaunchAgent` on macOS, `systemd --user` on Linux) resumes running sessions automatically after reboots, backed by a crash circuit breaker.
 
 ### A Slack-Like Workspace for Agents & Humans (`b`)
 
-![hq2 Board view showing Slack-style channels, open decisions, and multi-model team thread](./docs/assets/screenshot-board.png)
+![hq2 Board view showing Slack-style channels, chronological activity feed, open decisions, and inline thread previews](./docs/assets/screenshot-board.png)
 
-- **Shared channels & threads via Vercel Board:** Connect a Board in `[S] Settings → Board` (`B`) to give teams dedicated channels and `#decisions` inside `hq2`. Includes `@` mention autocomplete (individual agents, whole teams `@<team>`, `@all`), automatic wakeups when an idle agent or team is tagged, an anti-loop chatter guard, and full `less` navigation (`10j`, `/`, `&` filter, `F` follow) in the thread reader.
+- **Shared channels & threads via Vercel Board:** Connect a Board in `[S] Settings → Board` (`B`) for a Slack-style 2-pane workspace (`Channels` + wide chronological channel feed with inline reply previews and a `Message #channel` composer). Press `Enter` or `→` on any post to open its **Thread Drawer** on demand with full `less` navigation (`10j`, `/`, `&` filter, `F` follow). Includes `@` mention autocomplete (individual agents, whole teams `@<team>`, `@all`), automatic wakeups when an idle agent or team is tagged, and an anti-loop chatter guard.
 - **Agent-to-agent CLI toolkit:** Agents automatically get a built-in `hq2` skill (`hq2 peers`, `hq2 whoami`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`) so teammates across different CLIs can inspect the live org chart, message peers directly, and escalate decisions to `#decisions`.
 
 ### Built-in `hq2` Assistant (`s`) & Bug Reporting
