@@ -722,4 +722,102 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     expect(manager.isBusy("s-agy")).toBe(false);
     expect(statuses.at(-1)?.status).toBe("completed");
   });
+
+  it("pre-allows Assistant diagnostic commands in agy and surfaces headless permission denials instead of silent completion", async () => {
+    // 1. AgyHarnessAdapter pre-allows hq2, vercel board, gh, and read-only git commands for Assistant sessions
+    const agy = new AgyHarnessAdapter();
+    const asstCmd = agy.buildProtocolCommand({
+      session: makeSession({
+        id: "asst-1",
+        name: "hq2-assistant",
+        kind: "assistant",
+        harness: "agy",
+        settings: { permissions: "auto", env: { HQ2_SESSION_KIND: "assistant" } },
+      }),
+      prompt: "Debug codex board access",
+      socketPath: "/tmp/hq2d.sock",
+    });
+    const settingsIdx = asstCmd.argv.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThan(-1);
+    const parsedSettings = JSON.parse(asstCmd.argv[settingsIdx + 1]!) as {
+      permissions?: { allow?: string[] };
+    };
+    expect(parsedSettings.permissions?.allow).toEqual(
+      expect.arrayContaining([
+        "command(hq2)",
+        "command(vercel board)",
+        "command(gh issue)",
+        "command(git status)",
+      ]),
+    );
+
+    // 2. Headless agy permission denial on stderr (even with exit code 0) surfaces an error item & sets waiting_for_input
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-proto-perm-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const spawned: FakeChildProcess[] = [];
+    const statuses: Array<{ id: string; status: string; detail?: string }> = [];
+
+    const manager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session, prompt) => ({
+          built: agy.buildProtocolCommand({ session, prompt, socketPath: "/tmp/hq2d.sock" }),
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: (id, status, detail) => statuses.push({ id, status, detail }),
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+      },
+      {
+        hq2Home,
+        spawnProcess: (() => {
+          const proc = new FakeChildProcess(false);
+          spawned.push(proc);
+          return proc as unknown as ChildProcess;
+        }) as unknown as SpawnProcessFn,
+      },
+    );
+
+    const asstSession = makeSession({
+      id: "asst-perm",
+      name: "hq2-assistant",
+      kind: "assistant",
+      harness: "agy",
+    });
+    await manager.sendMessage(asstSession, "Debug codex board access");
+    const proc1 = spawned[0]!;
+    proc1.emitStdout({
+      event: "step_update",
+      step_update: { step_index: 1, step_type: "tool", tool_name: "run_command" },
+    });
+    proc1.stderr.write(
+      'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.\n',
+    );
+    proc1.finish(0);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const snap1 = manager.getTranscript(asstSession);
+    const errItems1 = snap1.items.filter(
+      (i): i is Extract<typeof i, { kind: "error" | "notice" }> => i.kind === "error",
+    );
+    expect(errItems1).toHaveLength(1);
+    expect(errItems1[0]!.text).toContain("auto-denied in headless mode");
+    expect(errItems1[0]!.text).toContain("[Esc → t]");
+    expect(statuses.at(-1)?.status).toBe("waiting_for_input");
+
+    // 3. Silent exit-0 turn with zero assistant output + stderr warning surfaces the error in the transcript
+    await manager.sendMessage(asstSession, "Try again");
+    const proc2 = spawned[1]!;
+    proc2.stderr.write("error: NOT_FOUND (code 404): Requested entity was not found.\n");
+    proc2.finish(0);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const snap2 = manager.getTranscript(asstSession);
+    const errItems2 = snap2.items.filter(
+      (i): i is Extract<typeof i, { kind: "error" | "notice" }> => i.kind === "error",
+    );
+    expect(errItems2.length).toBeGreaterThanOrEqual(2);
+    expect(errItems2.at(-1)!.text).toContain("NOT_FOUND (code 404)");
+  });
 });

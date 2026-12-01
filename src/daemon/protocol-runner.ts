@@ -70,6 +70,8 @@ interface ProtocolRuntimeEntry {
   renderedItemIds: Set<string>;
   toolsByCallId: Map<string, Extract<ConversationItem, { kind: "tool" }>>;
   turnFailedError: string | null;
+  headlessPermissionDenied: string | null;
+  stderrErrors: string[];
 }
 
 const MAX_MEMORY_ITEMS = 240;
@@ -238,6 +240,8 @@ export class ProtocolSessionManager {
         renderedItemIds: new Set(),
         toolsByCallId: new Map(),
         turnFailedError: null,
+        headlessPermissionDenied: null,
+        stderrErrors: [],
       };
       this.entries.set(session.id, entry);
     } else {
@@ -540,6 +544,8 @@ export class ProtocolSessionManager {
     entry.renderedItemIds.clear();
     entry.toolsByCallId.clear();
     entry.turnFailedError = null;
+    entry.headlessPermissionDenied = null;
+    entry.stderrErrors = [];
     entry.pendingPermission = null;
 
     store.push({
@@ -681,8 +687,25 @@ export class ProtocolSessionManager {
         if (entry.turnFailedError) {
           store.markRunningToolsFinished("error");
           this.hooks.onStatusChange(session.id, "crashed", entry.turnFailedError);
+        } else if (entry.headlessPermissionDenied) {
+          store.markRunningToolsFinished("error");
+          store.push({
+            id: store.nextId("err"),
+            kind: "error",
+            text: `${entry.headlessPermissionDenied} — press [Esc → t] to continue in interactive tmux, or add the command to permissions.allow.`,
+            timestamp: new Date().toISOString(),
+          });
+          this.hooks.onSessionPersisted(session.id);
+          this.hooks.onStatusChange(
+            session.id,
+            "waiting_for_input",
+            "Headless permission denied — press [Esc → t] for tmux",
+          );
         } else if (code && code !== 0) {
-          const reason = `Exited with code ${code}${signal ? ` (${signal})` : ""}`;
+          const stderrSummary = entry.stderrErrors.join(" | ");
+          const reason = stderrSummary
+            ? `Exited with code ${code}: ${stderrSummary}`
+            : `Exited with code ${code}${signal ? ` (${signal})` : ""}`;
           store.markRunningToolsFinished("error");
           store.push({
             id: store.nextId("err"),
@@ -691,6 +714,19 @@ export class ProtocolSessionManager {
             timestamp: new Date().toISOString(),
           });
           this.hooks.onStatusChange(session.id, "crashed", reason);
+        } else if (!entry.streamedAssistantInTurn && entry.stderrErrors.length > 0) {
+          const reason = entry.stderrErrors.join(" | ");
+          store.markRunningToolsFinished("error");
+          store.push({
+            id: store.nextId("err"),
+            kind: "error",
+            text: `Turn ended without a response: ${reason}`,
+            timestamp: new Date().toISOString(),
+          });
+          this.hooks.onSessionPersisted(session.id);
+          this.hooks.onStatusChange(session.id, "completed", reason);
+          this.hooks.onTurnCompleted(session.id);
+          this.drainNextQueued(entry);
         } else {
           store.markRunningToolsFinished("ok");
           this.hooks.onSessionPersisted(session.id);
@@ -912,9 +948,23 @@ export class ProtocolSessionManager {
     if (
       /^warning:/i.test(trimmed) ||
       /rmcp::transport::worker/i.test(trimmed) ||
-      /clamping .* hook timeout/i.test(trimmed)
+      /clamping .* hook timeout/i.test(trimmed) ||
+      /^Reading additional input from stdin/i.test(trimmed)
     ) {
       return;
+    }
+    const permMatch =
+      /no output produced\s*[—–-]\s*a tool required the ["']?([^"']+)["']?\s+permission/i.exec(
+        trimmed,
+      );
+    if (permMatch || /headless mode cannot prompt for.*auto-denied/i.test(trimmed)) {
+      const permName = permMatch?.[1] ?? "tool";
+      entry.headlessPermissionDenied = `Tool auto-denied in headless mode (required "${permName}" permission)`;
+      this.hooks.onLog?.("warn", `protocol stderr (${entry.sessionId}): ${trimmed.slice(0, 240)}`);
+      return;
+    }
+    if (entry.stderrErrors.length < 4 && !/^AGY_ERROR:/i.test(trimmed)) {
+      entry.stderrErrors.push(trimmed.slice(0, 240));
     }
     this.hooks.onLog?.("warn", `protocol stderr (${entry.sessionId}): ${trimmed.slice(0, 240)}`);
   }
@@ -1192,7 +1242,12 @@ export class ProtocolSessionManager {
           store.markRunningToolsFinished("ok");
           entry.renderedItemIds.add(key);
           this.ensureBusyForSpontaneousActivity(entry, `Running ${rawToolName}`);
-          this.recordToolStart(entry, rawToolName, su.args ?? su.arguments ?? su.input, key);
+          this.recordToolStart(
+            entry,
+            rawToolName,
+            su.tool_input ?? su.args ?? su.arguments ?? su.input ?? su.metadata,
+            key,
+          );
         }
         const statusUpper = typeof su.status === "string" ? su.status.toUpperCase() : "";
         const isDone =
@@ -1233,6 +1288,7 @@ export class ProtocolSessionManager {
       }
       const response = typeof res?.response === "string" ? res.response.trim() : "";
       if (response && !entry.streamedAssistantInTurn) {
+        entry.streamedAssistantInTurn = true;
         store.push({
           id: store.nextId("a"),
           kind: "assistant",

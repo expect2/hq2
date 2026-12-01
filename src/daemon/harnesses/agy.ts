@@ -27,6 +27,7 @@ function buildAgyCommon(
   settings: HarnessSettings,
   options: {
     isTeamSession: boolean;
+    isAssistantSession?: boolean;
     persistentRules?: string;
     hq2Bin: string;
   },
@@ -38,6 +39,8 @@ function buildAgyCommon(
   const args: string[] = [];
   const env: Record<string, string> = { ...(settings.env ?? {}) };
   const preLaunchFiles: Array<{ relativePath: string; content: string; gitExclude?: boolean }> = [];
+  const isAssistantSession =
+    Boolean(options.isAssistantSession) || env.HQ2_SESSION_KIND === "assistant";
 
   if (settings.model) args.push("--model", settings.model);
   if (settings.effort) args.push("--effort", settings.effort);
@@ -78,7 +81,23 @@ function buildAgyCommon(
   const deny: string[] = [];
 
   if (options.isTeamSession) {
-    allow.push("command(vercel board)");
+    allow.push("command(vercel board)", "command(hq2 board)");
+  }
+  if (isAssistantSession) {
+    // Allow Assistant diagnostic, setup, Board inspection, git read, and bug-report CLI commands in headless mode.
+    // Destructive CLI commands remain blocked by HQ2_SESSION_KIND=assistant, and hq2 repo edits remain gated by PreToolUse.
+    allow.push(
+      "command(hq2)",
+      "command(vercel board)",
+      "command(vercel whoami)",
+      "command(vercel teams)",
+      "command(gh issue)",
+      "command(gh repo)",
+      "command(git status)",
+      "command(git log)",
+      "command(git diff)",
+      "command(git branch)",
+    );
   }
   if (settings.subagents === "off") {
     deny.push("invoke_subagent", "define_subagent");
@@ -163,6 +182,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
     const hq2Bin = ctx.hq2Bin ?? "hq2";
     const { args, env, preLaunchFiles } = buildAgyCommon(ctx.session.settings, {
       isTeamSession: Boolean(ctx.session.teamId),
+      isAssistantSession: ctx.session.kind === "assistant",
       persistentRules: ctx.session.persistentRules,
       hq2Bin,
     });
@@ -214,6 +234,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
     const hq2Bin = ctx.hq2Bin ?? "hq2";
     const { args, env, preLaunchFiles } = buildAgyCommon(session.settings, {
       isTeamSession: Boolean(session.teamId),
+      isAssistantSession: session.kind === "assistant",
       persistentRules: ctx.persistentRules ?? session.persistentRules,
       hq2Bin,
     });
