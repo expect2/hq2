@@ -125,14 +125,25 @@ describe("Per-harness flag & environment translation", () => {
   });
 
   it("maps Codex CLI flags, developer_instructions, and fork subcommand", () => {
-    const codex = new CodexHarnessAdapter();
+    const codex = new CodexHarnessAdapter("/tmp/fake-home");
     const start = codex.buildStartCommand(baseCtx);
     expect(start.argv.slice(0, 3)).toEqual(["codex", "-C", "/work/app"]);
     expect(start.argv).toContain("--approve-for-me");
     expect(start.argv).not.toContain("-s");
+    expect(start.argv).toContain("sandbox_workspace_write.network_access=true");
+    const writableArg = start.argv.find((a) => a.startsWith("sandbox_workspace_write.writable_roots="));
+    expect(writableArg).toBeDefined();
+    expect(writableArg).toContain("/tmp");
+    expect(writableArg).toContain("com.vercel.cli");
     expect(start.argv).toContain("multi_agent");
     expect(start.argv).toContain("multi_agent_v2");
     expect(start.argv.some((a) => a.startsWith("developer_instructions="))).toBe(true);
+
+    const readOnly = codex.buildStartCommand({
+      ...baseCtx,
+      settings: { ...baseCtx.settings, permissions: "plan" },
+    });
+    expect(readOnly.argv).not.toContain("sandbox_workspace_write.network_access=true");
 
     const forked = codex.buildImportCommand({
       ...baseCtx,

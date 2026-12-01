@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
   AgentSession,
   ExternalSessionCandidate,
@@ -18,12 +18,51 @@ import type {
   HarnessResumeContext,
 } from "./types.js";
 
+function resolveCodexWorkspaceWritableRoots(homeDir: string, socketPath: string): string[] {
+  const roots: string[] = [];
+  if (socketPath) {
+    roots.push(dirname(socketPath));
+  }
+  if (process.platform === "darwin") {
+    roots.push(join(homeDir, "Library", "Application Support", "com.vercel.cli"));
+  } else if (process.platform === "win32") {
+    roots.push(join(process.env.APPDATA || join(homeDir, "AppData", "Roaming"), "com.vercel.cli"));
+  } else {
+    roots.push(join(process.env.XDG_DATA_HOME || join(homeDir, ".local", "share"), "com.vercel.cli"));
+  }
+  if (process.env.XDG_DATA_HOME) {
+    roots.push(join(process.env.XDG_DATA_HOME, "com.vercel.cli"));
+  }
+  return [...new Set(roots.filter(Boolean))];
+}
+
+function shouldConfigureWorkspaceWriteSandbox(settings: HarnessSettings): boolean {
+  if (settings.permissions === "bypass" || settings.permissions === "plan") return false;
+  if (settings.sandbox === "off" || settings.sandbox === "read-only") return false;
+  return true;
+}
+
+function appendCodexWorkspaceWriteSandboxArgs(
+  args: string[],
+  settings: HarnessSettings,
+  options: { homeDir: string; socketPath: string },
+): void {
+  if (!shouldConfigureWorkspaceWriteSandbox(settings)) return;
+  const writableRoots = resolveCodexWorkspaceWritableRoots(options.homeDir, options.socketPath);
+  args.push("-c", "sandbox_workspace_write.network_access=true");
+  if (writableRoots.length > 0) {
+    args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(writableRoots)}`);
+  }
+}
+
 function buildCodexCommonFlags(
   settings: HarnessSettings,
   options: {
     persistentRules?: string;
     isTeamSession: boolean;
     teamBoardRule?: string;
+    homeDir: string;
+    socketPath: string;
   },
 ): { args: string[]; env: Record<string, string> } {
   const args: string[] = [];
@@ -65,6 +104,11 @@ function buildCodexCommonFlags(
           : "danger-full-access";
     args.push("-s", mapped);
   }
+
+  appendCodexWorkspaceWriteSandboxArgs(args, settings, {
+    homeDir: options.homeDir,
+    socketPath: options.socketPath,
+  });
 
   if (settings.subagents === "off") {
     args.push("--disable", "multi_agent", "-c", "agents.enabled=false");
@@ -119,6 +163,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       persistentRules: ctx.persistentRules,
       isTeamSession: ctx.isTeamSession,
       teamBoardRule: ctx.teamBoardRule,
+      homeDir: this.homeDir,
+      socketPath: ctx.socketPath,
     });
 
     const argv = [this.binary, "-C", ctx.cwd, ...args];
@@ -139,6 +185,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       persistentRules: ctx.session.persistentRules,
       isTeamSession: Boolean(ctx.session.teamId),
       teamBoardRule: ctx.teamBoardRule,
+      homeDir: this.homeDir,
+      socketPath: ctx.socketPath,
     });
 
     const argv = ctx.session.harnessSessionId
@@ -162,6 +210,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       persistentRules: ctx.persistentRules,
       isTeamSession: ctx.isTeamSession,
       teamBoardRule: ctx.teamBoardRule,
+      homeDir: this.homeDir,
+      socketPath: ctx.socketPath,
     });
 
     const subcmd = ctx.fork ? "fork" : "resume";
@@ -219,6 +269,11 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     } else if (settings.sandbox === "off") {
       commonExecArgs.push("-c", 'sandbox_mode="danger-full-access"');
     }
+
+    appendCodexWorkspaceWriteSandboxArgs(commonExecArgs, settings, {
+      homeDir: this.homeDir,
+      socketPath: ctx.socketPath,
+    });
 
     if (settings.subagents === "off") {
       commonExecArgs.push("--disable", "multi_agent", "-c", "agents.enabled=false");

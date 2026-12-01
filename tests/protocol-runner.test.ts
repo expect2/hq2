@@ -141,11 +141,11 @@ describe("Protocol-first harness command builders", () => {
       expect.arrayContaining(["agy", "--output-format", "stream-json", "-r", "conv-123", "-p", "Check logs"]),
     );
 
-    const codex = new CodexHarnessAdapter();
+    const codex = new CodexHarnessAdapter("/tmp/fake-home");
     const codexStart = codex.buildProtocolCommand({
       session: makeSession({ harness: "codex", cwd: "/work/repo" }),
       prompt: "Run tests",
-      socketPath: "/tmp/hq2d.sock",
+      socketPath: "/tmp/hq2-home/hq2d.sock",
     });
     expect(codexStart.transport).toBe("turn-codex-exec-json");
     expect(codexStart.argv.slice(0, 6)).toEqual([
@@ -156,12 +156,17 @@ describe("Protocol-first harness command builders", () => {
       "-C",
       "/work/repo",
     ]);
+    expect(codexStart.argv).toContain("sandbox_workspace_write.network_access=true");
+    const codexWritable = codexStart.argv.find((a) => a.startsWith("sandbox_workspace_write.writable_roots="));
+    expect(codexWritable).toBeDefined();
+    expect(codexWritable).toContain("/tmp/hq2-home");
+    expect(codexWritable).toContain("com.vercel.cli");
     expect(codexStart.argv[codexStart.argv.length - 1]).toBe("Run tests");
 
     const codexResume = codex.buildProtocolCommand({
       session: makeSession({ harness: "codex", harnessSessionId: "thread-99" }),
       prompt: "Follow up",
-      socketPath: "/tmp/hq2d.sock",
+      socketPath: "/tmp/hq2-home/hq2d.sock",
     });
     expect(codexResume.argv.slice(0, 6)).toEqual([
       "codex",
@@ -171,7 +176,22 @@ describe("Protocol-first harness command builders", () => {
       "--json",
       "--skip-git-repo-check",
     ]);
+    expect(codexResume.argv).toContain("sandbox_workspace_write.network_access=true");
     expect(codexResume.argv[codexResume.argv.length - 1]).toBe("Follow up");
+
+    const codexBypass = codex.buildProtocolCommand({
+      session: makeSession({ harness: "codex", settings: { permissions: "bypass" } }),
+      prompt: "Unrestricted",
+      socketPath: "/tmp/hq2-home/hq2d.sock",
+    });
+    expect(codexBypass.argv).not.toContain("sandbox_workspace_write.network_access=true");
+
+    const codexReadOnly = codex.buildProtocolCommand({
+      session: makeSession({ harness: "codex", settings: { permissions: "plan" } }),
+      prompt: "Inspect",
+      socketPath: "/tmp/hq2-home/hq2d.sock",
+    });
+    expect(codexReadOnly.argv).not.toContain("sandbox_workspace_write.network_access=true");
 
     const grok = new GrokHarnessAdapter();
     const grokTurn = grok.buildProtocolCommand({
