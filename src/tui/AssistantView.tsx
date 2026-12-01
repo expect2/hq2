@@ -322,13 +322,13 @@ export function AssistantView(props: AssistantViewProps) {
         flexDirection="column"
         backgroundColor={composerFocused ? T.elevated : T.pane}
         border
-        borderColor={composerFocused ? T.working : T.border}
+        borderColor={composerFocused ? T.warn : T.border}
         paddingLeft={1}
         paddingRight={1}
         marginTop={1}
       >
         <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-          <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
+          <text fg={composerFocused ? T.warn : T.dim} wrapMode="none" height={1}>
             <b>Ask hq2 Assistant</b>
             {composerDisplay.paragraphCount > 1 ? (
               <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
@@ -349,7 +349,7 @@ export function AssistantView(props: AssistantViewProps) {
         ) : (
           composerDisplay.lines.map((line, idx) => (
             <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-              <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+              <span fg={idx === 0 ? (composerFocused ? T.warn : T.muted) : T.muted}>
                 {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
               </span>
               {line}

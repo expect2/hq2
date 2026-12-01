@@ -6,7 +6,7 @@ import type {
   BoardThreadSummary,
   Team,
 } from "../shared/protocol.js";
-import { brailleSpinner, buildPulseBarSpans } from "./animations.js";
+import { brailleSpinner, buildTrailPulseBarSpans } from "./animations.js";
 import { formatCompactModel, T, truncate } from "./tokens.js";
 
 export const OPTIMISTIC_ID_PREFIX = "optimistic:";
@@ -791,7 +791,7 @@ export function BoardView(props: BoardViewProps) {
       : Math.round((clampedThreadScroll / maxThreadScroll) * 100);
 
   const paneBorder = (pane: BoardFocusPane) =>
-    focusedPane === pane ? T.ink : T.border;
+    focusedPane === pane ? T.cobalt : T.border;
 
   const channelHeaderLabel =
     selectedChannel?.kind === "channel"
@@ -825,14 +825,14 @@ export function BoardView(props: BoardViewProps) {
           backgroundColor={composerFocused ? T.elevated : T.pane}
           border
           borderColor={
-            !composerFocused ? T.border : composerEditingChannel ? T.warn : T.working
+            !composerFocused ? T.border : composerEditingChannel ? T.warn : T.cobalt
           }
           paddingLeft={1}
           paddingRight={1}
         >
           <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
             <text
-              fg={!composerFocused ? T.dim : composerEditingChannel ? T.warn : T.working}
+              fg={!composerFocused ? T.dim : composerEditingChannel ? T.warn : T.accent}
               wrapMode="none"
               height={1}
             >
@@ -876,7 +876,7 @@ export function BoardView(props: BoardViewProps) {
           ) : (
             composerDisplay.lines.map((line, idx) => (
               <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-                <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+                <span fg={idx === 0 ? (composerFocused ? T.accent : T.muted) : T.muted}>
                   {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
                 </span>
                 {line}
@@ -1002,9 +1002,9 @@ export function BoardView(props: BoardViewProps) {
         ) : props.loadingBoard && visibleThreads.length === 0 ? (
           <box flexGrow={1} justifyContent="center" alignItems="center">
             <text fg={T.dim} wrapMode="none" height={1}>
-              <span fg={T.working}>{brailleSpinner(props.spinnerFrame ?? 0)} </span>
+              <span fg={T.accent}>{brailleSpinner(props.spinnerFrame ?? 0)} </span>
               Loading {channelHeaderLabel}…{" "}
-              {buildPulseBarSpans(props.spinnerFrame ?? 0, 8, T.working).map((sp, i) => (
+              {buildTrailPulseBarSpans(props.spinnerFrame ?? 0, 8).map((sp, i) => (
                 <span key={i} fg={sp.fg}>
                   {sp.bold ? <b>{sp.text}</b> : sp.text}
                 </span>
@@ -1051,7 +1051,7 @@ export function BoardView(props: BoardViewProps) {
                         <b>{th.authorLabel}</b>
                       </span>
                       {chPart ? (
-                        <span fg={hasOpenDecision ? T.warn : T.dim}>{chPart}</span>
+                        <span fg={hasOpenDecision ? T.warn : T.accent}>{chPart}</span>
                       ) : null}
                       {tsLabel ? (
                         <span fg={isPendingThread ? T.working : T.muted}>  {tsLabel}</span>
@@ -1075,7 +1075,7 @@ export function BoardView(props: BoardViewProps) {
                   ))}
                   {/* Slack Thread Pill */}
                   {th.replyCount > 0 ? (
-                    <text fg={isSel ? T.working : T.dim} wrapMode="none" height={1}>
+                    <text fg={isSel ? T.accent : T.dim} wrapMode="none" height={1}>
                       {"  "}
                       <b>
                         ↳ {th.replyCount} {th.replyCount === 1 ? "reply" : "replies"}
@@ -1289,9 +1289,9 @@ export function BoardView(props: BoardViewProps) {
           ) : props.loadingThread ? (
             <box flexGrow={1} justifyContent="center" alignItems="center">
               <text fg={T.dim} wrapMode="none" height={1}>
-                <span fg={T.working}>{brailleSpinner(props.spinnerFrame ?? 0)} </span>
+                <span fg={T.accent}>{brailleSpinner(props.spinnerFrame ?? 0)} </span>
                 Loading thread…{" "}
-                {buildPulseBarSpans(props.spinnerFrame ?? 0, 10, T.working).map((sp, i) => (
+                {buildTrailPulseBarSpans(props.spinnerFrame ?? 0, 10).map((sp, i) => (
                   <span key={i} fg={sp.fg}>
                     {sp.bold ? <b>{sp.text}</b> : sp.text}
                   </span>
@@ -1323,12 +1323,12 @@ export function BoardView(props: BoardViewProps) {
               flexDirection="column"
               backgroundColor={composerFocused ? T.elevated : T.pane}
               border
-              borderColor={composerFocused ? T.working : T.border}
+              borderColor={composerFocused ? T.cobalt : T.border}
               paddingLeft={1}
               paddingRight={1}
             >
               <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-                <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
+                <text fg={composerFocused ? T.accent : T.dim} wrapMode="none" height={1}>
                   <b>
                     Reply in thread · #{replyTargetChannel ?? activeThread?.root.channel ?? postTargetChannel}
                   </b>
@@ -1355,7 +1355,7 @@ export function BoardView(props: BoardViewProps) {
               ) : (
                 composerDisplay.lines.map((line, idx) => (
                   <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-                    <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+                    <span fg={idx === 0 ? (composerFocused ? T.accent : T.muted) : T.muted}>
                       {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
                     </span>
                     {line}

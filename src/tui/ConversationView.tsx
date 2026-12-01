@@ -4,8 +4,8 @@ import type {
 import {
   blinkingCursor,
   brailleSpinner,
-  buildPulseBarSpans,
   buildShimmerSpans,
+  buildTrailPulseBarSpans,
   sparkleSpinner,
 } from "./animations.js";
 import { wrapTextLines } from "./BoardView.js";
@@ -23,12 +23,12 @@ export interface ConversationRenderLine {
   spans: StyledSpan[];
 }
 
-const COLOR_CODE = "#93c5fd";
-const COLOR_DIFF_ADD = "#4ade80";
-const COLOR_DIFF_DEL = "#f87171";
+const COLOR_CODE = T.accent;
+const COLOR_DIFF_ADD = T.working;
+const COLOR_DIFF_DEL = T.danger;
 const COLOR_OUTPUT = "#a1a1aa";
 const COLOR_THINK = "#71717a";
-const COLOR_CODE_BG = "#0d0d10";
+const COLOR_CODE_BG = T.pane;
 
 function formatCompactTokens(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
@@ -313,7 +313,7 @@ export function buildConversationRenderLines(
             spans: [
               {
                 text: `── ${truncate(provLabel, Math.max(12, safeW - 8))} ──`,
-                fg: item.source.kind === "board" ? T.warn : T.muted,
+                fg: item.source.kind === "board" ? T.accent : item.source.kind === "peer" ? T.accent : T.muted,
               },
             ],
           });
@@ -511,7 +511,7 @@ export function buildConversationRenderLines(
               { text: "  ⎿  ", fg: T.muted },
               ...buildShimmerSpans("Running…", frame, T.dim, T.ink),
               { text: " ", fg: T.muted },
-              ...buildPulseBarSpans(frame, 10, T.working),
+              ...buildTrailPulseBarSpans(frame, 10),
             ],
           });
         }
@@ -684,7 +684,7 @@ export function buildConversationRenderLines(
         { text: `${sparkle} `, fg: T.warn, bold: true },
         ...buildShimmerSpans(actionLabel, frame, T.dim, T.ink),
         ...(barWidth > 0
-          ? [{ text: "  ", fg: T.muted }, ...buildPulseBarSpans(frame, barWidth, T.working)]
+          ? [{ text: "  ", fg: T.muted }, ...buildTrailPulseBarSpans(frame, barWidth)]
           : []),
         ...(elapsedStr ? [{ text: elapsedStr, fg: T.muted }] : []),
       ],

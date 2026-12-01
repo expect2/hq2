@@ -62,6 +62,38 @@ export function buildPulseBarSpans(
   return spans;
 }
 
+const BRAND_TRAIL_STOPS = [T.working, T.warn, T.danger, T.cobalt] as const;
+
+/**
+ * Signature `hq2` 4-color trail pulse bar sweeping mint → gold → coral → cobalt
+ * across a quiet pitch-black track (reverses order on the bounce-back).
+ */
+export function buildTrailPulseBarSpans(
+  frame: number,
+  width = 12,
+  trackColor: string = T.border,
+): MotionSpan[] {
+  const safeW = Math.max(6, width);
+  const pulseW = Math.min(BRAND_TRAIL_STOPS.length, Math.max(2, Math.floor(safeW / 3)));
+  const travel = Math.max(1, safeW - pulseW);
+  const cycle = travel * 2;
+  const step = ((frame % cycle) + cycle) % cycle;
+  const forward = step <= travel;
+  const pos = forward ? step : cycle - step;
+
+  const leftLen = pos;
+  const rightLen = Math.max(0, safeW - pos - pulseW);
+  const spans: MotionSpan[] = [];
+  if (leftLen > 0) spans.push({ text: "─".repeat(leftLen), fg: trackColor });
+  const stops = BRAND_TRAIL_STOPS.slice(0, pulseW);
+  const ordered = forward ? [...stops].reverse() : stops;
+  for (const color of ordered) {
+    spans.push({ text: "━", fg: color, bold: true });
+  }
+  if (rightLen > 0) spans.push({ text: "─".repeat(rightLen), fg: trackColor });
+  return spans;
+}
+
 /**
  * Builds a subtle Claude-Code-style light sweep across an active status label.
  */

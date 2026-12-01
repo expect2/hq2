@@ -1,7 +1,8 @@
 import type { AgentSession, SessionRuntimeStatus } from "../shared/protocol.js";
 
 /**
- * Pure-black minimal visual tokens for hq2 (zero blue backgrounds).
+ * Pure-black minimal visual tokens for hq2 aligned with the 4-color Expect2 / ide2 brand trail
+ * (`#6dffa6` mint, `#ffe45c` gold, `#ff5d4d` coral, `#3d6bff` cobalt) on neutral charcoal-black ground.
  */
 export const T = {
   paper: "#0a0a0c",
@@ -12,9 +13,11 @@ export const T = {
   ink: "#ededf0",
   dim: "#7e7e8a",
   muted: "#52525c",
-  working: "#4ade80",
-  warn: "#facc15",
-  danger: "#f87171",
+  working: "#6dffa6",
+  warn: "#ffe45c",
+  danger: "#ff5d4d",
+  cobalt: "#3d6bff",
+  accent: "#6c92ff",
 } as const;
 
 export type Token = keyof typeof T;

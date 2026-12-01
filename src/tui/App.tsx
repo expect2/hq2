@@ -4119,13 +4119,34 @@ export function Hq2App(props: Hq2AppProps) {
             <box flexDirection="row" justifyContent="space-between" height={1}>
               <box flexDirection="row" gap={2}>
                 <text fg={activeTab === "agents" ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {activeTab === "agents" ? <b>[a] Agents</b> : "[a] Agents"}
+                  {activeTab === "agents" ? (
+                    <>
+                      <span fg={T.working}>▌</span>
+                      <b>[a] Agents</b>
+                    </>
+                  ) : (
+                    "[a] Agents"
+                  )}
                 </text>
                 <text fg={activeTab === "board" ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {activeTab === "board" ? <b>[b] Board</b> : "[b] Board"}
+                  {activeTab === "board" ? (
+                    <>
+                      <span fg={T.cobalt}>▌</span>
+                      <b>[b] Board</b>
+                    </>
+                  ) : (
+                    "[b] Board"
+                  )}
                 </text>
                 <text fg={activeTab === "assistant" ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {activeTab === "assistant" ? <b>[s] Assistant</b> : "[s] Assistant"}
+                  {activeTab === "assistant" ? (
+                    <>
+                      <span fg={T.warn}>▌</span>
+                      <b>[s] Assistant</b>
+                    </>
+                  ) : (
+                    "[s] Assistant"
+                  )}
                   {snapshot.assistant?.pendingCodeEditRequest ||
                   snapshot.assistant?.pendingBugReportRequest ? (
                     <span fg={T.warn}> ⚠</span>
@@ -4145,8 +4166,18 @@ export function Hq2App(props: Hq2AppProps) {
                       wrapMode="none"
                       height={1}
                     >
-                      {pv.shortcut ? `[${pv.shortcut}] ` : ""}
-                      {pv.title}
+                      {isSel ? <span fg={T.danger}>▌</span> : null}
+                      {isSel ? (
+                        <b>
+                          {pv.shortcut ? `[${pv.shortcut}] ` : ""}
+                          {pv.title}
+                        </b>
+                      ) : (
+                        <>
+                          {pv.shortcut ? `[${pv.shortcut}] ` : ""}
+                          {pv.title}
+                        </>
+                      )}
                     </text>
                   );
                 })}
@@ -4194,13 +4225,34 @@ export function Hq2App(props: Hq2AppProps) {
           <box flexDirection="row" gap={2}>
             <Hq2CompactBadge ground={T.pane} />
             <text fg={activeTab === "agents" ? T.ink : T.dim}>
-              {activeTab === "agents" ? <b>[a] Agents</b> : "[a] Agents"}
+              {activeTab === "agents" ? (
+                <>
+                  <span fg={T.working}>▌</span>
+                  <b>[a] Agents</b>
+                </>
+              ) : (
+                "[a] Agents"
+              )}
             </text>
             <text fg={activeTab === "board" ? T.ink : T.dim}>
-              {activeTab === "board" ? <b>[b] Board</b> : "[b] Board"}
+              {activeTab === "board" ? (
+                <>
+                  <span fg={T.cobalt}>▌</span>
+                  <b>[b] Board</b>
+                </>
+              ) : (
+                "[b] Board"
+              )}
             </text>
             <text fg={activeTab === "assistant" ? T.ink : T.dim}>
-              {activeTab === "assistant" ? <b>[s] Assistant</b> : "[s] Assistant"}
+              {activeTab === "assistant" ? (
+                <>
+                  <span fg={T.warn}>▌</span>
+                  <b>[s] Assistant</b>
+                </>
+              ) : (
+                "[s] Assistant"
+              )}
               {snapshot.assistant?.pendingCodeEditRequest ||
               snapshot.assistant?.pendingBugReportRequest ? (
                 <span fg={T.warn}> ⚠</span>
@@ -4215,6 +4267,7 @@ export function Hq2App(props: Hq2AppProps) {
                 activeTab.viewId === pv.viewId;
               return (
                 <text key={`${pv.pluginId}:${pv.viewId}`} fg={isSel ? T.ink : T.dim}>
+                  {isSel ? <span fg={T.danger}>▌</span> : null}
                   {pv.shortcut ? `[${pv.shortcut}] ` : ""}
                   {pv.title}
                 </text>
@@ -4701,12 +4754,12 @@ export function Hq2App(props: Hq2AppProps) {
                       flexDirection="column"
                       backgroundColor={composerFocused ? T.elevated : T.pane}
                       border
-                      borderColor={composerFocused ? T.working : T.border}
+                      borderColor={composerFocused ? T.cobalt : T.border}
                       paddingLeft={1}
                       paddingRight={1}
                     >
                       <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-                        <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
+                        <text fg={composerFocused ? T.accent : T.dim} wrapMode="none" height={1}>
                           <b>Post → #{selectedRow.team.boardChannel}</b>
                           {rightComposerDisplay.paragraphCount > 1 ? (
                             <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
@@ -4732,7 +4785,7 @@ export function Hq2App(props: Hq2AppProps) {
                             wrapMode="none"
                             height={1}
                           >
-                            <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+                            <span fg={idx === 0 ? (composerFocused ? T.accent : T.muted) : T.muted}>
                               {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
                             </span>
                             {line}
@@ -4991,67 +5044,120 @@ export function Hq2App(props: Hq2AppProps) {
       <box
         flexDirection="row"
         justifyContent="space-between"
+        gap={2}
         backgroundColor={T.pane}
         paddingLeft={1}
         paddingRight={1}
         height={1}
       >
-        <text
-          fg={
-            confirmDelete
-              ? T.danger
-              : handoffConfirm || pendingAttachAfterTurn || moveMode
-                ? T.warn
-                : notice
-                  ? notice.level === "error"
-                    ? T.danger
-                    : notice.level === "warn"
-                      ? T.warn
-                      : T.ink
-                  : T.muted
-          }
-        >
-          {confirmDelete
-            ? `Delete ${confirmDelete.kind === "agent" ? "stopped agent" : "team"} "${confirmDelete.label}"? [y/Enter] confirm · [n/Esc] cancel`
+        {(() => {
+          const rightFooterText = "Shift+← / Ctrl+\\ detach · Ctrl+] next waiting";
+          const leftBudget = Math.max(20, columns - rightFooterText.length - 5);
+          const specialBanner = confirmDelete
+            ? {
+                color: T.danger,
+                text: `Delete ${confirmDelete.kind === "agent" ? "stopped agent" : "team"} "${confirmDelete.label}"? [y/Enter] confirm · [n/Esc] cancel`,
+              }
             : handoffConfirm
-              ? `"${handoffConfirm.label}" is working in stream mode: [w] attach after turn · [!] interrupt & open tmux · [Space] queue msg · [Esc] cancel`
+              ? {
+                  color: T.warn,
+                  text: `"${handoffConfirm.label}" is working in stream mode: [w] attach after turn · [!] interrupt & open tmux · [Space] queue msg · [Esc] cancel`,
+                }
               : pendingAttachAfterTurn
-                ? `${brailleSpinner(spinnerFrame)} Waiting for "${pendingAttachAfterTurn.label}" turn to finish before opening tmux · [Esc] cancel wait`
+                ? {
+                    color: T.warn,
+                    text: `${brailleSpinner(spinnerFrame)} Waiting for "${pendingAttachAfterTurn.label}" turn to finish before opening tmux · [Esc] cancel wait`,
+                  }
                 : moveMode
-                  ? `Move: ↑/↓ team or solo · ← standalone · → team · r restart:${
-                      (moveMode.restartOverride ?? Boolean(moveMode.targetTeamId)) ? "on" : "off"
-                    } · Enter confirm · Esc cancel`
+                  ? {
+                      color: T.warn,
+                      text: `Move: ↑/↓ team or solo · ← standalone · → team · r restart:${
+                        (moveMode.restartOverride ?? Boolean(moveMode.targetTeamId)) ? "on" : "off"
+                      } · Enter confirm · Esc cancel`,
+                    }
                   : notice
-                    ? notice.text
-                    : activeTab === "assistant"
-                      ? snapshot.assistant?.pendingCodeEditRequest
-                        ? "⚠ Code-edit request: [y] approve once · [a] approve session · [n] deny · Esc hotkeys"
-                        : snapshot.assistant?.pendingBugReportRequest
-                          ? "⚠ Bug report ready: [y] submit to GitHub · [e] view/edit draft · [n] cancel · Esc hotkeys"
-                          : composerFocused && effectiveComposerMode !== "none"
-                            ? "TYPING · Enter send · ↑/↓ scroll · ^E editor · Esc hotkeys (a/b/g/N/v/t/S/q)"
-                            : "HOTKEYS · Space type · g code-edit auth · N new chat · v verbose · t tmux · S settings · ? help · q quit"
-                      : activeTab === "board"
-                        ? composerFocused && effectiveComposerMode !== "none"
-                          ? "TYPING · ↑/↓ list/scroll · Tab/←/→ pane · @ tag · Enter send · ^E editor · Esc hotkeys"
-                          : boardFocus === "thread"
-                            ? "HOTKEYS · j/k line · d/u half · Space/b page · / ? search · & filter · F follow · r reply · p post · q back"
-                            : "HOTKEYS · Tab/←/→ pane · ↑/↓ nav · Enter read · r reply · p new post · R refresh · B board · ? help · q quit"
-                        : focusedSession
-                          ? composerFocused
-                            ? "TYPING · Enter send/queue · ↑/↓ scroll · ^E editor · Esc hotkeys (t tmux · v verbose · Esc back)"
-                            : "HOTKEYS · Space type · Esc/q back · t tmux CLI · v verbose · j/k/d/u/g/G scroll · i ide2 · ? help"
-                          : composerFocused && effectiveComposerMode !== "none"
-                            ? selectedRow?.kind === "team"
-                              ? "TYPING · ↑/↓ select · @ tag · Enter post (empty → Board) · ^E · Esc hotkeys"
-                              : "TYPING · ↑/↓ select · Enter send (empty → view) · ^E editor · Esc hotkeys"
-                            : selectedRow?.kind === "team"
-                              ? "HOTKEYS · Space/p post · Enter Board · + add · c mode · e context · x stop · d del · ? help · q quit"
-                              : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
-                                ? "HOTKEYS · Space type · Enter view · t tmux · v verbose · d delete · r resume · M move · n new · q quit"
-                                : "HOTKEYS · Space type · Enter full view · t tmux · v verbose · n new · M move · x stop · d del · q quit"}
-        </text>
-        <text fg={T.muted}>Shift+← / Ctrl+\ detach · Ctrl+] next waiting</text>
+                    ? {
+                        color:
+                          notice.level === "error"
+                            ? T.danger
+                            : notice.level === "warn"
+                              ? T.warn
+                              : T.ink,
+                        text: notice.text,
+                      }
+                    : activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest
+                      ? {
+                          color: T.warn,
+                          text: "⚠ Code-edit: [y] approve once · [a] session · [n] deny · Esc hotkeys",
+                        }
+                      : activeTab === "assistant" && snapshot.assistant?.pendingBugReportRequest
+                        ? {
+                            color: T.warn,
+                            text: "⚠ Bug report: [y] submit to GitHub · [e] edit draft · [n] cancel · Esc",
+                          }
+                        : null;
+
+          if (specialBanner) {
+            return (
+              <text fg={specialBanner.color} wrapMode="none" height={1}>
+                {truncate(specialBanner.text, Math.max(24, columns - 4))}
+              </text>
+            );
+          }
+
+          const isTypingMode =
+            activeTab === "agents" && focusedSession
+              ? composerFocused
+              : composerFocused && effectiveComposerMode !== "none";
+
+          const typingPillBg =
+            activeTab === "board" || (activeTab === "agents" && !focusedSession && selectedRow?.kind === "team")
+              ? T.accent
+              : activeTab === "assistant"
+                ? T.warn
+                : T.working;
+
+          const pillLabel = isTypingMode ? "TYPING" : "HOTKEYS";
+          const hintRest =
+            activeTab === "assistant"
+              ? isTypingMode
+                ? "Enter send · ↑/↓ scroll · ^E editor · Esc hotkeys"
+                : "Space type · g auth · N new · v verbose · t tmux · S settings · ? help · q quit"
+              : activeTab === "board"
+                ? isTypingMode
+                  ? "↑/↓ nav · Tab/←/→ pane · @ tag · Enter send · ^E editor · Esc"
+                  : boardFocus === "thread"
+                    ? "j/k line · d/u half · / ? search · & filter · F follow · r reply · q back"
+                    : "Tab/←/→ pane · ↑/↓ nav · Enter read · r reply · p post · R refresh · ? help"
+                : focusedSession
+                  ? isTypingMode
+                    ? "Enter send/queue · ↑/↓ scroll · ^E editor · Esc hotkeys"
+                    : "Space type · Esc/q back · t tmux · v verbose · j/k scroll · i ide2 · ? help"
+                  : isTypingMode
+                    ? selectedRow?.kind === "team"
+                      ? "↑/↓ select · @ tag · Enter post (empty → Board) · ^E · Esc hotkeys"
+                      : "↑/↓ select · Enter send (empty → view) · ^E editor · Esc hotkeys"
+                    : selectedRow?.kind === "team"
+                      ? "Space/p post · Enter Board · + add · c mode · e context · x stop · d del · q quit"
+                      : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
+                        ? "Space type · Enter view · t tmux · v verbose · d del · r resume · M move · q quit"
+                        : "Space type · Enter view · t tmux · v verbose · n new · M move · x stop · d del";
+
+          return (
+            <text fg={T.muted} wrapMode="none" height={1}>
+              <span fg={T.paper} bg={isTypingMode ? typingPillBg : T.ink}>
+                <b> {pillLabel} </b>
+              </span>
+              {" · "}
+              {truncate(hintRest, Math.max(12, leftBudget - pillLabel.length - 5))}
+            </text>
+          );
+        })()}
+        {!(confirmDelete || handoffConfirm || pendingAttachAfterTurn || moveMode || notice) ? (
+          <text fg={T.muted} wrapMode="none" height={1}>
+            Shift+← / Ctrl+\ detach · Ctrl+] next waiting
+          </text>
+        ) : null}
       </box>
     </box>
   );
