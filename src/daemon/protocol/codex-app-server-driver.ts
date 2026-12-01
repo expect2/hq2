@@ -271,7 +271,10 @@ export class CodexAppServerDriver implements ProtocolDriver {
     }
 
     const decision =
-      response.optionId === "acceptForSession" || response.decision === "allow_session"
+      response.optionId === "acceptForSession" ||
+      response.optionId === "allow_always" ||
+      response.decision === "allow_session" ||
+      response.decision === "allow_always"
         ? "acceptForSession"
         : response.optionId === "decline" || response.decision === "deny"
           ? "decline"
@@ -599,7 +602,8 @@ export class CodexAppServerDriver implements ProtocolDriver {
       });
       const options: InteractionOption[] = [
         { id: "accept", label: "Allow once", decision: "allow" },
-        { id: "acceptForSession", label: "Allow for session", decision: "allow_session" },
+        { id: "acceptForSession", label: "Allow command", decision: "allow_session" },
+        { id: "allow_always", label: "Allow always", decision: "allow_always" },
         { id: "decline", label: "Deny", decision: "deny" },
       ];
       const interaction: PendingInteraction = {
@@ -625,7 +629,8 @@ export class CodexAppServerDriver implements ProtocolDriver {
       });
       const options: InteractionOption[] = [
         { id: "accept", label: "Allow once", decision: "allow" },
-        { id: "acceptForSession", label: "Allow for session", decision: "allow_session" },
+        { id: "acceptForSession", label: "Allow edits", decision: "allow_session" },
+        { id: "allow_always", label: "Allow always", decision: "allow_always" },
         { id: "decline", label: "Deny", decision: "deny" },
       ];
       const interaction: PendingInteraction = {

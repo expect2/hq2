@@ -47,6 +47,7 @@ export interface ProtocolRunnerHooks {
   onStatusChange(sessionId: string, status: SessionRuntimeStatus, detail?: string): void;
   onQueueChanged(sessionId: string, queuedCount: number): void;
   onTurnCompleted(sessionId: string): void;
+  onAutoApproveChanged?(sessionId: string, enabled: boolean): void;
   onLog?(level: "info" | "warn" | "error", message: string): void;
 }
 
@@ -65,6 +66,8 @@ interface ProtocolRuntimeEntry {
   closingForStop: boolean;
   pendingInteraction: PendingInteraction | null;
   pendingPermissionItemId: string | null;
+  autoApprovePermissions: boolean;
+  allowedTools: Set<string>;
   plan: SessionPlanState | null;
   contextUsage: ContextUsage | null;
   availableCommands: SlashCommandInfo[];
@@ -242,6 +245,8 @@ export class ProtocolSessionManager {
         closingForStop: false,
         pendingInteraction: null,
         pendingPermissionItemId: null,
+        autoApprovePermissions: Boolean(session.autoApprovePermissions),
+        allowedTools: new Set(),
         plan: null,
         contextUsage: null,
         availableCommands: [],
@@ -257,6 +262,9 @@ export class ProtocolSessionManager {
       this.entries.set(session.id, entry);
     } else {
       entry.session = session;
+      if (session.autoApprovePermissions) {
+        entry.autoApprovePermissions = true;
+      }
     }
     return entry;
   }
@@ -509,21 +517,64 @@ export class ProtocolSessionManager {
       return false;
     }
 
-    const ok = entry.driver.respondInteraction(interaction.id, response);
-    if (!ok) return false;
+    const matchedOption = response.optionId
+      ? interaction.options.find((o) => o.id === response.optionId)
+      : undefined;
+    const effectiveDecision = response.decision ?? matchedOption?.decision;
+    const permItemId = entry.pendingPermissionItemId;
 
-    entry.pendingInteraction = null;
     const isDeny =
-      response.decision === "deny" ||
+      effectiveDecision === "deny" ||
       response.optionId === "deny" ||
       response.optionId === "decline";
+    const isAllowAlways =
+      interaction.kind === "permission" &&
+      (effectiveDecision === "allow_always" ||
+        response.optionId === "allow_always" ||
+        response.optionId === "hq2_allow_always");
+    const isAllowSession =
+      interaction.kind === "permission" && effectiveDecision === "allow_session";
+
+    const prevAutoApprove = entry.autoApprovePermissions;
+    const addedTool =
+      isAllowSession &&
+      interaction.toolName &&
+      !/\s/.test(interaction.toolName.trim()) &&
+      interaction.toolName.trim().length <= 40
+        ? interaction.toolName.trim()
+        : null;
+    if (isAllowAlways) {
+      entry.autoApprovePermissions = true;
+    } else if (addedTool) {
+      entry.allowedTools.add(addedTool);
+    }
+
+    const ok = entry.driver.respondInteraction(interaction.id, {
+      ...response,
+      decision: effectiveDecision,
+    });
+    if (!ok) {
+      entry.autoApprovePermissions = prevAutoApprove;
+      if (addedTool) entry.allowedTools.delete(addedTool);
+      return false;
+    }
+
+    if (isAllowAlways) {
+      this.hooks.onAutoApproveChanged?.(sessionId, true);
+    }
+
+    entry.pendingInteraction = null;
 
     const store = this.getStore(sessionId);
-    if (entry.pendingPermissionItemId) {
-      const permItem = store.findById(entry.pendingPermissionItemId);
+    if (permItemId) {
+      const permItem = store.findById(permItemId);
       if (permItem?.kind === "permission") {
         permItem.status = isDeny ? "denied" : "approved";
-        if (response.comment?.trim()) permItem.comment = response.comment.trim();
+        if (response.comment?.trim()) {
+          permItem.comment = response.comment.trim();
+        } else if (isAllowAlways) {
+          permItem.comment = "always allowed for this session";
+        }
         store.persist();
       }
       entry.pendingPermissionItemId = null;
@@ -535,6 +586,28 @@ export class ProtocolSessionManager {
         ? `Running ${interaction.toolName}`
         : "Continuing";
     this.hooks.onStatusChange(sessionId, "working");
+    return true;
+  }
+
+  /**
+   * Enables or disables automatic permission approval for a session.
+   * When enabled while a permission prompt is already pending, immediately approves it.
+   */
+  setAutoApprovePermissions(sessionId: string, enabled: boolean): boolean {
+    const entry = this.entries.get(sessionId);
+    if (entry) {
+      entry.autoApprovePermissions = enabled;
+      if (!enabled) {
+        entry.allowedTools.clear();
+      } else if (entry.pendingInteraction?.kind === "permission" && entry.driver) {
+        this.respondInteraction(sessionId, {
+          interactionId: entry.pendingInteraction.id,
+          decision: "allow_always",
+        });
+        return true;
+      }
+    }
+    this.hooks.onAutoApproveChanged?.(sessionId, enabled);
     return true;
   }
 
@@ -880,6 +953,15 @@ export class ProtocolSessionManager {
       },
 
       onInteractionRequest: (interaction) => {
+        if (
+          interaction.kind === "permission" &&
+          entry.driver &&
+          (entry.autoApprovePermissions ||
+            (interaction.toolName && entry.allowedTools.has(interaction.toolName.trim())))
+        ) {
+          entry.driver.respondInteraction(interaction.id, { decision: "allow_always" });
+          return;
+        }
         entry.pendingInteraction = interaction;
         const permItem = store.push({
           id: store.nextId("perm"),

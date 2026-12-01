@@ -66,6 +66,8 @@ export interface AgentSession {
   runtimeMode?: SessionRuntimeMode;
   /** True once at least one turn or import has persisted the harness session ID on disk. */
   harnessSessionPersisted?: boolean;
+  /** When true, hq2 automatically approves protocol-mode permission prompts for this session (never questions). */
+  autoApprovePermissions?: boolean;
   /** Number of messages queued in the daemon waiting for the current protocol turn to complete. */
   queuedMessagesCount?: number;
   importedFrom?: ImportedSessionProvenance;
@@ -592,11 +594,13 @@ export interface SlashCommandInfo {
   description?: string;
 }
 
+export type PermissionDecision = "allow" | "allow_session" | "allow_always" | "deny";
+
 export interface InteractionOption {
   id: string;
   label: string;
   description?: string;
-  decision?: "allow" | "allow_session" | "deny";
+  decision?: PermissionDecision;
 }
 
 export interface InteractionQuestion {
@@ -623,7 +627,7 @@ export interface RespondInteractionParams {
   sessionId: string;
   interactionId?: string;
   optionId?: string;
-  decision?: "allow" | "allow_session" | "deny";
+  decision?: PermissionDecision;
   comment?: string;
   answers?: Record<string, string[]>;
 }

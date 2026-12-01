@@ -169,7 +169,10 @@ export class ClaudeStreamDriver implements ProtocolDriver {
 
     const isDeny = response.decision === "deny" || response.optionId === "deny";
     const isAllowSession =
-      response.decision === "allow_session" || response.optionId === "allow_session";
+      response.decision === "allow_session" ||
+      response.decision === "allow_always" ||
+      response.optionId === "allow_session" ||
+      response.optionId === "allow_always";
 
     const payload = isDeny
       ? {
@@ -398,7 +401,8 @@ export class ClaudeStreamDriver implements ProtocolDriver {
         this.pendingControls.set(requestId, { requestId, toolName, input });
         const options: InteractionOption[] = [
           { id: "allow", label: "Allow once", decision: "allow" },
-          { id: "allow_session", label: "Allow for session", decision: "allow_session" },
+          { id: "allow_session", label: `Allow ${toolName}`, decision: "allow_session" },
+          { id: "allow_always", label: "Allow always", decision: "allow_always" },
           { id: "deny", label: "Deny", decision: "deny" },
         ];
         const interaction: PendingInteraction = {

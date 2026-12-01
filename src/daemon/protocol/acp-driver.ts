@@ -295,15 +295,21 @@ export class AcpProtocolDriver implements ProtocolDriver {
     if (!pending || !this.rpc) return false;
     this.pendingPermissions.delete(interactionId);
 
-    let chosenOptionId = response.optionId;
-    if (!chosenOptionId && response.decision) {
-      const match = pending.options.find(
-        (o) => mapAcpOptionKind(o.kind) === response.decision,
-      );
-      if (match) {
-        chosenOptionId = match.optionId;
-      } else if (response.decision === "allow_session") {
-        chosenOptionId = pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow")?.optionId;
+    const isAlways =
+      response.optionId === "hq2_allow_always" || response.decision === "allow_always";
+    let chosenOptionId =
+      response.optionId && pending.options.some((o) => o.optionId === response.optionId)
+        ? response.optionId
+        : undefined;
+    if (!chosenOptionId) {
+      if (isAlways || response.decision === "allow_session") {
+        chosenOptionId =
+          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow_session")?.optionId ??
+          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow")?.optionId;
+      } else if (response.decision === "allow") {
+        chosenOptionId =
+          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow")?.optionId ??
+          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow_session")?.optionId;
       } else if (response.decision === "deny") {
         chosenOptionId = pending.options.find((o) => mapAcpOptionKind(o.kind) === "deny")?.optionId;
       }
@@ -568,18 +574,33 @@ export class AcpProtocolDriver implements ProtocolDriver {
             })()
           : undefined;
 
-    const options: InteractionOption[] =
-      acpOptions.length > 0
-        ? acpOptions.map((o) => ({
-            id: o.optionId,
-            label: o.name,
-            decision: mapAcpOptionKind(o.kind),
-          }))
-        : [
-            { id: "allow", label: "Allow once", decision: "allow" },
-            { id: "allow_session", label: "Allow for session", decision: "allow_session" },
-            { id: "deny", label: "Deny", decision: "deny" },
-          ];
+    const options: InteractionOption[] = (() => {
+      if (acpOptions.length === 0) {
+        return [
+          { id: "allow", label: "Allow once", decision: "allow" },
+          { id: "hq2_allow_always", label: "Allow always", decision: "allow_always" },
+          { id: "deny", label: "Deny", decision: "deny" },
+        ];
+      }
+      const mapped: InteractionOption[] = acpOptions.map((o) => ({
+        id: o.optionId,
+        label: o.name,
+        decision: mapAcpOptionKind(o.kind),
+      }));
+      const hasNativeSession = mapped.some((o) => o.decision === "allow_session");
+      const alwaysOpt: InteractionOption = {
+        id: "hq2_allow_always",
+        label: hasNativeSession ? "Allow always (all)" : "Allow always",
+        decision: "allow_always",
+      };
+      const firstDenyIdx = mapped.findIndex((o) => o.decision === "deny");
+      if (firstDenyIdx >= 0) {
+        mapped.splice(firstDenyIdx, 0, alwaysOpt);
+      } else {
+        mapped.push(alwaysOpt);
+      }
+      return mapped;
+    })();
 
     const interaction: PendingInteraction = {
       id: interactionId,

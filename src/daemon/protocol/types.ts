@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type {
   ContextUsage,
   PendingInteraction,
+  PermissionDecision,
   PlanStep,
   SessionPlanState,
   SlashCommandInfo,
@@ -23,7 +24,7 @@ export type SpawnProcessFn = (
 
 export interface InteractionResponsePayload {
   optionId?: string;
-  decision?: "allow" | "allow_session" | "deny";
+  decision?: PermissionDecision;
   comment?: string;
   answers?: Record<string, string[]>;
 }

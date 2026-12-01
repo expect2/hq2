@@ -380,6 +380,13 @@ export class Hq2Daemon {
             this.scheduleWakeupFlush(sessionId);
           }
         },
+        onAutoApproveChanged: (sessionId, enabled) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s) return;
+          s.autoApprovePermissions = enabled ? true : undefined;
+          this.saveState();
+          this.broadcast({ type: "session.updated", session: s });
+        },
         onLog: (level, message) => this.log(level, message),
       },
       { hq2Home: this.hq2Home, spawnProcess: options?.spawnProtocolProcess },
@@ -2634,7 +2641,7 @@ export class Hq2Daemon {
         return;
       }
       if (lowered === "a") {
-        this.protocolManager.respondInteraction(session.id, { decision: "allow_session" });
+        this.protocolManager.respondInteraction(session.id, { decision: "allow_always" });
         return;
       }
       if (lowered === "n" || lowered === "escape") {
@@ -2749,6 +2756,27 @@ export class Hq2Daemon {
       answers: params.answers,
     });
     return { ok };
+  }
+
+  async setSessionAutoApprove(
+    sessionIdOrName: string,
+    enabled: boolean,
+  ): Promise<{ enabled: boolean }> {
+    const resolved = this.findSession(sessionIdOrName);
+    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<{ enabled: boolean }>("session.setAutoApprove", {
+        target: resolved.session.id,
+        enabled,
+      });
+    }
+    const session = resolved.session;
+    session.autoApprovePermissions = enabled ? true : undefined;
+    this.protocolManager.setAutoApprovePermissions(session.id, enabled);
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    return { enabled };
   }
 
   async manageSessionQueue(
@@ -4559,6 +4587,8 @@ export class Hq2Daemon {
         return this.respondSessionInteraction(
           params as import("../shared/protocol.js").RespondInteractionParams,
         );
+      case "session.setAutoApprove":
+        return this.setSessionAutoApprove(String(p.target), Boolean(p.enabled));
       case "session.queueManage":
         return this.manageSessionQueue(
           String(p.target),

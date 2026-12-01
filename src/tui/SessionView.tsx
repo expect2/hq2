@@ -180,6 +180,9 @@ export function SessionView(props: SessionViewProps) {
               : ""}
             {verbose ? " · verbose" : ""}
           </span>
+          {session.autoApprovePermissions ? (
+            <span fg={T.warn}> · auto-approve</span>
+          ) : null}
           {ctxBadge ? <span fg={ctxBadge.color}> · {ctxBadge.text}</span> : null}
         </text>
         <text fg={st.color} wrapMode="none" height={1}>

@@ -635,6 +635,8 @@ async function launchTui(): Promise<void> {
       }),
     respondInteraction: (params) =>
       client.call<{ ok: boolean }>("session.respondInteraction", params),
+    setAutoApprove: (sessionId, enabled) =>
+      client.call<{ enabled: boolean }>("session.setAutoApprove", { target: sessionId, enabled }),
     manageQueue: (sessionId, action) =>
       client.call<{ popped?: string | null; cleared?: number; remaining: number }>(
         "session.queueManage",

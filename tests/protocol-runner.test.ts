@@ -1145,4 +1145,138 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
 
     await manager.stopAll();
   });
+
+  it("injects Allow always for 2-option ACP permission prompts, auto-approves subsequent prompts, and supports revoking auto-approve", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-acp-always-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    let proc!: FakeChildProcess;
+    const rpcLog: Array<Record<string, unknown>> = [];
+    const autoApproveChanges: Array<{ sessionId: string; enabled: boolean }> = [];
+    const statusChanges: string[] = [];
+
+    const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
+      proc = new FakeChildProcess(opts.stdio[0] === "pipe");
+      proc.on("stdin-line", (line: string) => {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        rpcLog.push(msg);
+        if (msg.method === "initialize") {
+          proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-sess-always" } });
+        } else if (msg.method === "session/prompt") {
+          // Server only offers 2 options (allow_once + reject_once), like agy acp!
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            id: 1001,
+            method: "session/request_permission",
+            params: {
+              sessionId: "acp-sess-always",
+              toolCall: { title: "git status", kind: "execute", rawInput: { command: "git status" } },
+              options: [
+                { optionId: "approve_once", name: "Approve", kind: "allow_once" },
+                { optionId: "deny_once", name: "Deny", kind: "reject_once" },
+              ],
+            },
+          });
+        } else if (msg.id === 1001 && msg.result) {
+          // Immediately issue a 2nd permission request — should be auto-approved without waiting!
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            id: 1002,
+            method: "session/request_permission",
+            params: {
+              sessionId: "acp-sess-always",
+              toolCall: { title: "git diff", kind: "execute", rawInput: { command: "git diff" } },
+              options: [
+                { optionId: "approve_once_2", name: "Approve", kind: "allow_once" },
+                { optionId: "deny_once_2", name: "Deny", kind: "reject_once" },
+              ],
+            },
+          });
+        } else if (msg.id === 1002 && msg.result) {
+          const promptReq = rpcLog.find((m) => m.method === "session/prompt");
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "acp-sess-always",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Both commands succeeded." },
+              },
+            },
+          });
+          proc.emitStdout({
+            jsonrpc: "2.0",
+            id: promptReq?.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      });
+      return proc as unknown as ChildProcess;
+    };
+
+    const agy = new AgyHarnessAdapter("/tmp/fake-home");
+    const manager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session, prompt) => ({
+          built: agy.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onModelDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: (_id, status) => statusChanges.push(status),
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+        onAutoApproveChanged: (sessionId, enabled) => autoApproveChanges.push({ sessionId, enabled }),
+      },
+      { hq2Home, spawnProcess },
+    );
+
+    const session = makeSession({ id: "s-acp-always", name: "miles", harness: "agy" });
+    const sendPromise = manager.sendMessage(session, "Check git status and diff");
+    await new Promise((r) => setTimeout(r, 30));
+
+    const snap = manager.getTranscript(session);
+    expect(snap.pendingInteraction?.kind).toBe("permission");
+    // Injected "Allow always" right between Approve and Deny!
+    expect(snap.pendingInteraction?.options.map((o) => ({ id: o.id, decision: o.decision }))).toEqual([
+      { id: "approve_once", decision: "allow" },
+      { id: "hq2_allow_always", decision: "allow_always" },
+      { id: "deny_once", decision: "deny" },
+    ]);
+
+    // User selects Allow always (synthetic optionId) -> maps to native `approve_once` AND auto-approves 1002!
+    expect(
+      manager.respondInteraction(session.id, {
+        optionId: "hq2_allow_always",
+        decision: "allow_always",
+      }),
+    ).toBe(true);
+    await sendPromise;
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(autoApproveChanges).toEqual([{ sessionId: session.id, enabled: true }]);
+    // Both RPC permission requests answered with their real native ACP optionIds (never `hq2_allow_always`!)
+    expect(rpcLog.find((m) => m.id === 1001)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "approve_once" },
+    });
+    expect(rpcLog.find((m) => m.id === 1002)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "approve_once_2" },
+    });
+    expect(manager.getStreamTail(session.id)).toContain("Both commands succeeded.");
+    // Second permission never blocked on waiting_for_input
+    expect(statusChanges.filter((s) => s === "waiting_for_input").length).toBe(1);
+
+    // Revoking auto-approve notifies daemon hook cleanly
+    expect(manager.setAutoApprovePermissions(session.id, false)).toBe(true);
+    expect(autoApproveChanges).toEqual([
+      { sessionId: session.id, enabled: true },
+      { sessionId: session.id, enabled: false },
+    ]);
+
+    await manager.stopAll();
+  });
 });

@@ -2637,6 +2637,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     };
 
     const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const setAutoApprove = vi.fn(async (_id: string, enabled: boolean) => ({ enabled }));
     const interruptSession = vi.fn(async () => ({ interrupted: true }));
     const steerSession = vi.fn(async () => ({ steered: true, queued: false }));
     const manageQueue = vi.fn(async (_id: string, action: "pop" | "clear") =>
@@ -2654,6 +2655,7 @@ describe("Pure-black OpenTUI cockpit", () => {
       interruptSession,
       steerSession,
       respondInteraction,
+      setAutoApprove,
       manageQueue,
       createSession: async () => agent,
       createTeam: async () => ({ team: fx.team, sessions: [] }),
@@ -2712,7 +2714,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     });
     respondInteraction.mockClear();
 
-    // 5. Pressing [2] when composer is empty picks option #2 (Allow for session)
+    // 5. Pressing [2] when composer is empty picks option #2 (Allow for session), and [a] triggers Allow always!
     tui.stdin.write("2");
     await tui.settle();
     expect(respondInteraction).toHaveBeenCalledWith({
@@ -2721,6 +2723,21 @@ describe("Pure-black OpenTUI cockpit", () => {
       optionId: "allow_session",
       decision: "allow_session",
     });
+    respondInteraction.mockClear();
+
+    tui.stdin.write("a");
+    await tui.settle();
+    expect(respondInteraction).toHaveBeenCalledWith({
+      sessionId: agent.id,
+      interactionId: "int-1",
+      decision: "allow_always",
+    });
+    respondInteraction.mockClear();
+
+    // 5b. Typing `/auto-approve off` revokes auto-approve even if a permission card is visible
+    tui.stdin.write("/auto-approve off\r");
+    await tui.settle();
+    expect(setAutoApprove).toHaveBeenCalledWith(agent.id, false);
 
     // 6. Ctrl+P pops queued message into composer; Ctrl+G steers immediately!
     tui.stdin.write("\x10"); // Ctrl+P

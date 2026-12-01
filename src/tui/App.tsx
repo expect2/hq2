@@ -111,6 +111,7 @@ export interface Hq2TuiBackend {
   respondInteraction?(
     params: import("../shared/protocol.js").RespondInteractionParams,
   ): Promise<{ ok: boolean }>;
+  setAutoApprove?(sessionId: string, enabled: boolean): Promise<{ enabled: boolean }>;
   manageQueue?(
     sessionId: string,
     action: "pop" | "clear",
@@ -1739,7 +1740,10 @@ export function Hq2App(props: Hq2AppProps) {
             .then(() =>
               setNotice({
                 level: "info",
-                text: `Selected "${chosen.label}" for ${activeConversationSession.name}`,
+                text:
+                  chosen.decision === "allow_always"
+                    ? `Approved ${activeInteraction.toolName ?? "tool"} — auto-approving future permissions for ${activeConversationSession.name} (/auto-approve off to revoke)`
+                    : `Selected "${chosen.label}" for ${activeConversationSession.name}`,
               }),
             )
             .catch((err) =>
@@ -1747,12 +1751,13 @@ export function Hq2App(props: Hq2AppProps) {
             );
           return;
         }
+        const permKey = (key.sequence ?? "").toLowerCase();
         if (
           activeInteraction.kind === "permission" &&
-          (key.sequence === "y" || key.sequence === "a" || key.sequence === "n")
+          (permKey === "y" || permKey === "a" || permKey === "n")
         ) {
           const decision =
-            key.sequence === "y" ? "allow" : key.sequence === "a" ? "allow_session" : "deny";
+            permKey === "y" ? "allow" : permKey === "a" ? "allow_always" : "deny";
           void props.backend
             .respondInteraction({
               sessionId: activeConversationSession.id,
@@ -1765,7 +1770,9 @@ export function Hq2App(props: Hq2AppProps) {
                 text:
                   decision === "deny"
                     ? `Denied ${activeInteraction.toolName ?? "tool"} for ${activeConversationSession.name}`
-                    : `Approved ${activeInteraction.toolName ?? "tool"} (${decision === "allow_session" ? "session" : "once"})`,
+                    : decision === "allow_always"
+                      ? `Approved ${activeInteraction.toolName ?? "tool"} — auto-approving future permissions for ${activeConversationSession.name} (/auto-approve off to revoke)`
+                      : `Approved ${activeInteraction.toolName ?? "tool"} (once)`,
               }),
             )
             .catch((err) =>
@@ -2322,6 +2329,71 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
 
+        // Built-in conversation slash commands (`/interrupt`, `/auto-approve`, `/steer <msg>`)
+        if ((activeMode === "agent" || activeMode === "assistant") && activeConversationSession) {
+          if (text === "/interrupt" && props.backend.interruptSession) {
+            clearComposerDraft();
+            void props.backend
+              .interruptSession(activeConversationSession.id)
+              .then((res) =>
+                setNotice({
+                  level: "info",
+                  text: res.interrupted
+                    ? `Interrupt sent to ${activeConversationSession.name}`
+                    : `${activeConversationSession.name} is idle.`,
+                }),
+              )
+              .catch(() => {});
+            return;
+          }
+          if (
+            (text === "/auto-approve" ||
+              text === "/auto-approve on" ||
+              text === "/auto-approve off") &&
+            props.backend.setAutoApprove
+          ) {
+            clearComposerDraft();
+            const nextEnabled =
+              text === "/auto-approve on"
+                ? true
+                : text === "/auto-approve off"
+                  ? false
+                  : !activeConversationSession.autoApprovePermissions;
+            void props.backend
+              .setAutoApprove(activeConversationSession.id, nextEnabled)
+              .then((res) =>
+                setNotice({
+                  level: "info",
+                  text: res.enabled
+                    ? `Auto-approve enabled for ${activeConversationSession.name} (future permissions approved automatically)`
+                    : `Auto-approve disabled for ${activeConversationSession.name} (will prompt for permissions)`,
+                }),
+              )
+              .catch((err) =>
+                setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+              );
+            return;
+          }
+          if (text.startsWith("/steer ") && props.backend.steerSession) {
+            const steerBody = text.slice("/steer ".length).trim();
+            if (steerBody) {
+              clearComposerDraft();
+              void props.backend
+                .steerSession(activeConversationSession.id, steerBody)
+                .then((res) =>
+                  setNotice({
+                    level: "info",
+                    text: res.steered
+                      ? `Steering ${activeConversationSession.name} immediately`
+                      : `Queued steer for ${activeConversationSession.name}`,
+                  }),
+                )
+                .catch(() => {});
+              return;
+            }
+          }
+        }
+
         // If an interactive Permission/Question card is pending, Enter submits free-text comment / custom answer!
         if (
           (activeMode === "agent" || activeMode === "assistant") &&
@@ -2353,43 +2425,6 @@ export function Hq2App(props: Hq2AppProps) {
               setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
             );
           return;
-        }
-
-        // Built-in conversation slash commands (`/interrupt`, `/steer <msg>`)
-        if ((activeMode === "agent" || activeMode === "assistant") && activeConversationSession) {
-          if (text === "/interrupt" && props.backend.interruptSession) {
-            clearComposerDraft();
-            void props.backend
-              .interruptSession(activeConversationSession.id)
-              .then((res) =>
-                setNotice({
-                  level: "info",
-                  text: res.interrupted
-                    ? `Interrupt sent to ${activeConversationSession.name}`
-                    : `${activeConversationSession.name} is idle.`,
-                }),
-              )
-              .catch(() => {});
-            return;
-          }
-          if (text.startsWith("/steer ") && props.backend.steerSession) {
-            const steerBody = text.slice("/steer ".length).trim();
-            if (steerBody) {
-              clearComposerDraft();
-              void props.backend
-                .steerSession(activeConversationSession.id, steerBody)
-                .then((res) =>
-                  setNotice({
-                    level: "info",
-                    text: res.steered
-                      ? `Steering ${activeConversationSession.name} immediately`
-                      : `Queued steer for ${activeConversationSession.name}`,
-                  }),
-                )
-                .catch(() => {});
-              return;
-            }
-          }
         }
 
         clearComposerDraft();
@@ -4743,6 +4778,9 @@ export function Hq2App(props: Hq2AppProps) {
                         : ""}
                       {verboseTranscript ? " · verbose" : ""}
                     </span>
+                    {selectedRow.session.autoApprovePermissions ? (
+                      <span fg={T.warn}> · auto-approve</span>
+                    ) : null}
                     {previewCtxBadge ? (
                       <span fg={previewCtxBadge.color}> · {previewCtxBadge.text}</span>
                     ) : null}

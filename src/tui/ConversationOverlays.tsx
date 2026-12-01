@@ -25,6 +25,7 @@ export interface ActiveAgentAutocompleteQuery {
 const BUILTIN_AGENT_COMMANDS: SlashCommandInfo[] = [
   { name: "steer", description: "Interrupt & steer the active turn immediately" },
   { name: "interrupt", description: "Gracefully stop the active turn" },
+  { name: "auto-approve", description: "Toggle always-approve permissions for this session (on/off)" },
   { name: "compact", description: "Compact conversation context" },
   { name: "plan", description: "Ask the agent to produce a plan before editing" },
   { name: "clear", description: "Clear conversation or start fresh" },
@@ -305,7 +306,7 @@ export function InteractionCard(props: {
 
   const hintText = isQuestion
     ? "Press [1..N] to answer — or type a custom reply below + Enter"
-    : "Press [1..N] / [y] allow · [a] session · [n] deny — or type a note below + Enter to deny with guidance";
+    : "Press [1..N] or [y] allow once · [a] allow always · [n] deny — or type a note + Enter to deny";
 
   return (
     <box
