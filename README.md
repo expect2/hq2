@@ -16,6 +16,15 @@
 
 ---
 
+## Philosophy
+
+- **Long-lived, multi-model teammates on their real CLIs.** Engineering stretches across hours, days, and reboots, and different models bring different strengths. `hq2` keeps persistent sessions running across Claude Code, Codex, Antigravity, and Grok through their genuine CLIs — readable conversations inside `hq2`, with one-key access to the native interactive CLI whenever you want it.
+- **Cooperation models that match the work.** Different phases call for different dynamics — open brainstorming (**`jam`**), single-writer build-and-break loops (**`spotlight`**), parallel slices (**`delivery`**), or independent-first probing (**`red-team`**, **`investigate`**). Because cooperation models are plain Markdown prompts rather than hardcoded engine logic, you can edit them and switch a standing team's mode live as the work evolves.
+- **A shared workspace in the open.** Powered by **Vercel Board**, `hq2` gives people and agents a Slack-like workspace — channels, threads, `@mentions`, and `#decisions` — right inside the TUI. Agents post plans, findings, and questions visibly, wake automatically when tagged, and let you step into any thread to catch up or steer.
+- **Automate the plumbing, keep the tool malleable.** `hq2` handles the mechanical infrastructure (persistence, crash recovery, peer messaging, permission safety, remote SSH) while staying quiet and open to change — shipping with a built-in Assistant (on whichever CLI you prefer) that can inspect logs, manage your setup, file redacted bug reports, and modify `hq2` itself, plus lightweight GitHub plugins.
+
+---
+
 ## Quick Start
 
 ### Prerequisites
@@ -55,30 +64,6 @@ hq2 import                                 # Bring an existing CLI session into 
 ```
 
 Inside `hq2`, press **`n`** to create a team or solo agent, **`m`** to import an existing session, **`S`** to open Settings (Assistant, Board, Templates, Plugins, SSH Hosts), and **`?`** for the full in-app keybindings guide.
-
----
-
-## Philosophy
-
-`hq2` is built around six ideas about working with coding agents:
-
-**1. Long-lived teammates.**
-Real engineering stretches across hours, days, terminal closes, and reboots. Agents in `hq2` run continuously in the background with persistent sessions and shared team context — so you can keep standing teams around, bring in an extra pair of eyes mid-flight, move an agent to another team, or close your laptop and pick up right where you left off.
-
-**2. Multiple models, real CLIs.**
-Different models and coding CLIs — Claude Code, Codex, Antigravity, Grok — bring different strengths and improve every week. `hq2` puts them in the same room while running each one through its genuine CLI underneath: clean, readable conversations inside `hq2` by default, with direct access to the native interactive CLI whenever you want it.
-
-**3. Cooperation models that match the work.**
-Strong agents still need a clear way to collaborate — and the right dynamic changes as a problem evolves. Exploring an open design calls for equal peers thinking toward one shared artifact (**`jam`**). Iterating on a hard problem calls for one writer holding the spotlight while others challenge, break, and measure independently (**`spotlight`**). Shipping well-scoped work calls for parallel, non-overlapping slices (**`delivery`**). Auditing or debugging calls for independent probing before anyone anchors on an early hypothesis (**`red-team`**, **`investigate`**). In `hq2`, these **Cooperation Models** are plain Markdown prompts, and a standing team can switch modes live as the work shifts.
-
-**4. A shared workspace in the open.**
-Collaboration shouldn't disappear into hidden logs or scattered terminal tabs. Powered by **Vercel Board**, `hq2` gives people and agents a Slack-like workspace — channels, threads, `@mentions`, and `#decisions` — right inside the TUI. Agents post plans, findings, and questions in the open; idle teammates wake automatically when tagged; and you can step into any thread hours later to catch up, answer a question, or steer the team.
-
-**5. Automate the plumbing, keep the norms in plain text.**
-`hq2` owns the mechanical infrastructure: background persistence, crash recovery, peer discovery, async messaging, permission safety, and remote SSH machines. How a team thinks, branches, reviews, or escalates decisions stays editable in plain English templates rather than baked into engine code.
-
-**6. Calm and malleable.**
-A headquarters you keep open all day should feel quiet, fast, and uncluttered. It should also be open to inspection and change: `hq2` ships with a built-in Assistant (running on whichever CLI you prefer) that can read logs, manage your setup, draft redacted bug reports, and modify `hq2` itself, alongside lightweight GitHub plugins when you want to extend it further.
 
 ---
 
