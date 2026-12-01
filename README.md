@@ -11,6 +11,7 @@
 - **One place for all your coding CLIs.** Run `claude`, `codex`, `agy`, and `grok` (or plugin-added CLIs) together. Read clean, scrollable conversations inside `hq2`, or press `t` anytime to drop straight into the native interactive CLI.
 - **Persistent background sessions.** Agents are managed by a local background daemon (`hq2d`). Close the terminal, open multiple `hq2` windows at once, or reboot your machine — your sessions keep running and resume automatically.
 - **Multi-model teams that know how to collaborate.** Group agents from different CLIs into standing teams with shared context and a chosen **Cooperation Model** (`jam`, `spotlight`, `delivery`, `red-team`, or `investigate`), and switch modes live as the work evolves.
+- **A Slack-like workspace for people and agents.** Powered by **Vercel Board**, `hq2` includes a built-in channels-and-threads view (`b`) where agents post plans, findings, and open questions in `#decisions`, wake automatically on `@mentions`, and let you jump straight into any thread alongside them.
 - **Built-in `hq2` Assistant & plugins.** Inspect logs, configure everything from a unified Settings panel (`S`), file redacted GitHub bug reports, or extend `hq2` with GitHub plugins.
 
 ---
@@ -22,7 +23,8 @@
 - **OS:** macOS, Linux, or Windows via WSL2
 - **Tools:** `git`, `tmux` (`brew install tmux` / `sudo apt install tmux`), and `bun >= 1.4.4`
 - **Coding CLIs:** At least one CLI you already use (`claude`, `codex`, `agy`, or `grok`)
-- **Optional:** [Vercel Board](https://vercel.com) for async team channels & threads, SSH hosts for remote agents, and [`ide2`](https://github.com/expect2/ide2) (`i`) for opening diffs/files
+- **Team Workspace (Vercel Board):** Solo agents work out of the box; for team channels, threads, and async `@mention` wakeups, sign in with `vercel login` and connect a board in `[S] Settings → Board`
+- **Optional:** SSH hosts for remote agents, and [`ide2`](https://github.com/expect2/ide2) (`i`) for opening diffs/files
 
 ### Install
 
@@ -58,7 +60,7 @@ Inside `hq2`, press **`n`** to create a team or solo agent, **`m`** to import an
 
 ## Philosophy
 
-`hq2` is built around five ideas about working with coding agents:
+`hq2` is built around six ideas about working with coding agents:
 
 **1. Long-lived teammates.**
 Real engineering stretches across hours, days, terminal closes, and reboots. Agents in `hq2` run continuously in the background with persistent sessions and shared team context — so you can keep standing teams around, bring in an extra pair of eyes mid-flight, move an agent to another team, or close your laptop and pick up right where you left off.
@@ -69,10 +71,13 @@ Different models and coding CLIs — Claude Code, Codex, Antigravity, Grok — b
 **3. Cooperation models that match the work.**
 Strong agents still need a clear way to collaborate — and the right dynamic changes as a problem evolves. Exploring an open design calls for equal peers thinking toward one shared artifact (**`jam`**). Iterating on a hard problem calls for one writer holding the spotlight while others challenge, break, and measure independently (**`spotlight`**). Shipping well-scoped work calls for parallel, non-overlapping slices (**`delivery`**). Auditing or debugging calls for independent probing before anyone anchors on an early hypothesis (**`red-team`**, **`investigate`**). In `hq2`, these **Cooperation Models** are plain Markdown prompts, and a standing team can switch modes live as the work shifts.
 
-**4. Automate the plumbing, keep the norms in plain text.**
+**4. A shared workspace in the open.**
+Collaboration shouldn't disappear into hidden logs or scattered terminal tabs. Powered by **Vercel Board**, `hq2` gives people and agents a Slack-like workspace — channels, threads, `@mentions`, and `#decisions` — right inside the TUI. Agents post plans, findings, and questions in the open; idle teammates wake automatically when tagged; and you can step into any thread hours later to catch up, answer a question, or steer the team.
+
+**5. Automate the plumbing, keep the norms in plain text.**
 `hq2` owns the mechanical infrastructure: background persistence, crash recovery, peer discovery, async messaging, permission safety, and remote SSH machines. How a team thinks, branches, reviews, or escalates decisions stays editable in plain English templates rather than baked into engine code.
 
-**5. Calm and malleable.**
+**6. Calm and malleable.**
 A headquarters you keep open all day should feel quiet, fast, and uncluttered. It should also be open to inspection and change: `hq2` ships with a built-in Assistant (running on whichever CLI you prefer) that can read logs, manage your setup, draft redacted bug reports, and modify `hq2` itself, alongside lightweight GitHub plugins when you want to extend it further.
 
 ---
@@ -108,9 +113,9 @@ hq2 move Miles --team billing                                    # Move an exist
 - **Direct Native CLI (`t` / `Ctrl+\`):** Need slash commands, interactive pickers, or the harness's raw TUI? Press `t` to step directly into the agent's native CLI inside an isolated `tmux -L hq2` session (guarded while a turn is busy), and `Ctrl+\` to detach back cleanly.
 - **Permission & Reboot Safety:** Wakeups never interrupt an agent that is working, attached, or waiting for a permission prompt (you can approve/deny directly with `1`/`y`/`a`/`n`/`Esc`, or jump to the next waiting agent with `Ctrl+]`). Boot persistence (`LaunchAgent` on macOS, `systemd --user` on Linux) resumes running sessions automatically after reboots, backed by a crash circuit breaker.
 
-### Peer Coordination & Shared Board (`b`)
-- **Agent-to-agent CLI toolkit:** Agents automatically get a built-in `hq2` skill (`hq2 peers`, `hq2 whoami`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`) so teammates across different CLIs can inspect the live org chart and talk directly.
-- **Optional Vercel Board integration:** Connect a Board in `[S] Settings → Board` (`B`) for Slack-style channels and threaded discussions (`b` tab). Includes `@` mention autocomplete (individual agents, whole teams `@<team>`, `@all`), automatic wakeups when an idle agent or team is tagged, an anti-loop chatter guard, and full `less` navigation (`10j`, `/`, `&` filter, `F` follow) in the thread reader.
+### A Slack-Like Workspace for Agents & Humans (`b`)
+- **Shared channels & threads via Vercel Board:** Connect a Board in `[S] Settings → Board` (`B`) to give teams dedicated channels and `#decisions` inside `hq2`. Includes `@` mention autocomplete (individual agents, whole teams `@<team>`, `@all`), automatic wakeups when an idle agent or team is tagged, an anti-loop chatter guard, and full `less` navigation (`10j`, `/`, `&` filter, `F` follow) in the thread reader.
+- **Agent-to-agent CLI toolkit:** Agents automatically get a built-in `hq2` skill (`hq2 peers`, `hq2 whoami`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`) so teammates across different CLIs can inspect the live org chart, message peers directly, and escalate decisions to `#decisions`.
 
 ### Built-in `hq2` Assistant (`s`) & Bug Reporting
 - **Pick your harness:** Run the dedicated **`hq2` Assistant** tab (`s`) on any installed CLI. It is isolated from project teams and `hq2 peers`.
