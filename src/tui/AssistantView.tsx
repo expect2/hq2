@@ -19,7 +19,7 @@ export interface AssistantViewProps {
   followMode: boolean;
   verbose: boolean;
   spinnerFrame: number;
-  composerOpen: boolean;
+  composerFocused: boolean;
   composerText: string;
   columns: number;
   rows: number;
@@ -29,13 +29,15 @@ export interface AssistantViewProps {
 export function computeAssistantViewportRows(params: {
   rows: number;
   headerRows: number;
-  composerOpen: boolean;
   composerLineCount: number;
   hasAuthBanner: boolean;
 }): number {
   const bodyRows = Math.max(8, params.rows - params.headerRows - 1);
-  const composerReserve = params.composerOpen ? 3 + params.composerLineCount : 0;
-  const bannerReserve = params.hasAuthBanner ? 4 : 0;
+  // marginTop(1) + border(2) + header(1) + composer lines
+  const composerReserve = 4 + Math.max(1, params.composerLineCount);
+  // marginTop(1) + border(2) + 2 content lines
+  const bannerReserve = params.hasAuthBanner ? 5 : 0;
+  // outer border(2) + Assistant header(1) + header marginBottom(1) = 4
   return Math.max(4, bodyRows - 4 - composerReserve - bannerReserve);
 }
 
@@ -49,7 +51,7 @@ export function AssistantView(props: AssistantViewProps) {
     followMode,
     verbose,
     spinnerFrame,
-    composerOpen,
+    composerFocused,
     composerText,
     columns,
     rows,
@@ -162,11 +164,10 @@ export function AssistantView(props: AssistantViewProps) {
   const policy = assistant!.config.codeEditPolicy ?? "ask";
 
   const composerWidth = Math.max(16, columns - 10);
-  const composerDisplay = buildComposerDisplayLines(composerText, composerWidth, 4);
+  const composerDisplay = buildComposerDisplayLines(composerText, composerWidth, 4, composerFocused);
   const maxLines = computeAssistantViewportRows({
     rows,
     headerRows,
-    composerOpen,
     composerLineCount: composerDisplay.lines.length,
     hasAuthBanner: Boolean(pendingReq) || Boolean(pendingBug),
   });
@@ -211,7 +212,7 @@ export function AssistantView(props: AssistantViewProps) {
         scrollOffset={scrollOffset}
         maxVisibleLines={maxLines}
         followMode={followMode}
-        emptyText="hq2 Assistant ready — press [Space] or [Enter] to ask about hq2 logs, configure teams/settings, or plan an hq2 change."
+        emptyText="hq2 Assistant ready — ask about hq2 logs, configure teams/settings, file a bug report, or plan an hq2 change."
       />
 
       {/* Explicit Code-Edit Authorization Banner */}
@@ -262,40 +263,46 @@ export function AssistantView(props: AssistantViewProps) {
         </box>
       ) : null}
 
-      {/* Inline Assistant Composer */}
-      {composerOpen ? (
-        <box
-          flexDirection="column"
-          backgroundColor={T.elevated}
-          border
-          borderColor={T.working}
-          paddingLeft={1}
-          paddingRight={1}
-          marginTop={1}
-        >
-          <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-            <text fg={T.working} wrapMode="none" height={1}>
-              <b>Ask hq2 Assistant</b>
-              {composerDisplay.paragraphCount > 1 ? (
-                <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
-              ) : composerDisplay.hiddenAbove > 0 ? (
-                <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
-              ) : null}
-            </text>
-            <text fg={T.muted} wrapMode="none" height={1}>
-              Enter send · ^E editor · Esc
-            </text>
-          </box>
-          {composerDisplay.lines.map((line, idx) => (
-            <text key={idx} fg={T.ink} wrapMode="none" height={1}>
-              <span fg={idx === 0 ? T.working : T.muted}>
+      {/* Always-Open Inline Assistant Composer */}
+      <box
+        flexDirection="column"
+        backgroundColor={composerFocused ? T.elevated : T.pane}
+        border
+        borderColor={composerFocused ? T.working : T.border}
+        paddingLeft={1}
+        paddingRight={1}
+        marginTop={1}
+      >
+        <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
+          <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
+            <b>Ask hq2 Assistant</b>
+            {composerDisplay.paragraphCount > 1 ? (
+              <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
+            ) : composerDisplay.hiddenAbove > 0 ? (
+              <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
+            ) : null}
+          </text>
+          <text fg={T.muted} wrapMode="none" height={1}>
+            {composerFocused
+              ? "Enter send · ^E editor · Esc hotkeys"
+              : "Hotkeys · Space type · g auth · N new"}
+          </text>
+        </box>
+        {!composerFocused && !composerText ? (
+          <text fg={T.muted} wrapMode="none" height={1}>
+            ▸ Ask about hq2 logs, setup, or changes… (press Space to focus)
+          </text>
+        ) : (
+          composerDisplay.lines.map((line, idx) => (
+            <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
+              <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
                 {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
               </span>
               {line}
             </text>
-          ))}
-        </box>
-      ) : null}
+          ))
+        )}
+      </box>
     </box>
   );
 }

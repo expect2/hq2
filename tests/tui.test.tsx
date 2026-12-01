@@ -210,24 +210,30 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(allBgs.has("paper") || allBgs.has("pane")).toBe(true);
 
     // 2. Waiting-for-input agents sort FIRST (`miles` is row 1, `lead` is row 2)
-    tui.stdin.write("j");
+    // Arrow keys navigate the left sidebar directly even while the always-open composer is focused!
+    tui.stdin.write("\x1b[B");
     await tui.settle();
     expect(tui.lastFrame()).toContain("WAITING FOR INPUT");
     expect(tui.lastFrame()).toContain("git push -u origin hq/billing-v2/miles");
 
-    // Direct permission key passthrough `1`
+    // Direct permission key passthrough `1` works immediately when composer is empty
     tui.stdin.write("1");
     await tui.settle();
     expect(sendInput).toHaveBeenCalledWith("sess-2", "1", { literal: true, enter: true });
 
-    // Press Enter on agent row -> opens full-screen ConversationView (never interrupts!), Esc returns, [t] attaches to tmux
+    // Empty Enter on agent row -> opens full-screen ConversationView with composer already open; Esc -> Esc returns
     tui.stdin.write("\r");
     await tui.settle();
     expect(attachSession).not.toHaveBeenCalled();
     expect(tui.lastFrame()).toContain("FOLLOW");
-    tui.stdin.write("\x1b");
+    expect(tui.lastFrame()).toContain("Message → miles");
+    tui.stdin.write("\x1b"); // Hotkey mode
+    await tui.settle();
+    tui.stdin.write("\x1b"); // Back to Agents 2-pane
     await tui.settle();
 
+    tui.stdin.write("\x1b"); // Hotkey mode
+    await tui.settle();
     tui.stdin.write("t");
     await tui.settle();
     expect(attachSession).toHaveBeenCalledWith(fx.agentWaiting);
@@ -240,7 +246,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(openInIde2).toHaveBeenCalledWith(fx.agentWorking);
 
-    // 3. Switch to Slack-style 3-pane Board (`b`), verify Channels / Conversations / Thread, reply (`r`), and post (`p`)
+    // 3. Switch to Slack-style 3-pane Board (`b`), verify Channels / Conversations / Thread, reply immediately, and post (`Esc` + `p`)
     tui.stdin.write("b");
     await tui.settle();
     const boardFrame = tui.lastFrame();
@@ -249,25 +255,27 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(boardFrame).toContain("Open decisions");
     expect(boardFrame).toContain("Thread · #hq/billing-v2");
     expect(boardFrame).toContain("Hourly matches our webhook cadence.");
+    expect(boardFrame).toContain("Reply → #hq/billing-v2");
 
-    // Switch focus left to Channels (`h`), move down to Open decisions (`j`), back to Messages (`l`)
-    tui.stdin.write("h");
+    // Switch focus left to Channels (`←`), move down to Open decisions (`↓`), back to Messages (`→`) — all while composer stays open!
+    tui.stdin.write("\x1b[D");
     await tui.settle();
-    tui.stdin.write("j");
+    tui.stdin.write("\x1b[B");
     await tui.settle();
     expect(tui.lastFrame()).toContain("Open decisions (1)");
-    tui.stdin.write("l");
+    tui.stdin.write("\x1b[C");
     await tui.settle();
 
-    tui.stdin.write("r");
-    await tui.settle();
+    // Type reply immediately without pressing `r`!
     tui.stdin.write("Go with hourly");
     await tui.settle();
     tui.stdin.write("\r");
     await tui.settle();
     expect(replyBoardThread).toHaveBeenCalledWith("msg_dec1", "Go with hourly");
 
-    // Post a new message (`p`)
+    // Enter hotkey mode (`Esc`) and switch to new post (`p`)
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("p");
     await tui.settle();
     tui.stdin.write("New decision topic");
@@ -276,7 +284,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(postBoardMessage).toHaveBeenCalledWith("decisions", "New decision topic");
 
-    // 4. Open New Team modal (`n`), then close (`Esc`), then open Import modal (`m`)
+    // 4. Enter hotkey mode (`Esc`), open New Team modal (`n`), close (`Esc`), then open Import modal (`m`)
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("n");
     await tui.settle();
     expect(tui.lastFrame()).toContain("New Team");
@@ -302,10 +312,12 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(scrolledFrame).toContain("more above");
     expect(scrolledFrame).not.toContain("Existing architecture chat");
 
-    // Close Import modal and press + on Team row -> opens Add Teammate modal
+    // Close Import modal, switch to Agents (`a`), Esc to hotkey mode, and press + -> opens Add Teammate modal
     tui.stdin.write("\x1b");
     await tui.settle();
     tui.stdin.write("a");
+    await tui.settle();
+    tui.stdin.write("\x1b");
     await tui.settle();
     tui.stdin.write("+");
     await tui.settle();
@@ -495,7 +507,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // `?` outside Thread reader opens full hq2 Help summary
+    // Enter Hotkey mode (`Esc`), then `?` outside Thread reader opens full hq2 Help summary
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("?");
     await tui.settle();
     expect(tui.lastFrame()).toContain("hq2 Help — Keybindings Summary");
@@ -503,10 +517,12 @@ describe("Pure-black OpenTUI cockpit", () => {
     tui.stdin.write("\x1b");
     await tui.settle();
 
-    // Switch to Board (`b`) and Enter into Thread reader
+    // Switch to Board (`b`), Enter into Thread reader, then `Esc` to enter `less` hotkey mode
     tui.stdin.write("b");
     await tui.settle();
     tui.stdin.write("\r");
+    await tui.settle();
+    tui.stdin.write("\x1b");
     await tui.settle();
     expect(tui.lastFrame()).toContain("ALPHA_START");
     expect(tui.lastFrame()).toContain("(0%)");
@@ -603,7 +619,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     // `q` in Thread reader exits back to Conversations without closing hq2
     tui.stdin.write("q");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("[Enter/→] open less reader");
+    expect(tui.lastFrame()).toContain("HOTKEYS · Tab/←/→ pane");
 
     await tui.unmount();
   });
@@ -669,8 +685,10 @@ describe("Pure-black OpenTUI cockpit", () => {
       repoRoot: "/repo",
     });
 
-    // Move down to first agent row (`miles`, waiting_for_input sorts first) and press `M` to enter inline Move Mode
-    tui.stdin.write("j");
+    // Move down to first agent row (`miles`, waiting_for_input sorts first), press `Esc` for hotkey mode, then `M` to enter inline Move Mode
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\x1b");
     await tui.settle();
     tui.stdin.write("M");
     await tui.settle();
@@ -1169,8 +1187,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // Row 1 is running agent `miles` -> pressing `d` warns to stop first with [x]
-    tui.stdin.write("j");
+    // Row 1 is running agent `miles` -> move down, Esc to hotkey mode, pressing `d` warns to stop first with [x]
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\x1b");
     await tui.settle();
     tui.stdin.write("d");
     await tui.settle();
@@ -1248,9 +1268,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // 1. Row 0 is Team `billing-v2`: press `Space` to post directly to `#hq/billing-v2`
-    tui.stdin.write(" ");
-    await tui.settle();
+    // 1. Row 0 is Team `billing-v2`: composer `Post → #hq/billing-v2` is ALREADY open & focused — just type and hit Enter!
     expect(tui.lastFrame()).toContain("Post → #hq/billing-v2");
     tui.stdin.write("Heads up @all — deploy window at 5pm");
     await tui.settle();
@@ -1261,12 +1279,14 @@ describe("Pure-black OpenTUI cockpit", () => {
       "Heads up @all — deploy window at 5pm",
     );
 
-    // 2. Press Enter on Team row -> opens Board tab directly on `#hq/billing-v2`
+    // 2. Empty Enter on Team row -> opens Board tab directly on `#hq/billing-v2`
     tui.stdin.write("\r");
     await tui.settle();
     expect(tui.lastFrame()).toContain("#hq/billing-v2");
 
-    // 3. Press `p` -> opens Post composer; Tab cycles channel; Ctrl+K lets user type a custom channel
+    // 3. Press `Esc` -> `p` switches to Post composer; Tab cycles channel; Ctrl+K lets user type a custom channel
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("p");
     await tui.settle();
     expect(tui.lastFrame()).toContain("Post → #hq/billing-v2");
@@ -1302,18 +1322,16 @@ describe("Pure-black OpenTUI cockpit", () => {
       "First line\nSecond line from editor",
     );
 
-    // 4. Switch to All channels and reply (`r`) to the thread
-    tui.stdin.write("h");
+    // 4. Switch to All channels with arrow keys and reply immediately (composer is already open on `Reply → #hq/billing-v2`)!
+    tui.stdin.write("\x1b[D");
     await tui.settle();
-    tui.stdin.write("k");
+    tui.stdin.write("\x1b[A");
     await tui.settle();
-    tui.stdin.write("k");
+    tui.stdin.write("\x1b[A");
     await tui.settle();
-    tui.stdin.write("k");
+    tui.stdin.write("\x1b[A");
     await tui.settle();
-    tui.stdin.write("l");
-    await tui.settle();
-    tui.stdin.write("r");
+    tui.stdin.write("\x1b[C");
     await tui.settle();
     expect(tui.lastFrame()).toContain("Reply → #hq/billing-v2");
     const longReply =
@@ -1401,6 +1419,7 @@ describe("Pure-black OpenTUI cockpit", () => {
 
     const tui = await renderTui(
       <Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} captureIntervalMs={60_000} />,
+      { columns: 110, rows: 36 },
     );
     await tui.settle();
 
@@ -1412,9 +1431,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(streamFrame).toContain("Analyzing next file...");
     expect(streamFrame).toContain("FOLLOW");
 
-    // 2. Pressing Space inside SessionView opens the Queue composer (delivers after current turn)
-    tui.stdin.write(" ");
-    await tui.settle();
+    // 2. Inside SessionView, the Queue composer is ALREADY open & focused — just type and hit Enter!
     expect(tui.lastFrame()).toContain("Queue → keith");
     tui.stdin.write("Also check edge cases");
     await tui.settle();
@@ -1425,7 +1442,9 @@ describe("Pure-black OpenTUI cockpit", () => {
       enter: true,
     });
 
-    // 3. Pressing `t` while working triggers Guarded Handoff (does NOT interrupt!)
+    // 3. Pressing `Esc` -> `t` while working triggers Guarded Handoff (does NOT interrupt!)
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("t");
     await tui.settle();
     expect(attachSession).not.toHaveBeenCalled();
@@ -1570,6 +1589,7 @@ describe("Pure-black OpenTUI cockpit", () => {
 
     const tui = await renderTui(
       <Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} captureIntervalMs={60_000} />,
+      { columns: 110, rows: 36 },
     );
     await tui.settle();
 
@@ -1592,7 +1612,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(attachSession).not.toHaveBeenCalled();
     expect(tui.lastFrame()).toContain("FOLLOW");
 
-    // 3. Pressing `v` expands verbose mode -> reveals hidden tool output line & full thinking text!
+    // 3. Pressing `Esc` (hotkey mode) then `v` expands verbose mode -> reveals hidden tool output line & full thinking text!
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("v");
     await tui.settle();
     const verboseFrame = tui.lastFrame();
@@ -1721,10 +1743,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // Switch to Board (`b`) and open reply composer (`r`)
-    tui.stdin.write("b");
+    // Switch to Board (`Esc` -> `b`) — reply composer is ALREADY open & focused!
+    tui.stdin.write("\x1b");
     await tui.settle();
-    tui.stdin.write("r");
+    tui.stdin.write("b");
     await tui.settle();
 
     // 1. Typing `@` opens the autocomplete popup listing teams (@all, @billing-v2, @web-e2e-tests) & agents!
@@ -1771,7 +1793,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(confirmedReplyFrame).toContain("Hey @web-e2e-tests please run smoke tests");
     expect(confirmedReplyFrame).not.toContain("sending…");
 
-    // 5. Open new post composer (`p`), tag `@billing-v2` via arrow + Tab, and submit -> appears IMMEDIATELY before resolve!
+    // 5. Enter hotkey mode (`Esc`), switch to new post (`p`), tag `@billing-v2` via arrow + Tab, and submit -> appears IMMEDIATELY before resolve!
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("p");
     await tui.settle();
     tui.stdin.write("@");
@@ -2047,15 +2071,16 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(tui.lastFrame()).toContain("codex");
     expect(tui.lastFrame()).toContain("Checked hq2d.log");
 
-    // 3. Press Space, type question, Enter -> calls sendAssistantMessage!
-    tui.stdin.write(" ");
-    await tui.settle();
+    // 3. Composer is ALREADY open & focused -> type question directly and hit Enter!
+    expect(tui.lastFrame()).toContain("Ask hq2 Assistant");
     tui.stdin.write("Inspect board logs");
     tui.stdin.write("\r");
     await tui.settle();
     expect(sendAssistantMessage).toHaveBeenCalledWith("Inspect board logs");
 
-    // 4. Press `S` -> opens unified 2-pane Settings modal with Assistant, Board, Templates, Plugins, Hosts
+    // 4. Press `Esc` (hotkey mode) -> `S` -> opens unified 2-pane Settings modal with Assistant, Board, Templates, Plugins, Hosts
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("S");
     await tui.settle();
     const settingsFrame = tui.lastFrame();

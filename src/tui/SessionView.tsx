@@ -15,7 +15,7 @@ export interface SessionViewProps {
   followMode: boolean;
   verbose: boolean;
   spinnerFrame?: number;
-  composerOpen: boolean;
+  composerFocused: boolean;
   composerText: string;
   pendingAttachAfterTurn: boolean;
   handoffConfirmOpen: boolean;
@@ -28,7 +28,7 @@ export function computeSessionViewLayout(params: {
   columns: number;
   rows: number;
   headerRows: number;
-  composerOpen: boolean;
+  composerFocused?: boolean;
   composerText: string;
   hasStatusBanner: boolean;
 }): {
@@ -39,11 +39,14 @@ export function computeSessionViewLayout(params: {
 } {
   const contentWidth = Math.max(20, params.columns - 4);
   const composerTextWidth = Math.max(16, params.columns - 10);
-  const composerDisplay = params.composerOpen
-    ? buildComposerDisplayLines(params.composerText, composerTextWidth, 4)
-    : null;
-  const composerLineCount = composerDisplay ? composerDisplay.lines.length : 0;
-  const composerRows = params.composerOpen ? composerLineCount + 3 : 0;
+  const composerDisplay = buildComposerDisplayLines(
+    params.composerText,
+    composerTextWidth,
+    4,
+    params.composerFocused ?? true,
+  );
+  const composerLineCount = composerDisplay.lines.length;
+  const composerRows = composerLineCount + 3;
   const bannerRows = params.hasStatusBanner ? 3 : 0;
   // rows - headerRows (top masthead) - 1 (footer) - 2 (outer border) - 2 (session header + margin)
   const bodyRows = Math.max(6, params.rows - params.headerRows - 5 - composerRows - bannerRows);
@@ -63,7 +66,7 @@ export function SessionView(props: SessionViewProps) {
     scrollOffset,
     followMode,
     verbose,
-    composerOpen,
+    composerFocused,
     composerText,
     pendingAttachAfterTurn,
     handoffConfirmOpen,
@@ -80,14 +83,17 @@ export function SessionView(props: SessionViewProps) {
     columns,
     rows,
     headerRows,
-    composerOpen,
+    composerFocused,
     composerText,
     hasStatusBanner,
   });
 
-  const composerDisplay = composerOpen
-    ? buildComposerDisplayLines(composerText, composerTextWidth, 4)
-    : { lines: [""], hiddenAbove: 0, totalLines: 1, paragraphCount: 1 };
+  const composerDisplay = buildComposerDisplayLines(
+    composerText,
+    composerTextWidth,
+    4,
+    composerFocused,
+  );
 
   const maxScroll = Math.max(0, lines.length - maxStreamLines);
   const clampedScroll = followMode ? maxScroll : Math.max(0, Math.min(scrollOffset, maxScroll));
@@ -146,7 +152,7 @@ export function SessionView(props: SessionViewProps) {
         scrollOffset={clampedScroll}
         maxVisibleLines={maxStreamLines}
         followMode={followMode}
-        emptyText="Session ready — press [Space] to send a message, or [t] to open native CLI in tmux."
+        emptyText="Session ready — type below and press Enter, or press Esc then [t] for native CLI in tmux."
       />
 
       {/* Pending Attach-After-Turn Banner */}
@@ -197,46 +203,52 @@ export function SessionView(props: SessionViewProps) {
         </box>
       ) : null}
 
-      {/* Multi-line Wrapping Message / Queue Composer */}
-      {composerOpen ? (
-        <box
-          flexDirection="column"
-          backgroundColor={T.elevated}
-          border
-          borderColor={T.working}
-          paddingLeft={1}
-          paddingRight={1}
-        >
-          <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-            <text fg={T.working} wrapMode="none" height={1}>
-              <b>
-                {isBusy && session.runtimeMode === "protocol"
-                  ? `Queue → ${session.name}`
-                  : `Message → ${session.name}`}
-              </b>
-              {isBusy && session.runtimeMode === "protocol" ? (
-                <span fg={T.dim}> (delivers after current turn)</span>
-              ) : null}
-              {composerDisplay.paragraphCount > 1 ? (
-                <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
-              ) : composerDisplay.hiddenAbove > 0 ? (
-                <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
-              ) : null}
-            </text>
-            <text fg={T.muted} wrapMode="none" height={1}>
-              Enter send · ^E editor · Esc
-            </text>
-          </box>
-          {composerDisplay.lines.map((line, idx) => (
-            <text key={idx} fg={T.ink} wrapMode="none" height={1}>
-              <span fg={idx === 0 ? T.working : T.muted}>
+      {/* Persistent Always-Open Multi-line Wrapping Message / Queue Composer */}
+      <box
+        flexDirection="column"
+        backgroundColor={composerFocused ? T.elevated : T.pane}
+        border
+        borderColor={composerFocused ? T.working : T.border}
+        paddingLeft={1}
+        paddingRight={1}
+      >
+        <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
+          <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
+            <b>
+              {isBusy && session.runtimeMode === "protocol"
+                ? `Queue → ${session.name}`
+                : `Message → ${session.name}`}
+            </b>
+            {isBusy && session.runtimeMode === "protocol" ? (
+              <span fg={T.dim}> (delivers after current turn)</span>
+            ) : null}
+            {composerDisplay.paragraphCount > 1 ? (
+              <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
+            ) : composerDisplay.hiddenAbove > 0 ? (
+              <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
+            ) : null}
+          </text>
+          <text fg={T.muted} wrapMode="none" height={1}>
+            {composerFocused
+              ? "Enter send · ^E editor · Esc hotkeys"
+              : "Hotkeys · Space type · Esc back"}
+          </text>
+        </box>
+        {!composerFocused && !composerText ? (
+          <text fg={T.muted} wrapMode="none" height={1}>
+            ▸ Type a message… (press Space to focus)
+          </text>
+        ) : (
+          composerDisplay.lines.map((line, idx) => (
+            <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
+              <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
                 {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
               </span>
               {line}
             </text>
-          ))}
-        </box>
-      ) : null}
+          ))
+        )}
+      </box>
     </box>
   );
 }

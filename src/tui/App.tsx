@@ -344,12 +344,12 @@ export function Hq2App(props: Hq2AppProps) {
     confirmDeleteRef.current = next;
     setConfirmDelete(next);
   };
-  const [composerMode, setComposerMode] = useState<
-    "none" | "agent" | "assistant" | "team-post" | "board-reply" | "board-post"
-  >("none");
-  const composerModeRef = useRef<
-    "none" | "agent" | "assistant" | "team-post" | "board-reply" | "board-post"
-  >("none");
+  const [composerFocused, setComposerFocused] = useState(true);
+  const composerFocusedRef = useRef(true);
+  const [boardComposerKind, setBoardComposerKind] = useState<"board-reply" | "board-post">(
+    "board-reply",
+  );
+  const boardComposerKindRef = useRef<"board-reply" | "board-post">("board-reply");
   const [assistantTranscript, setAssistantTranscript] = useState<SessionTranscriptSnapshot | null>(
     null,
   );
@@ -399,11 +399,13 @@ export function Hq2App(props: Hq2AppProps) {
     setPendingAttachAfterTurn(next);
   };
 
-  const updateComposerMode = (
-    next: "none" | "agent" | "assistant" | "team-post" | "board-reply" | "board-post",
-  ) => {
-    composerModeRef.current = next;
-    setComposerMode(next);
+  const updateComposerFocused = (next: boolean) => {
+    composerFocusedRef.current = next;
+    setComposerFocused(next);
+  };
+  const updateBoardComposerKind = (next: "board-reply" | "board-post") => {
+    boardComposerKindRef.current = next;
+    setBoardComposerKind(next);
   };
   const updateComposerText = (next: string) => {
     composerTextRef.current = next;
@@ -425,9 +427,15 @@ export function Hq2App(props: Hq2AppProps) {
     mentionDismissedStartRef.current = next;
     setMentionDismissedStart(next);
   };
-  const closeComposer = () => {
-    updateComposerMode("none");
+  const clearComposerDraft = () => {
     updateComposerText("");
+    updateComposerEditingChannel(false);
+    updateMentionSelectedIdx(0);
+    mentionNavigatedRef.current = false;
+    updateMentionDismissedStart(null);
+  };
+  const unfocusComposer = () => {
+    updateComposerFocused(false);
     updateComposerEditingChannel(false);
     updateMentionSelectedIdx(0);
     mentionNavigatedRef.current = false;
@@ -1053,16 +1061,52 @@ export function Hq2App(props: Hq2AppProps) {
     };
   }, [selectedThreadSummary?.id, activeThread, optimisticPosts, optimisticReplies]);
 
+  // Always-open composer target derived from current view & selection
+  const isAssistantConfigured = Boolean(
+    snapshot.assistant?.config.harness && snapshot.assistant.config.enabled !== false,
+  );
+  const isBoardReady =
+    snapshot.boardConfigured && (!snapshot.boardAuth || snapshot.boardAuth.state === "ready");
+  const effectiveComposerMode:
+    | "none"
+    | "agent"
+    | "assistant"
+    | "team-post"
+    | "board-reply"
+    | "board-post" =
+    activeTab === "agents"
+      ? focusedSession
+        ? "agent"
+        : selectedRow?.kind === "agent"
+          ? "agent"
+          : selectedRow?.kind === "team" && props.backend.postBoardMessage
+            ? "team-post"
+            : "none"
+      : activeTab === "assistant"
+        ? isAssistantConfigured
+          ? "assistant"
+          : "none"
+        : activeTab === "board" && isBoardReady
+          ? boardComposerKind === "board-post" && props.backend.postBoardMessage
+            ? "board-post"
+            : selectedThreadSummary
+              ? "board-reply"
+              : props.backend.postBoardMessage
+                ? "board-post"
+                : "none"
+          : "none";
+
   // Inline `@...` autocomplete candidates for Board & Team composers (teams + agents)
   const isMentionComposer =
-    (composerMode === "board-reply" ||
-      composerMode === "board-post" ||
-      composerMode === "team-post") &&
+    composerFocused &&
+    (effectiveComposerMode === "board-reply" ||
+      effectiveComposerMode === "board-post" ||
+      effectiveComposerMode === "team-post") &&
     !composerEditingChannel;
   const mentionTargetChannel =
-    composerMode === "board-reply"
+    effectiveComposerMode === "board-reply"
       ? selectedThreadSummary?.channel
-      : composerMode === "team-post" && selectedRow?.kind === "team"
+      : effectiveComposerMode === "team-post" && selectedRow?.kind === "team"
         ? selectedRow.team.boardChannel
         : composerChannel;
   const mentionCandidates = useMemo(
@@ -1133,18 +1177,24 @@ export function Hq2App(props: Hq2AppProps) {
 
   // Compute wrapped & filtered thread lines once so scrolling, search, and rendering stay 100% in sync
   const hasThreadInputBar =
-    composerMode === "board-reply" || composerMode === "board-post" || threadPromptMode !== "none";
+    effectiveComposerMode === "board-reply" ||
+    effectiveComposerMode === "board-post" ||
+    threadPromptMode !== "none";
   const boardLayout = useMemo(() => {
     const base = computeBoardLayout(columns, rows, hasThreadInputBar, headerRows);
     const isBoardComposer =
-      (composerMode === "board-reply" || composerMode === "board-post") && !composerEditingChannel;
+      threadPromptMode === "none" &&
+      (effectiveComposerMode === "board-reply" || effectiveComposerMode === "board-post") &&
+      !composerEditingChannel;
     if (!isBoardComposer) return base;
     const composerLines = buildComposerDisplayLines(
       composerText,
       Math.max(12, base.threadWidth - 6),
       4,
+      composerFocused,
     ).lines.length;
-    const mentionPopupRows = mentionSuggestions.length > 0 ? mentionSuggestions.length + 3 : 0;
+    const mentionPopupRows =
+      composerFocused && mentionSuggestions.length > 0 ? mentionSuggestions.length + 3 : 0;
     return computeBoardLayout(
       columns,
       rows,
@@ -1157,7 +1207,9 @@ export function Hq2App(props: Hq2AppProps) {
     rows,
     hasThreadInputBar,
     headerRows,
-    composerMode,
+    threadPromptMode,
+    effectiveComposerMode,
+    composerFocused,
     composerEditingChannel,
     composerText,
     mentionSuggestions.length,
@@ -1236,9 +1288,157 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Inline message / board reply / channel post composer
-    if (composerModeRef.current !== "none") {
-      const activeMode = composerModeRef.current;
+    // Jump to next waiting agent (Ctrl+]) — works in BOTH typing and hotkey modes!
+    if (key.ctrl && (key.name === "]" || key.sequence === "\x1d")) {
+      if (
+        (snapshot.assistant?.pendingCodeEditRequest || snapshot.assistant?.pendingBugReportRequest) &&
+        activeTab !== "assistant"
+      ) {
+        setActiveTab("assistant");
+        updateComposerFocused(true);
+        return;
+      }
+      const nextIdx = leftRows.findIndex(
+        (r, i) => i > clampedRowIdx && r.kind === "agent" && r.session.status === "waiting_for_input",
+      );
+      const wrapIdx =
+        nextIdx >= 0
+          ? nextIdx
+          : leftRows.findIndex(
+              (r) => r.kind === "agent" && r.session.status === "waiting_for_input",
+            );
+      if (wrapIdx >= 0) {
+        setActiveTab("agents");
+        updateFocusedSessionId(null);
+        selectRowIndex(wrapIdx);
+        updateComposerFocused(true);
+      }
+      return;
+    }
+
+    // Pending interactive approvals work immediately when the composer is empty (even while typing mode is focused!)
+    if (
+      composerTextRef.current === "" &&
+      !confirmDeleteRef.current &&
+      !moveModeRef.current &&
+      !handoffConfirmRef.current &&
+      threadPromptModeRef.current === "none"
+    ) {
+      if (activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest) {
+        if (key.sequence === "y" || key.sequence === "Y") {
+          void props.backend
+            .respondAssistantCodeEdit?.("once")
+            .then(() =>
+              setNotice({
+                level: "info",
+                text: "Authorized hq2 code edit for this task (auto-relocks when done).",
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+          return;
+        }
+        if (key.sequence === "a" || key.sequence === "A") {
+          void props.backend
+            .respondAssistantCodeEdit?.("session")
+            .then(() =>
+              setNotice({
+                level: "warn",
+                text: "Authorized hq2 code edits for this session (press [Esc] then [g] to revoke anytime).",
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+          return;
+        }
+        if (key.sequence === "n" || key.sequence === "N") {
+          void props.backend
+            .respondAssistantCodeEdit?.("deny")
+            .then(() => setNotice({ level: "info", text: "Denied hq2 code-edit request." }))
+            .catch(() => {});
+          return;
+        }
+      }
+
+      if (activeTab === "assistant" && snapshot.assistant?.pendingBugReportRequest) {
+        const pendingBug = snapshot.assistant.pendingBugReportRequest;
+        if (key.sequence === "y" || key.sequence === "Y") {
+          void props.backend
+            .respondAssistantBugReport?.("submit")
+            .then((res) =>
+              setNotice({
+                level: "info",
+                text: res?.result?.message ?? `Submitted bug report to ${pendingBug.repo}.`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+          return;
+        }
+        if (key.sequence === "e" || key.sequence === "E") {
+          if (props.backend.openInEditor) {
+            void app
+              .suspendTerminal(() => props.backend.openInEditor!(pendingBug.filePath))
+              .then(() =>
+                setNotice({
+                  level: "info",
+                  text: "Updated draft — press [y] to submit to GitHub or [n] to cancel.",
+                }),
+              )
+              .catch((err) =>
+                setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+              );
+          } else {
+            setNotice({ level: "warn", text: `Draft file: ${pendingBug.filePath}` });
+          }
+          return;
+        }
+        if (key.sequence === "n" || key.sequence === "N") {
+          void props.backend
+            .respondAssistantBugReport?.("cancel")
+            .then(() => setNotice({ level: "info", text: "Canceled GitHub bug report (draft kept locally)." }))
+            .catch(() => {});
+          return;
+        }
+      }
+
+      const waitingAgentTarget =
+        activeTab === "agents"
+          ? (focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : undefined))
+          : undefined;
+      if (
+        waitingAgentTarget?.status === "waiting_for_input" &&
+        (key.sequence === "1" ||
+          key.sequence === "y" ||
+          key.sequence === "a" ||
+          key.sequence === "n")
+      ) {
+        void props.backend.sendInput(waitingAgentTarget.id, key.sequence, {
+          literal: true,
+          enter: true,
+        });
+        setNotice({
+          level: "info",
+          text: `Sent "${key.sequence}" to ${waitingAgentTarget.title || waitingAgentTarget.name}`,
+        });
+        return;
+      }
+    }
+
+    // Always-open auto-focused message composer (active by default across Agents, Session, Assistant, and Board!)
+    const composerActive =
+      effectiveComposerMode !== "none" &&
+      composerFocusedRef.current &&
+      !confirmDeleteRef.current &&
+      !moveModeRef.current &&
+      !handoffConfirmRef.current &&
+      threadPromptModeRef.current === "none";
+
+    if (composerActive) {
+      const activeMode = effectiveComposerMode;
       const editingChannel = composerEditingChannelRef.current;
       const liveIsMentionMode =
         (activeMode === "board-reply" || activeMode === "board-post" || activeMode === "team-post") &&
@@ -1273,13 +1473,74 @@ export function Hq2App(props: Hq2AppProps) {
         }
       };
 
+      const scrollActiveConversation = (delta: number) => {
+        if (activeTab === "agents" && focusedSession) {
+          const svLayout = computeSessionViewLayout({
+            columns,
+            rows,
+            headerRows,
+            composerFocused: true,
+            composerText: composerTextRef.current,
+            hasStatusBanner:
+              pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
+              focusedSession.status === "waiting_for_input",
+          });
+          const svMax = Math.max(0, sessionViewLines.length - svLayout.maxStreamLines);
+          const svCur = sessionViewFollowMode
+            ? svMax
+            : Math.max(0, Math.min(sessionViewScrollOffset, svMax));
+          const next = Math.max(0, Math.min(svMax, svCur + delta));
+          setSessionViewScrollOffset(next);
+          setSessionViewFollowMode(delta > 0 && next >= svMax);
+          return;
+        }
+        if (activeTab === "assistant") {
+          const asstMaxRows = computeAssistantViewportRows({
+            rows,
+            headerRows,
+            composerLineCount: Math.max(
+              1,
+              buildComposerDisplayLines(composerTextRef.current, Math.max(16, columns - 10), 4, true).lines
+                .length,
+            ),
+            hasAuthBanner:
+              Boolean(snapshot.assistant?.pendingCodeEditRequest) ||
+              Boolean(snapshot.assistant?.pendingBugReportRequest),
+          });
+          const asstMax = Math.max(0, assistantViewLines.length - asstMaxRows);
+          const asstCur = assistantFollowMode
+            ? asstMax
+            : Math.max(0, Math.min(assistantScrollOffset, asstMax));
+          const next = Math.max(0, Math.min(asstMax, asstCur + delta));
+          setAssistantScrollOffset(next);
+          setAssistantFollowMode(delta > 0 && next >= asstMax);
+          return;
+        }
+        if (activeTab === "board") {
+          const next = Math.max(0, Math.min(maxThreadScroll, clampedThreadScroll + delta));
+          setThreadScrollOffset(next);
+          if (delta < 0) setThreadFollowMode(false);
+        }
+      };
+
+      if (key.ctrl && key.name === "c") {
+        if (editingChannel) {
+          updateComposerEditingChannel(false);
+        } else if (composerTextRef.current.length > 0) {
+          clearComposerDraft();
+        } else {
+          app.exit();
+        }
+        return;
+      }
+
       if (key.name === "escape") {
         if (editingChannel) {
           updateComposerEditingChannel(false);
         } else if (liveMentionQuery && liveMentionSuggestions.length > 0) {
           updateMentionDismissedStart(liveMentionQuery.startIdx);
         } else {
-          closeComposer();
+          unfocusComposer();
         }
         return;
       }
@@ -1310,6 +1571,44 @@ export function Hq2App(props: Hq2AppProps) {
         }
       }
 
+      // Arrow keys navigate lists (Agents sidebar / Board channels & messages) or scroll conversations!
+      if (!editingChannel && (key.name === "up" || key.name === "down")) {
+        const dir = key.name === "up" ? -1 : 1;
+        if (activeTab === "agents" && !focusedSession) {
+          if (notice) setNotice(null);
+          selectRowIndex(clampedRowIdx + dir);
+          return;
+        }
+        if (activeTab === "board" && boardFocus === "channels") {
+          const nextIdx = Math.max(0, Math.min(channelItems.length - 1, clampedChannelIdx + dir));
+          const nextCh = channelItems[nextIdx];
+          if (nextCh) {
+            setSelectedChannelKeyState(nextCh.key);
+            setSelectedThreadIdx(0);
+            setThreadScrollOffset(0);
+          }
+          return;
+        }
+        if (activeTab === "board" && boardFocus === "messages") {
+          setSelectedThreadIdx((i) =>
+            Math.max(0, Math.min(Math.max(0, visibleBoardThreads.length - 1), i + dir)),
+          );
+          setThreadScrollOffset(0);
+          return;
+        }
+        scrollActiveConversation(dir);
+        return;
+      }
+
+      if (key.name === "pageup") {
+        scrollActiveConversation(-Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        return;
+      }
+      if (key.name === "pagedown") {
+        scrollActiveConversation(Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        return;
+      }
+
       if (key.name === "tab" && activeMode === "board-post") {
         if (editingChannel) {
           const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
@@ -1326,6 +1625,28 @@ export function Hq2App(props: Hq2AppProps) {
           updateComposerChannel(postableChannels[nextIdx]!);
         }
         return;
+      }
+
+      // Pane switching in Board when composer is empty (Tab / ← / →)
+      if (
+        activeTab === "board" &&
+        !editingChannel &&
+        composerTextRef.current === ""
+      ) {
+        if (key.name === "tab") {
+          setBoardFocus((cur) =>
+            cur === "channels" ? "messages" : cur === "messages" ? "thread" : "channels",
+          );
+          return;
+        }
+        if (key.name === "left") {
+          setBoardFocus((cur) => (cur === "thread" ? "messages" : "channels"));
+          return;
+        }
+        if (key.name === "right") {
+          setBoardFocus((cur) => (cur === "channels" ? "messages" : "thread"));
+          return;
+        }
       }
 
       if (key.ctrl && key.name === "k" && activeMode === "board-post") {
@@ -1371,8 +1692,18 @@ export function Hq2App(props: Hq2AppProps) {
       }
 
       if (key.ctrl && key.name === "u") {
-        if (editingChannel) updateComposerChannel("");
-        else applyComposerText("");
+        if (editingChannel) {
+          updateComposerChannel("");
+        } else if (composerTextRef.current.length > 0) {
+          applyComposerText("");
+        } else {
+          scrollActiveConversation(-Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        }
+        return;
+      }
+
+      if (key.ctrl && key.name === "d" && !editingChannel && composerTextRef.current.length === 0) {
+        scrollActiveConversation(Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
         return;
       }
 
@@ -1382,6 +1713,14 @@ export function Hq2App(props: Hq2AppProps) {
         } else {
           applyComposerText(composerTextRef.current.replace(/\S+\s*$/, ""));
         }
+        return;
+      }
+
+      if (
+        !editingChannel &&
+        ((key.ctrl && key.name === "j") || (key.name === "return" && (key.shift || key.meta)))
+      ) {
+        applyComposerText(`${composerTextRef.current}\n`);
         return;
       }
 
@@ -1408,8 +1747,36 @@ export function Hq2App(props: Hq2AppProps) {
         }
         const text = composerTextRef.current.trim();
         const targetCh = composerChannelRef.current.trim().replace(/^#/, "") || postTargetChannel;
-        closeComposer();
-        if (!text) return;
+
+        // Empty Enter drills into full-screen Session View / Team Board / Board thread!
+        if (!text) {
+          if (activeTab === "agents" && !focusedSession) {
+            if (selectedRow?.kind === "team") {
+              setSelectedChannelKeyState(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
+              setSelectedThreadIdx(0);
+              setThreadScrollOffset(0);
+              setBoardFocus("messages");
+              updateBoardComposerKind("board-reply");
+              setActiveTab("board");
+            } else if (selectedRow?.kind === "agent") {
+              setSessionViewFollowMode(true);
+              setSessionViewScrollOffset(0);
+              updateFocusedSessionId(selectedRow.session.id);
+            }
+          } else if (activeTab === "board") {
+            if (boardFocus === "channels") {
+              setBoardFocus("messages");
+            } else if (boardFocus === "messages" && selectedThreadSummary) {
+              setBoardFocus("thread");
+            }
+          }
+          return;
+        }
+
+        clearComposerDraft();
+        if (activeMode === "board-post") {
+          updateBoardComposerKind("board-reply");
+        }
         if (activeMode === "assistant") {
           if (!props.backend.sendAssistantMessage) {
             setNotice({ level: "error", text: "Assistant messaging is unavailable in this backend." });
@@ -1936,9 +2303,9 @@ export function Hq2App(props: Hq2AppProps) {
         if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
           setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
         } else if (selectedThreadSummary) {
-          updateComposerMode("board-reply");
-          updateComposerText("");
+          updateBoardComposerKind("board-reply");
           updateComposerEditingChannel(false);
+          updateComposerFocused(true);
         } else {
           setNotice({
             level: "warn",
@@ -1951,8 +2318,8 @@ export function Hq2App(props: Hq2AppProps) {
         updateThreadCountPrefix("");
         updateComposerChannel(postTargetChannel);
         updateComposerEditingChannel(false);
-        updateComposerText("");
-        updateComposerMode("board-post");
+        updateBoardComposerKind("board-post");
+        updateComposerFocused(true);
         return;
       }
       if (key.sequence === "R" && !key.ctrl && !key.meta) {
@@ -2141,9 +2508,8 @@ export function Hq2App(props: Hq2AppProps) {
       }
       if (key.name === "space") {
         updateHandoffConfirm(null);
-        updateComposerMode("agent");
-        updateComposerText("");
         updateComposerEditingChannel(false);
+        updateComposerFocused(true);
         return;
       }
       if (key.name === "return" && !focusedSessionIdRef.current) {
@@ -2151,6 +2517,7 @@ export function Hq2App(props: Hq2AppProps) {
         setSessionViewFollowMode(true);
         setSessionViewScrollOffset(0);
         updateFocusedSessionId(activeHandoff.session.id);
+        updateComposerFocused(true);
         return;
       }
       if (key.name === "escape" || key.sequence === "n" || key.sequence === "N") {
@@ -2160,14 +2527,14 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Full-screen Native Session Stream View (`Enter` on `protocol` sessions — zero interruption!)
+    // Full-screen Native Session Stream View (Hotkey mode — entered via Esc from always-open composer)
     if (activeTab === "agents" && focusedSessionIdRef.current && focusedSession) {
       const svLayout = computeSessionViewLayout({
         columns,
         rows,
         headerRows,
-        composerOpen: false,
-        composerText: "",
+        composerFocused: false,
+        composerText: composerTextRef.current,
         hasStatusBanner:
           pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
           focusedSession.status === "waiting_for_input",
@@ -2184,6 +2551,7 @@ export function Hq2App(props: Hq2AppProps) {
           setNotice({ level: "info", text: "Canceled queued tmux attach." });
         } else {
           updateFocusedSessionId(null);
+          updateComposerFocused(true);
         }
         return;
       }
@@ -2195,10 +2563,9 @@ export function Hq2App(props: Hq2AppProps) {
         setVerboseTranscript((v) => !v);
         return;
       }
-      if (key.name === "space") {
-        updateComposerMode("agent");
-        updateComposerText("");
+      if (key.name === "space" || key.name === "return") {
         updateComposerEditingChannel(false);
+        updateComposerFocused(true);
         return;
       }
       if (key.sequence === "t") {
@@ -2436,17 +2803,21 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Global tab switching & unified Settings modal
+    // Global tab switching & unified Settings modal (switching tabs auto-focuses the always-open composer!)
     if (key.sequence === "a") {
       setActiveTab("agents");
+      updateComposerFocused(true);
       return;
     }
     if (key.sequence === "b") {
       setActiveTab("board");
+      updateBoardComposerKind("board-reply");
+      updateComposerFocused(true);
       return;
     }
     if (key.sequence === "s") {
       setActiveTab("assistant");
+      updateComposerFocused(true);
       return;
     }
     if (key.sequence === "n") {
@@ -2518,6 +2889,8 @@ export function Hq2App(props: Hq2AppProps) {
           setNotice({ level: "info", text: "Canceled queued tmux attach." });
         } else if (notice) {
           setNotice(null);
+        } else if (effectiveComposerMode !== "none") {
+          updateComposerFocused(true);
         }
       } else if (key.name === "up" || key.sequence === "k") {
         if (notice) setNotice(null);
@@ -2531,21 +2904,23 @@ export function Hq2App(props: Hq2AppProps) {
           setSelectedThreadIdx(0);
           setThreadScrollOffset(0);
           setBoardFocus("messages");
+          updateBoardComposerKind("board-reply");
           setActiveTab("board");
+          updateComposerFocused(true);
         } else if (selectedRow?.kind === "agent") {
           const targetSession = selectedRow.session;
           setSessionViewFollowMode(true);
           setSessionViewScrollOffset(0);
           updateFocusedSessionId(targetSession.id);
+          updateComposerFocused(true);
         }
       } else if (key.sequence === "t" && selectedRow?.kind === "agent") {
         requestTmuxAttach(selectedRow.session);
       } else if (key.sequence === "v" && selectedRow?.kind === "agent") {
         setVerboseTranscript((v) => !v);
       } else if (key.name === "space" && selectedRow?.kind === "agent") {
-        updateComposerMode("agent");
-        updateComposerText("");
         updateComposerEditingChannel(false);
+        updateComposerFocused(true);
       } else if (
         (key.name === "space" || key.sequence === "p") &&
         selectedRow?.kind === "team" &&
@@ -2553,8 +2928,7 @@ export function Hq2App(props: Hq2AppProps) {
       ) {
         updateComposerChannel(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
         updateComposerEditingChannel(false);
-        updateComposerText("");
-        updateComposerMode("team-post");
+        updateComposerFocused(true);
       } else if (key.sequence === "+" || key.name === "+") {
         const team =
           selectedRow?.kind === "team"
@@ -2777,9 +3151,9 @@ export function Hq2App(props: Hq2AppProps) {
         if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
           setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
         } else if (selectedThreadSummary) {
-          updateComposerMode("board-reply");
-          updateComposerText("");
+          updateBoardComposerKind("board-reply");
           updateComposerEditingChannel(false);
+          updateComposerFocused(true);
         } else {
           setNotice({
             level: "warn",
@@ -2791,8 +3165,8 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "p" && props.backend.postBoardMessage) {
         updateComposerChannel(postTargetChannel);
         updateComposerEditingChannel(false);
-        updateComposerText("");
-        updateComposerMode("board-post");
+        updateBoardComposerKind("board-post");
+        updateComposerFocused(true);
         return;
       }
 
@@ -2825,9 +3199,9 @@ export function Hq2App(props: Hq2AppProps) {
         } else if (key.name === "return" && selectedThreadSummary) {
           setBoardFocus("thread");
         } else if (key.name === "space" && selectedThreadSummary) {
-          updateComposerMode("board-reply");
-          updateComposerText("");
+          updateBoardComposerKind("board-reply");
           updateComposerEditingChannel(false);
+          updateComposerFocused(true);
         }
         return;
       }
@@ -2862,9 +3236,10 @@ export function Hq2App(props: Hq2AppProps) {
                 })
                 .then((nextSnap) => {
                   setSnapshot(nextSnap);
+                  updateComposerFocused(true);
                   setNotice({
                     level: "info",
-                    text: `hq2 Assistant enabled with ${chosen.id}. Press [Space] or [Enter] to chat.`,
+                    text: `hq2 Assistant enabled with ${chosen.id}. Start typing below to chat.`,
                   });
                 })
                 .catch((err) =>
@@ -2883,9 +3258,13 @@ export function Hq2App(props: Hq2AppProps) {
       const asstMaxRows = computeAssistantViewportRows({
         rows,
         headerRows,
-        composerOpen: false,
-        composerLineCount: 1,
-        hasAuthBanner: Boolean(asst?.pendingCodeEditRequest),
+        composerLineCount: Math.max(
+          1,
+          buildComposerDisplayLines(composerTextRef.current, Math.max(16, columns - 10), 4, false)
+            .lines.length,
+        ),
+        hasAuthBanner:
+          Boolean(asst?.pendingCodeEditRequest) || Boolean(asst?.pendingBugReportRequest),
       });
       const asstMaxScroll = Math.max(0, assistantViewLines.length - asstMaxRows);
       const asstCurScroll = assistantFollowMode
@@ -2893,10 +3272,9 @@ export function Hq2App(props: Hq2AppProps) {
         : Math.min(assistantScrollOffset, asstMaxScroll);
       const asstHalfPage = Math.max(1, Math.floor(asstMaxRows / 2));
 
-      if (key.name === "space" || key.name === "return") {
-        updateComposerMode("assistant");
-        updateComposerText("");
+      if (key.name === "space" || key.name === "return" || key.name === "escape") {
         updateComposerEditingChannel(false);
+        updateComposerFocused(true);
         return;
       }
       if (key.sequence === "v") {
@@ -2984,13 +3362,13 @@ export function Hq2App(props: Hq2AppProps) {
   const rightComposerWidth = Math.max(12, columns - leftWidth - 10);
   const rightComposerDisplay = useMemo(
     () =>
-      composerMode === "agent" || composerMode === "team-post"
-        ? buildComposerDisplayLines(composerText, rightComposerWidth, 4)
+      effectiveComposerMode === "agent" || effectiveComposerMode === "team-post"
+        ? buildComposerDisplayLines(composerText, rightComposerWidth, 4, composerFocused)
         : { lines: [""], hiddenAbove: 0, totalLines: 1, paragraphCount: 1 },
-    [composerMode, composerText, rightComposerWidth],
+    [effectiveComposerMode, composerText, rightComposerWidth, composerFocused],
   );
   const agentComposerExtraRows =
-    composerMode === "agent" ? rightComposerDisplay.lines.length + 3 : 0;
+    effectiveComposerMode === "agent" ? rightComposerDisplay.lines.length + 3 : 0;
   const agentWaitingBannerRows =
     selectedRow?.kind === "agent" && selectedRow.session.status === "waiting_for_input" ? 3 : 0;
   const previewMaxLines = Math.max(
@@ -3405,7 +3783,7 @@ export function Hq2App(props: Hq2AppProps) {
           followMode={sessionViewFollowMode}
           verbose={verboseTranscript}
           spinnerFrame={spinnerFrame}
-          composerOpen={composerMode === "agent"}
+          composerFocused={composerFocused}
           composerText={composerText}
           pendingAttachAfterTurn={pendingAttachAfterTurn?.sessionId === focusedSession.id}
           handoffConfirmOpen={handoffConfirm?.session.id === focusedSession.id}
@@ -3591,9 +3969,9 @@ export function Hq2App(props: Hq2AppProps) {
                     })
                   )}
                 </box>
-                {composerMode === "team-post" ? (
+                {effectiveComposerMode === "team-post" ? (
                   <box flexDirection="column">
-                    {mentionSuggestions.length > 0 ? (
+                    {composerFocused && mentionSuggestions.length > 0 ? (
                       <MentionAutocompletePopup
                         candidates={mentionSuggestions}
                         selectedIdx={mentionSelectedIdx}
@@ -3602,14 +3980,14 @@ export function Hq2App(props: Hq2AppProps) {
                     ) : null}
                     <box
                       flexDirection="column"
-                      backgroundColor={T.elevated}
+                      backgroundColor={composerFocused ? T.elevated : T.pane}
                       border
-                      borderColor={T.working}
+                      borderColor={composerFocused ? T.working : T.border}
                       paddingLeft={1}
                       paddingRight={1}
                     >
                       <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-                        <text fg={T.working} wrapMode="none" height={1}>
+                        <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
                           <b>Post → #{selectedRow.team.boardChannel}</b>
                           {rightComposerDisplay.paragraphCount > 1 ? (
                             <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
@@ -3618,17 +3996,30 @@ export function Hq2App(props: Hq2AppProps) {
                           ) : null}
                         </text>
                         <text fg={T.muted} wrapMode="none" height={1}>
-                          @ tag · Enter send · ^E editor · Esc
+                          {composerFocused
+                            ? "@ tag · Enter send · ^E editor · Esc hotkeys"
+                            : "Hotkeys · Space/p type · Enter Board"}
                         </text>
                       </box>
-                      {rightComposerDisplay.lines.map((line, idx) => (
-                        <text key={idx} fg={T.ink} wrapMode="none" height={1}>
-                          <span fg={idx === 0 ? T.working : T.muted}>
-                            {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                          </span>
-                          {line}
+                      {!composerFocused && !composerText ? (
+                        <text fg={T.muted} wrapMode="none" height={1}>
+                          ▸ Post to #{selectedRow.team.boardChannel}… (press Space to focus)
                         </text>
-                      ))}
+                      ) : (
+                        rightComposerDisplay.lines.map((line, idx) => (
+                          <text
+                            key={idx}
+                            fg={composerFocused ? T.ink : T.dim}
+                            wrapMode="none"
+                            height={1}
+                          >
+                            <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+                              {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
+                            </span>
+                            {line}
+                          </text>
+                        ))
+                      )}
                     </box>
                   </box>
                 ) : null}
@@ -3681,7 +4072,7 @@ export function Hq2App(props: Hq2AppProps) {
                   scrollOffset={Number.MAX_SAFE_INTEGER}
                   maxVisibleLines={previewMaxLines}
                   followMode={true}
-                  emptyText="Session ready — press [Enter] for full view, [Space] to send a message, or [t] for native CLI in tmux."
+                  emptyText="Session ready — type below and press Enter, or press Enter while empty for full view."
                 />
 
                 {/* Waiting-for-Input Direct Passthrough Bar */}
@@ -3698,44 +4089,61 @@ export function Hq2App(props: Hq2AppProps) {
                       {selectedRow.session.statusDetail
                         ? ` · ${truncate(selectedRow.session.statusDetail, 46)}`
                         : ""}{" "}
-                      — [1]/[y]/[a]/[n]/[Esc] · [Enter] full view · [t] tmux
+                      — [1]/[y]/[a]/[n] · [Enter] full view · [Esc → t] tmux
                     </text>
                   </box>
                 ) : null}
 
-                {/* Inline Quick Message Composer */}
-                {composerMode === "agent" ? (
-                  <box
-                    flexDirection="column"
-                    backgroundColor={T.elevated}
-                    border
-                    borderColor={T.working}
-                    paddingLeft={1}
-                    paddingRight={1}
-                  >
-                    <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-                      <text fg={T.working} wrapMode="none" height={1}>
-                        <b>Message → {selectedRow.session.name}</b>
-                        {rightComposerDisplay.paragraphCount > 1 ? (
-                          <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
-                        ) : rightComposerDisplay.hiddenAbove > 0 ? (
-                          <span fg={T.dim}> [↑{rightComposerDisplay.hiddenAbove}]</span>
-                        ) : null}
-                      </text>
-                      <text fg={T.muted} wrapMode="none" height={1}>
-                        Enter send · ^E editor · Esc
-                      </text>
-                    </box>
-                    {rightComposerDisplay.lines.map((line, idx) => (
-                      <text key={idx} fg={T.ink} wrapMode="none" height={1}>
-                        <span fg={idx === 0 ? T.working : T.muted}>
+                {/* Always-Open Inline Message / Queue Composer */}
+                <box
+                  flexDirection="column"
+                  backgroundColor={composerFocused ? T.elevated : T.pane}
+                  border
+                  borderColor={composerFocused ? T.working : T.border}
+                  paddingLeft={1}
+                  paddingRight={1}
+                >
+                  <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
+                    <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
+                      <b>
+                        {selectedRow.session.runtimeMode === "protocol" &&
+                        (selectedRow.session.status === "working" ||
+                          selectedRow.session.status === "waiting_for_input")
+                          ? `Queue → ${selectedRow.session.name}`
+                          : `Message → ${selectedRow.session.name}`}
+                      </b>
+                      {rightComposerDisplay.paragraphCount > 1 ? (
+                        <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
+                      ) : rightComposerDisplay.hiddenAbove > 0 ? (
+                        <span fg={T.dim}> [↑{rightComposerDisplay.hiddenAbove}]</span>
+                      ) : null}
+                    </text>
+                    <text fg={T.muted} wrapMode="none" height={1}>
+                      {composerFocused
+                        ? "Enter send · ^E editor · Esc hotkeys"
+                        : "Hotkeys · Space type · Enter full view"}
+                    </text>
+                  </box>
+                  {!composerFocused && !composerText ? (
+                    <text fg={T.muted} wrapMode="none" height={1}>
+                      ▸ Message {selectedRow.session.name}… (press Space to focus)
+                    </text>
+                  ) : (
+                    rightComposerDisplay.lines.map((line, idx) => (
+                      <text
+                        key={idx}
+                        fg={composerFocused ? T.ink : T.dim}
+                        wrapMode="none"
+                        height={1}
+                      >
+                        <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
                           {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
                         </span>
                         {line}
                       </text>
-                    ))}
-                  </box>
-                ) : null}
+                    ))
+                  )}
+                </box>
               </box>
             ) : (
               <box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1}>
@@ -3770,12 +4178,19 @@ export function Hq2App(props: Hq2AppProps) {
           threadPromptText={threadPromptText}
           threadCountPrefix={threadCountPrefix}
           threadStatusMessage={threadStatusMessage}
-          composerMode={composerMode === "board-reply" || composerMode === "board-post" ? composerMode : "none"}
+          composerMode={
+            effectiveComposerMode === "board-reply" || effectiveComposerMode === "board-post"
+              ? effectiveComposerMode
+              : "none"
+          }
+          composerFocused={composerFocused}
           composerText={composerText}
           composerEditingChannel={composerEditingChannel}
           mentionSuggestions={mentionSuggestions}
           mentionSelectedIdx={mentionSelectedIdx}
-          postTargetChannel={composerMode === "board-post" ? composerChannel : postTargetChannel}
+          postTargetChannel={
+            effectiveComposerMode === "board-post" ? composerChannel : postTargetChannel
+          }
           replyTargetChannel={selectedThreadSummary?.channel}
           replyTargetTitle={selectedThreadSummary?.title}
           columns={columns}
@@ -3792,7 +4207,7 @@ export function Hq2App(props: Hq2AppProps) {
           followMode={assistantFollowMode}
           verbose={verboseTranscript}
           spinnerFrame={spinnerFrame}
-          composerOpen={composerMode === "assistant"}
+          composerFocused={composerFocused}
           composerText={composerText}
           columns={columns}
           rows={rows}
@@ -3858,21 +4273,31 @@ export function Hq2App(props: Hq2AppProps) {
                     ? notice.text
                     : activeTab === "assistant"
                       ? snapshot.assistant?.pendingCodeEditRequest
-                        ? "⚠ Code-edit request: [y] approve once · [a] approve session · [n/Esc] deny"
+                        ? "⚠ Code-edit request: [y] approve once · [a] approve session · [n] deny · Esc hotkeys"
                         : snapshot.assistant?.pendingBugReportRequest
-                          ? "⚠ Bug report ready: [y] submit to GitHub · [e] view/edit draft · [n/Esc] cancel"
-                          : "Space/Enter message · g code-edit auth · N new chat · v verbose · t tmux · S settings · ? help · q quit"
+                          ? "⚠ Bug report ready: [y] submit to GitHub · [e] view/edit draft · [n] cancel · Esc hotkeys"
+                          : composerFocused && effectiveComposerMode !== "none"
+                            ? "TYPING · Enter send · ↑/↓ scroll · ^E editor · Esc hotkeys (a/b/g/N/v/t/S/q)"
+                            : "HOTKEYS · Space type · g code-edit auth · N new chat · v verbose · t tmux · S settings · ? help · q quit"
                       : activeTab === "board"
-                      ? boardFocus === "thread"
-                        ? "j/k line · d/u half · Space/b page · / ? search · & filter · F follow · r reply · p post · q back"
-                        : "Tab/←/→ pane · ↑/↓ navigate · Enter read · r reply · p new post · R refresh · B board · ? help · q quit"
-                      : focusedSession
-                        ? "Esc/q back · Space msg/queue · t tmux CLI · v verbose · j/k/d/u/g/G scroll · i ide2 · ? help"
-                        : selectedRow?.kind === "team"
-                          ? "Enter Board · Space/p post · + add · c mode · e context · x stop · d del · ? help · q quit"
-                          : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
-                            ? "Enter view · t tmux · v verbose · d delete · r resume · M move · n new · ? help · q quit"
-                            : "Enter full view · t tmux CLI · Space msg · v verbose · n new · M move · x stop · d del · ? help · q quit"}
+                        ? composerFocused && effectiveComposerMode !== "none"
+                          ? "TYPING · ↑/↓ list/scroll · Tab/←/→ pane · @ tag · Enter send · ^E editor · Esc hotkeys"
+                          : boardFocus === "thread"
+                            ? "HOTKEYS · j/k line · d/u half · Space/b page · / ? search · & filter · F follow · r reply · p post · q back"
+                            : "HOTKEYS · Tab/←/→ pane · ↑/↓ nav · Enter read · r reply · p new post · R refresh · B board · ? help · q quit"
+                        : focusedSession
+                          ? composerFocused
+                            ? "TYPING · Enter send/queue · ↑/↓ scroll · ^E editor · Esc hotkeys (t tmux · v verbose · Esc back)"
+                            : "HOTKEYS · Space type · Esc/q back · t tmux CLI · v verbose · j/k/d/u/g/G scroll · i ide2 · ? help"
+                          : composerFocused && effectiveComposerMode !== "none"
+                            ? selectedRow?.kind === "team"
+                              ? "TYPING · ↑/↓ select · @ tag · Enter post (empty → Board) · ^E · Esc hotkeys"
+                              : "TYPING · ↑/↓ select · Enter send (empty → view) · ^E editor · Esc hotkeys"
+                            : selectedRow?.kind === "team"
+                              ? "HOTKEYS · Space/p post · Enter Board · + add · c mode · e context · x stop · d del · ? help · q quit"
+                              : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
+                                ? "HOTKEYS · Space type · Enter view · t tmux · v verbose · d delete · r resume · M move · n new · q quit"
+                                : "HOTKEYS · Space type · Enter full view · t tmux · v verbose · n new · M move · x stop · d del · q quit"}
         </text>
         <text fg={T.muted}>Shift+← / Ctrl+\ detach · Ctrl+] next waiting</text>
       </box>

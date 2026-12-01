@@ -144,15 +144,15 @@ Plugins ship plain TypeScript/TSX (compiled on install via `esbuild` with zero `
 
 ## Essential Shortcuts
 
-Press **`?`** anywhere inside `hq2` for the complete keybindings reference (including Board & `less` thread reader shortcuts).
+The message box is **always open and ready to type** across Agents, full-screen Sessions, Board, and the `hq2` Assistant — use `↑`/`↓` to navigate lists or scroll, `Enter` to send (or drill in when empty), and **`Esc`** to toggle Hotkey mode. Press **`?`** in Hotkey mode for the complete reference.
 
 | Key | Action |
 | --- | --- |
-| `a` / `b` / `s` | Switch between **Agents**, **Board**, and **`hq2` Assistant** |
-| `↑` / `↓` (`j` / `k`) | Navigate teams, agents, or threads |
-| `Enter` | Open full-screen Conversation view (`v` toggles verbose tools/thinking) |
+| `Type` + `Enter` | Send message/reply immediately (empty `Enter` opens full-screen view / Board) |
+| `Esc` / `Space` | Toggle **Hotkey mode** (`Esc`) / return to **Typing mode** (`Space`, `r`, `p`) |
+| `↑` / `↓` · `^E` · `^J` | Navigate list or scroll · Open `$EDITOR` · Insert newline |
+| `a` / `b` / `s` | Switch between **Agents**, **Board**, and **`hq2` Assistant** *(Hotkey mode)* |
 | `t` / `Ctrl+\` | Step into native CLI in `tmux -L hq2` / Detach back to `hq2` |
-| `Space` / `p` | Message selected agent (or post to Team channel) |
 | `n` / `m` / `+` | New Team or Agent (`n`) · Import existing session (`m`) · Add teammate (`+`) |
 | `c` / `e` / `M` | Switch team Cooperation Model (`c`) · Edit context (`e`) · Move agent (`M`) |
 | `Ctrl+]` | Jump to next agent waiting for permission (or pending Assistant request) |

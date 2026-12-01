@@ -459,10 +459,11 @@ export function buildComposerDisplayLines(
   text: string,
   width: number,
   maxVisibleLines = 4,
+  showCursor = true,
 ): ComposerDisplayLines {
   const safeWidth = Math.max(10, width);
   const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const paragraphs = `${normalized}_`.split("\n");
+  const paragraphs = `${normalized}${showCursor ? "_" : ""}`.split("\n");
   const allLines: string[] = [];
 
   for (const para of paragraphs) {
@@ -548,6 +549,7 @@ export interface BoardViewProps {
   threadCountPrefix: string;
   threadStatusMessage: string | null;
   composerMode: "none" | "board-reply" | "board-post";
+  composerFocused?: boolean;
   composerText: string;
   composerEditingChannel?: boolean;
   mentionSuggestions?: MentionCandidate[];
@@ -571,6 +573,7 @@ export function BoardView(props: BoardViewProps) {
     totalUnfilteredThreadLines,
     focusedPane,
     composerMode,
+    composerFocused = true,
     composerText,
     composerEditingChannel,
     mentionSuggestions,
@@ -593,19 +596,20 @@ export function BoardView(props: BoardViewProps) {
 
   const headerRows = props.headerRows ?? 1;
   const bodyRows = Math.max(8, rows - headerRows - 1);
-  const hasActiveInputBar = composerMode !== "none" || threadPromptMode !== "none";
+  const showComposerBox = composerMode !== "none" && threadPromptMode === "none";
+  const hasActiveInputBar = showComposerBox || threadPromptMode !== "none";
   const baseLayout = computeBoardLayout(columns, rows, hasActiveInputBar, headerRows);
   const composerTextWidth = Math.max(12, baseLayout.threadWidth - 6);
   const composerDisplay =
-    composerMode !== "none" && !composerEditingChannel
-      ? buildComposerDisplayLines(composerText, composerTextWidth, 4)
+    showComposerBox && !composerEditingChannel
+      ? buildComposerDisplayLines(composerText, composerTextWidth, 4, composerFocused)
       : { lines: [""], hiddenAbove: 0, totalLines: 1, paragraphCount: 1 };
   const mentionRows =
-    composerMode !== "none" && !composerEditingChannel && mentionSuggestions && mentionSuggestions.length > 0
+    showComposerBox && composerFocused && !composerEditingChannel && mentionSuggestions && mentionSuggestions.length > 0
       ? mentionSuggestions.length + 3
       : 0;
   const extraInputRows =
-    composerMode !== "none" && !composerEditingChannel
+    showComposerBox && !composerEditingChannel
       ? Math.max(0, composerDisplay.lines.length - 1) + mentionRows
       : 0;
   const { channelsWidth, messagesWidth, threadWidth, maxThreadLines } = computeBoardLayout(
@@ -971,8 +975,8 @@ export function BoardView(props: BoardViewProps) {
               )}
             </box>
 
-            {/* `less` Search / Filter Prompt or Thread Status Bar (hidden while composer is open) */}
-            {composerMode !== "none" ? null : threadPromptMode !== "none" ? (
+            {/* `less` Search / Filter Prompt or Thread Status Bar */}
+            {threadPromptMode !== "none" ? (
               <box
                 backgroundColor={T.elevated}
                 border
@@ -999,7 +1003,7 @@ export function BoardView(props: BoardViewProps) {
                   </span>
                 </text>
               </box>
-            ) : (
+            ) : !showComposerBox || threadCountPrefix || threadStatusMessage || threadFollowMode ? (
               <text
                 fg={
                   threadCountPrefix || threadStatusMessage || threadFollowMode
@@ -1024,7 +1028,7 @@ export function BoardView(props: BoardViewProps) {
                   Math.max(12, threadWidth - 2),
                 )}
               </text>
-            )}
+            ) : null}
           </box>
         ) : props.loadingThread ? (
           <box flexGrow={1} justifyContent="center" alignItems="center">
@@ -1040,12 +1044,13 @@ export function BoardView(props: BoardViewProps) {
           </box>
         ) : (
           <box flexGrow={1} justifyContent="center" alignItems="center">
-            <text fg={T.dim}>Select a conversation to read its thread, or press [p] to post.</text>
+            <text fg={T.dim}>Select a conversation to read its thread, or type below to post.</text>
           </box>
         )}
 
         {/* `@mention` Autocomplete Popup (teams, @all, and agents) */}
-        {composerMode !== "none" &&
+        {showComposerBox &&
+        composerFocused &&
         !composerEditingChannel &&
         mentionSuggestions &&
         mentionSuggestions.length > 0 ? (
@@ -1056,18 +1061,18 @@ export function BoardView(props: BoardViewProps) {
           />
         ) : null}
 
-        {/* Persistent Composer Box (always visible for Reply or New Channel Post) */}
-        {composerMode === "board-reply" ? (
+        {/* Persistent Always-Open Composer Box (Reply or New Channel Post) */}
+        {showComposerBox && composerMode === "board-reply" ? (
           <box
             flexDirection="column"
-            backgroundColor={T.elevated}
+            backgroundColor={composerFocused ? T.elevated : T.pane}
             border
-            borderColor={T.working}
+            borderColor={composerFocused ? T.working : T.border}
             paddingLeft={1}
             paddingRight={1}
           >
             <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-              <text fg={T.working} wrapMode="none" height={1}>
+              <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
                 <b>
                   Reply → #{replyTargetChannel ?? activeThread?.root.channel ?? postTargetChannel}
                 </b>
@@ -1076,33 +1081,51 @@ export function BoardView(props: BoardViewProps) {
                 ) : composerDisplay.hiddenAbove > 0 ? (
                   <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
                 ) : replyTargetTitle && threadWidth >= 70 ? (
-                  <span fg={T.dim}> · {truncate(replyTargetTitle, Math.max(8, threadWidth - 52))}</span>
+                  <span fg={T.dim}> · {truncate(replyTargetTitle, Math.max(8, threadWidth - 54))}</span>
                 ) : null}
               </text>
               <text fg={T.muted} wrapMode="none" height={1}>
-                {threadWidth >= 60 ? "Enter send · ^E editor · Esc" : "Enter · ^E · Esc"}
+                {composerFocused
+                  ? threadWidth >= 66
+                    ? "Enter send · ^E editor · Esc hotkeys"
+                    : "Enter · ^E · Esc"
+                  : threadWidth >= 60
+                    ? "Hotkeys · r reply · p post"
+                    : "Hotkeys · r · p"}
               </text>
             </box>
-            {composerDisplay.lines.map((line, idx) => (
-              <text key={idx} fg={T.ink} wrapMode="none" height={1}>
-                <span fg={idx === 0 ? T.working : T.muted}>
-                  {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                </span>
-                {line}
+            {!composerFocused && !composerText ? (
+              <text fg={T.muted} wrapMode="none" height={1}>
+                ▸ Type a reply… (press r to focus)
               </text>
-            ))}
+            ) : (
+              composerDisplay.lines.map((line, idx) => (
+                <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
+                  <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
+                    {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
+                  </span>
+                  {line}
+                </text>
+              ))
+            )}
           </box>
-        ) : composerMode === "board-post" ? (
+        ) : showComposerBox && composerMode === "board-post" ? (
           <box
             flexDirection="column"
-            backgroundColor={T.elevated}
+            backgroundColor={composerFocused ? T.elevated : T.pane}
             border
-            borderColor={composerEditingChannel ? T.warn : T.working}
+            borderColor={
+              !composerFocused ? T.border : composerEditingChannel ? T.warn : T.working
+            }
             paddingLeft={1}
             paddingRight={1}
           >
             <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-              <text fg={composerEditingChannel ? T.warn : T.working} wrapMode="none" height={1}>
+              <text
+                fg={!composerFocused ? T.dim : composerEditingChannel ? T.warn : T.working}
+                wrapMode="none"
+                height={1}
+              >
                 <b>
                   {composerEditingChannel
                     ? `Channel → #${tailSlice(postTargetChannel, Math.max(12, threadWidth - 28))}_`
@@ -1115,15 +1138,19 @@ export function BoardView(props: BoardViewProps) {
                 ) : null}
               </text>
               <text fg={T.muted} wrapMode="none" height={1}>
-                {composerEditingChannel
-                  ? threadWidth >= 56
-                    ? "Enter/Tab done · Esc"
-                    : "Enter · Esc"
-                  : threadWidth >= 76
-                    ? "Tab # · ^K custom # · ^E editor · Enter send"
-                    : threadWidth >= 60
-                      ? "Tab # · ^K edit · ^E · Enter"
-                      : "Tab # · ^K · ^E"}
+                {!composerFocused
+                  ? threadWidth >= 60
+                    ? "Hotkeys · p post · r reply"
+                    : "Hotkeys · p · r"
+                  : composerEditingChannel
+                    ? threadWidth >= 56
+                      ? "Enter/Tab done · Esc"
+                      : "Enter · Esc"
+                    : threadWidth >= 82
+                      ? "Tab # · ^K custom # · ^E editor · Enter send · Esc hotkeys"
+                      : threadWidth >= 60
+                        ? "Tab # · ^K · ^E · Enter · Esc"
+                        : "Tab # · ^K · ^E"}
               </text>
             </box>
             {composerEditingChannel ? (
@@ -1134,10 +1161,14 @@ export function BoardView(props: BoardViewProps) {
                   composerTextWidth,
                 )}
               </text>
+            ) : !composerFocused && !composerText ? (
+              <text fg={T.muted} wrapMode="none" height={1}>
+                ▸ Start a new conversation… (press p to focus)
+              </text>
             ) : (
               composerDisplay.lines.map((line, idx) => (
-                <text key={idx} fg={T.ink} wrapMode="none" height={1}>
-                  <span fg={idx === 0 ? T.working : T.muted}>
+                <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
+                  <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
                     {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
                   </span>
                   {line}

@@ -7,14 +7,14 @@ export interface HelpModalProps {
 
 const SECTIONS: Array<{ title: string; rows: Array<[string, string]> }> = [
   {
-    title: "Global & Modals",
+    title: "Typing & Global Hotkeys",
     rows: [
-      ["a / b / s", "Switch between Agents, Board, and hq2 Assistant tabs"],
-      ["n / m", "New Team or Agent / Import existing session"],
-      ["S (B / T / P / H)", "Unified Settings (Assistant, Board, Templates, Plugins, Hosts)"],
-      ["Ctrl+]", "Jump to next agent waiting for permission"],
-      ["? (or h in Thread)", "Toggle this help summary"],
-      ["q / Ctrl+C", "Close hq2 client (hq2d & agents keep running)"],
+      ["Type + Enter", "Message box is always open & focused (empty Enter drills in)"],
+      ["Esc / Space", "Toggle Hotkey mode (Esc) / return to Typing (Space, r, p)"],
+      ["↑/↓ · ^E · ^J", "Navigate list or scroll · Open $EDITOR · Insert newline"],
+      ["a / b / s", "Switch Agents, Board, and hq2 Assistant (in Hotkey mode)"],
+      ["n / m / S", "New Team/Agent / Import session / Unified Settings (B/T/P/H)"],
+      ["Ctrl+] / ? / q", "Jump to next waiting / Help / Close client (hq2d keeps running)"],
     ],
   },
   {
