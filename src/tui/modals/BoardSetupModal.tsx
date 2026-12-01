@@ -3,7 +3,8 @@ import { basename } from "node:path";
 import { useEffect, useMemo, useState } from "react";
 import { sanitizeSlug } from "../../shared/callsigns.js";
 import type { BoardAuthStatus, ConfigureBoardParams } from "../../shared/protocol.js";
-import { useApp } from "../session.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste } from "../session.js";
 import { T } from "../tokens.js";
 
 export interface BoardSetupModalProps {
@@ -93,8 +94,26 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
     }
   };
 
+  const applyPaste = (raw: string) => {
+    if (props.active === false) return;
+    const clean = sanitizePastedText(raw, { singleLine: true });
+    if (!clean) return;
+    if (focused === 0) setScope((s) => `${s}${clean}`);
+    else if (focused === 1) setBoardName((s) => `${s}${clean}`);
+    else if (focused === 2) setBoardUrl((s) => `${s}${clean}`);
+  };
+
+  useTextPaste((raw) => {
+    applyPaste(raw);
+  });
+
   useKeyboard((key) => {
     if (props.active === false) return;
+    if (key.ctrl && key.name === "v") {
+      const clip = app.pasteText();
+      if (clip) applyPaste(clip);
+      return;
+    }
     if (key.name === "escape") {
       props.onClose();
       return;

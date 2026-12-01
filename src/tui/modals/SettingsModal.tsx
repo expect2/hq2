@@ -14,6 +14,8 @@ import type {
   UpdateHq2ConfigParams,
 } from "../../shared/protocol.js";
 import type { AllTemplatesResult } from "../../shared/templates.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste } from "../session.js";
 import { T, truncate } from "../tokens.js";
 import { BoardSetupModal } from "./BoardSetupModal.js";
 import { HostModal } from "./HostModal.js";
@@ -70,6 +72,7 @@ export interface SettingsModalProps {
 }
 
 export function SettingsModal(props: SettingsModalProps) {
+  const app = useApp();
   const initialIdx = Math.max(
     0,
     SECTIONS.findIndex((s) => s.id === (props.initialSection ?? "assistant")),
@@ -189,6 +192,32 @@ export function SettingsModal(props: SettingsModalProps) {
       });
   };
 
+  const applyAssistantPaste = (raw: string) => {
+    if (focusPaneRef.current !== "content") return;
+    const curSec = SECTIONS[sectionIdxRef.current]?.id ?? "assistant";
+    if (curSec !== "assistant") return;
+    const clean = sanitizePastedText(raw, { singleLine: true });
+    if (!clean) return;
+    const f = assistantFieldRef.current;
+    if (f === 1) {
+      const next = `${modelTextRef.current}${clean}`;
+      modelTextRef.current = next;
+      setModelText(next);
+    } else if (f === 4) {
+      const next = `${sourcePathTextRef.current}${clean}`;
+      sourcePathTextRef.current = next;
+      setSourcePathText(next);
+    } else if (f === 5) {
+      const next = `${bugRepoTextRef.current}${clean}`;
+      bugRepoTextRef.current = next;
+      setBugRepoText(next);
+    }
+  };
+
+  useTextPaste((raw) => {
+    applyAssistantPaste(raw);
+  });
+
   useKeyboard((key) => {
     const curPane = focusPaneRef.current;
     const curSec = SECTIONS[sectionIdxRef.current]?.id ?? "assistant";
@@ -223,6 +252,11 @@ export function SettingsModal(props: SettingsModalProps) {
     }
     if (key.ctrl && key.name === "s") {
       saveAssistantSettings();
+      return;
+    }
+    if (key.ctrl && key.name === "v") {
+      const clip = app.pasteText();
+      if (clip) applyAssistantPaste(clip);
       return;
     }
     if (key.name === "up") {

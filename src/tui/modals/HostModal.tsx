@@ -1,6 +1,8 @@
 import { useKeyboard } from "@opentui/react";
 import { useState } from "react";
 import type { HostConfig, HostRuntimeState } from "../../shared/protocol.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste } from "../session.js";
 import { T } from "../tokens.js";
 
 export interface HostModalProps {
@@ -13,6 +15,7 @@ export interface HostModalProps {
 }
 
 export function HostModal(props: HostModalProps) {
+  const app = useApp();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [adding, setAdding] = useState(false);
   const [alias, setAlias] = useState("");
@@ -20,6 +23,18 @@ export function HostModal(props: HostModalProps) {
   const [addField, setAddField] = useState<0 | 1>(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const applyPaste = (raw: string) => {
+    if (props.active === false || !adding) return;
+    const clean = sanitizePastedText(raw, { singleLine: true });
+    if (!clean) return;
+    if (addField === 0) setAlias((s) => `${s}${clean}`);
+    else setTarget((s) => `${s}${clean}`);
+  };
+
+  useTextPaste((raw) => {
+    applyPaste(raw);
+  });
 
   useKeyboard((key) => {
     if (props.active === false) return;
@@ -34,6 +49,11 @@ export function HostModal(props: HostModalProps) {
     }
 
     if (adding) {
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPaste(clip);
+        return;
+      }
       if (key.name === "tab" || key.name === "up" || key.name === "down") {
         setAddField((f) => (f === 0 ? 1 : 0));
         return;

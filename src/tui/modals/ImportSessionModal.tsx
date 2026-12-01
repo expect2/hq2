@@ -5,7 +5,8 @@ import type {
   ImportSessionParams,
   Team,
 } from "../../shared/protocol.js";
-import { useWindowSize } from "../session.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste, useWindowSize } from "../session.js";
 import { T, truncate } from "../tokens.js";
 
 export interface ImportSessionModalProps {
@@ -17,6 +18,7 @@ export interface ImportSessionModalProps {
 }
 
 export function ImportSessionModal(props: ImportSessionModalProps) {
+  const app = useApp();
   const { columns, rows } = useWindowSize();
   const [candidates, setCandidates] = useState<ExternalSessionCandidate[]>([]);
   const [loading, setLoading] = useState(true);
@@ -95,8 +97,26 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
   const selected = filtered[clampedIdx];
   const targetTeam = teamTargetIdx >= 0 ? props.teams[teamTargetIdx] : undefined;
 
+  const applyPaste = (raw: string) => {
+    if (!filterMode) return;
+    const clean = sanitizePastedText(raw, { singleLine: true });
+    if (!clean) return;
+    setFilterQuery((q) => `${q}${clean}`);
+    setSelectedIdx(0);
+    setScrollOffset(0);
+  };
+
+  useTextPaste((raw) => {
+    applyPaste(raw);
+  });
+
   useKeyboard((key) => {
     if (filterMode) {
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPaste(clip);
+        return;
+      }
       if (key.name === "escape") {
         setFilterMode(false);
         setFilterQuery("");

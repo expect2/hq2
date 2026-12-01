@@ -1,7 +1,12 @@
-import { createCliRenderer, type CliRenderer } from "@opentui/core";
-import { createRoot, useTerminalDimensions } from "@opentui/react";
+import { createCliRenderer, type CliRenderer, type PasteEvent } from "@opentui/core";
+import { createRoot, usePaste, useTerminalDimensions } from "@opentui/react";
 import { Component, createContext, useContext, useMemo, type ReactNode } from "react";
 import { appendLog, getTuiLogPath } from "../shared/logger.js";
+import {
+  decodePasteEventText,
+  readSystemClipboard,
+  writeSystemClipboard,
+} from "./clipboard.js";
 import { T } from "./tokens.js";
 
 export type Mounted = {
@@ -13,6 +18,8 @@ export type AppSession = {
   exit(): void;
   suspendTerminal(run: () => void | Promise<void>): Promise<void>;
   interrupted(): boolean;
+  copyText(text: string): boolean;
+  pasteText(): string | null;
 };
 
 const ENDING: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
@@ -41,7 +48,15 @@ const caughtByFault = (info: unknown): boolean =>
 
 export async function mount(
   node: ReactNode,
-  o: { exitOnCtrlC?: boolean; renderer?: () => Promise<CliRenderer>; crash?: Crash } = {},
+  o: {
+    exitOnCtrlC?: boolean;
+    renderer?: () => Promise<CliRenderer>;
+    crash?: Crash;
+    clipboard?: {
+      write?: (text: string) => boolean;
+      read?: () => string | null;
+    };
+  } = {},
 ): Promise<Mounted> {
   if (o.renderer === undefined && process.stdout.isTTY !== true) {
     throw new Error("hq2 TUI requires a terminal on stdout");
@@ -177,6 +192,14 @@ export async function mount(
   const app: AppSession = {
     exit,
     interrupted: () => interrupted,
+    copyText(text: string) {
+      if (o.clipboard?.write) return o.clipboard.write(text);
+      return writeSystemClipboard(text, (val) => renderer.copyToClipboardOSC52(val));
+    },
+    pasteText() {
+      if (o.clipboard?.read) return o.clipboard.read();
+      return readSystemClipboard();
+    },
     async suspendTerminal(run) {
       await renderer.suspend();
       try {
@@ -211,4 +234,19 @@ export function useApp(): AppSession {
 export function useWindowSize(): { columns: number; rows: number } {
   const { width, height } = useTerminalDimensions();
   return useMemo(() => ({ columns: width, rows: height }), [width, height]);
+}
+
+/**
+ * Subscribes to terminal bracketed paste (`Cmd+V` / `Ctrl+Shift+V`) via OpenTUI's `usePaste`
+ * and delivers clean decoded UTF-8 text (preserving newlines unless `singleLine: true`).
+ */
+export function useTextPaste(
+  handler: (text: string, event: PasteEvent) => void,
+  options?: { singleLine?: boolean; stripChannelChars?: boolean },
+): void {
+  usePaste((event) => {
+    const text = decodePasteEventText(event, options);
+    if (!text) return;
+    handler(text, event);
+  });
 }

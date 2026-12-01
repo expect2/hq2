@@ -5,6 +5,8 @@ import type {
   SystemPromptTemplate,
   TeamTemplate,
 } from "../../shared/templates.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste } from "../session.js";
 import { T, truncate } from "../tokens.js";
 
 export interface TemplatesModalProps {
@@ -37,6 +39,7 @@ function formatSourceBadge(source: TeamTemplate["source"], pluginId?: string): {
 }
 
 export function TemplatesModal(props: TemplatesModalProps) {
+  const app = useApp();
   const selectableRows = useMemo<Array<Exclude<TemplateRow, { kind: "header" }>>>(() => {
     const out: Array<Exclude<TemplateRow, { kind: "header" }>> = [];
     for (const item of props.data.team) {
@@ -134,10 +137,25 @@ export function TemplatesModal(props: TemplatesModalProps) {
       });
   };
 
+  const applyPaste = (raw: string) => {
+    if (props.active === false || busy || !creating) return;
+    const clean = sanitizePastedText(raw, { singleLine: true });
+    if (clean) setNewName((s) => `${s}${clean}`);
+  };
+
+  useTextPaste((raw) => {
+    applyPaste(raw);
+  });
+
   useKeyboard((key) => {
     if (props.active === false || busy) return;
 
     if (creating) {
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPaste(clip);
+        return;
+      }
       if (key.name === "escape") {
         setCreating(false);
         setNewName("");

@@ -7,6 +7,8 @@ import type {
   Team,
   TeamAddMemberParams,
 } from "../../shared/protocol.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste } from "../session.js";
 import { T } from "../tokens.js";
 
 export interface AddTeammateModalProps {
@@ -21,6 +23,7 @@ export interface AddTeammateModalProps {
 const PERM_CYCLE: PermissionMode[] = ["auto", "accept-edits", "plan", "bypass", "inherit"];
 
 export function AddTeammateModal(props: AddTeammateModalProps) {
+  const app = useApp();
   const harnesses = props.availableHarnesses.length > 0 ? props.availableHarnesses : ["claude", "agy", "grok", "codex"];
   const hostAliases = props.hosts.map((h) => h.alias);
   const roleChoices: Array<string | null> =
@@ -68,9 +71,24 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
   const hostFieldIdx = hasRoles ? 3 : 2;
   const permFieldIdx = hasRoles ? 4 : 3;
 
+  const applyPaste = (raw: string) => {
+    if (focusedRef.current !== 0) return;
+    const clean = sanitizePastedText(raw, { singleLine: true });
+    if (clean) updateName(`${nameRef.current}${clean}`);
+  };
+
+  useTextPaste((raw) => {
+    applyPaste(raw);
+  });
+
   useKeyboard((key) => {
     if (key.name === "escape") {
       props.onClose();
+      return;
+    }
+    if (key.ctrl && key.name === "v") {
+      const clip = app.pasteText();
+      if (clip) applyPaste(clip);
       return;
     }
     if (key.name === "up") {

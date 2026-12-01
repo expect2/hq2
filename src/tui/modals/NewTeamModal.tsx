@@ -11,6 +11,8 @@ import type {
   Team,
 } from "../../shared/protocol.js";
 import type { TeamTemplate } from "../../shared/templates.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste } from "../session.js";
 import { T } from "../tokens.js";
 
 export interface NewTeamModalProps {
@@ -41,6 +43,7 @@ function expandUserPath(raw: string): string {
 }
 
 export function NewTeamModal(props: NewTeamModalProps) {
+  const app = useApp();
   const harnesses = props.availableHarnesses.length > 0 ? props.availableHarnesses : ["claude", "agy", "grok", "codex"];
   const teamsWithContext = (props.teams ?? []).filter((t) => Boolean(t.context?.trim()));
   const startChoices: TeamStartChoice[] = [
@@ -139,9 +142,47 @@ export function NewTeamModal(props: NewTeamModalProps) {
     }
   };
 
+  const applyPaste = (raw: string) => {
+    if (mode === "team") {
+      if (focusedField === 0) {
+        const clean = sanitizePastedText(raw, { singleLine: true });
+        if (clean) setTeamName((s) => `${s}${clean}`);
+      } else if (focusedField === 2) {
+        const clean = sanitizePastedText(raw, { singleLine: true });
+        if (clean) setDirText((s) => `${s}${clean}`);
+      } else if (hasTemplate && focusedField === 3) {
+        const clean = sanitizePastedText(raw);
+        if (clean) setTaskText((s) => `${s}${clean}`);
+      } else if (focusedField === contextFieldIdx) {
+        const clean = sanitizePastedText(raw);
+        if (clean) {
+          setContextText((s) => `${s}${clean}`);
+          setContextEditedManually(true);
+        }
+      }
+    } else {
+      if (focusedField === 3) {
+        const clean = sanitizePastedText(raw, { singleLine: true });
+        if (clean) setDirText((s) => `${s}${clean}`);
+      } else if (focusedField === 4) {
+        const clean = sanitizePastedText(raw);
+        if (clean) setTaskText((s) => `${s}${clean}`);
+      }
+    }
+  };
+
+  useTextPaste((raw) => {
+    applyPaste(raw);
+  });
+
   useKeyboard((key) => {
     if (key.name === "escape") {
       props.onClose();
+      return;
+    }
+    if (key.ctrl && key.name === "v") {
+      const clip = app.pasteText();
+      if (clip) applyPaste(clip);
       return;
     }
     if (key.name === "tab") {

@@ -50,6 +50,11 @@ import {
   type ThreadPromptMode,
 } from "./BoardView.js";
 import {
+  formatBoardThreadForCopy,
+  formatTranscriptForCopy,
+  sanitizePastedText,
+} from "./clipboard.js";
+import {
   buildConversationRenderLines,
   ConversationViewport,
 } from "./ConversationView.js";
@@ -68,7 +73,7 @@ import { SettingsModal, type SettingsSection } from "./modals/SettingsModal.js";
 import { TeamModeModal } from "./modals/TeamModeModal.js";
 import { loadPluginViewComponent, PluginFaultBoundary } from "./plugin-runtime.js";
 import { computeSessionViewLayout, SessionView } from "./SessionView.js";
-import { useApp, useWindowSize } from "./session.js";
+import { useApp, useTextPaste, useWindowSize } from "./session.js";
 import {
   compareSessionsForSidebar,
   formatCompactModel,
@@ -357,7 +362,9 @@ export function Hq2App(props: Hq2AppProps) {
   const [assistantFollowMode, setAssistantFollowMode] = useState(true);
   const [assistantSetupIdx, setAssistantSetupIdx] = useState(0);
   const assistantSetupIdxRef = useRef(0);
-  const [composerText, setComposerText] = useState("");
+  const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>({});
+  const composerDraftsRef = useRef<Record<string, string>>({});
+  const activeDraftKeyRef = useRef<string | null>(null);
   const composerTextRef = useRef("");
   const [composerChannel, setComposerChannel] = useState("general");
   const composerChannelRef = useRef("general");
@@ -407,9 +414,33 @@ export function Hq2App(props: Hq2AppProps) {
     boardComposerKindRef.current = next;
     setBoardComposerKind(next);
   };
-  const updateComposerText = (next: string) => {
-    composerTextRef.current = next;
-    setComposerText(next);
+  const updateComposerText = (next: string, keyOverride?: string | null) => {
+    const key = keyOverride !== undefined ? keyOverride : activeDraftKeyRef.current;
+    if (!key) {
+      composerTextRef.current = "";
+      return;
+    }
+    const prevMap = composerDraftsRef.current;
+    let nextMap: Record<string, string>;
+    if (next === "") {
+      if (!(key in prevMap)) {
+        if (key === activeDraftKeyRef.current) composerTextRef.current = "";
+        return;
+      }
+      nextMap = { ...prevMap };
+      delete nextMap[key];
+    } else {
+      nextMap = { ...prevMap, [key]: next };
+    }
+    composerDraftsRef.current = nextMap;
+    if (key === activeDraftKeyRef.current) {
+      composerTextRef.current = next;
+    }
+    setComposerDrafts(nextMap);
+  };
+  const syncActiveDraftKey = (nextKey: string | null) => {
+    activeDraftKeyRef.current = nextKey;
+    composerTextRef.current = nextKey ? (composerDraftsRef.current[nextKey] ?? "") : "";
   };
   const updateComposerChannel = (next: string) => {
     composerChannelRef.current = next;
@@ -528,6 +559,13 @@ export function Hq2App(props: Hq2AppProps) {
           ...prev,
           sessions: prev.sessions.filter((s) => s.id !== evt.sessionId),
         }));
+        const removedKey = `agent:${evt.sessionId}`;
+        if (removedKey in composerDraftsRef.current) {
+          const nextDrafts = { ...composerDraftsRef.current };
+          delete nextDrafts[removedKey];
+          composerDraftsRef.current = nextDrafts;
+          setComposerDrafts(nextDrafts);
+        }
       } else if (evt.type === "team.updated") {
         setSnapshot((prev) => {
           const exists = prev.teams.some((t) => t.id === evt.team.id);
@@ -541,6 +579,13 @@ export function Hq2App(props: Hq2AppProps) {
           ...prev,
           teams: prev.teams.filter((t) => t.id !== evt.teamId),
         }));
+        const removedKey = `team:${evt.teamId}`;
+        if (removedKey in composerDraftsRef.current) {
+          const nextDrafts = { ...composerDraftsRef.current };
+          delete nextDrafts[removedKey];
+          composerDraftsRef.current = nextDrafts;
+          setComposerDrafts(nextDrafts);
+        }
       } else if (evt.type === "notice") {
         setNotice({ level: evt.level, text: evt.text });
       } else if (evt.type === "board.activity") {
@@ -686,7 +731,17 @@ export function Hq2App(props: Hq2AppProps) {
   const selectedRow = leftRows[clampedRowIdx];
   const selectRowIndex = (nextIdx: number) => {
     const clamped = Math.max(0, Math.min(Math.max(0, leftRows.length - 1), nextIdx));
-    selectedRowIdRef.current = leftRows[clamped]?.id ?? null;
+    const nextRow = leftRows[clamped];
+    selectedRowIdRef.current = nextRow?.id ?? null;
+    if (!focusedSessionIdRef.current) {
+      const nextKey =
+        nextRow?.kind === "agent"
+          ? `agent:${nextRow.session.id}`
+          : nextRow?.kind === "team" && props.backend.postBoardMessage
+            ? `team:${nextRow.team.id}`
+            : null;
+      syncActiveDraftKey(nextKey);
+    }
     setSelectedRowIdx(clamped);
   };
   const leftVisibleRows = Math.max(6, rows - headerRows - 5);
@@ -1096,6 +1151,34 @@ export function Hq2App(props: Hq2AppProps) {
                 : "none"
           : "none";
 
+  // Per-conversation persistent draft key — switching agents/teams/threads/tabs
+  // automatically saves & restores each conversation's own independent draft text!
+  const activeDraftKey: string | null =
+    effectiveComposerMode === "agent"
+      ? visibleAgentSession
+        ? `agent:${visibleAgentSession.id}`
+        : null
+      : effectiveComposerMode === "team-post" && selectedRow?.kind === "team"
+        ? `team:${selectedRow.team.id}`
+        : effectiveComposerMode === "assistant"
+          ? "assistant"
+          : effectiveComposerMode === "board-reply" && selectedThreadSummary
+            ? `board-reply:${selectedThreadSummary.id}`
+            : effectiveComposerMode === "board-post"
+              ? "board-post"
+              : null;
+  activeDraftKeyRef.current = activeDraftKey;
+  const composerText = activeDraftKey ? (composerDrafts[activeDraftKey] ?? "") : "";
+  composerTextRef.current = composerText;
+
+  // Reset transient @mention / channel-edit UI state whenever switching conversation contexts
+  useEffect(() => {
+    updateComposerEditingChannel(false);
+    updateMentionSelectedIdx(0);
+    mentionNavigatedRef.current = false;
+    updateMentionDismissedStart(null);
+  }, [activeDraftKey]);
+
   // Inline `@...` autocomplete candidates for Board & Team composers (teams + agents)
   const isMentionComposer =
     composerFocused &&
@@ -1271,13 +1354,114 @@ export function Hq2App(props: Hq2AppProps) {
     [snapshot.sessions],
   );
 
+  const copyActiveContent = (mode: "latest" | "full") => {
+    let text: string | null = null;
+    let label = "";
+
+    if (activeTab === "assistant") {
+      text = formatTranscriptForCopy(effectiveAssistantTranscript.items, mode);
+      label = mode === "full" ? "full Assistant conversation" : "latest Assistant response";
+    } else if (activeTab === "board") {
+      if (mergedActiveThread) {
+        text = formatBoardThreadForCopy(mergedActiveThread);
+        label = `thread #${mergedActiveThread.root.channel}`;
+      } else if (selectedThreadSummary) {
+        text = selectedThreadSummary.title;
+        label = `thread summary`;
+      }
+    } else if (activeTab === "agents") {
+      if (focusedSession || selectedRow?.kind === "agent") {
+        const name = focusedSession?.name ?? (selectedRow?.kind === "agent" ? selectedRow.session.name : "agent");
+        text = formatTranscriptForCopy(effectiveTranscript.items, mode);
+        label = mode === "full" ? `full ${name} conversation` : `latest ${name} response`;
+      } else if (selectedRow?.kind === "team") {
+        if (selectedRow.team.context?.trim()) {
+          text = selectedRow.team.context.trim();
+          label = `team ${selectedRow.team.name} context`;
+        } else if (mergedTeamPeekThreads[0]) {
+          text = mergedTeamPeekThreads[0].title;
+          label = `latest #${selectedRow.team.boardChannel} thread`;
+        }
+      }
+    }
+
+    if (!text) {
+      setNotice({ level: "warn", text: "Nothing to copy in current view." });
+      return;
+    }
+
+    const ok = app.copyText(text);
+    setNotice(
+      ok
+        ? { level: "info", text: `Copied ${label} (${text.length} chars) to clipboard.` }
+        : { level: "error", text: "Clipboard copy failed (pbcopy/wl-copy/xclip unavailable)." },
+    );
+  };
+
+  const applyPastedChunk = (raw: string) => {
+    if (modal !== null) return;
+
+    if (filterMode) {
+      const clean = sanitizePastedText(raw, { singleLine: true });
+      if (clean) setFilterQuery((q) => `${q}${clean}`);
+      return;
+    }
+
+    if (activeTab === "board" && boardFocus === "thread" && threadPromptModeRef.current !== "none") {
+      const clean = sanitizePastedText(raw, { singleLine: true });
+      if (clean) updateThreadPromptText(`${threadPromptTextRef.current}${clean}`);
+      return;
+    }
+
+    if (
+      effectiveComposerMode === "none" ||
+      confirmDeleteRef.current ||
+      moveModeRef.current ||
+      handoffConfirmRef.current
+    ) {
+      return;
+    }
+
+    // Auto-focus composer if user pastes while in Hotkey mode so paste is never dropped
+    if (!composerFocusedRef.current) {
+      updateComposerFocused(true);
+    }
+
+    if (composerEditingChannelRef.current) {
+      const clean = sanitizePastedText(raw, { stripChannelChars: true });
+      if (clean) updateComposerChannel(`${composerChannelRef.current}${clean}`);
+      return;
+    }
+
+    const clean = sanitizePastedText(raw);
+    if (!clean) return;
+    const next = `${composerTextRef.current}${clean}`;
+    updateComposerText(next);
+    updateMentionSelectedIdx(0);
+    mentionNavigatedRef.current = false;
+    if (mentionDismissedStartRef.current !== null) {
+      const nextQ = extractActiveMentionQuery(next);
+      if (!nextQ || nextQ.startIdx !== mentionDismissedStartRef.current) {
+        updateMentionDismissedStart(null);
+      }
+    }
+  };
+
+  // Native terminal bracketed paste (Cmd+V / Ctrl+Shift+V) via OpenTUI's usePaste!
+  useTextPaste((text) => {
+    applyPastedChunk(text);
+  });
+
   // Main keyboard handler (inactive while any modal is open)
   useKeyboard((key) => {
     if (modal !== null) return;
 
     // Filter input mode (`/`)
     if (filterMode) {
-      if (key.name === "escape" || key.name === "return") {
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPastedChunk(clip);
+      } else if (key.name === "escape" || key.name === "return") {
         setFilterMode(false);
         if (key.name === "escape") setFilterQuery("");
       } else if (key.name === "backspace") {
@@ -1285,6 +1469,12 @@ export function Hq2App(props: Hq2AppProps) {
       } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
         setFilterQuery((q) => `${q}${key.sequence}`);
       }
+      return;
+    }
+
+    // Universal copy shortcut (Ctrl+Y) — works in BOTH typing and hotkey modes!
+    if (key.ctrl && key.name === "y") {
+      copyActiveContent("latest");
       return;
     }
 
@@ -1590,9 +1780,15 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (activeTab === "board" && boardFocus === "messages") {
-          setSelectedThreadIdx((i) =>
-            Math.max(0, Math.min(Math.max(0, visibleBoardThreads.length - 1), i + dir)),
+          const nextIdx = Math.max(
+            0,
+            Math.min(Math.max(0, visibleBoardThreads.length - 1), clampedThreadIdx + dir),
           );
+          if (boardComposerKindRef.current === "board-reply") {
+            const nextThread = visibleBoardThreads[nextIdx];
+            syncActiveDraftKey(nextThread ? `board-reply:${nextThread.id}` : null);
+          }
+          setSelectedThreadIdx(nextIdx);
           setThreadScrollOffset(0);
           return;
         }
@@ -1665,6 +1861,7 @@ export function Hq2App(props: Hq2AppProps) {
           setNotice({ level: "warn", text: "External editor is unavailable in this backend." });
         } else {
           const initial = composerTextRef.current;
+          const draftKeyAtOpen = activeDraftKeyRef.current;
           const hint =
             activeMode === "board-reply"
               ? "board-reply"
@@ -1678,7 +1875,10 @@ export function Hq2App(props: Hq2AppProps) {
                 edited = await props.backend.editTextInEditor!(initial, hint);
               });
               if (edited !== null) {
-                applyComposerText(edited);
+                updateComposerText(edited, draftKeyAtOpen);
+                updateMentionSelectedIdx(0);
+                mentionNavigatedRef.current = false;
+                updateMentionDismissedStart(null);
               }
             } catch (err) {
               setNotice({
@@ -1704,6 +1904,12 @@ export function Hq2App(props: Hq2AppProps) {
 
       if (key.ctrl && key.name === "d" && !editingChannel && composerTextRef.current.length === 0) {
         scrollActiveConversation(Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        return;
+      }
+
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPastedChunk(clip);
         return;
       }
 
@@ -2019,6 +2225,11 @@ export function Hq2App(props: Hq2AppProps) {
         }
         return;
       }
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPastedChunk(clip);
+        return;
+      }
       if (key.name === "backspace") {
         if (threadPromptTextRef.current.length === 0) {
           updateThreadPromptMode("none");
@@ -2322,6 +2533,11 @@ export function Hq2App(props: Hq2AppProps) {
         updateComposerFocused(true);
         return;
       }
+      if (key.sequence === "c" && !key.ctrl && !key.meta) {
+        updateThreadCountPrefix("");
+        copyActiveContent("full");
+        return;
+      }
       if (key.sequence === "R" && !key.ctrl && !key.meta) {
         updateThreadCountPrefix("");
         setThreadStatusMessage("Reloading thread...");
@@ -2561,6 +2777,14 @@ export function Hq2App(props: Hq2AppProps) {
       }
       if (key.sequence === "v") {
         setVerboseTranscript((v) => !v);
+        return;
+      }
+      if (key.sequence === "Y") {
+        copyActiveContent("full");
+        return;
+      }
+      if (key.sequence === "y" && focusedSession.status !== "waiting_for_input") {
+        copyActiveContent("latest");
         return;
       }
       if (key.name === "space" || key.name === "return") {
@@ -2858,6 +3082,14 @@ export function Hq2App(props: Hq2AppProps) {
     }
     if (key.sequence === "?") {
       setModal({ kind: "help" });
+      return;
+    }
+    if (key.sequence === "Y") {
+      copyActiveContent("full");
+      return;
+    }
+    if (key.sequence === "y") {
+      copyActiveContent("latest");
       return;
     }
     if (key.sequence === "L" && activeTab === "board" && props.backend.runVercelLogin) {

@@ -1,6 +1,8 @@
 import { useKeyboard } from "@opentui/react";
 import { useState } from "react";
 import type { InstalledPluginStatus } from "../../shared/protocol.js";
+import { sanitizePastedText } from "../clipboard.js";
+import { useApp, useTextPaste } from "../session.js";
 import { T } from "../tokens.js";
 
 export interface PluginModalProps {
@@ -14,11 +16,22 @@ export interface PluginModalProps {
 }
 
 export function PluginModal(props: PluginModalProps) {
+  const app = useApp();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [spec, setSpec] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const applyPaste = (raw: string) => {
+    if (props.active === false || !installing) return;
+    const clean = sanitizePastedText(raw, { singleLine: true });
+    if (clean) setSpec((s) => `${s}${clean}`);
+  };
+
+  useTextPaste((raw) => {
+    applyPaste(raw);
+  });
 
   useKeyboard((key) => {
     if (props.active === false) return;
@@ -33,6 +46,11 @@ export function PluginModal(props: PluginModalProps) {
     }
 
     if (installing) {
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPaste(clip);
+        return;
+      }
       if (key.name === "return" && !busy) {
         if (!spec.trim()) return;
         setBusy(true);

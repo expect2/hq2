@@ -12,6 +12,7 @@ const SECTIONS: Array<{ title: string; rows: Array<[string, string]> }> = [
       ["Type + Enter", "Message box is always open & focused (empty Enter drills in)"],
       ["Esc / Space", "Toggle Hotkey mode (Esc) / return to Typing (Space, r, p)"],
       ["↑/↓ · ^E · ^J", "Navigate list or scroll · Open $EDITOR · Insert newline"],
+      ["Cmd+V / ^V · ^Y", "Paste anywhere (multi-line) · Copy latest reply (Y = full)"],
       ["a / b / s", "Switch Agents, Board, and hq2 Assistant (in Hotkey mode)"],
       ["n / m / S", "New Team/Agent / Import session / Unified Settings (B/T/P/H)"],
       ["Ctrl+] / ? / q", "Jump to next waiting / Help / Close client (hq2d keeps running)"],

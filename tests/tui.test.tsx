@@ -2155,4 +2155,336 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui2.unmount();
     await tui3.unmount();
   });
+
+  it("supports universal copy/paste across composers, Board threads, Assistant, and modals", async () => {
+    const fx = createFixtureState();
+    const agent: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-cp-1",
+      name: "miles",
+      title: "Miles",
+      teamId: undefined,
+      status: "completed",
+    };
+    const snap: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [],
+      sessions: [agent],
+      boardConfigured: true,
+      boardAuth: {
+        state: "ready",
+        vercelCliAvailable: true,
+        availableTeams: [],
+        boardName: "hq2",
+        checkedAt: "2026-12-01T12:00:00.000Z",
+      },
+    };
+
+    const transcript: import("../src/shared/protocol.js").SessionTranscriptSnapshot = {
+      sessionId: agent.id,
+      items: [
+        { id: "u-1", kind: "user", text: "Summarize the diff" },
+        { id: "a-1", kind: "assistant", text: "Clean summary without borders.\nSecond line." },
+      ],
+      queuedMessages: [],
+    };
+
+    const sendInput = vi.fn(async () => {});
+    const createTeam = vi.fn(async () => ({ team: fx.team, sessions: [] }));
+    let clipboardBuf = "pasted-from-ctrl-v";
+    const clipboard = {
+      write: vi.fn((text: string) => {
+        clipboardBuf = text;
+        return true;
+      }),
+      read: vi.fn(() => clipboardBuf),
+    };
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snap,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      getTranscript: async () => transcript,
+      sendInput,
+      createSession: async () => agent,
+      createTeam,
+      addTeamMember: async () => agent,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => agent,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} captureIntervalMs={60_000} />,
+      { columns: 110, rows: 34, clipboard },
+    );
+    await tui.settle();
+
+    // 1. Ctrl+Y copies latest assistant response cleanly even while typing mode is active
+    tui.stdin.write("\x19"); // Ctrl+Y
+    await tui.settle();
+    expect(clipboard.write).toHaveBeenCalledWith("Clean summary without borders.\nSecond line.");
+
+    // 2. Native bracketed paste (Cmd+V) inserts multi-line text directly into the composer
+    tui.paste("first pasted line\nsecond pasted line");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("first pasted line");
+    expect(tui.lastFrame()).toContain("second pasted line");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith(
+      agent.id,
+      "first pasted line\nsecond pasted line",
+      { literal: true, enter: true },
+    );
+    sendInput.mockClear();
+
+    // 3. Ctrl+V fallback reads system clipboard and inserts into composer
+    clipboardBuf = "fallback-clip-text";
+    tui.stdin.write("\x16"); // Ctrl+V
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("fallback-clip-text");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith(agent.id, "fallback-clip-text", {
+      literal: true,
+      enter: true,
+    });
+
+    // 4. Esc -> Hotkey mode -> Y copies full formatted conversation
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("Y");
+    await tui.settle();
+    expect(clipboardBuf).toContain("> Summarize the diff");
+    expect(clipboardBuf).toContain("Clean summary without borders.\nSecond line.");
+
+    // 5. Bracketed paste while in Hotkey mode auto-focuses composer and inserts text
+    tui.paste("auto-focused-paste");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("auto-focused-paste");
+
+    // 6. Open NewTeamModal (Esc -> n) and paste into Team Name field (single-line sanitized)
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("n");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("New Team");
+    tui.paste("alpha\nteam");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("alpha team");
+
+    await tui.unmount();
+  });
+
+  it("persists composer draft text strictly per conversation context across agents, tabs, and Board threads", async () => {
+    const fx = createFixtureState();
+    const agentX: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-draft-x",
+      name: "miles",
+      title: "Miles",
+      teamId: undefined,
+      status: "completed",
+      lastActivityAt: "2026-12-01T12:00:00.000Z",
+    };
+    const agentY: AgentSession = {
+      ...fx.agentWaiting,
+      id: "sess-draft-y",
+      name: "coltrane",
+      title: "Coltrane",
+      teamId: undefined,
+      status: "completed",
+      lastActivityAt: "2026-12-01T11:00:00.000Z",
+    };
+    const thread1: BoardThreadSummary = {
+      id: "th-draft-1",
+      channel: "general",
+      authorLabel: "miles",
+      isHuman: false,
+      labels: {},
+      title: "First board topic",
+      preview: "Topic one preview",
+      replyCount: 0,
+      createdAt: "2026-12-01T12:00:00.000Z",
+      updatedAt: "2026-12-01T12:00:00.000Z",
+    };
+    const thread2: BoardThreadSummary = {
+      id: "th-draft-2",
+      channel: "general",
+      authorLabel: "coltrane",
+      isHuman: false,
+      labels: {},
+      title: "Second board topic",
+      preview: "Topic two preview",
+      replyCount: 0,
+      createdAt: "2026-12-01T11:00:00.000Z",
+      updatedAt: "2026-12-01T11:00:00.000Z",
+    };
+    const snap: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [],
+      sessions: [agentX, agentY],
+      boardConfigured: true,
+      boardAuth: {
+        state: "ready",
+        vercelCliAvailable: true,
+        availableTeams: [],
+        boardName: "hq2",
+        checkedAt: "2026-12-01T12:00:00.000Z",
+      },
+      assistant: {
+        config: { harness: "claude", enabled: true },
+        bugReportRepo: "expect2/hq2",
+      },
+    };
+
+    const sendInput = vi.fn(async () => {});
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snap,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      getTranscript: async (sessionId) => ({ sessionId, items: [], queuedMessages: [] }),
+      getAssistantTranscript: async () => ({ sessionId: "asst-1", items: [], queuedMessages: [] }),
+      sendAssistantMessage: async () => agentX,
+      sendInput,
+      createSession: async () => agentX,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => agentX,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => agentX,
+      listTemplates: async () => [],
+      listBoardChannels: async () => ["general"],
+      listBoardThreads: async () => [thread1, thread2],
+      readBoardThread: async (id) => ({
+        root: {
+          id,
+          threadId: id,
+          channel: "general",
+          author: "miles",
+          text: id === thread1.id ? "First board topic" : "Second board topic",
+          createdAt: "2026-12-01T12:00:00.000Z",
+        },
+        replies: [],
+      }),
+      replyBoardThread: async () => {},
+      postBoardMessage: async () => undefined,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} captureIntervalMs={60_000} />,
+      { columns: 110, rows: 34 },
+    );
+    await tui.settle();
+
+    // 1. Type draft in Agent X (miles)
+    tui.stdin.write("draft for miles");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("draft for miles");
+
+    // 2. Switch to Agent Y (coltrane) -> draft for miles must NOT bleed over!
+    tui.stdin.write("\x1b[B"); // Down arrow
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("draft for miles");
+
+    // 3. Type draft in Agent Y (coltrane)
+    tui.stdin.write("draft for coltrane");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("draft for coltrane");
+
+    // 4. Switch back to Agent X -> miles's draft is restored!
+    tui.stdin.write("\x1b[A"); // Up arrow
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("draft for miles");
+    expect(tui.lastFrame()).not.toContain("draft for coltrane");
+
+    // 5. Send on Agent X -> clears ONLY Agent X's draft
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith(agentX.id, "draft for miles", {
+      literal: true,
+      enter: true,
+    });
+    expect(tui.lastFrame()).not.toContain("draft for miles");
+
+    // 6. Switch back to Agent Y -> coltrane's draft is STILL preserved!
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("draft for coltrane");
+
+    // 7. Switch to Assistant tab (Esc -> s) -> composer is empty, type assistant draft
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("s");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("draft for coltrane");
+    tui.stdin.write("assistant question draft");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("assistant question draft");
+
+    // 8. Switch to Board tab (Esc -> b) -> verify per-thread reply draft isolation!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("b");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("assistant question draft");
+    tui.stdin.write("reply for thread one");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("reply for thread one");
+
+    // Arrow down to thread 2 -> composer is empty!
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("reply for thread one");
+    tui.stdin.write("reply for thread two");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("reply for thread two");
+
+    // Arrow back up to thread 1 -> thread 1 draft reappears!
+    tui.stdin.write("\x1b[A");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("reply for thread one");
+
+    // 9. Return to Assistant (Esc -> s) and Agents (Esc -> a) -> both drafts still intact!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("s");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("assistant question draft");
+
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("a");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("draft for coltrane");
+
+    await tui.unmount();
+  });
 });

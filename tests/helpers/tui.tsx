@@ -56,6 +56,7 @@ export interface RenderedTui {
   lastFrame(): string;
   frames: string[];
   stdin: { write(bytes: string): void };
+  paste(text: string): void;
   spans(): { text: string; fg?: Token; bg?: Token; bold: boolean }[][];
   settle(): Promise<void>;
   suspended(): boolean;
@@ -64,7 +65,11 @@ export interface RenderedTui {
 
 export async function renderTui(
   node: ReactNode,
-  size: { columns?: number; rows?: number } = { columns: 110, rows: 32 },
+  size: {
+    columns?: number;
+    rows?: number;
+    clipboard?: { write?: (text: string) => boolean; read?: () => string | null };
+  } = { columns: 110, rows: 32 },
 ): Promise<RenderedTui> {
   const setup = await createTestRenderer({
     width: size.columns ?? 110,
@@ -89,7 +94,10 @@ export async function renderTui(
     if (!setup.renderer.isDestroyed) await setup.flush();
   };
 
-  const mounted = await mount(node, { renderer: async () => setup.renderer });
+  const mounted = await mount(node, {
+    renderer: async () => setup.renderer,
+    clipboard: size.clipboard,
+  });
   live.add(mounted);
   await settle();
 
@@ -105,6 +113,11 @@ export async function renderTui(
         setup.renderer.stdin.emit("data", Buffer.from(bytes));
         flushPending(setup.renderer);
       },
+    },
+    paste(text: string) {
+      if (setup.renderer.isDestroyed) return;
+      setup.renderer.stdin.emit("data", Buffer.from(`\x1b[200~${text}\x1b[201~`));
+      flushPending(setup.renderer);
     },
     spans: () =>
       setup.captureSpans().lines.map((line) =>
