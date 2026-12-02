@@ -69,6 +69,8 @@ interface ProtocolRuntimeEntry {
   session: AgentSession;
   driver: ProtocolDriver | null;
   busy: boolean;
+  /** True while the next turn is being assembled (board notes are being collected). */
+  draining: boolean;
   queue: QueuedPrompt[];
   closingForAttach: boolean;
   closingForStop: boolean;
@@ -248,6 +250,7 @@ export class ProtocolSessionManager {
         session,
         driver: null,
         busy: false,
+        draining: false,
         queue: [],
         closingForAttach: false,
         closingForStop: false,
@@ -386,6 +389,14 @@ export class ProtocolSessionManager {
     return Boolean(this.entries.get(sessionId)?.busy);
   }
 
+  /**
+   * True while the next turn is being assembled. No turn is running yet, but anything
+   * sent now must queue so it cannot start a competing turn.
+   */
+  isDraining(sessionId: string): boolean {
+    return Boolean(this.entries.get(sessionId)?.draining);
+  }
+
   hasPendingPermission(sessionId: string): boolean {
     return Boolean(this.entries.get(sessionId)?.pendingInteraction);
   }
@@ -455,7 +466,7 @@ export class ProtocolSessionManager {
     entry.closingForAttach = false;
     entry.closingForStop = false;
 
-    if (entry.busy) {
+    if (entry.busy || entry.draining) {
       entry.queue.push({
         text: trimmed,
         source: options?.source,
@@ -498,6 +509,16 @@ export class ProtocolSessionManager {
     if (!trimmed) return { steered: false, queued: false };
 
     const entry = this.getOrCreateEntry(session);
+    if (entry.draining && !entry.busy) {
+      // The next turn is being assembled; run the steering prompt first, on its own.
+      entry.queue.unshift({
+        text: trimmed,
+        source: options?.source,
+        queuedAt: new Date().toISOString(),
+      });
+      this.hooks.onQueueChanged(session.id, entry.queue.length);
+      return { steered: false, queued: true };
+    }
     if (!entry.busy) {
       await this.dispatchTurn(entry, trimmed, options?.source);
       return { steered: true, queued: false };
@@ -1286,7 +1307,7 @@ export class ProtocolSessionManager {
    * one turn at a time.
    */
   private async drainNextQueued(entry: ProtocolRuntimeEntry): Promise<void> {
-    if (entry.busy || entry.closingForAttach || entry.closingForStop) return;
+    if (entry.busy || entry.draining || entry.closingForAttach || entry.closingForStop) return;
 
     const head = entry.queue[0];
     if (head && !isBoardTraffic(head)) {
@@ -1297,18 +1318,21 @@ export class ProtocolSessionManager {
     }
     if (!head && !this.hooks.takePendingThreadNotes) return;
 
-    // Hold the session busy while notes are collected so a message arriving in the
-    // meantime queues instead of starting a competing turn.
-    entry.busy = true;
+    // Mark the entry as draining while notes are collected, so a message arriving in the
+    // meantime queues instead of starting a competing turn. `busy` is left alone: no turn
+    // is running yet, and attach/steer/status readers must not see one.
+    entry.draining = true;
     let notes: { text: string; commit(): void } | null = null;
     try {
       notes = (await this.hooks.takePendingThreadNotes?.(entry.sessionId)) ?? null;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.hooks.onLog?.("warn", `Failed to collect board thread notes: ${msg}`);
+    } finally {
+      entry.draining = false;
     }
-    entry.busy = false;
-    if (entry.closingForAttach || entry.closingForStop) return;
+    // Uncommitted notes stay pending; whatever is queued drains when that turn ends.
+    if (entry.busy || entry.closingForAttach || entry.closingForStop) return;
 
     const { turn, rest } = splitQueueForDrain(entry.queue);
     const messages = turn.filter(isBoardTraffic);

@@ -2926,7 +2926,9 @@ export class Hq2Daemon {
 
     const inProtocol = session.runtimeMode === "protocol";
     const canDeliverNow = inProtocol
-      ? session.status === "completed" && !this.protocolManager.isBusy(session.id)
+      ? session.status === "completed" &&
+        !this.protocolManager.isBusy(session.id) &&
+        !this.protocolManager.isDraining(session.id)
       : session.status === "completed" &&
         session.attachedClients === 0 &&
         (await this.tmux.hasSession(session.tmuxSession));
@@ -4296,7 +4298,14 @@ export class Hq2Daemon {
       const session = this.state.sessions.find((s) => s.id === sessionId);
       if (!session || session.runtimeMode !== "protocol") continue;
       if (session.status !== "completed" || this.protocolManager.isBusy(sessionId)) continue;
-      await this.protocolManager.drainQueue(sessionId);
+      // Not awaited: some drivers only resolve a turn start when the whole turn ends,
+      // and the daemon must finish starting (socket, watchdog) regardless.
+      void this.protocolManager.drainQueue(sessionId).catch((err) => {
+        this.log(
+          "warn",
+          `Failed to drain restored queue for ${session.name}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
     }
   }
 
@@ -4345,7 +4354,13 @@ export class Hq2Daemon {
     if (session.queuedWakeups.length === 0) return false;
     const inProtocol = session.runtimeMode === "protocol";
     if (inProtocol) {
-      if (session.status !== "completed" || this.protocolManager.isBusy(session.id)) return false;
+      if (
+        session.status !== "completed" ||
+        this.protocolManager.isBusy(session.id) ||
+        this.protocolManager.isDraining(session.id)
+      ) {
+        return false;
+      }
     } else {
       if (session.status !== "completed" || session.attachedClients > 0) return false;
       if (!(await this.tmux.hasSession(session.tmuxSession))) return false;

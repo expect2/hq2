@@ -1679,4 +1679,85 @@ describe("Merged delivery of queued board traffic", () => {
       "operator task",
     ]);
   });
+  it("does not report the session as busy while thread notes are being collected", async () => {
+    let release: (() => void) | undefined;
+    const { manager, session, finishTurn } = makeManager(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(null);
+        }),
+    );
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "peer one", peer);
+    await finishTurn();
+
+    expect(manager.isBusy(session.id)).toBe(false);
+    expect(manager.isDraining(session.id)).toBe(true);
+    release!();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(manager.isDraining(session.id)).toBe(false);
+  });
+
+  it("starts only one turn when the session is stopped and messaged during collection", async () => {
+    let release: (() => void) | undefined;
+    const { manager, session, prompts, finishTurn } = makeManager(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(null);
+        }),
+    );
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "peer one", peer);
+    await finishTurn();
+    await manager.stopSession(session.id);
+    await manager.sendMessage(session, "after stop");
+    release!();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const afterFirst = prompts.slice(1);
+    expect(afterFirst).toEqual(["peer one"]);
+    await finishTurn();
+    expect(prompts.slice(1)).toEqual(["peer one", "after stop"]);
+  });
+
+  it("does not deliver thread notes twice when a second drain starts during collection", async () => {
+    let release: (() => void) | undefined;
+    let commits = 0;
+    const { manager, session, prompts, finishTurn } = makeManager(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ text: "NOTES", commit: () => void commits++ });
+        }),
+    );
+    await manager.sendMessage(session, "long run");
+    await finishTurn();
+    const firstRelease = release!;
+    await manager.drainQueue(session.id);
+    firstRelease();
+    release!();
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(prompts.slice(1)).toEqual(["NOTES"]);
+    expect(commits).toBe(1);
+  });
+
+  it("finishes starting without waiting for a restored queue's turn", async () => {
+    const first = await makeDaemon();
+    await first.finishTurn();
+    await first.daemon.shutdown({ stopSessions: false });
+
+    const statePath = join(first.hq2Home, "state.json");
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    state.sessions[0].harness = "agy";
+    state.sessions[0].status = "completed";
+    state.protocolQueues = { [first.session.id]: [{ text: "queued for agy" }] };
+    writeFileSync(statePath, JSON.stringify(state), "utf8");
+
+    // An ACP agent that never answers: its turn start does not resolve.
+    const started = await Promise.race([
+      startDaemon(first.hq2Home).then(() => "started"),
+      new Promise((r) => setTimeout(() => r("blocked"), 3_000)),
+    ]);
+    expect(started).toBe("started");
+  });
 });
