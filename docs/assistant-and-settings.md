@@ -24,6 +24,20 @@ Press **`s`** to open the dedicated Assistant tab.
 
 ---
 
+## Making `hq2` Change Itself
+
+Inspired by DHH's [Omarchy](https://omarchy.org), `hq2` is designed to stay open and malleable—not just via Markdown templates (`T`) and GitHub plugins (`P`), but by letting you reshape `hq2` directly from inside the app:
+
+1. Press **`s`** to open the **hq2 Assistant** (or configure your local checkout path under **`[S] Settings → Assistant → hq2 Source Repo`** if not auto-detected).
+2. Describe the tweak you want (a new shortcut, different sidebar sorting, custom TUI layout, or daemon behavior).
+3. The Assistant explores the repo in read-only mode, proposes its plan, and raises an inline **Code Edit Authorization** banner before touching any file:
+   - **`y`** — approve once (auto-relocks when the task finishes)
+   - **`a`** — approve for the current session (press **`g`** anytime to revoke)
+   - **`n`** — deny (or switch `hq2 Code Edits` to `read-only` in `S → Assistant` to lock edits permanently)
+4. Once approved, it edits the TypeScript/TSX source, runs typecheck/tests/build (`dist/cli.mjs` updates immediately for new TUI windows), and reloads `hq2d` only if daemon code changed.
+
+---
+
 ## Unified Settings (`S`)
 
 Press **`S`** (or jump directly with a shortcut) to manage everything from one 2-pane Settings modal:

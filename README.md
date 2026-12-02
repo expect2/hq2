@@ -14,7 +14,7 @@
 - **Putting multiple models on the same problem.** Combine models with different strengths inside a standing team (e.g. Claude driving implementation while Codex breaks or reviews it), and switch how they collaborate live (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`) as the work evolves.
 - **Async agent-to-agent & human-in-the-loop workflows.** Let teammates talk directly via `hq2 send` / `hq2 peers` and coordinate visibly in a built-in Slack-like Board (via Vercel Board) with `#channels`, threads, `@mention` auto-wakeups, `#decisions`, and queued permission approvals (`Ctrl+]`).
 - **Multi-angle debugging & adversarial review.** Spin up parallel `investigate` or `red-team` teams that test competing hypotheses or hunt for edge cases independently before challenging each other's findings.
-- **Making the cockpit your own.** Cooperation models are plain Markdown files you can edit live (`T`), a built-in `hq2` Assistant (`s`) inspects logs and helps configure or modify `hq2` itself, and GitHub plugins (`P`) add custom CLIs, automations, and TUI tabs.
+- **Making the cockpit your own.** Inspired by DHH's [Omarchy](https://omarchy.org), `hq2` is built to be malleable: cooperation models are editable Markdown (`T`), plugins are plain TypeScript (`P`), and the built-in Assistant (`s`) can modify `hq2` itself.
 
 ---
 
@@ -49,6 +49,14 @@ hq2 import                                                         # Bring an ex
 ```
 
 Inside `hq2`: use **`↑`/`↓`** to browse the Agent List, **`→`** to focus a conversation (**`Enter`** for full-screen, **`Esc`** for `less` reader, **`t`** for the native CLI), **`n`** to create a team or agent, **`b`** for the Board, **`s`** for Assistant, **`S`** for Settings, and **`?`** for all shortcuts.
+
+### Making `hq2` Change Itself
+
+Like [Omarchy](https://omarchy.org), `hq2` treats its own source as yours to shape. Press **`s`** to open the built-in Assistant and ask for a change—for example:
+
+> *"Add a status filter for waiting agents"* or *"Change how model badges appear in the sidebar."*
+
+The Assistant inspects `hq2`'s codebase, asks for explicit approval (**`y`** once · **`a`** session · **`n`** deny) before editing any file, and rebuilds so your tweak takes effect right away. See [Assistant & Unified Settings](./docs/assistant-and-settings.md#making-hq2-change-itself) for details.
 
 ---
 
