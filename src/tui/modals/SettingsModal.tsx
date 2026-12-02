@@ -1,3 +1,4 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
 import type {
@@ -16,6 +17,7 @@ import type {
 import type { AllTemplatesResult } from "../../shared/templates.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste } from "../session.js";
+import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
 import { T, truncate } from "../tokens.js";
 import { BoardSetupModal } from "./BoardSetupModal.js";
 import { HostModal } from "./HostModal.js";
@@ -155,6 +157,23 @@ export function SettingsModal(props: SettingsModalProps) {
     setAssistantField(norm);
   };
 
+  const modelInputRef = useRef<InputRenderable | null>(null);
+  const sourcePathInputRef = useRef<InputRenderable | null>(null);
+  const bugRepoInputRef = useRef<InputRenderable | null>(null);
+
+  const getLiveModelText = () =>
+    modelInputRef.current && !modelInputRef.current.isDestroyed && modelInputRef.current.focused
+      ? modelInputRef.current.value
+      : modelTextRef.current;
+  const getLiveSourcePathText = () =>
+    sourcePathInputRef.current && !sourcePathInputRef.current.isDestroyed && sourcePathInputRef.current.focused
+      ? sourcePathInputRef.current.value
+      : sourcePathTextRef.current;
+  const getLiveBugRepoText = () =>
+    bugRepoInputRef.current && !bugRepoInputRef.current.isDestroyed && bugRepoInputRef.current.focused
+      ? bugRepoInputRef.current.value
+      : bugRepoTextRef.current;
+
   const saveAssistantSettings = () => {
     if (saving) return;
     setSaving(true);
@@ -171,11 +190,11 @@ export function SettingsModal(props: SettingsModalProps) {
         assistant: {
           enabled: chosenHarness !== null,
           harness: chosenHarness ?? ("" as HarnessId),
-          model: modelTextRef.current.trim(),
+          model: getLiveModelText().trim(),
           effort: chosenEffort,
           codeEditPolicy: chosenPolicy,
-          sourceRepoPath: sourcePathTextRef.current.trim(),
-          bugReportRepo: bugRepoTextRef.current.trim(),
+          sourceRepoPath: getLiveSourcePathText().trim(),
+          bugReportRepo: getLiveBugRepoText().trim(),
         },
       })
       .then(() => {
@@ -200,21 +219,34 @@ export function SettingsModal(props: SettingsModalProps) {
     if (!clean) return;
     const f = assistantFieldRef.current;
     if (f === 1) {
-      const next = `${modelTextRef.current}${clean}`;
-      modelTextRef.current = next;
-      setModelText(next);
+      if (!insertTextAtCursor(modelInputRef.current, clean)) {
+        const next = `${getLiveModelText()}${clean}`;
+        modelTextRef.current = next;
+        setModelText(next);
+      }
     } else if (f === 4) {
-      const next = `${sourcePathTextRef.current}${clean}`;
-      sourcePathTextRef.current = next;
-      setSourcePathText(next);
+      if (!insertTextAtCursor(sourcePathInputRef.current, clean)) {
+        const next = `${getLiveSourcePathText()}${clean}`;
+        sourcePathTextRef.current = next;
+        setSourcePathText(next);
+      }
     } else if (f === 5) {
-      const next = `${bugRepoTextRef.current}${clean}`;
-      bugRepoTextRef.current = next;
-      setBugRepoText(next);
+      if (!insertTextAtCursor(bugRepoInputRef.current, clean)) {
+        const next = `${getLiveBugRepoText()}${clean}`;
+        bugRepoTextRef.current = next;
+        setBugRepoText(next);
+      }
     }
   };
 
   useTextPaste((raw) => {
+    if (
+      modelInputRef.current?.focused ||
+      sourcePathInputRef.current?.focused ||
+      bugRepoInputRef.current?.focused
+    ) {
+      return;
+    }
     applyAssistantPaste(raw);
   });
 
@@ -224,18 +256,22 @@ export function SettingsModal(props: SettingsModalProps) {
 
     if (curPane === "nav") {
       if (key.name === "escape" || key.sequence === "q") {
+        key.preventDefault();
         props.onClose();
         return;
       }
       if (key.name === "up" || key.sequence === "k") {
+        key.preventDefault();
         updateSectionIdx(sectionIdxRef.current - 1);
         return;
       }
       if (key.name === "down" || key.sequence === "j") {
+        key.preventDefault();
         updateSectionIdx(sectionIdxRef.current + 1);
         return;
       }
       if (key.name === "return" || key.name === "right" || key.name === "tab" || key.sequence === "l") {
+        key.preventDefault();
         updateFocusPane("content");
         return;
       }
@@ -247,27 +283,33 @@ export function SettingsModal(props: SettingsModalProps) {
     if (curSec !== "assistant") return;
 
     if (key.name === "escape") {
+      key.preventDefault();
       updateFocusPane("nav");
       return;
     }
     if (key.ctrl && key.name === "s") {
+      key.preventDefault();
       saveAssistantSettings();
       return;
     }
     if (key.ctrl && key.name === "v") {
+      key.preventDefault();
       const clip = app.pasteText();
       if (clip) applyAssistantPaste(clip);
       return;
     }
     if (key.name === "up") {
+      key.preventDefault();
       updateAssistantField(assistantFieldRef.current - 1);
       return;
     }
     if (key.name === "down" || key.name === "tab") {
+      key.preventDefault();
       updateAssistantField(assistantFieldRef.current + 1);
       return;
     }
     if (key.name === "return") {
+      key.preventDefault();
       saveAssistantSettings();
       return;
     }
@@ -284,14 +326,16 @@ export function SettingsModal(props: SettingsModalProps) {
         setAssistantHarnessIdx(next);
       }
     } else if (f === 1) {
-      if (key.name === "backspace") {
-        const next = modelTextRef.current.slice(0, -1);
-        modelTextRef.current = next;
-        setModelText(next);
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        const next = `${modelTextRef.current}${key.sequence}`;
-        modelTextRef.current = next;
-        setModelText(next);
+      if (!modelInputRef.current?.focused) {
+        if (key.name === "backspace") {
+          const next = getLiveModelText().slice(0, -1);
+          modelTextRef.current = next;
+          setModelText(next);
+        } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          const next = `${getLiveModelText()}${key.sequence}`;
+          modelTextRef.current = next;
+          setModelText(next);
+        }
       }
     } else if (f === 2) {
       if (key.name === "left") {
@@ -310,24 +354,28 @@ export function SettingsModal(props: SettingsModalProps) {
         setPolicyIdx(next);
       }
     } else if (f === 4) {
-      if (key.name === "backspace") {
-        const next = sourcePathTextRef.current.slice(0, -1);
-        sourcePathTextRef.current = next;
-        setSourcePathText(next);
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        const next = `${sourcePathTextRef.current}${key.sequence}`;
-        sourcePathTextRef.current = next;
-        setSourcePathText(next);
+      if (!sourcePathInputRef.current?.focused) {
+        if (key.name === "backspace") {
+          const next = getLiveSourcePathText().slice(0, -1);
+          sourcePathTextRef.current = next;
+          setSourcePathText(next);
+        } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          const next = `${getLiveSourcePathText()}${key.sequence}`;
+          sourcePathTextRef.current = next;
+          setSourcePathText(next);
+        }
       }
     } else if (f === 5) {
-      if (key.name === "backspace") {
-        const next = bugRepoTextRef.current.slice(0, -1);
-        bugRepoTextRef.current = next;
-        setBugRepoText(next);
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        const next = `${bugRepoTextRef.current}${key.sequence}`;
-        bugRepoTextRef.current = next;
-        setBugRepoText(next);
+      if (!bugRepoInputRef.current?.focused) {
+        if (key.name === "backspace") {
+          const next = getLiveBugRepoText().slice(0, -1);
+          bugRepoTextRef.current = next;
+          setBugRepoText(next);
+        } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          const next = `${getLiveBugRepoText()}${key.sequence}`;
+          bugRepoTextRef.current = next;
+          setBugRepoText(next);
+        }
       }
     } else if (f === 6) {
       if (key.name === "left") {
@@ -448,10 +496,16 @@ export function SettingsModal(props: SettingsModalProps) {
                 label="Assistant Harness"
                 value={harnessLabel}
               />
-              <SettingsFieldRow
+              <SettingsInputFieldRow
                 focused={focusPane === "content" && assistantField === 1}
                 label="Assistant Model"
-                value={modelText || "(default for harness)"}
+                value={modelText}
+                onChange={(next) => {
+                  modelTextRef.current = next;
+                  setModelText(next);
+                }}
+                placeholder="(default for harness)"
+                inputRef={modelInputRef}
               />
               <SettingsFieldRow
                 focused={focusPane === "content" && assistantField === 2}
@@ -463,15 +517,27 @@ export function SettingsModal(props: SettingsModalProps) {
                 label="hq2 Code Edits"
                 value={policyLabel}
               />
-              <SettingsFieldRow
+              <SettingsInputFieldRow
                 focused={focusPane === "content" && assistantField === 4}
                 label="hq2 Source Repo"
-                value={sourcePathText || autoSourceHint}
+                value={sourcePathText}
+                onChange={(next) => {
+                  sourcePathTextRef.current = next;
+                  setSourcePathText(next);
+                }}
+                placeholder={autoSourceHint}
+                inputRef={sourcePathInputRef}
               />
-              <SettingsFieldRow
+              <SettingsInputFieldRow
                 focused={focusPane === "content" && assistantField === 5}
                 label="Bug Report Repo"
-                value={bugRepoText || `(default: ${props.assistant?.bugReportRepo ?? "expect2/hq2"})`}
+                value={bugRepoText}
+                onChange={(next) => {
+                  bugRepoTextRef.current = next;
+                  setBugRepoText(next);
+                }}
+                placeholder={`(default: ${props.assistant?.bugReportRepo ?? "expect2/hq2"})`}
+                inputRef={bugRepoInputRef}
               />
               <SettingsFieldRow
                 focused={focusPane === "content" && assistantField === 6}
@@ -574,6 +640,39 @@ function SettingsFieldRow(props: { focused: boolean; label: string; value: strin
       <text fg={props.focused ? T.ink : T.dim} wrapMode="none" height={1}>
         {props.value}
       </text>
+    </box>
+  );
+}
+
+function SettingsInputFieldRow(props: {
+  focused: boolean;
+  label: string;
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+  inputRef: React.MutableRefObject<InputRenderable | null>;
+}) {
+  return (
+    <box
+      flexDirection="row"
+      backgroundColor={props.focused ? T.selection : T.elevated}
+      paddingLeft={1}
+      paddingRight={1}
+      height={1}
+    >
+      <text fg={props.focused ? T.ink : T.dim} width={22} wrapMode="none" height={1}>
+        {props.focused ? "▸ " : "  "}
+        {props.label}
+      </text>
+      <SingleLineInput
+        value={props.value}
+        onChange={props.onChange}
+        focused={props.focused}
+        placeholder={props.placeholder}
+        backgroundColor={T.elevated}
+        focusedBackgroundColor={T.selection}
+        inputRef={props.inputRef}
+      />
     </box>
   );
 }

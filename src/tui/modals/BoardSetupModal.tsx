@@ -1,10 +1,12 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { basename } from "node:path";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { sanitizeSlug } from "../../shared/callsigns.js";
 import type { BoardAuthStatus, ConfigureBoardParams } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste } from "../session.js";
+import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 
 export interface BoardSetupModalProps {
@@ -35,6 +37,22 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
   const [focused, setFocused] = useState(0); // 0: scope, 1: boardName, 2: boardUrl, 3: action, 4: saveTarget
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const scopeInputRef = useRef<InputRenderable | null>(null);
+  const boardNameInputRef = useRef<InputRenderable | null>(null);
+  const boardUrlInputRef = useRef<InputRenderable | null>(null);
+
+  const getLiveScope = () =>
+    scopeInputRef.current && !scopeInputRef.current.isDestroyed && scopeInputRef.current.focused
+      ? scopeInputRef.current.value
+      : scope;
+  const getLiveBoardName = () =>
+    boardNameInputRef.current && !boardNameInputRef.current.isDestroyed && boardNameInputRef.current.focused
+      ? boardNameInputRef.current.value
+      : boardName;
+  const getLiveBoardUrl = () =>
+    boardUrlInputRef.current && !boardUrlInputRef.current.isDestroyed && boardUrlInputRef.current.focused
+      ? boardUrlInputRef.current.value
+      : boardUrl;
 
   const refresh = () => {
     setLoading(true);
@@ -62,10 +80,10 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
 
   const submit = async (overrides?: { name?: string; ensure?: boolean }) => {
     if (busy) return;
-    const effectiveScope = scope.trim() || teams[0]?.slug || undefined;
+    const effectiveScope = getLiveScope().trim() || teams[0]?.slug || undefined;
     const effectiveEnsure = overrides?.ensure ?? createNewBoard;
-    const effectiveName = (overrides?.name ?? boardName).trim() || (effectiveEnsure ? suggestedBoardName : undefined);
-    const effectiveUrl = boardUrl.trim() || undefined;
+    const effectiveName = (overrides?.name ?? getLiveBoardName()).trim() || (effectiveEnsure ? suggestedBoardName : undefined);
+    const effectiveUrl = getLiveBoardUrl().trim() || undefined;
 
     if (!effectiveUrl && !effectiveName && !effectiveScope) {
       setError("Enter a Vercel team scope, a board name, or a custom Board URL.");
@@ -98,27 +116,41 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
     if (props.active === false) return;
     const clean = sanitizePastedText(raw, { singleLine: true });
     if (!clean) return;
-    if (focused === 0) setScope((s) => `${s}${clean}`);
-    else if (focused === 1) setBoardName((s) => `${s}${clean}`);
-    else if (focused === 2) setBoardUrl((s) => `${s}${clean}`);
+    if (focused === 0) {
+      if (!insertTextAtCursor(scopeInputRef.current, clean)) setScope((s) => `${s}${clean}`);
+    } else if (focused === 1) {
+      if (!insertTextAtCursor(boardNameInputRef.current, clean)) setBoardName((s) => `${s}${clean}`);
+    } else if (focused === 2) {
+      if (!insertTextAtCursor(boardUrlInputRef.current, clean)) setBoardUrl((s) => `${s}${clean}`);
+    }
   };
 
   useTextPaste((raw) => {
+    if (
+      scopeInputRef.current?.focused ||
+      boardNameInputRef.current?.focused ||
+      boardUrlInputRef.current?.focused
+    ) {
+      return;
+    }
     applyPaste(raw);
   });
 
   useKeyboard((key) => {
     if (props.active === false) return;
     if (key.ctrl && key.name === "v") {
+      key.preventDefault();
       const clip = app.pasteText();
       if (clip) applyPaste(clip);
       return;
     }
     if (key.name === "escape") {
+      key.preventDefault();
       props.onClose();
       return;
     }
-    if (key.sequence === "L" && !busy) {
+    if (key.sequence === "L" && !busy && focused >= 3) {
+      key.preventDefault();
       setError(null);
       void app
         .suspendTerminal(() => props.onRunVercelLogin())
@@ -127,21 +159,25 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
       return;
     }
     if (key.ctrl && key.name === "n" && !busy) {
-      const targetName = boardName.trim() || suggestedBoardName;
+      key.preventDefault();
+      const targetName = getLiveBoardName().trim() || suggestedBoardName;
       setBoardName(targetName);
       setCreateNewBoard(true);
       void submit({ name: targetName, ensure: true });
       return;
     }
     if (key.name === "up") {
+      key.preventDefault();
       setFocused((f) => (f + 4) % 5);
       return;
     }
     if (key.name === "down" || key.name === "tab") {
+      key.preventDefault();
       setFocused((f) => (f + 1) % 5);
       return;
     }
     if (key.name === "return") {
+      key.preventDefault();
       if (focused === 4 || key.ctrl) {
         void submit();
       } else {
@@ -151,25 +187,31 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
     }
 
     if (focused === 0) {
-      if ((key.name === "left" || key.name === "right") && teams.length > 0) {
-        const curIdx = teams.findIndex((t) => t.slug === scope);
+      if ((key.name === "left" || key.name === "right") && !key.meta && !key.ctrl && !key.super && teams.length > 0) {
+        key.preventDefault();
+        const curIdx = teams.findIndex((t) => t.slug === getLiveScope());
         const delta = key.name === "right" ? 1 : -1;
         const nextIdx = (curIdx + delta + teams.length) % teams.length;
         setScope(teams[nextIdx]!.slug);
-      } else if (key.name === "backspace") {
-        setScope((s) => s.slice(0, -1));
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        setScope((s) => `${s}${key.sequence}`);
+      } else if (!scopeInputRef.current?.focused) {
+        if (key.name === "backspace") setScope((s) => s.slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          setScope((s) => `${s}${key.sequence}`);
+        }
       }
     } else if (focused === 1) {
-      if (key.name === "backspace") setBoardName((s) => s.slice(0, -1));
-      else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        setBoardName((s) => `${s}${key.sequence}`);
+      if (!boardNameInputRef.current?.focused) {
+        if (key.name === "backspace") setBoardName((s) => s.slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          setBoardName((s) => `${s}${key.sequence}`);
+        }
       }
     } else if (focused === 2) {
-      if (key.name === "backspace") setBoardUrl((s) => s.slice(0, -1));
-      else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        setBoardUrl((s) => `${s}${key.sequence}`);
+      if (!boardUrlInputRef.current?.focused) {
+        if (key.name === "backspace") setBoardUrl((s) => s.slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          setBoardUrl((s) => `${s}${key.sequence}`);
+        }
       }
     } else if (focused === 3) {
       if (key.name === "left" || key.name === "right" || key.name === "space") {
@@ -248,21 +290,51 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
         </box>
       ) : null}
 
-      <box backgroundColor={focused === 0 ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === 0 ? T.ink : T.dim}>
-          {focused === 0 ? "▸ " : "  "}Vercel Team (--scope):{" "}
-          {teams.length > 0 ? `◀ ${scope || "(type or ←/→)"} ▶` : scope || "(optional team slug)"}
+      <box flexDirection="row" backgroundColor={focused === 0 ? T.selection : T.elevated} paddingLeft={1} height={1}>
+        <text fg={focused === 0 ? T.ink : T.dim} width={25} height={1} wrapMode="none">
+          {focused === 0 ? "▸ " : "  "}Vercel Team (--scope):
         </text>
+        <SingleLineInput
+          value={scope}
+          onChange={setScope}
+          focused={props.active !== false && focused === 0}
+          placeholder={teams.length > 0 ? "(type or ←/→)" : "(optional team slug)"}
+          backgroundColor={T.elevated}
+          focusedBackgroundColor={T.selection}
+          inputRef={scopeInputRef}
+        />
       </box>
-      <box backgroundColor={focused === 1 ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === 1 ? T.ink : T.dim}>
-          {focused === 1 ? "▸ " : "  "}Board Name (--name):  {boardName || (createNewBoard ? `(will create "${suggestedBoardName}")` : "(blank = team default, or existing board name)")}
+      <box flexDirection="row" backgroundColor={focused === 1 ? T.selection : T.elevated} paddingLeft={1} height={1}>
+        <text fg={focused === 1 ? T.ink : T.dim} width={25} height={1} wrapMode="none">
+          {focused === 1 ? "▸ " : "  "}Board Name (--name):
         </text>
+        <SingleLineInput
+          value={boardName}
+          onChange={setBoardName}
+          focused={props.active !== false && focused === 1}
+          placeholder={
+            createNewBoard
+              ? `(will create "${suggestedBoardName}")`
+              : "(blank = team default, or existing board name)"
+          }
+          backgroundColor={T.elevated}
+          focusedBackgroundColor={T.selection}
+          inputRef={boardNameInputRef}
+        />
       </box>
-      <box backgroundColor={focused === 2 ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === 2 ? T.ink : T.dim}>
-          {focused === 2 ? "▸ " : "  "}Board URL (optional): {boardUrl || "(leave blank for hosted Vercel Board)"}
+      <box flexDirection="row" backgroundColor={focused === 2 ? T.selection : T.elevated} paddingLeft={1} height={1}>
+        <text fg={focused === 2 ? T.ink : T.dim} width={25} height={1} wrapMode="none">
+          {focused === 2 ? "▸ " : "  "}Board URL (optional):
         </text>
+        <SingleLineInput
+          value={boardUrl}
+          onChange={setBoardUrl}
+          focused={props.active !== false && focused === 2}
+          placeholder="(leave blank for hosted Vercel Board)"
+          backgroundColor={T.elevated}
+          focusedBackgroundColor={T.selection}
+          inputRef={boardUrlInputRef}
+        />
       </box>
       <box backgroundColor={focused === 3 ? T.selection : T.elevated} paddingLeft={1}>
         <text fg={focused === 3 ? T.ink : T.dim}>

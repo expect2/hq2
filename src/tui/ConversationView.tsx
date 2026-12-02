@@ -1,3 +1,5 @@
+import type { InputRenderable } from "@opentui/core";
+import type { MutableRefObject } from "react";
 import type {
   SessionTranscriptSnapshot,
 } from "../shared/protocol.js";
@@ -9,6 +11,7 @@ import {
   sparkleSpinner,
 } from "./animations.js";
 import { wrapTextLines } from "./BoardView.js";
+import { SingleLineInput } from "./TextInputBox.js";
 import { T, truncate } from "./tokens.js";
 
 export interface StyledSpan {
@@ -788,6 +791,9 @@ export function computeConversationLessBarRows(params: {
 export function ConversationLessBar(props: {
   promptMode?: LessPromptMode;
   promptText?: string;
+  onPromptChange?: (next: string) => void;
+  promptFocused?: boolean;
+  promptInputRef?: MutableRefObject<InputRenderable | null>;
   countPrefix?: string;
   statusMessage?: string | null;
   filterPattern?: string | null;
@@ -798,6 +804,9 @@ export function ConversationLessBar(props: {
   const {
     promptMode = "none",
     promptText = "",
+    onPromptChange,
+    promptFocused = true,
+    promptInputRef,
     countPrefix = "",
     statusMessage = null,
     filterPattern = null,
@@ -807,25 +816,41 @@ export function ConversationLessBar(props: {
   } = props;
 
   if (promptMode !== "none") {
+    const prefix = promptMode === "search-fwd" ? "/" : promptMode === "search-bwd" ? "?" : "&";
+    const hint =
+      promptMode === "filter"
+        ? "(Enter filter, empty clears · ! negates)"
+        : "(Enter search · ! negates · Esc cancel)";
     return (
       <box
+        flexDirection="row"
+        justifyContent="space-between"
+        gap={1}
         backgroundColor={T.elevated}
         border
         borderColor={T.warn}
         paddingLeft={1}
         paddingRight={1}
       >
-        <text fg={T.ink} wrapMode="none" height={1}>
-          <span fg={T.warn}>
-            <b>{promptMode === "search-fwd" ? "/" : promptMode === "search-bwd" ? "?" : "&"}</b>
-          </span>
-          {promptText}_
-          <span fg={T.muted}>
-            {" "}
-            {promptMode === "filter"
-              ? "(Enter filter, empty clears · ! negates)"
-              : "(Enter search · ! negates · Esc cancel)"}
-          </span>
+        <box flexDirection="row" flexGrow={1} height={1}>
+          <text fg={T.warn} wrapMode="none" height={1} width={1}>
+            <b>{prefix}</b>
+          </text>
+          <SingleLineInput
+            value={promptText}
+            onChange={(next) => onPromptChange?.(next)}
+            focused={promptFocused}
+            accentColor={T.warn}
+            backgroundColor={T.elevated}
+            focusedBackgroundColor={T.elevated}
+            textColor={T.ink}
+            focusedTextColor={T.ink}
+            placeholder=""
+            inputRef={promptInputRef}
+          />
+        </box>
+        <text fg={T.muted} wrapMode="none" height={1}>
+          {hint}
         </text>
       </box>
     );

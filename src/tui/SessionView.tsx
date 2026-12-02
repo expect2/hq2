@@ -1,3 +1,5 @@
+import type { InputRenderable, TextareaRenderable } from "@opentui/core";
+import type { MutableRefObject } from "react";
 import type {
   AgentSession,
   ContextUsage,
@@ -23,6 +25,7 @@ import {
   type ConversationRenderLine,
   type LessPromptMode,
 } from "./ConversationView.js";
+import { ComposerTextarea } from "./TextInputBox.js";
 import { T, truncate } from "./tokens.js";
 
 export interface SessionViewProps {
@@ -35,7 +38,10 @@ export interface SessionViewProps {
   verbose: boolean;
   spinnerFrame?: number;
   composerFocused: boolean;
+  composerInputFocused?: boolean;
   composerText: string;
+  onComposerChange?: (next: string) => void;
+  composerTextareaRef?: MutableRefObject<TextareaRenderable | null>;
   pendingAttachAfterTurn: boolean;
   handoffConfirmOpen: boolean;
   pendingInteraction?: PendingInteraction | null;
@@ -52,6 +58,9 @@ export interface SessionViewProps {
   lessFilterPattern?: string | null;
   lessPromptMode?: LessPromptMode;
   lessPromptText?: string;
+  onLessPromptChange?: (next: string) => void;
+  lessPromptFocused?: boolean;
+  lessPromptInputRef?: MutableRefObject<InputRenderable | null>;
   lessCountPrefix?: string;
   lessStatusMessage?: string | null;
   columns: number;
@@ -240,6 +249,9 @@ export function SessionView(props: SessionViewProps) {
       <ConversationLessBar
         promptMode={props.lessPromptMode}
         promptText={props.lessPromptText}
+        onPromptChange={props.onLessPromptChange}
+        promptFocused={props.lessPromptFocused}
+        promptInputRef={props.lessPromptInputRef}
         countPrefix={props.lessCountPrefix}
         statusMessage={props.lessStatusMessage}
         filterPattern={props.lessFilterPattern}
@@ -342,20 +354,29 @@ export function SessionView(props: SessionViewProps) {
               : "Reader · r reply · / ? & less · Esc/q back"}
           </text>
         </box>
-        {!composerFocused && !composerText ? (
-          <text fg={T.muted} wrapMode="none" height={1}>
-            ▸ Press r to type · j/k/d/u/Space/b/g/G/% · / search · &amp; filter · F follow
+        <box flexDirection="row" height={Math.min(4, Math.max(1, composerDisplay.lines.length))}>
+          <text
+            fg={composerFocused ? T.working : T.muted}
+            wrapMode="none"
+            width={2}
+            height={1}
+          >
+            {composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
           </text>
-        ) : (
-          composerDisplay.lines.map((line, idx) => (
-            <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-              <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
-                {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-              </span>
-              {line}
-            </text>
-          ))
-        )}
+          <ComposerTextarea
+            value={composerText}
+            onChange={(next) => props.onComposerChange?.(next)}
+            focused={props.composerInputFocused ?? composerFocused}
+            height={Math.min(4, Math.max(1, composerDisplay.lines.length))}
+            accentColor={T.working}
+            placeholder={
+              composerFocused
+                ? `Message ${session.name}…`
+                : "Press r to type · j/k/d/u/Space/b/g/G/% · / search · & filter · F follow"
+            }
+            textareaRef={props.composerTextareaRef}
+          />
+        </box>
       </box>
     </box>
   );

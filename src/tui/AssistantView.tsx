@@ -1,3 +1,5 @@
+import type { TextareaRenderable } from "@opentui/core";
+import type { MutableRefObject } from "react";
 import type {
   AssistantStateSnapshot,
   ContextUsage,
@@ -20,6 +22,7 @@ import {
   ConversationViewport,
   type ConversationRenderLine,
 } from "./ConversationView.js";
+import { ComposerTextarea } from "./TextInputBox.js";
 import { formatCompactModel, T, truncate } from "./tokens.js";
 
 export interface AssistantViewProps {
@@ -32,7 +35,10 @@ export interface AssistantViewProps {
   verbose: boolean;
   spinnerFrame: number;
   composerFocused: boolean;
+  composerInputFocused?: boolean;
   composerText: string;
+  onComposerChange?: (next: string) => void;
+  composerTextareaRef?: MutableRefObject<TextareaRenderable | null>;
   pendingInteraction?: PendingInteraction | null;
   plan?: SessionPlanState | null;
   contextUsage?: ContextUsage | null;
@@ -342,20 +348,29 @@ export function AssistantView(props: AssistantViewProps) {
               : "Hotkeys · Space type · g auth · N new"}
           </text>
         </box>
-        {!composerFocused && !composerText ? (
-          <text fg={T.muted} wrapMode="none" height={1}>
-            ▸ Ask about hq2 logs, setup, or changes… (press Space to focus)
+        <box flexDirection="row" height={Math.min(4, Math.max(1, composerDisplay.lines.length))}>
+          <text
+            fg={composerFocused ? T.warn : T.muted}
+            wrapMode="none"
+            width={2}
+            height={1}
+          >
+            {composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
           </text>
-        ) : (
-          composerDisplay.lines.map((line, idx) => (
-            <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-              <span fg={idx === 0 ? (composerFocused ? T.warn : T.muted) : T.muted}>
-                {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-              </span>
-              {line}
-            </text>
-          ))
-        )}
+          <ComposerTextarea
+            value={composerText}
+            onChange={(next) => props.onComposerChange?.(next)}
+            focused={props.composerInputFocused ?? composerFocused}
+            height={Math.min(4, Math.max(1, composerDisplay.lines.length))}
+            accentColor={T.warn}
+            placeholder={
+              composerFocused
+                ? "Ask about hq2 logs, setup, or changes…"
+                : "Ask about hq2 logs, setup, or changes… (press Space to focus)"
+            }
+            textareaRef={props.composerTextareaRef}
+          />
+        </box>
       </box>
     </box>
   );

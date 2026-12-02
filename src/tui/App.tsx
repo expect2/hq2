@@ -1,3 +1,4 @@
+import type { InputRenderable, TextareaRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { type ComponentType, createElement, useEffect, useMemo, useRef, useState } from "react";
 import type { PluginViewProps } from "../plugin-sdk/client.js";
@@ -91,6 +92,16 @@ import { TeamModeModal } from "./modals/TeamModeModal.js";
 import { loadPluginViewComponent, PluginFaultBoundary } from "./plugin-runtime.js";
 import { computeSessionViewLayout, SessionView } from "./SessionView.js";
 import { useApp, useTextPaste, useWindowSize } from "./session.js";
+import {
+  canMoveCursorDownInTextarea,
+  canMoveCursorUpInTextarea,
+  ComposerTextarea,
+  insertTextAtCursor,
+  isCursorAtEndOfLine,
+  SingleLineInput,
+  syncInputValue,
+  syncTextareaValue,
+} from "./TextInputBox.js";
 import {
   compareSessionsForSidebar,
   formatCompactModel,
@@ -350,11 +361,17 @@ export function Hq2App(props: Hq2AppProps) {
   };
   const updateThreadPromptText = (next: string) => {
     threadPromptTextRef.current = next;
+    syncInputValue(threadPromptInputRef.current, next);
     setThreadPromptText(next);
   };
 
   const [filterMode, setFilterMode] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
+  const composerTextareaRef = useRef<TextareaRenderable | null>(null);
+  const channelInputRef = useRef<InputRenderable | null>(null);
+  const filterInputRef = useRef<InputRenderable | null>(null);
+  const convPromptInputRef = useRef<InputRenderable | null>(null);
+  const threadPromptInputRef = useRef<InputRenderable | null>(null);
   const [moveMode, setMoveMode] = useState<MoveModeState | null>(null);
   const moveModeRef = useRef<MoveModeState | null>(null);
   const followSessionIdRef = useRef<string | null>(null);
@@ -438,6 +455,7 @@ export function Hq2App(props: Hq2AppProps) {
   };
   const updateConvPromptText = (next: string) => {
     convPromptTextRef.current = next;
+    syncInputValue(convPromptInputRef.current, next);
     setConvPromptText(next);
   };
   const resetConversationLessState = () => {
@@ -517,7 +535,10 @@ export function Hq2App(props: Hq2AppProps) {
     let nextMap: Record<string, string>;
     if (next === "") {
       if (!(key in prevMap)) {
-        if (key === activeDraftKeyRef.current) composerTextRef.current = "";
+        if (key === activeDraftKeyRef.current) {
+          composerTextRef.current = "";
+          syncTextareaValue(composerTextareaRef.current, "");
+        }
         return;
       }
       nextMap = { ...prevMap };
@@ -528,15 +549,19 @@ export function Hq2App(props: Hq2AppProps) {
     composerDraftsRef.current = nextMap;
     if (key === activeDraftKeyRef.current) {
       composerTextRef.current = next;
+      syncTextareaValue(composerTextareaRef.current, next);
     }
     setComposerDrafts(nextMap);
   };
   const syncActiveDraftKey = (nextKey: string | null) => {
     activeDraftKeyRef.current = nextKey;
-    composerTextRef.current = nextKey ? (composerDraftsRef.current[nextKey] ?? "") : "";
+    const nextVal = nextKey ? (composerDraftsRef.current[nextKey] ?? "") : "";
+    composerTextRef.current = nextVal;
+    syncTextareaValue(composerTextareaRef.current, nextVal);
   };
   const updateComposerChannel = (next: string) => {
     composerChannelRef.current = next;
+    syncInputValue(channelInputRef.current, next);
     setComposerChannel(next);
   };
   const updateComposerEditingChannel = (next: boolean) => {
@@ -1584,24 +1609,73 @@ export function Hq2App(props: Hq2AppProps) {
     );
   };
 
+  const filterInputFocused = filterMode && modal === null;
+  const threadPromptInputFocused =
+    modal === null && activeTab === "board" && boardFocus === "thread" && threadPromptMode !== "none";
+  const convPromptInputFocused =
+    modal === null && activeTab === "agents" && convPromptMode !== "none";
+  const composerOverlayBlocking =
+    modal !== null ||
+    filterMode ||
+    Boolean(confirmDelete) ||
+    Boolean(moveMode) ||
+    Boolean(handoffConfirm) ||
+    threadPromptMode !== "none" ||
+    convPromptMode !== "none";
+  const channelInputFocused =
+    !composerOverlayBlocking &&
+    effectiveComposerMode === "board-post" &&
+    composerFocused &&
+    composerEditingChannel;
+  const composerInputFocused =
+    !composerOverlayBlocking &&
+    effectiveComposerMode !== "none" &&
+    composerFocused &&
+    !composerEditingChannel;
+
+  const handleComposerChange = (next: string) => {
+    updateComposerText(next);
+    updateMentionSelectedIdx(0);
+    mentionNavigatedRef.current = false;
+    if (mentionDismissedStartRef.current !== null) {
+      const nextQ =
+        effectiveComposerMode === "board-reply" ||
+        effectiveComposerMode === "board-post" ||
+        effectiveComposerMode === "team-post"
+          ? extractActiveMentionQuery(next)
+          : effectiveComposerMode === "agent" || effectiveComposerMode === "assistant"
+            ? extractAgentAutocompleteQuery(next)
+            : null;
+      if (!nextQ || nextQ.startIdx !== mentionDismissedStartRef.current) {
+        updateMentionDismissedStart(null);
+      }
+    }
+  };
+
   const applyPastedChunk = (raw: string) => {
     if (modal !== null) return;
 
     if (filterMode) {
       const clean = sanitizePastedText(raw, { singleLine: true });
-      if (clean) setFilterQuery((q) => `${q}${clean}`);
+      if (clean && !insertTextAtCursor(filterInputRef.current, clean)) {
+        setFilterQuery((q) => `${q}${clean}`);
+      }
       return;
     }
 
     if (activeTab === "board" && boardFocus === "thread" && threadPromptModeRef.current !== "none") {
       const clean = sanitizePastedText(raw, { singleLine: true });
-      if (clean) updateThreadPromptText(`${threadPromptTextRef.current}${clean}`);
+      if (clean && !insertTextAtCursor(threadPromptInputRef.current, clean)) {
+        updateThreadPromptText(`${threadPromptTextRef.current}${clean}`);
+      }
       return;
     }
 
     if (activeTab === "agents" && convPromptModeRef.current !== "none") {
       const clean = sanitizePastedText(raw, { singleLine: true });
-      if (clean) updateConvPromptText(`${convPromptTextRef.current}${clean}`);
+      if (clean && !insertTextAtCursor(convPromptInputRef.current, clean)) {
+        updateConvPromptText(`${convPromptTextRef.current}${clean}`);
+      }
       return;
     }
 
@@ -1618,63 +1692,110 @@ export function Hq2App(props: Hq2AppProps) {
     if (activeTab === "agents" && !focusedSessionIdRef.current && agentsFocusRef.current !== "conversation") {
       updateAgentsFocus("conversation");
     }
-    if (!composerFocusedRef.current) {
+    const wasFocused = composerFocusedRef.current;
+    if (!wasFocused) {
       updateComposerFocused(true);
     }
 
     if (composerEditingChannelRef.current) {
       const clean = sanitizePastedText(raw, { stripChannelChars: true });
-      if (clean) updateComposerChannel(`${composerChannelRef.current}${clean}`);
+      if (clean && !insertTextAtCursor(channelInputRef.current, clean)) {
+        updateComposerChannel(`${composerChannelRef.current}${clean}`);
+      }
       return;
     }
 
     const clean = sanitizePastedText(raw);
     if (!clean) return;
-    const next = `${composerTextRef.current}${clean}`;
-    updateComposerText(next);
-    updateMentionSelectedIdx(0);
-    mentionNavigatedRef.current = false;
-    if (mentionDismissedStartRef.current !== null) {
-      const nextQ = extractActiveMentionQuery(next);
-      if (!nextQ || nextQ.startIdx !== mentionDismissedStartRef.current) {
-        updateMentionDismissedStart(null);
-      }
+    if (wasFocused && insertTextAtCursor(composerTextareaRef.current, clean)) {
+      return;
     }
+    handleComposerChange(`${composerTextRef.current}${clean}`);
   };
 
   // Native terminal bracketed paste (Cmd+V / Ctrl+Shift+V) via OpenTUI's usePaste!
+  // When a native OpenTUI <textarea> or <input> is already focused, OpenTUI's built-in
+  // handlePaste inserts bracketed paste directly at the cursor position — skip here to
+  // avoid double-pasting. Only intercept when unfocused (to auto-focus & insert).
   useTextPaste((text) => {
+    if (
+      modal !== null ||
+      filterInputFocused ||
+      threadPromptInputFocused ||
+      convPromptInputFocused ||
+      channelInputFocused ||
+      composerInputFocused
+    ) {
+      return;
+    }
     applyPastedChunk(text);
   });
+
+  const getLiveComposerText = (): string => {
+    const node = composerTextareaRef.current;
+    if (node && !node.isDestroyed && node.focused) {
+      return node.plainText;
+    }
+    return composerTextRef.current;
+  };
+  const getLiveComposerChannel = (): string => {
+    const node = channelInputRef.current;
+    if (node && !node.isDestroyed && node.focused) {
+      return node.value;
+    }
+    return composerChannelRef.current;
+  };
+  const getLiveConvPromptText = (): string => {
+    const node = convPromptInputRef.current;
+    if (node && !node.isDestroyed && node.focused) {
+      return node.value;
+    }
+    return convPromptTextRef.current;
+  };
+  const getLiveThreadPromptText = (): string => {
+    const node = threadPromptInputRef.current;
+    if (node && !node.isDestroyed && node.focused) {
+      return node.value;
+    }
+    return threadPromptTextRef.current;
+  };
 
   // Main keyboard handler (inactive while any modal is open)
   useKeyboard((key) => {
     if (modal !== null) return;
 
-    // Filter input mode (`/`)
+    // Filter input mode (`/`) — native SingleLineInput handles all cursor/word editing
     if (filterMode) {
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPastedChunk(clip);
       } else if (key.name === "escape" || key.name === "return") {
+        key.preventDefault();
         setFilterMode(false);
-        if (key.name === "escape") setFilterQuery("");
-      } else if (key.name === "backspace") {
-        setFilterQuery((q) => q.slice(0, -1));
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        setFilterQuery((q) => `${q}${key.sequence}`);
+        if (key.name === "escape") {
+          setFilterQuery("");
+          syncInputValue(filterInputRef.current, "");
+        }
+      } else if (!filterInputRef.current?.focused) {
+        if (key.name === "backspace") setFilterQuery((q) => q.slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          setFilterQuery((q) => `${q}${key.sequence}`);
+        }
       }
       return;
     }
 
     // Universal copy shortcut (Ctrl+Y) — works in BOTH typing and hotkey modes!
     if (key.ctrl && key.name === "y") {
+      key.preventDefault();
       copyActiveContent("latest");
       return;
     }
 
     // Jump to next waiting agent (Ctrl+]) — works in BOTH typing and hotkey modes!
     if (key.ctrl && (key.name === "]" || key.sequence === "\x1d")) {
+      key.preventDefault();
       if (
         (snapshot.assistant?.pendingCodeEditRequest || snapshot.assistant?.pendingBugReportRequest) &&
         activeTab !== "assistant"
@@ -1704,7 +1825,7 @@ export function Hq2App(props: Hq2AppProps) {
 
     // Pending interactive approvals work immediately when the composer is empty (even while typing mode is focused!)
     if (
-      composerTextRef.current === "" &&
+      getLiveComposerText() === "" &&
       !confirmDeleteRef.current &&
       !moveModeRef.current &&
       !handoffConfirmRef.current &&
@@ -1713,6 +1834,7 @@ export function Hq2App(props: Hq2AppProps) {
     ) {
       if (activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest) {
         if (key.sequence === "y" || key.sequence === "Y") {
+          key.preventDefault();
           void props.backend
             .respondAssistantCodeEdit?.("once")
             .then(() =>
@@ -1727,6 +1849,7 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.sequence === "a" || key.sequence === "A") {
+          key.preventDefault();
           void props.backend
             .respondAssistantCodeEdit?.("session")
             .then(() =>
@@ -1741,6 +1864,7 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.sequence === "n" || key.sequence === "N") {
+          key.preventDefault();
           void props.backend
             .respondAssistantCodeEdit?.("deny")
             .then(() => setNotice({ level: "info", text: "Denied hq2 code-edit request." }))
@@ -1752,6 +1876,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (activeTab === "assistant" && snapshot.assistant?.pendingBugReportRequest) {
         const pendingBug = snapshot.assistant.pendingBugReportRequest;
         if (key.sequence === "y" || key.sequence === "Y") {
+          key.preventDefault();
           void props.backend
             .respondAssistantBugReport?.("submit")
             .then((res) =>
@@ -1766,6 +1891,7 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.sequence === "e" || key.sequence === "E") {
+          key.preventDefault();
           if (props.backend.openInEditor) {
             void app
               .suspendTerminal(() => props.backend.openInEditor!(pendingBug.filePath))
@@ -1784,6 +1910,7 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.sequence === "n" || key.sequence === "N") {
+          key.preventDefault();
           void props.backend
             .respondAssistantBugReport?.("cancel")
             .then(() => setNotice({ level: "info", text: "Canceled GitHub bug report (draft kept locally)." }))
@@ -1806,6 +1933,7 @@ export function Hq2App(props: Hq2AppProps) {
           ? Number.parseInt(key.sequence!, 10) - 1
           : -1;
         if (digitIdx >= 0 && digitIdx < activeInteraction.options.length) {
+          key.preventDefault();
           const chosen = activeInteraction.options[digitIdx]!;
           void props.backend
             .respondInteraction({
@@ -1836,6 +1964,7 @@ export function Hq2App(props: Hq2AppProps) {
           activeInteraction.kind === "permission" &&
           (permKey === "y" || permKey === "a" || permKey === "n")
         ) {
+          key.preventDefault();
           const decision =
             permKey === "y" ? "allow" : permKey === "a" ? "allow_always" : "deny";
           void props.backend
@@ -1873,6 +2002,7 @@ export function Hq2App(props: Hq2AppProps) {
           key.sequence === "a" ||
           key.sequence === "n")
       ) {
+        key.preventDefault();
         void props.backend.sendInput(waitingAgentTarget.id, key.sequence, {
           literal: true,
           enter: true,
@@ -1896,6 +2026,8 @@ export function Hq2App(props: Hq2AppProps) {
       convPromptModeRef.current === "none";
 
     if (composerActive) {
+      const liveComposerText = getLiveComposerText();
+      const liveComposerChannel = getLiveComposerChannel();
       const activeMode = effectiveComposerMode;
       const editingChannel = composerEditingChannelRef.current;
       const liveIsMentionMode =
@@ -1904,17 +2036,17 @@ export function Hq2App(props: Hq2AppProps) {
       const liveIsAgentAcMode =
         (activeMode === "agent" || activeMode === "assistant") && !editingChannel;
       const liveMentionQuery = liveIsMentionMode
-        ? extractActiveMentionQuery(composerTextRef.current)
+        ? extractActiveMentionQuery(liveComposerText)
         : null;
       const liveAgentAcQuery = liveIsAgentAcMode
-        ? extractAgentAutocompleteQuery(composerTextRef.current)
+        ? extractAgentAutocompleteQuery(liveComposerText)
         : null;
       const liveMentionTargetCh =
         activeMode === "board-reply"
           ? selectedThreadSummary?.channel
           : activeMode === "team-post" && selectedRow?.kind === "team"
             ? selectedRow.team.boardChannel
-            : composerChannelRef.current;
+            : liveComposerChannel;
       const liveMentionSuggestions =
         liveMentionQuery && mentionDismissedStartRef.current !== liveMentionQuery.startIdx
           ? filterMentionCandidates(
@@ -2001,9 +2133,10 @@ export function Hq2App(props: Hq2AppProps) {
       };
 
       if (key.ctrl && key.name === "c") {
+        key.preventDefault();
         if (editingChannel) {
           updateComposerEditingChannel(false);
-        } else if (composerTextRef.current.length > 0) {
+        } else if (liveComposerText.length > 0) {
           clearComposerDraft();
         } else if (
           (activeMode === "agent" || activeMode === "assistant") &&
@@ -2030,6 +2163,7 @@ export function Hq2App(props: Hq2AppProps) {
       }
 
       if (key.ctrl && key.name === "p" && (activeMode === "agent" || activeMode === "assistant")) {
+        key.preventDefault();
         if (activeConversationSession && props.backend.manageQueue) {
           void props.backend
             .manageQueue(activeConversationSession.id, "pop")
@@ -2053,6 +2187,7 @@ export function Hq2App(props: Hq2AppProps) {
       }
 
       if (key.ctrl && key.name === "x" && (activeMode === "agent" || activeMode === "assistant")) {
+        key.preventDefault();
         if (activeConversationSession && props.backend.manageQueue) {
           void props.backend
             .manageQueue(activeConversationSession.id, "clear")
@@ -2071,7 +2206,8 @@ export function Hq2App(props: Hq2AppProps) {
       }
 
       if (key.ctrl && key.name === "g" && (activeMode === "agent" || activeMode === "assistant")) {
-        const steerText = composerTextRef.current.trim();
+        key.preventDefault();
+        const steerText = liveComposerText.trim();
         if (steerText && activeConversationSession && props.backend.steerSession) {
           clearComposerDraft();
           void props.backend
@@ -2092,6 +2228,7 @@ export function Hq2App(props: Hq2AppProps) {
       }
 
       if (key.name === "escape") {
+        key.preventDefault();
         if (editingChannel) {
           updateComposerEditingChannel(false);
         } else if (liveMentionQuery && liveMentionSuggestions.length > 0) {
@@ -2112,6 +2249,7 @@ export function Hq2App(props: Hq2AppProps) {
 
       if (liveAgentAcQuery && liveAgentAcSuggestions.length > 0) {
         if (key.name === "up") {
+          key.preventDefault();
           const cur = Math.max(0, Math.min(liveAgentAcSuggestions.length - 1, mentionSelectedIdxRef.current));
           const next = (cur - 1 + liveAgentAcSuggestions.length) % liveAgentAcSuggestions.length;
           updateMentionSelectedIdx(next);
@@ -2119,6 +2257,7 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.name === "down") {
+          key.preventDefault();
           const cur = Math.max(0, Math.min(liveAgentAcSuggestions.length - 1, mentionSelectedIdxRef.current));
           const next = (cur + 1) % liveAgentAcSuggestions.length;
           updateMentionSelectedIdx(next);
@@ -2126,10 +2265,11 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.name === "tab") {
+          key.preventDefault();
           const idx = Math.max(0, Math.min(liveAgentAcSuggestions.length - 1, mentionSelectedIdxRef.current));
           const chosen = liveAgentAcSuggestions[idx]!;
           applyComposerText(
-            applyAgentAutocomplete(composerTextRef.current, liveAgentAcQuery.startIdx, chosen),
+            applyAgentAutocomplete(liveComposerText, liveAgentAcQuery.startIdx, chosen),
           );
           updateMentionDismissedStart(null);
           return;
@@ -2138,6 +2278,7 @@ export function Hq2App(props: Hq2AppProps) {
 
       if (liveMentionQuery && liveMentionSuggestions.length > 0) {
         if (key.name === "up") {
+          key.preventDefault();
           const cur = Math.max(0, Math.min(liveMentionSuggestions.length - 1, mentionSelectedIdxRef.current));
           const next = (cur - 1 + liveMentionSuggestions.length) % liveMentionSuggestions.length;
           updateMentionSelectedIdx(next);
@@ -2145,6 +2286,7 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.name === "down") {
+          key.preventDefault();
           const cur = Math.max(0, Math.min(liveMentionSuggestions.length - 1, mentionSelectedIdxRef.current));
           const next = (cur + 1) % liveMentionSuggestions.length;
           updateMentionSelectedIdx(next);
@@ -2152,18 +2294,27 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (key.name === "tab") {
+          key.preventDefault();
           const idx = Math.max(0, Math.min(liveMentionSuggestions.length - 1, mentionSelectedIdxRef.current));
           const chosen = liveMentionSuggestions[idx]!;
           applyComposerText(
-            applyMentionCompletion(composerTextRef.current, liveMentionQuery.startIdx, chosen),
+            applyMentionCompletion(liveComposerText, liveMentionQuery.startIdx, chosen),
           );
           updateMentionDismissedStart(null);
           return;
         }
       }
 
-      // Arrow keys navigate lists (Board channels & messages, or Team row) or scroll conversations!
-      if (!editingChannel && (key.name === "up" || key.name === "down")) {
+      // Arrow keys move cursor between lines inside a multi-line composer when not at its
+      // top/bottom edge; otherwise they scroll conversations or navigate lists!
+      if (!editingChannel && (key.name === "up" || key.name === "down") && !key.shift && !key.super) {
+        if (key.name === "up" && canMoveCursorUpInTextarea(composerTextareaRef.current)) {
+          return;
+        }
+        if (key.name === "down" && canMoveCursorDownInTextarea(composerTextareaRef.current)) {
+          return;
+        }
+        key.preventDefault();
         const dir = key.name === "up" ? -1 : 1;
         if (activeTab === "agents" && !focusedSession) {
           if (agentsFocusRef.current === "conversation" && selectedRow?.kind === "agent") {
@@ -2206,17 +2357,20 @@ export function Hq2App(props: Hq2AppProps) {
       }
 
       if (key.name === "pageup") {
+        key.preventDefault();
         scrollActiveConversation(-Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
         return;
       }
       if (key.name === "pagedown") {
+        key.preventDefault();
         scrollActiveConversation(Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
         return;
       }
 
       if (key.name === "tab" && activeMode === "board-post") {
         if (editingChannel) {
-          const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
+          key.preventDefault();
+          const clean = liveComposerChannel.trim().replace(/^#/, "") || "general";
           updateComposerChannel(clean);
           updateComposerEditingChannel(false);
           return;
@@ -2224,10 +2378,11 @@ export function Hq2App(props: Hq2AppProps) {
         // In All activity / Open decisions (or when composer has text), Tab cycles target `#channel`;
         // on an empty specific channel, Tab switches between Channels sidebar and Channel Feed!
         if (
-          (!isSpecificBoardChannel || composerTextRef.current.length > 0) &&
+          (!isSpecificBoardChannel || liveComposerText.length > 0) &&
           postableChannels.length > 0
         ) {
-          const cur = composerChannelRef.current.trim().replace(/^#/, "");
+          key.preventDefault();
+          const cur = liveComposerChannel.trim().replace(/^#/, "");
           const idx = postableChannels.indexOf(cur);
           const delta = key.shift ? -1 : 1;
           const nextIdx =
@@ -2243,9 +2398,13 @@ export function Hq2App(props: Hq2AppProps) {
       if (
         activeTab === "agents" &&
         !editingChannel &&
-        composerTextRef.current === "" &&
-        key.name === "left"
+        liveComposerText === "" &&
+        key.name === "left" &&
+        !key.meta &&
+        !key.ctrl &&
+        !key.super
       ) {
+        key.preventDefault();
         if (focusedSessionIdRef.current) {
           updateFocusedSessionId(null);
         }
@@ -2258,9 +2417,10 @@ export function Hq2App(props: Hq2AppProps) {
       if (
         activeTab === "board" &&
         !editingChannel &&
-        composerTextRef.current === ""
+        liveComposerText === ""
       ) {
         if (key.name === "tab") {
+          key.preventDefault();
           if (boardThreadOpenRef.current) {
             closeBoardThreadDrawer(true);
             setBoardFocus("channels");
@@ -2269,7 +2429,8 @@ export function Hq2App(props: Hq2AppProps) {
           }
           return;
         }
-        if (key.name === "left") {
+        if (key.name === "left" && !key.meta && !key.ctrl && !key.super) {
+          key.preventDefault();
           if (boardThreadOpenRef.current) {
             closeBoardThreadDrawer(true);
           } else {
@@ -2277,7 +2438,8 @@ export function Hq2App(props: Hq2AppProps) {
           }
           return;
         }
-        if (key.name === "right") {
+        if (key.name === "right" && !key.meta && !key.ctrl && !key.super) {
+          key.preventDefault();
           if (boardFocus === "channels") {
             setBoardFocus("messages");
           } else if (!boardThreadOpenRef.current && selectedThreadSummary) {
@@ -2287,28 +2449,41 @@ export function Hq2App(props: Hq2AppProps) {
         }
       }
 
+      // Ctrl+K in Board Post: if mid-line, let native textarea run delete-to-line-end;
+      // if at EOL (or editingChannel), toggle custom `#channel` editor!
       if (key.ctrl && key.name === "k" && activeMode === "board-post") {
         if (editingChannel) {
-          const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
+          key.preventDefault();
+          const clean = liveComposerChannel.trim().replace(/^#/, "") || "general";
           updateComposerChannel(clean);
           updateComposerEditingChannel(false);
-        } else {
+          return;
+        }
+        if (isCursorAtEndOfLine(composerTextareaRef.current)) {
+          key.preventDefault();
           updateComposerEditingChannel(true);
+          return;
         }
         return;
       }
 
+      // Ctrl+E: if cursor is mid-line, let native textarea jump to end-of-line (iTerm2/Emacs);
+      // if already at end-of-line (or empty), open external `$EDITOR`!
       if (key.ctrl && key.name === "e" && !editingChannel) {
+        if (!isCursorAtEndOfLine(composerTextareaRef.current)) {
+          return;
+        }
+        key.preventDefault();
         if (!props.backend.editTextInEditor) {
           setNotice({ level: "warn", text: "External editor is unavailable in this backend." });
         } else {
-          const initial = composerTextRef.current;
+          const initial = liveComposerText;
           const draftKeyAtOpen = activeDraftKeyRef.current;
           const hint =
             activeMode === "board-reply"
               ? "board-reply"
               : activeMode === "board-post" || activeMode === "team-post"
-                ? `board-post-${composerChannelRef.current.replace(/[^a-zA-Z0-9_-]/g, "-")}`
+                ? `board-post-${liveComposerChannel.replace(/[^a-zA-Z0-9_-]/g, "-")}`
                 : "agent-message";
           void (async () => {
             try {
@@ -2333,48 +2508,32 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
 
-      if (key.ctrl && key.name === "u") {
-        if (editingChannel) {
-          updateComposerChannel("");
-        } else if (composerTextRef.current.length > 0) {
-          applyComposerText("");
-        } else {
-          scrollActiveConversation(-Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
-        }
+      // Ctrl+U when empty scrolls conversation up half a page; otherwise native delete-to-line-start!
+      if (key.ctrl && key.name === "u" && !editingChannel && liveComposerText.length === 0) {
+        key.preventDefault();
+        scrollActiveConversation(-Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
         return;
       }
 
-      if (key.ctrl && key.name === "d" && !editingChannel && composerTextRef.current.length === 0) {
+      // Ctrl+D when empty scrolls conversation down half a page; otherwise native forward-delete!
+      if (key.ctrl && key.name === "d" && !editingChannel && liveComposerText.length === 0) {
+        key.preventDefault();
         scrollActiveConversation(Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
         return;
       }
 
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPastedChunk(clip);
         return;
       }
 
-      if (key.ctrl && key.name === "w") {
+      // Shift+Enter / Option+Enter / Ctrl+J are handled natively by ComposerTextarea's newline action!
+      if (key.name === "return" && (editingChannel || (!key.shift && !key.meta))) {
+        key.preventDefault();
         if (editingChannel) {
-          updateComposerChannel(composerChannelRef.current.replace(/[^/]+\/?$/, ""));
-        } else {
-          applyComposerText(composerTextRef.current.replace(/\S+\s*$/, ""));
-        }
-        return;
-      }
-
-      if (
-        !editingChannel &&
-        ((key.ctrl && key.name === "j") || (key.name === "return" && (key.shift || key.meta)))
-      ) {
-        applyComposerText(`${composerTextRef.current}\n`);
-        return;
-      }
-
-      if (key.name === "return") {
-        if (editingChannel) {
-          const clean = composerChannelRef.current.trim().replace(/^#/, "") || "general";
+          const clean = liveComposerChannel.trim().replace(/^#/, "") || "general";
           updateComposerChannel(clean);
           updateComposerEditingChannel(false);
           return;
@@ -2387,7 +2546,7 @@ export function Hq2App(props: Hq2AppProps) {
             liveMentionQuery.query.toLowerCase() === chosen.insert.toLowerCase();
           if (mentionNavigatedRef.current || !isExactMatch) {
             applyComposerText(
-              applyMentionCompletion(composerTextRef.current, liveMentionQuery.startIdx, chosen),
+              applyMentionCompletion(liveComposerText, liveMentionQuery.startIdx, chosen),
             );
             updateMentionDismissedStart(null);
             return;
@@ -2398,18 +2557,18 @@ export function Hq2App(props: Hq2AppProps) {
           const chosen = liveAgentAcSuggestions[idx]!;
           const isExactMatch =
             liveAgentAcQuery.query.length > 0 &&
-            (chosen.insert.toLowerCase() === composerTextRef.current.trim().toLowerCase() ||
+            (chosen.insert.toLowerCase() === liveComposerText.trim().toLowerCase() ||
               liveAgentAcQuery.query.toLowerCase() === chosen.insert.slice(1).toLowerCase());
           if (mentionNavigatedRef.current || !isExactMatch) {
             applyComposerText(
-              applyAgentAutocomplete(composerTextRef.current, liveAgentAcQuery.startIdx, chosen),
+              applyAgentAutocomplete(liveComposerText, liveAgentAcQuery.startIdx, chosen),
             );
             updateMentionDismissedStart(null);
             return;
           }
         }
-        const text = composerTextRef.current.trim();
-        const targetCh = composerChannelRef.current.trim().replace(/^#/, "") || postTargetChannel;
+        const text = liveComposerText.trim();
+        const targetCh = liveComposerChannel.trim().replace(/^#/, "") || postTargetChannel;
 
         // Empty Enter drills into full-screen Session View / Team Board / Board Thread Drawer!
         if (!text) {
@@ -2701,23 +2860,26 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
 
-      if (key.name === "backspace") {
-        if (editingChannel) {
-          updateComposerChannel(composerChannelRef.current.slice(0, -1));
-        } else {
-          applyComposerText(composerTextRef.current.slice(0, -1));
+      // All other editing keys (typing, arrows, Option+Left/Right, Alt+b/f, Option+Backspace,
+      // Ctrl+A/E/F/B/W/U/K/D, Delete, Home/End, Cmd+Left/Right, Shift+Enter, Ctrl+J, Undo/Redo)
+      // flow straight through to OpenTUI's focused <textarea> / <input>!
+      // Fallback for fast same-tick bursts right after toggling focus before React commits focus():
+      if (editingChannel) {
+        if (!channelInputRef.current?.focused) {
+          if (key.name === "backspace") updateComposerChannel(liveComposerChannel.slice(0, -1));
+          else if (key.sequence && !key.ctrl && !key.meta) {
+            const clean = key.sequence.replace(/[\r\n\s#]+/g, "");
+            if (clean) updateComposerChannel(`${liveComposerChannel}${clean}`);
+          }
         }
-      } else if (key.sequence && !key.ctrl && !key.meta) {
-        const sanitized = key.sequence
-          .replace(/\r\n/g, "\n")
-          .replace(/\r/g, "\n")
-          .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
-        if (!sanitized) return;
-        if (editingChannel) {
-          const cleanChunk = sanitized.replace(/[\s#]+/g, "");
-          if (cleanChunk) updateComposerChannel(`${composerChannelRef.current}${cleanChunk}`);
-        } else {
-          applyComposerText(`${composerTextRef.current}${sanitized}`);
+      } else if (!composerTextareaRef.current?.focused) {
+        if (key.name === "backspace") applyComposerText(liveComposerText.slice(0, -1));
+        else if (key.sequence && !key.ctrl && !key.meta) {
+          const sanitized = key.sequence
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n")
+            .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+          if (sanitized) applyComposerText(`${liveComposerText}${sanitized}`);
         }
       }
       return;
@@ -2725,13 +2887,16 @@ export function Hq2App(props: Hq2AppProps) {
 
     // `less` search (`/`, `?`) and filter (`&`) prompt input inside Board Thread reader
     if (activeTab === "board" && boardFocus === "thread" && threadPromptModeRef.current !== "none") {
+      const livePrompt = getLiveThreadPromptText();
       if (key.name === "escape") {
+        key.preventDefault();
         updateThreadPromptMode("none");
         updateThreadPromptText("");
         return;
       }
       if (key.name === "return") {
-        const rawInput = threadPromptTextRef.current;
+        key.preventDefault();
+        const rawInput = livePrompt;
         const mode = threadPromptModeRef.current;
         updateThreadPromptMode("none");
         updateThreadPromptText("");
@@ -2779,18 +2944,21 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPastedChunk(clip);
         return;
       }
-      if (key.name === "backspace") {
-        if (threadPromptTextRef.current.length === 0) {
-          updateThreadPromptMode("none");
-        } else {
-          updateThreadPromptText(threadPromptTextRef.current.slice(0, -1));
+      if (key.name === "backspace" && livePrompt.length === 0) {
+        key.preventDefault();
+        updateThreadPromptMode("none");
+        return;
+      }
+      if (!threadPromptInputRef.current?.focused) {
+        if (key.name === "backspace") updateThreadPromptText(livePrompt.slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          updateThreadPromptText(`${livePrompt}${key.sequence}`);
         }
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        updateThreadPromptText(`${threadPromptTextRef.current}${key.sequence}`);
       }
       return;
     }
@@ -3325,13 +3493,16 @@ export function Hq2App(props: Hq2AppProps) {
         ? convMaxScroll
         : Math.max(0, Math.min(sessionViewScrollOffset, convMaxScroll));
 
+      const liveConvPrompt = getLiveConvPromptText();
       if (key.name === "escape") {
+        key.preventDefault();
         updateConvPromptMode("none");
         updateConvPromptText("");
         return;
       }
       if (key.name === "return") {
-        const rawInput = convPromptTextRef.current;
+        key.preventDefault();
+        const rawInput = liveConvPrompt;
         const mode = convPromptModeRef.current;
         updateConvPromptMode("none");
         updateConvPromptText("");
@@ -3380,18 +3551,21 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPastedChunk(clip);
         return;
       }
-      if (key.name === "backspace") {
-        if (convPromptTextRef.current.length === 0) {
-          updateConvPromptMode("none");
-        } else {
-          updateConvPromptText(convPromptTextRef.current.slice(0, -1));
+      if (key.name === "backspace" && liveConvPrompt.length === 0) {
+        key.preventDefault();
+        updateConvPromptMode("none");
+        return;
+      }
+      if (!convPromptInputRef.current?.focused) {
+        if (key.name === "backspace") updateConvPromptText(liveConvPrompt.slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          updateConvPromptText(`${liveConvPrompt}${key.sequence}`);
         }
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        updateConvPromptText(`${convPromptTextRef.current}${key.sequence}`);
       }
       void convSession;
       return;
@@ -5057,7 +5231,10 @@ export function Hq2App(props: Hq2AppProps) {
           verbose={verboseTranscript}
           spinnerFrame={spinnerFrame}
           composerFocused={composerFocused}
+          composerInputFocused={composerInputFocused}
           composerText={composerText}
+          onComposerChange={handleComposerChange}
+          composerTextareaRef={composerTextareaRef}
           pendingAttachAfterTurn={pendingAttachAfterTurn?.sessionId === focusedSession.id}
           handoffConfirmOpen={handoffConfirm?.session.id === focusedSession.id}
           pendingInteraction={effectiveTranscript.pendingInteraction ?? null}
@@ -5070,6 +5247,9 @@ export function Hq2App(props: Hq2AppProps) {
           lessFilterPattern={convFilterPattern}
           lessPromptMode={convPromptMode}
           lessPromptText={convPromptText}
+          onLessPromptChange={updateConvPromptText}
+          lessPromptFocused={convPromptInputFocused}
+          lessPromptInputRef={convPromptInputRef}
           lessCountPrefix={convCountPrefix}
           lessStatusMessage={convStatusMessage}
           columns={columns}
@@ -5089,8 +5269,28 @@ export function Hq2App(props: Hq2AppProps) {
             paddingRight={1}
           >
             {filterMode || filterQuery ? (
-              <box marginBottom={1}>
-                <text fg={filterMode ? T.ink : T.dim}>/{filterQuery || "_"}</text>
+              <box flexDirection="row" marginBottom={1} height={1}>
+                <text fg={filterMode ? T.working : T.dim} width={1} height={1} wrapMode="none">
+                  /
+                </text>
+                {filterMode ? (
+                  <SingleLineInput
+                    value={filterQuery}
+                    onChange={setFilterQuery}
+                    focused={filterInputFocused}
+                    accentColor={T.working}
+                    backgroundColor={T.pane}
+                    focusedBackgroundColor={T.pane}
+                    textColor={T.ink}
+                    focusedTextColor={T.ink}
+                    placeholder="filter..."
+                    inputRef={filterInputRef}
+                  />
+                ) : (
+                  <text fg={T.dim} height={1} wrapMode="none">
+                    {filterQuery}
+                  </text>
+                )}
               </box>
             ) : null}
 
@@ -5292,25 +5492,32 @@ export function Hq2App(props: Hq2AppProps) {
                             : "Hotkeys · Space/p type · Enter Board"}
                         </text>
                       </box>
-                      {!composerFocused && !composerText ? (
-                        <text fg={T.muted} wrapMode="none" height={1}>
-                          ▸ Post to #{selectedRow.team.boardChannel}… (press Space to focus)
+                      <box
+                        flexDirection="row"
+                        height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
+                      >
+                        <text
+                          fg={composerFocused ? T.accent : T.muted}
+                          wrapMode="none"
+                          width={2}
+                          height={1}
+                        >
+                          {rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
                         </text>
-                      ) : (
-                        rightComposerDisplay.lines.map((line, idx) => (
-                          <text
-                            key={idx}
-                            fg={composerFocused ? T.ink : T.dim}
-                            wrapMode="none"
-                            height={1}
-                          >
-                            <span fg={idx === 0 ? (composerFocused ? T.accent : T.muted) : T.muted}>
-                              {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                            </span>
-                            {line}
-                          </text>
-                        ))
-                      )}
+                        <ComposerTextarea
+                          value={composerText}
+                          onChange={handleComposerChange}
+                          focused={composerInputFocused}
+                          height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
+                          accentColor={T.accent}
+                          placeholder={
+                            composerFocused
+                              ? `Post to #${selectedRow.team.boardChannel}…`
+                              : `Post to #${selectedRow.team.boardChannel}… (press Space to focus)`
+                          }
+                          textareaRef={composerTextareaRef}
+                        />
+                      </box>
                     </box>
                   </box>
                 ) : null}
@@ -5391,6 +5598,9 @@ export function Hq2App(props: Hq2AppProps) {
                 <ConversationLessBar
                   promptMode={convPromptMode}
                   promptText={convPromptText}
+                  onPromptChange={updateConvPromptText}
+                  promptFocused={convPromptInputFocused}
+                  promptInputRef={convPromptInputRef}
                   countPrefix={convCountPrefix}
                   statusMessage={convStatusMessage}
                   filterPattern={convFilterPattern}
@@ -5472,27 +5682,34 @@ export function Hq2App(props: Hq2AppProps) {
                           : "→ focus · Space type · Enter full view"}
                     </text>
                   </box>
-                  {!composerFocused && !composerText ? (
-                    <text fg={T.muted} wrapMode="none" height={1}>
-                      {previewReaderActive
-                        ? "▸ Press r/→ to type · j/k/d/u/Space/b/g/G/% · / search · & filter · ← list"
-                        : `▸ Message ${selectedRow.session.name}… (press → or Space to focus)`}
+                  <box
+                    flexDirection="row"
+                    height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
+                  >
+                    <text
+                      fg={composerFocused ? T.working : T.muted}
+                      wrapMode="none"
+                      width={2}
+                      height={1}
+                    >
+                      {rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
                     </text>
-                  ) : (
-                    rightComposerDisplay.lines.map((line, idx) => (
-                      <text
-                        key={idx}
-                        fg={composerFocused ? T.ink : T.dim}
-                        wrapMode="none"
-                        height={1}
-                      >
-                        <span fg={idx === 0 ? (composerFocused ? T.working : T.muted) : T.muted}>
-                          {idx === 0 ? (rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                        </span>
-                        {line}
-                      </text>
-                    ))
-                  )}
+                    <ComposerTextarea
+                      value={composerText}
+                      onChange={handleComposerChange}
+                      focused={composerInputFocused}
+                      height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
+                      accentColor={T.working}
+                      placeholder={
+                        composerFocused
+                          ? `Message ${selectedRow.session.name}…`
+                          : previewReaderActive
+                            ? "Press r/→ to type · j/k/d/u/Space/b/g/G/% · / search · & filter · ← list"
+                            : `Message ${selectedRow.session.name}… (press → or Space to focus)`
+                      }
+                      textareaRef={composerTextareaRef}
+                    />
+                  </box>
                 </box>
               </box>
             ) : (
@@ -5527,6 +5744,9 @@ export function Hq2App(props: Hq2AppProps) {
           threadFollowMode={threadFollowMode}
           threadPromptMode={threadPromptMode}
           threadPromptText={threadPromptText}
+          onThreadPromptChange={updateThreadPromptText}
+          threadPromptFocused={threadPromptInputFocused}
+          threadPromptInputRef={threadPromptInputRef}
           threadCountPrefix={threadCountPrefix}
           threadStatusMessage={threadStatusMessage}
           composerMode={
@@ -5535,8 +5755,14 @@ export function Hq2App(props: Hq2AppProps) {
               : "none"
           }
           composerFocused={composerFocused}
+          composerInputFocused={composerInputFocused}
           composerText={composerText}
+          onComposerChange={handleComposerChange}
+          composerTextareaRef={composerTextareaRef}
           composerEditingChannel={composerEditingChannel}
+          composerChannelFocused={channelInputFocused}
+          onComposerChannelChange={updateComposerChannel}
+          composerChannelInputRef={channelInputRef}
           mentionSuggestions={mentionSuggestions}
           mentionSelectedIdx={mentionSelectedIdx}
           postTargetChannel={
@@ -5559,7 +5785,10 @@ export function Hq2App(props: Hq2AppProps) {
           verbose={verboseTranscript}
           spinnerFrame={spinnerFrame}
           composerFocused={composerFocused}
+          composerInputFocused={composerInputFocused}
           composerText={composerText}
+          onComposerChange={handleComposerChange}
+          composerTextareaRef={composerTextareaRef}
           pendingInteraction={effectiveAssistantTranscript.pendingInteraction ?? null}
           plan={effectiveAssistantTranscript.plan ?? null}
           contextUsage={effectiveAssistantTranscript.contextUsage ?? null}

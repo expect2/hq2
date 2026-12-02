@@ -11,8 +11,9 @@ const SECTIONS: Array<{ title: string; rows: Array<[string, string]> }> = [
     rows: [
       ["→ / ← (Tab)", "Switch Agent List ↔ Conversation (auto-focuses composer)"],
       ["Esc / r / Space", "Enter less Reader (Esc) · Focus message box (r, Space, →)"],
-      ["↑/↓ · ^E · ^J", "Navigate list or scroll · Open $EDITOR · Insert newline"],
-      ["Cmd+V / ^V · ^Y", "Paste anywhere (multi-line) · Copy latest reply (c/Y = full)"],
+      ["←/→ · Opt+←/→", "Move cursor · Jump word (Alt+b/f) · Opt+Bksp / ^W del word"],
+      ["^A/^E · ^U/^K · ^J", "Line start/end (^E at EOL → $EDITOR) · Kill · Newline"],
+      ["Cmd+V / ^V · ^Y", "Paste at cursor (multi-line) · Copy latest reply (c/Y = full)"],
       ["a / b / s", "Switch Agents, Board, and hq2 Assistant (in Hotkey mode)"],
       ["n / m / S", "New Team/Agent / Import session / Unified Settings (B/T/P/H)"],
       ["Ctrl+] / ? / q", "Jump to next waiting / Help / Close client (hq2d keeps running)"],

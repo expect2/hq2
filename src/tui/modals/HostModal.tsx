@@ -1,8 +1,10 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { HostConfig, HostRuntimeState } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste } from "../session.js";
+import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 
 export interface HostModalProps {
@@ -23,22 +25,38 @@ export function HostModal(props: HostModalProps) {
   const [addField, setAddField] = useState<0 | 1>(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const aliasInputRef = useRef<InputRenderable | null>(null);
+  const targetInputRef = useRef<InputRenderable | null>(null);
+
+  const getLiveAlias = () =>
+    aliasInputRef.current && !aliasInputRef.current.isDestroyed && aliasInputRef.current.focused
+      ? aliasInputRef.current.value
+      : alias;
+  const getLiveTarget = () =>
+    targetInputRef.current && !targetInputRef.current.isDestroyed && targetInputRef.current.focused
+      ? targetInputRef.current.value
+      : target;
 
   const applyPaste = (raw: string) => {
     if (props.active === false || !adding) return;
     const clean = sanitizePastedText(raw, { singleLine: true });
     if (!clean) return;
-    if (addField === 0) setAlias((s) => `${s}${clean}`);
-    else setTarget((s) => `${s}${clean}`);
+    if (addField === 0) {
+      if (!insertTextAtCursor(aliasInputRef.current, clean)) setAlias((s) => `${s}${clean}`);
+    } else {
+      if (!insertTextAtCursor(targetInputRef.current, clean)) setTarget((s) => `${s}${clean}`);
+    }
   };
 
   useTextPaste((raw) => {
+    if (aliasInputRef.current?.focused || targetInputRef.current?.focused) return;
     applyPaste(raw);
   });
 
   useKeyboard((key) => {
     if (props.active === false) return;
     if (key.name === "escape") {
+      key.preventDefault();
       if (adding) {
         setAdding(false);
         setError(null);
@@ -50,16 +68,21 @@ export function HostModal(props: HostModalProps) {
 
     if (adding) {
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPaste(clip);
         return;
       }
       if (key.name === "tab" || key.name === "up" || key.name === "down") {
+        key.preventDefault();
         setAddField((f) => (f === 0 ? 1 : 0));
         return;
       }
       if (key.name === "return" && !busy) {
-        if (!alias.trim() || !target.trim()) {
+        key.preventDefault();
+        const liveAlias = getLiveAlias().trim();
+        const liveTarget = getLiveTarget().trim();
+        if (!liveAlias || !liveTarget) {
           setError("Both alias and SSH target (user@host) are required.");
           return;
         }
@@ -67,8 +90,8 @@ export function HostModal(props: HostModalProps) {
         setError(null);
         void props
           .onAddHost({
-            alias: alias.trim(),
-            target: target.trim(),
+            alias: liveAlias,
+            target: liveTarget,
             addedAt: new Date().toISOString(),
           })
           .then(() => {
@@ -83,12 +106,15 @@ export function HostModal(props: HostModalProps) {
           });
         return;
       }
-      if (key.name === "backspace") {
-        if (addField === 0) setAlias((s) => s.slice(0, -1));
-        else setTarget((s) => s.slice(0, -1));
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        if (addField === 0) setAlias((s) => `${s}${key.sequence}`);
-        else setTarget((s) => `${s}${key.sequence}`);
+      const activeRef = addField === 0 ? aliasInputRef.current : targetInputRef.current;
+      if (!activeRef?.focused) {
+        if (key.name === "backspace") {
+          if (addField === 0) setAlias((s) => s.slice(0, -1));
+          else setTarget((s) => s.slice(0, -1));
+        } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          if (addField === 0) setAlias((s) => `${s}${key.sequence}`);
+          else setTarget((s) => `${s}${key.sequence}`);
+        }
       }
       return;
     }
@@ -156,12 +182,34 @@ export function HostModal(props: HostModalProps) {
       {adding ? (
         <box flexDirection="column" marginTop={1} border borderColor={T.border} padding={1}>
           <text fg={T.ink}>Add Remote SSH Host</text>
-          <text fg={addField === 0 ? T.ink : T.dim}>
-            {addField === 0 ? "▸ " : "  "}Alias: {alias || "(e.g. mini)"}
-          </text>
-          <text fg={addField === 1 ? T.ink : T.dim}>
-            {addField === 1 ? "▸ " : "  "}Target: {target || "(e.g. user@mini.tailnet)"}
-          </text>
+          <box flexDirection="row" height={1}>
+            <text fg={addField === 0 ? T.ink : T.dim} width={10} height={1} wrapMode="none">
+              {addField === 0 ? "▸ " : "  "}Alias:
+            </text>
+            <SingleLineInput
+              value={alias}
+              onChange={setAlias}
+              focused={props.active !== false && addField === 0}
+              placeholder="(e.g. mini)"
+              backgroundColor={T.elevated}
+              focusedBackgroundColor={T.elevated}
+              inputRef={aliasInputRef}
+            />
+          </box>
+          <box flexDirection="row" height={1}>
+            <text fg={addField === 1 ? T.ink : T.dim} width={10} height={1} wrapMode="none">
+              {addField === 1 ? "▸ " : "  "}Target:
+            </text>
+            <SingleLineInput
+              value={target}
+              onChange={setTarget}
+              focused={props.active !== false && addField === 1}
+              placeholder="(e.g. user@mini.tailnet)"
+              backgroundColor={T.elevated}
+              focusedBackgroundColor={T.elevated}
+              inputRef={targetInputRef}
+            />
+          </box>
           <text fg={T.muted}>{busy ? "Bootstrapping..." : "Tab switch · Enter add"}</text>
         </box>
       ) : null}

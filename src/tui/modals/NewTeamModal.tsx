@@ -1,7 +1,8 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type {
   CreateSessionParams,
   CreateTeamParams,
@@ -13,6 +14,11 @@ import type {
 import type { TeamTemplate } from "../../shared/templates.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste } from "../session.js";
+import {
+  insertTextAtCursor,
+  isCursorAtEndOfLine,
+  SingleLineInput,
+} from "../TextInputBox.js";
 import { T } from "../tokens.js";
 
 export interface NewTeamModalProps {
@@ -66,6 +72,27 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const [focusedField, setFocusedField] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const teamNameInputRef = useRef<InputRenderable | null>(null);
+  const dirInputRef = useRef<InputRenderable | null>(null);
+  const taskInputRef = useRef<InputRenderable | null>(null);
+  const contextInputRef = useRef<InputRenderable | null>(null);
+
+  const getLiveTeamName = () =>
+    teamNameInputRef.current && !teamNameInputRef.current.isDestroyed && teamNameInputRef.current.focused
+      ? teamNameInputRef.current.value
+      : teamName;
+  const getLiveDirText = () =>
+    dirInputRef.current && !dirInputRef.current.isDestroyed && dirInputRef.current.focused
+      ? dirInputRef.current.value
+      : dirText;
+  const getLiveTaskText = () =>
+    taskInputRef.current && !taskInputRef.current.isDestroyed && taskInputRef.current.focused
+      ? taskInputRef.current.value
+      : taskText;
+  const getLiveContextText = () =>
+    contextInputRef.current && !contextInputRef.current.isDestroyed && contextInputRef.current.focused
+      ? contextInputRef.current.value
+      : contextText;
 
   const selectedChoice = startChoices[sourceIdx % startChoices.length] ?? { kind: "none" as const };
   const selectedTemplate = selectedChoice.kind === "template" ? selectedChoice.template : null;
@@ -93,26 +120,30 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const submit = async () => {
     if (submitting) return;
     setError(null);
-    const effectiveCwd = expandUserPath(dirText) || props.cwd;
+    const liveDir = getLiveDirText();
+    const liveTeamName = getLiveTeamName();
+    const liveTask = getLiveTaskText();
+    const liveContext = getLiveContextText();
+    const effectiveCwd = expandUserPath(liveDir) || props.cwd;
     if (mode === "team") {
-      if (!teamName.trim()) {
+      if (!liveTeamName.trim()) {
         setError("Team name is required.");
         return;
       }
-      if (selectedTemplate?.taskRequirement === "required" && !taskText.trim()) {
+      if (selectedTemplate?.taskRequirement === "required" && !liveTask.trim()) {
         setError(`Template "${selectedTemplate.name}" requires a task prompt.`);
         return;
       }
       setSubmitting(true);
       try {
         const finalContext =
-          contextText.trim() ||
+          liveContext.trim() ||
           (selectedChoice.kind === "copy-team" ? selectedChoice.team.context?.trim() : undefined) ||
           undefined;
         await props.onCreateTeam({
-          name: teamName.trim(),
+          name: liveTeamName.trim(),
           templateName: selectedTemplate?.name,
-          task: hasTemplate ? taskText.trim() || undefined : undefined,
+          task: hasTemplate ? liveTask.trim() || undefined : undefined,
           context: finalContext,
           cwd: effectiveCwd,
           slots: [],
@@ -130,7 +161,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
           harness: selectedHarness,
           host: selectedHost,
           cwd: effectiveCwd,
-          prompt: taskText.trim() || undefined,
+          prompt: liveTask.trim() || undefined,
           settings: { permissions: selectedPerm },
         });
         props.onClose();
@@ -146,60 +177,85 @@ export function NewTeamModal(props: NewTeamModalProps) {
     if (mode === "team") {
       if (focusedField === 0) {
         const clean = sanitizePastedText(raw, { singleLine: true });
-        if (clean) setTeamName((s) => `${s}${clean}`);
+        if (clean && !insertTextAtCursor(teamNameInputRef.current, clean)) {
+          setTeamName((s) => `${s}${clean}`);
+        }
       } else if (focusedField === 2) {
         const clean = sanitizePastedText(raw, { singleLine: true });
-        if (clean) setDirText((s) => `${s}${clean}`);
+        if (clean && !insertTextAtCursor(dirInputRef.current, clean)) {
+          setDirText((s) => `${s}${clean}`);
+        }
       } else if (hasTemplate && focusedField === 3) {
-        const clean = sanitizePastedText(raw);
-        if (clean) setTaskText((s) => `${s}${clean}`);
+        const clean = sanitizePastedText(raw, { singleLine: true });
+        if (clean && !insertTextAtCursor(taskInputRef.current, clean)) {
+          setTaskText((s) => `${s}${clean}`);
+        }
       } else if (focusedField === contextFieldIdx) {
         const clean = sanitizePastedText(raw);
         if (clean) {
-          setContextText((s) => `${s}${clean}`);
           setContextEditedManually(true);
+          if (!clean.includes("\n") && insertTextAtCursor(contextInputRef.current, clean)) return;
+          setContextText((s) => `${s}${clean}`);
         }
       }
     } else {
       if (focusedField === 3) {
         const clean = sanitizePastedText(raw, { singleLine: true });
-        if (clean) setDirText((s) => `${s}${clean}`);
+        if (clean && !insertTextAtCursor(dirInputRef.current, clean)) {
+          setDirText((s) => `${s}${clean}`);
+        }
       } else if (focusedField === 4) {
-        const clean = sanitizePastedText(raw);
-        if (clean) setTaskText((s) => `${s}${clean}`);
+        const clean = sanitizePastedText(raw, { singleLine: true });
+        if (clean && !insertTextAtCursor(taskInputRef.current, clean)) {
+          setTaskText((s) => `${s}${clean}`);
+        }
       }
     }
   };
 
   useTextPaste((raw) => {
+    if (
+      teamNameInputRef.current?.focused ||
+      dirInputRef.current?.focused ||
+      taskInputRef.current?.focused ||
+      contextInputRef.current?.focused
+    ) {
+      return;
+    }
     applyPaste(raw);
   });
 
   useKeyboard((key) => {
     if (key.name === "escape") {
+      key.preventDefault();
       props.onClose();
       return;
     }
     if (key.ctrl && key.name === "v") {
+      key.preventDefault();
       const clip = app.pasteText();
       if (clip) applyPaste(clip);
       return;
     }
     if (key.name === "tab") {
+      key.preventDefault();
       setMode((m) => (m === "team" ? "solo" : "team"));
       setFocusedField(0);
       setError(null);
       return;
     }
     if (key.name === "up") {
+      key.preventDefault();
       setFocusedField((f) => (f - 1 + fieldCount) % fieldCount);
       return;
     }
     if (key.name === "down") {
+      key.preventDefault();
       setFocusedField((f) => (f + 1) % fieldCount);
       return;
     }
     if (key.name === "return") {
+      key.preventDefault();
       if (focusedField === fieldCount - 1 || key.ctrl) {
         void submit();
       } else {
@@ -212,9 +268,11 @@ export function NewTeamModal(props: NewTeamModalProps) {
       // Without template: 0: teamName, 1: startFrom, 2: directory, 3: context
       // With template:    0: teamName, 1: startFrom, 2: directory, 3: task, 4: context
       if (focusedField === 0) {
-        if (key.name === "backspace") setTeamName((s) => s.slice(0, -1));
-        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-          setTeamName((s) => `${s}${key.sequence}`);
+        if (!teamNameInputRef.current?.focused) {
+          if (key.name === "backspace") setTeamName((s) => s.slice(0, -1));
+          else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+            setTeamName((s) => `${s}${key.sequence}`);
+          }
         }
       } else if (focusedField === 1) {
         if (key.name === "left") {
@@ -229,19 +287,27 @@ export function NewTeamModal(props: NewTeamModalProps) {
           });
         }
       } else if (focusedField === 2) {
-        if (key.name === "backspace") setDirText((s) => s.slice(0, -1));
-        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-          setDirText((s) => `${s}${key.sequence}`);
+        if (!dirInputRef.current?.focused) {
+          if (key.name === "backspace") setDirText((s) => s.slice(0, -1));
+          else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+            setDirText((s) => `${s}${key.sequence}`);
+          }
         }
       } else if (hasTemplate && focusedField === 3) {
-        if (key.name === "backspace") setTaskText((s) => s.slice(0, -1));
-        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-          setTaskText((s) => `${s}${key.sequence}`);
+        if (!taskInputRef.current?.focused) {
+          if (key.name === "backspace") setTaskText((s) => s.slice(0, -1));
+          else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+            setTaskText((s) => `${s}${key.sequence}`);
+          }
         }
       } else if (focusedField === contextFieldIdx) {
         if (key.ctrl && key.name === "e" && props.onEditContextInEditor) {
+          if (contextInputRef.current?.focused && !isCursorAtEndOfLine(contextInputRef.current)) {
+            return;
+          }
+          key.preventDefault();
           void props
-            .onEditContextInEditor(contextText, teamName.trim() || "team")
+            .onEditContextInEditor(getLiveContextText(), getLiveTeamName().trim() || "team")
             .then((edited) => {
               if (edited !== null) {
                 setContextText(edited);
@@ -253,12 +319,14 @@ export function NewTeamModal(props: NewTeamModalProps) {
             });
           return;
         }
-        if (key.name === "backspace") {
-          setContextText((s) => s.slice(0, -1));
-          setContextEditedManually(true);
-        } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-          setContextText((s) => `${s}${key.sequence}`);
-          setContextEditedManually(true);
+        if (!contextInputRef.current?.focused) {
+          if (key.name === "backspace") {
+            setContextText((s) => s.slice(0, -1));
+            setContextEditedManually(true);
+          } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+            setContextText((s) => `${s}${key.sequence}`);
+            setContextEditedManually(true);
+          }
         }
       }
     } else {
@@ -273,14 +341,18 @@ export function NewTeamModal(props: NewTeamModalProps) {
         if (key.name === "left") setPermIdx((i) => (i - 1 + PERM_CYCLE.length) % PERM_CYCLE.length);
         if (key.name === "right" || key.name === "space") setPermIdx((i) => (i + 1) % PERM_CYCLE.length);
       } else if (focusedField === 3) {
-        if (key.name === "backspace") setDirText((s) => s.slice(0, -1));
-        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-          setDirText((s) => `${s}${key.sequence}`);
+        if (!dirInputRef.current?.focused) {
+          if (key.name === "backspace") setDirText((s) => s.slice(0, -1));
+          else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+            setDirText((s) => `${s}${key.sequence}`);
+          }
         }
       } else if (focusedField === 4) {
-        if (key.name === "backspace") setTaskText((s) => s.slice(0, -1));
-        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-          setTaskText((s) => `${s}${key.sequence}`);
+        if (!taskInputRef.current?.focused) {
+          if (key.name === "backspace") setTaskText((s) => s.slice(0, -1));
+          else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+            setTaskText((s) => `${s}${key.sequence}`);
+          }
         }
       }
     }
@@ -320,10 +392,13 @@ export function NewTeamModal(props: NewTeamModalProps) {
 
       {mode === "team" ? (
         <box flexDirection="column" gap={0}>
-          <FieldRow
+          <InputFieldRow
             focused={focusedField === 0}
             label="Team Name"
-            value={teamName || "(type team name...)"}
+            value={teamName}
+            onChange={setTeamName}
+            placeholder="(type team name...)"
+            inputRef={teamNameInputRef}
           />
           <FieldRow
             focused={focusedField === 1}
@@ -335,19 +410,47 @@ export function NewTeamModal(props: NewTeamModalProps) {
               <text fg={T.muted}>{"  "}{selectedTemplate.description}</text>
             </box>
           ) : null}
-          <FieldRow focused={focusedField === 2} label="Directory" value={dirText || "_"} />
+          <InputFieldRow
+            focused={focusedField === 2}
+            label="Directory"
+            value={dirText}
+            onChange={setDirText}
+            placeholder="/path/to/repo"
+            inputRef={dirInputRef}
+          />
           {hasTemplate ? (
-            <FieldRow
+            <InputFieldRow
               focused={focusedField === 3}
               label="Focus / Task"
-              value={taskText || (taskRequired ? "(required goal prompt...)" : "(optional focus / goal...)")}
+              value={taskText}
+              onChange={setTaskText}
+              placeholder={taskRequired ? "(required goal prompt...)" : "(optional focus / goal...)"}
+              inputRef={taskInputRef}
             />
           ) : null}
-          <FieldRow
-            focused={focusedField === contextFieldIdx}
-            label="Domain Context"
-            value={contextDisplay}
-          />
+          {contextLines.length > 1 ? (
+            <FieldRow
+              focused={focusedField === contextFieldIdx}
+              label="Domain Context"
+              value={contextDisplay}
+            />
+          ) : (
+            <InputFieldRow
+              focused={focusedField === contextFieldIdx}
+              label="Domain Context"
+              value={contextText}
+              onChange={(next) => {
+                setContextText(next);
+                setContextEditedManually(true);
+              }}
+              placeholder={
+                props.onEditContextInEditor
+                  ? "(optional shared context — type or Ctrl+E for $EDITOR)"
+                  : "(optional shared context for team members...)"
+              }
+              inputRef={contextInputRef}
+            />
+          )}
           <box marginTop={1} paddingLeft={1}>
             <text fg={T.muted}>
               Switch cooperation model anytime with [c] or edit domain context with [e] on the team row.
@@ -359,8 +462,22 @@ export function NewTeamModal(props: NewTeamModalProps) {
           <FieldRow focused={focusedField === 0} label="Harness" value={`◀ ${selectedHarness} ▶`} />
           <FieldRow focused={focusedField === 1} label="Host" value={`◀ ${selectedHost} ▶`} />
           <FieldRow focused={focusedField === 2} label="Permissions" value={`◀ ${selectedPerm} ▶`} />
-          <FieldRow focused={focusedField === 3} label="Directory" value={dirText || "_"} />
-          <FieldRow focused={focusedField === 4} label="Prompt" value={taskText || "(optional initial prompt)"} />
+          <InputFieldRow
+            focused={focusedField === 3}
+            label="Directory"
+            value={dirText}
+            onChange={setDirText}
+            placeholder="/path/to/repo"
+            inputRef={dirInputRef}
+          />
+          <InputFieldRow
+            focused={focusedField === 4}
+            label="Prompt"
+            value={taskText}
+            onChange={setTaskText}
+            placeholder="(optional initial prompt)"
+            inputRef={taskInputRef}
+          />
         </box>
       )}
 
@@ -408,6 +525,39 @@ function FieldRow(props: { focused: boolean; label: string; value: string }) {
         {props.label}
       </text>
       <text fg={props.focused ? T.ink : T.dim}>{props.value}</text>
+    </box>
+  );
+}
+
+function InputFieldRow(props: {
+  focused: boolean;
+  label: string;
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+  inputRef: React.MutableRefObject<InputRenderable | null>;
+}) {
+  return (
+    <box
+      flexDirection="row"
+      backgroundColor={props.focused ? T.selection : T.elevated}
+      paddingLeft={1}
+      paddingRight={1}
+      height={1}
+    >
+      <text fg={props.focused ? T.ink : T.dim} width={18} height={1} wrapMode="none">
+        {props.focused ? "▸ " : "  "}
+        {props.label}
+      </text>
+      <SingleLineInput
+        value={props.value}
+        onChange={props.onChange}
+        focused={props.focused}
+        placeholder={props.placeholder}
+        backgroundColor={T.elevated}
+        focusedBackgroundColor={T.selection}
+        inputRef={props.inputRef}
+      />
     </box>
   );
 }

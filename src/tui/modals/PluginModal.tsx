@@ -1,8 +1,10 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { InstalledPluginStatus } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste } from "../session.js";
+import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 
 export interface PluginModalProps {
@@ -22,20 +24,30 @@ export function PluginModal(props: PluginModalProps) {
   const [spec, setSpec] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const specInputRef = useRef<InputRenderable | null>(null);
+
+  const getLiveSpec = () =>
+    specInputRef.current && !specInputRef.current.isDestroyed && specInputRef.current.focused
+      ? specInputRef.current.value
+      : spec;
 
   const applyPaste = (raw: string) => {
     if (props.active === false || !installing) return;
     const clean = sanitizePastedText(raw, { singleLine: true });
-    if (clean) setSpec((s) => `${s}${clean}`);
+    if (clean && !insertTextAtCursor(specInputRef.current, clean)) {
+      setSpec((s) => `${s}${clean}`);
+    }
   };
 
   useTextPaste((raw) => {
+    if (specInputRef.current?.focused) return;
     applyPaste(raw);
   });
 
   useKeyboard((key) => {
     if (props.active === false) return;
     if (key.name === "escape") {
+      key.preventDefault();
       if (installing) {
         setInstalling(false);
         setError(null);
@@ -47,16 +59,19 @@ export function PluginModal(props: PluginModalProps) {
 
     if (installing) {
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPaste(clip);
         return;
       }
       if (key.name === "return" && !busy) {
-        if (!spec.trim()) return;
+        key.preventDefault();
+        const liveSpec = getLiveSpec().trim();
+        if (!liveSpec) return;
         setBusy(true);
         setError(null);
         void props
-          .onInstall(spec.trim())
+          .onInstall(liveSpec)
           .then(() => {
             setSpec("");
             setInstalling(false);
@@ -68,9 +83,11 @@ export function PluginModal(props: PluginModalProps) {
           });
         return;
       }
-      if (key.name === "backspace") setSpec((s) => s.slice(0, -1));
-      else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        setSpec((s) => `${s}${key.sequence}`);
+      if (!specInputRef.current?.focused) {
+        if (key.name === "backspace") setSpec((s) => s.slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          setSpec((s) => `${s}${key.sequence}`);
+        }
       }
       return;
     }
@@ -149,7 +166,20 @@ export function PluginModal(props: PluginModalProps) {
       {installing ? (
         <box flexDirection="column" marginTop={1} border borderColor={T.border} padding={1}>
           <text fg={T.ink}>Install Plugin (owner/repo[#ref] or ./local/path)</text>
-          <text fg={T.ink}>▸ {spec || "_"}</text>
+          <box flexDirection="row" height={1}>
+            <text fg={T.working} width={2} height={1} wrapMode="none">
+              {"▸ "}
+            </text>
+            <SingleLineInput
+              value={spec}
+              onChange={setSpec}
+              focused={props.active !== false && installing}
+              placeholder="owner/repo or ./local/path"
+              backgroundColor={T.elevated}
+              focusedBackgroundColor={T.elevated}
+              inputRef={specInputRef}
+            />
+          </box>
           <text fg={T.muted}>{busy ? "Installing..." : "Enter install · Esc cancel"}</text>
         </box>
       ) : null}

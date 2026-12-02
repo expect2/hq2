@@ -1,3 +1,5 @@
+import type { InputRenderable, TextareaRenderable } from "@opentui/core";
+import type { MutableRefObject } from "react";
 import type {
   AgentSession,
   BoardAuthStatus,
@@ -7,6 +9,7 @@ import type {
   Team,
 } from "../shared/protocol.js";
 import { brailleSpinner, buildTrailPulseBarSpans } from "./animations.js";
+import { ComposerTextarea, SingleLineInput } from "./TextInputBox.js";
 import { formatCompactModel, T, truncate } from "./tokens.js";
 
 export const OPTIMISTIC_ID_PREFIX = "optimistic:";
@@ -585,12 +588,21 @@ export interface BoardViewProps {
   threadFollowMode: boolean;
   threadPromptMode: ThreadPromptMode;
   threadPromptText: string;
+  onThreadPromptChange?: (next: string) => void;
+  threadPromptFocused?: boolean;
+  threadPromptInputRef?: MutableRefObject<InputRenderable | null>;
   threadCountPrefix: string;
   threadStatusMessage: string | null;
   composerMode: "none" | "board-reply" | "board-post";
   composerFocused?: boolean;
+  composerInputFocused?: boolean;
   composerText: string;
+  onComposerChange?: (next: string) => void;
+  composerTextareaRef?: MutableRefObject<TextareaRenderable | null>;
   composerEditingChannel?: boolean;
+  composerChannelFocused?: boolean;
+  onComposerChannelChange?: (next: string) => void;
+  composerChannelInputRef?: MutableRefObject<InputRenderable | null>;
   mentionSuggestions?: MentionCandidate[];
   mentionSelectedIdx?: number;
   postTargetChannel: string;
@@ -831,22 +843,39 @@ export function BoardView(props: BoardViewProps) {
           paddingRight={1}
         >
           <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-            <text
-              fg={!composerFocused ? T.dim : composerEditingChannel ? T.warn : T.accent}
-              wrapMode="none"
-              height={1}
-            >
-              <b>
-                {composerEditingChannel
-                  ? `Channel → #${tailSlice(postTargetChannel, Math.max(12, w - 28))}_`
-                  : `Message #${truncate(postTargetChannel, Math.max(14, w - 34))}`}
-              </b>
-              {!composerEditingChannel && composerDisplay.paragraphCount > 1 ? (
-                <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
-              ) : !composerEditingChannel && composerDisplay.hiddenAbove > 0 ? (
-                <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
-              ) : null}
-            </text>
+            {composerEditingChannel ? (
+              <box flexDirection="row" flexGrow={1} height={1}>
+                <text fg={T.warn} wrapMode="none" height={1}>
+                  <b>Channel → #</b>
+                </text>
+                <SingleLineInput
+                  value={postTargetChannel}
+                  onChange={(next) => props.onComposerChannelChange?.(next)}
+                  focused={props.composerChannelFocused ?? (composerFocused && Boolean(composerEditingChannel))}
+                  accentColor={T.warn}
+                  backgroundColor={T.elevated}
+                  focusedBackgroundColor={T.elevated}
+                  textColor={T.warn}
+                  focusedTextColor={T.warn}
+                  placeholder="general"
+                  sanitize={(raw) => raw.replace(/[\s#]+/g, "")}
+                  inputRef={props.composerChannelInputRef}
+                />
+              </box>
+            ) : (
+              <text
+                fg={!composerFocused ? T.dim : T.accent}
+                wrapMode="none"
+                height={1}
+              >
+                <b>{`Message #${truncate(postTargetChannel, Math.max(14, w - 34))}`}</b>
+                {composerDisplay.paragraphCount > 1 ? (
+                  <span fg={T.dim}> [{composerDisplay.paragraphCount} lines]</span>
+                ) : composerDisplay.hiddenAbove > 0 ? (
+                  <span fg={T.dim}> [↑{composerDisplay.hiddenAbove}]</span>
+                ) : null}
+              </text>
+            )}
             <text fg={T.muted} wrapMode="none" height={1}>
               {!composerFocused
                 ? "Hotkeys · Space/p type · Enter thread"
@@ -869,19 +898,30 @@ export function BoardView(props: BoardViewProps) {
                 composerTextWidth,
               )}
             </text>
-          ) : !composerFocused && !composerText ? (
-            <text fg={T.muted} wrapMode="none" height={1}>
-              ▸ Message #{postTargetChannel}… (press Space to focus)
-            </text>
           ) : (
-            composerDisplay.lines.map((line, idx) => (
-              <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-                <span fg={idx === 0 ? (composerFocused ? T.accent : T.muted) : T.muted}>
-                  {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                </span>
-                {line}
+            <box flexDirection="row" height={Math.min(4, Math.max(1, composerDisplay.lines.length))}>
+              <text
+                fg={composerFocused ? T.accent : T.muted}
+                wrapMode="none"
+                width={2}
+                height={1}
+              >
+                {composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
               </text>
-            ))
+              <ComposerTextarea
+                value={composerText}
+                onChange={(next) => props.onComposerChange?.(next)}
+                focused={props.composerInputFocused ?? composerFocused}
+                height={Math.min(4, Math.max(1, composerDisplay.lines.length))}
+                accentColor={T.accent}
+                placeholder={
+                  composerFocused
+                    ? `Message #${postTargetChannel}…`
+                    : `Message #${postTargetChannel}… (press Space to focus)`
+                }
+                textareaRef={props.composerTextareaRef}
+              />
+            </box>
           )}
         </box>
       </box>
@@ -1236,14 +1276,17 @@ export function BoardView(props: BoardViewProps) {
               {/* `less` Search / Filter Prompt or Thread Status Bar */}
               {threadPromptMode !== "none" ? (
                 <box
+                  flexDirection="row"
+                  justifyContent="space-between"
+                  gap={1}
                   backgroundColor={T.elevated}
                   border
                   borderColor={T.warn}
                   paddingLeft={1}
                   paddingRight={1}
                 >
-                  <text fg={T.ink}>
-                    <span fg={T.warn}>
+                  <box flexDirection="row" flexGrow={1} height={1}>
+                    <text fg={T.warn} wrapMode="none" height={1} width={1}>
                       <b>
                         {threadPromptMode === "search-fwd"
                           ? "/"
@@ -1251,14 +1294,24 @@ export function BoardView(props: BoardViewProps) {
                             ? "?"
                             : "&"}
                       </b>
-                    </span>
-                    {threadPromptText}_
-                    <span fg={T.muted}>
-                      {" "}
-                      {threadPromptMode === "filter"
-                        ? "(Enter filter, empty clears · ! negates)"
-                        : "(Enter search · ! negates · Esc cancel)"}
-                    </span>
+                    </text>
+                    <SingleLineInput
+                      value={threadPromptText}
+                      onChange={(next) => props.onThreadPromptChange?.(next)}
+                      focused={props.threadPromptFocused ?? true}
+                      accentColor={T.warn}
+                      backgroundColor={T.elevated}
+                      focusedBackgroundColor={T.elevated}
+                      textColor={T.ink}
+                      focusedTextColor={T.ink}
+                      placeholder=""
+                      inputRef={props.threadPromptInputRef}
+                    />
+                  </box>
+                  <text fg={T.muted} wrapMode="none" height={1}>
+                    {threadPromptMode === "filter"
+                      ? "(Enter filter, empty clears · ! negates)"
+                      : "(Enter search · ! negates · Esc cancel)"}
                   </text>
                 </box>
               ) : !showComposerBox || threadCountPrefix || threadStatusMessage || threadFollowMode ? (
@@ -1348,20 +1401,29 @@ export function BoardView(props: BoardViewProps) {
                     : "Reader · r reply · Esc/q close"}
                 </text>
               </box>
-              {!composerFocused && !composerText ? (
-                <text fg={T.muted} wrapMode="none" height={1}>
-                  ▸ Reply in thread… (press r to focus · Esc/q to close)
+              <box flexDirection="row" height={Math.min(4, Math.max(1, composerDisplay.lines.length))}>
+                <text
+                  fg={composerFocused ? T.accent : T.muted}
+                  wrapMode="none"
+                  width={2}
+                  height={1}
+                >
+                  {composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
                 </text>
-              ) : (
-                composerDisplay.lines.map((line, idx) => (
-                  <text key={idx} fg={composerFocused ? T.ink : T.dim} wrapMode="none" height={1}>
-                    <span fg={idx === 0 ? (composerFocused ? T.accent : T.muted) : T.muted}>
-                      {idx === 0 ? (composerDisplay.hiddenAbove > 0 ? "↑ " : "▸ ") : "  "}
-                    </span>
-                    {line}
-                  </text>
-                ))
-              )}
+                <ComposerTextarea
+                  value={composerText}
+                  onChange={(next) => props.onComposerChange?.(next)}
+                  focused={props.composerInputFocused ?? composerFocused}
+                  height={Math.min(4, Math.max(1, composerDisplay.lines.length))}
+                  accentColor={T.accent}
+                  placeholder={
+                    composerFocused
+                      ? "Reply in thread…"
+                      : "Reply in thread… (press r to focus · Esc/q to close)"
+                  }
+                  textareaRef={props.composerTextareaRef}
+                />
+              </box>
             </box>
           ) : null}
         </box>

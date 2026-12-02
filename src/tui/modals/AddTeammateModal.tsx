@@ -1,3 +1,4 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
 import type {
@@ -9,6 +10,7 @@ import type {
 } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste } from "../session.js";
+import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 
 export interface AddTeammateModalProps {
@@ -35,6 +37,7 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
 
   const [name, setName] = useState("");
   const nameRef = useRef("");
+  const nameInputRef = useRef<InputRenderable | null>(null);
   const [roleIdx, setRoleIdx] = useState(0);
   const roleIdxRef = useRef(0);
   const [harnessIdx, setHarnessIdx] = useState(0);
@@ -71,42 +74,56 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
   const hostFieldIdx = hasRoles ? 3 : 2;
   const permFieldIdx = hasRoles ? 4 : 3;
 
+  const getLiveName = () =>
+    nameInputRef.current && !nameInputRef.current.isDestroyed && nameInputRef.current.focused
+      ? nameInputRef.current.value
+      : nameRef.current;
+
   const applyPaste = (raw: string) => {
     if (focusedRef.current !== 0) return;
     const clean = sanitizePastedText(raw, { singleLine: true });
-    if (clean) updateName(`${nameRef.current}${clean}`);
+    if (!clean) return;
+    if (!insertTextAtCursor(nameInputRef.current, clean)) {
+      updateName(`${getLiveName()}${clean}`);
+    }
   };
 
   useTextPaste((raw) => {
+    if (nameInputRef.current?.focused) return;
     applyPaste(raw);
   });
 
   useKeyboard((key) => {
     if (key.name === "escape") {
+      key.preventDefault();
       props.onClose();
       return;
     }
     if (key.ctrl && key.name === "v") {
+      key.preventDefault();
       const clip = app.pasteText();
       if (clip) applyPaste(clip);
       return;
     }
     if (key.name === "up") {
+      key.preventDefault();
       updateFocused(focusedRef.current - 1);
       return;
     }
     if (key.name === "down" || key.name === "tab") {
+      key.preventDefault();
       updateFocused(focusedRef.current + 1);
       return;
     }
     if (key.name === "return" && !submitting) {
+      key.preventDefault();
       setSubmitting(true);
       setError(null);
       const chosenRole = hasRoles ? (roleChoices[roleIdxRef.current % roleChoices.length] ?? null) : null;
       void props
         .onAdd({
           teamId: props.team.id,
-          name: nameRef.current.trim() || undefined,
+          name: getLiveName().trim() || undefined,
           role: chosenRole ?? undefined,
           harness,
           host,
@@ -122,9 +139,11 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
 
     const curFocused = focusedRef.current;
     if (curFocused === 0) {
-      if (key.name === "backspace") updateName(nameRef.current.slice(0, -1));
-      else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        updateName(`${nameRef.current}${key.sequence}`);
+      if (!nameInputRef.current?.focused) {
+        if (key.name === "backspace") updateName(getLiveName().slice(0, -1));
+        else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          updateName(`${getLiveName()}${key.sequence}`);
+        }
       }
     } else if (curFocused === roleFieldIdx) {
       if (key.name === "left") updateRoleIdx(roleIdxRef.current - 1);
@@ -160,10 +179,19 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
         <text fg={T.dim}>[Esc] cancel</text>
       </box>
 
-      <box backgroundColor={focused === 0 ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === 0 ? T.ink : T.dim}>
-          {focused === 0 ? "▸ " : "  "}Name:        {name || "(leave blank for musician callsign)"}
+      <box flexDirection="row" backgroundColor={focused === 0 ? T.selection : T.elevated} paddingLeft={1} height={1}>
+        <text fg={focused === 0 ? T.ink : T.dim} width={15} height={1} wrapMode="none">
+          {focused === 0 ? "▸ " : "  "}Name:
         </text>
+        <SingleLineInput
+          value={name}
+          onChange={updateName}
+          focused={focused === 0}
+          placeholder="(leave blank for musician callsign)"
+          backgroundColor={T.elevated}
+          focusedBackgroundColor={T.selection}
+          inputRef={nameInputRef}
+        />
       </box>
       {hasRoles ? (
         <box backgroundColor={focused === roleFieldIdx ? T.selection : T.elevated} paddingLeft={1}>

@@ -1,5 +1,6 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type {
   AllTemplatesResult,
   SystemPromptTemplate,
@@ -7,6 +8,7 @@ import type {
 } from "../../shared/templates.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste } from "../session.js";
+import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
 import { T, truncate } from "../tokens.js";
 
 export interface TemplatesModalProps {
@@ -137,13 +139,22 @@ export function TemplatesModal(props: TemplatesModalProps) {
       });
   };
 
+  const newNameInputRef = useRef<InputRenderable | null>(null);
+  const getLiveNewName = () =>
+    newNameInputRef.current && !newNameInputRef.current.isDestroyed && newNameInputRef.current.focused
+      ? newNameInputRef.current.value
+      : newName;
+
   const applyPaste = (raw: string) => {
     if (props.active === false || busy || !creating) return;
     const clean = sanitizePastedText(raw, { singleLine: true });
-    if (clean) setNewName((s) => `${s}${clean}`);
+    if (clean && !insertTextAtCursor(newNameInputRef.current, clean)) {
+      setNewName((s) => `${s}${clean}`);
+    }
   };
 
   useTextPaste((raw) => {
+    if (newNameInputRef.current?.focused) return;
     applyPaste(raw);
   });
 
@@ -152,18 +163,21 @@ export function TemplatesModal(props: TemplatesModalProps) {
 
     if (creating) {
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPaste(clip);
         return;
       }
       if (key.name === "escape") {
+        key.preventDefault();
         setCreating(false);
         setNewName("");
         setError(null);
         return;
       }
       if (key.name === "return") {
-        const clean = newName.trim().toLowerCase();
+        key.preventDefault();
+        const clean = getLiveNewName().trim().toLowerCase();
         if (!clean) {
           setError("Template name is required.");
           return;
@@ -173,10 +187,12 @@ export function TemplatesModal(props: TemplatesModalProps) {
         runEdit("team", clean, "user");
         return;
       }
-      if (key.name === "backspace") {
-        setNewName((s) => s.slice(0, -1));
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        setNewName((s) => `${s}${key.sequence}`);
+      if (!newNameInputRef.current?.focused) {
+        if (key.name === "backspace") {
+          setNewName((s) => s.slice(0, -1));
+        } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          setNewName((s) => `${s}${key.sequence}`);
+        }
       }
       return;
     }
@@ -385,13 +401,32 @@ export function TemplatesModal(props: TemplatesModalProps) {
         <box
           flexDirection="row"
           justifyContent="space-between"
+          gap={1}
           marginTop={1}
           backgroundColor={T.selection}
           paddingLeft={1}
           paddingRight={1}
+          height={1}
         >
-          <text fg={T.ink}>New team template name: {newName || "_"}</text>
-          <text fg={T.dim}>Enter create & edit · Esc cancel</text>
+          <box flexDirection="row" flexGrow={1} height={1}>
+            <text fg={T.ink} width={24} height={1} wrapMode="none">
+              New team template name:
+            </text>
+            <SingleLineInput
+              value={newName}
+              onChange={setNewName}
+              focused={props.active !== false && creating}
+              placeholder="my-template"
+              backgroundColor={T.selection}
+              focusedBackgroundColor={T.selection}
+              textColor={T.ink}
+              focusedTextColor={T.ink}
+              inputRef={newNameInputRef}
+            />
+          </box>
+          <text fg={T.dim} height={1} wrapMode="none">
+            Enter create & edit · Esc cancel
+          </text>
         </box>
       ) : null}
 

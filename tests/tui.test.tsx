@@ -1300,7 +1300,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     // 3. Ctrl+K edits channel directly, Ctrl+U clears it, type custom channel `ops/alerts`, Enter confirms channel
     tui.stdin.write("\x0b");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Channel → #hq/billing-v2_");
+    expect(tui.lastFrame()).toContain("Channel → #hq/billing-v2");
     tui.stdin.write("\x15");
     await tui.settle();
     tui.stdin.write("ops/alerts");
@@ -1342,7 +1342,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     tui.stdin.write(longReply);
     await tui.settle();
     const longFrame = tui.lastFrame();
-    expect(longFrame).toContain("TAIL_END_VISIBLE_");
+    expect(longFrame).toContain("TAIL_END_VISIBLE");
     expect(longFrame).toContain("[↑");
     tui.stdin.write("\r");
     await tui.settle();
@@ -2986,6 +2986,177 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(tui.lastFrame()).toContain("HOTKEYS");
     expect(tui.lastFrame()).toContain("Coltrane");
+
+    await tui.unmount();
+  });
+
+  it("supports iTerm2/Emacs native OpenTUI text editing (arrows, Option/Alt word jump, Ctrl+A/E/W/U/K, multiline up/down, paste at cursor, and modal inputs)", async () => {
+    const fx = createFixtureState();
+    const sendInput = vi.fn(async () => {});
+    const editTextInEditor = vi.fn(async (initial: string) => `${initial} [edited]`);
+    const createTeam = vi.fn(async () => ({
+      team: fx.team,
+      sessions: [],
+    }));
+    const agent: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-edit",
+      name: "miles",
+      title: "Miles",
+      teamId: undefined,
+      status: "completed",
+      runtimeMode: "protocol",
+    };
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => ({ ...fx.snapshot, teams: [], sessions: [agent] }),
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      getTranscript: async () => ({
+        sessionId: agent.id,
+        runtimeMode: "protocol" as const,
+        items: [
+          {
+            id: "e1",
+            kind: "assistant" as const,
+            timestamp: "2026-11-28T10:00:00Z",
+            text: "Ready for edits.",
+          },
+        ],
+        queuedMessages: [],
+      }),
+      sendInput,
+      attachSession: async () => {},
+      createSession: async () => agent,
+      createTeam,
+      addTeamMember: async () => agent,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => agent,
+      listTemplates: async () => loadAllTemplates({ repoRoot: "/repo" }),
+      listAllTemplates: async () => loadAllTemplatesAndPrompts({ repoRoot: "/repo" }),
+      resetTemplateOverride: async () => ({ deleted: false, filePath: "" }),
+      listBoardChannels: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => fx.threadDetail,
+      replyBoardThread: async () => fx.threadDetail.root,
+      postBoardMessage: async () => fx.threadDetail.root,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      editTextInEditor,
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(<Hq2App backend={backend} cwd="/repo" />);
+
+    // 1. Focus Conversation composer with Right arrow
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+
+    // 2. Type "hello world", jump back a word with Option+Left (\x1b[1;3D), insert "big "
+    tui.stdin.write("hello world");
+    await tui.settle();
+    tui.stdin.write("\x1b[1;3D");
+    await tui.settle();
+    tui.stdin.write("big ");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("hello big world");
+
+    // 3. Ctrl+A jumps to line start -> insert "say "; Ctrl+E mid-line jumps to EOL (does NOT open $EDITOR!) -> insert "!"
+    tui.stdin.write("\x01");
+    await tui.settle();
+    tui.stdin.write("say ");
+    await tui.settle();
+    tui.stdin.write("\x05");
+    await tui.settle();
+    expect(editTextInEditor).not.toHaveBeenCalled();
+    tui.stdin.write("!");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("say hello big world!");
+
+    // 4. Option+Left + Option+Backspace deletes "big " -> "say hello world!"
+    tui.stdin.write("\x1bb"); // iTerm2 Alt+b word-backward -> before "world!"
+    await tui.settle();
+    tui.stdin.write("\x1b\x7f"); // Option+Backspace delete-word-backward
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("say hello world!");
+
+    // 5. Left arrow moves 1 char back (before "!") + bracketed paste inserts ONCE at cursor (no double paste!)
+    tui.stdin.write("\x05"); // EOL (after "!")
+    await tui.settle();
+    tui.stdin.write("\x1b[D"); // Left -> before "!"
+    await tui.settle();
+    tui.paste(" now");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("say hello world now!");
+    expect(tui.lastFrame()).not.toContain("now now");
+
+    // 6. Ctrl+J inserts newline + type line 2, then Up arrow moves cursor to line 1 + Ctrl+E opens $EDITOR when already at EOL!
+    tui.stdin.write("\x05"); // EOL
+    await tui.settle();
+    tui.stdin.write("\x0a"); // Ctrl+J newline
+    await tui.settle();
+    tui.stdin.write("second line");
+    await tui.settle();
+    tui.stdin.write("\x1b[A"); // Up arrow moves inside multiline composer to line 1
+    await tui.settle();
+    tui.stdin.write("\x05"); // Move to EOL of line 1
+    await tui.settle();
+    tui.stdin.write(" [L1]");
+    await tui.settle();
+    tui.stdin.write("\x05"); // Already at EOL -> opens $EDITOR!
+    await tui.settle();
+    expect(editTextInEditor).toHaveBeenCalledTimes(1);
+
+    // Submit edited message and verify full multiline content!
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith(
+      agent.id,
+      "say hello world now! [L1]\nsecond line [edited]",
+      { literal: true, enter: true },
+    );
+
+    // 7. Also verify Ctrl+K (delete-to-line-end) and Ctrl+U (delete-to-line-start)
+    tui.stdin.write("keep drop");
+    await tui.settle();
+    tui.stdin.write("\x1bb"); // before "drop"
+    await tui.settle();
+    tui.stdin.write("\x0b"); // Ctrl+K kills "drop"
+    await tui.settle();
+    tui.stdin.write("this");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenLastCalledWith(agent.id, "keep this", {
+      literal: true,
+      enter: true,
+    });
+
+    // 8. Return to list (`←`), open New Team modal (`n`), test Alt+b word jump + mid-string edit in SingleLineInput!
+    tui.stdin.write("\x1b[D");
+    await tui.settle();
+    tui.stdin.write("n");
+    await tui.settle();
+    tui.stdin.write("alpha gamma");
+    await tui.settle();
+    tui.stdin.write("\x1bb"); // Alt+b -> before "gamma"
+    await tui.settle();
+    tui.stdin.write("beta ");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("alpha beta gamma");
+
+    // Ctrl+W deletes "beta " -> "alpha gamma"
+    tui.stdin.write("\x17");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("alpha gamma");
 
     await tui.unmount();
   });

@@ -1,5 +1,6 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ExternalSessionCandidate,
   ImportSessionParams,
@@ -7,6 +8,7 @@ import type {
 } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
 import { T, truncate } from "../tokens.js";
 
 export interface ImportSessionModalProps {
@@ -97,41 +99,51 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
   const selected = filtered[clampedIdx];
   const targetTeam = teamTargetIdx >= 0 ? props.teams[teamTargetIdx] : undefined;
 
+  const filterInputRef = useRef<InputRenderable | null>(null);
+
   const applyPaste = (raw: string) => {
     if (!filterMode) return;
     const clean = sanitizePastedText(raw, { singleLine: true });
     if (!clean) return;
-    setFilterQuery((q) => `${q}${clean}`);
+    if (!insertTextAtCursor(filterInputRef.current, clean)) {
+      setFilterQuery((q) => `${q}${clean}`);
+    }
     setSelectedIdx(0);
     setScrollOffset(0);
   };
 
   useTextPaste((raw) => {
+    if (filterInputRef.current?.focused) return;
     applyPaste(raw);
   });
 
   useKeyboard((key) => {
     if (filterMode) {
       if (key.ctrl && key.name === "v") {
+        key.preventDefault();
         const clip = app.pasteText();
         if (clip) applyPaste(clip);
         return;
       }
       if (key.name === "escape") {
+        key.preventDefault();
         setFilterMode(false);
         setFilterQuery("");
         setSelectedIdx(0);
         setScrollOffset(0);
       } else if (key.name === "return") {
+        key.preventDefault();
         setFilterMode(false);
-      } else if (key.name === "backspace") {
-        setFilterQuery((q) => q.slice(0, -1));
-        setSelectedIdx(0);
-        setScrollOffset(0);
-      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
-        setFilterQuery((q) => `${q}${key.sequence}`);
-        setSelectedIdx(0);
-        setScrollOffset(0);
+      } else if (!filterInputRef.current?.focused) {
+        if (key.name === "backspace") {
+          setFilterQuery((q) => q.slice(0, -1));
+          setSelectedIdx(0);
+          setScrollOffset(0);
+        } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+          setFilterQuery((q) => `${q}${key.sequence}`);
+          setSelectedIdx(0);
+          setScrollOffset(0);
+        }
       }
       return;
     }
@@ -237,8 +249,31 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
       </box>
 
       {filterMode || filterQuery ? (
-        <box marginBottom={1}>
-          <text fg={filterMode ? T.ink : T.dim}>/{filterQuery || "_"}</text>
+        <box flexDirection="row" marginBottom={1} height={1}>
+          <text fg={filterMode ? T.working : T.dim} width={1} height={1} wrapMode="none">
+            /
+          </text>
+          {filterMode ? (
+            <SingleLineInput
+              value={filterQuery}
+              onChange={(next) => {
+                setFilterQuery(next);
+                setSelectedIdx(0);
+                setScrollOffset(0);
+              }}
+              focused={filterMode}
+              backgroundColor={T.elevated}
+              focusedBackgroundColor={T.elevated}
+              textColor={T.ink}
+              focusedTextColor={T.ink}
+              placeholder="filter sessions..."
+              inputRef={filterInputRef}
+            />
+          ) : (
+            <text fg={T.dim} height={1} wrapMode="none">
+              {filterQuery}
+            </text>
+          )}
         </box>
       ) : null}
 
