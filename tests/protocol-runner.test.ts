@@ -1760,4 +1760,34 @@ describe("Merged delivery of queued board traffic", () => {
     ]);
     expect(started).toBe("started");
   });
+  it("clears a stale queued-message counter when no queue was persisted", async () => {
+    const { hq2Home, sessionId } = await stoppedDaemonHome();
+    const statePath = join(hq2Home, "state.json");
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    state.sessions[0].queuedMessagesCount = 7;
+    delete state.protocolQueues;
+    writeFileSync(statePath, JSON.stringify(state), "utf8");
+
+    const second = await startDaemon(hq2Home);
+    expect(
+      second.daemon.getSnapshot().sessions.find((s) => s.id === sessionId)!.queuedMessagesCount ?? 0,
+    ).toBe(0);
+  });
+
+  it("drains a queue left on an idle session at the next watchdog pass", async () => {
+    const { daemon, session, current, prompts, finishTurn } = await makeDaemon();
+    await finishTurn();
+    expect(current().status).toBe("completed");
+    const manager = (daemon as unknown as { protocolManager: ProtocolSessionManager })
+      .protocolManager;
+    manager.restoreQueue(current(), [{ text: "left behind", source: { kind: "board" } }]);
+    expect(prompts).toHaveLength(1);
+
+    await daemon.reconcileTmuxAndRecover({ isBoot: false });
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toBe("left behind");
+    expect(current().queuedMessagesCount).toBe(0);
+  });
 });

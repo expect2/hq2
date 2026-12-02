@@ -4699,6 +4699,25 @@ export class Hq2Daemon {
             anyChanged = true;
           }
 
+          // A queue can be left on an idle session (restored while the session still
+          // looked busy, or queued in a race with a finishing turn). Nothing else would
+          // start it, so the watchdog does.
+          if (
+            session.status === "completed" &&
+            !protoBusy &&
+            !claudeBusy &&
+            !this.isSessionQuotaPaused(session.id) &&
+            !this.protocolManager.isDraining(session.id) &&
+            this.protocolManager.getQueuedCount(session.id) > 0
+          ) {
+            void this.protocolManager.drainQueue(session.id).catch((err) => {
+              this.log(
+                "warn",
+                `Failed to drain queue for ${session.name}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          }
+
           if (
             session.status === "completed" &&
             !protoBusy &&
@@ -5143,6 +5162,13 @@ export class Hq2Daemon {
       }
     } finally {
       this.restoringQueues = false;
+    }
+    // A counter saved by a daemon whose queue did not survive would otherwise show
+    // messages that no longer exist.
+    for (const session of this.state.sessions) {
+      if (!restoredIds.includes(session.id) && session.queuedMessagesCount) {
+        session.queuedMessagesCount = 0;
+      }
     }
     for (const sessionId of restoredIds) this.persistProtocolQueue(sessionId);
     if (restoredIds.length === 0) this.saveState();
