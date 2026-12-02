@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test stub: daemons under test must never reach the real Vercel CLI or a real Board.
+echo "vercel CLI is stubbed in tests" >&2
+exit 1
