@@ -18,6 +18,11 @@ import {
   updatePlugin,
 } from "../daemon/plugins/installer.js";
 import { buildSshAttachArgs } from "../daemon/ssh-host.js";
+import {
+  formatQuotaCountdown,
+  formatQuotaResetClock,
+  harnessQuotaKey,
+} from "../daemon/quota.js";
 import { ensureHq2AgentSkills } from "../daemon/skill-install.js";
 import { TmuxController } from "../daemon/tmux.js";
 import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
@@ -41,9 +46,11 @@ import type {
   CreateSessionParams,
   CreateTeamParams,
   DaemonSnapshot,
+  DeferredQuotaContext,
   EffortLevel,
   ExternalSessionCandidate,
   HarnessId,
+  HarnessQuotaState,
   HookEventPayload,
   HookEventResponse,
   HostConfig,
@@ -197,6 +204,11 @@ export async function runCli(argv: string[]): Promise<void> {
         } else {
           printDiagnosticsSummary(diag);
         }
+        break;
+      }
+
+      case "quota": {
+        await handleQuota(client, rest);
         break;
       }
 
@@ -1815,7 +1827,9 @@ export function formatOrgChart(
           const roleSuffix = m.role ? ` [${m.role}]` : "";
           const nameCol = `${m.name}${roleSuffix}${m.isSelf ? " (you)" : ""}`.padEnd(20);
           const profCol = (m.boardProfile ?? "-").padEnd(26);
-          const meta = `${m.harness.padEnd(7)} · ${m.host.padEnd(6)} · ${m.status}${m.branch ? ` · ${m.branch}` : ""}`;
+          const qState = snap.harnessQuotas?.[harnessQuotaKey(m.host, m.harness as HarnessId)];
+          const statusCol = formatInlineQuotaStatus(m.status, qState);
+          const meta = `${m.harness.padEnd(7)} · ${m.host.padEnd(6)} · ${statusCol}${m.branch ? ` · ${m.branch}` : ""}`;
           lines.push(`    ${nameCol} ${profCol} ${meta}`);
         }
       }
@@ -1829,7 +1843,9 @@ export function formatOrgChart(
       const rawTitle = `${s.label}${s.isSelf ? " (you)" : ""}`;
       const titleCol = (rawTitle.length > 34 ? `${rawTitle.slice(0, 33)}…` : rawTitle).padEnd(35);
       const profCol = (s.boardProfile ?? "-").padEnd(34);
-      const meta = `${s.harness.padEnd(7)} · ${s.host.padEnd(6)} · ${s.status.padEnd(10)} · ${s.cwd}`;
+      const qState = snap.harnessQuotas?.[harnessQuotaKey(s.host, s.harness as HarnessId)];
+      const statusCol = formatInlineQuotaStatus(s.status, qState);
+      const meta = `${s.harness.padEnd(7)} · ${s.host.padEnd(6)} · ${statusCol.padEnd(10)} · ${s.cwd}`;
       lines.push(`  ${titleCol} ${profCol} ${meta}`);
     }
   }
@@ -1864,10 +1880,101 @@ function printSnapshotTable(snap: DaemonSnapshot): void {
     const label = rawLabel.length > 29 ? `${rawLabel.slice(0, 28)}…` : rawLabel;
     const rawProf = s.boardProfile ? `@${s.boardProfile}` : "-";
     const prof = rawProf.length > 29 ? `${rawProf.slice(0, 28)}…` : rawProf;
+    const qState = snap.harnessQuotas?.[harnessQuotaKey(s.host, s.harness)];
+    const statusText = formatInlineQuotaStatus(s.status, qState);
     console.log(
-      `${label.padEnd(30)} ${prof.padEnd(30)} ${s.harness.padEnd(8)} ${s.host.padEnd(8)} ${s.status.padEnd(18)} ${s.branch ?? "-"}`,
+      `${label.padEnd(30)} ${prof.padEnd(30)} ${s.harness.padEnd(8)} ${s.host.padEnd(8)} ${statusText.padEnd(18)} ${s.branch ?? "-"}`,
     );
   }
+}
+
+function formatInlineQuotaStatus(status: string, qState?: HarnessQuotaState): string {
+  if (status === "quota_limited") {
+    const cd = formatQuotaCountdown(qState?.resetsAt);
+    return cd !== "unknown" ? `quota (${cd})` : "quota_limited";
+  }
+  if (qState?.state === "warning" && qState.utilizationPct !== undefined) {
+    return `${status} (⚠ ${qState.utilizationPct}%)`;
+  }
+  return status;
+}
+
+async function handleQuota(client: Hq2Client, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === "status" || sub === "ls" || sub === "list" || sub.startsWith("--")) {
+    const flags = parseFlags(sub && !sub.startsWith("--") ? rest : args);
+    const status = await client.call<{
+      enabled: boolean;
+      harnesses: Record<string, HarnessQuotaState>;
+      deferred: Record<string, DeferredQuotaContext>;
+    }>("quota.status");
+    if (flags.has("json")) {
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    console.log(`QUOTA MANAGEMENT: ${status.enabled ? "enabled" : "disabled"}`);
+    const entries = Object.values(status.harnesses);
+    if (entries.length === 0) {
+      console.log("All harnesses healthy (no active quota warnings or exhaustions).");
+      return;
+    }
+    console.log("");
+    console.log("HARNESS          HOST       STATE        UTIL   RESETS             RETRIES");
+    for (const q of entries.sort((a, b) => `${a.host}:${a.harness}`.localeCompare(`${b.host}:${b.harness}`))) {
+      const util = q.utilizationPct !== undefined ? `${q.utilizationPct}%` : "-";
+      const resetStr = q.resetsAt
+        ? `${formatQuotaCountdown(q.resetsAt)} (${formatQuotaResetClock(q.resetsAt)})`
+        : "-";
+      console.log(
+        `${q.harness.padEnd(16)} ${q.host.padEnd(10)} ${q.state.padEnd(12)} ${util.padEnd(6)} ${resetStr.padEnd(18)} ${String(q.retryCount ?? 0)}`,
+      );
+      if (q.rawMessage) {
+        console.log(`  detail: ${q.rawMessage.replace(/\s+/g, " ").slice(0, 120)}`);
+      }
+    }
+    const deferredEntries = Object.values(status.deferred);
+    if (deferredEntries.length > 0) {
+      console.log("");
+      console.log(`DEFERRED SESSIONS (${deferredEntries.length})`);
+      for (const d of deferredEntries) {
+        const handoff = d.handoffThreadId
+          ? ` · handoff:${d.handoffThreadId}${d.handoffChannel ? ` (#${d.handoffChannel})` : ""}`
+          : "";
+        console.log(`  ${d.sessionId.slice(0, 8)} (${d.harness})${handoff}`);
+      }
+    }
+    return;
+  }
+
+  if (sub === "clear" || sub === "reset") {
+    const flags = parseFlags(rest);
+    const harness = flags.positionals[0]?.trim() as HarnessId | undefined;
+    if (!harness) {
+      throw new Error("Usage: hq2 quota clear <harness> [--host <alias>] [--no-resume]");
+    }
+    const res = await client.call<{
+      cleared: boolean;
+      host: string;
+      harness: HarnessId;
+      resumedSessionIds: string[];
+    }>("quota.clear", {
+      harness,
+      host: flags.get("host"),
+      resume: !flags.has("no-resume"),
+    });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(
+      res.cleared
+        ? `Cleared quota state for ${res.host}:${res.harness}${res.resumedSessionIds.length > 0 ? ` (resuming ${res.resumedSessionIds.length} session(s))` : ""}.`
+        : `No active quota limit for ${res.host}:${res.harness}.`,
+    );
+    return;
+  }
+
+  throw new Error("Usage: hq2 quota [status [--json] | clear <harness> [--host <alias>] [--no-resume]]");
 }
 
 async function launchIde2Binary(args: string[]): Promise<void> {
@@ -2173,6 +2280,7 @@ Usage:
   hq2 assistant status | set-harness <h> | send | reset Manage the built-in hq2 Assistant
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
   hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
+  hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
   hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
   hq2 ls [--json]                                      List teams, sessions, profiles, and statuses

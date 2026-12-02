@@ -13,6 +13,7 @@ import {
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
 } from "./types.js";
+import { detectQuotaSignalFromText, parseClaudeRateLimitEvent } from "../quota.js";
 
 interface PendingClaudeControl {
   requestId: string;
@@ -420,14 +421,35 @@ export class ClaudeStreamDriver implements ProtocolDriver {
       return;
     }
 
+    if (type === "rate_limit_event") {
+      const signal = parseClaudeRateLimitEvent(obj);
+      if (signal) {
+        this.opts.callbacks.onQuotaSignal?.(signal);
+      }
+      return;
+    }
+
     if (type === "result") {
       const isError = obj.is_error === true || obj.subtype === "error";
       const resultText = typeof obj.result === "string" ? obj.result.trim() : "";
       if (isError && resultText) {
-        this.opts.callbacks.onError(resultText);
+        const quotaSignal = detectQuotaSignalFromText("claude", resultText);
+        if (quotaSignal) {
+          this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+        } else {
+          this.opts.callbacks.onError(resultText);
+        }
       } else if (resultText && !this.streamedTextInTurn) {
         this.streamedTextInTurn = true;
         this.opts.callbacks.onAssistantMessage(resultText);
+        if (this.renderedToolIds.size === 0) {
+          const quotaSignal = detectQuotaSignalFromText("claude", resultText, {
+            fromAssistantText: true,
+          });
+          if (quotaSignal) {
+            this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+          }
+        }
       }
 
       const usage = obj.usage as Record<string, unknown> | undefined;

@@ -34,6 +34,8 @@ export function statusGlyph(
       return { glyph: "⚠", color: T.warn, label: "waiting for input" };
     case "completed":
       return { glyph: "✓", color: T.dim, label: "completed" };
+    case "quota_limited":
+      return { glyph: "⏳", color: T.warn, label: "quota limited" };
     case "crashed":
       return { glyph: "✕", color: T.danger, label: "crashed" };
     case "stopped":
@@ -85,11 +87,13 @@ export function statusSortRank(status: SessionRuntimeStatus): number {
       return 1;
     case "completed":
       return 2;
-    case "crashed":
+    case "quota_limited":
       return 3;
+    case "crashed":
+      return 4;
     case "stopped":
     default:
-      return 4;
+      return 5;
   }
 }
 

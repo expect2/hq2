@@ -6,12 +6,14 @@ import type {
   ContextUsage,
   ConversationItem,
   PendingInteraction,
+  QuotaSignal,
   SessionPlanState,
   SessionRuntimeStatus,
   SessionTranscriptSnapshot,
   SlashCommandInfo,
   UserMessageSource,
 } from "../shared/protocol.js";
+import { formatQuotaCountdown } from "./quota.js";
 import type { BuiltProtocolCommand } from "./harnesses/types.js";
 import { AcpProtocolDriver } from "./protocol/acp-driver.js";
 import { ClaudeStreamDriver } from "./protocol/claude-stream-driver.js";
@@ -60,6 +62,12 @@ export interface ProtocolRunnerHooks {
   takePendingThreadNotes?(
     sessionId: string,
   ): Promise<{ text: string; commit(): void } | null>;
+  onQuotaSignal?(
+    sessionId: string,
+    signal: QuotaSignal,
+    context: { activeTurnPrompt?: string; activeTurnSource?: UserMessageSource },
+  ): void;
+  isQuotaPaused?(sessionId: string): boolean;
   onAutoApproveChanged?(sessionId: string, enabled: boolean): void;
   onLog?(level: "info" | "warn" | "error", message: string): void;
 }
@@ -88,8 +96,11 @@ interface ProtocolRuntimeEntry {
   activeThinkingStartedAt: number | null;
   activeAction?: string;
   turnStartedAt?: string;
+  activeTurnPrompt?: string;
+  activeTurnSource?: UserMessageSource;
   toolsByCallId: Map<string, Extract<ConversationItem, { kind: "tool" }>>;
   turnFailedError: string | null;
+  turnQuotaExhaustedSignal: QuotaSignal | null;
   headlessPermissionDenied: string | null;
 }
 
@@ -268,6 +279,7 @@ export class ProtocolSessionManager {
         activeThinkingStartedAt: null,
         toolsByCallId: new Map(),
         turnFailedError: null,
+        turnQuotaExhaustedSignal: null,
         headlessPermissionDenied: null,
       };
       this.entries.set(session.id, entry);
@@ -457,7 +469,7 @@ export class ProtocolSessionManager {
   async sendMessage(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource },
+    options?: { source?: UserMessageSource; bypassQuotaPause?: boolean },
   ): Promise<{ queued: boolean }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { queued: false };
@@ -466,7 +478,11 @@ export class ProtocolSessionManager {
     entry.closingForAttach = false;
     entry.closingForStop = false;
 
-    if (entry.busy || entry.draining) {
+    if (
+      entry.busy ||
+      entry.draining ||
+      (!options?.bypassQuotaPause && this.hooks.isQuotaPaused?.(session.id))
+    ) {
       entry.queue.push({
         text: trimmed,
         source: options?.source,
@@ -729,8 +745,11 @@ export class ProtocolSessionManager {
     entry.activeThinkingStartedAt = null;
     entry.activeAction = "Thinking";
     entry.turnStartedAt = new Date().toISOString();
+    entry.activeTurnPrompt = prompt;
+    entry.activeTurnSource = source;
     entry.toolsByCallId.clear();
     entry.turnFailedError = null;
+    entry.turnQuotaExhaustedSignal = null;
     entry.headlessPermissionDenied = null;
     this.hooks.onStatusChange(entry.sessionId, "working");
 
@@ -1083,6 +1102,7 @@ export class ProtocolSessionManager {
           });
         }
 
+        const quotaSig = entry.turnQuotaExhaustedSignal;
         const hadError = Boolean(entry.turnFailedError);
         const errDetail = entry.turnFailedError ?? undefined;
         entry.busy = false;
@@ -1090,7 +1110,18 @@ export class ProtocolSessionManager {
         entry.pendingPermissionItemId = null;
         entry.activeAction = undefined;
         entry.turnStartedAt = undefined;
+        entry.activeTurnPrompt = undefined;
+        entry.activeTurnSource = undefined;
+        entry.turnQuotaExhaustedSignal = null;
         this.hooks.onSessionPersisted(entry.sessionId);
+        if (quotaSig) {
+          const detail = quotaSig.resetsAt
+            ? `Quota resets in ${formatQuotaCountdown(quotaSig.resetsAt)}`
+            : "Quota reached";
+          this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
+          this.hooks.onTurnCompleted(entry.sessionId);
+          return;
+        }
         this.hooks.onStatusChange(
           entry.sessionId,
           hadError ? "crashed" : "completed",
@@ -1098,6 +1129,26 @@ export class ProtocolSessionManager {
         );
         this.hooks.onTurnCompleted(entry.sessionId);
         void this.drainNextQueued(entry);
+      },
+
+      onQuotaSignal: (signal) => {
+        if (signal.severity === "exhausted") {
+          entry.turnQuotaExhaustedSignal = signal;
+          store.markRunningToolsFinished("error");
+          const countdown = signal.resetsAt
+            ? ` (resets in ${formatQuotaCountdown(signal.resetsAt)})`
+            : "";
+          store.push({
+            id: store.nextId("n"),
+            kind: "notice",
+            text: `Quota reached for ${signal.harness}${countdown} — pausing until reset.`,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        this.hooks.onQuotaSignal?.(entry.sessionId, signal, {
+          activeTurnPrompt: entry.activeTurnPrompt,
+          activeTurnSource: entry.activeTurnSource,
+        });
       },
 
       onError: (message, options) => {
@@ -1151,6 +1202,20 @@ export class ProtocolSessionManager {
         if (!wasBusy && wasPersistent) return;
 
         const failed = (code !== null && code !== 0) || Boolean(signal);
+        const quotaSig = entry.turnQuotaExhaustedSignal;
+        entry.activeTurnPrompt = undefined;
+        entry.activeTurnSource = undefined;
+        entry.turnQuotaExhaustedSignal = null;
+        if (quotaSig) {
+          store.markRunningToolsFinished("error");
+          const detail = quotaSig.resetsAt
+            ? `Quota resets in ${formatQuotaCountdown(quotaSig.resetsAt)}`
+            : "Quota reached";
+          this.hooks.onSessionPersisted(entry.sessionId);
+          this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
+          this.hooks.onTurnCompleted(entry.sessionId);
+          return;
+        }
         if (entry.headlessPermissionDenied) {
           store.markRunningToolsFinished("error");
           const denied = entry.headlessPermissionDenied;
@@ -1307,7 +1372,15 @@ export class ProtocolSessionManager {
    * one turn at a time.
    */
   private async drainNextQueued(entry: ProtocolRuntimeEntry): Promise<void> {
-    if (entry.busy || entry.draining || entry.closingForAttach || entry.closingForStop) return;
+    if (
+      entry.busy ||
+      entry.draining ||
+      entry.closingForAttach ||
+      entry.closingForStop ||
+      this.hooks.isQuotaPaused?.(entry.sessionId)
+    ) {
+      return;
+    }
 
     const head = entry.queue[0];
     if (head && !isBoardTraffic(head)) {

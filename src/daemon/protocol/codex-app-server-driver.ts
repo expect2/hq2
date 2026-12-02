@@ -19,6 +19,7 @@ import {
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
 } from "./types.js";
+import { detectQuotaSignalFromText, parseCodexRateLimitsUpdate } from "../quota.js";
 
 interface PendingCodexServerRequest {
   rpcId: string | number;
@@ -435,6 +436,14 @@ export class CodexAppServerDriver implements ProtocolDriver {
       return;
     }
 
+    if (method === "account/rateLimits/updated") {
+      const signal = parseCodexRateLimitsUpdate(params);
+      if (signal) {
+        this.opts.callbacks.onQuotaSignal?.(signal);
+      }
+      return;
+    }
+
     if (method === "turn/completed") {
       const turn = params.turn as Record<string, unknown> | undefined;
       const status = typeof turn?.status === "string" ? turn.status : "completed";
@@ -443,7 +452,21 @@ export class CodexAppServerDriver implements ProtocolDriver {
         const err = turn?.error as Record<string, unknown> | undefined;
         const errMsg =
           (typeof err?.message === "string" && err.message) || "Codex turn failed";
-        this.opts.callbacks.onError(errMsg);
+        const errInfo =
+          typeof err?.codexErrorInfo === "string"
+            ? err.codexErrorInfo
+            : err?.codexErrorInfo && typeof err.codexErrorInfo === "object"
+              ? JSON.stringify(err.codexErrorInfo)
+              : "";
+        const quotaSignal = detectQuotaSignalFromText(
+          "codex",
+          errInfo ? `${errInfo}: ${errMsg}` : errMsg,
+        );
+        if (quotaSignal) {
+          this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+        } else {
+          this.opts.callbacks.onError(errMsg);
+        }
       }
       this.opts.callbacks.onTurnCompleted({
         durationMs: Math.max(0, Date.now() - this.turnStartedMs),
@@ -460,7 +483,21 @@ export class CodexAppServerDriver implements ProtocolDriver {
         (typeof errObj?.message === "string" && errObj.message) ||
         (typeof params.message === "string" && params.message) ||
         "Codex app-server error";
-      this.opts.callbacks.onError(errMsg);
+      const errInfo =
+        typeof errObj?.codexErrorInfo === "string"
+          ? errObj.codexErrorInfo
+          : errObj?.codexErrorInfo && typeof errObj.codexErrorInfo === "object"
+            ? JSON.stringify(errObj.codexErrorInfo)
+            : "";
+      const quotaSignal = detectQuotaSignalFromText(
+        "codex",
+        errInfo ? `${errInfo}: ${errMsg}` : errMsg,
+      );
+      if (quotaSignal) {
+        this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+      } else {
+        this.opts.callbacks.onError(errMsg);
+      }
     }
   }
 

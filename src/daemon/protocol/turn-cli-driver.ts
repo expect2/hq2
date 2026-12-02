@@ -8,6 +8,7 @@ import {
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
 } from "./types.js";
+import { detectQuotaSignalFromText } from "../quota.js";
 
 export interface TurnCliDriverOptions {
   transport: "turn-agy-stream-json" | "turn-codex-exec-json" | "turn-grok-stream-json";
@@ -34,6 +35,7 @@ export class TurnCliDriver implements ProtocolDriver {
   private readonly stderrLines: string[] = [];
   private readonly renderedItemIds = new Set<string>();
   private streamedTextInTurn = false;
+  private turnAssistantText = "";
   private turnStartedMs = 0;
   private currentModel: string | undefined;
   private stopping = false;
@@ -58,6 +60,7 @@ export class TurnCliDriver implements ProtocolDriver {
     this.stderrLines.length = 0;
     this.renderedItemIds.clear();
     this.streamedTextInTurn = false;
+    this.turnAssistantText = "";
     this.turnStartedMs = Date.now();
     this.opts.callbacks.onActiveAction("Thinking");
 
@@ -162,6 +165,18 @@ export class TurnCliDriver implements ProtocolDriver {
         `Tool required "${deniedPerm}" permission which was auto-denied in headless mode — press [Esc → t] to approve in native CLI.`,
         { headlessPermissionDenied: deniedPerm },
       );
+      return;
+    }
+
+    const harness =
+      this.opts.transport === "turn-agy-stream-json"
+        ? "agy"
+        : this.opts.transport === "turn-codex-exec-json"
+          ? "codex"
+          : "grok";
+    const quotaSignal = detectQuotaSignalFromText(harness, line);
+    if (quotaSignal) {
+      this.opts.callbacks.onQuotaSignal?.(quotaSignal);
     }
   }
 
@@ -213,6 +228,7 @@ export class TurnCliDriver implements ProtocolDriver {
         this.opts.callbacks.onThinkingDelta(su.thinking_delta);
       } else if (typeof su.text_delta === "string" && su.text_delta.length > 0) {
         this.streamedTextInTurn = true;
+        if (this.turnAssistantText.length < 1024) this.turnAssistantText += su.text_delta;
         this.opts.callbacks.onAssistantDelta(su.text_delta);
       } else if (
         stepType &&
@@ -261,13 +277,27 @@ export class TurnCliDriver implements ProtocolDriver {
       if (status === "ERROR") {
         const errMsg =
           typeof res?.error === "string" && res.error ? res.error : "Antigravity turn failed";
-        this.opts.callbacks.onError(errMsg);
+        const quotaSignal = detectQuotaSignalFromText("agy", errMsg);
+        if (quotaSignal) {
+          this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+        } else {
+          this.opts.callbacks.onError(errMsg);
+        }
         return;
       }
       const response = typeof res?.response === "string" ? res.response.trim() : "";
       if (response && !this.streamedTextInTurn) {
         this.streamedTextInTurn = true;
+        this.turnAssistantText = response;
         this.opts.callbacks.onAssistantMessage(response);
+      }
+      if (this.renderedItemIds.size === 0 && this.turnAssistantText.trim()) {
+        const quotaSignal = detectQuotaSignalFromText("agy", this.turnAssistantText, {
+          fromAssistantText: true,
+        });
+        if (quotaSignal) {
+          this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+        }
       }
       const durSec = typeof res?.duration_seconds === "number" ? res.duration_seconds : undefined;
       this.opts.callbacks.onTurnCompleted({
@@ -356,7 +386,12 @@ export class TurnCliDriver implements ProtocolDriver {
           : typeof (obj.error as Record<string, unknown> | undefined)?.message === "string"
             ? ((obj.error as Record<string, unknown>).message as string)
             : "Codex turn failed";
-      this.opts.callbacks.onError(errMsg);
+      const quotaSignal = detectQuotaSignalFromText("codex", errMsg);
+      if (quotaSignal) {
+        this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+      } else {
+        this.opts.callbacks.onError(errMsg);
+      }
     }
   }
 
@@ -391,7 +426,12 @@ export class TurnCliDriver implements ProtocolDriver {
           : typeof obj.data === "string"
             ? obj.data
             : "Grok turn failed";
-      this.opts.callbacks.onError(errMsg);
+      const quotaSignal = detectQuotaSignalFromText("grok", errMsg);
+      if (quotaSignal) {
+        this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+      } else {
+        this.opts.callbacks.onError(errMsg);
+      }
       return;
     }
     if (type === "end") {

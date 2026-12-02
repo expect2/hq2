@@ -3,6 +3,7 @@ export type HarnessId = "claude" | "agy" | "grok" | "codex" | (string & {});
 export type SessionRuntimeStatus =
   | "working"
   | "waiting_for_input"
+  | "quota_limited"
   | "completed"
   | "stopped"
   | "crashed";
@@ -79,6 +80,8 @@ export interface AgentSession {
   desiredState: "running" | "stopped";
   status: SessionRuntimeStatus;
   statusDetail?: string;
+  /** ISO timestamp when this session's harness quota is expected to reset (when `status === "quota_limited"`). */
+  quotaLimitedUntil?: string;
   attachedClients: number;
   queuedWakeups: WakeupEvent[];
   restartCountWindow: number[];
@@ -251,10 +254,74 @@ export interface AssistantStateSnapshot {
   pendingBugReportRequest?: AssistantBugReportRequest | null;
 }
 
+export type QuotaSeverity = "ok" | "warning" | "exhausted";
+
+export interface QuotaConfig {
+  /** Master toggle for quota detection, team notices, and post-reset auto-resume (default: true). */
+  enabled?: boolean;
+  /** Utilization percentage (0–100) at which proactive warning signals fire (default: 90). */
+  warningThresholdPct?: number;
+  /** Extra buffer seconds after reported `resetsAt` before auto-resuming (default: 30). */
+  resetBufferSeconds?: number;
+  /** Post a deduplicated notice in `#hq/<team>` (or active thread) so teammates can decide how to route work (default: true). */
+  notifyTeamChannel?: boolean;
+  /** Automatically ping affected sessions back after quota resets (default: true). */
+  autoResumeOnReset?: boolean;
+}
+
+export interface QuotaSignal {
+  severity: "warning" | "exhausted";
+  harness: HarnessId;
+  /** Exact or estimated ISO reset timestamp, when reported by the harness. */
+  resetsAt?: string;
+  resetConfidence?: "exact" | "fallback";
+  /** Percentage of window quota consumed (0–100), for proactive warning signals. */
+  utilizationPct?: number;
+  /** Optional window label (e.g. `5h`, `7d`, `five_hour`, `individual`). */
+  window?: string;
+  /** Raw harness message/reason for diagnostics and team handoff notices. */
+  message: string;
+}
+
+export interface HarnessQuotaState {
+  host: string;
+  harness: HarnessId;
+  state: QuotaSeverity;
+  utilizationPct?: number;
+  window?: string;
+  resetsAt?: string;
+  resetConfidence?: "exact" | "fallback";
+  detectedAt: string;
+  sourceSessionId?: string;
+  rawMessage?: string;
+  /** Number of consecutive post-reset retries that still hit quota. */
+  retryCount?: number;
+  /** Keys (`teamId:sessionId:resetWindow` or `warn:teamId:sessionId:resetWindow`) already notified on Board. */
+  notifiedKeys?: string[];
+}
+
+export interface DeferredQuotaContext {
+  sessionId: string;
+  harness: HarnessId;
+  pausedAt: string;
+  resetsAt?: string;
+  /** Recovered prompt from the turn that was cut off by quota exhaustion. */
+  interruptedPrompt?: string;
+  /** Originating Board thread ID if the interrupted turn came from a Board wakeup or thread. */
+  originThreadId?: string;
+  /** Board channel where the team quota notice was posted (if any). */
+  handoffChannel?: string;
+  /** Board thread ID where the team discussed/decided how to handle the work during exhaustion. */
+  handoffThreadId?: string;
+  /** Distinct direct/single-target messages that arrived while quota-limited (for post-reset summary). */
+  deferredNotes?: string[];
+}
+
 export interface Hq2Config {
   board?: BoardConfig;
   defaultHarness?: HarnessId;
   assistant?: AssistantConfig;
+  quota?: QuotaConfig;
   callsigns?: string[];
   hosts?: HostConfig[];
   chatterLimit?: {
@@ -335,6 +402,10 @@ export interface Hq2DaemonState {
   boardSeenMessageIds?: string[];
   /** Follow-up messages waiting behind a running turn, per session id (survives restarts). */
   protocolQueues?: Record<string, PersistedQueuedPrompt[]>;
+  /** Shared per-(host, harness) quota states (survives daemon restarts so reset timers re-arm). */
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  /** Per-session interrupted/deferred context preserved while quota_limited. */
+  deferredQuotaContext?: Record<string, DeferredQuotaContext>;
 }
 
 export interface PersistedQueuedPrompt {
@@ -350,6 +421,7 @@ export interface DaemonSnapshot {
   teams: Team[];
   hosts: HostRuntimeState[];
   harnesses: HarnessProbeResult[];
+  harnessQuotas?: Record<string, HarnessQuotaState>;
   defaultHarness?: HarnessId;
   assistant?: AssistantStateSnapshot;
   boardConfigured: boolean;

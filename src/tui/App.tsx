@@ -2,6 +2,7 @@ import type { InputRenderable, TextareaRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { type ComponentType, createElement, useEffect, useMemo, useRef, useState } from "react";
 import type { PluginViewProps } from "../plugin-sdk/client.js";
+import { formatQuotaCountdown, harnessQuotaKey } from "../daemon/quota.js";
 import type {
   AgentSession,
   AssistantStateSnapshot,
@@ -5351,7 +5352,15 @@ export function Hq2App(props: Hq2AppProps) {
                       ? `→ ${row.team?.name ?? "team"}`
                       : "→ solo"
                   : null;
-                const rightBadge = moveDestTag ?? `${modelBadge}${hostTag}`;
+                const harnessQuota = snapshot.harnessQuotas?.[harnessQuotaKey(s.host, s.harness)];
+                const quotaTag =
+                  s.status === "quota_limited"
+                    ? `⏳ ${formatQuotaCountdown(s.quotaLimitedUntil ?? harnessQuota?.resetsAt)}`
+                    : harnessQuota?.state === "warning" && harnessQuota.utilizationPct !== undefined
+                      ? `⚠ ${harnessQuota.utilizationPct}%`
+                      : null;
+                const rightBadge = moveDestTag ?? quotaTag ?? `${modelBadge}${hostTag}`;
+                const rightBadgeColor = isMoving || quotaTag ? T.warn : T.muted;
                 const nameMaxCols = Math.max(
                   8,
                   leftWidth - rightBadge.length - (row.indented ? 9 : 7),
@@ -5369,7 +5378,7 @@ export function Hq2App(props: Hq2AppProps) {
                       <span fg={isMoving ? T.warn : st.color}>{st.glyph}</span>{" "}
                       {truncate(rowLabel, nameMaxCols)}
                     </text>
-                    <text fg={isMoving ? T.warn : T.muted} wrapMode="none">
+                    <text fg={rightBadgeColor} wrapMode="none">
                       {rightBadge}
                     </text>
                   </box>
@@ -5574,7 +5583,9 @@ export function Hq2App(props: Hq2AppProps) {
                   </text>
                   <text fg={animatedStatusGlyph(selectedRow.session.status, spinnerFrame).color}>
                     {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).glyph}{" "}
-                    {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).label}
+                    {selectedRow.session.status === "quota_limited" && selectedRow.session.statusDetail
+                      ? selectedRow.session.statusDetail
+                      : animatedStatusGlyph(selectedRow.session.status, spinnerFrame).label}
                     {previewScrollBadge ? (
                       <span fg={sessionViewFollowMode ? T.working : T.muted}>
                         {" "}

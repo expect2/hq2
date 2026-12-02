@@ -4,6 +4,7 @@ import type {
   PendingInteraction,
   PermissionDecision,
   PlanStep,
+  QuotaSignal,
   SessionPlanState,
   SlashCommandInfo,
   ToolDiffLine,
@@ -70,6 +71,7 @@ export interface ProtocolDriverCallbacks {
     interrupted?: boolean;
   }): void;
   onError(message: string, options?: { fatal?: boolean; headlessPermissionDenied?: string }): void;
+  onQuotaSignal?(signal: QuotaSignal): void;
   onNotice(message: string): void;
   onProcessExit(
     code: number | null,

@@ -20,6 +20,7 @@ import {
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
 } from "./types.js";
+import { detectQuotaSignalFromText } from "../quota.js";
 
 interface PendingAcpPermission {
   rpcId: string | number;
@@ -73,6 +74,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private initPromise: Promise<void> | null = null;
   private turnActive = false;
   private turnStartedMs = 0;
+  private turnAssistantText = "";
+  private turnToolCount = 0;
   private readonly pendingPermissions = new Map<string, PendingAcpPermission>();
   private readonly startedTools = new Set<string>();
   private stopping = false;
@@ -240,6 +243,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
     this.turnActive = true;
     this.turnStartedMs = Date.now();
+    this.turnAssistantText = "";
+    this.turnToolCount = 0;
     this.startedTools.clear();
     this.opts.callbacks.onActiveAction("Thinking");
 
@@ -251,6 +256,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
       this.turnActive = false;
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
+      if (this.turnToolCount === 0 && this.turnAssistantText.trim()) {
+        const quotaSignal = detectQuotaSignalFromText("agy", this.turnAssistantText, {
+          fromAssistantText: true,
+        });
+        if (quotaSignal) {
+          this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+        }
+      }
       const usage = res.usage as Record<string, unknown> | undefined;
       const inputTokens =
         typeof usage?.inputTokens === "number"
@@ -274,7 +287,13 @@ export class AcpProtocolDriver implements ProtocolDriver {
     } catch (err) {
       this.turnActive = false;
       if (!this.stopping) {
-        this.opts.callbacks.onError(err instanceof Error ? err.message : String(err));
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const quotaSignal = detectQuotaSignalFromText("agy", errMsg);
+        if (quotaSignal) {
+          this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+        } else {
+          this.opts.callbacks.onError(errMsg);
+        }
         this.opts.callbacks.onTurnCompleted({
           durationMs: Math.max(0, Date.now() - this.turnStartedMs),
         });
@@ -371,7 +390,12 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
     if (kind === "agent_message_chunk") {
       const text = extractAcpContentText(update.content ?? update.text);
-      if (text) this.opts.callbacks.onAssistantDelta(text);
+      if (text) {
+        if (this.turnAssistantText.length < 1024) {
+          this.turnAssistantText += text;
+        }
+        this.opts.callbacks.onAssistantDelta(text);
+      }
       return;
     }
 
@@ -396,6 +420,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
       if (callId && !this.startedTools.has(callId)) {
         this.startedTools.add(callId);
+        this.turnToolCount += 1;
         const planFromTool = extractPlanFromToolInput(rawTitle, rawInput);
         if (planFromTool) {
           this.opts.callbacks.onPlanUpdate(planFromTool);

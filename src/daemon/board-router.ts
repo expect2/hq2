@@ -184,6 +184,10 @@ export class BoardRouter {
     return resolveBoardTarget(this.boardConfig);
   }
 
+  getCachedMessage(id: string): BoardMessage | undefined {
+    return this.cachedMessages.find((m) => m.id === id);
+  }
+
   async checkWhoami(): Promise<{ ok: boolean; raw?: string; error?: string }> {
     const target = this.getResolvedTarget();
     try {
