@@ -260,6 +260,9 @@ export class Hq2Daemon {
     if (this.state.boardCursor) {
       this.boardRouter.setCursor(this.state.boardCursor);
     }
+    if (this.state.boardLastMessageAt) {
+      this.boardRouter.setLastMessageAt(this.state.boardLastMessageAt);
+    }
     if (this.state.boardSeenMessageIds?.length) {
       this.boardRouter.seedSeenMessageIds(this.state.boardSeenMessageIds);
     }
@@ -558,7 +561,11 @@ export class Hq2Daemon {
             this.state.boardCursor = res.cursor;
             stateDirty = true;
           }
-          const seenIds = this.boardRouter.getSeenMessageIds(500);
+          if (res.lastMessageAt && res.lastMessageAt !== this.state.boardLastMessageAt) {
+            this.state.boardLastMessageAt = res.lastMessageAt;
+            stateDirty = true;
+          }
+          const seenIds = this.boardRouter.getSeenMessageIds(2000);
           if (seenIds.length > 0) {
             this.state.boardSeenMessageIds = seenIds;
             stateDirty = true;
@@ -4530,7 +4537,7 @@ export class Hq2Daemon {
   }
 
   private dispatchImmediateBoardWakeups(msg: import("../shared/protocol.js").BoardMessage): void {
-    const seenIds = this.boardRouter.getSeenMessageIds(500);
+    const seenIds = this.boardRouter.getSeenMessageIds(2000);
     if (seenIds.length > 0) {
       this.state.boardSeenMessageIds = seenIds;
       this.saveState();
@@ -4614,6 +4621,7 @@ export class Hq2Daemon {
 
     this.config = { ...this.config, board: nextBoard };
     this.state.boardCursor = undefined;
+    this.state.boardLastMessageAt = undefined;
     this.saveState();
     this.boardRouter.setConfig(nextBoard);
     this.log("info", `Configured Vercel Board (${cleanUrl ?? `${cleanScope ?? ""}/${cleanName ?? ""}`})`);
@@ -6068,6 +6076,8 @@ export class Hq2Daemon {
         teams: Array.isArray(parsed.teams) ? parsed.teams : [],
         hosts: Array.isArray(parsed.hosts) ? parsed.hosts : this.config.hosts ?? [],
         boardCursor: parsed.boardCursor,
+        boardLastMessageAt:
+          typeof parsed.boardLastMessageAt === "string" ? parsed.boardLastMessageAt : undefined,
         boardSeenMessageIds: Array.isArray(parsed.boardSeenMessageIds)
           ? parsed.boardSeenMessageIds
           : undefined,

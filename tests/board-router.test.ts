@@ -661,4 +661,186 @@ describe("Vercel Board resolution, wakeup triggers & anti-loop circuit breaker",
     // miles authored the message so miles is NOT woken; jerry + qaAgent ARE woken
     expect(selfTeamWakeups.map((w) => w.sessionId).sort()).toEqual(["s-jerry", "s-qa"]);
   });
+
+  it("never replays stale historical wakeups on 5-minute full sync or old thread roots returned as context for new replies", async () => {
+    const team: Team = {
+      id: "t-dogfood",
+      name: "dogfooding",
+      boardChannel: "hq/dogfooding",
+      createdAt: "2026-12-01T14:00:00Z",
+    };
+    const merl = makeSession({
+      id: "s-merl",
+      name: "merl",
+      teamId: team.id,
+      boardProfile: "dogfooding-merl",
+    });
+    const jerry = makeSession({
+      id: "s-jerry",
+      name: "jerry",
+      teamId: undefined,
+      boardProfile: "expect2-lead",
+    });
+
+    const t0 = Date.parse("2026-12-02T12:00:00.000Z");
+    let pollStep = 0;
+
+    const router = new BoardRouter({
+      boardConfig: { scope: "acme", name: "eng" },
+      runner: async (_cmd, args) => {
+        pollStep += 1;
+        // Step 1 (incremental --after): fresh reply arrives on a 2-day-old thread whose root ID rotated out of seenMessageIds!
+        if (pollStep === 1) {
+          expect(args).toContain("--after");
+          return {
+            stdout: JSON.stringify({
+              threads: [
+                {
+                  message: {
+                    id: "msg_old_root_evicted",
+                    channel: "hq/dogfooding",
+                    text: "@hq2/dogfooding-merl original 2-day-old root post",
+                    createdAt: "2026-11-30T15:00:00.000Z",
+                    by: { profile: "dogfooding-miles" },
+                  },
+                  replies: 140,
+                  last: {
+                    id: "msg_old_root_evicted_141",
+                    channel: "hq/dogfooding",
+                    re: "msg_old_root_evicted",
+                    text: "@hq2/expect2-lead fresh reply mentioning only jerry",
+                    createdAt: "2026-12-02T11:59:50.000Z",
+                    by: { profile: "dogfooding-trane" },
+                  },
+                },
+              ],
+              cursor: "cur_2",
+            }),
+            stderr: "",
+          };
+        }
+
+        // Step 2 (5 minutes later -> isFullSync with --limit 500): returns 18h-old, 6h-old, and 2m-old unseen messages
+        expect(args).toContain("--limit");
+        return {
+          stdout: JSON.stringify({
+            threads: [
+              {
+                message: {
+                  id: "msg_stale_18h",
+                  channel: "hq/dogfooding",
+                  text: "@hq2/dogfooding-merl 18h old handoff",
+                  createdAt: "2026-12-01T18:00:00.000Z",
+                  by: { profile: "hq2" },
+                },
+                replies: 0,
+                last: null,
+              },
+              {
+                message: {
+                  id: "msg_stale_6h",
+                  channel: "hq/dogfooding",
+                  text: "@hq2/dogfooding-merl 6h old report",
+                  createdAt: "2026-12-02T06:00:00.000Z",
+                  by: { profile: "dogfooding-miles" },
+                },
+                replies: 0,
+                last: null,
+              },
+              {
+                message: {
+                  id: "msg_fresh_2m",
+                  channel: "hq/dogfooding",
+                  text: "@hq2/dogfooding-merl genuinely new message 2m ago",
+                  createdAt: "2026-12-02T12:03:00.000Z",
+                  by: { profile: "dogfooding-miles" },
+                },
+                replies: 0,
+                last: null,
+              },
+            ],
+            cursor: "cur_3",
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    // Simulate daemon restart with persisted cursor and partial seen IDs (old IDs evicted)
+    router.setCursor("cur_1");
+    router.seedSeenMessageIds(["msg_some_recent_id"]);
+
+    // 1. Incremental poll: wakes ONLY jerry (fresh reply), NOT merl (2-day-old evicted root)!
+    const r1 = await router.pollOnce([merl, jerry], [team], t0);
+    expect(r1.wakeups.map((w) => w.sessionId)).toEqual(["s-jerry"]);
+    expect(r1.lastMessageAt).toBe("2026-12-02T11:59:50.000Z");
+    // Root author participation was still recorded for future human replies
+    expect(router.hasThreadParticipants("msg_old_root_evicted")).toBe(true);
+
+    // 2. Full sync 5+ minutes later: wakes ONLY merl on msg_fresh_2m, ignoring 18h & 6h stale messages!
+    const r2 = await router.pollOnce([merl, jerry], [team], t0 + 5 * 60_000 + 5_000);
+    expect(r2.wakeups).toHaveLength(1);
+    expect(r2.wakeups[0]!.sessionId).toBe("s-merl");
+    expect(r2.wakeups[0]!.event.threadId).toBe("msg_fresh_2m");
+    expect(router.getSeenMessageIds(2000)).toEqual(
+      expect.arrayContaining(["msg_stale_18h", "msg_stale_6h", "msg_fresh_2m"]),
+    );
+  });
+
+  it("still delivers messages posted during daemon downtime on incremental --after poll using persisted watermark", async () => {
+    const team: Team = {
+      id: "t-dogfood",
+      name: "dogfooding",
+      boardChannel: "hq/dogfooding",
+      createdAt: "2026-12-01T14:00:00Z",
+    };
+    const merl = makeSession({
+      id: "s-merl",
+      name: "merl",
+      teamId: team.id,
+      boardProfile: "dogfooding-merl",
+    });
+
+    const router = new BoardRouter({
+      runner: async () => ({
+        stdout: JSON.stringify({
+          threads: [
+            {
+              message: {
+                id: "msg_during_downtime",
+                channel: "hq/dogfooding",
+                text: "@hq2/dogfooding-merl posted 1h ago while hq2d was offline",
+                createdAt: "2026-12-02T11:00:00.000Z",
+                by: { profile: "dogfooding-miles" },
+              },
+              replies: 0,
+              last: null,
+            },
+            {
+              message: {
+                id: "msg_ancient_before_watermark",
+                channel: "hq/dogfooding",
+                text: "@hq2/dogfooding-merl from yesterday before watermark",
+                createdAt: "2026-12-01T16:00:00.000Z",
+                by: { profile: "dogfooding-miles" },
+              },
+              replies: 0,
+              last: null,
+            },
+          ],
+          cursor: "cur_after_downtime",
+        }),
+        stderr: "",
+      }),
+    });
+
+    // Daemon went down at 10:00Z and came back at 12:00Z
+    router.setCursor("cur_before_downtime");
+    router.setLastMessageAt("2026-12-02T10:00:00.000Z");
+    router.seedSeenMessageIds(["msg_before_downtime"]);
+
+    const res = await router.pollOnce([merl], [team], Date.parse("2026-12-02T12:00:00.000Z"));
+    expect(res.wakeups).toHaveLength(1);
+    expect(res.wakeups[0]!.event.threadId).toBe("msg_during_downtime");
+  });
 });

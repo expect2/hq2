@@ -399,6 +399,7 @@ export interface Hq2DaemonState {
   teams: Team[];
   hosts: HostConfig[];
   boardCursor?: string;
+  boardLastMessageAt?: string;
   boardSeenMessageIds?: string[];
   /** Follow-up messages waiting behind a running turn, per session id (survives restarts). */
   protocolQueues?: Record<string, PersistedQueuedPrompt[]>;

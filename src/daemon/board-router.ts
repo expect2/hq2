@@ -202,6 +202,9 @@ export interface BoardRouterOptions {
  *   in a thread that agent started or participated in.
  * - Enforces an anti-loop chatter circuit breaker per channel.
  */
+export const FULL_SYNC_MAX_WAKEUP_AGE_MS = 10 * 60_000;
+export const WATERMARK_SKEW_GRACE_MS = 5 * 60_000;
+
 export class BoardRouter {
   private readonly runner: CommandRunner;
   private readonly chatterMaxWakeups: number;
@@ -215,6 +218,7 @@ export class BoardRouter {
   private readonly seenMessageIds = new Set<string>();
   private cachedMessages: BoardMessage[] = [];
   private cursor?: string;
+  private lastMessageAtMs = 0;
   private lastFullSyncAtMs = 0;
   private polling = false;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -244,6 +248,7 @@ export class BoardRouter {
       this.seenMessageIds.clear();
       this.threadParticipants.clear();
       this.cursor = undefined;
+      this.lastMessageAtMs = 0;
       this.lastFullSyncAtMs = 0;
     }
   }
@@ -256,6 +261,21 @@ export class BoardRouter {
     return this.cursor;
   }
 
+  setLastMessageAt(iso?: string): void {
+    if (!iso) {
+      this.lastMessageAtMs = 0;
+      return;
+    }
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms > 0) {
+      this.lastMessageAtMs = ms;
+    }
+  }
+
+  getLastMessageAt(): string | undefined {
+    return this.lastMessageAtMs > 0 ? new Date(this.lastMessageAtMs).toISOString() : undefined;
+  }
+
   seedSeenMessageIds(ids: Iterable<string>): void {
     for (const id of ids) {
       if (typeof id === "string" && id) {
@@ -264,7 +284,7 @@ export class BoardRouter {
     }
   }
 
-  getSeenMessageIds(limit = 500): string[] {
+  getSeenMessageIds(limit = 2000): string[] {
     const all = [...this.seenMessageIds];
     return all.length > limit ? all.slice(all.length - limit) : all;
   }
@@ -729,9 +749,19 @@ export class BoardRouter {
     sessions: AgentSession[],
     teams: Team[],
     nowMs = Date.now(),
-  ): Promise<{ messages: BoardMessage[]; wakeups: WakeupDecision[]; cursor?: string }> {
+  ): Promise<{
+    messages: BoardMessage[];
+    wakeups: WakeupDecision[];
+    cursor?: string;
+    lastMessageAt?: string;
+  }> {
     if (this.polling) {
-      return { messages: [], wakeups: [], cursor: this.cursor };
+      return {
+        messages: [],
+        wakeups: [],
+        cursor: this.cursor,
+        lastMessageAt: this.getLastMessageAt(),
+      };
     }
     this.polling = true;
     try {
@@ -772,22 +802,69 @@ export class BoardRouter {
       // Filter strictly to newly observed messages
       const hadPriorCursor = Boolean(this.cursor);
       const hadSeededSeenIds = this.seenMessageIds.size > 0;
+      const prevWatermarkMs = this.lastMessageAtMs;
       const newlySeen = fetched.filter((m) => !this.seenMessageIds.has(m.id));
       for (const m of fetched) {
         this.seenMessageIds.add(m.id);
+        const createdMs = Date.parse(m.createdAt);
+        if (Number.isFinite(createdMs) && createdMs > this.lastMessageAtMs) {
+          this.lastMessageAtMs = createdMs;
+        }
       }
       if (nextCursor) {
         this.cursor = nextCursor;
       }
 
+      const lastMessageAt = this.getLastMessageAt();
+
       // First poll (no prior cursor) OR a full-sync when seenMessageIds wasn't seeded yet
       // only seeds the cursor/seen set without re-firing historical wakeups!
       if (!hadPriorCursor || (isFullSync && !hadSeededSeenIds)) {
-        return { messages: newlySeen, wakeups: [], cursor: this.cursor };
+        return { messages: newlySeen, wakeups: [], cursor: this.cursor, lastMessageAt };
       }
 
-      const wakeups = this.evaluateWakeups(newlySeen, sessions, teams, nowMs);
-      return { messages: newlySeen, wakeups, cursor: this.cursor };
+      // Map latest reply timestamp per thread in this batch so an old thread root returned as
+      // context alongside a new reply never re-triggers stale wakeups if its ID rotated out.
+      const latestReplyMsByRoot = new Map<string, number>();
+      for (const m of fetched) {
+        const rootId = m.threadId ?? m.parentId;
+        if (!rootId || rootId === m.id) continue;
+        const ms = Date.parse(m.createdAt);
+        if (Number.isFinite(ms) && ms > (latestReplyMsByRoot.get(rootId) ?? 0)) {
+          latestReplyMsByRoot.set(rootId, ms);
+        }
+      }
+
+      const wakeupCandidates = newlySeen.filter((m) => {
+        const createdMs = Date.parse(m.createdAt);
+        if (!Number.isFinite(createdMs)) return !isFullSync;
+
+        // If this is a thread root whose latest reply in the same response is much newer,
+        // it was only returned as parent context for the reply, not as fresh activity itself.
+        const isRoot = !m.threadId && !m.parentId;
+        if (isRoot) {
+          const replyMs = latestReplyMsByRoot.get(m.id);
+          if (replyMs !== undefined && replyMs - createdMs > WATERMARK_SKEW_GRACE_MS) {
+            return false;
+          }
+        }
+
+        // Never replay messages older than our persisted watermark (minus clock-skew grace).
+        if (prevWatermarkMs > 0 && createdMs < prevWatermarkMs - WATERMARK_SKEW_GRACE_MS) {
+          return false;
+        }
+
+        // Periodic full sync (`--limit 500`) refreshes cache/participants across up to 500 threads;
+        // only allow genuinely recent messages to trigger wakeups.
+        if (isFullSync && nowMs - createdMs > FULL_SYNC_MAX_WAKEUP_AGE_MS) {
+          return false;
+        }
+
+        return true;
+      });
+
+      const wakeups = this.evaluateWakeups(wakeupCandidates, sessions, teams, nowMs);
+      return { messages: newlySeen, wakeups, cursor: this.cursor, lastMessageAt };
     } finally {
       this.polling = false;
     }
@@ -919,6 +996,7 @@ export class BoardRouter {
       messages: BoardMessage[];
       wakeups: WakeupDecision[];
       cursor?: string;
+      lastMessageAt?: string;
     }) => void,
   ): void {
     this.stopPolling();
