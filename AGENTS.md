@@ -4,7 +4,7 @@ This file is the authoritative operational reference for contributors and coding
 
 ## Core Invariants (Never Violate)
 
-1. **Pure-black TUI aesthetic:** All OpenTUI surfaces use neutral obsidian/pitch black (`#0a0a0c` / `#0d0d10` / `#1c1c22` / `#222228`) with semantic status accents (`#4ade80`, `#facc15`, `#f87171`). Never introduce blue backgrounds.
+1. **Pure-black TUI aesthetic:** All OpenTUI surfaces use neutral obsidian/pitch black (`#0a0a0c` / `#0d0d10` / `#1c1c22` / `#222228`) with the `hq2` brand trail accents (`#6dffa6` mint, `#ffe45c` gold, `#ff5d4d` coral, `#3d6bff` / `#6c92ff` cobalt). Never introduce blue backgrounds.
 2. **Never replace CLI harnesses:** Agents always run their native interactive CLI (`claude`, `agy`, `grok`, `codex`, or plugin harnesses) inside isolated PTYs on `tmux -L hq2`.
 3. **Zero hardcoding:** Never hardcode personal user handles, Vercel team scopes, or board names anywhere in `hq2`.
 4. **Permission & attach safety:** `hq2d` must never send Board wakeup keystrokes while `status === "needs_permission"`, `status === "working"`, or `attachedClients > 0` — hold them in `queuedWakeups` until `Stop` returns the session to `idle` with `0` attached clients.
@@ -19,6 +19,7 @@ This file is the authoritative operational reference for contributors and coding
 - `src/tui/` — OpenTUI session mount & `suspendTerminal` (`session.tsx`), pure-black tokens (`tokens.ts`), ANSI pane parser (`ansi.ts`), plugin view runtime & fault boundary (`plugin-runtime.tsx`), main 2-pane cockpit (`App.tsx`), and modals (`modals/`).
 - `templates/` — Built-in Markdown cooperation-model templates (`jam.md`, `spotlight.md`, `red-team.md`, `delivery.md`, `investigate.md`) and system prompts (`templates/system/`).
 - `plugins/desktop-notify/` — Reference daemon plugin (`exec` permission + `hq2 x notify`).
+- `docs/` — Architecture spec (`spec.md`), visual mockups (`mockups.md`), and parked feature design plans (`teleport-plan.md`).
 
 ## Authoring `hq2` Plugins
 
