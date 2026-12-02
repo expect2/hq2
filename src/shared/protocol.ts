@@ -30,7 +30,12 @@ export interface WakeupEvent {
   reason: "mention" | "human_reply" | "plugin" | "manual";
   summary: string;
   author?: string;
+  /** Earliest arrival among the events coalesced into this entry. */
   receivedAt: string;
+  /** How many events for this thread were coalesced into this entry (absent means 1). */
+  count?: number;
+  /** Distinct authors across the coalesced events. */
+  authors?: string[];
 }
 
 export interface ImportedSessionProvenance {
