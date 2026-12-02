@@ -43,7 +43,7 @@ Every agent managed by `hq2` automatically receives a built-in `hq2` skill so te
 
 `hq2d` never interrupts an agent mid-turn or mid-permission prompt:
 
-- If a Board `@mention` or peer wakeup arrives while an agent is **working**, **attached in tmux**, or **waiting for permission**, `hq2d` holds it in `queuedWakeups` and delivers it cleanly once the turn returns to idle.
+- If a Board `@mention` or peer wakeup arrives while an agent is **working**, **attached in tmux**, or **waiting for permission**, `hq2d` holds it in `queuedWakeups` and delivers it cleanly once the turn returns to idle. Held wakeups are kept as **one pending note per thread** (with a count, the time of the first unseen message, and its authors), since a wakeup only points the agent at a thread to read.
 - When you message a busy protocol session directly from the composer, messages queue safely—or press **`Ctrl+G`** to steer the active turn immediately.
 
 ---

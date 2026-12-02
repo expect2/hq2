@@ -130,7 +130,7 @@ export interface AgentSession {
   status: SessionRuntimeStatus;
   statusDetail?: string;           // e.g. "git push -u origin hq/billing-v2/jerry"
   attachedClients: number;         // >0 when human is stepped into this PTY
-  queuedWakeups: WakeupEvent[];    // Held while status === "needs_permission" or attachedClients > 0
+  queuedWakeups: WakeupEvent[];    // Held while status === "needs_permission" or attachedClients > 0; at most one entry per threadId (count + authors)
   restartCountWindow: number[];    // Timestamps for crash-loop circuit breaker
   createdAt: string;
   lastActivityAt: string;

@@ -77,6 +77,7 @@ import {
   type ExecGhFn,
   type SubmitBugReportResult,
 } from "./bug-report.js";
+import { coalesceWakeup, collapseWakeups, formatThreadNotes } from "./board-merge.js";
 import { BoardRouter, formatWakeupPrompt, normalizeChannel } from "./board-router.js";
 import { loadHq2Config, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
@@ -2906,7 +2907,7 @@ export class Hq2Daemon {
         (await this.tmux.hasSession(session.tmuxSession));
 
     if (!canDeliverNow) {
-      session.queuedWakeups.push(event);
+      coalesceWakeup(session.queuedWakeups, event);
       this.saveState();
       this.broadcast({ type: "session.updated", session });
       return { delivered: false, queued: true };
@@ -3408,7 +3409,7 @@ export class Hq2Daemon {
 
     // If human is currently attached to recipient's interactive PTY, hold until detach
     if (recipient.attachedClients > 0) {
-      recipient.queuedWakeups.push({
+      coalesceWakeup(recipient.queuedWakeups, {
         id: randomUUID(),
         threadId: boardThreadId ?? "direct",
         channel: "direct",
@@ -4130,6 +4131,55 @@ export class Hq2Daemon {
     }
   }
 
+  /**
+   * Renders the prompt for a session's pending wakeups (one entry per thread). A lone
+   * thread with a single new message uses the `board-wakeup` prompt; anything else lists
+   * every thread with its count, "since" time and authors.
+   */
+  private async renderThreadNotes(session: AgentSession, wakeups: WakeupEvent[]): Promise<string> {
+    if (wakeups.length === 0) return "";
+    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
+    const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
+    const hashed = (channel: string) => (channel.startsWith("#") ? channel : `#${channel}`);
+    const only = wakeups[0]!;
+    if (wakeups.length === 1 && (only.count ?? 1) === 1) {
+      return this.renderSystemPrompt(
+        "board-wakeup",
+        {
+          "event.threadId": only.threadId,
+          "event.channel": hashed(only.channel),
+          "event.reason": only.reason,
+          "board.flags": boardFlags,
+          "board.flagSuffix": flagSuffix,
+          "agent.name": session.name,
+          "agent.profile": session.boardProfile ?? session.name,
+        },
+        {
+          repoRoot: session.repoRoot,
+          fallback: formatWakeupPrompt(only, boardFlags),
+        },
+      );
+    }
+    const threadNotes = formatThreadNotes(wakeups);
+    return this.renderSystemPrompt(
+      "board-wakeup-batch",
+      {
+        count: wakeups.length,
+        threadNotes,
+        threadIds: wakeups.map((w) => w.threadId).join(", "),
+        channels: [...new Set(wakeups.map((w) => hashed(w.channel)))].join(", "),
+        "board.flags": boardFlags,
+        "board.flagSuffix": flagSuffix,
+        "agent.name": session.name,
+        "agent.profile": session.boardProfile ?? session.name,
+      },
+      {
+        repoRoot: session.repoRoot,
+        fallback: `New activity on Vercel Board in ${wakeups.length} threads:\n${threadNotes}\nRead each with \`vercel board read <id>${flagSuffix}\`, starting from the "since" time, and act if needed. When mentioning hq2 agents in \`vercel board post\` / \`reply\`, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
+      },
+    );
+  }
+
   async flushQueuedWakeups(sessionId: string): Promise<boolean> {
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session) return false;
@@ -4143,50 +4193,7 @@ export class Hq2Daemon {
     }
 
     const batch = session.queuedWakeups.splice(0, session.queuedWakeups.length);
-    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
-    const flagSuffix = boardFlags ? ` ${boardFlags}` : "";
-    let promptText: string;
-    if (batch.length === 1) {
-      const evt = batch[0]!;
-      const ch = evt.channel.startsWith("#") ? evt.channel : `#${evt.channel}`;
-      promptText = await this.renderSystemPrompt(
-        "board-wakeup",
-        {
-          "event.threadId": evt.threadId,
-          "event.channel": ch,
-          "event.reason": evt.reason,
-          "board.flags": boardFlags,
-          "board.flagSuffix": flagSuffix,
-          "agent.name": session.name,
-          "agent.profile": session.boardProfile ?? session.name,
-        },
-        {
-          repoRoot: session.repoRoot,
-          fallback: formatWakeupPrompt(evt, boardFlags),
-        },
-      );
-    } else {
-      const uniqueThreads = [...new Set(batch.map((w) => w.threadId))].join(", ");
-      const uniqueChannels = [
-        ...new Set(batch.map((w) => (w.channel.startsWith("#") ? w.channel : `#${w.channel}`))),
-      ].join(", ");
-      promptText = await this.renderSystemPrompt(
-        "board-wakeup-batch",
-        {
-          count: batch.length,
-          threadIds: uniqueThreads,
-          channels: uniqueChannels,
-          "board.flags": boardFlags,
-          "board.flagSuffix": flagSuffix,
-          "agent.name": session.name,
-          "agent.profile": session.boardProfile ?? session.name,
-        },
-        {
-          repoRoot: session.repoRoot,
-          fallback: `New activity on Vercel Board across ${batch.length} threads (${uniqueThreads}). Read those threads with \`vercel board read <id>${flagSuffix}\` and act on them if needed. When mentioning hq2 agents in \`vercel board post\` / \`reply\`, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
-        },
-      );
-    }
+    const promptText = await this.renderThreadNotes(session, batch);
 
     if (!promptText) {
       this.saveState();
@@ -4984,6 +4991,7 @@ export class Hq2Daemon {
         ? parsed.sessions.map((s) => ({
             ...s,
             status: normalizeLegacyStatus(s.status),
+            queuedWakeups: collapseWakeups(Array.isArray(s.queuedWakeups) ? s.queuedWakeups : []),
           }))
         : [];
       return {
