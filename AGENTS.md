@@ -19,7 +19,7 @@ This file is the authoritative operational reference for contributors and coding
 - `src/tui/` — OpenTUI session mount & `suspendTerminal` (`session.tsx`), pure-black tokens (`tokens.ts`), ANSI pane parser (`ansi.ts`), plugin view runtime & fault boundary (`plugin-runtime.tsx`), main 2-pane cockpit (`App.tsx`), and modals (`modals/`).
 - `templates/` — Built-in Markdown cooperation-model templates (`jam.md`, `spotlight.md`, `red-team.md`, `delivery.md`, `investigate.md`) and system prompts (`templates/system/`).
 - `plugins/desktop-notify/` — Reference daemon plugin (`exec` permission + `hq2 x notify`).
-- `docs/` — Architecture spec (`spec.md`), visual mockups (`mockups.md`), and parked feature design plans (`teleport-plan.md`).
+- `docs/` — User guides (`teams-and-cooperation.md`, `board.md`, `navigation-and-shortcuts.md`, `assistant-and-settings.md`, `remote-hosts.md`, `plugins.md`), architecture spec (`spec.md`), visual mockups (`mockups.md`), and parked feature design plans (`teleport-plan.md`).
 
 ## Authoring `hq2` Plugins
 
