@@ -25,6 +25,12 @@ import {
   type SpawnProcessFn,
 } from "./protocol/types.js";
 import {
+  buildMergedTurnText,
+  isBoardTraffic,
+  splitQueueForDrain,
+  type QueuedPrompt,
+} from "./board-merge.js";
+import {
   buildDiffPreviewFromInput,
   classifyToolCategory,
   DiskTranscriptReader,
@@ -47,13 +53,15 @@ export interface ProtocolRunnerHooks {
   onStatusChange(sessionId: string, status: SessionRuntimeStatus, detail?: string): void;
   onQueueChanged(sessionId: string, queuedCount: number): void;
   onTurnCompleted(sessionId: string): void;
+  /**
+   * Pending board thread notes to append to the next merged turn. `commit` is called once
+   * the turn carrying `text` has been dispatched, so the notes are never delivered twice.
+   */
+  takePendingThreadNotes?(
+    sessionId: string,
+  ): Promise<{ text: string; commit(): void } | null>;
   onAutoApproveChanged?(sessionId: string, enabled: boolean): void;
   onLog?(level: "info" | "warn" | "error", message: string): void;
-}
-
-interface QueuedPrompt {
-  text: string;
-  source?: UserMessageSource;
 }
 
 interface ProtocolRuntimeEntry {
@@ -434,7 +442,11 @@ export class ProtocolSessionManager {
     entry.closingForStop = false;
 
     if (entry.busy) {
-      entry.queue.push({ text: trimmed, source: options?.source });
+      entry.queue.push({
+        text: trimmed,
+        source: options?.source,
+        queuedAt: new Date().toISOString(),
+      });
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { queued: true };
     }
@@ -494,7 +506,11 @@ export class ProtocolSessionManager {
     }
 
     // Fallback: interrupt active turn and front-load steering prompt so it executes next
-    entry.queue.unshift({ text: trimmed, source: options?.source });
+    entry.queue.unshift({
+      text: trimmed,
+      source: options?.source,
+      queuedAt: new Date().toISOString(),
+    });
     this.hooks.onQueueChanged(session.id, entry.queue.length);
     if (entry.driver?.interruptTurn) {
       await entry.driver.interruptTurn();
@@ -1046,7 +1062,7 @@ export class ProtocolSessionManager {
           errDetail,
         );
         this.hooks.onTurnCompleted(entry.sessionId);
-        this.drainNextQueued(entry);
+        void this.drainNextQueued(entry);
       },
 
       onError: (message, options) => {
@@ -1157,7 +1173,7 @@ export class ProtocolSessionManager {
           entry.turnFailedError ?? undefined,
         );
         this.hooks.onTurnCompleted(entry.sessionId);
-        this.drainNextQueued(entry);
+        void this.drainNextQueued(entry);
       },
     };
   }
@@ -1243,11 +1259,63 @@ export class ProtocolSessionManager {
     entry.activeAssistantId = null;
   }
 
-  private drainNextQueued(entry: ProtocolRuntimeEntry): void {
+  /** Starts the next queued turn for an idle session (no-op while a turn is running). */
+  async drainQueue(sessionId: string): Promise<void> {
+    const entry = this.entries.get(sessionId);
+    if (entry) await this.drainNextQueued(entry);
+  }
+
+  /**
+   * Starts the next turn from the queue. An operator entry at the head runs alone.
+   * Otherwise all queued board traffic (agent messages) plus the session's pending
+   * board thread notes go out as one turn, so a busy agent is not fed stale messages
+   * one turn at a time.
+   */
+  private async drainNextQueued(entry: ProtocolRuntimeEntry): Promise<void> {
     if (entry.busy || entry.closingForAttach || entry.closingForStop) return;
-    const next = entry.queue.shift();
-    if (!next) return;
-    this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
-    void this.dispatchTurn(entry, next.text, next.source);
+
+    const head = entry.queue[0];
+    if (head && !isBoardTraffic(head)) {
+      entry.queue.shift();
+      this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+      await this.dispatchTurn(entry, head.text, head.source);
+      return;
+    }
+    if (!head && !this.hooks.takePendingThreadNotes) return;
+
+    // Hold the session busy while notes are collected so a message arriving in the
+    // meantime queues instead of starting a competing turn.
+    entry.busy = true;
+    let notes: { text: string; commit(): void } | null = null;
+    try {
+      notes = (await this.hooks.takePendingThreadNotes?.(entry.sessionId)) ?? null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.hooks.onLog?.("warn", `Failed to collect board thread notes: ${msg}`);
+    }
+    entry.busy = false;
+    if (entry.closingForAttach || entry.closingForStop) return;
+
+    const { turn, rest } = splitQueueForDrain(entry.queue);
+    const messages = turn.filter(isBoardTraffic);
+    if (messages.length === 0 && !notes?.text) {
+      // Nothing mergeable; an operator message may have arrived while collecting.
+      if (entry.queue.length > 0) await this.drainNextQueued(entry);
+      return;
+    }
+    if (messages.length > 0) {
+      entry.queue = rest;
+      this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+    }
+
+    const text = buildMergedTurnText(messages, notes?.text || null);
+    const itemCount = messages.length + (notes?.text ? 1 : 0);
+    const source: UserMessageSource | undefined =
+      itemCount > 1 || messages.length === 0
+        ? { kind: "board", label: "merged" }
+        : messages[0]!.source;
+    const dispatched = this.dispatchTurn(entry, text, source);
+    if (notes?.text) notes.commit();
+    await dispatched;
   }
 }

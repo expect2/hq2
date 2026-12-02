@@ -1280,3 +1280,270 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     await manager.stopAll();
   });
 });
+
+describe("Merged delivery of queued board traffic", () => {
+  /** Persistent fake Claude process: records prompts, finishes a turn only when told to. */
+  function manualTurns() {
+    const children: FakeChildProcess[] = [];
+    const prompts: string[] = [];
+    const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
+      const child = new FakeChildProcess(opts.stdio[0] === "pipe");
+      children.push(child);
+      child.on("stdin-line", (line: string) => {
+        const parsed = JSON.parse(line) as { message?: { content?: unknown } };
+        prompts.push(String(parsed.message?.content ?? line));
+      });
+      return child as unknown as ChildProcess;
+    };
+    const finishTurn = async () => {
+      children[children.length - 1]!.emitStdout({
+        type: "result",
+        subtype: "success",
+        session_id: "claude-sess-1",
+        result: "done",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+    };
+    return { prompts, spawnProcess, finishTurn };
+  }
+
+  function makeManager(
+    takePendingThreadNotes?: (
+      sessionId: string,
+    ) => Promise<{ text: string; commit(): void } | null>,
+  ) {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-merge-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const turns = manualTurns();
+    const claude = new ClaudeHarnessAdapter(join(tmpdir(), "hq2-merge-isolated-home"));
+    const manager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session, prompt) => ({
+          built: claude.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: () => {},
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+        takePendingThreadNotes,
+      },
+      { hq2Home, spawnProcess: turns.spawnProcess },
+    );
+    cleanups.push(() => manager.shutdownAll());
+    return { manager, session: makeSession({ harness: "claude" }), ...turns };
+  }
+
+  const peer = { source: { kind: "peer" as const } };
+
+  it("merges queued peer messages into one turn", async () => {
+    const { manager, session, prompts, finishTurn } = makeManager();
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "peer one", peer);
+    await manager.sendMessage(session, "peer two", peer);
+    await manager.sendMessage(session, "peer three", peer);
+    await finishTurn();
+
+    expect(prompts).toHaveLength(2);
+    const merged = prompts[1]!;
+    expect(merged.startsWith("3 messages arrived while you were busy, oldest first.")).toBe(true);
+    expect(merged.indexOf("peer one")).toBeLessThan(merged.indexOf("peer two"));
+    expect(merged.indexOf("peer two")).toBeLessThan(merged.indexOf("peer three"));
+    expect(manager.getQueuedCount(session.id)).toBe(0);
+
+    await finishTurn();
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("keeps operator messages one per turn", async () => {
+    const { manager, session, prompts, finishTurn } = makeManager();
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "op1");
+    await manager.sendMessage(session, "p1", peer);
+    await manager.sendMessage(session, "op2");
+    await manager.sendMessage(session, "p2", peer);
+
+    await finishTurn();
+    expect(prompts[1]).toBe("op1");
+    await finishTurn();
+    expect(prompts[2]).toContain("p1");
+    expect(prompts[2]).toContain("p2");
+    expect(prompts[2]).not.toContain("op2");
+    await finishTurn();
+    expect(prompts[3]).toBe("op2");
+    await finishTurn();
+    expect(prompts).toHaveLength(4);
+  });
+
+  it("appends thread notes to the merged turn and commits them", async () => {
+    let commits = 0;
+    const { manager, session, prompts, finishTurn } = makeManager(async () => ({
+      text: "NOTES",
+      commit: () => {
+        commits++;
+      },
+    }));
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "peer one", peer);
+    await finishTurn();
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]!.indexOf("peer one")).toBeLessThan(prompts[1]!.indexOf("NOTES"));
+    expect(commits).toBe(1);
+  });
+
+  it("does not take thread notes ahead of an operator message", async () => {
+    let asked = 0;
+    const { manager, session, prompts, finishTurn } = makeManager(async () => {
+      asked++;
+      return null;
+    });
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "op1");
+    await finishTurn();
+
+    expect(prompts[1]).toBe("op1");
+    expect(asked).toBe(0);
+  });
+
+  it("does not deliver a message popped back out of the queue", async () => {
+    const { manager, session, prompts, finishTurn } = makeManager();
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "peer one", peer);
+    await manager.sendMessage(session, "peer popped", peer);
+    expect(manager.popQueuedMessage(session.id)).toBe("peer popped");
+    await finishTurn();
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toBe("peer one");
+  });
+
+  it("still delivers messages when no thread notes are available", async () => {
+    const { manager, session, prompts, finishTurn } = makeManager(async () => null);
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "peer one", peer);
+    await finishTurn();
+
+    expect(prompts[1]).toBe("peer one");
+  });
+
+  it("queues a message that arrives while thread notes are being collected", async () => {
+    let release: (() => void) | undefined;
+    const { manager, session, prompts, finishTurn } = makeManager(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(null);
+        }),
+    );
+    await manager.sendMessage(session, "long run");
+    await manager.sendMessage(session, "peer one", peer);
+    await finishTurn();
+    const late = await manager.sendMessage(session, "late operator message");
+    expect(late.queued).toBe(true);
+    release!();
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toBe("peer one");
+  });
+
+  async function makeDaemon() {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-merge-daemon-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const fakeTmux = {
+      ensureConfig: () => join(hq2Home, "tmux.conf"),
+      listSessions: async () => [],
+      hasSession: async () => false,
+      createSession: async () => {},
+      killSession: async () => {},
+      capturePane: async () => "",
+      sendText: async () => {},
+      sendKey: async () => {},
+      setWaitingBanner: async () => {},
+      setSessionOption: async () => {},
+      setSessionEnv: async () => {},
+      getPaneCurrentPath: async () => null,
+    } as unknown as TmuxController;
+    const turns = manualTurns();
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: fakeTmux,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      wakeupFlushDelayMs: 10,
+      spawnProtocolProcess: turns.spawnProcess,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+    await daemon.start({ listenSocket: false });
+    const session = await daemon.createSession({
+      name: "miles",
+      harness: "claude",
+      cwd: hq2Home,
+      prompt: "long run",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const current = () => daemon.getSnapshot().sessions.find((s) => s.id === session.id)!;
+    return { daemon, session, current, ...turns };
+  }
+
+  const boardWakeup = (id: string, threadId: string) => ({
+    id,
+    threadId,
+    channel: "hq/demo",
+    reason: "mention" as const,
+    summary: "ping",
+    author: "keith",
+    receivedAt: new Date().toISOString(),
+  });
+
+  it("delivers thread notes alone when the queue is empty", async () => {
+    const { daemon, session, current, prompts, finishTurn } = await makeDaemon();
+    await daemon.sendWakeupToSession(session.id, boardWakeup("w1", "th-1"));
+    await daemon.sendWakeupToSession(session.id, boardWakeup("w2", "th-2"));
+    expect(current().queuedWakeups).toHaveLength(2);
+    await finishTurn();
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("th-1");
+    expect(prompts[1]).toContain("th-2");
+    expect(current().queuedWakeups).toEqual([]);
+  });
+
+  it("delivers held wakeups with the merged turn instead of waiting for an idle session", async () => {
+    const { daemon, session, current, prompts, finishTurn } = await makeDaemon();
+    await daemon.sendWakeupToSession(session.id, boardWakeup("w1", "th-1"));
+    await daemon.sendInputToSession(session.id, "Message from team/keith (@team-keith):\nfirst", peer);
+    await daemon.sendWakeupToSession(session.id, boardWakeup("w2", "th-2"));
+    await daemon.sendInputToSession(session.id, "Message from team/keith (@team-keith):\nsecond", peer);
+    await finishTurn();
+
+    expect(prompts).toHaveLength(2);
+    const merged = prompts[1]!;
+    expect(merged.indexOf("first")).toBeLessThan(merged.indexOf("second"));
+    expect(merged.indexOf("second")).toBeLessThan(merged.indexOf("th-1"));
+    expect(merged).toContain("th-2");
+    expect(current().queuedWakeups).toEqual([]);
+    expect(await daemon.flushQueuedWakeups(session.id)).toBe(false);
+
+    await finishTurn();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("holds wakeups behind an operator message until it has run", async () => {
+    const { daemon, session, current, prompts, finishTurn } = await makeDaemon();
+    await daemon.sendInputToSession(session.id, "operator task");
+    await daemon.sendWakeupToSession(session.id, boardWakeup("w1", "th-1"));
+    await finishTurn();
+
+    expect(prompts[1]).toBe("operator task");
+    expect(current().queuedWakeups).toHaveLength(1);
+    await finishTurn();
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]).toContain("th-1");
+    expect(current().queuedWakeups).toEqual([]);
+  });
+});

@@ -377,10 +377,17 @@ export class Hq2Daemon {
             this.saveState();
             this.broadcast({ type: "session.updated", session: s });
           }
-          if (s.queuedWakeups.length > 0 && s.attachedClients === 0) {
+          // Protocol-mode sessions get their held wakeups from the runner's drain step
+          // (`takePendingThreadNotes`), merged with any queued agent messages.
+          if (
+            s.runtimeMode !== "protocol" &&
+            s.queuedWakeups.length > 0 &&
+            s.attachedClients === 0
+          ) {
             this.scheduleWakeupFlush(sessionId);
           }
         },
+        takePendingThreadNotes: (sessionId) => this.takePendingThreadNotes(sessionId),
         onAutoApproveChanged: (sessionId, enabled) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
           if (!s) return;
@@ -4178,6 +4185,45 @@ export class Hq2Daemon {
         fallback: `New activity on Vercel Board in ${wakeups.length} threads:\n${threadNotes}\nRead each with \`vercel board read <id>${flagSuffix}\`, starting from the "since" time, and act if needed. When mentioning hq2 agents in \`vercel board post\` / \`reply\`, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
       },
     );
+  }
+
+  /**
+   * Hands a protocol-mode session's held wakeups to the runner so they ride along with
+   * its next merged turn. Nothing is removed until `commit`, and wakeups that arrive in
+   * between stay pending.
+   */
+  private async takePendingThreadNotes(
+    sessionId: string,
+  ): Promise<{ text: string; commit(): void } | null> {
+    const session = this.state.sessions.find((s) => s.id === sessionId);
+    if (!session || session.desiredState !== "running") return null;
+    if (session.runtimeMode !== "protocol" || session.queuedWakeups.length === 0) return null;
+
+    const takenAt = new Date().toISOString();
+    const taken = session.queuedWakeups.map((w) => ({ threadId: w.threadId, count: w.count ?? 1 }));
+    const text = await this.renderThreadNotes(session, session.queuedWakeups);
+    if (!text) return null;
+
+    return {
+      text,
+      commit: () => {
+        for (const t of taken) {
+          const idx = session.queuedWakeups.findIndex((w) => w.threadId === t.threadId);
+          if (idx < 0) continue;
+          const current = session.queuedWakeups[idx]!;
+          const remaining = (current.count ?? 1) - t.count;
+          if (remaining <= 0) {
+            session.queuedWakeups.splice(idx, 1);
+          } else {
+            current.count = remaining;
+            current.receivedAt = takenAt;
+          }
+        }
+        session.statusDetail = `Wakeup (${taken.length})`;
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+      },
+    };
   }
 
   async flushQueuedWakeups(sessionId: string): Promise<boolean> {
