@@ -111,7 +111,10 @@ import {
   T,
   truncate,
 } from "./tokens.js";
+import { createTrailingThrottle } from "./throttle.js";
 import { Hq2CompactBadge, Hq2Wordmark, WORDMARK_ROWS_WITH_TRAIL } from "./wordmark.js";
+
+const BOARD_THREADS_REFRESH_MS = 5_000;
 
 export interface Hq2TuiBackend {
   getSnapshot(): Promise<DaemonSnapshot>;
@@ -637,6 +640,16 @@ export function Hq2App(props: Hq2AppProps) {
   // Initial load + live event subscription
   useEffect(() => {
     let alive = true;
+    // A busy board sends a `board.activity` event per message; refreshing the thread list
+    // on each one starts a burst of CLI calls in the daemon. Refresh at most every 5s.
+    const refreshBoardThreads = createTrailingThrottle(() => {
+      void props.backend
+        .listBoardThreads()
+        .then((list) => {
+          if (alive) setBoardThreads(list);
+        })
+        .catch(() => {});
+    }, BOARD_THREADS_REFRESH_MS);
     const refresh = () => {
       void props.backend
         .getSnapshot()
@@ -708,12 +721,7 @@ export function Hq2App(props: Hq2AppProps) {
       } else if (evt.type === "notice") {
         setNotice({ level: evt.level, text: evt.text });
       } else if (evt.type === "board.activity") {
-        void props.backend
-          .listBoardThreads()
-          .then((list) => {
-            if (alive) setBoardThreads(list);
-          })
-          .catch(() => {});
+        refreshBoardThreads();
         const curThreadId = activeThreadIdRef.current;
         if (
           curThreadId &&
@@ -732,6 +740,7 @@ export function Hq2App(props: Hq2AppProps) {
 
     return () => {
       alive = false;
+      refreshBoardThreads.cancel();
       unsub();
     };
   }, [props.backend, props.cwd]);

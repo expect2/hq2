@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { promisify } from "node:util";
 import type {
   AgentSession,
   BoardAuthStatus,
@@ -13,7 +12,9 @@ import type {
   WakeupEvent,
 } from "../shared/protocol.js";
 
-const execFileAsync = promisify(execFile);
+const RUNNER_MAX_BUFFER = 16 * 1024 * 1024;
+const RUNNER_KILL_GRACE_MS = 1_000;
+const DEFAULT_THREAD_LIST_CACHE_MS = 3_000;
 
 export interface CommandRunnerResult {
   stdout: string;
@@ -26,15 +27,97 @@ export type CommandRunner = (
   options?: { cwd?: string; env?: Record<string, string | undefined>; timeoutMs?: number },
 ) => Promise<CommandRunnerResult>;
 
-export const defaultCommandRunner: CommandRunner = async (cmd, args, options) => {
-  const { stdout, stderr } = await execFileAsync(cmd, args, {
-    cwd: options?.cwd,
-    env: options?.env ? { ...process.env, ...options.env } : process.env,
-    timeout: options?.timeoutMs ?? 20_000,
-    maxBuffer: 16 * 1024 * 1024,
+/**
+ * Runs a CLI command in its own process group. On timeout the whole group is killed:
+ * the `vercel` command is a node wrapper around a native binary, and killing only the
+ * wrapper leaves the binary running with no parent.
+ */
+export const defaultCommandRunner: CommandRunner = (cmd, args, options) =>
+  new Promise((resolve, reject) => {
+    const detached = process.platform !== "win32";
+    const child = spawn(cmd, args, {
+      cwd: options?.cwd,
+      env: options?.env ? { ...process.env, ...options.env } : process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached,
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (detached && child.pid) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // Group already gone; fall back to the direct child.
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // ignore
+      }
+    };
+
+    type RunnerError = Error & { stdout?: string; stderr?: string };
+    const finish = (err: RunnerError | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      } else {
+        resolve({ stdout, stderr });
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup("SIGTERM");
+      setTimeout(() => killGroup("SIGKILL"), RUNNER_KILL_GRACE_MS).unref?.();
+    }, options?.timeoutMs ?? 20_000);
+    timer.unref?.();
+
+    const append = (which: "stdout" | "stderr") => (chunk: Buffer) => {
+      if (which === "stdout") stdout += chunk.toString();
+      else stderr += chunk.toString();
+      if (stdout.length + stderr.length > RUNNER_MAX_BUFFER) {
+        killGroup("SIGKILL");
+        finish(new Error(`${cmd}: output exceeded ${RUNNER_MAX_BUFFER} bytes`));
+      }
+    };
+    child.stdout?.on("data", append("stdout"));
+    child.stderr?.on("data", append("stderr"));
+
+    child.on("error", (err) => finish(err));
+    child.on("close", (code, signal) => {
+      if (timedOut) {
+        finish(
+          Object.assign(new Error(`Command timed out: ${cmd} ${args.join(" ")}`), {
+            killed: true,
+            signal,
+          }),
+        );
+        return;
+      }
+      if (code === 0) {
+        finish(null);
+        return;
+      }
+      const detail = stderr.trim() || stdout.trim();
+      finish(
+        Object.assign(
+          new Error(`Command failed: ${cmd} ${args.join(" ")}${detail ? `\n${detail}` : ""}`),
+          { code, signal },
+        ),
+      );
+    });
   });
-  return { stdout, stderr };
-};
 
 export interface ResolvedBoardTarget {
   configured: boolean;
@@ -108,6 +191,8 @@ export interface BoardRouterOptions {
   chatterMaxWakeups?: number;
   chatterWindowMs?: number;
   pollIntervalMs?: number;
+  /** How long a thread listing is reused before the CLI is asked again (ms). */
+  threadListCacheMs?: number;
 }
 
 /**
@@ -122,6 +207,9 @@ export class BoardRouter {
   private readonly chatterMaxWakeups: number;
   private readonly chatterWindowMs: number;
   private readonly pollIntervalMs: number;
+  private readonly threadListCacheMs: number;
+  private readonly threadListCache = new Map<string, { at: number; result: BoardThreadSummary[] }>();
+  private readonly threadListInFlight = new Map<string, Promise<BoardThreadSummary[]>>();
   private readonly chatterByChannel = new Map<string, ChatterBucket>();
   private readonly threadParticipants = new Map<string, Set<string>>(); // threadId -> Set<boardProfile>
   private readonly seenMessageIds = new Set<string>();
@@ -140,6 +228,7 @@ export class BoardRouter {
     this.chatterMaxWakeups = options?.chatterMaxWakeups ?? 8;
     this.chatterWindowMs = options?.chatterWindowMs ?? 5 * 60_000;
     this.pollIntervalMs = options?.pollIntervalMs ?? options?.boardConfig?.pollIntervalMs ?? 2_000;
+    this.threadListCacheMs = options?.threadListCacheMs ?? DEFAULT_THREAD_LIST_CACHE_MS;
   }
 
   setConfig(boardConfig?: BoardConfig, cwd?: string): void {
@@ -416,6 +505,31 @@ export class BoardRouter {
    * Lists threads across the board or for a specific channel.
    */
   async listThreads(options?: { channel?: string; limit?: number }): Promise<BoardThreadSummary[]> {
+    // Every open TUI asks for this on each Board message, and on team boards one listing
+    // costs a CLI process per channel. Callers asking for the same listing share one
+    // in-flight request and reuse its result for a few seconds.
+    const key = `${options?.channel ? normalizeChannel(options.channel) : ""}|${options?.limit ?? ""}`;
+    const cached = this.threadListCache.get(key);
+    if (cached && Date.now() - cached.at < this.threadListCacheMs) return cached.result;
+    const inFlight = this.threadListInFlight.get(key);
+    if (inFlight) return inFlight;
+
+    const request = this.listThreadsUncached(options)
+      .then((result) => {
+        this.threadListCache.set(key, { at: Date.now(), result });
+        return result;
+      })
+      .finally(() => {
+        this.threadListInFlight.delete(key);
+      });
+    this.threadListInFlight.set(key, request);
+    return request;
+  }
+
+  private async listThreadsUncached(options?: {
+    channel?: string;
+    limit?: number;
+  }): Promise<BoardThreadSummary[]> {
     const target = this.getResolvedTarget();
     const args = ["board", "read"];
     if (options?.channel) {
