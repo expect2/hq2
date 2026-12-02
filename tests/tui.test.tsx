@@ -3160,4 +3160,88 @@ describe("Pure-black OpenTUI cockpit", () => {
 
     await tui.unmount();
   });
+
+  it("keeps Up/Down inside the Team right pane instead of jumping to the agent above the team", async () => {
+    const fx = createFixtureState();
+    const secondTeam: Team = {
+      ...fx.team,
+      id: "team-2",
+      name: "zeta-team",
+      boardChannel: "hq/zeta-team",
+    };
+
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => ({
+        ...fx.snapshot,
+        teams: [fx.team, secondTeam],
+        sessions: [fx.agentWorking],
+      }),
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput: async () => {},
+      attachSession: async () => {},
+      createSession: async () => fx.agentWorking,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => fx.agentWorking,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fx.agentWorking,
+      listTemplates: async () => loadAllTemplates({ repoRoot: "/repo" }),
+      listBoardChannels: async () => [fx.team.boardChannel, secondTeam.boardChannel],
+      listBoardThreads: async () => fx.threads,
+      readBoardThread: async () => fx.threadDetail,
+      replyBoardThread: async () => fx.threadDetail.root,
+      postBoardMessage: async () => fx.threadDetail.root,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(<Hq2App backend={backend} cwd="/repo" />);
+
+    // Left list order: [0] billing-v2 (team), [1] lead (agent), [2] zeta-team (team)
+    // Move down twice to land on `zeta-team` right below agent `lead`!
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Message → lead");
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Team Board Peek");
+    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
+
+    // Press Right arrow to move focus from Agent List into `zeta-team`'s right pane (auto-focusing composer)
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("TYPING");
+    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
+
+    // Pressing Up or Down while focused in the Team right pane must NOT jump to `lead` above!
+    tui.stdin.write("\x1b[A");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Team Board Peek");
+    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
+    expect(tui.lastFrame()).not.toContain("Message → lead");
+
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Team Board Peek");
+    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
+
+    // Left arrow returns to the Agent List, where Up arrow now navigates back to `lead`
+    tui.stdin.write("\x1b[D");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("HOTKEYS");
+    tui.stdin.write("\x1b[A");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Message → lead");
+
+    await tui.unmount();
+  });
 });

@@ -2317,8 +2317,10 @@ export function Hq2App(props: Hq2AppProps) {
         key.preventDefault();
         const dir = key.name === "up" ? -1 : 1;
         if (activeTab === "agents" && !focusedSession) {
-          if (agentsFocusRef.current === "conversation" && selectedRow?.kind === "agent") {
-            scrollActiveConversation(dir);
+          if (agentsFocusRef.current === "conversation") {
+            if (selectedRow?.kind === "agent") {
+              scrollActiveConversation(dir);
+            }
             return;
           }
           if (notice) setNotice(null);
@@ -3448,6 +3450,7 @@ export function Hq2App(props: Hq2AppProps) {
       }
       if (key.name === "space") {
         updateHandoffConfirm(null);
+        updateAgentsFocus("conversation");
         updateComposerEditingChannel(false);
         updateComposerFocused(true);
         return;
