@@ -1,4 +1,5 @@
 import type { ThreadRenderLine } from "./BoardView.js";
+import type { ConversationRenderLine } from "./ConversationView.js";
 
 export type SearchDirection = "forward" | "backward";
 
@@ -89,6 +90,43 @@ export function findMatchingLineIndices(
     const line = lines[i]!;
     if (line.kind === "spacer") continue;
     if (compiled.match(getThreadLineSearchText(line))) {
+      out.push(i);
+    }
+  }
+  return out;
+}
+
+export function isConversationSpacerLine(line: ConversationRenderLine): boolean {
+  return line.spans.length === 1 && line.spans[0]?.text === " " && !line.bg;
+}
+
+export function getConversationLineSearchText(line: ConversationRenderLine): string {
+  return line.spans.map((sp) => sp.text).join("");
+}
+
+export function filterConversationLines(
+  lines: ConversationRenderLine[],
+  filterPattern: string | null,
+): ConversationRenderLine[] {
+  if (!filterPattern || !filterPattern.trim()) return lines;
+  const compiled = compileLessPattern(filterPattern);
+  return lines.filter((line) => {
+    if (isConversationSpacerLine(line)) return false;
+    return compiled.match(getConversationLineSearchText(line));
+  });
+}
+
+export function findMatchingConversationLineIndices(
+  lines: ConversationRenderLine[],
+  searchPattern: string | null,
+): number[] {
+  if (!searchPattern) return [];
+  const compiled = compileLessPattern(searchPattern);
+  const out: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (isConversationSpacerLine(line)) continue;
+    if (compiled.match(getConversationLineSearchText(line))) {
       out.push(i);
     }
   }

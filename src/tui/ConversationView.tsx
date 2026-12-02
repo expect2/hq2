@@ -700,19 +700,42 @@ export interface ConversationViewportProps {
   maxVisibleLines: number;
   followMode?: boolean;
   emptyText?: string;
+  searchHighlightOn?: boolean;
+  matchLineSet?: Set<number>;
+  activeMatchLine?: number | null;
+  filterPattern?: string | null;
 }
 
 export function ConversationViewport(props: ConversationViewportProps) {
-  const { lines, scrollOffset, maxVisibleLines, followMode = true, emptyText } = props;
+  const {
+    lines,
+    scrollOffset,
+    maxVisibleLines,
+    followMode = true,
+    emptyText,
+    searchHighlightOn = false,
+    matchLineSet,
+    activeMatchLine = null,
+    filterPattern = null,
+  } = props;
   const maxScroll = Math.max(0, lines.length - maxVisibleLines);
   const clamped = followMode ? maxScroll : Math.max(0, Math.min(scrollOffset, maxScroll));
   const visible = lines.slice(clamped, clamped + maxVisibleLines);
 
   if (visible.length === 0) {
+    if (filterPattern) {
+      return (
+        <box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1}>
+          <text fg={T.warn}>
+            No lines match filter &amp;{filterPattern} — press &amp; then Enter to clear.
+          </text>
+        </box>
+      );
+    }
     return (
       <box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1}>
         <text fg={T.dim}>
-          {emptyText ?? "Session ready — press [Space] to send a message or [t] for native CLI."}
+          {emptyText ?? "Session ready — press [→] or [Space] to send a message, or [t] for native CLI."}
         </text>
       </box>
     );
@@ -720,17 +743,113 @@ export function ConversationViewport(props: ConversationViewportProps) {
 
   return (
     <box flexDirection="column" flexGrow={1}>
-      {visible.map((line) => (
-        <box key={line.key} backgroundColor={line.bg ?? T.paper} height={1}>
-          <text fg={T.ink} wrapMode="none" height={1}>
-            {line.spans.map((sp, sIdx) => (
-              <span key={sIdx} fg={sp.fg ?? T.ink}>
-                {sp.bold ? <b>{sp.text}</b> : sp.text}
-              </span>
-            ))}
-          </text>
-        </box>
-      ))}
+      {visible.map((line, localIdx) => {
+        const globalIdx = clamped + localIdx;
+        const isMatch = Boolean(searchHighlightOn && matchLineSet?.has(globalIdx));
+        const isActiveMatch = Boolean(searchHighlightOn && activeMatchLine === globalIdx);
+        const rowBg = isActiveMatch || isMatch ? T.selection : (line.bg ?? T.paper);
+        return (
+          <box key={line.key} backgroundColor={rowBg} height={1}>
+            <text fg={isActiveMatch ? T.warn : T.ink} wrapMode="none" height={1}>
+              {isActiveMatch ? (
+                <span fg={T.warn}>
+                  <b>▸ </b>
+                </span>
+              ) : null}
+              {line.spans.map((sp, sIdx) => (
+                <span key={sIdx} fg={isActiveMatch ? T.warn : (sp.fg ?? T.ink)}>
+                  {sp.bold ? <b>{sp.text}</b> : sp.text}
+                </span>
+              ))}
+            </text>
+          </box>
+        );
+      })}
     </box>
+  );
+}
+
+export type LessPromptMode = "none" | "search-fwd" | "search-bwd" | "filter";
+
+export function computeConversationLessBarRows(params: {
+  promptMode?: LessPromptMode;
+  countPrefix?: string;
+  statusMessage?: string | null;
+  filterPattern?: string | null;
+  readerActive?: boolean;
+}): number {
+  if (params.promptMode && params.promptMode !== "none") return 3;
+  if (params.countPrefix || params.statusMessage || (params.readerActive && params.filterPattern)) {
+    return 1;
+  }
+  return 0;
+}
+
+export function ConversationLessBar(props: {
+  promptMode?: LessPromptMode;
+  promptText?: string;
+  countPrefix?: string;
+  statusMessage?: string | null;
+  filterPattern?: string | null;
+  followMode?: boolean;
+  readerActive?: boolean;
+  width: number;
+}) {
+  const {
+    promptMode = "none",
+    promptText = "",
+    countPrefix = "",
+    statusMessage = null,
+    filterPattern = null,
+    followMode = false,
+    readerActive = false,
+    width,
+  } = props;
+
+  if (promptMode !== "none") {
+    return (
+      <box
+        backgroundColor={T.elevated}
+        border
+        borderColor={T.warn}
+        paddingLeft={1}
+        paddingRight={1}
+      >
+        <text fg={T.ink} wrapMode="none" height={1}>
+          <span fg={T.warn}>
+            <b>{promptMode === "search-fwd" ? "/" : promptMode === "search-bwd" ? "?" : "&"}</b>
+          </span>
+          {promptText}_
+          <span fg={T.muted}>
+            {" "}
+            {promptMode === "filter"
+              ? "(Enter filter, empty clears · ! negates)"
+              : "(Enter search · ! negates · Esc cancel)"}
+          </span>
+        </text>
+      </box>
+    );
+  }
+
+  if (!countPrefix && !statusMessage && !(readerActive && filterPattern)) {
+    return null;
+  }
+
+  const color = countPrefix
+    ? T.warn
+    : statusMessage?.startsWith("FOLLOW") || (followMode && !statusMessage)
+      ? T.working
+      : T.warn;
+
+  const text = countPrefix
+    ? `count: ${countPrefix}  (j/k/d/u/g/G/%/n)`
+    : statusMessage
+      ? statusMessage
+      : `Filtered: &${filterPattern} · press & then Enter to clear`;
+
+  return (
+    <text fg={color} wrapMode="none" height={1}>
+      {truncate(text, Math.max(16, width - 2))}
+    </text>
   );
 }

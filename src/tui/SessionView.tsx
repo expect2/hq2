@@ -17,8 +17,11 @@ import {
   type AgentAutocompleteCandidate,
 } from "./ConversationOverlays.js";
 import {
+  computeConversationLessBarRows,
+  ConversationLessBar,
   ConversationViewport,
   type ConversationRenderLine,
+  type LessPromptMode,
 } from "./ConversationView.js";
 import { T, truncate } from "./tokens.js";
 
@@ -26,6 +29,7 @@ export interface SessionViewProps {
   session: AgentSession;
   team?: Team;
   lines: ConversationRenderLine[];
+  totalUnfilteredLines?: number;
   scrollOffset: number;
   followMode: boolean;
   verbose: boolean;
@@ -42,6 +46,14 @@ export interface SessionViewProps {
     candidates: AgentAutocompleteCandidate[];
     selectedIdx: number;
   } | null;
+  lessSearchHighlightOn?: boolean;
+  lessMatchLineSet?: Set<number>;
+  lessActiveMatchLine?: number | null;
+  lessFilterPattern?: string | null;
+  lessPromptMode?: LessPromptMode;
+  lessPromptText?: string;
+  lessCountPrefix?: string;
+  lessStatusMessage?: string | null;
   columns: number;
   rows: number;
   headerRows?: number;
@@ -119,6 +131,14 @@ export function SessionView(props: SessionViewProps) {
       ? props.autocomplete.candidates.length + 3
       : 0;
 
+  const lessBarRows = computeConversationLessBarRows({
+    promptMode: props.lessPromptMode,
+    countPrefix: props.lessCountPrefix,
+    statusMessage: props.lessStatusMessage,
+    filterPattern: props.lessFilterPattern,
+    readerActive: !composerFocused,
+  });
+
   const { composerTextWidth, maxStreamLines } = computeSessionViewLayout({
     columns,
     rows,
@@ -126,7 +146,7 @@ export function SessionView(props: SessionViewProps) {
     composerFocused,
     composerText,
     hasStatusBanner,
-    extraOverlayRows: planRows + interactionRows + autocompleteRows,
+    extraOverlayRows: planRows + interactionRows + autocompleteRows + lessBarRows,
   });
 
   const ctxBadge = formatContextUsageBadge(props.contextUsage);
@@ -140,6 +160,7 @@ export function SessionView(props: SessionViewProps) {
 
   const maxScroll = Math.max(0, lines.length - maxStreamLines);
   const clampedScroll = followMode ? maxScroll : Math.max(0, Math.min(scrollOffset, maxScroll));
+  const pct = maxScroll === 0 ? 100 : Math.round((clampedScroll / maxScroll) * 100);
 
   const frame = props.spinnerFrame ?? 0;
   const st = animatedStatusGlyph(session.status, frame);
@@ -154,7 +175,11 @@ export function SessionView(props: SessionViewProps) {
       ? ""
       : followMode
         ? "FOLLOW"
-        : `${clampedScroll + 1}-${Math.min(lines.length, clampedScroll + maxStreamLines)}/${lines.length}`;
+        : `${clampedScroll + 1}-${Math.min(lines.length, clampedScroll + maxStreamLines)}/${lines.length}${
+            props.lessFilterPattern && props.totalUnfilteredLines !== undefined
+              ? `/${props.totalUnfilteredLines}`
+              : ""
+          } (${pct}%)`;
 
   return (
     <box
@@ -162,7 +187,7 @@ export function SessionView(props: SessionViewProps) {
       flexGrow={1}
       backgroundColor={T.paper}
       border
-      borderColor={handoffConfirmOpen || pendingAttachAfterTurn ? T.warn : T.ink}
+      borderColor={handoffConfirmOpen || pendingAttachAfterTurn ? T.warn : T.working}
       paddingLeft={1}
       paddingRight={1}
     >
@@ -170,6 +195,11 @@ export function SessionView(props: SessionViewProps) {
       <box flexDirection="row" justifyContent="space-between" gap={1} marginBottom={1} height={1}>
         <text fg={T.ink} wrapMode="none" height={1}>
           <span fg={T.muted}>← </span>
+          {props.lessFilterPattern ? (
+            <span fg={T.warn}>
+              <b>&amp; </b>
+            </span>
+          ) : null}
           <b>{truncate(titleLabel, Math.max(16, Math.floor(columns * 0.35)))}</b>{" "}
           <span fg={T.dim}>
             · {session.harness}
@@ -199,7 +229,23 @@ export function SessionView(props: SessionViewProps) {
         scrollOffset={clampedScroll}
         maxVisibleLines={maxStreamLines}
         followMode={followMode}
-        emptyText="Session ready — type below and press Enter, or press Esc then [t] for native CLI in tmux."
+        searchHighlightOn={props.lessSearchHighlightOn}
+        matchLineSet={props.lessMatchLineSet}
+        activeMatchLine={props.lessActiveMatchLine}
+        filterPattern={props.lessFilterPattern}
+        emptyText="Session ready — type below and press Enter, or press Esc for less reader / [t] tmux."
+      />
+
+      {/* `less` Search / Filter Prompt or Reader Status Bar */}
+      <ConversationLessBar
+        promptMode={props.lessPromptMode}
+        promptText={props.lessPromptText}
+        countPrefix={props.lessCountPrefix}
+        statusMessage={props.lessStatusMessage}
+        filterPattern={props.lessFilterPattern}
+        followMode={followMode}
+        readerActive={!composerFocused}
+        width={Math.max(24, columns - 4)}
       />
 
       {/* Pinned Live Plan Progress Strip */}
@@ -292,13 +338,13 @@ export function SessionView(props: SessionViewProps) {
           </text>
           <text fg={T.muted} wrapMode="none" height={1}>
             {composerFocused
-              ? "/ cmd · @ file · Enter send · Esc hotkeys"
-              : "Hotkeys · Space type · Esc back"}
+              ? "/ cmd · @ file · Enter send · Esc reader"
+              : "Reader · r reply · / ? & less · Esc/q back"}
           </text>
         </box>
         {!composerFocused && !composerText ? (
           <text fg={T.muted} wrapMode="none" height={1}>
-            ▸ Type a message… (press Space to focus)
+            ▸ Press r to type · j/k/d/u/Space/b/g/G/% · / search · &amp; filter · F follow
           </text>
         ) : (
           composerDisplay.lines.map((line, idx) => (

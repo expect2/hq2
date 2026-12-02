@@ -57,7 +57,10 @@ import {
 } from "./clipboard.js";
 import {
   buildConversationRenderLines,
+  computeConversationLessBarRows,
+  ConversationLessBar,
   ConversationViewport,
+  type LessPromptMode,
 } from "./ConversationView.js";
 import {
   AgentAutocompletePopup,
@@ -71,7 +74,9 @@ import {
   PinnedPlanStrip,
 } from "./ConversationOverlays.js";
 import {
+  filterConversationLines,
   filterThreadLines,
+  findMatchingConversationLineIndices,
   findMatchingLineIndices,
   findNextMatch,
   type SearchDirection,
@@ -373,8 +378,14 @@ export function Hq2App(props: Hq2AppProps) {
     confirmDeleteRef.current = next;
     setConfirmDelete(next);
   };
-  const [composerFocused, setComposerFocused] = useState(true);
-  const composerFocusedRef = useRef(true);
+  const [agentsFocus, setAgentsFocus] = useState<"list" | "conversation">("list");
+  const agentsFocusRef = useRef<"list" | "conversation">("list");
+  const updateAgentsFocus = (next: "list" | "conversation") => {
+    agentsFocusRef.current = next;
+    setAgentsFocus(next);
+  };
+  const [composerFocused, setComposerFocused] = useState(false);
+  const composerFocusedRef = useRef(false);
   const [boardComposerKind, setBoardComposerKind] = useState<"board-reply" | "board-post">(
     "board-reply",
   );
@@ -400,11 +411,47 @@ export function Hq2App(props: Hq2AppProps) {
   const [mentionDismissedStart, setMentionDismissedStart] = useState<number | null>(null);
   const mentionDismissedStartRef = useRef<number | null>(null);
 
-  // Full-screen Native Session View (`Enter` on any session) + Guarded tmux Handoff (`t`)
+  // Full-screen Native Session View (`Enter` on any session) + Unified `less` Conversation Reader + Guarded tmux Handoff (`t`)
   const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
   const focusedSessionIdRef = useRef<string | null>(null);
   const [sessionViewScrollOffset, setSessionViewScrollOffset] = useState(0);
   const [sessionViewFollowMode, setSessionViewFollowMode] = useState(true);
+  const [convCountPrefix, setConvCountPrefix] = useState("");
+  const convCountPrefixRef = useRef("");
+  const [convPromptMode, setConvPromptMode] = useState<LessPromptMode>("none");
+  const convPromptModeRef = useRef<LessPromptMode>("none");
+  const [convPromptText, setConvPromptText] = useState("");
+  const convPromptTextRef = useRef("");
+  const [convSearchQuery, setConvSearchQuery] = useState<string | null>(null);
+  const [convSearchDirection, setConvSearchDirection] = useState<SearchDirection>("forward");
+  const [convSearchHighlightOn, setConvSearchHighlightOn] = useState(true);
+  const [convActiveMatchLine, setConvActiveMatchLine] = useState<number | null>(null);
+  const [convFilterPattern, setConvFilterPattern] = useState<string | null>(null);
+  const [convStatusMessage, setConvStatusMessage] = useState<string | null>(null);
+  const updateConvCountPrefix = (next: string) => {
+    convCountPrefixRef.current = next;
+    setConvCountPrefix(next);
+  };
+  const updateConvPromptMode = (next: LessPromptMode) => {
+    convPromptModeRef.current = next;
+    setConvPromptMode(next);
+  };
+  const updateConvPromptText = (next: string) => {
+    convPromptTextRef.current = next;
+    setConvPromptText(next);
+  };
+  const resetConversationLessState = () => {
+    setSessionViewScrollOffset(0);
+    setSessionViewFollowMode(true);
+    updateConvCountPrefix("");
+    updateConvPromptMode("none");
+    updateConvPromptText("");
+    setConvSearchQuery(null);
+    setConvSearchHighlightOn(true);
+    setConvActiveMatchLine(null);
+    setConvFilterPattern(null);
+    setConvStatusMessage(null);
+  };
   const [handoffConfirm, setHandoffConfirm] = useState<{
     session: AgentSession;
     label: string;
@@ -818,6 +865,8 @@ export function Hq2App(props: Hq2AppProps) {
     updateHandoffConfirm(null);
     updatePendingAttachAfterTurn(null);
     updateFocusedSessionId(null);
+    updateAgentsFocus("list");
+    updateComposerFocused(false);
     const callAttach = allowInterrupt
       ? () => props.backend.attachSession(session, { allowInterrupt: true })
       : () => props.backend.attachSession(session);
@@ -1002,6 +1051,26 @@ export function Hq2App(props: Hq2AppProps) {
           })
         : [],
     [focusedSession, effectiveTranscript, fullScreenContentWidth, verboseTranscript, spinnerFrame],
+  );
+
+  // Reset conversation `less` scroll/search/filter state when switching to a different agent
+  useEffect(() => {
+    resetConversationLessState();
+  }, [visibleAgentSession?.id]);
+
+  // Filtered lines + search match indices for the active agent conversation (Preview OR Full-Screen)
+  const rawActiveConvLines = focusedSession ? sessionViewLines : previewConversationLines;
+  const filteredActiveConvLines = useMemo(
+    () => filterConversationLines(rawActiveConvLines, convFilterPattern),
+    [rawActiveConvLines, convFilterPattern],
+  );
+  const convMatchIndices = useMemo(
+    () => findMatchingConversationLineIndices(filteredActiveConvLines, convSearchQuery),
+    [filteredActiveConvLines, convSearchQuery],
+  );
+  const convMatchLineSet = useMemo(
+    () => new Set(convMatchIndices),
+    [convMatchIndices],
   );
 
   const effectiveAssistantTranscript = useMemo<SessionTranscriptSnapshot>(() => {
@@ -1530,6 +1599,12 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
+    if (activeTab === "agents" && convPromptModeRef.current !== "none") {
+      const clean = sanitizePastedText(raw, { singleLine: true });
+      if (clean) updateConvPromptText(`${convPromptTextRef.current}${clean}`);
+      return;
+    }
+
     if (
       effectiveComposerMode === "none" ||
       confirmDeleteRef.current ||
@@ -1539,7 +1614,10 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Auto-focus composer if user pastes while in Hotkey mode so paste is never dropped
+    // Auto-focus conversation & composer if user pastes while in List/Hotkey mode so paste is never dropped
+    if (activeTab === "agents" && !focusedSessionIdRef.current && agentsFocusRef.current !== "conversation") {
+      updateAgentsFocus("conversation");
+    }
     if (!composerFocusedRef.current) {
       updateComposerFocused(true);
     }
@@ -1618,7 +1696,8 @@ export function Hq2App(props: Hq2AppProps) {
         setActiveTab("agents");
         updateFocusedSessionId(null);
         selectRowIndex(wrapIdx);
-        updateComposerFocused(true);
+        updateAgentsFocus("list");
+        updateComposerFocused(false);
       }
       return;
     }
@@ -1629,7 +1708,8 @@ export function Hq2App(props: Hq2AppProps) {
       !confirmDeleteRef.current &&
       !moveModeRef.current &&
       !handoffConfirmRef.current &&
-      threadPromptModeRef.current === "none"
+      threadPromptModeRef.current === "none" &&
+      convPromptModeRef.current === "none"
     ) {
       if (activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest) {
         if (key.sequence === "y" || key.sequence === "Y") {
@@ -1812,7 +1892,8 @@ export function Hq2App(props: Hq2AppProps) {
       !confirmDeleteRef.current &&
       !moveModeRef.current &&
       !handoffConfirmRef.current &&
-      threadPromptModeRef.current === "none";
+      threadPromptModeRef.current === "none" &&
+      convPromptModeRef.current === "none";
 
     if (composerActive) {
       const activeMode = effectiveComposerMode;
@@ -1868,24 +1949,26 @@ export function Hq2App(props: Hq2AppProps) {
       };
 
       const scrollActiveConversation = (delta: number) => {
-        if (activeTab === "agents" && focusedSession) {
-          const svLayout = computeSessionViewLayout({
-            columns,
-            rows,
-            headerRows,
-            composerFocused: true,
-            composerText: composerTextRef.current,
-            hasStatusBanner:
-              pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
-              focusedSession.status === "waiting_for_input",
-          });
-          const svMax = Math.max(0, sessionViewLines.length - svLayout.maxStreamLines);
-          const svCur = sessionViewFollowMode
-            ? svMax
-            : Math.max(0, Math.min(sessionViewScrollOffset, svMax));
-          const next = Math.max(0, Math.min(svMax, svCur + delta));
+        if (activeTab === "agents" && (focusedSession || selectedRow?.kind === "agent")) {
+          const maxVis = focusedSession
+            ? computeSessionViewLayout({
+                columns,
+                rows,
+                headerRows,
+                composerFocused: true,
+                composerText: composerTextRef.current,
+                hasStatusBanner:
+                  pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
+                  focusedSession.status === "waiting_for_input",
+              }).maxStreamLines
+            : previewMaxLines;
+          const convMax = Math.max(0, filteredActiveConvLines.length - maxVis);
+          const convCur = sessionViewFollowMode
+            ? convMax
+            : Math.max(0, Math.min(sessionViewScrollOffset, convMax));
+          const next = Math.max(0, Math.min(convMax, convCur + delta));
           setSessionViewScrollOffset(next);
-          setSessionViewFollowMode(delta > 0 && next >= svMax);
+          setSessionViewFollowMode(delta > 0 && next >= convMax);
           return;
         }
         if (activeTab === "assistant") {
@@ -2016,6 +2099,12 @@ export function Hq2App(props: Hq2AppProps) {
         } else if (liveAgentAcQuery && liveAgentAcSuggestions.length > 0) {
           updateMentionDismissedStart(liveAgentAcQuery.startIdx);
         } else {
+          // On a Team row's right-pane composer, Esc returns cleanly to the Agents list;
+          // on an Agent conversation (Preview or Full-screen), Esc drops into `less` Conversation Reader!
+          if (activeTab === "agents" && !focusedSessionIdRef.current && selectedRow?.kind === "team") {
+            updateAgentsFocus("list");
+          }
+          if (notice) setNotice(null);
           unfocusComposer();
         }
         return;
@@ -2073,10 +2162,14 @@ export function Hq2App(props: Hq2AppProps) {
         }
       }
 
-      // Arrow keys navigate lists (Agents sidebar / Board channels & messages) or scroll conversations!
+      // Arrow keys navigate lists (Board channels & messages, or Team row) or scroll conversations!
       if (!editingChannel && (key.name === "up" || key.name === "down")) {
         const dir = key.name === "up" ? -1 : 1;
         if (activeTab === "agents" && !focusedSession) {
+          if (agentsFocusRef.current === "conversation" && selectedRow?.kind === "agent") {
+            scrollActiveConversation(dir);
+            return;
+          }
           if (notice) setNotice(null);
           selectRowIndex(clampedRowIdx + dir);
           return;
@@ -2144,6 +2237,21 @@ export function Hq2App(props: Hq2AppProps) {
           updateComposerChannel(postableChannels[nextIdx]!);
           return;
         }
+      }
+
+      // Agents pane switching when composer is empty (`←` returns from Conversation to Agent List; `←` in Full-Screen goes back to 2-pane Agents!)
+      if (
+        activeTab === "agents" &&
+        !editingChannel &&
+        composerTextRef.current === "" &&
+        key.name === "left"
+      ) {
+        if (focusedSessionIdRef.current) {
+          updateFocusedSessionId(null);
+        }
+        updateAgentsFocus("list");
+        unfocusComposer();
+        return;
       }
 
       // Slack-style pane switching in Board when composer is empty (Tab / ← / →)
@@ -3001,7 +3109,9 @@ export function Hq2App(props: Hq2AppProps) {
         updateThreadCountPrefix("");
         setThreadFollowMode(false);
         setActiveTab("agents");
-        updateComposerFocused(true);
+        updateFocusedSessionId(null);
+        updateAgentsFocus("list");
+        updateComposerFocused(false);
         return;
       }
       if (key.sequence === "s" && !key.ctrl && !key.meta) {
@@ -3189,101 +3299,476 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Full-screen Native Session Stream View (Hotkey mode — entered via Esc from always-open composer)
-    if (activeTab === "agents" && focusedSessionIdRef.current && focusedSession) {
-      const svLayout = computeSessionViewLayout({
-        columns,
-        rows,
-        headerRows,
-        composerFocused: false,
-        composerText: composerTextRef.current,
-        hasStatusBanner:
-          pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
-          focusedSession.status === "waiting_for_input",
-      });
-      const svMaxScroll = Math.max(0, sessionViewLines.length - svLayout.maxStreamLines);
-      const svCurrentScroll = sessionViewFollowMode
-        ? svMaxScroll
-        : Math.max(0, Math.min(sessionViewScrollOffset, svMaxScroll));
-      const svHalfPage = Math.max(4, Math.floor(svLayout.maxStreamLines / 2));
+    // `less` search (`/`, `?`) and filter (`&`) prompt input inside Conversation Reader (Preview OR Full-Screen)
+    if (activeTab === "agents" && convPromptModeRef.current !== "none") {
+      const convSession = focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : null);
+      const convMaxVisible = focusedSession
+        ? computeSessionViewLayout({
+            columns,
+            rows,
+            headerRows,
+            composerFocused: false,
+            composerText: composerTextRef.current,
+            hasStatusBanner:
+              pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
+              focusedSession.status === "waiting_for_input",
+            extraOverlayRows:
+              computePlanStripRows(effectiveTranscript.plan, verboseTranscript) +
+              (effectiveTranscript.pendingInteraction
+                ? computeInteractionCardRows(effectiveTranscript.pendingInteraction, columns - 4)
+                : 0) +
+              3,
+          }).maxStreamLines
+        : previewMaxLines;
+      const convMaxScroll = Math.max(0, filteredActiveConvLines.length - convMaxVisible);
+      const convCurrentScroll = sessionViewFollowMode
+        ? convMaxScroll
+        : Math.max(0, Math.min(sessionViewScrollOffset, convMaxScroll));
 
-      if (key.name === "escape" || key.sequence === "q") {
-        if (pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id) {
-          updatePendingAttachAfterTurn(null);
-          setNotice({ level: "info", text: "Canceled queued tmux attach." });
+      if (key.name === "escape") {
+        updateConvPromptMode("none");
+        updateConvPromptText("");
+        return;
+      }
+      if (key.name === "return") {
+        const rawInput = convPromptTextRef.current;
+        const mode = convPromptModeRef.current;
+        updateConvPromptMode("none");
+        updateConvPromptText("");
+
+        if (mode === "filter") {
+          const nextFilter = rawInput.trim() || null;
+          setConvFilterPattern(nextFilter);
+          setSessionViewFollowMode(!nextFilter);
+          setSessionViewScrollOffset(0);
+          setConvActiveMatchLine(null);
+          setConvStatusMessage(nextFilter ? `Filtered: &${nextFilter}` : "Filter cleared");
+          return;
+        }
+
+        const direction: SearchDirection = mode === "search-fwd" ? "forward" : "backward";
+        const query = rawInput || convSearchQuery || "";
+        if (!query) {
+          setConvStatusMessage("No previous search pattern");
+          return;
+        }
+        setConvSearchQuery(query);
+        setConvSearchDirection(direction);
+        setConvSearchHighlightOn(true);
+        const matches = findMatchingConversationLineIndices(filteredActiveConvLines, query);
+        const fromLine =
+          direction === "forward"
+            ? convCurrentScroll
+            : Math.min(filteredActiveConvLines.length - 1, convCurrentScroll + convMaxVisible - 1);
+        const hit = findNextMatch({
+          matchIndices: matches,
+          fromLine,
+          direction,
+          inclusive: true,
+        });
+        if (!hit) {
+          setConvActiveMatchLine(null);
+          setConvStatusMessage(`Pattern not found: ${query}`);
         } else {
-          updateFocusedSessionId(null);
-          updateComposerFocused(true);
+          setSessionViewFollowMode(false);
+          setConvActiveMatchLine(hit.lineIndex);
+          setSessionViewScrollOffset(Math.min(convMaxScroll, Math.max(0, hit.lineIndex)));
+          setConvStatusMessage(
+            `${direction === "forward" ? "/" : "?"}${query} · match ${hit.matchPos + 1}/${matches.length}${hit.wrapped ? " (wrapped)" : ""}`,
+          );
         }
         return;
       }
+      if (key.ctrl && key.name === "v") {
+        const clip = app.pasteText();
+        if (clip) applyPastedChunk(clip);
+        return;
+      }
+      if (key.name === "backspace") {
+        if (convPromptTextRef.current.length === 0) {
+          updateConvPromptMode("none");
+        } else {
+          updateConvPromptText(convPromptTextRef.current.slice(0, -1));
+        }
+      } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
+        updateConvPromptText(`${convPromptTextRef.current}${key.sequence}`);
+      }
+      void convSession;
+      return;
+    }
+
+    // Authentic `less` pager keybindings in Conversation Reader (both 2-pane Preview AND Full-Screen SessionView!)
+    const activeConvReaderSession =
+      activeTab === "agents" && !composerFocusedRef.current
+        ? focusedSessionIdRef.current && focusedSession
+          ? focusedSession
+          : agentsFocusRef.current === "conversation" && selectedRow?.kind === "agent"
+            ? selectedRow.session
+            : null
+        : null;
+
+    if (activeConvReaderSession) {
+      const isFullScreen = Boolean(focusedSessionIdRef.current && focusedSession);
+      const convLessRows = computeConversationLessBarRows({
+        promptMode: convPromptModeRef.current,
+        countPrefix: convCountPrefixRef.current,
+        statusMessage: convStatusMessage,
+        filterPattern: convFilterPattern,
+        readerActive: true,
+      });
+      const convMaxVisible = isFullScreen
+        ? computeSessionViewLayout({
+            columns,
+            rows,
+            headerRows,
+            composerFocused: false,
+            composerText: composerTextRef.current,
+            hasStatusBanner:
+              pendingAttachAfterTurnRef.current?.sessionId === activeConvReaderSession.id ||
+              activeConvReaderSession.status === "waiting_for_input",
+            extraOverlayRows:
+              computePlanStripRows(effectiveTranscript.plan, verboseTranscript) +
+              (effectiveTranscript.pendingInteraction
+                ? computeInteractionCardRows(effectiveTranscript.pendingInteraction, columns - 4)
+                : 0) +
+              convLessRows,
+          }).maxStreamLines
+        : previewMaxLines;
+      const convMaxScroll = Math.max(0, filteredActiveConvLines.length - convMaxVisible);
+      const convCurrentScroll = sessionViewFollowMode
+        ? convMaxScroll
+        : Math.max(0, Math.min(sessionViewScrollOffset, convMaxScroll));
+      const clampConvScroll = (next: number) => Math.max(0, Math.min(convMaxScroll, next));
+      const fullPage = Math.max(1, convMaxVisible - 1);
+      const halfPage = Math.max(1, Math.floor(convMaxVisible / 2));
+      const isExplicitFollow = Boolean(sessionViewFollowMode && convStatusMessage?.startsWith("FOLLOW"));
+
+      const exitConvReader = () => {
+        updateConvCountPrefix("");
+        if (isFullScreen) {
+          updateFocusedSessionId(null);
+        }
+        updateAgentsFocus("list");
+        updateComposerFocused(false);
+      };
+
+      // Ctrl+C stops explicit Follow mode first, otherwise exits client
       if (key.ctrl && key.name === "c") {
-        app.exit();
+        if (isExplicitFollow) {
+          setSessionViewFollowMode(false);
+          setConvStatusMessage("Follow mode stopped");
+        } else {
+          app.exit();
+        }
         return;
       }
-      if (key.sequence === "v") {
-        setVerboseTranscript((v) => !v);
+
+      // Accumulate numeric count prefix (e.g. `10j`, `50%`, `20g`, `2n`)
+      if (
+        !key.ctrl &&
+        !key.meta &&
+        key.sequence &&
+        /^[0-9]$/.test(key.sequence) &&
+        (convCountPrefixRef.current.length > 0 || key.sequence !== "0")
+      ) {
+        if (convCountPrefixRef.current.length < 5) {
+          updateConvCountPrefix(`${convCountPrefixRef.current}${key.sequence}`);
+        }
         return;
       }
-      if (key.sequence === "Y") {
-        copyActiveContent("full");
+
+      const consumeCount = (): number | undefined => {
+        const raw = convCountPrefixRef.current;
+        if (!raw) return undefined;
+        updateConvCountPrefix("");
+        const n = Number.parseInt(raw, 10);
+        return Number.isFinite(n) && n > 0 ? n : undefined;
+      };
+
+      // `h` opens Help summary (just like `man less`)
+      if (key.sequence === "h" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        setModal({ kind: "help" });
         return;
       }
-      if (key.sequence === "y" && focusedSession.status !== "waiting_for_input") {
-        copyActiveContent("latest");
+
+      // `Esc`: cancel queued attach -> stop explicit follow -> clear count -> clear search highlight -> exit reader
+      if (key.name === "escape") {
+        if (pendingAttachAfterTurnRef.current?.sessionId === activeConvReaderSession.id) {
+          updatePendingAttachAfterTurn(null);
+          setNotice({ level: "info", text: "Canceled queued tmux attach." });
+        } else if (isExplicitFollow) {
+          setSessionViewFollowMode(false);
+          setConvStatusMessage("Follow mode stopped");
+        } else if (convCountPrefixRef.current) {
+          updateConvCountPrefix("");
+        } else if (convSearchQuery && convSearchHighlightOn) {
+          setConvSearchHighlightOn(false);
+          setConvActiveMatchLine(null);
+          setConvStatusMessage("Search highlight cleared");
+        } else {
+          exitConvReader();
+        }
         return;
       }
-      if (key.name === "space" || key.name === "return") {
+
+      // `Alt+u` (`ESC-u` in less): toggle search highlight
+      if (key.meta && key.name === "u") {
+        updateConvCountPrefix("");
+        if (convSearchQuery) {
+          setConvSearchHighlightOn((v) => !v);
+        }
+        return;
+      }
+
+      // `q` / `Q`: stop explicit follow mode, or exit reader back to Agent List
+      if ((key.sequence === "q" || key.sequence === "Q") && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        if (isExplicitFollow) {
+          setSessionViewFollowMode(false);
+          setConvStatusMessage("Follow mode stopped");
+        } else {
+          exitConvReader();
+        }
+        return;
+      }
+
+      // `←` / `Tab`: return cleanly to Agent List
+      if (key.name === "left" || key.name === "tab") {
+        exitConvReader();
+        return;
+      }
+
+      // `→` / `r`: re-focus message composer immediately!
+      if (key.name === "right" || (key.sequence === "r" && !key.ctrl && !key.meta)) {
+        updateConvCountPrefix("");
         updateComposerEditingChannel(false);
         updateComposerFocused(true);
         return;
       }
-      if (key.sequence === "t") {
-        requestTmuxAttach(focusedSession);
+
+      // Search (`/`, `?`) and line filtering (`&`)
+      if (key.sequence === "/" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        updateConvPromptMode("search-fwd");
+        updateConvPromptText("");
+        return;
+      }
+      if (key.sequence === "?" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        updateConvPromptMode("search-bwd");
+        updateConvPromptText("");
+        return;
+      }
+      if (key.sequence === "&" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        updateConvPromptMode("filter");
+        updateConvPromptText("");
+        return;
+      }
+
+      // Repeat search (`n` same direction, `N` reverse direction)
+      if ((key.sequence === "n" || key.sequence === "N") && !key.ctrl && !key.meta) {
+        const count = consumeCount() ?? 1;
+        if (!convSearchQuery) {
+          setConvStatusMessage("No previous search pattern (press / or ?)");
+          return;
+        }
+        const dir: SearchDirection =
+          key.sequence === "n"
+            ? convSearchDirection
+            : convSearchDirection === "forward"
+              ? "backward"
+              : "forward";
+        setConvSearchHighlightOn(true);
+        const anchor = convActiveMatchLine ?? convCurrentScroll;
+        const hit = findNextMatch({
+          matchIndices: convMatchIndices,
+          fromLine: anchor,
+          direction: dir,
+          count,
+          inclusive: false,
+        });
+        if (!hit) {
+          setConvStatusMessage(`Pattern not found: ${convSearchQuery}`);
+        } else {
+          setSessionViewFollowMode(false);
+          setConvActiveMatchLine(hit.lineIndex);
+          setSessionViewScrollOffset(clampConvScroll(hit.lineIndex));
+          setConvStatusMessage(
+            `${dir === "forward" ? "/" : "?"}${convSearchQuery} · match ${hit.matchPos + 1}/${convMatchIndices.length}${hit.wrapped ? " (wrapped)" : ""}`,
+          );
+        }
+        return;
+      }
+
+      // Follow mode (`F` in `less`)
+      if (key.sequence === "F" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        setSessionViewFollowMode(true);
+        setSessionViewScrollOffset(convMaxScroll);
+        setConvStatusMessage("FOLLOW: waiting for new output · Esc / q / Ctrl+C to stop");
+        return;
+      }
+
+      // Scroll down 1 line (or N): j, ↓, Enter, e, ^E, ^N, ^J
+      if (
+        key.name === "down" ||
+        key.name === "return" ||
+        key.sequence === "j" ||
+        key.sequence === "e" ||
+        (key.ctrl && (key.name === "e" || key.name === "n" || key.name === "j"))
+      ) {
+        const step = consumeCount() ?? 1;
+        setConvStatusMessage(null);
+        const next = clampConvScroll(convCurrentScroll + step);
+        setSessionViewScrollOffset(next);
+        if (next >= convMaxScroll) setSessionViewFollowMode(true);
+        return;
+      }
+
+      // Scroll up 1 line (or N): k, ↑, y, ^P, ^K
+      if (
+        key.name === "up" ||
+        key.sequence === "k" ||
+        key.sequence === "y" ||
+        (key.ctrl && (key.name === "p" || key.name === "k"))
+      ) {
+        const step = consumeCount() ?? 1;
+        setSessionViewFollowMode(false);
+        setConvStatusMessage(null);
+        setSessionViewScrollOffset(clampConvScroll(convCurrentScroll - step));
+        return;
+      }
+
+      // Half-page down: d, ^D
+      if (key.sequence === "d" || (key.ctrl && key.name === "d")) {
+        const step = consumeCount() ?? halfPage;
+        setConvStatusMessage(null);
+        const next = clampConvScroll(convCurrentScroll + step);
+        setSessionViewScrollOffset(next);
+        if (next >= convMaxScroll) setSessionViewFollowMode(true);
+        return;
+      }
+
+      // Half-page up: u, ^U
+      if (key.sequence === "u" || (key.ctrl && key.name === "u")) {
+        const step = consumeCount() ?? halfPage;
+        setSessionViewFollowMode(false);
+        setConvStatusMessage(null);
+        setSessionViewScrollOffset(clampConvScroll(convCurrentScroll - step));
+        return;
+      }
+
+      // Full-page down: Space, f, ^F, ^V, z, PgDn
+      if (
+        key.name === "space" ||
+        key.name === "pagedown" ||
+        key.sequence === "f" ||
+        key.sequence === "z" ||
+        (key.ctrl && (key.name === "f" || key.name === "v"))
+      ) {
+        const step = consumeCount() ?? fullPage;
+        setConvStatusMessage(null);
+        const next = clampConvScroll(convCurrentScroll + step);
+        setSessionViewScrollOffset(next);
+        if (next >= convMaxScroll) setSessionViewFollowMode(true);
+        return;
+      }
+
+      // Full-page up: b, ^B, w, PgUp, Alt+v
+      if (
+        key.name === "pageup" ||
+        key.sequence === "b" ||
+        key.sequence === "w" ||
+        (key.ctrl && key.name === "b") ||
+        (key.meta && key.name === "v")
+      ) {
+        const step = consumeCount() ?? fullPage;
+        setSessionViewFollowMode(false);
+        setConvStatusMessage(null);
+        setSessionViewScrollOffset(clampConvScroll(convCurrentScroll - step));
+        return;
+      }
+
+      // Top / line N: g, <
+      if ((key.sequence === "g" || key.sequence === "<") && !key.ctrl) {
+        const lineNum = consumeCount();
+        setSessionViewFollowMode(false);
+        setConvStatusMessage(null);
+        setSessionViewScrollOffset(clampConvScroll(lineNum ? lineNum - 1 : 0));
+        return;
+      }
+
+      // Bottom / line N: G, >
+      if ((key.sequence === "G" || key.sequence === ">") && !key.ctrl) {
+        const lineNum = consumeCount();
+        setConvStatusMessage(null);
+        const next = clampConvScroll(lineNum ? lineNum - 1 : convMaxScroll);
+        setSessionViewScrollOffset(next);
+        if (!lineNum || next >= convMaxScroll) setSessionViewFollowMode(true);
+        return;
+      }
+
+      // Percent jump: N% (default 0%)
+      if (key.sequence === "%" && !key.ctrl && !key.meta) {
+        const pctVal = Math.max(0, Math.min(100, consumeCount() ?? 0));
+        setSessionViewFollowMode(false);
+        setConvStatusMessage(null);
+        setSessionViewScrollOffset(clampConvScroll(Math.round((pctVal / 100) * convMaxScroll)));
+        return;
+      }
+
+      // hq2 Conversation actions kept active inside Conversation `less` Reader
+      if (key.sequence === "v" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        setVerboseTranscript((v) => !v);
+        return;
+      }
+      if ((key.sequence === "c" || key.sequence === "Y") && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        copyActiveContent("full");
+        return;
+      }
+      if (key.sequence === "t" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        requestTmuxAttach(activeConvReaderSession);
         return;
       }
       if (
         key.sequence === "!" &&
-        pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id
+        pendingAttachAfterTurnRef.current?.sessionId === activeConvReaderSession.id
       ) {
-        runTmuxAttach(focusedSession, true);
+        updateConvCountPrefix("");
+        runTmuxAttach(activeConvReaderSession, true);
         return;
       }
       if (
-        focusedSession.status === "waiting_for_input" &&
-        (key.sequence === "1" ||
-          key.sequence === "y" ||
-          key.sequence === "a" ||
-          key.sequence === "n")
+        key.sequence === "R" &&
+        (activeConvReaderSession.status === "stopped" ||
+          activeConvReaderSession.status === "crashed")
       ) {
-        void props.backend.sendInput(focusedSession.id, key.sequence, {
-          literal: true,
-          enter: true,
-        });
-        setNotice({
-          level: "info",
-          text: `Sent "${key.sequence}" to ${focusedSession.title || focusedSession.name}`,
-        });
+        updateConvCountPrefix("");
+        void props.backend.startSession(activeConvReaderSession.id).catch(() => {});
         return;
       }
-      if (
-        key.sequence === "r" &&
-        (focusedSession.status === "stopped" || focusedSession.status === "crashed")
-      ) {
-        void props.backend.startSession(focusedSession.id).catch(() => {});
+      if ((key.sequence === "o" || key.sequence === "O") && !isFullScreen && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        updateFocusedSessionId(activeConvReaderSession.id);
         return;
       }
-      if (key.sequence === "i") {
+      if (key.sequence === "i" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
         void props.backend
           .openInIde2({
-            host: focusedSession.host,
-            cwd: focusedSession.cwd,
-            repoRoot: focusedSession.repoRoot,
+            host: activeConvReaderSession.host,
+            cwd: activeConvReaderSession.cwd,
+            repoRoot: activeConvReaderSession.repoRoot,
           })
           .then(() =>
             setNotice({
               level: "info",
-              text: `Opened ${focusedSession.repoRoot || focusedSession.cwd} in ide2`,
+              text: `Opened ${activeConvReaderSession.repoRoot || activeConvReaderSession.cwd} in ide2`,
             }),
           )
           .catch((err) =>
@@ -3291,42 +3776,15 @@ export function Hq2App(props: Hq2AppProps) {
           );
         return;
       }
-      if (key.sequence === "?") {
-        setModal({ kind: "help" });
+      if (key.sequence === "s" && !key.ctrl && !key.meta) {
+        updateConvCountPrefix("");
+        updateFocusedSessionId(null);
+        setActiveTab("assistant");
+        updateComposerFocused(true);
         return;
       }
-      if (key.name === "up" || key.sequence === "k") {
-        setSessionViewFollowMode(false);
-        setSessionViewScrollOffset(Math.max(0, svCurrentScroll - 1));
-        return;
-      }
-      if (key.name === "down" || key.sequence === "j") {
-        const next = Math.min(svMaxScroll, svCurrentScroll + 1);
-        setSessionViewScrollOffset(next);
-        if (next >= svMaxScroll) setSessionViewFollowMode(true);
-        return;
-      }
-      if (key.name === "pageup" || key.sequence === "u" || (key.ctrl && key.name === "u")) {
-        setSessionViewFollowMode(false);
-        setSessionViewScrollOffset(Math.max(0, svCurrentScroll - svHalfPage));
-        return;
-      }
-      if (key.name === "pagedown" || key.sequence === "d" || (key.ctrl && key.name === "d")) {
-        const next = Math.min(svMaxScroll, svCurrentScroll + svHalfPage);
-        setSessionViewScrollOffset(next);
-        if (next >= svMaxScroll) setSessionViewFollowMode(true);
-        return;
-      }
-      if (key.sequence === "g") {
-        setSessionViewFollowMode(false);
-        setSessionViewScrollOffset(0);
-        return;
-      }
-      if (key.sequence === "G") {
-        setSessionViewScrollOffset(svMaxScroll);
-        setSessionViewFollowMode(true);
-        return;
-      }
+
+      if (convCountPrefixRef.current) updateConvCountPrefix("");
       return;
     }
 
@@ -3473,10 +3931,12 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Global tab switching & unified Settings modal (switching tabs auto-focuses the always-open composer!)
+    // Global tab switching & unified Settings modal
     if (key.sequence === "a") {
       setActiveTab("agents");
-      updateComposerFocused(true);
+      updateFocusedSessionId(null);
+      updateAgentsFocus("list");
+      updateComposerFocused(false);
       return;
     }
     if (key.sequence === "b") {
@@ -3566,8 +4026,6 @@ export function Hq2App(props: Hq2AppProps) {
           setNotice({ level: "info", text: "Canceled queued tmux attach." });
         } else if (notice) {
           setNotice(null);
-        } else if (effectiveComposerMode !== "none") {
-          updateComposerFocused(true);
         }
       } else if (key.name === "up" || key.sequence === "k") {
         if (notice) setNotice(null);
@@ -3575,6 +4033,18 @@ export function Hq2App(props: Hq2AppProps) {
       } else if (key.name === "down" || key.sequence === "j") {
         if (notice) setNotice(null);
         selectRowIndex(clampedRowIdx + 1);
+      } else if (key.name === "right" || key.name === "tab") {
+        // Switch focus from Agent List -> Conversation (right pane) and auto-focus the message input!
+        if (selectedRow?.kind === "agent") {
+          updateAgentsFocus("conversation");
+          updateComposerEditingChannel(false);
+          updateComposerFocused(true);
+        } else if (selectedRow?.kind === "team" && props.backend.postBoardMessage) {
+          updateAgentsFocus("conversation");
+          updateComposerChannel(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
+          updateComposerEditingChannel(false);
+          updateComposerFocused(true);
+        }
       } else if (key.name === "return") {
         if (selectedRow?.kind === "team") {
           const teamCh = selectedRow.team.boardChannel.trim().replace(/^#/, "");
@@ -3586,8 +4056,7 @@ export function Hq2App(props: Hq2AppProps) {
           setActiveTab("board");
         } else if (selectedRow?.kind === "agent") {
           const targetSession = selectedRow.session;
-          setSessionViewFollowMode(true);
-          setSessionViewScrollOffset(0);
+          updateAgentsFocus("conversation");
           updateFocusedSessionId(targetSession.id);
           updateComposerFocused(true);
         }
@@ -3596,6 +4065,7 @@ export function Hq2App(props: Hq2AppProps) {
       } else if (key.sequence === "v" && selectedRow?.kind === "agent") {
         setVerboseTranscript((v) => !v);
       } else if (key.name === "space" && selectedRow?.kind === "agent") {
+        updateAgentsFocus("conversation");
         updateComposerEditingChannel(false);
         updateComposerFocused(true);
       } else if (
@@ -3603,6 +4073,7 @@ export function Hq2App(props: Hq2AppProps) {
         selectedRow?.kind === "team" &&
         props.backend.postBoardMessage
       ) {
+        updateAgentsFocus("conversation");
         updateComposerChannel(selectedRow.team.boardChannel.trim().replace(/^#/, ""));
         updateComposerEditingChannel(false);
         updateComposerFocused(true);
@@ -4077,6 +4548,22 @@ export function Hq2App(props: Hq2AppProps) {
     selectedRow?.kind === "agent" && !previewInteraction && selectedRow.session.status === "waiting_for_input"
       ? 3
       : 0;
+  const previewReaderActive =
+    activeTab === "agents" &&
+    !focusedSession &&
+    agentsFocus === "conversation" &&
+    selectedRow?.kind === "agent" &&
+    !composerFocused;
+  const previewLessBarRows =
+    selectedRow?.kind === "agent" && !focusedSession
+      ? computeConversationLessBarRows({
+          promptMode: convPromptMode,
+          countPrefix: convCountPrefix,
+          statusMessage: convStatusMessage,
+          filterPattern: convFilterPattern,
+          readerActive: previewReaderActive,
+        })
+      : 0;
   const previewMaxLines = Math.max(
     4,
     rows -
@@ -4086,8 +4573,25 @@ export function Hq2App(props: Hq2AppProps) {
       agentWaitingBannerRows -
       previewPlanRows -
       previewInteractionRows -
-      previewAcRows,
+      previewAcRows -
+      previewLessBarRows,
   );
+  const previewMaxScroll = Math.max(0, filteredActiveConvLines.length - previewMaxLines);
+  const previewClampedScroll = sessionViewFollowMode
+    ? previewMaxScroll
+    : Math.max(0, Math.min(sessionViewScrollOffset, previewMaxScroll));
+  const previewScrollPct =
+    previewMaxScroll === 0 ? 100 : Math.round((previewClampedScroll / previewMaxScroll) * 100);
+  const previewScrollBadge =
+    filteredActiveConvLines.length === 0
+      ? ""
+      : sessionViewFollowMode
+        ? previewReaderActive || convStatusMessage?.startsWith("FOLLOW")
+          ? "FOLLOW"
+          : ""
+        : `${previewClampedScroll + 1}-${Math.min(filteredActiveConvLines.length, previewClampedScroll + previewMaxLines)}/${filteredActiveConvLines.length}${
+            convFilterPattern ? `/${previewConversationLines.length}` : ""
+          } (${previewScrollPct}%)`;
   const previewCtxBadge =
     selectedRow?.kind === "agent" ? formatContextUsageBadge(effectiveTranscript.contextUsage) : null;
   const availableHarnesses = useMemo(
@@ -4546,7 +5050,8 @@ export function Hq2App(props: Hq2AppProps) {
         <SessionView
           session={focusedSession}
           team={focusedSessionTeam}
-          lines={sessionViewLines}
+          lines={filteredActiveConvLines}
+          totalUnfilteredLines={sessionViewLines.length}
           scrollOffset={sessionViewScrollOffset}
           followMode={sessionViewFollowMode}
           verbose={verboseTranscript}
@@ -4559,6 +5064,14 @@ export function Hq2App(props: Hq2AppProps) {
           plan={effectiveTranscript.plan ?? null}
           contextUsage={effectiveTranscript.contextUsage ?? null}
           autocomplete={agentAutocompleteState}
+          lessSearchHighlightOn={convSearchHighlightOn}
+          lessMatchLineSet={convMatchLineSet}
+          lessActiveMatchLine={convActiveMatchLine}
+          lessFilterPattern={convFilterPattern}
+          lessPromptMode={convPromptMode}
+          lessPromptText={convPromptText}
+          lessCountPrefix={convCountPrefix}
+          lessStatusMessage={convStatusMessage}
           columns={columns}
           rows={rows}
           headerRows={headerRows}
@@ -4571,7 +5084,7 @@ export function Hq2App(props: Hq2AppProps) {
             width={leftWidth}
             backgroundColor={T.pane}
             border
-            borderColor={T.border}
+            borderColor={agentsFocus === "list" ? T.working : T.border}
             paddingLeft={1}
             paddingRight={1}
           >
@@ -4662,13 +5175,19 @@ export function Hq2App(props: Hq2AppProps) {
             )}
           </box>
 
-          {/* Right Pane: Live Terminal Preview OR Team Row Board Peek */}
+          {/* Right Pane: Live Conversation Preview OR Team Row Board Peek */}
           <box
             flexDirection="column"
             flexGrow={1}
             backgroundColor={T.paper}
             border
-            borderColor={T.border}
+            borderColor={
+              agentsFocus === "conversation"
+                ? selectedRow?.kind === "team"
+                  ? T.cobalt
+                  : T.working
+                : T.border
+            }
             paddingLeft={1}
             paddingRight={1}
           >
@@ -4801,6 +5320,11 @@ export function Hq2App(props: Hq2AppProps) {
                 {/* Agent Header */}
                 <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
                   <text fg={T.ink}>
+                    {convFilterPattern ? (
+                      <span fg={T.warn}>
+                        <b>&amp; </b>
+                      </span>
+                    ) : null}
                     <b>
                       {selectedRow.team
                         ? `${selectedRow.team.name}/${selectedRow.session.name}${selectedRow.session.role ? ` [${selectedRow.session.role}]` : ""}`
@@ -4841,16 +5365,38 @@ export function Hq2App(props: Hq2AppProps) {
                   <text fg={animatedStatusGlyph(selectedRow.session.status, spinnerFrame).color}>
                     {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).glyph}{" "}
                     {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).label}
+                    {previewScrollBadge ? (
+                      <span fg={sessionViewFollowMode ? T.working : T.muted}>
+                        {" "}
+                        · {previewScrollBadge}
+                      </span>
+                    ) : null}
                   </text>
                 </box>
 
                 {/* Unified Protocol / Conversation Preview (never raw PTY) */}
                 <ConversationViewport
-                  lines={previewConversationLines}
-                  scrollOffset={Number.MAX_SAFE_INTEGER}
+                  lines={filteredActiveConvLines}
+                  scrollOffset={previewClampedScroll}
                   maxVisibleLines={previewMaxLines}
-                  followMode={true}
-                  emptyText="Session ready — type below and press Enter, or press Enter while empty for full view."
+                  followMode={sessionViewFollowMode}
+                  searchHighlightOn={convSearchHighlightOn}
+                  matchLineSet={convMatchLineSet}
+                  activeMatchLine={convActiveMatchLine}
+                  filterPattern={convFilterPattern}
+                  emptyText="Session ready — press [→] or [Space] to message, or [Enter] for full view."
+                />
+
+                {/* `less` Search / Filter Prompt or Reader Status Bar (Preview) */}
+                <ConversationLessBar
+                  promptMode={convPromptMode}
+                  promptText={convPromptText}
+                  countPrefix={convCountPrefix}
+                  statusMessage={convStatusMessage}
+                  filterPattern={convFilterPattern}
+                  followMode={sessionViewFollowMode}
+                  readerActive={previewReaderActive}
+                  width={Math.max(24, columns - leftWidth - 4)}
                 />
 
                 {/* Pinned Live Plan Progress Strip */}
@@ -4920,13 +5466,17 @@ export function Hq2App(props: Hq2AppProps) {
                     </text>
                     <text fg={T.muted} wrapMode="none" height={1}>
                       {composerFocused
-                        ? "/ cmd · @ file · ^G steer · Esc hotkeys"
-                        : "Hotkeys · Space type · Enter full view"}
+                        ? "/ cmd · @ file · ^G steer · ← list · Esc reader"
+                        : previewReaderActive
+                          ? "Reader · r reply · / ? & less · o full · ← list"
+                          : "→ focus · Space type · Enter full view"}
                     </text>
                   </box>
                   {!composerFocused && !composerText ? (
                     <text fg={T.muted} wrapMode="none" height={1}>
-                      ▸ Message {selectedRow.session.name}… (press Space to focus)
+                      {previewReaderActive
+                        ? "▸ Press r/→ to type · j/k/d/u/Space/b/g/G/% · / search · & filter · ← list"
+                        : `▸ Message ${selectedRow.session.name}… (press → or Space to focus)`}
                     </text>
                   ) : (
                     rightComposerDisplay.lines.map((line, idx) => (
@@ -5117,7 +5667,12 @@ export function Hq2App(props: Hq2AppProps) {
                 ? T.warn
                 : T.working;
 
-          const pillLabel = isTypingMode ? "TYPING" : "HOTKEYS";
+          const pillLabel = isTypingMode
+            ? "TYPING"
+            : (activeTab === "agents" && (focusedSession || previewReaderActive)) ||
+                (activeTab === "board" && boardFocus === "thread")
+              ? "READER"
+              : "HOTKEYS";
           const hintRest =
             activeTab === "assistant"
               ? isTypingMode
@@ -5131,17 +5686,19 @@ export function Hq2App(props: Hq2AppProps) {
                     : "Tab/←/→ pane · ↑/↓ nav · Enter read · r reply · p post · R refresh · ? help"
                 : focusedSession
                   ? isTypingMode
-                    ? "Enter send/queue · ↑/↓ scroll · ^E editor · Esc hotkeys"
-                    : "Space type · Esc/q back · t tmux · v verbose · j/k scroll · i ide2 · ? help"
+                    ? "Enter send/queue · ↑/↓ scroll · ^E editor · ← back · Esc reader"
+                    : "j/k line · d/u half · / ? search · & filter · F follow · r reply · q back"
                   : isTypingMode
                     ? selectedRow?.kind === "team"
-                      ? "↑/↓ select · @ tag · Enter post (empty → Board) · ^E · Esc hotkeys"
-                      : "↑/↓ select · Enter send (empty → view) · ^E editor · Esc hotkeys"
-                    : selectedRow?.kind === "team"
-                      ? "Space/p post · Enter Board · + add · c mode · e context · x stop · d del · q quit"
-                      : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
-                        ? "Space type · Enter view · t tmux · v verbose · d del · r resume · M move · q quit"
-                        : "Space type · Enter view · t tmux · v verbose · n new · M move · x stop · d del";
+                      ? "↑/↓ select · @ tag · Enter post · ← list · ^E · Esc"
+                      : "↑/↓ scroll · Enter send (empty → full) · ← list · ^E · Esc reader"
+                    : previewReaderActive
+                      ? "j/k line · d/u half · / ? search · & filter · F follow · r reply · o full · ← list"
+                      : selectedRow?.kind === "team"
+                        ? "→/Space post · Enter Board · + add · c mode · e context · x stop · d del"
+                        : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
+                          ? "→ message · Enter full · t tmux · v verbose · d del · r resume · M move"
+                          : "→ message · Enter full · t tmux · v verbose · n new · M move · x stop · d del";
 
           return (
             <text fg={T.muted} wrapMode="none" height={1}>

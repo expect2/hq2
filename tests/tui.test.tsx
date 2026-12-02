@@ -1279,8 +1279,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // 1. Row 0 is Team `billing-v2`: composer `Post → #hq/billing-v2` is ALREADY open & focused — just type and hit Enter!
+    // 1. Row 0 is Team `billing-v2`: press `→` to focus right pane (`Post → #hq/billing-v2` auto-focused!) and post
     expect(tui.lastFrame()).toContain("Post → #hq/billing-v2");
+    tui.stdin.write("\x1b[C"); // Right arrow focuses Team composer
+    await tui.settle();
     tui.stdin.write("Heads up @all — deploy window at 5pm");
     await tui.settle();
     tui.stdin.write("\r");
@@ -2282,7 +2284,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(tui.lastFrame()).toContain("auto-focused-paste");
 
-    // 6. Open NewTeamModal (Esc -> n) and paste into Team Name field (single-line sanitized)
+    // 6. Return to Agent List (Esc -> Esc from preview composer) -> open NewTeamModal (`n`) and paste into Team Name field (single-line sanitized)
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("\x1b");
     await tui.settle();
     tui.stdin.write("n");
@@ -2407,28 +2411,42 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // 1. Type draft in Agent X (miles)
+    // 1. Press `→` to enter Agent X (miles) conversation (auto-focuses composer), type draft, return to list with Esc -> Esc
+    tui.stdin.write("\x1b[C"); // Right arrow -> Conversation (composer auto-focused)
+    await tui.settle();
     tui.stdin.write("draft for miles");
     await tui.settle();
     expect(tui.lastFrame()).toContain("draft for miles");
 
-    // 2. Switch to Agent Y (coltrane) -> draft for miles must NOT bleed over!
+    // 2. Return to Agent List (Esc -> Esc) and switch to Agent Y (coltrane) -> draft for miles must NOT bleed over!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("\x1b[B"); // Down arrow
     await tui.settle();
     expect(tui.lastFrame()).not.toContain("draft for miles");
 
-    // 3. Type draft in Agent Y (coltrane)
+    // 3. Press `→` into Agent Y (coltrane) and type draft
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
     tui.stdin.write("draft for coltrane");
     await tui.settle();
     expect(tui.lastFrame()).toContain("draft for coltrane");
 
-    // 4. Switch back to Agent X -> miles's draft is restored!
+    // 4. Return to Agent List and switch back to Agent X -> miles's draft is restored!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("\x1b");
+    await tui.settle();
     tui.stdin.write("\x1b[A"); // Up arrow
     await tui.settle();
     expect(tui.lastFrame()).toContain("draft for miles");
     expect(tui.lastFrame()).not.toContain("draft for coltrane");
 
-    // 5. Send on Agent X -> clears ONLY Agent X's draft
+    // 5. Press `→` into Agent X and Send -> clears ONLY Agent X's draft
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
     tui.stdin.write("\r");
     await tui.settle();
     expect(sendInput).toHaveBeenCalledWith(agentX.id, "draft for miles", {
@@ -2437,14 +2455,14 @@ describe("Pure-black OpenTUI cockpit", () => {
     });
     expect(tui.lastFrame()).not.toContain("draft for miles");
 
-    // 6. Switch back to Agent Y -> coltrane's draft is STILL preserved!
+    // 6. Press `←` (composer is empty!) to return to Agent List and switch back to Agent Y -> coltrane's draft is STILL preserved!
+    tui.stdin.write("\x1b[D"); // Left arrow returns to Agent List
+    await tui.settle();
     tui.stdin.write("\x1b[B");
     await tui.settle();
     expect(tui.lastFrame()).toContain("draft for coltrane");
 
-    // 7. Switch to Assistant tab (Esc -> s) -> composer is empty, type assistant draft
-    tui.stdin.write("\x1b");
-    await tui.settle();
+    // 7. Switch to Assistant tab (`s` directly from Agent List!) -> composer is empty, type assistant draft
     tui.stdin.write("s");
     await tui.settle();
     expect(tui.lastFrame()).not.toContain("draft for coltrane");
@@ -2701,7 +2719,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(frame).toContain("bun --bun vitest run tests/tui.test.tsx");
     expect(frame).toContain("[1] Allow once");
 
-    // 4. Typing text + Enter while permission card is active submits deny-with-comment!
+    // 4. Press `→` to focus Conversation composer -> typing text + Enter while permission card is active submits deny-with-comment!
+    tui.stdin.write("\x1b[C"); // Right arrow focuses Conversation composer
+    await tui.settle();
     tui.stdin.write("use targeted test");
     await tui.settle();
     tui.stdin.write("\r");
@@ -2761,6 +2781,211 @@ describe("Pure-black OpenTUI cockpit", () => {
     tui.stdin.write("\t"); // Tab completes `/review `
     await tui.settle();
     expect(tui.lastFrame()).toContain("/review");
+
+    await tui.unmount();
+  });
+
+  it("defaults Agents focus to list, switches to Conversation with →/← (auto-focusing composer), and supports less navigation in both Conversation Preview and Full-Screen SessionView", async () => {
+    const fx = createFixtureState();
+    const agent1: AgentSession = {
+      ...fx.agentWorking,
+      id: "sess-less-1",
+      name: "miles",
+      title: "Miles",
+      teamId: undefined,
+      status: "completed",
+      lastActivityAt: "2026-12-02T09:00:00.000Z",
+    };
+    const agent2: AgentSession = {
+      ...fx.agentWaiting,
+      id: "sess-less-2",
+      name: "coltrane",
+      title: "Coltrane",
+      teamId: undefined,
+      status: "completed",
+      lastActivityAt: "2026-12-02T08:00:00.000Z",
+    };
+    const snap: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [],
+      sessions: [agent1, agent2],
+      boardConfigured: true,
+      boardAuth: {
+        state: "ready",
+        vercelCliAvailable: true,
+        availableTeams: [],
+        boardName: "hq2",
+        checkedAt: "2026-12-02T09:00:00.000Z",
+      },
+    };
+
+    const longLines = Array.from({ length: 45 }, (_, i) =>
+      i === 5
+        ? "Line 06: alpha-needle-first match here"
+        : i === 24
+          ? "Line 25: middle-checkpoint-marker"
+          : i === 38
+            ? "Line 39: alpha-needle-second match here"
+            : `Line ${String(i + 1).padStart(2, "0")}: steady agent trace output`,
+    ).join("\n");
+
+    const transcript: import("../src/shared/protocol.js").SessionTranscriptSnapshot = {
+      sessionId: agent1.id,
+      items: [
+        { id: "u1", kind: "user", text: "Run full trace" },
+        { id: "a1", kind: "assistant", text: longLines },
+      ],
+      queuedMessages: [],
+    };
+
+    const sendInput = vi.fn(async () => {});
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snap,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      getTranscript: async (id) =>
+        id === agent1.id ? transcript : { sessionId: id, items: [], queuedMessages: [] },
+      sendInput,
+      createSession: async () => agent1,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => agent1,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => agent1,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} captureIntervalMs={60_000} />,
+      { columns: 112, rows: 32 },
+    );
+    await tui.settle();
+
+    // 1. Default launch focus is on the Agent List (HOTKEYS pill, NOT typing into composer!)
+    expect(tui.lastFrame()).toContain("HOTKEYS");
+    expect(tui.lastFrame()).toContain("press → or Space to focus");
+    // `j` moves selection down to Coltrane, `k` moves back up to Miles
+    tui.stdin.write("j");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Message → coltrane");
+    tui.stdin.write("k");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Message → miles");
+
+    // 2. Press `→` to switch focus from Agent List -> Conversation Preview (composer auto-focused!)
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("TYPING");
+    tui.stdin.write("hello preview");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("hello preview");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith(agent1.id, "hello preview", {
+      literal: true,
+      enter: true,
+    });
+
+    // 3. Press `Esc` inside Conversation Preview -> enters `less` Conversation Reader (`READER` pill)!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("READER");
+
+    // 3a. `g` jumps to top; `10j` scrolls down 10 lines; `50%` jumps to middle
+    tui.stdin.write("g");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Run full trace");
+    tui.stdin.write("10j");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("Run full trace");
+    tui.stdin.write("50%");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("middle-checkpoint-marker");
+
+    // 3b. `/alpha-needle` searches forward, `n` jumps to match 2/2
+    tui.stdin.write("g");
+    await tui.settle();
+    tui.stdin.write("/alpha-needle\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("match 1/2");
+    expect(tui.lastFrame()).toContain("alpha-needle-first");
+    tui.stdin.write("n");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("match 2/2");
+    expect(tui.lastFrame()).toContain("alpha-needle-second");
+
+    // 3c. `&alpha-needle` filters Preview to ONLY matching lines; `&` + Enter clears filter!
+    tui.stdin.write("&alpha-needle\r");
+    await tui.settle();
+    const filteredPreview = tui.lastFrame();
+    expect(filteredPreview).toContain("alpha-needle-first");
+    expect(filteredPreview).toContain("alpha-needle-second");
+    expect(filteredPreview).not.toContain("middle-checkpoint-marker");
+    tui.stdin.write("&\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Filter cleared");
+
+    // 3d. `F` activates Follow mode; `r` focuses composer again; `←` (when empty) returns cleanly to Agent List!
+    tui.stdin.write("F");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("FOLLOW");
+    tui.stdin.write("r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("TYPING");
+    tui.stdin.write("\x1b[D"); // Left arrow returns to Agent List
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("HOTKEYS");
+
+    // 4. Press `Enter` on Agent List -> Full-Screen SessionView with composer AUTO-FOCUSED!
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("TYPING");
+    expect(tui.lastFrame()).toContain("← Miles");
+
+    // 4a. Press `Esc` -> Full-Screen `less` Conversation Reader (`g`, `/middle-checkpoint`, `&alpha-needle`, `h` Help, `q` back!)
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("READER");
+    tui.stdin.write("g");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Run full trace");
+    tui.stdin.write("/middle-checkpoint\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("match 1/1");
+    expect(tui.lastFrame()).toContain("middle-checkpoint-marker");
+    tui.stdin.write("&alpha-needle\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("alpha-needle-first");
+    expect(tui.lastFrame()).not.toContain("middle-checkpoint-marker");
+    tui.stdin.write("&\r");
+    await tui.settle();
+
+    // `h` opens Help modal with Conversation & Thread Reader docs, Esc closes Help
+    tui.stdin.write("h");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Conversation & Thread Reader (less keybindings)");
+    tui.stdin.write("\x1b");
+    await tui.settle();
+
+    // `q` exits Full-Screen back to Agent List
+    tui.stdin.write("q");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("HOTKEYS");
+    expect(tui.lastFrame()).toContain("Coltrane");
 
     await tui.unmount();
   });

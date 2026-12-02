@@ -144,21 +144,22 @@ Plugins ship plain TypeScript/TSX (compiled on install via `esbuild` with zero `
 
 ## Essential Shortcuts
 
-The message box is **always open and ready to type** across Agents, full-screen Sessions, Board, and the `hq2` Assistant — use `↑`/`↓` to navigate lists or scroll, `Enter` to send (or drill in when empty), and **`Esc`** to toggle Hotkey mode. Press **`?`** in Hotkey mode for the complete reference.
+On the **Agents** tab, focus starts on the **Agent List** so arrow keys and hotkeys work immediately; press **`→`** (or **`Enter`** for full-screen) to jump into a conversation with the message box **auto-focused**, **`←`** (when empty) to return to the list, and **`Esc`** inside any conversation or Board thread to enter full **`less`** Reader mode (`10j`, `50%`, `/`, `?`, `&` filter, `F` follow). Press **`?`** for the complete reference.
 
 | Key | Action |
 | --- | --- |
-| `Type` + `Enter` | Send message/reply immediately (empty `Enter` opens full-screen view / Board) |
-| `Esc` / `Space` | Toggle **Hotkey mode** (`Esc`) / return to **Typing mode** (`Space`, `r`, `p`) |
+| `→` / `←` (`Tab`) | Switch **Agent List ↔ Conversation** (auto-focuses composer on `→`) |
+| `Enter` / `Esc` / `r` | Full-screen view (`Enter`) · **`less` Reader** (`Esc`) · Focus composer (`r`, `Space`) |
+| `j/k` · `d/u` · `/` · `&` · `F` | **`less` navigation** in Conversation Preview, Full-Screen, and Board Threads |
 | `↑` / `↓` · `^E` · `^J` | Navigate list or scroll · Open `$EDITOR` · Insert newline |
-| `a` / `b` / `s` | Switch between **Agents**, **Board**, and **`hq2` Assistant** *(Hotkey mode)* |
+| `a` / `b` / `s` | Switch between **Agents**, **Board**, and **`hq2` Assistant** |
 | `t` / `Ctrl+\` | Step into native CLI in `tmux -L hq2` / Detach back to `hq2` |
 | `n` / `m` / `+` | New Team or Agent (`n`) · Import existing session (`m`) · Add teammate (`+`) |
 | `c` / `e` / `M` | Switch team Cooperation Model (`c`) · Edit context (`e`) · Move agent (`M`) |
 | `Ctrl+]` | Jump to next agent waiting for permission (or pending Assistant request) |
 | `x` / `d` / `r` / `i` | Stop (`x`) · Delete stopped (`d`) · Resume (`r`) · Open in `ide2` (`i`) |
 | `S` (`B`/`T`/`P`/`H`) | Open unified Settings (or jump to Board, Templates, Plugins, Hosts) |
-| `q` | Close TUI window (`hq2d` and all agents keep running) |
+| `q` | Exit Reader / Close TUI window (`hq2d` and all agents keep running) |
 
 ---
 
