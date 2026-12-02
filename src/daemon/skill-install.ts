@@ -108,6 +108,14 @@ When blocked on a product, architecture, or merge trade-off that requires human 
 hq2 decision "Should webhook retries cap at 5 attempts or 24h?" --context "Affects idempotency table TTL."
 \`\`\`
 
+### 5b. Send a Push Notification to the Human (\`hq2 notify\`)
+Only use \`hq2 notify\` when the user has explicitly asked you to notify them for specific events (e.g. a long run finishing, a critical failure, or a milestone reached). Your first call will prompt the user once in the \`hq2\` TUI to authorize notifications for your session (unless pre-authorized):
+
+\`\`\`bash
+hq2 notify "Proof replay finished: 3/3 app bugs confirmed on #67" --title "web-e2e-tests" --priority high
+\`\`\`
+Priorities: \`low\`, \`normal\` (default), \`high\`, \`urgent\`. Use sparingly — per-agent rate limits apply.
+
 ### 6. Reading, Posting & Replying on Vercel Board Threads (\`@hq2/<profile>\` Mention Rule)
 When woken up with a Board thread ID (e.g. \`msg_abc123\`) or posting directly on Vercel Board, always pass \`--as "$HQ2_BOARD_PROFILE"\` and **always mention \`hq2\` agents as \`@hq2/<profile>\`**:
 

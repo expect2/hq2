@@ -4,6 +4,7 @@ import type {
   AgentSession,
   ContextUsage,
   PendingInteraction,
+  PendingNotificationAuthRequest,
   SessionPlanState,
   Team,
 } from "../shared/protocol.js";
@@ -45,6 +46,7 @@ export interface SessionViewProps {
   pendingAttachAfterTurn: boolean;
   handoffConfirmOpen: boolean;
   pendingInteraction?: PendingInteraction | null;
+  pendingNotificationAuth?: PendingNotificationAuthRequest | null;
   plan?: SessionPlanState | null;
   contextUsage?: ContextUsage | null;
   autocomplete?: {
@@ -135,6 +137,8 @@ export function SessionView(props: SessionViewProps) {
   const interactionRows = hasInteractionCard
     ? computeInteractionCardRows(props.pendingInteraction, columns - 4)
     : 0;
+  const notifyAuthRows =
+    !pendingAttachAfterTurn && !handoffConfirmOpen && props.pendingNotificationAuth ? 5 : 0;
   const autocompleteRows =
     composerFocused && props.autocomplete && props.autocomplete.candidates.length > 0
       ? props.autocomplete.candidates.length + 3
@@ -154,8 +158,8 @@ export function SessionView(props: SessionViewProps) {
     headerRows,
     composerFocused,
     composerText,
-    hasStatusBanner,
-    extraOverlayRows: planRows + interactionRows + autocompleteRows + lessBarRows,
+    hasStatusBanner: hasStatusBanner && notifyAuthRows === 0,
+    extraOverlayRows: planRows + interactionRows + notifyAuthRows + autocompleteRows + lessBarRows,
   });
 
   const ctxBadge = formatContextUsageBadge(props.contextUsage);
@@ -293,6 +297,30 @@ export function SessionView(props: SessionViewProps) {
           <text fg={T.warn} wrapMode="none" height={1}>
             <b>⚠ WORKING IN STREAM MODE</b> — [w] wait &amp; attach after turn · [!] interrupt &amp;
             open tmux now · [Space] queue msg · [Esc] cancel
+          </text>
+        </box>
+      ) : props.pendingNotificationAuth ? (
+        <box
+          flexDirection="column"
+          backgroundColor={T.elevated}
+          border
+          borderColor={T.warn}
+          paddingLeft={1}
+          paddingRight={1}
+        >
+          <text fg={T.warn} wrapMode="none" height={1}>
+            <b>⚠ ALLOW USER NOTIFICATIONS — {props.pendingNotificationAuth.agentLabel}</b>
+          </text>
+          <text fg={T.ink} wrapMode="none" height={1}>
+            {truncate(
+              `${props.pendingNotificationAuth.title ? `${props.pendingNotificationAuth.title}: ` : ""}${props.pendingNotificationAuth.message}`,
+              Math.max(20, columns - 8),
+            )}
+          </text>
+          <text fg={T.dim} wrapMode="none" height={1}>
+            <span fg={T.working}>[y] Allow for {props.pendingNotificationAuth.agentName} (permanent)</span>
+            {"  ·  "}
+            <span fg={T.danger}>[n] Deny</span>
           </text>
         </box>
       ) : hasInteractionCard ? (

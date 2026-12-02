@@ -33,6 +33,8 @@ import type {
   AgentBroadcastResult,
   AgentDecisionParams,
   AgentDecisionResult,
+  AgentNotifyParams,
+  AgentNotifyResult,
   AgentSendParams,
   AgentSendResult,
   AgentSession,
@@ -57,6 +59,8 @@ import type {
   Ide2RepoCandidate,
   ImportSessionParams,
   MoveSessionParams,
+  NotificationPriority,
+  NotificationStatusSnapshot,
   PermissionMode,
   ResolveIde2TargetsParams,
   SandboxMode,
@@ -209,6 +213,11 @@ export async function runCli(argv: string[]): Promise<void> {
 
       case "quota": {
         await handleQuota(client, rest);
+        break;
+      }
+
+      case "notify": {
+        await handleNotify(client, rest);
         break;
       }
 
@@ -691,6 +700,11 @@ async function launchTui(): Promise<void> {
       const snap = await client.snapshot();
       await runInteractiveAttach(snap, prepared.session);
     },
+    respondNotificationAuth: (params) =>
+      client.call<{ ok: boolean; sessionId?: string; decision: "allow" | "deny" }>(
+        "notify.respondAuth",
+        params,
+      ),
     addTeamMember: (params) => client.call<AgentSession>("team.addMember", params),
     stopSession: async (target) => {
       await client.call("session.stop", { target });
@@ -1977,6 +1991,177 @@ async function handleQuota(client: Hq2Client, args: string[]): Promise<void> {
   throw new Error("Usage: hq2 quota [status [--json] | clear <harness> [--host <alias>] [--no-resume]]");
 }
 
+async function handleNotify(client: Hq2Client, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+
+  if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
+    console.log(
+      [
+        "hq2 notify — Send push notifications to the human (ntfy + optional macOS banner)",
+        "",
+        "Agent & operator usage:",
+        '  hq2 notify "<message>" [--title "..."] [--priority low|normal|high|urgent]',
+        "",
+        "Operator management commands:",
+        "  hq2 notify setup [--topic <t>] [--server <url>] [--token <tok>] [--no-macos] [--max-per-hour N]",
+        "  hq2 notify status [--json]",
+        "  hq2 notify allow <agent-or-team>",
+        "  hq2 notify revoke <agent-or-team>",
+        '  hq2 notify test ["<message>"] [--priority low|normal|high|urgent]',
+      ].join("\n"),
+    );
+    return;
+  }
+
+  if (sub === "setup") {
+    assertNotBlockedInAgentSession("notify setup");
+    const flags = parseFlags(rest);
+    const maxRaw = flags.get("max-per-hour");
+    const maxPerHour = maxRaw ? Number.parseInt(maxRaw, 10) : undefined;
+    const snap = await client.call<NotificationStatusSnapshot>("notify.setup", {
+      topic: flags.get("topic") ?? flags.positionals[0],
+      server: flags.get("server"),
+      token: flags.get("token"),
+      macosBanner: flags.has("no-macos") ? false : flags.has("macos") ? true : undefined,
+      maxPerHour: Number.isFinite(maxPerHour) ? maxPerHour : undefined,
+    });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(snap, null, 2));
+      return;
+    }
+    const topicUrl = `${snap.server}/${snap.topic}`;
+    console.log("Configured hq2 user notifications (ntfy).");
+    console.log(`  server:       ${snap.server}`);
+    console.log(`  topic:        ${snap.topic}`);
+    console.log(`  subscribe:    ${topicUrl}`);
+    console.log(`  macOS banner: ${snap.macosBanner ? "enabled" : "disabled"}`);
+    console.log(`  rate limit:   ${snap.maxPerHour}/hour per agent`);
+    console.log("");
+    console.log("Next steps (iPhone & Mac):");
+    console.log("  1. Install the free 'ntfy' app on your iPhone (App Store).");
+    console.log(`  2. Tap '+' -> Subscribe to topic: ${snap.topic}`);
+    console.log("  3. Run `hq2 notify test` to verify push delivery on iPhone + Mac.");
+    console.log("  4. Pre-authorize agents with `hq2 notify allow <agent-or-team>` (or approve once in TUI on first attempt).");
+    return;
+  }
+
+  if (sub === "status") {
+    assertNotBlockedInAgentSession("notify status");
+    const flags = parseFlags(rest);
+    const status = await client.call<NotificationStatusSnapshot>("notify.status");
+    if (flags.has("json")) {
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    console.log(`NOTIFICATIONS: ${status.configured ? "configured (ntfy)" : "unconfigured — run `hq2 notify setup`"}`);
+    if (status.configured) {
+      console.log(`  server:       ${status.server}`);
+      console.log(`  topic:        ${status.topic}`);
+      console.log(`  token:        ${status.hasToken ? "configured" : "none"}`);
+      console.log(`  macOS banner: ${status.macosBanner ? "enabled" : "disabled"}`);
+      console.log(`  rate limit:   ${status.maxPerHour}/hour per agent`);
+    }
+    console.log(
+      `  authorized:   ${
+        status.authorizedSessions.length > 0
+          ? status.authorizedSessions.map((s) => s.label).join(", ")
+          : "(none — run `hq2 notify allow <agent-or-team>` or approve once in TUI)"
+      }`,
+    );
+    if (status.pendingRequests.length > 0) {
+      console.log(`  pending auth: ${status.pendingRequests.map((r) => r.agentLabel).join(", ")}`);
+    }
+    if (status.recent.length > 0) {
+      console.log("");
+      console.log(`RECENT NOTIFICATIONS (${status.recent.length})`);
+      for (const n of status.recent.slice(0, 10)) {
+        console.log(`  ${n.sentAt}  [${n.priority}] ${n.title}: ${n.message.slice(0, 80)}`);
+      }
+    }
+    return;
+  }
+
+  if (sub === "allow" || sub === "revoke") {
+    assertNotBlockedInAgentSession(`notify ${sub}`);
+    const flags = parseFlags(rest);
+    const target = flags.positionals[0]?.trim();
+    if (!target) {
+      throw new Error(`Usage: hq2 notify ${sub} <agent-or-team>`);
+    }
+    const res = await client.call<{
+      updatedSessions: Array<{ id: string; label: string }>;
+      allowed: boolean;
+    }>(sub === "allow" ? "notify.allow" : "notify.revoke", { target });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    const labels = res.updatedSessions.map((s) => s.label).join(", ");
+    console.log(
+      res.allowed
+        ? `Authorized user notifications for: ${labels}`
+        : `Revoked user notifications for: ${labels}`,
+    );
+    return;
+  }
+
+  if (sub === "test") {
+    assertNotBlockedInAgentSession("notify test");
+    const flags = parseFlags(rest);
+    const message = flags.positionals.join(" ").trim() || undefined;
+    const res = await client.call<AgentNotifyResult>("notify.test", {
+      message,
+      title: flags.get("title"),
+      priority: flags.get("priority") as NotificationPriority | undefined,
+    });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(
+      `Test notification sent via ${res.provider ?? "ntfy"}${res.macosDelivered ? " + macOS banner" : ""}.`,
+    );
+    return;
+  }
+
+  // Default: send a notification (`hq2 notify "<message>" [--title "..."] [--priority ...]`)
+  const flags = parseFlags(args);
+  const message = flags.positionals.join(" ").trim();
+  if (!message) {
+    throw new Error('Usage: hq2 notify "<message>" [--title "..."] [--priority low|normal|high|urgent]');
+  }
+  const snap = await client.snapshot();
+  const senderSessionId = resolveCallerSessionId(snap);
+  const res = await client.call<AgentNotifyResult>(
+    "agent.notify",
+    {
+      senderSessionId,
+      message,
+      title: flags.get("title"),
+      priority: flags.get("priority") as NotificationPriority | undefined,
+    } satisfies AgentNotifyParams,
+    10 * 60_000 + 5_000,
+  );
+  if (flags.has("json")) {
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.sent) process.exitCode = 2;
+    return;
+  }
+  if (!res.sent) {
+    console.log(res.error ?? "Notification was not sent.");
+    process.exitCode = 2;
+    return;
+  }
+  const extra = [
+    res.provider ?? "ntfy",
+    res.macosDelivered ? "macOS banner" : null,
+    res.authorizedNow ? "authorized for future alerts" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  console.log(`Notification sent (${extra}).`);
+}
+
 async function launchIde2Binary(args: string[]): Promise<void> {
   const localBin = join(homedir(), ".local", "bin");
   const currentPath = process.env.PATH ?? "";
@@ -2290,6 +2475,8 @@ Usage:
   hq2 broadcast "<message>" [--team <name>]            Broadcast message to team channel & members
   hq2 peek <target> [--lines 40]                       Read-only tail of a peer's recent output
   hq2 decision "<question>" [--context "..."]          Escalate an open decision to #decisions
+  hq2 notify "<message>" [--title] [--priority]        Send a push notification to the human (once authorized)
+  hq2 notify setup | status | allow | revoke | test    Configure ntfy alerts & per-agent notification access
   hq2 install-skill [--dir <path>] [--claude]          Install built-in hq2 + plugin agent skills
   hq2 stop | start | rm <target>                       Manage session or team lifecycle
   hq2 host add <alias> <user@host> | ls | doctor | rm  Manage remote SSH hosts

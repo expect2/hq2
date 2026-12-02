@@ -19,6 +19,8 @@ import type {
   AgentBroadcastResult,
   AgentDecisionParams,
   AgentDecisionResult,
+  AgentNotifyParams,
+  AgentNotifyResult,
   AgentSendParams,
   AgentSendResult,
   AgentSession,
@@ -49,6 +51,9 @@ import type {
   Ide2RepoCandidate,
   ImportSessionParams,
   MoveSessionParams,
+  NotificationPriority,
+  NotificationStatusSnapshot,
+  PendingNotificationAuthRequest,
   QuotaSignal,
   ResolveIde2TargetsParams,
   Team,
@@ -108,6 +113,14 @@ import {
 } from "./hooks-receiver.js";
 import { discoverAllExternalSessions, resolveImportCollisionPolicy } from "./importer.js";
 import { PluginHost } from "./plugins/plugin-host.js";
+import {
+  generateNtfyTopic,
+  normalizeNotificationPriority,
+  normalizeNtfyServer,
+  NotificationService,
+  type MacosNotifyFn,
+  type NotifyFetchFn,
+} from "./notifications.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "./protocol-runner.js";
 import {
   detectQuotaSignalFromText,
@@ -161,6 +174,8 @@ export interface Hq2DaemonOptions {
   spawnProtocolProcess?: SpawnProcessFn;
   execGh?: ExecGhFn;
   openBrowser?: (url: string) => boolean;
+  notifyFetch?: NotifyFetchFn;
+  macosNotify?: MacosNotifyFn;
 }
 
 /**
@@ -177,6 +192,7 @@ export class Hq2Daemon {
   readonly pluginHost: PluginHost;
   readonly protocolManager: ProtocolSessionManager;
   readonly quotaManager: QuotaManager;
+  readonly notificationService: NotificationService;
 
   private readonly hq2Bin: string;
   private readonly watchdogIntervalMs: number;
@@ -212,6 +228,11 @@ export class Hq2Daemon {
   private readonly assistantBugReportWaiters = new Map<
     string,
     (res: { submitted: boolean; method?: "gh" | "browser" | "url-only"; url?: string; message: string }) => void
+  >();
+  private readonly pendingNotificationAuth = new Map<string, PendingNotificationAuthRequest>();
+  private readonly notificationAuthWaiters = new Map<
+    string,
+    (decision: "allow" | "deny" | "cancel") => void
   >();
   private previousAssistantTranscriptPath: string | undefined;
   private cachedProbes: HarnessProbeResult[] = [];
@@ -257,6 +278,11 @@ export class Hq2Daemon {
       },
     });
     this.quotaManager.loadState(this.state.harnessQuotas, this.state.deferredQuotaContext);
+    this.notificationService = new NotificationService({
+      config: this.config.notifications,
+      fetchImpl: options?.notifyFetch,
+      macosNotifyImpl: options?.macosNotify,
+    });
     if (this.state.boardCursor) {
       this.boardRouter.setCursor(this.state.boardCursor);
     }
@@ -621,6 +647,11 @@ export class Hq2Daemon {
     for (const t of this.quotaStaggerTimers) clearTimeout(t);
     this.quotaStaggerTimers.clear();
     this.quotaManager.dispose();
+    for (const waiter of this.notificationAuthWaiters.values()) {
+      waiter("cancel");
+    }
+    this.notificationAuthWaiters.clear();
+    this.pendingNotificationAuth.clear();
     this.boardRouter.stopPolling();
 
     if (options?.stopSessions) {
@@ -700,6 +731,7 @@ export class Hq2Daemon {
           : target.label
         : undefined,
       boardAuth: this.cachedBoardAuth,
+      pendingNotificationAuthRequests: [...this.pendingNotificationAuth.values()],
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.quotaManager.getAllStates(),
@@ -4425,6 +4457,333 @@ export class Hq2Daemon {
     };
   }
 
+  // --- User Notifications (`hq2 notify`) ---
+
+  private hasPendingNotificationAuthForSession(sessionId: string): boolean {
+    for (const req of this.pendingNotificationAuth.values()) {
+      if (req.sessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  getNotificationStatus(): NotificationStatusSnapshot {
+    const cfg = this.notificationService.getConfig();
+    const teamsById = new Map(this.getMergedTeams().map((t) => [t.id, t]));
+    const authorizedSessions = this.getMergedSessions()
+      .filter((s) => s.notificationsAllowed === true)
+      .map((s) => {
+        const team = s.teamId ? teamsById.get(s.teamId) : undefined;
+        return {
+          id: s.id,
+          name: s.name,
+          label: this.formatSessionPeerLabel(s),
+          team: team?.name,
+        };
+      });
+
+    return {
+      configured: this.notificationService.isConfigured(),
+      enabled: this.notificationService.isEnabled(),
+      provider: cfg?.ntfy?.topic ? "ntfy" : undefined,
+      server: cfg?.ntfy?.topic ? normalizeNtfyServer(cfg.ntfy.server) : undefined,
+      topic: cfg?.ntfy?.topic,
+      hasToken: Boolean(cfg?.ntfy?.token?.trim()),
+      macosBanner: this.notificationService.isMacosBannerEnabled(),
+      maxPerHour: this.notificationService.getMaxPerHour(),
+      authorizedSessions,
+      pendingRequests: [...this.pendingNotificationAuth.values()],
+      recent: this.notificationService.getRecentLog(),
+    };
+  }
+
+  setupNotifications(params: {
+    topic?: string;
+    server?: string;
+    token?: string;
+    macosBanner?: boolean;
+    maxPerHour?: number;
+    enabled?: boolean;
+  }): NotificationStatusSnapshot {
+    const paths = getHq2Paths(this.hq2Home);
+    const existingGlobal = readJsonFile<Hq2Config>(paths.configPath) ?? {};
+    const prev = existingGlobal.notifications;
+    const topic =
+      params.topic?.trim() || prev?.ntfy?.topic?.trim() || generateNtfyTopic();
+    const server = params.server !== undefined
+      ? normalizeNtfyServer(params.server)
+      : normalizeNtfyServer(prev?.ntfy?.server);
+    const token = params.token !== undefined
+      ? params.token.trim() || undefined
+      : prev?.ntfy?.token;
+
+    const nextNotifications = {
+      enabled: params.enabled ?? prev?.enabled ?? true,
+      provider: "ntfy" as const,
+      ntfy: {
+        server,
+        topic,
+        ...(token ? { token } : {}),
+      },
+      macosBanner: params.macosBanner ?? prev?.macosBanner ?? true,
+      rateLimit: {
+        maxPerHour: params.maxPerHour ?? prev?.rateLimit?.maxPerHour ?? 5,
+      },
+    };
+
+    saveGlobalHq2Config(
+      {
+        ...existingGlobal,
+        notifications: nextNotifications,
+      },
+      this.hq2Home,
+    );
+    this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    this.notificationService.setConfig(this.config.notifications);
+    this.log("info", `Configured ntfy notifications (server=${server}, macosBanner=${nextNotifications.macosBanner})`);
+    this.broadcastSnapshot();
+    return this.getNotificationStatus();
+  }
+
+  setNotificationsAllowed(
+    target: string,
+    allowed: boolean,
+  ): { updatedSessions: Array<{ id: string; label: string }>; allowed: boolean } {
+    const clean = target.trim();
+    if (!clean) throw new Error("Target agent or team name is required.");
+
+    const teamQuery = clean.replace(/^(?:team:|#hq\/|#)/i, "").toLowerCase();
+    const matchedTeam = this.state.teams.find(
+      (t) => t.id.toLowerCase() === teamQuery || t.name.toLowerCase() === teamQuery,
+    );
+
+    let targets: AgentSession[];
+    if (matchedTeam) {
+      targets = this.state.sessions.filter(
+        (s) => s.teamId === matchedTeam.id && s.kind !== "assistant",
+      );
+      if (targets.length === 0) {
+        throw new Error(`Team "${matchedTeam.name}" has no sessions.`);
+      }
+    } else {
+      const resolved = this.resolvePeerSession(clean) ?? this.findSession(clean);
+      if (!resolved) {
+        throw new Error(
+          `Agent or team "${target}" not found. Run \`hq2 peers\` to see active teams and agents.`,
+        );
+      }
+      if (resolved.remoteHost) {
+        throw new Error(
+          `Remote host notification authorization for "${target}" is not supported yet.`,
+        );
+      }
+      targets = [resolved.session];
+    }
+
+    const updatedSessions: Array<{ id: string; label: string }> = [];
+    for (const s of targets) {
+      s.notificationsAllowed = allowed ? true : undefined;
+      updatedSessions.push({ id: s.id, label: this.formatSessionPeerLabel(s) });
+
+      // Resolve any in-flight interactive approval request for this session immediately
+      for (const req of [...this.pendingNotificationAuth.values()]) {
+        if (req.sessionId === s.id) {
+          this.respondNotificationAuth({
+            requestId: req.id,
+            decision: allowed ? "allow" : "deny",
+          });
+        }
+      }
+    }
+
+    this.saveState();
+    this.broadcastSnapshot();
+    this.log(
+      "info",
+      `${allowed ? "Authorized" : "Revoked"} user notifications for: ${updatedSessions.map((u) => u.label).join(", ")}`,
+    );
+    return { updatedSessions, allowed };
+  }
+
+  respondNotificationAuth(params: {
+    requestId?: string;
+    sessionId?: string;
+    decision: "allow" | "deny";
+  }): { ok: boolean; sessionId?: string; decision: "allow" | "deny" } {
+    let pending: PendingNotificationAuthRequest | undefined;
+    if (params.requestId) {
+      pending = this.pendingNotificationAuth.get(params.requestId);
+    } else if (params.sessionId) {
+      for (const req of this.pendingNotificationAuth.values()) {
+        if (req.sessionId === params.sessionId) {
+          pending = req;
+          break;
+        }
+      }
+    }
+    if (!pending) {
+      return { ok: false, decision: params.decision };
+    }
+
+    this.pendingNotificationAuth.delete(pending.id);
+    const waiter = this.notificationAuthWaiters.get(pending.id);
+    this.notificationAuthWaiters.delete(pending.id);
+
+    const session = this.state.sessions.find((s) => s.id === pending!.sessionId);
+    if (session) {
+      if (params.decision === "allow") {
+        session.notificationsAllowed = true;
+      }
+      if (session.status === "waiting_for_input") {
+        session.status = this.protocolManager.isBusy(session.id) ? "working" : "completed";
+        session.statusDetail = undefined;
+      }
+      session.lastActivityAt = new Date().toISOString();
+      this.saveState();
+    }
+
+    this.updateWaitingBanner();
+    this.broadcastSnapshot();
+    waiter?.(params.decision);
+    return { ok: true, sessionId: pending.sessionId, decision: params.decision };
+  }
+
+  private async requestNotificationAuthorization(
+    session: AgentSession,
+    params: {
+      title?: string;
+      message: string;
+      priority: NotificationPriority;
+      timeoutMs?: number;
+    },
+  ): Promise<"allow" | "deny" | "timeout"> {
+    const req: PendingNotificationAuthRequest = {
+      id: randomUUID(),
+      sessionId: session.id,
+      agentLabel: this.formatSessionPeerLabel(session),
+      agentName: session.name,
+      title: params.title?.trim() || undefined,
+      message: params.message.slice(0, 220),
+      priority: params.priority,
+      requestedAt: new Date().toISOString(),
+    };
+    this.pendingNotificationAuth.set(req.id, req);
+
+    session.status = "waiting_for_input";
+    session.statusDetail = `Authorize notifications (${req.agentName})`;
+    session.lastActivityAt = req.requestedAt;
+    session.lastMessageAt = req.requestedAt;
+    this.saveState();
+    this.updateWaitingBanner();
+    this.broadcast({ type: "session.updated", session });
+    this.broadcastSnapshot();
+    this.log("info", `Queued one-time notification approval request for ${req.agentLabel}`);
+
+    const timeoutMs = params.timeoutMs ?? 10 * 60_000;
+    return await new Promise<"allow" | "deny" | "timeout">((resolveReq) => {
+      const timer = setTimeout(() => {
+        if (this.pendingNotificationAuth.has(req.id)) {
+          this.pendingNotificationAuth.delete(req.id);
+          this.notificationAuthWaiters.delete(req.id);
+          if (session.status === "waiting_for_input") {
+            session.status = this.protocolManager.isBusy(session.id) ? "working" : "completed";
+            session.statusDetail = undefined;
+            this.saveState();
+          }
+          this.updateWaitingBanner();
+          this.broadcastSnapshot();
+          resolveReq("timeout");
+        }
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.notificationAuthWaiters.set(req.id, (decision) => {
+        clearTimeout(timer);
+        resolveReq(decision === "allow" ? "allow" : "deny");
+      });
+    });
+  }
+
+  async agentNotify(params: AgentNotifyParams): Promise<AgentNotifyResult> {
+    const message = params.message.trim();
+    if (!message) {
+      throw new Error("Notification message cannot be empty.");
+    }
+    if (!this.notificationService.isConfigured()) {
+      throw new Error(
+        "User notifications are not configured yet. Run `hq2 notify setup` on your machine first.",
+      );
+    }
+
+    const priority = normalizeNotificationPriority(params.priority);
+    const sender = params.senderSessionId
+      ? this.state.sessions.find((s) => s.id === params.senderSessionId)
+      : undefined;
+
+    if (params.senderSessionId && !sender) {
+      throw new Error(`Unknown sender session "${params.senderSessionId}".`);
+    }
+
+    let authorizedNow = false;
+    if (sender && sender.kind !== "assistant" && sender.notificationsAllowed !== true) {
+      const decision = await this.requestNotificationAuthorization(sender, {
+        title: params.title,
+        message,
+        priority,
+        timeoutMs: params.authTimeoutMs,
+      });
+      if (decision === "deny") {
+        return {
+          sent: false,
+          denied: true,
+          error: `Notification permission denied by user for ${this.formatSessionPeerLabel(sender)}.`,
+        };
+      }
+      if (decision === "timeout") {
+        return {
+          sent: false,
+          timedOut: true,
+          error: `Timed out waiting for one-time notification approval in the hq2 TUI (user can also pre-authorize with \`hq2 notify allow ${this.formatSessionPeerLabel(sender)}\`).`,
+        };
+      }
+      authorizedNow = true;
+    }
+
+    if (sender && !this.notificationService.checkRateLimit(sender.id, priority)) {
+      const cap = this.notificationService.getMaxPerHour();
+      return {
+        sent: false,
+        rateLimited: true,
+        error: `Notification rate limit reached for ${this.formatSessionPeerLabel(sender)} (${cap}/hour).`,
+      };
+    }
+
+    const senderLabel = sender ? this.formatSessionPeerLabel(sender) : "hq2";
+    const { entry } = await this.notificationService.deliver({
+      senderSessionId: sender?.id,
+      senderLabel,
+      title: params.title,
+      message,
+      priority,
+    });
+
+    this.log(
+      "info",
+      `Sent notification via ntfy from ${senderLabel} (priority=${priority}, macos=${entry.macosDelivered})`,
+    );
+    this.broadcast({
+      type: "notice",
+      level: "info",
+      text: `Notification sent from ${senderLabel}: ${message.slice(0, 80)}`,
+    });
+
+    return {
+      sent: true,
+      provider: "ntfy",
+      macosDelivered: entry.macosDelivered,
+      authorizedNow: authorizedNow || undefined,
+    };
+  }
+
   private getSystemPromptTemplate(name: string, repoRoot?: string): SystemPromptTemplate | undefined {
     const key = name.trim().toLowerCase();
     return this.listSystemPrompts(repoRoot).find((t) => t.name === key);
@@ -4649,7 +5008,9 @@ export class Hq2Daemon {
       // live ProtocolSessionManager state + Claude's authoritative live session file.
       if (session.runtimeMode === "protocol") {
         if (session.desiredState === "running") {
-          const protoPendingPerm = this.protocolManager.hasPendingPermission(session.id);
+          const protoPendingPerm =
+            this.protocolManager.hasPendingPermission(session.id) ||
+            this.hasPendingNotificationAuthForSession(session.id);
           const protoBusy = this.protocolManager.isBusy(session.id);
           const claudeMeta =
             session.harness === "claude" && claudeLive && session.harnessSessionId
@@ -5830,6 +6191,38 @@ export class Hq2Daemon {
         return this.agentBroadcast(params as AgentBroadcastParams);
       case "agent.decision":
         return this.agentDecision(params as AgentDecisionParams);
+      case "agent.notify":
+        return this.agentNotify(params as AgentNotifyParams);
+      case "notify.status":
+        return this.getNotificationStatus();
+      case "notify.setup":
+        return this.setupNotifications({
+          topic: typeof p.topic === "string" ? p.topic : undefined,
+          server: typeof p.server === "string" ? p.server : undefined,
+          token: typeof p.token === "string" ? p.token : undefined,
+          macosBanner: typeof p.macosBanner === "boolean" ? p.macosBanner : undefined,
+          maxPerHour: typeof p.maxPerHour === "number" ? p.maxPerHour : undefined,
+          enabled: typeof p.enabled === "boolean" ? p.enabled : undefined,
+        });
+      case "notify.allow":
+        return this.setNotificationsAllowed(String(p.target ?? ""), true);
+      case "notify.revoke":
+        return this.setNotificationsAllowed(String(p.target ?? ""), false);
+      case "notify.test":
+        return this.agentNotify({
+          message:
+            typeof p.message === "string" && p.message.trim()
+              ? p.message
+              : "Test notification from hq2 — your Mac & iPhone alerts are working!",
+          title: typeof p.title === "string" ? p.title : "Test",
+          priority: (typeof p.priority === "string" ? p.priority : "normal") as NotificationPriority,
+        });
+      case "notify.respondAuth":
+        return this.respondNotificationAuth({
+          requestId: typeof p.requestId === "string" ? p.requestId : undefined,
+          sessionId: typeof p.sessionId === "string" ? p.sessionId : undefined,
+          decision: p.decision === "allow" ? "allow" : "deny",
+        });
       case "host.add":
         return this.addHost(p.host as HostConfig, { skipBootstrap: Boolean(p.skipBootstrap) });
       case "host.remove":

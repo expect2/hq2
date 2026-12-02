@@ -131,6 +131,11 @@ export interface Hq2TuiBackend {
   respondInteraction?(
     params: import("../shared/protocol.js").RespondInteractionParams,
   ): Promise<{ ok: boolean }>;
+  respondNotificationAuth?(params: {
+    requestId?: string;
+    sessionId?: string;
+    decision: "allow" | "deny";
+  }): Promise<{ ok: boolean; sessionId?: string; decision: "allow" | "deny" }>;
   setAutoApprove?(sessionId: string, enabled: boolean): Promise<{ enabled: boolean }>;
   manageQueue?(
     sessionId: string,
@@ -2005,8 +2010,39 @@ export function Hq2App(props: Hq2AppProps) {
         activeTab === "agents"
           ? (focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : undefined))
           : undefined;
+      const pendingNotifyAuth = waitingAgentTarget
+        ? snapshot.pendingNotificationAuthRequests?.find(
+            (r) => r.sessionId === waitingAgentTarget.id,
+          )
+        : undefined;
+      if (pendingNotifyAuth && props.backend.respondNotificationAuth) {
+        const k = (key.sequence ?? "").toLowerCase();
+        if (k === "y" || k === "n") {
+          key.preventDefault();
+          const decision = k === "y" ? "allow" : "deny";
+          void props.backend
+            .respondNotificationAuth({
+              requestId: pendingNotifyAuth.id,
+              decision,
+            })
+            .then(() =>
+              setNotice({
+                level: "info",
+                text:
+                  decision === "allow"
+                    ? `Authorized notifications for ${pendingNotifyAuth.agentLabel} (permanent).`
+                    : `Denied notification permission for ${pendingNotifyAuth.agentLabel}.`,
+              }),
+            )
+            .catch((err) =>
+              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+            );
+          return;
+        }
+      }
       if (
         waitingAgentTarget?.status === "waiting_for_input" &&
+        !pendingNotifyAuth &&
         (key.sequence === "1" ||
           key.sequence === "y" ||
           key.sequence === "a" ||
@@ -4731,10 +4767,24 @@ export function Hq2App(props: Hq2AppProps) {
     effectiveComposerMode === "agent" && !focusedSession && agentAutocompleteState
       ? agentAutocompleteState.candidates.length + 3
       : 0;
+  const previewNotificationAuth =
+    selectedRow?.kind === "agent"
+      ? (snapshot.pendingNotificationAuthRequests?.find(
+          (r) => r.sessionId === selectedRow.session.id,
+        ) ?? null)
+      : null;
+  const focusedNotificationAuth = focusedSession
+    ? (snapshot.pendingNotificationAuthRequests?.find((r) => r.sessionId === focusedSession.id) ??
+      null)
+    : null;
   const agentWaitingBannerRows =
-    selectedRow?.kind === "agent" && !previewInteraction && selectedRow.session.status === "waiting_for_input"
-      ? 3
-      : 0;
+    selectedRow?.kind === "agent" && previewNotificationAuth
+      ? 5
+      : selectedRow?.kind === "agent" &&
+          !previewInteraction &&
+          selectedRow.session.status === "waiting_for_input"
+        ? 3
+        : 0;
   const previewReaderActive =
     activeTab === "agents" &&
     !focusedSession &&
@@ -5251,6 +5301,7 @@ export function Hq2App(props: Hq2AppProps) {
           pendingAttachAfterTurn={pendingAttachAfterTurn?.sessionId === focusedSession.id}
           handoffConfirmOpen={handoffConfirm?.session.id === focusedSession.id}
           pendingInteraction={effectiveTranscript.pendingInteraction ?? null}
+          pendingNotificationAuth={focusedNotificationAuth}
           plan={effectiveTranscript.plan ?? null}
           contextUsage={effectiveTranscript.contextUsage ?? null}
           autocomplete={agentAutocompleteState}
@@ -5639,8 +5690,34 @@ export function Hq2App(props: Hq2AppProps) {
                   width={Math.max(24, columns - leftWidth - 4)}
                 />
 
-                {/* Structured Permission / Question Card OR Legacy Waiting-for-Input Bar */}
-                {previewInteraction ? (
+                {/* Structured Permission / Question Card OR Notification Auth Card OR Legacy Waiting-for-Input Bar */}
+                {previewNotificationAuth ? (
+                  <box
+                    flexDirection="column"
+                    backgroundColor={T.elevated}
+                    border
+                    borderColor={T.warn}
+                    paddingLeft={1}
+                    paddingRight={1}
+                  >
+                    <text fg={T.warn} wrapMode="none" height={1}>
+                      <b>⚠ ALLOW USER NOTIFICATIONS — {previewNotificationAuth.agentLabel}</b>
+                    </text>
+                    <text fg={T.ink} wrapMode="none" height={1}>
+                      {truncate(
+                        `${previewNotificationAuth.title ? `${previewNotificationAuth.title}: ` : ""}${previewNotificationAuth.message}`,
+                        Math.max(20, columns - leftWidth - 8),
+                      )}
+                    </text>
+                    <text fg={T.dim} wrapMode="none" height={1}>
+                      <span fg={T.working}>
+                        [y] Allow for {previewNotificationAuth.agentName} (permanent)
+                      </span>
+                      {"  ·  "}
+                      <span fg={T.danger}>[n] Deny</span>
+                    </text>
+                  </box>
+                ) : previewInteraction ? (
                   <InteractionCard
                     interaction={previewInteraction}
                     width={Math.max(24, columns - leftWidth - 4)}
