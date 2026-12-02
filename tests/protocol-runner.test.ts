@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
-import type { ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1463,7 +1463,7 @@ describe("Merged delivery of queued board traffic", () => {
     return { hq2Home, daemon, session, current, ...turns };
   }
 
-  async function startDaemon(hq2Home: string) {
+  async function startDaemon(hq2Home: string, options?: { listenSocket?: boolean }) {
     const fakeTmux = {
       ensureConfig: () => join(hq2Home, "tmux.conf"),
       listSessions: async () => [],
@@ -1490,7 +1490,7 @@ describe("Merged delivery of queued board traffic", () => {
       spawnProtocolProcess: turns.spawnProcess,
     });
     cleanups.push(() => daemon.shutdown({ stopSessions: true }));
-    await daemon.start({ listenSocket: false });
+    await daemon.start({ listenSocket: options?.listenSocket ?? false });
     return { daemon, turns };
   }
 
@@ -1592,5 +1592,91 @@ describe("Merged delivery of queued board traffic", () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(second.turns.prompts).toHaveLength(0);
     expect(second.daemon.getSnapshot().sessions[0]!.queuedMessagesCount ?? 0).toBe(0);
+  });
+  async function stoppedDaemonHome() {
+    const first = await makeDaemon();
+    await first.finishTurn();
+    await first.daemon.shutdown({ stopSessions: false });
+    return { hq2Home: first.hq2Home, sessionId: first.session.id };
+  }
+
+  it("imports a carry-over file once", async () => {
+    const { hq2Home, sessionId } = await stoppedDaemonHome();
+    const carryPath = join(hq2Home, "queue-carryover.json");
+    writeFileSync(
+      carryPath,
+      JSON.stringify({
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        queues: {
+          [sessionId]: [
+            "Message from x/y (@x-y):\nfrom an agent",
+            "plain operator follow-up",
+            "Message from x/z (@x-z):\nfrom another agent",
+          ],
+          "no-such-session": ["orphan"],
+        },
+      }),
+      "utf8",
+    );
+
+    const second = await startDaemon(hq2Home);
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(second.turns.prompts).toHaveLength(1);
+    expect(second.turns.prompts[0]).toContain("from an agent");
+    expect(second.turns.prompts[0]).toContain("from another agent");
+    expect(
+      (await second.daemon.getSessionTranscript(sessionId)).queuedMessages,
+    ).toEqual(["plain operator follow-up"]);
+    expect(existsSync(carryPath)).toBe(false);
+    expect(existsSync(join(hq2Home, "queue-carryover.imported.json"))).toBe(true);
+  });
+
+  it("starts normally and keeps a malformed carry-over file", async () => {
+    const { hq2Home, sessionId } = await stoppedDaemonHome();
+    const carryPath = join(hq2Home, "queue-carryover.json");
+    writeFileSync(carryPath, "{not json", "utf8");
+
+    const second = await startDaemon(hq2Home);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(second.daemon.getSnapshot().sessions.find((s) => s.id === sessionId)).toBeDefined();
+    expect(second.turns.prompts).toHaveLength(0);
+    expect(existsSync(carryPath)).toBe(true);
+    expect(readFileSync(join(hq2Home, "hq2d.log"), "utf8")).toContain("queue-carryover.json");
+  });
+  it("exports a running daemon's queued messages to a carry-over file", async () => {
+    const hq2Home = mkdtempSync(join("/tmp", "hq2-exp-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { daemon } = await startDaemon(hq2Home, { listenSocket: true });
+    const session = await daemon.createSession({
+      name: "miles",
+      harness: "claude",
+      cwd: hq2Home,
+      prompt: "long run",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    await daemon.sendInputToSession(session.id, "Message from a/b (@a-b):\none", peer);
+    await daemon.sendInputToSession(session.id, "operator task");
+
+    const result = await new Promise<{ code: number | null; out: string }>((resolve) => {
+      const child = spawn("bun", ["scripts/export-queues.ts"], {
+        env: { ...process.env, HQ2_HOME: hq2Home },
+      });
+      let out = "";
+      child.stdout.on("data", (d: Buffer) => (out += d.toString()));
+      child.stderr.on("data", (d: Buffer) => (out += d.toString()));
+      child.on("close", (code) => resolve({ code, out }));
+    });
+
+    expect(result.out).toContain("miles: exported 2 queued message(s)");
+    expect(result.code).toBe(0);
+    const exported = JSON.parse(readFileSync(join(hq2Home, "queue-carryover.json"), "utf8"));
+    expect(exported.version).toBe(1);
+    expect(exported.queues[session.id]).toEqual([
+      "Message from a/b (@a-b):\none",
+      "operator task",
+    ]);
   });
 });

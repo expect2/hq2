@@ -1,6 +1,13 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,7 +84,13 @@ import {
   type ExecGhFn,
   type SubmitBugReportResult,
 } from "./bug-report.js";
-import { coalesceWakeup, collapseWakeups, formatThreadNotes } from "./board-merge.js";
+import {
+  classifyCarriedOver,
+  coalesceWakeup,
+  collapseWakeups,
+  formatThreadNotes,
+  type QueuedPrompt,
+} from "./board-merge.js";
 import { BoardRouter, formatWakeupPrompt, normalizeChannel } from "./board-router.js";
 import { loadHq2Config, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
@@ -4204,11 +4217,57 @@ export class Hq2Daemon {
   }
 
   /**
+   * One-time import of queued messages exported from a daemon that only kept its queues
+   * in memory (`scripts/export-queues.ts`). The export has texts only, so the source of
+   * each entry is recovered from its header. The file is renamed once read so it is never
+   * imported twice; a file that cannot be parsed is left in place.
+   */
+  private readQueueCarryover(): Record<string, QueuedPrompt[]> {
+    const carryPath = join(this.hq2Home, QUEUE_CARRYOVER_FILE);
+    if (!existsSync(carryPath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(carryPath, "utf8")) as {
+        version?: unknown;
+        queues?: unknown;
+      };
+      if (parsed.version !== 1 || !parsed.queues || typeof parsed.queues !== "object") {
+        throw new Error("unexpected shape (want { version: 1, queues: { <sessionId>: string[] } })");
+      }
+      const result: Record<string, QueuedPrompt[]> = {};
+      let total = 0;
+      for (const [sessionId, texts] of Object.entries(parsed.queues as Record<string, unknown>)) {
+        if (!Array.isArray(texts)) continue;
+        const items = texts
+          .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          .map((text) => ({ text, source: classifyCarriedOver(text) }));
+        if (items.length === 0) continue;
+        result[sessionId] = items;
+        total += items.length;
+      }
+      renameSync(carryPath, join(this.hq2Home, QUEUE_CARRYOVER_IMPORTED_FILE));
+      this.log(
+        "info",
+        `Imported ${total} queued message(s) for ${Object.keys(result).length} session(s) from ${QUEUE_CARRYOVER_FILE}`,
+      );
+      return result;
+    } catch (err) {
+      this.log(
+        "warn",
+        `Ignoring ${QUEUE_CARRYOVER_FILE}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return {};
+    }
+  }
+
+  /**
    * Restores persisted message queues for running protocol sessions, drops the rest, and
    * starts draining any restored queue whose session is idle.
    */
   private async restoreProtocolQueues(): Promise<void> {
-    const persisted = this.state.protocolQueues ?? {};
+    const persisted: Record<string, QueuedPrompt[]> = { ...(this.state.protocolQueues ?? {}) };
+    for (const [sessionId, items] of Object.entries(this.readQueueCarryover())) {
+      persisted[sessionId] = [...(persisted[sessionId] ?? []), ...items];
+    }
     this.state.protocolQueues = undefined;
     const restoredIds: string[] = [];
     this.restoringQueues = true;
@@ -5153,6 +5212,9 @@ export class Hq2Daemon {
     writeJsonAtomic(paths.statePath, this.state);
   }
 }
+
+const QUEUE_CARRYOVER_FILE = "queue-carryover.json";
+const QUEUE_CARRYOVER_IMPORTED_FILE = "queue-carryover.imported.json";
 
 function normalizeLegacyStatus(raw: string): AgentSession["status"] {
   if (raw === "needs_permission") return "waiting_for_input";
