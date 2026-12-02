@@ -333,6 +333,14 @@ export interface Hq2DaemonState {
   hosts: HostConfig[];
   boardCursor?: string;
   boardSeenMessageIds?: string[];
+  /** Follow-up messages waiting behind a running turn, per session id (survives restarts). */
+  protocolQueues?: Record<string, PersistedQueuedPrompt[]>;
+}
+
+export interface PersistedQueuedPrompt {
+  text: string;
+  source?: UserMessageSource;
+  queuedAt?: string;
 }
 
 export interface DaemonSnapshot {

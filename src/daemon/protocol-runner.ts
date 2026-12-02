@@ -402,6 +402,20 @@ export class ProtocolSessionManager {
     return this.entries.get(sessionId)?.queue.map((q) => q.text) ?? [];
   }
 
+  /** Copy of a session's queue, for persisting across daemon restarts. */
+  getQueueSnapshot(sessionId: string): QueuedPrompt[] {
+    return (this.entries.get(sessionId)?.queue ?? []).map((q) => ({ ...q }));
+  }
+
+  /** Appends previously persisted prompts to a session's queue without starting a turn. */
+  restoreQueue(session: AgentSession, items: QueuedPrompt[]): void {
+    const valid = items.filter((q) => typeof q?.text === "string" && q.text.trim().length > 0);
+    if (valid.length === 0) return;
+    const entry = this.getOrCreateEntry(session);
+    entry.queue.push(...valid.map((q) => ({ ...q })));
+    this.hooks.onQueueChanged(session.id, entry.queue.length);
+  }
+
   /**
    * Pops the most recently queued message back out (e.g. so the user can edit it in the composer).
    */

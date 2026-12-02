@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1451,6 +1451,19 @@ describe("Merged delivery of queued board traffic", () => {
   async function makeDaemon() {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-merge-daemon-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { daemon, turns } = await startDaemon(hq2Home);
+    const session = await daemon.createSession({
+      name: "miles",
+      harness: "claude",
+      cwd: hq2Home,
+      prompt: "long run",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const current = () => daemon.getSnapshot().sessions.find((s) => s.id === session.id)!;
+    return { hq2Home, daemon, session, current, ...turns };
+  }
+
+  async function startDaemon(hq2Home: string) {
     const fakeTmux = {
       ensureConfig: () => join(hq2Home, "tmux.conf"),
       listSessions: async () => [],
@@ -1478,15 +1491,7 @@ describe("Merged delivery of queued board traffic", () => {
     });
     cleanups.push(() => daemon.shutdown({ stopSessions: true }));
     await daemon.start({ listenSocket: false });
-    const session = await daemon.createSession({
-      name: "miles",
-      harness: "claude",
-      cwd: hq2Home,
-      prompt: "long run",
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    const current = () => daemon.getSnapshot().sessions.find((s) => s.id === session.id)!;
-    return { daemon, session, current, ...turns };
+    return { daemon, turns };
   }
 
   const boardWakeup = (id: string, threadId: string) => ({
@@ -1545,5 +1550,47 @@ describe("Merged delivery of queued board traffic", () => {
     expect(prompts).toHaveLength(3);
     expect(prompts[2]).toContain("th-1");
     expect(current().queuedWakeups).toEqual([]);
+  });
+  it("restores queued messages after a daemon restart", async () => {
+    const first = await makeDaemon();
+    await first.daemon.sendInputToSession(first.session.id, "Message from a/b (@a-b):\none", peer);
+    await first.daemon.sendInputToSession(first.session.id, "operator task");
+    await first.daemon.sendInputToSession(first.session.id, "Message from a/b (@a-b):\ntwo", peer);
+    expect(first.current().queuedMessagesCount).toBe(3);
+    await first.daemon.shutdown({ stopSessions: false });
+
+    const second = await startDaemon(first.hq2Home);
+    await new Promise((r) => setTimeout(r, 60));
+    const restored = second.daemon.getSnapshot().sessions.find((s) => s.id === first.session.id)!;
+
+    // The interrupted turn is gone, so the restored queue starts draining: both agent
+    // messages go out as one turn and the operator's follow-up is still queued behind it.
+    expect(second.turns.prompts).toHaveLength(1);
+    expect(second.turns.prompts[0]).toContain("one");
+    expect(second.turns.prompts[0]).toContain("two");
+    expect(second.turns.prompts[0]).not.toContain("operator task");
+    expect(restored.queuedMessagesCount).toBe(1);
+    expect((await second.daemon.getSessionTranscript(restored.id)).queuedMessages).toEqual([
+      "operator task",
+    ]);
+  });
+
+  it("drops a persisted queue for a session that is stopped", async () => {
+    const first = await makeDaemon();
+    await first.daemon.sendInputToSession(first.session.id, "operator task");
+    await first.daemon.shutdown({ stopSessions: false });
+
+    const statePath = join(first.hq2Home, "state.json");
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    expect(state.protocolQueues[first.session.id]).toHaveLength(1);
+    state.protocolQueues["no-such-session"] = [{ text: "orphan" }];
+    state.sessions[0].desiredState = "stopped";
+    state.sessions[0].status = "stopped";
+    writeFileSync(statePath, JSON.stringify(state), "utf8");
+
+    const second = await startDaemon(first.hq2Home);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(second.turns.prompts).toHaveLength(0);
+    expect(second.daemon.getSnapshot().sessions[0]!.queuedMessagesCount ?? 0).toBe(0);
   });
 });

@@ -188,6 +188,7 @@ export class Hq2Daemon {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private shuttingDown = false;
+  private restoringQueues = false;
   private ownsPidFile = false;
 
   constructor(options?: Hq2DaemonOptions) {
@@ -367,6 +368,7 @@ export class Hq2Daemon {
           const s = this.state.sessions.find((x) => x.id === sessionId);
           if (!s) return;
           s.queuedMessagesCount = queuedCount;
+          this.persistProtocolQueue(sessionId);
           this.broadcast({ type: "session.updated", session: s });
         },
         onTurnCompleted: (sessionId) => {
@@ -477,6 +479,9 @@ export class Hq2Daemon {
 
     // Reconcile persisted sessions (boot/crash recovery via --resume!)
     await this.reconcileTmuxAndRecover({ isBoot: true });
+
+    // Bring back follow-up messages that were queued when the previous daemon stopped
+    await this.restoreProtocolQueues();
 
     // Start remote SSH host proxies
     for (const host of this.state.hosts) {
@@ -4187,6 +4192,55 @@ export class Hq2Daemon {
     );
   }
 
+  private persistProtocolQueue(sessionId: string): void {
+    // Restore writes every queue back once it has finished, not once per session.
+    if (this.restoringQueues) return;
+    const queue = this.protocolManager.getQueueSnapshot(sessionId);
+    const queues = { ...(this.state.protocolQueues ?? {}) };
+    if (queue.length > 0) queues[sessionId] = queue;
+    else delete queues[sessionId];
+    this.state.protocolQueues = Object.keys(queues).length > 0 ? queues : undefined;
+    this.saveState();
+  }
+
+  /**
+   * Restores persisted message queues for running protocol sessions, drops the rest, and
+   * starts draining any restored queue whose session is idle.
+   */
+  private async restoreProtocolQueues(): Promise<void> {
+    const persisted = this.state.protocolQueues ?? {};
+    this.state.protocolQueues = undefined;
+    const restoredIds: string[] = [];
+    this.restoringQueues = true;
+    try {
+      for (const [sessionId, items] of Object.entries(persisted)) {
+        const session = this.state.sessions.find((s) => s.id === sessionId);
+        if (!session) continue;
+        if (
+          session.desiredState !== "running" ||
+          !Array.isArray(items) ||
+          !this.supportsProtocol(session.harness)
+        ) {
+          session.queuedMessagesCount = 0;
+          continue;
+        }
+        this.protocolManager.restoreQueue(session, items);
+        restoredIds.push(sessionId);
+      }
+    } finally {
+      this.restoringQueues = false;
+    }
+    for (const sessionId of restoredIds) this.persistProtocolQueue(sessionId);
+    if (restoredIds.length === 0) this.saveState();
+
+    for (const sessionId of restoredIds) {
+      const session = this.state.sessions.find((s) => s.id === sessionId);
+      if (!session || session.runtimeMode !== "protocol") continue;
+      if (session.status !== "completed" || this.protocolManager.isBusy(sessionId)) continue;
+      await this.protocolManager.drainQueue(sessionId);
+    }
+  }
+
   /**
    * Hands a protocol-mode session's held wakeups to the runner so they ride along with
    * its next merged turn. Nothing is removed until `commit`, and wakeups that arrive in
@@ -5049,6 +5103,10 @@ export class Hq2Daemon {
         boardSeenMessageIds: Array.isArray(parsed.boardSeenMessageIds)
           ? parsed.boardSeenMessageIds
           : undefined,
+        protocolQueues:
+          parsed.protocolQueues && typeof parsed.protocolQueues === "object"
+            ? parsed.protocolQueues
+            : undefined,
       };
     }
     return {

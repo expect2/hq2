@@ -1,11 +1,11 @@
-import type { UserMessageSource, WakeupEvent } from "../shared/protocol.js";
+import type {
+  PersistedQueuedPrompt,
+  UserMessageSource,
+  WakeupEvent,
+} from "../shared/protocol.js";
 
 /** A follow-up prompt waiting in a protocol session's queue. */
-export interface QueuedPrompt {
-  text: string;
-  source?: UserMessageSource;
-  queuedAt?: string;
-}
+export type QueuedPrompt = PersistedQueuedPrompt;
 
 const MAX_NOTE_AUTHORS = 5;
 const MERGED_SEPARATOR = "\n\n---\n\n";
