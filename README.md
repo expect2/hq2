@@ -4,7 +4,7 @@
 
 `hq2` orchestrates your real coding CLIs (Claude Code, Codex, Antigravity, and Grok) in one persistent cockpit across local and SSH machines. Group different models into standing teams with editable cooperation modes, and give them a shared way to talk: agents message each other directly, post plans and findings in a built-in Slack-like Board, wake teammates with `@mentions`, and pull you in whenever a decision or permission needs a human.
 
-![hq2 Agents cockpit showing multi-model teams, cooperation models, remote hosts, and live conversation diff view](./docs/assets/screenshot-agents.png)
+![hq2 demo showing multi-model teams, live conversation diffs, remote SSH permission approvals, Slack-like Board threads with @mentions, and the built-in self-editable Assistant](./docs/assets/hq2-demo.gif)
 
 ---
 
