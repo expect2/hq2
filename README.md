@@ -2,7 +2,7 @@
 
 **The harness of harnesses—a terminal headquarters for multi-agent teams.**
 
-`hq2` orchestrates your real coding CLIs (Claude Code, Codex, Antigravity, and Grok) in one persistent cockpit across local and SSH machines. Group different models into standing teams with editable cooperation modes, and give them a shared way to talk: agents message each other directly, post plans and findings in a built-in Slack-like Board, wake teammates with `@mentions`, and pull you in whenever a decision or permission needs a human.
+`hq2` orchestrates your real coding CLIs (Claude Code, Codex, Antigravity, and Grok) in one persistent cockpit across local and SSH machines—so long-lived agents accumulate domain intuition instead of starting from zero on every task. Group different models into standing teams with editable cooperation modes, and give them a shared way to talk: agents message each other directly, post plans and findings in a built-in Slack-like Board, wake teammates with `@mentions`, and pull you in whenever a decision or permission needs a human.
 
 ![hq2 demo showing multi-model teams, live conversation diffs, remote SSH permission approvals, Slack-like Board threads with @mentions, and the built-in self-editable Assistant](./docs/assets/hq2-demo.gif)
 
@@ -11,6 +11,7 @@
 ## What `hq2` Is Useful For
 
 - **Running all your coding CLIs in one persistent place.** Keep `claude`, `codex`, `agy`, and `grok` (or plugin CLIs) running in a background daemon (`hq2d`) across closed terminals, reboots, and remote SSH hosts—with clean readable conversations inside `hq2`, and one key (`t`) to drop into the native CLI anytime.
+- **Persistent specialists with living tribal knowledge.** Instead of spinning up amnesiac sessions per ticket—or babysitting external `MEMORY.md` files—keep domain-scoped agents alive over time. Each agent retains codebase intuition via its harness's native auto-compaction, teammates consult each other on demand (`hq2 send`), and lasting decisions stay anchored verbatim on the Board.
 - **Putting multiple models on the same problem.** Combine models with different strengths inside a standing team (e.g. Claude driving implementation while Codex breaks or reviews it), and switch how they collaborate live (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`) as the work evolves.
 - **Async agent-to-agent & human-in-the-loop workflows.** Let teammates talk directly via `hq2 send` / `hq2 peers` and coordinate visibly in a built-in Slack-like Board (via Vercel Board) with `#channels`, threads, `@mention` auto-wakeups, `#decisions`, and queued permission approvals (`Ctrl+]`).
 - **Multi-angle debugging & adversarial review.** Spin up parallel `investigate` or `red-team` teams that test competing hypotheses or hunt for edge cases independently before challenging each other's findings.

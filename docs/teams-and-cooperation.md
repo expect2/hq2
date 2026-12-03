@@ -14,6 +14,16 @@ A team in `hq2` is a persistent group of agents—potentially mixing Claude Code
 
 ---
 
+## Persistent Specialists & Tribal Knowledge
+
+Instead of cold-starting a disposable, amnesiac agent for every ticket—or maintaining sprawling `MEMORY.md` trees and bloated global `CLAUDE.md` files—`hq2` lets long-lived, domain-scoped agents hold **tribal knowledge** the same way a human engineering team does:
+
+1. **Native auto-compaction for living intuition:** Each agent stays focused on its domain (`auth`, `billing`, `sync-protocol`, `infra@mini`), relying on its real CLI's native compaction (`claude`, `codex`, `agy`) to retain codebase familiarity and past debugging scars without cold-start re-exploration or cross-topic context rot.
+2. **Distributed expertise on demand:** Rather than stuffing every subsystem's quirks into one global prompt file, idle specialists sleep at zero cost and wake when consulted by peers via `hq2 peers` + `hq2 send <specialist> "<question>"` or `@mentions`. Multi-model teammates also compact independently, making teams resilient when a single model's summary glosses over an edge case.
+3. **Hard rules & verbatim history stay lossless:** Non-negotiable invariants live in **Team Domain Context** (`e` / `hq2 team context`), while sharp trade-offs, repros, and architectural choices are recorded verbatim in the team's **Board** `#channel` and `#decisions`.
+
+---
+
 ## Built-in Cooperation Models
 
 Cooperation models define **how** teammates coordinate—not hardcoded engine logic, just plain Markdown prompts you can inspect, edit, or override.
