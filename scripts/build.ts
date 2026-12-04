@@ -40,6 +40,9 @@ await esbuild.build({
   target: "node20",
   jsx: "automatic",
   jsxImportSource: "@opentui/react",
+  define: {
+    "process.env.NODE_ENV": '"production"',
+  },
   external: [
     "@opentui/core",
     "@opentui/react",
