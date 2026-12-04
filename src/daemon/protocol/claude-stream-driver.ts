@@ -13,7 +13,14 @@ import {
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
 } from "./types.js";
-import { detectQuotaSignalFromText, parseClaudeRateLimitEvent } from "../quota.js";
+import {
+  detectQuotaSignalFromText,
+  parseClaudeRateLimitEvents,
+} from "../quota.js";
+import {
+  extractClaudeModelFromCommandText,
+  normalizeClaudeModelName,
+} from "../harnesses/claude.js";
 
 interface PendingClaudeControl {
   requestId: string;
@@ -256,11 +263,33 @@ export class ClaudeStreamDriver implements ProtocolDriver {
       this.opts.callbacks.onSessionId(obj.session_id.trim());
     }
 
+    if (type === "query_model_change") {
+      const rawModel =
+        typeof obj.toModel === "string"
+          ? obj.toModel
+          : typeof obj.model === "string"
+            ? obj.model
+            : "";
+      const normalized = rawModel ? normalizeClaudeModelName(rawModel) : undefined;
+      if (normalized) {
+        this.currentModel = normalized;
+        this.opts.callbacks.onModel(this.currentModel);
+      }
+      return;
+    }
+
     if (type === "system") {
       const subtype = typeof obj.subtype === "string" ? obj.subtype : "";
       if (typeof obj.model === "string" && obj.model.trim()) {
         this.currentModel = obj.model.trim();
         this.opts.callbacks.onModel(this.currentModel);
+      }
+      if (subtype === "local_command" && typeof obj.content === "string") {
+        const switchedModel = extractClaudeModelFromCommandText(obj.content);
+        if (switchedModel) {
+          this.currentModel = switchedModel;
+          this.opts.callbacks.onModel(this.currentModel);
+        }
       }
       if (subtype === "init" && Array.isArray(obj.slash_commands)) {
         const commands: SlashCommandInfo[] = (obj.slash_commands as unknown[])
@@ -422,8 +451,8 @@ export class ClaudeStreamDriver implements ProtocolDriver {
     }
 
     if (type === "rate_limit_event") {
-      const signal = parseClaudeRateLimitEvent(obj);
-      if (signal) {
+      const signals = parseClaudeRateLimitEvents(obj);
+      for (const signal of signals) {
         this.opts.callbacks.onQuotaSignal?.(signal);
       }
       return;
@@ -449,6 +478,13 @@ export class ClaudeStreamDriver implements ProtocolDriver {
           if (quotaSignal) {
             this.opts.callbacks.onQuotaSignal?.(quotaSignal);
           }
+        }
+      }
+      if (!isError && resultText && this.renderedToolIds.size === 0) {
+        const switchedModel = extractClaudeModelFromCommandText(resultText);
+        if (switchedModel && switchedModel !== this.currentModel) {
+          this.currentModel = switchedModel;
+          this.opts.callbacks.onModel(this.currentModel);
         }
       }
 

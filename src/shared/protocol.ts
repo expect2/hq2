@@ -24,6 +24,13 @@ export interface HarnessSettings {
   env?: Record<string, string>;
 }
 
+export interface WakeupMessageSnippet {
+  id: string;
+  author: string;
+  createdAt: string;
+  text: string;
+}
+
 export interface WakeupEvent {
   id: string;
   threadId: string;
@@ -31,6 +38,10 @@ export interface WakeupEvent {
   reason: "mention" | "human_reply" | "plugin" | "manual";
   summary: string;
   author?: string;
+  /** Message ID that triggered this wakeup (or latest coalesced message ID). */
+  messageId?: string;
+  /** Inline text of the triggering message(s), capped for prompt hygiene. */
+  messages?: WakeupMessageSnippet[];
   /** Earliest arrival among the events coalesced into this entry. */
   receivedAt: string;
   /** How many events for this thread were coalesced into this entry (absent means 1). */
@@ -82,6 +93,10 @@ export interface AgentSession {
   desiredState: "running" | "stopped";
   status: SessionRuntimeStatus;
   statusDetail?: string;
+  /** Board thread ID this agent is actively working on (set on wakeup delivery, cleared when turn ends). */
+  activeBoardThreadId?: string;
+  /** Board channel (without leading `#`) this agent is actively working in. */
+  activeBoardChannel?: string;
   /** ISO timestamp when this session's harness quota is expected to reset (when `status === "quota_limited"`). */
   quotaLimitedUntil?: string;
   attachedClients: number;
@@ -272,14 +287,16 @@ export interface QuotaConfig {
 }
 
 export interface QuotaSignal {
-  severity: "warning" | "exhausted";
+  severity: QuotaSeverity;
   harness: HarnessId;
+  /** Optional model-family quota bucket (e.g. `fable`, `opus`, `sonnet`). Omitted for harness-wide/general limits. */
+  bucket?: string;
   /** Exact or estimated ISO reset timestamp, when reported by the harness. */
   resetsAt?: string;
   resetConfidence?: "exact" | "fallback";
   /** Percentage of window quota consumed (0–100), for proactive warning signals. */
   utilizationPct?: number;
-  /** Optional window label (e.g. `5h`, `7d`, `five_hour`, `individual`). */
+  /** Optional window label (e.g. `5h`, `7d`, `five_hour`, `seven_day_overage_included`, `individual`). */
   window?: string;
   /** Raw harness message/reason for diagnostics and team handoff notices. */
   message: string;
@@ -288,6 +305,8 @@ export interface QuotaSignal {
 export interface HarnessQuotaState {
   host: string;
   harness: HarnessId;
+  /** Optional model-family quota bucket (e.g. `fable`, `opus`, `sonnet`). Omitted for harness-wide/general limits. */
+  bucket?: string;
   state: QuotaSeverity;
   utilizationPct?: number;
   window?: string;
@@ -305,6 +324,8 @@ export interface HarnessQuotaState {
 export interface DeferredQuotaContext {
   sessionId: string;
   harness: HarnessId;
+  /** Optional model-family quota bucket that paused this session (e.g. `fable`). */
+  bucket?: string;
   pausedAt: string;
   resetsAt?: string;
   /** Recovered prompt from the turn that was cut off by quota exhaustion. */
@@ -372,6 +393,21 @@ export interface AgentNotifyResult {
   timedOut?: boolean;
   rateLimited?: boolean;
   error?: string;
+}
+
+export interface AgentNotifyRequestParams {
+  senderSessionId?: string;
+  reason?: string;
+  /** Internal timeout override for tests (ms). */
+  authTimeoutMs?: number;
+}
+
+export interface AgentNotifyRequestResult {
+  authorized: boolean;
+  alreadyAuthorized?: boolean;
+  denied?: boolean;
+  timedOut?: boolean;
+  message: string;
 }
 
 export interface NotificationLogEntry {
@@ -480,6 +516,10 @@ export interface BoardThreadSummary {
 export interface BoardThread {
   root: BoardMessage;
   replies: BoardMessage[];
+  /** Total replies in the thread when truncated by `tail` / `after`. */
+  totalReplies?: number;
+  /** True when earlier replies were omitted due to `tail` / `after`. */
+  truncated?: boolean;
 }
 
 export interface Hq2DaemonState {

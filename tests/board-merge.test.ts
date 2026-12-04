@@ -76,6 +76,40 @@ describe("board-merge wakeup coalescing", () => {
       "- th-1 (#hq/demo): 2 new since 2026-12-02T05:00:00.000Z, from miles, keith",
     );
   });
+
+  it("coalesces inline message snippets (deduped, capped at 5) and includes them in thread notes", () => {
+    const list: WakeupEvent[] = [];
+    coalesceWakeup(list, {
+      ...ev("a", "th-1", "2026-12-02T05:00:00.000Z", "miles"),
+      messageId: "msg_1",
+      messages: [
+        {
+          id: "msg_1",
+          author: "miles",
+          createdAt: "2026-12-02T05:00:00.000Z",
+          text: "@donna check PR #42",
+        },
+      ],
+    });
+    coalesceWakeup(list, {
+      ...ev("b", "th-1", "2026-12-02T05:02:00.000Z", "keith"),
+      messageId: "msg_2",
+      messages: [
+        {
+          id: "msg_2",
+          author: "keith",
+          createdAt: "2026-12-02T05:02:00.000Z",
+          text: "@donna also check auth.ts",
+        },
+      ],
+    });
+    expect(list[0]!.messages).toHaveLength(2);
+    expect(list[0]!.messageId).toBe("msg_2");
+    const notes = formatThreadNotes(list);
+    expect(notes).toContain("- th-1 (#hq/demo): 2 new since 2026-12-02T05:00:00.000Z, from miles, keith");
+    expect(notes).toContain("[miles · msg_1 · 2026-12-02T05:00:00.000Z] @donna check PR #42");
+    expect(notes).toContain("[keith · msg_2 · 2026-12-02T05:02:00.000Z] @donna also check auth.ts");
+  });
 });
 
 describe("board-merge queue splitting", () => {

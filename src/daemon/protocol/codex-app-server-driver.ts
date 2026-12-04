@@ -436,6 +436,21 @@ export class CodexAppServerDriver implements ProtocolDriver {
       return;
     }
 
+    if (method === "model/rerouted" || method === "thread/updated" || method === "turn/started") {
+      const turn = params.turn as Record<string, unknown> | undefined;
+      const thread = params.thread as Record<string, unknown> | undefined;
+      const nextModel =
+        (typeof params.toModel === "string" && params.toModel.trim()) ||
+        (typeof params.model === "string" && params.model.trim()) ||
+        (typeof turn?.model === "string" && turn.model.trim()) ||
+        (typeof thread?.model === "string" && thread.model.trim()) ||
+        "";
+      if (nextModel) {
+        this.opts.callbacks.onModel(nextModel);
+      }
+      return;
+    }
+
     if (method === "account/rateLimits/updated") {
       const signal = parseCodexRateLimitsUpdate(params);
       if (signal) {

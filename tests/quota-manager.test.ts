@@ -1,11 +1,17 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter } from "../src/daemon/board-router.js";
+import {
+  ClaudeHarnessAdapter,
+  extractClaudeModelFromCommandText,
+  normalizeClaudeModelName,
+} from "../src/daemon/harnesses/claude.js";
+import { inferModelFromPane } from "../src/daemon/hooks-receiver.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import {
@@ -13,10 +19,12 @@ import {
   formatQuotaCountdown,
   harnessQuotaKey,
   parseClaudeRateLimitEvent,
+  parseClaudeRateLimitEvents,
   parseCodexRateLimitsUpdate,
   parseResetAtMs,
   parseResetDurationMs,
   QuotaManager,
+  resolveEffectiveQuotaForSession,
 } from "../src/daemon/quota.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
@@ -786,5 +794,478 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
 
     expect(posted.length).toBe(1);
     expect(posted[0]?.text).toContain("@hq2/e2e-monk");
+  });
+
+  it("separates Anthropic fable (seven_day_overage_included) from general/opus quotas and migrates legacy state", async () => {
+    // 1. Parser maps seven_day_overage_included -> bucket "fable", while five_hour/seven_day stay general
+    const fableWarn = parseClaudeRateLimitEvent({
+      type: "rate_limit_event",
+      rate_limit_info: {
+        status: "allowed_warning",
+        utilization: 0.97,
+        rateLimitType: "seven_day_overage_included",
+        resetsAt: 1796346000,
+      },
+    });
+    expect(fableWarn?.severity).toBe("warning");
+    expect(fableWarn?.bucket).toBe("fable");
+    expect(fableWarn?.message).toContain("Fable limit");
+
+    const multiEvents = parseClaudeRateLimitEvents({
+      type: "rate_limit_event",
+      rate_limit_info: {
+        status: "allowed",
+        utilization: 0.25,
+        rateLimitType: "five_hour",
+        unifiedWindows: {
+          five_hour: { status: "allowed", utilization: 0.25, resetsAt: 1796350000 },
+          seven_day_overage_included: { status: "allowed_warning", utilization: 0.95, resetsAt: 1796346000 },
+        },
+      },
+    });
+    expect(multiEvents.find((s) => !s.bucket)?.severity).toBe("ok");
+    expect(multiEvents.find((s) => s.bucket === "fable")?.severity).toBe("warning");
+
+    // 2. Legacy state.json entry under "local:claude" with window "seven_day_overage_included" migrates to "local:claude:fable"
+    const qm = new QuotaManager({ onResetReady: () => {} });
+    qm.loadState({
+      "local:claude": {
+        host: "local",
+        harness: "claude",
+        state: "warning",
+        utilizationPct: 97,
+        window: "seven_day_overage_included",
+        resetsAt: "2026-12-04T01:00:00.000Z",
+        detectedAt: "2026-12-02T18:59:24.000Z",
+      },
+    });
+    const allStates = qm.getAllStates();
+    expect(allStates["local:claude"]).toBeUndefined();
+    expect(allStates[harnessQuotaKey("local", "claude", "fable")]?.bucket).toBe("fable");
+    expect(
+      resolveEffectiveQuotaForSession(allStates, {
+        host: "local",
+        harness: "claude",
+        model: "claude-fable-5-2",
+      })?.utilizationPct,
+    ).toBe(97);
+    expect(
+      resolveEffectiveQuotaForSession(allStates, {
+        host: "local",
+        harness: "claude",
+        model: "claude-opus-5-5",
+      }),
+    ).toBeUndefined();
+
+    // 3. Clearing a warning via an `ok` signal clears only that bucket
+    const clearRec = qm.recordSignal({
+      host: "local",
+      harness: "claude",
+      sessionId: "s1",
+      signal: {
+        severity: "ok",
+        harness: "claude",
+        bucket: "fable",
+        utilizationPct: 12,
+        window: "seven_day_overage_included",
+        message: "Claude Fable limit healthy (12%)",
+      },
+    });
+    expect(clearRec.clearedWarning).toBe(true);
+    expect(qm.getState("local", "claude", "fable")).toBeUndefined();
+  });
+
+  it("pauses only fable sessions on fable exhaustion and treats opus teammates as healthy for handoff", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-quota-fable-iso-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const { router, posted } = createMockBoardRouter();
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      boardRouter: router,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: () => {
+        const child = new FakeChildProcess(true);
+        child.on("stdin-line", () => {
+          child.emitStdout({ type: "assistant", message: { model: "claude-opus-5-5", content: [{ type: "text", text: "on it" }] } });
+          child.emitStdout({ type: "result", subtype: "success", is_error: false });
+        });
+        return child as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const internalState = (daemon as unknown as {
+      state: { teams: Array<Record<string, unknown>>; sessions: AgentSession[] };
+    }).state;
+    internalState.teams.push({
+      id: "team-core",
+      name: "core",
+      boardChannel: "hq/core",
+      templateName: "jam",
+      createdAt: new Date().toISOString(),
+    });
+    const bobby = makeSession({
+      id: "sess-bobby",
+      name: "bobby",
+      teamId: "team-core",
+      boardProfile: "core-bobby",
+      harness: "claude",
+      model: "claude-fable-5-2",
+    });
+    const keith = makeSession({
+      id: "sess-keith",
+      name: "keith",
+      teamId: "team-core",
+      boardProfile: "core-keith",
+      harness: "claude",
+      model: "claude-fable-5-2",
+    });
+    const jerry = makeSession({
+      id: "sess-jerry",
+      name: "jerry",
+      role: "lead",
+      teamId: "team-core",
+      boardProfile: "core-jerry",
+      harness: "claude",
+      model: "claude-opus-5-5",
+    });
+    internalState.sessions.push(bobby, keith, jerry);
+
+    await daemon.handleSessionQuotaSignal(
+      bobby.id,
+      {
+        severity: "exhausted",
+        harness: "claude",
+        bucket: "fable",
+        window: "seven_day_overage_included",
+        resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        resetConfidence: "exact",
+        utilizationPct: 100,
+        message: "Claude Fable limit reached",
+      },
+      { activeTurnPrompt: "Review PR #76" },
+    );
+
+    // Fable sessions are paused, Opus teammate stays healthy and receives handoff notice!
+    expect(bobby.status).toBe("quota_limited");
+    expect(keith.status).toBe("quota_limited");
+    expect(jerry.status).toBe("completed");
+    expect(posted.length).toBe(1);
+    expect(posted[0]?.text).toContain("@hq2/core-jerry");
+    expect(posted[0]?.text).toContain("claude (fable)");
+  });
+
+  it("detects /model switches immediately in stream & disk transcript and unpauses when switching out of an exhausted bucket", async () => {
+    expect(extractClaudeModelFromCommandText("Set model to `Opus 5.5` for this session only")).toBe("claude-opus-5-5");
+    expect(extractClaudeModelFromCommandText("Switched to Fable 5.2 for this session · /model to change")).toBe("claude-fable-5-2");
+    expect(extractClaudeModelFromCommandText("<local-command-stdout>Set model to `Sonnet 4.6` and saved as your default for new sessions</local-command-stdout>")).toBe("claude-sonnet-4-6");
+    expect(normalizeClaudeModelName("default (Opus 5.5)")).toBe("claude-opus-5-5");
+    expect(normalizeClaudeModelName("default")).toBeUndefined();
+    expect(inferModelFromPane("  Fable 5.2 · /help for commands", "claude")).toBe("Fable 5.2");
+
+    // Verify ClaudeHarnessAdapter.detectSessionMetadata honors local_command /model over older assistant model
+    const fakeHome = mkdtempSync(join(tmpdir(), "hq2-claude-meta-"));
+    cleanups.push(() => rmSync(fakeHome, { recursive: true, force: true }));
+    const projDir = join(fakeHome, ".claude", "projects", "-tmp");
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(
+      join(projDir, "sid-bobby.jsonl"),
+      [
+        JSON.stringify({ type: "assistant", message: { model: "claude-fable-5-2", content: [] } }),
+        JSON.stringify({
+          type: "system",
+          subtype: "local_command",
+          content: "<local-command-stdout>Set model to `Opus 5.5` for this session only</local-command-stdout>",
+        }),
+      ].join("\n") + "\n",
+    );
+    const claudeAdapter = new ClaudeHarnessAdapter(fakeHome);
+    const detected = claudeAdapter.detectSessionMetadata(
+      makeSession({ harness: "claude", harnessSessionId: "sid-bobby", cwd: "/tmp" }),
+    );
+    expect(detected?.model).toBe("claude-opus-5-5");
+
+    // End-to-end daemon test: /model opus updates session.model, syncs settings.model, broadcasts session.updated, and unpauses from fable exhaustion
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-model-switch-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const updatedEvents: AgentSession[] = [];
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: () => {
+        const child = new FakeChildProcess(true);
+        child.on("stdin-line", (line: string) => {
+          const parsed = JSON.parse(line) as { message?: { content?: string } };
+          if (parsed.message?.content === "/model opus") {
+            child.emitStdout({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              result: "Set model to `Opus 5.5` for this session only",
+              duration_ms: 25,
+              usage: { input_tokens: 0, output_tokens: 0 },
+            });
+          }
+        });
+        return child as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const origBroadcast = (daemon as unknown as { broadcast(e: { type: string; session?: AgentSession }): void }).broadcast.bind(daemon);
+    (daemon as unknown as { broadcast(e: { type: string; session?: AgentSession }): void }).broadcast = (evt) => {
+      if (evt.type === "session.updated" && evt.session) {
+        updatedEvents.push({ ...evt.session });
+      }
+      origBroadcast(evt);
+    };
+
+    const internalState = (daemon as unknown as { state: { sessions: AgentSession[] } }).state;
+    const bobby = makeSession({
+      id: "sess-bobby-switch",
+      name: "bobby",
+      harness: "claude",
+      model: "claude-fable-5-2",
+      settings: { permissions: "auto", model: "claude-fable-5-2" },
+    });
+    internalState.sessions.push(bobby);
+
+    // Exhaust fable quota first
+    await daemon.handleSessionQuotaSignal(
+      bobby.id,
+      {
+        severity: "exhausted",
+        harness: "claude",
+        bucket: "fable",
+        window: "seven_day_overage_included",
+        resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        resetConfidence: "exact",
+        message: "Claude Fable limit reached",
+      },
+      {},
+    );
+    expect(bobby.status).toBe("quota_limited");
+
+    // User runs `/model opus` directly in composer — local `/model` bypasses quota pause automatically!
+    await daemon.protocolManager.sendMessage(bobby, "/model opus");
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(bobby.model).toBe("claude-opus-5-5");
+    expect(bobby.settings.model).toBe("claude-opus-5-5");
+    expect(bobby.status).toBe("completed");
+    expect(bobby.quotaLimitedUntil).toBeUndefined();
+    expect(updatedEvents.some((s) => s.id === bobby.id && s.model === "claude-opus-5-5")).toBe(true);
+  });
+
+  it("auto-clears exhausted quota and resumes paused siblings when hq2-assistant or a human probe completes a healthy turn after plan upgrade", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-quota-upgrade-recovery-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const promptsBySession = new Map<string, string[]>();
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: (_bin, _args, opts) => {
+        const sid = opts.env.HQ2_SESSION_ID ?? "unknown";
+        const child = new FakeChildProcess(true);
+        child.on("stdin-line", (line: string) => {
+          const msg = JSON.parse(line) as {
+            id?: number;
+            method?: string;
+            params?: { prompt?: Array<{ text?: string }> };
+          };
+          if (msg.method === "initialize") {
+            child.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+          } else if (msg.method === "session/new") {
+            child.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `acp-${sid}` } });
+          } else if (msg.method === "session/prompt") {
+            const text = msg.params?.prompt?.[0]?.text ?? "";
+            const arr = promptsBySession.get(sid) ?? [];
+            arr.push(text);
+            promptsBySession.set(sid, arr);
+            child.emitStdout({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Subscription upgraded — working cleanly!" },
+                },
+              },
+            });
+            child.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          }
+        });
+        return child as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const internalState = (daemon as unknown as { state: { sessions: AgentSession[] } }).state;
+    const assistant = makeSession({
+      id: "sess-assistant",
+      name: "hq2-assistant",
+      kind: "assistant",
+      harness: "agy",
+      model: "gemini-4-neon",
+    });
+    const mingus = makeSession({
+      id: "sess-mingus",
+      name: "mingus",
+      harness: "agy",
+      model: "gemini-4-neon-high",
+      status: "quota_limited",
+      quotaLimitedUntil: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+    });
+    const donna = makeSession({
+      id: "sess-donna",
+      name: "donna",
+      harness: "agy",
+      model: "gemini-4-neon-high",
+      status: "quota_limited",
+      quotaLimitedUntil: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+    });
+    internalState.sessions.push(assistant, mingus, donna);
+
+    // Exhaust local:agy and park deferred work on mingus
+    daemon.quotaManager.recordSignal({
+      host: "local",
+      harness: "agy",
+      sessionId: mingus.id,
+      signal: {
+        severity: "exhausted",
+        harness: "agy",
+        resetsAt: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+        resetConfidence: "exact",
+        message: "Individual quota reached",
+      },
+    });
+    daemon.quotaManager.saveDeferred(mingus.id, {
+      harness: "agy",
+      interruptedPrompt: "Finish S4b verification",
+    });
+
+    // 1. Automated board/peer message while paused stays parked
+    const parked = await daemon.protocolManager.sendMessage(donna, "Board ping", {
+      source: { kind: "board", channel: "#hq/core" },
+    });
+    expect(parked.queued).toBe(true);
+    expect(promptsBySession.get(donna.id)).toBeUndefined();
+
+    // 2. hq2-assistant completes a healthy turn on the upgraded agy subscription -> auto-clears local:agy and resumes mingus!
+    await daemon.protocolManager.sendMessage(assistant, "I upgraded my subscription, try again");
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(daemon.quotaManager.isExhausted("local", "agy")).toBe(false);
+    expect(mingus.status).not.toBe("quota_limited");
+    expect(donna.status).not.toBe("quota_limited");
+    expect(promptsBySession.get(mingus.id)?.length).toBeGreaterThanOrEqual(1);
+
+    // 3. Now exhaust local:agy again and verify an explicit human composer probe (`source: { kind: "human" }`)
+    //    bypasses quota pause, runs immediately, and auto-clears the exhausted bucket on success!
+    daemon.quotaManager.recordSignal({
+      host: "local",
+      harness: "agy",
+      sessionId: donna.id,
+      signal: {
+        severity: "exhausted",
+        harness: "agy",
+        resetsAt: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+        resetConfidence: "exact",
+        message: "Individual quota reached",
+      },
+    });
+    donna.status = "quota_limited";
+    mingus.status = "quota_limited";
+
+    const probeRes = await daemon.protocolManager.sendMessage(donna, "Try again, upgraded", {
+      source: { kind: "human" },
+    });
+    expect(probeRes.queued).toBe(false);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(daemon.quotaManager.isExhausted("local", "agy")).toBe(false);
+    expect(donna.status).toBe("completed");
+    expect(mingus.status).toBe("completed");
+  });
+
+  it("does not falsely clear fable exhaustion when an opus session completes a healthy turn", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-quota-bucket-no-false-clear-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: () => {
+        const child = new FakeChildProcess(true);
+        child.on("stdin-line", () => {
+          child.emitStdout({
+            type: "assistant",
+            message: { model: "claude-opus-5-5", content: [{ type: "text", text: "Opus works fine" }] },
+          });
+          child.emitStdout({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            usage: { input_tokens: 100, output_tokens: 20 },
+          });
+        });
+        return child as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const internalState = (daemon as unknown as { state: { sessions: AgentSession[] } }).state;
+    const jerry = makeSession({
+      id: "sess-jerry-opus",
+      name: "jerry",
+      harness: "claude",
+      model: "claude-opus-5-5",
+    });
+    const phil = makeSession({
+      id: "sess-phil-fable",
+      name: "phil",
+      harness: "claude",
+      model: "claude-fable-5-2",
+      status: "quota_limited",
+    });
+    internalState.sessions.push(jerry, phil);
+
+    // Exhaust ONLY local:claude:fable
+    daemon.quotaManager.recordSignal({
+      host: "local",
+      harness: "claude",
+      sessionId: phil.id,
+      signal: {
+        severity: "exhausted",
+        harness: "claude",
+        bucket: "fable",
+        window: "seven_day_overage_included",
+        resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        resetConfidence: "exact",
+        message: "Claude Fable limit reached",
+      },
+    });
+
+    await daemon.protocolManager.sendMessage(jerry, "Check status");
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Opus succeeding MUST NOT clear the separate Fable exhaustion!
+    expect(daemon.quotaManager.isExhausted("local", "claude", "claude-fable-5-2")).toBe(true);
+    expect(phil.status).toBe("quota_limited");
   });
 });

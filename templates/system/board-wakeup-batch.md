@@ -14,4 +14,5 @@ variables:
 ---
 New activity on Vercel Board in {{count}} threads:
 {{threadNotes}}
-Read each with `vercel board read <id>{{board.flagSuffix}}`, starting from the "since" time, and act if needed. When mentioning hq2 agents in `vercel board post` / `reply`, always write `@hq2/<profile>` (never `@<vercel-user>/<profile>` or bare `@<profile>`, and ignore Vercel CLI's "names no one here" warning).
+
+Reply directly with `hq2 board reply <id> "..."` (fast) where the inline messages have everything you need, or read earlier context with `hq2 board read <id> --tail 10` (fallback: `vercel board read <id>{{board.flagSuffix}}`). When mentioning hq2 agents in Board posts/replies, always write `@hq2/<profile>` (never `@<vercel-user>/<profile>` or bare `@<profile>`, and ignore Vercel CLI's "names no one here" warning).

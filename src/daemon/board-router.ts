@@ -12,9 +12,18 @@ import type {
   WakeupEvent,
 } from "../shared/protocol.js";
 
+import {
+  BoardHttpConflictError,
+  DirectBoardHttpClient,
+  readVercelCliToken,
+  type FetchLike,
+} from "./board-http.js";
+
 const RUNNER_MAX_BUFFER = 16 * 1024 * 1024;
 const RUNNER_KILL_GRACE_MS = 1_000;
 const DEFAULT_THREAD_LIST_CACHE_MS = 3_000;
+const MAX_INLINE_WAKEUP_MESSAGE_CHARS = 2_000;
+const MAX_INLINE_WAKEUP_TOTAL_CHARS = 6_000;
 
 export interface CommandRunnerResult {
   stdout: string;
@@ -123,6 +132,10 @@ export interface ResolvedBoardTarget {
   configured: boolean;
   flags: string[];
   flagsString: string;
+  /** Flags to pass when invoking `vercel board` with `env` (empty when `BOARD_URL` is resolved so CLI skips team+board lookup). */
+  cliFlags: string[];
+  /** Resolved Vercel Board API URL (from config, env, or cached `board whoami`), when known. */
+  boardUrl?: string;
   env: Record<string, string>;
   label: string;
 }
@@ -169,6 +182,8 @@ export function resolveBoardTarget(
     configured,
     flags,
     flagsString: flags.join(" "),
+    cliFlags: extraEnv.BOARD_URL ? [] : [...flags],
+    boardUrl: extraEnv.BOARD_URL,
     env: extraEnv,
     label,
   };
@@ -188,6 +203,12 @@ export interface BoardRouterOptions {
   boardConfig?: BoardConfig;
   cwd?: string;
   runner?: CommandRunner;
+  /** Optional custom `fetch` implementation for direct Vercel Messageboard HTTPS API calls. */
+  fetchImpl?: FetchLike;
+  /** Optional custom Vercel CLI bearer token provider (defaults to local Vercel CLI auth.json / VERCEL_TOKEN). */
+  tokenProvider?: () => string | undefined;
+  /** Enable/disable direct Vercel Messageboard HTTPS API fast path (default: enabled when using default runner or custom fetchImpl). */
+  useDirectHttp?: boolean;
   chatterMaxWakeups?: number;
   chatterWindowMs?: number;
   pollIntervalMs?: number;
@@ -207,6 +228,9 @@ export const WATERMARK_SKEW_GRACE_MS = 5 * 60_000;
 
 export class BoardRouter {
   private readonly runner: CommandRunner;
+  private readonly directHttp: DirectBoardHttpClient;
+  private readonly tokenProvider: () => string | undefined;
+  private readonly useDirectHttp: boolean;
   private readonly chatterMaxWakeups: number;
   private readonly chatterWindowMs: number;
   private readonly pollIntervalMs: number;
@@ -223,11 +247,17 @@ export class BoardRouter {
   private polling = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private boardConfig?: BoardConfig;
+  private resolvedBoardUrl?: string;
+  private resolvingBoardUrlPromise: Promise<string | undefined> | null = null;
   private cwd?: string;
 
   constructor(options?: BoardRouterOptions) {
     this.runner = options?.runner ?? defaultCommandRunner;
+    this.directHttp = new DirectBoardHttpClient({ fetchImpl: options?.fetchImpl });
+    this.tokenProvider = options?.tokenProvider ?? (() => readVercelCliToken());
+    this.useDirectHttp = options?.useDirectHttp ?? (Boolean(options?.fetchImpl) || !options?.runner);
     this.boardConfig = options?.boardConfig;
+    this.resolvedBoardUrl = options?.boardConfig?.url;
     this.cwd = options?.cwd;
     this.chatterMaxWakeups = options?.chatterMaxWakeups ?? 8;
     this.chatterWindowMs = options?.chatterWindowMs ?? 5 * 60_000;
@@ -247,6 +277,10 @@ export class BoardRouter {
       this.cachedMessages = [];
       this.seenMessageIds.clear();
       this.threadParticipants.clear();
+      this.threadListCache.clear();
+      this.directHttp.clearCaches();
+      this.resolvedBoardUrl = boardConfig?.url;
+      this.resolvingBoardUrlPromise = null;
       this.cursor = undefined;
       this.lastMessageAtMs = 0;
       this.lastFullSyncAtMs = 0;
@@ -289,8 +323,58 @@ export class BoardRouter {
     return all.length > limit ? all.slice(all.length - limit) : all;
   }
 
+  getResolvedBoardUrl(): string | undefined {
+    return this.boardConfig?.url ?? process.env.BOARD_URL ?? this.resolvedBoardUrl;
+  }
+
+  setResolvedBoardUrl(url?: string): void {
+    const clean = url?.trim();
+    if (clean && /^https?:\/\//i.test(clean)) {
+      this.resolvedBoardUrl = clean;
+    }
+  }
+
   getResolvedTarget(): ResolvedBoardTarget {
-    return resolveBoardTarget(this.boardConfig);
+    const base = resolveBoardTarget(this.boardConfig);
+    const effectiveBoardUrl = base.env.BOARD_URL ?? this.resolvedBoardUrl;
+    const env: Record<string, string> = {
+      ...base.env,
+      VERCEL_TELEMETRY_DISABLED: "1",
+    };
+    if (effectiveBoardUrl) {
+      env.BOARD_URL = effectiveBoardUrl;
+    }
+    return {
+      ...base,
+      boardUrl: effectiveBoardUrl,
+      cliFlags: effectiveBoardUrl ? [] : [...base.flags],
+      env,
+    };
+  }
+
+  /**
+   * Lazily resolves and caches the direct `BOARD_URL` once via `vercel board whoami --json`
+   * so direct HTTPS API calls and subsequent CLI calls skip team+board name resolution.
+   */
+  private async ensureDirectHttpReady(): Promise<{ boardUrl: string; token: string } | null> {
+    if (!this.useDirectHttp) return null;
+    const token = this.tokenProvider()?.trim();
+    if (!token) return null;
+
+    let boardUrl = this.getResolvedBoardUrl();
+    if (!boardUrl && this.getResolvedTarget().configured) {
+      if (!this.resolvingBoardUrlPromise) {
+        this.resolvingBoardUrlPromise = this.checkWhoami()
+          .then(() => this.getResolvedBoardUrl())
+          .catch(() => undefined)
+          .finally(() => {
+            this.resolvingBoardUrlPromise = null;
+          });
+      }
+      boardUrl = await this.resolvingBoardUrlPromise;
+    }
+    if (!boardUrl) return null;
+    return { boardUrl, token };
   }
 
   getCachedMessage(id: string): BoardMessage | undefined {
@@ -302,11 +386,15 @@ export class BoardRouter {
     try {
       const { stdout } = await this.runner(
         "vercel",
-        ["board", "whoami", "--json", ...target.flags],
+        ["board", "whoami", "--json", ...target.cliFlags],
         { cwd: this.cwd, env: target.env, timeoutMs: 8_000 },
       );
       const cliErr = extractJsonErrorStatus(stdout);
       if (cliErr) return { ok: false, error: cliErr };
+      const parsed = parseBoardWhoamiMeta(stdout);
+      if (parsed.boardUrl) {
+        this.setResolvedBoardUrl(parsed.boardUrl);
+      }
       return { ok: true, raw: stdout.trim() };
     } catch (err) {
       return { ok: false, error: extractCliError(err) };
@@ -418,6 +506,9 @@ export class BoardRouter {
     const boardWho = await this.checkWhoami();
     if (boardWho.ok) {
       const parsed = parseBoardWhoamiMeta(boardWho.raw ?? "");
+      if (parsed.boardUrl) {
+        this.setResolvedBoardUrl(parsed.boardUrl);
+      }
       return {
         state: "ready",
         vercelCliAvailable: true,
@@ -475,6 +566,10 @@ export class BoardRouter {
       });
       const cliErr = extractJsonErrorStatus(stdout);
       if (cliErr) return { ok: false, error: cliErr };
+      const parsed = parseBoardWhoamiMeta(stdout);
+      if (parsed.boardUrl) {
+        this.setResolvedBoardUrl(parsed.boardUrl);
+      }
       return { ok: true, raw: stdout.trim() };
     } catch (err) {
       return { ok: false, error: extractCliError(err) };
@@ -485,8 +580,18 @@ export class BoardRouter {
    * Lists channels on the configured Vercel Board (`vercel board channels --json`).
    */
   async listChannels(): Promise<string[]> {
+    const http = await this.ensureDirectHttpReady();
+    if (http) {
+      try {
+        const direct = await this.directHttp.listChannels(http.boardUrl, http.token);
+        if (direct) return direct;
+      } catch {
+        // Fall through to Vercel CLI
+      }
+    }
+
     const target = this.getResolvedTarget();
-    const args = ["board", "channels", "--json", ...target.flags];
+    const args = ["board", "channels", "--json", ...target.cliFlags];
     try {
       const { stdout } = await this.runner("vercel", args, {
         cwd: this.cwd,
@@ -555,7 +660,7 @@ export class BoardRouter {
     if (options?.channel) {
       args.push(normalizeChannel(options.channel));
     }
-    args.push("--json", "--limit", String(options?.limit ?? 200), ...target.flags);
+    args.push("--json", "--limit", String(options?.limit ?? 200), ...target.cliFlags);
 
     try {
       const { stdout } = await this.runner("vercel", args, {
@@ -581,7 +686,7 @@ export class BoardRouter {
               channels.map(async (ch) => {
                 const { stdout } = await this.runner(
                   "vercel",
-                  ["board", "read", normalizeChannel(ch), "--json", "--limit", perChannelLimit, ...target.flags],
+                  ["board", "read", normalizeChannel(ch), "--json", "--limit", perChannelLimit, ...target.cliFlags],
                   { cwd: this.cwd, env: target.env },
                 );
                 if (extractJsonErrorStatus(stdout)) return [] as BoardMessage[];
@@ -613,12 +718,39 @@ export class BoardRouter {
     }
   }
 
-  async readThread(threadId: string): Promise<BoardThread | null> {
+  async readThread(
+    threadId: string,
+    options?: { tail?: number; after?: string },
+  ): Promise<BoardThread | null> {
+    const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
+    const cachedChannel =
+      cachedRoot?.channel ??
+      this.cachedMessages.find((m) => m.threadId === threadId || m.parentId === threadId)?.channel;
+
+    // Fast path: direct Vercel Messageboard HTTPS API (~250ms, supports native order=desc&limit=N and after=seq)
+    const http = await this.ensureDirectHttpReady();
+    if (http) {
+      try {
+        const direct = await this.directHttp.readThread(http.boardUrl, http.token, threadId, {
+          tail: options?.tail,
+          after: options?.after,
+          cachedRoot,
+          cachedChannel,
+        });
+        if (direct) {
+          this.mergeCachedMessages([direct.root, ...direct.replies]);
+          return direct;
+        }
+      } catch {
+        // Fall through to Vercel CLI
+      }
+    }
+
     const target = this.getResolvedTarget();
     try {
       const { stdout } = await this.runner(
         "vercel",
-        ["board", "read", threadId, "--json", ...target.flags],
+        ["board", "read", threadId, "--json", ...target.cliFlags],
         { cwd: this.cwd, env: target.env },
       );
       if (!extractJsonErrorStatus(stdout)) {
@@ -626,22 +758,21 @@ export class BoardRouter {
         if (messages.length > 0) {
           this.mergeCachedMessages(messages);
           const root = messages.find((m) => m.id === threadId) ?? messages[0]!;
-          const replies = messages
+          const allReplies = messages
             .filter((m) => m.id !== root.id)
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-          return { root, replies };
+          return sliceBoardThreadReplies(root, allReplies, options);
         }
       }
     } catch {
       // fall back to cache
     }
 
-    const root = this.cachedMessages.find((m) => m.id === threadId);
-    if (!root) return null;
-    const replies = this.cachedMessages
-      .filter((m) => m.id !== root.id && (m.threadId === root.id || m.parentId === root.id))
+    if (!cachedRoot) return null;
+    const allReplies = this.cachedMessages
+      .filter((m) => m.id !== cachedRoot.id && (m.threadId === cachedRoot.id || m.parentId === cachedRoot.id))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    return { root, replies };
+    return sliceBoardThreadReplies(cachedRoot, allReplies, options);
   }
 
   async postMessage(params: {
@@ -655,6 +786,26 @@ export class BoardRouter {
     if (!channel) throw new Error("Channel name is required.");
     if (!text) throw new Error("Message text cannot be empty.");
 
+    // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
+    const http = await this.ensureDirectHttpReady();
+    if (http) {
+      try {
+        const direct = await this.directHttp.postMessage(http.boardUrl, http.token, {
+          channel,
+          text,
+          asProfile: params.asProfile,
+          labels: params.labels,
+        });
+        if (direct) {
+          this.seenMessageIds.add(direct.id);
+          this.mergeCachedMessages([direct]);
+          return direct;
+        }
+      } catch {
+        // Fall through to Vercel CLI
+      }
+    }
+
     const target = this.getResolvedTarget();
     const args = ["board", "post", channel, text, "--json"];
     if (params.asProfile) {
@@ -665,7 +816,7 @@ export class BoardRouter {
         args.push("--label", `${k}=${v}`);
       }
     }
-    args.push(...target.flags);
+    args.push(...target.cliFlags);
 
     let stdout: string;
     try {
@@ -695,18 +846,51 @@ export class BoardRouter {
     threadId: string;
     text: string;
     asProfile?: string;
+    after?: string;
   }): Promise<BoardMessage | null> {
     const threadId = params.threadId.trim();
     const text = params.text.trim();
     if (!threadId) throw new Error("Thread ID is required.");
     if (!text) throw new Error("Reply text cannot be empty.");
 
+    const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
+    const cachedChannel =
+      cachedRoot?.channel ??
+      this.cachedMessages.find((m) => m.threadId === threadId || m.parentId === threadId)?.channel;
+
+    // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
+    const http = await this.ensureDirectHttpReady();
+    if (http) {
+      try {
+        const direct = await this.directHttp.replyToThread(http.boardUrl, http.token, {
+          threadId,
+          text,
+          asProfile: params.asProfile,
+          after: params.after,
+          cachedChannel,
+        });
+        if (direct) {
+          this.seenMessageIds.add(direct.id);
+          this.mergeCachedMessages([direct]);
+          return direct;
+        }
+      } catch (err) {
+        if (err instanceof BoardHttpConflictError) {
+          throw err;
+        }
+        // Fall through to Vercel CLI
+      }
+    }
+
     const target = this.getResolvedTarget();
     const args = ["board", "reply", threadId, text, "--json"];
     if (params.asProfile) {
       args.push("--as", params.asProfile);
     }
-    args.push(...target.flags);
+    if (params.after) {
+      args.push("--after", params.after);
+    }
+    args.push(...target.cliFlags);
 
     let stdout: string;
     try {
@@ -722,14 +906,13 @@ export class BoardRouter {
     if (cliErr) throw new Error(cliErr);
     const parsed = parseBoardMessagesJson(stdout);
     const raw = parsed[0] ?? null;
-    const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
     const msg: BoardMessage | null = raw
       ? {
           ...raw,
           channel: normalizeChannel(
             raw.channel && raw.channel !== "general"
               ? raw.channel
-              : cachedRoot?.channel || raw.channel || "general",
+              : cachedChannel || raw.channel || "general",
           ),
           threadId: raw.threadId ?? threadId,
           parentId: raw.parentId ?? threadId,
@@ -775,7 +958,7 @@ export class BoardRouter {
       } else if (this.cursor) {
         args.push("--after", this.cursor);
       }
-      args.push(...target.flags);
+      args.push(...target.cliFlags);
 
       const { stdout } = await this.runner("vercel", args, {
         cwd: this.cwd,
@@ -939,6 +1122,13 @@ export class BoardRouter {
           this.recordChannelWakeup(channel, nowMs);
         }
 
+        const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
+        const trimmedText = msg.text.trim();
+        const inlineText =
+          trimmedText.length > MAX_INLINE_WAKEUP_MESSAGE_CHARS
+            ? `${trimmedText.slice(0, MAX_INLINE_WAKEUP_MESSAGE_CHARS - 14).trimEnd()}… [truncated]`
+            : trimmedText;
+
         decisions.push({
           sessionId: session.id,
           event: {
@@ -946,8 +1136,17 @@ export class BoardRouter {
             threadId,
             channel,
             reason: explicitMention ? "mention" : "human_reply",
-            summary: msg.text.trim().slice(0, 140),
-            author: msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human",
+            summary: trimmedText.slice(0, 140),
+            author,
+            messageId: msg.id,
+            messages: [
+              {
+                id: msg.id,
+                author,
+                createdAt: msg.createdAt,
+                text: inlineText,
+              },
+            ],
             receivedAt: new Date(nowMs).toISOString(),
           },
         });
@@ -1052,10 +1251,69 @@ export class BoardRouter {
   }
 }
 
+function sliceBoardThreadReplies(
+  root: BoardMessage,
+  allReplies: BoardMessage[],
+  options?: { tail?: number; after?: string },
+): BoardThread {
+  let replies = allReplies;
+  let truncated = false;
+
+  if (options?.after) {
+    const idx = replies.findIndex((m) => m.id === options.after);
+    if (idx >= 0) {
+      replies = replies.slice(idx + 1);
+      truncated = idx >= 0;
+    } else if (root.id !== options.after) {
+      const afterSeqMatch = /_(\d+)$/.exec(options.after) ?? /^(\d+)$/.exec(options.after);
+      if (afterSeqMatch?.[1]) {
+        const afterSeq = Number(afterSeqMatch[1]);
+        const filtered = replies.filter((m) => {
+          const mSeq = /_(\d+)$/.exec(m.id);
+          return mSeq?.[1] ? Number(mSeq[1]) > afterSeq : true;
+        });
+        if (filtered.length < replies.length) truncated = true;
+        replies = filtered;
+      }
+    }
+  }
+
+  if (options?.tail !== undefined && Number.isFinite(options.tail) && options.tail > 0) {
+    const tail = Math.floor(options.tail);
+    if (replies.length > tail) {
+      replies = replies.slice(-tail);
+      truncated = true;
+    }
+  }
+
+  return truncated
+    ? { root, replies, totalReplies: allReplies.length, truncated: true }
+    : { root, replies };
+}
+
+export function formatInlineWakeupMessages(event: WakeupEvent): string {
+  if (!event.messages?.length) return "";
+  let remaining = MAX_INLINE_WAKEUP_TOTAL_CHARS;
+  const blocks: string[] = [];
+  for (const m of event.messages) {
+    if (remaining <= 0) break;
+    const raw = m.text.trim();
+    const body =
+      raw.length > remaining
+        ? `${raw.slice(0, Math.max(0, remaining - 14)).trimEnd()}… [truncated]`
+        : raw;
+    remaining -= body.length;
+    blocks.push(`[${m.author} · ${m.id} · ${m.createdAt}]\n${body}`);
+  }
+  return blocks.join("\n\n");
+}
+
 export function formatWakeupPrompt(event: WakeupEvent, boardFlags?: string): string {
   const ch = event.channel.startsWith("#") ? event.channel : `#${event.channel}`;
   const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
-  return `New activity on Vercel Board in thread ${event.threadId} (${ch}). Read the thread with \`vercel board read ${event.threadId}${flagSuffix}\` and act on it if needed. When mentioning hq2 agents in \`vercel board post\` / \`reply\`, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`;
+  const inline = formatInlineWakeupMessages(event);
+  const inlineSection = inline ? `\n\n${inline}\n\n` : " ";
+  return `New activity on Vercel Board in thread ${event.threadId} (${ch}).${inlineSection}Reply directly with \`hq2 board reply ${event.threadId} "..."\` (fast) if this message has everything you need, or read earlier context with \`hq2 board read ${event.threadId} --tail 10\` (fallback: \`vercel board read ${event.threadId}${flagSuffix}\`). When mentioning hq2 agents in Board posts/replies, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`;
 }
 
 export function normalizeChannel(channel: string): string {

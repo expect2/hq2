@@ -20,6 +20,8 @@ import type {
   AgentDecisionParams,
   AgentDecisionResult,
   AgentNotifyParams,
+  AgentNotifyRequestParams,
+  AgentNotifyRequestResult,
   AgentNotifyResult,
   AgentSendParams,
   AgentSendResult,
@@ -100,7 +102,12 @@ import {
   formatThreadNotes,
   type QueuedPrompt,
 } from "./board-merge.js";
-import { BoardRouter, formatWakeupPrompt, normalizeChannel } from "./board-router.js";
+import {
+  BoardRouter,
+  formatInlineWakeupMessages,
+  formatWakeupPrompt,
+  normalizeChannel,
+} from "./board-router.js";
 import { loadHq2Config, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
@@ -124,10 +131,14 @@ import {
 import { ProtocolSessionManager, type SpawnProcessFn } from "./protocol-runner.js";
 import {
   detectQuotaSignalFromText,
+  doesQuotaStateApplyToSession,
   formatQuotaCountdown,
+  formatQuotaHarnessLabel,
   formatQuotaResetClock,
   harnessQuotaKey,
+  inferQuotaBucketFromWindow,
   MAX_POST_RESET_RETRIES,
+  normalizeQuotaBucket,
   QuotaManager,
 } from "./quota.js";
 import { ensureHq2AgentSkills } from "./skill-install.js";
@@ -278,6 +289,7 @@ export class Hq2Daemon {
       },
     });
     this.quotaManager.loadState(this.state.harnessQuotas, this.state.deferredQuotaContext);
+    this.state.harnessQuotas = this.quotaManager.exportState().harnessQuotas;
     this.notificationService = new NotificationService({
       config: this.config.notifications,
       fetchImpl: options?.notifyFetch,
@@ -400,9 +412,19 @@ export class Hq2Daemon {
         onModelDiscovered: (sessionId, model) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
           if (!s || !model || s.model === model) return;
+          const prevModel = s.model;
           s.model = model;
+          // If the session was originally pinned to an older model in settings and switched mid-session,
+          // keep settings.model in sync so a driver restart/reload doesn't revert the user's switch.
+          if (prevModel && s.settings.model && s.settings.model === prevModel) {
+            s.settings.model = model;
+          }
+          const quotaChanged = this.reconcileSessionQuotaAfterModelChange(s);
           this.saveState();
           this.broadcast({ type: "session.updated", session: s });
+          if (quotaChanged) {
+            this.broadcastSnapshot();
+          }
         },
         onSessionPersisted: (sessionId) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
@@ -416,6 +438,10 @@ export class Hq2Daemon {
           const now = new Date().toISOString();
           s.status = status;
           s.statusDetail = detail;
+          if (status !== "working" && status !== "waiting_for_input") {
+            s.activeBoardThreadId = undefined;
+            s.activeBoardChannel = undefined;
+          }
           s.lastActivityAt = now;
           if (status === "working" || status === "waiting_for_input" || status === "completed") {
             s.lastMessageAt = now;
@@ -441,7 +467,7 @@ export class Hq2Daemon {
           this.persistProtocolQueue(sessionId);
           this.broadcast({ type: "session.updated", session: s });
         },
-        onTurnCompleted: (sessionId) => {
+        onTurnCompleted: (sessionId, info) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
           if (!s) return;
           s.lastMessageAt = new Date().toISOString();
@@ -450,6 +476,9 @@ export class Hq2Daemon {
             this.broadcast({ type: "session.updated", session: s });
           }
           this.handlePostResetProbeTurnCompleted(s);
+          if (info?.succeeded && info?.hadApiActivity) {
+            void this.handleHealthyTurnQuotaRecovery(s);
+          }
           // Protocol-mode sessions get their held wakeups from the runner's drain step
           // (`takePendingThreadNotes`), merged with any queued agent messages.
           if (
@@ -552,6 +581,14 @@ export class Hq2Daemon {
 
     // Backfill detected models & transcript last-message timestamps before boot reconcile
     this.backfillAllSessionMetadata();
+
+    // Clear stale board typing markers for any persisted sessions not actively working
+    for (const s of this.state.sessions) {
+      if (s.status !== "working" && s.status !== "waiting_for_input") {
+        s.activeBoardThreadId = undefined;
+        s.activeBoardChannel = undefined;
+      }
+    }
 
     // Reconcile persisted sessions (boot/crash recovery via --resume!)
     await this.reconcileTmuxAndRecover({ isBoot: true });
@@ -2128,6 +2165,8 @@ export class Hq2Daemon {
     session.desiredState = "stopped";
     session.status = "stopped";
     session.statusDetail = undefined;
+    session.activeBoardThreadId = undefined;
+    session.activeBoardChannel = undefined;
     session.queuedMessagesCount = 0;
     session.lastActivityAt = new Date().toISOString();
     this.clearFlushTimer(session.id);
@@ -2157,6 +2196,8 @@ export class Hq2Daemon {
     session.restartCountWindow = [];
     session.status = nudgePrompt ? "working" : "completed";
     session.statusDetail = undefined;
+    session.activeBoardThreadId = undefined;
+    session.activeBoardChannel = undefined;
     session.lastActivityAt = new Date().toISOString();
 
     const aliveInTmux = await this.tmux.hasSession(session.tmuxSession);
@@ -2967,6 +3008,10 @@ export class Hq2Daemon {
     }
 
     const res = applyHookEventToSession(session, payload);
+    if (session.status !== "working" && session.status !== "waiting_for_input") {
+      session.activeBoardThreadId = undefined;
+      session.activeBoardChannel = undefined;
+    }
     if (
       session.kind === "assistant" &&
       session.status === "completed" &&
@@ -3037,6 +3082,8 @@ export class Hq2Daemon {
           "event.threadId": event.threadId,
           "event.channel": ch,
           "event.reason": event.reason,
+          "event.messageId": event.messageId ?? "",
+          "event.messages": formatInlineWakeupMessages(event),
           "board.flags": boardFlags,
           "board.flagSuffix": flagSuffix,
           "agent.name": session.name,
@@ -3051,8 +3098,12 @@ export class Hq2Daemon {
       return { delivered: false, queued: false };
     }
 
+    const cleanChannel = event.channel.trim().replace(/^#/, "") || undefined;
+
     if (inProtocol) {
       session.statusDetail = `Wakeup: ${event.threadId}`;
+      session.activeBoardThreadId = event.threadId;
+      session.activeBoardChannel = cleanChannel;
       await this.protocolManager.sendMessage(session, promptText, {
         source: { kind: "board", channel: ch, label: event.reason },
       });
@@ -3063,6 +3114,8 @@ export class Hq2Daemon {
       await this.tmux.killSession(session.tmuxSession);
       session.runtimeMode = "protocol";
       session.statusDetail = `Wakeup: ${event.threadId}`;
+      session.activeBoardThreadId = event.threadId;
+      session.activeBoardChannel = cleanChannel;
       this.saveState();
       this.broadcast({ type: "session.updated", session });
       await this.protocolManager.sendMessage(session, promptText, {
@@ -3074,6 +3127,8 @@ export class Hq2Daemon {
     await this.tmux.sendText(session.tmuxSession, promptText, true);
     session.status = "working";
     session.statusDetail = `Wakeup: ${event.threadId}`;
+    session.activeBoardThreadId = event.threadId;
+    session.activeBoardChannel = cleanChannel;
     session.lastActivityAt = new Date().toISOString();
     this.saveState();
     this.broadcast({ type: "session.updated", session });
@@ -3082,11 +3137,65 @@ export class Hq2Daemon {
 
   // --- Quota Management (Detection, Channel Handoff & Post-Reset Auto-Resume) ---
 
+  private getEffectiveSessionQuota(session: AgentSession): HarnessQuotaState | undefined {
+    return this.quotaManager.getEffectiveStateForSession(
+      session.host,
+      session.harness,
+      session.model ?? session.settings.model,
+    );
+  }
+
   private isSessionQuotaPaused(sessionId: string): boolean {
     if (!this.quotaManager.isEnabled()) return false;
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session || session.kind === "assistant") return false;
-    return this.quotaManager.isExhausted(session.host, session.harness);
+    return this.quotaManager.isExhausted(
+      session.host,
+      session.harness,
+      session.model ?? session.settings.model,
+    );
+  }
+
+  /**
+   * Re-evaluates a session's `quota_limited` state immediately after its active model changes
+   * (e.g. switching a Claude session from an exhausted `fable` bucket to a healthy `opus` bucket).
+   */
+  private reconcileSessionQuotaAfterModelChange(session: AgentSession): boolean {
+    if (session.kind === "assistant" || session.desiredState !== "running") return false;
+    const qState = this.getEffectiveSessionQuota(session);
+    const paused = Boolean(this.quotaManager.isEnabled() && qState?.state === "exhausted");
+
+    if (!paused && (session.status === "quota_limited" || session.quotaLimitedUntil)) {
+      if (session.status === "quota_limited") {
+        session.status = "completed";
+        session.statusDetail = undefined;
+      }
+      session.quotaLimitedUntil = undefined;
+      session.lastActivityAt = new Date().toISOString();
+      this.quotaManager.clearDeferred(session.id);
+      if (
+        session.runtimeMode === "protocol" &&
+        !this.protocolManager.isBusy(session.id) &&
+        !this.protocolManager.isDraining(session.id) &&
+        this.protocolManager.getQueuedCount(session.id) > 0
+      ) {
+        void this.protocolManager.drainQueue(session.id).catch(() => {});
+      }
+      if (session.queuedWakeups.length > 0 && !this.flushTimers.has(session.id)) {
+        this.scheduleWakeupFlush(session.id);
+      }
+      return true;
+    }
+
+    if (paused && qState && session.status === "completed") {
+      session.status = "quota_limited";
+      session.quotaLimitedUntil = qState.resetsAt;
+      session.statusDetail = buildQuotaStatusDetail(qState.resetsAt);
+      session.lastActivityAt = new Date().toISOString();
+      return true;
+    }
+
+    return false;
   }
 
   private persistQuotaState(): void {
@@ -3111,41 +3220,70 @@ export class Hq2Daemon {
   async clearHarnessQuota(
     harness: HarnessId,
     host?: string,
-    options?: { resume?: boolean },
+    options?: {
+      resume?: boolean;
+      bucket?: string;
+      /** When true, clears ONLY the exact bucket (undefined = general bucket only, preserving sibling model buckets). */
+      exactBucket?: boolean;
+      /** Optional session ID to unpause without immediately sending a resume prompt (e.g. a session that just finished a manual probe). */
+      skipResumeSessionId?: string;
+    },
   ): Promise<{
     cleared: boolean;
     host: string;
     harness: HarnessId;
+    bucket?: string;
     resumedSessionIds: string[];
   }> {
     const effectiveHost = host?.trim() || this.hostAlias;
+    const bucket = normalizeQuotaBucket(options?.bucket);
     if (effectiveHost !== "local" && effectiveHost !== this.hostAlias) {
       const proxy = this.requireRemoteProxy(effectiveHost);
       const remoteRes = await proxy.call<{
         cleared: boolean;
         host: string;
         harness: HarnessId;
+        bucket?: string;
         resumedSessionIds: string[];
-      }>("quota.clear", { harness, host: effectiveHost, resume: options?.resume !== false });
+      }>("quota.clear", {
+        harness,
+        host: effectiveHost,
+        ...(bucket ? { bucket } : {}),
+        resume: options?.resume !== false,
+      });
       await this.refreshRemoteSnapshot(effectiveHost);
       return remoteRes;
     }
 
-    const key = harnessQuotaKey(effectiveHost, harness);
-    this.postResetProbing.delete(key);
-    const cleared = this.quotaManager.clearHarness(effectiveHost, harness);
+    if (options?.exactBucket || bucket !== undefined) {
+      this.postResetProbing.delete(harnessQuotaKey(effectiveHost, harness, bucket));
+    } else {
+      const baseKey = harnessQuotaKey(effectiveHost, harness);
+      for (const k of [...this.postResetProbing.keys()]) {
+        if (k === baseKey || k.startsWith(`${baseKey}:`)) {
+          this.postResetProbing.delete(k);
+        }
+      }
+    }
+    const cleared = options?.exactBucket
+      ? this.quotaManager.clearBucket(effectiveHost, harness, bucket)
+      : this.quotaManager.clearHarness(effectiveHost, harness, bucket);
 
     const matching = this.state.sessions.filter(
       (s) =>
         s.kind !== "assistant" &&
         s.desiredState === "running" &&
         s.harness === harness &&
-        (s.host === effectiveHost || (effectiveHost === this.hostAlias && s.host === "local")),
+        (s.host === effectiveHost || (effectiveHost === this.hostAlias && s.host === "local")) &&
+        (!bucket ||
+          doesQuotaStateApplyToSession({ host: s.host, harness, bucket }, s)),
     );
 
     let anySessionChanged = false;
     const toResume: AgentSession[] = [];
     for (const s of matching) {
+      // If another bucket for this session (e.g. general Claude quota) is still exhausted, keep it paused
+      if (this.isSessionQuotaPaused(s.id)) continue;
       if (s.status === "quota_limited" || s.quotaLimitedUntil) {
         if (s.status === "quota_limited") {
           s.status = "completed";
@@ -3154,6 +3292,10 @@ export class Hq2Daemon {
         s.quotaLimitedUntil = undefined;
         s.lastActivityAt = new Date().toISOString();
         anySessionChanged = true;
+      }
+      if (s.id === options?.skipResumeSessionId) {
+        this.quotaManager.clearDeferred(s.id);
+        continue;
       }
       const hasWork =
         Boolean(this.quotaManager.getDeferred(s.id)) ||
@@ -3168,7 +3310,8 @@ export class Hq2Daemon {
       this.saveState();
     }
     this.broadcastSnapshot();
-    this.log("info", `Cleared quota state for ${effectiveHost}:${harness} (resuming ${toResume.length} session(s))`);
+    const label = `${effectiveHost}:${formatQuotaHarnessLabel(harness, bucket)}`;
+    this.log("info", `Cleared quota state for ${label} (resuming ${toResume.length} session(s))`);
 
     const resumedSessionIds: string[] = [];
     if (options?.resume !== false && toResume.length > 0) {
@@ -3183,7 +3326,51 @@ export class Hq2Daemon {
       }
     }
 
-    return { cleared, host: effectiveHost, harness, resumedSessionIds };
+    return {
+      cleared,
+      host: effectiveHost,
+      harness,
+      ...(bucket ? { bucket } : {}),
+      resumedSessionIds,
+    };
+  }
+
+  /**
+   * Automatically clears any exhausted quota bucket proven healthy by a successful API turn
+   * on the same `(host, harness[, bucket])` — including `hq2-assistant` or a manual human probe
+   * after upgrading a subscription or adding usage credits.
+   */
+  private async handleHealthyTurnQuotaRecovery(session: AgentSession): Promise<void> {
+    if (!this.quotaManager.isEnabled()) return;
+    const exhaustedApplicable = this.quotaManager
+      .getBucketStates(session.host, session.harness)
+      .filter((st) => st.state === "exhausted" && doesQuotaStateApplyToSession(st, session));
+    if (exhaustedApplicable.length === 0) return;
+
+    for (const st of exhaustedApplicable) {
+      const res = await this.clearHarnessQuota(st.harness, st.host, {
+        bucket: st.bucket,
+        exactBucket: true,
+        skipResumeSessionId: session.id,
+        resume: true,
+      });
+      if (res.cleared) {
+        const harnessLabel = formatQuotaHarnessLabel(st.harness, st.bucket);
+        const resumedSuffix =
+          res.resumedSessionIds.length > 0
+            ? ` — resuming ${res.resumedSessionIds.length} paused session(s)`
+            : "";
+        this.log(
+          "info",
+          `Auto-cleared exhausted quota for ${harnessQuotaKey(st.host, st.harness, st.bucket)} after healthy turn from ${session.name}${resumedSuffix}`,
+        );
+        this.broadcast({
+          type: "notice",
+          level: "info",
+          text: `Quota recovered for ${harnessLabel} (detected via ${session.name})${resumedSuffix}.`,
+        });
+      }
+    }
   }
 
   async handleSessionQuotaSignal(
@@ -3195,7 +3382,10 @@ export class Hq2Daemon {
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session || session.kind === "assistant") return;
 
-    const key = harnessQuotaKey(session.host, session.harness);
+    const bucket = normalizeQuotaBucket(
+      signal.bucket ?? inferQuotaBucketFromWindow(session.harness, signal.window, signal.message),
+    );
+    const key = harnessQuotaKey(session.host, session.harness, bucket);
     const probeInfo = this.postResetProbing.get(key);
     const isPostResetProbe = probeInfo?.sessionId === session.id;
 
@@ -3204,10 +3394,18 @@ export class Hq2Daemon {
       harness: session.harness,
       sessionId: session.id,
       teamId: session.teamId,
-      signal,
+      signal: bucket ? { ...signal, bucket } : signal,
       isPostResetProbe,
       priorState: isPostResetProbe ? probeInfo?.prevState : undefined,
     });
+
+    if (signal.severity === "ok") {
+      if (rec.clearedWarning) {
+        this.log("info", `Quota warning cleared for ${key} (${signal.utilizationPct ?? "?"}%)`);
+        this.broadcastSnapshot();
+      }
+      return;
+    }
 
     const originThreadId =
       extractBoardThreadIdFromText(ctx.activeTurnPrompt) ??
@@ -3217,17 +3415,17 @@ export class Hq2Daemon {
     if (rec.state.state === "warning") {
       this.log(
         "warn",
-        `Quota warning for ${session.host}:${session.harness} (${rec.state.utilizationPct ?? "?"}%): ${signal.message}`,
+        `Quota warning for ${key} (${rec.state.utilizationPct ?? "?"}%): ${signal.message}`,
       );
       this.broadcastSnapshot();
       if (rec.shouldNotify && this.quotaManager.shouldNotifyTeamChannel() && session.teamId) {
-        this.quotaManager.markNotified(session.host, session.harness, rec.dedupeKey);
+        this.quotaManager.markNotified(session.host, session.harness, rec.dedupeKey, rec.state.bucket);
         await this.postProactiveQuotaWarning(session, rec.state, originThreadId);
       }
       return;
     }
 
-    // 2. Exhausted — mark shared (host, harness) paused across sibling sessions
+    // 2. Exhausted — mark matching (host, harness[, bucket]) sessions paused
     if (isPostResetProbe) {
       this.postResetProbing.delete(key);
     }
@@ -3238,8 +3436,7 @@ export class Hq2Daemon {
       if (
         s.kind === "assistant" ||
         s.desiredState !== "running" ||
-        s.host !== session.host ||
-        s.harness !== session.harness
+        (s.id !== session.id && !doesQuotaStateApplyToSession(rec.state, s))
       ) {
         continue;
       }
@@ -3254,6 +3451,7 @@ export class Hq2Daemon {
     // Preserve interrupted turn context for post-reset auto-resume
     this.quotaManager.saveDeferred(session.id, {
       harness: session.harness,
+      bucket: rec.state.bucket,
       resetsAt: rec.state.resetsAt,
       interruptedPrompt: ctx.activeTurnPrompt,
       originThreadId,
@@ -3263,17 +3461,21 @@ export class Hq2Daemon {
     this.broadcastSnapshot();
 
     const countdown = formatQuotaCountdown(rec.state.resetsAt);
+    const harnessLabel = formatQuotaHarnessLabel(session.harness, rec.state.bucket);
     this.log(
       "warn",
-      `Quota exhausted for ${session.host}:${session.harness} (via ${session.name}; resets in ${countdown}${isPostResetProbe ? `, probe retry #${rec.state.retryCount ?? 1}` : ""}): ${signal.message}`,
+      `Quota exhausted for ${key} (via ${session.name}; resets in ${countdown}${isPostResetProbe ? `, probe retry #${rec.state.retryCount ?? 1}` : ""}): ${signal.message}`,
     );
 
     if (isPostResetProbe) {
       if ((rec.state.retryCount ?? 0) > MAX_POST_RESET_RETRIES) {
+        const clearTarget = rec.state.bucket
+          ? `${session.harness}:${rec.state.bucket}`
+          : session.harness;
         this.broadcast({
           type: "notice",
           level: "warn",
-          text: `Quota for ${session.harness} still exhausted after ${MAX_POST_RESET_RETRIES} retries; run \`hq2 quota clear ${session.harness}\` when ready.`,
+          text: `Quota for ${harnessLabel} still exhausted after ${MAX_POST_RESET_RETRIES} retries; run \`hq2 quota clear ${clearTarget}\` when ready.`,
         });
       }
       return;
@@ -3302,7 +3504,8 @@ export class Hq2Daemon {
     const resetInfo = quotaState.resetsAt
       ? ` (resets in ${formatQuotaCountdown(quotaState.resetsAt)})`
       : "";
-    const text = `[quota warning] @hq2/${session.boardProfile ?? session.name} (${session.harness}) is at ${pct}${resetInfo}. No handoff needed yet — heads-up for the team in case it hits the limit mid-task.`;
+    const harnessLabel = formatQuotaHarnessLabel(session.harness, quotaState.bucket);
+    const text = `[quota warning] @hq2/${session.boardProfile ?? session.name} (${harnessLabel}) is at ${pct}${resetInfo}. No handoff needed yet — heads-up for the team in case it hits the limit mid-task.`;
 
     try {
       const targetThread = this.resolveTeamThreadForNotice(team, originThreadId);
@@ -3336,20 +3539,22 @@ export class Hq2Daemon {
   ): Promise<void> {
     if (!this.quotaManager.isEnabled() || !this.quotaManager.shouldNotifyTeamChannel()) return;
     if (!session.teamId) return;
-    const qState = this.quotaManager.getState(session.host, session.harness);
+    const qState = this.getEffectiveSessionQuota(session);
     if (!qState || qState.state !== "exhausted") return;
 
     const windowBucket = qState.resetsAt
       ? String(Math.round(Date.parse(qState.resetsAt) / (5 * 60_000)))
       : "unknown";
     const taskKey = opts.originThreadId ?? "direct";
-    const dedupeKey = `incoming:${session.teamId}:${session.id}:${taskKey}:${windowBucket}`;
-    if (this.quotaManager.hasNotified(session.host, session.harness, dedupeKey)) {
+    const bucketPart = qState.bucket ? `:${qState.bucket}` : "";
+    const dedupeKey = `incoming${bucketPart}:${session.teamId}:${session.id}:${taskKey}:${windowBucket}`;
+    if (this.quotaManager.hasNotified(session.host, session.harness, dedupeKey, qState.bucket)) {
       return;
     }
 
     this.quotaManager.saveDeferred(session.id, {
       harness: session.harness,
+      bucket: qState.bucket,
       resetsAt: qState.resetsAt,
       originThreadId: opts.originThreadId,
       deferredNotes: opts.taskSummary ? [opts.taskSummary.slice(0, 180)] : undefined,
@@ -3371,7 +3576,7 @@ export class Hq2Daemon {
         s.status !== "stopped" &&
         s.status !== "crashed" &&
         s.status !== "quota_limited" &&
-        !this.quotaManager.isExhausted(s.host, s.harness),
+        !this.quotaManager.isExhausted(s.host, s.harness, s.model ?? s.settings.model),
     );
   }
 
@@ -3390,11 +3595,12 @@ export class Hq2Daemon {
     dedupeKey: string,
     opts: { originThreadId?: string; taskSummary?: string },
   ): Promise<void> {
-    this.quotaManager.markNotified(session.host, session.harness, dedupeKey);
+    this.quotaManager.markNotified(session.host, session.harness, dedupeKey, quotaState.bucket);
 
     const countdown = formatQuotaCountdown(quotaState.resetsAt);
     const clock = formatQuotaResetClock(quotaState.resetsAt);
     const resetHuman = clock ? `in ${countdown} (${clock})` : `in ${countdown}`;
+    const harnessLabel = formatQuotaHarnessLabel(session.harness, quotaState.bucket);
 
     const team = session.teamId
       ? this.state.teams.find((t) => t.id === session.teamId)
@@ -3406,10 +3612,10 @@ export class Hq2Daemon {
       this.broadcast({
         type: "notice",
         level: "warn",
-        text: `Quota reached for ${this.formatSessionPeerLabel(session)} (${session.harness}); resets ${resetHuman}. Auto-resume armed.`,
+        text: `Quota reached for ${this.formatSessionPeerLabel(session)} (${harnessLabel}); resets ${resetHuman}. Auto-resume armed.`,
       });
       if (team && this.boardRouter.getResolvedTarget().configured) {
-        const text = `[quota] @hq2/${session.boardProfile ?? session.name} (${session.harness}) hit quota (resets ${resetHuman}). No other healthy teammates are available; hq2 will auto-resume after reset.`;
+        const text = `[quota] @hq2/${session.boardProfile ?? session.name} (${harnessLabel}) hit quota (resets ${resetHuman}). No other healthy teammates are available; hq2 will auto-resume after reset.`;
         try {
           const targetThread = this.resolveTeamThreadForNotice(team, opts.originThreadId);
           const posted = targetThread
@@ -3419,6 +3625,7 @@ export class Hq2Daemon {
           if (threadId) {
             this.quotaManager.saveDeferred(session.id, {
               harness: session.harness,
+              bucket: quotaState.bucket,
               handoffChannel: team.boardChannel,
               handoffThreadId: threadId,
             });
@@ -3461,7 +3668,7 @@ export class Hq2Daemon {
       {
         "agent.name": session.name,
         "agent.profile": session.boardProfile ?? session.name,
-        "agent.harness": session.harness,
+        "agent.harness": harnessLabel,
         "agent.role": session.role ?? "",
         "team.name": team.name,
         "team.channel": channelHash,
@@ -3480,7 +3687,7 @@ export class Hq2Daemon {
         repoRoot: team.repoRoot ?? session.repoRoot,
         fallback: [
           `[quota] ${mentions}`,
-          `\`${team.name}/${session.name}\` (${session.harness}) hit its usage quota. Resets ${resetHuman}; hq2 will automatically ping it back after reset.`,
+          `\`${team.name}/${session.name}\` (${harnessLabel}) hit its usage quota. Resets ${resetHuman}; hq2 will automatically ping it back after reset.`,
           originLine,
           taskLine,
           routingHint,
@@ -3511,6 +3718,7 @@ export class Hq2Daemon {
         if (handoffThreadId) {
           this.quotaManager.saveDeferred(session.id, {
             harness: session.harness,
+            bucket: quotaState.bucket,
             handoffChannel: team.boardChannel,
             handoffThreadId,
           });
@@ -3550,7 +3758,7 @@ export class Hq2Daemon {
           threadId: handoffThreadId,
           channel: team.boardChannel,
           reason: "mention",
-          summary: `${session.name} (${session.harness}) hit quota — team routing requested`,
+          summary: `${session.name} (${harnessLabel}) hit quota — team routing requested`,
           author: "hq2",
           receivedAt: new Date().toISOString(),
         });
@@ -3570,15 +3778,18 @@ export class Hq2Daemon {
     prevState: HarnessQuotaState,
   ): Promise<void> {
     if (this.shuttingDown || !this.quotaManager.isEnabled()) return;
-    const key = harnessQuotaKey(host, harness);
-    this.quotaManager.clearHarness(host, harness);
+    const bucket = normalizeQuotaBucket(prevState.bucket);
+    const key = harnessQuotaKey(host, harness, bucket);
+    this.quotaManager.clearBucket(host, harness, bucket);
 
     const matching = this.state.sessions.filter(
       (s) =>
         s.kind !== "assistant" &&
         s.desiredState === "running" &&
         s.harness === harness &&
-        (s.host === host || (host === this.hostAlias && s.host === "local")),
+        (s.host === host || (host === this.hostAlias && s.host === "local")) &&
+        (!bucket || doesQuotaStateApplyToSession({ host: s.host, harness, bucket }, s)) &&
+        !this.isSessionQuotaPaused(s.id),
     );
 
     const nowIso = new Date().toISOString();
@@ -3612,12 +3823,13 @@ export class Hq2Daemon {
     this.saveState();
     this.broadcastSnapshot();
 
+    const harnessLabel = formatQuotaHarnessLabel(harness, bucket);
     if (withWork.length === 0) {
-      this.log("info", `Quota window elapsed for ${host}:${harness}; no deferred sessions to wake.`);
+      this.log("info", `Quota window elapsed for ${key}; no deferred sessions to wake.`);
       this.broadcast({
         type: "notice",
         level: "info",
-        text: `Quota reset for ${harness} (${host}).`,
+        text: `Quota reset for ${harnessLabel} (${host}).`,
       });
       return;
     }
@@ -3632,29 +3844,37 @@ export class Hq2Daemon {
 
     this.log(
       "info",
-      `Quota window elapsed for ${host}:${harness}; probing with ${probe!.name} (${remainingSessionIds.length} sibling(s) queued to follow).`,
+      `Quota window elapsed for ${key}; probing with ${probe!.name} (${remainingSessionIds.length} sibling(s) queued to follow).`,
     );
 
     await this.resumeSingleQuotaSession(probe!, { isProbe: true });
   }
 
   private handlePostResetProbeTurnCompleted(session: AgentSession): void {
-    const key = harnessQuotaKey(session.host, session.harness);
-    const probe = this.postResetProbing.get(key);
-    if (!probe || probe.sessionId !== session.id) return;
-    if (session.status === "quota_limited" || this.quotaManager.isExhausted(session.host, session.harness)) {
+    const matchingKeys: string[] = [];
+    for (const [k, probe] of this.postResetProbing.entries()) {
+      if (probe.sessionId === session.id) {
+        matchingKeys.push(k);
+      }
+    }
+    if (matchingKeys.length === 0) return;
+    if (session.status === "quota_limited" || this.isSessionQuotaPaused(session.id)) {
       return;
     }
 
-    this.postResetProbing.delete(key);
-    this.quotaManager.clearDeferred(session.id);
-    this.log(
-      "info",
-      `Post-reset probe succeeded for ${key} (${session.name}); resuming ${probe.remainingSessionIds.length} remaining session(s).`,
-    );
+    for (const key of matchingKeys) {
+      const probe = this.postResetProbing.get(key);
+      if (!probe) continue;
+      this.postResetProbing.delete(key);
+      this.quotaManager.clearDeferred(session.id);
+      this.log(
+        "info",
+        `Post-reset probe succeeded for ${key} (${session.name}); resuming ${probe.remainingSessionIds.length} remaining session(s).`,
+      );
 
-    for (let i = 0; i < probe.remainingSessionIds.length; i += 1) {
-      this.scheduleStaggeredQuotaResume(probe.remainingSessionIds[i]!, (i + 1) * 4_000);
+      for (let i = 0; i < probe.remainingSessionIds.length; i += 1) {
+        this.scheduleStaggeredQuotaResume(probe.remainingSessionIds[i]!, (i + 1) * 4_000);
+      }
     }
   }
 
@@ -4784,6 +5004,63 @@ export class Hq2Daemon {
     };
   }
 
+  async agentNotifyRequest(params: AgentNotifyRequestParams): Promise<AgentNotifyRequestResult> {
+    if (!this.notificationService.isConfigured()) {
+      throw new Error(
+        "User notifications are not configured yet. Ask the user to run `hq2 notify setup` first.",
+      );
+    }
+
+    const sender = params.senderSessionId
+      ? this.state.sessions.find((s) => s.id === params.senderSessionId)
+      : undefined;
+
+    if (!sender) {
+      return {
+        authorized: true,
+        alreadyAuthorized: true,
+        message: "Operator calls are already authorized to send notifications.",
+      };
+    }
+
+    const label = this.formatSessionPeerLabel(sender);
+    if (sender.kind === "assistant" || sender.notificationsAllowed === true) {
+      return {
+        authorized: true,
+        alreadyAuthorized: true,
+        message: `Notifications are already authorized for ${label}.`,
+      };
+    }
+
+    const reason =
+      params.reason?.trim() || "Send push notifications to the user when requested events occur";
+    const decision = await this.requestNotificationAuthorization(sender, {
+      title: "Pre-authorization request",
+      message: reason,
+      priority: "normal",
+      timeoutMs: params.authTimeoutMs,
+    });
+
+    if (decision === "allow") {
+      return {
+        authorized: true,
+        message: `Authorized — ${label} can now send notifications via \`hq2 notify "<message>"\` without prompting again.`,
+      };
+    }
+    if (decision === "deny") {
+      return {
+        authorized: false,
+        denied: true,
+        message: `Notification pre-authorization denied by user for ${label}.`,
+      };
+    }
+    return {
+      authorized: false,
+      timedOut: true,
+      message: `Timed out waiting for notification approval in the hq2 TUI (user can also pre-authorize with \`hq2 notify allow ${label}\`).`,
+    };
+  }
+
   private getSystemPromptTemplate(name: string, repoRoot?: string): SystemPromptTemplate | undefined {
     const key = name.trim().toLowerCase();
     return this.listSystemPrompts(repoRoot).find((t) => t.name === key);
@@ -4868,15 +5145,27 @@ export class Hq2Daemon {
     return this.boardRouter.listThreads({ channel });
   }
 
-  readBoardThread(threadId: string): Promise<BoardThread | null> {
-    return this.boardRouter.readThread(threadId);
+  readBoardThread(
+    threadId: string,
+    options?: { tail?: number; after?: string },
+  ): Promise<BoardThread | null> {
+    return this.boardRouter.readThread(threadId, options);
   }
 
-  async replyBoardThread(threadId: string, text: string) {
+  async replyBoardThread(
+    threadId: string,
+    text: string,
+    options?: { asProfile?: string; after?: string },
+  ) {
     if (!this.boardRouter.hasThreadParticipants(threadId)) {
-      await this.boardRouter.readThread(threadId).catch(() => null);
+      await this.boardRouter.readThread(threadId, { tail: 20 }).catch(() => null);
     }
-    const msg = await this.boardRouter.replyToThread({ threadId, text });
+    const msg = await this.boardRouter.replyToThread({
+      threadId,
+      text,
+      asProfile: options?.asProfile,
+      after: options?.after,
+    });
     if (msg) {
       this.dispatchImmediateBoardWakeups(msg);
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
@@ -4886,8 +5175,18 @@ export class Hq2Daemon {
     return msg;
   }
 
-  async postBoardMessage(channel: string, text: string, labels?: Record<string, string>) {
-    const msg = await this.boardRouter.postMessage({ channel, text, labels });
+  async postBoardMessage(
+    channel: string,
+    text: string,
+    labels?: Record<string, string>,
+    options?: { asProfile?: string },
+  ) {
+    const msg = await this.boardRouter.postMessage({
+      channel,
+      text,
+      labels,
+      asProfile: options?.asProfile,
+    });
     if (msg) {
       this.dispatchImmediateBoardWakeups(msg);
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId: msg.id });
@@ -5045,7 +5344,7 @@ export class Hq2Daemon {
               anyChanged = true;
             }
           } else if (this.isSessionQuotaPaused(session.id)) {
-            const qState = this.quotaManager.getState(session.host, session.harness);
+            const qState = this.getEffectiveSessionQuota(session);
             const detail = buildQuotaStatusDetail(qState?.resetsAt);
             if (
               session.status !== "quota_limited" ||
@@ -5059,10 +5358,12 @@ export class Hq2Daemon {
             }
           } else if (
             session.status === "working" ||
-            session.status === "waiting_for_input"
+            session.status === "waiting_for_input" ||
+            session.status === "quota_limited"
           ) {
             session.status = "completed";
             session.statusDetail = undefined;
+            session.quotaLimitedUntil = undefined;
             session.lastActivityAt = new Date(nowMs).toISOString();
             session.lastMessageAt = session.lastActivityAt;
             anyChanged = true;
@@ -5176,6 +5477,15 @@ export class Hq2Daemon {
                 lines: 24,
                 ansi: false,
               });
+              const diskChanged = this.refreshSessionMetadataFromDisk(session);
+              if (diskChanged) {
+                anyChanged = true;
+              }
+              const paneModel = inferModelFromPane(pane, session.harness);
+              if (paneModel && paneModel !== session.model && !diskChanged) {
+                session.model = paneModel;
+                anyChanged = true;
+              }
               const inferred = inferSessionStateFromPane(pane);
               if (inferred.status === "waiting_for_input") {
                 if (
@@ -5187,9 +5497,23 @@ export class Hq2Daemon {
                   session.lastActivityAt = new Date(nowMs).toISOString();
                   anyChanged = true;
                 }
-            } else if (session.status !== "completed") {
+              } else if (this.isSessionQuotaPaused(session.id)) {
+                const qState = this.getEffectiveSessionQuota(session);
+                const detail = buildQuotaStatusDetail(qState?.resetsAt);
+                if (
+                  session.status !== "quota_limited" ||
+                  session.statusDetail !== detail ||
+                  session.quotaLimitedUntil !== qState?.resetsAt
+                ) {
+                  session.status = "quota_limited";
+                  session.quotaLimitedUntil = qState?.resetsAt;
+                  session.statusDetail = detail;
+                  anyChanged = true;
+                }
+              } else if (session.status !== "completed") {
                 session.status = "completed";
                 session.statusDetail = undefined;
+                session.quotaLimitedUntil = undefined;
                 session.lastActivityAt = new Date(nowMs).toISOString();
                 anyChanged = true;
               }
@@ -5232,7 +5556,7 @@ export class Hq2Daemon {
       const inferred = inferSessionStateFromPane(pane);
 
       if (this.isSessionQuotaPaused(session.id) && inferred.status !== "working") {
-        const qState = this.quotaManager.getState(session.host, session.harness);
+        const qState = this.getEffectiveSessionQuota(session);
         const detail = buildQuotaStatusDetail(qState?.resetsAt);
         if (
           session.status !== "quota_limited" ||
@@ -5385,7 +5709,12 @@ export class Hq2Daemon {
     this.clearFlushTimer(sessionId);
     const timer = setTimeout(() => {
       this.flushTimers.delete(sessionId);
-      void this.flushQueuedWakeups(sessionId);
+      void this.flushQueuedWakeups(sessionId).catch((err) => {
+        this.log(
+          "warn",
+          `Queued wakeup flush failed for session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
     }, this.wakeupFlushDelayMs);
     timer.unref?.();
     this.flushTimers.set(sessionId, timer);
@@ -5417,6 +5746,8 @@ export class Hq2Daemon {
           "event.threadId": only.threadId,
           "event.channel": hashed(only.channel),
           "event.reason": only.reason,
+          "event.messageId": only.messageId ?? "",
+          "event.messages": formatInlineWakeupMessages(only),
           "board.flags": boardFlags,
           "board.flagSuffix": flagSuffix,
           "agent.name": session.name,
@@ -5443,7 +5774,7 @@ export class Hq2Daemon {
       },
       {
         repoRoot: session.repoRoot,
-        fallback: `New activity on Vercel Board in ${wakeups.length} threads:\n${threadNotes}\nRead each with \`vercel board read <id>${flagSuffix}\`, starting from the "since" time, and act if needed. When mentioning hq2 agents in \`vercel board post\` / \`reply\`, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
+        fallback: `New activity on Vercel Board in ${wakeups.length} threads:\n${threadNotes}\n\nReply directly with \`hq2 board reply <id> "..."\` (fast) where the inline messages have everything you need, or read earlier context with \`hq2 board read <id> --tail 10\` (fallback: \`vercel board read <id>${flagSuffix}\`). When mentioning hq2 agents in Board posts/replies, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
       },
     );
   }
@@ -5576,7 +5907,12 @@ export class Hq2Daemon {
     if (session.runtimeMode !== "protocol" || session.queuedWakeups.length === 0) return null;
 
     const takenAt = new Date().toISOString();
-    const taken = session.queuedWakeups.map((w) => ({ threadId: w.threadId, count: w.count ?? 1 }));
+    const taken = session.queuedWakeups.map((w) => ({
+      threadId: w.threadId,
+      channel: w.channel,
+      count: w.count ?? 1,
+    }));
+    const lastTaken = taken[taken.length - 1];
     const text = await this.renderThreadNotes(session, session.queuedWakeups);
     if (!text) return null;
 
@@ -5596,6 +5932,10 @@ export class Hq2Daemon {
           }
         }
         session.statusDetail = `Wakeup (${taken.length})`;
+        if (lastTaken) {
+          session.activeBoardThreadId = lastTaken.threadId;
+          session.activeBoardChannel = lastTaken.channel.trim().replace(/^#/, "") || undefined;
+        }
         this.saveState();
         this.broadcast({ type: "session.updated", session });
       },
@@ -5622,6 +5962,8 @@ export class Hq2Daemon {
     }
 
     const batch = session.queuedWakeups.splice(0, session.queuedWakeups.length);
+    const lastBatch = batch[batch.length - 1];
+    const lastChannel = lastBatch?.channel.trim().replace(/^#/, "") || undefined;
     const promptText = await this.renderThreadNotes(session, batch);
 
     if (!promptText) {
@@ -5631,6 +5973,8 @@ export class Hq2Daemon {
 
     if (inProtocol) {
       session.statusDetail = `Wakeup (${batch.length})`;
+      session.activeBoardThreadId = lastBatch?.threadId;
+      session.activeBoardChannel = lastChannel;
       await this.protocolManager.sendMessage(session, promptText);
       return true;
     }
@@ -5639,6 +5983,8 @@ export class Hq2Daemon {
       await this.tmux.killSession(session.tmuxSession);
       session.runtimeMode = "protocol";
       session.statusDetail = `Wakeup (${batch.length})`;
+      session.activeBoardThreadId = lastBatch?.threadId;
+      session.activeBoardChannel = lastChannel;
       this.saveState();
       this.broadcast({ type: "session.updated", session });
       await this.protocolManager.sendMessage(session, promptText);
@@ -5648,6 +5994,8 @@ export class Hq2Daemon {
     await this.tmux.sendText(session.tmuxSession, promptText, true);
     session.status = "working";
     session.statusDetail = `Wakeup (${batch.length})`;
+    session.activeBoardThreadId = lastBatch?.threadId;
+    session.activeBoardChannel = lastChannel;
     session.lastActivityAt = new Date().toISOString();
     this.saveState();
     this.broadcast({ type: "session.updated", session });
@@ -5821,7 +6169,7 @@ export class Hq2Daemon {
     const roleSnippet = session.role ? `, role \`${session.role}\`` : "";
     const modeSnippet = team?.templateName ? `, mode \`${team.templateName}\`` : "";
     parts.push(
-      `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}). Load the \`hq2\` skill (\`hq2 peers\`, \`hq2 send\`, \`hq2 broadcast\`, \`hq2 peek\`, \`hq2 decision\`) whenever you need to inspect the org chart or message other agents. On Vercel Board (\`vercel board post\` / \`reply\`), always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
+      `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}). Load the \`hq2\` skill (\`hq2 peers\`, \`hq2 send\`, \`hq2 broadcast\`, \`hq2 peek\`, \`hq2 decision\`, \`hq2 notify\`) whenever you need to inspect the org chart or message other agents. If the user asks you to notify them later about specific events, run \`hq2 notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`hq2 notify "<msg>"\` when the event occurs. On Vercel Board (\`vercel board post\` / \`reply\`), always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
     );
     if (team?.context?.trim()) {
       parts.push(`## Shared Team Context (${team.name})\n\n${team.context.trim()}`);
@@ -5979,6 +6327,28 @@ export class Hq2Daemon {
     this.server = server;
   }
 
+  private resolveRequiredBoardProfile(
+    asProfileRaw: unknown,
+    callerSessionIdRaw: unknown,
+  ): string {
+    const explicit =
+      typeof asProfileRaw === "string" ? asProfileRaw.trim().replace(/^@/, "") : "";
+    if (explicit && explicit.toLowerCase() !== "human") {
+      return explicit;
+    }
+    const callerId = typeof callerSessionIdRaw === "string" ? callerSessionIdRaw.trim() : "";
+    if (callerId) {
+      const session = this.state.sessions.find((s) => s.id === callerId);
+      const sessionProfile =
+        session?.boardProfile?.trim().replace(/^@/, "") ||
+        (session?.kind === "assistant" ? "hq2-assistant" : session?.name?.trim());
+      if (sessionProfile) return sessionProfile;
+    }
+    throw new Error(
+      "Refused to post/reply on Vercel Board without an agent profile (pass --as <profile> or ensure the agent session has a boardProfile).",
+    );
+  }
+
   async handleRpcRequest(method: string, params: unknown): Promise<unknown> {
     const p = (params ?? {}) as Record<string, unknown>;
     switch (method) {
@@ -6125,7 +6495,10 @@ export class Hq2Daemon {
         return this.clearHarnessQuota(
           String(p.harness ?? "") as HarnessId,
           typeof p.host === "string" ? p.host : undefined,
-          { resume: p.resume !== false },
+          {
+            resume: p.resume !== false,
+            bucket: typeof p.bucket === "string" ? p.bucket : undefined,
+          },
         );
       case "team.addMember":
         return this.addTeamMember(params as TeamAddMemberParams);
@@ -6152,15 +6525,52 @@ export class Hq2Daemon {
       case "board.listThreads":
         return this.listBoardThreads(typeof p.channel === "string" ? p.channel : undefined);
       case "board.readThread":
-        return this.readBoardThread(String(p.threadId));
-      case "board.reply":
-        return this.replyBoardThread(String(p.threadId), String(p.text));
-      case "board.post":
+        return this.readBoardThread(String(p.threadId), {
+          tail: typeof p.tail === "number" ? p.tail : undefined,
+          after: typeof p.after === "string" && p.after.trim() ? p.after.trim() : undefined,
+        });
+      case "board.reply": {
+        const hasCaller = typeof p.callerSessionId === "string" && p.callerSessionId.trim().length > 0;
+        const asProfile = hasCaller
+          ? this.resolveRequiredBoardProfile(p.asProfile, p.callerSessionId)
+          : typeof p.asProfile === "string" && p.asProfile.trim()
+            ? p.asProfile.trim().replace(/^@/, "")
+            : undefined;
+        return this.replyBoardThread(String(p.threadId), String(p.text), {
+          asProfile,
+          after: typeof p.after === "string" && p.after.trim() ? p.after.trim() : undefined,
+        });
+      }
+      case "board.replyAs": {
+        const asProfile = this.resolveRequiredBoardProfile(p.asProfile, p.callerSessionId);
+        return this.replyBoardThread(String(p.threadId), String(p.text), {
+          asProfile,
+          after: typeof p.after === "string" && p.after.trim() ? p.after.trim() : undefined,
+        });
+      }
+      case "board.post": {
+        const hasCaller = typeof p.callerSessionId === "string" && p.callerSessionId.trim().length > 0;
+        const asProfile = hasCaller
+          ? this.resolveRequiredBoardProfile(p.asProfile, p.callerSessionId)
+          : typeof p.asProfile === "string" && p.asProfile.trim()
+            ? p.asProfile.trim().replace(/^@/, "")
+            : undefined;
         return this.postBoardMessage(
           String(p.channel),
           String(p.text),
           p.labels as Record<string, string> | undefined,
+          { asProfile },
         );
+      }
+      case "board.postAs": {
+        const asProfile = this.resolveRequiredBoardProfile(p.asProfile, p.callerSessionId);
+        return this.postBoardMessage(
+          String(p.channel),
+          String(p.text),
+          p.labels as Record<string, string> | undefined,
+          { asProfile },
+        );
+      }
       case "board.status":
         return this.refreshBoardAuthStatus({ includeTeams: Boolean(p.includeTeams) });
       case "board.configure":
@@ -6193,6 +6603,8 @@ export class Hq2Daemon {
         return this.agentDecision(params as AgentDecisionParams);
       case "agent.notify":
         return this.agentNotify(params as AgentNotifyParams);
+      case "agent.notifyRequest":
+        return this.agentNotifyRequest(params as AgentNotifyRequestParams);
       case "notify.status":
         return this.getNotificationStatus();
       case "notify.setup":
@@ -6398,7 +6810,12 @@ export class Hq2Daemon {
       const adapter = this.registry.get(session.harness);
       const meta = adapter.detectSessionMetadata?.(session);
       if (meta?.model && meta.model !== session.model) {
+        const prevModel = session.model;
         session.model = meta.model;
+        if (prevModel && session.settings.model && session.settings.model === prevModel) {
+          session.settings.model = meta.model;
+        }
+        this.reconcileSessionQuotaAfterModelChange(session);
         changed = true;
       }
       if (meta?.lastMessageAt) {

@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createElement } from "react";
+import { parseBoardMessagesJson } from "../daemon/board-router.js";
 import { installBootPersistence } from "../daemon/boot.js";
 import { Hq2Client } from "../daemon/client.js";
-import { loadRosterPresets } from "../daemon/config.js";
+import { loadHq2Config, loadRosterPresets } from "../daemon/config.js";
 import { runDaemonCli } from "../daemon/entry.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
 import {
@@ -20,8 +21,9 @@ import {
 import { buildSshAttachArgs } from "../daemon/ssh-host.js";
 import {
   formatQuotaCountdown,
+  formatQuotaHarnessLabel,
   formatQuotaResetClock,
-  harnessQuotaKey,
+  resolveEffectiveQuotaForSession,
 } from "../daemon/quota.js";
 import { ensureHq2AgentSkills } from "../daemon/skill-install.js";
 import { TmuxController } from "../daemon/tmux.js";
@@ -34,6 +36,8 @@ import type {
   AgentDecisionParams,
   AgentDecisionResult,
   AgentNotifyParams,
+  AgentNotifyRequestParams,
+  AgentNotifyRequestResult,
   AgentNotifyResult,
   AgentSendParams,
   AgentSendResult,
@@ -645,7 +649,14 @@ async function launchTui(): Promise<void> {
         { target: sessionId, maxItems },
       ),
     sendInput: async (sessionId, input, options) => {
-      await client.call("session.sendInput", { target: sessionId, input, options });
+      await client.call("session.sendInput", {
+        target: sessionId,
+        input,
+        options: {
+          ...options,
+          source: options?.source ?? { kind: "human" },
+        },
+      });
     },
     interruptSession: (sessionId) =>
       client.call<{ interrupted: boolean }>("session.interrupt", { target: sessionId }),
@@ -705,6 +716,14 @@ async function launchTui(): Promise<void> {
         "notify.respondAuth",
         params,
       ),
+    clearQuota: (params) =>
+      client.call<{
+        cleared: boolean;
+        host: string;
+        harness: HarnessId;
+        bucket?: string;
+        resumedSessionIds: string[];
+      }>("quota.clear", params),
     addTeamMember: (params) => client.call<AgentSession>("team.addMember", params),
     stopSession: async (target) => {
       await client.call("session.stop", { target });
@@ -1162,12 +1181,171 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
     return;
   }
 
+  if (sub === "read") {
+    const flags = parseFlags(rest);
+    const target = flags.positionals[0]?.trim();
+    const isThreadId = Boolean(target && /^(?:msg_|thr_)/i.test(target));
+
+    if (isThreadId && target) {
+      const allFlag = flags.has("all");
+      const afterFlag = flags.get("after")?.trim() || undefined;
+      const tailRaw = flags.get("tail") ?? flags.get("limit");
+      let tail: number | undefined;
+      if (tailRaw !== undefined) {
+        const parsed = Number(tailRaw);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new Error("--tail must be a positive integer.");
+        }
+        tail = Math.floor(parsed);
+      } else if (!allFlag && !afterFlag) {
+        tail = 20;
+      }
+
+      const rawThread = await client.call<BoardThread | null>("board.readThread", {
+        threadId: target,
+        tail,
+        after: afterFlag,
+      });
+      // Client-side slice safeguard in case the running hq2d predates server-side --tail/--after support
+      let thread = rawThread;
+      if (thread && (tail !== undefined || afterFlag)) {
+        let replies = thread.replies;
+        let truncated = Boolean(thread.truncated);
+        const totalBefore = thread.totalReplies ?? replies.length;
+        if (afterFlag && !thread.truncated) {
+          const idx = replies.findIndex((m) => m.id === afterFlag);
+          if (idx >= 0) {
+            replies = replies.slice(idx + 1);
+            truncated = true;
+          } else {
+            const afterSeqMatch = /_(\d+)$/.exec(afterFlag) ?? /^(\d+)$/.exec(afterFlag);
+            if (afterSeqMatch?.[1]) {
+              const afterSeq = Number(afterSeqMatch[1]);
+              const filtered = replies.filter((m) => {
+                const mSeq = /_(\d+)$/.exec(m.id);
+                return mSeq?.[1] ? Number(mSeq[1]) > afterSeq : true;
+              });
+              if (filtered.length < replies.length) truncated = true;
+              replies = filtered;
+            }
+          }
+        }
+        if (tail !== undefined && replies.length > tail) {
+          replies = replies.slice(-tail);
+          truncated = true;
+        }
+        if (replies !== thread.replies) {
+          thread = { ...thread, replies, totalReplies: totalBefore, truncated };
+        }
+      }
+      if (flags.has("json")) {
+        console.log(JSON.stringify(thread, null, 2));
+        return;
+      }
+      if (!thread) {
+        throw new Error(`Thread "${target}" not found.`);
+      }
+      const authorOf = (m: BoardMessage) =>
+        m.by?.profile ? `@${m.by.profile}` : m.by?.handle ?? m.by?.name ?? "human";
+      const ch = thread.root.channel.startsWith("#")
+        ? thread.root.channel
+        : `#${thread.root.channel}`;
+      console.log(`Thread ${thread.root.id} (${ch})`);
+      console.log(`[${authorOf(thread.root)} · ${thread.root.id} · ${thread.root.createdAt}]`);
+      console.log(thread.root.text.trim());
+      if (thread.truncated && thread.totalReplies !== undefined) {
+        const omitted = Math.max(0, thread.totalReplies - thread.replies.length);
+        if (omitted > 0) {
+          console.log(
+            `\n... (${omitted} earlier ${omitted === 1 ? "reply" : "replies"} omitted; pass --tail N or --all to read more)`,
+          );
+        }
+      }
+      for (const reply of thread.replies) {
+        console.log(`\n[${authorOf(reply)} · ${reply.id} · ${reply.createdAt}]`);
+        console.log(reply.text.trim());
+      }
+      return;
+    }
+
+    const channel = target ? target.replace(/^#/, "") : undefined;
+    const threads = await client.call<BoardThreadSummary[]>("board.listThreads", { channel });
+    const limitRaw = flags.get("tail") ?? flags.get("limit");
+    const limit =
+      limitRaw !== undefined && Number.isFinite(Number(limitRaw)) && Number(limitRaw) > 0
+        ? Math.floor(Number(limitRaw))
+        : 25;
+    const shown = threads.slice(0, limit);
+    if (flags.has("json")) {
+      console.log(JSON.stringify(shown, null, 2));
+      return;
+    }
+    if (shown.length === 0) {
+      console.log(channel ? `No threads in #${channel}.` : "No Board threads found.");
+      return;
+    }
+    for (const t of shown) {
+      const ch = t.channel.startsWith("#") ? t.channel : `#${t.channel}`;
+      console.log(
+        `${t.id}  ${ch}  (${t.replyCount} ${t.replyCount === 1 ? "reply" : "replies"})  ${t.authorLabel}  ${t.updatedAt}`,
+      );
+      console.log(`  ${t.title}`);
+    }
+    return;
+  }
+
+  const fallbackVercelBoardWrite = (
+    kind: "post" | "reply",
+    params: {
+      channel?: string;
+      threadId?: string;
+      text: string;
+      asProfile: string;
+      labels?: Record<string, string>;
+      after?: string;
+      snap?: DaemonSnapshot;
+    },
+  ): BoardMessage | null => {
+    const cfgBoard = loadHq2Config({ repoRoot: process.cwd() }).board;
+    const boardUrl =
+      params.snap?.boardAuth?.boardUrl ?? cfgBoard?.url ?? process.env.BOARD_URL;
+    const scope = params.snap?.boardAuth?.scope ?? cfgBoard?.scope;
+    const name = params.snap?.boardAuth?.boardName ?? cfgBoard?.name;
+    const vcArgs =
+      kind === "post"
+        ? ["board", "post", params.channel!, params.text, "--as", params.asProfile, "--json"]
+        : ["board", "reply", params.threadId!, params.text, "--as", params.asProfile, "--json"];
+    if (params.after) vcArgs.push("--after", params.after);
+    if (params.labels) {
+      for (const [k, v] of Object.entries(params.labels)) {
+        vcArgs.push("--label", `${k}=${v}`);
+      }
+    }
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      VERCEL_TELEMETRY_DISABLED: "1",
+    };
+    if (boardUrl) {
+      env.BOARD_URL = boardUrl;
+    } else {
+      if (scope) vcArgs.push("--scope", scope);
+      if (name) vcArgs.push("--name", name);
+    }
+    const res = spawnSync("vercel", vcArgs, { encoding: "utf8", env });
+    if (res.status !== 0) {
+      throw new Error(
+        (res.stderr || res.stdout || "vercel board write failed").trim(),
+      );
+    }
+    return parseBoardMessagesJson(res.stdout ?? "")[0] ?? null;
+  };
+
   if (sub === "post") {
     const flags = parseFlags(rest);
     const channel = flags.positionals[0]?.trim().replace(/^#/, "");
     if (!channel) {
       throw new Error(
-        'Usage: hq2 board post <channel> "<message>" [--file <path>] [--edit] [--label k=v]',
+        'Usage: hq2 board post <channel> "<message>" [--as <profile>] [--file <path>] [--edit] [--label k=v]',
       );
     }
     const fileFlag = flags.get("file");
@@ -1189,7 +1367,7 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
           : readFileSync(resolve(fileFlag), "utf8").trim();
     } else {
       text = flags.positionals.slice(1).join(" ").trim();
-      if (!text && !process.stdin.isTTY) {
+      if (text === "-" || (!text && !process.stdin.isTTY)) {
         text = (await readAllStdin()).trim();
       }
     }
@@ -1206,17 +1384,46 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
         }
       }
     }
-    const msg = await client.call<BoardMessage | null>("board.post", {
-      channel,
-      text,
-      labels: Object.keys(labels).length > 0 ? labels : undefined,
-    });
+    const snap = await client.snapshot().catch(() => undefined);
+    const identity = resolveBoardWriteIdentity(snap, flags.get("as"));
+    let msg: BoardMessage | null;
+    if (identity.asProfile) {
+      try {
+        msg = await client.call<BoardMessage | null>("board.postAs", {
+          channel,
+          text,
+          labels: Object.keys(labels).length > 0 ? labels : undefined,
+          asProfile: identity.asProfile,
+          callerSessionId: identity.callerSessionId,
+        });
+      } catch (err) {
+        if (/Unknown RPC method/i.test(err instanceof Error ? err.message : String(err))) {
+          // Running hq2d predates `board.postAs` — fall back to `vercel board post --as`
+          // so attributed agent posts NEVER silently post under the human's Vercel account!
+          msg = fallbackVercelBoardWrite("post", {
+            channel,
+            text,
+            asProfile: identity.asProfile,
+            labels: Object.keys(labels).length > 0 ? labels : undefined,
+            snap,
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      msg = await client.call<BoardMessage | null>("board.post", {
+        channel,
+        text,
+        labels: Object.keys(labels).length > 0 ? labels : undefined,
+      });
+    }
     if (flags.has("json")) {
       console.log(JSON.stringify(msg, null, 2));
       return;
     }
     console.log(
-      `Posted to #${msg?.channel ?? channel}${msg?.id ? ` (${msg.id})` : ""}.`,
+      `Posted to #${msg?.channel ?? channel}${identity.asProfile ? ` as @${identity.asProfile}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
     );
     return;
   }
@@ -1225,7 +1432,9 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
     const flags = parseFlags(rest);
     const threadId = flags.positionals[0]?.trim();
     if (!threadId) {
-      throw new Error('Usage: hq2 board reply <thread-id> "<message>" [--file <path>] [--edit]');
+      throw new Error(
+        'Usage: hq2 board reply <thread-id> "<message>" [--as <profile>] [--after <msg-id>] [--file <path>] [--edit]',
+      );
     }
     const fileFlag = flags.get("file");
     let text = "";
@@ -1246,29 +1455,60 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
           : readFileSync(resolve(fileFlag), "utf8").trim();
     } else {
       text = flags.positionals.slice(1).join(" ").trim();
-      if (!text && !process.stdin.isTTY) {
+      if (text === "-" || (!text && !process.stdin.isTTY)) {
         text = (await readAllStdin()).trim();
       }
     }
     if (!text) {
       throw new Error("Reply text is required (pass inline, --file <path>, stdin, or --edit).");
     }
-    const msg = await client.call<BoardMessage | null>("board.reply", {
-      threadId,
-      text,
-    });
+    const after = flags.get("after")?.trim() || undefined;
+    const snap = await client.snapshot().catch(() => undefined);
+    const identity = resolveBoardWriteIdentity(snap, flags.get("as"));
+    let msg: BoardMessage | null;
+    if (identity.asProfile) {
+      try {
+        msg = await client.call<BoardMessage | null>("board.replyAs", {
+          threadId,
+          text,
+          asProfile: identity.asProfile,
+          callerSessionId: identity.callerSessionId,
+          after,
+        });
+      } catch (err) {
+        if (/Unknown RPC method/i.test(err instanceof Error ? err.message : String(err))) {
+          // Running hq2d predates `board.replyAs` — fall back to `vercel board reply --as`
+          // so attributed agent replies NEVER silently post under the human's Vercel account!
+          msg = fallbackVercelBoardWrite("reply", {
+            threadId,
+            text,
+            asProfile: identity.asProfile,
+            after,
+            snap,
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      msg = await client.call<BoardMessage | null>("board.reply", {
+        threadId,
+        text,
+        after,
+      });
+    }
     if (flags.has("json")) {
       console.log(JSON.stringify(msg, null, 2));
       return;
     }
     console.log(
-      `Replied to ${threadId}${msg?.channel ? ` in #${msg.channel}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
+      `Replied to ${threadId}${msg?.channel ? ` in #${msg.channel}` : ""}${identity.asProfile ? ` as @${identity.asProfile}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
     );
     return;
   }
 
   throw new Error(
-    'Usage: hq2 board status | login | setup | channels | post <channel> "<msg>" | reply <thread-id> "<msg>"',
+    'Usage: hq2 board status | login | setup | channels | read <thread-id|channel> [--tail N] [--after <id>] [--all] | post <channel> "<msg>" | reply <thread-id> "<msg>"',
   );
 }
 
@@ -1669,6 +1909,53 @@ function assertNotBlockedInAgentSession(commandLabel: string): void {
   );
 }
 
+export function resolveBoardWriteIdentity(
+  snap: DaemonSnapshot | undefined,
+  explicitAs?: string,
+  env: Record<string, string | undefined> = process.env,
+): { asProfile?: string; callerSessionId?: string; isAgentSession: boolean } {
+  const callerSessionId = snap ? resolveCallerSessionId(snap, env) : env.HQ2_SESSION_ID?.trim() || undefined;
+  const callerSession =
+    snap && callerSessionId
+      ? snap.sessions.find((s) => s.id === callerSessionId) ??
+        (snap.assistant?.session?.id === callerSessionId ? snap.assistant.session : undefined)
+      : undefined;
+
+  const envProfile = (env.HQ2_BOARD_PROFILE ?? env.BOARD_PROFILE)?.trim().replace(/^@/, "") || undefined;
+  const isAssistant = env.HQ2_SESSION_KIND?.trim().toLowerCase() === "assistant";
+  const isAgentSession = Boolean(
+    env.HQ2_SESSION_ID?.trim() || envProfile || isAssistant || callerSession,
+  );
+
+  if (explicitAs !== undefined) {
+    const clean = explicitAs.trim().replace(/^@/, "");
+    if (!clean || clean.toLowerCase() === "human") {
+      if (isAgentSession) {
+        throw new Error(
+          "Refused to post/reply on Vercel Board without an agent profile from inside an agent session.",
+        );
+      }
+      return { asProfile: undefined, isAgentSession: false };
+    }
+    return { asProfile: clean, callerSessionId, isAgentSession };
+  }
+
+  if (!isAgentSession) {
+    return { asProfile: undefined, isAgentSession: false };
+  }
+
+  const sessionProfile =
+    callerSession?.boardProfile?.trim().replace(/^@/, "") ||
+    (callerSession?.kind === "assistant" || isAssistant ? "hq2-assistant" : callerSession?.name?.trim());
+  const resolved = envProfile ?? sessionProfile;
+  if (!resolved) {
+    throw new Error(
+      "Refused to post/reply on Vercel Board from inside an agent session because no agent profile could be resolved (pass --as <profile>).",
+    );
+  }
+  return { asProfile: resolved, callerSessionId, isAgentSession: true };
+}
+
 export function resolveCallerSessionId(snap: DaemonSnapshot, env = process.env): string | undefined {
   const explicitId = env.HQ2_SESSION_ID?.trim();
   if (explicitId) {
@@ -1773,6 +2060,7 @@ export function formatOrgChart(
         handle: `${team.name}/${m.name}`,
         boardProfile: m.boardProfile ? `@${m.boardProfile}` : null,
         harness: m.harness,
+        model: m.model ?? m.settings.model ?? null,
         host: m.host,
         status: m.status,
         branch: m.branch ?? null,
@@ -1791,6 +2079,7 @@ export function formatOrgChart(
       label: s.title?.trim() || s.name,
       boardProfile: s.boardProfile ? `@${s.boardProfile}` : null,
       harness: s.harness,
+      model: s.model ?? s.settings.model ?? null,
       host: s.host,
       status: s.status,
       branch: s.branch ?? null,
@@ -1841,7 +2130,11 @@ export function formatOrgChart(
           const roleSuffix = m.role ? ` [${m.role}]` : "";
           const nameCol = `${m.name}${roleSuffix}${m.isSelf ? " (you)" : ""}`.padEnd(20);
           const profCol = (m.boardProfile ?? "-").padEnd(26);
-          const qState = snap.harnessQuotas?.[harnessQuotaKey(m.host, m.harness as HarnessId)];
+          const qState = resolveEffectiveQuotaForSession(snap.harnessQuotas, {
+            host: m.host,
+            harness: m.harness as HarnessId,
+            model: m.model ?? undefined,
+          });
           const statusCol = formatInlineQuotaStatus(m.status, qState);
           const meta = `${m.harness.padEnd(7)} · ${m.host.padEnd(6)} · ${statusCol}${m.branch ? ` · ${m.branch}` : ""}`;
           lines.push(`    ${nameCol} ${profCol} ${meta}`);
@@ -1857,7 +2150,11 @@ export function formatOrgChart(
       const rawTitle = `${s.label}${s.isSelf ? " (you)" : ""}`;
       const titleCol = (rawTitle.length > 34 ? `${rawTitle.slice(0, 33)}…` : rawTitle).padEnd(35);
       const profCol = (s.boardProfile ?? "-").padEnd(34);
-      const qState = snap.harnessQuotas?.[harnessQuotaKey(s.host, s.harness as HarnessId)];
+      const qState = resolveEffectiveQuotaForSession(snap.harnessQuotas, {
+        host: s.host,
+        harness: s.harness as HarnessId,
+        model: s.model ?? undefined,
+      });
       const statusCol = formatInlineQuotaStatus(s.status, qState);
       const meta = `${s.harness.padEnd(7)} · ${s.host.padEnd(6)} · ${statusCol.padEnd(10)} · ${s.cwd}`;
       lines.push(`  ${titleCol} ${profCol} ${meta}`);
@@ -1894,7 +2191,7 @@ function printSnapshotTable(snap: DaemonSnapshot): void {
     const label = rawLabel.length > 29 ? `${rawLabel.slice(0, 28)}…` : rawLabel;
     const rawProf = s.boardProfile ? `@${s.boardProfile}` : "-";
     const prof = rawProf.length > 29 ? `${rawProf.slice(0, 28)}…` : rawProf;
-    const qState = snap.harnessQuotas?.[harnessQuotaKey(s.host, s.harness)];
+    const qState = resolveEffectiveQuotaForSession(snap.harnessQuotas, s);
     const statusText = formatInlineQuotaStatus(s.status, qState);
     console.log(
       `${label.padEnd(30)} ${prof.padEnd(30)} ${s.harness.padEnd(8)} ${s.host.padEnd(8)} ${statusText.padEnd(18)} ${s.branch ?? "-"}`,
@@ -1903,12 +2200,13 @@ function printSnapshotTable(snap: DaemonSnapshot): void {
 }
 
 function formatInlineQuotaStatus(status: string, qState?: HarnessQuotaState): string {
+  const bucketTag = qState?.bucket ? `${qState.bucket} ` : "";
   if (status === "quota_limited") {
     const cd = formatQuotaCountdown(qState?.resetsAt);
-    return cd !== "unknown" ? `quota (${cd})` : "quota_limited";
+    return cd !== "unknown" ? `quota (${bucketTag}${cd})` : "quota_limited";
   }
   if (qState?.state === "warning" && qState.utilizationPct !== undefined) {
-    return `${status} (⚠ ${qState.utilizationPct}%)`;
+    return `${status} (⚠ ${bucketTag}${qState.utilizationPct}%)`;
   }
   return status;
 }
@@ -1933,14 +2231,17 @@ async function handleQuota(client: Hq2Client, args: string[]): Promise<void> {
       return;
     }
     console.log("");
-    console.log("HARNESS          HOST       STATE        UTIL   RESETS             RETRIES");
-    for (const q of entries.sort((a, b) => `${a.host}:${a.harness}`.localeCompare(`${b.host}:${b.harness}`))) {
+    console.log("HARNESS          BUCKET     HOST       STATE        UTIL   RESETS             RETRIES");
+    for (const q of entries.sort((a, b) =>
+      `${a.host}:${a.harness}:${a.bucket ?? ""}`.localeCompare(`${b.host}:${b.harness}:${b.bucket ?? ""}`),
+    )) {
+      const bucketLabel = q.bucket ?? "general";
       const util = q.utilizationPct !== undefined ? `${q.utilizationPct}%` : "-";
       const resetStr = q.resetsAt
         ? `${formatQuotaCountdown(q.resetsAt)} (${formatQuotaResetClock(q.resetsAt)})`
         : "-";
       console.log(
-        `${q.harness.padEnd(16)} ${q.host.padEnd(10)} ${q.state.padEnd(12)} ${util.padEnd(6)} ${resetStr.padEnd(18)} ${String(q.retryCount ?? 0)}`,
+        `${q.harness.padEnd(16)} ${bucketLabel.padEnd(10)} ${q.host.padEnd(10)} ${q.state.padEnd(12)} ${util.padEnd(6)} ${resetStr.padEnd(18)} ${String(q.retryCount ?? 0)}`,
       );
       if (q.rawMessage) {
         console.log(`  detail: ${q.rawMessage.replace(/\s+/g, " ").slice(0, 120)}`);
@@ -1954,7 +2255,9 @@ async function handleQuota(client: Hq2Client, args: string[]): Promise<void> {
         const handoff = d.handoffThreadId
           ? ` · handoff:${d.handoffThreadId}${d.handoffChannel ? ` (#${d.handoffChannel})` : ""}`
           : "";
-        console.log(`  ${d.sessionId.slice(0, 8)} (${d.harness})${handoff}`);
+        console.log(
+          `  ${d.sessionId.slice(0, 8)} (${formatQuotaHarnessLabel(d.harness, d.bucket)})${handoff}`,
+        );
       }
     }
     return;
@@ -1962,17 +2265,24 @@ async function handleQuota(client: Hq2Client, args: string[]): Promise<void> {
 
   if (sub === "clear" || sub === "reset") {
     const flags = parseFlags(rest);
-    const harness = flags.positionals[0]?.trim() as HarnessId | undefined;
-    if (!harness) {
-      throw new Error("Usage: hq2 quota clear <harness> [--host <alias>] [--no-resume]");
+    const rawTarget = flags.positionals[0]?.trim();
+    if (!rawTarget) {
+      throw new Error(
+        "Usage: hq2 quota clear <harness[:bucket]> [--bucket <name>] [--host <alias>] [--no-resume]",
+      );
     }
+    const [parsedHarness, inlineBucket] = rawTarget.split(":", 2);
+    const harness = parsedHarness?.trim() as HarnessId;
+    const bucket = flags.get("bucket")?.trim() || inlineBucket?.trim() || undefined;
     const res = await client.call<{
       cleared: boolean;
       host: string;
       harness: HarnessId;
+      bucket?: string;
       resumedSessionIds: string[];
     }>("quota.clear", {
       harness,
+      ...(bucket ? { bucket } : {}),
       host: flags.get("host"),
       resume: !flags.has("no-resume"),
     });
@@ -1980,15 +2290,18 @@ async function handleQuota(client: Hq2Client, args: string[]): Promise<void> {
       console.log(JSON.stringify(res, null, 2));
       return;
     }
+    const label = `${res.host}:${formatQuotaHarnessLabel(res.harness, res.bucket)}`;
     console.log(
       res.cleared
-        ? `Cleared quota state for ${res.host}:${res.harness}${res.resumedSessionIds.length > 0 ? ` (resuming ${res.resumedSessionIds.length} session(s))` : ""}.`
-        : `No active quota limit for ${res.host}:${res.harness}.`,
+        ? `Cleared quota state for ${label}${res.resumedSessionIds.length > 0 ? ` (resuming ${res.resumedSessionIds.length} session(s))` : ""}.`
+        : `No active quota limit for ${label}.`,
     );
     return;
   }
 
-  throw new Error("Usage: hq2 quota [status [--json] | clear <harness> [--host <alias>] [--no-resume]]");
+  throw new Error(
+    "Usage: hq2 quota [status [--json] | clear <harness[:bucket]> [--bucket <name>] [--host <alias>] [--no-resume]]",
+  );
 }
 
 async function handleNotify(client: Hq2Client, args: string[]): Promise<void> {
@@ -2000,6 +2313,7 @@ async function handleNotify(client: Hq2Client, args: string[]): Promise<void> {
         "hq2 notify — Send push notifications to the human (ntfy + optional macOS banner)",
         "",
         "Agent & operator usage:",
+        '  hq2 notify request [--reason "..."]          Pre-authorize this agent once in the TUI before sending later alerts',
         '  hq2 notify "<message>" [--title "..."] [--priority low|normal|high|urgent]',
         "",
         "Operator management commands:",
@@ -2010,6 +2324,31 @@ async function handleNotify(client: Hq2Client, args: string[]): Promise<void> {
         '  hq2 notify test ["<message>"] [--priority low|normal|high|urgent]',
       ].join("\n"),
     );
+    return;
+  }
+
+  if (sub === "request") {
+    const flags = parseFlags(rest);
+    const reason = flags.get("reason")?.trim() || flags.positionals.join(" ").trim() || undefined;
+    const snap = await client.snapshot();
+    const senderSessionId = resolveCallerSessionId(snap);
+    const res = await client.call<AgentNotifyRequestResult>(
+      "agent.notifyRequest",
+      {
+        senderSessionId,
+        reason,
+      } satisfies AgentNotifyRequestParams,
+      10 * 60_000 + 5_000,
+    );
+    if (flags.has("json")) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.authorized) process.exitCode = 2;
+      return;
+    }
+    console.log(res.message);
+    if (!res.authorized) {
+      process.exitCode = 2;
+    }
     return;
   }
 
@@ -2475,13 +2814,15 @@ Usage:
   hq2 broadcast "<message>" [--team <name>]            Broadcast message to team channel & members
   hq2 peek <target> [--lines 40]                       Read-only tail of a peer's recent output
   hq2 decision "<question>" [--context "..."]          Escalate an open decision to #decisions
+  hq2 notify request [--reason "..."]                  Pre-authorize this agent once in the TUI for future alerts
   hq2 notify "<message>" [--title] [--priority]        Send a push notification to the human (once authorized)
   hq2 notify setup | status | allow | revoke | test    Configure ntfy alerts & per-agent notification access
   hq2 install-skill [--dir <path>] [--claude]          Install built-in hq2 + plugin agent skills
   hq2 stop | start | rm <target>                       Manage session or team lifecycle
   hq2 host add <alias> <user@host> | ls | doctor | rm  Manage remote SSH hosts
   hq2 board status | login | setup [--scope --name]    Authenticate & connect Vercel Board
-  hq2 board channels | post <ch> "<msg>" | reply <id>  List channels, post new message, or reply to a thread
+  hq2 board read <id|ch> [--tail N] | post | reply     Fast daemon-backed Board read, post, and reply
+  hq2 board channels                                   List Vercel Board channels
   hq2 template ls | edit | init | reset <name>         Manage team templates & system prompts
   hq2 plugin install <spec> [--link] [--yes]           Install GitHub/local plugin (40-char SHA)
   hq2 plugin init | list | update | disable | remove   Manage plugins

@@ -109,15 +109,31 @@ hq2 decision "Should webhook retries cap at 5 attempts or 24h?" --context "Affec
 \`\`\`
 
 ### 5b. Send a Push Notification to the Human (\`hq2 notify\`)
-Only use \`hq2 notify\` when the user has explicitly asked you to notify them for specific events (e.g. a long run finishing, a critical failure, or a milestone reached). Your first call will prompt the user once in the \`hq2\` TUI to authorize notifications for your session (unless pre-authorized):
+Only use \`hq2 notify\` when the user has explicitly asked you to notify them for specific events (e.g. a long run finishing, a critical failure, or a milestone reached).
+
+- **Pre-authorize upfront while the user is present:** Whenever the user asks you to notify them about *future* events (e.g. in a cron job, long run, or watch loop), immediately run \`hq2 notify request\` in that same turn so the user can press \`[y]\` once in the \`hq2\` TUI before walking away from their desk (safe to run even if already authorized):
+
+\`\`\`bash
+hq2 notify request --reason "Alert Meir if any team gets stuck during health checks"
+\`\`\`
+
+- **Send the notification when the event occurs:**
 
 \`\`\`bash
 hq2 notify "Proof replay finished: 3/3 app bugs confirmed on #67" --title "web-e2e-tests" --priority high
 \`\`\`
-Priorities: \`low\`, \`normal\` (default), \`high\`, \`urgent\`. Use sparingly — per-agent rate limits apply.
+Priorities: \`low\`, \`normal\` (default), \`high\`, \`urgent\`. Use sparingly — per-agent rate limits apply. If you haven't pre-authorized yet, your first \`hq2 notify\` will pause and prompt the user once in the TUI.
 
 ### 6. Reading, Posting & Replying on Vercel Board Threads (\`@hq2/<profile>\` Mention Rule)
-When woken up with a Board thread ID (e.g. \`msg_abc123\`) or posting directly on Vercel Board, always pass \`--as "$HQ2_BOARD_PROFILE"\` and **always mention \`hq2\` agents as \`@hq2/<profile>\`**:
+Prefer the fast daemon-backed \`hq2 board\` commands (~250ms, auto-attributed to \`$HQ2_BOARD_PROFILE\`, and \`--tail\` avoids downloading entire multi-hundred-reply threads). Board wakeup prompts already inline the new message(s), so only run \`hq2 board read\` if you need earlier context:
+
+\`\`\`bash
+hq2 board read <thread-id> --tail 10
+hq2 board reply <thread-id> "@hq2/formal-verification-hunter Addressed in commit 9f21c04 — ready for re-check."
+hq2 board post hq/formal-verification "@hq2/expect2-lead Spec check passed; summary attached."
+\`\`\`
+
+Use raw \`vercel board\` only when you need CLI-only flags like \`--attach\` (always pass \`--as "$HQ2_BOARD_PROFILE"\`):
 
 \`\`\`bash
 vercel board read <thread-id>

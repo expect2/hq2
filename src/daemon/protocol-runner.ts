@@ -13,7 +13,7 @@ import type {
   SlashCommandInfo,
   UserMessageSource,
 } from "../shared/protocol.js";
-import { formatQuotaCountdown } from "./quota.js";
+import { formatQuotaCountdown, formatQuotaHarnessLabel } from "./quota.js";
 import type { BuiltProtocolCommand } from "./harnesses/types.js";
 import { AcpProtocolDriver } from "./protocol/acp-driver.js";
 import { ClaudeStreamDriver } from "./protocol/claude-stream-driver.js";
@@ -54,7 +54,16 @@ export interface ProtocolRunnerHooks {
   onSessionPersisted(sessionId: string): void;
   onStatusChange(sessionId: string, status: SessionRuntimeStatus, detail?: string): void;
   onQueueChanged(sessionId: string, queuedCount: number): void;
-  onTurnCompleted(sessionId: string): void;
+  onTurnCompleted(
+    sessionId: string,
+    info?: {
+      succeeded?: boolean;
+      hitQuota?: boolean;
+      hadError?: boolean;
+      interrupted?: boolean;
+      hadApiActivity?: boolean;
+    },
+  ): void;
   /**
    * Pending board thread notes to append to the next merged turn. `commit` is called once
    * the turn carrying `text` has been dispatched, so the notes are never delivered twice.
@@ -90,6 +99,7 @@ interface ProtocolRuntimeEntry {
   contextUsage: ContextUsage | null;
   availableCommands: SlashCommandInfo[];
   streamedAssistantInTurn: boolean;
+  turnHadModelActivity: boolean;
   turnCompletedInRun: boolean;
   activeAssistantId: string | null;
   activeThinkingId: string | null;
@@ -273,6 +283,7 @@ export class ProtocolSessionManager {
         contextUsage: null,
         availableCommands: [],
         streamedAssistantInTurn: false,
+        turnHadModelActivity: false,
         turnCompletedInRun: false,
         activeAssistantId: null,
         activeThinkingId: null,
@@ -478,10 +489,17 @@ export class ProtocolSessionManager {
     entry.closingForAttach = false;
     entry.closingForStop = false;
 
+    const isLocalModelSwitch = /^\/model(?:\s|$)/i.test(trimmed);
+    // Explicit human composer messages (`source.kind === "human"`) act as a live probe when quota-paused
+    // (e.g. after upgrading a subscription), while automated/board/peer/programmatic prompts stay parked.
+    const isDirectHumanMessage = options?.source?.kind === "human";
     if (
       entry.busy ||
       entry.draining ||
-      (!options?.bypassQuotaPause && this.hooks.isQuotaPaused?.(session.id))
+      (!options?.bypassQuotaPause &&
+        !isLocalModelSwitch &&
+        !isDirectHumanMessage &&
+        this.hooks.isQuotaPaused?.(session.id))
     ) {
       entry.queue.push({
         text: trimmed,
@@ -739,6 +757,7 @@ export class ProtocolSessionManager {
 
     entry.busy = true;
     entry.streamedAssistantInTurn = false;
+    entry.turnHadModelActivity = false;
     entry.turnCompletedInRun = false;
     entry.activeAssistantId = null;
     entry.activeThinkingId = null;
@@ -882,16 +901,18 @@ export class ProtocolSessionManager {
 
     return {
       onSessionId: (hid) => {
-        if (hid && hid !== entry.session.harnessSessionId) {
-          entry.session.harnessSessionId = hid;
+        if (hid) {
+          this.hooks.onSessionIdDiscovered(entry.sessionId, hid);
+          if (hid !== entry.session.harnessSessionId) {
+            entry.session.harnessSessionId = hid;
+          }
         }
-        this.hooks.onSessionIdDiscovered(entry.sessionId, hid);
       },
 
       onModel: (model) => {
         if (model) {
-          entry.session.model = model;
           this.hooks.onModelDiscovered?.(entry.sessionId, model);
+          entry.session.model = model;
         }
       },
 
@@ -906,11 +927,13 @@ export class ProtocolSessionManager {
       },
 
       onThinkingDelta: (delta) => {
+        entry.turnHadModelActivity = true;
         this.ensureBusyForSpontaneousActivity(entry, "Thinking");
         this.appendThinkingDelta(entry, delta);
       },
 
       onThinkingComplete: (text, durationMs) => {
+        entry.turnHadModelActivity = true;
         if (entry.activeThinkingId) {
           this.finishActiveThinking(entry);
           return;
@@ -925,12 +948,14 @@ export class ProtocolSessionManager {
       },
 
       onAssistantDelta: (delta) => {
+        entry.turnHadModelActivity = true;
         this.ensureBusyForSpontaneousActivity(entry, "Writing response");
         store.markRunningToolsFinished("ok");
         this.appendAssistantDelta(entry, delta);
       },
 
       onAssistantMessage: (text) => {
+        entry.turnHadModelActivity = true;
         this.ensureBusyForSpontaneousActivity(entry, "Writing response");
         this.finishActiveThinking(entry);
         this.finishActiveAssistant(entry);
@@ -945,6 +970,7 @@ export class ProtocolSessionManager {
       },
 
       onToolStart: ({ callId, name, input, target, subagent }) => {
+        entry.turnHadModelActivity = true;
         const { displayName, category } = classifyToolCategory(name);
         this.ensureBusyForSpontaneousActivity(entry, `Running ${displayName}`);
         this.finishActiveThinking(entry);
@@ -1105,6 +1131,12 @@ export class ProtocolSessionManager {
         const quotaSig = entry.turnQuotaExhaustedSignal;
         const hadError = Boolean(entry.turnFailedError);
         const errDetail = entry.turnFailedError ?? undefined;
+        const promptWasSlash = Boolean(
+          entry.activeTurnPrompt && /^\/[a-z]/i.test(entry.activeTurnPrompt.trim()),
+        );
+        const hasTokens = (meta?.inputTokens ?? 0) > 0 || (meta?.outputTokens ?? 0) > 0;
+        const hadApiActivity = hasTokens || (!promptWasSlash && entry.turnHadModelActivity);
+        const succeeded = !quotaSig && !hadError && !meta?.interrupted;
         entry.busy = false;
         entry.pendingInteraction = null;
         entry.pendingPermissionItemId = null;
@@ -1113,13 +1145,20 @@ export class ProtocolSessionManager {
         entry.activeTurnPrompt = undefined;
         entry.activeTurnSource = undefined;
         entry.turnQuotaExhaustedSignal = null;
+        entry.turnHadModelActivity = false;
         this.hooks.onSessionPersisted(entry.sessionId);
         if (quotaSig) {
           const detail = quotaSig.resetsAt
             ? `Quota resets in ${formatQuotaCountdown(quotaSig.resetsAt)}`
             : "Quota reached";
           this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
-          this.hooks.onTurnCompleted(entry.sessionId);
+          this.hooks.onTurnCompleted(entry.sessionId, {
+            succeeded: false,
+            hitQuota: true,
+            hadError,
+            interrupted: Boolean(meta?.interrupted),
+            hadApiActivity,
+          });
           return;
         }
         this.hooks.onStatusChange(
@@ -1127,7 +1166,13 @@ export class ProtocolSessionManager {
           hadError ? "crashed" : "completed",
           errDetail,
         );
-        this.hooks.onTurnCompleted(entry.sessionId);
+        this.hooks.onTurnCompleted(entry.sessionId, {
+          succeeded,
+          hitQuota: false,
+          hadError,
+          interrupted: Boolean(meta?.interrupted),
+          hadApiActivity,
+        });
         void this.drainNextQueued(entry);
       },
 
@@ -1141,7 +1186,7 @@ export class ProtocolSessionManager {
           store.push({
             id: store.nextId("n"),
             kind: "notice",
-            text: `Quota reached for ${signal.harness}${countdown} — pausing until reset.`,
+            text: `Quota reached for ${formatQuotaHarnessLabel(signal.harness, signal.bucket)}${countdown} — pausing until reset.`,
             timestamp: new Date().toISOString(),
           });
         }
@@ -1282,6 +1327,7 @@ export class ProtocolSessionManager {
     if (entry.busy) return;
     entry.busy = true;
     entry.streamedAssistantInTurn = false;
+    entry.turnHadModelActivity = false;
     entry.turnCompletedInRun = false;
     entry.turnStartedAt = new Date().toISOString();
     entry.activeAction = action;

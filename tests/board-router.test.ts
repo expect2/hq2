@@ -843,4 +843,278 @@ describe("Vercel Board resolution, wakeup triggers & anti-loop circuit breaker",
     expect(res.wakeups).toHaveLength(1);
     expect(res.wakeups[0]!.event.threadId).toBe("msg_during_downtime");
   });
+
+  it("inlines triggering message text/author/id in wakeup events and prompts", () => {
+    const team: Team = {
+      id: "t1",
+      name: "billing",
+      boardChannel: "hq/billing",
+      createdAt: "2026-12-03T10:00:00Z",
+    };
+    const jerry = makeSession({ id: "s2", name: "jerry", teamId: "t1", boardProfile: "billing-jerry" });
+    const router = new BoardRouter();
+    const wakeups = router.evaluateWakeups(
+      [
+        {
+          id: "msg_abc_12",
+          threadId: "msg_abc_1",
+          channel: "hq/billing",
+          text: "@hq2/billing-jerry please check line 42 of billing.ts",
+          createdAt: "2026-12-03T10:05:00.000Z",
+          by: { profile: "billing-miles" },
+        },
+      ],
+      [jerry],
+      [team],
+    );
+
+    expect(wakeups).toHaveLength(1);
+    const ev = wakeups[0]!.event;
+    expect(ev.messageId).toBe("msg_abc_12");
+    expect(ev.messages).toEqual([
+      {
+        id: "msg_abc_12",
+        author: "billing-miles",
+        createdAt: "2026-12-03T10:05:00.000Z",
+        text: "@hq2/billing-jerry please check line 42 of billing.ts",
+      },
+    ]);
+
+    const prompt = formatWakeupPrompt(ev, "--scope acme --name eng");
+    expect(prompt).toContain("[billing-miles · msg_abc_12 · 2026-12-03T10:05:00.000Z]");
+    expect(prompt).toContain("@hq2/billing-jerry please check line 42 of billing.ts");
+    expect(prompt).toContain('hq2 board reply msg_abc_1 "..."');
+    expect(prompt).toContain("hq2 board read msg_abc_1 --tail 10");
+    expect(prompt).toContain("vercel board read msg_abc_1 --scope acme --name eng");
+  });
+
+  it("caches resolved BOARD_URL from whoami, injects VERCEL_TELEMETRY_DISABLED, and omits --scope/--name on internal CLI calls", async () => {
+    const resolvedUrl =
+      "https://api.vercel.com/v1/messageboard/boards/brd_12345678-1234-1234-1234-1234567890ab?teamId=team_abc";
+    const calls: Array<{ args: string[]; env?: Record<string, string | undefined> }> = [];
+    const router = new BoardRouter({
+      boardConfig: { scope: "acme", name: "eng" },
+      useDirectHttp: false,
+      runner: async (_cmd, args, opts) => {
+        calls.push({ args, env: opts?.env });
+        if (args[0] === "board" && args[1] === "whoami") {
+          return { stdout: JSON.stringify({ board: resolvedUrl }), stderr: "" };
+        }
+        if (args[0] === "board" && args[1] === "channels") {
+          return { stdout: JSON.stringify({ channels: [{ path: "general" }] }), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // Before whoami: cliFlags still include --scope and --name
+    expect(router.getResolvedTarget().cliFlags).toEqual(["--scope", "acme", "--name", "eng"]);
+    expect(router.getResolvedTarget().env.VERCEL_TELEMETRY_DISABLED).toBe("1");
+
+    await router.checkWhoami();
+    const targetAfter = router.getResolvedTarget();
+    expect(targetAfter.boardUrl).toBe(resolvedUrl);
+    expect(targetAfter.env.BOARD_URL).toBe(resolvedUrl);
+    expect(targetAfter.env.VERCEL_TELEMETRY_DISABLED).toBe("1");
+    // Internal CLI calls drop --scope/--name so Vercel CLI skips team resolution
+    expect(targetAfter.cliFlags).toEqual([]);
+    // Display/compat flags stay preserved
+    expect(targetAfter.flags).toEqual(["--scope", "acme", "--name", "eng"]);
+
+    await router.listChannels();
+    expect(calls[1]!.args).toEqual(["board", "channels", "--json"]);
+    expect(calls[1]!.env?.BOARD_URL).toBe(resolvedUrl);
+  });
+
+  it("uses direct Vercel Messageboard HTTPS API for fast tail read, post, reply, conflict propagation, and falls back to CLI on error", async () => {
+    const boardUrl =
+      "https://api.vercel.com/v1/messageboard/boards/brd_656e456b-2efe-42b7-a576-743e6fa08f54?teamId=team_123";
+    const uuid = "d4a445ad-fc98-444f-b07d-41ee0a29f7b9";
+    const rootId = `msg_${uuid}_1`;
+    const fetchCalls: Array<{ url: string; method: string; headers: Record<string, string>; body?: unknown }> = [];
+    const cliCalls: string[][] = [];
+    let failHttp = false;
+
+    const router = new BoardRouter({
+      boardConfig: { url: boardUrl },
+      tokenProvider: () => "tok_test_123",
+      runner: async (_cmd, args) => {
+        cliCalls.push(args);
+        if (args[0] === "board" && args[1] === "post") {
+          return {
+            stdout: JSON.stringify({
+              message: {
+                id: "msg_cli_fallback_1",
+                channel: "hq/demo",
+                text: "fallback post",
+                createdAt: "2026-12-03T10:15:00.000Z",
+                by: { profile: "demo-miles" },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        fetchCalls.push({ url, method, headers, body });
+
+        if (failHttp) {
+          return new Response(JSON.stringify({ error: "upstream error" }), { status: 500 });
+        }
+
+        if (method === "GET" && url.includes("/channels")) {
+          return new Response(
+            JSON.stringify({ channels: [{ id: "chn_1", name: "hq/demo" }] }),
+            { status: 200 },
+          );
+        }
+        if (method === "GET" && url.includes(`/threads/thr_${uuid}/messages`) && url.includes("order=desc")) {
+          return new Response(
+            JSON.stringify({
+              messages: [
+                {
+                  id: `msg_${uuid}_60`,
+                  threadId: `thr_${uuid}`,
+                  sequence: 60,
+                  text: "latest reply",
+                  createdAt: 1796290724675,
+                  createdBy: { profile: { name: "demo-jerry" } },
+                },
+                {
+                  id: `msg_${uuid}_59`,
+                  threadId: `thr_${uuid}`,
+                  sequence: 59,
+                  text: "second latest",
+                  createdAt: 1796290700000,
+                  createdBy: { profile: { name: "demo-miles" } },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "GET" && url.includes(`/threads/thr_${uuid}/messages`) && url.includes("limit=1")) {
+          return new Response(
+            JSON.stringify({
+              messages: [
+                {
+                  id: rootId,
+                  threadId: `thr_${uuid}`,
+                  sequence: 1,
+                  text: "thread root",
+                  createdAt: 1796286893712,
+                  createdBy: { principal: { userId: "usr_human" } },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "GET" && url.includes(`/threads/thr_${uuid}?`)) {
+          return new Response(
+            JSON.stringify({
+              thread: { id: `thr_${uuid}`, channelId: "chn_1", messageCount: 60 },
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && url.includes(`/threads/thr_${uuid}/messages`)) {
+          if (body?.after === 58) {
+            return new Response(JSON.stringify({ message: "Conflict: newer messages exist" }), {
+              status: 409,
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              message: {
+                id: `msg_${uuid}_61`,
+                threadId: `thr_${uuid}`,
+                sequence: 61,
+                text: body?.text,
+                createdAt: 1796290800000,
+                createdBy: { profile: { name: headers["x-board-profile"] } },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && url.includes("/threads?")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                id: `msg_11111111-1111-1111-1111-111111111111_1`,
+                sequence: 1,
+                channel: body?.channel,
+                text: body?.text,
+                createdAt: 1796290900000,
+                createdBy: { profile: { name: headers["x-board-profile"] } },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    // 1. Tail read uses direct HTTP without spawning vercel CLI
+    const thread = await router.readThread(rootId, { tail: 2 });
+    expect(cliCalls).toHaveLength(0);
+    expect(thread).not.toBeNull();
+    expect(thread!.root.id).toBe(rootId);
+    expect(thread!.root.channel).toBe("hq/demo");
+    expect(thread!.replies.map((r) => r.id)).toEqual([`msg_${uuid}_59`, `msg_${uuid}_60`]);
+    expect(thread!.truncated).toBe(true);
+    expect(thread!.totalReplies).toBe(59);
+
+    // 2. Direct reply sends x-board-profile and replyTo when targeting a non-root message
+    const reply = await router.replyToThread({
+      threadId: `msg_${uuid}_60`,
+      text: "@hq2/demo-jerry ack",
+      asProfile: "demo-miles",
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(reply?.id).toBe(`msg_${uuid}_61`);
+    expect(reply?.by?.profile).toBe("demo-miles");
+    const replyCall = fetchCalls.find((c) => c.method === "POST" && c.url.includes("/messages"));
+    expect(replyCall?.headers["x-board-profile"]).toBe("demo-miles");
+    expect((replyCall?.body as Record<string, unknown>)?.replyTo).toBe(60);
+
+    // 3. HTTP 409 conflict with --after propagates instead of silently falling back
+    await expect(
+      router.replyToThread({
+        threadId: rootId,
+        text: "race reply",
+        asProfile: "demo-miles",
+        after: `msg_${uuid}_58`,
+      }),
+    ).rejects.toThrow(/Conflict/i);
+    expect(cliCalls).toHaveLength(0);
+
+    // 4. Direct post sends channel, text, labels, and x-board-profile
+    const posted = await router.postMessage({
+      channel: "hq/demo",
+      text: "hello direct",
+      asProfile: "demo-miles",
+      labels: { kind: "status" },
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(posted?.id).toBe("msg_11111111-1111-1111-1111-111111111111_1");
+    expect(posted?.channel).toBe("hq/demo");
+
+    // 5. Seamless fallback to CLI runner when direct HTTP fails (500)
+    failHttp = true;
+    const fallback = await router.postMessage({
+      channel: "hq/demo",
+      text: "fallback post",
+      asProfile: "demo-miles",
+    });
+    expect(cliCalls).toHaveLength(1);
+    expect(fallback?.id).toBe("msg_cli_fallback_1");
+  });
 });

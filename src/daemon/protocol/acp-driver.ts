@@ -231,9 +231,13 @@ export class AcpProtocolDriver implements ProtocolDriver {
         .catch(() => {});
     }
     if (cfg?.model && sessionResp?.models) {
-      await this.rpc
+      const switched = await this.rpc
         .request("session/set_model", { sessionId: this.acpSessionId, modelId: cfg.model }, 2_000)
-        .catch(() => {});
+        .then(() => true)
+        .catch(() => false);
+      if (switched) {
+        this.opts.callbacks.onModel(cfg.model);
+      }
     }
   }
 
@@ -536,6 +540,36 @@ export class AcpProtocolDriver implements ProtocolDriver {
         postTokens: typeof update.postTokens === "number" ? update.postTokens : undefined,
         trigger: typeof update.trigger === "string" ? update.trigger : "auto",
       });
+      return;
+    }
+
+    if (
+      kind === "current_model_update" ||
+      kind === "model_update" ||
+      kind === "config_option_update"
+    ) {
+      let nextModel: string | undefined;
+      if (typeof update.currentModelId === "string" && update.currentModelId.trim()) {
+        nextModel = update.currentModelId.trim();
+      } else if (typeof update.modelId === "string" && update.modelId.trim()) {
+        nextModel = update.modelId.trim();
+      } else if (typeof update.model === "string" && update.model.trim()) {
+        nextModel = update.model.trim();
+      } else if (Array.isArray(update.configOptions)) {
+        for (const opt of update.configOptions) {
+          if (!opt || typeof opt !== "object") continue;
+          const rec = opt as Record<string, unknown>;
+          const id = typeof rec.id === "string" ? rec.id.toLowerCase() : "";
+          const cat = typeof rec.category === "string" ? rec.category.toLowerCase() : "";
+          if ((id === "model" || cat === "model") && typeof rec.currentValue === "string" && rec.currentValue.trim()) {
+            nextModel = rec.currentValue.trim();
+            break;
+          }
+        }
+      }
+      if (nextModel) {
+        this.opts.callbacks.onModel(nextModel);
+      }
     }
   }
 

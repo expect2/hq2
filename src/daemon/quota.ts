@@ -12,8 +12,157 @@ const FALLBACK_BACKOFF_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
 const RETRY_BACKOFF_MS = [2 * 60_000, 5 * 60_000, 15 * 60_000] as const;
 export const MAX_POST_RESET_RETRIES = 3;
 
-export function harnessQuotaKey(host: string, harness: HarnessId): string {
-  return `${host}:${harness}`;
+export function normalizeQuotaBucket(bucket?: string): string | undefined {
+  const clean = bucket?.trim().toLowerCase();
+  if (!clean || clean === "general" || clean === "default" || clean === "all") return undefined;
+  return clean;
+}
+
+export function harnessQuotaKey(host: string, harness: HarnessId, bucket?: string): string {
+  const norm = normalizeQuotaBucket(bucket);
+  return norm ? `${host}:${harness}:${norm}` : `${host}:${harness}`;
+}
+
+export function formatQuotaHarnessLabel(harness: HarnessId, bucket?: string): string {
+  const norm = normalizeQuotaBucket(bucket);
+  return norm ? `${harness} (${norm})` : harness;
+}
+
+const CLAUDE_WINDOW_LABELS: Record<string, string> = {
+  five_hour: "5-hour limit",
+  seven_day: "weekly limit",
+  seven_day_opus: "Opus limit",
+  seven_day_sonnet: "Sonnet limit",
+  seven_day_overage_included: "Fable limit",
+  seven_day_fable: "Fable limit",
+  overage: "usage credit limit",
+};
+
+/**
+ * Infers a model-specific quota bucket from a harness rate-limit window identifier or error text.
+ * Returns `undefined` when the quota applies to the general/shared harness subscription.
+ *
+ * Specifically, Anthropic Claude enforces separate model-specific buckets alongside the general
+ * `five_hour` / `seven_day` limits:
+ * - `seven_day_overage_included` (and `seven_day_fable`) -> `"fable"`
+ * - `seven_day_opus` -> `"opus"`
+ * - `seven_day_sonnet` -> `"sonnet"`
+ */
+export function inferQuotaBucketFromWindow(
+  harness: HarnessId,
+  window?: string,
+  message?: string,
+): string | undefined {
+  if (harness !== "claude") return undefined;
+  const win = window?.trim().toLowerCase();
+  if (win) {
+    if (win === "seven_day_overage_included" || win === "seven_day_fable" || /\bfable\b/.test(win)) {
+      return "fable";
+    }
+    if (win === "seven_day_opus" || /\bopus\b/.test(win)) {
+      return "opus";
+    }
+    if (win === "seven_day_sonnet" || /\bsonnet\b/.test(win)) {
+      return "sonnet";
+    }
+    if (win === "seven_day_haiku" || /\bhaiku\b/.test(win)) {
+      return "haiku";
+    }
+    // Explicit general windows (`five_hour`, `seven_day`, `overage`) apply to all Claude models
+    if (win === "five_hour" || win === "seven_day" || win === "overage") {
+      return undefined;
+    }
+  }
+  const msg = message?.trim();
+  if (msg) {
+    if (/\bfable\s+(?:usage\s+|rate\s+)?limit\b/i.test(msg) || /\[seven_day_overage_included\]/i.test(msg)) {
+      return "fable";
+    }
+    if (/\bopus\s+(?:usage\s+|rate\s+)?limit\b/i.test(msg) || /\[seven_day_opus\]/i.test(msg)) {
+      return "opus";
+    }
+    if (/\bsonnet\s+(?:usage\s+|rate\s+)?limit\b/i.test(msg) || /\[seven_day_sonnet\]/i.test(msg)) {
+      return "sonnet";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Infers which model-specific quota bucket an active session model belongs to.
+ */
+export function inferModelQuotaBucket(harness: HarnessId, model?: string): string | undefined {
+  if (harness !== "claude" || !model) return undefined;
+  const lower = model.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (/\bfable\b/.test(lower)) return "fable";
+  if (/\bopus\b/.test(lower)) return "opus";
+  if (/\bsonnet\b/.test(lower)) return "sonnet";
+  if (/\bhaiku\b/.test(lower)) return "haiku";
+  return undefined;
+}
+
+export interface QuotaSessionRef {
+  host: string;
+  harness: HarnessId;
+  model?: string;
+  settings?: { model?: string };
+}
+
+/**
+ * Returns true if `quota` applies to `session`.
+ * - General buckets (`!quota.bucket`) apply to every session on that `(host, harness)`.
+ * - Model-specific buckets (e.g. `bucket: "fable"`) apply ONLY to sessions running that model family.
+ */
+export function doesQuotaStateApplyToSession(
+  quota: Pick<HarnessQuotaState, "host" | "harness" | "bucket">,
+  session: QuotaSessionRef,
+): boolean {
+  if (quota.host !== session.host || quota.harness !== session.harness) return false;
+  const qBucket = normalizeQuotaBucket(quota.bucket);
+  if (!qBucket) return true;
+  const sessionModel = session.model ?? session.settings?.model;
+  return inferModelQuotaBucket(session.harness, sessionModel) === qBucket;
+}
+
+function compareQuotaSeverity(a: HarnessQuotaState, b: HarnessQuotaState): number {
+  const rank = (s: HarnessQuotaState["state"]) => (s === "exhausted" ? 2 : s === "warning" ? 1 : 0);
+  const rd = rank(a.state) - rank(b.state);
+  if (rd !== 0) return rd;
+  if (a.state === "exhausted") {
+    const aMs = a.resetsAt ? Date.parse(a.resetsAt) : 0;
+    const bMs = b.resetsAt ? Date.parse(b.resetsAt) : 0;
+    if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs - bMs;
+  }
+  const aPct = a.utilizationPct ?? -1;
+  const bPct = b.utilizationPct ?? -1;
+  return aPct - bPct;
+}
+
+/**
+ * Resolves the highest-severity quota state applicable to `session` from a `harnessQuotas` map.
+ * Checks both the general `(host, harness)` bucket and any model-specific bucket matching the session's model.
+ */
+export function resolveEffectiveQuotaForSession(
+  quotas: Record<string, HarnessQuotaState> | undefined,
+  session: QuotaSessionRef,
+): HarnessQuotaState | undefined {
+  if (!quotas) return undefined;
+  const candidates: HarnessQuotaState[] = [];
+  const general = quotas[harnessQuotaKey(session.host, session.harness)];
+  if (general && general.state !== "ok" && doesQuotaStateApplyToSession(general, session)) {
+    candidates.push(general);
+  }
+  const modelBucket = inferModelQuotaBucket(session.harness, session.model ?? session.settings?.model);
+  if (modelBucket) {
+    const specific = quotas[harnessQuotaKey(session.host, session.harness, modelBucket)];
+    if (specific && specific.state !== "ok" && doesQuotaStateApplyToSession(specific, session)) {
+      candidates.push(specific);
+    }
+  }
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) => compareQuotaSeverity(b, a));
+  return candidates[0];
 }
 
 /**
@@ -217,8 +366,8 @@ export function normalizeEpochToIso(raw: unknown): string | undefined {
 
 const SYNTHETIC_ASSISTANT_QUOTA_PATTERNS: RegExp[] = [
   /^\s*(?:⚠\s*)?individual\s+quota\s+reached\b/i,
-  /^\s*(?:⚠\s*)?you['’]ve\s+hit\s+your\s+(?:usage\s+)?limit\b/i,
-  /^\s*(?:⚠\s*)?(?:\d+-hour|daily|weekly|monthly|session)\s+limit\s+reached\b/i,
+  /^\s*(?:⚠\s*)?you['’]ve\s+hit\s+your\s+(?:[\w-]+\s+){0,2}limit\b/i,
+  /^\s*(?:⚠\s*)?(?:\d+-hour|daily|weekly|monthly|session|fable|opus|sonnet)\s+limit\s+reached\b/i,
   /^\s*(?:⚠\s*)?(?:usage|rate)\s+limit\s+(?:reached|exceeded)\b/i,
   /^\s*(?:⚠\s*)?quota\s+(?:exceeded|exhausted|reached)\b/i,
   /^\s*(?:⚠\s*)?out\s+of\s+(?:extra\s+)?usage\b/i,
@@ -231,8 +380,8 @@ const ERROR_QUOTA_PATTERNS: RegExp[] = [
   /\busage[_\s-]?limit(?:_exceeded|\s+reached|\s+exceeded)?\b/i,
   /\busageLimitExceeded\b/,
   /\brate[_\s-]?limit(?:_error|_exceeded|\s+reached|\s+exceeded)?\b/i,
-  /\byou['’]ve\s+hit\s+your\s+(?:usage\s+)?limit\b/i,
-  /\b(?:5-hour|daily|weekly)\s+limit\s+reached\b/i,
+  /\byou['’]ve\s+hit\s+your\s+(?:[\w-]+\s+){0,2}limit\b/i,
+  /\b(?:5-hour|daily|weekly|fable|opus|sonnet)\s+limit\s+reached\b/i,
   /\btoo\s+many\s+requests\b/i,
   /\b(?:http\s*|status(?:\s+code)?\s*[:=]?\s*)429\b/i,
 ];
@@ -262,13 +411,94 @@ export function detectQuotaSignalFromText(
   }
 
   const parsedReset = parseResetAtMs(trimmed, nowMs);
+  const bucket = inferQuotaBucketFromWindow(harness, undefined, trimmed);
   return {
     severity: "exhausted",
     harness,
+    ...(bucket ? { bucket } : {}),
     resetsAt: parsedReset ? new Date(parsedReset.resetsAtMs).toISOString() : undefined,
     resetConfidence: parsedReset?.confidence ?? "fallback",
     message: trimmed.slice(0, 320),
   };
+}
+
+function parseSingleClaudeRateLimitWindow(
+  entry: Record<string, unknown>,
+  explicitWindow: string | undefined,
+  warningThresholdPct: number,
+  includeOk: boolean,
+): QuotaSignal | null {
+  const status = typeof entry.status === "string" ? entry.status.toLowerCase() : "";
+  const rawUtil =
+    typeof entry.utilization === "number"
+      ? entry.utilization
+      : typeof entry.utilization_pct === "number"
+        ? entry.utilization_pct
+        : undefined;
+  const utilizationPct =
+    rawUtil !== undefined
+      ? rawUtil <= 1
+        ? Math.round(rawUtil * 100)
+        : Math.round(rawUtil)
+      : undefined;
+  const resetsAt = normalizeEpochToIso(entry.resetsAt ?? entry.resets_at);
+  const window =
+    explicitWindow ??
+    (typeof entry.rateLimitType === "string"
+      ? entry.rateLimitType
+      : typeof entry.rate_limit_type === "string"
+        ? entry.rate_limit_type
+        : undefined);
+  const bucket = inferQuotaBucketFromWindow("claude", window);
+  const windowLabel = (window && CLAUDE_WINDOW_LABELS[window]) || window;
+
+  if (status === "rejected" || status === "blocked" || status === "exhausted") {
+    return {
+      severity: "exhausted",
+      harness: "claude",
+      ...(bucket ? { bucket } : {}),
+      resetsAt,
+      resetConfidence: resetsAt ? "exact" : "fallback",
+      utilizationPct: utilizationPct ?? 100,
+      window,
+      message: `Claude ${windowLabel ?? "rate limit"} reached${resetsAt ? `, resets at ${formatQuotaResetClock(resetsAt)}` : ""}`,
+    };
+  }
+
+  if (
+    status === "allowed_warning" ||
+    (utilizationPct !== undefined && utilizationPct >= warningThresholdPct)
+  ) {
+    return {
+      severity: "warning",
+      harness: "claude",
+      ...(bucket ? { bucket } : {}),
+      resetsAt,
+      resetConfidence: resetsAt ? "exact" : undefined,
+      utilizationPct,
+      window,
+      message: `Claude approaching ${windowLabel ?? "quota"}${utilizationPct !== undefined ? ` (${utilizationPct}%)` : ""}${window && windowLabel !== window ? ` [${window}]` : ""}`,
+    };
+  }
+
+  if (
+    includeOk &&
+    status === "allowed" &&
+    utilizationPct !== undefined &&
+    utilizationPct < warningThresholdPct
+  ) {
+    return {
+      severity: "ok",
+      harness: "claude",
+      ...(bucket ? { bucket } : {}),
+      resetsAt,
+      utilizationPct,
+      window,
+      message: `Claude ${windowLabel ?? "quota"} healthy (${utilizationPct}%)`,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -280,55 +510,56 @@ export function parseClaudeRateLimitEvent(
 ): QuotaSignal | null {
   if (obj.type !== "rate_limit_event") return null;
   const info = (obj.rate_limit_info as Record<string, unknown> | undefined) ?? obj;
-  const status = typeof info.status === "string" ? info.status.toLowerCase() : "";
-  const rawUtil =
-    typeof info.utilization === "number"
-      ? info.utilization
-      : typeof info.utilization_pct === "number"
-        ? info.utilization_pct
-        : undefined;
-  const utilizationPct =
-    rawUtil !== undefined
-      ? rawUtil <= 1
-        ? Math.round(rawUtil * 100)
-        : Math.round(rawUtil)
-      : undefined;
-  const resetsAt = normalizeEpochToIso(info.resetsAt ?? info.resets_at);
-  const window =
-    typeof info.rateLimitType === "string"
-      ? info.rateLimitType
-      : typeof info.rate_limit_type === "string"
-        ? info.rate_limit_type
-        : undefined;
+  return parseSingleClaudeRateLimitWindow(info, undefined, warningThresholdPct, false);
+}
 
-  if (status === "rejected" || status === "blocked" || status === "exhausted") {
-    return {
-      severity: "exhausted",
-      harness: "claude",
-      resetsAt,
-      resetConfidence: resetsAt ? "exact" : "fallback",
-      utilizationPct: utilizationPct ?? 100,
-      window,
-      message: `Claude rate limit reached${window ? ` (${window})` : ""}${resetsAt ? `, resets at ${formatQuotaResetClock(resetsAt)}` : ""}`,
-    };
+/**
+ * Parses all quota windows carried in a Claude Code `rate_limit_event` frame — including both
+ * the primary `rate_limit_info` window and any per-window entries inside `unifiedWindows`
+ * (e.g. `five_hour`, `seven_day`, `seven_day_overage_included` / Fable).
+ */
+export function parseClaudeRateLimitEvents(
+  obj: Record<string, unknown>,
+  warningThresholdPct = DEFAULT_QUOTA_WARNING_THRESHOLD_PCT,
+): QuotaSignal[] {
+  if (obj.type !== "rate_limit_event") return [];
+  const info = (obj.rate_limit_info as Record<string, unknown> | undefined) ?? obj;
+  const rawSignals: QuotaSignal[] = [];
+
+  const primary = parseSingleClaudeRateLimitWindow(info, undefined, warningThresholdPct, true);
+  if (primary) rawSignals.push(primary);
+
+  const unified = info.unifiedWindows as Record<string, unknown> | undefined;
+  if (unified && typeof unified === "object" && !Array.isArray(unified)) {
+    for (const [winKey, rawWin] of Object.entries(unified)) {
+      if (!rawWin || typeof rawWin !== "object") continue;
+      const sig = parseSingleClaudeRateLimitWindow(
+        rawWin as Record<string, unknown>,
+        winKey,
+        warningThresholdPct,
+        true,
+      );
+      if (sig) rawSignals.push(sig);
+    }
   }
 
-  if (
-    status === "allowed_warning" ||
-    (utilizationPct !== undefined && utilizationPct >= warningThresholdPct)
-  ) {
-    return {
-      severity: "warning",
-      harness: "claude",
-      resetsAt,
-      resetConfidence: resetsAt ? "exact" : undefined,
-      utilizationPct,
-      window,
-      message: `Claude approaching quota${utilizationPct !== undefined ? ` (${utilizationPct}%)` : ""}${window ? ` [${window}]` : ""}`,
-    };
+  // Deduplicate per bucket, keeping the highest severity / utilization within this frame
+  const byBucket = new Map<string, QuotaSignal>();
+  const rank = (s: QuotaSignal["severity"]) => (s === "exhausted" ? 2 : s === "warning" ? 1 : 0);
+  for (const sig of rawSignals) {
+    const bKey = normalizeQuotaBucket(sig.bucket) ?? "__general__";
+    const existing = byBucket.get(bKey);
+    if (
+      !existing ||
+      rank(sig.severity) > rank(existing.severity) ||
+      (rank(sig.severity) === rank(existing.severity) &&
+        (sig.utilizationPct ?? -1) > (existing.utilizationPct ?? -1))
+    ) {
+      byBucket.set(bKey, sig);
+    }
   }
 
-  return null;
+  return [...byBucket.values()];
 }
 
 /**
@@ -409,13 +640,14 @@ export interface RecordQuotaResult {
   state: HarnessQuotaState;
   transitionedToExhausted: boolean;
   transitionedToWarning: boolean;
+  clearedWarning?: boolean;
   /** True when the caller still needs to notify `dedupeKey` for this reset window. */
   shouldNotify: boolean;
   dedupeKey: string;
 }
 
 /**
- * Tracks shared per-(host, harness) quota states, preserves deferred session context,
+ * Tracks shared per-(host, harness[, bucket]) quota states, preserves deferred session context,
  * deduplicates team channel notices per reset window, and schedules persistent post-reset timers.
  */
 export class QuotaManager {
@@ -463,12 +695,22 @@ export class QuotaManager {
     this.quotas.clear();
     this.deferred.clear();
     if (persistedQuotas) {
-      for (const [key, st] of Object.entries(persistedQuotas)) {
+      for (const [, st] of Object.entries(persistedQuotas)) {
         if (st && typeof st.host === "string" && typeof st.harness === "string") {
-          this.quotas.set(key, {
+          const inferredBucket = normalizeQuotaBucket(
+            st.bucket ?? inferQuotaBucketFromWindow(st.harness, st.window, st.rawMessage),
+          );
+          const canonicalKey = harnessQuotaKey(st.host, st.harness, inferredBucket);
+          const migrated: HarnessQuotaState = {
             ...st,
+            ...(inferredBucket ? { bucket: inferredBucket } : { bucket: undefined }),
             notifiedKeys: st.notifiedKeys ? [...st.notifiedKeys] : [],
-          });
+          };
+          if (!inferredBucket) delete migrated.bucket;
+          const existing = this.quotas.get(canonicalKey);
+          if (!existing || compareQuotaSeverity(migrated, existing) >= 0) {
+            this.quotas.set(canonicalKey, migrated);
+          }
         }
       }
     }
@@ -485,14 +727,14 @@ export class QuotaManager {
   }
 
   /**
-   * Re-arms reset timers for any persisted `exhausted` harnesses on daemon boot.
-   * Harnesses whose `resetsAt` already passed while `hq2d` was down fire shortly after boot.
+   * Re-arms reset timers for any persisted `exhausted` harnesses/buckets on daemon boot.
+   * Buckets whose `resetsAt` already passed while `hq2d` was down fire shortly after boot.
    */
   armTimersOnBoot(): void {
     if (!this.isEnabled() || !this.shouldAutoResumeOnReset()) return;
     for (const state of this.quotas.values()) {
       if (state.state === "exhausted") {
-        this.scheduleResetTimer(state.host, state.harness);
+        this.scheduleResetTimer(state.host, state.harness, state.bucket);
       }
     }
   }
@@ -523,8 +765,29 @@ export class QuotaManager {
     };
   }
 
-  getState(host: string, harness: HarnessId): HarnessQuotaState | undefined {
-    return this.quotas.get(harnessQuotaKey(host, harness));
+  getState(host: string, harness: HarnessId, bucket?: string): HarnessQuotaState | undefined {
+    return this.quotas.get(harnessQuotaKey(host, harness, bucket));
+  }
+
+  getBucketStates(host: string, harness: HarnessId): HarnessQuotaState[] {
+    const out: HarnessQuotaState[] = [];
+    for (const st of this.quotas.values()) {
+      if (st.host === host && st.harness === harness) {
+        out.push({ ...st });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Returns the highest-severity quota state applicable to a session with `(host, harness, model)`.
+   */
+  getEffectiveStateForSession(
+    host: string,
+    harness: HarnessId,
+    model?: string,
+  ): HarnessQuotaState | undefined {
+    return resolveEffectiveQuotaForSession(this.getAllStates(), { host, harness, model });
   }
 
   getAllStates(): Record<string, HarnessQuotaState> {
@@ -535,15 +798,15 @@ export class QuotaManager {
     return out;
   }
 
-  isExhausted(host: string, harness: HarnessId): boolean {
+  isExhausted(host: string, harness: HarnessId, model?: string): boolean {
     if (!this.isEnabled()) return false;
-    const st = this.quotas.get(harnessQuotaKey(host, harness));
+    const st = this.getEffectiveStateForSession(host, harness, model);
     return st?.state === "exhausted";
   }
 
-  isWarning(host: string, harness: HarnessId): boolean {
+  isWarning(host: string, harness: HarnessId, model?: string): boolean {
     if (!this.isEnabled()) return false;
-    const st = this.quotas.get(harnessQuotaKey(host, harness));
+    const st = this.getEffectiveStateForSession(host, harness, model);
     return st?.state === "warning";
   }
 
@@ -567,10 +830,41 @@ export class QuotaManager {
     isPostResetProbe?: boolean;
     priorState?: HarnessQuotaState;
   }): RecordQuotaResult {
-    const key = harnessQuotaKey(params.host, params.harness);
+    const bucket = normalizeQuotaBucket(
+      params.signal.bucket ??
+        inferQuotaBucketFromWindow(params.harness, params.signal.window, params.signal.message),
+    );
+    const key = harnessQuotaKey(params.host, params.harness, bucket);
     const prev = this.quotas.get(key) ?? params.priorState;
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
+
+    if (params.signal.severity === "ok") {
+      const clearedWarning = prev?.state === "warning";
+      if (clearedWarning) {
+        this.quotas.delete(key);
+        this.opts.onStateChanged?.();
+      }
+      return {
+        state: {
+          host: params.host,
+          harness: params.harness,
+          ...(bucket ? { bucket } : {}),
+          state: prev?.state === "exhausted" ? "exhausted" : "ok",
+          utilizationPct: params.signal.utilizationPct,
+          window: params.signal.window,
+          resetsAt: params.signal.resetsAt,
+          detectedAt: nowIso,
+          sourceSessionId: params.sessionId,
+          rawMessage: params.signal.message,
+        },
+        transitionedToExhausted: false,
+        transitionedToWarning: false,
+        clearedWarning,
+        shouldNotify: false,
+        dedupeKey: "",
+      };
+    }
 
     const wasExhausted = prev?.state === "exhausted";
     const wasWarning = prev?.state === "warning";
@@ -601,6 +895,7 @@ export class QuotaManager {
     const next: HarnessQuotaState = {
       host: params.host,
       harness: params.harness,
+      ...(bucket ? { bucket } : {}),
       state: effectiveSeverity,
       utilizationPct: params.signal.utilizationPct ?? prev?.utilizationPct,
       window: params.signal.window ?? prev?.window,
@@ -617,13 +912,14 @@ export class QuotaManager {
 
     if (effectiveSeverity === "exhausted" && this.isEnabled() && this.shouldAutoResumeOnReset()) {
       if (retryCount <= MAX_POST_RESET_RETRIES) {
-        this.scheduleResetTimer(params.host, params.harness);
+        this.scheduleResetTimer(params.host, params.harness, bucket);
       }
     }
 
     const windowToken = this.resetWindowToken(resetsAt);
     const scopeId = params.teamId ?? "standalone";
-    const dedupeKey = `${effectiveSeverity}:${scopeId}:${params.sessionId}:${windowToken}`;
+    const bucketPart = bucket ? `:${bucket}` : "";
+    const dedupeKey = `${effectiveSeverity}${bucketPart}:${scopeId}:${params.sessionId}:${windowToken}`;
     const alreadyNotified = next.notifiedKeys?.includes(dedupeKey) ?? false;
 
     this.opts.onStateChanged?.();
@@ -637,13 +933,13 @@ export class QuotaManager {
     };
   }
 
-  hasNotified(host: string, harness: HarnessId, dedupeKey: string): boolean {
-    const st = this.quotas.get(harnessQuotaKey(host, harness));
+  hasNotified(host: string, harness: HarnessId, dedupeKey: string, bucket?: string): boolean {
+    const st = this.quotas.get(harnessQuotaKey(host, harness, bucket));
     return st?.notifiedKeys?.includes(dedupeKey) ?? false;
   }
 
-  markNotified(host: string, harness: HarnessId, dedupeKey: string): void {
-    const st = this.quotas.get(harnessQuotaKey(host, harness));
+  markNotified(host: string, harness: HarnessId, dedupeKey: string, bucket?: string): void {
+    const st = this.quotas.get(harnessQuotaKey(host, harness, bucket));
     if (!st) return;
     if (!st.notifiedKeys) st.notifiedKeys = [];
     if (!st.notifiedKeys.includes(dedupeKey)) {
@@ -661,9 +957,11 @@ export class QuotaManager {
       ...(prev?.deferredNotes ?? []),
       ...(patch.deferredNotes ?? []),
     ].slice(-12);
+    const bucket = normalizeQuotaBucket(patch.bucket ?? prev?.bucket);
     const next: DeferredQuotaContext = {
       sessionId,
       harness: patch.harness,
+      ...(bucket ? { bucket } : {}),
       pausedAt: prev?.pausedAt ?? patch.pausedAt ?? new Date(this.now()).toISOString(),
       resetsAt: patch.resetsAt ?? prev?.resetsAt,
       interruptedPrompt: prev?.interruptedPrompt ?? patch.interruptedPrompt,
@@ -708,10 +1006,10 @@ export class QuotaManager {
   }
 
   /**
-   * Marks a `(host, harness)` bucket healthy again (called on successful post-reset turn or manual `hq2 quota clear`).
+   * Marks a single exact `(host, harness, bucket)` bucket healthy again (`bucket === undefined` clears ONLY the general bucket).
    */
-  clearHarness(host: string, harness: HarnessId): boolean {
-    const key = harnessQuotaKey(host, harness);
+  clearBucket(host: string, harness: HarnessId, bucket?: string): boolean {
+    const key = harnessQuotaKey(host, harness, bucket);
     this.clearResetTimer(key);
     const existed = this.quotas.delete(key);
     if (existed) {
@@ -720,8 +1018,32 @@ export class QuotaManager {
     return existed;
   }
 
-  scheduleResetTimer(host: string, harness: HarnessId): void {
-    const key = harnessQuotaKey(host, harness);
+  /**
+   * Marks a `(host, harness)` bucket (or ALL buckets for that `(host, harness)` when `bucket` is omitted)
+   * healthy again.
+   */
+  clearHarness(host: string, harness: HarnessId, bucket?: string): boolean {
+    if (bucket !== undefined) {
+      return this.clearBucket(host, harness, bucket);
+    }
+    let existed = false;
+    for (const [key, st] of [...this.quotas.entries()]) {
+      if (st.host === host && st.harness === harness) {
+        this.clearResetTimer(key);
+        this.quotas.delete(key);
+        existed = true;
+      }
+    }
+    const baseKey = harnessQuotaKey(host, harness);
+    this.clearResetTimer(baseKey);
+    if (existed) {
+      this.opts.onStateChanged?.();
+    }
+    return existed;
+  }
+
+  scheduleResetTimer(host: string, harness: HarnessId, bucket?: string): void {
+    const key = harnessQuotaKey(host, harness, bucket);
     this.clearResetTimer(key);
     const st = this.quotas.get(key);
     if (!st || st.state !== "exhausted") return;
@@ -740,7 +1062,7 @@ export class QuotaManager {
       const current = this.quotas.get(key);
       if (!current || current.state !== "exhausted") return;
       if (Number.isFinite(targetMs) && this.now() < targetMs + bufferMs - 500) {
-        this.scheduleResetTimer(host, harness);
+        this.scheduleResetTimer(host, harness, bucket);
         return;
       }
       void this.opts.onResetReady(host, harness, { ...current });

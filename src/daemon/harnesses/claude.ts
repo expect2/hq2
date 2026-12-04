@@ -20,6 +20,84 @@ import type {
   HarnessResumeContext,
 } from "./types.js";
 
+const GENERIC_MODEL_ALIASES = new Set(["default", "best", "auto", "opusplan"]);
+
+/**
+ * Normalizes a Claude display name or ID into a canonical model identifier
+ * (e.g. `Opus 5.5` -> `claude-opus-5-5`, `Fable 5.2 (1M context)` -> `claude-fable-5-2`,
+ * `default (Opus 5.5)` -> `claude-opus-5-5`, `claude-opus-5-5` -> `claude-opus-5-5`).
+ */
+export function normalizeClaudeModelName(raw: string): string | undefined {
+  let clean = raw.trim().replace(/^`+|`+$/g, "").trim();
+  if (!clean || clean === "<synthetic>") return undefined;
+
+  // Unwrap e.g. `default (Fable 5.2)` -> `Fable 5.2`
+  const wrapped = /^(?:default|best|auto)\s*\(([^)]+)\)$/i.exec(clean);
+  if (wrapped?.[1]) {
+    clean = wrapped[1].trim();
+  }
+
+  // Strip trailing parenthetical qualifiers like `(1M context)` or `(default)`
+  clean = clean.replace(/\s*\([^)]*\)\s*$/, "").trim();
+  if (!clean || GENERIC_MODEL_ALIASES.has(clean.toLowerCase())) return undefined;
+
+  // Already a canonical `claude-...` model ID
+  if (/^claude-[a-z0-9._[\]-]+$/i.test(clean)) {
+    return clean.toLowerCase();
+  }
+
+  // Human display name like `Opus 5.5`, `Fable 5.2`, `Sonnet 4.6`, `Haiku 4.5`
+  const display = /^(?:claude[\s-]+)?(opus|sonnet|haiku|fable)[\s-]+(\d+)(?:[.-](\d+))?$/i.exec(clean);
+  if (display) {
+    const family = display[1]!.toLowerCase();
+    const major = display[2]!;
+    const minor = display[3];
+    return minor ? `claude-${family}-${major}-${minor}` : `claude-${family}-${major}`;
+  }
+
+  // Short family alias like `opus`, `sonnet`, `fable`, `haiku`
+  const alias = /^(opus|sonnet|haiku|fable)(?:\[[^\]]+\])?$/i.exec(clean);
+  if (alias) {
+    return alias[1]!.toLowerCase();
+  }
+
+  return clean;
+}
+
+/**
+ * Extracts a switched/current Claude model name from local `/model` command output
+ * (e.g. `Set model to \`Opus 5.5\` for this session only`,
+ * `Switched to Opus 5.5 for this session · /model to change`,
+ * `Kept model as \`Opus 5.5\``, `Current model: \`Fable 5.2\``).
+ */
+export function extractClaudeModelFromCommandText(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 600) return undefined;
+
+  const unwrapped = trimmed
+    .replace(/^<local-command-stdout>\s*/i, "")
+    .replace(/\s*<\/local-command-stdout>$/i, "")
+    .trim();
+
+  const patterns: RegExp[] = [
+    /^Set model to\s+(?:`([^`]+)`|([^\n]+?))(?:\s+(?:for this session|and saved)|$)/i,
+    /^Switched to\s+(?:`([^`]+)`|([^\n·]+?))(?:\s+for this session|\s*·|$)/i,
+    /^Kept model as\s+(?:`([^`]+)`|([^\n]+?))(?:\s|$)/i,
+    /^Current model:\s+(?:`([^`]+)`|([^\n]+?))(?:\n|$)/i,
+  ];
+
+  for (const re of patterns) {
+    const m = re.exec(unwrapped);
+    const raw = (m?.[1] ?? m?.[2])?.trim();
+    if (raw) {
+      const normalized = normalizeClaudeModelName(raw);
+      if (normalized) return normalized;
+    }
+  }
+
+  return undefined;
+}
+
 function buildClaudeHooksObject(hq2Bin: string): Record<string, unknown[]> {
   const events = [
     "SessionStart",
@@ -97,6 +175,7 @@ function buildCommonClaudeFlags(
     "Bash(hq2 broadcast*)",
     "Bash(hq2 peek*)",
     "Bash(hq2 decision*)",
+    "Bash(hq2 board *)",
     "Bash(hq2 x *)",
   ];
   for (const rule of safeHq2Rules) {
@@ -218,7 +297,32 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
         const trimmed = line.trim();
         if (!trimmed.startsWith("{")) continue;
         try {
-          const parsed = JSON.parse(trimmed) as { message?: { model?: string }; model?: string };
+          const parsed = JSON.parse(trimmed) as {
+            type?: string;
+            subtype?: string;
+            content?: string;
+            toModel?: string;
+            message?: { model?: string };
+            model?: string;
+          };
+          if (parsed.type === "query_model_change" && typeof parsed.toModel === "string") {
+            const norm = normalizeClaudeModelName(parsed.toModel);
+            if (norm) {
+              model = norm;
+              break;
+            }
+          }
+          if (
+            parsed.type === "system" &&
+            parsed.subtype === "local_command" &&
+            typeof parsed.content === "string"
+          ) {
+            const fromCmd = extractClaudeModelFromCommandText(parsed.content);
+            if (fromCmd) {
+              model = fromCmd;
+              break;
+            }
+          }
           const found = parsed.message?.model ?? parsed.model;
           if (typeof found === "string" && found.trim() && found !== "<synthetic>") {
             model = found.trim();

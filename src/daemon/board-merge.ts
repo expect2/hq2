@@ -2,12 +2,17 @@ import type {
   PersistedQueuedPrompt,
   UserMessageSource,
   WakeupEvent,
+  WakeupMessageSnippet,
 } from "../shared/protocol.js";
 
 /** A follow-up prompt waiting in a protocol session's queue. */
 export type QueuedPrompt = PersistedQueuedPrompt;
 
 const MAX_NOTE_AUTHORS = 5;
+const MAX_COALESCED_MESSAGES = 5;
+const MAX_BATCH_MESSAGES_PER_THREAD = 3;
+const MAX_BATCH_MESSAGE_CHARS = 800;
+const MAX_BATCH_TOTAL_CHARS = 4_000;
 const MERGED_SEPARATOR = "\n\n---\n\n";
 const CARRIED_OVER_PEER_RE = /^Message from [^\n]*\(@[^)\s]+\):/;
 
@@ -18,6 +23,18 @@ function mergeAuthors(existing: string[], incoming: string[]): string[] {
     if (!merged.includes(author)) merged.push(author);
   }
   return merged;
+}
+
+function mergeMessages(
+  existing?: WakeupMessageSnippet[],
+  incoming?: WakeupMessageSnippet[],
+): WakeupMessageSnippet[] | undefined {
+  if (!existing?.length && !incoming?.length) return undefined;
+  const byId = new Map<string, WakeupMessageSnippet>();
+  for (const m of existing ?? []) byId.set(m.id, m);
+  for (const m of incoming ?? []) byId.set(m.id, m);
+  const sorted = [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return sorted.slice(-MAX_COALESCED_MESSAGES);
 }
 
 function authorsOf(event: WakeupEvent): string[] {
@@ -31,17 +48,23 @@ function authorsOf(event: WakeupEvent): string[] {
 export function coalesceWakeup(list: WakeupEvent[], event: WakeupEvent): void {
   const existing = list.find((w) => w.threadId === event.threadId);
   if (!existing) {
-    list.push({ ...event });
+    list.push({
+      ...event,
+      messages: event.messages ? event.messages.slice(-MAX_COALESCED_MESSAGES) : undefined,
+    });
     return;
   }
   const newer = event.receivedAt >= existing.receivedAt;
   existing.count = (existing.count ?? 1) + (event.count ?? 1);
   existing.authors = mergeAuthors(authorsOf(existing), authorsOf(event));
+  const mergedMessages = mergeMessages(existing.messages, event.messages);
+  if (mergedMessages) existing.messages = mergedMessages;
   if (event.reason === "mention") existing.reason = "mention";
   if (newer) {
     existing.id = event.id;
     existing.summary = event.summary;
     existing.author = event.author ?? existing.author;
+    existing.messageId = event.messageId ?? existing.messageId;
   } else {
     existing.receivedAt = event.receivedAt;
   }
@@ -54,14 +77,32 @@ export function collapseWakeups(list: WakeupEvent[]): WakeupEvent[] {
   return collapsed;
 }
 
-/** One line per pending thread: id, channel, how many new messages, since when, from whom. */
+/** One line per pending thread: id, channel, how many new messages, since when, from whom, plus inline message snippets when available. */
 export function formatThreadNotes(list: WakeupEvent[]): string {
+  let remainingChars = MAX_BATCH_TOTAL_CHARS;
   return list
     .map((w) => {
       const channel = w.channel.startsWith("#") ? w.channel : `#${w.channel}`;
       const authors = authorsOf(w);
       const from = authors.length > 0 ? `, from ${authors.join(", ")}` : "";
-      return `- ${w.threadId} (${channel}): ${w.count ?? 1} new since ${w.receivedAt}${from}`;
+      const header = `- ${w.threadId} (${channel}): ${w.count ?? 1} new since ${w.receivedAt}${from}`;
+      if (!w.messages?.length || remainingChars <= 0) return header;
+
+      const snippets = w.messages.slice(-MAX_BATCH_MESSAGES_PER_THREAD);
+      const lines: string[] = [header];
+      for (const m of snippets) {
+        if (remainingChars <= 0) break;
+        const cap = Math.min(MAX_BATCH_MESSAGE_CHARS, remainingChars);
+        const body = m.text.trim();
+        const clipped = body.length > cap ? `${body.slice(0, Math.max(0, cap - 1)).trimEnd()}…` : body;
+        remainingChars -= clipped.length;
+        const indented = clipped
+          .split(/\r?\n/)
+          .map((line, idx) => (idx === 0 ? line : `    ${line}`))
+          .join("\n");
+        lines.push(`  [${m.author} · ${m.id} · ${m.createdAt}] ${indented}`);
+      }
+      return lines.join("\n");
     })
     .join("\n");
 }

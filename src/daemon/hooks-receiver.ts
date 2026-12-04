@@ -284,7 +284,7 @@ export function inferModelFromPane(paneText: string, harness: string): string | 
     }
     if (harness === "claude") {
       const m = line.match(
-        /\b((?:claude-)?(?:opus|sonnet|haiku)[-\s]+[0-9]+(?:[.-][0-9]+)?(?:\s*\([^)]+\))?)\b/i,
+        /\b((?:claude-)?(?:opus|sonnet|haiku|fable)[-\s]+[0-9]+(?:[.-][0-9]+)?(?:\s*\([^)]+\))?)\b/i,
       );
       if (m?.[1]) return m[1].replace(/\s*\([^)]+\)/g, "").trim();
     }

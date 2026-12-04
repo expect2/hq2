@@ -12,6 +12,7 @@ import {
 import { buildHq2SkillMarkdown } from "../src/daemon/skill-install.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
+  AgentNotifyRequestResult,
   AgentNotifyResult,
   AgentSession,
   NotificationStatusSnapshot,
@@ -97,9 +98,10 @@ describe("ntfy notification transport", () => {
     expect(calls[0]?.body).toBe("3/3 app bugs confirmed");
   });
 
-  it("documents hq2 notify in the built-in agent skill", () => {
+  it("documents hq2 notify and hq2 notify request in the built-in agent skill", () => {
     const md = buildHq2SkillMarkdown();
     expect(md).toContain("hq2 notify");
+    expect(md).toContain("hq2 notify request");
   });
 });
 
@@ -239,5 +241,71 @@ describe("Hq2Daemon notification authorization, one-time TUI approval, and rate 
     await daemon.handleRpcRequest("notify.revoke", { target: "web-e2e-tests/monk" });
     expect(monk.notificationsAllowed).toBeUndefined();
     expect(dizzy.notificationsAllowed).toBe(true);
+  });
+
+  it("supports upfront pre-authorization via agent.notifyRequest without sending a push (and is idempotent once allowed)", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-notify-req-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const delivered: string[] = [];
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      notifyFetch: async (_url, init) => {
+        delivered.push(init.body);
+        return { ok: true, status: 200 };
+      },
+      macosNotify: async () => false,
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const internalState = (daemon as unknown as { state: { sessions: AgentSession[] } }).state;
+    const jerry = makeSession({ id: "sess-jerry", name: "jerry", title: "Expect2 Lead" });
+    internalState.sessions.push(jerry);
+
+    await daemon.handleRpcRequest("notify.setup", {});
+
+    // 1. Pre-auth request pops TUI card and sends ZERO push notifications
+    const reqPromise = daemon.handleRpcRequest("agent.notifyRequest", {
+      senderSessionId: jerry.id,
+      reason: "Alert Meir if a team gets stuck",
+      authTimeoutMs: 5_000,
+    }) as Promise<AgentNotifyRequestResult>;
+
+    await new Promise((r) => setTimeout(r, 15));
+    const pending = daemon.getSnapshot().pendingNotificationAuthRequests?.[0];
+    expect(pending?.sessionId).toBe(jerry.id);
+    expect(pending?.title).toBe("Pre-authorization request");
+    expect(pending?.message).toContain("Alert Meir if a team gets stuck");
+    expect(delivered).toHaveLength(0);
+
+    await daemon.handleRpcRequest("notify.respondAuth", {
+      requestId: pending!.id,
+      decision: "allow",
+    });
+    const reqRes = await reqPromise;
+    expect(reqRes.authorized).toBe(true);
+    expect(reqRes.alreadyAuthorized).toBeUndefined();
+    expect(jerry.notificationsAllowed).toBe(true);
+    expect(delivered).toHaveLength(0);
+
+    // 2. Second notifyRequest is immediately idempotent
+    const reqAgain = (await daemon.handleRpcRequest("agent.notifyRequest", {
+      senderSessionId: jerry.id,
+      reason: "Another check",
+    })) as AgentNotifyRequestResult;
+    expect(reqAgain.authorized).toBe(true);
+    expect(reqAgain.alreadyAuthorized).toBe(true);
+
+    // 3. Later agent.notify delivers immediately without re-prompting
+    const sendRes = (await daemon.handleRpcRequest("agent.notify", {
+      senderSessionId: jerry.id,
+      message: "Team stuck on PR #70",
+    })) as AgentNotifyResult;
+    expect(sendRes.sent).toBe(true);
+    expect(delivered).toEqual(["Team stuck on PR #70"]);
   });
 });

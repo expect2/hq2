@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { formatOrgChart, resolveCallerSessionId, runCli } from "../src/cli/index.js";
+import {
+  formatOrgChart,
+  resolveBoardWriteIdentity,
+  resolveCallerSessionId,
+  runCli,
+} from "../src/cli/index.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { installPlugin } from "../src/daemon/plugins/installer.js";
@@ -538,5 +543,137 @@ describe("Org chart formatting (`hq2 peers`), direct messaging (`hq2 send`), Boa
     ).rejects.toThrow(/No target team specified/);
 
     await daemon.shutdown({ stopSessions: false });
+  });
+
+  it("never posts under the human account from agent sessions: resolves profile from env or snapshot and fails closed on missing profile or board.replyAs without profile", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hq2-board-profile-guard-"));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+
+    const boardCalls: string[][] = [];
+    const boardRouter = new BoardRouter({
+      boardConfig: { scope: "acme", name: "eng" },
+      runner: async (_cmd, args) => {
+        boardCalls.push(args);
+        return {
+          stdout: JSON.stringify({
+            message: {
+              id: `msg_${boardCalls.length}`,
+              channel: "hq/red-team",
+              text: args[3] ?? "",
+              createdAt: new Date().toISOString(),
+              by: args.includes("--as") ? { profile: args[args.indexOf("--as") + 1] } : { handle: "meir" },
+            },
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    const fakeTmux = {
+      ensureConfig: () => join(tmp, "tmux.conf"),
+      listSessions: async () => [],
+      hasSession: async () => false,
+      createSession: async () => {},
+      killSession: async () => {},
+      capturePane: async () => "",
+      sendText: async () => {},
+      sendKey: async () => {},
+      setWaitingBanner: async () => {},
+      setSessionOption: async () => {},
+      setSessionEnv: async () => {},
+      getPaneCurrentPath: async () => null,
+    } as unknown as TmuxController;
+
+    const daemon = new Hq2Daemon({
+      hq2Home: tmp,
+      tmux: fakeTmux,
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+    await daemon.start({ listenSocket: false });
+
+    const lab = await daemon.createSession({
+      name: "lab",
+      harness: "claude",
+      cwd: tmp,
+      boardProfile: "expect2-lab",
+    });
+    const snap = daemon.getSnapshot();
+
+    // 1. Human shell (no agent env vars) posts as human unless --as is passed
+    expect(resolveBoardWriteIdentity(snap, undefined, {})).toEqual({
+      asProfile: undefined,
+      isAgentSession: false,
+    });
+    expect(resolveBoardWriteIdentity(snap, "custom-bot", {})).toEqual({
+      asProfile: "custom-bot",
+      callerSessionId: undefined,
+      isAgentSession: false,
+    });
+
+    // 2. Agent session with HQ2_SESSION_ID + HQ2_BOARD_PROFILE resolves profile automatically
+    expect(
+      resolveBoardWriteIdentity(snap, undefined, {
+        HQ2_SESSION_ID: lab.id,
+        HQ2_BOARD_PROFILE: "expect2-lab",
+      }),
+    ).toEqual({
+      asProfile: "expect2-lab",
+      callerSessionId: lab.id,
+      isAgentSession: true,
+    });
+
+    // 3. Agent session with HQ2_BOARD_PROFILE scrubbed falls back to daemon session boardProfile
+    expect(
+      resolveBoardWriteIdentity(snap, undefined, {
+        HQ2_SESSION_ID: lab.id,
+      }),
+    ).toEqual({
+      asProfile: "expect2-lab",
+      callerSessionId: lab.id,
+      isAgentSession: true,
+    });
+
+    // 4. Agent session passing --as human or unresolvable session fails closed (never impersonates human)
+    expect(() =>
+      resolveBoardWriteIdentity(snap, "human", {
+        HQ2_SESSION_ID: lab.id,
+        HQ2_BOARD_PROFILE: "expect2-lab",
+      }),
+    ).toThrow(/without an agent profile/i);
+    expect(() =>
+      resolveBoardWriteIdentity(snap, undefined, {
+        HQ2_SESSION_ID: "unknown-session-id",
+      }),
+    ).toThrow(/no agent profile could be resolved/i);
+
+    // 5. Daemon board.replyAs / board.postAs refuse calls with no resolvable profile
+    await expect(
+      daemon.handleRpcRequest("board.replyAs", {
+        threadId: "msg_1",
+        text: "anonymous attempt",
+      }),
+    ).rejects.toThrow(/without an agent profile/i);
+    await expect(
+      daemon.handleRpcRequest("board.postAs", {
+        channel: "hq/red-team",
+        text: "anonymous attempt",
+      }),
+    ).rejects.toThrow(/without an agent profile/i);
+
+    // 6. Daemon board.replyAs with callerSessionId resolves boardProfile and passes --as
+    await daemon.handleRpcRequest("board.replyAs", {
+      threadId: "msg_1",
+      text: "attributed reply",
+      callerSessionId: lab.id,
+    });
+    const replyCall = boardCalls.find((c) => c[0] === "board" && c[1] === "reply");
+    expect(replyCall).toBeDefined();
+    expect(replyCall).toContain("--as");
+    expect(replyCall![replyCall!.indexOf("--as") + 1]).toBe("expect2-lab");
   });
 });
