@@ -1,8 +1,8 @@
 import type { InputRenderable, TextareaRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { type ComponentType, createElement, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentType, createElement, Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { PluginViewProps } from "../plugin-sdk/client.js";
-import { formatQuotaCountdown, harnessQuotaKey } from "../daemon/quota.js";
+import { resolveEffectiveQuotaForSession } from "../daemon/quota.js";
 import type {
   AgentSession,
   AssistantStateSnapshot,
@@ -20,7 +20,6 @@ import type {
   Ide2RepoCandidate,
   ImportSessionParams,
   MoveSessionParams,
-  PluginViewRegistration,
   ResolveIde2TargetsParams,
   SessionTranscriptSnapshot,
   Team,
@@ -28,11 +27,7 @@ import type {
   UpdateHq2ConfigParams,
 } from "../shared/protocol.js";
 import type { AllTemplatesResult, TeamTemplate } from "../shared/templates.js";
-import {
-  animatedStatusGlyph,
-  brailleSpinner,
-} from "./animations.js";
-import { AssistantView, computeAssistantViewportRows } from "./AssistantView.js";
+import { AssistantView, type AssistantViewProps, computeAssistantViewMetrics } from "./AssistantView.js";
 import {
   applyMentionCompletion,
   BOARD_CHANNEL_ALL,
@@ -42,13 +37,14 @@ import {
   buildComposerDisplayLines,
   buildMentionCandidates,
   buildThreadRenderLines,
+  boardComposerTextWidth,
   computeBoardLayout,
   extractActiveMentionQuery,
   filterMentionCandidates,
   filterThreadsForChannel,
-  MentionAutocompletePopup,
   OPTIMISTIC_ID_PREFIX,
   resolvePostTargetChannel,
+  resolveTypingAgentsForBoard,
   type BoardFocusPane,
   type ThreadPromptMode,
 } from "./BoardView.js";
@@ -60,20 +56,14 @@ import {
 import {
   buildConversationRenderLines,
   computeConversationLessBarRows,
-  ConversationLessBar,
-  ConversationViewport,
+  hasAnimatedTranscriptContent,
   type LessPromptMode,
 } from "./ConversationView.js";
 import {
-  AgentAutocompletePopup,
   applyAgentAutocomplete,
-  computeInteractionCardRows,
-  computePlanStripRows,
   extractAgentAutocompleteQuery,
   filterAgentAutocompleteCandidates,
-  formatContextUsageBadge,
-  InteractionCard,
-  PinnedPlanStrip,
+  type InteractionCardNav,
 } from "./ConversationOverlays.js";
 import {
   filterConversationLines,
@@ -83,38 +73,77 @@ import {
   findNextMatch,
   type SearchDirection,
 } from "./less-pager.js";
-import { AddTeammateModal } from "./modals/AddTeammateModal.js";
-import { HelpModal } from "./modals/HelpModal.js";
-import { Ide2RepoPickerModal } from "./modals/Ide2RepoPickerModal.js";
-import { ImportSessionModal } from "./modals/ImportSessionModal.js";
-import { NewTeamModal } from "./modals/NewTeamModal.js";
-import { SettingsModal, type SettingsSection } from "./modals/SettingsModal.js";
-import { TeamModeModal } from "./modals/TeamModeModal.js";
 import { loadPluginViewComponent, PluginFaultBoundary } from "./plugin-runtime.js";
-import { computeSessionViewLayout, SessionView } from "./SessionView.js";
+import { computeSessionViewMetrics, SessionView, type SessionViewProps } from "./SessionView.js";
 import { useApp, useTextPaste, useWindowSize } from "./session.js";
 import {
   canMoveCursorDownInTextarea,
   canMoveCursorUpInTextarea,
-  ComposerTextarea,
   insertTextAtCursor,
   isCursorAtEndOfLine,
-  SingleLineInput,
   syncInputValue,
   syncTextareaValue,
 } from "./TextInputBox.js";
+import { isReducedMotion, setReducedMotion } from "./animations.js";
 import {
-  compareSessionsForSidebar,
-  formatCompactModel,
-  getSessionLastMessageMs,
-  statusGlyph,
-  T,
-  truncate,
-} from "./tokens.js";
+  AgentPreviewPane,
+  agentPreviewComposerLines,
+  computeAgentPreviewAutocompleteRows,
+  computeAgentPreviewMetrics,
+} from "./shell/AgentPreviewPane.js";
+import {
+  type ActiveRequest,
+  type ActiveRequestInput,
+  isRequestAnswerKey,
+  resolveActiveRequest,
+  resolveDisplayedRequest,
+} from "./shell/active-request.js";
+import { WelcomePane } from "./shell/WelcomePane.js";
+import { AgentsSidebar } from "./shell/AgentsSidebar.js";
+import { AppFooter } from "./shell/AppFooter.js";
+import { AppHeader } from "./shell/AppHeader.js";
+import { type FooterHintContext, resolveKeyboardOwner } from "./shell/hints.js";
+import { attentionItemKey, getAttentionItems } from "./shell/attention.js";
+import { type CommandPaletteItem, CommandPalette } from "./shell/CommandPalette.js";
+import { buildLeftRows, type LeftRow } from "./shell/left-rows.js";
+import { type AppearancePrefs, ModalHost } from "./shell/ModalHost.js";
+import { TeamOverviewPane } from "./shell/TeamOverviewPane.js";
+import type { ActiveModal, ActiveTab, MoveModeState, NoticeState } from "./shell/types.js";
+import { applyTheme, getActiveThemeName, statusGlyph, T } from "./tokens.js";
+import type { SettingsSection } from "./modals/SettingsModal.js";
+import { saveTuiPrefs } from "./prefs.js";
 import { createTrailingThrottle } from "./throttle.js";
-import { Hq2CompactBadge, Hq2Wordmark, WORDMARK_ROWS_WITH_TRAIL } from "./wordmark.js";
+import { ConfirmDialog, ModalOverlay, overlayDimOpacity } from "./ui/ModalOverlay.js";
+import { type Toast, ToastStack } from "./ui/Feedback.js";
+
+/**
+ * History-only view of a transcript that belongs to a different session than the one it is shown
+ * for: keeps the conversation text, drops every live / answerable part.
+ */
+export function stripLiveTranscriptState(t: SessionTranscriptSnapshot): SessionTranscriptSnapshot {
+  const { pendingInteraction: _i, plan: _p, activeAction: _a, turnStartedAt: _t, ...rest } = t;
+  return { ...rest, queuedMessages: [] };
+}
 
 const BOARD_THREADS_REFRESH_MS = 5_000;
+/** Shown when a reply targets a Board post that is still being sent (optimistic temp id). */
+export const PENDING_POST_NOTICE = "Still sending the post — reply once it is delivered.";
+
+/**
+ * An approval / answer key is only honoured once the request it answers has been on screen for at
+ * least this long, so a request that pops up just as the human presses a key can't be answered by
+ * accident.
+ */
+export const APPROVAL_ARM_MS = 400;
+
+/** Below this width the Agents tab shows ONE pane at a time (list OR conversation). */
+export const NARROW_LAYOUT_COLUMNS = 96;
+
+/** Toast lifetimes by level (ms) and the max number kept on screen. */
+const TOAST_TTL_MS: Record<NoticeState["level"], number> = { info: 4_000, warn: 6_000, error: 8_000 };
+const TOAST_MAX = 4;
+/** Rows below the app header where toasts start (clears the content panes' 2–3 header rows). */
+const TOAST_TOP_OFFSET = 3;
 
 export interface Hq2TuiBackend {
   getSnapshot(): Promise<DaemonSnapshot>;
@@ -124,8 +153,24 @@ export interface Hq2TuiBackend {
   sendInput(
     sessionId: string,
     input: string,
-    options?: { literal?: boolean; enter?: boolean },
+    options?: {
+      literal?: boolean;
+      enter?: boolean;
+      source?: import("../shared/protocol.js").UserMessageSource;
+    },
   ): Promise<void>;
+  clearQuota?(params: {
+    harness: import("../shared/protocol.js").HarnessId;
+    host?: string;
+    bucket?: string;
+    resume?: boolean;
+  }): Promise<{
+    cleared: boolean;
+    host: string;
+    harness: import("../shared/protocol.js").HarnessId;
+    bucket?: string;
+    resumedSessionIds: string[];
+  }>;
   interruptSession?(sessionId: string): Promise<{ interrupted: boolean }>;
   steerSession?(sessionId: string, input: string): Promise<{ steered: boolean; queued: boolean }>;
   respondInteraction?(
@@ -208,29 +253,6 @@ export interface Hq2TuiBackend {
     diff?: boolean;
   }): Promise<void>;
 }
-
-type MoveModeState = {
-  sessionId: string;
-  originalTeamId: string | null;
-  targetTeamId: string | null;
-  restartOverride?: boolean;
-};
-
-type LeftRow =
-  | { kind: "team"; id: string; team: Team; memberCount: number; waitingCount: number }
-  | { kind: "agent"; id: string; session: AgentSession; team?: Team; indented: boolean };
-
-type ActiveModal =
-  | null
-  | { kind: "new" }
-  | { kind: "import" }
-  | { kind: "add-member"; team: Team }
-  | { kind: "team-mode"; team: Team }
-  | { kind: "settings"; section: SettingsSection; focus?: "nav" | "content" }
-  | { kind: "ide2-picker"; label: string; repos: Ide2RepoCandidate[] }
-  | { kind: "help" };
-
-type ActiveTab = "agents" | "board" | "assistant" | { pluginId: string; viewId: string; title: string };
 
 type OptimisticBoardPost = {
   tempId: string;
@@ -338,7 +360,8 @@ export function Hq2App(props: Hq2AppProps) {
   const [boardFocus, setBoardFocus] = useState<BoardFocusPane>("messages");
   const [boardThreadOpen, setBoardThreadOpen] = useState(false);
   const boardThreadOpenRef = useRef(false);
-  const [threadScrollOffset, setThreadScrollOffset] = useState(0);
+  const [threadScrollOffset, setThreadScrollOffset] = useState(Number.MAX_SAFE_INTEGER);
+  const [threadStickToBottom, setThreadStickToBottom] = useState(true);
   const [threadCountPrefix, setThreadCountPrefix] = useState("");
   const threadCountPrefixRef = useRef("");
   const [threadPromptMode, setThreadPromptMode] = useState<ThreadPromptMode>("none");
@@ -412,9 +435,6 @@ export function Hq2App(props: Hq2AppProps) {
   };
   const [composerFocused, setComposerFocused] = useState(false);
   const composerFocusedRef = useRef(false);
-  const [boardComposerKind, setBoardComposerKind] = useState<"board-reply" | "board-post">(
-    "board-reply",
-  );
   const boardComposerKindRef = useRef<"board-reply" | "board-post">("board-reply");
   const [assistantTranscript, setAssistantTranscript] = useState<SessionTranscriptSnapshot | null>(
     null,
@@ -491,7 +511,38 @@ export function Hq2App(props: Hq2AppProps) {
   const pendingAttachAfterTurnRef = useRef<{ sessionId: string; label: string } | null>(null);
   const autoAttachingRef = useRef(false);
 
+  /**
+   * Cross-view navigation (tab switch, jump to agent / team / channel, `Ctrl+]`, opening or closing
+   * the full-screen conversation) closes the SOURCE view's transient inputs — reader / thread search
+   * and filter prompts, count prefixes, the sidebar filter's typing mode, the custom `#channel`
+   * editor and move mode — so no hidden input keeps owning the keyboard. Composer drafts are kept.
+   */
+  const closeTransientInputs = () => {
+    if (convPromptModeRef.current !== "none") {
+      updateConvPromptMode("none");
+      updateConvPromptText("");
+    }
+    if (convCountPrefixRef.current) updateConvCountPrefix("");
+    if (threadPromptModeRef.current !== "none") {
+      updateThreadPromptMode("none");
+      updateThreadPromptText("");
+    }
+    if (threadCountPrefixRef.current) updateThreadCountPrefix("");
+    setFilterMode(false);
+    if (composerEditingChannelRef.current) updateComposerEditingChannel(false);
+    const move = moveModeRef.current;
+    if (move) {
+      followSessionIdRef.current = move.sessionId;
+      updateMoveMode(null);
+    }
+  };
+  /** Switches the top-level tab (always through {@link closeTransientInputs}). */
+  const switchTab = (next: ActiveTab) => {
+    closeTransientInputs();
+    setActiveTab(next);
+  };
   const updateFocusedSessionId = (next: string | null) => {
+    if (next !== focusedSessionIdRef.current) closeTransientInputs();
     focusedSessionIdRef.current = next;
     setFocusedSessionId(next);
   };
@@ -510,14 +561,21 @@ export function Hq2App(props: Hq2AppProps) {
   };
   const updateBoardComposerKind = (next: "board-reply" | "board-post") => {
     boardComposerKindRef.current = next;
-    setBoardComposerKind(next);
   };
   const updateBoardThreadOpen = (next: boolean) => {
     boardThreadOpenRef.current = next;
     setBoardThreadOpen(next);
   };
   const openBoardThreadDrawer = (focusComposer = true) => {
+    // A post that is still sending has no real thread yet: there is nothing to reply to, so its
+    // thread never opens (from any entry: Enter, →, `r`, empty Enter in the composer).
+    if (selectedThreadPendingRef.current) {
+      setNotice({ level: "info", text: PENDING_POST_NOTICE });
+      return;
+    }
     updateBoardThreadOpen(true);
+    setThreadStickToBottom(true);
+    setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
     setBoardFocus("thread");
     updateBoardComposerKind("board-reply");
     updateComposerEditingChannel(false);
@@ -601,17 +659,75 @@ export function Hq2App(props: Hq2AppProps) {
   };
   const [modal, setModal] = useState<ActiveModal>(null);
   const promptedInitialBoardSetupRef = useRef(false);
-  const [notice, setNotice] = useState<{ level: "info" | "warn" | "error"; text: string } | null>(
-    null,
-  );
-
-  // Auto-dismiss transient footer notices so shortcuts return automatically
+  // Transient notices render as top-right toasts (never replacing the footer hints). Each toast
+  // auto-expires (errors stay longest); `setNotice(null)` dismisses all of them.
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const toastSeqRef = useRef(0);
+  const notice: NoticeState | null = toasts.at(-1) ?? null;
+  const setNotice = (next: NoticeState | null) => {
+    const timers = toastTimersRef.current;
+    if (!next) {
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+      setToasts((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const id = `toast-${++toastSeqRef.current}`;
+    timers.set(
+      id,
+      setTimeout(() => {
+        timers.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, TOAST_TTL_MS[next.level]),
+    );
+    setToasts((prev) => {
+      // Re-posting the same text just refreshes it (moves it to the newest slot).
+      const kept = prev.filter((t) => !(t.text === next.text && t.level === next.level));
+      const out = [...kept, { id, level: next.level, text: next.text }];
+      for (const dropped of out.slice(0, Math.max(0, out.length - TOAST_MAX))) {
+        const timer = timers.get(dropped.id);
+        if (timer) clearTimeout(timer);
+        timers.delete(dropped.id);
+      }
+      return out.slice(-TOAST_MAX);
+    });
+  };
   useEffect(() => {
-    if (!notice) return;
-    const ms = notice.level === "info" ? 4_000 : 6_000;
-    const timer = setTimeout(() => setNotice(null), ms);
-    return () => clearTimeout(timer);
-  }, [notice]);
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  // Appearance (theme / reduced motion) changes from Settings bump this epoch so the whole tree
+  // re-renders (and memoised panes remount) with the new palette.
+  const [themeEpoch, setThemeEpoch] = useState(0);
+  const [reducedMotion, setReducedMotionState] = useState(() => isReducedMotion());
+  const handleAppearanceChange = (prefs: AppearancePrefs) => {
+    if (typeof prefs.theme === "string" && prefs.theme !== getActiveThemeName()) applyTheme(prefs.theme);
+    if (typeof prefs.reducedMotion === "boolean") setReducedMotion(prefs.reducedMotion);
+    // Starts / stops the shared spinner interval (it never runs with reduced motion on).
+    setReducedMotionState(isReducedMotion());
+    setThemeEpoch((n) => n + 1);
+  };
+
+  // Command palette (`:` in keys mode, `Ctrl+O` anywhere)
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteOpenRef = useRef(false);
+  const updatePaletteOpen = (next: boolean) => {
+    paletteOpenRef.current = next;
+    setPaletteOpen(next);
+  };
+
+  // `Ctrl+]` / palette jump target that must stay visible even when the `/` filter hides it.
+  const [revealSessionId, setRevealSessionId] = useState<string | null>(null);
+  const revealSessionIdRef = useRef<string | null>(null);
+  const updateRevealSessionId = (next: string | null) => {
+    revealSessionIdRef.current = next;
+    setRevealSessionId(next);
+  };
   const [pluginComponent, setPluginComponent] = useState<ComponentType<PluginViewProps> | null>(
     null,
   );
@@ -750,86 +866,48 @@ export function Hq2App(props: Hq2AppProps) {
     };
   }, [props.backend, props.cwd]);
 
-  // Build unified left pane rows (Team header row + sorted members + sorted Standalone agents)
-  const leftRows = useMemo<LeftRow[]>(() => {
-    const q = filterQuery.trim().toLowerCase();
-    const matchesFilter = (s: AgentSession, teamName?: string) => {
-      if (!q) return true;
-      return (
-        s.name.toLowerCase().includes(q) ||
-        (s.title?.toLowerCase().includes(q) ?? false) ||
-        s.harness.toLowerCase().includes(q) ||
-        (s.model?.toLowerCase().includes(q) ?? false) ||
-        (s.settings.model?.toLowerCase().includes(q) ?? false) ||
-        s.host.toLowerCase().includes(q) ||
-        (s.branch?.toLowerCase().includes(q) ?? false) ||
-        (teamName?.toLowerCase().includes(q) ?? false)
-      );
-    };
+  // ONE attention set ("needs you") drives the header count, `Ctrl+]` cycling and the sidebar group.
+  // The Assistant's own question / permission card counts too (one Assistant item at most).
+  const assistantInteractionPending = Boolean(
+    assistantTranscript?.pendingInteraction &&
+      snapshot.assistant?.session &&
+      assistantTranscript.sessionId === snapshot.assistant.session.id,
+  );
+  const attentionItems = useMemo(
+    () =>
+      getAttentionItems(
+        {
+          sessions: snapshot.sessions,
+          assistant: snapshot.assistant,
+          pendingNotificationAuthRequests: snapshot.pendingNotificationAuthRequests,
+        },
+        undefined,
+        { assistantInteractionPending },
+      ),
+    [snapshot.sessions, snapshot.assistant, snapshot.pendingNotificationAuthRequests, assistantInteractionPending],
+  );
+  const needsYouSessionIds = useMemo(
+    () => attentionItems.flatMap((it) => (it.kind === "session" ? [it.sessionId] : [])),
+    [attentionItems],
+  );
+  const revealSessionIds = useMemo(
+    () => (revealSessionId ? new Set([revealSessionId]) : undefined),
+    [revealSessionId],
+  );
 
-    const effectiveTeamId = (s: AgentSession): string | undefined =>
-      moveMode && moveMode.sessionId === s.id
-        ? (moveMode.targetTeamId ?? undefined)
-        : s.teamId;
-
-    const teamBlocks = snapshot.teams
-      .map((team) => {
-        const members = snapshot.sessions
-          .filter((s) => effectiveTeamId(s) === team.id)
-          .sort(compareSessionsForSidebar);
-        const visibleMembers = members.filter((m) => matchesFilter(m, team.name));
-        const waitingCount = members.filter((m) => m.status === "waiting_for_input").length;
-        const workingCount = members.filter((m) => m.status === "working").length;
-        const latestMessageMs =
-          members.length > 0
-            ? Math.max(...members.map(getSessionLastMessageMs))
-            : Date.parse(team.createdAt) || 0;
-        return { team, members, visibleMembers, waitingCount, workingCount, latestMessageMs };
-      })
-      .filter((b) => !q || b.team.name.toLowerCase().includes(q) || b.visibleMembers.length > 0)
-      .sort((a, b) => {
-        const waitDiff = (b.waitingCount > 0 ? 1 : 0) - (a.waitingCount > 0 ? 1 : 0);
-        if (waitDiff !== 0) return waitDiff;
-        const workDiff = (b.workingCount > 0 ? 1 : 0) - (a.workingCount > 0 ? 1 : 0);
-        if (workDiff !== 0) return workDiff;
-        if (b.latestMessageMs !== a.latestMessageMs) return b.latestMessageMs - a.latestMessageMs;
-        return a.team.name.localeCompare(b.team.name);
-      });
-
-    const rowsOut: LeftRow[] = [];
-    for (const block of teamBlocks) {
-      rowsOut.push({
-        kind: "team",
-        id: `team:${block.team.id}`,
-        team: block.team,
-        memberCount: block.members.length,
-        waitingCount: block.waitingCount,
-      });
-      for (const m of block.visibleMembers) {
-        rowsOut.push({
-          kind: "agent",
-          id: `agent:${m.id}`,
-          session: m,
-          team: block.team,
-          indented: true,
-        });
-      }
-    }
-
-    const soloSessions = snapshot.sessions
-      .filter((s) => !effectiveTeamId(s) && matchesFilter(s))
-      .sort(compareSessionsForSidebar);
-    for (const s of soloSessions) {
-      rowsOut.push({
-        kind: "agent",
-        id: `agent:${s.id}`,
-        session: s,
-        indented: false,
-      });
-    }
-
-    return rowsOut;
-  }, [snapshot.teams, snapshot.sessions, filterQuery, moveMode]);
+  // Build unified left pane rows ("Needs you" group + Team header row + sorted members + sorted Standalone agents)
+  const leftRows = useMemo<LeftRow[]>(
+    () =>
+      buildLeftRows({
+        teams: snapshot.teams,
+        sessions: snapshot.sessions,
+        filterQuery,
+        moveMode,
+        needsYouSessionIds,
+        revealSessionIds,
+      }),
+    [snapshot.teams, snapshot.sessions, filterQuery, moveMode, needsYouSessionIds, revealSessionIds],
+  );
 
   // Keep selection following a recently moved agent or pinned across background re-sorts
   useEffect(() => {
@@ -853,8 +931,8 @@ export function Hq2App(props: Hq2AppProps) {
     }
   }, [leftRows, moveMode]);
 
-  const showPixelMasthead = rows >= 26 && columns >= 64;
-  const headerRows = showPixelMasthead ? WORDMARK_ROWS_WITH_TRAIL : 1;
+  // The working screens always use the compact 1-row header.
+  const headerRows = 1;
 
   const moveRowIdx = moveMode
     ? leftRows.findIndex((r) => r.kind === "agent" && r.session.id === moveMode.sessionId)
@@ -866,6 +944,9 @@ export function Hq2App(props: Hq2AppProps) {
     const clamped = Math.max(0, Math.min(Math.max(0, leftRows.length - 1), nextIdx));
     const nextRow = leftRows[clamped];
     selectedRowIdRef.current = nextRow?.id ?? null;
+    // A `Ctrl+]` / palette reveal only lasts while its row stays selected.
+    const reveal = revealSessionIdRef.current;
+    if (reveal && nextRow?.id !== `agent:${reveal}`) updateRevealSessionId(null);
     if (!focusedSessionIdRef.current) {
       const nextKey =
         nextRow?.kind === "agent"
@@ -877,9 +958,10 @@ export function Hq2App(props: Hq2AppProps) {
     }
     setSelectedRowIdx(clamped);
   };
-  const leftVisibleRows = Math.max(6, rows - headerRows - 5);
-  const leftScrollOffset = computeScrollWindow(leftRows.length, clampedRowIdx, leftVisibleRows);
-  const visibleLeftRows = leftRows.slice(leftScrollOffset, leftScrollOffset + leftVisibleRows);
+  // Agents-tab body height (between the 1-row app header and the 1-row footer). The sidebar does
+  // its own grouping / windowing (see `shell/sidebar-layout.ts`); selection stays a `leftRows` index.
+  const agentsBodyRows = Math.max(4, rows - headerRows - 1);
+  const showAgentsWelcome = snapshot.sessions.length === 0 && snapshot.teams.length === 0;
 
   const focusedSession = useMemo(
     () => (focusedSessionId ? snapshot.sessions.find((s) => s.id === focusedSessionId) ?? null : null),
@@ -963,6 +1045,50 @@ export function Hq2App(props: Hq2AppProps) {
 
   const visibleAgentSession = focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : null);
 
+  /**
+   * Select a session's sidebar row on the Agents tab (list focus). If the `/` filter hides it, the
+   * session is revealed (filter text + composer drafts stay intact) until selection moves away.
+   */
+  const jumpToSession = (sessionId: string) => {
+    switchTab("agents");
+    updateFocusedSessionId(null);
+    updateAgentsFocus("list");
+    updateComposerFocused(false);
+    const idx = leftRows.findIndex((r) => r.kind === "agent" && r.session.id === sessionId);
+    if (idx >= 0) {
+      selectRowIndex(idx);
+      return;
+    }
+    selectedRowIdRef.current = `agent:${sessionId}`;
+    followSessionIdRef.current = sessionId;
+    updateRevealSessionId(sessionId);
+  };
+
+  /** `Ctrl+]`: cycle through the attention set (the same list the header counts). */
+  const cycleAttention = (): boolean => {
+    if (attentionItems.length === 0) {
+      setNotice({ level: "info", text: "Nothing needs you right now." });
+      return false;
+    }
+    const curKey =
+      activeTab === "assistant"
+        ? "assistant"
+        : activeTab === "agents" && visibleAgentSession
+          ? `session:${visibleAgentSession.id}`
+          : null;
+    const curIdx = curKey ? attentionItems.findIndex((it) => attentionItemKey(it) === curKey) : -1;
+    const next = attentionItems[(curIdx + 1) % attentionItems.length]!;
+    if (next.kind === "assistant") {
+      switchTab("assistant");
+      updateFocusedSessionId(null);
+      // Keys mode so the approval keys (y / a / n) work once the request is armed.
+      updateComposerFocused(false);
+      return true;
+    }
+    jumpToSession(next.sessionId);
+    return true;
+  };
+
   // Unified Protocol/Conversation Transcript polling (ALWAYS structured view, NEVER raw PTY!)
   useEffect(() => {
     if (activeTab !== "agents" || !visibleAgentSession) {
@@ -1041,12 +1167,13 @@ export function Hq2App(props: Hq2AppProps) {
     hasPendingOptimisticBoard ||
     (activeTab === "board" && (loadingBoard || loadingThread));
   useEffect(() => {
-    if (!hasAnyAnimation) return;
+    // Reduced motion: no animation clock at all (spinners render their static glyph).
+    if (!hasAnyAnimation || reducedMotion) return;
     const timer = setInterval(() => {
       setSpinnerFrame((f) => (f + 1) % 240);
     }, 110);
     return () => clearInterval(timer);
-  }, [hasAnyAnimation]);
+  }, [hasAnyAnimation, reducedMotion]);
 
   const effectiveTranscript = useMemo<SessionTranscriptSnapshot>(() => {
     const base: SessionTranscriptSnapshot =
@@ -1067,19 +1194,39 @@ export function Hq2App(props: Hq2AppProps) {
     return base;
   }, [activeTranscript, visibleAgentSession]);
 
-  const leftWidth = Math.max(34, Math.min(48, Math.floor(columns * 0.36)));
-  const previewContentWidth = Math.max(20, columns - leftWidth - 4);
-  const fullScreenContentWidth = Math.max(20, columns - 4);
+  // Narrow terminals show ONE Agents pane at a time (list OR conversation) instead of squeezing a
+  // >=34-col rail next to a tiny transcript. `leftWidth` is the rail width actually rendered and
+  // `paneLeftWidth` is what the right-hand pane must subtract (0 when it is shown alone).
+  const narrowLayout = columns < NARROW_LAYOUT_COLUMNS;
+  const narrowShowsList = narrowLayout && agentsFocus === "list" && !focusedSessionId;
+  const wideLeftWidth = Math.max(34, Math.min(48, Math.floor(columns * 0.36)));
+  const leftWidth = narrowLayout ? (narrowShowsList ? columns : 0) : wideLeftWidth;
+  const paneLeftWidth = narrowLayout ? 0 : wideLeftWidth;
+  // Conversation lines are built 1 column narrower than the viewport: ConversationViewport draws a
+  // 1-column scrollbar when the transcript overflows. The preview pane is borderless and padded
+  // 1 column each side, so the viewport is `pane − 2` wide and lines are built at `pane − 3`.
+  const previewContentWidth = Math.max(20, columns - paneLeftWidth - 3);
+  const fullScreenContentWidth = Math.max(20, columns - 5);
+
+  const activeTranscriptAnimated = hasAnimatedTranscriptContent(effectiveTranscript);
+  const activeTranscriptSpinnerFrame = activeTranscriptAnimated ? spinnerFrame : 0;
 
   const previewConversationLines = useMemo(
     () =>
       !focusedSession && visibleAgentSession
         ? buildConversationRenderLines(effectiveTranscript, previewContentWidth, {
             verbose: verboseTranscript,
-            spinnerFrame,
+            spinnerFrame: activeTranscriptSpinnerFrame,
           })
         : [],
-    [focusedSession, visibleAgentSession, effectiveTranscript, previewContentWidth, verboseTranscript, spinnerFrame],
+    [
+      focusedSession,
+      visibleAgentSession,
+      effectiveTranscript,
+      previewContentWidth,
+      verboseTranscript,
+      activeTranscriptSpinnerFrame,
+    ],
   );
 
   const sessionViewLines = useMemo(
@@ -1087,10 +1234,16 @@ export function Hq2App(props: Hq2AppProps) {
       focusedSession
         ? buildConversationRenderLines(effectiveTranscript, fullScreenContentWidth, {
             verbose: verboseTranscript,
-            spinnerFrame,
+            spinnerFrame: activeTranscriptSpinnerFrame,
           })
         : [],
-    [focusedSession, effectiveTranscript, fullScreenContentWidth, verboseTranscript, spinnerFrame],
+    [
+      focusedSession,
+      effectiveTranscript,
+      fullScreenContentWidth,
+      verboseTranscript,
+      activeTranscriptSpinnerFrame,
+    ],
   );
 
   // Reset conversation `less` scroll/search/filter state when switching to a different agent
@@ -1115,14 +1268,22 @@ export function Hq2App(props: Hq2AppProps) {
 
   const effectiveAssistantTranscript = useMemo<SessionTranscriptSnapshot>(() => {
     const asstSession = snapshot.assistant?.session;
+    // A transcript for ANOTHER session (the Assistant was replaced; the new read is in flight) may
+    // keep its history TEXT on screen, but nothing live: its pending interaction, plan, active
+    // action and queue are dropped, and it keeps its own `sessionId` so the request resolver
+    // refuses anything it might still carry.
+    const matches = Boolean(assistantTranscript && (!asstSession || assistantTranscript.sessionId === asstSession.id));
     const base: SessionTranscriptSnapshot =
-      assistantTranscript && (!asstSession || assistantTranscript.sessionId === asstSession.id || assistantTranscript.items.length > 0)
+      assistantTranscript && matches
         ? assistantTranscript
-        : {
-            sessionId: asstSession?.id ?? "",
-            items: [],
-            queuedMessages: [],
-          };
+        : assistantTranscript && assistantTranscript.items.length > 0
+          ? stripLiveTranscriptState(assistantTranscript)
+          : {
+              sessionId: asstSession?.id ?? "",
+              items: [],
+              queuedMessages: [],
+            };
+    if (!matches && assistantTranscript && assistantTranscript.items.length > 0) return base;
     if (asstSession?.status === "working" && !base.activeAction) {
       return {
         ...base,
@@ -1133,15 +1294,24 @@ export function Hq2App(props: Hq2AppProps) {
     return base;
   }, [assistantTranscript, snapshot.assistant?.session]);
 
+  const assistantTranscriptAnimated = hasAnimatedTranscriptContent(effectiveAssistantTranscript);
+  const assistantSpinnerFrame = assistantTranscriptAnimated ? spinnerFrame : 0;
+
   const assistantViewLines = useMemo(
     () =>
       activeTab === "assistant"
         ? buildConversationRenderLines(effectiveAssistantTranscript, fullScreenContentWidth, {
             verbose: verboseTranscript,
-            spinnerFrame,
+            spinnerFrame: assistantSpinnerFrame,
           })
         : [],
-    [activeTab, effectiveAssistantTranscript, fullScreenContentWidth, verboseTranscript, spinnerFrame],
+    [
+      activeTab,
+      effectiveAssistantTranscript,
+      fullScreenContentWidth,
+      verboseTranscript,
+      assistantSpinnerFrame,
+    ],
   );
 
   // Team Row Board Peek when a Team header row is selected
@@ -1252,6 +1422,10 @@ export function Hq2App(props: Hq2AppProps) {
   const clampedThreadIdx = Math.min(selectedThreadIdx, Math.max(0, visibleBoardThreads.length - 1));
   const selectedThreadSummary = visibleBoardThreads[clampedThreadIdx];
   const postTargetChannel = resolvePostTargetChannel(selectedChannelKey, selectedThreadSummary);
+  // The selected Board thread is an optimistic post that is still sending (no real id yet).
+  const selectedThreadPending = Boolean(selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX));
+  const selectedThreadPendingRef = useRef(false);
+  selectedThreadPendingRef.current = selectedThreadPending;
   const isSpecificBoardChannel =
     selectedChannelKey !== BOARD_CHANNEL_ALL && selectedChannelKey !== BOARD_CHANNEL_DECISIONS;
 
@@ -1263,6 +1437,11 @@ export function Hq2App(props: Hq2AppProps) {
       updateComposerChannel(postTargetChannel);
     }
   }, [selectedChannelKey, isSpecificBoardChannel, postTargetChannel]);
+
+  // Selection moved onto a still-sending post while the drawer was open (arrow keys): close it.
+  useEffect(() => {
+    if (boardThreadOpen && selectedThreadPending) closeBoardThreadDrawer(false);
+  }, [boardThreadOpen, selectedThreadPending]);
 
   // Close Thread Drawer automatically if the open channel has no messages left
   useEffect(() => {
@@ -1325,9 +1504,6 @@ export function Hq2App(props: Hq2AppProps) {
                 : "none"
           : "none";
 
-  const activeBoardPostChannel =
-    (composerChannel.trim().replace(/^#/, "") || postTargetChannel);
-
   // Per-conversation persistent draft key — switching agents/teams/channels/threads/tabs
   // automatically saves & restores each conversation's own independent draft text!
   const activeDraftKey: string | null =
@@ -1371,7 +1547,67 @@ export function Hq2App(props: Hq2AppProps) {
     activeTab === "assistant" ? effectiveAssistantTranscript : effectiveTranscript;
   const activeConversationSession =
     activeTab === "assistant" ? snapshot.assistant?.session ?? null : visibleAgentSession;
-  const activeInteraction = activeConversationTranscript.pendingInteraction ?? null;
+
+  // Any overlay (modal incl. Help / Settings, palette, delete / handoff dialog) owns the keyboard.
+  const overlayOpen = modal !== null || paletteOpen || Boolean(confirmDelete) || Boolean(handoffConfirm);
+
+  // THE request that is on screen (`displayedRequest`, drawn by the views even beneath an overlay)
+  // and THE request keys may answer right now (`activeRequest`, null while an overlay is open).
+  // Rendering, arming, keyboard dispatch and footer hints all consume these — see
+  // `shell/active-request.ts` for the visibility rules and the single priority table.
+  const activeRequestInput: ActiveRequestInput = {
+    activeTab: typeof activeTab === "string" ? activeTab : "plugin",
+    overlayOpen,
+    agents: {
+      fullScreenSession: focusedSession,
+      selectedSession: selectedRow?.kind === "agent" ? selectedRow.session : null,
+      narrowLayout,
+      paneFocus: agentsFocus,
+      welcomeShown: showAgentsWelcome,
+      attachQueued: Boolean(focusedSession && pendingAttachAfterTurn?.sessionId === focusedSession.id),
+      interaction: effectiveTranscript.pendingInteraction ?? null,
+      interactionSessionId: effectiveTranscript.sessionId,
+      notificationAuthRequests: snapshot.pendingNotificationAuthRequests,
+    },
+    assistant: {
+      configured: isAssistantConfigured,
+      session: snapshot.assistant?.session ?? null,
+      codeEdit: snapshot.assistant?.pendingCodeEditRequest ?? null,
+      bugReport: snapshot.assistant?.pendingBugReportRequest ?? null,
+      interaction: effectiveAssistantTranscript.pendingInteraction ?? null,
+      interactionSessionId: effectiveAssistantTranscript.sessionId,
+    },
+  };
+  const displayedRequest = resolveDisplayedRequest(activeRequestInput);
+  const activeRequest = resolveActiveRequest(activeRequestInput);
+
+  // Approval arming: ONE timer for the current `activeRequest.key`. It restarts whenever the
+  // request is hidden or replaced (overlay open/close, narrow-layout pane switch, selection change,
+  // a different request taking priority), so `APPROVAL_ARM_MS` always measures CONTINUOUS
+  // on-screen, keyboard-answerable time (see `guardArmed` in the keyboard handler).
+  const approvalArmRef = useRef<{ key: string | null; since: number }>({ key: null, since: 0 });
+  if (approvalArmRef.current.key !== (activeRequest?.key ?? null)) {
+    approvalArmRef.current = { key: activeRequest?.key ?? null, since: Date.now() };
+  }
+  const isApprovalArmed = (approvalKey: string): boolean => {
+    const arm = approvalArmRef.current;
+    return arm.key === approvalKey && Date.now() - arm.since >= APPROVAL_ARM_MS;
+  };
+  // Interaction-card navigation (highlighted option + detail scroll) belongs to ONE request: it
+  // resets whenever `activeRequest.key` changes (like the arm timer). Moving it is never an answer.
+  const cardNavRef = useRef<{ key: string | null } & InteractionCardNav>({ key: null, optionIdx: 0, detailOffset: 0 });
+  const [, setCardNavEpoch] = useState(0);
+  if (cardNavRef.current.key !== (activeRequest?.key ?? null)) {
+    cardNavRef.current = { key: activeRequest?.key ?? null, optionIdx: 0, detailOffset: 0 };
+  }
+  const cardNav: InteractionCardNav = {
+    optionIdx: cardNavRef.current.optionIdx,
+    detailOffset: cardNavRef.current.detailOffset,
+  };
+  const updateCardNav = (patch: Partial<InteractionCardNav>) => {
+    cardNavRef.current = { ...cardNavRef.current, ...patch };
+    setCardNavEpoch((n) => n + 1);
+  };
   const mentionTargetChannel =
     effectiveComposerMode === "board-reply"
       ? selectedThreadSummary?.channel
@@ -1433,7 +1669,8 @@ export function Hq2App(props: Hq2AppProps) {
 
   useEffect(() => {
     activeThreadIdRef.current = selectedThreadSummary?.id ?? null;
-    setThreadScrollOffset(0);
+    setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+    setThreadStickToBottom(true);
     updateThreadCountPrefix("");
     updateThreadPromptMode("none");
     updateThreadPromptText("");
@@ -1471,6 +1708,26 @@ export function Hq2App(props: Hq2AppProps) {
     threadFollowModeRef.current = threadFollowMode;
   }, [threadFollowMode]);
 
+  // Resolve live "X is typing…" indicators for the active channel & open thread
+  const boardTyping = useMemo(
+    () =>
+      resolveTypingAgentsForBoard({
+        sessions: snapshot.sessions,
+        teams: snapshot.teams,
+        selectedChannelKey,
+        visibleThreads: visibleBoardThreads,
+        activeThread: mergedActiveThread,
+      }),
+    [snapshot.sessions, snapshot.teams, selectedChannelKey, visibleBoardThreads, mergedActiveThread],
+  );
+  const boardTypingRowCount = boardThreadOpen
+    ? threadPromptMode === "none" && boardTyping.threadTypers.length > 0
+      ? 1
+      : 0
+    : boardTyping.channelTypers.length > 0
+      ? 1
+      : 0;
+
   // Compute wrapped & filtered thread lines once so scrolling, search, and rendering stay 100% in sync
   const hasThreadInputBar =
     effectiveComposerMode === "board-reply" ||
@@ -1489,22 +1746,26 @@ export function Hq2App(props: Hq2AppProps) {
       threadPromptMode === "none" &&
       (effectiveComposerMode === "board-reply" || effectiveComposerMode === "board-post") &&
       !composerEditingChannel;
-    if (!isBoardComposer) return base;
-    const composerPaneW = boardThreadOpen ? base.threadWidth : base.messagesWidth;
-    const composerLines = buildComposerDisplayLines(
-      composerText,
-      Math.max(12, composerPaneW - 6),
-      4,
-      composerFocused,
-    ).lines.length;
-    const mentionPopupRows =
-      composerFocused && mentionSuggestions.length > 0 ? mentionSuggestions.length + 3 : 0;
+    let extraRows = boardTypingRowCount;
+    if (isBoardComposer) {
+      const composerPaneW = boardThreadOpen ? base.threadWidth : base.messagesWidth;
+      const composerLines = buildComposerDisplayLines(
+        composerText,
+        boardComposerTextWidth(composerPaneW),
+        4,
+        composerFocused,
+      ).lines.length;
+      const mentionPopupRows =
+        composerFocused && mentionSuggestions.length > 0 ? mentionSuggestions.length + 3 : 0;
+      extraRows += Math.max(0, composerLines - 1) + mentionPopupRows;
+    }
+    if (extraRows === 0) return base;
     return computeBoardLayout(
       columns,
       rows,
       hasThreadInputBar,
       headerRows,
-      Math.max(0, composerLines - 1) + mentionPopupRows,
+      extraRows,
       boardThreadOpen,
     );
   }, [
@@ -1513,6 +1774,7 @@ export function Hq2App(props: Hq2AppProps) {
     hasThreadInputBar,
     headerRows,
     boardThreadOpen,
+    boardTypingRowCount,
     threadPromptMode,
     effectiveComposerMode,
     composerFocused,
@@ -1520,6 +1782,26 @@ export function Hq2App(props: Hq2AppProps) {
     composerText,
     mentionSuggestions.length,
   ]);
+  // Panes the Board layout hides at the current width (channels rail below ~66 cols; the feed
+  // behind an open thread drawer at ~80 cols). Focus must never move to a hidden pane.
+  const boardChannelsHidden =
+    computeBoardLayout(columns, rows, false, headerRows, 0, false).channelsWidth === 0;
+  const boardFeedHiddenBehindDrawer =
+    computeBoardLayout(columns, rows, false, headerRows, 0, true).messagesWidth === 0;
+  const focusBoardPane = (target: BoardFocusPane) => {
+    if (target === "channels" && boardChannelsHidden) {
+      // No visible rail: close the drawer (moving "left") or stay on the feed.
+      if (boardThreadOpenRef.current) closeBoardThreadDrawer(false);
+      setBoardFocus("messages");
+      return;
+    }
+    if (target === "messages" && boardThreadOpenRef.current && boardFeedHiddenBehindDrawer) {
+      closeBoardThreadDrawer(false);
+      return;
+    }
+    setBoardFocus(target);
+  };
+
   const rawThreadLines = useMemo(
     () =>
       mergedActiveThread
@@ -1532,7 +1814,10 @@ export function Hq2App(props: Hq2AppProps) {
     [rawThreadLines, threadFilterPattern],
   );
   const maxThreadScroll = Math.max(0, filteredThreadLines.length - boardLayout.maxThreadLines);
-  const clampedThreadScroll = Math.min(threadScrollOffset, maxThreadScroll);
+  const clampedThreadScroll =
+    threadStickToBottom || threadFollowMode
+      ? maxThreadScroll
+      : Math.min(threadScrollOffset, maxThreadScroll);
   const threadMatchIndices = useMemo(
     () => findMatchingLineIndices(filteredThreadLines, threadSearchQuery),
     [filteredThreadLines, threadSearchQuery],
@@ -1542,12 +1827,12 @@ export function Hq2App(props: Hq2AppProps) {
     [threadMatchIndices],
   );
 
-  // Auto-scroll to bottom when new replies arrive in Follow mode (`F`)
+  // Auto-scroll to bottom when new replies arrive while pinned at bottom or in Follow mode (`F`)
   useEffect(() => {
-    if (threadFollowMode) {
+    if (threadStickToBottom || threadFollowMode) {
       setThreadScrollOffset(maxThreadScroll);
     }
-  }, [threadFollowMode, maxThreadScroll, filteredThreadLines.length]);
+  }, [threadStickToBottom, threadFollowMode, maxThreadScroll, filteredThreadLines.length]);
 
   // Load plugin client view component when a plugin tab is active
   useEffect(() => {
@@ -1574,11 +1859,6 @@ export function Hq2App(props: Hq2AppProps) {
       alive = false;
     };
   }, [activeTab, snapshot.pluginViews]);
-
-  const waitingSessions = useMemo(
-    () => snapshot.sessions.filter((s) => s.status === "waiting_for_input"),
-    [snapshot.sessions],
-  );
 
   const copyActiveContent = (mode: "latest" | "full") => {
     let text: string | null = null;
@@ -1624,13 +1904,18 @@ export function Hq2App(props: Hq2AppProps) {
     );
   };
 
-  const filterInputFocused = filterMode && modal === null;
+  const filterInputFocused = filterMode && modal === null && !paletteOpen;
   const threadPromptInputFocused =
-    modal === null && activeTab === "board" && boardFocus === "thread" && threadPromptMode !== "none";
+    modal === null &&
+    !paletteOpen &&
+    activeTab === "board" &&
+    boardFocus === "thread" &&
+    threadPromptMode !== "none";
   const convPromptInputFocused =
-    modal === null && activeTab === "agents" && convPromptMode !== "none";
+    modal === null && !paletteOpen && activeTab === "agents" && convPromptMode !== "none";
   const composerOverlayBlocking =
     modal !== null ||
+    paletteOpen ||
     filterMode ||
     Boolean(confirmDelete) ||
     Boolean(moveMode) ||
@@ -1668,7 +1953,7 @@ export function Hq2App(props: Hq2AppProps) {
   };
 
   const applyPastedChunk = (raw: string) => {
-    if (modal !== null) return;
+    if (modal !== null || paletteOpenRef.current) return;
 
     if (filterMode) {
       const clean = sanitizePastedText(raw, { singleLine: true });
@@ -1735,6 +2020,7 @@ export function Hq2App(props: Hq2AppProps) {
   useTextPaste((text) => {
     if (
       modal !== null ||
+      paletteOpenRef.current ||
       filterInputFocused ||
       threadPromptInputFocused ||
       convPromptInputFocused ||
@@ -1775,12 +2061,411 @@ export function Hq2App(props: Hq2AppProps) {
     return threadPromptTextRef.current;
   };
 
-  // Main keyboard handler (inactive while any modal is open)
+  // ── Destructive delete (confirmed ONLY by `y` in the ConfirmDialog overlay) ─────────────────
+  const performDelete = (pendingDelete: { kind: "agent" | "team"; id: string; label: string }) => {
+    updateConfirmDelete(null);
+    if (pendingDelete.kind === "agent") {
+      if (!props.backend.removeSession) {
+        setNotice({ level: "error", text: "Delete is unavailable in this backend." });
+        return;
+      }
+      void props.backend
+        .removeSession(pendingDelete.id)
+        .then(() => setNotice({ level: "info", text: `Deleted agent "${pendingDelete.label}".` }))
+        .catch((err) =>
+          setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+        );
+      return;
+    }
+    if (!props.backend.removeTeam) {
+      setNotice({ level: "error", text: "Delete team is unavailable in this backend." });
+      return;
+    }
+    void props.backend
+      .removeTeam(pendingDelete.id)
+      .then(() => setNotice({ level: "info", text: `Deleted team "${pendingDelete.label}".` }))
+      .catch((err) =>
+        setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+      );
+  };
+
+  // ── Command palette: ONE declarative command list (kept in sync with the real shortcuts) ────
+  const openPalette = () => {
+    if (filterMode) setFilterMode(false);
+    updatePaletteOpen(true);
+  };
+  const closePalette = () => updatePaletteOpen(false);
+  const openSettings = (section: SettingsSection) => {
+    if (section === "assistant") void refreshTemplates(props.cwd).catch(() => {});
+    if (section === "templates") {
+      const activeRepoRoot =
+        selectedRow?.kind === "team"
+          ? selectedRow.team.repoRoot
+          : selectedRow?.kind === "agent"
+            ? selectedRow.session.repoRoot
+            : undefined;
+      void refreshTemplates(activeRepoRoot ?? props.cwd).catch(() => {});
+    }
+    setModal({ kind: "settings", section, focus: "content" });
+  };
+  const persistAppearance = (prefs: AppearancePrefs) => {
+    try {
+      saveTuiPrefs(prefs);
+    } catch (err) {
+      setNotice({ level: "warn", text: `Could not save TUI prefs: ${err instanceof Error ? err.message : String(err)}` });
+    }
+    handleAppearanceChange(prefs);
+  };
+  const toggleFollow = () => {
+    if (activeTab === "assistant") {
+      setAssistantFollowMode((v) => !v);
+    } else if (activeTab === "board") {
+      setThreadFollowMode((v) => !v);
+    } else {
+      setSessionViewFollowMode((v) => !v);
+    }
+  };
+  const selectTeamRow = (teamId: string) => {
+    switchTab("agents");
+    updateFocusedSessionId(null);
+    updateAgentsFocus("list");
+    updateComposerFocused(false);
+    const idx = leftRows.findIndex((r) => r.kind === "team" && r.team.id === teamId);
+    if (idx >= 0) {
+      selectRowIndex(idx);
+      return;
+    }
+    // Hidden by the `/` filter → clear the filter, then pin the team row by id.
+    selectedRowIdRef.current = `team:${teamId}`;
+    setFilterQuery("");
+    syncInputValue(filterInputRef.current, "");
+  };
+  const openBoardChannel = (channel: string) => {
+    switchTab("board");
+    setSelectedChannelKeyState(channel);
+    setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
+    setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+    setThreadStickToBottom(true);
+    updateComposerChannel(channel);
+    closeBoardThreadDrawer(true);
+  };
+
+  /**
+   * Palette / `/` "Filter agents": the filter input lives in the Agents sidebar, so first leave any
+   * full-screen conversation, focus the list (the narrow layout then shows the list pane) and drop
+   * composer focus — the filter box and its results are always visible while it owns the keyboard.
+   */
+  const openAgentFilter = () => {
+    switchTab("agents");
+    updateFocusedSessionId(null);
+    updateAgentsFocus("list");
+    unfocusComposer();
+    setFilterMode(true);
+  };
+  // A conversation (agent preview / full screen, or the configured Assistant) is on screen.
+  const conversationShown =
+    (activeTab === "agents" && !showAgentsWelcome && Boolean(focusedSession ?? (selectedRow?.kind === "agent" && !narrowShowsList ? selectedRow : null))) ||
+    (activeTab === "assistant" && isAssistantConfigured);
+  // `F` follow applies to the shown conversation or an open Board thread.
+  const followTargetShown = conversationShown || (activeTab === "board" && boardThreadOpen);
+
+  const paletteCommands: CommandPaletteItem[] = (() => {
+    const out: CommandPaletteItem[] = [];
+    const action = (
+      id: string,
+      title: string,
+      run: () => void,
+      shortcut?: string,
+      keywords?: string,
+    ) => out.push({ id: `action:${id}`, section: "Actions", title, run, shortcut, keywords });
+    action("tab-agents", "Go to Agents", () => {
+      switchTab("agents");
+      updateFocusedSessionId(null);
+      updateAgentsFocus("list");
+      updateComposerFocused(false);
+    }, "a", "tab sessions list");
+    action("tab-board", "Go to Board", () => {
+      switchTab("board");
+      closeBoardThreadDrawer(true);
+    }, "b", "tab channels vercel");
+    action("tab-assistant", "Go to Assistant", () => {
+      switchTab("assistant");
+      updateComposerFocused(true);
+    }, "s", "tab chat hq2");
+    for (const pv of snapshot.pluginViews) {
+      action(
+        `plugin:${pv.pluginId}:${pv.viewId}`,
+        `Go to ${pv.title}`,
+        () => switchTab({ pluginId: pv.pluginId, viewId: pv.viewId, title: pv.title }),
+        pv.shortcut,
+        `plugin view ${pv.pluginId}`,
+      );
+    }
+    action(
+      "next-attention",
+      `Jump to next “needs you”${attentionItems.length > 0 ? ` (${attentionItems.length})` : ""}`,
+      () => void cycleAttention(),
+      "ctrl+]",
+      "waiting attention approve permission",
+    );
+    action("new", "New team / agent", () => setModal({ kind: "new" }), "n", "create spawn");
+    const memberTeam =
+      selectedRow?.kind === "team" ? selectedRow.team : selectedRow?.kind === "agent" ? selectedRow.team : undefined;
+    if (memberTeam) {
+      action("add-member", `Add teammate to ${memberTeam.name}`, () => setModal({ kind: "add-member", team: memberTeam }), "+", "new member agent");
+    }
+    action("import", "Import session", () => setModal({ kind: "import" }), "m", "external resume");
+    action("filter", "Filter agents", openAgentFilter, "/", "search find");
+    action("settings", "Open Settings", () => openSettings("assistant"), "S", "preferences config");
+    action("settings-appearance", "Settings: Appearance", () => openSettings("appearance"), undefined, "theme motion mouse");
+    action("settings-board", "Settings: Board", () => openSettings("board"), "B", "vercel connect");
+    action("settings-templates", "Settings: Templates & prompts", () => openSettings("templates"), "T", "cooperation system");
+    action("settings-plugins", "Settings: Plugins", () => openSettings("plugins"), "P", "extensions");
+    action("settings-hosts", "Settings: Hosts", () => openSettings("hosts"), "H", "ssh remote");
+    action("help", "Help", () => setModal({ kind: "help" }), "?", "keys shortcuts");
+    // Only offered while a conversation they affect is on screen.
+    if (conversationShown) {
+      action("verbose", `${verboseTranscript ? "Hide" : "Show"} verbose transcript`, () => setVerboseTranscript((v) => !v), "v", "toggle tools details");
+    }
+    if (followTargetShown) action("follow", "Toggle follow (auto-scroll)", toggleFollow, "F", "tail scroll");
+    const activeTheme = getActiveThemeName();
+    for (const theme of ["obsidian", "high-contrast", "soft"] as const) {
+      action(
+        `theme:${theme}`,
+        `Theme: ${theme}${theme === activeTheme ? " (current)" : ""}`,
+        () => persistAppearance({ theme }),
+        undefined,
+        "appearance colors palette",
+      );
+    }
+    action(
+      "reduced-motion",
+      `${reducedMotion ? "Disable" : "Enable"} reduced motion`,
+      () => persistAppearance({ reducedMotion: !reducedMotion }),
+      undefined,
+      "animation spinner accessibility",
+    );
+
+    const teamName = new Map(snapshot.teams.map((t) => [t.id, t.name] as const));
+    for (const sess of snapshot.sessions) {
+      const tn = sess.teamId ? teamName.get(sess.teamId) : undefined;
+      const label = sess.title && sess.title !== sess.name ? `${sess.name} · ${sess.title}` : sess.name;
+      out.push({
+        id: `agent:${sess.id}`,
+        section: "Agents",
+        title: tn ? `${tn}/${label}` : label,
+        detail: `${statusGlyph(sess.status).glyph} ${sess.status.replace(/_/g, " ")}`,
+        keywords: `${sess.harness} ${sess.host} ${sess.branch ?? ""}`,
+        run: () => jumpToSession(sess.id),
+      });
+    }
+    for (const team of snapshot.teams) {
+      const members = snapshot.sessions.filter((x) => x.teamId === team.id).length;
+      out.push({
+        id: `team:${team.id}`,
+        section: "Teams",
+        title: team.name,
+        detail: `${members} agent${members === 1 ? "" : "s"}`,
+        keywords: team.templateName ?? "",
+        run: () => selectTeamRow(team.id),
+      });
+    }
+    for (const ch of postableChannels) {
+      out.push({
+        id: `channel:${ch}`,
+        section: "Board",
+        title: `#${ch}`,
+        keywords: "channel board",
+        run: () => openBoardChannel(ch),
+      });
+    }
+    return out;
+  })();
+
+  /**
+   * Inputs of {@link resolveKeyboardOwner}. `live` reads the refs the key handler mutates within a
+   * burst of keys; the footer reads the rendered state — both feed the SAME resolver.
+   */
+  const keyboardOwnerInput = (opts: { live: boolean }) => {
+    const live = opts.live;
+    const fsId = live ? focusedSessionIdRef.current : focusedSessionId;
+    const paneFocus = live ? agentsFocusRef.current : agentsFocus;
+    return {
+      overlayOpen:
+        modal !== null ||
+        (live ? paletteOpenRef.current : paletteOpen) ||
+        Boolean(live ? confirmDeleteRef.current : confirmDelete) ||
+        Boolean(live ? handoffConfirmRef.current : handoffConfirm),
+      filterMode,
+      tab: (typeof activeTab === "string" ? activeTab : "plugin") as "agents" | "board" | "assistant" | "plugin",
+      composerAvailable: effectiveComposerMode !== "none",
+      composerFocused: live ? composerFocusedRef.current : composerFocused,
+      moveMode: Boolean(live ? moveModeRef.current : moveMode),
+      threadPromptOpen: (live ? threadPromptModeRef.current : threadPromptMode) !== "none",
+      boardFocus,
+      boardThreadOpen: live ? boardThreadOpenRef.current : boardThreadOpen,
+      convPromptOpen: (live ? convPromptModeRef.current : convPromptMode) !== "none",
+      conversationFocused:
+        Boolean(fsId && focusedSession) || (paneFocus === "conversation" && selectedRow?.kind === "agent"),
+    };
+  };
+
+  const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+  /**
+   * THE way a request answer / send is confirmed: success (toast, draft gone) ONLY once the backend
+   * resolved AND did not return `ok: false`. A rejection or `ok: false` shows an error toast with the
+   * reason and runs `onFail` (e.g. restore the draft); the request card is never cleared by the UI,
+   * so it stays on screen and answerable (its arm is untouched — still armed).
+   */
+  const confirmResponse = <R,>(
+    pending: Promise<R> | undefined,
+    failLabel: string,
+    onOk: (res: R) => void,
+    onFail?: () => void,
+  ) => {
+    if (!pending) {
+      setNotice({ level: "error", text: `${failLabel}: unavailable in this backend.` });
+      onFail?.();
+      return;
+    }
+    void pending
+      .then((res) => {
+        const rejected =
+          res !== null && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false;
+        if (rejected) {
+          const reason = (res as { error?: unknown; message?: unknown }).error ?? (res as { message?: unknown }).message;
+          setNotice({
+            level: "error",
+            text: `${failLabel}: ${typeof reason === "string" && reason ? reason : "the daemon did not accept it"}.`,
+          });
+          onFail?.();
+          return;
+        }
+        onOk(res);
+      })
+      .catch((err) => {
+        setNotice({ level: "error", text: `${failLabel}: ${errText(err)}` });
+        onFail?.();
+      });
+  };
+  /** Re-keys a draft (e.g. a reply kept for a still-sending post once its real thread id exists). */
+  const moveDraft = (fromKey: string, toKey: string) => {
+    const text = composerDraftsRef.current[fromKey];
+    if (!text || fromKey === toKey) return;
+    updateComposerText("", fromKey);
+    restoreDraft(toKey, text);
+  };
+  /** Puts a sent-but-failed message back into its draft (prepended to anything typed since). */
+  const restoreDraft = (draftKey: string | null, text: string) => {
+    if (!draftKey || !text) return;
+    const cur = composerDraftsRef.current[draftKey] ?? "";
+    updateComposerText(cur ? `${text}\n${cur}` : text, draftKey);
+  };
+
+  /** Answers option `idx` of an interaction request (digits and the highlighted-option `Enter`). */
+  const answerInteractionOption = (req: Extract<ActiveRequest, { kind: "interaction" }>, idx: number) => {
+    const interaction = req.interaction;
+    const target = req.session;
+    const chosen = interaction.options[idx];
+    if (!chosen) return;
+    confirmResponse(
+      props.backend.respondInteraction?.({
+        sessionId: req.sessionId,
+        interactionId: interaction.id,
+        optionId: chosen.id,
+        decision: chosen.decision,
+        ...(interaction.kind === "question" && interaction.questions?.[0]
+          ? { answers: { [interaction.questions[0].id]: [chosen.label] } }
+          : {}),
+      }),
+      `Could not send "${chosen.label}" to ${target.name}`,
+      () =>
+        setNotice({
+          level: "info",
+          text:
+            chosen.decision === "allow_always"
+              ? `Approved ${interaction.toolName ?? "tool"} — auto-approving future permissions for ${target.name} (/auto-approve off to revoke)`
+              : `Selected "${chosen.label}" for ${target.name}`,
+        }),
+    );
+  };
+
+  /** THE viewport height of the conversation on screen (same value its view renders with). */
+  const activeConversationViewportRows = (): number =>
+    activeTab === "assistant"
+      ? (assistantMetrics?.maxLines ?? 1)
+      : sessionMetrics
+        ? sessionMetrics.maxStreamLines
+        : previewMaxLines;
+
+  // Main keyboard handler (inactive while any modal / overlay is open).
+  //
+  // OpenTUI calls every global `useKeyboard` listener in registration order, and this App-level
+  // listener is registered before any overlay that mounts later (ConfirmDialog, CommandPalette,
+  // modals) — so an overlay's `stopPropagation()` can NOT stop this handler. Hence the explicit
+  // guards below: while an overlay is open it owns the keyboard and this handler does nothing.
   useKeyboard((key) => {
     if (modal !== null) return;
+    if (paletteOpenRef.current) return;
+    if (confirmDeleteRef.current) return;
+
+    // Guarded tmux handoff dialog (when user presses [t] on a busy `stream` session) owns the keyboard
+    const activeHandoff = handoffConfirmRef.current;
+    if (activeHandoff) {
+      if (key.sequence === "w" || key.sequence === "W") {
+        updateHandoffConfirm(null);
+        updatePendingAttachAfterTurn({
+          sessionId: activeHandoff.session.id,
+          label: activeHandoff.label,
+        });
+        setNotice({
+          level: "warn",
+          text: `Will open native CLI for "${activeHandoff.label}" once its turn finishes (Esc to cancel).`,
+        });
+        return;
+      }
+      if (key.sequence === "!") {
+        runTmuxAttach(activeHandoff.session, true);
+        return;
+      }
+      if (key.name === "space") {
+        updateHandoffConfirm(null);
+        updateAgentsFocus("conversation");
+        updateComposerEditingChannel(false);
+        updateComposerFocused(true);
+        return;
+      }
+      if (key.name === "return" && !focusedSessionIdRef.current) {
+        updateHandoffConfirm(null);
+        setSessionViewFollowMode(true);
+        setSessionViewScrollOffset(0);
+        updateFocusedSessionId(activeHandoff.session.id);
+        updateComposerFocused(true);
+        return;
+      }
+      if (key.name === "escape" || key.sequence === "n" || key.sequence === "N") {
+        updateHandoffConfirm(null);
+        return;
+      }
+      if (key.ctrl && key.name === "c") {
+        updateHandoffConfirm(null);
+      }
+      return;
+    }
+
+    // Command palette (`Ctrl+O`) — works everywhere, including while typing.
+    if (key.ctrl && key.name === "o" && !key.meta) {
+      key.preventDefault();
+      openPalette();
+      return;
+    }
+
+    // THE keyboard owner (same pure resolver the footer pill / hints use): every branch below
+    // routes by it, so the pill can never say TYPING while a key runs a shortcut.
+    const owner = resolveKeyboardOwner(keyboardOwnerInput({ live: true }));
 
     // Filter input mode (`/`) — native SingleLineInput handles all cursor/word editing
-    if (filterMode) {
+    if (owner === "filter") {
       if (key.ctrl && key.name === "v") {
         key.preventDefault();
         const clip = app.pasteText();
@@ -1808,104 +2493,97 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Jump to next waiting agent (Ctrl+]) — works in BOTH typing and hotkey modes!
+    // Jump to the next thing that needs you (Ctrl+]) — works in BOTH typing and hotkey modes!
+    // Cycles the SAME attention set the header counts (Assistant approvals + waiting agents +
+    // pending notification auth), revealing a target hidden by the `/` filter.
     if (key.ctrl && (key.name === "]" || key.sequence === "\x1d")) {
       key.preventDefault();
-      if (
-        (snapshot.assistant?.pendingCodeEditRequest || snapshot.assistant?.pendingBugReportRequest) &&
-        activeTab !== "assistant"
-      ) {
-        setActiveTab("assistant");
-        updateComposerFocused(true);
-        return;
-      }
-      const nextIdx = leftRows.findIndex(
-        (r, i) => i > clampedRowIdx && r.kind === "agent" && r.session.status === "waiting_for_input",
-      );
-      const wrapIdx =
-        nextIdx >= 0
-          ? nextIdx
-          : leftRows.findIndex(
-              (r) => r.kind === "agent" && r.session.status === "waiting_for_input",
-            );
-      if (wrapIdx >= 0) {
-        setActiveTab("agents");
-        updateFocusedSessionId(null);
-        selectRowIndex(wrapIdx);
-        updateAgentsFocus("list");
-        updateComposerFocused(false);
-      }
+      cycleAttention();
       return;
     }
 
-    // Pending interactive approvals work immediately when the composer is empty (even while typing mode is focused!)
-    if (
-      getLiveComposerText() === "" &&
-      !confirmDeleteRef.current &&
-      !moveModeRef.current &&
-      !handoffConfirmRef.current &&
-      threadPromptModeRef.current === "none" &&
-      convPromptModeRef.current === "none"
-    ) {
-      if (activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest) {
-        if (key.sequence === "y" || key.sequence === "Y") {
+    // Pending interactive approvals / answers — THE single place an approval key is consumed.
+    // Only `activeRequest` (the request whose card is on screen right now, see
+    // `shell/active-request.ts`) can be answered, by its kind; with no active request, `y` / `a` /
+    // `n` / `1` keep their normal meanings (copy / Agents tab / new / …). SAFETY: only when NO text
+    // input has focus — while the composer (or any prompt / filter / palette input) is focused, bare
+    // keys always go to the input (Esc first drops into keys / reader mode). The request must also
+    // have been continuously on screen for `APPROVAL_ARM_MS` (see `isApprovalArmed`). Esc is never
+    // forwarded to an agent; it only denies / cancels the hq2 Assistant's own requests.
+    // Swallows (and explains) a key that would answer a request that only just appeared.
+    const guardArmed = (approvalKey: string): boolean => {
+      if (isApprovalArmed(approvalKey)) return true;
+      key.preventDefault();
+      setNotice({ level: "warn", text: "Request just appeared — press the key again to answer." });
+      return false;
+    };
+    if (owner === "keys" || owner === "conv-reader" || owner === "thread-reader") {
+      const req = activeRequest;
+      const seq = key.sequence ?? "";
+      const lower = seq.toLowerCase();
+
+      // Interaction card navigation (the card on screen = `activeRequest`; same layout as drawn).
+      // `{` / `}` scroll a capped detail; on a selectable option list `↑` / `↓` move the highlight
+      // (not an answer: no arming) and `Enter` answers it (armed). `j` / `k` deliberately keep
+      // scrolling the transcript, and in the Agents sidebar `↑` / `↓` keep moving the selection.
+      const cardLayout = req?.kind === "interaction" ? activeCardLayout : null;
+      if (req?.kind === "interaction" && cardLayout) {
+        if ((seq === "{" || seq === "}") && !key.ctrl && !key.meta) {
           key.preventDefault();
-          void props.backend
-            .respondAssistantCodeEdit?.("once")
-            .then(() =>
-              setNotice({
-                level: "info",
-                text: "Authorized hq2 code edit for this task (auto-relocks when done).",
-              }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
+          if (cardLayout.detailScrollable) {
+            const maxOff = Math.max(0, cardLayout.detail.length - cardLayout.detailRows);
+            const next = Math.max(0, Math.min(maxOff, cardLayout.detailOffset + (seq === "}" ? 1 : -1)));
+            updateCardNav({ detailOffset: next });
+          }
           return;
         }
-        if (key.sequence === "a" || key.sequence === "A") {
+        const liveSelect =
+          cardLayout.selectable &&
+          !(activeTab === "agents" && !focusedSessionIdRef.current && agentsFocusRef.current === "list");
+        if (liveSelect && (key.name === "up" || key.name === "down") && !key.shift && !key.ctrl && !key.meta) {
           key.preventDefault();
-          void props.backend
-            .respondAssistantCodeEdit?.("session")
-            .then(() =>
-              setNotice({
-                level: "warn",
-                text: "Authorized hq2 code edits for this session (press [Esc] then [g] to revoke anytime).",
-              }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
+          const n = req.interaction.options.length;
+          const next = Math.max(0, Math.min(n - 1, cardLayout.selectedIdx + (key.name === "down" ? 1 : -1)));
+          updateCardNav({ optionIdx: next });
           return;
         }
-        if (key.sequence === "n" || key.sequence === "N") {
+        if (liveSelect && (key.name === "return" || key.name === "kpenter") && props.backend.respondInteraction) {
+          if (!guardArmed(req.key)) return;
           key.preventDefault();
-          void props.backend
-            .respondAssistantCodeEdit?.("deny")
-            .then(() => setNotice({ level: "info", text: "Denied hq2 code-edit request." }))
-            .catch(() => {});
+          answerInteractionOption(req, cardLayout.selectedIdx);
           return;
         }
       }
 
-      if (activeTab === "assistant" && snapshot.assistant?.pendingBugReportRequest) {
-        const pendingBug = snapshot.assistant.pendingBugReportRequest;
-        if (key.sequence === "y" || key.sequence === "Y") {
-          key.preventDefault();
-          void props.backend
-            .respondAssistantBugReport?.("submit")
-            .then((res) =>
-              setNotice({
-                level: "info",
-                text: res?.result?.message ?? `Submitted bug report to ${pendingBug.repo}.`,
-              }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
-          return;
+      if (req?.kind === "assistant-code-edit" && isRequestAnswerKey(req, seq, key.name)) {
+        if (!guardArmed(req.key)) return;
+        key.preventDefault();
+        if (lower === "y") {
+          confirmResponse(props.backend.respondAssistantCodeEdit?.("once"), "Could not authorize the code edit", () =>
+            setNotice({
+              level: "info",
+              text: "Authorized hq2 code edit for this task (auto-relocks when done).",
+            }),
+          );
+        } else if (lower === "a") {
+          confirmResponse(props.backend.respondAssistantCodeEdit?.("session"), "Could not authorize code edits", () =>
+            setNotice({
+              level: "warn",
+              text: "Authorized hq2 code edits for this session — esc then g revokes anytime.",
+            }),
+          );
+        } else {
+          confirmResponse(props.backend.respondAssistantCodeEdit?.("deny"), "Could not deny the code edit", () =>
+            setNotice({ level: "info", text: "Denied hq2 code-edit request." }),
+          );
         }
-        if (key.sequence === "e" || key.sequence === "E") {
+        return;
+      }
+
+      if (req?.kind === "assistant-bug-report") {
+        const pendingBug = req.request;
+        if (lower === "e") {
+          // View / edit the draft — not an answer, so no arming needed.
           key.preventDefault();
           if (props.backend.openInEditor) {
             void app
@@ -1913,7 +2591,7 @@ export function Hq2App(props: Hq2AppProps) {
               .then(() =>
                 setNotice({
                   level: "info",
-                  text: "Updated draft — press [y] to submit to GitHub or [n] to cancel.",
+                  text: "Updated draft — y submits to GitHub, n cancels.",
                 }),
               )
               .catch((err) =>
@@ -1924,154 +2602,137 @@ export function Hq2App(props: Hq2AppProps) {
           }
           return;
         }
-        if (key.sequence === "n" || key.sequence === "N") {
+        if (isRequestAnswerKey(req, seq, key.name)) {
+          if (!guardArmed(req.key)) return;
           key.preventDefault();
-          void props.backend
-            .respondAssistantBugReport?.("cancel")
-            .then(() => setNotice({ level: "info", text: "Canceled GitHub bug report (draft kept locally)." }))
-            .catch(() => {});
+          if (lower === "y") {
+            confirmResponse(props.backend.respondAssistantBugReport?.("submit"), "Could not submit the bug report", (res) =>
+              setNotice(
+                res?.result?.ok === false
+                  ? { level: "error", text: `Bug report not submitted: ${res.result.message}` }
+                  : { level: "info", text: res?.result?.message ?? `Submitted bug report to ${pendingBug.repo}.` },
+              ),
+            );
+          } else {
+            confirmResponse(props.backend.respondAssistantBugReport?.("cancel"), "Could not cancel the bug report", () =>
+              setNotice({ level: "info", text: "Canceled GitHub bug report (draft kept locally)." }),
+            );
+          }
           return;
         }
       }
 
-      // Structured Permission & Question Card instant selection (1..N, y, a, n) when composer is empty!
+      // Structured Permission & Question card: 1..N picks an option; y / a / n answer a permission.
+      if (req?.kind === "interaction" && props.backend.respondInteraction && isRequestAnswerKey(req, seq, key.name)) {
+        if (!guardArmed(req.key)) return;
+        key.preventDefault();
+        const interaction = req.interaction;
+        const target = req.session;
+        const digitIdx = /^[1-9]$/.test(seq) ? Number.parseInt(seq, 10) - 1 : -1;
+        if (digitIdx >= 0) {
+          answerInteractionOption(req, digitIdx);
+          return;
+        }
+        const decision = lower === "y" ? "allow" : lower === "a" ? "allow_always" : "deny";
+        confirmResponse(
+          props.backend.respondInteraction({
+            sessionId: req.sessionId,
+            interactionId: interaction.id,
+            decision,
+          }),
+          `Could not ${decision === "deny" ? "deny" : "approve"} ${interaction.toolName ?? "tool"} for ${target.name}`,
+          () =>
+            setNotice({
+              level: "info",
+              text:
+                decision === "deny"
+                  ? `Denied ${interaction.toolName ?? "tool"} for ${target.name}`
+                  : decision === "allow_always"
+                    ? `Approved ${interaction.toolName ?? "tool"} — auto-approving future permissions for ${target.name} (/auto-approve off to revoke)`
+                    : `Approved ${interaction.toolName ?? "tool"} (once)`,
+            }),
+        );
+        return;
+      }
+
       if (
-        activeInteraction &&
-        activeConversationSession &&
-        props.backend.respondInteraction &&
-        !(
-          activeTab === "assistant" &&
-          (snapshot.assistant?.pendingCodeEditRequest || snapshot.assistant?.pendingBugReportRequest)
-        )
+        req?.kind === "notification-auth" &&
+        props.backend.respondNotificationAuth &&
+        isRequestAnswerKey(req, seq, key.name)
       ) {
-        const digitIdx = /^[1-9]$/.test(key.sequence ?? "")
-          ? Number.parseInt(key.sequence!, 10) - 1
-          : -1;
-        if (digitIdx >= 0 && digitIdx < activeInteraction.options.length) {
-          key.preventDefault();
-          const chosen = activeInteraction.options[digitIdx]!;
-          void props.backend
-            .respondInteraction({
-              sessionId: activeConversationSession.id,
-              interactionId: activeInteraction.id,
-              optionId: chosen.id,
-              decision: chosen.decision,
-              ...(activeInteraction.kind === "question" && activeInteraction.questions?.[0]
-                ? { answers: { [activeInteraction.questions[0].id]: [chosen.label] } }
-                : {}),
-            })
-            .then(() =>
-              setNotice({
-                level: "info",
-                text:
-                  chosen.decision === "allow_always"
-                    ? `Approved ${activeInteraction.toolName ?? "tool"} — auto-approving future permissions for ${activeConversationSession.name} (/auto-approve off to revoke)`
-                    : `Selected "${chosen.label}" for ${activeConversationSession.name}`,
-              }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
-          return;
-        }
-        const permKey = (key.sequence ?? "").toLowerCase();
-        if (
-          activeInteraction.kind === "permission" &&
-          (permKey === "y" || permKey === "a" || permKey === "n")
-        ) {
-          key.preventDefault();
-          const decision =
-            permKey === "y" ? "allow" : permKey === "a" ? "allow_always" : "deny";
-          void props.backend
-            .respondInteraction({
-              sessionId: activeConversationSession.id,
-              interactionId: activeInteraction.id,
-              decision,
-            })
-            .then(() =>
-              setNotice({
-                level: "info",
-                text:
-                  decision === "deny"
-                    ? `Denied ${activeInteraction.toolName ?? "tool"} for ${activeConversationSession.name}`
-                    : decision === "allow_always"
-                      ? `Approved ${activeInteraction.toolName ?? "tool"} — auto-approving future permissions for ${activeConversationSession.name} (/auto-approve off to revoke)`
-                      : `Approved ${activeInteraction.toolName ?? "tool"} (once)`,
-              }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
-          return;
-        }
+        if (!guardArmed(req.key)) return;
+        key.preventDefault();
+        const pendingNotifyAuth = req.request;
+        const decision = lower === "y" ? "allow" : "deny";
+        confirmResponse(
+          props.backend.respondNotificationAuth({
+            requestId: pendingNotifyAuth.id,
+            decision,
+          }),
+          `Could not ${decision} notifications for ${pendingNotifyAuth.agentLabel}`,
+          () =>
+            setNotice({
+              level: "info",
+              text:
+                decision === "allow"
+                  ? `Authorized notifications for ${pendingNotifyAuth.agentLabel} (permanent).`
+                  : `Denied notification permission for ${pendingNotifyAuth.agentLabel}.`,
+            }),
+        );
+        return;
       }
 
-      const waitingAgentTarget =
-        activeTab === "agents"
+      // Raw passthrough (1 / y / a / n) to an agent waiting for input without a structured card.
+      if (req?.kind === "raw-waiting" && isRequestAnswerKey(req, seq, key.name)) {
+        if (!guardArmed(req.key)) return;
+        key.preventDefault();
+        const rawTarget = req.session.title || req.session.name;
+        confirmResponse(
+          props.backend.sendInput(req.sessionId, seq, {
+            literal: true,
+            enter: true,
+          }),
+          `Could not send "${seq}" to ${rawTarget}`,
+          () => setNotice({ level: "info", text: `Sent "${seq}" to ${rawTarget}` }),
+        );
+        return;
+      }
+
+      // `U` clears a quota pause for the agent whose "quota paused" banner is on screen (not a
+      // request: the banner only shows when no request card does).
+      const quotaTarget =
+        activeTab === "agents" && !displayedRequest
           ? (focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : undefined))
           : undefined;
-      const pendingNotifyAuth = waitingAgentTarget
-        ? snapshot.pendingNotificationAuthRequests?.find(
-            (r) => r.sessionId === waitingAgentTarget.id,
-          )
-        : undefined;
-      if (pendingNotifyAuth && props.backend.respondNotificationAuth) {
-        const k = (key.sequence ?? "").toLowerCase();
-        if (k === "y" || k === "n") {
-          key.preventDefault();
-          const decision = k === "y" ? "allow" : "deny";
-          void props.backend
-            .respondNotificationAuth({
-              requestId: pendingNotifyAuth.id,
-              decision,
-            })
-            .then(() =>
-              setNotice({
-                level: "info",
-                text:
-                  decision === "allow"
-                    ? `Authorized notifications for ${pendingNotifyAuth.agentLabel} (permanent).`
-                    : `Denied notification permission for ${pendingNotifyAuth.agentLabel}.`,
-              }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
-          return;
-        }
-      }
-      if (
-        waitingAgentTarget?.status === "waiting_for_input" &&
-        !pendingNotifyAuth &&
-        (key.sequence === "1" ||
-          key.sequence === "y" ||
-          key.sequence === "a" ||
-          key.sequence === "n")
-      ) {
+      if (quotaTarget?.status === "quota_limited" && seq === "U" && props.backend.clearQuota) {
         key.preventDefault();
-        void props.backend.sendInput(waitingAgentTarget.id, key.sequence, {
-          literal: true,
-          enter: true,
-        });
-        setNotice({
-          level: "info",
-          text: `Sent "${key.sequence}" to ${waitingAgentTarget.title || waitingAgentTarget.name}`,
-        });
+        const sq = resolveEffectiveQuotaForSession(snapshot.harnessQuotas, quotaTarget);
+        const bucket = sq?.bucket;
+        void props.backend
+          .clearQuota({
+            harness: quotaTarget.harness,
+            host: quotaTarget.host,
+            ...(bucket ? { bucket } : {}),
+            resume: true,
+          })
+          .then((res) => {
+            const label = res.bucket ? `${res.harness}/${res.bucket}` : res.harness;
+            setNotice({
+              level: "info",
+              text: res.cleared
+                ? `Cleared quota for ${label}${res.resumedSessionIds.length > 0 ? ` — resuming ${res.resumedSessionIds.length} session(s)` : ""}.`
+                : `No active quota pause for ${label}.`,
+            });
+          })
+          .catch((err) =>
+            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+          );
         return;
       }
     }
 
     // Always-open auto-focused message composer (active by default across Agents, Session, Assistant, and Board!)
-    const composerActive =
-      effectiveComposerMode !== "none" &&
-      composerFocusedRef.current &&
-      !confirmDeleteRef.current &&
-      !moveModeRef.current &&
-      !handoffConfirmRef.current &&
-      threadPromptModeRef.current === "none" &&
-      convPromptModeRef.current === "none";
-
-    if (composerActive) {
+    if (owner === "composer") {
       const liveComposerText = getLiveComposerText();
       const liveComposerChannel = getLiveComposerChannel();
       const activeMode = effectiveComposerMode;
@@ -2128,18 +2789,7 @@ export function Hq2App(props: Hq2AppProps) {
 
       const scrollActiveConversation = (delta: number) => {
         if (activeTab === "agents" && (focusedSession || selectedRow?.kind === "agent")) {
-          const maxVis = focusedSession
-            ? computeSessionViewLayout({
-                columns,
-                rows,
-                headerRows,
-                composerFocused: true,
-                composerText: composerTextRef.current,
-                hasStatusBanner:
-                  pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
-                  focusedSession.status === "waiting_for_input",
-              }).maxStreamLines
-            : previewMaxLines;
+          const maxVis = activeConversationViewportRows();
           const convMax = Math.max(0, filteredActiveConvLines.length - maxVis);
           const convCur = sessionViewFollowMode
             ? convMax
@@ -2150,18 +2800,7 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (activeTab === "assistant") {
-          const asstMaxRows = computeAssistantViewportRows({
-            rows,
-            headerRows,
-            composerLineCount: Math.max(
-              1,
-              buildComposerDisplayLines(composerTextRef.current, Math.max(16, columns - 10), 4, true).lines
-                .length,
-            ),
-            hasAuthBanner:
-              Boolean(snapshot.assistant?.pendingCodeEditRequest) ||
-              Boolean(snapshot.assistant?.pendingBugReportRequest),
-          });
+          const asstMaxRows = activeConversationViewportRows();
           const asstMax = Math.max(0, assistantViewLines.length - asstMaxRows);
           const asstCur = assistantFollowMode
             ? asstMax
@@ -2174,9 +2813,15 @@ export function Hq2App(props: Hq2AppProps) {
         if (activeTab === "board") {
           const next = Math.max(0, Math.min(maxThreadScroll, clampedThreadScroll + delta));
           setThreadScrollOffset(next);
+          setThreadStickToBottom(delta > 0 && next >= maxThreadScroll);
           if (delta < 0) setThreadFollowMode(false);
         }
       };
+      // Page sizes come from the SAME viewport height the view renders.
+      const composerViewport =
+        activeTab === "board" ? boardLayout.maxThreadLines : activeConversationViewportRows();
+      const composerFullPage = Math.max(1, composerViewport - 1);
+      const composerHalfPage = Math.max(1, Math.floor(composerViewport / 2));
 
       if (key.ctrl && key.name === "c") {
         key.preventDefault();
@@ -2255,20 +2900,21 @@ export function Hq2App(props: Hq2AppProps) {
         key.preventDefault();
         const steerText = liveComposerText.trim();
         if (steerText && activeConversationSession && props.backend.steerSession) {
+          const steerDraftKey = activeDraftKeyRef.current;
+          const steerDraft = liveComposerText;
           clearComposerDraft();
-          void props.backend
-            .steerSession(activeConversationSession.id, steerText)
-            .then((res) =>
+          confirmResponse(
+            props.backend.steerSession(activeConversationSession.id, steerText),
+            `Could not steer ${activeConversationSession.name}`,
+            (res) =>
               setNotice({
                 level: "info",
                 text: res.steered
                   ? `Steering ${activeConversationSession.name} immediately`
                   : `Queued steer message for ${activeConversationSession.name}`,
               }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
+            () => restoreDraft(steerDraftKey, steerDraft),
+          );
         }
         return;
       }
@@ -2379,7 +3025,8 @@ export function Hq2App(props: Hq2AppProps) {
           if (nextCh) {
             setSelectedChannelKeyState(nextCh.key);
             setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
-            setThreadScrollOffset(0);
+            setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+            setThreadStickToBottom(true);
             if (nextCh.kind === "channel") {
               updateComposerChannel(nextCh.key);
               syncActiveDraftKey(`board-post:${nextCh.key}`);
@@ -2388,16 +3035,15 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         if (activeTab === "board" && boardFocus === "messages") {
-          const nextIdx = Math.max(
-            0,
-            Math.min(Math.max(0, visibleBoardThreads.length - 1), clampedThreadIdx + dir),
-          );
+          const lastIdx = Math.max(0, visibleBoardThreads.length - 1);
+          const nextIdx = Math.max(0, Math.min(lastIdx, clampedThreadIdx + dir));
           if (boardThreadOpenRef.current) {
             const nextThread = visibleBoardThreads[nextIdx];
             syncActiveDraftKey(nextThread ? `board-reply:${nextThread.id}` : null);
           }
-          setSelectedThreadIdx(nextIdx);
-          setThreadScrollOffset(0);
+          setSelectedThreadIdx(dir > 0 && nextIdx >= lastIdx ? Number.MAX_SAFE_INTEGER : nextIdx);
+          setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+          setThreadStickToBottom(true);
           return;
         }
         scrollActiveConversation(dir);
@@ -2406,12 +3052,12 @@ export function Hq2App(props: Hq2AppProps) {
 
       if (key.name === "pageup") {
         key.preventDefault();
-        scrollActiveConversation(-Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        scrollActiveConversation(-composerFullPage);
         return;
       }
       if (key.name === "pagedown") {
         key.preventDefault();
-        scrollActiveConversation(Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        scrollActiveConversation(composerFullPage);
         return;
       }
 
@@ -2471,9 +3117,9 @@ export function Hq2App(props: Hq2AppProps) {
           key.preventDefault();
           if (boardThreadOpenRef.current) {
             closeBoardThreadDrawer(true);
-            setBoardFocus("channels");
+            focusBoardPane("channels");
           } else {
-            setBoardFocus((cur) => (cur === "channels" ? "messages" : "channels"));
+            focusBoardPane(boardFocus === "channels" ? "messages" : "channels");
           }
           return;
         }
@@ -2482,7 +3128,7 @@ export function Hq2App(props: Hq2AppProps) {
           if (boardThreadOpenRef.current) {
             closeBoardThreadDrawer(true);
           } else {
-            setBoardFocus("channels");
+            focusBoardPane("channels");
           }
           return;
         }
@@ -2559,14 +3205,14 @@ export function Hq2App(props: Hq2AppProps) {
       // Ctrl+U when empty scrolls conversation up half a page; otherwise native delete-to-line-start!
       if (key.ctrl && key.name === "u" && !editingChannel && liveComposerText.length === 0) {
         key.preventDefault();
-        scrollActiveConversation(-Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        scrollActiveConversation(-composerHalfPage);
         return;
       }
 
       // Ctrl+D when empty scrolls conversation down half a page; otherwise native forward-delete!
       if (key.ctrl && key.name === "d" && !editingChannel && liveComposerText.length === 0) {
         key.preventDefault();
-        scrollActiveConversation(Math.max(4, Math.floor((rows - headerRows - 8) / 2)));
+        scrollActiveConversation(composerHalfPage);
         return;
       }
 
@@ -2628,7 +3274,7 @@ export function Hq2App(props: Hq2AppProps) {
               setThreadScrollOffset(0);
               updateComposerChannel(teamCh);
               closeBoardThreadDrawer(true);
-              setActiveTab("board");
+              switchTab("board");
             } else if (selectedRow?.kind === "agent") {
               setSessionViewFollowMode(true);
               setSessionViewScrollOffset(0);
@@ -2689,59 +3335,113 @@ export function Hq2App(props: Hq2AppProps) {
               );
             return;
           }
+          if (
+            (text === "/quota clear" || text === "/quota-clear" || text === "/unblock") &&
+            props.backend.clearQuota
+          ) {
+            clearComposerDraft();
+            const sq = resolveEffectiveQuotaForSession(
+              snapshot.harnessQuotas,
+              activeConversationSession,
+            );
+            const bucket = sq?.bucket;
+            void props.backend
+              .clearQuota({
+                harness: activeConversationSession.harness,
+                host: activeConversationSession.host,
+                ...(bucket ? { bucket } : {}),
+                resume: true,
+              })
+              .then((res) => {
+                const label = res.bucket ? `${res.harness}/${res.bucket}` : res.harness;
+                setNotice({
+                  level: "info",
+                  text: res.cleared
+                    ? `Cleared quota for ${label}${res.resumedSessionIds.length > 0 ? ` — resuming ${res.resumedSessionIds.length} session(s)` : ""}.`
+                    : `No active quota pause for ${label}.`,
+                });
+              })
+              .catch((err) =>
+                setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
+              );
+            return;
+          }
           if (text.startsWith("/steer ") && props.backend.steerSession) {
             const steerBody = text.slice("/steer ".length).trim();
             if (steerBody) {
+              const steerDraftKey = activeDraftKeyRef.current;
               clearComposerDraft();
-              void props.backend
-                .steerSession(activeConversationSession.id, steerBody)
-                .then((res) =>
+              confirmResponse(
+                props.backend.steerSession(activeConversationSession.id, steerBody),
+                `Could not steer ${activeConversationSession.name}`,
+                (res) =>
                   setNotice({
                     level: "info",
                     text: res.steered
                       ? `Steering ${activeConversationSession.name} immediately`
                       : `Queued steer for ${activeConversationSession.name}`,
                   }),
-                )
-                .catch(() => {});
+                () => restoreDraft(steerDraftKey, liveComposerText),
+              );
               return;
             }
           }
         }
 
-        // If an interactive Permission/Question card is pending, Enter submits free-text comment / custom answer!
+        // A typed note + Enter answers the ACTIVE interaction card (deny-with-note for a permission,
+        // free-text answer for a question) — only when that card is the request on screen for THIS
+        // composer's conversation, accepts notes, and has been on screen for `APPROVAL_ARM_MS`.
+        const noteTarget = activeRequest;
         if (
-          (activeMode === "agent" || activeMode === "assistant") &&
-          activeInteraction &&
-          activeConversationSession &&
+          noteTarget?.kind === "interaction" &&
+          noteTarget.acceptsNote &&
+          ((activeMode === "agent" && noteTarget.scope === "agent" && noteTarget.sessionId === visibleAgentSession?.id) ||
+            (activeMode === "assistant" && noteTarget.scope === "assistant")) &&
           props.backend.respondInteraction
         ) {
+          if (!isApprovalArmed(noteTarget.key)) {
+            key.preventDefault();
+            setNotice({ level: "warn", text: "Request just appeared — press enter again to answer it." });
+            return;
+          }
+          const noteDraftKey = activeDraftKeyRef.current;
           clearComposerDraft();
-          const isPerm = activeInteraction.kind === "permission";
-          void props.backend
-            .respondInteraction({
-              sessionId: activeConversationSession.id,
-              interactionId: activeInteraction.id,
+          const interaction = noteTarget.interaction;
+          const isPerm = interaction.kind === "permission";
+          confirmResponse(
+            props.backend.respondInteraction({
+              sessionId: noteTarget.sessionId,
+              interactionId: interaction.id,
               decision: isPerm ? "deny" : "allow",
               comment: text,
-              ...(!isPerm && activeInteraction.questions?.[0]
-                ? { answers: { [activeInteraction.questions[0].id]: [text] } }
+              ...(!isPerm && interaction.questions?.[0]
+                ? { answers: { [interaction.questions[0].id]: [text] } }
                 : {}),
-            })
-            .then(() =>
+            }),
+            isPerm ? `Could not deny ${interaction.toolName ?? "tool"} with your note` : `Could not send your answer to ${noteTarget.session.name}`,
+            () =>
               setNotice({
                 level: "info",
                 text: isPerm
-                  ? `Denied ${activeInteraction.toolName ?? "tool"} with note`
-                  : `Sent answer to ${activeConversationSession.name}`,
+                  ? `Denied ${interaction.toolName ?? "tool"} with note`
+                  : `Sent answer to ${noteTarget.session.name}`,
               }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
+            // The typed note is never lost: it goes back into the composer.
+            () => restoreDraft(noteDraftKey, liveComposerText),
+          );
           return;
         }
 
+        // Eligibility BEFORE anything is cleared: a reply to a post that is still sending has no
+        // thread to go to yet — keep the draft and say so (no backend call).
+        if (activeMode === "board-reply" && selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
+          setNotice({ level: "info", text: PENDING_POST_NOTICE });
+          return;
+        }
+        // The draft is cleared optimistically and RESTORED if the backend rejects the send.
+        const sentDraftKey = activeDraftKeyRef.current;
+        const sentDraft = liveComposerText;
+        const restoreSent = () => restoreDraft(sentDraftKey, sentDraft);
         clearComposerDraft();
         if (activeMode === "assistant") {
           if (!props.backend.sendAssistantMessage) {
@@ -2749,19 +3449,19 @@ export function Hq2App(props: Hq2AppProps) {
             return;
           }
           setAssistantFollowMode(true);
-          void props.backend
-            .sendAssistantMessage(text)
-            .then(() => {
+          confirmResponse(
+            props.backend.sendAssistantMessage(text),
+            "Could not send to the hq2 Assistant",
+            () => {
               if (props.backend.getAssistantTranscript) {
                 void props.backend
                   .getAssistantTranscript(160)
                   .then((snap) => setAssistantTranscript(snap))
                   .catch(() => {});
               }
-            })
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
+            },
+            restoreSent,
+          );
         } else if (activeMode === "agent") {
           const targetSession =
             focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : undefined);
@@ -2769,19 +3469,27 @@ export function Hq2App(props: Hq2AppProps) {
           const willQueue =
             targetSession.runtimeMode === "protocol" &&
             (targetSession.status === "working" || targetSession.status === "waiting_for_input");
-          void props.backend
-            .sendInput(targetSession.id, text, { literal: true, enter: true })
-            .then(() =>
+          const isQuotaProbe = targetSession.status === "quota_limited";
+          confirmResponse(
+            props.backend.sendInput(
+              targetSession.id,
+              text,
+              isQuotaProbe
+                ? { literal: true, enter: true, source: { kind: "human" } }
+                : { literal: true, enter: true },
+            ),
+            `Could not ${willQueue ? "queue" : "send"} your message to ${targetSession.name}`,
+            () =>
               setNotice({
                 level: "info",
                 text: willQueue
                   ? `Queued message for ${targetSession.name} (delivers after current turn)`
-                  : `Sent message to ${targetSession.name}`,
+                  : isQuotaProbe
+                    ? `Sent probe message to ${targetSession.name} (will auto-resume fleet if quota recovered)`
+                    : `Sent message to ${targetSession.name}`,
               }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
+            restoreSent,
+          );
         } else if (
           activeMode === "team-post" &&
           selectedRow?.kind === "team" &&
@@ -2808,12 +3516,13 @@ export function Hq2App(props: Hq2AppProps) {
             })
             .catch((err) => {
               setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+              restoreSent();
+              setNotice({ level: "error", text: `Could not post: ${errText(err)}` });
             });
         } else if (activeMode === "board-reply" && selectedThreadSummary) {
           const targetThread = selectedThreadSummary;
           if (targetThread.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
-            setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
+            setNotice({ level: "info", text: PENDING_POST_NOTICE });
             return;
           }
           const opt = buildOptimisticBoardEntry({
@@ -2825,6 +3534,7 @@ export function Hq2App(props: Hq2AppProps) {
             ...prev,
             [targetThread.id]: [...(prev[targetThread.id] ?? []), opt.message],
           }));
+          setThreadStickToBottom(true);
           setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
           void props.backend
             .replyBoardThread(targetThread.id, text)
@@ -2837,6 +3547,7 @@ export function Hq2App(props: Hq2AppProps) {
                     : updated;
                 if (activeThreadIdRef.current === targetThread.id) {
                   setActiveThread(merged);
+                  setThreadStickToBottom(true);
                   setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
                 }
               } else if (created && activeThreadIdRef.current === targetThread.id) {
@@ -2868,7 +3579,8 @@ export function Hq2App(props: Hq2AppProps) {
                 }
                 return { ...prev, [targetThread.id]: remaining };
               });
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+              restoreSent();
+              setNotice({ level: "error", text: `Could not reply: ${errText(err)}` });
             });
         } else if (activeMode === "board-post" && props.backend.postBoardMessage) {
           const opt = buildOptimisticBoardEntry({ channel: targetCh, text });
@@ -2898,11 +3610,13 @@ export function Hq2App(props: Hq2AppProps) {
                 setActiveThread({ root: created, replies: [] });
               }
               setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
+              if (confirmedId) moveDraft(`board-reply:${opt.tempId}`, `board-reply:${confirmedId}`);
               setNotice({ level: "info", text: `Posted new conversation in #${targetCh}` });
             })
             .catch((err) => {
               setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+              restoreSent();
+              setNotice({ level: "error", text: `Could not post: ${errText(err)}` });
             });
         }
         return;
@@ -2933,8 +3647,20 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
+    // Command palette (`:`) in keys/reader mode (never while typing or inside a `less` prompt)
+    if (
+      key.sequence === ":" &&
+      !key.ctrl &&
+      !key.meta &&
+      (owner === "keys" || owner === "conv-reader" || owner === "thread-reader")
+    ) {
+      key.preventDefault();
+      openPalette();
+      return;
+    }
+
     // `less` search (`/`, `?`) and filter (`&`) prompt input inside Board Thread reader
-    if (activeTab === "board" && boardFocus === "thread" && threadPromptModeRef.current !== "none") {
+    if (owner === "thread-prompt") {
       const livePrompt = getLiveThreadPromptText();
       if (key.name === "escape") {
         key.preventDefault();
@@ -2952,7 +3678,8 @@ export function Hq2App(props: Hq2AppProps) {
         if (mode === "filter") {
           const nextFilter = rawInput.trim() || null;
           setThreadFilterPattern(nextFilter);
-          setThreadScrollOffset(0);
+          setThreadStickToBottom(!nextFilter);
+          setThreadScrollOffset(nextFilter ? 0 : Number.MAX_SAFE_INTEGER);
           setThreadActiveMatchLine(null);
           setThreadStatusMessage(nextFilter ? `Filtered: &${nextFilter}` : "Filter cleared");
           return;
@@ -2984,7 +3711,9 @@ export function Hq2App(props: Hq2AppProps) {
         } else {
           setThreadFollowMode(false);
           setThreadActiveMatchLine(hit.lineIndex);
-          setThreadScrollOffset(Math.min(maxThreadScroll, Math.max(0, hit.lineIndex)));
+          const target = Math.min(maxThreadScroll, Math.max(0, hit.lineIndex));
+          setThreadStickToBottom(target >= maxThreadScroll);
+          setThreadScrollOffset(target);
           setThreadStatusMessage(
             `${direction === "forward" ? "/" : "?"}${query} · match ${hit.matchPos + 1}/${matches.length}${hit.wrapped ? " (wrapped)" : ""}`,
           );
@@ -3012,7 +3741,7 @@ export function Hq2App(props: Hq2AppProps) {
     }
 
     // Authentic `less` pager keybindings when Thread Drawer is open in Reader/Hotkey mode
-    if (activeTab === "board" && boardThreadOpen && boardFocus === "thread") {
+    if (owner === "thread-reader") {
       // Ctrl+C stops Follow mode first (just like `less F`), otherwise exits client
       if (key.ctrl && key.name === "c") {
         if (threadFollowMode) {
@@ -3047,6 +3776,11 @@ export function Hq2App(props: Hq2AppProps) {
       };
 
       const clampScroll = (next: number) => Math.max(0, Math.min(maxThreadScroll, next));
+      const scrollThreadTo = (target: number) => {
+        const next = clampScroll(target);
+        setThreadScrollOffset(next);
+        setThreadStickToBottom(next >= maxThreadScroll);
+      };
       const fullPage = Math.max(1, boardLayout.maxThreadLines - 1);
       const halfPage = Math.max(1, Math.floor(boardLayout.maxThreadLines / 2));
 
@@ -3104,7 +3838,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.name === "tab") {
         updateThreadCountPrefix("");
         closeBoardThreadDrawer(false);
-        setBoardFocus("channels");
+        focusBoardPane("channels");
         return;
       }
 
@@ -3155,7 +3889,7 @@ export function Hq2App(props: Hq2AppProps) {
         } else {
           setThreadFollowMode(false);
           setThreadActiveMatchLine(hit.lineIndex);
-          setThreadScrollOffset(clampScroll(hit.lineIndex));
+          scrollThreadTo(hit.lineIndex);
           setThreadStatusMessage(
             `${dir === "forward" ? "/" : "?"}${threadSearchQuery} · match ${hit.matchPos + 1}/${threadMatchIndices.length}${hit.wrapped ? " (wrapped)" : ""}`,
           );
@@ -3167,6 +3901,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "F" && !key.ctrl && !key.meta) {
         updateThreadCountPrefix("");
         setThreadFollowMode(true);
+        setThreadStickToBottom(true);
         setThreadScrollOffset(maxThreadScroll);
         setThreadStatusMessage("FOLLOW: waiting for new replies · Esc / q / Ctrl+C to stop");
         return;
@@ -3182,7 +3917,7 @@ export function Hq2App(props: Hq2AppProps) {
       ) {
         const step = consumeCount() ?? 1;
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(clampedThreadScroll + step));
+        scrollThreadTo(clampedThreadScroll + step);
         return;
       }
 
@@ -3196,7 +3931,7 @@ export function Hq2App(props: Hq2AppProps) {
         const step = consumeCount() ?? 1;
         setThreadFollowMode(false);
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(clampedThreadScroll - step));
+        scrollThreadTo(clampedThreadScroll - step);
         return;
       }
 
@@ -3204,7 +3939,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "d" || (key.ctrl && key.name === "d")) {
         const step = consumeCount() ?? halfPage;
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(clampedThreadScroll + step));
+        scrollThreadTo(clampedThreadScroll + step);
         return;
       }
 
@@ -3213,7 +3948,7 @@ export function Hq2App(props: Hq2AppProps) {
         const step = consumeCount() ?? halfPage;
         setThreadFollowMode(false);
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(clampedThreadScroll - step));
+        scrollThreadTo(clampedThreadScroll - step);
         return;
       }
 
@@ -3227,7 +3962,7 @@ export function Hq2App(props: Hq2AppProps) {
       ) {
         const step = consumeCount() ?? fullPage;
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(clampedThreadScroll + step));
+        scrollThreadTo(clampedThreadScroll + step);
         return;
       }
 
@@ -3242,7 +3977,7 @@ export function Hq2App(props: Hq2AppProps) {
         const step = consumeCount() ?? fullPage;
         setThreadFollowMode(false);
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(clampedThreadScroll - step));
+        scrollThreadTo(clampedThreadScroll - step);
         return;
       }
 
@@ -3251,7 +3986,7 @@ export function Hq2App(props: Hq2AppProps) {
         const lineNum = consumeCount();
         setThreadFollowMode(false);
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(lineNum ? lineNum - 1 : 0));
+        scrollThreadTo(lineNum ? lineNum - 1 : 0);
         return;
       }
 
@@ -3259,7 +3994,7 @@ export function Hq2App(props: Hq2AppProps) {
       if ((key.sequence === "G" || key.sequence === ">") && !key.ctrl) {
         const lineNum = consumeCount();
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(lineNum ? lineNum - 1 : maxThreadScroll));
+        scrollThreadTo(lineNum ? lineNum - 1 : maxThreadScroll);
         return;
       }
 
@@ -3268,7 +4003,7 @@ export function Hq2App(props: Hq2AppProps) {
         const pctVal = Math.max(0, Math.min(100, consumeCount() ?? 0));
         setThreadFollowMode(false);
         setThreadStatusMessage(null);
-        setThreadScrollOffset(clampScroll(Math.round((pctVal / 100) * maxThreadScroll)));
+        scrollThreadTo(Math.round((pctVal / 100) * maxThreadScroll));
         return;
       }
 
@@ -3276,7 +4011,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "r" && !key.ctrl && !key.meta) {
         updateThreadCountPrefix("");
         if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
-          setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
+          setNotice({ level: "info", text: PENDING_POST_NOTICE });
         } else if (selectedThreadSummary) {
           updateBoardComposerKind("board-reply");
           updateComposerEditingChannel(false);
@@ -3284,7 +4019,7 @@ export function Hq2App(props: Hq2AppProps) {
         } else {
           setNotice({
             level: "warn",
-            text: "No conversation selected to reply to — press [p] to post a new message.",
+            text: "No conversation selected to reply to — p posts a new message.",
           });
         }
         return;
@@ -3324,7 +4059,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "a" && !key.ctrl && !key.meta) {
         updateThreadCountPrefix("");
         setThreadFollowMode(false);
-        setActiveTab("agents");
+        switchTab("agents");
         updateFocusedSessionId(null);
         updateAgentsFocus("list");
         updateComposerFocused(false);
@@ -3333,56 +4068,12 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "s" && !key.ctrl && !key.meta) {
         updateThreadCountPrefix("");
         setThreadFollowMode(false);
-        setActiveTab("assistant");
+        switchTab("assistant");
         updateComposerFocused(true);
         return;
       }
       // Consume unrecognized keys in Thread reader so they don't accidentally open unrelated modals
       if (threadCountPrefixRef.current) updateThreadCountPrefix("");
-      return;
-    }
-
-    // Inline delete confirmation mode (`d` on stopped agent or team -> y/Enter to confirm, n/Esc to cancel)
-    const pendingDelete = confirmDeleteRef.current;
-    if (pendingDelete) {
-      if (key.name === "return" || key.sequence === "y" || key.sequence === "Y") {
-        updateConfirmDelete(null);
-        if (pendingDelete.kind === "agent") {
-          if (!props.backend.removeSession) {
-            setNotice({ level: "error", text: "Delete is unavailable in this backend." });
-            return;
-          }
-          void props.backend
-            .removeSession(pendingDelete.id)
-            .then(() => {
-              setNotice({ level: "info", text: `Deleted agent "${pendingDelete.label}".` });
-            })
-            .catch((err) => {
-              setNotice({
-                level: "error",
-                text: err instanceof Error ? err.message : String(err),
-              });
-            });
-        } else {
-          if (!props.backend.removeTeam) {
-            setNotice({ level: "error", text: "Delete team is unavailable in this backend." });
-            return;
-          }
-          void props.backend
-            .removeTeam(pendingDelete.id)
-            .then(() => {
-              setNotice({ level: "info", text: `Deleted team "${pendingDelete.label}".` });
-            })
-            .catch((err) => {
-              setNotice({
-                level: "error",
-                text: err instanceof Error ? err.message : String(err),
-              });
-            });
-        }
-        return;
-      }
-      updateConfirmDelete(null);
       return;
     }
 
@@ -3475,68 +4166,10 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Guarded tmux handoff prompt (when user presses [t] on a busy `stream` session)
-    const activeHandoff = handoffConfirmRef.current;
-    if (activeHandoff) {
-      if (key.sequence === "w" || key.sequence === "W") {
-        updateHandoffConfirm(null);
-        updatePendingAttachAfterTurn({
-          sessionId: activeHandoff.session.id,
-          label: activeHandoff.label,
-        });
-        setNotice({
-          level: "warn",
-          text: `Will open native CLI for "${activeHandoff.label}" once its turn finishes (Esc to cancel).`,
-        });
-        return;
-      }
-      if (key.sequence === "!") {
-        runTmuxAttach(activeHandoff.session, true);
-        return;
-      }
-      if (key.name === "space") {
-        updateHandoffConfirm(null);
-        updateAgentsFocus("conversation");
-        updateComposerEditingChannel(false);
-        updateComposerFocused(true);
-        return;
-      }
-      if (key.name === "return" && !focusedSessionIdRef.current) {
-        updateHandoffConfirm(null);
-        setSessionViewFollowMode(true);
-        setSessionViewScrollOffset(0);
-        updateFocusedSessionId(activeHandoff.session.id);
-        updateComposerFocused(true);
-        return;
-      }
-      if (key.name === "escape" || key.sequence === "n" || key.sequence === "N") {
-        updateHandoffConfirm(null);
-        return;
-      }
-      return;
-    }
-
     // `less` search (`/`, `?`) and filter (`&`) prompt input inside Conversation Reader (Preview OR Full-Screen)
-    if (activeTab === "agents" && convPromptModeRef.current !== "none") {
+    if (owner === "conv-prompt") {
       const convSession = focusedSession ?? (selectedRow?.kind === "agent" ? selectedRow.session : null);
-      const convMaxVisible = focusedSession
-        ? computeSessionViewLayout({
-            columns,
-            rows,
-            headerRows,
-            composerFocused: false,
-            composerText: composerTextRef.current,
-            hasStatusBanner:
-              pendingAttachAfterTurnRef.current?.sessionId === focusedSession.id ||
-              focusedSession.status === "waiting_for_input",
-            extraOverlayRows:
-              computePlanStripRows(effectiveTranscript.plan, verboseTranscript) +
-              (effectiveTranscript.pendingInteraction
-                ? computeInteractionCardRows(effectiveTranscript.pendingInteraction, columns - 4)
-                : 0) +
-              3,
-          }).maxStreamLines
-        : previewMaxLines;
+      const convMaxVisible = activeConversationViewportRows();
       const convMaxScroll = Math.max(0, filteredActiveConvLines.length - convMaxVisible);
       const convCurrentScroll = sessionViewFollowMode
         ? convMaxScroll
@@ -3622,7 +4255,7 @@ export function Hq2App(props: Hq2AppProps) {
 
     // Authentic `less` pager keybindings in Conversation Reader (both 2-pane Preview AND Full-Screen SessionView!)
     const activeConvReaderSession =
-      activeTab === "agents" && !composerFocusedRef.current
+      owner === "conv-reader" && activeTab === "agents" && !composerFocusedRef.current
         ? focusedSessionIdRef.current && focusedSession
           ? focusedSession
           : agentsFocusRef.current === "conversation" && selectedRow?.kind === "agent"
@@ -3632,31 +4265,7 @@ export function Hq2App(props: Hq2AppProps) {
 
     if (activeConvReaderSession) {
       const isFullScreen = Boolean(focusedSessionIdRef.current && focusedSession);
-      const convLessRows = computeConversationLessBarRows({
-        promptMode: convPromptModeRef.current,
-        countPrefix: convCountPrefixRef.current,
-        statusMessage: convStatusMessage,
-        filterPattern: convFilterPattern,
-        readerActive: true,
-      });
-      const convMaxVisible = isFullScreen
-        ? computeSessionViewLayout({
-            columns,
-            rows,
-            headerRows,
-            composerFocused: false,
-            composerText: composerTextRef.current,
-            hasStatusBanner:
-              pendingAttachAfterTurnRef.current?.sessionId === activeConvReaderSession.id ||
-              activeConvReaderSession.status === "waiting_for_input",
-            extraOverlayRows:
-              computePlanStripRows(effectiveTranscript.plan, verboseTranscript) +
-              (effectiveTranscript.pendingInteraction
-                ? computeInteractionCardRows(effectiveTranscript.pendingInteraction, columns - 4)
-                : 0) +
-              convLessRows,
-          }).maxStreamLines
-        : previewMaxLines;
+      const convMaxVisible = activeConversationViewportRows();
       const convMaxScroll = Math.max(0, filteredActiveConvLines.length - convMaxVisible);
       const convCurrentScroll = sessionViewFollowMode
         ? convMaxScroll
@@ -4002,7 +4611,7 @@ export function Hq2App(props: Hq2AppProps) {
       if (key.sequence === "s" && !key.ctrl && !key.meta) {
         updateConvCountPrefix("");
         updateFocusedSessionId(null);
-        setActiveTab("assistant");
+        switchTab("assistant");
         updateComposerFocused(true);
         return;
       }
@@ -4017,158 +4626,21 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
 
-    // Direct key passthrough (1 / y / a / n / Esc) when selected agent is waiting_for_input!
-    if (
-      activeTab === "agents" &&
-      selectedRow?.kind === "agent" &&
-      selectedRow.session.status === "waiting_for_input"
-    ) {
-      if (key.name === "escape") {
-        void props.backend.sendInput(selectedRow.session.id, "Escape", { literal: false });
-        setNotice({ level: "info", text: `Sent Esc to ${selectedRow.session.title || selectedRow.session.name}` });
-        return;
-      }
-      if (
-        key.sequence === "1" ||
-        key.sequence === "y" ||
-        key.sequence === "a" ||
-        key.sequence === "n"
-      ) {
-        void props.backend.sendInput(selectedRow.session.id, key.sequence, {
-          literal: true,
-          enter: true,
-        });
-        setNotice({
-          level: "info",
-          text: `Sent "${key.sequence}" to ${selectedRow.session.title || selectedRow.session.name}`,
-        });
-        return;
-      }
-    }
-
-    // Pending hq2 Assistant code-edit authorization prompt (handled before global `a` tab key!)
-    if (activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest) {
-      if (key.sequence === "y" || key.sequence === "Y") {
-        void props.backend
-          .respondAssistantCodeEdit?.("once")
-          .then(() =>
-            setNotice({
-              level: "info",
-              text: "Authorized hq2 code edit for this task (auto-relocks when done).",
-            }),
-          )
-          .catch((err) =>
-            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-          );
-        return;
-      }
-      if (key.sequence === "a" || key.sequence === "A") {
-        void props.backend
-          .respondAssistantCodeEdit?.("session")
-          .then(() =>
-            setNotice({
-              level: "warn",
-              text: "Authorized hq2 code edits for this session (press [g] to revoke anytime).",
-            }),
-          )
-          .catch((err) =>
-            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-          );
-        return;
-      }
-      if (key.sequence === "n" || key.sequence === "N" || key.name === "escape") {
-        void props.backend
-          .respondAssistantCodeEdit?.("deny")
-          .then(() => setNotice({ level: "info", text: "Denied hq2 code-edit request." }))
-          .catch(() => {});
-        return;
-      }
-    }
-
-    // Pending hq2 Assistant bug-report review prompt (handled before global keys!)
-    if (activeTab === "assistant" && snapshot.assistant?.pendingBugReportRequest) {
-      const pendingBug = snapshot.assistant.pendingBugReportRequest;
-      if (key.sequence === "y" || key.sequence === "Y") {
-        void props.backend
-          .respondAssistantBugReport?.("submit")
-          .then((res) =>
-            setNotice({
-              level: "info",
-              text: res?.result?.message ?? `Submitted bug report to ${pendingBug.repo}.`,
-            }),
-          )
-          .catch((err) =>
-            setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-          );
-        return;
-      }
-      if (key.sequence === "e" || key.sequence === "E") {
-        if (props.backend.openInEditor) {
-          void app
-            .suspendTerminal(() => props.backend.openInEditor!(pendingBug.filePath))
-            .then(() =>
-              setNotice({
-                level: "info",
-                text: "Updated draft — press [y] to submit to GitHub or [n] to cancel.",
-              }),
-            )
-            .catch((err) =>
-              setNotice({ level: "error", text: err instanceof Error ? err.message : String(err) }),
-            );
-        } else {
-          setNotice({ level: "warn", text: `Draft file: ${pendingBug.filePath}` });
-        }
-        return;
-      }
-      if (key.sequence === "n" || key.sequence === "N" || key.name === "escape") {
-        void props.backend
-          .respondAssistantBugReport?.("cancel")
-          .then(() => setNotice({ level: "info", text: "Canceled GitHub bug report (draft kept locally)." }))
-          .catch(() => {});
-        return;
-      }
-    }
-
-    // Jump to next waiting agent (Ctrl+]) — also jumps to pending Assistant approvals!
-    if (key.ctrl && (key.name === "]" || key.sequence === "\x1d")) {
-      if (
-        (snapshot.assistant?.pendingCodeEditRequest || snapshot.assistant?.pendingBugReportRequest) &&
-        activeTab !== "assistant"
-      ) {
-        setActiveTab("assistant");
-        return;
-      }
-      const nextIdx = leftRows.findIndex(
-        (r, i) => i > clampedRowIdx && r.kind === "agent" && r.session.status === "waiting_for_input",
-      );
-      const wrapIdx =
-        nextIdx >= 0
-          ? nextIdx
-          : leftRows.findIndex(
-              (r) => r.kind === "agent" && r.session.status === "waiting_for_input",
-            );
-      if (wrapIdx >= 0) {
-        setActiveTab("agents");
-        selectRowIndex(wrapIdx);
-      }
-      return;
-    }
-
     // Global tab switching & unified Settings modal
     if (key.sequence === "a") {
-      setActiveTab("agents");
+      switchTab("agents");
       updateFocusedSessionId(null);
       updateAgentsFocus("list");
       updateComposerFocused(false);
       return;
     }
     if (key.sequence === "b") {
-      setActiveTab("board");
+      switchTab("board");
       closeBoardThreadDrawer(true);
       return;
     }
     if (key.sequence === "s") {
-      setActiveTab("assistant");
+      switchTab("assistant");
       updateComposerFocused(true);
       return;
     }
@@ -4230,23 +4702,27 @@ export function Hq2App(props: Hq2AppProps) {
       return;
     }
     if (key.sequence === "/") {
-      setFilterMode(true);
+      // The filter input lives in the Agents sidebar: only open it where it is visible.
+      if (activeTab === "agents") openAgentFilter();
       return;
     }
 
     // Plugin view shortcuts
     for (const pv of snapshot.pluginViews) {
       if (pv.shortcut && key.sequence === pv.shortcut) {
-        setActiveTab({ pluginId: pv.pluginId, viewId: pv.viewId, title: pv.title });
+        switchTab({ pluginId: pv.pluginId, viewId: pv.viewId, title: pv.title });
         return;
       }
     }
 
     if (activeTab === "agents") {
       if (key.name === "escape") {
+        // List focus: Esc only backs out of hq2 UI state (never reaches an agent).
         if (pendingAttachAfterTurnRef.current) {
           updatePendingAttachAfterTurn(null);
           setNotice({ level: "info", text: "Canceled queued tmux attach." });
+        } else if (revealSessionIdRef.current) {
+          updateRevealSessionId(null);
         } else if (notice) {
           setNotice(null);
         }
@@ -4276,7 +4752,7 @@ export function Hq2App(props: Hq2AppProps) {
           setThreadScrollOffset(0);
           updateComposerChannel(teamCh);
           closeBoardThreadDrawer(true);
-          setActiveTab("board");
+          switchTab("board");
         } else if (selectedRow?.kind === "agent") {
           const targetSession = selectedRow.session;
           updateAgentsFocus("conversation");
@@ -4325,7 +4801,7 @@ export function Hq2App(props: Hq2AppProps) {
           if (s.status !== "stopped" && s.desiredState !== "stopped") {
             setNotice({
               level: "warn",
-              text: `Stop "${label}" first with [x], then press [d] to delete.`,
+              text: `Stop "${label}" first (x), then delete it (d).`,
             });
           } else {
             updateConfirmDelete({ kind: "agent", id: s.id, label });
@@ -4338,7 +4814,7 @@ export function Hq2App(props: Hq2AppProps) {
           if (activeMembers.length > 0) {
             setNotice({
               level: "warn",
-              text: `Stop team "${team.name}" first with [x], then press [d] to delete.`,
+              text: `Stop team "${team.name}" first (x), then delete it (d).`,
             });
           } else {
             updateConfirmDelete({ kind: "team", id: team.id, label: team.name });
@@ -4394,7 +4870,7 @@ export function Hq2App(props: Hq2AppProps) {
         } else if (snapshot.teams.length === 0 && !selectedRow.session.teamId) {
           setNotice({
             level: "warn",
-            text: "No teams available to move into. Press [n] to create a team first.",
+            text: "No teams available to move into — n creates a team first.",
           });
         } else {
           updateMoveMode({
@@ -4491,14 +4967,14 @@ export function Hq2App(props: Hq2AppProps) {
     if (activeTab === "board") {
       // Slack 2-pane Hotkey navigation: Tab toggles Channels ↔ Feed; ← Channels; →/Enter opens Thread Drawer
       if (key.name === "tab") {
-        setBoardFocus((cur) => (cur === "channels" ? "messages" : "channels"));
+        focusBoardPane(boardFocus === "channels" ? "messages" : "channels");
         return;
       }
       if (key.name === "left" || key.sequence === "h") {
         if (boardThreadOpenRef.current) {
           closeBoardThreadDrawer(false);
         } else {
-          setBoardFocus("channels");
+          focusBoardPane("channels");
         }
         return;
       }
@@ -4530,13 +5006,13 @@ export function Hq2App(props: Hq2AppProps) {
       }
       if (key.sequence === "r") {
         if (selectedThreadSummary?.id.startsWith(OPTIMISTIC_ID_PREFIX)) {
-          setNotice({ level: "warn", text: "Waiting for new post to finish sending..." });
+          setNotice({ level: "info", text: PENDING_POST_NOTICE });
         } else if (selectedThreadSummary) {
           openBoardThreadDrawer(true);
         } else {
           setNotice({
             level: "warn",
-            text: "No message selected to reply to — press [Space] or [p] to post in channel.",
+            text: "No message selected to reply to — p posts in the channel.",
           });
         }
         return;
@@ -4553,14 +5029,16 @@ export function Hq2App(props: Hq2AppProps) {
           const nextCh = channelItems[nextIdx];
           setSelectedChannelKeyState(nextCh?.key ?? BOARD_CHANNEL_ALL);
           setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
-          setThreadScrollOffset(0);
+          setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+          setThreadStickToBottom(true);
           if (nextCh?.kind === "channel") updateComposerChannel(nextCh.key);
         } else if (key.name === "down" || key.sequence === "j") {
           const nextIdx = Math.min(Math.max(0, channelItems.length - 1), clampedChannelIdx + 1);
           const nextCh = channelItems[nextIdx];
           setSelectedChannelKeyState(nextCh?.key ?? BOARD_CHANNEL_ALL);
           setSelectedThreadIdx(Number.MAX_SAFE_INTEGER);
-          setThreadScrollOffset(0);
+          setThreadScrollOffset(Number.MAX_SAFE_INTEGER);
+          setThreadStickToBottom(true);
           if (nextCh?.kind === "channel") updateComposerChannel(nextCh.key);
         } else if (key.name === "return") {
           setBoardFocus("messages");
@@ -4573,18 +5051,17 @@ export function Hq2App(props: Hq2AppProps) {
       }
 
       if (boardFocus === "messages") {
+        const lastIdx = Math.max(0, visibleBoardThreads.length - 1);
         if (key.name === "up" || key.sequence === "k") {
           setSelectedThreadIdx(Math.max(0, clampedThreadIdx - 1));
         } else if (key.name === "down" || key.sequence === "j") {
-          setSelectedThreadIdx(
-            Math.min(Math.max(0, visibleBoardThreads.length - 1), clampedThreadIdx + 1),
-          );
+          const nextIdx = Math.min(lastIdx, clampedThreadIdx + 1);
+          setSelectedThreadIdx(nextIdx >= lastIdx ? Number.MAX_SAFE_INTEGER : nextIdx);
         } else if (key.name === "pageup" || (key.ctrl && key.name === "u")) {
           setSelectedThreadIdx(Math.max(0, clampedThreadIdx - 6));
         } else if (key.name === "pagedown" || (key.ctrl && key.name === "d")) {
-          setSelectedThreadIdx(
-            Math.min(Math.max(0, visibleBoardThreads.length - 1), clampedThreadIdx + 6),
-          );
+          const nextIdx = Math.min(lastIdx, clampedThreadIdx + 6);
+          setSelectedThreadIdx(nextIdx >= lastIdx ? Number.MAX_SAFE_INTEGER : nextIdx);
         } else if (key.name === "return" && selectedThreadSummary) {
           openBoardThreadDrawer(false);
         } else if (key.name === "space") {
@@ -4642,17 +5119,7 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
 
-      const asstMaxRows = computeAssistantViewportRows({
-        rows,
-        headerRows,
-        composerLineCount: Math.max(
-          1,
-          buildComposerDisplayLines(composerTextRef.current, Math.max(16, columns - 10), 4, false)
-            .lines.length,
-        ),
-        hasAuthBanner:
-          Boolean(asst?.pendingCodeEditRequest) || Boolean(asst?.pendingBugReportRequest),
-      });
+      const asstMaxRows = activeConversationViewportRows();
       const asstMaxScroll = Math.max(0, assistantViewLines.length - asstMaxRows);
       const asstCurScroll = assistantFollowMode
         ? asstMaxScroll
@@ -4672,7 +5139,7 @@ export function Hq2App(props: Hq2AppProps) {
         if (asst?.config.codeEditPolicy === "read-only") {
           setNotice({
             level: "warn",
-            text: 'Code-edit policy is "read-only" — change it in [S] Settings first.',
+            text: 'Code-edit policy is "read-only" — change it in Settings (S) first.',
           });
         } else if (asst?.codeEditGrant) {
           void props.backend
@@ -4685,7 +5152,7 @@ export function Hq2App(props: Hq2AppProps) {
             .then(() =>
               setNotice({
                 level: "warn",
-                text: "Granted hq2 Assistant code-edit access for this session ([g] to revoke).",
+                text: "Granted hq2 Assistant code-edit access for this session — g revokes.",
               }),
             )
             .catch((err) =>
@@ -4746,7 +5213,8 @@ export function Hq2App(props: Hq2AppProps) {
     }
   });
 
-  const rightComposerWidth = Math.max(12, columns - leftWidth - 10);
+  // Composer text width: pane − padding(2) − rounded frame(2) − frame padding(2) − prompt(2) − cursor slack(1).
+  const rightComposerWidth = Math.max(12, columns - paneLeftWidth - 9);
   const rightComposerDisplay = useMemo(
     () =>
       effectiveComposerMode === "agent" || effectiveComposerMode === "team-post"
@@ -4754,37 +5222,25 @@ export function Hq2App(props: Hq2AppProps) {
         : { lines: [""], hiddenAbove: 0, totalLines: 1, paragraphCount: 1 },
     [effectiveComposerMode, composerText, rightComposerWidth, composerFocused],
   );
+  // Exact Agents-preview row budget (see `computeAgentPreviewMetrics`): ONE value sizes the
+  // viewport, bounds the request card and drives key scrolling.
+  const previewPaneWidth = Math.max(24, columns - paneLeftWidth);
   const agentComposerExtraRows =
-    effectiveComposerMode === "agent" ? rightComposerDisplay.lines.length + 3 : 0;
-  const previewInteraction =
-    selectedRow?.kind === "agent" ? effectiveTranscript.pendingInteraction ?? null : null;
-  const previewPlanRows =
-    selectedRow?.kind === "agent" ? computePlanStripRows(effectiveTranscript.plan, verboseTranscript) : 0;
-  const previewInteractionRows = previewInteraction
-    ? computeInteractionCardRows(previewInteraction, Math.max(24, columns - leftWidth - 4))
-    : 0;
+    effectiveComposerMode === "agent" ? agentPreviewComposerLines(rightComposerDisplay) + 2 : 0;
   const previewAcRows =
-    effectiveComposerMode === "agent" && !focusedSession && agentAutocompleteState
-      ? agentAutocompleteState.candidates.length + 3
+    effectiveComposerMode === "agent" && !focusedSession
+      ? computeAgentPreviewAutocompleteRows(agentAutocompleteState, composerFocused)
       : 0;
-  const previewNotificationAuth =
-    selectedRow?.kind === "agent"
-      ? (snapshot.pendingNotificationAuthRequests?.find(
-          (r) => r.sessionId === selectedRow.session.id,
-        ) ?? null)
+  // The preview draws exactly `displayedRequest` (the same value keys answer) — never its own pick.
+  const previewRequest =
+    !focusedSession && selectedRow?.kind === "agent" && displayedRequest && "sessionId" in displayedRequest &&
+    displayedRequest.sessionId === selectedRow.session.id
+      ? displayedRequest
       : null;
-  const focusedNotificationAuth = focusedSession
-    ? (snapshot.pendingNotificationAuthRequests?.find((r) => r.sessionId === focusedSession.id) ??
-      null)
-    : null;
-  const agentWaitingBannerRows =
-    selectedRow?.kind === "agent" && previewNotificationAuth
-      ? 5
-      : selectedRow?.kind === "agent" &&
-          !previewInteraction &&
-          selectedRow.session.status === "waiting_for_input"
-        ? 3
-        : 0;
+  const fullScreenRequest =
+    focusedSession && displayedRequest && "sessionId" in displayedRequest && displayedRequest.sessionId === focusedSession.id
+      ? displayedRequest
+      : null;
   const previewReaderActive =
     activeTab === "agents" &&
     !focusedSession &&
@@ -4801,40 +5257,215 @@ export function Hq2App(props: Hq2AppProps) {
           readerActive: previewReaderActive,
         })
       : 0;
-  const previewMaxLines = Math.max(
-    4,
-    rows -
-      headerRows -
-      6 -
-      agentComposerExtraRows -
-      agentWaitingBannerRows -
-      previewPlanRows -
-      previewInteractionRows -
-      previewAcRows -
-      previewLessBarRows,
-  );
+  // `↑`/`↓`/`Enter` reach a selectable card except while the Agents sidebar list owns them.
+  const cardSelectKeysLive = !(activeTab === "agents" && !focusedSession && agentsFocus === "list");
+  const previewMetrics = computeAgentPreviewMetrics({
+    bodyRows: agentsBodyRows,
+    paneWidth: previewPaneWidth,
+    request: previewRequest,
+    status: selectedRow?.kind === "agent" ? selectedRow.session.status : "completed",
+    plan: selectedRow?.kind === "agent" ? effectiveTranscript.plan : null,
+    verbose: verboseTranscript,
+    composerRows: agentComposerExtraRows,
+    autocompleteRows: previewAcRows,
+    lessBarRows: previewLessBarRows,
+    nav: cardNav,
+    selectKeysLive: cardSelectKeysLive,
+  });
+  const previewMaxLines = previewMetrics.maxVisibleLines;
   const previewMaxScroll = Math.max(0, filteredActiveConvLines.length - previewMaxLines);
   const previewClampedScroll = sessionViewFollowMode
     ? previewMaxScroll
     : Math.max(0, Math.min(sessionViewScrollOffset, previewMaxScroll));
-  const previewScrollPct =
-    previewMaxScroll === 0 ? 100 : Math.round((previewClampedScroll / previewMaxScroll) * 100);
-  const previewScrollBadge =
-    filteredActiveConvLines.length === 0
-      ? ""
-      : sessionViewFollowMode
-        ? previewReaderActive || convStatusMessage?.startsWith("FOLLOW")
-          ? "FOLLOW"
-          : ""
-        : `${previewClampedScroll + 1}-${Math.min(filteredActiveConvLines.length, previewClampedScroll + previewMaxLines)}/${filteredActiveConvLines.length}${
-            convFilterPattern ? `/${previewConversationLines.length}` : ""
-          } (${previewScrollPct}%)`;
-  const previewCtxBadge =
-    selectedRow?.kind === "agent" ? formatContextUsageBadge(effectiveTranscript.contextUsage) : null;
-  const availableHarnesses = useMemo(
-    () => snapshot.harnesses.filter((h) => h.available).map((h) => h.id),
-    [snapshot.harnesses],
+
+  // Mouse wheel (only wired when the `mouse` pref is on): sidebar wheel moves the selection,
+  // conversation-preview wheel scrolls the transcript. Inert while any overlay is open.
+  const wheelDelta = (event: { scroll?: { direction: string } }): number =>
+    event.scroll?.direction === "up" ? -1 : event.scroll?.direction === "down" ? 1 : 0;
+  const handleSidebarWheel = (event: { scroll?: { direction: string } }) => {
+    const d = wheelDelta(event);
+    if (!d || overlayOpen || moveMode) return;
+    selectRowIndex(clampedRowIdx + d);
+  };
+  const handlePreviewWheel = (event: { scroll?: { direction: string } }) => {
+    const d = wheelDelta(event) * 3;
+    if (!d || overlayOpen || selectedRow?.kind !== "agent") return;
+    const next = Math.max(0, Math.min(previewMaxScroll, previewClampedScroll + d));
+    setSessionViewScrollOffset(next);
+    setSessionViewFollowMode(d > 0 && next >= previewMaxScroll);
+  };
+
+  // Content behind an open overlay recedes (see `overlayDimOpacity`); 1 = untouched.
+  const overlayDim = overlayOpen ? overlayDimOpacity() : { content: 1, chrome: 1 };
+
+  const toastWidth = Math.max(24, Math.min(columns - 2, Math.max(48, Math.floor(columns * 0.6))));
+  const dialogWidth = Math.max(30, Math.min(64, columns - 4));
+
+  // Single global footer hint strip: plain context mirroring what owns the keyboard right now.
+  const footerVisibleSession = activeTab === "agents" ? visibleAgentSession : null;
+  // "Card pending" = the active request (same value rendering / arming / dispatch use).
+  const footerCardPending = Boolean(activeRequest);
+  // The pill / hints come from the SAME owner the key handler routes by (rendered state).
+  const footerOwner = resolveKeyboardOwner(keyboardOwnerInput({ live: false }));
+  const footerContext = useMemo<FooterHintContext>(
+    () => ({
+      tab: typeof activeTab === "string" ? activeTab : "plugin",
+      owner: footerOwner,
+      composerFocused: footerOwner === "composer",
+      cardPending: footerCardPending,
+      agents: {
+        focus: agentsFocus,
+        fullScreen: Boolean(focusedSession),
+        readerActive: footerOwner === "conv-reader",
+        selected: focusedSession ? "agent" : selectedRow?.kind ?? "none",
+        sessionStatus: footerVisibleSession?.status,
+        runtimeMode: footerVisibleSession?.runtimeMode,
+        queuedCount: footerVisibleSession?.queuedMessagesCount ?? 0,
+        filterMode: footerOwner === "filter",
+        filterActive: filterQuery.length > 0,
+        narrow: narrowLayout,
+        promptOpen: footerOwner === "conv-prompt",
+        canPost: Boolean(props.backend.postBoardMessage),
+      },
+      board: {
+        focus: boardFocus,
+        threadOpen: boardThreadOpen,
+        composerMode:
+          effectiveComposerMode === "board-post" || effectiveComposerMode === "board-reply"
+            ? effectiveComposerMode
+            : "none",
+        editingChannel: composerEditingChannel,
+        promptOpen: footerOwner === "thread-prompt",
+        follow: threadFollowMode,
+        notConfigured: !isBoardReady,
+        canLogin: Boolean(props.backend.runVercelLogin),
+        canPost: Boolean(props.backend.postBoardMessage),
+        selectedPending: selectedThreadPending,
+      },
+      assistant: {
+        configured: isAssistantConfigured,
+        hasHarnesses: snapshot.harnesses.some((h) => h.available),
+        pendingRequest:
+          activeRequest?.kind === "assistant-code-edit"
+            ? "code-edit"
+            : activeRequest?.kind === "assistant-bug-report"
+              ? "bug-report"
+              : null,
+      },
+      moveMode: moveMode ? { restart: moveMode.restartOverride ?? Boolean(moveMode.targetTeamId) } : null,
+      pendingAttach: Boolean(pendingAttachAfterTurn),
+    }),
+    [
+      activeTab,
+      footerOwner,
+      composerFocused,
+      effectiveComposerMode,
+      footerCardPending,
+      agentsFocus,
+      focusedSession,
+      previewReaderActive,
+      selectedRow?.kind,
+      footerVisibleSession?.status,
+      footerVisibleSession?.runtimeMode,
+      footerVisibleSession?.queuedMessagesCount,
+      filterMode,
+      filterQuery,
+      narrowLayout,
+      convPromptMode,
+      props.backend,
+      boardFocus,
+      boardThreadOpen,
+      composerEditingChannel,
+      threadPromptMode,
+      threadFollowMode,
+      selectedThreadPending,
+      isBoardReady,
+      isAssistantConfigured,
+      snapshot.harnesses,
+      activeRequest?.kind,
+      moveMode,
+      pendingAttachAfterTurn,
+    ],
   );
+  // The full-screen / Assistant views get ONE props object each; the key handler scrolls with
+  // `compute…Metrics(sameProps)`, so key scrolling and rendering share one viewport height.
+  const sessionViewProps: SessionViewProps | null = focusedSession
+    ? {
+        session: focusedSession,
+        team: focusedSessionTeam,
+        lines: filteredActiveConvLines,
+        totalUnfilteredLines: sessionViewLines.length,
+        scrollOffset: sessionViewScrollOffset,
+        followMode: sessionViewFollowMode,
+        verbose: verboseTranscript,
+        spinnerFrame,
+        composerFocused,
+        composerInputFocused,
+        composerText,
+        onComposerChange: handleComposerChange,
+        composerTextareaRef,
+        pendingAttachAfterTurn: pendingAttachAfterTurn?.sessionId === focusedSession.id,
+        handoffConfirmOpen: false /* the handoff choice is an App-level overlay dialog now */,
+        request: fullScreenRequest,
+        plan: effectiveTranscript.plan ?? null,
+        contextUsage: effectiveTranscript.contextUsage ?? null,
+        sessionQuota: resolveEffectiveQuotaForSession(snapshot.harnessQuotas, focusedSession),
+        autocomplete: agentAutocompleteState,
+        lessSearchHighlightOn: convSearchHighlightOn,
+        lessMatchLineSet: convMatchLineSet,
+        lessActiveMatchLine: convActiveMatchLine,
+        lessFilterPattern: convFilterPattern,
+        lessPromptMode: convPromptMode,
+        lessPromptText: convPromptText,
+        onLessPromptChange: updateConvPromptText,
+        lessPromptFocused: convPromptInputFocused,
+        lessPromptInputRef: convPromptInputRef,
+        lessCountPrefix: convCountPrefix,
+        lessStatusMessage: convStatusMessage,
+        cardNav,
+        columns,
+        rows,
+        headerRows,
+      }
+    : null;
+  const sessionMetrics = sessionViewProps ? computeSessionViewMetrics(sessionViewProps) : null;
+  const assistantViewProps: AssistantViewProps = {
+    assistant: snapshot.assistant,
+    installedHarnesses: snapshot.harnesses.filter((h) => h.available),
+    setupSelectedIdx: assistantSetupIdx,
+    lines: assistantViewLines,
+    scrollOffset: assistantScrollOffset,
+    followMode: assistantFollowMode,
+    verbose: verboseTranscript,
+    spinnerFrame,
+    composerFocused,
+    composerInputFocused,
+    composerText,
+    onComposerChange: handleComposerChange,
+    composerTextareaRef,
+    request: displayedRequest,
+    plan: effectiveAssistantTranscript.plan ?? null,
+    contextUsage: effectiveAssistantTranscript.contextUsage ?? null,
+    autocomplete: agentAutocompleteState,
+    cardNav,
+    columns,
+    rows,
+    headerRows,
+  };
+  const assistantMetrics = activeTab === "assistant" ? computeAssistantViewMetrics(assistantViewProps) : null;
+  // Layout of the interaction card currently on screen (same inputs as its renderer).
+  const activeCardLayout =
+    activeTab === "agents"
+      ? (sessionMetrics ?? previewMetrics).cardLayout
+      : activeTab === "assistant"
+        ? (assistantMetrics?.cardLayout ?? null)
+        : null;
+
+  const footerMoveTargetLabel = moveMode
+    ? moveMode.targetTeamId
+      ? `team ${snapshot.teams.find((t) => t.id === moveMode.targetTeamId)?.name ?? moveMode.targetTeamId}`
+      : "Standalone"
+    : null;
 
   return (
     <box
@@ -4843,981 +5474,144 @@ export function Hq2App(props: Hq2AppProps) {
       height="100%"
       backgroundColor={T.paper}
     >
-      {/* Top Masthead / Bar */}
-      {showPixelMasthead ? (
-        <box
-          flexDirection="row"
-          backgroundColor={T.pane}
-          paddingLeft={1}
-          paddingRight={1}
-          height={WORDMARK_ROWS_WITH_TRAIL}
-          gap={3}
-        >
-          <Hq2Wordmark trail ground={T.pane} />
+      {/* Keyed by the theme epoch so memoised panes repaint with a newly applied palette. */}
+      <Fragment key={`theme-${themeEpoch}`}>
+      {/* Top Masthead / Bar (dimmed, still legible, while an overlay is open) */}
+      <box flexDirection="column" flexShrink={0} opacity={overlayDim.chrome}>
+      <AppHeader
+        columns={columns}
+        activeTab={activeTab}
+        pluginViews={snapshot.pluginViews}
+        assistant={snapshot.assistant}
+        boardConfigured={snapshot.boardConfigured}
+        boardAuth={snapshot.boardAuth}
+        sessionCount={snapshot.sessions.length}
+        hostCount={snapshot.hosts.length}
+        waitingCount={attentionItems.length}
+        assistantNeedsYou={attentionItems.some((it) => it.kind === "assistant")}
+        spinnerFrame={spinnerFrame}
+      />
+      </box>
 
-          <box flexDirection="column" flexGrow={1} justifyContent="center" gap={1}>
-            {/* Row 1: Navigation tabs + Help hint */}
-            <box flexDirection="row" justifyContent="space-between" height={1}>
-              <box flexDirection="row" gap={2}>
-                <text fg={activeTab === "agents" ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {activeTab === "agents" ? (
-                    <>
-                      <span fg={T.working}>▌</span>
-                      <b>[a] Agents</b>
-                    </>
-                  ) : (
-                    "[a] Agents"
-                  )}
-                </text>
-                <text fg={activeTab === "board" ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {activeTab === "board" ? (
-                    <>
-                      <span fg={T.cobalt}>▌</span>
-                      <b>[b] Board</b>
-                    </>
-                  ) : (
-                    "[b] Board"
-                  )}
-                </text>
-                <text fg={activeTab === "assistant" ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {activeTab === "assistant" ? (
-                    <>
-                      <span fg={T.warn}>▌</span>
-                      <b>[s] Assistant</b>
-                    </>
-                  ) : (
-                    "[s] Assistant"
-                  )}
-                  {snapshot.assistant?.pendingCodeEditRequest ||
-                  snapshot.assistant?.pendingBugReportRequest ? (
-                    <span fg={T.warn}> ⚠</span>
-                  ) : snapshot.assistant?.session?.status === "working" ? (
-                    <span fg={T.working}> {brailleSpinner(spinnerFrame)}</span>
-                  ) : null}
-                </text>
-                {snapshot.pluginViews.map((pv) => {
-                  const isSel =
-                    typeof activeTab !== "string" &&
-                    activeTab.pluginId === pv.pluginId &&
-                    activeTab.viewId === pv.viewId;
-                  return (
-                    <text
-                      key={`${pv.pluginId}:${pv.viewId}`}
-                      fg={isSel ? T.ink : T.dim}
-                      wrapMode="none"
-                      height={1}
-                    >
-                      {isSel ? <span fg={T.danger}>▌</span> : null}
-                      {isSel ? (
-                        <b>
-                          {pv.shortcut ? `[${pv.shortcut}] ` : ""}
-                          {pv.title}
-                        </b>
-                      ) : (
-                        <>
-                          {pv.shortcut ? `[${pv.shortcut}] ` : ""}
-                          {pv.title}
-                        </>
-                      )}
-                    </text>
-                  );
-                })}
-              </box>
-              <text fg={T.muted} wrapMode="none" height={1}>
-                hq2 · [S] settings · [?] help
-              </text>
-            </box>
-
-            {/* Row 2: Board status + Fleet counts */}
-            <box flexDirection="row" justifyContent="space-between" height={1}>
-              <box flexDirection="row" gap={2}>
-                {!snapshot.boardConfigured || (snapshot.boardAuth && snapshot.boardAuth.state !== "ready") ? (
-                  <text fg={T.warn} wrapMode="none" height={1}>
-                    ⚠ Board setup [B]
-                  </text>
-                ) : snapshot.boardStatus ? (
-                  <text fg={T.dim} wrapMode="none" height={1}>
-                    board:{snapshot.boardStatus} [B]
-                  </text>
-                ) : null}
-                <text fg={T.muted} wrapMode="none" height={1}>
-                  {snapshot.sessions.length} agents · {snapshot.hosts.length} host
-                  {snapshot.hosts.length === 1 ? "" : "s"}
-                </text>
-              </box>
-
-              {waitingSessions.length > 0 ? (
-                <text fg={T.warn} wrapMode="none" height={1}>
-                  <b>⚠ {waitingSessions.length} waiting for input</b>
-                </text>
-              ) : null}
-            </box>
-          </box>
-        </box>
-      ) : (
-        <box
-          flexDirection="row"
-          justifyContent="space-between"
-          backgroundColor={T.pane}
-          paddingLeft={1}
-          paddingRight={1}
-          height={1}
-        >
-          <box flexDirection="row" gap={2}>
-            <Hq2CompactBadge ground={T.pane} />
-            <text fg={activeTab === "agents" ? T.ink : T.dim}>
-              {activeTab === "agents" ? (
-                <>
-                  <span fg={T.working}>▌</span>
-                  <b>[a] Agents</b>
-                </>
-              ) : (
-                "[a] Agents"
-              )}
-            </text>
-            <text fg={activeTab === "board" ? T.ink : T.dim}>
-              {activeTab === "board" ? (
-                <>
-                  <span fg={T.cobalt}>▌</span>
-                  <b>[b] Board</b>
-                </>
-              ) : (
-                "[b] Board"
-              )}
-            </text>
-            <text fg={activeTab === "assistant" ? T.ink : T.dim}>
-              {activeTab === "assistant" ? (
-                <>
-                  <span fg={T.warn}>▌</span>
-                  <b>[s] Assistant</b>
-                </>
-              ) : (
-                "[s] Assistant"
-              )}
-              {snapshot.assistant?.pendingCodeEditRequest ||
-              snapshot.assistant?.pendingBugReportRequest ? (
-                <span fg={T.warn}> ⚠</span>
-              ) : snapshot.assistant?.session?.status === "working" ? (
-                <span fg={T.working}> {brailleSpinner(spinnerFrame)}</span>
-              ) : null}
-            </text>
-            {snapshot.pluginViews.map((pv) => {
-              const isSel =
-                typeof activeTab !== "string" &&
-                activeTab.pluginId === pv.pluginId &&
-                activeTab.viewId === pv.viewId;
-              return (
-                <text key={`${pv.pluginId}:${pv.viewId}`} fg={isSel ? T.ink : T.dim}>
-                  {isSel ? <span fg={T.danger}>▌</span> : null}
-                  {pv.shortcut ? `[${pv.shortcut}] ` : ""}
-                  {pv.title}
-                </text>
-              );
-            })}
-          </box>
-
-          <box flexDirection="row" gap={2}>
-            {waitingSessions.length > 0 ? (
-              <text fg={T.warn}>
-                <b>⚠ {waitingSessions.length} waiting for input</b>
-              </text>
-            ) : null}
-            {!snapshot.boardConfigured || (snapshot.boardAuth && snapshot.boardAuth.state !== "ready") ? (
-              <text fg={T.warn}>⚠ Board setup [B]</text>
-            ) : snapshot.boardStatus ? (
-              <text fg={T.dim}>board:{snapshot.boardStatus} [B]</text>
-            ) : null}
-            <text fg={T.muted}>
-              {snapshot.sessions.length} agents · {snapshot.hosts.length} host
-              {snapshot.hosts.length === 1 ? "" : "s"}
-            </text>
-          </box>
-        </box>
-      )}
-
-      {/* Main Content Area */}
-      {modal ? (
-        <box
-          flexGrow={1}
-          justifyContent="center"
-          alignItems="center"
-          backgroundColor={T.paper}
-        >
-          {modal.kind === "new" ? (
-            <NewTeamModal
-              cwd={props.cwd}
-              templates={templates}
-              teams={snapshot.teams}
-              hosts={snapshot.hosts}
-              availableHarnesses={availableHarnesses}
-              onCreateTeam={async (p) => {
-                await props.backend.createTeam(p);
-              }}
-              onCreateSession={async (p) => {
-                await props.backend.createSession(p);
-              }}
-              onEditTemplate={
-                props.backend.prepareTemplateForEdit && props.backend.openInEditor
-                  ? async (templateName) => {
-                      const prepared = await props.backend.prepareTemplateForEdit!({
-                        kind: "team",
-                        name: templateName,
-                        scope: "user",
-                        repoRoot: props.cwd,
-                      });
-                      await app.suspendTerminal(() =>
-                        props.backend.openInEditor!(prepared.filePath),
-                      );
-                      await refreshTemplates(props.cwd);
-                    }
-                  : undefined
-              }
-              onEditContextInEditor={
-                props.backend.editTextInEditor
-                  ? async (initialText, hint) => {
-                      let edited: string | null = null;
-                      await app.suspendTerminal(async () => {
-                        edited = await props.backend.editTextInEditor!(
-                          initialText,
-                          `team-${hint}-context`,
-                        );
-                      });
-                      return edited;
-                    }
-                  : undefined
-              }
-              onClose={() => setModal(null)}
-            />
-          ) : modal.kind === "import" ? (
-            <ImportSessionModal
-              teams={snapshot.teams}
-              initialTeamId={
-                selectedRow?.kind === "team"
-                  ? selectedRow.team.id
-                  : selectedRow?.kind === "agent"
-                    ? selectedRow.team?.id
-                    : undefined
-              }
-              loadCandidates={() => props.backend.discoverExternalSessions()}
-              onImport={async (p) => {
-                await props.backend.importSession(p);
-              }}
-              onClose={() => setModal(null)}
-            />
-          ) : modal.kind === "add-member" ? (
-            <AddTeammateModal
-              team={modal.team}
-              suggestedRoles={
-                modal.team.templateName
-                  ? templates.find((t) => t.name === modal.team.templateName)?.suggestedRoles
-                  : undefined
-              }
-              hosts={snapshot.hosts}
-              availableHarnesses={availableHarnesses}
-              onAdd={async (p) => {
-                await props.backend.addTeamMember(p);
-              }}
-              onClose={() => setModal(null)}
-            />
-          ) : modal.kind === "team-mode" ? (
-            <TeamModeModal
-              team={modal.team}
-              templates={templates}
-              onSelect={async (templateName) => {
-                if (!props.backend.updateTeamTemplate) {
-                  throw new Error("Switching cooperation model is unavailable in this backend.");
-                }
-                const updated = await props.backend.updateTeamTemplate(
-                  modal.team.id,
-                  templateName,
-                );
-                setNotice({
-                  level: "info",
-                  text: `Team "${updated.name}" cooperation model → ${updated.templateName ?? "none"}`,
-                });
-              }}
-              onClose={() => setModal(null)}
-            />
-          ) : modal.kind === "settings" ? (
-            <SettingsModal
-              initialSection={modal.section}
-              initialFocus={modal.focus ?? "content"}
-              cwd={props.cwd}
-              repoRoot={
-                (selectedRow?.kind === "team"
-                  ? selectedRow.team.repoRoot
-                  : selectedRow?.kind === "agent"
-                    ? selectedRow.session.repoRoot
-                    : undefined) ?? props.cwd
-              }
-              height={Math.max(18, rows - headerRows - 1)}
-              harnesses={snapshot.harnesses}
-              defaultHarness={snapshot.defaultHarness}
-              assistant={snapshot.assistant}
-              boardAuth={snapshot.boardAuth}
-              templates={allTemplates}
-              plugins={snapshot.plugins}
-              hosts={snapshot.hosts}
-              onUpdateConfig={async (p) => {
-                if (!props.backend.updateConfig) {
-                  throw new Error("Settings updates are unavailable in this backend.");
-                }
-                const nextSnap = await props.backend.updateConfig(p);
-                setSnapshot(nextSnap);
-                setNotice({ level: "info", text: "Saved hq2 settings." });
-              }}
-              loadBoardStatus={() =>
-                props.backend.checkBoardStatus
-                  ? props.backend.checkBoardStatus(true)
-                  : Promise.resolve(
-                      snapshot.boardAuth ?? {
-                        state: "unconfigured",
-                        vercelCliAvailable: true,
-                        availableTeams: [],
-                        checkedAt: new Date().toISOString(),
-                      },
-                    )
-              }
-              onRunVercelLogin={() =>
-                props.backend.runVercelLogin ? props.backend.runVercelLogin() : Promise.resolve()
-              }
-              onConfigureBoard={async (p) => {
-                if (!props.backend.configureBoard) {
-                  throw new Error("Board configuration is unavailable in this backend.");
-                }
-                const next = await props.backend.configureBoard(p);
-                const threads = await props.backend.listBoardThreads();
-                setBoardThreads(threads);
-                setNotice({ level: "info", text: `Connected Vercel Board (${next.boardName ?? next.boardUrl ?? "ok"})` });
-                return next;
-              }}
-              onEditTemplate={async (p) => {
-                if (!props.backend.prepareTemplateForEdit || !props.backend.openInEditor) {
-                  throw new Error("Template editing is unavailable in this backend.");
-                }
-                const activeRepo =
-                  (selectedRow?.kind === "team"
-                    ? selectedRow.team.repoRoot
-                    : selectedRow?.kind === "agent"
-                      ? selectedRow.session.repoRoot
-                      : undefined) ?? props.cwd;
-                const prepared = await props.backend.prepareTemplateForEdit({
-                  ...p,
-                  repoRoot: activeRepo,
-                });
-                await app.suspendTerminal(() => props.backend.openInEditor!(prepared.filePath));
-              }}
-              onResetTemplate={async (p) => {
-                if (!props.backend.resetTemplateOverride) {
-                  throw new Error("Template reset is unavailable in this backend.");
-                }
-                const activeRepo =
-                  (selectedRow?.kind === "team"
-                    ? selectedRow.team.repoRoot
-                    : selectedRow?.kind === "agent"
-                      ? selectedRow.session.repoRoot
-                      : undefined) ?? props.cwd;
-                await props.backend.resetTemplateOverride({
-                  ...p,
-                  repoRoot: activeRepo,
-                });
-              }}
-              onRefreshTemplates={() => {
-                const activeRepo =
-                  (selectedRow?.kind === "team"
-                    ? selectedRow.team.repoRoot
-                    : selectedRow?.kind === "agent"
-                      ? selectedRow.session.repoRoot
-                      : undefined) ?? props.cwd;
-                return refreshTemplates(activeRepo);
-              }}
-              onTogglePlugin={async (id, enabled) => {
-                await props.backend.togglePlugin(id, enabled);
-                await refreshTemplates().catch(() => {});
-              }}
-              onRemovePlugin={async (id) => {
-                await props.backend.removePlugin(id);
-                await refreshTemplates().catch(() => {});
-              }}
-              onInstallPlugin={async (spec) => {
-                await props.backend.installPlugin(spec);
-                await refreshTemplates().catch(() => {});
-              }}
-              onAddHost={(h) => props.backend.addHost(h)}
-              onRemoveHost={(alias) => props.backend.removeHost(alias)}
-              onClose={() => setModal(null)}
-            />
-          ) : modal.kind === "ide2-picker" ? (
-            <Ide2RepoPickerModal
-              label={modal.label}
-              repos={modal.repos}
-              height={Math.max(16, rows - headerRows - 1)}
-              onOpen={async (repo, opts) => {
-                await props.backend.openInIde2({
-                  host: repo.host,
-                  cwd: repo.path,
-                  repoRoot: repo.path,
-                  diff: opts?.diff,
-                });
-                setNotice({
-                  level: "info",
-                  text: `Opened ${repo.name}${opts?.diff ? " (--diff)" : ""} in ide2`,
-                });
-              }}
-              onOpenMany={async (repos) => {
-                for (const repo of repos) {
-                  await props.backend.openInIde2({
-                    host: repo.host,
-                    cwd: repo.path,
-                    repoRoot: repo.path,
-                  });
-                }
-                setNotice({
-                  level: "info",
-                  text: `Opened ${repos.length} repos in ide2`,
-                });
-              }}
-              onClose={() => setModal(null)}
-            />
-          ) : (
-            <HelpModal onClose={() => setModal(null)} />
-          )}
-        </box>
-      ) : activeTab === "agents" && focusedSession ? (
-        <SessionView
-          session={focusedSession}
-          team={focusedSessionTeam}
-          lines={filteredActiveConvLines}
-          totalUnfilteredLines={sessionViewLines.length}
-          scrollOffset={sessionViewScrollOffset}
-          followMode={sessionViewFollowMode}
-          verbose={verboseTranscript}
-          spinnerFrame={spinnerFrame}
-          composerFocused={composerFocused}
-          composerInputFocused={composerInputFocused}
-          composerText={composerText}
-          onComposerChange={handleComposerChange}
-          composerTextareaRef={composerTextareaRef}
-          pendingAttachAfterTurn={pendingAttachAfterTurn?.sessionId === focusedSession.id}
-          handoffConfirmOpen={handoffConfirm?.session.id === focusedSession.id}
-          pendingInteraction={effectiveTranscript.pendingInteraction ?? null}
-          pendingNotificationAuth={focusedNotificationAuth}
-          plan={effectiveTranscript.plan ?? null}
-          contextUsage={effectiveTranscript.contextUsage ?? null}
-          autocomplete={agentAutocompleteState}
-          lessSearchHighlightOn={convSearchHighlightOn}
-          lessMatchLineSet={convMatchLineSet}
-          lessActiveMatchLine={convActiveMatchLine}
-          lessFilterPattern={convFilterPattern}
-          lessPromptMode={convPromptMode}
-          lessPromptText={convPromptText}
-          onLessPromptChange={updateConvPromptText}
-          lessPromptFocused={convPromptInputFocused}
-          lessPromptInputRef={convPromptInputRef}
-          lessCountPrefix={convCountPrefix}
-          lessStatusMessage={convStatusMessage}
-          columns={columns}
-          rows={rows}
-          headerRows={headerRows}
-        />
+      {/* Main Content Area (stays rendered under modals / dialogs / palette overlays, receding via
+          `opacity` — foreground AND background colours are blended toward the paper ground) */}
+      <box flexDirection="column" flexGrow={1} opacity={overlayDim.content}>
+      {activeTab === "agents" && sessionViewProps ? (
+        <SessionView {...sessionViewProps} />
+      ) : activeTab === "agents" && showAgentsWelcome ? (
+        <WelcomePane columns={columns} rows={rows} />
       ) : activeTab === "agents" ? (
-        <box flexDirection="row" flexGrow={1} backgroundColor={T.paper}>
-          {/* Left Pane: Teams & Agents */}
-          <box
-            flexDirection="column"
-            width={leftWidth}
-            backgroundColor={T.pane}
-            border
-            borderColor={agentsFocus === "list" ? T.working : T.border}
-            paddingLeft={1}
-            paddingRight={1}
-          >
-            {filterMode || filterQuery ? (
-              <box flexDirection="row" marginBottom={1} height={1}>
-                <text fg={filterMode ? T.working : T.dim} width={1} height={1} wrapMode="none">
-                  /
-                </text>
-                {filterMode ? (
-                  <SingleLineInput
-                    value={filterQuery}
-                    onChange={setFilterQuery}
-                    focused={filterInputFocused}
-                    accentColor={T.working}
-                    backgroundColor={T.pane}
-                    focusedBackgroundColor={T.pane}
-                    textColor={T.ink}
-                    focusedTextColor={T.ink}
-                    placeholder="filter..."
-                    inputRef={filterInputRef}
-                  />
-                ) : (
-                  <text fg={T.dim} height={1} wrapMode="none">
-                    {filterQuery}
-                  </text>
-                )}
-              </box>
-            ) : null}
-
-            {leftRows.length === 0 ? (
-              <box flexDirection="column" paddingTop={1}>
-                <text fg={T.dim}>No active agents or teams.</text>
-                <text fg={T.muted}>Press [n] New Team/Agent or [m] Import.</text>
-              </box>
-            ) : (
-              visibleLeftRows.map((row, offsetIdx) => {
-                const idx = leftScrollOffset + offsetIdx;
-                const isSelected = idx === clampedRowIdx;
-                if (row.kind === "team") {
-                  return (
-                    <box
-                      key={row.id}
-                      flexDirection="row"
-                      justifyContent="space-between"
-                      backgroundColor={isSelected ? T.selection : T.pane}
-                      paddingLeft={0}
-                      paddingRight={0}
-                    >
-                      <text fg={isSelected ? T.ink : T.dim}>
-                        <b>
-                          {isSelected ? "▸ " : "  "}
-                          {truncate(row.team.name, leftWidth - 14)}
-                        </b>
-                      </text>
-                      <text fg={row.waitingCount > 0 ? T.warn : T.muted}>
-                        {row.waitingCount > 0
-                          ? `⚠ ${row.waitingCount}`
-                          : row.team.templateName
-                            ? `${row.memberCount} · ${row.team.templateName}`
-                            : `${row.memberCount}`}
-                      </text>
-                    </box>
-                  );
-                }
-
-                const s = row.session;
-                const st = animatedStatusGlyph(s.status, spinnerFrame);
-                const prefix = row.indented ? "  " : "";
-                const hostTag = s.host !== "local" ? `@${s.host}` : "";
-                const modelBadge = formatCompactModel(s.model ?? s.settings.model, s.harness);
-                const rowLabel = row.team
-                  ? s.role
-                    ? `${s.name} [${s.role}]`
-                    : s.name
-                  : (s.title || s.name);
-                const isMoving = moveMode?.sessionId === s.id;
-                const moveDestTag = isMoving
-                  ? moveMode.targetTeamId === moveMode.originalTeamId
-                    ? "↕ move"
-                    : moveMode.targetTeamId
-                      ? `→ ${row.team?.name ?? "team"}`
-                      : "→ solo"
-                  : null;
-                const harnessQuota = snapshot.harnessQuotas?.[harnessQuotaKey(s.host, s.harness)];
-                const quotaTag =
-                  s.status === "quota_limited"
-                    ? `⏳ ${formatQuotaCountdown(s.quotaLimitedUntil ?? harnessQuota?.resetsAt)}`
-                    : harnessQuota?.state === "warning" && harnessQuota.utilizationPct !== undefined
-                      ? `⚠ ${harnessQuota.utilizationPct}%`
-                      : null;
-                const rightBadge = moveDestTag ?? quotaTag ?? `${modelBadge}${hostTag}`;
-                const rightBadgeColor = isMoving || quotaTag ? T.warn : T.muted;
-                const nameMaxCols = Math.max(
-                  8,
-                  leftWidth - rightBadge.length - (row.indented ? 9 : 7),
-                );
-                return (
-                  <box
-                    key={row.id}
-                    flexDirection="row"
-                    justifyContent="space-between"
-                    backgroundColor={isSelected ? T.selection : T.pane}
-                  >
-                    <text fg={isMoving ? T.warn : isSelected ? T.ink : T.dim} wrapMode="none">
-                      {isMoving ? "↕ " : isSelected ? "▸ " : "  "}
-                      {prefix}
-                      <span fg={isMoving ? T.warn : st.color}>{st.glyph}</span>{" "}
-                      {truncate(rowLabel, nameMaxCols)}
-                    </text>
-                    <text fg={rightBadgeColor} wrapMode="none">
-                      {rightBadge}
-                    </text>
-                  </box>
-                );
-              })
-            )}
+        <box flexDirection="row" flexGrow={1} height={agentsBodyRows} backgroundColor={T.paper}>
+          {/* Left Pane: Teams & Agents (narrow terminals: only while the list has focus) */}
+          {narrowLayout && !narrowShowsList ? null : (
+          <box flexDirection="column" flexShrink={0} {...(app.mouse ? { onMouseScroll: handleSidebarWheel } : {})}>
+          <AgentsSidebar
+            leftWidth={leftWidth}
+            hairline={!narrowLayout}
+            height={agentsBodyRows}
+            agentsFocus={agentsFocus}
+            filterMode={filterMode}
+            filterQuery={filterQuery}
+            onFilterChange={setFilterQuery}
+            filterInputFocused={filterInputFocused}
+            filterInputRef={filterInputRef}
+            rows={leftRows}
+            selectedIdx={clampedRowIdx}
+            spinnerFrame={spinnerFrame}
+            moveMode={moveMode}
+            harnessQuotas={snapshot.harnessQuotas}
+            onRowClick={
+              app.mouse
+                ? (idx) => {
+                    if (overlayOpen || moveMode) return;
+                    selectRowIndex(idx);
+                  }
+                : undefined
+            }
+          />
           </box>
+          )}
 
-          {/* Right Pane: Live Conversation Preview OR Team Row Board Peek */}
+          {/* Right Pane: Live Conversation Preview OR Team overview (borderless, on the paper ground) */}
+          {narrowShowsList ? null : (
           <box
+            {...(app.mouse ? { onMouseScroll: handlePreviewWheel } : {})}
             flexDirection="column"
             flexGrow={1}
+            height={agentsBodyRows}
             backgroundColor={T.paper}
-            border
-            borderColor={
-              agentsFocus === "conversation"
-                ? selectedRow?.kind === "team"
-                  ? T.cobalt
-                  : T.working
-                : T.border
-            }
-            paddingLeft={1}
-            paddingRight={1}
           >
             {selectedRow?.kind === "team" ? (
-              <box flexDirection="column" flexGrow={1}>
-                <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-                  <text fg={T.ink}>
-                    <b>
-                      Team {selectedRow.team.name} · #{selectedRow.team.boardChannel}
-                    </b>
-                    {selectedRow.team.templateName ? (
-                      <span fg={T.working}> · {selectedRow.team.templateName}</span>
-                    ) : null}
-                  </text>
-                  <text fg={T.dim}>[Space/p] post · [+] add · [c] mode · [e] context · [Enter/b] Board</text>
-                </box>
-                {selectedRow.team.task ? (
-                  <box marginBottom={1}>
-                    <text fg={T.dim}>Goal: {selectedRow.team.task}</text>
-                  </box>
-                ) : null}
-                {selectedRow.team.context ? (
-                  <box flexDirection="column" marginBottom={1}>
-                    <text fg={T.muted}>Shared Context ([e] edit)</text>
-                    {selectedRow.team.context
-                      .split("\n")
-                      .slice(0, 4)
-                      .map((line, idx) => (
-                        <text key={idx} fg={T.dim}>
-                          {truncate(line, Math.max(20, columns - leftWidth - 8))}
-                        </text>
-                      ))}
-                    {selectedRow.team.context.split("\n").length > 4 ? (
-                      <text fg={T.muted}>
-                        +{selectedRow.team.context.split("\n").length - 4} more lines · press [e] to edit
-                      </text>
-                    ) : null}
-                  </box>
-                ) : null}
-                {selectedRow.memberCount === 0 ? (
-                  <box marginBottom={1}>
-                    <text fg={T.warn}>
-                      No teammates yet — press [+] to spawn a teammate or [m] to import an existing session.
-                    </text>
-                  </box>
-                ) : null}
-                <box flexDirection="column" flexGrow={1}>
-                  <text fg={T.muted}>Team Board Peek</text>
-                  {mergedTeamPeekThreads.length === 0 ? (
-                    <text fg={T.dim}>
-                      No threads yet in #{selectedRow.team.boardChannel}. Press [Space] or [p] to post.
-                    </text>
-                  ) : (
-                    mergedTeamPeekThreads.slice(0, 12).map((th) => {
-                      const isPending = th.id.startsWith(OPTIMISTIC_ID_PREFIX);
-                      return (
-                        <box key={th.id} flexDirection="column" marginTop={1}>
-                          <text fg={isPending ? T.dim : T.ink}>
-                            <b>{truncate(th.title, Math.max(20, columns - leftWidth - 18))}</b>
-                            {isPending ? (
-                              <span fg={T.working}> {brailleSpinner(spinnerFrame)} sending…</span>
-                            ) : null}
-                          </text>
-                          <text fg={T.dim}>
-                            {th.authorLabel} · {th.replyCount} repl{th.replyCount === 1 ? "y" : "ies"} ·{" "}
-                            {truncate(th.preview, Math.max(20, columns - leftWidth - 28))}
-                          </text>
-                        </box>
-                      );
-                    })
-                  )}
-                </box>
-                {effectiveComposerMode === "team-post" ? (
-                  <box flexDirection="column">
-                    {composerFocused && mentionSuggestions.length > 0 ? (
-                      <MentionAutocompletePopup
-                        candidates={mentionSuggestions}
-                        selectedIdx={mentionSelectedIdx}
-                        maxWidth={Math.max(24, columns - leftWidth - 6)}
-                      />
-                    ) : null}
-                    <box
-                      flexDirection="column"
-                      backgroundColor={composerFocused ? T.elevated : T.pane}
-                      border
-                      borderColor={composerFocused ? T.cobalt : T.border}
-                      paddingLeft={1}
-                      paddingRight={1}
-                    >
-                      <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-                        <text fg={composerFocused ? T.accent : T.dim} wrapMode="none" height={1}>
-                          <b>Post → #{selectedRow.team.boardChannel}</b>
-                          {rightComposerDisplay.paragraphCount > 1 ? (
-                            <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
-                          ) : rightComposerDisplay.hiddenAbove > 0 ? (
-                            <span fg={T.dim}> [↑{rightComposerDisplay.hiddenAbove}]</span>
-                          ) : null}
-                        </text>
-                        <text fg={T.muted} wrapMode="none" height={1}>
-                          {composerFocused
-                            ? "@ tag · Enter send · ^E editor · Esc hotkeys"
-                            : "Hotkeys · Space/p type · Enter Board"}
-                        </text>
-                      </box>
-                      <box
-                        flexDirection="row"
-                        height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
-                      >
-                        <text
-                          fg={composerFocused ? T.accent : T.muted}
-                          wrapMode="none"
-                          width={2}
-                          height={1}
-                        >
-                          {rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
-                        </text>
-                        <ComposerTextarea
-                          value={composerText}
-                          onChange={handleComposerChange}
-                          focused={composerInputFocused}
-                          height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
-                          accentColor={T.accent}
-                          placeholder={
-                            composerFocused
-                              ? `Post to #${selectedRow.team.boardChannel}…`
-                              : `Post to #${selectedRow.team.boardChannel}… (press Space to focus)`
-                          }
-                          textareaRef={composerTextareaRef}
-                        />
-                      </box>
-                    </box>
-                  </box>
-                ) : null}
-              </box>
+              <TeamOverviewPane
+                row={selectedRow}
+                members={snapshot.sessions.filter((s) => s.teamId === selectedRow.team.id)}
+                columns={columns}
+                leftWidth={paneLeftWidth}
+                height={agentsBodyRows}
+                focused={agentsFocus === "conversation"}
+                peekThreads={mergedTeamPeekThreads}
+                spinnerFrame={spinnerFrame}
+                showComposer={effectiveComposerMode === "team-post"}
+                composerFocused={composerFocused}
+                composerInputFocused={composerInputFocused}
+                composerText={composerText}
+                onComposerChange={handleComposerChange}
+                composerTextareaRef={composerTextareaRef}
+                composerDisplay={rightComposerDisplay}
+                mentionSuggestions={mentionSuggestions}
+                mentionSelectedIdx={mentionSelectedIdx}
+              />
             ) : selectedRow?.kind === "agent" ? (
-              <box flexDirection="column" flexGrow={1}>
-                {/* Agent Header */}
-                <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-                  <text fg={T.ink}>
-                    {convFilterPattern ? (
-                      <span fg={T.warn}>
-                        <b>&amp; </b>
-                      </span>
-                    ) : null}
-                    <b>
-                      {selectedRow.team
-                        ? `${selectedRow.team.name}/${selectedRow.session.name}${selectedRow.session.role ? ` [${selectedRow.session.role}]` : ""}`
-                        : truncate(
-                            selectedRow.session.title || selectedRow.session.name,
-                            Math.max(24, columns - leftWidth - 40),
-                          )}
-                    </b>{" "}
-                    <span fg={T.dim}>
-                      {selectedRow.team &&
-                      selectedRow.session.title &&
-                      selectedRow.session.title !== selectedRow.session.name
-                        ? `· ${truncate(selectedRow.session.title, 28)} `
-                        : !selectedRow.team &&
-                            selectedRow.session.title &&
-                            selectedRow.session.title !== selectedRow.session.name
-                          ? `· ${selectedRow.session.name} `
-                          : ""}
-                      · {selectedRow.session.harness}
-                      {selectedRow.session.model ?? selectedRow.session.settings.model
-                        ? ` (${selectedRow.session.model ?? selectedRow.session.settings.model})`
-                        : ""}{" "}
-                      · {selectedRow.session.host}
-                      {selectedRow.session.branch ? ` · ${selectedRow.session.branch}` : ""}
-                      {selectedRow.session.runtimeMode === "interactive" ? " · tmux" : " · stream"}
-                      {(selectedRow.session.queuedMessagesCount ?? 0) > 0
-                        ? ` · ${selectedRow.session.queuedMessagesCount} queued`
-                        : ""}
-                      {verboseTranscript ? " · verbose" : ""}
-                    </span>
-                    {selectedRow.session.autoApprovePermissions ? (
-                      <span fg={T.warn}> · auto-approve</span>
-                    ) : null}
-                    {previewCtxBadge ? (
-                      <span fg={previewCtxBadge.color}> · {previewCtxBadge.text}</span>
-                    ) : null}
-                  </text>
-                  <text fg={animatedStatusGlyph(selectedRow.session.status, spinnerFrame).color}>
-                    {animatedStatusGlyph(selectedRow.session.status, spinnerFrame).glyph}{" "}
-                    {selectedRow.session.status === "quota_limited" && selectedRow.session.statusDetail
-                      ? selectedRow.session.statusDetail
-                      : animatedStatusGlyph(selectedRow.session.status, spinnerFrame).label}
-                    {previewScrollBadge ? (
-                      <span fg={sessionViewFollowMode ? T.working : T.muted}>
-                        {" "}
-                        · {previewScrollBadge}
-                      </span>
-                    ) : null}
-                  </text>
-                </box>
-
-                {/* Unified Protocol / Conversation Preview (never raw PTY) */}
-                <ConversationViewport
-                  lines={filteredActiveConvLines}
-                  scrollOffset={previewClampedScroll}
-                  maxVisibleLines={previewMaxLines}
-                  followMode={sessionViewFollowMode}
-                  searchHighlightOn={convSearchHighlightOn}
-                  matchLineSet={convMatchLineSet}
-                  activeMatchLine={convActiveMatchLine}
-                  filterPattern={convFilterPattern}
-                  emptyText="Session ready — press [→] or [Space] to message, or [Enter] for full view."
-                />
-
-                {/* `less` Search / Filter Prompt or Reader Status Bar (Preview) */}
-                <ConversationLessBar
-                  promptMode={convPromptMode}
-                  promptText={convPromptText}
-                  onPromptChange={updateConvPromptText}
-                  promptFocused={convPromptInputFocused}
-                  promptInputRef={convPromptInputRef}
-                  countPrefix={convCountPrefix}
-                  statusMessage={convStatusMessage}
-                  filterPattern={convFilterPattern}
-                  followMode={sessionViewFollowMode}
-                  readerActive={previewReaderActive}
-                  width={Math.max(24, columns - leftWidth - 4)}
-                />
-
-                {/* Pinned Live Plan Progress Strip */}
-                <PinnedPlanStrip
-                  plan={effectiveTranscript.plan}
-                  verbose={verboseTranscript}
-                  width={Math.max(24, columns - leftWidth - 4)}
-                />
-
-                {/* Structured Permission / Question Card OR Notification Auth Card OR Legacy Waiting-for-Input Bar */}
-                {previewNotificationAuth ? (
-                  <box
-                    flexDirection="column"
-                    backgroundColor={T.elevated}
-                    border
-                    borderColor={T.warn}
-                    paddingLeft={1}
-                    paddingRight={1}
-                  >
-                    <text fg={T.warn} wrapMode="none" height={1}>
-                      <b>⚠ ALLOW USER NOTIFICATIONS — {previewNotificationAuth.agentLabel}</b>
-                    </text>
-                    <text fg={T.ink} wrapMode="none" height={1}>
-                      {truncate(
-                        `${previewNotificationAuth.title ? `${previewNotificationAuth.title}: ` : ""}${previewNotificationAuth.message}`,
-                        Math.max(20, columns - leftWidth - 8),
-                      )}
-                    </text>
-                    <text fg={T.dim} wrapMode="none" height={1}>
-                      <span fg={T.working}>
-                        [y] Allow for {previewNotificationAuth.agentName} (permanent)
-                      </span>
-                      {"  ·  "}
-                      <span fg={T.danger}>[n] Deny</span>
-                    </text>
-                  </box>
-                ) : previewInteraction ? (
-                  <InteractionCard
-                    interaction={previewInteraction}
-                    width={Math.max(24, columns - leftWidth - 4)}
-                  />
-                ) : selectedRow.session.status === "waiting_for_input" ? (
-                  <box
-                    backgroundColor={T.elevated}
-                    border
-                    borderColor={T.warn}
-                    paddingLeft={1}
-                    paddingRight={1}
-                  >
-                    <text fg={T.warn}>
-                      <b>⚠ WAITING FOR INPUT</b>
-                      {selectedRow.session.statusDetail
-                        ? ` · ${truncate(selectedRow.session.statusDetail, 46)}`
-                        : ""}{" "}
-                      — [1]/[y]/[a]/[n] · [Enter] full view · [Esc → t] tmux
-                    </text>
-                  </box>
-                ) : null}
-
-                {/* Inline `/` Slash Command & `@file` Autocomplete Popup */}
-                {composerFocused && agentAutocompleteState ? (
-                  <AgentAutocompletePopup
-                    kind={agentAutocompleteState.kind}
-                    candidates={agentAutocompleteState.candidates}
-                    selectedIdx={agentAutocompleteState.selectedIdx}
-                    width={Math.max(24, columns - leftWidth - 4)}
-                  />
-                ) : null}
-
-                {/* Always-Open Inline Message / Queue Composer */}
-                <box
-                  flexDirection="column"
-                  backgroundColor={composerFocused ? T.elevated : T.pane}
-                  border
-                  borderColor={composerFocused ? T.working : T.border}
-                  paddingLeft={1}
-                  paddingRight={1}
-                >
-                  <box flexDirection="row" justifyContent="space-between" gap={1} height={1}>
-                    <text fg={composerFocused ? T.working : T.dim} wrapMode="none" height={1}>
-                      <b>
-                        {selectedRow.session.runtimeMode === "protocol" &&
-                        (selectedRow.session.status === "working" ||
-                          selectedRow.session.status === "waiting_for_input")
-                          ? `Queue → ${selectedRow.session.name}`
-                          : `Message → ${selectedRow.session.name}`}
-                      </b>
-                      {rightComposerDisplay.paragraphCount > 1 ? (
-                        <span fg={T.dim}> [{rightComposerDisplay.paragraphCount} lines]</span>
-                      ) : rightComposerDisplay.hiddenAbove > 0 ? (
-                        <span fg={T.dim}> [↑{rightComposerDisplay.hiddenAbove}]</span>
-                      ) : null}
-                    </text>
-                    <text fg={T.muted} wrapMode="none" height={1}>
-                      {composerFocused
-                        ? "/ cmd · @ file · ^G steer · ← list · Esc reader"
-                        : previewReaderActive
-                          ? "Reader · r reply · / ? & less · o full · ← list"
-                          : "→ focus · Space type · Enter full view"}
-                    </text>
-                  </box>
-                  <box
-                    flexDirection="row"
-                    height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
-                  >
-                    <text
-                      fg={composerFocused ? T.working : T.muted}
-                      wrapMode="none"
-                      width={2}
-                      height={1}
-                    >
-                      {rightComposerDisplay.hiddenAbove > 0 ? "↑ " : "▸ "}
-                    </text>
-                    <ComposerTextarea
-                      value={composerText}
-                      onChange={handleComposerChange}
-                      focused={composerInputFocused}
-                      height={Math.min(4, Math.max(1, rightComposerDisplay.lines.length))}
-                      accentColor={T.working}
-                      placeholder={
-                        composerFocused
-                          ? `Message ${selectedRow.session.name}…`
-                          : previewReaderActive
-                            ? "Press r/→ to type · j/k/d/u/Space/b/g/G/% · / search · & filter · ← list"
-                            : `Message ${selectedRow.session.name}… (press → or Space to focus)`
-                      }
-                      textareaRef={composerTextareaRef}
-                    />
-                  </box>
-                </box>
-              </box>
+              <AgentPreviewPane
+                row={selectedRow}
+                columns={columns}
+                leftWidth={paneLeftWidth}
+                focused={agentsFocus === "conversation"}
+                spinnerFrame={spinnerFrame}
+                verbose={verboseTranscript}
+                harnessQuotas={snapshot.harnessQuotas}
+                lines={filteredActiveConvLines}
+                unfilteredLineCount={previewConversationLines.length}
+                scrollOffset={previewClampedScroll}
+                maxScroll={previewMaxScroll}
+                maxVisibleLines={previewMaxLines}
+                followMode={sessionViewFollowMode}
+                searchHighlightOn={convSearchHighlightOn}
+                matchLineSet={convMatchLineSet}
+                activeMatchLine={convActiveMatchLine}
+                filterPattern={convFilterPattern}
+                promptMode={convPromptMode}
+                promptText={convPromptText}
+                onPromptChange={updateConvPromptText}
+                promptFocused={convPromptInputFocused}
+                promptInputRef={convPromptInputRef}
+                countPrefix={convCountPrefix}
+                statusMessage={convStatusMessage}
+                readerActive={previewReaderActive}
+                plan={effectiveTranscript.plan}
+                planVerbose={previewMetrics.planVerbose}
+                cardMaxRows={previewMetrics.cardMaxRows}
+                cardNav={cardNav}
+                cardSelectKeysLive={cardSelectKeysLive}
+                contextUsage={effectiveTranscript.contextUsage}
+                request={previewRequest}
+                autocomplete={agentAutocompleteState}
+                composerFocused={composerFocused}
+                composerInputFocused={composerInputFocused}
+                composerText={composerText}
+                onComposerChange={handleComposerChange}
+                composerTextareaRef={composerTextareaRef}
+                composerDisplay={rightComposerDisplay}
+              />
             ) : (
               <box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1}>
-                <text fg={T.dim}>Select an agent or team, or press [n] to start.</text>
+                <text fg={T.muted} wrapMode="none" height={1}>
+                  Nothing selected.
+                </text>
               </box>
             )}
           </box>
+          )}
         </box>
       ) : activeTab === "board" ? (
         <BoardView
@@ -5870,33 +5664,16 @@ export function Hq2App(props: Hq2AppProps) {
           }
           replyTargetChannel={selectedThreadSummary?.channel}
           replyTargetTitle={selectedThreadSummary?.title}
+          channelTypingNames={boardTyping.channelTypers}
+          threadTypingNames={boardTyping.threadTypers}
+          typingThreadIds={boardTyping.typingThreadIds}
+          typingChannels={boardTyping.typingChannels}
           columns={columns}
           rows={rows}
           headerRows={headerRows}
         />
       ) : activeTab === "assistant" ? (
-        <AssistantView
-          assistant={snapshot.assistant}
-          installedHarnesses={snapshot.harnesses.filter((h) => h.available)}
-          setupSelectedIdx={assistantSetupIdx}
-          lines={assistantViewLines}
-          scrollOffset={assistantScrollOffset}
-          followMode={assistantFollowMode}
-          verbose={verboseTranscript}
-          spinnerFrame={spinnerFrame}
-          composerFocused={composerFocused}
-          composerInputFocused={composerInputFocused}
-          composerText={composerText}
-          onComposerChange={handleComposerChange}
-          composerTextareaRef={composerTextareaRef}
-          pendingInteraction={effectiveAssistantTranscript.pendingInteraction ?? null}
-          plan={effectiveAssistantTranscript.plan ?? null}
-          contextUsage={effectiveAssistantTranscript.contextUsage ?? null}
-          autocomplete={agentAutocompleteState}
-          columns={columns}
-          rows={rows}
-          headerRows={headerRows}
-        />
+        <AssistantView {...assistantViewProps} />
       ) : (
         <box flexGrow={1} backgroundColor={T.paper} padding={1}>
           <PluginFaultBoundary pluginId={activeTab.pluginId}>
@@ -5913,146 +5690,134 @@ export function Hq2App(props: Hq2AppProps) {
                 height: rows - 4,
               })
             ) : (
-              <text fg={T.dim}>Loading plugin view {activeTab.title}...</text>
+              <text fg={T.dim} wrapMode="none" height={1}>{`Loading plugin view ${activeTab.title}…`}</text>
             )}
           </PluginFaultBoundary>
         </box>
       )}
 
-      {/* Bottom Footer / Key Hints */}
-      <box
-        flexDirection="row"
-        justifyContent="space-between"
-        gap={2}
-        backgroundColor={T.pane}
-        paddingLeft={1}
-        paddingRight={1}
-        height={1}
-      >
-        {(() => {
-          const rightFooterText = "Shift+← / Ctrl+\\ detach · Ctrl+] next waiting";
-          const leftBudget = Math.max(20, columns - rightFooterText.length - 5);
-          const specialBanner = confirmDelete
-            ? {
-                color: T.danger,
-                text: `Delete ${confirmDelete.kind === "agent" ? "stopped agent" : "team"} "${confirmDelete.label}"? [y/Enter] confirm · [n/Esc] cancel`,
-              }
-            : handoffConfirm
-              ? {
-                  color: T.warn,
-                  text: `"${handoffConfirm.label}" is working in stream mode: [w] attach after turn · [!] interrupt & open tmux · [Space] queue msg · [Esc] cancel`,
-                }
-              : pendingAttachAfterTurn
-                ? {
-                    color: T.warn,
-                    text: `${brailleSpinner(spinnerFrame)} Waiting for "${pendingAttachAfterTurn.label}" turn to finish before opening tmux · [Esc] cancel wait`,
-                  }
-                : moveMode
-                  ? {
-                      color: T.warn,
-                      text: `Move: ↑/↓ team or solo · ← standalone · → team · r restart:${
-                        (moveMode.restartOverride ?? Boolean(moveMode.targetTeamId)) ? "on" : "off"
-                      } · Enter confirm · Esc cancel`,
-                    }
-                  : notice
-                    ? {
-                        color:
-                          notice.level === "error"
-                            ? T.danger
-                            : notice.level === "warn"
-                              ? T.warn
-                              : T.ink,
-                        text: notice.text,
-                      }
-                    : activeTab === "assistant" && snapshot.assistant?.pendingCodeEditRequest
-                      ? {
-                          color: T.warn,
-                          text: "⚠ Code-edit: [y] approve once · [a] session · [n] deny · Esc hotkeys",
-                        }
-                      : activeTab === "assistant" && snapshot.assistant?.pendingBugReportRequest
-                        ? {
-                            color: T.warn,
-                            text: "⚠ Bug report: [y] submit to GitHub · [e] edit draft · [n] cancel · Esc",
-                          }
-                        : null;
-
-          if (specialBanner) {
-            return (
-              <text fg={specialBanner.color} wrapMode="none" height={1}>
-                {truncate(specialBanner.text, Math.max(24, columns - 4))}
-              </text>
-            );
-          }
-
-          const isTypingMode =
-            activeTab === "agents" && focusedSession
-              ? composerFocused
-              : composerFocused && effectiveComposerMode !== "none";
-
-          const typingPillBg =
-            activeTab === "board" || (activeTab === "agents" && !focusedSession && selectedRow?.kind === "team")
-              ? T.accent
-              : activeTab === "assistant"
-                ? T.warn
-                : T.working;
-
-          const pillLabel = isTypingMode
-            ? "TYPING"
-            : (activeTab === "agents" && (focusedSession || previewReaderActive)) ||
-                (activeTab === "board" && boardFocus === "thread")
-              ? "READER"
-              : "HOTKEYS";
-          const hintRest =
-            activeTab === "assistant"
-              ? isTypingMode
-                ? "Enter send · ↑/↓ scroll · ^E editor · Esc hotkeys"
-                : "Space type · g auth · N new · v verbose · t tmux · S settings · ? help · q quit"
-              : activeTab === "board"
-                ? isTypingMode
-                  ? "↑/↓ nav · Tab/←/→ pane · @ tag · Enter send · ^E editor · Esc"
-                  : boardFocus === "thread"
-                    ? "j/k line · d/u half · / ? search · & filter · F follow · r reply · q back"
-                    : "Tab/←/→ pane · ↑/↓ nav · Enter read · r reply · p post · R refresh · ? help"
-                : focusedSession
-                  ? isTypingMode
-                    ? "Enter send/queue · ↑/↓ scroll · ^E editor · ← back · Esc reader"
-                    : "j/k line · d/u half · / ? search · & filter · F follow · r reply · q back"
-                  : isTypingMode
-                    ? selectedRow?.kind === "team"
-                      ? "↑/↓ select · @ tag · Enter post · ← list · ^E · Esc"
-                      : "↑/↓ scroll · Enter send (empty → full) · ← list · ^E · Esc reader"
-                    : previewReaderActive
-                      ? "j/k line · d/u half · / ? search · & filter · F follow · r reply · o full · ← list"
-                      : selectedRow?.kind === "team"
-                        ? "→/Space post · Enter Board · + add · c mode · e context · x stop · d del"
-                        : selectedRow?.kind === "agent" && selectedRow.session.status === "stopped"
-                          ? "→ message · Enter full · t tmux · v verbose · d del · r resume · M move"
-                          : "→ message · Enter full · t tmux · v verbose · n new · M move · x stop · d del";
-
-          return (
-            <text fg={T.muted} wrapMode="none" height={1}>
-              <span fg={T.paper} bg={isTypingMode ? typingPillBg : T.ink}>
-                <b> {pillLabel} </b>
-              </span>
-              {" · "}
-              {truncate(hintRest, Math.max(12, leftBudget - pillLabel.length - 5))}
-            </text>
-          );
-        })()}
-        {!(confirmDelete || handoffConfirm || pendingAttachAfterTurn || moveMode || notice) ? (
-          <text fg={T.muted} wrapMode="none" height={1}>
-            Shift+← / Ctrl+\ detach · Ctrl+] next waiting
-          </text>
-        ) : null}
       </box>
+
+      {/* Bottom Footer / Key Hints */}
+      <box flexDirection="column" flexShrink={0} opacity={overlayDim.chrome}>
+      <AppFooter
+        columns={columns}
+        context={footerContext}
+        pendingAttachLabel={pendingAttachAfterTurn?.label ?? null}
+        moveTargetLabel={footerMoveTargetLabel}
+        spinnerFrame={spinnerFrame}
+      />
+      </box>
+      </Fragment>
+
+      {/* ── Overlays (last children so they paint on top of the still-visible content) ── */}
+      {modal ? (
+        <ModalHost
+          modal={modal}
+          backend={props.backend}
+          cwd={props.cwd}
+          snapshot={snapshot}
+          templates={templates}
+          allTemplates={allTemplates}
+          selectedRow={selectedRow}
+          rows={rows}
+          headerRows={headerRows}
+          onClose={() => setModal(null)}
+          setNotice={setNotice}
+          setSnapshot={setSnapshot}
+          setBoardThreads={setBoardThreads}
+          refreshTemplates={refreshTemplates}
+          onAppearanceChange={handleAppearanceChange}
+        />
+      ) : null}
+
+      {confirmDelete && !modal ? (
+        <ConfirmDialog
+          title={confirmDelete.kind === "agent" ? "Delete agent" : "Delete team"}
+          body={
+            confirmDelete.kind === "agent"
+              ? `Delete agent "${confirmDelete.label}"? Its tmux session and hq2 record are removed. This cannot be undone.`
+              : `Delete team "${confirmDelete.label}" and all of its agents? This cannot be undone.`
+          }
+          confirmLabel="delete"
+          tone="danger"
+          width={dialogWidth}
+          onConfirm={() => performDelete(confirmDelete)}
+          onCancel={() => updateConfirmDelete(null)}
+        />
+      ) : null}
+
+      {handoffConfirm && !modal ? (
+        <ModalOverlay
+          title="⚠ Working in stream mode"
+          width={dialogWidth}
+          tone="warn"
+          closeHint=""
+          footerHints={[
+            { key: "w", label: "attach after turn", priority: 4 },
+            { key: "!", label: "interrupt & open", priority: 3 },
+            { key: "space", label: "queue msg", priority: 2 },
+            { key: "esc", label: "cancel", priority: 1 },
+          ]}
+        >
+          <text fg={T.ink} wrapMode="word">
+            {`"${handoffConfirm.label}" is mid-turn in stream mode. Opening its native CLI in tmux now would interrupt it.`}
+          </text>
+          <box height={1} />
+          <text fg={T.ink} wrapMode="none" height={1}>
+            <span fg={T.focus}>{" w "}</span>
+            <span fg={T.muted}>attach automatically once the turn finishes</span>
+          </text>
+          <text fg={T.ink} wrapMode="none" height={1}>
+            <span fg={T.danger}>{" ! "}</span>
+            <span fg={T.muted}>{"interrupt the turn & open tmux now"}</span>
+          </text>
+          <text fg={T.ink} wrapMode="none" height={1}>
+            <span fg={T.focus}>{" space "}</span>
+            <span fg={T.muted}>queue a message instead</span>
+          </text>
+          {!focusedSession ? (
+            <text fg={T.ink} wrapMode="none" height={1}>
+              <span fg={T.focus}>{" enter "}</span>
+              <span fg={T.muted}>open the full-screen stream view</span>
+            </text>
+          ) : null}
+          <text fg={T.ink} wrapMode="none" height={1}>
+            <span fg={T.dim}>{" esc "}</span>
+            <span fg={T.muted}>cancel</span>
+          </text>
+          <box height={1} />
+        </ModalOverlay>
+      ) : null}
+
+      {paletteOpen && !modal ? (
+        <CommandPalette
+          commands={paletteCommands}
+          columns={columns}
+          rows={rows}
+          onClose={closePalette}
+          onRun={(cmd) => {
+            closePalette();
+            cmd.run();
+          }}
+        />
+      ) : null}
+
+      {/* Toasts: top-right, BELOW the app header and the content's own header rows (session name /
+          status / FOLLOW badge) and far above the composer; auto-expire (errors stay longest). */}
+      {toasts.length > 0 ? (
+        <box
+          position="absolute"
+          top={headerRows + TOAST_TOP_OFFSET}
+          right={1}
+          width={toastWidth}
+          height={Math.min(TOAST_MAX, toasts.length)}
+          zIndex={200}
+          flexDirection="column"
+        >
+          <ToastStack toasts={toasts} width={toastWidth} max={TOAST_MAX} />
+        </box>
+      ) : null}
     </box>
   );
-}
-
-function computeScrollWindow(total: number, selectedIdx: number, visibleCount: number): number {
-  if (total <= visibleCount) return 0;
-  const maxOffset = Math.max(0, total - visibleCount);
-  // Keep selection comfortably inside the viewport
-  if (selectedIdx < visibleCount - 1) return 0;
-  return Math.min(maxOffset, selectedIdx - visibleCount + 1);
 }

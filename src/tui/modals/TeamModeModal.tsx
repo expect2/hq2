@@ -2,7 +2,20 @@ import { useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
 import type { Team } from "../../shared/protocol.js";
 import type { TeamTemplate } from "../../shared/templates.js";
-import { T, truncate } from "../tokens.js";
+import { useWindowSize } from "../session.js";
+import { truncateToWidth } from "../text-wrap.js";
+import { T } from "../tokens.js";
+import { Scrollbar } from "../ui/Feedback.js";
+import {
+  DIALOG_CHROME_COLS,
+  DIALOG_CHROME_ROWS,
+  DialogFooter,
+  DialogFrame,
+  dialogWidth,
+  ErrorLine,
+  ListRow,
+  windowStart,
+} from "./dialog.js";
 
 export interface TeamModeModalProps {
   team: Team;
@@ -19,6 +32,7 @@ type ModeOption = {
 };
 
 export function TeamModeModal(props: TeamModeModalProps) {
+  const { columns, rows } = useWindowSize();
   const options: ModeOption[] = [
     {
       value: null,
@@ -77,62 +91,59 @@ export function TeamModeModal(props: TeamModeModalProps) {
     }
   });
 
+  const frameW = dialogWidth(columns, 100, 50);
+  const innerW = frameW - DIALOG_CHROME_COLS;
+  // Each option takes 2 rows; reserve footer (2) + error (2).
+  const maxListRows = Math.max(2, rows - 2 - DIALOG_CHROME_ROWS - 2 - (error ? 3 : 0));
+  const visibleCount = Math.max(1, Math.floor(maxListRows / 2));
+  const start = windowStart(options.length, visibleCount, selectedIdx);
+  const visible = options.slice(start, start + visibleCount);
+  const scrollable = options.length > visibleCount;
+  const textW = Math.max(8, innerW - 2 - (scrollable ? 2 : 0));
+
   return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      border
-      borderColor={T.border}
-      padding={1}
-      width="82%"
-    >
-      <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-        <text fg={T.ink}>
-          <b>Cooperation Model → {props.team.name}</b>
-        </text>
-        <text fg={T.dim}>[Esc] cancel</text>
-      </box>
-
-      <box flexDirection="column" gap={0}>
-        {options.map((opt, idx) => {
-          const isSel = idx === selectedIdx;
-          const isCurrent = opt.value === (props.team.templateName ?? null);
-          const roleHint = opt.roles.length > 0 ? ` · roles: ${opt.roles.join(", ")}` : "";
-          return (
-            <box
-              key={opt.label}
-              flexDirection="column"
-              backgroundColor={isSel ? T.selection : T.elevated}
-              paddingLeft={1}
-              paddingRight={1}
-            >
-              <text fg={isSel ? T.ink : T.dim} wrapMode="none" height={1}>
-                {isSel ? "▸ " : "  "}
-                <b>{opt.label}</b>
-                {isCurrent ? <span fg={T.working}> (current)</span> : null}
-                {roleHint ? <span fg={T.muted}>{roleHint}</span> : null}
-              </text>
-              <text fg={isSel ? T.dim : T.muted} wrapMode="none" height={1}>
-                {"    "}
-                {truncate(opt.description, 88)}
-              </text>
-            </box>
-          );
-        })}
-      </box>
-
-      {error ? (
-        <box marginTop={1}>
-          <text fg={T.danger}>{error}</text>
+    <DialogFrame title={`Cooperation Model → ${props.team.name}`} width={frameW}>
+      <box flexDirection="row" gap={1} flexShrink={0}>
+        <box flexDirection="column" flexGrow={1}>
+          {visible.map((opt, i) => {
+            const idx = start + i;
+            const isSel = idx === selectedIdx;
+            const isCurrent = opt.value === (props.team.templateName ?? null);
+            const roleHint = opt.roles.length > 0 ? ` · roles: ${opt.roles.join(", ")}` : "";
+            const labelW = Math.min(textW, opt.label.length);
+            return (
+              <ListRow key={opt.label} selected={isSel} height={2}>
+                <text wrapMode="none" height={1}>
+                  <span fg={isSel ? T.ink : T.dim}>
+                    <b>{truncateToWidth(opt.label, textW)}</b>
+                  </span>
+                  {isCurrent ? <span fg={T.focus}>{" ✓ current"}</span> : null}
+                  {roleHint ? (
+                    <span fg={T.muted}>{truncateToWidth(roleHint, Math.max(0, textW - labelW - (isCurrent ? 10 : 0)))}</span>
+                  ) : null}
+                </text>
+                <text fg={isSel ? T.dim : T.muted} wrapMode="none" height={1}>
+                  {truncateToWidth(opt.description, textW)}
+                </text>
+              </ListRow>
+            );
+          })}
         </box>
-      ) : null}
-
-      <box marginTop={1} flexDirection="row" justifyContent="space-between">
-        <text fg={T.muted}>↑/↓ select · Enter apply (updates persistent rules & posts notice)</text>
-        <text fg={submitting ? T.warn : T.working}>
-          {submitting ? "Updating..." : "[Enter] Switch Model"}
-        </text>
+        <Scrollbar total={options.length} visible={visibleCount} offset={start} height={visibleCount * 2} />
       </box>
-    </box>
+
+      <ErrorLine text={error} />
+
+      <DialogFooter
+        width={innerW}
+        busy={submitting}
+        busyLabel="Updating…"
+        hints={[
+          { key: "↑↓", label: "select", priority: 1 },
+          { key: "↵", label: "switch model", priority: 3 },
+          { key: "esc", label: "cancel", priority: 2 },
+        ]}
+      />
+    </DialogFrame>
   );
 }

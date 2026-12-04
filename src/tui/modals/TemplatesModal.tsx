@@ -7,9 +7,19 @@ import type {
   TeamTemplate,
 } from "../../shared/templates.js";
 import { sanitizePastedText } from "../clipboard.js";
-import { useApp, useTextPaste } from "../session.js";
+import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { truncateToWidth } from "../text-wrap.js";
 import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
-import { T, truncate } from "../tokens.js";
+import { T } from "../tokens.js";
+import { Scrollbar } from "../ui/Feedback.js";
+import {
+  DIALOG_CHROME_COLS,
+  DIALOG_CHROME_ROWS,
+  DialogFooter,
+  DialogFrame,
+  dialogHeight,
+  dialogWidth,
+} from "./dialog.js";
 
 export interface TemplatesModalProps {
   data: AllTemplatesResult;
@@ -17,6 +27,8 @@ export interface TemplatesModalProps {
   height?: number;
   embedded?: boolean;
   active?: boolean;
+  /** Available inner width in columns when embedded. */
+  width?: number;
   onEdit(params: { kind: "team" | "system"; name: string; scope: "user" | "repo" }): Promise<void>;
   onReset(params: { kind: "team" | "system"; name: string; scope: "user" | "repo" }): Promise<void>;
   onRefresh(): Promise<void>;
@@ -32,16 +44,18 @@ function formatSourceBadge(source: TeamTemplate["source"], pluginId?: string): {
   label: string;
   color: string;
 } {
-  if (source === "repo") return { label: "repo", color: T.working };
-  if (source === "user") return { label: "user", color: T.warn };
+  // Neutral tiers only: gold is reserved for needs-you, mint for live/working.
+  if (source === "repo") return { label: "repo", color: T.focus };
+  if (source === "user") return { label: "user", color: T.ink };
   if (source === "plugin") {
-    return { label: pluginId ? `plugin:${pluginId}` : "plugin", color: T.ink };
+    return { label: pluginId ? `plugin:${pluginId}` : "plugin", color: T.dim };
   }
   return { label: "builtin", color: T.muted };
 }
 
 export function TemplatesModal(props: TemplatesModalProps) {
   const app = useApp();
+  const { columns, rows } = useWindowSize();
   const selectableRows = useMemo<Array<Exclude<TemplateRow, { kind: "header" }>>>(() => {
     const out: Array<Exclude<TemplateRow, { kind: "header" }>> = [];
     for (const item of props.data.team) {
@@ -90,12 +104,19 @@ export function TemplatesModal(props: TemplatesModalProps) {
     return selected.item.rawContent.replace(/\r\n/g, "\n").split("\n");
   }, [selected]);
 
-  const modalHeight = Math.max(14, Math.min(30, (props.height ?? 24) - 2));
-  // Outer box: border (2) + padding (2) + header (2) + footer (2) + optional create bar (2) = 8..10
-  const innerPaneHeight = Math.max(8, modalHeight - (creating ? 10 : 8));
-  const listViewport = Math.max(4, innerPaneHeight - 2);
-  // Right pane: border (2) + 4 metadata lines + marginTop(1) = 7
-  const previewViewport = Math.max(3, innerPaneHeight - 7);
+  const frameW = dialogWidth(columns, 120, 60);
+  const modalHeight = props.embedded
+    ? Math.max(10, props.height ?? rows - 4)
+    : dialogHeight(rows, Math.min(32, props.height ?? 32), 14);
+  const width = props.embedded ? (props.width ?? Math.max(30, columns - 30)) : frameW - DIALOG_CHROME_COLS;
+  const availH = props.embedded ? modalHeight : modalHeight - DIALOG_CHROME_ROWS;
+  // embedded title (2) + optional create bar (2) + status line (2) + key hints (1)
+  const innerPaneHeight = Math.max(4, availH - (props.embedded ? 2 : 0) - (creating ? 2 : 0) - 3);
+  const listW = Math.max(18, Math.floor(width * 0.4));
+  const previewW = Math.max(10, width - listW - 1);
+  const listViewport = Math.max(2, innerPaneHeight);
+  // Preview: 4 metadata lines + 1 gap row
+  const previewViewport = Math.max(1, innerPaneHeight - 5);
 
   const selectedDisplayIdx = selected
     ? displayRows.findIndex((r) => r.id === selected.id)
@@ -120,7 +141,7 @@ export function TemplatesModal(props: TemplatesModalProps) {
   const runEdit = (kind: "team" | "system", name: string, scope: "user" | "repo") => {
     if (busy) return;
     if (scope === "repo" && !props.repoRoot) {
-      setError("Not inside a git repository — use [e] to edit user override in ~/.hq2/templates.");
+      setError("Not inside a git repository — use e to edit the user override in ~/.hq2/templates.");
       return;
     }
     setBusy(true);
@@ -263,86 +284,60 @@ export function TemplatesModal(props: TemplatesModalProps) {
     }
   });
 
-  return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      {...(props.embedded
-        ? { flexGrow: 1 }
-        : { border: true, borderColor: T.border, padding: 1, width: "92%", height: modalHeight })}
-    >
-      {/* Header */}
-      <box flexDirection="row" justifyContent="space-between" height={1} marginBottom={1}>
-        <text fg={T.ink} wrapMode="none" height={1}>
-          <b>Templates & System Prompts</b>
-        </text>
-        <text fg={T.dim} wrapMode="none" height={1}>
-          [e/Enter] edit user · [E] repo · [n] new · [r] reset · [Esc] close
-        </text>
-      </box>
+  const listTextW = Math.max(4, listW - 3);
+  const previewTextW = Math.max(4, previewW - 3);
+  const footerText =
+    error ?? statusMsg ?? "Priority: repo (.hq2/templates) > user (~/.hq2/templates) > plugins > builtin";
+  const footerColor = error ? T.danger : statusMsg ? T.working : T.muted;
 
-      {/* Main Split */}
-      <box flexDirection="row" height={innerPaneHeight} gap={1}>
-        {/* Left List */}
-        <box
-          flexDirection="column"
-          width="42%"
-          height={innerPaneHeight}
-          backgroundColor={T.pane}
-          border
-          borderColor={T.border}
-          paddingLeft={1}
-          paddingRight={1}
-        >
+  return (
+    <DialogFrame title="Templates & System Prompts" width={frameW} height={props.embedded ? undefined : modalHeight} embedded={props.embedded}>
+      <box flexDirection="row" height={innerPaneHeight} gap={1} flexShrink={0}>
+        {/* Left: template list on the pane surface */}
+        <box flexDirection="column" width={listW} height={innerPaneHeight} backgroundColor={T.pane}>
           {visibleListRows.map((row) => {
             if (row.kind === "header") {
               return (
-                <text key={row.id} fg={T.muted} wrapMode="none" height={1}>
-                  <b>{row.label}</b>
+                <text key={row.id} fg={T.dim} wrapMode="none" height={1}>
+                  <b>{truncateToWidth(` ${row.label}`, listW)}</b>
                 </text>
               );
             }
             const active = selected?.id === row.id && !creating;
             const badge = formatSourceBadge(row.item.source, row.item.pluginId);
+            const badgeText = truncateToWidth(badge.label, Math.min(14, Math.max(4, listTextW - 8)));
             return (
               <box
                 key={row.id}
                 flexDirection="row"
                 justifyContent="space-between"
-                gap={1}
                 backgroundColor={active ? T.selection : T.pane}
                 height={1}
+                paddingRight={1}
               >
-                <text fg={active ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {active ? "▸ " : "  "}
-                  {truncate(row.item.name, 20)}
+                <text wrapMode="none" height={1}>
+                  <span fg={T.focus}>{active ? "▸ " : "  "}</span>
+                  <span fg={active ? T.ink : T.dim}>
+                    {truncateToWidth(row.item.name, Math.max(3, listTextW - badgeText.length - 1))}
+                  </span>
                 </text>
                 <text fg={badge.color} wrapMode="none" height={1}>
-                  {truncate(badge.label, 12)}
+                  {badgeText}
                 </text>
               </box>
             );
           })}
         </box>
 
-        {/* Right Preview */}
-        <box
-          flexDirection="column"
-          flexGrow={1}
-          height={innerPaneHeight}
-          backgroundColor={T.pane}
-          border
-          borderColor={T.border}
-          paddingLeft={1}
-          paddingRight={1}
-        >
+        {/* Right: preview */}
+        <box flexDirection="column" flexGrow={1} height={innerPaneHeight}>
           {selected ? (
             <>
               <box flexDirection="row" justifyContent="space-between" height={1}>
                 <text fg={T.ink} wrapMode="none" height={1}>
-                  <b>{selected.item.name}</b>{" "}
+                  <b>{truncateToWidth(selected.item.name, Math.max(4, previewTextW - 30))}</b>
                   <span fg={T.muted}>
-                    ({selected.kind === "team" ? "Team Template" : "System Prompt"})
+                    {` ${selected.kind === "team" ? "Team Template" : "System Prompt"}`}
                   </span>
                 </text>
                 <text
@@ -350,95 +345,106 @@ export function TemplatesModal(props: TemplatesModalProps) {
                   wrapMode="none"
                   height={1}
                 >
-                  {formatSourceBadge(selected.item.source, selected.item.pluginId).label}
+                  {truncateToWidth(formatSourceBadge(selected.item.source, selected.item.pluginId).label, 16)}
                 </text>
               </box>
-
               <text fg={T.dim} wrapMode="none" height={1}>
-                {truncate(selected.item.description || "(no description)", 72)}
+                {truncateToWidth(selected.item.description || "(no description)", previewTextW)}
               </text>
-
               <text fg={T.muted} wrapMode="none" height={1}>
-                {truncate(selected.item.filePath, 72)}
+                {truncateToWidth(selected.item.filePath, previewTextW)}
               </text>
-
               {selected.kind === "system" && selected.item.variables.length > 0 ? (
                 <text fg={T.dim} wrapMode="none" height={1}>
-                  vars: {truncate(selected.item.variables.map((v) => `{{${v}}}`).join(" "), 66)}
+                  {truncateToWidth(`vars: ${selected.item.variables.map((v) => `{{${v}}}`).join(" ")}`, previewTextW)}
                 </text>
               ) : selected.kind === "team" ? (
                 <text fg={T.dim} wrapMode="none" height={1}>
-                  task:{selected.item.taskRequirement}
-                  {selected.item.suggestedRoles.length > 0
-                    ? ` · roles: ${selected.item.suggestedRoles.join(", ")}`
-                    : ""}
+                  {truncateToWidth(
+                    `task: ${selected.item.taskRequirement}${
+                      selected.item.suggestedRoles.length > 0 ? ` · roles: ${selected.item.suggestedRoles.join(", ")}` : ""
+                    }`,
+                    previewTextW,
+                  )}
                 </text>
-              ) : null}
-
-              <box
-                flexDirection="column"
-                flexGrow={1}
-                marginTop={1}
-                backgroundColor={T.paper}
-                paddingLeft={1}
-                paddingRight={1}
-              >
-                {visiblePreviewLines.map((line, i) => (
-                  <text key={clampedPreviewScroll + i} fg={T.dim} wrapMode="none" height={1}>
-                    {truncate(line, 76)}
-                  </text>
-                ))}
+              ) : (
+                <box height={1} />
+              )}
+              <box flexDirection="row" height={previewViewport} marginTop={1} backgroundColor={T.paper}>
+                <box flexDirection="column" flexGrow={1} paddingLeft={1}>
+                  {visiblePreviewLines.map((line, i) => (
+                    <text key={clampedPreviewScroll + i} fg={T.dim} wrapMode="none" height={1}>
+                      {truncateToWidth(line, Math.max(1, previewW - 3))}
+                    </text>
+                  ))}
+                </box>
+                <Scrollbar
+                  total={previewLines.length}
+                  visible={previewViewport}
+                  offset={clampedPreviewScroll}
+                  height={previewViewport}
+                />
               </box>
             </>
           ) : (
-            <text fg={T.muted}>No templates found.</text>
+            <text fg={T.muted} wrapMode="none" height={1}>
+              No templates found.
+            </text>
           )}
         </box>
       </box>
 
-      {/* New Template Prompt */}
+      {/* New template prompt */}
       {creating ? (
-        <box
-          flexDirection="row"
-          justifyContent="space-between"
-          gap={1}
-          marginTop={1}
-          backgroundColor={T.selection}
-          paddingLeft={1}
-          paddingRight={1}
-          height={1}
-        >
-          <box flexDirection="row" flexGrow={1} height={1}>
-            <text fg={T.ink} width={24} height={1} wrapMode="none">
-              New team template name:
-            </text>
-            <SingleLineInput
-              value={newName}
-              onChange={setNewName}
-              focused={props.active !== false && creating}
-              placeholder="my-template"
-              backgroundColor={T.selection}
-              focusedBackgroundColor={T.selection}
-              textColor={T.ink}
-              focusedTextColor={T.ink}
-              inputRef={newNameInputRef}
-            />
-          </box>
-          <text fg={T.dim} height={1} wrapMode="none">
-            Enter create & edit · Esc cancel
+        <box flexDirection="row" marginTop={1} height={1} flexShrink={0}>
+          <text fg={T.focus} width={2} height={1} wrapMode="none">
+            {"▎ "}
           </text>
+          <text fg={T.ink} width={24} height={1} wrapMode="none">
+            New team template name
+          </text>
+          <SingleLineInput
+            value={newName}
+            onChange={setNewName}
+            focused={props.active !== false && creating}
+            placeholder="my-template"
+            backgroundColor={T.pane}
+            focusedBackgroundColor={T.pane}
+            textColor={T.ink}
+            focusedTextColor={T.ink}
+            accentColor={T.focus}
+            inputRef={newNameInputRef}
+          />
         </box>
       ) : null}
 
-      {/* Footer Status */}
-      <box flexDirection="row" justifyContent="space-between" marginTop={1} height={1}>
-        <text fg={error ? T.danger : statusMsg ? T.working : T.muted} wrapMode="none" height={1}>
-          {error ??
-            statusMsg ??
-            "Priority: repo (.hq2/templates) > user (~/.hq2/templates) > plugins > builtin · J/K scroll preview"}
+      <box marginTop={1} height={1} flexShrink={0}>
+        <text fg={footerColor} wrapMode="none" height={1}>
+          {truncateToWidth(error ? `✕ ${footerText}` : statusMsg ? `✓ ${footerText}` : footerText, width)}
         </text>
-        {busy ? <text fg={T.warn}>Opening editor...</text> : null}
       </box>
-    </box>
+      <DialogFooter
+        width={width}
+        marginTop={0}
+        busy={busy}
+        busyLabel="Opening editor…"
+        hints={
+          creating
+            ? [
+                { key: "↵", label: "create & edit", priority: 2 },
+                { key: "esc", label: "cancel", priority: 1 },
+              ]
+            : [
+                { key: "↑↓", label: "select", priority: 2 },
+                { key: "e/↵", label: "edit user", priority: 6 },
+                { key: "E", label: "repo", priority: 4 },
+                { key: "n", label: "new", priority: 5 },
+                { key: "r", label: "reset", priority: 3 },
+                { key: "J/K", label: "scroll preview", priority: 1 },
+                { key: "esc", label: props.embedded ? "sections" : "close", priority: 7 },
+              ]
+        }
+      />
+    </DialogFrame>
   );
 }

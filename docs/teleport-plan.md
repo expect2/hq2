@@ -14,7 +14,7 @@ Because `hq2d` already maintains a persistent multiplexed RPC channel (`ssh <hos
 
 ### Goals
 1. **Symmetric host-to-host migration:** Move any session (or entire team) between `local` and any configured SSH host (`mini`, `gpu-box`, etc.), or directly between two remote SSH hosts via the local `hq2d` coordinator.
-2. **Continuous `hq2` cockpit control:** Preserve the exact same `session.id`, callsign, title, team membership (`teamId`), cooperation role, Vercel Board `@hq2/<profile>` handle, `autoApprovePermissions`, queued messages, and held wakeups. After cutover, only the session's `@host` changes in the sidebar — stream view, permissions, steering (`^G`), queue controls, and `[t]` (`ssh -t <host> hq2 attach <id>`) keep working identically.
+2. **Continuous `hq2` cockpit control:** Preserve the exact same `session.id`, callsign, title, team membership (`teamId`), cooperation role, Vercel Board `@hq2/<profile>` handle, `autoApprovePermissions`, queued messages, and held wakeups. After cutover, only the session's `@host` changes in the sidebar — stream view, permissions, steering (`^G`), queue controls, and `t` (`ssh -t <host> hq2 attach <id>`) keep working identically.
 3. **Zero split-brain:** Guarantee at most one live instance of a session runs at any time. Never retire the source session until the destination host has materialized and verified the bundle; roll back cleanly on any failure.
 4. **Clean Git & uncommitted-work transfer:** Support byte-for-byte working-tree transfer (including uncommitted tracked diffs and untracked files) without forcing `wip:` commit pollution into Git history.
 5. **Multi-harness support:** Support native session state portability for `claude`, `codex`, and `agy`, while always preserving `hq2`'s own `.items.jsonl` conversation stream (with an explicit opt-in context-handoff fallback for harnesses without portable disk state).
@@ -27,8 +27,8 @@ Because `hq2d` already maintains a persistent multiplexed RPC channel (`ssh <hos
 
 ## User Experience
 
-### 1. TUI Hotkey (`@` in Hotkey Mode)
-Pressing **`@`** on an Agent row or Team row in Hotkey mode (matching the `model@host` sidebar badge) opens the **Teleport Modal**:
+### 1. TUI Key (`@` in KEYS Mode)
+Pressing **`@`** on an Agent row or Team row in KEYS mode (matching the `model@host` sidebar badge) opens the **Teleport Modal**:
 
 - **Source Summary:** `<name> · <harness> (<model>) · <sourceHost> · <cwd> · <branch> (<N> dirty files)`
 - **Target Host Picker:** `local` + all configured SSH hosts with live status/RTT (`mini · connected · 9ms`) and target harness availability check.
@@ -39,12 +39,12 @@ Pressing **`@`** on an Agent row or Team row in Hotkey mode (matching the `model
   - **`branch`** — pushes committed branch and runs `git fetch && git checkout <branch> && git pull --ff-only` on target (requires clean tree unless forced).
   - **`none`** — transfers session & transcript state only (for non-git directories, shared filesystems, or manual repo management).
 - **Active Turn Policy *(shown only if `status === "working"`)***:
-  - `[w] Teleport after current turn completes` *(default)*
-  - `[!] Interrupt turn & teleport immediately`
+  - `w` teleport after current turn completes *(default)*
+  - `!` interrupt turn & teleport immediately
 - **Harness-Specific Toggle *(Claude Code)***:
-  - `[x] Sync project memory/` (`~/.claude/projects/<key>/memory/`)
+  - ◉ / ○ Sync project memory/ (`~/.claude/projects/<key>/memory/`) — toggle, on by default
 
-### 2. Composer Slash Command (Typing Mode)
+### 2. Composer Slash Command (TYPING Mode)
 - `/teleport <host>` (registered in `/` slash-command autocomplete with configured host aliases + `local`).
 
 ### 3. CLI
@@ -60,8 +60,8 @@ hq2 teleport miles mini --path /srv/core-sync  # Explicit destination directory
 hq2 teleport miles mini --interrupt            # Interrupt active turn instead of waiting
 ```
 
-### 4. Import Modal (`[m]`) Integration
-When browsing discovered unmanaged sessions on a remote SSH host in `[m] Import`, add a **`[t] Import & teleport to local`** toggle so external non-`hq2` sessions on remote machines can be pulled locally in one step.
+### 4. Import Modal (`m`) Integration
+When browsing discovered unmanaged sessions on a remote SSH host in the Import modal (`m`), add an **Import & teleport to local** toggle (`t`) so external non-`hq2` sessions on remote machines can be pulled locally in one step.
 
 ---
 
@@ -190,4 +190,4 @@ When a team spans both `local` and a remote SSH host (e.g., `Evans` on `local` a
 1. **Phase 1 — Harness Bundlers & Path Rewriter:** Implement `exportTeleportState` / `importTeleportState` + unit tests for `claude`, `codex`, and `agy` (including JSONL `cwd` rewriting and round-trip idempotency).
 2. **Phase 2 — Git Workspace Sync (`patch` / `wip-commit` / `branch` / `none`):** Implement clean binary-diff + untracked bundler, auto-clone on missing `targetCwd`, and rollback-safe `git apply`.
 3. **Phase 3 — Daemon Coordinator & Atomic Cutover RPCs:** Wire `session.teleportExport`, `session.teleportImport`, `session.teleport`, team teleport fan-out, and reverse stdio peer routing in `Hq2Daemon`.
-4. **Phase 4 — CLI & TUI (`@` Teleport Modal, `/teleport`, `[m]` Import Pull):** Add `hq2 teleport`, `TeleportModal.tsx`, `/teleport` slash command, and loopback SSH end-to-end tests (`local → remote → local`).
+4. **Phase 4 — CLI & TUI (`@` Teleport Modal, `/teleport`, `m` Import Pull):** Add `hq2 teleport`, `TeleportModal.tsx`, `/teleport` slash command, and loopback SSH end-to-end tests (`local → remote → local`).

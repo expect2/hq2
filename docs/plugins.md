@@ -17,7 +17,7 @@ hq2 plugin disable <id>
 hq2 plugin remove <id>
 ```
 
-You can also install, toggle (`Space`), and remove (`x`) plugins from **`[S] Settings → Plugins`** (`P`).
+You can also install (`i`), toggle (`Space`), and remove (`x`) plugins from **Settings → Plugins** (`S`, or `P` directly).
 
 ---
 
@@ -29,6 +29,55 @@ You can also install, toggle (`Space`), and remove (`x`) plugins from **`[S] Set
   - `network` — outbound network requests
   - `session-control` — wake sessions, send keys, spawn teams
   - `board` — post to Vercel Board
+
+---
+
+## TUI Views: `@expect2/hq2-plugin/client`
+
+Plugin views render inside `hq2` with the **host's** React, OpenTUI and theme: on install, `esbuild` rewrites `react`, the JSX runtime and `@expect2/hq2-plugin/client` to shims that read the live host instances (`globalThis.__HQ2_PLUGIN_RUNTIME__`), so a bundled plugin never carries its own copy and there are no duplicate-React traps. That also means your view uses the exact same primitives as `hq2`'s own screens and follows the active theme.
+
+| Export | What it is |
+| --- | --- |
+| `defineClientPlugin(activate)` | Entry point; call `ctx.registerView(id, Component)` |
+| `PluginPanel` `{ title, subtitle? }` | The view frame: one rounded panel with the title in the border (subtitle in the bottom border) |
+| `PluginBadge` `{ label, tone? }` | `● label` status badge; `tone`: `default` · `working` · `warn` · `danger` · `focus` |
+| `Card` `{ title, tone?, bottomTitle? }` | Rounded, titled card (`neutral` · `info` · `warn` · `danger`) |
+| `SectionLabel` `{ label, count? }` | Small dim upper-case section heading (`RECENT 3`) |
+| `KeyHints` `{ hints, width }` | Two-tone `key label` hint row; drops low-priority hints when narrow |
+| `Rule` `{ width? }` | Hairline separator |
+| `EmptyState` `{ title, hints?, keyHints?, width }` | Centred empty-state block |
+| `Scrollbar` `{ total, visible, offset, height }` | 1-column scrollbar for your own scrolling lists |
+| `toneColor(tone)` · `truncateToWidth(text, cols)` | Tone → colour; display-width-aware truncation |
+| `PLUGIN_TOKENS` · `token(name)` · `activeThemeName()` | Read-only, live colour tokens (`paper`, `pane`, `elevated`, `selection`, `border`, `borderStrong`, `ink`, `dim`, `muted`, `faint`, `working`, `warn`, `danger`, `focus`, `link`, `cobalt`) |
+
+Follow `hq2`'s colour semantics: `working` (mint) = live / success, `warn` (gold) = needs-you / warning only, `danger` (coral) = error / destructive, `focus` = focus, links and selection markers, `cobalt` = brand trail only. Read tokens at render time (they change when the user switches theme) and write key hints as `key label`, never `[k]`.
+
+```tsx
+import {
+  Card,
+  defineClientPlugin,
+  KeyHints,
+  PLUGIN_TOKENS,
+  PluginBadge,
+  PluginPanel,
+  SectionLabel,
+} from "@expect2/hq2-plugin/client";
+
+export default defineClientPlugin((ctx) => {
+  ctx.registerView("main", ({ snapshot, width }) => (
+    <PluginPanel title="Deploys" subtitle="v0.2.0">
+      <SectionLabel label="sessions" count={snapshot.sessions.length} />
+      <PluginBadge label="healthy" tone="working" />
+      <Card title="Last deploy">
+        <text fg={PLUGIN_TOKENS.ink}>main → production</text>
+      </Card>
+      <KeyHints hints={[{ key: "r", label: "refresh" }]} width={width - 4} />
+    </PluginPanel>
+  ));
+});
+```
+
+Every export listed above can be imported by name (the default export also exposes them all as one object). If a view throws, `hq2` shows a coral "Plugin view error" card in its place and keeps running.
 
 ---
 

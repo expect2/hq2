@@ -13,13 +13,23 @@ import type {
 } from "../../shared/protocol.js";
 import type { TeamTemplate } from "../../shared/templates.js";
 import { sanitizePastedText } from "../clipboard.js";
-import { useApp, useTextPaste } from "../session.js";
-import {
-  insertTextAtCursor,
-  isCursorAtEndOfLine,
-  SingleLineInput,
-} from "../TextInputBox.js";
+import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { truncateToWidth } from "../text-wrap.js";
+import { insertTextAtCursor, isCursorAtEndOfLine } from "../TextInputBox.js";
 import { T } from "../tokens.js";
+import type { KeyHint } from "../ui/KeyHints.js";
+import { Tabs } from "../ui/Tabs.js";
+import {
+  CycleValue,
+  DIALOG_CHROME_COLS,
+  DialogFooter,
+  DialogFrame,
+  dialogWidth,
+  ErrorLine,
+  FieldRow,
+  InputFieldRow,
+  Note,
+} from "./dialog.js";
 
 export interface NewTeamModalProps {
   cwd: string;
@@ -50,6 +60,7 @@ function expandUserPath(raw: string): string {
 
 export function NewTeamModal(props: NewTeamModalProps) {
   const app = useApp();
+  const { columns } = useWindowSize();
   const harnesses = props.availableHarnesses.length > 0 ? props.availableHarnesses : ["claude", "agy", "grok", "codex"];
   const teamsWithContext = (props.teams ?? []).filter((t) => Boolean(t.context?.trim()));
   const startChoices: TeamStartChoice[] = [
@@ -358,12 +369,18 @@ export function NewTeamModal(props: NewTeamModalProps) {
     }
   });
 
-  const sourceDisplay =
+  const sourceValue =
     selectedChoice.kind === "template"
-      ? `◀ ${selectedChoice.template.name} ▶ (${selectedChoice.template.taskRequirement === "optional" ? "standing / optional task" : "task required"})`
+      ? selectedChoice.template.name
       : selectedChoice.kind === "copy-team"
-        ? `◀ copy: ${selectedChoice.team.name} ▶ (team context)`
-        : "◀ none ▶ (no template)";
+        ? `copy: ${selectedChoice.team.name}`
+        : "none";
+  const sourceNote =
+    selectedChoice.kind === "template"
+      ? `(${selectedChoice.template.taskRequirement === "optional" ? "standing / optional task" : "task required"})`
+      : selectedChoice.kind === "copy-team"
+        ? "(team context)"
+        : "(no template)";
   const taskRequired = selectedTemplate?.taskRequirement === "required";
   const contextLines = contextText.split("\n");
   const contextDisplay = contextText
@@ -374,45 +391,72 @@ export function NewTeamModal(props: NewTeamModalProps) {
       ? "(optional shared context — type or Ctrl+E for $EDITOR)"
       : "(optional shared context for team members...)";
 
+  const frameW = dialogWidth(columns, 96, 50);
+  const innerW = frameW - DIALOG_CHROME_COLS;
+  const labelW = 16;
+  const valueW = Math.max(8, innerW - labelW - 2);
+
+  const hints: KeyHint[] = [
+    { key: "tab", label: "team/solo", priority: 2 },
+    { key: "↑↓", label: "move", priority: 3 },
+    { key: "←→", label: "cycle", priority: 1 },
+  ];
+  if (mode === "team" && focusedField === 1 && selectedTemplate && props.onEditTemplate) {
+    hints.push({ key: "e", label: "edit template", priority: 4 });
+  }
+  if (mode === "team" && focusedField === contextFieldIdx && props.onEditContextInEditor) {
+    hints.push({ key: "Ctrl+E", label: "$EDITOR", priority: 4 });
+  }
+  hints.push(
+    {
+      key: "↵",
+      label: focusedField === fieldCount - 1 ? (mode === "team" ? "create team" : "launch") : "next",
+      priority: 6,
+    },
+    { key: "esc", label: "cancel", priority: 5 },
+  );
+
   return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      border
-      borderColor={T.border}
-      padding={1}
-      width="80%"
-    >
-      <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-        <text fg={T.ink}>
-          <b>{mode === "team" ? "New Team" : "New Standalone Session"}</b>
-        </text>
-        <text fg={T.dim}>[Tab] switch mode · [Esc] cancel</text>
+    <DialogFrame title={mode === "team" ? "New Team" : "New Standalone Session"} width={frameW}>
+      <box height={1} marginBottom={1} flexShrink={0}>
+        <Tabs
+          tabs={[
+            { id: "team", label: "Team" },
+            { id: "solo", label: "Standalone session", shortLabel: "Solo" },
+          ]}
+          activeId={mode}
+          width={innerW}
+        />
       </box>
 
       {mode === "team" ? (
-        <box flexDirection="column" gap={0}>
+        <box flexDirection="column" flexShrink={0}>
           <InputFieldRow
             focused={focusedField === 0}
             label="Team Name"
+            labelWidth={labelW}
             value={teamName}
             onChange={setTeamName}
             placeholder="(type team name...)"
             inputRef={teamNameInputRef}
           />
-          <FieldRow
-            focused={focusedField === 1}
-            label="Cooperation"
-            value={sourceDisplay}
-          />
+          <FieldRow focused={focusedField === 1} label="Cooperation" labelWidth={labelW}>
+            <CycleValue value={sourceValue} note={sourceNote} focused={focusedField === 1} width={valueW} />
+          </FieldRow>
           {selectedTemplate?.description ? (
-            <box paddingLeft={1}>
-              <text fg={T.muted}>{"  "}{selectedTemplate.description}</text>
+            <box flexDirection="row" height={1}>
+              <text width={2 + labelW} height={1} wrapMode="none">
+                {" "}
+              </text>
+              <text fg={T.muted} height={1} wrapMode="none">
+                {truncateToWidth(selectedTemplate.description, valueW)}
+              </text>
             </box>
           ) : null}
           <InputFieldRow
             focused={focusedField === 2}
             label="Directory"
+            labelWidth={labelW}
             value={dirText}
             onChange={setDirText}
             placeholder="/path/to/repo"
@@ -422,6 +466,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
             <InputFieldRow
               focused={focusedField === 3}
               label="Focus / Task"
+              labelWidth={labelW}
               value={taskText}
               onChange={setTaskText}
               placeholder={taskRequired ? "(required goal prompt...)" : "(optional focus / goal...)"}
@@ -432,12 +477,15 @@ export function NewTeamModal(props: NewTeamModalProps) {
             <FieldRow
               focused={focusedField === contextFieldIdx}
               label="Domain Context"
+              labelWidth={labelW}
               value={contextDisplay}
+              valueWidth={valueW}
             />
           ) : (
             <InputFieldRow
               focused={focusedField === contextFieldIdx}
               label="Domain Context"
+              labelWidth={labelW}
               value={contextText}
               onChange={(next) => {
                 setContextText(next);
@@ -451,20 +499,28 @@ export function NewTeamModal(props: NewTeamModalProps) {
               inputRef={contextInputRef}
             />
           )}
-          <box marginTop={1} paddingLeft={1}>
-            <text fg={T.muted}>
-              Switch cooperation model anytime with [c] or edit domain context with [e] on the team row.
-            </text>
+          <box marginTop={1} flexShrink={0}>
+            <Note
+              width={innerW}
+              text="Later: c switches the cooperation model and e edits domain context on the team row."
+            />
           </box>
         </box>
       ) : (
-        <box flexDirection="column" gap={0}>
-          <FieldRow focused={focusedField === 0} label="Harness" value={`◀ ${selectedHarness} ▶`} />
-          <FieldRow focused={focusedField === 1} label="Host" value={`◀ ${selectedHost} ▶`} />
-          <FieldRow focused={focusedField === 2} label="Permissions" value={`◀ ${selectedPerm} ▶`} />
+        <box flexDirection="column" flexShrink={0}>
+          <FieldRow focused={focusedField === 0} label="Harness" labelWidth={labelW}>
+            <CycleValue value={selectedHarness} focused={focusedField === 0} width={valueW} />
+          </FieldRow>
+          <FieldRow focused={focusedField === 1} label="Host" labelWidth={labelW}>
+            <CycleValue value={selectedHost} focused={focusedField === 1} width={valueW} />
+          </FieldRow>
+          <FieldRow focused={focusedField === 2} label="Permissions" labelWidth={labelW}>
+            <CycleValue value={selectedPerm} focused={focusedField === 2} width={valueW} />
+          </FieldRow>
           <InputFieldRow
             focused={focusedField === 3}
             label="Directory"
+            labelWidth={labelW}
             value={dirText}
             onChange={setDirText}
             placeholder="/path/to/repo"
@@ -473,6 +529,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
           <InputFieldRow
             focused={focusedField === 4}
             label="Prompt"
+            labelWidth={labelW}
             value={taskText}
             onChange={setTaskText}
             placeholder="(optional initial prompt)"
@@ -481,83 +538,14 @@ export function NewTeamModal(props: NewTeamModalProps) {
         </box>
       )}
 
-      {error ? (
-        <box marginTop={1}>
-          <text fg={T.danger}>{error}</text>
-        </box>
-      ) : null}
+      <ErrorLine text={error} />
 
-      <box marginTop={1} flexDirection="row" justifyContent="space-between">
-        <text fg={T.muted}>
-          ↑/↓ move · ←/→ cycle
-          {mode === "team" && focusedField === 1 && selectedTemplate && props.onEditTemplate
-            ? " · [e] edit template"
-            : ""}
-          {mode === "team" && focusedField === contextFieldIdx && props.onEditContextInEditor
-            ? " · [Ctrl+E] $EDITOR"
-            : ""}{" "}
-          · Enter {mode === "team" ? "next/create" : "launch"}
-        </text>
-        <text fg={submitting ? T.warn : T.working}>
-          {submitting
-            ? mode === "team"
-              ? "Creating..."
-              : "Launching..."
-            : mode === "team"
-              ? "[Enter] Create Team"
-              : "[Enter] Launch"}
-        </text>
-      </box>
-    </box>
-  );
-}
-
-function FieldRow(props: { focused: boolean; label: string; value: string }) {
-  return (
-    <box
-      flexDirection="row"
-      backgroundColor={props.focused ? T.selection : T.elevated}
-      paddingLeft={1}
-      paddingRight={1}
-    >
-      <text fg={props.focused ? T.ink : T.dim} width={18}>
-        {props.focused ? "▸ " : "  "}
-        {props.label}
-      </text>
-      <text fg={props.focused ? T.ink : T.dim}>{props.value}</text>
-    </box>
-  );
-}
-
-function InputFieldRow(props: {
-  focused: boolean;
-  label: string;
-  value: string;
-  onChange: (next: string) => void;
-  placeholder: string;
-  inputRef: React.MutableRefObject<InputRenderable | null>;
-}) {
-  return (
-    <box
-      flexDirection="row"
-      backgroundColor={props.focused ? T.selection : T.elevated}
-      paddingLeft={1}
-      paddingRight={1}
-      height={1}
-    >
-      <text fg={props.focused ? T.ink : T.dim} width={18} height={1} wrapMode="none">
-        {props.focused ? "▸ " : "  "}
-        {props.label}
-      </text>
-      <SingleLineInput
-        value={props.value}
-        onChange={props.onChange}
-        focused={props.focused}
-        placeholder={props.placeholder}
-        backgroundColor={T.elevated}
-        focusedBackgroundColor={T.selection}
-        inputRef={props.inputRef}
+      <DialogFooter
+        width={innerW}
+        busy={submitting}
+        busyLabel={mode === "team" ? "Creating…" : "Launching…"}
+        hints={hints}
       />
-    </box>
+    </DialogFrame>
   );
 }

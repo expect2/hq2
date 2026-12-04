@@ -75,7 +75,7 @@ Every cooperation model and system prompt is a Markdown file loaded with priorit
 3. **Installed plugins**
 4. **Built-in defaults** (`templates/` and `templates/system/`)
 
-Inspect, edit, create, or reset overrides anytime in **`[S] Settings → Templates`** (`T`) or via `hq2 template`.
+Inspect, edit, create, or reset overrides anytime in **Settings → Templates** (`S`, or `T` directly) or via `hq2 template`.
 
 ---
 

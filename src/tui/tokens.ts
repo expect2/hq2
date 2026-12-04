@@ -1,28 +1,88 @@
 import type { AgentSession, SessionRuntimeStatus } from "../shared/protocol.js";
+import { DEFAULT_THEME, isThemeName, THEMES, type Palette, type ThemeName } from "./theme.js";
+
+export { contrastRatio, relativeLuminance, THEMES, DEFAULT_THEME, isThemeName } from "./theme.js";
+export type { Palette, ThemeName } from "./theme.js";
 
 /**
- * Pure-black minimal visual tokens for hq2 aligned with the 4-color Expect2 / ide2 brand trail
- * (`#6dffa6` mint, `#ffe45c` gold, `#ff5d4d` coral, `#3d6bff` cobalt) on neutral charcoal-black ground.
+ * Live, mutable colour tokens for hq2 — pure-black ground with the 4-colour Expect2 / ide2 brand
+ * trail (`#6dffa6` mint, `#ffe45c` gold, `#ff5d4d` coral, `#3d6bff` cobalt).
+ *
+ * Components read `T.x` at render time, so `applyTheme(name)` followed by a re-render restyles
+ * everything. Semantics (see `theme.ts` for the full contract):
+ * - `working` mint  = live / working / success / diff+
+ * - `warn` gold     = needs-you / warning / quota ONLY
+ * - `danger` coral  = error / destructive / diff−
+ * - `focus` cobalt  = focus rings, active markers, links (`link`), @mentions (`accent` is a legacy alias)
+ * - `cobalt`        = brand trail only, never body text
+ * - `ink` / `dim` / `muted` readable text tiers; `faint` decorative only
+ *
+ * Key order matters for test helpers that map hex → token name: legacy keys come first so they
+ * win when several semantic keys share a hex (e.g. `accent` / `focus` / `link`).
  */
-export const T = {
-  paper: "#0a0a0c",
-  pane: "#0d0d10",
-  elevated: "#141419",
-  selection: "#1c1c22",
-  border: "#222228",
-  ink: "#ededf0",
-  dim: "#7e7e8a",
-  muted: "#52525c",
-  working: "#6dffa6",
-  warn: "#ffe45c",
-  danger: "#ff5d4d",
-  cobalt: "#3d6bff",
-  accent: "#6c92ff",
-} as const;
+export const T: Palette = { ...THEMES[DEFAULT_THEME] };
 
-export type Token = keyof typeof T;
+export type Token = keyof Palette;
+
+let activeThemeName: ThemeName = DEFAULT_THEME;
+
+/**
+ * Activates a theme by mutating `T` in place. Unknown names fall back to `obsidian`.
+ * Returns the theme name that is now active. Callers must trigger a re-render afterwards.
+ */
+export function applyTheme(name: string | undefined | null): ThemeName {
+  const resolved: ThemeName = isThemeName(name) ? name : DEFAULT_THEME;
+  Object.assign(T, THEMES[resolved]);
+  activeThemeName = resolved;
+  return resolved;
+}
+
+export function getActiveThemeName(): ThemeName {
+  return activeThemeName;
+}
 
 export const HQ2_BADGE = "hq2";
+
+/**
+ * Status glyph for `quota_limited` ("paused until the clock resets"). Single-width on purpose:
+ * emoji-presentation glyphs (e.g. U+23F3 hourglass) render two columns wide and break row alignment.
+ */
+export const QUOTA_GLYPH = "◷";
+
+/**
+ * Glyphs used as UI chrome across the TUI. Every entry must be exactly one terminal column wide
+ * (`tests/tui-foundation.test.tsx` enforces it) — never use emoji-presentation glyphs as chrome.
+ */
+export const UI_CHROME_GLYPHS = {
+  working: "●",
+  needsInput: "⚠",
+  completed: "✓",
+  quota: QUOTA_GLYPH,
+  crashed: "✕",
+  stopped: "·",
+  selectionRail: "▎",
+  matchMarker: "▌",
+  composerLead: "›",
+  composerScrolled: "↑",
+  replies: "↳",
+  scrollThumb: "┃",
+  hairline: "│",
+  rule: "─",
+  cornerTopLeft: "╭",
+  cornerTopRight: "╮",
+  cornerBottomLeft: "╰",
+  cornerBottomRight: "╯",
+  allActivity: "≡",
+  decisions: "◆",
+  attention: "▲",
+  breadcrumb: "▸",
+  arrow: "→",
+  move: "↕",
+  ellipsis: "…",
+  taskDone: "☑",
+  taskOpen: "☐",
+  bullet: "•",
+} as const;
 
 export function statusGlyph(
   status: string,
@@ -35,7 +95,7 @@ export function statusGlyph(
     case "completed":
       return { glyph: "✓", color: T.dim, label: "completed" };
     case "quota_limited":
-      return { glyph: "⏳", color: T.warn, label: "quota limited" };
+      return { glyph: QUOTA_GLYPH, color: T.warn, label: "quota limited" };
     case "crashed":
       return { glyph: "✕", color: T.danger, label: "crashed" };
     case "stopped":

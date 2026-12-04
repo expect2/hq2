@@ -4,7 +4,9 @@ This file is the authoritative operational reference for contributors and coding
 
 ## Core Invariants (Never Violate)
 
-1. **Pure-black TUI aesthetic:** All OpenTUI surfaces use neutral obsidian/pitch black (`#0a0a0c` / `#0d0d10` / `#1c1c22` / `#222228`) with the `hq2` brand trail accents (`#6dffa6` mint, `#ffe45c` gold, `#ff5d4d` coral, `#3d6bff` / `#6c92ff` cobalt). Never introduce blue backgrounds.
+1. **Pure-black TUI aesthetic:** The ground (`paper`) is always pure black `#0a0a0c`, in every theme. Neutral surfaces and borders come from the theme tokens in `src/tui/theme.ts` (read them via `T.x` from `tokens.ts`, never hard-code hex) — default `obsidian`: pane `#101014`, elevated `#19191f`, selection `#27272f`, border `#2e2e38`, borderStrong `#444452`; text ink `#ededf0`, dim `#a4a4b0`, muted `#90909c`, faint `#5c5c68`. Brand trail accents are unchanged and identical in every theme (`#6dffa6` mint, `#ffe45c` gold, `#ff5d4d` coral, `#3d6bff` cobalt, `#6c92ff` readable cobalt for `focus`/`link`). Never introduce blue (or any tinted) backgrounds.
+   - **Colour semantics:** mint `working` = live / working / success; gold `warn` = needs-you / warning **only**; coral `danger` = error / destructive; `focus` = focus rings, links, selection markers; cobalt = brand trail only (wordmark, trail pulse) — never body text. Section titles are ink/dim, not mint.
+   - **Key hints** are two-tone `key label` (`↵ send  esc back`), never `[k]` brackets. There is **one global hint strip** (the footer); dialogs carry their own `KeyHints` row inside their single rounded, titled frame.
 2. **Never replace CLI harnesses:** Agents always run their native interactive CLI (`claude`, `agy`, `grok`, `codex`, or plugin harnesses) inside isolated PTYs on `tmux -L hq2`.
 3. **Zero hardcoding:** Never hardcode personal user handles, Vercel team scopes, or board names anywhere in `hq2`.
 4. **Permission & attach safety:** `hq2d` must never send Board wakeup keystrokes while `status === "needs_permission"`, `status === "working"`, or `attachedClients > 0` — hold them in `queuedWakeups` until `Stop` returns the session to `idle` with `0` attached clients.
@@ -16,7 +18,7 @@ This file is the authoritative operational reference for contributors and coding
 - `src/shared/` — Domain types (`protocol.ts`), plugin manifest validator & spec parser (`plugin-protocol.ts`), 73-name musician callsign allocator (`callsigns.ts`), Markdown template engine (`templates.ts`), framing-safe NDJSON RPC (`rpc-stdio.ts`), path helpers (`paths.ts`).
 - `src/daemon/` — `hq2d` supervisor (`index.ts`), `tmux -L hq2` controller (`tmux.ts`), Git repo inspection & exclude helpers (`worktree.ts`), built-in harnesses (`harnesses/{claude,agy,grok,codex,registry}.ts`), external session importer (`importer.ts`), native hooks receiver (`hooks-receiver.ts`), Vercel Board router (`board-router.ts`), boot persistence (`boot.ts`), SSH federation (`ssh-host.ts`), plugin host/bundler/installer/worker (`plugins/`).
 - `src/plugin-sdk/` — `@expect2/hq2-plugin/server` (`server.ts`) and `@expect2/hq2-plugin/client` (`client.tsx`).
-- `src/tui/` — OpenTUI session mount & `suspendTerminal` (`session.tsx`), pure-black tokens (`tokens.ts`), ANSI pane parser (`ansi.ts`), plugin view runtime & fault boundary (`plugin-runtime.tsx`), main 2-pane cockpit (`App.tsx`), and modals (`modals/`).
+- `src/tui/` — OpenTUI session mount & `suspendTerminal` (`session.tsx`), live colour tokens & `applyTheme` (`tokens.ts`) over the theme presets + contrast helpers (`theme.ts`), client-local prefs in `~/.hq2/tui.json` with `HQ2_THEME` / `HQ2_MOUSE` / `HQ2_REDUCED_MOTION` overrides (`prefs.ts`), Markdown renderer (`markdown.ts`), display-width text helpers (`text-wrap.ts`), ANSI pane parser (`ansi.ts`), plugin view runtime & fault boundary (`plugin-runtime.tsx`), main cockpit (`App.tsx`) composed from shell regions (`shell/`: header, footer hint strip, sidebar, panes, `ModalHost`), shared presentational primitives (`ui/`: `KeyHints`, `ModePill`, `Tabs`, `Card`, `ModalOverlay`, `Scrollbar`, `SectionLabel`, …), and dialogs (`modals/`, built on `modals/dialog.tsx`; Help content is exported as `HELP_SECTIONS`).
 - `templates/` — Built-in Markdown cooperation-model templates (`jam.md`, `spotlight.md`, `red-team.md`, `delivery.md`, `investigate.md`) and system prompts (`templates/system/`).
 - `plugins/desktop-notify/` — Reference daemon plugin (`exec` permission + `hq2 x notify`).
 - `docs/` — User guides (`teams-and-cooperation.md`, `board.md`, `navigation-and-shortcuts.md`, `assistant-and-settings.md`, `remote-hosts.md`, `plugins.md`), architecture spec (`spec.md`), visual mockups (`mockups.md`), and parked feature design plans (`teleport-plan.md`).
@@ -82,16 +84,21 @@ export default defineServerPlugin((ctx) => {
 ### Client View Entrypoint (`src/client.tsx`)
 
 ```tsx
-import { defineClientPlugin, PluginPanel, PluginBadge } from "@expect2/hq2-plugin/client";
+import { Card, defineClientPlugin, KeyHints, PluginBadge, PluginPanel, SectionLabel } from "@expect2/hq2-plugin/client";
 
 export default defineClientPlugin((ctx) => {
-  ctx.registerView("main", ({ snapshot }) => (
+  ctx.registerView("main", ({ snapshot, width }) => (
     <PluginPanel title="Custom View">
+      <SectionLabel label="sessions" count={snapshot.sessions.length} />
       <PluginBadge label={`${snapshot.sessions.length} sessions`} tone="working" />
+      <Card title="Details">{/* … */}</Card>
+      <KeyHints hints={[{ key: "r", label: "refresh" }]} width={width - 4} />
     </PluginPanel>
   ));
 });
 ```
+
+Client views run on the host's React/OpenTUI instances (the bundler shims `react`, the JSX runtime and the SDK to `globalThis.__HQ2_PLUGIN_RUNTIME__`), so the SDK re-exports hq2's own primitives: `PluginPanel`, `PluginBadge`, `Card`, `SectionLabel`, `KeyHints`, `Rule`, `EmptyState`, `Scrollbar`, `toneColor`, `truncateToWidth`, plus live read-only tokens (`PLUGIN_TOKENS`, `token(name)`, `activeThemeName()`). All of them are importable by name (the bundler's static shim list in `src/daemon/plugins/bundler.ts` must match `PLUGIN_CLIENT_EXPORTS`; a test enforces it). See `docs/plugins.md`.
 
 ### Commands
 

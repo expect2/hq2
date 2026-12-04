@@ -7,7 +7,9 @@ import {
   readSystemClipboard,
   writeSystemClipboard,
 } from "./clipboard.js";
-import { T } from "./tokens.js";
+import { setReducedMotion } from "./animations.js";
+import { loadTuiPrefs, type ResolvedTuiPrefs } from "./prefs.js";
+import { applyTheme, T } from "./tokens.js";
 
 export type Mounted = {
   waitUntilExit(): Promise<void>;
@@ -20,11 +22,44 @@ export type AppSession = {
   interrupted(): boolean;
   copyText(text: string): boolean;
   pasteText(): string | null;
+  /** Mouse tracking is enabled (client-local `mouse` pref, default off) — wire wheel handlers only then. */
+  readonly mouse: boolean;
 };
 
 const ENDING: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 type Crash = { write(text: string): void; exit(code: number): void };
+
+/**
+ * Formats console arguments for the TUI log file. Never throws: circular objects (e.g. React's
+ * `{ errorBoundary: <instance> }` error info) are serialised with `[Circular]` markers, and anything
+ * `JSON.stringify` still rejects (BigInt, throwing getters…) falls back to `String(arg)`.
+ */
+export function formatLogArgs(args: unknown[]): string {
+  return args
+    .map((a) => {
+      if (a instanceof Error) return a.stack ?? a.message;
+      if (typeof a === "string") return a;
+      try {
+        const seen = new WeakSet<object>();
+        const out = JSON.stringify(a, (_key, value: unknown) => {
+          if (typeof value === "object" && value !== null) {
+            if (seen.has(value)) return "[Circular]";
+            seen.add(value);
+          }
+          return value;
+        });
+        return out ?? String(a);
+      } catch {
+        try {
+          return String(a);
+        } catch {
+          return "[unprintable]";
+        }
+      }
+    })
+    .join(" ");
+}
 
 const SessionContext = createContext<AppSession | undefined>(undefined);
 
@@ -56,16 +91,26 @@ export async function mount(
       write?: (text: string) => boolean;
       read?: () => string | null;
     };
+    /**
+     * Client-local TUI prefs. Defaults to `loadTuiPrefs()` (`<hq2 home>/tui.json` + env) for a real
+     * terminal; with an injected renderer (tests) nothing is read from disk and the global
+     * theme / motion state is left untouched unless prefs are passed explicitly.
+     */
+    prefs?: Partial<ResolvedTuiPrefs>;
   } = {},
 ): Promise<Mounted> {
   if (o.renderer === undefined && process.stdout.isTTY !== true) {
     throw new Error("hq2 TUI requires a terminal on stdout");
   }
+  const prefs: Partial<ResolvedTuiPrefs> = o.prefs ?? (o.renderer === undefined ? loadTuiPrefs() : {});
+  if (prefs.theme !== undefined) applyTheme(prefs.theme);
+  if (prefs.reducedMotion !== undefined) setReducedMotion(prefs.reducedMotion);
+  const useMouse = prefs.mouse === true;
   const renderer =
     o.renderer === undefined
       ? await createCliRenderer({
           backgroundColor: T.paper,
-          useMouse: false,
+          useMouse,
           openConsoleOnError: false,
           consoleMode: "disabled",
           exitOnCtrlC: o.exitOnCtrlC ?? false,
@@ -112,10 +157,7 @@ export async function mount(
   const tuiLog = getTuiLogPath();
   const origError = console.error;
   const origWarn = console.warn;
-  const formatArgs = (args: unknown[]) =>
-    args
-      .map((a) => (a instanceof Error ? a.stack ?? a.message : typeof a === "string" ? a : JSON.stringify(a)))
-      .join(" ");
+  const formatArgs = formatLogArgs;
 
   console.error = (...args: unknown[]) => {
     if (!caughtByFault(args[1])) {
@@ -191,6 +233,7 @@ export async function mount(
 
   const app: AppSession = {
     exit,
+    mouse: useMouse,
     interrupted: () => interrupted,
     copyText(text: string) {
       if (o.clipboard?.write) return o.clipboard.write(text);

@@ -5,15 +5,29 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { sanitizeSlug } from "../../shared/callsigns.js";
 import type { BoardAuthStatus, ConfigureBoardParams } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
-import { useApp, useTextPaste } from "../session.js";
-import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
+import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { truncateToWidth } from "../text-wrap.js";
+import { insertTextAtCursor } from "../TextInputBox.js";
 import { T } from "../tokens.js";
+import {
+  BusyLabel,
+  CycleValue,
+  DIALOG_CHROME_COLS,
+  DialogFooter,
+  DialogFrame,
+  dialogWidth,
+  ErrorLine,
+  FieldRow,
+  InputFieldRow,
+} from "./dialog.js";
 
 export interface BoardSetupModalProps {
   cwd: string;
   initialStatus?: BoardAuthStatus;
   embedded?: boolean;
   active?: boolean;
+  /** Available inner width in columns when embedded. */
+  width?: number;
   loadStatus(): Promise<BoardAuthStatus>;
   onRunVercelLogin(): Promise<void>;
   onConfigure(params: ConfigureBoardParams): Promise<BoardAuthStatus>;
@@ -22,6 +36,7 @@ export interface BoardSetupModalProps {
 
 export function BoardSetupModal(props: BoardSetupModalProps) {
   const app = useApp();
+  const { columns } = useWindowSize();
   const suggestedBoardName = useMemo(() => {
     const slug = sanitizeSlug(basename(props.cwd));
     return slug && slug !== "users" && slug !== "home" ? slug : "hq2";
@@ -104,7 +119,7 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       if (!effectiveEnsure && effectiveName && /no board|not found/i.test(rawMsg)) {
-        setError(`${rawMsg} — press [Ctrl+N] to create "${effectiveName}" automatically.`);
+        setError(`${rawMsg} — press Ctrl+N to create "${effectiveName}" automatically.`);
       } else {
         setError(rawMsg);
       }
@@ -237,130 +252,122 @@ export function BoardSetupModal(props: BoardSetupModalProps) {
         ? T.danger
         : T.warn;
 
-  const authSummary = loading
-    ? "Checking Vercel authentication..."
-    : status?.state === "missing_cli"
-      ? "✗ Vercel CLI not found — install with: npm i -g vercel"
+  const authSummary =
+    status?.state === "missing_cli"
+      ? "✕ Vercel CLI not found — install with: npm i -g vercel"
       : status?.state === "unauthenticated"
-        ? "⚠ Not logged in to Vercel — press [L] to run vercel login"
+        ? "⚠ Not logged in to Vercel — press L to run vercel login"
         : status?.state === "ready"
           ? `● Connected${status.vercelUser ? ` as ${status.vercelUser}` : ""}${status.boardName ? ` → ${status.scope ? `${status.scope}/` : ""}${status.boardName}` : ""}`
           : `◐ Logged in${status?.vercelUser ? ` as ${status.vercelUser}` : ""} — no board configured yet`;
 
   const showAutoCreateSuggestion = status?.state === "unconfigured";
+  const frameW = dialogWidth(columns, 96, 56);
+  const width = props.embedded ? (props.width ?? Math.max(20, columns - 30)) : frameW - DIALOG_CHROME_COLS;
+  const labelW = 23;
+  const valueW = Math.max(8, width - labelW - 2);
+  const quickTarget = scope
+    ? `"${scope}/${boardName.trim() || suggestedBoardName}"`
+    : `"${boardName.trim() || suggestedBoardName}"`;
+  const isActive = props.active !== false;
 
   return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      {...(props.embedded
-        ? { flexGrow: 1 }
-        : { border: true, borderColor: T.border, padding: 1, width: "82%" })}
-    >
-      <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-        <text fg={T.ink}>
-          <b>Connect Vercel Board</b>
-        </text>
-        <text fg={T.dim}>[Ctrl+N] create new · [L] login · [Esc] close</text>
-      </box>
+    <DialogFrame title="Connect Vercel Board" width={frameW} embedded={props.embedded}>
+      <text fg={T.muted} wrapMode="word" flexShrink={0}>
+        Agents coordinate on Vercel Board. Connect an existing board, or create a new one automatically.
+      </text>
 
-      <box marginBottom={1}>
-        <text fg={T.muted}>
-          Agents coordinate on Vercel Board. Connect an existing board below, or create a new one automatically.
-        </text>
-      </box>
-
-      <box marginBottom={1}>
-        <text fg={authTone}>{authSummary}</text>
+      <box marginTop={1} height={1} flexShrink={0}>
+        {loading ? (
+          <BusyLabel busy label="Checking Vercel authentication…" />
+        ) : (
+          <text fg={authTone} wrapMode="none" height={1}>
+            {truncateToWidth(authSummary, width)}
+          </text>
+        )}
       </box>
 
       {showAutoCreateSuggestion ? (
-        <box
-          marginBottom={1}
-          paddingLeft={1}
-          paddingRight={1}
-          border
-          borderColor={T.working}
-        >
-          <text fg={T.working}>
-            <b>Quick start:</b> [Ctrl+N] creates & connects{" "}
-            {scope ? `"${scope}/${boardName.trim() || suggestedBoardName}"` : `"${boardName.trim() || suggestedBoardName}"`}{" "}
-            automatically.
+        <box height={1} flexShrink={0}>
+          <text wrapMode="none" height={1}>
+            <span fg={T.focus}>{"▸ "}</span>
+            <span fg={T.ink}>
+              <b>Quick start:</b>
+            </span>
+            <span fg={T.ink}>{" Ctrl+N"}</span>
+            <span fg={T.muted}>{truncateToWidth(` creates & connects ${quickTarget} automatically`, Math.max(1, width - 22))}</span>
           </text>
         </box>
       ) : null}
 
-      <box flexDirection="row" backgroundColor={focused === 0 ? T.selection : T.elevated} paddingLeft={1} height={1}>
-        <text fg={focused === 0 ? T.ink : T.dim} width={25} height={1} wrapMode="none">
-          {focused === 0 ? "▸ " : "  "}Vercel Team (--scope):
-        </text>
-        <SingleLineInput
+      <box flexDirection="column" marginTop={1} flexShrink={0}>
+        <InputFieldRow
+          label="Vercel Team (--scope)"
+          labelWidth={labelW}
           value={scope}
           onChange={setScope}
-          focused={props.active !== false && focused === 0}
+          focused={isActive && focused === 0}
           placeholder={teams.length > 0 ? "(type or ←/→)" : "(optional team slug)"}
-          backgroundColor={T.elevated}
-          focusedBackgroundColor={T.selection}
           inputRef={scopeInputRef}
         />
-      </box>
-      <box flexDirection="row" backgroundColor={focused === 1 ? T.selection : T.elevated} paddingLeft={1} height={1}>
-        <text fg={focused === 1 ? T.ink : T.dim} width={25} height={1} wrapMode="none">
-          {focused === 1 ? "▸ " : "  "}Board Name (--name):
-        </text>
-        <SingleLineInput
+        <InputFieldRow
+          label="Board Name (--name)"
+          labelWidth={labelW}
           value={boardName}
           onChange={setBoardName}
-          focused={props.active !== false && focused === 1}
+          focused={isActive && focused === 1}
           placeholder={
             createNewBoard
               ? `(will create "${suggestedBoardName}")`
               : "(blank = team default, or existing board name)"
           }
-          backgroundColor={T.elevated}
-          focusedBackgroundColor={T.selection}
           inputRef={boardNameInputRef}
         />
-      </box>
-      <box flexDirection="row" backgroundColor={focused === 2 ? T.selection : T.elevated} paddingLeft={1} height={1}>
-        <text fg={focused === 2 ? T.ink : T.dim} width={25} height={1} wrapMode="none">
-          {focused === 2 ? "▸ " : "  "}Board URL (optional):
-        </text>
-        <SingleLineInput
+        <InputFieldRow
+          label="Board URL (optional)"
+          labelWidth={labelW}
           value={boardUrl}
           onChange={setBoardUrl}
-          focused={props.active !== false && focused === 2}
+          focused={isActive && focused === 2}
           placeholder="(leave blank for hosted Vercel Board)"
-          backgroundColor={T.elevated}
-          focusedBackgroundColor={T.selection}
           inputRef={boardUrlInputRef}
         />
-      </box>
-      <box backgroundColor={focused === 3 ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === 3 ? T.ink : T.dim}>
-          {focused === 3 ? "▸ " : "  "}Action:               ◀{" "}
-          {createNewBoard ? "Create new board automatically (--ensure)" : "Connect to existing board"} ▶
-        </text>
-      </box>
-      <box backgroundColor={focused === 4 ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === 4 ? T.ink : T.dim}>
-          {focused === 4 ? "▸ " : "  "}Save Config To:       ◀{" "}
-          {saveTarget === "global" ? "Global (~/.hq2/config.json)" : "Repo (.hq2/config.json)"} ▶
-        </text>
+        <FieldRow label="Action" labelWidth={labelW} focused={isActive && focused === 3}>
+          <CycleValue
+            value={createNewBoard ? "Create new board automatically (--ensure)" : "Connect to existing board"}
+            focused={isActive && focused === 3}
+            width={valueW}
+          />
+        </FieldRow>
+        <FieldRow label="Save Config To" labelWidth={labelW} focused={isActive && focused === 4}>
+          <CycleValue
+            value={saveTarget === "global" ? "Global (~/.hq2/config.json)" : "Repo (.hq2/config.json)"}
+            focused={isActive && focused === 4}
+            width={valueW}
+          />
+        </FieldRow>
       </box>
 
-      {error ? (
-        <box marginTop={1}>
-          <text fg={T.danger}>{error}</text>
-        </box>
-      ) : null}
+      <ErrorLine text={error} />
 
-      <box marginTop={1} flexDirection="row" justifyContent="space-between">
-        <text fg={T.muted}>↑/↓ move · ←/→ toggle · Ctrl+N create new · [L] login · Enter save</text>
-        <text fg={busy ? T.warn : T.working}>
-          {busy ? "Verifying..." : createNewBoard ? "[Enter] Create & Connect" : "[Enter] Connect Board"}
-        </text>
-      </box>
-    </box>
+      {props.embedded ? <box flexGrow={1} /> : null}
+      <DialogFooter
+        width={width}
+        busy={busy}
+        busyLabel="Verifying…"
+        hints={[
+          { key: "↑↓", label: "move", priority: 2 },
+          { key: "←→", label: "toggle", priority: 1 },
+          { key: "Ctrl+N", label: "create new", priority: 4 },
+          ...(focused >= 3 ? [{ key: "L", label: "login", priority: 3 }] : []),
+          {
+            key: "↵",
+            label: focused === 4 ? (createNewBoard ? "create & connect" : "connect") : "next",
+            priority: 5,
+          },
+          { key: "esc", label: props.embedded ? "sections" : "close", priority: 6 },
+        ]}
+      />
+    </DialogFrame>
   );
 }

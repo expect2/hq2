@@ -12,14 +12,21 @@ const textOf = (frame: string) =>
     .join("\n")
     .replace(/\n+$/, "");
 
-const TOKENS = new Map<string, Token>(
-  Object.entries(T).map(([token, hex]) => [hex.toLowerCase(), token as Token]),
-);
+// Built from the live (theme-mutable) `T` on every lookup. When several semantic tokens share a
+// hex (e.g. `accent` / `focus` / `link`), the first key in `T` (the legacy name) wins.
+const tokenMap = (): Map<string, Token> => {
+  const map = new Map<string, Token>();
+  for (const [token, hex] of Object.entries(T)) {
+    const key = hex.toLowerCase().slice(0, 7);
+    if (!map.has(key)) map.set(key, token as Token);
+  }
+  return map;
+};
 
-const tokenOf = (colour: RGBA): Token | undefined => {
+const tokenOf = (colour: RGBA, tokens: Map<string, Token>): Token | undefined => {
   const [r, g, b, a] = colour.toInts();
   if (a === 0) return undefined;
-  return TOKENS.get(`#${[r, g, b].map((v) => v!.toString(16).padStart(2, "0")).join("")}`);
+  return tokens.get(`#${[r, g, b].map((v) => v!.toString(16).padStart(2, "0")).join("")}`);
 };
 
 const live = new Set<Mounted>();
@@ -119,15 +126,17 @@ export async function renderTui(
       setup.renderer.stdin.emit("data", Buffer.from(`\x1b[200~${text}\x1b[201~`));
       flushPending(setup.renderer);
     },
-    spans: () =>
-      setup.captureSpans().lines.map((line) =>
+    spans: () => {
+      const tokens = tokenMap();
+      return setup.captureSpans().lines.map((line) =>
         line.spans.map((span) => ({
           text: span.text,
-          fg: tokenOf(span.fg),
-          bg: tokenOf(span.bg),
+          fg: tokenOf(span.fg, tokens),
+          bg: tokenOf(span.bg, tokens),
           bold: (span.attributes & TextAttributes.BOLD) !== 0,
         })),
-      ),
+      );
+    },
     settle,
     suspended: () => suspended,
     async unmount() {

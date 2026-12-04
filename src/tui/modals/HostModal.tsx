@@ -3,14 +3,31 @@ import { useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
 import type { HostConfig, HostRuntimeState } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
-import { useApp, useTextPaste } from "../session.js";
-import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
+import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
+import { insertTextAtCursor } from "../TextInputBox.js";
 import { T } from "../tokens.js";
+import {
+  DIALOG_CHROME_COLS,
+  DIALOG_CHROME_ROWS,
+  DialogFooter,
+  DialogFrame,
+  dialogHeight,
+  dialogWidth,
+  ErrorLine,
+  InputFieldRow,
+  ListRow,
+  windowStart,
+} from "./dialog.js";
 
 export interface HostModalProps {
   hosts: HostRuntimeState[];
   embedded?: boolean;
   active?: boolean;
+  /** Available height in rows (embedded: the Settings content height). Long lists scroll. */
+  height?: number;
+  /** Available inner width in columns when embedded. */
+  width?: number;
   onAddHost(host: HostConfig): Promise<void>;
   onRemoveHost(alias: string): Promise<void>;
   onClose(): void;
@@ -18,6 +35,7 @@ export interface HostModalProps {
 
 export function HostModal(props: HostModalProps) {
   const app = useApp();
+  const { columns, rows } = useWindowSize();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [adding, setAdding] = useState(false);
   const [alias, setAlias] = useState("");
@@ -135,90 +153,93 @@ export function HostModal(props: HostModalProps) {
     }
   });
 
-  return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      {...(props.embedded
-        ? { flexGrow: 1 }
-        : { border: true, borderColor: T.border, padding: 1, width: "80%" })}
-    >
-      <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-        <text fg={T.ink}>
-          <b>Hosts (Local & SSH)</b>
-        </text>
-        <text fg={T.dim}>[a] add SSH host · [x] remove · [Esc] close</text>
-      </box>
+  const frameW = dialogWidth(columns, 96, 50);
+  const width = props.embedded ? (props.width ?? Math.max(20, columns - 30)) : frameW - DIALOG_CHROME_COLS;
+  const availH = props.embedded
+    ? (props.height ?? rows - 4)
+    : dialogHeight(rows, props.height ?? rows, 10) - DIALOG_CHROME_ROWS;
+  const reserved = (props.embedded ? 2 : 0) + 2 + (adding ? 4 : 0) + (error ? 2 : 0);
+  const viewport = Math.max(1, availH - reserved);
+  const clampedIdx = Math.min(selectedIdx, Math.max(0, props.hosts.length - 1));
+  const start = windowStart(props.hosts.length, viewport, clampedIdx);
+  const visible = props.hosts.slice(start, start + viewport);
 
-      {props.hosts.map((h, idx) => {
-        const active = idx === selectedIdx && !adding;
-        const dotColor =
-          h.status === "connected" ? T.working : h.status === "connecting" ? T.warn : T.danger;
+  return (
+    <DialogFrame title="Hosts (Local & SSH)" width={frameW} embedded={props.embedded}>
+      {visible.map((h, i) => {
+        const idx = start + i;
+        const active = idx === clampedIdx && !adding;
+        const dotColor = h.status === "connected" ? T.working : h.status === "connecting" ? T.warn : T.danger;
         const avail = h.harnesses
           .filter((p) => p.available)
           .map((p) => p.id)
           .join(", ");
+        const meta = `${h.status}${h.rttMs !== undefined ? ` · ${h.rttMs}ms` : ""}${avail ? ` · ${avail}` : ""}`;
+        const left = `${h.alias} (${h.target})`;
+        const metaW = Math.max(0, Math.min(displayWidth(meta), width - 6 - Math.min(displayWidth(left), 24)));
         return (
-          <box
-            key={h.alias}
-            flexDirection="row"
-            justifyContent="space-between"
-            backgroundColor={active ? T.selection : T.elevated}
-            paddingLeft={1}
-            paddingRight={1}
-          >
-            <text fg={active ? T.ink : T.dim}>
-              <span fg={dotColor}>●</span> {h.alias} ({h.target})
-            </text>
-            <text fg={T.muted}>
-              {h.status}
-              {h.rttMs !== undefined ? ` · ${h.rttMs}ms` : ""}
-              {avail ? ` · ${avail}` : ""}
-            </text>
-          </box>
+          <ListRow key={h.alias} selected={active}>
+            <box flexDirection="row" justifyContent="space-between" height={1}>
+              <text wrapMode="none" height={1}>
+                <span fg={dotColor}>● </span>
+                <span fg={active ? T.ink : T.dim}>{truncateToWidth(left, Math.max(4, width - 6 - metaW))}</span>
+              </text>
+              <text fg={T.muted} wrapMode="none" height={1}>
+                {truncateToWidth(meta, metaW)}
+              </text>
+            </box>
+          </ListRow>
         );
       })}
 
       {adding ? (
-        <box flexDirection="column" marginTop={1} border borderColor={T.border} padding={1}>
-          <text fg={T.ink}>Add Remote SSH Host</text>
-          <box flexDirection="row" height={1}>
-            <text fg={addField === 0 ? T.ink : T.dim} width={10} height={1} wrapMode="none">
-              {addField === 0 ? "▸ " : "  "}Alias:
-            </text>
-            <SingleLineInput
-              value={alias}
-              onChange={setAlias}
-              focused={props.active !== false && addField === 0}
-              placeholder="(e.g. mini)"
-              backgroundColor={T.elevated}
-              focusedBackgroundColor={T.elevated}
-              inputRef={aliasInputRef}
-            />
-          </box>
-          <box flexDirection="row" height={1}>
-            <text fg={addField === 1 ? T.ink : T.dim} width={10} height={1} wrapMode="none">
-              {addField === 1 ? "▸ " : "  "}Target:
-            </text>
-            <SingleLineInput
-              value={target}
-              onChange={setTarget}
-              focused={props.active !== false && addField === 1}
-              placeholder="(e.g. user@mini.tailnet)"
-              backgroundColor={T.elevated}
-              focusedBackgroundColor={T.elevated}
-              inputRef={targetInputRef}
-            />
-          </box>
-          <text fg={T.muted}>{busy ? "Bootstrapping..." : "Tab switch · Enter add"}</text>
+        <box flexDirection="column" marginTop={1} flexShrink={0}>
+          <text fg={T.ink} wrapMode="none" height={1}>
+            <b>Add remote SSH host</b>
+          </text>
+          <InputFieldRow
+            label="Alias"
+            labelWidth={10}
+            value={alias}
+            onChange={setAlias}
+            focused={props.active !== false && addField === 0}
+            placeholder="(e.g. mini)"
+            inputRef={aliasInputRef}
+          />
+          <InputFieldRow
+            label="Target"
+            labelWidth={10}
+            value={target}
+            onChange={setTarget}
+            focused={props.active !== false && addField === 1}
+            placeholder="(e.g. user@mini.tailnet)"
+            inputRef={targetInputRef}
+          />
         </box>
       ) : null}
 
-      {error ? (
-        <box marginTop={1}>
-          <text fg={T.danger}>{error}</text>
-        </box>
-      ) : null}
-    </box>
+      <ErrorLine text={error} />
+
+      {props.embedded ? <box flexGrow={1} /> : null}
+      <DialogFooter
+        width={width}
+        busy={busy}
+        busyLabel="Bootstrapping…"
+        hints={
+          adding
+            ? [
+                { key: "tab", label: "switch field", priority: 1 },
+                { key: "↵", label: "add", priority: 3 },
+                { key: "esc", label: "cancel", priority: 2 },
+              ]
+            : [
+                { key: "↑↓", label: "select", priority: 1 },
+                { key: "a", label: "add SSH host", priority: 4 },
+                { key: "x", label: "remove", priority: 3 },
+                { key: "esc", label: props.embedded ? "sections" : "close", priority: 5 },
+              ]
+        }
+      />
+    </DialogFrame>
   );
 }

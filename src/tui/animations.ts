@@ -9,17 +9,34 @@ export interface MotionSpan {
 export const BRAILLE_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 export const SPARKLE_SPINNER = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"] as const;
 
+let reducedMotion = false;
+
+/**
+ * Globally toggles reduced motion (client-local `reducedMotion` pref / `HQ2_REDUCED_MOTION=1`).
+ * When on, spinners return a static glyph, shimmer returns unhighlighted text and pulse bars freeze.
+ */
+export function setReducedMotion(on: boolean): void {
+  reducedMotion = on;
+}
+
+export function isReducedMotion(): boolean {
+  return reducedMotion;
+}
+
 export function brailleSpinner(frame: number): string {
+  if (reducedMotion) return "●";
   const idx = ((frame % BRAILLE_SPINNER.length) + BRAILLE_SPINNER.length) % BRAILLE_SPINNER.length;
   return BRAILLE_SPINNER[idx]!;
 }
 
 export function sparkleSpinner(frame: number): string {
+  if (reducedMotion) return "✻";
   const idx = ((frame % SPARKLE_SPINNER.length) + SPARKLE_SPINNER.length) % SPARKLE_SPINNER.length;
   return SPARKLE_SPINNER[idx]!;
 }
 
 export function blinkingCursor(frame: number): string {
+  if (reducedMotion) return "▍";
   return frame % 6 < 4 ? "▍" : " ";
 }
 
@@ -46,6 +63,7 @@ export function buildPulseBarSpans(
   activeColor: string = T.working,
   trackColor: string = T.border,
 ): MotionSpan[] {
+  if (reducedMotion) frame = 0;
   const safeW = Math.max(6, width);
   const pulseW = Math.max(2, Math.min(4, Math.floor(safeW / 3)));
   const travel = Math.max(1, safeW - pulseW);
@@ -73,6 +91,7 @@ export function buildTrailPulseBarSpans(
   width = 12,
   trackColor: string = T.border,
 ): MotionSpan[] {
+  if (reducedMotion) frame = 0;
   const safeW = Math.max(6, width);
   const pulseW = Math.min(BRAND_TRAIL_STOPS.length, Math.max(2, Math.floor(safeW / 3)));
   const travel = Math.max(1, safeW - pulseW);
@@ -104,6 +123,7 @@ export function buildShimmerSpans(
   highlightFg: string = T.ink,
 ): MotionSpan[] {
   if (!text) return [];
+  if (reducedMotion) return [{ text, fg: baseFg }];
   const bandWidth = 4;
   const totalCycle = text.length + bandWidth * 3;
   const pos = ((frame % totalCycle) + totalCycle) % totalCycle - bandWidth;

@@ -15,19 +15,37 @@ import type {
   UpdateHq2ConfigParams,
 } from "../../shared/protocol.js";
 import type { AllTemplatesResult } from "../../shared/templates.js";
+import { setReducedMotion } from "../animations.js";
 import { sanitizePastedText } from "../clipboard.js";
-import { useApp, useTextPaste } from "../session.js";
-import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
-import { T, truncate } from "../tokens.js";
+import { loadTuiPrefs, saveTuiPrefs, type TuiPrefs } from "../prefs.js";
+import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { insertTextAtCursor } from "../TextInputBox.js";
+import { applyTheme, isThemeName, T, THEMES, type ThemeName, truncate } from "../tokens.js";
 import { BoardSetupModal } from "./BoardSetupModal.js";
+import {
+  CycleValue,
+  DIALOG_CHROME_COLS,
+  DIALOG_CHROME_ROWS,
+  DialogFooter,
+  DialogFrame,
+  dialogHeight,
+  dialogWidth,
+  ErrorLine,
+  FieldRow,
+  InputFieldRow,
+  Note,
+  StatusLine,
+  ToggleValue,
+} from "./dialog.js";
 import { HostModal } from "./HostModal.js";
 import { PluginModal } from "./PluginModal.js";
 import { TemplatesModal } from "./TemplatesModal.js";
 
-export type SettingsSection = "assistant" | "board" | "templates" | "plugins" | "hosts";
+export type SettingsSection = "assistant" | "appearance" | "board" | "templates" | "plugins" | "hosts";
 
 const SECTIONS: Array<{ id: SettingsSection; label: string; shortcut: string }> = [
   { id: "assistant", label: "Assistant", shortcut: "S" },
+  { id: "appearance", label: "Appearance", shortcut: "" },
   { id: "board", label: "Board", shortcut: "B" },
   { id: "templates", label: "Templates", shortcut: "T" },
   { id: "plugins", label: "Plugins", shortcut: "P" },
@@ -70,11 +88,46 @@ export interface SettingsModalProps {
   onInstallPlugin(spec: string): Promise<void>;
   onAddHost(host: HostConfig): Promise<void>;
   onRemoveHost(alias: string): Promise<void>;
+  /**
+   * Called after an Appearance change has been persisted (`saveTuiPrefs`) and applied
+   * (`applyTheme` / `setReducedMotion`) with the persisted `tui.json` prefs, so the host can re-render.
+   */
+  onAppearanceChange?: (prefs: TuiPrefs) => void;
   onClose(): void;
+}
+
+const THEME_NAMES = Object.keys(THEMES) as ThemeName[];
+
+const THEME_NOTES: Record<ThemeName, string> = {
+  obsidian: "default",
+  "high-contrast": "brighter text & rules",
+  soft: "gentler surfaces & ink",
+};
+
+const APPEARANCE_FIELD_COUNT = 3;
+
+function envFlagSet(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const v = value.trim().toLowerCase();
+  return ["1", "true", "yes", "on", "0", "false", "no", "off"].includes(v);
+}
+
+/** Which appearance prefs are currently pinned by an environment override (env always wins over `tui.json`). */
+export function appearanceEnvPins(env: NodeJS.ProcessEnv = process.env): {
+  theme?: string;
+  mouse?: string;
+  reducedMotion?: string;
+} {
+  const out: { theme?: string; mouse?: string; reducedMotion?: string } = {};
+  if (env.HQ2_THEME?.trim()) out.theme = "HQ2_THEME";
+  if (envFlagSet(env.HQ2_MOUSE)) out.mouse = "HQ2_MOUSE";
+  if (envFlagSet(env.HQ2_REDUCED_MOTION)) out.reducedMotion = "HQ2_REDUCED_MOTION";
+  return out;
 }
 
 export function SettingsModal(props: SettingsModalProps) {
   const app = useApp();
+  const { columns, rows } = useWindowSize();
   const initialIdx = Math.max(
     0,
     SECTIONS.findIndex((s) => s.id === (props.initialSection ?? "assistant")),
@@ -146,6 +199,8 @@ export function SettingsModal(props: SettingsModalProps) {
     const norm = ((next % SECTIONS.length) + SECTIONS.length) % SECTIONS.length;
     sectionIdxRef.current = norm;
     setSectionIdx(norm);
+    setStatusMsg(null);
+    setError(null);
   };
   const updateFocusPane = (next: "nav" | "content") => {
     focusPaneRef.current = next;
@@ -211,6 +266,76 @@ export function SettingsModal(props: SettingsModalProps) {
       });
   };
 
+  // ── Appearance (client-local `tui.json`, never sent to hq2d) ──────────────────────────────────
+  const [appearance] = useState(() => loadTuiPrefs());
+  const envPins = appearanceEnvPins();
+  const initThemeIdx = Math.max(0, THEME_NAMES.indexOf(isThemeName(appearance.theme) ? appearance.theme : "obsidian"));
+  const [themeIdx, setThemeIdx] = useState(initThemeIdx);
+  const themeIdxRef = useRef(initThemeIdx);
+  const [mouseOn, setMouseOn] = useState(appearance.mouse);
+  const mouseOnRef = useRef(appearance.mouse);
+  const [reducedOn, setReducedOn] = useState(appearance.reducedMotion);
+  const reducedOnRef = useRef(appearance.reducedMotion);
+  const [appearanceField, setAppearanceField] = useState(0);
+  const appearanceFieldRef = useRef(0);
+
+  const updateAppearanceField = (next: number) => {
+    const norm = ((next % APPEARANCE_FIELD_COUNT) + APPEARANCE_FIELD_COUNT) % APPEARANCE_FIELD_COUNT;
+    appearanceFieldRef.current = norm;
+    setAppearanceField(norm);
+  };
+
+  const commitAppearance = (partial: TuiPrefs) => {
+    setError(null);
+    try {
+      const persisted = saveTuiPrefs(partial);
+      if (partial.theme !== undefined) applyTheme(partial.theme);
+      if (partial.reducedMotion !== undefined) setReducedMotion(partial.reducedMotion);
+      const parts: string[] = [];
+      if (partial.theme !== undefined) parts.push(`theme ${partial.theme}`);
+      if (partial.mouse !== undefined) parts.push(`mouse ${partial.mouse ? "on" : "off"} (next launch)`);
+      if (partial.reducedMotion !== undefined) parts.push(`reduced motion ${partial.reducedMotion ? "on" : "off"}`);
+      setStatusMsg(`Saved ${parts.join(", ")}`);
+      props.onAppearanceChange?.(persisted);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const changeAppearance = (field: number, delta: 1 | -1) => {
+    if (field === 0) {
+      if (envPins.theme) {
+        setStatusMsg(null);
+        setError(`Theme is pinned by ${envPins.theme} — unset it to change the theme here.`);
+        return;
+      }
+      const next = (themeIdxRef.current + delta + THEME_NAMES.length) % THEME_NAMES.length;
+      themeIdxRef.current = next;
+      setThemeIdx(next);
+      commitAppearance({ theme: THEME_NAMES[next]! });
+    } else if (field === 1) {
+      if (envPins.mouse) {
+        setStatusMsg(null);
+        setError(`Mouse support is pinned by ${envPins.mouse} — unset it to change it here.`);
+        return;
+      }
+      const next = !mouseOnRef.current;
+      mouseOnRef.current = next;
+      setMouseOn(next);
+      commitAppearance({ mouse: next });
+    } else {
+      if (envPins.reducedMotion) {
+        setStatusMsg(null);
+        setError(`Reduced motion is pinned by ${envPins.reducedMotion} — unset it to change it here.`);
+        return;
+      }
+      const next = !reducedOnRef.current;
+      reducedOnRef.current = next;
+      setReducedOn(next);
+      commitAppearance({ reducedMotion: next });
+    }
+  };
+
   const applyAssistantPaste = (raw: string) => {
     if (focusPaneRef.current !== "content") return;
     const curSec = SECTIONS[sectionIdxRef.current]?.id ?? "assistant";
@@ -273,6 +398,36 @@ export function SettingsModal(props: SettingsModalProps) {
       if (key.name === "return" || key.name === "right" || key.name === "tab" || key.sequence === "l") {
         key.preventDefault();
         updateFocusPane("content");
+        return;
+      }
+      return;
+    }
+
+    // Built-in `appearance` section: ↑/↓ field · ←/→/Space/Enter change (applied + saved immediately).
+    if (curSec === "appearance") {
+      if (key.name === "escape") {
+        key.preventDefault();
+        updateFocusPane("nav");
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        key.preventDefault();
+        updateAppearanceField(appearanceFieldRef.current - 1);
+        return;
+      }
+      if (key.name === "down" || key.name === "tab" || key.sequence === "j") {
+        key.preventDefault();
+        updateAppearanceField(appearanceFieldRef.current + 1);
+        return;
+      }
+      if (key.name === "left" || key.sequence === "h") {
+        key.preventDefault();
+        changeAppearance(appearanceFieldRef.current, -1);
+        return;
+      }
+      if (key.name === "right" || key.name === "space" || key.name === "return" || key.sequence === "l") {
+        key.preventDefault();
+        changeAppearance(appearanceFieldRef.current, 1);
         return;
       }
       return;
@@ -392,61 +547,57 @@ export function SettingsModal(props: SettingsModalProps) {
     }
   });
 
-  const modalHeight = Math.max(18, Math.min(34, props.height ?? 26));
+  const modalWidth = dialogWidth(columns, 120, 60);
+  const modalHeight = dialogHeight(rows, Math.min(34, props.height ?? 34), 16);
+  const innerW = modalWidth - DIALOG_CHROME_COLS;
+  const innerH = modalHeight - DIALOG_CHROME_ROWS;
+  const navW = 16;
+  const contentW = Math.max(20, innerW - navW - 2);
+  const labelW = Math.min(18, Math.max(12, Math.floor(contentW / 3)));
+  const valueW = Math.max(8, contentW - labelW - 2);
+
   const selectedHarnessId = harnessOptions[assistantHarnessIdx] ?? null;
   const selectedHarnessProbe = selectedHarnessId
     ? installedHarnesses.find((h) => h.id === selectedHarnessId)
     : undefined;
-  const harnessLabel = selectedHarnessId
-    ? `◀ ${selectedHarnessId} ▶${selectedHarnessProbe?.version ? ` (${truncate(selectedHarnessProbe.version, 26)})` : ""}`
+  const harnessValue = selectedHarnessId ?? "disabled";
+  const harnessNote = selectedHarnessId
+    ? selectedHarnessProbe?.version
+      ? truncate(selectedHarnessProbe.version, 26)
+      : undefined
     : installedHarnesses.length === 0
-      ? "◀ disabled ▶ (no harnesses installed)"
-      : "◀ disabled ▶";
-  const effortLabel = `◀ ${EFFORT_CYCLE[effortIdx] ?? "inherit"} ▶`;
+      ? "no harnesses installed"
+      : undefined;
+  const effortValue = EFFORT_CYCLE[effortIdx] ?? "inherit";
   const policyVal = POLICY_CYCLE[policyIdx] ?? "ask";
-  const policyLabel =
-    policyVal === "ask"
-      ? "◀ ask ▶ (explicit authorization required)"
-      : "◀ read-only ▶ (never edit hq2 source)";
-  const defaultHarnessLabel = `◀ ${defaultHarnessOptions[defaultHarnessIdx] ?? "auto"} ▶`;
+  const policyNote = policyVal === "ask" ? "explicit authorization required" : "never edit hq2 source";
+  const defaultHarnessValue = defaultHarnessOptions[defaultHarnessIdx] ?? "auto";
   const autoSourceHint = props.assistant?.sourceRepoPath
     ? `(auto: ${truncate(props.assistant.sourceRepoPath, 42)})`
     : "(not detected — enter path to hq2 git repo)";
 
-  return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      border
-      borderColor={T.border}
-      padding={1}
-      width="94%"
-      height={modalHeight}
-    >
-      {/* Unified Header */}
-      <box flexDirection="row" justifyContent="space-between" height={1} marginBottom={1}>
-        <text fg={T.ink} wrapMode="none" height={1}>
-          <b>hq2 Settings</b>
-          <span fg={T.dim}> · {SECTIONS[sectionIdx]?.label}</span>
-        </text>
-        <text fg={T.muted} wrapMode="none" height={1}>
-          {focusPane === "nav"
-            ? "↑/↓ section · Enter/→ edit · Esc close"
-            : "Esc back to sections · [S/B/T/P/H] direct jump"}
-        </text>
-      </box>
+  const sectionLabel = SECTIONS[sectionIdx]?.label ?? "";
+  const contentFocused = focusPane === "content";
+  const themeName = THEME_NAMES[themeIdx] ?? "obsidian";
+  const preview = THEMES[themeName];
 
-      {/* 2-Pane Split */}
-      <box flexDirection="row" flexGrow={1} gap={1}>
-        {/* Left Navigation */}
+  return (
+    <DialogFrame
+      title={`hq2 Settings · ${sectionLabel}`}
+      width={modalWidth}
+      height={modalHeight}
+      bottomTitle={focusPane === "nav" ? "↑↓ section · ↵ open · esc close" : undefined}
+    >
+      <box flexDirection="row" flexGrow={1} gap={2}>
+        {/* Section navigation: pane surface + right hairline (inside navW), selection marker in focus colour while nav has focus */}
         <box
           flexDirection="column"
-          width={18}
+          width={navW}
+          height={innerH}
           backgroundColor={T.pane}
-          border
-          borderColor={focusPane === "nav" ? T.working : T.border}
-          paddingLeft={1}
-          paddingRight={1}
+          flexShrink={0}
+          border={["right"]}
+          borderColor={T.border}
         >
           {SECTIONS.map((sec, idx) => {
             const isSel = idx === sectionIdx;
@@ -457,48 +608,44 @@ export function SettingsModal(props: SettingsModalProps) {
                 justifyContent="space-between"
                 backgroundColor={isSel ? T.selection : T.pane}
                 height={1}
+                paddingRight={1}
               >
-                <text fg={isSel ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {isSel ? "▸ " : "  "}
-                  {isSel ? <b>{sec.label}</b> : sec.label}
+                <text wrapMode="none" height={1}>
+                  <span fg={isSel ? (focusPane === "nav" ? T.focus : T.dim) : T.faint}>{isSel ? "▸ " : "  "}</span>
+                  {isSel ? (
+                    <span fg={T.ink}>
+                      <b>{sec.label}</b>
+                    </span>
+                  ) : (
+                    <span fg={T.dim}>{sec.label}</span>
+                  )}
                 </text>
-                <text fg={T.muted} wrapMode="none" height={1}>
-                  [{sec.shortcut}]
-                </text>
+                {sec.shortcut ? (
+                  <text fg={T.muted} wrapMode="none" height={1}>
+                    {sec.shortcut}
+                  </text>
+                ) : null}
               </box>
             );
           })}
         </box>
 
-        {/* Right Active Section Pane */}
-        <box
-          flexDirection="column"
-          flexGrow={1}
-          backgroundColor={T.elevated}
-          border
-          borderColor={focusPane === "content" ? T.working : T.border}
-          paddingLeft={1}
-          paddingRight={1}
-        >
+        {/* Active section */}
+        <box flexDirection="column" width={contentW} height={innerH} backgroundColor={T.elevated} overflow="hidden">
           {activeSection === "assistant" ? (
-            <box flexDirection="column" flexGrow={1}>
-              <box flexDirection="row" justifyContent="space-between" marginBottom={1} height={1}>
-                <text fg={T.ink} wrapMode="none" height={1}>
-                  <b>Assistant & General Settings</b>
-                </text>
-                <text fg={T.dim} wrapMode="none" height={1}>
-                  {installedHarnesses.length} installed harness{installedHarnesses.length === 1 ? "" : "es"}
-                </text>
-              </box>
-
-              <SettingsFieldRow
-                focused={focusPane === "content" && assistantField === 0}
-                label="Assistant Harness"
-                value={harnessLabel}
-              />
-              <SettingsInputFieldRow
-                focused={focusPane === "content" && assistantField === 1}
+            <DialogFrame
+              embedded
+              title="Assistant & General Settings"
+              embeddedAside={`${installedHarnesses.length} installed harness${installedHarnesses.length === 1 ? "" : "es"}`}
+              width={contentW}
+            >
+              <FieldRow focused={contentFocused && assistantField === 0} label="Assistant Harness" labelWidth={labelW}>
+                <CycleValue value={harnessValue} note={harnessNote} focused={contentFocused && assistantField === 0} width={valueW} />
+              </FieldRow>
+              <InputFieldRow
+                focused={contentFocused && assistantField === 1}
                 label="Assistant Model"
+                labelWidth={labelW}
                 value={modelText}
                 onChange={(next) => {
                   modelTextRef.current = next;
@@ -507,19 +654,16 @@ export function SettingsModal(props: SettingsModalProps) {
                 placeholder="(default for harness)"
                 inputRef={modelInputRef}
               />
-              <SettingsFieldRow
-                focused={focusPane === "content" && assistantField === 2}
-                label="Assistant Effort"
-                value={effortLabel}
-              />
-              <SettingsFieldRow
-                focused={focusPane === "content" && assistantField === 3}
-                label="hq2 Code Edits"
-                value={policyLabel}
-              />
-              <SettingsInputFieldRow
-                focused={focusPane === "content" && assistantField === 4}
+              <FieldRow focused={contentFocused && assistantField === 2} label="Assistant Effort" labelWidth={labelW}>
+                <CycleValue value={effortValue} focused={contentFocused && assistantField === 2} width={valueW} />
+              </FieldRow>
+              <FieldRow focused={contentFocused && assistantField === 3} label="hq2 Code Edits" labelWidth={labelW}>
+                <CycleValue value={policyVal} note={policyNote} focused={contentFocused && assistantField === 3} width={valueW} />
+              </FieldRow>
+              <InputFieldRow
+                focused={contentFocused && assistantField === 4}
                 label="hq2 Source Repo"
+                labelWidth={labelW}
                 value={sourcePathText}
                 onChange={(next) => {
                   sourcePathTextRef.current = next;
@@ -528,9 +672,10 @@ export function SettingsModal(props: SettingsModalProps) {
                 placeholder={autoSourceHint}
                 inputRef={sourcePathInputRef}
               />
-              <SettingsInputFieldRow
-                focused={focusPane === "content" && assistantField === 5}
+              <InputFieldRow
+                focused={contentFocused && assistantField === 5}
                 label="Bug Report Repo"
+                labelWidth={labelW}
                 value={bugRepoText}
                 onChange={(next) => {
                   bugRepoTextRef.current = next;
@@ -539,48 +684,121 @@ export function SettingsModal(props: SettingsModalProps) {
                 placeholder={`(default: ${props.assistant?.bugReportRepo ?? "expect2/hq2"})`}
                 inputRef={bugRepoInputRef}
               />
-              <SettingsFieldRow
-                focused={focusPane === "content" && assistantField === 6}
-                label="Default Harness"
-                value={defaultHarnessLabel}
-              />
+              <FieldRow focused={contentFocused && assistantField === 6} label="Default Harness" labelWidth={labelW}>
+                <CycleValue value={defaultHarnessValue} focused={contentFocused && assistantField === 6} width={valueW} />
+              </FieldRow>
 
-              <box marginTop={1} flexDirection="column">
-                <text fg={T.muted}>
-                  Changing the Assistant harness starts a fresh conversation on the new harness (with a pointer to the prior transcript).
-                </text>
-                <text fg={T.muted}>
-                  Edit the assistant system prompt anytime under Templates → system/assistant.
-                </text>
+              <box marginTop={1} flexDirection="column" flexShrink={0}>
+                <Note width={contentW} text="Changing the harness starts a fresh Assistant conversation (linked to the prior transcript)." />
+                <Note width={contentW} text="Edit the Assistant system prompt under Templates → system/assistant." />
               </box>
 
-              {statusMsg ? (
-                <box marginTop={1}>
-                  <text fg={T.working}>{statusMsg}</text>
-                </box>
-              ) : null}
-              {error ? (
-                <box marginTop={1}>
-                  <text fg={T.danger}>{error}</text>
-                </box>
-              ) : null}
+              <StatusLine text={statusMsg} width={contentW} />
+              <ErrorLine text={error} />
 
               <box flexGrow={1} />
-              <box flexDirection="row" justifyContent="space-between" height={1}>
-                <text fg={T.muted} wrapMode="none" height={1}>
-                  ↑/↓ field · ←/→ cycle · Enter/Ctrl+S save · Esc sections
+              <DialogFooter
+                width={contentW}
+                busy={saving}
+                busyLabel="Saving…"
+                hints={[
+                  { key: "↑↓", label: "field", priority: 3 },
+                  { key: "←→", label: "cycle", priority: 2 },
+                  { key: "↵", label: "save", priority: 4 },
+                  { key: "Ctrl+S", label: "save", priority: 0 },
+                  { key: "esc", label: "sections", priority: 1 },
+                ]}
+              />
+            </DialogFrame>
+          ) : activeSection === "appearance" ? (
+            <DialogFrame embedded title="Appearance" embeddedAside="saved to tui.json" width={contentW}>
+              <FieldRow focused={contentFocused && appearanceField === 0} label="Theme" labelWidth={labelW}>
+                <CycleValue
+                  value={themeName}
+                  note={envPins.theme ? `pinned by ${envPins.theme}` : THEME_NOTES[themeName]}
+                  focused={contentFocused && appearanceField === 0}
+                  width={valueW}
+                />
+              </FieldRow>
+              <box flexDirection="row" height={1} flexShrink={0}>
+                <text width={2 + labelW} height={1} wrapMode="none" fg={T.muted}>
+                  {"  Preview"}
                 </text>
-                <text fg={saving ? T.warn : T.working} wrapMode="none" height={1}>
-                  {saving ? "Saving..." : "[Enter] Save Settings"}
+                <text height={1} wrapMode="none">
+                  {(["paper", "pane", "elevated", "selection", "border"] as const).map((k) => (
+                    <span key={k} bg={preview[k]}>
+                      {"   "}
+                    </span>
+                  ))}
+                  <span fg={T.faint}>{"  "}</span>
+                  {(["working", "warn", "danger", "focus", "cobalt"] as const).map((k) => (
+                    <span key={k} fg={preview[k]}>
+                      {"● "}
+                    </span>
+                  ))}
                 </text>
               </box>
-            </box>
+              <box flexDirection="row" height={1} flexShrink={0}>
+                <text width={2 + labelW} height={1} wrapMode="none">
+                  {" "}
+                </text>
+                <text height={1} wrapMode="none" bg={preview.paper}>
+                  <span fg={preview.ink} bg={preview.paper}>
+                    {" ink "}
+                  </span>
+                  <span fg={preview.dim} bg={preview.paper}>
+                    {"dim "}
+                  </span>
+                  <span fg={preview.muted} bg={preview.paper}>
+                    {"muted "}
+                  </span>
+                  <span fg={preview.focus} bg={preview.selection}>
+                    {"▸ selected "}
+                  </span>
+                </text>
+              </box>
+              <FieldRow focused={contentFocused && appearanceField === 1} label="Mouse support" labelWidth={labelW}>
+                <ToggleValue
+                  on={mouseOn}
+                  note={envPins.mouse ? `pinned by ${envPins.mouse}` : "opt-in · applies on next launch"}
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && appearanceField === 2} label="Reduced motion" labelWidth={labelW}>
+                <ToggleValue
+                  on={reducedOn}
+                  note={envPins.reducedMotion ? `pinned by ${envPins.reducedMotion}` : "static spinners, no shimmer"}
+                  width={valueW}
+                />
+              </FieldRow>
+
+              <box marginTop={1} flexDirection="column" flexShrink={0}>
+                <Note width={contentW} text="Mouse support changes terminal text selection —" />
+                <Note width={contentW} text="hold Shift (or Option) while dragging to select text." />
+                <Note width={contentW} text="Environment overrides (HQ2_THEME, HQ2_MOUSE, HQ2_REDUCED_MOTION) always win." />
+              </box>
+
+              <StatusLine text={statusMsg} width={contentW} />
+              <ErrorLine text={error} />
+
+              <box flexGrow={1} />
+              <DialogFooter
+                width={contentW}
+                hints={[
+                  { key: "↑↓", label: "field", priority: 3 },
+                  { key: "←→", label: "change", priority: 4 },
+                  { key: "space", label: "toggle", priority: 2 },
+                  { key: "esc", label: "sections", priority: 1 },
+                ]}
+              />
+            </DialogFrame>
           ) : activeSection === "board" ? (
             <BoardSetupModal
+              width={contentW}
               cwd={props.cwd}
               initialStatus={props.boardAuth}
               embedded={true}
-              active={focusPane === "content"}
+              active={contentFocused}
               loadStatus={props.loadBoardStatus}
               onRunVercelLogin={props.onRunVercelLogin}
               onConfigure={props.onConfigureBoard}
@@ -588,11 +806,12 @@ export function SettingsModal(props: SettingsModalProps) {
             />
           ) : activeSection === "templates" ? (
             <TemplatesModal
+              width={contentW}
               data={props.templates}
               repoRoot={props.repoRoot}
-              height={Math.max(12, modalHeight - 4)}
+              height={innerH}
               embedded={true}
-              active={focusPane === "content"}
+              active={contentFocused}
               onEdit={props.onEditTemplate}
               onReset={props.onResetTemplate}
               onRefresh={props.onRefreshTemplates}
@@ -600,9 +819,11 @@ export function SettingsModal(props: SettingsModalProps) {
             />
           ) : activeSection === "plugins" ? (
             <PluginModal
+              width={contentW}
               plugins={props.plugins}
               embedded={true}
-              active={focusPane === "content"}
+              active={contentFocused}
+              height={innerH}
               onToggle={props.onTogglePlugin}
               onRemove={props.onRemovePlugin}
               onInstall={props.onInstallPlugin}
@@ -610,9 +831,11 @@ export function SettingsModal(props: SettingsModalProps) {
             />
           ) : (
             <HostModal
+              width={contentW}
               hosts={props.hosts}
               embedded={true}
-              active={focusPane === "content"}
+              active={contentFocused}
+              height={innerH}
               onAddHost={props.onAddHost}
               onRemoveHost={props.onRemoveHost}
               onClose={() => updateFocusPane("nav")}
@@ -620,59 +843,6 @@ export function SettingsModal(props: SettingsModalProps) {
           )}
         </box>
       </box>
-    </box>
-  );
-}
-
-function SettingsFieldRow(props: { focused: boolean; label: string; value: string }) {
-  return (
-    <box
-      flexDirection="row"
-      backgroundColor={props.focused ? T.selection : T.elevated}
-      paddingLeft={1}
-      paddingRight={1}
-      height={1}
-    >
-      <text fg={props.focused ? T.ink : T.dim} width={22} wrapMode="none" height={1}>
-        {props.focused ? "▸ " : "  "}
-        {props.label}
-      </text>
-      <text fg={props.focused ? T.ink : T.dim} wrapMode="none" height={1}>
-        {props.value}
-      </text>
-    </box>
-  );
-}
-
-function SettingsInputFieldRow(props: {
-  focused: boolean;
-  label: string;
-  value: string;
-  onChange: (next: string) => void;
-  placeholder: string;
-  inputRef: React.MutableRefObject<InputRenderable | null>;
-}) {
-  return (
-    <box
-      flexDirection="row"
-      backgroundColor={props.focused ? T.selection : T.elevated}
-      paddingLeft={1}
-      paddingRight={1}
-      height={1}
-    >
-      <text fg={props.focused ? T.ink : T.dim} width={22} wrapMode="none" height={1}>
-        {props.focused ? "▸ " : "  "}
-        {props.label}
-      </text>
-      <SingleLineInput
-        value={props.value}
-        onChange={props.onChange}
-        focused={props.focused}
-        placeholder={props.placeholder}
-        backgroundColor={T.elevated}
-        focusedBackgroundColor={T.selection}
-        inputRef={props.inputRef}
-      />
-    </box>
+    </DialogFrame>
   );
 }

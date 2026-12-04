@@ -13,7 +13,7 @@ By default, `hq2` talks to each CLI over its persistent structured protocol (`cl
 - Pinned live plan progress strips, context usage badges, and peer provenance dividers (`From @peer`).
 - `/` slash-command and `@file` path autocomplete inside the composer.
 - Message queuing while busy, **`Ctrl+G`** to steer immediately, **`Ctrl+P`** to pop the last queued message back into the composer, and **`Ctrl+X`** to clear the queue.
-- Interactive permission & question cards: answer with **`1`..`N`**, **`y`** (allow once), **`a`** (allow always for session, toggleable via `/auto-approve on|off`), **`n`** (deny), or type a comment + `Enter`.
+- Interactive permission, question & notification cards: answer with **`1`..`N`**, **`y`** (allow once), **`a`** (allow always for session, toggleable via `/auto-approve on|off`), **`n`** (deny), or type a comment + `Enter`. Cards are answered from **KEYS** or **READER** mode — if you are typing, press **`Esc`** first. Keys typed into a focused composer are never treated as answers.
 
 ### Direct Native CLI (`t` / `Ctrl+\`)
 Whenever you want the harness's raw interactive TUI (pickers, custom slash commands, raw terminal output):
@@ -23,10 +23,24 @@ Whenever you want the harness's raw interactive TUI (pickers, custom slash comma
 
 ---
 
+## Modes: TYPING · READER · KEYS
+
+The footer's mode pill always tells you where your keys go:
+
+| Mode | Meaning |
+| --- | --- |
+| `TYPING` | A composer (message box) has focus — keys type text, `Enter` sends. |
+| `READER` | `less`-style reading of a conversation or Board thread. |
+| `KEYS` | Single-key shortcuts for lists, tabs and cards. |
+
+There is one global hint strip at the bottom of the screen; it always shows the keys that apply right now, written as two-tone `key label` pairs (e.g. `↵ send  esc back  ? help`).
+
+---
+
 ## Pane Focus & `less` Reader Navigation
 
 On the **Agents** tab:
-- Focus starts on the **Agent List** (`HOTKEYS`), so `↑`/`↓` and single-key shortcuts work immediately.
+- Focus starts on the **Agent List** (`KEYS`), so `↑`/`↓` and single-key shortcuts work immediately.
 - Press **`→`** (or `Tab` / `Space`) to focus the right pane with the message box **auto-focused** (`TYPING`), or **`Enter`** to open **Full-Screen Conversation View**.
 - Press **`←`** (when the composer is empty) to jump back to the Agent List.
 - Press **`Esc`** inside any conversation (Preview or Full-Screen) or Board Thread to enter **`less` Reader** mode (`READER`).
@@ -60,22 +74,23 @@ All composers, search prompts, and modal inputs use OpenTUI's native `<textarea>
 
 ## Complete Global & Agents Keybindings
 
-Press **`?`** anytime inside `hq2` for the live in-app cheat sheet.
+Press **`?`** anytime inside `hq2` (or `h` inside the reader) for the live in-app cheat sheet. It is scrollable (`j`/`k`, `PgUp`/`PgDn`, `g`/`G`), switches to two columns on wide terminals (≥ 110 columns), and fits an 80×24 terminal.
 
 | Key | Action |
 | --- | --- |
-| `a` / `b` / `s` | Switch between **Agents**, **Board**, and **`hq2` Assistant** (in Hotkey mode) |
+| `Ctrl+O` · `:` | Command palette (`Ctrl+O` anywhere, `:` in `KEYS` mode) |
+| `a` / `b` / `s` | Switch between **Agents**, **Board**, and **`hq2` Assistant** (in `KEYS` mode) |
 | `→` / `←` (`Tab`) | Switch **Agent List ↔ Conversation** (auto-focuses composer on `→`) |
 | `Enter` / `Esc` / `r` | Full-screen view (`Enter`) · `less` Reader (`Esc`) · Focus composer (`r`, `Space`) |
 | `t` / `Ctrl+\` | Attach to native CLI in `tmux -L hq2` / Detach back to `hq2` |
 | `n` / `m` / `+` | New Team or Agent (`n`) · Import existing CLI session (`m`) · Add teammate (`+`) |
 | `c` / `e` / `M` | Switch team Cooperation Model (`c`) · Edit context (`e`) · Move agent (`M`) |
-| `Ctrl+]` | Jump to next agent waiting for permission (or pending Assistant request) |
+| `Ctrl+]` | Jump to the next agent that needs you (or a pending Assistant request) — even when the Agent List filter hides it |
 | `v` | Toggle compact vs. verbose tool output |
-| `x` / `d` / `r` | Stop (`x`) · Delete stopped (`d`) · Resume stopped (`r`) |
+| `x` / `d` / `r` | Stop (`x`) · Delete stopped (`d`, then **`y`** confirms — `Enter` does not) · Resume stopped (`r`) |
 | `i` | Open repo / diff in [`ide2`](https://github.com/expect2/ide2) |
 | `/` | Filter teams and agents on the Agent List |
-| `S` (`B` / `T` / `P` / `H`) | Open unified Settings (or jump to Board, Templates, Plugins, Hosts) |
+| `S` (`B` / `T` / `P` / `H`) | Open unified Settings (or jump to Board, Templates, Plugins, Hosts); theme, mouse and motion live under **Settings → Appearance** |
 | `q` | Exit Reader / Close TUI client (`hq2d` and all agents keep running) |
 
 ---

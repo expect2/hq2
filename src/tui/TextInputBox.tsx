@@ -165,7 +165,7 @@ export function ComposerTextarea(props: ComposerTextareaProps) {
 
   const unfocusedBg = props.backgroundColor ?? T.pane;
   const focusedBg = props.focusedBackgroundColor ?? T.elevated;
-  const cursorColor = props.accentColor ?? T.working;
+  const cursorColor = props.accentColor ?? T.focus;
 
   return (
     <textarea
@@ -244,7 +244,7 @@ export function SingleLineInput(props: SingleLineInputProps) {
 
   const unfocusedBg = props.backgroundColor ?? T.elevated;
   const focusedBg = props.focusedBackgroundColor ?? T.selection;
-  const cursorColor = props.accentColor ?? T.working;
+  const cursorColor = props.accentColor ?? T.focus;
 
   return (
     <input

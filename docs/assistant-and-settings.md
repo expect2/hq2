@@ -4,6 +4,8 @@
 
 ![hq2 Assistant diagnosing daemon logs and presenting a redacted GitHub bug report for human review](./assets/screenshot-assistant.png)
 
+*Note: this screenshot predates the current interface; the text below describes current behaviour.*
+
 ---
 
 ## Built-in `hq2` Assistant (`s`)
@@ -19,8 +21,8 @@ Press **`s`** to open the dedicated Assistant tab.
   hq2 logs --stream <session-id>
   hq2 logs --grep <pattern>
   ```
-- **Guarded self-edits:** The Assistant can read `hq2`'s source freely, and asks for explicit interactive approval (**`[y]`** once · **`[a]`** for session · **`[n]`** deny) before modifying `hq2` source files or reloading `hq2d`. Revoke session authorization anytime with **`g`**.
-- **Redacted GitHub bug reports (`hq2 bug-report`):** Drafts structured reports with environment details and log excerpts, automatically redacts secrets, API keys, home paths, emails, SSH targets, and private Board/repo identifiers, saves a local draft in `~/.hq2/bug-reports/`, and prompts for your review (**`[y]`** Submit · **`[e]`** Edit · **`[n]`** Cancel) before creating an issue on [`expect2/hq2`](https://github.com/expect2/hq2/issues) via `gh` (with browser fallback).
+- **Guarded self-edits:** The Assistant can read `hq2`'s source freely, and asks for explicit interactive approval (**`y`** once · **`a`** for session · **`n`** deny) before modifying `hq2` source files or reloading `hq2d`. Revoke session authorization anytime with **`g`**.
+- **Redacted GitHub bug reports (`hq2 bug-report`):** Drafts structured reports with environment details and log excerpts, automatically redacts secrets, API keys, home paths, emails, SSH targets, and private Board/repo identifiers, saves a local draft in `~/.hq2/bug-reports/`, and prompts for your review (**`y`** Submit · **`e`** Edit · **`n`** Cancel) before creating an issue on [`expect2/hq2`](https://github.com/expect2/hq2/issues) via `gh` (with browser fallback).
 
 ---
 
@@ -28,7 +30,7 @@ Press **`s`** to open the dedicated Assistant tab.
 
 Inspired by DHH's [Omarchy](https://omarchy.org), `hq2` is designed to stay open and malleable—not just via Markdown templates (`T`) and GitHub plugins (`P`), but by letting you reshape `hq2` directly from inside the app:
 
-1. Press **`s`** to open the **hq2 Assistant** (or configure your local checkout path under **`[S] Settings → Assistant → hq2 Source Repo`** if not auto-detected).
+1. Press **`s`** to open the **hq2 Assistant** (or configure your local checkout path under **`S` Settings → Assistant → hq2 Source Repo** if not auto-detected).
 2. Describe the tweak you want (a new shortcut, different sidebar sorting, custom TUI layout, or daemon behavior).
 3. The Assistant explores the repo in read-only mode, proposes its plan, and raises an inline **Code Edit Authorization** banner before touching any file:
    - **`y`** — approve once (auto-relocks when the task finishes)
@@ -45,10 +47,23 @@ Press **`S`** (or jump directly with a shortcut) to manage everything from one 2
 | Section | Direct Key | Manages |
 | --- | --- | --- |
 | **Assistant** | `S` | Assistant harness, model, effort, `hq2` code-edit policy, source repo path, bug-report repo, default harness |
+| **Appearance** | — | Theme (`obsidian` · `high-contrast` · `soft`) with a live preview, opt-in mouse support, reduced motion |
 | **Board** | `B` | Vercel CLI auth (`L` to login), team `--scope`, board name/URL, auto-create (`Ctrl+N`), global vs. repo config |
 | **Templates** | `T` | Preview, edit (`e` user / `E` repo), create (`n`), or reset (`r`) cooperation models and system prompts |
 | **Plugins** | `P` | Install (`i`), enable/disable (`Space`), and remove (`x`) GitHub or local plugins |
 | **Hosts** | `H` | Add (`a`), inspect RTT/available harnesses, and remove (`x`) remote SSH hosts |
+
+In the section list use `↑`/`↓` and `Enter` (or `→`) to open a section; `Esc` goes back to the list, and `Esc` again closes Settings. Form fields show a focus rail (`▎`) on the active row; cyclers read `‹ value ›` and change with `←`/`→` (or `Space`).
+
+### Appearance
+
+Appearance preferences are client-local: they are saved to `~/.hq2/tui.json` (under `HQ2_HOME` if set) and never sent to `hq2d`. Changes apply immediately — no save step.
+
+- **Theme** — `obsidian` (default), `high-contrast` (brighter text and rules) or `soft` (gentler ink, slightly lifted panels). Every theme keeps the same pure-black `#0a0a0c` ground and the brand accents; only the neutral surfaces and text greys change. A preview row shows the theme's surfaces and accents.
+- **Mouse support** — off by default. When on, the terminal stops doing plain drag-to-select inside `hq2`: hold `Shift` (or `Option`, depending on your terminal) while dragging to select text. Takes effect the next time you launch `hq2`.
+- **Reduced motion** — freezes spinners, shimmer and pulse bars into static glyphs.
+
+Environment overrides always win over `tui.json`: `HQ2_THEME=<name>`, `HQ2_MOUSE=1|0` and `HQ2_REDUCED_MOTION=1|0`. While one is set, Settings shows the setting as *pinned by* that variable and won't change it.
 
 ---
 

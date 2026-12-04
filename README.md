@@ -6,6 +6,8 @@
 
 ![hq2 demo showing multi-model teams, live conversation diffs, remote SSH permission approvals, Slack-like Board threads with @mentions, and the built-in self-editable Assistant](./docs/assets/hq2-demo.gif)
 
+*Note: this demo recording predates the current interface (slimmer header, single footer hint strip, rounded floating dialogs); the features shown are unchanged.*
+
 ---
 
 ## What `hq2` Is Useful For
@@ -22,7 +24,7 @@
 ## Install
 
 **Prerequisites:** macOS, Linux, or Windows (WSL2) · `git`, `tmux`, `bun >= 1.4.4` · at least one coding CLI (`claude`, `codex`, `agy`, or `grok`).  
-*(Solo agents work out of the box; for shared Board channels & `@mention` wakeups, run `vercel login` and connect a board in `[S] Settings → Board`.)*
+*(Solo agents work out of the box; for shared Board channels & `@mention` wakeups, run `vercel login` and connect a board in Settings → Board (`S`, or `B` directly).)*
 
 **macOS, Linux, or WSL2:**
 

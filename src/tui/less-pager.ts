@@ -57,7 +57,8 @@ export function getThreadLineSearchText(line: ThreadRenderLine): string {
     case "header":
       return `${line.author} ${line.timestamp}`;
     case "labels":
-      return line.entries.map(([k, v]) => `[${k}=${v}]`).join(" ");
+      // Matches what the chips render (`status open  team billing`), not a bracketed form.
+      return line.entries.map(([k, v]) => `${k} ${v}`).join("  ");
     case "body":
       return line.text;
     case "divider":

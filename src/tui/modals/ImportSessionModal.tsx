@@ -8,8 +8,20 @@ import type {
 } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
-import { T, truncate } from "../tokens.js";
+import { T } from "../tokens.js";
+import { Scrollbar } from "../ui/Feedback.js";
+import {
+  BusyLabel,
+  DIALOG_CHROME_COLS,
+  DIALOG_CHROME_ROWS,
+  DialogFooter,
+  DialogFrame,
+  dialogWidth,
+  ErrorLine,
+  ListRow,
+} from "./dialog.js";
 
 export interface ImportSessionModalProps {
   teams: Team[];
@@ -67,9 +79,13 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
     );
   }, [candidates, filterQuery]);
 
-  // Dynamic viewport height leaving room for masthead, modal borders, header, filter/scroll bars & footer
-  const headerReserve = rows >= 26 ? 17 : 12;
-  const visibleRows = Math.max(5, Math.min(20, rows - headerReserve));
+  // Viewport: terminal minus backdrop margin (2), frame (2), destination row (2), filter row (2),
+  // "more above/below" rows (2), footer (2) and an error line when present.
+  const showFilterRow = filterMode || filterQuery.length > 0;
+  const visibleRows = Math.max(
+    3,
+    Math.min(20, rows - 2 - DIALOG_CHROME_ROWS - 2 - (showFilterRow ? 2 : 0) - 2 - 2 - (error ? 3 : 0)),
+  );
   const clampedIdx = Math.min(selectedIdx, Math.max(0, filtered.length - 1));
 
   // Keep scrollOffset synchronized so clampedIdx is ALWAYS inside [scrollOffset, scrollOffset + visibleRows - 1]
@@ -217,41 +233,29 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
     }
   });
 
-  const modalInnerCols = Math.max(50, Math.floor(columns * 0.86) - 6);
-  const titleWidth = Math.max(20, modalInnerCols - 42);
+  const frameW = dialogWidth(columns, 110, 56);
+  const innerW = frameW - DIALOG_CHROME_COLS;
+  const rowW = Math.max(20, innerW - 2 - 2);
   const windowItems = filtered.slice(effectiveOffset, effectiveOffset + visibleRows);
   const hiddenAbove = effectiveOffset;
   const hiddenBelow = Math.max(0, filtered.length - (effectiveOffset + windowItems.length));
+  const counter = filtered.length > 0 ? ` (${clampedIdx + 1}/${filtered.length})` : "";
 
   return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      border
-      borderColor={T.border}
-      padding={1}
-      width="86%"
-    >
-      <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-        <text fg={T.ink}>
-          <b>Import Existing Session</b>
-          {filtered.length > 0 ? (
-            <span fg={T.muted}>
-              {" "}
-              ({clampedIdx + 1}/{filtered.length})
-            </span>
-          ) : null}
-        </text>
-        <text fg={T.dim}>
-          Destination: {targetTeam ? `Team ${targetTeam.name}` : "Standalone"} ·{" "}
-          {forceFork ? "Fork" : "Auto"}
+    <DialogFrame title={`Import Existing Session${counter}`} width={frameW}>
+      <box height={1} marginBottom={1} flexShrink={0}>
+        <text wrapMode="none" height={1}>
+          <span fg={T.dim}>Destination </span>
+          <span fg={T.ink}>{truncateToWidth(targetTeam ? `Team ${targetTeam.name}` : "Standalone", Math.max(8, innerW - 40))}</span>
+          <span fg={T.dim}>{"   Fork "}</span>
+          <span fg={T.ink}>{forceFork ? "always" : "auto"}</span>
         </text>
       </box>
 
-      {filterMode || filterQuery ? (
-        <box flexDirection="row" marginBottom={1} height={1}>
-          <text fg={filterMode ? T.working : T.dim} width={1} height={1} wrapMode="none">
-            /
+      {showFilterRow ? (
+        <box flexDirection="row" marginBottom={1} height={1} flexShrink={0}>
+          <text fg={filterMode ? T.focus : T.dim} width={2} height={1} wrapMode="none">
+            {"/ "}
           </text>
           {filterMode ? (
             <SingleLineInput
@@ -262,78 +266,92 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
                 setScrollOffset(0);
               }}
               focused={filterMode}
-              backgroundColor={T.elevated}
-              focusedBackgroundColor={T.elevated}
+              backgroundColor={T.pane}
+              focusedBackgroundColor={T.pane}
               textColor={T.ink}
               focusedTextColor={T.ink}
+              accentColor={T.focus}
               placeholder="filter sessions..."
               inputRef={filterInputRef}
             />
           ) : (
             <text fg={T.dim} height={1} wrapMode="none">
-              {filterQuery}
+              {truncateToWidth(filterQuery, innerW - 2)}
             </text>
           )}
         </box>
       ) : null}
 
       {loading ? (
-        <text fg={T.dim}>Scanning claude, agy, grok, codex sessions across hosts...</text>
+        <BusyLabel busy label="Scanning claude, agy, grok, codex sessions across hosts…" />
       ) : filtered.length === 0 ? (
-        <text fg={T.dim}>
-          {filterQuery
-            ? `No sessions matching "${filterQuery}".`
-            : "No unmanaged external sessions found."}
+        <text fg={T.muted} wrapMode="none" height={1}>
+          {truncateToWidth(
+            filterQuery ? `No sessions matching "${filterQuery}".` : "No unmanaged external sessions found.",
+            innerW,
+          )}
         </text>
       ) : (
-        <box flexDirection="column">
-          {hiddenAbove > 0 ? (
-            <text fg={T.muted}>  ↑ {hiddenAbove} more above</text>
-          ) : null}
-          {windowItems.map((c, offsetIdx) => {
-            const actualIdx = effectiveOffset + offsetIdx;
-            const active = actualIdx === clampedIdx;
-            const liveBadge = c.isLiveElsewhere ? " [live→fork]" : "";
-            const singleLineTitle = (c.title ?? c.sessionId).replace(/\s+/g, " ").trim();
-            return (
-              <box
-                key={`${c.host}:${c.harness}:${c.sessionId}:${c.cwd}:${actualIdx}`}
-                flexDirection="row"
-                backgroundColor={active ? T.selection : T.elevated}
-                paddingLeft={1}
-                paddingRight={1}
-                height={1}
-                justifyContent="space-between"
-              >
-                <text fg={active ? T.ink : T.dim} wrapMode="none" height={1}>
-                  {active ? "▸ " : "  "}
-                  {c.harness.padEnd(7)} {truncate(singleLineTitle, titleWidth)}
-                </text>
-                <text fg={c.isLiveElsewhere ? T.warn : T.muted} wrapMode="none" height={1}>
-                  {c.host} · {truncate(c.cwd.split("/").pop() ?? c.cwd, 18)}
-                  {liveBadge}
-                </text>
-              </box>
-            );
-          })}
-          {hiddenBelow > 0 ? (
-            <text fg={T.muted}>  ↓ {hiddenBelow} more below</text>
-          ) : null}
+        <box flexDirection="column" flexShrink={0}>
+          <text fg={T.muted} wrapMode="none" height={1}>
+            {hiddenAbove > 0 ? `  ↑ ${hiddenAbove} more above` : " "}
+          </text>
+          <box flexDirection="row" gap={1}>
+            <box flexDirection="column" flexGrow={1}>
+              {windowItems.map((c, offsetIdx) => {
+                const actualIdx = effectiveOffset + offsetIdx;
+                const active = actualIdx === clampedIdx;
+                const liveBadge = c.isLiveElsewhere ? " [live→fork]" : "";
+                const singleLineTitle = (c.title ?? c.sessionId).replace(/\s+/g, " ").trim();
+                const meta = `${c.host} · ${truncateToWidth(c.cwd.split("/").pop() ?? c.cwd, 18)}${liveBadge}`;
+                const metaW = Math.min(displayWidth(meta), Math.max(0, rowW - 20));
+                const titleW = Math.max(6, rowW - metaW - 9);
+                return (
+                  <ListRow key={`${c.host}:${c.harness}:${c.sessionId}:${c.cwd}:${actualIdx}`} selected={active}>
+                    <box flexDirection="row" justifyContent="space-between" height={1}>
+                      <text wrapMode="none" height={1}>
+                        <span fg={T.muted}>{c.harness.padEnd(7)} </span>
+                        <span fg={active ? T.ink : T.dim}>{truncateToWidth(singleLineTitle, titleW)}</span>
+                      </text>
+                      <text fg={c.isLiveElsewhere ? T.warn : T.muted} wrapMode="none" height={1}>
+                        {truncateToWidth(meta, metaW)}
+                      </text>
+                    </box>
+                  </ListRow>
+                );
+              })}
+            </box>
+            <Scrollbar total={filtered.length} visible={visibleRows} offset={effectiveOffset} height={windowItems.length} />
+          </box>
+          <text fg={T.muted} wrapMode="none" height={1}>
+            {hiddenBelow > 0 ? `  ↓ ${hiddenBelow} more below` : " "}
+          </text>
         </box>
       )}
 
-      {error ? (
-        <box marginTop={1}>
-          <text fg={T.danger}>{error}</text>
-        </box>
-      ) : null}
+      <ErrorLine text={error} />
 
-      <box marginTop={1} flexDirection="row" justifyContent="space-between">
-        <text fg={T.muted}>↑/↓ PgUp/PgDn scroll · / filter · Tab target · f fork · Esc close</text>
-        <text fg={importing ? T.warn : T.working}>
-          {importing ? "Importing..." : "[Enter] Import"}
-        </text>
-      </box>
-    </box>
+      <DialogFooter
+        width={innerW}
+        busy={importing}
+        busyLabel="Importing…"
+        hints={
+          filterMode
+            ? [
+                { key: "↵", label: "apply filter", priority: 2 },
+                { key: "esc", label: "clear", priority: 1 },
+              ]
+            : [
+                { key: "↑↓", label: "select", priority: 3 },
+                { key: "PgUp/PgDn", label: "page", priority: 0 },
+                { key: "/", label: "filter", priority: 4 },
+                { key: "tab", label: "destination", priority: 5 },
+                { key: "f", label: "fork", priority: 2 },
+                { key: "↵", label: "import", priority: 7 },
+                { key: "esc", label: "close", priority: 6 },
+              ]
+        }
+      />
+    </DialogFrame>
   );
 }

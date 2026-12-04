@@ -16,7 +16,7 @@ Modern developers run multiple CLI coding agents across tasks, branches, harness
 
 ### Core Design Principles
 
-1. **Use the harnesses, never replace them:** Stepping into an agent (`Enter` or `hq2 attach`) gives you 100% of the native `claude`, `agy`, `grok`, or `codex` TUI.
+1. **Use the harnesses, never replace them:** Stepping into an agent (`t` or `hq2 attach`) gives you 100% of the native `claude`, `agy`, `grok`, or `codex` TUI.
 2. **Program the plumbing, not the decisions:** `hq2` owns PTYs, Git worktrees, hooks, SSH tunnels, reboot persistence, and board wakeups. *How* a team collaborates lives in editable Markdown **Templates** — zero hardcoded `vercel board tasks` claims/leases in `hq2`.
 3. **Daemon-backed permanence:** Closing `hq2` (or opening 5 `hq2` instances at once) never stops or duplicates work. Agents survive disconnects, crashes, and OS reboots.
 4. **Zero-hardcode open source:** No hardcoded user handles, Vercel team scopes, or board names. Standalone sessions work out-of-the-box with zero Vercel setup; connecting a Vercel Board enables multi-agent team coordination.
@@ -40,7 +40,7 @@ flowchart LR
     HQD <--> PLUG
     HQD <-->|"control / capture / send-keys"| TMUX
     TMUX <--> A1
-    TUI1 -.->|"Enter: tmux attach"| TMUX
+    TUI1 -.->|"t: tmux attach"| TMUX
   end
 
   subgraph Remote["Remote SSH Host (e.g. ssh:mini)"]
@@ -56,7 +56,7 @@ flowchart LR
   end
 
   HQD <-->|"ssh host hq2 daemon --stdio"| RHQD
-  TUI1 -.->|"Enter: ssh -t host hq2 attach"| RTMUX
+  TUI1 -.->|"t: ssh -t host hq2 attach"| RTMUX
   HQD <-->|"1 cursor watcher / host"| VB
   RHQD <-->|"1 cursor watcher / host"| VB
 ```
@@ -76,7 +76,7 @@ flowchart LR
   - Completely isolated from the user's personal `tmux` socket and `~/.tmux.conf`.
   - Configured with `default-terminal "tmux-256color"`, `Tc` truecolor overrides, `history-limit 50000`, `mouse on`, `escape-time 0`, and **zero `Ctrl+B` prefix capture** (so `Ctrl+B` reaches the harness untouched).
   - Renders a whisper-quiet 1-row top status bar (`status-position top`, `#121216` ground) **only while attached**:
-    `● <team>/<agent> · <harness> (<model> · <effort>) · <host> · <branch> │ ⚠ <N waiting> · Ctrl+\ back to hq2 · Ctrl+] next waiting`
+    `● <team>/<agent> · <harness> (<model> · <effort>) · <host> · <branch> │ ▲ <N need you> · Ctrl+\ back to hq2 · Ctrl+] next agent that needs you`
   - **Multi-terminal attach behavior:** Stepping into *different* agents in side-by-side terminal splits works concurrently at each pane's native dimensions. Stepping into the *exact same* agent from a second terminal runs `tmux attach -d` (**hand-over**): it cleanly detaches the first terminal back to its `hq2` list so the new terminal gets crisp native `cols × rows` with zero size conflict.
 
 ---
@@ -354,39 +354,39 @@ hq2 plugin list | update [id] | disable <id> | remove <id>
 1. **Custom Harness Adapters (`ctx.registerHarness(adapter)`):** Add first-class support for `pi`, `opencode`, `aider`, `goose`, or internal company harnesses (start, resume, hooks, external session discovery/import) without touching `hq2` core.
 2. **Lifecycle Automation & Remote Bridges (`ctx.onSessionEvent`, `ctx.sendKeys`, `ctx.wakeSession`, `ctx.spawnTeam`):** React to `needs_permission`, `idle`, `crashed`, or new `#decisions` threads even when `hq2` TUI is closed (e.g., Slack/Telegram mobile approvals, running `expect2` verification when a branch goes `idle`, or auto-spawning teams from GitHub/Linear webhooks).
 3. **Templates, Agent Skills & `hq2 x <subcommand>` (`templates`, `skill`, `ctx.handleCli`):** Distribute reusable team templates, `SKILL.md` skills, and agent-callable CLI extensions (`hq2 x ...`) in one package.
-4. **Custom OpenTUI Views (`ctx.registerView(id, Component)`):** Render custom TUI tabs (`[u] Usage`, `[p] PR Queue`) inside an OpenTUI `<PluginFaultBoundary>` using `hq2`'s pure-black design primitives.
+4. **Custom OpenTUI Views (`ctx.registerView(id, Component)`):** Render custom TUI tabs (e.g. a `Usage` view on `u`, a `PR Queue` view on `p`) inside an OpenTUI `<PluginFaultBoundary>` using `hq2`'s pure-black design primitives.
 
 ---
 
 ## 9. TUI Design & Keyboard Ergonomics
 
 ### 9.1 Layout & Visual Tokens (Pure Black)
-- **Palette (`src/tui/tokens.ts`):**
-  `paper: "#0a0a0c"`, `pane: "#0d0d10"`, `elevated: "#141419"`, `selection: "#1c1c22"`, `border: "#222228"`, `ink: "#ededf0"`, `dim: "#7e7e8a"`, `muted: "#52525c"`, `working: "#4ade80"`, `warn: "#facc15"`, `danger: "#f87171"`.
-- **Two Core Views (`[a] Agents` ↔ `[b] Board`, plus optional plugin views) in one consistent 2-pane split:**
-  - **`[a] Agents`:** Left pane lists Teams (selectable Team header row + indented Agent rows) & Standalone sessions across `local` and `ssh` hosts; Right pane shows live ANSI terminal preview (`tmux capture-pane -e -p`) for an Agent row (with inline key passthrough on `needs_permission`), or live Team Board preview for a Team header row.
-  - **`[b] Board`:** Left pane lists `#decisions` + active `#hq/<team>` threads; Right pane shows full thread messages + inline `Reply as yourself` composer.
+- **Palette (`src/tui/theme.ts`, read live via `T.x` from `src/tui/tokens.ts`):** pure-black ground `paper: "#0a0a0c"` in every theme; neutral surfaces and borders from the active theme (default `obsidian`: pane `#101014`, elevated `#19191f`, selection `#27272f`, border `#2e2e38`, borderStrong `#444452`; ink `#ededf0`, dim `#a4a4b0`, muted `#90909c`, faint `#5c5c68`). Brand trail accents are identical in every theme: mint `working` (live / success), gold `warn` (needs-you / warning only), coral `danger` (error / destructive), `focus` / `link` `#6c92ff`, cobalt `#3d6bff` (brand trail only).
+- **Chrome:** a one-row header (wordmark, tabs `a Agents · b Board · s Assistant` plus plugin views, attention count), hairline-separated panes, rounded borders only for floating elements (composers, dialogs, toasts), and one global footer hint strip with two-tone `key label` hints (never `[k]` brackets) that adapts to the current mode: **TYPING** (composer focused), **READER** (less-style reading) or **KEYS** (single-key shortcuts).
+- **Agents tab (`a`):** the sidebar lists teams (selectable team rows with indented agents) and standalone sessions across `local` and `ssh` hosts, grouped with a `NEEDS YOU` section first; the right pane shows the selected agent's live conversation (tool calls, diffs, request cards) with an inline composer, or the team overview for a team row.
+- **Board tab (`b`):** channels rail, chronological feed (newest at the bottom) and a thread drawer with an inline reply composer.
 
 ### 9.2 Keybindings
 
+The in-app Help (`?`, `h` inside the reader) is the authoritative list (`HELP_SECTIONS` in `src/tui/modals/HelpModal.tsx`); see also [navigation-and-shortcuts.md](./navigation-and-shortcuts.md). The essentials:
+
 | Key | Context | Action |
 | --- | --- | --- |
-| `↑` / `↓` (`j` / `k`) | Lists | Move selection across teams, agents, or board threads |
-| `Enter` | Agent row | **Step In:** Suspend `hq2` TUI & attach full-screen to native harness PTY (`ssh -t` if remote) |
-| `Ctrl+\` | Attached PTY | **Step Out:** Detach `tmux -L hq2` and return immediately to `hq2` |
-| `Ctrl+]` | Attached PTY / TUI | Jump straight to the next agent in `⚠ NEEDS PERMISSION` |
-| `1` / `y` / `a` / `n` / `Esc` | Agent row (`needs_permission`) | Direct key passthrough into the live permission prompt |
-| `Space` | Agent row | Type & send a quick inline message to the agent without leaving `hq2` |
-| `n` | Anywhere | Open **New Team / Single Session** launch modal |
-| `m` | Anywhere | Open **Import Existing Session** picker (`claude`, `agy`, `grok`, `codex` across `local` & `ssh`) |
-| `+` | Team / Agent row | Add (or import) a teammate mid-flight into that team |
-| `x` | Agent / Team row | Stop agent or stop whole team (preserves worktrees) |
-| `r` | Stopped / Crashed row | Resume / restart session (`--resume`) |
-| `i` | Agent row | Open agent's worktree in **`ide2`** (`ide2 <cwd>` or `ide2 ssh <host>:<cwd>`) |
-| `b` / `a` | Anywhere | Switch between **Board** view and **Agents** view |
-| `/` | Lists | Filter agents/teams by name, harness, repo, or host |
-| `H` / `P` | Anywhere | Open **SSH Hosts** (`H`) or **Plugins** (`P`) management modal |
-| `q` | TUI | Close `hq2` TUI (all running agents, plugins & `hq2d` continue in background) |
+| `↑` / `↓` (`j` / `k`) | Lists (KEYS) | Move selection across teams, agents, or board messages |
+| `→` / `Tab` · `Enter` | Agent row (KEYS) | Message the agent (TYPING) · full-screen conversation view |
+| `Esc` | TYPING | Leave the composer for READER / KEYS |
+| `t` · `Ctrl+\` | Agent row · attached PTY | **Step In** to the native harness in `tmux -L hq2` (`ssh -t` if remote) · **Step Out** back to `hq2` |
+| `Ctrl+]` | Anywhere (also attached PTY) | Jump to the next agent or Assistant request that needs you |
+| `1..N` / `y` / `a` / `n` | Request card on screen (KEYS / READER) | Answer the permission / question / notification card; keys typed into a focused composer never answer |
+| `n` · `m` · `+` | KEYS | **New Team / Session** · **Import Existing Session** · add a teammate to the selected team |
+| `x` · `r` · `d` | Agent / Team row | Stop · resume · delete a stopped agent or team (a dialog asks; `y` confirms, `Enter` does not) |
+| `i` | Agent row | Open the agent's repo in **`ide2`** (`ide2 <cwd>` or `ide2 ssh <host>:<cwd>`) |
+| `a` · `b` · `s` | KEYS | Agents · Board · hq2 Assistant |
+| `/` | Lists (KEYS) | Filter agents/teams by name, harness, repo, or host |
+| `S` · `B` `T` `P` `H` | KEYS | Settings · open Settings at Board / Templates / Plugins / Hosts |
+| `Ctrl+O` · `:` | Anywhere · KEYS / READER | Command palette |
+| `Ctrl+Y` | Anywhere | Copy the latest reply |
+| `q` | KEYS | Close the `hq2` TUI (agents, plugins & `hq2d` keep running) |
 
 ---
 

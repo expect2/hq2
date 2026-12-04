@@ -37,14 +37,34 @@ if (!J) throw new Error("hq2 plugin runtime jsx-runtime bridge is missing");
 export const { Fragment, jsx, jsxs, jsxDEV } = J;
 `;
 
+/**
+ * Every named runtime export of `@expect2/hq2-plugin/client` (`src/plugin-sdk/client.tsx`).
+ * Kept as a static list here (the daemon must not import the React/OpenTUI client SDK); a unit
+ * test fails if it ever drifts from `PLUGIN_CLIENT_EXPORTS`.
+ */
+export const CLIENT_SDK_SHIM_EXPORTS = [
+  "defineClientPlugin",
+  "PluginPanel",
+  "PluginBadge",
+  "PLUGIN_TOKENS",
+  "token",
+  "activeThemeName",
+  "Card",
+  "EmptyState",
+  "KeyHints",
+  "Rule",
+  "Scrollbar",
+  "SectionLabel",
+  "toneColor",
+  "truncateToWidth",
+  "PLUGIN_CLIENT_EXPORTS",
+] as const;
+
 const CLIENT_SDK_SHIM = `
 const S = globalThis.__HQ2_PLUGIN_RUNTIME__?.sdk;
 if (!S) throw new Error("hq2 plugin client SDK bridge is missing");
 export const {
-  defineClientPlugin,
-  PluginPanel,
-  PluginBadge,
-  PLUGIN_TOKENS,
+  ${CLIENT_SDK_SHIM_EXPORTS.join(",\n  ")},
 } = S;
 export default S;
 `;

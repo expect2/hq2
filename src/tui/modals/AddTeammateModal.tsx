@@ -9,9 +9,18 @@ import type {
   TeamAddMemberParams,
 } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
-import { useApp, useTextPaste } from "../session.js";
-import { insertTextAtCursor, SingleLineInput } from "../TextInputBox.js";
-import { T } from "../tokens.js";
+import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { insertTextAtCursor } from "../TextInputBox.js";
+import {
+  CycleValue,
+  DIALOG_CHROME_COLS,
+  DialogFooter,
+  DialogFrame,
+  dialogWidth,
+  ErrorLine,
+  FieldRow,
+  InputFieldRow,
+} from "./dialog.js";
 
 export interface AddTeammateModalProps {
   team: Team;
@@ -26,6 +35,7 @@ const PERM_CYCLE: PermissionMode[] = ["auto", "accept-edits", "plan", "bypass", 
 
 export function AddTeammateModal(props: AddTeammateModalProps) {
   const app = useApp();
+  const { columns } = useWindowSize();
   const harnesses = props.availableHarnesses.length > 0 ? props.availableHarnesses : ["claude", "agy", "grok", "codex"];
   const hostAliases = props.hosts.map((h) => h.alias);
   const roleChoices: Array<string | null> =
@@ -160,74 +170,53 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
     }
   });
 
+  const frameW = dialogWidth(columns, 84, 50);
+  const innerW = frameW - DIALOG_CHROME_COLS;
+  const labelW = 14;
+  const valueW = Math.max(8, innerW - labelW - 2);
+
   return (
-    <box
-      flexDirection="column"
-      backgroundColor={T.elevated}
-      border
-      borderColor={T.border}
-      padding={1}
-      width="74%"
+    <DialogFrame
+      title={`Add Teammate → ${props.team.name}${props.team.templateName ? ` (${props.team.templateName})` : ""}`}
+      width={frameW}
     >
-      <box flexDirection="row" justifyContent="space-between" marginBottom={1}>
-        <text fg={T.ink}>
-          <b>
-            Add Teammate → {props.team.name}
-            {props.team.templateName ? ` (${props.team.templateName})` : ""}
-          </b>
-        </text>
-        <text fg={T.dim}>[Esc] cancel</text>
-      </box>
-
-      <box flexDirection="row" backgroundColor={focused === 0 ? T.selection : T.elevated} paddingLeft={1} height={1}>
-        <text fg={focused === 0 ? T.ink : T.dim} width={15} height={1} wrapMode="none">
-          {focused === 0 ? "▸ " : "  "}Name:
-        </text>
-        <SingleLineInput
-          value={name}
-          onChange={updateName}
-          focused={focused === 0}
-          placeholder="(leave blank for musician callsign)"
-          backgroundColor={T.elevated}
-          focusedBackgroundColor={T.selection}
-          inputRef={nameInputRef}
-        />
-      </box>
+      <InputFieldRow
+        label="Name"
+        labelWidth={labelW}
+        value={name}
+        onChange={updateName}
+        focused={focused === 0}
+        placeholder="(leave blank for musician callsign)"
+        inputRef={nameInputRef}
+      />
       {hasRoles ? (
-        <box backgroundColor={focused === roleFieldIdx ? T.selection : T.elevated} paddingLeft={1}>
-          <text fg={focused === roleFieldIdx ? T.ink : T.dim}>
-            {focused === roleFieldIdx ? "▸ " : "  "}Role:        ◀ {selectedRole ?? "none (fluid)"} ▶
-          </text>
-        </box>
+        <FieldRow label="Role" labelWidth={labelW} focused={focused === roleFieldIdx}>
+          <CycleValue value={selectedRole ?? "none (fluid)"} focused={focused === roleFieldIdx} width={valueW} />
+        </FieldRow>
       ) : null}
-      <box backgroundColor={focused === harnessFieldIdx ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === harnessFieldIdx ? T.ink : T.dim}>
-          {focused === harnessFieldIdx ? "▸ " : "  "}Harness:     ◀ {harness} ▶
-        </text>
-      </box>
-      <box backgroundColor={focused === hostFieldIdx ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === hostFieldIdx ? T.ink : T.dim}>
-          {focused === hostFieldIdx ? "▸ " : "  "}Host:        ◀ {host} ▶
-        </text>
-      </box>
-      <box backgroundColor={focused === permFieldIdx ? T.selection : T.elevated} paddingLeft={1}>
-        <text fg={focused === permFieldIdx ? T.ink : T.dim}>
-          {focused === permFieldIdx ? "▸ " : "  "}Permissions: ◀ {permissions} ▶
-        </text>
-      </box>
+      <FieldRow label="Harness" labelWidth={labelW} focused={focused === harnessFieldIdx}>
+        <CycleValue value={harness} focused={focused === harnessFieldIdx} width={valueW} />
+      </FieldRow>
+      <FieldRow label="Host" labelWidth={labelW} focused={focused === hostFieldIdx}>
+        <CycleValue value={host} focused={focused === hostFieldIdx} width={valueW} />
+      </FieldRow>
+      <FieldRow label="Permissions" labelWidth={labelW} focused={focused === permFieldIdx}>
+        <CycleValue value={permissions} focused={focused === permFieldIdx} width={valueW} />
+      </FieldRow>
 
-      {error ? (
-        <box marginTop={1}>
-          <text fg={T.danger}>{error}</text>
-        </box>
-      ) : null}
+      <ErrorLine text={error} />
 
-      <box marginTop={1} flexDirection="row" justifyContent="space-between">
-        <text fg={T.muted}>↑/↓ move · ←/→ cycle · Enter spawn</text>
-        <text fg={submitting ? T.warn : T.working}>
-          {submitting ? "Spawning..." : "[Enter] Add Teammate"}
-        </text>
-      </box>
-    </box>
+      <DialogFooter
+        width={innerW}
+        busy={submitting}
+        busyLabel="Spawning…"
+        hints={[
+          { key: "↑↓", label: "move", priority: 2 },
+          { key: "←→", label: "cycle", priority: 1 },
+          { key: "↵", label: "add teammate", priority: 4 },
+          { key: "esc", label: "cancel", priority: 3 },
+        ]}
+      />
+    </DialogFrame>
   );
 }

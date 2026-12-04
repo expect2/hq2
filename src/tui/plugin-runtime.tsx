@@ -65,21 +65,39 @@ export class PluginFaultBoundary extends Component<
     return { error: error instanceof Error ? error.message : String(error) };
   }
 
+  /**
+   * React reports caught errors as `(error, { componentStack, errorBoundary: <this> })`; the TUI
+   * console capture JSON-serialises those args, and a component instance is cyclic. Give the
+   * boundary a compact JSON form so a misbehaving plugin view is logged instead of crashing hq2.
+   */
+  toJSON(): { pluginFaultBoundary: string } {
+    return { pluginFaultBoundary: this.props.pluginId };
+  }
+
   override render(): ReactNode {
     if (this.state.error) {
       return (
         <box
           flexDirection="column"
-          backgroundColor={T.pane}
+          backgroundColor={T.elevated}
           border
+          borderStyle="rounded"
           borderColor={T.danger}
-          padding={1}
+          title={` Plugin view error · ${this.props.pluginId} `}
+          titleColor={T.danger}
+          titleAlignment="left"
+          paddingLeft={1}
+          paddingRight={1}
           flexGrow={1}
         >
-          <text fg={T.danger}>
-            <b>Plugin view error ({this.props.pluginId})</b>
+          <text fg={T.ink} wrapMode="word">
+            {`✕ ${this.state.error}`}
           </text>
-          <text fg={T.dim}>{this.state.error}</text>
+          <box height={1} />
+          <text fg={T.muted} wrapMode="word">
+            The rest of hq2 keeps running. Fix the plugin (linked plugins hot-reload on save) or disable it
+            in Settings → Plugins.
+          </text>
         </box>
       );
     }

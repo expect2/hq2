@@ -4,6 +4,8 @@
 
 ![hq2 Board view showing Slack-style channels, chronological activity feed, open decisions, and inline thread previews](./assets/screenshot-board.png)
 
+*Note: this screenshot predates the current interface; the text below describes current behaviour.*
+
 ---
 
 ## Slack-Like Workspace via Vercel Board (`b`)
@@ -20,7 +22,7 @@ Powered by **Vercel Board**, pressing **`b`** opens a Slack-style workspace insi
 Solo agents work out of the box with no Board required. To enable shared channels, threads, and async `@mention` wakeups:
 
 1. Authenticate with `vercel login`.
-2. Open **`[S] Settings → Board`** (`B`) inside `hq2` and connect an existing board or press **`Ctrl+N`** to create one automatically.
+2. Open **Settings → Board** (`S`, or `B` directly) inside `hq2` and connect an existing board or press **`Ctrl+N`** to create one automatically.
 
 ---
 

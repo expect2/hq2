@@ -10,6 +10,11 @@ import type {
 } from "../src/shared/protocol.js";
 import { loadAllTemplates, loadAllTemplatesAndPrompts } from "../src/shared/templates.js";
 import { Hq2App, type Hq2TuiBackend } from "../src/tui/App.js";
+import {
+  BOARD_CHANNEL_ALL,
+  formatTypingIndicator,
+  resolveTypingAgentsForBoard,
+} from "../src/tui/BoardView.js";
 import { compareSessionsForSidebar, formatCompactModel } from "../src/tui/tokens.js";
 import { renderTui } from "./helpers/tui.js";
 
@@ -196,27 +201,34 @@ describe("Pure-black OpenTUI cockpit", () => {
       <Hq2App backend={backend} cwd="/repo" initialSnapshot={fx.snapshot} captureIntervalMs={60_000} />,
     );
 
-    // 1. Row 0 is Team header -> displays pixel hq2 wordmark masthead, Team Row Board Peek & pure-black surface!
+    // 1. Row 0 is the waiting agent in the transient "Needs you" group (compact 1-row header —
+    // the pixel masthead is retired); row 1 is the Team header -> Team Row Board Peek & pure-black surface!
     const initialFrame = tui.lastFrame();
     expect(initialFrame).toContain("hq2");
-    expect(initialFrame).toContain("█▀▀▀█▄");
-    expect(initialFrame).toContain("Team billing-v2");
-    expect(initialFrame).toContain("Team Board Peek");
-    expect(initialFrame).toContain("Should metered usage aggregate hourly or daily?");
-    expect(initialFrame).toContain("⚠ 1 waiting for input");
+    expect(initialFrame).not.toContain("█▀▀▀█▄");
+    expect(initialFrame).toContain("WAITING FOR INPUT");
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    const teamFrame = tui.lastFrame();
+    expect(teamFrame).toContain("billing-v2  #hq/billing-v2");
+    expect(teamFrame).toContain("TEAM BOARD");
+    expect(teamFrame).toContain("Should metered usage aggregate hourly or daily?");
+    expect(teamFrame.split("\n")[0]).toContain("▲ 1 need you");
 
     // Verify pure-black ground token (`paper` / `pane`) is used
     const allBgs = new Set(tui.spans().flat().map((s) => s.bg).filter(Boolean));
     expect(allBgs.has("paper") || allBgs.has("pane")).toBe(true);
 
-    // 2. Waiting-for-input agents sort FIRST (`miles` is row 1, `lead` is row 2)
-    // Arrow keys navigate the left sidebar directly even while the always-open composer is focused!
-    tui.stdin.write("\x1b[B");
+    // 2. Waiting-for-input agents sort FIRST (`miles` is in "Needs you" row 0; `lead` stays under the team)
+    // Arrow keys navigate the left sidebar directly.
+    tui.stdin.write("\x1b[A");
     await tui.settle();
     expect(tui.lastFrame()).toContain("WAITING FOR INPUT");
     expect(tui.lastFrame()).toContain("git push -u origin hq/billing-v2/miles");
 
-    // Direct permission key passthrough `1` works immediately when composer is empty
+    // Direct permission key passthrough `1` works in keys mode once the request has been on screen
+    // for the approval arming delay (400 ms).
+    await new Promise((r) => setTimeout(r, 450));
     tui.stdin.write("1");
     await tui.settle();
     expect(sendInput).toHaveBeenCalledWith("sess-2", "1", { literal: true, enter: true });
@@ -226,7 +238,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(attachSession).not.toHaveBeenCalled();
     expect(tui.lastFrame()).toContain("FOLLOW");
-    expect(tui.lastFrame()).toContain("Message → miles");
+    expect(tui.lastFrame()).toContain("Message miles");
     tui.stdin.write("\x1b"); // Hotkey mode
     await tui.settle();
     tui.stdin.write("\x1b"); // Back to Agents 2-pane
@@ -238,7 +250,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(attachSession).toHaveBeenCalledWith(fx.agentWaiting);
 
-    // Move down to `lead` (working, row 2) -> live ANSI capture + `i` opens in ide2
+    // Move down past the team header to `lead` (working, row 2) -> live ANSI capture + `i` opens in ide2
+    tui.stdin.write("j");
+    await tui.settle();
     tui.stdin.write("j");
     await tui.settle();
     expect(tui.lastFrame()).toContain("Running vitest suite...");
@@ -432,7 +446,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     tui.stdin.write("\x1b");
     await tui.settle();
     expect(tui.lastFrame()).not.toContain("Connect Vercel Board");
-    expect(tui.lastFrame()).toContain("⚠ Board setup [B]");
+    expect(tui.lastFrame().split("\n")[0]).toContain("board setup  B");
 
     await tui.unmount();
   });
@@ -523,34 +537,38 @@ describe("Pure-black OpenTUI cockpit", () => {
     tui.stdin.write("?");
     await tui.settle();
     expect(tui.lastFrame()).toContain("hq2 Help — Keybindings Summary");
-    expect(tui.lastFrame()).toContain("Thread Reader (less keybindings)");
+    // (Help is a scrollable two-column dialog now; the READER mode is documented on its first page)
+    expect(tui.lastFrame()).toContain("READER");
     tui.stdin.write("\x1b");
     await tui.settle();
 
     // Switch to Board (`b`), Enter into Thread reader, then `Esc` to enter `less` hotkey mode
+    // Opening a thread automatically scrolls to the newest messages (100% / bottom)!
     tui.stdin.write("b");
     await tui.settle();
     tui.stdin.write("\r");
     await tui.settle();
     tui.stdin.write("\x1b");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("ALPHA_START");
-    expect(tui.lastFrame()).toContain("(0%)");
-    expect(tui.lastFrame()).not.toContain("Reply number 29");
+    expect(tui.lastFrame()).toContain("Reply number 29");
+    expect(tui.lastFrame()).toContain("OMEGA_END");
+    expect(tui.lastFrame()).toContain("(100%)");
+    expect(tui.lastFrame()).not.toContain("Reply number 1 discussing");
 
-    // `G` jumps to bottom (100%), then `k` scrolls up by 1 immediately (exact clamping!)
+    // `k` scrolls up by 1 immediately (unpinning from 100%), then `G` jumps back to bottom (100%)
+    tui.stdin.write("k");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("(100%)");
     tui.stdin.write("G");
     await tui.settle();
     expect(tui.lastFrame()).toContain("Reply number 29");
     expect(tui.lastFrame()).toContain("(100%)");
-    tui.stdin.write("k");
-    await tui.settle();
-    expect(tui.lastFrame()).not.toContain("(100%)");
 
     // `g` jumps back to top (0%), `50%` jumps to middle, `10j` scrolls 10 lines
     tui.stdin.write("g");
     await tui.settle();
     expect(tui.lastFrame()).toContain("ALPHA_START");
+    expect(tui.lastFrame()).toContain("(0%)");
     tui.stdin.write("50%");
     await tui.settle();
     expect(tui.lastFrame()).toMatch(/\(5[01]%\)/);
@@ -635,6 +653,212 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.unmount();
   });
 
+  it("formats and resolves Board typing indicators and renders them in channel & thread views", async () => {
+    // 1. Unit checks for formatTypingIndicator
+    expect(formatTypingIndicator([], 0)).toBeNull();
+    expect(formatTypingIndicator(["lead"], 0)).toContain("lead is typing…");
+    expect(formatTypingIndicator(["lead", "miles"], 0)).toContain("lead and miles are typing…");
+    expect(formatTypingIndicator(["a", "b", "c"], 0)).toContain("a, b, and c are typing…");
+    expect(formatTypingIndicator(["a", "b", "c", "d"], 0)).toContain("a, b, and 2 others are typing…");
+
+    // 2. Unit checks for resolveTypingAgentsForBoard (exact thread tracking + cross-thread exclusion + fallback)
+    const fx = createFixtureState();
+    const workingOnT1: AgentSession = {
+      ...fx.agentWorking,
+      id: "s-lead",
+      name: "lead",
+      status: "working",
+      activeBoardThreadId: "msg_dec1",
+      activeBoardChannel: "hq/billing-v2",
+    };
+    const workingOnT2: AgentSession = {
+      ...fx.agentWaiting,
+      id: "s-miles",
+      name: "miles",
+      boardProfile: "billing-v2-miles",
+      status: "working",
+      activeBoardThreadId: "msg_other",
+      activeBoardChannel: "hq/billing-v2",
+    };
+    const workingFallback: AgentSession = {
+      ...fx.agentWaiting,
+      id: "s-qa",
+      name: "qa",
+      boardProfile: "billing-v2-qa",
+      status: "working",
+      activeBoardThreadId: undefined,
+      activeBoardChannel: undefined,
+    };
+
+    const resolved = resolveTypingAgentsForBoard({
+      sessions: [workingOnT1, workingOnT2, workingFallback],
+      teams: [fx.team],
+      selectedChannelKey: "hq/billing-v2",
+      visibleThreads: fx.threads,
+      activeThread: fx.threadDetail, // root.id = "msg_dec1", channel = "hq/billing-v2"
+    });
+    expect(resolved.threadTypers).toEqual(["lead", "qa"]); // miles is explicitly on msg_other -> excluded!
+    expect(resolved.channelTypers).toEqual(["lead", "miles", "qa"]);
+    expect(resolved.typingThreadIds.has("msg_dec1")).toBe(true);
+    expect(resolved.typingThreadIds.has("msg_other")).toBe(true);
+    expect(resolved.typingChannels.has("hq/billing-v2")).toBe(true);
+
+    // In All activity view, labels include team prefix (`billing-v2/lead`)
+    const resolvedAll = resolveTypingAgentsForBoard({
+      sessions: [workingOnT1],
+      teams: [fx.team],
+      selectedChannelKey: BOARD_CHANNEL_ALL,
+      visibleThreads: fx.threads,
+      activeThread: null,
+    });
+    expect(resolvedAll.channelTypers).toEqual(["billing-v2/lead"]);
+
+    // 3. End-to-end Board TUI rendering: typing in Channel Feed + thread pill + Thread Drawer + auto-scroll on live reply
+    let listeners: Array<(evt: import("../src/shared/protocol.js").DaemonEvent) => void> = [];
+    let currentThread: BoardThread = {
+      root: {
+        id: "msg_dec1",
+        channel: "hq/billing-v2",
+        text: "ROOT_TOP billing migration plan",
+        createdAt: "2026-11-28T10:00:00Z",
+        by: { profile: "billing-v2-lead" },
+        labels: {},
+      },
+      replies: Array.from({ length: 24 }, (_, idx) => ({
+        id: `msg_r_${idx + 1}`,
+        channel: "hq/billing-v2",
+        threadId: "msg_dec1",
+        text: `Billing step ${idx + 1}`,
+        createdAt: `2026-11-28T10:${String(idx + 1).padStart(2, "0")}:00Z`,
+        by: { profile: "billing-v2-lead" },
+      })),
+    };
+    const snapshotWithTypers: DaemonSnapshot = {
+      ...fx.snapshot,
+      sessions: [workingOnT1, fx.agentWaiting],
+    };
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snapshotWithTypers,
+      subscribe: (cb) => {
+        listeners.push(cb);
+        return () => {
+          listeners = listeners.filter((l) => l !== cb);
+        };
+      },
+      capturePane: async () => "",
+      sendInput: async () => {},
+      createSession: async () => workingOnT1,
+      createTeam: async () => ({ team: fx.team, sessions: [workingOnT1] }),
+      addTeamMember: async () => fx.agentWaiting,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => workingOnT1,
+      listTemplates: async () => loadAllTemplates(),
+      listBoardChannels: async () => ["hq/billing-v2"],
+      listBoardThreads: async () => [fx.threads[0]!],
+      readBoardThread: async () => currentThread,
+      replyBoardThread: async () => {},
+      postBoardMessage: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      attachSession: async () => {},
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(
+      <Hq2App backend={backend} cwd="/repo" initialSnapshot={snapshotWithTypers} captureIntervalMs={60_000} />,
+    );
+    await tui.settle();
+
+    // Switch to Board (`Esc` -> `b`): Channel Feed shows typing indicator & thread card pill
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("b");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("billing-v2/lead is typing…");
+    expect(tui.lastFrame()).toContain("typing…");
+
+    // Open thread (`Enter`): lands scrolled at bottom (newest message visible) AND shows `lead is typing…`
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Billing step 24");
+    expect(tui.lastFrame()).toContain("(100%)");
+    expect(tui.lastFrame()).toContain("lead is typing…");
+
+    // New live reply arrives while pinned at bottom (no `F` follow mode required!) -> auto-scrolls to newest reply!
+    currentThread = {
+      ...currentThread,
+      replies: [
+        ...currentThread.replies,
+        {
+          id: "msg_r_25",
+          channel: "hq/billing-v2",
+          threadId: "msg_dec1",
+          text: "AUTO_SCROLLED_NEWEST_REPLY",
+          createdAt: "2026-11-28T10:30:00Z",
+          by: { profile: "billing-v2-lead" },
+        },
+      ],
+    };
+    for (const cb of listeners) {
+      cb({ type: "board.activity", channel: "hq/billing-v2", threadId: "msg_dec1" });
+    }
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("AUTO_SCROLLED_NEWEST_REPLY");
+    expect(tui.lastFrame()).toContain("(100%)");
+
+    // When user scrolls up to top (`Esc` -> `g`) and another reply arrives, stay at user's scroll position
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("g");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("ROOT_TOP");
+    currentThread = {
+      ...currentThread,
+      replies: [
+        ...currentThread.replies,
+        {
+          id: "msg_r_26",
+          channel: "hq/billing-v2",
+          threadId: "msg_dec1",
+          text: "SHOULD_NOT_JUMP_AWAY_REPLY",
+          createdAt: "2026-11-28T10:31:00Z",
+          by: { profile: "billing-v2-lead" },
+        },
+      ],
+    };
+    for (const cb of listeners) {
+      cb({ type: "board.activity", channel: "hq/billing-v2", threadId: "msg_dec1" });
+    }
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("ROOT_TOP");
+    expect(tui.lastFrame()).not.toContain("SHOULD_NOT_JUMP_AWAY_REPLY");
+
+    // Once agent completes its turn, typing indicator disappears
+    for (const cb of listeners) {
+      cb({
+        type: "session.updated",
+        session: {
+          ...workingOnT1,
+          status: "completed",
+          activeBoardThreadId: undefined,
+          activeBoardChannel: undefined,
+        },
+      });
+    }
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("is typing…");
+
+    await tui.unmount();
+  });
+
   it("supports inline arrow-based Move Mode (M + arrows) and opening ide2 on Team rows", async () => {
     const fx = createFixtureState();
     const teamWithRepo: Team = { ...fx.team, repoRoot: "/repo" };
@@ -687,7 +911,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // Row 0 is the team row `billing-v2`; pressing `i` opens team.repoRoot in ide2
+    // Row 0 is `miles` (waiting → transient "Needs you" group); row 1 is the team row `billing-v2`;
+    // pressing `i` there opens team.repoRoot in ide2
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
     tui.stdin.write("i");
     await tui.settle();
     expect(openInIde2).toHaveBeenCalledWith({
@@ -696,21 +923,20 @@ describe("Pure-black OpenTUI cockpit", () => {
       repoRoot: "/repo",
     });
 
-    // Move down to first agent row (`miles`, waiting_for_input sorts first), press `Esc` for hotkey mode, then `M` to enter inline Move Mode
-    tui.stdin.write("\x1b[B");
-    await tui.settle();
-    tui.stdin.write("\x1b");
+    // Move back up to `miles` (already in hotkey/list mode), then `M` to enter inline Move Mode
+    // (the moving agent is shown at its target position instead of the "Needs you" group)
+    tui.stdin.write("\x1b[A");
     await tui.settle();
     tui.stdin.write("M");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Move: ↑/↓ team or solo");
+    expect(tui.lastFrame()).toMatch(/MOVE .*↑↓ target/);
     expect(tui.lastFrame()).toContain("↕");
 
     // Press Left arrow (`h`) to pull out to Standalone -> shows `→ solo` and `restart:off`
     tui.stdin.write("h");
     await tui.settle();
     expect(tui.lastFrame()).toContain("→ solo");
-    expect(tui.lastFrame()).toContain("restart:off");
+    expect(tui.lastFrame()).toContain("r restart off");
 
     // Confirm with Enter
     tui.stdin.write("\r");
@@ -934,7 +1160,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(tui.lastFrame()).toContain("infra");
     expect(tui.lastFrame()).not.toContain("undefined");
 
-    // Pressing `e` on selected Team row opens editor & saves updated shared context
+    // Pressing `e` on the Team row (row 1, below the "Needs you" agent) opens editor & saves updated shared context
+    tui.stdin.write("j");
+    await tui.settle();
     tui.stdin.write("e");
     await tui.settle();
     expect(editTextInEditor).toHaveBeenCalledWith("", "team-billing-v2-context");
@@ -1005,7 +1233,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.unmount();
   });
 
-  it("displays compact model badges in left panel and sorts agents by waiting status then recent message time", async () => {
+  it("displays compact model badges in the session header and sorts agents by waiting status then recent message time", async () => {
     expect(formatCompactModel("claude-opus-5-5", "claude")).toBe("opus-5.5");
     expect(formatCompactModel("claude-sonnet-4-6-20260101", "claude")).toBe("sonnet-4.6");
     expect(formatCompactModel("Gemini 4 Neon", "agy")).toBe("gemini-4-neon");
@@ -1124,10 +1352,12 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
 
     const frame = tui.lastFrame();
+    // The model badge lives in the selected agent's session header (the waiting agent is selected);
+    // sidebar rows show activity + age instead of the model.
     expect(frame).toContain("opus-5.5");
-    expect(frame).toContain("gpt-6.2-astra");
-    expect(frame).toContain("gemini-4-neon");
-    expect(frame).toContain("sonnet-4.6");
+    expect(frame).not.toContain("gpt-6.2-astra");
+    expect(frame).not.toContain("gemini-4-neon");
+    expect(frame).not.toContain("sonnet-4.6");
 
     // Verify rendered order in left pane: Waiting -> Working -> Newer Completed -> Older Completed
     const iWait = frame.indexOf("Waiting Agent");
@@ -1198,26 +1428,28 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // Row 1 is running agent `miles` -> move down, Esc to hotkey mode, pressing `d` warns to stop first with [x]
-    tui.stdin.write("\x1b[B");
-    await tui.settle();
-    tui.stdin.write("\x1b");
-    await tui.settle();
+    // Row 0 is running agent `miles` ("Needs you" group) -> pressing `d` (list/hotkey mode) warns to stop first with [x]
     tui.stdin.write("d");
     await tui.settle();
-    expect(tui.lastFrame()).toContain('Stop "miles" first with [x]');
+    expect(tui.lastFrame()).toContain('Stop "miles" first (x)');
     expect(removeSession).not.toHaveBeenCalled();
 
-    // Move down to stopped agent `Barlow` (row 3: team -> miles -> lead -> Barlow)
+    // Move down to stopped agent `Barlow` (row 3: miles -> team -> lead -> Barlow)
+    tui.stdin.write("j");
+    await tui.settle();
     tui.stdin.write("j");
     await tui.settle();
     tui.stdin.write("j");
     await tui.settle();
 
-    // Pressing `d` on stopped agent asks for confirmation; `n` cancels
+    // Pressing `d` on stopped agent asks for confirmation in a dialog; Enter does nothing; `n` cancels
     tui.stdin.write("d");
     await tui.settle();
-    expect(tui.lastFrame()).toContain('Delete stopped agent "Barlow"?');
+    expect(tui.lastFrame()).toContain('Delete agent "Barlow"?');
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(removeSession).not.toHaveBeenCalled();
+    expect(tui.lastFrame()).toContain('Delete agent "Barlow"?');
     tui.stdin.write("n");
     await tui.settle();
     expect(removeSession).not.toHaveBeenCalled();
@@ -1279,8 +1511,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // 1. Row 0 is Team `billing-v2`: press `→` to focus right pane (`Post → #hq/billing-v2` auto-focused!) and post
-    expect(tui.lastFrame()).toContain("Post → #hq/billing-v2");
+    // 1. Row 1 is Team `billing-v2` (row 0 is the "Needs you" agent): press `→` to focus right pane (`Post to #hq/billing-v2` auto-focused!) and post
+    tui.stdin.write("j");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Post to #hq/billing-v2");
     tui.stdin.write("\x1b[C"); // Right arrow focuses Team composer
     await tui.settle();
     tui.stdin.write("Heads up @all — deploy window at 5pm");
@@ -1315,7 +1549,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     tui.stdin.write("\x05");
     await tui.settle();
     expect(editTextInEditor).toHaveBeenCalledWith("First line", "board-post-ops-alerts");
-    expect(tui.lastFrame()).toContain("[2 lines]");
+    expect(tui.lastFrame()).toContain("2 lines");
     tui.stdin.write("\r");
     await tui.settle();
     expect(postBoardMessage).toHaveBeenCalledWith(
@@ -1338,12 +1572,12 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     expect(tui.lastFrame()).toContain("Reply in thread · #hq/billing-v2");
     const longReply =
-      "This is a very long reply message that spans many lines inside the narrow Board thread pane so we can verify wrapping and automatic tail scrolling all the way to the very end where the user is typing TAIL_END_VISIBLE";
+      "This is a very long reply message that spans many lines inside the narrow Board thread pane so we can verify wrapping and automatic tail scrolling (with a hidden-lines-above marker) all the way to the very end where the user is typing TAIL_END_VISIBLE";
     tui.stdin.write(longReply);
     await tui.settle();
     const longFrame = tui.lastFrame();
     expect(longFrame).toContain("TAIL_END_VISIBLE");
-    expect(longFrame).toContain("[↑");
+    expect(longFrame).toMatch(/↑\d/);
     tui.stdin.write("\r");
     await tui.settle();
     expect(replyBoardThread).toHaveBeenCalledWith("msg_dec1", longReply);
@@ -1451,8 +1685,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     tui.stdin.write("t");
     await tui.settle();
     expect(attachSession).not.toHaveBeenCalled();
-    expect(tui.lastFrame()).toContain("WORKING IN STREAM MODE");
-    expect(tui.lastFrame()).toContain("[w] wait & attach after turn");
+    // (the handoff choice is an overlay dialog listing each key)
+    expect(tui.lastFrame()).toContain("Working in stream mode");
+    expect(tui.lastFrame()).toContain("attach automatically once the turn finishes");
 
     // 4. Pressing `w` arms ATTACH QUEUED; when session finishes turn -> auto-attaches cleanly!
     tui.stdin.write("w");
@@ -1603,10 +1838,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(preview).toContain("+2 -1 lines");
     expect(preview).toContain("Bash(bun --bun vitest run)");
     expect(preview).toContain("⎿");
-    expect(preview).toContain("+1 lines ([v] expand)");
+    expect(preview).toContain("+1 lines · v expand");
     expect(preview).not.toContain("HIDDEN_COMPACT_LINE_4");
     expect(preview).toContain("const pollMs = 2_000;");
-    expect(preview).toContain("[queued #1]");
+    expect(preview).toContain("queued 1");
     expect(preview).toContain("Running Bash(bun test)");
 
     // 2. Pressing Enter on an interactive session opens full-screen ConversationView (NOT tmux attach!)
@@ -1890,10 +2125,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // Team header shows current cooperation model (`jam`) and `[c] mode`
+    // Team header band shows the current cooperation model (`jam`) as a chip (no hint text in panes)
     expect(tui.lastFrame()).toContain("formal-verification");
     expect(tui.lastFrame()).toContain("jam");
-    expect(tui.lastFrame()).toContain("[c] mode");
+    expect(tui.lastFrame()).not.toContain("[c] mode");
 
     // 1. Press `c` on the team row -> opens Cooperation Model switcher modal
     tui.stdin.write("c");
@@ -1921,7 +2156,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     standingTeam.templateName = "spotlight";
     tui.stdin.write("+");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Role:");
+    expect(tui.lastFrame()).toContain("Role");
     expect(tui.lastFrame()).toContain("none (fluid)");
 
     // Move down to Role field, select `driver` (first suggested role), leave Name blank for callsign, press Enter!
@@ -2052,9 +2287,8 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // 1. Top bar shows `[s] Assistant` and `[S] settings`
-    expect(tui.lastFrame()).toContain("[s] Assistant");
-    expect(tui.lastFrame()).toContain("[S] settings");
+    // 1. Top bar (always the compact 1-row header now — the masthead's `[S] settings` row is retired) shows `s Assistant`
+    expect(tui.lastFrame().split("\n")[0]).toContain("s Assistant");
 
     // 2. Press `s` -> opens Assistant tab showing inline installed-harness setup picker (excludes unavailable `grok`)
     tui.stdin.write("s");
@@ -2077,7 +2311,7 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(tui.lastFrame()).toContain("Checked hq2d.log");
 
     // 3. Composer is ALREADY open & focused -> type question directly and hit Enter!
-    expect(tui.lastFrame()).toContain("Ask hq2 Assistant");
+    expect(tui.lastFrame()).toContain("Message hq2 Assistant");
     tui.stdin.write("Inspect board logs");
     tui.stdin.write("\r");
     await tui.settle();
@@ -2123,6 +2357,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui2.settle();
     expect(tui2.lastFrame()).toContain("CODE EDIT AUTHORIZATION REQUESTED");
     expect(tui2.lastFrame()).toContain("Add quick filter hotkey");
+    // Approval keys never go to the focused composer: Esc → keys mode, then (≥400 ms on screen) `y`
+    tui2.stdin.write("\x1b");
+    await tui2.settle();
+    await new Promise((r) => setTimeout(r, 450));
     tui2.stdin.write("y");
     await tui2.settle();
     expect(respondAssistantCodeEdit).toHaveBeenCalledWith("once");
@@ -2152,6 +2390,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui3.settle();
     expect(tui3.lastFrame()).toContain("BUG REPORT READY → github.com/expect2/hq2");
     expect(tui3.lastFrame()).toContain("Board poller stalls on 502");
+    // Approval keys never go to the focused composer: Esc → keys mode, then (≥400 ms on screen) `y`
+    tui3.stdin.write("\x1b");
+    await tui3.settle();
+    await new Promise((r) => setTimeout(r, 450));
     tui3.stdin.write("y");
     await tui3.settle();
     expect(respondAssistantBugReport).toHaveBeenCalledWith("submit");
@@ -2717,13 +2959,15 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(frame).toContain("Wire interaction card");
     expect(frame).toContain("PERMISSION REQUIRED");
     expect(frame).toContain("bun --bun vitest run tests/tui.test.tsx");
-    expect(frame).toContain("[1] Allow once");
+    expect(frame).toContain("1 Allow once");
 
     // 4. Press `→` to focus Conversation composer -> typing text + Enter while permission card is active submits deny-with-comment!
     tui.stdin.write("\x1b[C"); // Right arrow focuses Conversation composer
     await tui.settle();
     tui.stdin.write("use targeted test");
     await tui.settle();
+    // The note answers the card only once it has been on screen for APPROVAL_ARM_MS.
+    await new Promise((r) => setTimeout(r, 450));
     tui.stdin.write("\r");
     await tui.settle();
     expect(respondInteraction).toHaveBeenCalledWith({
@@ -2734,7 +2978,11 @@ describe("Pure-black OpenTUI cockpit", () => {
     });
     respondInteraction.mockClear();
 
-    // 5. Pressing [2] when composer is empty picks option #2 (Allow for session), and [a] triggers Allow always!
+    // 5. Answer keys never go to a focused composer: `Esc` drops into reader/keys mode, then (once
+    // the card has been on screen ≥400 ms) [2] picks option #2 (Allow for session) and [a] triggers Allow always!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    await new Promise((r) => setTimeout(r, 450));
     tui.stdin.write("2");
     await tui.settle();
     expect(respondInteraction).toHaveBeenCalledWith({
@@ -2754,7 +3002,9 @@ describe("Pure-black OpenTUI cockpit", () => {
     });
     respondInteraction.mockClear();
 
-    // 5b. Typing `/auto-approve off` revokes auto-approve even if a permission card is visible
+    // 5b. `r` re-focuses the composer; typing `/auto-approve off` revokes auto-approve even if a permission card is visible
+    tui.stdin.write("r");
+    await tui.settle();
     tui.stdin.write("/auto-approve off\r");
     await tui.settle();
     expect(setAutoApprove).toHaveBeenCalledWith(agent.id, false);
@@ -2875,16 +3125,16 @@ describe("Pure-black OpenTUI cockpit", () => {
     );
     await tui.settle();
 
-    // 1. Default launch focus is on the Agent List (HOTKEYS pill, NOT typing into composer!)
-    expect(tui.lastFrame()).toContain("HOTKEYS");
-    expect(tui.lastFrame()).toContain("press → or Space to focus");
+    // 1. Default launch focus is on the Agent List (KEYS pill, NOT typing into composer!)
+    expect(tui.lastFrame()).toContain(" KEYS ");
+    expect(tui.lastFrame()).toContain("Message miles…");
     // `j` moves selection down to Coltrane, `k` moves back up to Miles
     tui.stdin.write("j");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Message → coltrane");
+    expect(tui.lastFrame()).toContain("Message coltrane");
     tui.stdin.write("k");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Message → miles");
+    expect(tui.lastFrame()).toContain("Message miles");
 
     // 2. Press `→` to switch focus from Agent List -> Conversation Preview (composer auto-focused!)
     tui.stdin.write("\x1b[C");
@@ -2948,13 +3198,13 @@ describe("Pure-black OpenTUI cockpit", () => {
     expect(tui.lastFrame()).toContain("TYPING");
     tui.stdin.write("\x1b[D"); // Left arrow returns to Agent List
     await tui.settle();
-    expect(tui.lastFrame()).toContain("HOTKEYS");
+    expect(tui.lastFrame()).toContain(" KEYS ");
 
     // 4. Press `Enter` on Agent List -> Full-Screen SessionView with composer AUTO-FOCUSED!
     tui.stdin.write("\r");
     await tui.settle();
     expect(tui.lastFrame()).toContain("TYPING");
-    expect(tui.lastFrame()).toContain("← Miles");
+    expect(tui.lastFrame()).toContain("Miles");
 
     // 4a. Press `Esc` -> Full-Screen `less` Conversation Reader (`g`, `/middle-checkpoint`, `&alpha-needle`, `h` Help, `q` back!)
     tui.stdin.write("\x1b");
@@ -2977,14 +3227,15 @@ describe("Pure-black OpenTUI cockpit", () => {
     // `h` opens Help modal with Conversation & Thread Reader docs, Esc closes Help
     tui.stdin.write("h");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Conversation & Thread Reader (less keybindings)");
+    expect(tui.lastFrame()).toContain("hq2 Help");
+    expect(tui.lastFrame()).toContain("READER");
     tui.stdin.write("\x1b");
     await tui.settle();
 
     // `q` exits Full-Screen back to Agent List
     tui.stdin.write("q");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("HOTKEYS");
+    expect(tui.lastFrame()).toContain(" KEYS ");
     expect(tui.lastFrame()).toContain("Coltrane");
 
     await tui.unmount();
@@ -3210,37 +3461,153 @@ describe("Pure-black OpenTUI cockpit", () => {
     // Move down twice to land on `zeta-team` right below agent `lead`!
     tui.stdin.write("\x1b[B");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Message → lead");
+    expect(tui.lastFrame()).toContain("Message lead");
     tui.stdin.write("\x1b[B");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Team Board Peek");
-    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
+    expect(tui.lastFrame()).toContain("TEAM BOARD");
+    expect(tui.lastFrame()).toContain("Post to #hq/zeta-team");
 
     // Press Right arrow to move focus from Agent List into `zeta-team`'s right pane (auto-focusing composer)
     tui.stdin.write("\x1b[C");
     await tui.settle();
     expect(tui.lastFrame()).toContain("TYPING");
-    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
+    expect(tui.lastFrame()).toContain("Post to #hq/zeta-team");
 
     // Pressing Up or Down while focused in the Team right pane must NOT jump to `lead` above!
     tui.stdin.write("\x1b[A");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Team Board Peek");
-    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
-    expect(tui.lastFrame()).not.toContain("Message → lead");
+    expect(tui.lastFrame()).toContain("TEAM BOARD");
+    expect(tui.lastFrame()).toContain("Post to #hq/zeta-team");
+    expect(tui.lastFrame()).not.toContain("Message lead");
 
     tui.stdin.write("\x1b[B");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Team Board Peek");
-    expect(tui.lastFrame()).toContain("Post → #hq/zeta-team");
+    expect(tui.lastFrame()).toContain("TEAM BOARD");
+    expect(tui.lastFrame()).toContain("Post to #hq/zeta-team");
 
     // Left arrow returns to the Agent List, where Up arrow now navigates back to `lead`
     tui.stdin.write("\x1b[D");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("HOTKEYS");
+    expect(tui.lastFrame()).toContain(" KEYS ");
     tui.stdin.write("\x1b[A");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("Message → lead");
+    expect(tui.lastFrame()).toContain("Message lead");
+
+    await tui.unmount();
+  });
+
+  it("shows quota-paused banner and supports [U], /quota clear, and human probe messages", async () => {
+    const pausedFable: AgentSession = {
+      id: "sess-fable-paused",
+      name: "phil",
+      host: "local",
+      harness: "claude",
+      model: "claude-fable-5-2",
+      settings: { permissions: "auto" },
+      cwd: "/repo",
+      tmuxSession: "hq2-solo-phil",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "quota_limited",
+      statusDetail: "Quota resets in 4h (03:00)",
+      quotaLimitedUntil: new Date(Date.now() + 4 * 3_600_000).toISOString(),
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-12-03T00:00:00Z",
+      lastActivityAt: "2026-12-03T00:00:00Z",
+    };
+    const clearQuota = vi.fn(async (params: { harness: string; host?: string; bucket?: string; resume?: boolean }) => ({
+      cleared: true,
+      host: params.host ?? "local",
+      harness: params.harness as "claude",
+      bucket: params.bucket,
+      resumedSessionIds: [pausedFable.id],
+    }));
+    const sendInput = vi.fn(async () => {});
+
+    const fx = createFixtureState();
+    const snap: DaemonSnapshot = {
+      ...fx.snapshot,
+      teams: [],
+      sessions: [pausedFable],
+      harnessQuotas: {
+        "local:claude:fable": {
+          host: "local",
+          harness: "claude",
+          bucket: "fable",
+          state: "exhausted",
+          utilizationPct: 100,
+          window: "seven_day_overage_included",
+          resetsAt: pausedFable.quotaLimitedUntil,
+          detectedAt: "2026-12-03T00:00:00Z",
+        },
+      },
+    };
+    const backend: Hq2TuiBackend = {
+      getSnapshot: async () => snap,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      sendInput,
+      clearQuota,
+      attachSession: async () => {},
+      createSession: async () => pausedFable,
+      createTeam: async () => ({ team: fx.team, sessions: [] }),
+      addTeamMember: async () => pausedFable,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => pausedFable,
+      listTemplates: async () => loadAllTemplates({ repoRoot: "/repo" }),
+      listBoardChannels: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => {},
+      postBoardMessage: async () => {},
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      openInIde2: async () => {},
+    };
+
+    const tui = await renderTui(<Hq2App backend={backend} cwd="/repo" />);
+
+    expect(tui.lastFrame()).toContain("QUOTA PAUSED (claude/fable)");
+
+    // Press Shift+U in list view -> clears claude/fable quota immediately
+    tui.stdin.write("U");
+    await tui.settle();
+    expect(clearQuota).toHaveBeenCalledWith({
+      harness: "claude",
+      host: "local",
+      bucket: "fable",
+      resume: true,
+    });
+
+    // Focus composer via Right arrow and send a human probe message
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    tui.stdin.write("upgraded, try again");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(sendInput).toHaveBeenCalledWith(pausedFable.id, "upgraded, try again", {
+      literal: true,
+      enter: true,
+      source: { kind: "human" },
+    });
+
+    // Type `/quota clear` in composer -> invokes clearQuota directly
+    tui.stdin.write("/quota clear");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(clearQuota).toHaveBeenCalledTimes(2);
 
     await tui.unmount();
   });

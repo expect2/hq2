@@ -1,0 +1,330 @@
+import { useMemo } from "react";
+import type { BoardThreadSummary, DaemonSnapshot } from "../../shared/protocol.js";
+import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
+import type { Hq2TuiBackend } from "../App.js";
+import { AddTeammateModal } from "../modals/AddTeammateModal.js";
+import { HelpModal } from "../modals/HelpModal.js";
+import { Ide2RepoPickerModal } from "../modals/Ide2RepoPickerModal.js";
+import { ImportSessionModal } from "../modals/ImportSessionModal.js";
+import { NewTeamModal } from "../modals/NewTeamModal.js";
+import { SettingsModal } from "../modals/SettingsModal.js";
+import { TeamModeModal } from "../modals/TeamModeModal.js";
+import { useApp } from "../session.js";
+import type { TuiPrefs } from "../prefs.js";
+import { Backdrop } from "../ui/ModalOverlay.js";
+import type { LeftRow } from "./left-rows.js";
+import type { ActiveModal, NoticeState } from "./types.js";
+
+/** Props for the modal overlay host (rendered on top of the still-visible main content). */
+export interface ModalHostProps {
+  /** The open modal (non-null). */
+  modal: Exclude<ActiveModal, null>;
+  /** Daemon backend (modal actions call straight into it). */
+  backend: Hq2TuiBackend;
+  /** Launch cwd (default repo root for templates). */
+  cwd: string;
+  /** Latest daemon snapshot. */
+  snapshot: DaemonSnapshot;
+  /** Team templates (New Team / Add Teammate / Team Mode). */
+  templates: TeamTemplate[];
+  /** All team + system templates (Settings). */
+  allTemplates: AllTemplatesResult;
+  /** Selected sidebar row (initial team / active repo root). */
+  selectedRow: LeftRow | undefined;
+  /** Terminal height. */
+  rows: number;
+  /** Height of the header (masthead or compact bar). */
+  headerRows: number;
+  /** Close the modal. */
+  onClose: () => void;
+  /** Show a footer notice. */
+  setNotice: (notice: NoticeState | null) => void;
+  /** Replace the daemon snapshot (after a config update). */
+  setSnapshot: (snapshot: DaemonSnapshot) => void;
+  /** Replace the Board thread list (after configuring the Board). */
+  setBoardThreads: (threads: BoardThreadSummary[]) => void;
+  /** Reload templates, optionally for a specific repo root. */
+  refreshTemplates: (repoRootOverride?: string) => Promise<void>;
+  /**
+   * Called by Settings after it saved + applied new client-local appearance prefs (theme / reduced
+   * motion / mouse) so the whole app can re-render with the new palette.
+   */
+  onAppearanceChange?: (prefs: AppearancePrefs) => void;
+}
+
+/** Appearance prefs reported by Settings (the persisted `TuiPrefs`; all fields optional). */
+export type AppearancePrefs = TuiPrefs;
+
+/**
+ * Overlay modal host: backdrop layer + centring only (the App dims the content behind via `overlayDimOpacity`; each modal draws its own frame) for
+ * New Team / Import / Add Teammate / Team Mode / Settings / ide2 picker / Help. Render it as the
+ * LAST child of the app root so the content behind stays visible.
+ */
+export function ModalHost(props: ModalHostProps) {
+  const {
+    modal,
+    backend,
+    cwd,
+    snapshot,
+    templates,
+    allTemplates,
+    selectedRow,
+    rows,
+    headerRows,
+    setNotice,
+    setSnapshot,
+    setBoardThreads,
+    refreshTemplates,
+    onClose,
+    onAppearanceChange,
+  } = props;
+  const app = useApp();
+  const availableHarnesses = useMemo(
+    () => snapshot.harnesses.filter((h) => h.available).map((h) => h.id),
+    [snapshot.harnesses],
+  );
+  return (
+    <Backdrop>
+      {modal.kind === "new" ? (
+        <NewTeamModal
+          cwd={cwd}
+          templates={templates}
+          teams={snapshot.teams}
+          hosts={snapshot.hosts}
+          availableHarnesses={availableHarnesses}
+          onCreateTeam={async (p) => {
+            await backend.createTeam(p);
+          }}
+          onCreateSession={async (p) => {
+            await backend.createSession(p);
+          }}
+          onEditTemplate={
+            backend.prepareTemplateForEdit && backend.openInEditor
+              ? async (templateName) => {
+                  const prepared = await backend.prepareTemplateForEdit!({
+                    kind: "team",
+                    name: templateName,
+                    scope: "user",
+                    repoRoot: cwd,
+                  });
+                  await app.suspendTerminal(() =>
+                    backend.openInEditor!(prepared.filePath),
+                  );
+                  await refreshTemplates(cwd);
+                }
+              : undefined
+          }
+          onEditContextInEditor={
+            backend.editTextInEditor
+              ? async (initialText, hint) => {
+                  let edited: string | null = null;
+                  await app.suspendTerminal(async () => {
+                    edited = await backend.editTextInEditor!(
+                      initialText,
+                      `team-${hint}-context`,
+                    );
+                  });
+                  return edited;
+                }
+              : undefined
+          }
+          onClose={onClose}
+        />
+      ) : modal.kind === "import" ? (
+        <ImportSessionModal
+          teams={snapshot.teams}
+          initialTeamId={
+            selectedRow?.kind === "team"
+              ? selectedRow.team.id
+              : selectedRow?.kind === "agent"
+                ? selectedRow.team?.id
+                : undefined
+          }
+          loadCandidates={() => backend.discoverExternalSessions()}
+          onImport={async (p) => {
+            await backend.importSession(p);
+          }}
+          onClose={onClose}
+        />
+      ) : modal.kind === "add-member" ? (
+        <AddTeammateModal
+          team={modal.team}
+          suggestedRoles={
+            modal.team.templateName
+              ? templates.find((t) => t.name === modal.team.templateName)?.suggestedRoles
+              : undefined
+          }
+          hosts={snapshot.hosts}
+          availableHarnesses={availableHarnesses}
+          onAdd={async (p) => {
+            await backend.addTeamMember(p);
+          }}
+          onClose={onClose}
+        />
+      ) : modal.kind === "team-mode" ? (
+        <TeamModeModal
+          team={modal.team}
+          templates={templates}
+          onSelect={async (templateName) => {
+            if (!backend.updateTeamTemplate) {
+              throw new Error("Switching cooperation model is unavailable in this backend.");
+            }
+            const updated = await backend.updateTeamTemplate(
+              modal.team.id,
+              templateName,
+            );
+            setNotice({
+              level: "info",
+              text: `Team "${updated.name}" cooperation model → ${updated.templateName ?? "none"}`,
+            });
+          }}
+          onClose={onClose}
+        />
+      ) : modal.kind === "settings" ? (
+        <SettingsModal
+          initialSection={modal.section}
+          initialFocus={modal.focus ?? "content"}
+          cwd={cwd}
+          repoRoot={
+            (selectedRow?.kind === "team"
+              ? selectedRow.team.repoRoot
+              : selectedRow?.kind === "agent"
+                ? selectedRow.session.repoRoot
+                : undefined) ?? cwd
+          }
+          height={Math.max(18, rows - headerRows - 1)}
+          harnesses={snapshot.harnesses}
+          defaultHarness={snapshot.defaultHarness}
+          assistant={snapshot.assistant}
+          boardAuth={snapshot.boardAuth}
+          templates={allTemplates}
+          plugins={snapshot.plugins}
+          hosts={snapshot.hosts}
+          onUpdateConfig={async (p) => {
+            if (!backend.updateConfig) {
+              throw new Error("Settings updates are unavailable in this backend.");
+            }
+            const nextSnap = await backend.updateConfig(p);
+            setSnapshot(nextSnap);
+            setNotice({ level: "info", text: "Saved hq2 settings." });
+          }}
+          loadBoardStatus={() =>
+            backend.checkBoardStatus
+              ? backend.checkBoardStatus(true)
+              : Promise.resolve(
+                  snapshot.boardAuth ?? {
+                    state: "unconfigured",
+                    vercelCliAvailable: true,
+                    availableTeams: [],
+                    checkedAt: new Date().toISOString(),
+                  },
+                )
+          }
+          onRunVercelLogin={() =>
+            backend.runVercelLogin ? backend.runVercelLogin() : Promise.resolve()
+          }
+          onConfigureBoard={async (p) => {
+            if (!backend.configureBoard) {
+              throw new Error("Board configuration is unavailable in this backend.");
+            }
+            const next = await backend.configureBoard(p);
+            const threads = await backend.listBoardThreads();
+            setBoardThreads(threads);
+            setNotice({ level: "info", text: `Connected Vercel Board (${next.boardName ?? next.boardUrl ?? "ok"})` });
+            return next;
+          }}
+          onEditTemplate={async (p) => {
+            if (!backend.prepareTemplateForEdit || !backend.openInEditor) {
+              throw new Error("Template editing is unavailable in this backend.");
+            }
+            const activeRepo =
+              (selectedRow?.kind === "team"
+                ? selectedRow.team.repoRoot
+                : selectedRow?.kind === "agent"
+                  ? selectedRow.session.repoRoot
+                  : undefined) ?? cwd;
+            const prepared = await backend.prepareTemplateForEdit({
+              ...p,
+              repoRoot: activeRepo,
+            });
+            await app.suspendTerminal(() => backend.openInEditor!(prepared.filePath));
+          }}
+          onResetTemplate={async (p) => {
+            if (!backend.resetTemplateOverride) {
+              throw new Error("Template reset is unavailable in this backend.");
+            }
+            const activeRepo =
+              (selectedRow?.kind === "team"
+                ? selectedRow.team.repoRoot
+                : selectedRow?.kind === "agent"
+                  ? selectedRow.session.repoRoot
+                  : undefined) ?? cwd;
+            await backend.resetTemplateOverride({
+              ...p,
+              repoRoot: activeRepo,
+            });
+          }}
+          onRefreshTemplates={() => {
+            const activeRepo =
+              (selectedRow?.kind === "team"
+                ? selectedRow.team.repoRoot
+                : selectedRow?.kind === "agent"
+                  ? selectedRow.session.repoRoot
+                  : undefined) ?? cwd;
+            return refreshTemplates(activeRepo);
+          }}
+          onTogglePlugin={async (id, enabled) => {
+            await backend.togglePlugin(id, enabled);
+            await refreshTemplates().catch(() => {});
+          }}
+          onRemovePlugin={async (id) => {
+            await backend.removePlugin(id);
+            await refreshTemplates().catch(() => {});
+          }}
+          onInstallPlugin={async (spec) => {
+            await backend.installPlugin(spec);
+            await refreshTemplates().catch(() => {});
+          }}
+          onAddHost={(h) => backend.addHost(h)}
+          onRemoveHost={(alias) => backend.removeHost(alias)}
+          onClose={onClose}
+          onAppearanceChange={onAppearanceChange}
+        />
+      ) : modal.kind === "ide2-picker" ? (
+        <Ide2RepoPickerModal
+          label={modal.label}
+          repos={modal.repos}
+          height={Math.max(16, rows - headerRows - 1)}
+          onOpen={async (repo, opts) => {
+            await backend.openInIde2({
+              host: repo.host,
+              cwd: repo.path,
+              repoRoot: repo.path,
+              diff: opts?.diff,
+            });
+            setNotice({
+              level: "info",
+              text: `Opened ${repo.name}${opts?.diff ? " (--diff)" : ""} in ide2`,
+            });
+          }}
+          onOpenMany={async (repos) => {
+            for (const repo of repos) {
+              await backend.openInIde2({
+                host: repo.host,
+                cwd: repo.path,
+                repoRoot: repo.path,
+              });
+            }
+            setNotice({
+              level: "info",
+              text: `Opened ${repos.length} repos in ide2`,
+            });
+          }}
+          onClose={onClose}
+        />
+      ) : (
+        <HelpModal onClose={onClose} />
+      )}
+    </Backdrop>
+  );
+}
