@@ -389,6 +389,18 @@ export function ConversationPane(props: ConversationPaneProps) {
                         </text>
                       </box>
                     </box>
+                  ) : post.message.labels?.artifact ? (
+                    <box
+                      height={1}
+                      width={Math.max(20, innerW - 2)}
+                      marginTop={1}
+                      paddingLeft={1}
+                      backgroundColor={T.elevated}
+                    >
+                      <text fg={T.muted}>
+                        ▎ Artifact {post.message.labels.artifact} unavailable (publishing host offline or removed)
+                      </text>
+                    </box>
                   ) : null}
 
                   {/* Request block (raised surface + gold marker; Review or Answer only — never inline Approve!) */}

@@ -357,7 +357,7 @@ describe("Redesign model: responsive layout, Activity split & live composer audi
     expect(
       findArtifactForMessage(
         {
-          id: "msg_other",
+          id: "msg_card_root",
           channel: "hq/alpha",
           text: "Published A17@2",
           labels: { artifact: "A17" },
@@ -366,6 +366,31 @@ describe("Redesign model: responsive layout, Activity split & live composer audi
         [dummyArtifact],
       )?.ref,
     ).toBe("A17");
+    expect(
+      findArtifactForMessage(
+        {
+          id: "msg_other",
+          channel: "hq/alpha",
+          text: "Published A17@2",
+          labels: { artifact: "A17" },
+          createdAt: "2026-12-06T10:00:00Z",
+        },
+        [{ ...dummyArtifact, threadId: undefined }],
+      )?.ref,
+    ).toBe("A17");
+    // Conflicting known threadId MUST NOT match (review 500 #2)
+    expect(
+      findArtifactForMessage(
+        {
+          id: "msg_other",
+          channel: "hq/alpha",
+          text: "Published A17@2",
+          labels: { artifact: "A17" },
+          createdAt: "2026-12-06T10:00:00Z",
+        },
+        [dummyArtifact],
+      ),
+    ).toBeUndefined();
   });
 });
 
@@ -1259,5 +1284,19 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     ]);
     expect(matchedByThread?.title).toBe("Builder study");
     expect(matchedByThread?.ref).toBe("builder:A1");
+
+    // When Builder is removed from Settings so ONLY Desk's A1 (threadId="board_1") remains,
+    // revisiting Builder's Board post (id="board_2") MUST NOT fall back to Desk's unrelated A1 (review 500 #2)!
+    const removedHostCard = {
+      id: "board_2",
+      channel: "hq/alpha",
+      text: "Published A1@1 — Builder study",
+      createdAt: "2026-12-06T10:01:00Z",
+      labels: { artifact: "A1", artifact_host: "local" },
+    };
+    const afterHostRemoved = findArtifactForMessage(removedHostCard, [
+      { ...deskArt, threadId: "board_1" },
+    ]);
+    expect(afterHostRemoved).toBeUndefined();
   });
 });

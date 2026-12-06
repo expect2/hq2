@@ -658,4 +658,87 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
       await builder.shutdown();
     }
   });
+
+  it("retains remote host alias on open and Post when Desk store is empty and Builder uses default hostAlias (review 500 #1)", async () => {
+    const deskHome = tempDir("hq2-art-empty-desk-");
+    const builderHome = tempDir("hq2-art-only-builder-");
+    const work = tempDir("hq2-art-only-work-");
+
+    // Both daemons use default hostAlias ("local") — Desk has ZERO local artifacts!
+    const desk = new Hq2Daemon({
+      hq2Home: deskHome,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    const builder = new Hq2Daemon({
+      hq2Home: builderHome,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+
+    try {
+      const builderDoc = join(work, "only-builder.md");
+      writeFileSync(builderDoc, "# Remote Only Study\n\nExclusive builder paragraph.\n", "utf8");
+      const bPub = await builder.publishArtifact({
+        title: "Remote only study",
+        summary: "Published only on builder",
+        conversationId: "team:t1",
+        channel: "hq/alpha",
+        author: "parker",
+        files: [builderDoc],
+      });
+      expect(bPub.artifact.ref).toBe("A1");
+
+      (desk as unknown as {
+        remoteProxies: Map<string, { state: { status: string }; call: (m: string, p: Record<string, unknown>) => Promise<unknown>; dispose: () => void }>;
+      }).remoteProxies.set("builder", {
+        state: { status: "connected" },
+        call: async (method, params) => {
+          if (method === "artifact.read") return builder.readArtifactWithFederation(String(params.ref));
+          if (method === "artifact.list") return builder.listArtifactsWithFederation(params.conversationId as string | undefined);
+          if (method === "artifact.annotate") return builder.annotateArtifact(params as never);
+          throw new Error(`unexpected ${method}`);
+        },
+        dispose: () => {},
+      });
+
+      // Even with zero collision on Desk, federated list MUST keep `builder:A1`!
+      const listed = await desk.listArtifactsWithFederation();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]!.ref).toBe("builder:A1");
+      expect(listed[0]!.originHost).toBe("builder");
+
+      // Opening bare "A1" (or "builder:A1") on Desk MUST produce `/a/builder%3AA1/1`, NOT `/a/A1/1`!
+      const opened = await desk.openArtifactUrl("A1");
+      expect(opened.ref).toBe("builder:A1@1");
+      expect(opened.url).toContain("/a/builder%3AA1/1");
+
+      const pageHtml = await (await fetch(opened.url)).text();
+      const tokenMatch = pageHtml.match(/const HQ2_TOKEN = "([a-f0-9]+)"/);
+      expect(tokenMatch?.[1]).toBeTruthy();
+
+      // Viewer Post submits to `/api/artifact/builder%3AA1/1/annotate` and stores 1 annotation on Builder!
+      const postUrl = opened.url.replace("/a/builder%3AA1/1", "/api/artifact/builder%3AA1/1/annotate");
+      const postRes = await fetch(postUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: new URL(opened.url).origin,
+          "x-hq2-token": tokenMatch![1]!,
+        },
+        body: JSON.stringify({
+          part: "only-builder.md",
+          quote: "Exclusive builder paragraph.",
+          text: "Remote-only annotation succeeded!",
+        }),
+      });
+      expect(postRes.status).toBe(201);
+      expect(builder.artifactStore.read("A1@1").annotations).toHaveLength(1);
+    } finally {
+      await desk.shutdown();
+      await builder.shutdown();
+    }
+  });
 });

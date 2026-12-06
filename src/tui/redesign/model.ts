@@ -721,6 +721,10 @@ export function findArtifactForMessage(
   const byThread = artifacts.find((a) => a.threadId && a.threadId === msg.id);
   if (byThread) return byThread;
 
+  // Exclude candidates that already belong to a DIFFERENT known Board thread from ALL fallback paths
+  // so removing a remote host NEVER causes its Board card (`board_2`) to bind to Desk's `board_1` (review 500 #2)!
+  const compatibleThread = (a: ArtifactSummary) => !a.threadId || a.threadId === msg.id;
+
   const byLabel = msg.labels?.artifact?.trim();
   const byHost = msg.labels?.artifact_host?.trim();
   if (byLabel) {
@@ -728,6 +732,7 @@ export function findArtifactForMessage(
     if (byHost) {
       const hostLower = byHost.toLowerCase();
       const qualifiedMatch = artifacts.find((a) => {
+        if (!compatibleThread(a)) return false;
         const bare = a.ref.replace(/^[^:]+:/, "").toUpperCase();
         const aHost =
           a.originHost?.toLowerCase() ??
@@ -736,7 +741,9 @@ export function findArtifactForMessage(
       });
       if (qualifiedMatch) return qualifiedMatch;
     }
-    const exact = artifacts.find((a) => a.ref.toUpperCase() === labelUpper);
+    const exact = artifacts.find(
+      (a) => compatibleThread(a) && a.ref.toUpperCase() === labelUpper,
+    );
     if (exact && (!byHost || !exact.originHost || exact.originHost.toLowerCase() === byHost.toLowerCase())) {
       return exact;
     }

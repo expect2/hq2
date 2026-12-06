@@ -880,17 +880,17 @@ export class Hq2Daemon {
       originHost: a.originHost ?? this.hostAlias,
     }));
     const out: import("../shared/artifacts.js").ArtifactSummary[] = [...local];
-    const seenRefs = new Set(local.map((a) => a.ref.toUpperCase()));
     for (const [alias, snap] of this.remoteSnapshots.entries()) {
       for (const item of snap.artifacts ?? []) {
-        const upper = item.ref.toUpperCase();
-        const collides = seenRefs.has(upper);
-        seenRefs.add(upper);
+        const bareRef = item.ref.replace(/^[^:]+:/, "");
+        const bareRevRef = item.latestRevisionRef.replace(/^[^:]+:/, "");
+        // Always retain the connection alias on remote artifacts so open & Post route back to the
+        // owning host even when the local Desk artifact store is empty (review 500 #1)!
         out.push({
           ...item,
           originHost: alias,
-          ref: collides ? `${alias}:${item.ref}` : item.ref,
-          latestRevisionRef: collides ? `${alias}:${item.latestRevisionRef}` : item.latestRevisionRef,
+          ref: `${alias}:${bareRef}`,
+          latestRevisionRef: `${alias}:${bareRevRef}`,
         });
       }
     }
@@ -1516,7 +1516,8 @@ export class Hq2Daemon {
         "artifact.read",
         { ref: innerRef },
       );
-      if (remote?.artifact && !remote.artifact.originHost) {
+      if (remote?.artifact) {
+        // Always stamp the desk's connection alias (overriding remote default "local"; review 500 #1)
         remote.artifact.originHost = targetHost;
       }
       return remote;
@@ -1533,7 +1534,8 @@ export class Hq2Daemon {
             { ref },
           );
           if (remote?.artifact) {
-            if (!remote.artifact.originHost) remote.artifact.originHost = alias;
+            // Always stamp the desk's connection alias so openArtifactUrl & Post retain `alias:A1` (review 500 #1)
+            remote.artifact.originHost = alias;
             return remote;
           }
         } catch {
@@ -1552,7 +1554,6 @@ export class Hq2Daemon {
       originHost: a.originHost ?? this.hostAlias,
     }));
     const out: import("../shared/artifacts.js").ArtifactSummary[] = [...local];
-    const seenRefs = new Set(local.map((a) => a.ref.toUpperCase()));
     for (const [alias, proxy] of this.remoteProxies.entries()) {
       if (proxy.state.status !== "connected") continue;
       try {
@@ -1561,14 +1562,13 @@ export class Hq2Daemon {
           conversationId ? { conversationId } : {},
         );
         for (const item of remote ?? []) {
-          const upper = item.ref.toUpperCase();
-          const collides = seenRefs.has(upper);
-          seenRefs.add(upper);
+          const bareRef = item.ref.replace(/^[^:]+:/, "");
+          const bareRevRef = item.latestRevisionRef.replace(/^[^:]+:/, "");
           out.push({
             ...item,
             originHost: alias,
-            ref: collides ? `${alias}:${item.ref}` : item.ref,
-            latestRevisionRef: collides ? `${alias}:${item.latestRevisionRef}` : item.latestRevisionRef,
+            ref: `${alias}:${bareRef}`,
+            latestRevisionRef: `${alias}:${bareRevRef}`,
           });
         }
       } catch {

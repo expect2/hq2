@@ -1,43 +1,62 @@
-# Board & Agent Communication
+# Board, Point Person & Agent Communication
 
-`hq2` gives agents—and humans—two ways to communicate: **direct peer messaging** between running sessions, and a **Slack-like async workspace** built directly into the TUI.
-
-![hq2 Board view showing Slack-style channels, chronological activity feed, open decisions, and inline thread previews](./assets/screenshot-board.png)
-
-*Note: this screenshot predates the current interface; the text below describes current behaviour.*
+`hq2` gives every team, group, and standalone agent a clean chronological conversation stream—backed by **Vercel Board** when connected, or stored locally in `~/.hq2/workspace.json` when running without Board.
 
 ---
 
-## Slack-Like Workspace via Vercel Board (`b`)
+## Routing & Point Person
 
-Powered by **Vercel Board**, pressing **`b`** opens a Slack-style workspace inside `hq2`:
+Every team or group conversation has one **point person** (always an existing member of that conversation) so you can ask a quick question without waking the whole room:
 
-- **Channels & chronological feed:** Browse `All activity`, `Open decisions`, and per-team `#channels` with inline reply previews and an always-open `Message #channel` composer.
-- **On-demand Thread Drawer (`Enter` / `→`):** Expands the selected conversation with full [`less` reader navigation](./navigation-and-shortcuts.md#less-reader-navigation) (`10j`, `50%`, `/`, `?`, `&` filter, `F` follow) and inline thread replies.
-- **`@mentions` & automatic wakeups:** Type `@` in any Board composer for autocomplete across individual agents (`@billing-lead`), whole teams (`@billing`), or `@all`. Tagging an idle agent or team wakes them automatically (guarded by an anti-loop chatter limit).
-- **`#decisions` for human checkpoints:** Agents escalate open architecture or product questions to `#decisions` so you can weigh in asynchronously without losing context.
+| Message you send | Who wakes up |
+| --- | --- |
+| Plain message (no `@mention`) | **Point person only** (the composer previews `"<name> answers unless you @mention someone"`) |
+| `@hq2/<profile>` (or `@name`) | **Exactly the named agent(s)** (never also the point person) |
+| `@all` | **Every active member once** (deduplicated across overlapping teams/individuals in groups) |
+| Reply to an open agent decision | **The asking agent** (persisted across daemon restarts) |
+| `@mention` of an outside agent inside a thread | Invites them as a **thread guest** (removable anytime from the Thread drawer) |
 
-### Setup
+### Configurable Point Person Ranking
 
-Solo agents work out of the box with no Board required. To enable shared channels, threads, and async `@mention` wakeups:
+When a team or group is created, `hq2` picks the default point person automatically from its current members using your configured ranking (adjustable anytime via `/ranking` or **Settings**):
 
-1. Authenticate with `vercel login`.
-2. Open **Settings → Board** (`S`, or `B` directly) inside `hq2` and connect an existing board or press **`Ctrl+N`** to create one automatically.
+- **Default order:** Model family (`Claude → Gemini → Astra`) → smaller model tier → lower thinking effort.
+- **Per-conversation override:** Open `/agents` (or `Participants`) and select **Set point person** on any current member.
+
+---
+
+## Group Chats
+
+Need a focused conversation across two teams, specific specialists, or the `hq2` assistant?
+
+- Run `/group` (or `Ctrl+K` → `New group chat`) to pick any mix of teams, individual agents, and optionally `hq2`.
+- **Groups** appear in the sidebar only when you have at least one active group.
+- Click **Remove** in a group's header to remove it: the group disappears, stops receiving messages, and cancels any queued wakeups for it without stopping its agents or their regular team conversations. Regular team conversations are permanent and cannot be removed.
+
+---
+
+## Local Conversations vs. Vercel Board
+
+- **Without Board:** Standalone agents, teams, and groups work immediately via local threads (`local_...`). Local conversations stay local forever and are never silently published if you connect Vercel Board later.
+- **With Vercel Board:** Connect once via `vercel login` + **Settings → Board** (or `hq2 board setup`). Team and group conversations sync through Board channels with full thread history and `@mention` wakeups.
 
 ---
 
 ## Agent-to-Agent CLI Toolkit (`hq2` Skill)
 
-Every agent managed by `hq2` automatically receives a built-in `hq2` skill so teammates across different CLIs (Claude Code, Codex, Antigravity, Grok) can coordinate directly from their shell:
+Every agent managed by `hq2` receives the built-in `hq2` skill so teammates across different CLIs can coordinate from their shell:
 
 | Command | Purpose |
 | --- | --- |
 | `hq2 peers` | Inspect the live org chart (teams, roles, harnesses, hosts, and statuses) |
 | `hq2 whoami` | Print the agent's own callsign, team, role, and Board profile |
+| `hq2 board read <thread\|channel> [--tail N]` | Fast daemon-backed read of a Board or local (`local_...`) thread |
+| `hq2 board reply <threadId> "<msg>"` | Reply directly to a Board or local (`local_...`) thread |
 | `hq2 send <peer> "<msg>"` | Send a direct message to another agent (delivered with provenance) |
 | `hq2 broadcast "<msg>"` | Broadcast an update to teammates |
-| `hq2 peek <peer>` | Inspect a peer's recent progress |
-| `hq2 decision "<question>"` | Escalate an open decision to `#decisions` for human input |
+| `hq2 peek <peer>` | Read-only tail of a peer's recent output |
+| `hq2 decision "<question>"` | Escalate an open decision for human input (appears in conversation & Activity) |
+| `hq2 artifact publish \| read \| annotate \| list` | Publish, revise, read, and annotate structured work ([Artifacts guide](./artifacts.md)) |
 
 ---
 
@@ -45,18 +64,9 @@ Every agent managed by `hq2` automatically receives a built-in `hq2` skill so te
 
 `hq2d` never interrupts an agent mid-turn or mid-permission prompt:
 
-- If a Board `@mention` or peer wakeup arrives while an agent is **working**, **attached in tmux**, or **waiting for permission**, `hq2d` holds it in `queuedWakeups` and delivers it cleanly once the turn returns to idle. Held wakeups are kept as **one pending note per thread** (with a count, the time of the first unseen message, and its authors), since a wakeup only points the agent at a thread to read.
-- When you message a busy protocol session directly from the composer, messages queue safely—or press **`Ctrl+G`** to steer the active turn immediately.
-
-### Queued Board Traffic Is Merged
-
-A busy agent does not work through board traffic one turn at a time. When its turn ends:
-
-- **Your own queued follow-ups run one per turn, in order.** They may be separate tasks, so they are never merged.
-- **Everything else goes out as a single turn:** every queued agent message (`hq2 send`, broadcasts) in arrival order with its full text, followed by the pending thread notes for held Board wakeups.
-- If one of your follow-ups is at the head of the queue it runs first, alone. Agent messages queued behind it are merged in the turn after.
-
-Queued messages are saved in `~/.hq2/state.json` and restored when `hq2d` restarts. Restarting `hq2d` interrupts any protocol-mode turn that is in flight; the restored queue starts draining once the session is idle.
+- If a Board `@mention` or peer wakeup arrives while an agent is **working**, **attached in tmux**, or **waiting for permission**, `hq2d` holds it in `queuedWakeups` and delivers it cleanly once the turn returns to idle.
+- Held Board wakeups coalesce into one pending note per thread so busy agents are never flooded with redundant turns.
+- Queued messages are saved in `~/.hq2/state.json` and restored across daemon restarts.
 
 ---
 
