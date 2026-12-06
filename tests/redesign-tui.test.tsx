@@ -1544,5 +1544,62 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     } finally {
       tuiSolo.unmount();
     }
+
+    // 7. Team with two waiting agents (ella & wayne): highlighting wayne then typing /review opens wayne, and /review ella opens ella (review 656)
+    const twoWaitSnap = makeSnapshot({
+      teams: [{ id: "t_pay", name: "payments", boardChannel: "hq/payments", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [
+        makeAgent("s_ella", "ella", {
+          teamId: "t_pay",
+          status: "waiting_for_input",
+          pendingInteraction: {
+            id: "int_ella",
+            kind: "permission",
+            toolName: "Bash",
+            title: "Ella wants to run tests",
+            options: [{ id: "allow", label: "Allow", decision: "allow" }],
+            requestedAt: "2026-12-06T12:00:00Z",
+          },
+        }),
+        makeAgent("s_wayne", "wayne", {
+          teamId: "t_pay",
+          status: "waiting_for_input",
+          pendingInteraction: {
+            id: "int_wayne",
+            kind: "permission",
+            toolName: "Edit",
+            title: "Wayne wants to edit retry.ts",
+            options: [{ id: "allow", label: "Allow", decision: "allow" }],
+            requestedAt: "2026-12-06T12:01:00Z",
+          },
+        }),
+      ],
+      workspace: {
+        ...createEmptyWorkspaceState(),
+        lastConversationId: "team:t_pay",
+      },
+    });
+    const tuiTwoWait = await renderTui(
+      <WorkspaceApp
+        initialSnapshot={twoWaitSnap}
+        backend={makeBackend(twoWaitSnap).backend}
+        cwd="/repo"
+      />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tuiTwoWait.settle();
+      // Shift+Tab to stream (main), Down to highlight Wayne (index 1), Tab back to composer, type /review
+      await keys(tuiTwoWait, "\x1b[Z", "\x1b[B", TAB, "/", "r", "e", "v", "i", "e", "w", "\r");
+      await tuiTwoWait.settle();
+      expect(tuiTwoWait.lastFrame()).toContain("Wayne wants to edit retry.ts");
+
+      // Esc dismisses Wayne's dialog; `/review ella` explicitly opens Ella's dialog
+      await keys(tuiTwoWait, "\x1b", "/", "r", "e", "v", "i", "e", "w", " ", "e", "l", "l", "a", "\r");
+      await tuiTwoWait.settle();
+      expect(tuiTwoWait.lastFrame()).toContain("Ella wants to run tests");
+    } finally {
+      tuiTwoWait.unmount();
+    }
   });
 });

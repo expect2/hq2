@@ -981,11 +981,39 @@ export function WorkspaceApp({
         return true;
       }
       if (cmd === "/review") {
+        const requestedAgent = raw.trim().slice(cmd.length).trim().toLowerCase();
+        const openPendingPost = (pendingPost: StreamPostItem): boolean => {
+          if (pendingPost.pendingInteraction && pendingPost.sessionId) {
+            const s = snapshot.sessions.find((x) => x.id === pendingPost.sessionId);
+            setDialog({
+              kind: "review",
+              request: {
+                sessionId: pendingPost.sessionId,
+                host: s?.host ?? "local",
+                agentName: s?.name ?? pendingPost.authorName,
+                cwd: s?.cwd ?? "",
+                interaction: pendingPost.pendingInteraction,
+              },
+            });
+            return true;
+          }
+          if (pendingPost.isOpenRequest) {
+            setAnsweringRequest({
+              threadId: pendingPost.id,
+              label: `Answer ${pendingPost.authorName}'s question`,
+            });
+            setFocusRegion("composer");
+            return true;
+          }
+          return false;
+        };
+
+        // 1. Inside a single agent's Watching or standalone view, review that agent's pending interaction
         const candidateSession = activeTier2Session ?? activeSolo;
         const candidatePending =
           candidateSession?.pendingInteraction ??
           (candidateSession ? transcripts.get(candidateSession.id)?.pendingInteraction : undefined);
-        if (candidateSession && candidatePending) {
+        if (candidateSession && candidatePending && (!requestedAgent || candidateSession.name.toLowerCase() === requestedAgent)) {
           setDialog({
             kind: "review",
             request: {
@@ -998,30 +1026,42 @@ export function WorkspaceApp({
           });
           return true;
         }
-        const pendingPost = activePosts.find((p) => p.pendingInteraction && p.sessionId);
-        if (pendingPost?.pendingInteraction && pendingPost.sessionId) {
-          const s = snapshot.sessions.find((x) => x.id === pendingPost.sessionId);
-          setDialog({
-            kind: "review",
-            request: {
-              sessionId: pendingPost.sessionId,
-              host: s?.host ?? "local",
-              agentName: s?.name ?? pendingPost.authorName,
-              cwd: s?.cwd ?? "",
-              interaction: pendingPost.pendingInteraction,
-            },
-          });
+
+        const pendingPosts = activePosts.filter(
+          (p) => (p.pendingInteraction && p.sessionId) || p.isOpenRequest,
+        );
+
+        // 2. Named `/review <agent>` matches that specific waiting agent
+        if (requestedAgent) {
+          const byName = pendingPosts.find(
+            (p) => p.authorName.toLowerCase() === requestedAgent,
+          );
+          if (byName && openPendingPost(byName)) return true;
+          pushToast("warn", `No waiting request from "${requestedAgent}" in this conversation.`);
           return true;
         }
-        const openReq = activePosts.find((p) => p.isOpenRequest);
-        if (openReq) {
-          setAnsweringRequest({
-            threadId: openReq.id,
-            label: `Answer ${openReq.authorName}'s question`,
-          });
-          setFocusRegion("composer");
+
+        // 3. Honor the currently highlighted post if it is a waiting request (review 656)
+        const selectedPost = activePosts[Math.min(postIdx, Math.max(0, activePosts.length - 1))];
+        if (selectedPost && ((selectedPost.pendingInteraction && selectedPost.sessionId) || selectedPost.isOpenRequest)) {
+          if (openPendingPost(selectedPost)) return true;
+        }
+
+        // 4. Single waiting request in the conversation -> open directly
+        if (pendingPosts.length === 1 && openPendingPost(pendingPosts[0]!)) {
           return true;
         }
+
+        // 5. Multiple waiting requests with none highlighted -> jump to Activity so user picks explicitly by name
+        if (pendingPosts.length > 1) {
+          const names = [...new Set(pendingPosts.map((p) => p.authorName))].join(", ");
+          setSidePanel(null);
+          setTarget({ kind: "activity" });
+          setFocusRegion("main");
+          pushToast("info", `Multiple waiting (${names}) — choose one here or use /review <name>.`);
+          return true;
+        }
+
         pushToast("info", "No pending permission or question in this view.");
         return true;
       }
@@ -1089,6 +1129,7 @@ export function WorkspaceApp({
       target,
       transcripts,
       activePosts,
+      postIdx,
       snapshot.sessions,
       handleTakeControlRequest,
       pushToast,
