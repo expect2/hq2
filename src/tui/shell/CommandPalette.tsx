@@ -87,7 +87,7 @@ export function CommandPalette({ commands, columns, rows, onClose, onRun }: Comm
   };
 
   useKeyboard((key) => {
-    if (key.name === "escape" || (key.ctrl && (key.name === "c" || key.name === "o"))) {
+    if (key.name === "escape" || (key.ctrl && (key.name === "c" || key.name === "o" || key.name === "k"))) {
       key.preventDefault();
       key.stopPropagation();
       onClose();

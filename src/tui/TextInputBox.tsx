@@ -21,7 +21,9 @@ import { T } from "./tokens.js";
  */
 export const COMPOSER_KEY_BINDINGS: KeyBinding[] = [
   ...defaultTextareaKeyBindings.filter(
-    (b) => !(b.action === "submit" && (b.name === "return" || b.name === "kpenter")),
+    (b) =>
+      !(b.action === "submit" && (b.name === "return" || b.name === "kpenter")) &&
+      !(b.name === "k" && b.ctrl === true),
   ),
   { name: "return", shift: true, action: "newline" },
   { name: "kpenter", shift: true, action: "newline" },

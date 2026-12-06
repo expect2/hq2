@@ -84,15 +84,25 @@ import {
   type PluginTemplateEntry,
   type TeamTemplate,
 } from "../shared/templates.js";
-import { Hq2App, type Hq2TuiBackend } from "../tui/App.js";
+import type { PointPersonRankingConfig, SavedPaneSlot } from "../shared/workspace.js";
+import { Hq2App } from "../tui/App.js";
+import {
+  WorkspaceApp,
+  type WorkspaceRedesignBackend,
+} from "../tui/redesign/WorkspaceApp.js";
+import { WatchAgentView } from "./watch.js";
 import { mount } from "../tui/session.js";
 
 export async function runCli(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
 
-  if (!cmd) {
+  if (!cmd || cmd === "--legacy" || cmd === "--redesign") {
     assertNotBlockedInAgentSession("tui");
-    await launchTui();
+    const useLegacy =
+      cmd === "--legacy" ||
+      rest.includes("--legacy") ||
+      (cmd !== "--redesign" && process.env.HQ2_UI === "legacy");
+    await launchTui({ legacy: useLegacy });
     return;
   }
 
@@ -227,6 +237,43 @@ export async function runCli(argv: string[]): Promise<void> {
 
       case "assistant": {
         await handleAssistant(client, rest);
+        break;
+      }
+
+      case "artifact": {
+        await handleArtifact(client, rest);
+        break;
+      }
+
+      case "watch": {
+        assertNotBlockedInAgentSession("watch");
+        const target = rest.find((a) => !a.startsWith("-"));
+        if (!target) {
+          throw new Error("Usage: hq2 watch <agent-id-or-name>");
+        }
+        await client.connect();
+        let takeControlTarget: AgentSession | null = null;
+        const mounted = await mount(
+          createElement(WatchAgentView, {
+            client,
+            target,
+            onTakeControl: (s) => {
+              takeControlTarget = s;
+              mounted.unmount();
+            },
+          }),
+        );
+        await mounted.waitUntilExit();
+        if (takeControlTarget) {
+          const s = takeControlTarget as AgentSession;
+          const prep = await client.call<{ session: AgentSession; tmuxSession: string; host: string }>(
+            "session.prepareAttach",
+            { target: s.id },
+          );
+          const tmux = new TmuxController();
+          const attachArgs = tmux.buildAttachArgs(prep.tmuxSession);
+          spawnSync("tmux", attachArgs, { stdio: "inherit" });
+        }
         break;
       }
 
@@ -633,12 +680,12 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 }
 
-async function launchTui(): Promise<void> {
+async function launchTui(options?: { legacy?: boolean }): Promise<void> {
   const client = new Hq2Client();
   await client.connect();
   const initialSnapshot = await client.snapshot();
 
-  const backend: Hq2TuiBackend = {
+  const backend: WorkspaceRedesignBackend = {
     getSnapshot: () => client.snapshot(),
     subscribe: (listener) => client.onEvent(listener),
     capturePane: (sessionId, lines) =>
@@ -831,11 +878,62 @@ async function launchTui(): Promise<void> {
       }
       await launchIde2Binary(args);
     },
+    setLastConversation: async (conversationId) => {
+      await client.call("workspace.setLastConversation", { conversationId });
+    },
+    markActivityRead: async (ids) => {
+      await client.call("workspace.markActivityRead", { ids });
+    },
+    setPointPerson: async (conversationId, sessionId) => {
+      await client.call("workspace.setPointPerson", { conversationId, sessionId });
+    },
+    updatePointPersonRanking: (patch) =>
+      client.call<PointPersonRankingConfig>("workspace.updatePointPersonRanking", patch),
+    removeThreadGuest: async (threadId, profile) => {
+      await client.call("workspace.removeThreadGuest", { threadId, profile });
+    },
+    sendLocalConversationPost: (params) =>
+      client.call<{ message: BoardMessage }>("workspace.localPost", params),
+    createGroup: (params) =>
+      client.call<{ id: string; name: string; boardChannel: string }>("group.create", params),
+    removeGroup: (groupId) =>
+      client.call<{ ok: true; removedId: string }>("group.remove", { groupId }),
+    openTeamPanes: (params) =>
+      client.call<{ tmuxSession: string; panes: SavedPaneSlot[] }>("panes.open", params),
+    saveAndCloseTeamPanes: (params) =>
+      client.call<{ savedLayout?: string }>("panes.saveAndClose", params),
+    attachTmuxSession: async (tmuxSession) => {
+      const tmux = new TmuxController();
+      spawnSync("tmux", ["-L", tmux.socketName, "attach-session", "-t", tmuxSession], {
+        stdio: "inherit",
+      });
+    },
+    openArtifactUrl: (ref, revision) =>
+      client.call<{ url: string; ref: string }>("artifact.openUrl", { ref, revision }),
+    openUrlInBrowser: (url) => {
+      try {
+        const opener =
+          process.platform === "darwin"
+            ? { cmd: "open", args: [url] }
+            : process.platform === "win32"
+              ? { cmd: "cmd", args: ["/c", "start", "", url] }
+              : { cmd: "xdg-open", args: [url] };
+        const child = spawn(opener.cmd, opener.args, {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.unref();
+        return true;
+      } catch {
+        return false;
+      }
+    },
   };
 
-  const mounted = await mount(
-    createElement(Hq2App, { backend, cwd: process.cwd(), initialSnapshot }),
-  );
+  const rootEl = options?.legacy
+    ? createElement(Hq2App, { backend, cwd: process.cwd(), initialSnapshot })
+    : createElement(WorkspaceApp, { backend, cwd: process.cwd(), initialSnapshot });
+  const mounted = await mount(rootEl);
   await mounted.waitUntilExit();
   client.close();
 }
@@ -2583,6 +2681,223 @@ function parseFlags(args: string[]) {
     get: (k: string) => values.get(k),
     has: (k: string) => bools.has(k) || values.has(k),
   };
+}
+
+function parseMultiFlagValues(args: string[], flagName: string): string[] {
+  const out: string[] = [];
+  const prefix = `--${flagName}=`;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a.startsWith(prefix)) {
+      out.push(a.slice(prefix.length));
+    } else if (a === `--${flagName}`) {
+      const next = args[i + 1];
+      if (next !== undefined) {
+        out.push(next);
+        i += 1;
+      }
+    }
+  }
+  return out;
+}
+
+async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
+    console.log(
+      [
+        "hq2 artifact — publish, read, annotate, and list versioned work artifacts",
+        "",
+        "Usage:",
+        '  hq2 artifact publish  --title "..." --summary "..." [--file <path>]... [--link <url>]... [--text "..."] [--to <conv>] [--revise A17@1]',
+        "  hq2 artifact read     <A17|A17@1> [--json]",
+        '  hq2 artifact annotate <A17@1> "comment..." [--part <name>] [--quote "exact words"] [--occurrence N]',
+        "  hq2 artifact list     [--to <conv>] [--json]",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  const snap = await client.snapshot();
+  const callerSessionId = resolveCallerSessionId(snap);
+  const resolveConvTarget = (raw?: string): { conversationId: string; channel: string } | undefined => {
+    const clean = raw?.trim();
+    if (!clean) return undefined;
+    if (clean.startsWith("team:") || clean.startsWith("group:") || clean.startsWith("standalone:")) {
+      return { conversationId: clean, channel: clean };
+    }
+    const lower = clean.toLowerCase().replace(/^#/, "");
+    const team = snap.teams.find(
+      (t) =>
+        t.id === clean ||
+        t.name.toLowerCase() === lower ||
+        t.boardChannel.toLowerCase().replace(/^#/, "") === lower,
+    );
+    if (team) return { conversationId: `team:${team.id}`, channel: team.boardChannel };
+    const group = snap.workspace?.groups.find(
+      (g) => g.id === clean || g.name.toLowerCase() === lower,
+    );
+    if (group) return { conversationId: `group:${group.id}`, channel: group.boardChannel };
+    const solo = snap.sessions.find(
+      (s) =>
+        !s.teamId &&
+        s.kind !== "assistant" &&
+        (s.id === clean || s.name.toLowerCase() === lower || s.boardProfile?.toLowerCase() === lower),
+    );
+    if (solo) return { conversationId: `standalone:${solo.id}`, channel: `standalone:${solo.id}` };
+    return { conversationId: clean, channel: clean };
+  };
+
+  if (sub === "publish") {
+    const flags = parseFlags(rest);
+    const files = parseMultiFlagValues(rest, "file");
+    const linkUrls = parseMultiFlagValues(rest, "link");
+    const textValues = parseMultiFlagValues(rest, "text");
+    const toResolved = resolveConvTarget(flags.get("to"));
+    const res = await client.call<{
+      artifact: import("../shared/artifacts.js").ArtifactRecord;
+      revision: import("../shared/artifacts.js").ArtifactRevision;
+      deduplicated: boolean;
+      url: string;
+    }>("artifact.publish", {
+      title: flags.get("title"),
+      summary: flags.get("summary") ?? "",
+      revise: flags.get("revise"),
+      files,
+      texts: textValues.map((content, idx) => ({
+        name: textValues.length === 1 ? "note.md" : `note-${idx + 1}.md`,
+        content,
+      })),
+      links: linkUrls.map((url) => ({ url })),
+      idempotencyKey: flags.get("idempotency-key"),
+      conversationId: toResolved?.conversationId ?? "",
+      channel: toResolved?.channel ?? "",
+      callerSessionId,
+      cwd: process.cwd(),
+    });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(`${res.revision.ref} · ${res.artifact.title}`);
+    if (res.url) console.log(`Open: ${res.url}`);
+    return;
+  }
+
+  if (sub === "list" || sub === "ls") {
+    const flags = parseFlags(rest);
+    const toResolved = resolveConvTarget(flags.get("to"));
+    let conversationId = toResolved?.conversationId;
+    if (!conversationId && callerSessionId) {
+      const me = snap.sessions.find((s) => s.id === callerSessionId);
+      if (me) {
+        conversationId = me.teamId ? `team:${me.teamId}` : `standalone:${me.id}`;
+      }
+    }
+    const items = await client.call<import("../shared/artifacts.js").ArtifactSummary[]>(
+      "artifact.list",
+      { conversationId },
+    );
+    if (flags.has("json")) {
+      console.log(JSON.stringify(items, null, 2));
+      return;
+    }
+    if (items.length === 0) {
+      console.log("No artifacts published in this conversation yet.");
+      return;
+    }
+    for (const a of items) {
+      const parts = a.parts.map((p) => p.name).join(" · ");
+      console.log(
+        `${a.latestRevisionRef.padEnd(7)} ${a.title}  (${a.author} · ${a.annotationCount} notes)${parts ? `\n        ${parts}` : ""}`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "read") {
+    const flags = parseFlags(rest);
+    const ref = flags.positionals[0];
+    if (!ref) throw new Error("Usage: hq2 artifact read <A17|A17@1>");
+    const res = await client.call<import("../daemon/artifacts.js").ReadArtifactResult>(
+      "artifact.read",
+      { ref },
+    );
+    if (flags.has("json")) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(`${res.openedRef} · ${res.artifact.title} (by ${res.revision.author})`);
+    console.log(`Summary: ${res.revision.summary}`);
+    console.log(`Parts: ${res.revision.parts.map((p) => p.name).join(" · ") || "none"}`);
+    for (const p of res.revision.parts) {
+      console.log("");
+      console.log(`--- ${p.name} (${p.kind}) ---`);
+      if (p.kind === "link") {
+        console.log(`${p.url}${p.pinnedRef ? ` (${p.pinnedRef})` : ""}`);
+      } else if (res.partContents[p.name] !== undefined) {
+        console.log(res.partContents[p.name]);
+      } else {
+        console.log(`(binary/file part · ${p.sizeBytes ?? 0} bytes)`);
+      }
+    }
+    if (res.annotations.length > 0 || res.earlierAnnotations.length > 0) {
+      console.log("");
+      console.log("Annotations:");
+      for (const ann of [...res.annotations, ...res.earlierAnnotations]) {
+        const loc = ann.anchor.quote
+          ? ` on "${ann.anchor.quote}"${ann.anchor.part ? ` in ${ann.anchor.part}` : ""}`
+          : ann.anchor.part
+            ? ` on ${ann.anchor.part}`
+            : "";
+        console.log(`- [${ann.revisionRef}] ${ann.author}${loc}: ${ann.text}`);
+      }
+    }
+    return;
+  }
+
+  if (sub === "annotate") {
+    const flags = parseFlags(rest);
+    const revRef = flags.positionals[0];
+    const commentText = flags.positionals.slice(1).join(" ").trim() || (await readAllStdin()).trim();
+    if (!revRef || !commentText) {
+      throw new Error(
+        'Usage: hq2 artifact annotate <A17@1> "comment..." [--part <file>] [--quote "exact words"] [--occurrence N]',
+      );
+    }
+    const occRaw = flags.get("occurrence");
+    const occurrence = occRaw ? Number.parseInt(occRaw, 10) : undefined;
+    const res = await client.call<
+      | import("../daemon/artifacts.js").AnnotateArtifactResult
+      | import("../daemon/artifacts.js").AmbiguousQuoteResult
+    >("artifact.annotate", {
+      revisionRef: revRef,
+      text: commentText,
+      part: flags.get("part"),
+      quote: flags.get("quote"),
+      occurrence: Number.isFinite(occurrence) ? occurrence : undefined,
+      idempotencyKey: flags.get("idempotency-key"),
+      callerSessionId,
+    });
+    if (!res.ok) {
+      console.error(
+        `Quote matches ${res.candidates.length} places in ${res.part}. Re-run with --occurrence N:`,
+      );
+      for (const c of res.candidates) {
+        console.error(`  ${c.occurrence}) line ${c.line}: "${c.snippet}"`);
+      }
+      process.exitCode = 2;
+      return;
+    }
+    if (flags.has("json")) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(`Annotated ${res.annotation.revisionRef} (${res.annotation.id}).`);
+    return;
+  }
+
+  throw new Error(`Unknown artifact subcommand "${sub}". Use publish, read, annotate, or list.`);
 }
 
 async function readAllStdin(): Promise<string> {

@@ -1,0 +1,2018 @@
+import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
+import { useKeyboard } from "@opentui/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AgentSession,
+  BoardMessage,
+  BoardThread,
+  BoardThreadSummary,
+  DaemonSnapshot,
+  PendingInteraction,
+  PermissionDecision,
+  SessionTranscriptSnapshot,
+} from "../../shared/protocol.js";
+import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
+import {
+  createEmptyWorkspaceState,
+  groupConversationId,
+  resolveConversationPointPerson,
+  resolveGroupMemberSessions,
+  standaloneConversationId,
+  teamConversationId,
+  type PointPersonRankingConfig,
+  type SavedPaneSlot,
+  type WorkspaceState,
+} from "../../shared/workspace.js";
+import { normalizeChannel } from "../../daemon/board-router.js";
+import type { Hq2TuiBackend } from "../App.js";
+import { CommandPalette, type CommandPaletteItem } from "../shell/CommandPalette.js";
+import { ModalHost } from "../shell/ModalHost.js";
+import type { ActiveModal } from "../shell/types.js";
+import { useApp, useWindowSize } from "../session.js";
+import { syncTextareaValue } from "../TextInputBox.js";
+import { T } from "../tokens.js";
+import { ToastStack, type Toast } from "../ui/Feedback.js";
+import { KeyHints } from "../ui/KeyHints.js";
+import { ModalOverlay } from "../ui/ModalOverlay.js";
+import { ActivityPane } from "./ActivityPane.js";
+import { AgentSessionPane } from "./AgentSessionPane.js";
+import { ConversationPane, type StreamPostItem } from "./ConversationPane.js";
+import { NewGroupModal, PointPersonRankingModal, RemoveGroupConfirm } from "./GroupModals.js";
+import {
+  buildActivityItems,
+  computeResponsiveLayout,
+  navTargetToConversationId,
+  resolveComposerAudience,
+  resolveInitialNavTarget,
+  type ActivityItem,
+  type FocusRegion,
+  type SidePanelState,
+  type WorkspaceNavTarget,
+} from "./model.js";
+import type { PromptCompletionItem } from "./PromptBox.js";
+import { RequestReviewDialog, type FrozenPermissionRequest } from "./RequestReviewDialog.js";
+import { AgentsDrawer, ArtifactsDrawer, ThreadDrawer, type ThreadGuestEntry } from "./SidePanels.js";
+import { Sidebar, type SidebarItem } from "./Sidebar.js";
+
+/**
+ * Extended backend methods for the redesigned workspace (all optional so the TUI degrades
+ * gracefully even if briefly connected to a legacy hq2d daemon during alternation).
+ */
+export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
+  setLastConversation?(conversationId: string): Promise<void>;
+  markActivityRead?(ids: string[]): Promise<void>;
+  setPointPerson?(conversationId: string, sessionId: string | null): Promise<void>;
+  updatePointPersonRanking?(patch: Partial<PointPersonRankingConfig>): Promise<PointPersonRankingConfig>;
+  removeThreadGuest?(threadId: string, profile: string): Promise<void>;
+  sendLocalConversationPost?(params: {
+    conversationId: string;
+    text: string;
+    threadId?: string;
+  }): Promise<{ message: BoardMessage }>;
+  createGroup?(params: {
+    name: string;
+    memberSessionIds?: string[];
+    memberTeamIds?: string[];
+    includesAssistant?: boolean;
+  }): Promise<{ id: string; name: string; boardChannel: string }>;
+  removeGroup?(groupId: string): Promise<{ ok: true; removedId: string }>;
+  openTeamPanes?(params: {
+    conversationId: string;
+    sessionIds?: string[];
+    cols?: number;
+    rows?: number;
+  }): Promise<{ tmuxSession: string; panes: SavedPaneSlot[] }>;
+  saveAndCloseTeamPanes?(params: {
+    conversationId: string;
+    tmuxSession: string;
+    panes: SavedPaneSlot[];
+  }): Promise<{ savedLayout?: string }>;
+  attachTmuxSession?(tmuxSession: string): Promise<void>;
+  openArtifactUrl?(ref: string, revision?: number): Promise<{ url: string; ref: string }>;
+  openUrlInBrowser?(url: string): boolean;
+  openLegacySetupModal?(kind: "new-team" | "new-agent" | "board-setup" | "settings" | "help"): void;
+}
+
+export interface WorkspaceAppProps {
+  initialSnapshot: DaemonSnapshot;
+  backend: WorkspaceRedesignBackend;
+  cwd?: string;
+}
+
+const SLASH_COMMANDS: PromptCompletionItem[] = [
+  { id: "cmd-panes", label: "/panes", detail: "Open team split panes in tmux", insertText: "/panes" },
+  { id: "cmd-control", label: "/control", detail: "Take control of focused agent CLI", insertText: "/control" },
+  { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
+  { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
+  { id: "cmd-group", label: "/group", detail: "Create a new group conversation", insertText: "/group" },
+  { id: "cmd-ranking", label: "/ranking", detail: "Configure point person model ranking", insertText: "/ranking" },
+  { id: "cmd-help", label: "/help", detail: "Show keyboard & slash shortcuts", insertText: "/help" },
+  { id: "cmd-quit", label: "/quit", detail: "Close TUI (agents keep running)", insertText: "/quit" },
+];
+
+type ActiveDialog =
+  | null
+  | { kind: "review"; request: FrozenPermissionRequest }
+  | { kind: "new-group" }
+  | { kind: "remove-group"; groupId: string; groupName: string }
+  | { kind: "ranking" }
+  | { kind: "help" }
+  | { kind: "take-control-guard"; session: AgentSession };
+
+/**
+ * Redesigned hq2 TUI shell implementing docs/redesign-spec.md (revision 6):
+ * - Familiar Slack/Discord Tier 1 conversation + Activity + Threads + Groups + Point person.
+ * - Zero plain-letter navigation shortcuts; always-visible destination-labeled composer.
+ * - `Ctrl+K` Quick Switcher (intercepted before `<textarea>`), `Tab` / `Shift+Tab`, `PgUp`/`PgDn`, `Esc`.
+ * - Tier 2 `Watching` + native CLI `Take control` + tmux `Panes`.
+ * - Artifacts open in the local browser viewer (served by `hq2d`).
+ */
+export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: WorkspaceAppProps) {
+  const { columns, rows } = useWindowSize();
+  const app = useApp();
+
+  const [snapshot, setSnapshot] = useState<DaemonSnapshot>(initialSnapshot);
+  const workspace: WorkspaceState = snapshot.workspace ?? createEmptyWorkspaceState();
+  const artifacts = snapshot.artifacts ?? [];
+
+  const [threads, setThreads] = useState<BoardThreadSummary[]>([]);
+  const [threadCache, setThreadCache] = useState<Record<string, BoardThread>>({});
+  const [transcripts, setTranscripts] = useState<Map<string, SessionTranscriptSnapshot>>(
+    () => new Map(),
+  );
+  const [boardDisconnected, setBoardDisconnected] = useState(false);
+  const [templates, setTemplates] = useState<TeamTemplate[]>([]);
+  const [allTemplates, setAllTemplates] = useState<AllTemplatesResult>({ team: [], system: [] });
+  const [legacyModal, setLegacyModal] = useState<ActiveModal>(null);
+  const [, setAppearanceTick] = useState(0);
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const [unreadBelowCount, setUnreadBelowCount] = useState(0);
+  const [searchQuery, setSearchQuery] = useState<string | undefined>(undefined);
+  const lastPostCountRef = useRef<number>(0);
+
+  // Navigation & panel state
+  const [target, setTarget] = useState<WorkspaceNavTarget>(() =>
+    resolveInitialNavTarget(initialSnapshot, initialSnapshot.workspace ?? createEmptyWorkspaceState(), 0),
+  );
+  const [sidePanel, setSidePanel] = useState<SidePanelState>(null);
+  const [sidebarRevealed, setSidebarRevealed] = useState(false);
+  const [focusRegion, setFocusRegion] = useState<FocusRegion>("composer");
+  const [sidebarIdx, setSidebarIdx] = useState(0);
+  const [postIdx, setPostIdx] = useState(0);
+  const [activityIdx, setActivityIdx] = useState(0);
+  const [panelIdx, setPanelIdx] = useState(0);
+
+  // Per-destination lossless drafts (spec §4 Rule 5)
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [alsoSendToChannel, setAlsoSendToChannel] = useState(false);
+  const [answeringRequest, setAnsweringRequest] = useState<{
+    threadId: string;
+    label: string;
+  } | null>(null);
+  const [sending, setSending] = useState(false);
+  const [completionIdx, setCompletionIdx] = useState(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [dialog, setDialog] = useState<ActiveDialog>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [guardIdx, setGuardIdx] = useState(0);
+
+  const mainComposerRef = useRef<TextareaRenderable | null>(null);
+  const panelComposerRef = useRef<TextareaRenderable | null>(null);
+  const streamScrollRef = useRef<ScrollBoxRenderable | null>(null);
+
+  const refreshTemplates = useCallback(
+    async (repoRootOverride?: string) => {
+      const root = repoRootOverride ?? cwd;
+      try {
+        if (backend.listTemplates) {
+          setTemplates(await backend.listTemplates(root));
+        }
+        if (backend.listAllTemplates) {
+          setAllTemplates(await backend.listAllTemplates(root));
+        }
+      } catch {
+        // non-fatal
+      }
+    },
+    [backend, cwd],
+  );
+
+  useEffect(() => {
+    void refreshTemplates(cwd);
+  }, [refreshTemplates, cwd]);
+
+  const pushToast = useCallback((level: Toast["level"], text: string) => {
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, level, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, level === "error" ? 7_000 : 4_000);
+  }, []);
+
+  // Subscribe to live daemon updates + periodic Board thread & transcript polling
+  useEffect(() => {
+    let alive = true;
+    const unsub = backend.subscribe((evt) => {
+      if (!alive) return;
+      if (evt.type === "snapshot") {
+        setSnapshot(evt.snapshot);
+      } else if (evt.type === "session.updated") {
+        setSnapshot((prev) => {
+          const idx = prev.sessions.findIndex((s) => s.id === evt.session.id);
+          if (idx < 0) return { ...prev, sessions: [...prev.sessions, evt.session] };
+          const next = [...prev.sessions];
+          next[idx] = evt.session;
+          return { ...prev, sessions: next };
+        });
+      } else if (evt.type === "board.activity") {
+        void refreshThreads();
+      } else if (evt.type === "notice") {
+        pushToast(evt.level, evt.text);
+      }
+    });
+
+    const refreshThreads = async () => {
+      if (!backend.listBoardThreads) return;
+      try {
+        const list = await backend.listBoardThreads();
+        if (alive) {
+          setThreads(list);
+          setBoardDisconnected(false);
+        }
+      } catch {
+        if (alive && snapshot.boardConfigured) {
+          setBoardDisconnected(true);
+        }
+      }
+    };
+
+    const refreshTranscripts = async () => {
+      if (!backend.getTranscript) return;
+      const sessions = snapshot.sessions.filter(
+        (s) => s.desiredState === "running" || s.status === "waiting_for_input",
+      );
+      for (const s of sessions.slice(0, 12)) {
+        try {
+          const tr = await backend.getTranscript(s.id, 80);
+          if (!alive) return;
+          setTranscripts((prev) => {
+            const next = new Map(prev);
+            next.set(s.id, tr);
+            return next;
+          });
+        } catch {
+          // ignore transient error
+        }
+      }
+    };
+
+    void refreshThreads();
+    void refreshTranscripts();
+    const t1 = setInterval(() => void refreshThreads(), 4_000);
+    const t2 = setInterval(() => void refreshTranscripts(), 1_200);
+    return () => {
+      alive = false;
+      unsub();
+      clearInterval(t1);
+      clearInterval(t2);
+    };
+  }, [backend, pushToast, snapshot.boardConfigured, snapshot.sessions.length]);
+
+  // Fetch active thread when ThreadDrawer is open
+  useEffect(() => {
+    if (sidePanel?.kind !== "thread" || !backend.readBoardThread) return;
+    const tid = sidePanel.threadId;
+    if (tid.startsWith("local_")) return;
+    let alive = true;
+    void backend
+      .readBoardThread(tid)
+      .then((th) => {
+        if (alive && th) {
+          setThreadCache((prev) => ({ ...prev, [tid]: th }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [sidePanel, backend, threads.length]);
+
+  // Persist last conversation on change
+  useEffect(() => {
+    const cid = navTargetToConversationId(target);
+    if (cid && cid !== workspace.lastConversationId) {
+      void backend.setLastConversation?.(cid).catch(() => {});
+    }
+  }, [target, workspace.lastConversationId, backend]);
+
+  // Activity items (awaiting vs forYou)
+  const { awaiting, forYou } = useMemo(
+    () =>
+      buildActivityItems({
+        snapshot,
+        workspace,
+        threads,
+        transcriptsBySession: transcripts,
+      }),
+    [snapshot, workspace, threads, transcripts],
+  );
+  const forYouUnread = forYou.filter((i) => i.unread).length;
+
+  // Sidebar items (fixed order: Activity, hq2, Teams, Groups when present, Standalone, Settings)
+  const sidebarItems = useMemo<SidebarItem[]>(() => {
+    const out: SidebarItem[] = [
+      { kind: "activity", label: "Activity", awaiting: awaiting.length, unread: forYouUnread },
+      {
+        kind: "assistant",
+        label: "hq2",
+        awaiting: awaiting.filter((a) => a.target.kind === "assistant").length,
+      },
+    ];
+    for (const team of snapshot.teams) {
+      const aw = awaiting.filter(
+        (a) => a.target.kind === "team" && a.target.teamId === team.id,
+      ).length;
+      const un = forYou.filter(
+        (a) => a.unread && a.target.kind === "team" && a.target.teamId === team.id,
+      ).length;
+      out.push({ kind: "team", team, awaiting: aw, unread: un });
+    }
+    for (const group of workspace.groups) {
+      const aw = awaiting.filter(
+        (a) => a.target.kind === "group" && a.target.groupId === group.id,
+      ).length;
+      const un = forYou.filter(
+        (a) => a.unread && a.target.kind === "group" && a.target.groupId === group.id,
+      ).length;
+      out.push({ kind: "group", group, awaiting: aw, unread: un });
+    }
+    const solos = snapshot.sessions.filter((s) => !s.teamId && s.kind !== "assistant");
+    for (const session of solos) {
+      const aw = awaiting.filter(
+        (a) => a.sessionId === session.id || (a.target.kind === "standalone" && a.target.sessionId === session.id),
+      ).length;
+      out.push({ kind: "standalone", session, awaiting: aw });
+    }
+    out.push({ kind: "settings", label: "Settings" });
+    return out;
+  }, [snapshot.teams, snapshot.sessions, workspace.groups, awaiting, forYou, forYouUnread]);
+
+  // Responsive layout (check full terminal dimensions so 80x24 fits without triggering tooSmall)
+  const hasPanel = sidePanel !== null && target.kind !== "activity" && target.kind !== "session";
+  const layout = computeResponsiveLayout(columns, rows, hasPanel, sidebarRevealed);
+
+  // Active conversation metadata & posts
+  const activeConvId = navTargetToConversationId(target) ?? "activity";
+  const activeTeam = target.kind === "team" ? snapshot.teams.find((t) => t.id === target.teamId) : undefined;
+  const activeGroup = target.kind === "group" ? workspace.groups.find((g) => g.id === target.groupId) : undefined;
+  const activeSolo = target.kind === "standalone" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
+  const activeTier2Session = target.kind === "session" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
+
+  const activeMembers = useMemo<AgentSession[]>(() => {
+    if (activeTeam) {
+      return snapshot.sessions.filter((s) => s.teamId === activeTeam.id && s.kind !== "assistant");
+    }
+    if (activeGroup) {
+      return resolveGroupMemberSessions(activeGroup, snapshot.sessions, snapshot.assistant?.session);
+    }
+    if (activeSolo) return [activeSolo];
+    return [];
+  }, [activeTeam, activeGroup, activeSolo, snapshot.sessions, snapshot.assistant?.session]);
+
+  const activePointPerson = useMemo(() => {
+    if (!activeTeam && !activeGroup) return undefined;
+    return resolveConversationPointPerson({
+      conversationId: activeConvId,
+      participants: activeMembers,
+      overrideSessionId:
+        workspace.pointPersonByConversation[activeConvId] ?? activeGroup?.pointPersonId,
+      ranking: workspace.pointPersonRanking,
+    });
+  }, [activeTeam, activeGroup, activeConvId, activeMembers, workspace]);
+
+  const activeArtifacts = useMemo(
+    () => artifacts.filter((a) => a.conversationId === activeConvId),
+    [artifacts, activeConvId],
+  );
+
+  // Build Tier 1 stream posts for the active conversation
+  const activePosts = useMemo<StreamPostItem[]>(() => {
+    const sessionsByProfile = new Map<string, AgentSession>();
+    for (const s of snapshot.sessions) {
+      if (s.boardProfile) sessionsByProfile.set(s.boardProfile.toLowerCase(), s);
+    }
+    const items: StreamPostItem[] = [];
+
+    if (activeTeam || activeGroup) {
+      const chan = normalizeChannel(activeTeam ? activeTeam.boardChannel : activeGroup!.boardChannel);
+      const matchingThreads = threads
+        .filter((th) => normalizeChannel(th.channel) === chan)
+        .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
+      for (const th of matchingThreads) {
+        const authorSession = sessionsByProfile.get(th.authorLabel.toLowerCase().replace(/^@/, ""));
+        const isOpenReq =
+          th.labels?.status === "open" &&
+          (th.labels?.request === "decision" || th.labels?.request === "question");
+        items.push({
+          id: th.id,
+          message: {
+            id: th.id,
+            channel: th.channel,
+            text: th.title === th.preview ? th.title : `${th.title}\n${th.preview}`,
+            createdAt: th.createdAt,
+            by: { name: th.authorLabel, profile: th.isHuman ? undefined : th.authorLabel },
+            labels: th.labels,
+            replyCount: th.replyCount,
+          },
+          authorName: authorSession?.name ?? th.authorLabel,
+          authorRole: authorSession?.role,
+          authorSession,
+          replyCount: th.replyCount,
+          isOpenRequest: isOpenReq,
+          requestKind: isOpenReq ? "decision" : undefined,
+        });
+      }
+
+      // Also show local posts (e.g. when Board is unconfigured)
+      const localMsgs = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
+        (m) => !m.threadId,
+      );
+      for (const m of localMsgs) {
+        const replies = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
+          (r) => r.threadId === m.id,
+        );
+        items.push({
+          id: m.id,
+          message: m,
+          authorName: m.by?.name ?? m.by?.profile ?? "you",
+          replyCount: replies.length,
+        });
+      }
+
+      // Inline live permission requests for members of this team/group (Review button only!)
+      for (const member of activeMembers) {
+        const pending = transcripts.get(member.id)?.pendingInteraction;
+        if (!pending) continue;
+        items.push({
+          id: `perm:${member.id}:${pending.id}`,
+          message: {
+            id: `perm:${member.id}:${pending.id}`,
+            channel: chan,
+            text: `Wants to run \`${pending.detail || pending.title}\``,
+            createdAt: pending.requestedAt,
+            by: { name: member.name, profile: member.boardProfile },
+          },
+          authorName: member.name,
+          authorRole: member.role,
+          authorSession: member,
+          replyCount: 0,
+          isOpenRequest: true,
+          requestKind: pending.kind === "question" ? "question" : "permission",
+          pendingInteraction: pending,
+          sessionId: member.id,
+        });
+      }
+    } else if (activeSolo) {
+      // Standalone conversation (same shape as a 1-agent team!)
+      const localMsgs = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
+        (m) => !m.threadId,
+      );
+      for (const m of localMsgs) {
+        const replies = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
+          (r) => r.threadId === m.id,
+        );
+        items.push({
+          id: m.id,
+          message: m,
+          authorName: m.by?.name ?? m.by?.profile ?? "you",
+          replyCount: replies.length,
+        });
+      }
+      // Show transcript user prompts + final assistant replies when no local posts mirror them yet
+      const tr = transcripts.get(activeSolo.id);
+      if (tr) {
+        for (const it of tr.items) {
+          if (it.kind === "user" && it.source?.label !== "session") {
+            if (items.some((x) => x.message.text.trim() === it.text.trim())) continue;
+            items.push({
+              id: `tr-u:${it.id}`,
+              message: {
+                id: `tr-u:${it.id}`,
+                channel: activeConvId,
+                text: it.text,
+                createdAt: it.timestamp ?? activeSolo.lastActivityAt,
+                by: { name: "you" },
+              },
+              authorName: "you",
+              replyCount: 0,
+            });
+          } else if (it.kind === "assistant" && !it.streaming && it.text.trim()) {
+            items.push({
+              id: `tr-a:${it.id}`,
+              message: {
+                id: `tr-a:${it.id}`,
+                channel: activeConvId,
+                text: it.text,
+                createdAt: it.timestamp ?? activeSolo.lastActivityAt,
+                by: { name: activeSolo.name, profile: activeSolo.boardProfile },
+              },
+              authorName: activeSolo.name,
+              authorSession: activeSolo,
+              replyCount: 0,
+            });
+          }
+        }
+        if (tr.pendingInteraction) {
+          items.push({
+            id: `perm:${activeSolo.id}:${tr.pendingInteraction.id}`,
+            message: {
+              id: `perm:${activeSolo.id}:${tr.pendingInteraction.id}`,
+              channel: activeConvId,
+              text: `Wants to run \`${tr.pendingInteraction.detail || tr.pendingInteraction.title}\``,
+              createdAt: tr.pendingInteraction.requestedAt,
+              by: { name: activeSolo.name, profile: activeSolo.boardProfile },
+            },
+            authorName: activeSolo.name,
+            authorSession: activeSolo,
+            replyCount: 0,
+            isOpenRequest: true,
+            requestKind: tr.pendingInteraction.kind === "question" ? "question" : "permission",
+            pendingInteraction: tr.pendingInteraction,
+            sessionId: activeSolo.id,
+          });
+        }
+      }
+    } else if (target.kind === "assistant") {
+      const asstSession = snapshot.assistant?.session;
+      const tr = asstSession ? transcripts.get(asstSession.id) : undefined;
+      if (tr) {
+        for (const it of tr.items) {
+          if (it.kind === "user") {
+            items.push({
+              id: `asst-u:${it.id}`,
+              message: {
+                id: `asst-u:${it.id}`,
+                channel: "assistant",
+                text: it.text,
+                createdAt: it.timestamp ?? new Date().toISOString(),
+                by: { name: "you" },
+              },
+              authorName: "you",
+              replyCount: 0,
+            });
+          } else if (it.kind === "assistant" && it.text.trim()) {
+            items.push({
+              id: `asst-a:${it.id}`,
+              message: {
+                id: `asst-a:${it.id}`,
+                channel: "assistant",
+                text: it.text,
+                createdAt: it.timestamp ?? new Date().toISOString(),
+                by: { name: "hq2" },
+              },
+              authorName: "hq2",
+              replyCount: 0,
+            });
+          }
+        }
+      }
+    }
+
+    return items;
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, workspace.localConversations, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session]);
+
+  // Draft key & active draft
+  const mainDraftKey = answeringRequest
+    ? `answer:${answeringRequest.threadId}`
+    : target.kind === "session"
+      ? `session:${target.sessionId}`
+      : `conv:${activeConvId}`;
+  const mainDraft = drafts[mainDraftKey] ?? "";
+  const threadDraftKey =
+    sidePanel?.kind === "thread" ? `thread:${activeConvId}:${sidePanel.threadId}` : "";
+  const threadDraft = threadDraftKey ? (drafts[threadDraftKey] ?? "") : "";
+
+  const setDraftForKey = useCallback((key: string, value: string) => {
+    setDrafts((prev) => ({ ...prev, [key]: value }));
+  }, []);
+
+  // Live composer audience preview (spec §3.5)
+  const mainAudience = useMemo(
+    () =>
+      resolveComposerAudience({
+        target,
+        draft: mainDraft,
+        isThread: false,
+        snapshot,
+        workspace,
+        answeringLabel: answeringRequest?.label,
+      }),
+    [target, mainDraft, snapshot, workspace, answeringRequest],
+  );
+  const threadAudience = useMemo(
+    () =>
+      resolveComposerAudience({
+        target,
+        draft: threadDraft,
+        isThread: true,
+        snapshot,
+        workspace,
+      }),
+    [target, threadDraft, snapshot, workspace],
+  );
+
+  // Inline `@` mention & `/` slash-command completions
+  const computeCompletions = useCallback(
+    (text: string): PromptCompletionItem[] => {
+      if (text.startsWith("/") && !text.includes(" ")) {
+        const q = text.toLowerCase();
+        return SLASH_COMMANDS.filter((c) => c.label.startsWith(q));
+      }
+      const m = text.match(/(?:^|\s)@([a-zA-Z0-9_/-]*)$/);
+      if (!m) return [];
+      const q = (m[1] ?? "").toLowerCase();
+      const memberIds = new Set(activeMembers.map((x) => x.id));
+      const teamsById = new Map(snapshot.teams.map((t) => [t.id, t]));
+      const out: PromptCompletionItem[] = [];
+      if ("all".startsWith(q)) {
+        out.push({ id: "m-all", label: "@all", detail: "everyone in this conversation", insertText: "@all " });
+      }
+      for (const s of snapshot.sessions) {
+        if (s.desiredState !== "running") continue;
+        const handle = s.kind === "assistant" ? "hq2" : (s.boardProfile ?? s.name);
+        if (!handle.toLowerCase().includes(q) && !s.name.toLowerCase().includes(q)) continue;
+        const isMember = memberIds.has(s.id);
+        const homeTeam = s.teamId ? teamsById.get(s.teamId) : undefined;
+        const detail = isMember
+          ? `${s.status}`
+          : s.kind === "assistant"
+            ? "invite hq2 assistant (guest)"
+            : `invite from ${homeTeam ? `#${homeTeam.name}` : "standalone"} · ${s.host}`;
+        out.push({
+          id: `m-${s.id}`,
+          label: `@${s.kind === "assistant" ? "hq2" : s.name}`,
+          detail,
+          insertText: s.kind === "assistant" ? "@hq2 " : `@hq2/${handle} `,
+        });
+      }
+      return out.slice(0, 6);
+    },
+    [activeMembers, snapshot.sessions, snapshot.teams],
+  );
+
+  const mainCompletions = useMemo(() => computeCompletions(mainDraft), [computeCompletions, mainDraft]);
+  const threadCompletions = useMemo(() => computeCompletions(threadDraft), [computeCompletions, threadDraft]);
+
+  const applyCompletion = (key: string, currentText: string, item: PromptCompletionItem, isPanel: boolean) => {
+    let next = currentText;
+    if (item.insertText.startsWith("/")) {
+      next = item.insertText;
+    } else {
+      next = currentText.replace(/(?:^|\s)@[a-zA-Z0-9_/-]*$/, (full) =>
+        full.startsWith(" ") ? ` ${item.insertText}` : item.insertText,
+      );
+    }
+    setDraftForKey(key, next);
+    syncTextareaValue(isPanel ? panelComposerRef.current : mainComposerRef.current, next);
+    setCompletionIdx(0);
+  };
+
+  // Actions: open browser for artifact, open tmux Panes, Take control
+  const handleOpenArtifactBrowser = useCallback(
+    async (ref: string) => {
+      if (!backend.openArtifactUrl) {
+        pushToast("warn", "Artifact browser viewer requires the updated hq2d daemon.");
+        return;
+      }
+      try {
+        const res = await backend.openArtifactUrl(ref);
+        const opened = backend.openUrlInBrowser ? backend.openUrlInBrowser(res.url) : false;
+        pushToast("info", opened ? `Opened ${res.ref} in browser.` : `Artifact URL: ${res.url}`);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [backend, pushToast],
+  );
+
+  const handleOpenPanes = useCallback(async () => {
+    if (!activeTeam && !activeGroup) return;
+    if (!backend.openTeamPanes || !backend.attachTmuxSession || !backend.saveAndCloseTeamPanes) {
+      pushToast("warn", "Restart hq2d from the redesign worktree to enable tmux Panes.");
+      return;
+    }
+    try {
+      const opened = await backend.openTeamPanes({
+        conversationId: activeConvId,
+        cols: columns,
+        rows,
+      });
+      await app.suspendTerminal(async () => {
+        await backend.attachTmuxSession!(opened.tmuxSession);
+      });
+      await backend.saveAndCloseTeamPanes({
+        conversationId: activeConvId,
+        tmuxSession: opened.tmuxSession,
+        panes: opened.panes,
+      });
+      pushToast("info", "Saved pane layout and returned to conversation.");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  }, [activeTeam, activeGroup, activeConvId, backend, columns, rows, app, pushToast]);
+
+  const executeTakeControl = useCallback(
+    async (session: AgentSession, allowInterrupt?: boolean) => {
+      try {
+        await app.suspendTerminal(async () => {
+          await backend.attachSession(session, { allowInterrupt });
+        });
+        pushToast("info", `Returned from ${session.name}'s native CLI.`);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [app, backend, pushToast],
+  );
+
+  const handleTakeControlRequest = useCallback(
+    (session: AgentSession) => {
+      if (session.status === "working" && session.runtimeMode === "protocol") {
+        setGuardIdx(0);
+        setDialog({ kind: "take-control-guard", session });
+        return;
+      }
+      void executeTakeControl(session, true);
+    },
+    [executeTakeControl],
+  );
+
+  const runSlashCommand = useCallback(
+    async (raw: string): Promise<boolean> => {
+      const cmd = raw.trim().split(/\s+/)[0]?.toLowerCase();
+      if (cmd === "/panes" || cmd === "/watch") {
+        await handleOpenPanes();
+        return true;
+      }
+      if (cmd === "/control" || cmd === "/take-control") {
+        if (activeTier2Session) {
+          handleTakeControlRequest(activeTier2Session);
+          return true;
+        }
+        if (activeSolo) {
+          handleTakeControlRequest(activeSolo);
+          return true;
+        }
+        pushToast("info", "Open an agent session first, or pick an agent from Agents (n).");
+        return true;
+      }
+      if (cmd === "/activity") {
+        setSidePanel(null);
+        setTarget({ kind: "activity" });
+        setFocusRegion("main");
+        return true;
+      }
+      if (cmd === "/artifacts") {
+        setSidePanel({ kind: "artifacts" });
+        setFocusRegion("panel");
+        return true;
+      }
+      if (cmd === "/group" || cmd === "/new-group") {
+        setDialog({ kind: "new-group" });
+        return true;
+      }
+      if (cmd === "/ranking") {
+        setDialog({ kind: "ranking" });
+        return true;
+      }
+      if (cmd === "/help") {
+        setDialog({ kind: "help" });
+        return true;
+      }
+      if (cmd === "/settings") {
+        setLegacyModal({ kind: "settings", section: "appearance" });
+        return true;
+      }
+      if (cmd === "/quit") {
+        app.exit();
+        return true;
+      }
+      return false;
+    },
+    [handleOpenPanes, activeTier2Session, activeSolo, handleTakeControlRequest, pushToast, backend, app],
+  );
+
+  // Send handler for main composer
+  const submitMainDraft = useCallback(async () => {
+    const text = mainDraft.trim();
+    if (!text || sending) return;
+
+    if (text.startsWith("/")) {
+      setDraftForKey(mainDraftKey, "");
+      syncTextareaValue(mainComposerRef.current, "");
+      const handled = await runSlashCommand(text);
+      if (!handled) {
+        pushToast("warn", `Unknown command "${text.split(/\s+/)[0]}". Type /help for commands.`);
+      }
+      return;
+    }
+
+    setSending(true);
+    try {
+      if (target.kind === "session") {
+        // Direct private session input — NEVER mirrors to Board!
+        await backend.sendInput(target.sessionId, text, {
+          literal: true,
+          enter: true,
+          source: { kind: "human", label: "session" },
+        });
+        setDraftForKey(mainDraftKey, "");
+        syncTextareaValue(mainComposerRef.current, "");
+        const s = snapshot.sessions.find((x) => x.id === target.sessionId);
+        if (s?.status === "working") {
+          pushToast("info", `Queued for ${s.name} (session only).`);
+        }
+      } else if (target.kind === "assistant") {
+        await backend.sendAssistantMessage?.(text);
+        setDraftForKey(mainDraftKey, "");
+        syncTextareaValue(mainComposerRef.current, "");
+      } else if (answeringRequest && backend.replyBoardThread) {
+        await backend.replyBoardThread(answeringRequest.threadId, text);
+        setDraftForKey(mainDraftKey, "");
+        syncTextareaValue(mainComposerRef.current, "");
+        setAnsweringRequest(null);
+        pushToast("info", "Answer sent.");
+      } else if ((activeTeam || activeGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
+        const channel = activeTeam ? activeTeam.boardChannel : activeGroup!.boardChannel;
+        await backend.postBoardMessage(channel, text);
+        setDraftForKey(mainDraftKey, "");
+        syncTextareaValue(mainComposerRef.current, "");
+      } else if (backend.sendLocalConversationPost) {
+        await backend.sendLocalConversationPost({
+          conversationId: activeConvId,
+          text,
+        });
+        setDraftForKey(mainDraftKey, "");
+        syncTextareaValue(mainComposerRef.current, "");
+      } else if (activeSolo) {
+        await backend.sendInput(activeSolo.id, text, {
+          literal: true,
+          enter: true,
+          source: { kind: "human", label: "conversation" },
+        });
+        setDraftForKey(mainDraftKey, "");
+        syncTextareaValue(mainComposerRef.current, "");
+      }
+    } catch (err) {
+      // Failure keeps draft intact and reports the actual error (spec §4 Rule 6)
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  }, [
+    mainDraft,
+    sending,
+    mainDraftKey,
+    setDraftForKey,
+    runSlashCommand,
+    pushToast,
+    target,
+    backend,
+    snapshot.sessions,
+    snapshot.boardConfigured,
+    answeringRequest,
+    activeTeam,
+    activeGroup,
+    activeSolo,
+    activeConvId,
+  ]);
+
+  // Send handler for ThreadDrawer composer
+  const submitThreadDraft = useCallback(async () => {
+    if (sidePanel?.kind !== "thread" || !threadDraftKey) return;
+    const text = threadDraft.trim();
+    if (!text || sending) return;
+    setSending(true);
+    try {
+      if (sidePanel.threadId.startsWith("local_") && backend.sendLocalConversationPost) {
+        await backend.sendLocalConversationPost({
+          conversationId: activeConvId,
+          threadId: sidePanel.threadId,
+          text,
+        });
+      } else if (backend.replyBoardThread) {
+        await backend.replyBoardThread(sidePanel.threadId, text);
+        if (alsoSendToChannel && (activeTeam || activeGroup) && backend.postBoardMessage) {
+          const channel = activeTeam ? activeTeam.boardChannel : activeGroup!.boardChannel;
+          await backend.postBoardMessage(channel, text);
+        }
+      }
+      setDraftForKey(threadDraftKey, "");
+      syncTextareaValue(panelComposerRef.current, "");
+      setAlsoSendToChannel(false);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  }, [
+    sidePanel,
+    threadDraftKey,
+    threadDraft,
+    sending,
+    backend,
+    activeConvId,
+    alsoSendToChannel,
+    activeTeam,
+    activeGroup,
+    setDraftForKey,
+    pushToast,
+  ]);
+
+  // Quick Switcher commands (Ctrl+K / Ctrl+O)
+  const paletteCommands = useMemo<CommandPaletteItem[]>(() => {
+    const cmds: CommandPaletteItem[] = [
+      {
+        id: "jump-activity",
+        title: "Activity",
+        section: "Actions",
+        detail: awaiting.length > 0 ? `${awaiting.length} awaiting` : `${forYouUnread} unread`,
+        run: () => {
+          setSidePanel(null);
+          setTarget({ kind: "activity" });
+          setFocusRegion("main");
+        },
+      },
+      {
+        id: "jump-hq2",
+        title: "hq2 (assistant)",
+        section: "Actions",
+        run: () => {
+          setSidePanel(null);
+          setTarget({ kind: "assistant" });
+          setFocusRegion("composer");
+        },
+      },
+      {
+        id: "toggle-sidebar",
+        title: sidebarRevealed ? "Hide sidebar" : "Show sidebar",
+        section: "Actions",
+        run: () => {
+          setSidebarRevealed((v) => !v);
+          setFocusRegion("sidebar");
+        },
+      },
+      {
+        id: "new-team",
+        title: "New team or agent",
+        section: "Actions",
+        run: () => setLegacyModal({ kind: "new" }),
+      },
+      {
+        id: "import-session",
+        title: "Import running session",
+        section: "Actions",
+        run: () => setLegacyModal({ kind: "import" }),
+      },
+      {
+        id: "new-group",
+        title: "New group",
+        section: "Actions",
+        detail: "mix teams & agents",
+        run: () => setDialog({ kind: "new-group" }),
+      },
+      {
+        id: "settings-main",
+        title: "Settings",
+        section: "Actions",
+        detail: "harnesses, Board, hosts, plugins",
+        run: () => setLegacyModal({ kind: "settings", section: "appearance" }),
+      },
+      {
+        id: "ranking",
+        title: "Settings: Point person ranking",
+        section: "Actions",
+        detail: workspace.pointPersonRanking.primaryOrder,
+        run: () => setDialog({ kind: "ranking" }),
+      },
+      {
+        id: "help",
+        title: "Help & shortcuts",
+        section: "Actions",
+        run: () => setDialog({ kind: "help" }),
+      },
+    ];
+    if (activeTeam || activeGroup) {
+      cmds.push({
+        id: "open-panes",
+        title: "Open Panes (tmux split)",
+        section: "Actions",
+        shortcut: "/panes",
+        run: () => void handleOpenPanes(),
+      });
+    }
+    for (const team of snapshot.teams) {
+      cmds.push({
+        id: `team-${team.id}`,
+        title: `#${team.name}`,
+        section: "Teams",
+        detail: `${snapshot.sessions.filter((s) => s.teamId === team.id && s.kind !== "assistant").length} agents`,
+        run: () => {
+          setSidePanel(null);
+          setSidebarRevealed(false);
+          setTarget({ kind: "team", teamId: team.id });
+          setFocusRegion("composer");
+        },
+      });
+    }
+    for (const group of workspace.groups) {
+      cmds.push({
+        id: `group-${group.id}`,
+        title: group.name,
+        section: "Teams",
+        detail: "group",
+        run: () => {
+          setSidePanel(null);
+          setSidebarRevealed(false);
+          setTarget({ kind: "group", groupId: group.id });
+          setFocusRegion("composer");
+        },
+      });
+    }
+    for (const s of snapshot.sessions) {
+      if (s.kind === "assistant") continue;
+      cmds.push({
+        id: `agent-${s.id}`,
+        title: s.name,
+        section: "Agents",
+        detail: `${s.status} · ${s.host}`,
+        run: () => {
+          setSidePanel(null);
+          setSidebarRevealed(false);
+          if (!s.teamId) {
+            setTarget({ kind: "standalone", sessionId: s.id });
+          } else {
+            setTarget({ kind: "session", sessionId: s.id, returnTo: target });
+          }
+          setFocusRegion("composer");
+        },
+      });
+    }
+    for (const art of artifacts) {
+      cmds.push({
+        id: `art-${art.ref}`,
+        title: `${art.latestRevisionRef} · ${art.title}`,
+        section: "Board",
+        detail: "Open in browser ↗",
+        run: () => void handleOpenArtifactBrowser(art.ref),
+      });
+    }
+    return cmds;
+  }, [
+    awaiting.length,
+    forYouUnread,
+    sidebarRevealed,
+    workspace.pointPersonRanking.primaryOrder,
+    workspace.groups,
+    activeTeam,
+    activeGroup,
+    handleOpenPanes,
+    snapshot.teams,
+    snapshot.sessions,
+    target,
+    artifacts,
+    handleOpenArtifactBrowser,
+  ]);
+
+  const selectSidebarItem = (item: SidebarItem, idx: number) => {
+    setSidebarIdx(idx);
+    setSidebarRevealed(false);
+    setSidePanel(null);
+    setAnsweringRequest(null);
+    if (item.kind === "activity") {
+      setTarget({ kind: "activity" });
+      setFocusRegion("main");
+    } else if (item.kind === "assistant") {
+      setTarget({ kind: "assistant" });
+      setFocusRegion("composer");
+    } else if (item.kind === "team") {
+      setTarget({ kind: "team", teamId: item.team.id });
+      setFocusRegion("composer");
+    } else if (item.kind === "group") {
+      setTarget({ kind: "group", groupId: item.group.id });
+      setFocusRegion("composer");
+    } else if (item.kind === "standalone") {
+      setTarget({ kind: "standalone", sessionId: item.session.id });
+      setFocusRegion("composer");
+    } else if (item.kind === "settings") {
+      setLegacyModal({ kind: "settings", section: "appearance" });
+    }
+  };
+
+  const activateActivityItem = (item: ActivityItem) => {
+    if (item.group === "for_you" && item.unread) {
+      void backend.markActivityRead?.([item.id]).catch(() => {});
+    }
+    if (item.interaction && item.sessionId) {
+      const s = snapshot.sessions.find((x) => x.id === item.sessionId);
+      setDialog({
+        kind: "review",
+        request: {
+          sessionId: item.sessionId,
+          host: s?.host ?? "local",
+          agentName: s?.name ?? item.authorLabel,
+          cwd: s?.cwd ?? "",
+          interaction: item.interaction,
+        },
+      });
+      return;
+    }
+    setTarget(item.target);
+    if (item.threadId) {
+      setSidePanel({ kind: "thread", threadId: item.threadId });
+      setFocusRegion("panel-composer");
+    } else {
+      setFocusRegion("composer");
+    }
+  };
+
+  // Track unread-below count when scrolled up
+  useEffect(() => {
+    const count = activePosts.length;
+    if (scrolledUp && count > lastPostCountRef.current) {
+      setUnreadBelowCount((prev) => prev + (count - lastPostCountRef.current));
+    } else if (!scrolledUp) {
+      setUnreadBelowCount(0);
+    }
+    lastPostCountRef.current = count;
+  }, [activePosts.length, scrolledUp]);
+
+  // Reset scroll state when switching conversations
+  useEffect(() => {
+    setScrolledUp(false);
+    setUnreadBelowCount(0);
+    setSearchQuery(undefined);
+    lastPostCountRef.current = 0;
+  }, [activeConvId]);
+
+  const displayedPosts = useMemo(() => {
+    if (!searchQuery || !searchQuery.trim()) return activePosts;
+    const q = searchQuery.trim().toLowerCase();
+    return activePosts.filter(
+      (p) =>
+        p.message.text.toLowerCase().includes(q) ||
+        p.authorName.toLowerCase().includes(q),
+    );
+  }, [activePosts, searchQuery]);
+
+  // Global keyboard handler (Spec §4: NO plain-letter navigation shortcuts!)
+  useKeyboard((key) => {
+    if (paletteOpen || legacyModal) return;
+    if (dialog && dialog.kind !== "take-control-guard" && dialog.kind !== "help") return;
+
+    if (dialog?.kind === "help") {
+      if (key.name === "escape" || key.name === "return") {
+        key.preventDefault();
+        setDialog(null);
+      }
+      return;
+    }
+
+    if (dialog?.kind === "take-control-guard") {
+      if (key.name === "escape") {
+        key.preventDefault();
+        setDialog(null);
+        return;
+      }
+      if (key.name === "left" || key.name === "up" || key.name === "right" || key.name === "down" || key.name === "tab") {
+        key.preventDefault();
+        setGuardIdx((i) => (key.name === "left" || key.name === "up" ? (i + 2) % 3 : (i + 1) % 3));
+        return;
+      }
+      if (key.name === "return" || key.name === "kpenter") {
+        key.preventDefault();
+        const s = dialog.session;
+        setDialog(null);
+        if (guardIdx === 0) {
+          pushToast("info", `Waiting for ${s.name}'s turn to finish before taking control…`);
+          void executeTakeControl(s, false);
+        } else if (guardIdx === 1) {
+          void executeTakeControl(s, true);
+        } else {
+          setFocusRegion("composer");
+        }
+      }
+      return;
+    }
+
+    // Ctrl+K (or Ctrl+O alias): ALWAYS opens Quick Switcher, even from composer!
+    if (key.ctrl && (key.name === "k" || key.name === "o")) {
+      key.preventDefault();
+      key.stopPropagation();
+      setPaletteOpen(true);
+      return;
+    }
+
+    // PgUp / PgDn / End: scroll posts even while composer holds focus (spec §4)
+    if (key.name === "pageup" || key.name === "pagedown" || (key.name === "end" && focusRegion !== "composer" && focusRegion !== "panel-composer")) {
+      const sb = streamScrollRef.current as unknown as {
+        scrollBy?: (delta: number) => void;
+        scrollTo?: (pos: number) => void;
+      } | null;
+      if (sb) {
+        key.preventDefault();
+        const pageStep = Math.max(4, Math.floor((rows - 8) * 0.7));
+        if (key.name === "pageup") {
+          sb.scrollBy?.(-pageStep);
+          setScrolledUp(true);
+        } else if (key.name === "pagedown") {
+          sb.scrollBy?.(pageStep);
+        } else if (key.name === "end") {
+          sb.scrollTo?.(999_999);
+          setScrolledUp(false);
+          setUnreadBelowCount(0);
+        }
+        return;
+      }
+    }
+
+    // Ctrl+F: search inside current conversation posts
+    if (key.ctrl && key.name === "f" && target.kind !== "activity" && target.kind !== "session") {
+      key.preventDefault();
+      setSearchQuery((prev) => (prev === undefined ? "" : undefined));
+      setFocusRegion("main");
+      return;
+    }
+
+    // In-conversation search query typing when search bar is open and main is focused
+    if (searchQuery !== undefined && focusRegion === "main") {
+      if (key.name === "escape") {
+        key.preventDefault();
+        setSearchQuery(undefined);
+        return;
+      }
+      if (key.name === "backspace") {
+        key.preventDefault();
+        setSearchQuery((prev) => (prev ? prev.slice(0, -1) : ""));
+        return;
+      }
+      if (!key.ctrl && !key.meta && key.sequence && key.sequence.length === 1 && key.sequence >= " ") {
+        key.preventDefault();
+        setSearchQuery((prev) => `${prev ?? ""}${key.sequence}`);
+        return;
+      }
+    }
+
+    // Ctrl+C: quit only on empty composer; never discard a draft!
+    if (key.ctrl && key.name === "c") {
+      key.preventDefault();
+      const activeText = focusRegion === "panel-composer" ? threadDraft : mainDraft;
+      if (activeText.trim().length > 0) {
+        pushToast("info", "Draft kept. Clear text or type /quit to exit hq2.");
+      } else {
+        app.exit();
+      }
+      return;
+    }
+
+    // Tab / Shift+Tab: cycle regions cleanly (and reveal folded sidebar when tabbing into it)
+    if (key.name === "tab") {
+      key.preventDefault();
+      const regions: FocusRegion[] = ["sidebar", "main"];
+      if (target.kind !== "activity") regions.push("composer");
+      if (hasPanel) {
+        regions.push("panel");
+        if (sidePanel?.kind === "thread") regions.push("panel-composer");
+      }
+      const curIdx = Math.max(0, regions.indexOf(focusRegion));
+      const next = regions[(curIdx + (key.shift ? -1 : 1) + regions.length) % regions.length]!;
+      if (next === "sidebar" && !layout.showSidebar) {
+        setSidebarRevealed(true);
+      } else if (next !== "sidebar" && sidebarRevealed) {
+        setSidebarRevealed(false);
+      }
+      setFocusRegion(next);
+      return;
+    }
+
+    // Esc: close panel / unreveal sidebar / go back (NEVER discards a draft!)
+    if (key.name === "escape") {
+      key.preventDefault();
+      if (answeringRequest) {
+        setAnsweringRequest(null);
+        return;
+      }
+      if (sidebarRevealed) {
+        setSidebarRevealed(false);
+        setFocusRegion(target.kind === "activity" ? "main" : "composer");
+        return;
+      }
+      if (sidePanel) {
+        setSidePanel(null);
+        setFocusRegion(target.kind === "activity" ? "main" : "composer");
+        return;
+      }
+      if (target.kind === "session") {
+        setTarget(target.returnTo);
+        setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+      }
+      return;
+    }
+
+    // Composer Enter & completion navigation
+    if (focusRegion === "composer" || focusRegion === "panel-composer") {
+      const isPanel = focusRegion === "panel-composer";
+      const comps = isPanel ? threadCompletions : mainCompletions;
+      if (comps.length > 0) {
+        if (key.name === "up") {
+          key.preventDefault();
+          setCompletionIdx((i) => (i - 1 + comps.length) % comps.length);
+          return;
+        }
+        if (key.name === "down") {
+          key.preventDefault();
+          setCompletionIdx((i) => (i + 1) % comps.length);
+          return;
+        }
+        if ((key.name === "return" || key.name === "kpenter") && !key.shift && !key.meta) {
+          key.preventDefault();
+          const chosen = comps[Math.min(completionIdx, comps.length - 1)];
+          if (chosen) {
+            applyCompletion(isPanel ? threadDraftKey : mainDraftKey, isPanel ? threadDraft : mainDraft, chosen, isPanel);
+            return;
+          }
+        }
+      }
+      if ((key.name === "return" || key.name === "kpenter") && !key.shift && !key.meta) {
+        key.preventDefault();
+        if (isPanel) void submitThreadDraft();
+        else void submitMainDraft();
+      }
+      return;
+    }
+
+    // Sidebar navigation
+    if (focusRegion === "sidebar") {
+      if (key.name === "up") {
+        key.preventDefault();
+        setSidebarIdx((i) => (sidebarItems.length ? (i - 1 + sidebarItems.length) % sidebarItems.length : 0));
+      } else if (key.name === "down") {
+        key.preventDefault();
+        setSidebarIdx((i) => (sidebarItems.length ? (i + 1) % sidebarItems.length : 0));
+      } else if (key.name === "return" || key.name === "kpenter") {
+        key.preventDefault();
+        const item = sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)];
+        if (item) selectSidebarItem(item, sidebarIdx);
+      }
+      return;
+    }
+
+    // Main region (Activity list or Posts list)
+    if (focusRegion === "main") {
+      if (target.kind === "activity") {
+        const allAct = [...awaiting, ...forYou];
+        if (key.name === "up") {
+          key.preventDefault();
+          setActivityIdx((i) => (allAct.length ? (i - 1 + allAct.length) % allAct.length : 0));
+        } else if (key.name === "down") {
+          key.preventDefault();
+          setActivityIdx((i) => (allAct.length ? (i + 1) % allAct.length : 0));
+        } else if (key.name === "return" || key.name === "kpenter") {
+          key.preventDefault();
+          const chosen = allAct[Math.min(activityIdx, allAct.length - 1)];
+          if (chosen) activateActivityItem(chosen);
+        }
+      } else {
+        if (key.name === "up") {
+          key.preventDefault();
+          setPostIdx((i) => Math.max(0, i - 1));
+        } else if (key.name === "down") {
+          key.preventDefault();
+          setPostIdx((i) => Math.min(Math.max(0, activePosts.length - 1), i + 1));
+        } else if (key.name === "return" || key.name === "kpenter") {
+          key.preventDefault();
+          const post = activePosts[Math.min(postIdx, activePosts.length - 1)];
+          if (!post) return;
+          if (post.pendingInteraction && post.sessionId) {
+            const s = snapshot.sessions.find((x) => x.id === post.sessionId);
+            setDialog({
+              kind: "review",
+              request: {
+                sessionId: post.sessionId,
+                host: s?.host ?? "local",
+                agentName: s?.name ?? post.authorName,
+                cwd: s?.cwd ?? "",
+                interaction: post.pendingInteraction,
+              },
+            });
+          } else {
+            setSidePanel({ kind: "thread", threadId: post.id });
+            setFocusRegion("panel-composer");
+          }
+        }
+      }
+      return;
+    }
+
+    // Side panel list navigation (Agents or Artifacts)
+    if (focusRegion === "panel" && sidePanel) {
+      if (sidePanel.kind === "agents") {
+        const count = activeMembers.length + 1;
+        if (key.name === "up") {
+          key.preventDefault();
+          setPanelIdx((i) => (i - 1 + count) % count);
+        } else if (key.name === "down") {
+          key.preventDefault();
+          setPanelIdx((i) => (i + 1) % count);
+        } else if (key.name === "return" || key.name === "kpenter") {
+          key.preventDefault();
+          if (panelIdx === 0) {
+            void handleOpenPanes();
+          } else {
+            const m = activeMembers[panelIdx - 1];
+            if (m) {
+              setSidePanel(null);
+              setTarget({ kind: "session", sessionId: m.id, returnTo: target });
+              setFocusRegion("composer");
+            }
+          }
+        }
+      } else if (sidePanel.kind === "artifacts") {
+        if (key.name === "up") {
+          key.preventDefault();
+          setPanelIdx((i) => (activeArtifacts.length ? (i - 1 + activeArtifacts.length) % activeArtifacts.length : 0));
+        } else if (key.name === "down") {
+          key.preventDefault();
+          setPanelIdx((i) => (activeArtifacts.length ? (i + 1) % activeArtifacts.length : 0));
+        } else if (key.name === "return" || key.name === "kpenter") {
+          key.preventDefault();
+          const a = activeArtifacts[Math.min(panelIdx, activeArtifacts.length - 1)];
+          if (a) void handleOpenArtifactBrowser(a.ref);
+        }
+      }
+    }
+  });
+
+  // Below 80x24: plain resize notice preserving all drafts and state (spec §3.14)
+  if (layout.tooSmall) {
+    return (
+      <box
+        width={columns}
+        height={rows}
+        backgroundColor={T.paper}
+        flexDirection="column"
+        justifyContent="center"
+        alignItems="center"
+      >
+        <text fg={T.ink}>
+          <b>Resize terminal to at least 80×24</b>
+        </text>
+        <text fg={T.muted}>
+          Current: {columns}×{rows} · drafts and selection are preserved.
+        </text>
+      </box>
+    );
+  }
+
+  // Active thread object + thread guests
+  const activeThreadObj = useMemo<BoardThread | null>(() => {
+    if (sidePanel?.kind !== "thread") return null;
+    if (sidePanel.threadId.startsWith("local_")) {
+      const msgs = workspace.localConversations[activeConvId]?.messages ?? [];
+      const root = msgs.find((m) => m.id === sidePanel.threadId);
+      if (!root) return null;
+      return { root, replies: msgs.filter((m) => m.threadId === root.id) };
+    }
+    return threadCache[sidePanel.threadId] ?? null;
+  }, [sidePanel, workspace.localConversations, activeConvId, threadCache]);
+
+  const activeThreadGuests = useMemo<ThreadGuestEntry[]>(() => {
+    if (sidePanel?.kind !== "thread" || !activeThreadObj) return [];
+    const memberProfiles = new Set(
+      activeMembers.map((m) => m.boardProfile?.toLowerCase()).filter(Boolean),
+    );
+    const removedSet = new Set(
+      (workspace.removedThreadGuests[sidePanel.threadId] ?? []).map((p) => p.toLowerCase()),
+    );
+    const seen = new Set<string>();
+    const out: ThreadGuestEntry[] = [];
+    for (const m of [activeThreadObj.root, ...activeThreadObj.replies]) {
+      const prof = m.by?.profile?.toLowerCase();
+      if (!prof || memberProfiles.has(prof) || removedSet.has(prof) || seen.has(prof)) continue;
+      seen.add(prof);
+      const sess = snapshot.sessions.find((s) => s.boardProfile?.toLowerCase() === prof);
+      out.push({
+        profile: prof,
+        name: sess?.name ?? prof,
+        homeLabel: sess ? sess.host : "external",
+      });
+    }
+    return out;
+  }, [sidePanel, activeThreadObj, activeMembers, workspace.removedThreadGuests, snapshot.sessions]);
+
+  const convTitle = activeTeam
+    ? `#${activeTeam.name}`
+    : activeGroup
+      ? activeGroup.name
+      : activeSolo
+        ? activeSolo.title || activeSolo.name
+        : "hq2";
+
+  const isWorkspaceEmpty =
+    target.kind === "assistant" &&
+    snapshot.teams.length === 0 &&
+    workspace.groups.length === 0 &&
+    snapshot.sessions.filter((s) => s.kind !== "assistant").length === 0 &&
+    activePosts.length === 0;
+
+  return (
+    <box flexDirection="column" width={columns} height={rows} backgroundColor={T.paper}>
+      {/* Main workspace body */}
+      <box flexDirection="row" flexGrow={1} width={columns} height={rows - 1} backgroundColor={T.paper}>
+        {layout.showSidebar ? (
+          <>
+            <Sidebar
+              width={layout.sidebarWidth}
+              height={rows - 1}
+              focused={focusRegion === "sidebar"}
+              items={sidebarItems}
+              selectedIndex={sidebarIdx}
+              activeTarget={target}
+              snapshot={snapshot}
+              onSelect={selectSidebarItem}
+            />
+            {layout.showMain ? (
+              <box width={1} height={rows - 1} backgroundColor={T.paper}>
+                <text fg={T.border}>{"│\n".repeat(rows - 1)}</text>
+              </box>
+            ) : null}
+          </>
+        ) : null}
+
+        {layout.showMain ? (
+          target.kind === "activity" ? (
+            <ActivityPane
+              width={layout.mainWidth}
+              height={rows - 1}
+              focused={focusRegion === "main"}
+              awaiting={awaiting}
+              forYou={forYou}
+              selectedIndex={activityIdx}
+              narrowMode={layout.narrowMode}
+              onOpenMenu={() => {
+                setSidebarRevealed(true);
+                setFocusRegion("sidebar");
+              }}
+              onSelect={(item, idx) => {
+                setActivityIdx(idx);
+                activateActivityItem(item);
+              }}
+            />
+          ) : target.kind === "session" && activeTier2Session ? (
+            <AgentSessionPane
+              width={layout.mainWidth}
+              height={rows - 1}
+              session={activeTier2Session}
+              returnLabel={
+                target.returnTo.kind === "team"
+                  ? `#${snapshot.teams.find((t) => t.id === (target.returnTo as { teamId: string }).teamId)?.name ?? "team"}`
+                  : "back"
+              }
+              transcript={transcripts.get(activeTier2Session.id) ?? null}
+              focusedRegion={focusRegion === "composer" ? "composer" : focusRegion === "main" ? "main" : "other"}
+              draft={mainDraft}
+              audience={mainAudience}
+              sending={sending}
+              textareaRef={mainComposerRef}
+              onDraftChange={(v) => setDraftForKey(mainDraftKey, v)}
+              onFocusComposer={() => setFocusRegion("composer")}
+              onBack={() => {
+                setTarget(target.returnTo);
+                setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+              }}
+              onInterrupt={() => void backend.interruptSession?.(activeTier2Session.id)}
+              onTakeControl={() => handleTakeControlRequest(activeTier2Session)}
+              onReviewPermission={(sessionId, interaction) =>
+                setDialog({
+                  kind: "review",
+                  request: {
+                    sessionId,
+                    host: activeTier2Session.host,
+                    agentName: activeTier2Session.name,
+                    cwd: activeTier2Session.cwd,
+                    interaction,
+                  },
+                })
+              }
+            />
+          ) : (
+            <ConversationPane
+              width={layout.mainWidth}
+              height={rows - 1}
+              target={target}
+              title={convTitle}
+              localBadge={target.kind === "standalone" && !snapshot.boardConfigured}
+              headerDoors={{
+                agentsCount: activeTeam ? activeMembers.length : undefined,
+                participantsCount: activeGroup ? activeMembers.length : undefined,
+                showPanes: Boolean(activeTeam || activeGroup),
+                showOpenSession: Boolean(activeSolo),
+                artifactsCount: activeArtifacts.length,
+                showRemoveGroup: Boolean(activeGroup),
+              }}
+              narrowMode={layout.narrowMode}
+              awaitingTotal={awaiting.length}
+              posts={displayedPosts}
+              artifacts={activeArtifacts}
+              focusedRegion={
+                focusRegion === "composer" ? "composer" : focusRegion === "main" ? "main" : "other"
+              }
+              selectedPostIndex={postIdx}
+              unreadBelowCount={unreadBelowCount}
+              searchQuery={searchQuery}
+              scrollboxRef={streamScrollRef}
+              onJumpBottom={() => {
+                const sb = streamScrollRef.current as unknown as { scrollTo?: (pos: number) => void } | null;
+                sb?.scrollTo?.(999_999);
+                setScrolledUp(false);
+                setUnreadBelowCount(0);
+              }}
+              draft={mainDraft}
+              audience={mainAudience}
+              completions={mainCompletions}
+              completionIndex={completionIdx}
+              sending={sending}
+              standalonePendingStatus={
+                activeSolo?.status === "working"
+                  ? activeSolo.statusDetail || "Working…"
+                  : null
+              }
+              emptyWorkspace={isWorkspaceEmpty}
+              boardDisconnected={boardDisconnected}
+              textareaRef={mainComposerRef}
+              onDraftChange={(v) => {
+                setDraftForKey(mainDraftKey, v);
+                setCompletionIdx(0);
+              }}
+              onPickCompletion={(c) => applyCompletion(mainDraftKey, mainDraft, c, false)}
+              onFocusComposer={() => setFocusRegion("composer")}
+              onOpenMenu={() => {
+                setSidebarRevealed(true);
+                setFocusRegion("sidebar");
+              }}
+              onOpenAgents={() => {
+                setSidePanel({ kind: "agents" });
+                setPanelIdx(0);
+                setFocusRegion("panel");
+              }}
+              onOpenPanes={() => void handleOpenPanes()}
+              onOpenArtifacts={() => {
+                setSidePanel({ kind: "artifacts" });
+                setPanelIdx(0);
+                setFocusRegion("panel");
+              }}
+              onOpenSession={(sessionId) => {
+                setSidePanel(null);
+                setTarget({ kind: "session", sessionId, returnTo: target });
+                setFocusRegion("composer");
+              }}
+              onOpenThread={(threadId) => {
+                setSidePanel({ kind: "thread", threadId });
+                setFocusRegion("panel-composer");
+              }}
+              onOpenArtifactBrowser={(ref) => void handleOpenArtifactBrowser(ref)}
+              onReviewPermission={(sessionId, interaction) => {
+                const s = snapshot.sessions.find((x) => x.id === sessionId);
+                setDialog({
+                  kind: "review",
+                  request: {
+                    sessionId,
+                    host: s?.host ?? "local",
+                    agentName: s?.name ?? sessionId,
+                    cwd: s?.cwd ?? "",
+                    interaction,
+                  },
+                });
+              }}
+              onAnswerRequest={(post) => {
+                setAnsweringRequest({
+                  threadId: post.id,
+                  label: `Answer ${post.authorName}'s question`,
+                });
+                setFocusRegion("composer");
+              }}
+              onRemoveGroup={
+                activeGroup
+                  ? () =>
+                      setDialog({
+                        kind: "remove-group",
+                        groupId: activeGroup.id,
+                        groupName: activeGroup.name,
+                      })
+                  : undefined
+              }
+              onCreateTeam={() => setLegacyModal({ kind: "new" })}
+              onCreateAgent={() => setLegacyModal({ kind: "new" })}
+              onConnectBoard={() => setLegacyModal({ kind: "settings", section: "board" })}
+              onSelectPost={(idx) => {
+                setPostIdx(idx);
+                setFocusRegion("main");
+              }}
+            />
+          )
+        ) : null}
+
+        {/* Single-column right side panel (Thread, Agents, or Artifacts) */}
+        {layout.showPanel && sidePanel ? (
+          <>
+            {layout.showMain ? (
+              <box width={1} height={rows - 1} backgroundColor={T.paper}>
+                <text fg={T.border}>{"│\n".repeat(rows - 1)}</text>
+              </box>
+            ) : null}
+            {sidePanel.kind === "thread" ? (
+              <ThreadDrawer
+                width={layout.panelWidth}
+                height={rows - 1}
+                channelTitle={convTitle}
+                thread={activeThreadObj}
+                guests={activeThreadGuests}
+                narrowMode={layout.narrowMode}
+                focusedRegion={
+                  focusRegion === "panel-composer"
+                    ? "panel-composer"
+                    : focusRegion === "panel"
+                      ? "panel"
+                      : "other"
+                }
+                draft={threadDraft}
+                audience={threadAudience}
+                alsoSendToChannel={alsoSendToChannel}
+                completions={threadCompletions}
+                completionIndex={completionIdx}
+                sending={sending}
+                textareaRef={panelComposerRef}
+                onDraftChange={(v) => {
+                  setDraftForKey(threadDraftKey, v);
+                  setCompletionIdx(0);
+                }}
+                onToggleAlsoSend={() => setAlsoSendToChannel((v) => !v)}
+                onPickCompletion={(c) => applyCompletion(threadDraftKey, threadDraft, c, true)}
+                onFocusComposer={() => setFocusRegion("panel-composer")}
+                onRemoveGuest={(profile) => {
+                  void backend.removeThreadGuest?.(sidePanel.threadId, profile).then(() => {
+                    pushToast("info", `Removed ${profile} from this thread.`);
+                  });
+                }}
+                onClose={() => {
+                  setSidePanel(null);
+                  setFocusRegion("composer");
+                }}
+              />
+            ) : sidePanel.kind === "agents" ? (
+              <AgentsDrawer
+                width={layout.panelWidth}
+                height={rows - 1}
+                title={activeGroup ? `Participants (${activeMembers.length})` : `Agents (${activeMembers.length})`}
+                channelTitle={convTitle}
+                members={activeMembers}
+                pointPersonId={activePointPerson?.id}
+                selectedIndex={panelIdx}
+                focused={focusRegion === "panel"}
+                narrowMode={layout.narrowMode}
+                onOpenPanes={() => void handleOpenPanes()}
+                onOpenSession={(sessionId) => {
+                  setSidePanel(null);
+                  setTarget({ kind: "session", sessionId, returnTo: target });
+                  setFocusRegion("composer");
+                }}
+                onSetPointPerson={(sessionId) => {
+                  void backend.setPointPerson?.(activeConvId, sessionId).then(() => {
+                    const m = activeMembers.find((x) => x.id === sessionId);
+                    pushToast("info", `${m?.name ?? "Agent"} is now the point person.`);
+                  });
+                }}
+                onClose={() => {
+                  setSidePanel(null);
+                  setFocusRegion("composer");
+                }}
+              />
+            ) : (
+              <ArtifactsDrawer
+                width={layout.panelWidth}
+                height={rows - 1}
+                channelTitle={convTitle}
+                artifacts={activeArtifacts}
+                selectedIndex={panelIdx}
+                focused={focusRegion === "panel"}
+                narrowMode={layout.narrowMode}
+                onOpenBrowser={(ref) => void handleOpenArtifactBrowser(ref)}
+                onClose={() => {
+                  setSidePanel(null);
+                  setFocusRegion("composer");
+                }}
+              />
+            )}
+          </>
+        ) : null}
+      </box>
+
+      {/* Single global two-tone KeyHints footer (AGENTS.md invariant #1) */}
+      <box height={1} flexShrink={0} width={columns} backgroundColor={T.pane} paddingLeft={1}>
+        <KeyHints
+          width={Math.max(20, columns - 2)}
+          hints={[
+            { key: "Enter", label: focusRegion === "composer" || focusRegion === "panel-composer" ? "send" : "open" },
+            { key: "Tab", label: "next region" },
+            { key: "Ctrl+K", label: "jump to…" },
+            { key: "/", label: "commands" },
+            { key: "Esc", label: "back" },
+          ]}
+        />
+      </box>
+
+      {/* Floating OpenCode-style ToastStack (never steals focus) */}
+      {toasts.length > 0 ? (
+        <ToastStack toasts={toasts} width={Math.min(52, Math.max(24, columns - 4))} />
+      ) : null}
+
+      {/* Ctrl+K Quick Switcher (reuses CommandPalette) */}
+      {paletteOpen ? (
+        <CommandPalette
+          commands={paletteCommands}
+          columns={columns}
+          rows={rows}
+          onClose={() => setPaletteOpen(false)}
+          onRun={(cmd) => {
+            setPaletteOpen(false);
+            cmd.run();
+          }}
+        />
+      ) : null}
+
+      {/* Modals */}
+      {dialog?.kind === "review" ? (
+        <RequestReviewDialog
+          request={dialog.request}
+          stillPending={
+            transcripts.get(dialog.request.sessionId)?.pendingInteraction?.id ===
+            dialog.request.interaction.id
+          }
+          liveSession={snapshot.sessions.find((s) => s.id === dialog.request.sessionId)}
+          columns={columns}
+          rows={rows}
+          onRespond={async (choice) => {
+            await backend.respondInteraction?.({
+              sessionId: dialog.request.sessionId,
+              interactionId: dialog.request.interaction.id,
+              optionId: choice.optionId,
+              decision: choice.decision,
+            });
+            setDialog(null);
+            pushToast(
+              "info",
+              choice.decision === "deny"
+                ? `Denied ${dialog.request.agentName}'s command.`
+                : `Authorized ${dialog.request.agentName}'s command.`,
+            );
+          }}
+          onLeavePending={() => setDialog(null)}
+        />
+      ) : null}
+
+      {dialog?.kind === "new-group" ? (
+        <NewGroupModal
+          snapshot={snapshot}
+          columns={columns}
+          rows={rows}
+          onCreate={async (params) => {
+            const created = await backend.createGroup?.(params);
+            setDialog(null);
+            if (created) {
+              setSidePanel(null);
+              setTarget({ kind: "group", groupId: created.id });
+              setFocusRegion("composer");
+              pushToast("info", `Created group "${created.name}".`);
+            }
+          }}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
+
+      {dialog?.kind === "remove-group" ? (
+        <RemoveGroupConfirm
+          groupName={dialog.groupName}
+          columns={columns}
+          rows={rows}
+          onConfirm={async () => {
+            await backend.removeGroup?.(dialog.groupId);
+            setDialog(null);
+            setSidePanel(null);
+            setTarget(resolveInitialNavTarget(snapshot, workspace, awaiting.length));
+            pushToast("info", `Removed group "${dialog.groupName}".`);
+          }}
+          onCancel={() => setDialog(null)}
+        />
+      ) : null}
+
+      {dialog?.kind === "ranking" ? (
+        <PointPersonRankingModal
+          ranking={workspace.pointPersonRanking}
+          columns={columns}
+          rows={rows}
+          onSave={async (next) => {
+            await backend.updatePointPersonRanking?.(next);
+            setDialog(null);
+            pushToast("info", `Point person ranking updated (${next.primaryOrder}).`);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
+
+      {dialog?.kind === "take-control-guard" ? (
+        <ModalOverlay
+          title={`Take control of ${dialog.session.name}`}
+          width={Math.min(68, Math.max(50, columns - 6))}
+          tone="warn"
+        >
+          <box flexDirection="column" gap={1}>
+            <text fg={T.ink}>
+              <b>{dialog.session.name}</b> is mid-turn in protocol mode. Taking control hands your keyboard to its native CLI.
+            </text>
+            <box flexDirection="row" gap={2} marginTop={1}>
+              {["Wait then attach", "Interrupt & attach", "Stay watching"].map((lbl, idx) => (
+                <box
+                  key={lbl}
+                  paddingLeft={1}
+                  paddingRight={1}
+                  backgroundColor={guardIdx === idx ? T.focus : T.selection}
+                  onMouseDown={() => {
+                    const s = dialog.session;
+                    setDialog(null);
+                    if (idx === 0) void executeTakeControl(s, false);
+                    else if (idx === 1) void executeTakeControl(s, true);
+                  }}
+                >
+                  <text fg={guardIdx === idx ? T.paper : T.ink}>{lbl}</text>
+                </box>
+              ))}
+            </box>
+            <KeyHints
+              width={Math.min(64, Math.max(46, columns - 10))}
+              hints={[
+                { key: "←/→", label: "choose" },
+                { key: "Enter", label: "confirm" },
+                { key: "Esc", label: "cancel" },
+              ]}
+            />
+          </box>
+        </ModalOverlay>
+      ) : null}
+
+      {dialog?.kind === "help" ? (
+        <ModalOverlay
+          title="hq2 shortcuts"
+          width={Math.min(72, Math.max(52, columns - 6))}
+        >
+          <box flexDirection="column" gap={1}>
+            <text fg={T.dim}>
+              No plain-letter shortcuts — letters always type into the active message box.
+            </text>
+            <text fg={T.ink}>Ctrl+K        Jump to any conversation, agent, artifact, or setting</text>
+            <text fg={T.ink}>Tab / S-Tab   Move focus between regions (reveals folded sidebar)</text>
+            <text fg={T.ink}>PgUp / PgDn   Scroll posts even while typing</text>
+            <text fg={T.ink}>Enter         Send message, or activate focused row/button</text>
+            <text fg={T.ink}>Shift+Enter   New line in message box (or Ctrl+J)</text>
+            <text fg={T.ink}>Esc           Close panel or go back (never discards drafts)</text>
+            <text fg={T.ink}>Ctrl+\        Leave native CLI or tmux Panes back to hq2</text>
+            <text fg={T.ink}>/…            /panes  /control  /activity  /artifacts  /group  /ranking  /quit</text>
+            <KeyHints width={56} hints={[{ key: "Esc / Enter", label: "close" }]} />
+          </box>
+        </ModalOverlay>
+      ) : null}
+      {/* Reusable existing modals (New Team/Agent, Settings, Board Setup, Import) */}
+      {legacyModal ? (
+        <ModalHost
+          modal={legacyModal}
+          backend={backend}
+          cwd={cwd}
+          snapshot={snapshot}
+          templates={templates}
+          allTemplates={allTemplates}
+          selectedRow={undefined}
+          rows={rows}
+          headerRows={1}
+          onClose={() => setLegacyModal(null)}
+          setNotice={(n) => {
+            if (n) pushToast(n.level === "error" ? "error" : n.level === "warn" ? "warn" : "info", n.text);
+          }}
+          setSnapshot={setSnapshot}
+          setBoardThreads={setThreads}
+          refreshTemplates={refreshTemplates}
+          onAppearanceChange={() => setAppearanceTick((v) => v + 1)}
+        />
+      ) : null}
+    </box>
+  );
+}
