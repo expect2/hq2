@@ -716,10 +716,25 @@ export function findArtifactForMessage(
   msg: BoardMessage,
   artifacts: readonly ArtifactSummary[],
 ): ArtifactSummary | undefined {
-  const byLabel = msg.labels?.artifact;
+  const byLabel = msg.labels?.artifact?.trim();
+  const byHost = msg.labels?.artifact_host?.trim();
   if (byLabel) {
-    const found = artifacts.find((a) => a.ref.toUpperCase() === byLabel.toUpperCase());
-    if (found) return found;
+    const labelUpper = byLabel.toUpperCase();
+    // When the card carries `artifact_host` (or a host-qualified ref), match origin strictly so
+    // Builder's A1 card NEVER opens Desk's A1 (review 484 #3)!
+    if (byHost) {
+      const hostLower = byHost.toLowerCase();
+      const qualifiedMatch = artifacts.find((a) => {
+        const bare = a.ref.replace(/^[^:]+:/, "").toUpperCase();
+        const aHost = a.originHost?.toLowerCase() ?? (a.ref.includes(":") ? a.ref.split(":")[0]!.toLowerCase() : undefined);
+        return bare === labelUpper && aHost === hostLower;
+      });
+      if (qualifiedMatch) return qualifiedMatch;
+    }
+    const exact = artifacts.find((a) => a.ref.toUpperCase() === labelUpper);
+    if (exact && (!byHost || !exact.originHost || exact.originHost.toLowerCase() === byHost.toLowerCase())) {
+      return exact;
+    }
   }
   const byThread = artifacts.find((a) => a.threadId && a.threadId === msg.id);
   if (byThread) return byThread;

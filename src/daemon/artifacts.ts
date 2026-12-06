@@ -281,6 +281,7 @@ export class ArtifactStore {
           conversationId: a.conversationId,
           channel: a.channel,
           threadId: a.threadId,
+          originHost: a.originHost,
           summary: latest.summary,
           parts: latest.parts,
           annotationCount: a.annotations.length,

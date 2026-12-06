@@ -99,6 +99,8 @@ export interface ArtifactSummary {
   conversationId: string;
   channel: string;
   threadId?: string;
+  /** Host alias where this artifact was published (used to disambiguate identical refs across machines). */
+  originHost?: string;
   summary: string;
   parts: ArtifactPart[];
   annotationCount: number;

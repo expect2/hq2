@@ -548,4 +548,96 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
       await server.close();
     }
   });
+
+  it("opens and annotates colliding remote artifacts (builder:A1@1) via the desk's own local loopback server (review 484 #3)", async () => {
+    const deskHome = tempDir("hq2-art-desk-");
+    const builderHome = tempDir("hq2-art-builder-");
+    const work = tempDir("hq2-art-fed-work-");
+
+    const desk = new Hq2Daemon({
+      hq2Home: deskHome,
+      hostAlias: "local",
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    const builder = new Hq2Daemon({
+      hq2Home: builderHome,
+      hostAlias: "builder",
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+
+    try {
+      const deskDoc = join(work, "desk.md");
+      const builderDoc = join(work, "builder.md");
+      writeFileSync(deskDoc, "# Desk Study\n\nDesk only content.\n", "utf8");
+      writeFileSync(builderDoc, "# Builder Study\n\n1. First step\n2. Second step\n\nBuilder only content.\n", "utf8");
+
+      const dPub = await desk.publishArtifact({
+        title: "Desk study",
+        summary: "Desk summary",
+        conversationId: "team:t1",
+        channel: "hq/alpha",
+        author: "ella",
+        files: [deskDoc],
+      });
+      const bPub = await builder.publishArtifact({
+        title: "Builder study",
+        summary: "Builder summary",
+        conversationId: "team:t1",
+        channel: "hq/alpha",
+        author: "parker",
+        files: [builderDoc],
+      });
+      expect(dPub.artifact.ref).toBe("A1");
+      expect(bPub.artifact.ref).toBe("A1");
+
+      // Connect Desk -> Builder proxy stub forwarding real artifact RPCs
+      (desk as unknown as {
+        remoteProxies: Map<string, { state: { status: string }; call: (m: string, p: Record<string, unknown>) => Promise<unknown>; dispose: () => void }>;
+      }).remoteProxies.set("builder", {
+        state: { status: "connected" },
+        call: async (method, params) => {
+          if (method === "artifact.read") return builder.readArtifactWithFederation(String(params.ref));
+          if (method === "artifact.list") return builder.listArtifactsWithFederation(params.conversationId as string | undefined);
+          if (method === "artifact.annotate") return builder.annotateArtifact(params as never);
+          if (method === "artifact.readRaw") {
+            return builder.readArtifactRawFile(String(params.ref), Number(params.revision), String(params.relPath));
+          }
+          throw new Error(`unexpected ${method}`);
+        },
+        dispose: () => {},
+      });
+
+      // Opening `builder:A1@1` on Desk returns Desk's OWN loopback URL (not Builder's port!)
+      const opened = await desk.openArtifactUrl("builder:A1@1");
+      expect(opened.ref).toBe("builder:A1@1");
+      expect(opened.url).toContain("/a/builder%3AA1/1");
+
+      // Fetching Desk's own local API for `builder:A1` returns Builder's document (NOT Desk's!)
+      const apiUrl = opened.url.replace("/a/builder%3AA1/1", "/api/artifact/builder%3AA1/1");
+      const apiRes = await fetch(apiUrl);
+      expect(apiRes.status).toBe(200);
+      const apiJson = (await apiRes.json()) as { artifact: { title: string }; partContents: Record<string, string> };
+      expect(apiJson.artifact.title).toBe("Builder study");
+      expect(apiJson.partContents["builder.md"]).toContain("Builder only content.");
+
+      // Annotating `builder:A1@1` through Desk forwards to Builder and persists on Builder's A1!
+      const annRes = await desk.annotateArtifact({
+        revisionRef: "builder:A1@1",
+        part: "builder.md",
+        quote: "Builder only content.",
+        text: "Looks great on builder!",
+        author: "you",
+      });
+      expect(annRes.ok).toBe(true);
+      expect(builder.artifactStore.read("A1@1").annotations).toHaveLength(1);
+      expect(desk.artifactStore.read("A1@1").annotations).toHaveLength(0);
+    } finally {
+      await desk.shutdown();
+      await builder.shutdown();
+    }
+  });
 });

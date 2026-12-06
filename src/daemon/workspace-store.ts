@@ -9,6 +9,7 @@ import {
   normalizeCriteriaOrder,
   type GroupChat,
   type LocalConversationMessage,
+  type LocalConversationStore,
   type ModelFamily,
   type PointPersonRankingConfig,
   type SavedPaneLayout,
@@ -369,6 +370,32 @@ export class WorkspaceStore {
 
   getLocalMessages(conversationId: string): LocalConversationMessage[] {
     return this.state.localConversations[conversationId]?.messages ?? [];
+  }
+
+  getAllLocalConversations(): Record<string, LocalConversationStore> {
+    return this.state.localConversations;
+  }
+
+  /** Tombstones a removed group channel (used on remote hosts too) and clears any local mirror for it (review 484 #2). */
+  addRemovedGroupChannel(channel: string): boolean {
+    const clean = channel.trim().toLowerCase().replace(/^#/, "");
+    if (!clean) return false;
+    let changed = false;
+    if (!this.state.removedGroupChannels.includes(clean)) {
+      this.state.removedGroupChannels.push(clean);
+      changed = true;
+    }
+    for (const [convId, store] of Object.entries(this.state.localConversations)) {
+      if (
+        this.isGroupRemoved(convId) ||
+        store.messages.some((m) => m.channel.trim().toLowerCase().replace(/^#/, "") === clean)
+      ) {
+        delete this.state.localConversations[convId];
+        changed = true;
+      }
+    }
+    if (changed) this.save();
+    return changed;
   }
 
   // --- Activity read state & last conversation ---

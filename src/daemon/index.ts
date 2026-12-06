@@ -346,6 +346,19 @@ export class Hq2Daemon {
           return [];
         }
       },
+      readArtifact: (ref) => this.readArtifactWithFederation(ref),
+      readRemoteRawFile: async (host, ref, revNum, relPath) => {
+        const proxy = this.remoteProxies.get(host);
+        if (!proxy || proxy.state.status !== "connected") return null;
+        try {
+          return await proxy.call<{ contentBase64: string; mime: string } | null>(
+            "artifact.readRaw",
+            { ref, revision: revNum, relPath },
+          );
+        } catch {
+          return null;
+        }
+      },
     });
     this.quotaManager = new QuotaManager({
       config: this.config.quota,
@@ -854,10 +867,33 @@ export class Hq2Daemon {
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.quotaManager.getAllStates(),
       workspace: this.workspaceStore.getSnapshotState(),
-      artifacts: this.artifactStore.list(),
+      artifacts: this.getMergedArtifacts(),
       previewMode: this.previewMode || undefined,
       workspaceWarning: this.workspaceStore.loadWarning,
     };
+  }
+
+  getMergedArtifacts(): import("../shared/artifacts.js").ArtifactSummary[] {
+    const local = this.artifactStore.list().map((a) => ({
+      ...a,
+      originHost: a.originHost ?? this.hostAlias,
+    }));
+    const out: import("../shared/artifacts.js").ArtifactSummary[] = [...local];
+    const seenRefs = new Set(local.map((a) => a.ref.toUpperCase()));
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      for (const item of snap.artifacts ?? []) {
+        const upper = item.ref.toUpperCase();
+        const collides = seenRefs.has(upper);
+        seenRefs.add(upper);
+        out.push({
+          ...item,
+          originHost: alias,
+          ref: collides ? `${alias}:${item.ref}` : item.ref,
+          latestRevisionRef: collides ? `${alias}:${item.latestRevisionRef}` : item.latestRevisionRef,
+        });
+      }
+    }
+    return out.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   }
 
   buildWorkspaceRoutingContext(): WorkspaceRoutingContext {
@@ -907,8 +943,43 @@ export class Hq2Daemon {
     if (sessionsDirty) {
       this.saveState();
     }
+    // Propagate group removal tombstone + wakeup purge to every connected remote host immediately (review 484 #2)
+    for (const proxy of this.remoteProxies.values()) {
+      if (proxy.state.status !== "connected") continue;
+      void proxy
+        .call("workspace.purgeRemovedChannels", { channels: [removedChannel] })
+        .catch(() => {});
+    }
     this.broadcastSnapshot();
     return { ok: true, removedId: removed.id };
+  }
+
+  /** Tombstones removed group channels locally and cancels any pending queued wakeups for them (review 484 #2). */
+  purgeRemovedGroupChannels(channels: readonly string[]): { purgedWakeups: number } {
+    const normalized = channels
+      .map((c) => normalizeChannel(c))
+      .filter((c) => c.length > 0);
+    if (normalized.length === 0) return { purgedWakeups: 0 };
+    const set = new Set(normalized);
+    for (const ch of set) {
+      this.workspaceStore.addRemovedGroupChannel(ch);
+    }
+    let purgedWakeups = 0;
+    let dirty = false;
+    for (const s of this.state.sessions) {
+      const before = s.queuedWakeups.length;
+      s.queuedWakeups = s.queuedWakeups.filter((w) => !set.has(normalizeChannel(w.channel)));
+      const diff = before - s.queuedWakeups.length;
+      if (diff > 0) {
+        purgedWakeups += diff;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.saveState();
+      this.broadcastSnapshot();
+    }
+    return { purgedWakeups };
   }
 
   removeThreadGuestFromConversation(threadId: string, profile: string): { ok: true } {
@@ -1063,9 +1134,11 @@ export class Hq2Daemon {
           },
         ],
       };
+      const mirrorMessages = params.threadId && rootMsg.id !== msg.id ? [rootMsg, msg] : [msg];
       const delivery = await this.sendWakeupToSession(target.id, event, undefined, {
         conversationId: convId,
         rootMessage: rootMsg,
+        messages: mirrorMessages,
       });
       if (delivery?.delivered) {
         deliveredSessionIds.push(target.id);
@@ -1273,16 +1346,17 @@ export class Hq2Daemon {
               channel,
               text: cardText,
               asProfile: caller?.boardProfile ?? author,
-              labels: { artifact: res.artifact.ref },
+              labels: { artifact: res.artifact.ref, artifact_host: this.hostAlias },
             });
             if (posted?.id) {
               this.artifactStore.setThreadId(res.artifact.ref, posted.id);
               this.artifactStore.markRevisionCardPosted(
                 res.artifact.ref,
                 res.revision.number,
-                caller?.host ?? this.hostAlias,
+                this.hostAlias,
               );
               res.artifact.threadId = posted.id;
+              res.artifact.originHost = this.hostAlias;
               res.revision.cardPosted = true;
               this.boardRouter.seedSeenMessageIds([posted.id]);
             }
@@ -1297,7 +1371,7 @@ export class Hq2Daemon {
           parentId: res.artifact.threadId,
           text: cardText,
           by: { profile: author, name: author },
-          labels: { artifact: res.artifact.ref },
+          labels: { artifact: res.artifact.ref, artifact_host: this.hostAlias },
         });
         if (!res.artifact.threadId) {
           this.artifactStore.setThreadId(res.artifact.ref, localMsg.id);
@@ -1306,8 +1380,9 @@ export class Hq2Daemon {
         this.artifactStore.markRevisionCardPosted(
           res.artifact.ref,
           res.revision.number,
-          caller?.host ?? this.hostAlias,
+          this.hostAlias,
         );
+        res.artifact.originHost = this.hostAlias;
         res.revision.cardPosted = true;
       }
     }
@@ -1322,6 +1397,24 @@ export class Hq2Daemon {
   async annotateArtifact(
     params: AnnotateArtifactInput & { callerSessionId?: string },
   ) {
+    // Support annotating host-qualified remote refs (`builder:A1@1`) via RemoteHostProxy (review 484 #3)!
+    const qualified = params.revisionRef.trim().match(/^([a-zA-Z0-9._-]+):(A\d+@\d+)$/i);
+    if (qualified) {
+      const targetHost = qualified[1]!;
+      const innerRevRef = qualified[2]!;
+      if (targetHost !== "local" && targetHost !== this.hostAlias) {
+        const proxy = this.remoteProxies.get(targetHost);
+        if (!proxy || proxy.state.status !== "connected") {
+          throw new Error(`Remote host "${targetHost}" is not connected; cannot annotate ${params.revisionRef}.`);
+        }
+        return await proxy.call<ReturnType<ArtifactStore["annotate"]>>("artifact.annotate", {
+          ...params,
+          revisionRef: innerRevRef,
+        });
+      }
+      params = { ...params, revisionRef: innerRevRef };
+    }
+
     const caller = params.callerSessionId
       ? this.getMergedSessions().find((s) => s.id === params.callerSessionId)
       : undefined;
@@ -1453,9 +1546,12 @@ export class Hq2Daemon {
   async listArtifactsWithFederation(
     conversationId?: string,
   ): Promise<import("../shared/artifacts.js").ArtifactSummary[]> {
-    const local = this.artifactStore.list(conversationId);
+    const local = this.artifactStore.list(conversationId).map((a) => ({
+      ...a,
+      originHost: a.originHost ?? this.hostAlias,
+    }));
     const out: import("../shared/artifacts.js").ArtifactSummary[] = [...local];
-    const localRefs = new Set(local.map((a) => a.ref.toUpperCase()));
+    const seenRefs = new Set(local.map((a) => a.ref.toUpperCase()));
     for (const [alias, proxy] of this.remoteProxies.entries()) {
       if (proxy.state.status !== "connected") continue;
       try {
@@ -1464,16 +1560,15 @@ export class Hq2Daemon {
           conversationId ? { conversationId } : {},
         );
         for (const item of remote ?? []) {
-          const collides = localRefs.has(item.ref.toUpperCase());
-          out.push(
-            collides
-              ? {
-                  ...item,
-                  ref: `${alias}:${item.ref}`,
-                  latestRevisionRef: `${alias}:${item.latestRevisionRef}`,
-                }
-              : item,
-          );
+          const upper = item.ref.toUpperCase();
+          const collides = seenRefs.has(upper);
+          seenRefs.add(upper);
+          out.push({
+            ...item,
+            originHost: alias,
+            ref: collides ? `${alias}:${item.ref}` : item.ref,
+            latestRevisionRef: collides ? `${alias}:${item.latestRevisionRef}` : item.latestRevisionRef,
+          });
         }
       } catch {
         // Ignore remote host errors during listing
@@ -1483,50 +1578,50 @@ export class Hq2Daemon {
   }
 
   async openArtifactUrl(ref: string, revision?: number): Promise<{ url: string; ref: string }> {
+    // ALWAYS serve through THIS daemon's local loopback ArtifactBrowserServer (127.0.0.1:<localPort>),
+    // proxying remote artifacts via `<host>:A1` so the operator's local browser can ALWAYS reach them (review 484 #3)!
     const qualified = ref.trim().match(/^([a-zA-Z0-9._-]+):(A\d+(?:@\d+)?)$/i);
-    if (qualified) {
-      const targetHost = qualified[1]!;
-      const innerRef = qualified[2]!;
-      if (targetHost !== "local" && targetHost !== this.hostAlias) {
-        const proxy = this.remoteProxies.get(targetHost);
-        if (!proxy || proxy.state.status !== "connected") {
-          throw new Error(`Remote host "${targetHost}" is not connected; cannot open ${ref}.`);
-        }
-        const remote = await proxy.call<{ url: string; ref: string }>("artifact.openUrl", {
-          ref: innerRef,
-          revision,
-        });
-        return { url: remote.url, ref: `${targetHost}:${remote.ref}` };
-      }
-      ref = innerRef;
-    }
-    const fullRef = revision !== undefined ? `${ref}@${revision}` : ref;
-    try {
-      const parsed = this.artifactStore.read(fullRef);
-      await this.artifactServer.ensureStarted();
-      const url =
-        this.artifactServer.getArtifactUrl(parsed.artifact.ref, parsed.revision.number) ?? "";
-      return { url, ref: parsed.openedRef };
-    } catch (localErr) {
-      for (const [alias, proxy] of this.remoteProxies.entries()) {
-        if (proxy.state.status !== "connected") continue;
-        try {
-          const remote = await proxy.call<{ url: string; ref: string }>("artifact.openUrl", {
-            ref,
-            revision,
-          });
-          if (remote?.url) {
-            return {
-              url: remote.url,
-              ref: `${alias}:${remote.ref}`,
-            };
-          }
-        } catch {
-          // Try next host
-        }
-      }
-      throw localErr;
-    }
+    const fullRef = revision !== undefined && !ref.includes("@") ? `${ref}@${revision}` : ref;
+    const parsed = await this.readArtifactWithFederation(fullRef);
+    const originHost = qualified?.[1] ?? parsed.artifact.originHost;
+    const isRemote = Boolean(originHost && originHost !== "local" && originHost !== this.hostAlias);
+    const urlRef = isRemote ? `${originHost}:${parsed.artifact.ref}` : parsed.artifact.ref;
+    await this.artifactServer.ensureStarted();
+    const url = this.artifactServer.getArtifactUrl(urlRef, parsed.revision.number) ?? "";
+    return {
+      url,
+      ref: isRemote ? `${originHost}:${parsed.openedRef}` : parsed.openedRef,
+    };
+  }
+
+  readArtifactRawFile(
+    ref: string,
+    revision: number,
+    relPath: string,
+  ): { contentBase64: string; mime: string } | null {
+    const fullPath = this.artifactStore.resolveStoredFilePath(ref, revision, relPath);
+    if (!fullPath) return null;
+    const ext = `.${fullPath.split(".").pop()?.toLowerCase() ?? ""}`;
+    const mimeMap: Record<string, string> = {
+      ".html": "text/html; charset=utf-8",
+      ".htm": "text/html; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".js": "application/javascript; charset=utf-8",
+      ".mjs": "application/javascript; charset=utf-8",
+      ".json": "application/json; charset=utf-8",
+      ".svg": "image/svg+xml",
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".gif": "image/gif",
+      ".webp": "image/webp",
+      ".md": "text/markdown; charset=utf-8",
+      ".txt": "text/plain; charset=utf-8",
+    };
+    return {
+      contentBase64: readFileSync(fullPath).toString("base64"),
+      mime: mimeMap[ext] ?? "application/octet-stream",
+    };
   }
 
   getAssistantSession(): AgentSession | undefined {
@@ -3810,19 +3905,33 @@ export class Hq2Daemon {
     mirrorLocalRoot?: {
       conversationId: string;
       rootMessage: import("../shared/protocol.js").BoardMessage;
+      messages?: import("../shared/protocol.js").BoardMessage[];
     },
   ): Promise<{ delivered: boolean; queued: boolean }> {
-    if (mirrorLocalRoot && mirrorLocalRoot.rootMessage.id.startsWith("local_")) {
-      this.workspaceStore.appendLocalMessage(mirrorLocalRoot.conversationId, {
-        id: mirrorLocalRoot.rootMessage.id,
-        channel: mirrorLocalRoot.rootMessage.channel,
-        threadId: mirrorLocalRoot.rootMessage.threadId,
-        parentId: mirrorLocalRoot.rootMessage.parentId,
-        text: mirrorLocalRoot.rootMessage.text,
-        createdAt: mirrorLocalRoot.rootMessage.createdAt,
-        by: mirrorLocalRoot.rootMessage.by,
-        labels: mirrorLocalRoot.rootMessage.labels,
-      });
+    if (mirrorLocalRoot) {
+      // Never mirror messages for a tombstoned/removed group (review 484 #2)
+      const isRemoved =
+        this.workspaceStore.isGroupRemoved(mirrorLocalRoot.conversationId) ||
+        this.workspaceStore.isGroupRemoved(mirrorLocalRoot.rootMessage.channel);
+      if (!isRemoved) {
+        const toMirror =
+          mirrorLocalRoot.messages && mirrorLocalRoot.messages.length > 0
+            ? mirrorLocalRoot.messages
+            : [mirrorLocalRoot.rootMessage];
+        for (const m of toMirror) {
+          if (!m.id.startsWith("local_")) continue;
+          this.workspaceStore.appendLocalMessage(mirrorLocalRoot.conversationId, {
+            id: m.id,
+            channel: m.channel,
+            threadId: m.threadId,
+            parentId: m.parentId,
+            text: m.text,
+            createdAt: m.createdAt,
+            by: m.by,
+            labels: m.labels,
+          });
+        }
+      }
     }
 
     const resolved = this.findSession(sessionId);
@@ -7636,6 +7745,12 @@ export class Hq2Daemon {
         return this.workspaceStore.getState();
       case "workspace.getLocalMessages":
         return this.workspaceStore.getLocalMessages(String(p.conversationId ?? ""));
+      case "workspace.getAllLocalConversations":
+        return this.workspaceStore.getAllLocalConversations();
+      case "workspace.purgeRemovedChannels":
+        return this.purgeRemovedGroupChannels(
+          Array.isArray(p.channels) ? (p.channels as string[]) : [],
+        );
       case "workspace.setLastConversation":
         this.workspaceStore.setLastConversationId(String(p.conversationId ?? ""));
         return { ok: true };
@@ -7735,6 +7850,12 @@ export class Hq2Daemon {
           String(p.ref ?? ""),
           typeof p.revision === "number" ? p.revision : undefined,
         );
+      case "artifact.readRaw":
+        return this.readArtifactRawFile(
+          String(p.ref ?? ""),
+          Number(p.revision ?? 1),
+          String(p.relPath ?? ""),
+        );
       case "plugin.rpc":
         return this.pluginHost.invokePluginRpc(String(p.pluginId), String(p.method), p.params);
       case "daemon.down":
@@ -7760,15 +7881,29 @@ export class Hq2Daemon {
     const proxy = new RemoteHostProxy({
       host,
       spawnTransport: this.spawnRemoteTransport,
+      previewMode: this.previewMode,
       onStateChange: (state) => {
         this.broadcast({ type: "host.updated", host: state });
+        if (state.status === "connected") {
+          void this.reconcileRemoteHost(host.alias, proxy);
+        }
       },
       onRemoteEvent: (alias, evt) => {
         if (evt.type === "snapshot") {
           this.remoteSnapshots.set(alias, evt.snapshot);
         } else if (evt.type === "local.reply") {
-          // Mirror remote agent's local thread reply back into the hub's workspaceStore (review 479 #1)
+          // Enforce removed-group tombstone on inbound cross-host replies (review 484 #2)!
           const m = evt.message;
+          if (
+            this.workspaceStore.isGroupRemoved(evt.conversationId) ||
+            this.workspaceStore.isGroupRemoved(m.channel)
+          ) {
+            void proxy
+              .call("workspace.purgeRemovedChannels", { channels: [m.channel] })
+              .catch(() => {});
+            return;
+          }
+          // Mirror remote agent's local thread reply back into the hub's workspaceStore (review 479 #1)
           this.workspaceStore.appendLocalMessage(evt.conversationId, {
             id: m.id,
             channel: m.channel,
@@ -7795,12 +7930,60 @@ export class Hq2Daemon {
         .connect()
         .then((snap) => {
           this.remoteSnapshots.set(host.alias, snap);
+          void this.reconcileRemoteHost(host.alias, proxy);
           this.broadcastSnapshot();
         })
         .catch(() => {});
     }
 
     return proxy;
+  }
+
+  /**
+   * Reconciles cross-host state whenever a remote host connects or reconnects (review 484 #1 & #2):
+   * 1. Pushes removed group tombstones so pending remote wakeups on removed groups are cancelled.
+   * 2. Pulls remote local thread messages missed during an outage, deduplicated by message ID,
+   *    strictly skipping any tombstoned/removed group.
+   */
+  async reconcileRemoteHost(alias: string, proxy?: RemoteHostProxy): Promise<void> {
+    const p = proxy ?? this.remoteProxies.get(alias);
+    if (!p || p.state.status !== "connected") return;
+    const removedChannels = this.workspaceStore.getState().removedGroupChannels;
+    if (removedChannels.length > 0) {
+      await p.call("workspace.purgeRemovedChannels", { channels: removedChannels }).catch(() => {});
+    }
+    try {
+      const remoteConvs = await p.call<
+        Record<string, import("../shared/workspace.js").LocalConversationStore>
+      >("workspace.getAllLocalConversations", {});
+      let mergedAny = false;
+      for (const [convId, store] of Object.entries(remoteConvs ?? {})) {
+        if (this.workspaceStore.isGroupRemoved(convId)) continue;
+        for (const m of store.messages ?? []) {
+          if (this.workspaceStore.isGroupRemoved(m.channel)) continue;
+          const existing = this.workspaceStore.getLocalMessages(convId).some((x) => x.id === m.id);
+          if (!existing) {
+            this.workspaceStore.appendLocalMessage(convId, {
+              id: m.id,
+              channel: m.channel,
+              threadId: m.threadId,
+              parentId: m.parentId,
+              text: m.text,
+              createdAt: m.createdAt,
+              by: m.by,
+              labels: m.labels,
+              sessionId: m.sessionId,
+            });
+            mergedAny = true;
+          }
+        }
+      }
+      if (mergedAny) {
+        this.broadcastSnapshot();
+      }
+    } catch {
+      // Older remote daemon without workspace.getAllLocalConversations
+    }
   }
 
   private requireRemoteProxy(alias: string): RemoteHostProxy {

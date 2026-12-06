@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { extname } from "node:path";
-import type { ArtifactStore } from "./artifacts.js";
+import type { ArtifactStore, ReadArtifactResult } from "./artifacts.js";
 import { locateAnnotationInText, type ArtifactAnnotation } from "../shared/artifacts.js";
 
 export interface ArtifactServerCallbacks {
@@ -22,6 +22,15 @@ export interface ArtifactServerCallbacks {
     artifactRef: string,
     threadId?: string,
   ) => Promise<Array<{ id: string; author: string; text: string; createdAt: string }>>;
+  /** Optional federated artifact reader so remote artifacts open on the operator's local 127.0.0.1 server (review 484 #3). */
+  readArtifact?: (ref: string) => Promise<ReadArtifactResult>;
+  /** Optional federated raw file reader for remote HTML/asset parts. */
+  readRemoteRawFile?: (
+    host: string,
+    ref: string,
+    revNum: number,
+    relPath: string,
+  ) => Promise<{ contentBase64: string; mime: string } | null>;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -125,7 +134,9 @@ export class ArtifactBrowserServer {
 
   getArtifactUrl(ref: string, revNumber?: number): string | null {
     if (!this.port) return null;
-    const clean = ref.trim().toUpperCase();
+    const trimmed = ref.trim();
+    const qualified = trimmed.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+    const clean = qualified ? `${qualified[1]}:${qualified[2]!.toUpperCase()}` : trimmed.toUpperCase();
     return revNumber !== undefined
       ? `http://127.0.0.1:${this.port}/a/${encodeURIComponent(clean)}/${revNumber}`
       : `http://127.0.0.1:${this.port}/a/${encodeURIComponent(clean)}`;
@@ -156,12 +167,35 @@ export class ArtifactBrowserServer {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.port || 80}`);
     const pathname = decodeURIComponent(url.pathname);
 
-    // 1. Serve immutable stored file/asset for sandboxed HTML iframe or download
-    const rawMatch = pathname.match(/^\/raw\/(A\d+)\/(\d+)\/(.+)$/i);
+    // 1. Serve immutable stored file/asset for sandboxed HTML iframe or download (supports local + host:A1 remote proxy)
+    const rawMatch = pathname.match(/^\/raw\/((?:[a-zA-Z0-9._-]+:)?A\d+)\/(\d+)\/(.+)$/i);
     if (req.method === "GET" && rawMatch) {
-      const ref = rawMatch[1]!.toUpperCase();
+      const rawRef = rawMatch[1]!;
       const revNum = Number.parseInt(rawMatch[2]!, 10);
       const relPath = rawMatch[3]!;
+      const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+      if (qualified && this.callbacks.readRemoteRawFile) {
+        const remoteFile = await this.callbacks.readRemoteRawFile(
+          qualified[1]!,
+          qualified[2]!.toUpperCase(),
+          revNum,
+          relPath,
+        );
+        if (!remoteFile) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Asset not found");
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": remoteFile.mime,
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "Content-Security-Policy":
+            "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'",
+        });
+        res.end(Buffer.from(remoteFile.contentBase64, "base64"));
+        return;
+      }
+      const ref = (qualified ? qualified[2]! : rawRef).toUpperCase();
       const fullPath = this.store.resolveStoredFilePath(ref, revNum, relPath);
       if (!fullPath) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -181,19 +215,23 @@ export class ArtifactBrowserServer {
     }
 
     // 2. JSON API: read artifact revision + anchored annotations + thread replies
-    const apiReadMatch = pathname.match(/^\/api\/artifact\/(A\d+)(?:\/(\d+))?$/i);
+    const apiReadMatch = pathname.match(/^\/api\/artifact\/((?:[a-zA-Z0-9._-]+:)?A\d+)(?:\/(\d+))?$/i);
     if (req.method === "GET" && apiReadMatch) {
-      const ref = apiReadMatch[1]!.toUpperCase();
+      const rawRef = apiReadMatch[1]!;
+      const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+      const ref = qualified ? `${qualified[1]}:${qualified[2]!.toUpperCase()}` : rawRef.toUpperCase();
       const revParam = apiReadMatch[2] ?? url.searchParams.get("rev");
       const target = revParam ? `${ref}@${revParam}` : ref;
       try {
-        const data = this.store.read(target);
+        const data = this.callbacks.readArtifact
+          ? await this.callbacks.readArtifact(target)
+          : this.store.read(target);
         const prevRev =
           data.revision.number > 1
             ? data.artifact.revisions.find((r) => r.number === data.revision.number - 1)
             : undefined;
         const prevContents: Record<string, string> = {};
-        if (prevRev) {
+        if (prevRev && !qualified) {
           for (const p of prevRev.parts) {
             const txt = this.store.readPartText(data.artifact.ref, prevRev.number, p);
             if (txt !== undefined) prevContents[p.name] = txt;
@@ -213,6 +251,8 @@ export class ArtifactBrowserServer {
           : [];
         sendJson(res, 200, {
           ...data,
+          // Keep the viewer's qualified ref intact for raw asset & annotation URLs
+          displayRef: ref,
           prevRevisionNumber: prevRev?.number ?? null,
           prevContents,
           earlierResolved,
@@ -225,7 +265,7 @@ export class ArtifactBrowserServer {
     }
 
     // 3. JSON API: create annotation from browser viewer (CSRF + same-origin protected; review 453 C)
-    const apiAnnotateMatch = pathname.match(/^\/api\/artifact\/(A\d+)\/(\d+)\/annotate$/i);
+    const apiAnnotateMatch = pathname.match(/^\/api\/artifact\/((?:[a-zA-Z0-9._-]+:)?A\d+)\/(\d+)\/annotate$/i);
     if (req.method === "POST" && apiAnnotateMatch) {
       const origin = req.headers.origin;
       const expectedOrigin = `http://127.0.0.1:${this.port}`;
@@ -238,7 +278,9 @@ export class ArtifactBrowserServer {
         sendJson(res, 403, { error: "Missing or invalid viewer session token." });
         return;
       }
-      const ref = apiAnnotateMatch[1]!.toUpperCase();
+      const rawRef = apiAnnotateMatch[1]!;
+      const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+      const ref = qualified ? `${qualified[1]}:${qualified[2]!.toUpperCase()}` : rawRef.toUpperCase();
       const revNum = Number.parseInt(apiAnnotateMatch[2]!, 10);
       const body = await readBodyJson(req);
       const text = typeof body.text === "string" ? body.text : "";
@@ -267,10 +309,12 @@ export class ArtifactBrowserServer {
       return;
     }
 
-    // 4. Viewer HTML page
-    const pageMatch = pathname.match(/^\/a\/(A\d+)(?:\/(\d+))?$/i);
+    // 4. Viewer HTML page (accepts local `A1` and federated `builder:A1`)
+    const pageMatch = pathname.match(/^\/a\/((?:[a-zA-Z0-9._-]+:)?A\d+)(?:\/(\d+))?$/i);
     if (req.method === "GET" && pageMatch) {
-      const ref = pageMatch[1]!.toUpperCase();
+      const rawRef = pageMatch[1]!;
+      const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+      const ref = qualified ? `${qualified[1]}:${qualified[2]!.toUpperCase()}` : rawRef.toUpperCase();
       const rev = pageMatch[2] ? Number.parseInt(pageMatch[2], 10) : undefined;
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
@@ -493,10 +537,10 @@ function renderMarkdown(md) {
   const lines = md.replace(/\\r\\n/g, "\\n").split("\\n");
   let out = [];
   let inCode = false, codeLines = [];
-  let inList = false;
+  let inList = null; // "ul" | "ol" | null
   let inTable = false, tableRows = [];
 
-  const flushList = () => { if (inList) { out.push("</ul>"); inList = false; } };
+  const flushList = () => { if (inList) { out.push("</" + inList + ">"); inList = null; } };
   const flushTable = () => {
     if (!inTable) return;
     let html = "<table>";
@@ -540,12 +584,19 @@ function renderMarkdown(md) {
       out.push("<h" + lvl + ">" + inlineMd(h[2]) + "</h" + lvl + ">");
       continue;
     }
-    const li = line.match(/^\\s*[-*]\\s+(.+)$/);
-    if (li) {
-      if (!inList) { out.push("<ul>"); inList = true; }
-      out.push("<li>" + inlineMd(li[1]) + "</li>");
+    const uli = line.match(/^\\s*[-*]\\s+(.+)$/);
+    if (uli) {
+      if (inList !== "ul") { flushList(); out.push("<ul>"); inList = "ul"; }
+      out.push("<li>" + inlineMd(uli[1]) + "</li>");
       continue;
-    } else { flushList(); }
+    }
+    const oli = line.match(/^\\s*\\d+\\.\\s+(.+)$/);
+    if (oli) {
+      if (inList !== "ol") { flushList(); out.push("<ol>"); inList = "ol"; }
+      out.push("<li>" + inlineMd(oli[1]) + "</li>");
+      continue;
+    }
+    flushList();
 
     if (line.startsWith("> ")) {
       out.push("<blockquote>" + inlineMd(line.slice(2)) + "</blockquote>");
@@ -694,7 +745,7 @@ function render() {
     viewer.innerHTML = '<div class="empty">No readable part selected.</div>';
   } else if (curPartObj.kind === "html") {
     const encodedPath = (curPartObj.storedRelPath || curPartObj.name).split("/").map(encodeURIComponent).join("/");
-    const src = "/raw/" + encodeURIComponent(state.artifact.ref) + "/" + state.revision.number + "/" + encodedPath;
+    const src = "/raw/" + encodeURIComponent(state.displayRef || ARTIFACT_REF) + "/" + state.revision.number + "/" + encodedPath;
     viewer.innerHTML = '<iframe class="html-preview" sandbox="allow-scripts" src="' + src + '"></iframe>';
   } else if (showDiff && canDiff) {
     viewer.innerHTML = renderSimpleDiff(state.prevContents[curPartObj.name], state.partContents[curPartObj.name] || "");

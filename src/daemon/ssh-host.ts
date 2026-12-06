@@ -38,11 +38,34 @@ export function buildSshBaseArgs(host: HostConfig): string[] {
 }
 
 /**
+ * Resolves the remote `hq2` CLI prefix for SSH commands.
+ * In preview mode (`HQ2_PREVIEW=1` or `previewMode: true`), NEVER runs bare `hq2` against the
+ * remote machine's live `~/.hq2` — requires an explicit isolated remote preview endpoint (review 484 #4).
+ */
+export function resolveRemoteHq2Cli(host: HostConfig, previewMode?: boolean): string {
+  const isPreview = previewMode ?? process.env.HQ2_PREVIEW === "1";
+  if (!isPreview) return "hq2";
+  const isolated =
+    host.remotePreviewCommand?.trim() || process.env.HQ2_REMOTE_PREVIEW_CMD?.trim();
+  if (!isolated) {
+    throw new Error(
+      `Preview mode blocks SSH access to live remote host "${host.alias}". Configure an isolated remote preview endpoint (HQ2_REMOTE_PREVIEW_CMD or host.remotePreviewCommand) first.`,
+    );
+  }
+  return isolated;
+}
+
+/**
  * Builds interactive `ssh -t` spawn arguments to step directly into a remote
  * agent's `tmux -L hq2` PTY with `-d` hand-over.
  */
-export function buildSshAttachArgs(host: HostConfig, sessionIdOrName: string): string[] {
-  const remoteCmd = `hq2 attach ${shellQuote(sessionIdOrName)}`;
+export function buildSshAttachArgs(
+  host: HostConfig,
+  sessionIdOrName: string,
+  options?: { previewMode?: boolean },
+): string[] {
+  const cli = resolveRemoteHq2Cli(host, options?.previewMode);
+  const remoteCmd = `${cli} attach ${shellQuote(sessionIdOrName)}`;
   return [
     "-t",
     ...(host.sshOptions ?? []),
@@ -145,6 +168,8 @@ export interface RemoteHostConnectionOptions {
   host: HostConfig;
   /** Override spawn command for loopback/test harnesses (defaults to `ssh`). */
   spawnTransport?: (host: HostConfig) => ChildProcess;
+  /** When true, blocks bare SSH `hq2` commands unless `host.remotePreviewCommand` / `HQ2_REMOTE_PREVIEW_CMD` is set. */
+  previewMode?: boolean;
   onStateChange?: (state: HostRuntimeState) => void;
   onRemoteEvent?: (hostAlias: string, event: DaemonEvent) => void;
 }
@@ -188,16 +213,19 @@ export class RemoteHostProxy {
 
     const child = this.options.spawnTransport
       ? this.options.spawnTransport(this.options.host)
-      : spawn(
-          "ssh",
-          [
-            ...buildSshBaseArgs(this.options.host),
-            "-T",
-            this.options.host.target,
-            "hq2 daemon --stdio",
-          ],
-          { stdio: ["pipe", "pipe", "pipe"] },
-        );
+      : (() => {
+          const remoteCli = resolveRemoteHq2Cli(this.options.host, this.options.previewMode);
+          return spawn(
+            "ssh",
+            [
+              ...buildSshBaseArgs(this.options.host),
+              "-T",
+              this.options.host.target,
+              `${remoteCli} daemon --stdio`,
+            ],
+            { stdio: ["pipe", "pipe", "pipe"] },
+          );
+        })();
 
     this.child = child;
     let stderrBuf = "";

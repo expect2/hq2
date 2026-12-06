@@ -150,6 +150,8 @@ export interface HostConfig {
   alias: string;
   target: string; // e.g. "alice@mini.tailnet" or "mini"
   sshOptions?: string[];
+  /** Explicit isolated remote CLI command for preview mode (prevents preview from hitting live remote `~/.hq2`). */
+  remotePreviewCommand?: string;
   platform?: NodeJS.Platform;
   bootMethod?: "launchd" | "systemd" | "crontab" | "none";
   addedAt: string;

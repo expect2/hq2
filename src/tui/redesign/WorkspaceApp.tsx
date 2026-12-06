@@ -176,6 +176,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   const [answeringRequest, setAnsweringRequest] = useState<{
     threadId: string;
     label: string;
+    postedAlready?: boolean;
   } | null>(null);
   const [sending, setSending] = useState(false);
   const [completionIdx, setCompletionIdx] = useState(0);
@@ -675,10 +676,12 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       ? stripInlineMarkdown(rawTopic.split(/\r?\n/)[0] ?? rawTopic).slice(0, 32)
       : "";
     if (!cleanTopic) return base;
+    // Keep recipient visible even in narrow/120-col thread drawer by shortening the topic first (review 483 #1)
+    const shortTopic = cleanTopic.length > 14 ? `${cleanTopic.slice(0, 13)}…` : cleanTopic;
     return {
       ...base,
-      label: base.label.replace(/^Reply in thread/, `Reply to "${cleanTopic}"`),
-      compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply: ${cleanTopic}`),
+      label: base.label.replace(/^Reply in thread/, `Reply (${shortTopic})`),
+      compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply (${shortTopic})`),
     };
   }, [target, threadDraft, snapshot, workspace, sidePanel, threadCache, threads, localMessagesByConv, activeConvId]);
 
@@ -884,10 +887,11 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   const submitMainDraft = useCallback(async () => {
     const submittedRaw = mainDraft;
     const text = submittedRaw.trim();
-    if (!text || sending) return;
+    const isRetrySettleOnly = Boolean(answeringRequest?.postedAlready);
+    if ((!text && !isRetrySettleOnly) || sending) return;
     const submittedKey = mainDraftKey;
 
-    if (text.startsWith("/")) {
+    if (text.startsWith("/") && !isRetrySettleOnly) {
       setDraftForKey(submittedKey, "");
       syncTextareaValue(mainComposerRef.current, "");
       const handled = await runSlashCommand(text);
@@ -910,6 +914,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     if (answeringTarget) setAnsweringRequest(null);
 
     setSending(true);
+    let answerPostedNow = Boolean(answeringTarget?.postedAlready);
     try {
       if (currentTarget.kind === "session") {
         // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
@@ -926,14 +931,27 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       } else if (currentTarget.kind === "assistant") {
         await backend.sendAssistantMessage?.(text);
       } else if (answeringTarget && backend.replyBoardThread) {
-        await backend.replyBoardThread(answeringTarget.threadId, text);
-        // Settle the answered decision immediately & durably so it leaves AWAITING YOUR RESPONSE (review 469 #2)
+        // 1. Require a real acknowledged Board reply before settling (review 486)!
+        if (!answeringTarget.postedAlready) {
+          const posted = await backend.replyBoardThread(answeringTarget.threadId, text);
+          if (!posted || typeof posted !== "object" || !("id" in posted) || !posted.id) {
+            throw new Error("Reply was not acknowledged by Board — decision remains open.");
+          }
+          answerPostedNow = true;
+        }
+        // 2. Persist settlement (retry once automatically; if still failing, keep retry-settle-only state without reposting!)
+        if (backend.markDecisionSettled) {
+          try {
+            await backend.markDecisionSettled(answeringTarget.threadId);
+          } catch {
+            await backend.markDecisionSettled(answeringTarget.threadId);
+          }
+        }
         setLocalSettledDecisions((prev) => {
           const next = new Set(prev);
           next.add(answeringTarget.threadId);
           return next;
         });
-        await backend.markDecisionSettled?.(answeringTarget.threadId).catch(() => {});
         pushToast("info", "Answer sent and decision settled.");
       } else if ((currentTeam || currentGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
         const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
@@ -952,14 +970,28 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         });
       }
     } catch (err) {
-      // Failure restores the failed text WITHOUT clobbering any newer text typed mid-flight (spec §4 Rule 6, review 468 #1)
-      setDrafts((prev) => {
-        const newer = prev[submittedKey] ?? "";
-        const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
-        return { ...prev, [submittedKey]: restored };
-      });
-      if (answeringTarget) setAnsweringRequest(answeringTarget);
-      pushToast("error", err instanceof Error ? err.message : String(err));
+      if (answeringTarget && answerPostedNow) {
+        // Reply IS posted, settlement write failed -> keep retry-settle-only so operator NEVER double-posts!
+        setAnsweringRequest({
+          threadId: answeringTarget.threadId,
+          label: "Answer posted — press Enter to retry settling decision",
+          postedAlready: true,
+        });
+        pushToast(
+          "warn",
+          `Answer posted, but settling failed (${err instanceof Error ? err.message : String(err)}). Press Enter to retry settling without reposting.`,
+        );
+      } else {
+        // Failure restores the failed text WITHOUT clobbering any newer text typed mid-flight (spec §4 Rule 6, review 468 #1)
+        setDrafts((prev) => {
+          const newer = prev[submittedKey] ?? "";
+          const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+          syncTextareaValue(mainComposerRef.current, restored);
+          return { ...prev, [submittedKey]: restored };
+        });
+        if (answeringTarget) setAnsweringRequest(answeringTarget);
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setSending(false);
     }
@@ -1029,6 +1061,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       setDrafts((prev) => {
         const newer = prev[submittedKey] ?? "";
         const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+        syncTextareaValue(panelComposerRef.current, restored);
         return { ...prev, [submittedKey]: restored };
       });
       pushToast("error", err instanceof Error ? err.message : String(err));

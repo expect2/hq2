@@ -22,7 +22,8 @@ export const DEFAULT_POINT_PERSON_RANKING: Readonly<PointPersonRankingConfig> = 
   primaryOrder: "family-first",
   criteriaOrder: ["family", "size", "effort"],
   familyOrder: ["claude", "gemini", "astra"],
-  smallModelPatterns: ["haiku", "flash-lite", "flash", "mini", "nano", "small", "fast"],
+  // Omit "fast" so a large model run in a fast mode is never misranked as small (review 483 #3)
+  smallModelPatterns: ["haiku", "flash-lite", "flash", "mini", "nano", "small"],
 };
 
 export interface GroupChat {

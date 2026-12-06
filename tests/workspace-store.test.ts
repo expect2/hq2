@@ -6,6 +6,7 @@ import { createConnection } from "node:net";
 import { Hq2Client } from "../src/daemon/client.js";
 import { formatWakeupPrompt } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { buildSshAttachArgs, resolveRemoteHq2Cli } from "../src/daemon/ssh-host.js";
 import { TmuxController } from "../src/daemon/tmux.js";
 import { WorkspaceStore } from "../src/daemon/workspace-store.js";
 import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
@@ -573,8 +574,102 @@ describe("Point person model classification & configurable ranking", () => {
       expect(remoteCalls[0]!.method).toBe("session.wakeup");
       expect(remoteCalls[0]!.params.sessionId).toBe("s_parker");
       expect(remoteCalls[0]!.params.mirrorLocalRoot).toBeTruthy();
+
+      // Case 3: Follow-up reply mirrors BOTH root and follow-up messages to remote host (review 484 #1)
+      await daemon.sendLocalConversationPost({
+        conversationId: "standalone:s_parker",
+        threadId: withProxy.message.id,
+        text: "Please include the Friday run",
+      });
+      const followupMirror = remoteCalls[1]!.params.mirrorLocalRoot as {
+        messages?: Array<{ text: string }>;
+      };
+      expect(followupMirror.messages?.map((m) => m.text)).toContain("Please include the Friday run");
+
+      // Case 4: Reconcile missed replies on reconnect & honor removed-group tombstones (review 484 #1 & #2)
+      const grp = daemon.workspaceStore.createGroup({ name: "CrossHost", memberSessionIds: ["s_parker"] });
+      const removedChannel = grp.boardChannel;
+      daemon.removeGroupConversation(grp.id);
+      const purgedChannels: string[][] = [];
+      (daemon as unknown as {
+        remoteProxies: Map<string, { state: { status: string }; call: (m: string, p: Record<string, unknown>) => Promise<unknown>; dispose: () => void }>;
+      }).remoteProxies.set("mini", {
+        state: { status: "connected" },
+        call: async (method, params) => {
+          if (method === "workspace.purgeRemovedChannels") {
+            purgedChannels.push(params.channels as string[]);
+            return { purgedWakeups: 1 };
+          }
+          if (method === "workspace.getAllLocalConversations") {
+            return {
+              "standalone:s_parker": {
+                conversationId: "standalone:s_parker",
+                updatedAt: "2026-12-06T12:00:00Z",
+                messages: [
+                  {
+                    id: "local_offline_reply",
+                    channel: "standalone:s_parker",
+                    threadId: withProxy.message.id,
+                    text: "Offline reply recovered on reconnect",
+                    createdAt: "2026-12-06T12:00:00Z",
+                    by: { profile: "parker", name: "parker" },
+                    localOnly: true,
+                  },
+                ],
+              },
+              [`group:${grp.id}`]: {
+                conversationId: `group:${grp.id}`,
+                updatedAt: "2026-12-06T12:01:00Z",
+                messages: [
+                  {
+                    id: "local_removed_reply",
+                    channel: removedChannel,
+                    text: "Should be dropped by tombstone",
+                    createdAt: "2026-12-06T12:01:00Z",
+                    by: { profile: "parker", name: "parker" },
+                    localOnly: true,
+                  },
+                ],
+              },
+            };
+          }
+          return { ok: true };
+        },
+        dispose: () => {},
+      });
+      await daemon.reconcileRemoteHost("mini");
+      // Tombstones pushed to remote; offline standalone reply recovered; removed-group reply dropped!
+      expect(purgedChannels.flat()).toContain(removedChannel);
+      expect(
+        daemon.workspaceStore.getLocalMessages("standalone:s_parker").some((m) => m.id === "local_offline_reply"),
+      ).toBe(true);
+      expect(daemon.workspaceStore.getLocalMessages(`group:${grp.id}`)).toHaveLength(0);
     } finally {
       await daemon.shutdown();
     }
+
+    // Case 5: Preview mode blocks live SSH remote commands unless an isolated remotePreviewCommand is configured (review 484 #4)
+    const liveHost = {
+      alias: "builder",
+      target: "meir@builder.tailnet",
+      addedAt: "2026-12-06T10:00:00Z",
+    };
+    expect(() => resolveRemoteHq2Cli(liveHost, true)).toThrow(/preview mode blocks ssh/i);
+    expect(() => buildSshAttachArgs(liveHost, "s_parker", { previewMode: true })).toThrow(
+      /preview mode blocks ssh/i,
+    );
+    const previewHost = {
+      ...liveHost,
+      remotePreviewCommand: "HQ2_HOME=/tmp/p HQ2_PREVIEW=1 /opt/hq2-preview/bin/hq2",
+    };
+    expect(buildSshAttachArgs(previewHost, "s_parker", { previewMode: true }).at(-1)).toContain(
+      "/opt/hq2-preview/bin/hq2 attach s_parker",
+    );
+
+    // Case 6: Large model with "fast" suffix is NOT misclassified as small (review 483 #3)
+    const opusFast = classifyAgentModel(
+      makeSession({ id: "s_fast", model: "claude-opus-4-6-fast" }),
+    );
+    expect(opusFast.sizeTier).toBe(2);
   });
 });

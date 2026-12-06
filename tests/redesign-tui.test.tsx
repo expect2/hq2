@@ -689,8 +689,17 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       sessions: [ella],
     });
     const markDecisionSettled = vi.fn(async () => {});
-    const { backend, replyBoardThread } = makeBackend(snap, {
+    const replyBoardThread = vi.fn(async (threadId: string, text: string) => ({
+      id: "rep_dec_42",
+      channel: "hq/alpha",
+      threadId,
+      text,
+      createdAt: "2026-12-06T10:05:00Z",
+      by: { handle: "meir" },
+    }));
+    const { backend } = makeBackend(snap, {
       listBoardThreads: async () => [decThread],
+      replyBoardThread,
       markDecisionSettled,
     });
     const tui = await renderTui(
@@ -1099,5 +1108,140 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     } finally {
       tui.unmount();
     }
+  });
+
+  it("refuses to settle a decision when board.reply returns null and retries settlement without reposting on failure (review 486)", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const decThread: BoardThreadSummary = {
+      id: "th_dec_noack",
+      channel: "hq/alpha",
+      title: "Approve migration?",
+      rootText: "Approve migration?",
+      preview: "Approve migration?",
+      authorLabel: "@alpha-ella",
+      isHuman: false,
+      labels: { status: "open", request: "decision" },
+      replyCount: 0,
+      createdAt: "2026-12-06T10:00:00Z",
+      updatedAt: "2026-12-06T10:00:00Z",
+    };
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+    });
+
+    // Case A: replyBoardThread returns null (unacknowledged) -> MUST NOT settle, badge stays, draft restored!
+    const markSettledNull = vi.fn(async () => {});
+    const replyNull = vi.fn(async () => null);
+    const { backend: bNull } = makeBackend(snap, {
+      listBoardThreads: async () => [decThread],
+      replyBoardThread: replyNull,
+      markDecisionSettled: markSettledNull,
+    });
+    const tuiNull = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={bNull} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tuiNull.settle();
+      await keys(tuiNull, TAB, TAB, "\r");
+      for (const ch of "Ship it") await keys(tuiNull, ch);
+      await keys(tuiNull, "\r");
+      await tuiNull.settle();
+
+      expect(replyNull).toHaveBeenCalledTimes(1);
+      expect(markSettledNull).not.toHaveBeenCalled();
+      expect(tuiNull.lastFrame()).toContain("▲1");
+      expect(tuiNull.lastFrame()).toContain("Ship it");
+    } finally {
+      tuiNull.unmount();
+    }
+
+    // Case B: replyBoardThread succeeds with an ID, markDecisionSettled fails twice -> Enter retries ONLY settlement (no repost)!
+    let settleAttempts = 0;
+    const markSettledFlaky = vi.fn(async () => {
+      settleAttempts += 1;
+      if (settleAttempts <= 2) throw new Error("disk busy");
+    });
+    const replyOk = vi.fn(async (tid: string, text: string) => ({
+      id: "rep_ack_1",
+      channel: "hq/alpha",
+      threadId: tid,
+      text,
+      createdAt: "2026-12-06T10:05:00Z",
+      by: { handle: "meir" },
+    }));
+    const { backend: bFlaky } = makeBackend(snap, {
+      listBoardThreads: async () => [decThread],
+      replyBoardThread: replyOk,
+      markDecisionSettled: markSettledFlaky,
+    });
+    const tuiFlaky = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={bFlaky} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tuiFlaky.settle();
+      await keys(tuiFlaky, TAB, TAB, "\r");
+      for (const ch of "Approved") await keys(tuiFlaky, ch);
+      await keys(tuiFlaky, "\r");
+      await tuiFlaky.settle();
+
+      // Reply posted ONCE, settlement failed (2 auto attempts), badge still open, composer prompts retry-settle
+      expect(replyOk).toHaveBeenCalledTimes(1);
+      expect(markSettledFlaky).toHaveBeenCalledTimes(2);
+      expect(tuiFlaky.lastFrame()).toContain("▲1");
+      expect(tuiFlaky.lastFrame()).toContain("retry settling");
+
+      // Pressing Enter retries ONLY settlement without calling replyBoardThread a second time!
+      await keys(tuiFlaky, "\r");
+      await tuiFlaky.settle();
+      expect(replyOk).toHaveBeenCalledTimes(1);
+      expect(markSettledFlaky).toHaveBeenCalledTimes(3);
+      expect(tuiFlaky.lastFrame()).not.toContain("▲1");
+    } finally {
+      tuiFlaky.unmount();
+    }
+  });
+
+  it("matches artifact cards strictly by originHost so Builder A1 never opens Desk A1 (review 484 #3)", () => {
+    const deskArt = {
+      ref: "A1",
+      latestRevisionRef: "A1@1",
+      latestRevisionNumber: 1,
+      title: "Desk study",
+      author: "ella",
+      conversationId: "team:t1",
+      channel: "hq/alpha",
+      originHost: "local",
+      summary: "Desk summary",
+      parts: [],
+      annotationCount: 0,
+      updatedAt: "2026-12-06T10:00:00Z",
+    };
+    const builderArt = {
+      ref: "builder:A1",
+      latestRevisionRef: "builder:A1@1",
+      latestRevisionNumber: 1,
+      title: "Builder study",
+      author: "parker",
+      conversationId: "team:t1",
+      channel: "hq/alpha",
+      originHost: "builder",
+      summary: "Builder summary",
+      parts: [],
+      annotationCount: 0,
+      updatedAt: "2026-12-06T10:01:00Z",
+    };
+    const builderCardMsg = {
+      id: "m_builder_card",
+      channel: "hq/alpha",
+      text: "Published A1@1 — Builder study",
+      createdAt: "2026-12-06T10:01:00Z",
+      labels: { artifact: "A1", artifact_host: "builder" },
+    };
+    const matched = findArtifactForMessage(builderCardMsg, [deskArt, builderArt]);
+    expect(matched?.title).toBe("Builder study");
+    expect(matched?.ref).toBe("builder:A1");
   });
 });
