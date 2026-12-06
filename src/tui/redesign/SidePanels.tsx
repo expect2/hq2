@@ -96,6 +96,7 @@ export interface ThreadDrawerProps {
   guests: readonly ThreadGuestEntry[];
   narrowMode: boolean;
   focusedRegion: "panel" | "panel-composer" | "other";
+  selectedPassageIndex?: number;
   draft: string;
   audience: ComposerAudiencePreview;
   alsoSendToChannel: boolean;
@@ -116,11 +117,24 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
   const { width, height, channelTitle, thread, loadingError, sessions, guests, narrowMode, focusedRegion } = props;
   const innerW = Math.max(20, width - 4);
 
+  const passageMsgIds = thread
+    ? [thread.root, ...thread.replies]
+        .filter((m) => Boolean(extractArtifactPassageRef(m)))
+        .map((m) => m.id)
+    : [];
+  const activePassageMsgId =
+    focusedRegion === "panel" && passageMsgIds.length > 0
+      ? passageMsgIds[
+          Math.max(0, Math.min(props.selectedPassageIndex ?? 0, passageMsgIds.length - 1))
+        ]
+      : undefined;
+
   const renderMsg = (msg: BoardMessage, isRoot: boolean) => {
     const rawAuthor = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "you";
     const author = resolveDisplayAuthorName(rawAuthor, sessions ?? []);
     const time = formatSpecTimestamp(msg.createdAt);
     const passage = extractArtifactPassageRef(msg);
+    const isPassageSelected = Boolean(passage && msg.id === activePassageMsgId);
     const lines = renderMarkdownLines(msg.text, Math.max(16, innerW), {
       keyPrefix: msg.id,
       baseFg: isRoot ? T.ink : T.dim,
@@ -143,10 +157,11 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
           </text>
           {passage && props.onOpenArtifactPassage ? (
             <text
-              fg={T.focus}
+              fg={isPassageSelected ? T.paper : T.dim}
+              bg={isPassageSelected ? T.focus : undefined}
               onMouseDown={() => props.onOpenArtifactPassage?.(passage)}
             >
-              Open passage ↗
+              {isPassageSelected ? " ↵ Open passage ↗ " : "Tab → ↵ passage"}
             </text>
           ) : null}
         </box>
@@ -286,6 +301,7 @@ export interface AgentsDrawerProps {
   members: readonly AgentSession[];
   pointPersonId?: string;
   selectedIndex: number;
+  selectedActionIndex?: number;
   focused: boolean;
   narrowMode: boolean;
   onOpenPanes: () => void;
@@ -381,21 +397,60 @@ export function AgentsDrawer(props: AgentsDrawerProps) {
                     {truncateToWidth(`${activity} · ${m.model ?? m.harness}`, Math.max(12, innerW - 4))}
                   </text>
                 </box>
-                <box height={1} paddingLeft={2} flexDirection="row" gap={3}>
-                  <text fg={T.focus} onMouseDown={() => props.onOpenSession(m.id)}>
-                    Open session
-                  </text>
-                  {props.onOpenWorkspace && m.cwd ? (
-                    <text fg={T.focus} onMouseDown={() => props.onOpenWorkspace?.(m)}>
-                      Open workspace
-                    </text>
-                  ) : null}
-                  {!isPoint ? (
-                    <text fg={T.muted} onMouseDown={() => props.onSetPointPerson(m.id)}>
-                      Set point person
-                    </text>
-                  ) : null}
+                <box height={1} paddingLeft={2} flexDirection="row" gap={2}>
+                  {(() => {
+                    const rowActions: Array<{
+                      id: "session" | "workspace" | "point";
+                      label: string;
+                      onRun: () => void;
+                    }> = [
+                      {
+                        id: "session",
+                        label: "Open session",
+                        onRun: () => props.onOpenSession(m.id),
+                      },
+                      ...(props.onOpenWorkspace && m.cwd
+                        ? [
+                            {
+                              id: "workspace" as const,
+                              label: "Open workspace",
+                              onRun: () => props.onOpenWorkspace?.(m),
+                            },
+                          ]
+                        : []),
+                      ...(!isPoint
+                        ? [
+                            {
+                              id: "point" as const,
+                              label: "Set point person",
+                              onRun: () => props.onSetPointPerson(m.id),
+                            },
+                          ]
+                        : []),
+                    ];
+                    const activeActIdx = isSel
+                      ? Math.max(0, Math.min(props.selectedActionIndex ?? 0, rowActions.length - 1))
+                      : -1;
+                    return rowActions.map((act, aIdx) => {
+                      const actFocused = isSel && activeActIdx === aIdx;
+                      return (
+                        <text
+                          key={act.id}
+                          fg={actFocused ? T.paper : T.dim}
+                          bg={actFocused ? T.focus : undefined}
+                          onMouseDown={act.onRun}
+                        >
+                          {actFocused ? ` ${act.label} ` : act.label}
+                        </text>
+                      );
+                    });
+                  })()}
                 </box>
+                {isSel ? (
+                  <box height={1} paddingLeft={2}>
+                    <text fg={T.muted}>←/→ choose  ↵ open</text>
+                  </box>
+                ) : null}
               </box>
             );
           })

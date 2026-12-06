@@ -12,6 +12,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { HQ2_BUILD_ID } from "../shared/build-info.js";
 import { allocateCallsign, sanitizeAgentName, sanitizeSlug } from "../shared/callsigns.js";
 import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
 import { getHq2Paths } from "../shared/paths.js";
@@ -871,6 +872,7 @@ export class Hq2Daemon {
     const target = this.boardRouter.getResolvedTarget();
     return {
       daemonPid: process.pid,
+      daemonBuildId: HQ2_BUILD_ID,
       hostAlias: this.hostAlias,
       sessions: this.getMergedSessions(),
       teams: this.getMergedTeams(),

@@ -33,6 +33,7 @@ import {
 
 export interface NewTeamModalProps {
   cwd: string;
+  initialMode?: "team" | "solo";
   templates: TeamTemplate[];
   teams?: Team[];
   hosts: HostRuntimeState[];
@@ -70,7 +71,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
   ];
   const hostAliases = props.hosts.map((h) => h.alias);
 
-  const [mode, setMode] = useState<"team" | "solo">("team");
+  const [mode, setMode] = useState<"team" | "solo">(props.initialMode ?? "team");
   const [sourceIdx, setSourceIdx] = useState(0);
   const [teamName, setTeamName] = useState("");
   const [dirText, setDirText] = useState(props.cwd);

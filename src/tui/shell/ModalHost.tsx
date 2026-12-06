@@ -88,6 +88,7 @@ export function ModalHost(props: ModalHostProps) {
       {modal.kind === "new" ? (
         <NewTeamModal
           cwd={cwd}
+          initialMode={modal.initialMode}
           templates={templates}
           teams={snapshot.teams}
           hosts={snapshot.hosts}

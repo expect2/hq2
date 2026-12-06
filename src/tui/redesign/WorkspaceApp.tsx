@@ -34,6 +34,7 @@ import { ModalHost } from "../shell/ModalHost.js";
 import type { ActiveModal } from "../shell/types.js";
 import { useApp, useWindowSize } from "../session.js";
 import { syncTextareaValue } from "../TextInputBox.js";
+import { truncateToWidth } from "../text-wrap.js";
 import { T } from "../tokens.js";
 import { ToastStack, type Toast } from "../ui/Feedback.js";
 import { KeyHints } from "../ui/KeyHints.js";
@@ -58,8 +59,15 @@ import {
   type WorkspaceNavTarget,
 } from "./model.js";
 import type { PromptCompletionItem } from "./PromptBox.js";
+import { HQ2_BUILD_ID } from "../../shared/build-info.js";
 import { RequestReviewDialog, type FrozenPermissionRequest } from "./RequestReviewDialog.js";
-import { AgentsDrawer, ArtifactsDrawer, ThreadDrawer, type ThreadGuestEntry } from "./SidePanels.js";
+import {
+  AgentsDrawer,
+  ArtifactsDrawer,
+  extractArtifactPassageRef,
+  ThreadDrawer,
+  type ThreadGuestEntry,
+} from "./SidePanels.js";
 import { Sidebar, type SidebarItem } from "./Sidebar.js";
 
 /**
@@ -146,9 +154,13 @@ export interface WorkspaceAppProps {
   initialSnapshot: DaemonSnapshot;
   backend: WorkspaceRedesignBackend;
   cwd?: string;
+  /** Optional override for client build ID (defaults to `HQ2_BUILD_ID`; useful in tests). */
+  clientBuildId?: string;
 }
 
 const SLASH_COMMANDS: PromptCompletionItem[] = [
+  { id: "cmd-new", label: "/new", detail: "Create a new team or standalone agent", insertText: "/new" },
+  { id: "cmd-board", label: "/board", detail: "Connect or configure Vercel Board", insertText: "/board" },
   { id: "cmd-agents", label: "/agents", detail: "Open team agents / participants list", insertText: "/agents" },
   { id: "cmd-panes", label: "/panes", detail: "Open team split panes (side by side)", insertText: "/panes" },
   { id: "cmd-control", label: "/control", detail: "Take control of focused agent CLI", insertText: "/control" },
@@ -178,7 +190,12 @@ type ActiveDialog =
  * - Tier 2 `Watching` + native CLI `Take control` + tmux `Panes`.
  * - Artifacts open in the local browser viewer (served by `hq2d`).
  */
-export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: WorkspaceAppProps) {
+export function WorkspaceApp({
+  initialSnapshot,
+  backend,
+  cwd = process.cwd(),
+  clientBuildId = HQ2_BUILD_ID,
+}: WorkspaceAppProps) {
   const { columns, rows } = useWindowSize();
   const app = useApp();
 
@@ -205,18 +222,29 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   const [searchQuery, setSearchQuery] = useState<string | undefined>(undefined);
   const lastPostCountRef = useRef<number>(0);
 
-  // Navigation & panel state
+  // Navigation & panel state — start on `"main"` when the workspace is empty so the 3 welcome actions
+  // are immediately reachable via arrow keys + Enter without a mouse (reviews 639, 640)!
   const [target, setTarget] = useState<WorkspaceNavTarget>(() =>
     resolveInitialNavTarget(initialSnapshot, initialSnapshot.workspace ?? createEmptyWorkspaceState(), 0),
   );
   const [sidePanel, setSidePanel] = useState<SidePanelState>(null);
   const [sidebarRevealed, setSidebarRevealed] = useState(false);
-  const [focusRegion, setFocusRegion] = useState<FocusRegion>("composer");
+  const [focusRegion, setFocusRegion] = useState<FocusRegion>(() => {
+    const ws = initialSnapshot.workspace ?? createEmptyWorkspaceState();
+    const emptyOnLaunch =
+      initialSnapshot.teams.length === 0 &&
+      ws.groups.length === 0 &&
+      initialSnapshot.sessions.filter((s) => s.kind !== "assistant").length === 0;
+    return emptyOnLaunch ? "main" : "composer";
+  });
   const [sidebarIdx, setSidebarIdx] = useState(0);
   const [postIdx, setPostIdx] = useState(0);
   const [cardActionIdx, setCardActionIdx] = useState(0);
+  const [welcomeActionIdx, setWelcomeActionIdx] = useState(0);
   const [activityIdx, setActivityIdx] = useState(0);
   const [panelIdx, setPanelIdx] = useState(0);
+  const [agentActionIdx, setAgentActionIdx] = useState(0);
+  const [threadPassageIdx, setThreadPassageIdx] = useState(0);
 
   // Per-destination lossless drafts (spec §4 Rule 5)
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -963,6 +991,18 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         setFocusRegion("panel");
         return true;
       }
+      if (cmd === "/new" || cmd === "/team") {
+        setLegacyModal({ kind: "new", initialMode: "team" });
+        return true;
+      }
+      if (cmd === "/agent") {
+        setLegacyModal({ kind: "new", initialMode: "solo" });
+        return true;
+      }
+      if (cmd === "/board") {
+        setLegacyModal({ kind: "settings", section: "board" });
+        return true;
+      }
       if (cmd === "/group" || cmd === "/new-group") {
         setDialog({ kind: "new-group" });
         return true;
@@ -1427,6 +1467,54 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     );
   }, [activePosts, searchQuery]);
 
+  const isWorkspaceEmpty =
+    target.kind === "assistant" &&
+    snapshot.teams.length === 0 &&
+    workspace.groups.length === 0 &&
+    snapshot.sessions.filter((s) => s.kind !== "assistant").length === 0 &&
+    activePosts.length === 0;
+
+  // Active thread object + thread guests — MUST stay above ANY early return so React hook count
+  // never changes across terminal resize (fixes React Error #300 on 80x24 -> 79x23; reviews 477, 478)!
+  const activeThreadObj = useMemo<BoardThread | null>(() => {
+    if (sidePanel?.kind !== "thread") return null;
+    if (threadCache[sidePanel.threadId]) return threadCache[sidePanel.threadId]!;
+    if (sidePanel.threadId.startsWith("local_")) {
+      const msgs =
+        localMessagesByConv[activeConvId] ??
+        workspace.localConversations[activeConvId]?.messages ??
+        [];
+      const root = msgs.find((m) => m.id === sidePanel.threadId);
+      if (!root) return null;
+      return { root, replies: msgs.filter((m) => m.threadId === root.id) };
+    }
+    return null;
+  }, [sidePanel, localMessagesByConv, workspace.localConversations, activeConvId, threadCache]);
+
+  const activeThreadGuests = useMemo<ThreadGuestEntry[]>(() => {
+    if (sidePanel?.kind !== "thread" || !activeThreadObj) return [];
+    const memberProfiles = new Set(
+      activeMembers.map((m) => m.boardProfile?.toLowerCase()).filter(Boolean),
+    );
+    const removedSet = new Set(
+      (workspace.removedThreadGuests[sidePanel.threadId] ?? []).map((p) => p.toLowerCase()),
+    );
+    const seen = new Set<string>();
+    const out: ThreadGuestEntry[] = [];
+    for (const m of [activeThreadObj.root, ...activeThreadObj.replies]) {
+      const prof = m.by?.profile?.toLowerCase();
+      if (!prof || memberProfiles.has(prof) || removedSet.has(prof) || seen.has(prof)) continue;
+      seen.add(prof);
+      const sess = snapshot.sessions.find((s) => s.boardProfile?.toLowerCase() === prof);
+      out.push({
+        profile: prof,
+        name: sess?.name ?? prof,
+        homeLabel: sess ? sess.host : "external",
+      });
+    }
+    return out;
+  }, [sidePanel, activeThreadObj, activeMembers, workspace.removedThreadGuests, snapshot.sessions]);
+
   // Global keyboard handler (Spec §4: NO plain-letter navigation shortcuts!)
   useKeyboard((key) => {
     if (paletteOpen || legacyModal) return;
@@ -1644,6 +1732,46 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
           const chosen = allAct[Math.min(activityIdx, allAct.length - 1)];
           if (chosen) activateActivityItem(chosen);
         }
+      } else if (target.kind === "session" && activeTier2Session) {
+        if (key.name === "return" || key.name === "kpenter") {
+          const livePending =
+            activeTier2Session.pendingInteraction ??
+            transcripts.get(activeTier2Session.id)?.pendingInteraction;
+          if (livePending) {
+            key.preventDefault();
+            setDialog({
+              kind: "review",
+              request: {
+                sessionId: activeTier2Session.id,
+                host: activeTier2Session.host,
+                agentName: activeTier2Session.name,
+                cwd: activeTier2Session.cwd,
+                interaction: livePending,
+              },
+            });
+          }
+        }
+      } else if (isWorkspaceEmpty) {
+        const runWelcomeAction = (idx: number) => {
+          if (idx === 0) setLegacyModal({ kind: "new", initialMode: "team" });
+          else if (idx === 1) setLegacyModal({ kind: "new", initialMode: "solo" });
+          else setLegacyModal({ kind: "settings", section: "board" });
+        };
+        if (key.name === "left" || key.name === "up") {
+          key.preventDefault();
+          setWelcomeActionIdx((i) => (i + 2) % 3);
+        } else if (key.name === "right" || key.name === "down") {
+          key.preventDefault();
+          setWelcomeActionIdx((i) => (i + 1) % 3);
+        } else if (key.name === "return" || key.name === "kpenter") {
+          key.preventDefault();
+          runWelcomeAction(welcomeActionIdx);
+        } else if (key.sequence === "1" || key.sequence === "2" || key.sequence === "3") {
+          key.preventDefault();
+          const idx = Number(key.sequence) - 1;
+          setWelcomeActionIdx(idx);
+          runWelcomeAction(idx);
+        }
       } else {
         if (key.name === "up") {
           key.preventDefault();
@@ -1714,26 +1842,72 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       return;
     }
 
-    // Side panel list navigation (Agents or Artifacts)
+    // Side panel list navigation (Agents, Artifacts, or Thread passages)
     if (focusRegion === "panel" && sidePanel) {
       if (sidePanel.kind === "agents") {
         const count = activeMembers.length + 1;
+        const selectedMember = panelIdx > 0 ? activeMembers[panelIdx - 1] : undefined;
+        const memberActions: Array<"session" | "workspace" | "point"> = selectedMember
+          ? [
+              "session",
+              ...(selectedMember.cwd ? (["workspace"] as const) : []),
+              ...(selectedMember.id !== activePointPerson?.id ? (["point"] as const) : []),
+            ]
+          : [];
         if (key.name === "up") {
           key.preventDefault();
           setPanelIdx((i) => (i - 1 + count) % count);
+          setAgentActionIdx(0);
         } else if (key.name === "down") {
           key.preventDefault();
           setPanelIdx((i) => (i + 1) % count);
+          setAgentActionIdx(0);
+        } else if ((key.name === "left" || key.name === "right") && memberActions.length > 1) {
+          key.preventDefault();
+          setAgentActionIdx((i) =>
+            key.name === "left"
+              ? (i - 1 + memberActions.length) % memberActions.length
+              : (i + 1) % memberActions.length,
+          );
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           if (panelIdx === 0) {
             void handleOpenPanes();
-          } else {
-            const m = activeMembers[panelIdx - 1];
-            if (m) {
+          } else if (selectedMember) {
+            const chosenAction =
+              memberActions[Math.max(0, Math.min(agentActionIdx, memberActions.length - 1))] ??
+              "session";
+            if (chosenAction === "session") {
               setSidePanel(null);
-              setTarget({ kind: "session", sessionId: m.id, returnTo: target });
+              setTarget({ kind: "session", sessionId: selectedMember.id, returnTo: target });
               setFocusRegion("composer");
+            } else if (chosenAction === "workspace") {
+              if (!backend.openIde2Workspace) {
+                pushToast("warn", "Workspace browser view requires the updated hq2d daemon.");
+              } else {
+                void backend
+                  .openIde2Workspace({
+                    repoPath: selectedMember.cwd,
+                    host: selectedMember.host,
+                    sessionId: selectedMember.id,
+                    diff: true,
+                    noOpen: true,
+                  })
+                  .then((res) => {
+                    if (!res.ok) {
+                      pushToast("error", res.error ?? "Could not open workspace in ide2.");
+                      return;
+                    }
+                    if (res.url && backend.openUrlInBrowser) {
+                      backend.openUrlInBrowser(res.url);
+                    }
+                    pushToast("info", `Opened ${selectedMember.name}'s workspace diff in ide2.`);
+                  });
+              }
+            } else if (chosenAction === "point") {
+              void backend.setPointPerson?.(activeConvId, selectedMember.id).then(() => {
+                pushToast("info", `${selectedMember.name} is now the point person.`);
+              });
             }
           }
         }
@@ -1749,50 +1923,35 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
           const a = activeArtifacts[Math.min(panelIdx, activeArtifacts.length - 1)];
           if (a) void handleOpenArtifactBrowser(a.ref);
         }
+      } else if (sidePanel.kind === "thread" && activeThreadObj) {
+        const passages = [activeThreadObj.root, ...activeThreadObj.replies]
+          .map((m) => extractArtifactPassageRef(m))
+          .filter((p): p is NonNullable<typeof p> => Boolean(p));
+        if (passages.length > 0) {
+          if (key.name === "up") {
+            key.preventDefault();
+            setThreadPassageIdx((i) => (i - 1 + passages.length) % passages.length);
+          } else if (key.name === "down") {
+            key.preventDefault();
+            setThreadPassageIdx((i) => (i + 1) % passages.length);
+          } else if (key.name === "return" || key.name === "kpenter") {
+            key.preventDefault();
+            const chosen = passages[Math.max(0, Math.min(threadPassageIdx, passages.length - 1))];
+            if (chosen) {
+              void handleOpenArtifactBrowser(chosen.ref, chosen.revision, {
+                view: chosen.view,
+                target: chosen.target,
+                quote: chosen.quote,
+                occurrence: chosen.occurrence,
+                noteId: chosen.noteId,
+                threadMessageId: chosen.threadMessageId,
+              });
+            }
+          }
+        }
       }
     }
   });
-
-  // Active thread object + thread guests — MUST stay above ANY early return so React hook count
-  // never changes across terminal resize (fixes React Error #300 on 80x24 -> 79x23; reviews 477, 478)!
-  const activeThreadObj = useMemo<BoardThread | null>(() => {
-    if (sidePanel?.kind !== "thread") return null;
-    if (threadCache[sidePanel.threadId]) return threadCache[sidePanel.threadId]!;
-    if (sidePanel.threadId.startsWith("local_")) {
-      const msgs =
-        localMessagesByConv[activeConvId] ??
-        workspace.localConversations[activeConvId]?.messages ??
-        [];
-      const root = msgs.find((m) => m.id === sidePanel.threadId);
-      if (!root) return null;
-      return { root, replies: msgs.filter((m) => m.threadId === root.id) };
-    }
-    return null;
-  }, [sidePanel, localMessagesByConv, workspace.localConversations, activeConvId, threadCache]);
-
-  const activeThreadGuests = useMemo<ThreadGuestEntry[]>(() => {
-    if (sidePanel?.kind !== "thread" || !activeThreadObj) return [];
-    const memberProfiles = new Set(
-      activeMembers.map((m) => m.boardProfile?.toLowerCase()).filter(Boolean),
-    );
-    const removedSet = new Set(
-      (workspace.removedThreadGuests[sidePanel.threadId] ?? []).map((p) => p.toLowerCase()),
-    );
-    const seen = new Set<string>();
-    const out: ThreadGuestEntry[] = [];
-    for (const m of [activeThreadObj.root, ...activeThreadObj.replies]) {
-      const prof = m.by?.profile?.toLowerCase();
-      if (!prof || memberProfiles.has(prof) || removedSet.has(prof) || seen.has(prof)) continue;
-      seen.add(prof);
-      const sess = snapshot.sessions.find((s) => s.boardProfile?.toLowerCase() === prof);
-      out.push({
-        profile: prof,
-        name: sess?.name ?? prof,
-        homeLabel: sess ? sess.host : "external",
-      });
-    }
-    return out;
-  }, [sidePanel, activeThreadObj, activeMembers, workspace.removedThreadGuests, snapshot.sessions]);
 
   // Below 80x24: plain resize notice preserving all drafts and state (spec §3.14; placed AFTER all hooks!)
   if (layout.tooSmall) {
@@ -1824,24 +1983,34 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         ? activeSolo.name
         : "hq2";
 
-  const isWorkspaceEmpty =
-    target.kind === "assistant" &&
-    snapshot.teams.length === 0 &&
-    workspace.groups.length === 0 &&
-    snapshot.sessions.filter((s) => s.kind !== "assistant").length === 0 &&
-    activePosts.length === 0;
   // Never let background composers capture keystrokes while Ctrl+K palette or any modal dialog is open!
   const overlayOpen = Boolean(paletteOpen || legacyModal || dialog);
+  // Detect build mismatch between this TUI client and the running background daemon (review 640)
+  const daemonBuildMismatch =
+    clientBuildId !== "dev" && snapshot.daemonBuildId !== clientBuildId;
+  const bodyHeight = Math.max(10, rows - 1 - (daemonBuildMismatch ? 1 : 0));
 
   return (
     <box flexDirection="column" width={columns} height={rows} backgroundColor={T.paper}>
+      {daemonBuildMismatch ? (
+        <box height={1} flexShrink={0} width={columns} paddingLeft={2} backgroundColor={T.elevated}>
+          <text fg={T.warn}>
+            {truncateToWidth(
+              snapshot.previewMode
+                ? "▲ Background preview daemon is an older build — /quit, run: kill $(cat ~/.hq2-preview/hq2d.pid), then relaunch preview."
+                : "▲ Background daemon (hq2d) is a different build — restart hq2d so all features work.",
+              Math.max(20, columns - 4),
+            )}
+          </text>
+        </box>
+      ) : null}
       {/* Main workspace body */}
-      <box flexDirection="row" flexGrow={1} width={columns} height={rows - 1} backgroundColor={T.paper}>
+      <box flexDirection="row" flexGrow={1} width={columns} height={bodyHeight} backgroundColor={T.paper}>
         {layout.showSidebar ? (
           <>
             <Sidebar
               width={layout.sidebarWidth}
-              height={rows - 1}
+              height={bodyHeight}
               focused={!overlayOpen && focusRegion === "sidebar"}
               items={sidebarItems}
               selectedIndex={sidebarIdx}
@@ -1850,8 +2019,8 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
               onSelect={selectSidebarItem}
             />
             {layout.showMain ? (
-              <box width={1} height={rows - 1} backgroundColor={T.paper}>
-                <text fg={T.border}>{"│\n".repeat(rows - 1)}</text>
+              <box width={1} height={bodyHeight} backgroundColor={T.paper}>
+                <text fg={T.border}>{"│\n".repeat(bodyHeight)}</text>
               </box>
             ) : null}
           </>
@@ -1861,7 +2030,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
           target.kind === "activity" ? (
             <ActivityPane
               width={layout.mainWidth}
-              height={rows - 1}
+              height={bodyHeight}
               focused={focusRegion === "main"}
               awaiting={awaiting}
               forYou={forYou}
@@ -1880,7 +2049,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
           ) : target.kind === "session" && activeTier2Session ? (
             <AgentSessionPane
               width={layout.mainWidth}
-              height={rows - 1}
+              height={bodyHeight}
               session={activeTier2Session}
               returnLabel={
                 target.returnTo.kind === "team"
@@ -1924,7 +2093,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
           ) : (
             <ConversationPane
               width={layout.mainWidth}
-              height={rows - 1}
+              height={bodyHeight}
               target={target}
               title={convTitle}
               localBadge={target.kind === "standalone" && !snapshot.boardConfigured}
@@ -1951,6 +2120,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
               }
               selectedPostIndex={postIdx}
               selectedCardActionIndex={cardActionIdx}
+              welcomeActionIndex={welcomeActionIdx}
               unreadBelowCount={unreadBelowCount}
               searchQuery={searchQuery}
               scrollboxRef={streamScrollRef}
@@ -2036,8 +2206,8 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                       })
                   : undefined
               }
-              onCreateTeam={() => setLegacyModal({ kind: "new" })}
-              onCreateAgent={() => setLegacyModal({ kind: "new" })}
+              onCreateTeam={() => setLegacyModal({ kind: "new", initialMode: "team" })}
+              onCreateAgent={() => setLegacyModal({ kind: "new", initialMode: "solo" })}
               onConnectBoard={() => setLegacyModal({ kind: "settings", section: "board" })}
               onSelectPost={(idx) => {
                 setPostIdx(idx);
@@ -2051,14 +2221,14 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         {layout.showPanel && sidePanel ? (
           <>
             {layout.showMain ? (
-              <box width={1} height={rows - 1} backgroundColor={T.paper}>
-                <text fg={T.border}>{"│\n".repeat(rows - 1)}</text>
+              <box width={1} height={bodyHeight} backgroundColor={T.paper}>
+                <text fg={T.border}>{"│\n".repeat(bodyHeight)}</text>
               </box>
             ) : null}
             {sidePanel.kind === "thread" ? (
               <ThreadDrawer
                 width={layout.panelWidth}
-                height={rows - 1}
+                height={bodyHeight}
                 channelTitle={convTitle}
                 thread={activeThreadObj}
                 loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
@@ -2072,6 +2242,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                       ? "panel"
                       : "other"
                 }
+                selectedPassageIndex={threadPassageIdx}
                 draft={threadDraft}
                 audience={threadAudience}
                 alsoSendToChannel={alsoSendToChannel}
@@ -2109,12 +2280,13 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
             ) : sidePanel.kind === "agents" ? (
               <AgentsDrawer
                 width={layout.panelWidth}
-                height={rows - 1}
+                height={bodyHeight}
                 title={activeGroup ? `Participants (${activeMembers.length})` : `Agents (${activeMembers.length})`}
                 channelTitle={convTitle}
                 members={activeMembers}
                 pointPersonId={activePointPerson?.id}
                 selectedIndex={panelIdx}
+                selectedActionIndex={agentActionIdx}
                 focused={focusRegion === "panel"}
                 narrowMode={layout.narrowMode}
                 onOpenPanes={() => void handleOpenPanes()}
@@ -2161,7 +2333,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
             ) : (
               <ArtifactsDrawer
                 width={layout.panelWidth}
-                height={rows - 1}
+                height={bodyHeight}
                 channelTitle={convTitle}
                 artifacts={activeArtifacts}
                 sessions={snapshot.sessions}
@@ -2202,32 +2374,40 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                   ? "thread"
                   : "open";
           const isNarrowFooter = columns < 100;
-          const hints = isNarrowFooter
+          const hints = isWorkspaceEmpty && focusRegion === "main"
             ? [
-                { key: "Enter", label: enterLabel },
-                { key: "Ctrl+K", label: "jump" },
-                ...(activeTeam || activeGroup
-                  ? [
-                      { key: "/agents", label: "" },
-                      { key: "/panes", label: "" },
-                    ]
-                  : []),
-                { key: "/artifacts", label: "" },
-                { key: "Esc", label: "back" },
+                { key: "←/→", label: "choose" },
+                { key: "Enter", label: "open" },
+                { key: "1–3", label: "jump" },
+                { key: "Ctrl+K", label: "commands" },
+                { key: "Tab", label: "composer" },
               ]
-            : [
-                { key: "Enter", label: enterLabel },
-                { key: "Tab", label: "region" },
-                { key: "Ctrl+K", label: "jump / agents" },
-                ...(activeTeam || activeGroup
-                  ? [
-                      { key: "/agents", label: "agents" },
-                      { key: "/panes", label: "side by side" },
-                    ]
-                  : []),
-                { key: "/artifacts", label: "artifacts" },
-                { key: "Esc", label: "back" },
-              ];
+            : isNarrowFooter
+              ? [
+                  { key: "Enter", label: enterLabel },
+                  { key: "Ctrl+K", label: "jump" },
+                  ...(activeTeam || activeGroup
+                    ? [
+                        { key: "/agents", label: "" },
+                        { key: "/panes", label: "" },
+                      ]
+                    : []),
+                  { key: "/artifacts", label: "" },
+                  { key: "Esc", label: "back" },
+                ]
+              : [
+                  { key: "Enter", label: enterLabel },
+                  { key: "Tab", label: "region" },
+                  { key: "Ctrl+K", label: "jump / agents" },
+                  ...(activeTeam || activeGroup
+                    ? [
+                        { key: "/agents", label: "agents" },
+                        { key: "/panes", label: "side by side" },
+                      ]
+                    : []),
+                  { key: "/artifacts", label: "artifacts" },
+                  { key: "Esc", label: "back" },
+                ];
           return <KeyHints width={Math.max(20, columns - 2)} hints={hints} />;
         })()}
       </box>

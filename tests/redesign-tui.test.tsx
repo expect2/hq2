@@ -1388,4 +1388,74 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("makes the empty welcome screen keyboard-operable on launch (arrows, Enter, 1-3) and warns on daemon/client build mismatch (reviews 639, 640)", async () => {
+    const emptySnap = makeSnapshot({
+      teams: [],
+      sessions: [],
+      previewMode: true,
+      daemonBuildId: undefined, // simulates older running background daemon (e.g. Meir's 16:05 preview daemon)
+    });
+    const { backend } = makeBackend(emptySnap);
+
+    const tui = await renderTui(
+      <WorkspaceApp
+        initialSnapshot={emptySnap}
+        backend={backend}
+        cwd="/repo"
+        clientBuildId="831dbaf-999"
+      />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      const initial = tui.lastFrame();
+      // 1. Mismatch banner is visible immediately when daemon build differs or is missing
+      expect(initial).toContain("Background preview daemon is an older build");
+      expect(initial).toContain("kill $(cat ~/.hq2-preview/hq2d.pid)");
+      // 2. Empty welcome screen shows keyboard-numbered controls and hints immediately
+      expect(initial).toContain("Welcome to hq2.");
+      expect(initial).toContain("1 New team");
+      expect(initial).toContain("2 New agent");
+      expect(initial).toContain("3 Connect Board");
+      expect(initial).toContain("←/→ choose");
+
+      // 3. Arrow Right + Enter opens New agent (Solo mode) directly from keyboard with mouse OFF!
+      await keys(tui, "\x1b[C", "\r");
+      await tui.settle();
+      const agentModalFrame = tui.lastFrame();
+      expect(agentModalFrame).toMatch(/New Team|Standalone|Solo/i);
+
+      // Esc closes modal back to empty welcome screen; pressing "3" jumps straight to Board settings
+      await keys(tui, "\x1b", "3");
+      await tui.settle();
+      const boardModalFrame = tui.lastFrame();
+      expect(boardModalFrame).toMatch(/Settings|Vercel Board/i);
+    } finally {
+      tui.unmount();
+    }
+
+    // Matching build IDs show NO mismatch banner
+    const matchedSnap = makeSnapshot({
+      teams: [],
+      sessions: [],
+      previewMode: true,
+      daemonBuildId: "831dbaf-999",
+    });
+    const tuiMatched = await renderTui(
+      <WorkspaceApp
+        initialSnapshot={matchedSnap}
+        backend={makeBackend(matchedSnap).backend}
+        cwd="/repo"
+        clientBuildId="831dbaf-999"
+      />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tuiMatched.settle();
+      expect(tuiMatched.lastFrame()).not.toContain("older build");
+    } finally {
+      tuiMatched.unmount();
+    }
+  });
 });

@@ -62,6 +62,7 @@ export interface ConversationPaneProps {
   focusedRegion: "main" | "composer" | "other";
   selectedPostIndex: number;
   selectedCardActionIndex?: number;
+  welcomeActionIndex?: number;
   unreadBelowCount: number;
   draft: string;
   audience: ComposerAudiencePreview;
@@ -163,38 +164,39 @@ export function ConversationPane(props: ConversationPaneProps) {
         </text>
         <box flexDirection="row" gap={2}>
           {headerDoors.agentsCount !== undefined ? (
-            <text fg={T.focus} onMouseDown={props.onOpenAgents}>
-              Agents ({headerDoors.agentsCount})
+            <text fg={T.dim} onMouseDown={props.onOpenAgents}>
+              <span fg={T.muted}>/agents</span> ({headerDoors.agentsCount})
             </text>
           ) : null}
           {headerDoors.participantsCount !== undefined ? (
-            <text fg={T.focus} onMouseDown={props.onOpenAgents}>
-              Participants ({headerDoors.participantsCount})
+            <text fg={T.dim} onMouseDown={props.onOpenAgents}>
+              <span fg={T.muted}>/agents</span> Participants ({headerDoors.participantsCount})
             </text>
           ) : null}
           {headerDoors.showPanes ? (
-            <text fg={T.focus} onMouseDown={props.onOpenPanes}>
-              {width >= 100 ? "Panes (side by side)" : "Panes"}
+            <text fg={T.dim} onMouseDown={props.onOpenPanes}>
+              <span fg={T.muted}>/panes</span>
+              {width >= 100 ? " side by side" : ""}
             </text>
           ) : null}
           {headerDoors.showOpenSession ? (
             <text
-              fg={T.focus}
+              fg={T.dim}
               onMouseDown={() => {
                 if (props.target.kind === "standalone") {
                   props.onOpenSession?.(props.target.sessionId);
                 }
               }}
             >
-              Open session
+              <span fg={T.muted}>/control</span> session
             </text>
           ) : null}
           <text fg={T.dim} onMouseDown={props.onOpenArtifacts}>
-            Artifacts ({headerDoors.artifactsCount})
+            <span fg={T.muted}>/artifacts</span> ({headerDoors.artifactsCount})
           </text>
           {headerDoors.showRemoveGroup ? (
-            <text fg={T.danger} onMouseDown={props.onRemoveGroup}>
-              Remove
+            <text fg={T.muted} onMouseDown={props.onRemoveGroup}>
+              ^K Remove
             </text>
           ) : null}
         </box>
@@ -245,17 +247,31 @@ export function ConversationPane(props: ConversationPaneProps) {
             <text fg={T.dim}>
               Start a team or standalone agent, or connect Vercel Board for shared team conversations.
             </text>
-            <box flexDirection="row" gap={3} marginTop={1}>
-              <text fg={T.focus} onMouseDown={props.onCreateTeam}>
-                <b>New team</b>
-              </text>
-              <text fg={T.focus} onMouseDown={props.onCreateAgent}>
-                <b>New agent</b>
-              </text>
-              <text fg={T.focus} onMouseDown={props.onConnectBoard}>
-                <b>Connect Board</b>
-              </text>
+            <box flexDirection="row" gap={2} marginTop={1}>
+              {[
+                { key: "1", label: "New team", onRun: props.onCreateTeam },
+                { key: "2", label: "New agent", onRun: props.onCreateAgent },
+                { key: "3", label: "Connect Board", onRun: props.onConnectBoard },
+              ].map((act, idx) => {
+                const active =
+                  focusedRegion === "main" && (props.welcomeActionIndex ?? 0) === idx;
+                return (
+                  <text
+                    key={act.label}
+                    fg={active ? T.paper : T.ink}
+                    bg={active ? T.focus : T.elevated}
+                    onMouseDown={act.onRun}
+                  >
+                    <b>{` ${act.key} ${act.label} `}</b>
+                  </text>
+                );
+              })}
             </box>
+            <text fg={T.muted}>
+              {focusedRegion === "main"
+                ? "←/→ choose  ↵ open  1–3 jump  Ctrl+K commands"
+                : "Tab focus actions  Ctrl+K commands"}
+            </text>
           </box>
         ) : posts.length === 0 ? (
           <box paddingLeft={2} paddingTop={1}>
@@ -481,9 +497,15 @@ export function ConversationPane(props: ConversationPaneProps) {
                             ? `▎ ▲ awaiting your answer · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`
                             : `▎ ▲ awaiting your permission · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`}
                         </span>
-                        <span fg={T.focus}>
+                        <span fg={isSelected ? T.focus : T.dim}>
                           <b>
-                            {post.pendingInteraction.kind === "question" ? "    Answer" : "    Review"}
+                            {post.pendingInteraction.kind === "question"
+                              ? isSelected
+                                ? "    ↵ Answer"
+                                : "    Answer (Tab → ↵)"
+                              : isSelected
+                                ? "    ↵ Review"
+                                : "    Review (Tab → ↵)"}
                           </b>
                         </span>
                       </text>
@@ -497,8 +519,8 @@ export function ConversationPane(props: ConversationPaneProps) {
                     >
                       <text onMouseDown={() => props.onAnswerRequest(post)}>
                         <span fg={T.warn}>▲ awaiting your answer · {timeStr}</span>
-                        <span fg={T.focus}>
-                          <b>    Answer</b>
+                        <span fg={isSelected ? T.focus : T.dim}>
+                          <b>{isSelected ? "    ↵ Answer" : "    Answer (Tab → ↵)"}</b>
                         </span>
                       </text>
                     </box>
@@ -507,7 +529,8 @@ export function ConversationPane(props: ConversationPaneProps) {
                   {/* Thread link */}
                   {post.replyCount > 0 ? (
                     <box height={1} marginTop={artifact || isRequest ? 0 : 0}>
-                      <text fg={T.focus} onMouseDown={() => props.onOpenThread(post.id)}>
+                      <text fg={isSelected ? T.focus : T.dim} onMouseDown={() => props.onOpenThread(post.id)}>
+                        {isSelected ? "↵ " : ""}
                         {post.replyCount} {post.replyCount === 1 ? "reply" : "replies"} ▸
                       </text>
                     </box>
@@ -529,8 +552,8 @@ export function ConversationPane(props: ConversationPaneProps) {
           backgroundColor={T.pane}
           onMouseDown={props.onJumpBottom}
         >
-          <text fg={T.focus}>
-            ↓ {unreadBelowCount} new · End
+          <text fg={T.dim}>
+            <span fg={T.ink}>End</span> ↓ {unreadBelowCount} new
           </text>
         </box>
       ) : null}

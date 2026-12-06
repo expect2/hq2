@@ -12,7 +12,7 @@ export type MoveModeState = {
 /** Which modal (if any) is currently covering the main content area. */
 export type ActiveModal =
   | null
-  | { kind: "new" }
+  | { kind: "new"; initialMode?: "team" | "solo" }
   | { kind: "import" }
   | { kind: "add-member"; team: Team }
   | { kind: "team-mode"; team: Team }

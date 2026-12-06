@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import * as esbuild from "esbuild";
@@ -5,6 +6,22 @@ import * as esbuild from "esbuild";
 const rootDir = resolve(import.meta.dirname, "..");
 const distDir = resolve(rootDir, "dist");
 mkdirSync(distDir, { recursive: true });
+
+function computeBuildId(): string {
+  let sha = "nogit";
+  try {
+    sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim() || "nogit";
+  } catch {
+    // ignore outside git checkout
+  }
+  return `${sha}-${Math.floor(Date.now() / 1000)}`;
+}
+
+const buildId = computeBuildId();
 
 // 1. Build daemon bundle (self-contained ESM for fast startup & remote SSH deployment)
 await esbuild.build({
@@ -14,6 +31,9 @@ await esbuild.build({
   platform: "node",
   format: "esm",
   target: "node20",
+  define: {
+    __HQ2_BUILD_ID__: JSON.stringify(buildId),
+  },
   external: ["esbuild", "typescript", "@opentui/core", "@opentui/react", "react"],
   banner: {
     js: "#!/usr/bin/env bun\n",
@@ -42,6 +62,7 @@ await esbuild.build({
   jsxImportSource: "@opentui/react",
   define: {
     "process.env.NODE_ENV": '"production"',
+    __HQ2_BUILD_ID__: JSON.stringify(buildId),
   },
   external: [
     "@opentui/core",

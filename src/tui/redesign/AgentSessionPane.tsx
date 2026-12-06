@@ -63,7 +63,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
         justifyContent="space-between"
       >
         <text onMouseDown={props.onBack}>
-          <span fg={T.focus}>‹ {returnLabel}  ·  </span>
+          <span fg={T.muted}>Esc ‹ {returnLabel}  ·  </span>
           <span fg={g.color}>{g.glyph} </span>
           <span fg={T.ink}>
             <b>{session.name}</b>
@@ -73,12 +73,12 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
         </text>
         <box flexDirection="row" gap={2}>
           {session.status === "working" ? (
-            <text fg={T.danger} onMouseDown={props.onInterrupt}>
-              Interrupt
+            <text fg={T.muted} onMouseDown={props.onInterrupt}>
+              ^K interrupt
             </text>
           ) : null}
-          <text fg={T.focus} onMouseDown={props.onTakeControl}>
-            <b>Take control</b>
+          <text fg={T.dim} onMouseDown={props.onTakeControl}>
+            <span fg={T.muted}>/control</span> Take control
           </text>
         </box>
       </box>
@@ -101,10 +101,18 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
         >
           <text fg={T.warn}>
             {livePending.kind === "question" ? "▲ awaiting your answer: " : "▲ awaiting permission: "}
-            {truncateToWidth(livePending.title, Math.max(16, innerW - 24))}
+            {truncateToWidth(livePending.title, Math.max(16, innerW - 28))}
           </text>
-          <text fg={T.focus}>
-            <b>{livePending.kind === "question" ? "Answer" : "Review"}</b>
+          <text fg={props.focusedRegion === "main" ? T.focus : T.dim}>
+            <b>
+              {livePending.kind === "question"
+                ? props.focusedRegion === "main"
+                  ? "↵ Answer"
+                  : "Tab → ↵ Answer"
+                : props.focusedRegion === "main"
+                  ? "↵ Review"
+                  : "Tab → ↵ Review"}
+            </b>
           </text>
         </box>
       ) : null}

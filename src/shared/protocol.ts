@@ -555,6 +555,8 @@ export interface PersistedQueuedPrompt {
 
 export interface DaemonSnapshot {
   daemonPid: number;
+  /** Build fingerprint injected at bundle time so TUI detects stale background daemons (review 640). */
+  daemonBuildId?: string;
   hostAlias: string;
   sessions: AgentSession[];
   teams: Team[];
