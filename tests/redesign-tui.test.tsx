@@ -1299,4 +1299,93 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     ]);
     expect(afterHostRemoved).toBeUndefined();
   });
+
+  it("renders direct independent artifact card actions (Walkthrough, Diff, Read, Preview) and selects with Left/Right + Enter", async () => {
+    const wayne = makeAgent("s_wayne", "wayne", { teamId: "t1", boardProfile: "payments-wayne" });
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "payments", boardChannel: "hq/payments", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [wayne],
+      artifacts: [
+        {
+          ref: "A17",
+          latestRevisionRef: "A17@2",
+          latestRevisionNumber: 2,
+          title: "Webhook retries",
+          author: "wayne",
+          conversationId: "team:t1",
+          channel: "hq/payments",
+          threadId: "th_art_17",
+          summary: "Capped retries at 60s",
+          parts: [
+            { name: "notes.md", kind: "markdown" },
+            { name: "demo.html", kind: "html" },
+          ],
+          changeFileCount: 3,
+          walkthroughStopCount: 4,
+          annotationCount: 2,
+          updatedAt: "2026-12-06T10:05:00Z",
+        },
+      ],
+    });
+    const openArtifactUrl = vi.fn(async (ref: string, _rev?: number, opts?: { view?: string; target?: string }) => ({
+      url: `http://127.0.0.1:41000/review/${opts?.view ?? "doc"}/${ref}/2`,
+      ref: `${ref}@2`,
+      usedIde2: true,
+      reusedTab: false,
+    }));
+    const openUrlInBrowser = vi.fn(() => true);
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [
+        {
+          id: "th_art_17",
+          channel: "hq/payments",
+          title: "Published A17@2 — Webhook retries",
+          rootText: "Published A17@2 — Webhook retries",
+          preview: "Published A17@2 — Webhook retries",
+          authorLabel: "wayne",
+          isHuman: false,
+          labels: { artifact: "A17" },
+          replyCount: 0,
+          createdAt: "2026-12-06T10:05:00Z",
+          updatedAt: "2026-12-06T10:05:00Z",
+        },
+      ],
+      openArtifactUrl,
+      openUrlInBrowser,
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 140, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      const frame = tui.lastFrame();
+      expect(frame).toContain("Walkthrough · 4 stops");
+      expect(frame).toContain("Diff · 3 files");
+      expect(frame).toContain("Read · notes.md");
+      expect(frame).toContain("Preview · demo.html");
+      expect(frame).not.toContain("Open in browser");
+
+      // Focus stream (Tab -> sidebar -> Tab -> main), move Right from Walkthrough to Diff, press Enter
+      await keys(tui, TAB, TAB, "\x1b[C", "\r");
+      await tui.settle();
+      // Must pass the displayed revision (2) and chosen view ("diff")! (review 605)
+      expect(openArtifactUrl).toHaveBeenCalledWith("A17", 2, {
+        view: "diff",
+        target: undefined,
+      });
+      expect(openUrlInBrowser).toHaveBeenCalled();
+
+      // At 80x24 narrow width, action strip uses crisp short verbs without clipped "Read ·" / "Preview ·"
+      await tui.resize(80, 24);
+      const narrowFrame = tui.lastFrame();
+      expect(narrowFrame).toContain("Walkthrough");
+      expect(narrowFrame).toContain("Diff");
+      expect(narrowFrame).toContain("Read");
+      expect(narrowFrame).not.toContain("Read · ");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

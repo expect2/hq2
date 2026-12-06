@@ -983,8 +983,13 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         stdio: "inherit",
       });
     },
-    openArtifactUrl: (ref, revision) =>
-      client.call<{ url: string; ref: string }>("artifact.openUrl", { ref, revision }),
+    openArtifactUrl: (ref, revision, opts) =>
+      client.call<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }>(
+        "artifact.openUrl",
+        { ref, revision, ...opts },
+      ),
+    openIde2Workspace: (params) =>
+      client.call<{ ok: boolean; url?: string; error?: string }>("ide2.openWorkspace", params),
     openUrlInBrowser: (url) => {
       try {
         const opener =
@@ -2791,7 +2796,7 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
         "hq2 artifact — publish, read, annotate, and list versioned work artifacts",
         "",
         "Usage:",
-        '  hq2 artifact publish  --title "..." --summary "..." [--file <path>]... [--link <url>]... [--text "..."] [--to <conv>] [--revise A17@1]',
+        '  hq2 artifact publish  --title "..." --summary "..." [--file <path>]... [--link <url>]... [--text "..."] [--diff <base>..<head>] [--walkthrough <steps.json>] [--to <conv>] [--revise A17@1]',
         "  hq2 artifact read     <A17|A17@1> [--json]",
         '  hq2 artifact annotate <A17@1> "comment..." [--part <name>] [--quote "exact words"] [--occurrence N]',
         "  hq2 artifact list     [--to <conv>] [--json]",
@@ -2843,6 +2848,52 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
     const files = parseMultiFlagValues(rest, "file");
     const linkUrls = parseMultiFlagValues(rest, "link");
     const textValues = parseMultiFlagValues(rest, "text");
+    const diffRange = flags.get("diff");
+    const repoPath = flags.get("repo");
+    const walkthroughPath = flags.get("walkthrough");
+    let walkthroughStops:
+      | Array<{
+          target?: string;
+          title: string;
+          body: string;
+          startLine?: number;
+          endLine?: number;
+          side?: "old" | "new";
+        }>
+      | undefined;
+    if (walkthroughPath) {
+      const absWalkthrough = resolve(process.cwd(), walkthroughPath);
+      if (!existsSync(absWalkthrough)) {
+        throw new Error(`Walkthrough file not found: ${walkthroughPath}`);
+      }
+      const parsedStops = JSON.parse(readFileSync(absWalkthrough, "utf8")) as unknown;
+      const arr = Array.isArray(parsedStops)
+        ? parsedStops
+        : parsedStops &&
+            typeof parsedStops === "object" &&
+            Array.isArray((parsedStops as { stops?: unknown }).stops)
+          ? (parsedStops as { stops: unknown[] }).stops
+          : null;
+      if (!arr) {
+        throw new Error(
+          `Invalid --walkthrough JSON in ${walkthroughPath}: expected an array of { target, title, body } stops.`,
+        );
+      }
+      walkthroughStops = arr.map((item, idx) => {
+        if (!item || typeof item !== "object") {
+          throw new Error(`Invalid walkthrough stop at index ${idx}.`);
+        }
+        const obj = item as Record<string, unknown>;
+        return {
+          ...(typeof obj.target === "string" ? { target: obj.target } : {}),
+          title: typeof obj.title === "string" ? obj.title : `Stop ${idx + 1}`,
+          body: typeof obj.body === "string" ? obj.body : "",
+          ...(typeof obj.startLine === "number" ? { startLine: obj.startLine } : {}),
+          ...(typeof obj.endLine === "number" ? { endLine: obj.endLine } : {}),
+          ...(obj.side === "old" || obj.side === "new" ? { side: obj.side } : {}),
+        };
+      });
+    }
     const toResolved = resolveConvTarget(flags.get("to"));
     const res = await client.call<{
       artifact: import("../shared/artifacts.js").ArtifactRecord;
@@ -2859,6 +2910,9 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
         content,
       })),
       links: linkUrls.map((url) => ({ url })),
+      ...(diffRange ? { diffRange } : {}),
+      ...(repoPath ? { repoPath } : {}),
+      ...(walkthroughStops ? { walkthroughStops } : {}),
       idempotencyKey: flags.get("idempotency-key"),
       conversationId: toResolved?.conversationId ?? "",
       channel: toResolved?.channel ?? "",

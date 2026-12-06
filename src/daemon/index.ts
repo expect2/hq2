@@ -111,7 +111,8 @@ import {
   type WorkspaceRoutingContext,
 } from "./board-router.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
-import { ArtifactBrowserServer } from "./artifact-server.js";
+import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
+import { Ide2BridgeManager, launchIde2WorkspaceBrowser } from "./ide2-bridge.js";
 import { WorkspaceStore } from "./workspace-store.js";
 import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
@@ -223,6 +224,7 @@ export class Hq2Daemon {
   readonly workspaceStore: WorkspaceStore;
   readonly artifactStore: ArtifactStore;
   readonly artifactServer: ArtifactBrowserServer;
+  readonly ide2Bridge: Ide2BridgeManager;
 
   private readonly hq2Bin: string;
   private readonly watchdogIntervalMs: number;
@@ -320,6 +322,7 @@ export class Hq2Daemon {
     this.state = this.loadStateFromDisk();
     this.workspaceStore = new WorkspaceStore(this.hq2Home);
     this.artifactStore = new ArtifactStore(this.hq2Home);
+    this.ide2Bridge = new Ide2BridgeManager();
     this.artifactServer = new ArtifactBrowserServer(this.artifactStore, {
       onAnnotate: async (params) => {
         try {
@@ -332,6 +335,11 @@ export class Hq2Daemon {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
       },
+      onSendReviewBatch: (params) => this.sendArtifactReviewBatch(params),
+      compareArtifactRevisions: (ref, fromRev, toRev) =>
+        this.compareArtifactRevisionsWithFederation(ref, fromRev, toRev),
+      getReviewMeta: (artifactRef, revisionNumber) =>
+        this.getArtifactReviewMeta(artifactRef, revisionNumber),
       getThreadReplies: async (_artifactRef, threadId) => {
         if (!threadId) return [];
         try {
@@ -800,6 +808,7 @@ export class Hq2Daemon {
     this.remoteProxies.clear();
 
     await this.pluginHost.shutdown();
+    await this.ide2Bridge.shutdown();
     await this.artifactServer.close();
 
     for (const peer of [...this.clientPeers]) {
@@ -1391,8 +1400,396 @@ export class Hq2Daemon {
     await this.artifactServer.ensureStarted();
     const url =
       this.artifactServer.getArtifactUrl(res.artifact.ref, res.revision.number) ?? "";
+    void this.ide2Bridge.notifyRevisionPublished(res.artifact.ref, res.revision.number);
     this.broadcastSnapshot();
     return { ...res, url };
+  }
+
+  private parseQualifiedArtifactRef(rawRef: string): {
+    host?: string;
+    isRemote: boolean;
+    cleanRef: string;
+  } {
+    const trimmed = rawRef.trim();
+    const m = trimmed.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+    if (m) {
+      const host = m[1]!;
+      const cleanRef = m[2]!.toUpperCase();
+      const isRemote = host !== "local" && host !== this.hostAlias;
+      return { host, isRemote, cleanRef };
+    }
+    return { isRemote: false, cleanRef: trimmed.toUpperCase() };
+  }
+
+  async compareArtifactRevisionsWithFederation(
+    artifactRef: string,
+    fromRevision: number,
+    toRevision: number,
+  ): Promise<ReturnType<ArtifactStore["compareRevisions"]>> {
+    const { host, isRemote, cleanRef } = this.parseQualifiedArtifactRef(artifactRef);
+    if (isRemote && host) {
+      const proxy = this.remoteProxies.get(host);
+      if (!proxy || proxy.state.status !== "connected") {
+        throw new Error(`Remote host "${host}" is offline; cannot compare ${artifactRef}.`);
+      }
+      return await proxy.call<ReturnType<ArtifactStore["compareRevisions"]>>("artifact.compare", {
+        ref: cleanRef,
+        fromRevision,
+        toRevision,
+      });
+    }
+    return this.artifactStore.compareRevisions(cleanRef, fromRevision, toRevision);
+  }
+
+  private async findOpenReviewRequestForRevision(
+    artifactRef: string,
+    revisionNumber: number,
+  ): Promise<{ decisionId: string; revisionNumber: number; requestedBy: string } | undefined> {
+    const { host, isRemote, cleanRef } = this.parseQualifiedArtifactRef(artifactRef);
+    const expectedHost = host ?? this.hostAlias;
+    const settled = new Set(this.workspaceStore.getState().settledDecisionIds);
+
+    // Require EXACT structured association to a review request (origin + artifact + exact revision; review 606)
+    const matchExactReviewRequest = (th: {
+      id: string;
+      labels?: Record<string, string>;
+    }): boolean => {
+      if (settled.has(th.id)) return false;
+      const isReview =
+        th.labels?.kind === "review" || th.labels?.request === "review";
+      if (!isReview) return false;
+      if (th.labels?.status && th.labels.status !== "open") return false;
+      if (th.labels?.artifact?.toUpperCase() !== cleanRef) return false;
+      if (th.labels?.review_revision !== String(revisionNumber)) return false;
+      const labelHost = th.labels?.artifact_host?.trim();
+      if (isRemote) {
+        if (labelHost && labelHost !== host) return false;
+      } else if (labelHost && labelHost !== "local" && labelHost !== expectedHost) {
+        return false;
+      }
+      return true;
+    };
+
+    const rec = isRemote ? undefined : this.artifactStore.get(cleanRef);
+    if (this.boardRouter.getResolvedTarget().configured) {
+      try {
+        const threads = await this.listBoardThreads();
+        for (const th of threads) {
+          if (matchExactReviewRequest(th)) {
+            return {
+              decisionId: th.id,
+              revisionNumber,
+              requestedBy: th.authorLabel || "agent",
+            };
+          }
+        }
+      } catch {
+        // Ignore offline board lookup
+      }
+    }
+
+    if (rec?.conversationId) {
+      const localMsgs = this.workspaceStore.getLocalMessages(rec.conversationId);
+      for (const m of localMsgs) {
+        if (m.parentId) continue;
+        if (matchExactReviewRequest(m)) {
+          return {
+            decisionId: m.id,
+            revisionNumber,
+            requestedBy: m.by?.profile ?? m.by?.name ?? "agent",
+          };
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  async getArtifactReviewMeta(
+    artifactRef: string,
+    revisionNumber: number,
+  ): Promise<{
+    destinationLabel?: string;
+    openReviewRequest?: { decisionId: string; revisionNumber: number; requestedBy: string };
+  }> {
+    const { host, isRemote, cleanRef } = this.parseQualifiedArtifactRef(artifactRef);
+    if (isRemote && host) {
+      const proxy = this.remoteProxies.get(host);
+      if (!proxy || proxy.state.status !== "connected") {
+        return {};
+      }
+      const openReviewRequest = await this.findOpenReviewRequestForRevision(
+        artifactRef,
+        revisionNumber,
+      );
+      return {
+        destinationLabel: `${host} › ${cleanRef}`,
+        ...(openReviewRequest ? { openReviewRequest } : {}),
+      };
+    }
+    const rec = this.artifactStore.get(cleanRef);
+    const channelLabel = rec?.channel
+      ? `#${rec.channel.replace(/^#/, "")}`
+      : rec?.conversationId ?? "";
+    const destinationLabel = rec
+      ? `${channelLabel ? `${channelLabel} › ` : ""}${rec.title}`
+      : undefined;
+    const openReviewRequest = await this.findOpenReviewRequestForRevision(cleanRef, revisionNumber);
+    return {
+      ...(destinationLabel ? { destinationLabel } : {}),
+      ...(openReviewRequest ? { openReviewRequest } : {}),
+    };
+  }
+
+  async sendArtifactReviewBatch(params: {
+    artifactRef: string;
+    revisionNumber: number;
+    author: string;
+    notes: ReviewBatchNoteInput[];
+    finishReview?: boolean;
+  }): Promise<{
+    ok: boolean;
+    annotations: import("../shared/artifacts.js").ArtifactAnnotation[];
+    reviewSettled?: boolean;
+    settledRevision?: number;
+    error?: string;
+  }> {
+    // Preserve host prefix: NEVER silently fall through from disconnected `builder:A1` to Desk's `A1` (review 604 #2)!
+    const { host, isRemote, cleanRef } = this.parseQualifiedArtifactRef(params.artifactRef);
+    if (isRemote && host) {
+      const proxy = this.remoteProxies.get(host);
+      if (!proxy || proxy.state.status !== "connected") {
+        return {
+          ok: false,
+          annotations: [],
+          error: `Remote host "${host}" is offline; annotations kept pending and not sent to Desk.`,
+        };
+      }
+      try {
+        return await proxy.call<{
+          ok: boolean;
+          annotations: import("../shared/artifacts.js").ArtifactAnnotation[];
+          reviewSettled?: boolean;
+          settledRevision?: number;
+          error?: string;
+        }>("artifact.sendReviewBatch", {
+          ...params,
+          artifactRef: cleanRef,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          annotations: [],
+          error: `Failed sending review to remote host "${host}": ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    const revRef = `${cleanRef}@${params.revisionNumber}`;
+    const created: import("../shared/artifacts.js").ArtifactAnnotation[] = [];
+    const newlyDelivered: import("../shared/artifacts.js").ArtifactAnnotation[] = [];
+    const mentionedSessions = new Map<string, ReturnType<Hq2Daemon["getMergedSessions"]>[number]>();
+    let targetArtifact = this.artifactStore.get(cleanRef);
+
+    const buildPassageLink = (ann: import("../shared/artifacts.js").ArtifactAnnotation): string => {
+      const base = this.artifactServer.getBaseUrl();
+      if (!base) return `${ann.revisionRef}${ann.anchor.part ? ` (${ann.anchor.part})` : ""}`;
+      const qs = new URLSearchParams();
+      if (ann.anchor.part) qs.set("part", ann.anchor.part);
+      if (ann.anchor.quote) qs.set("quote", ann.anchor.quote);
+      if (ann.anchor.occurrence && ann.anchor.occurrence > 1) {
+        qs.set("occ", String(ann.anchor.occurrence));
+      }
+      qs.set("note", ann.id);
+      return `${base}/a/${encodeURIComponent(cleanRef)}/${ann.revisionNumber}?${qs.toString()}`;
+    };
+
+    for (const note of params.notes) {
+      const text = note.text?.trim();
+      if (!text) continue;
+      const stored = this.artifactStore.annotate({
+        revisionRef: revRef,
+        author: params.author || "you",
+        text,
+        part: note.part,
+        side: note.side,
+        quote: note.quote,
+        occurrence: note.occurrence,
+        contextBefore: note.contextBefore,
+        contextAfter: note.contextAfter,
+        startLine: note.startLine,
+        endLine: note.endLine,
+        stopId: note.stopId,
+        idempotencyKey: note.idempotencyKey,
+      });
+      if (!stored.ok) {
+        return {
+          ok: false,
+          annotations: created,
+          error: `Ambiguous quote (${stored.candidates.length} matches) in ${stored.part}.`,
+        };
+      }
+      targetArtifact = stored.artifact;
+      const ann = stored.annotation;
+      created.push(ann);
+
+      // Post to thread if this note has not been delivered yet (idempotent retry after Board offline; reviews 604 #1 & 607)
+      if (!ann.threadMessageId) {
+        const occSuffix =
+          ann.anchor.occurrence && ann.anchor.occurrence > 1
+            ? ` (#${ann.anchor.occurrence})`
+            : "";
+        const locBits = [
+          ann.anchor.part ? ann.anchor.part : "",
+          ann.anchor.side === "old" ? "removed" : "",
+          ann.anchor.startLine ? `L${ann.anchor.startLine}` : "",
+          ann.anchor.stopId ? ann.anchor.stopId : "",
+        ].filter(Boolean);
+        const quotePrefix = ann.anchor.quote
+          ? `> "${ann.anchor.quote}"${locBits.length ? ` (${locBits.join(" · ")}${occSuffix})` : occSuffix}\n`
+          : locBits.length > 0
+            ? `> on ${locBits.join(" · ")}\n`
+            : "";
+        const passageLink = buildPassageLink(ann);
+        const threadText = `Annotated **${ann.revisionRef}** (${passageLink}):\n${quotePrefix}${ann.text}`;
+
+        const boardReady =
+          this.boardRouter.getResolvedTarget().configured &&
+          !stored.artifact.conversationId.startsWith("standalone:") &&
+          Boolean(stored.artifact.threadId);
+
+        let postedMsg: import("../shared/protocol.js").BoardMessage | null = null;
+        if (boardReady && stored.artifact.threadId) {
+          try {
+            postedMsg = await this.boardRouter.replyToThread({
+              threadId: stored.artifact.threadId,
+              text: threadText,
+            });
+          } catch (err) {
+            return {
+              ok: false,
+              annotations: created,
+              error: `Board unavailable — could not deliver annotation to thread (${err instanceof Error ? err.message : String(err)}). Retry when online.`,
+            };
+          }
+          if (!postedMsg?.id) {
+            return {
+              ok: false,
+              annotations: created,
+              error: "Board did not confirm delivery of the annotation to the thread. Retry when online.",
+            };
+          }
+          this.artifactStore.attachAnnotationThreadMessageId(
+            stored.artifact.ref,
+            ann.id,
+            postedMsg.id,
+          );
+          ann.threadMessageId = postedMsg.id;
+          newlyDelivered.push(ann);
+        } else {
+          postedMsg = this.workspaceStore.appendLocalMessage(stored.artifact.conversationId, {
+            channel: stored.artifact.channel,
+            threadId: stored.artifact.threadId,
+            parentId: stored.artifact.threadId,
+            text: threadText,
+            by: { name: params.author || "you" },
+          });
+          this.artifactStore.attachAnnotationThreadMessageId(
+            stored.artifact.ref,
+            ann.id,
+            postedMsg.id,
+          );
+          ann.threadMessageId = postedMsg.id;
+          newlyDelivered.push(ann);
+        }
+
+        if (postedMsg) {
+          const wakeups = this.boardRouter.evaluateWakeups(
+            [postedMsg],
+            this.state.sessions,
+            this.state.teams,
+            Date.now(),
+            this.buildWorkspaceRoutingContext(),
+          );
+          for (const w of wakeups) {
+            if (w.event.reason === "mention") {
+              const s = this.state.sessions.find((sess) => sess.id === w.sessionId);
+              if (s) mentionedSessions.set(s.id, s);
+            }
+          }
+        }
+      }
+    }
+
+    // Deliver ONE consolidated message to the artifact author (+ any explicitly @mentioned teammates) for newly delivered notes
+    if (newlyDelivered.length > 0 && targetArtifact) {
+      const rev = targetArtifact.revisions.find((r) => r.number === params.revisionNumber);
+      const authorName = (rev?.author ?? targetArtifact.author ?? "").trim().toLowerCase();
+      const authorSession = this.state.sessions.find((s) => {
+        if (s.status === "stopped") return false;
+        const p = (s.boardProfile ?? "").toLowerCase();
+        const n = s.name.toLowerCase();
+        return p === authorName || n === authorName || p.endsWith(`-${authorName}`);
+      });
+      if (authorSession) {
+        mentionedSessions.set(authorSession.id, authorSession);
+      }
+
+      const summaryLines = newlyDelivered.map((a, idx) => {
+        const where = [
+          a.anchor.part,
+          a.anchor.side === "old" ? "removed" : undefined,
+          a.anchor.startLine ? `L${a.anchor.startLine}` : undefined,
+          a.anchor.occurrence && a.anchor.occurrence > 1 ? `#${a.anchor.occurrence}` : undefined,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const quoteBit = a.anchor.quote ? ` "${a.anchor.quote.slice(0, 80)}"` : "";
+        return `${idx + 1}. [${a.revisionRef}${where ? ` · ${where}` : ""}]${quoteBit}: ${a.text}`;
+      });
+      const batchPrompt = [
+        `Review feedback on ${revRef} (${targetArtifact.title}) from ${params.author || "you"} (${newlyDelivered.length} ${newlyDelivered.length === 1 ? "annotation" : "annotations"}):`,
+        ...summaryLines,
+        `Read full details with \`hq2 artifact read ${revRef}\` and reply in the artifact thread.`,
+      ].join("\n");
+
+      for (const recipient of mentionedSessions.values()) {
+        await this.sendWakeupToSession(
+          recipient.id,
+          {
+            id: randomUUID(),
+            threadId: targetArtifact.threadId ?? revRef,
+            channel: targetArtifact.channel || targetArtifact.conversationId,
+            reason: "mention",
+            summary: batchPrompt,
+            receivedAt: new Date().toISOString(),
+          },
+          batchPrompt,
+        );
+      }
+    }
+
+    // Revision-scoped Finish review: settles ONLY an exact structured open review request for this exact revision
+    let reviewSettled = false;
+    let settledRevision: number | undefined;
+    if (params.finishReview) {
+      const openReq = await this.findOpenReviewRequestForRevision(cleanRef, params.revisionNumber);
+      if (openReq) {
+        this.workspaceStore.markDecisionSettled(openReq.decisionId);
+        this.artifactStore.markRevisionReviewed(cleanRef, params.revisionNumber);
+        reviewSettled = true;
+        settledRevision = params.revisionNumber;
+      } else {
+        this.artifactStore.markRevisionReviewed(cleanRef, params.revisionNumber);
+      }
+    }
+
+    this.broadcastSnapshot();
+    return {
+      ok: true,
+      annotations: created,
+      ...(reviewSettled ? { reviewSettled, settledRevision } : {}),
+    };
   }
 
   async annotateArtifact(
@@ -1578,7 +1975,17 @@ export class Hq2Daemon {
     return out.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   }
 
-  async openArtifactUrl(ref: string, revision?: number): Promise<{ url: string; ref: string }> {
+  async openArtifactUrl(
+    ref: string,
+    revision?: number,
+    opts?: {
+      view?: "read" | "diff" | "walkthrough" | "preview" | "link";
+      target?: string;
+      quote?: string;
+      occurrence?: number;
+      noteId?: string;
+    },
+  ): Promise<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }> {
     // ALWAYS serve through THIS daemon's local loopback ArtifactBrowserServer (127.0.0.1:<localPort>),
     // proxying remote artifacts via `<host>:A1` so the operator's local browser can ALWAYS reach them (review 484 #3)!
     const qualified = ref.trim().match(/^([a-zA-Z0-9._-]+):(A\d+(?:@\d+)?)$/i);
@@ -1587,12 +1994,107 @@ export class Hq2Daemon {
     const originHost = qualified?.[1] ?? parsed.artifact.originHost;
     const isRemote = Boolean(originHost && originHost !== "local" && originHost !== this.hostAlias);
     const urlRef = isRemote ? `${originHost}:${parsed.artifact.ref}` : parsed.artifact.ref;
+    const displayOpenedRef = isRemote ? `${originHost}:${parsed.openedRef}` : parsed.openedRef;
+
     await this.artifactServer.ensureStarted();
-    const url = this.artifactServer.getArtifactUrl(urlRef, parsed.revision.number) ?? "";
-    return {
-      url,
-      ref: isRemote ? `${originHost}:${parsed.openedRef}` : parsed.openedRef,
-    };
+    const fallbackUrl =
+      this.artifactServer.getArtifactUrl(urlRef, parsed.revision.number) ?? "";
+
+    // Direct link action -> external URL directly (never goes through ide2)
+    if (opts?.view === "link") {
+      const linkPart =
+        (opts.target &&
+          parsed.revision.parts.find(
+            (p) => p.kind === "link" && (p.name === opts.target || p.url === opts.target),
+          )) ||
+        parsed.revision.parts.find((p) => p.kind === "link" && p.url);
+      if (linkPart?.url) {
+        return { url: linkPart.url, ref: displayOpenedRef, usedIde2: false, reusedTab: false };
+      }
+    }
+
+    // Direct HTML preview action -> hq2's own isolated preview directly (never goes through ide2)
+    if (opts?.view === "preview") {
+      const htmlPart =
+        (opts.target &&
+          parsed.revision.parts.find((p) => p.kind === "html" && p.name === opts.target)) ||
+        parsed.revision.parts.find((p) => p.kind === "html");
+      const base = this.artifactServer.getBaseUrl();
+      if (htmlPart?.storedRelPath && base) {
+        return {
+          url: `${base}/raw/${encodeURIComponent(urlRef)}/${parsed.revision.number}/${htmlPart.storedRelPath}`,
+          ref: displayOpenedRef,
+          usedIde2: false,
+          reusedTab: false,
+        };
+      }
+      return { url: fallbackUrl, ref: displayOpenedRef, usedIde2: false, reusedTab: false };
+    }
+
+    // Determine focused view kind for ide2: doc, diff, or walkthrough
+    const hasWalkthrough = Boolean(parsed.revision.walkthrough?.length);
+    const hasDiff = Boolean(parsed.revision.change?.files.length);
+    const hasDoc = parsed.revision.parts.some(
+      (p) => p.kind === "markdown" || p.kind === "text",
+    );
+    const hasOnlyHtml =
+      !hasWalkthrough &&
+      !hasDiff &&
+      !hasDoc &&
+      parsed.revision.parts.some((p) => p.kind === "html");
+    const hasOnlyLink =
+      !hasWalkthrough &&
+      !hasDiff &&
+      !hasDoc &&
+      !hasOnlyHtml &&
+      parsed.revision.parts.some((p) => p.kind === "link" && p.url);
+
+    if (!opts?.view && hasOnlyLink) {
+      const lp = parsed.revision.parts.find((p) => p.kind === "link" && p.url)!;
+      return { url: lp.url!, ref: displayOpenedRef, usedIde2: false, reusedTab: false };
+    }
+    if (!opts?.view && hasOnlyHtml) {
+      return { url: fallbackUrl, ref: displayOpenedRef, usedIde2: false, reusedTab: false };
+    }
+
+    const kindSeg =
+      opts?.view === "walkthrough"
+        ? "walkthrough"
+        : opts?.view === "diff"
+          ? "diff"
+          : opts?.view === "read"
+            ? "doc"
+            : hasWalkthrough
+              ? "walkthrough"
+              : hasDiff
+                ? "diff"
+                : "doc";
+
+    const hq2BaseUrl = this.artifactServer.getBaseUrl();
+    if (hq2BaseUrl) {
+      const targetSeg = opts?.target ? `/${encodeURIComponent(opts.target)}` : "";
+      const qs = new URLSearchParams();
+      if (opts?.quote) qs.set("quote", opts.quote);
+      if (opts?.occurrence && opts.occurrence > 1) qs.set("occ", String(opts.occurrence));
+      if (opts?.noteId) qs.set("note", opts.noteId);
+      const query = qs.toString() ? `?${qs.toString()}` : "";
+      const reviewPath = `/review/${kindSeg}/${encodeURIComponent(urlRef)}/${parsed.revision.number}${targetSeg}${query}`;
+
+      const opened = await this.ide2Bridge.openFocusedReview({
+        hq2BaseUrl,
+        hq2Token: this.artifactServer.csrfToken,
+        reviewPath,
+        fallbackUrl,
+      });
+      return {
+        url: opened.url,
+        ref: displayOpenedRef,
+        usedIde2: opened.usedIde2,
+        reusedTab: opened.reusedTab,
+      };
+    }
+
+    return { url: fallbackUrl, ref: displayOpenedRef, usedIde2: false, reusedTab: false };
   }
 
   readArtifactRawFile(
@@ -7851,11 +8353,42 @@ export class Hq2Daemon {
             ? p.conversationId.trim()
             : undefined,
         );
+      case "artifact.compare":
+        return this.compareArtifactRevisionsWithFederation(
+          String(p.ref ?? ""),
+          Number(p.fromRevision ?? 1),
+          Number(p.toRevision ?? 1),
+        );
+      case "artifact.sendReviewBatch":
+        return this.sendArtifactReviewBatch(
+          p as unknown as Parameters<Hq2Daemon["sendArtifactReviewBatch"]>[0],
+        );
       case "artifact.openUrl":
         return this.openArtifactUrl(
           String(p.ref ?? ""),
           typeof p.revision === "number" ? p.revision : undefined,
+          {
+            view:
+              p.view === "read" ||
+              p.view === "diff" ||
+              p.view === "walkthrough" ||
+              p.view === "preview" ||
+              p.view === "link"
+                ? p.view
+                : undefined,
+            target: typeof p.target === "string" ? p.target : undefined,
+            quote: typeof p.quote === "string" ? p.quote : undefined,
+            occurrence: typeof p.occurrence === "number" ? p.occurrence : undefined,
+            noteId: typeof p.noteId === "string" ? p.noteId : undefined,
+          },
         );
+      case "ide2.openWorkspace":
+        return launchIde2WorkspaceBrowser({
+          repoPath: String(p.repoPath ?? ""),
+          diff: p.diff !== false,
+          base: typeof p.base === "string" ? p.base : undefined,
+          worktree: typeof p.worktree === "string" ? p.worktree : undefined,
+        });
       case "artifact.readRaw":
         return this.readArtifactRawFile(
           String(p.ref ?? ""),

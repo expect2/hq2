@@ -116,11 +116,11 @@ Follow standard Slack thread discipline (https://slack.com/help/articles/1150007
 - **When you are the conversation's point person** and the human writes without mentioning anyone: answer briefly, in the thread where they asked, from what the conversation already holds and what was published there (with links). If the record stops at a proposal, say so. If another teammate must answer, mention them. Never draw on a private session instruction.
 
 ### 5c. Publishing & Annotating Artifacts (\`hq2 artifact\`)
-Post a message for an update; publish an artifact when someone can use or review the work itself; annotate when your feedback should travel with the work.
+Post a message for an update; publish a change with a walkthrough (\`--diff <base>..<head>\` and \`--walkthrough <steps.json>\`) when someone needs to understand code. Annotate where your feedback should sit on the work. Never wait blocked for a review — publish and carry on; notes arrive as a normal message.
 
 \`\`\`bash
-hq2 artifact publish  --title "Webhook retry change" --summary "Caps backoff at 30s and drains queue." --file walkthrough.md --file preview.html --link https://github.com/org/repo/pull/142
-hq2 artifact publish  --revise A17@1 --summary "Added timeout coverage." --file walkthrough.md --file preview.html
+hq2 artifact publish  --title "Webhook retry change" --summary "Caps backoff at 30s and drains queue." --diff main..HEAD --walkthrough stops.json --file walkthrough.md --file preview.html --link https://github.com/org/repo/pull/142
+hq2 artifact publish  --revise A17@1 --summary "Added timeout coverage." --diff main..HEAD --file walkthrough.md
 hq2 artifact list
 hq2 artifact read     A17          # returns exact ref (e.g. A17@2), parts, and annotations (including @1 notes)
 hq2 artifact annotate A17@1 "Does this cover restart mid-retry?" --part walkthrough.md --quote "the last attempt" [--occurrence N]

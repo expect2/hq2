@@ -24,6 +24,52 @@ export interface ArtifactPart {
   sizeBytes?: number;
 }
 
+export interface ArtifactChangedFile {
+  path: string;
+  oldPath?: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  additions: number;
+  deletions: number;
+  /** Snapshotted base & head file relative paths inside `v<N>/change/{base,head}/`. */
+  baseRelPath?: string;
+  headRelPath?: string;
+}
+
+export interface ArtifactChangeSnapshot {
+  baseRef: string;
+  headRef: string;
+  baseSha?: string;
+  headSha?: string;
+  repoName?: string;
+  repoPath?: string;
+  files: ArtifactChangedFile[];
+  /** Unified patch relative path inside `v<N>/change/diff.patch`. */
+  patchRelPath: string;
+}
+
+export interface ArtifactWalkthroughStop {
+  id: string;
+  stepNumber: number;
+  title: string;
+  body: string;
+  targetKind: "overview" | "part" | "file" | "diff" | "preview" | "link";
+  targetPath?: string;
+  startLine?: number;
+  endLine?: number;
+  side?: "old" | "new";
+}
+
+export interface ArtifactCardAction {
+  id: string;
+  kind: "walkthrough" | "diff" | "read" | "preview" | "link";
+  /** Direct user-facing verb/name (never names the backing tool). */
+  label: string;
+  /** Compact detail shown alongside label (e.g. "4 stops", "3 files", "plan.md"). */
+  detail?: string;
+  partName?: string;
+  url?: string;
+}
+
 export interface ArtifactRevision {
   number: number;
   /** Exact canonical reference, e.g. `A17@2`. */
@@ -33,6 +79,10 @@ export interface ArtifactRevision {
   /** Required plain-text summary rendered directly on the terminal card. */
   summary: string;
   parts: ArtifactPart[];
+  /** Optional snapshotted Git change (`base..head`) stored immutably with this revision. */
+  change?: ArtifactChangeSnapshot;
+  /** Optional ordered walkthrough stops stored immutably with this revision. */
+  walkthrough?: ArtifactWalkthroughStop[];
   /** Optional idempotency key to prevent duplicate revisions on retry. */
   idempotencyKey?: string;
   /** True once this revision's conversation card/reply has been posted (allows safe retry if Board was offline). */
@@ -42,6 +92,8 @@ export interface ArtifactRevision {
 export interface ArtifactAnnotationAnchor {
   /** Optional part name (`walkthrough.md`, `preview.html`); absent = whole revision. */
   part?: string;
+  /** Diff side when annotating a changed file (`"old"` for removed lines, `"new"` for current/added lines). */
+  side?: "old" | "new";
   /** Quoted text passage (absent = whole part or whole revision). */
   quote?: string;
   /** 1-based occurrence index when `quote` appears multiple times in `part`. */
@@ -53,6 +105,8 @@ export interface ArtifactAnnotationAnchor {
   /** 1-based source line numbers at the time the annotation was created. */
   startLine?: number;
   endLine?: number;
+  /** Optional walkthrough stop ID when asked from a walkthrough stop. */
+  stopId?: string;
 }
 
 export interface ArtifactAnnotation {
@@ -84,6 +138,8 @@ export interface ArtifactRecord {
   threadId?: string;
   /** Host alias where this artifact was published (used for cross-host lookup). */
   originHost?: string;
+  /** Revision number explicitly finished/reviewed by the operator (never auto-advanced on open). */
+  lastReviewedRevision?: number;
   createdAt: string;
   updatedAt: string;
   revisions: ArtifactRevision[];
@@ -103,8 +159,82 @@ export interface ArtifactSummary {
   originHost?: string;
   summary: string;
   parts: ArtifactPart[];
+  /** Number of changed files when latest revision carries a snapshotted code change. */
+  changeFileCount?: number;
+  /** Number of saved walkthrough stops when latest revision carries a walkthrough. */
+  walkthroughStopCount?: number;
+  lastReviewedRevision?: number;
   annotationCount: number;
   updatedAt: string;
+}
+
+/**
+ * Derives direct, independent actions for an artifact card based strictly on
+ * what the revision actually holds (Design §3 & §8: never shows a generic button,
+ * never names the backing tool).
+ */
+export function deriveArtifactCardActions(summary: {
+  parts: ArtifactPart[];
+  changeFileCount?: number;
+  walkthroughStopCount?: number;
+}): ArtifactCardAction[] {
+  const actions: ArtifactCardAction[] = [];
+
+  if ((summary.walkthroughStopCount ?? 0) > 0) {
+    const n = summary.walkthroughStopCount!;
+    actions.push({
+      id: "walkthrough",
+      kind: "walkthrough",
+      label: "Walkthrough",
+      detail: `${n} ${n === 1 ? "stop" : "stops"}`,
+    });
+  }
+
+  if ((summary.changeFileCount ?? 0) > 0) {
+    const m = summary.changeFileCount!;
+    actions.push({
+      id: "diff",
+      kind: "diff",
+      label: "Diff",
+      detail: `${m} ${m === 1 ? "file" : "files"}`,
+    });
+  }
+
+  const docParts = summary.parts.filter(
+    (p) => p.kind === "markdown" || p.kind === "text",
+  );
+  if (docParts.length > 0) {
+    actions.push({
+      id: "read",
+      kind: "read",
+      label: "Read",
+      detail: docParts[0]!.name,
+      partName: docParts[0]!.name,
+    });
+  }
+
+  const htmlParts = summary.parts.filter((p) => p.kind === "html");
+  if (htmlParts.length > 0) {
+    actions.push({
+      id: "preview",
+      kind: "preview",
+      label: "Preview",
+      detail: htmlParts[0]!.name,
+      partName: htmlParts[0]!.name,
+    });
+  }
+
+  const linkParts = summary.parts.filter((p) => p.kind === "link" && p.url);
+  linkParts.forEach((lp, idx) => {
+    actions.push({
+      id: `link:${idx}`,
+      kind: "link",
+      label: lp.name || "Open link",
+      url: lp.url,
+    });
+  });
+
+  return actions;
 }
 
 export interface QuoteMatchCandidate {

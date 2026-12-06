@@ -13,6 +13,10 @@ import type {
 } from "../../shared/protocol.js";
 import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
 import {
+  deriveArtifactCardActions,
+  type ArtifactCardAction,
+} from "../../shared/artifacts.js";
+import {
   createEmptyWorkspaceState,
   groupConversationId,
   resolveConversationPointPerson,
@@ -94,7 +98,17 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
     panes: SavedPaneSlot[];
   }): Promise<{ savedLayout?: string }>;
   attachTmuxSession?(tmuxSession: string): Promise<void>;
-  openArtifactUrl?(ref: string, revision?: number): Promise<{ url: string; ref: string }>;
+  openArtifactUrl?(
+    ref: string,
+    revision?: number,
+    opts?: { view?: ArtifactCardAction["kind"]; target?: string },
+  ): Promise<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }>;
+  openIde2Workspace?(params: {
+    repoPath: string;
+    diff?: boolean;
+    base?: string;
+    worktree?: string;
+  }): Promise<{ ok: boolean; url?: string; error?: string }>;
   openUrlInBrowser?(url: string): boolean;
   openLegacySetupModal?(kind: "new-team" | "new-agent" | "board-setup" | "settings" | "help"): void;
 }
@@ -170,6 +184,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   const [focusRegion, setFocusRegion] = useState<FocusRegion>("composer");
   const [sidebarIdx, setSidebarIdx] = useState(0);
   const [postIdx, setPostIdx] = useState(0);
+  const [cardActionIdx, setCardActionIdx] = useState(0);
   const [activityIdx, setActivityIdx] = useState(0);
   const [panelIdx, setPanelIdx] = useState(0);
 
@@ -746,15 +761,23 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     setCompletionIdx(0);
   };
 
-  // Actions: open browser for artifact, open tmux Panes, Take control
+  // Actions: open focused view for artifact, open tmux Panes, Take control
   const handleOpenArtifactBrowser = useCallback(
-    async (ref: string) => {
+    async (
+      ref: string,
+      revision?: number,
+      opts?: { view?: ArtifactCardAction["kind"]; target?: string },
+    ) => {
       if (!backend.openArtifactUrl) {
         pushToast("warn", "Artifact browser viewer requires the updated hq2d daemon.");
         return;
       }
       try {
-        const res = await backend.openArtifactUrl(ref);
+        const res = await backend.openArtifactUrl(ref, revision, opts);
+        if (res.reusedTab) {
+          pushToast("info", `Switched review tab to ${res.ref}.`);
+          return;
+        }
         const opened = backend.openUrlInBrowser ? backend.openUrlInBrowser(res.url) : false;
         pushToast("info", opened ? `Opened ${res.ref} in browser.` : `Artifact URL: ${res.url}`);
       } catch (err) {
@@ -1552,9 +1575,23 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         if (key.name === "up") {
           key.preventDefault();
           setPostIdx((i) => Math.max(0, i - 1));
+          setCardActionIdx(0);
         } else if (key.name === "down") {
           key.preventDefault();
           setPostIdx((i) => Math.min(Math.max(0, activePosts.length - 1), i + 1));
+          setCardActionIdx(0);
+        } else if (key.name === "left" || key.name === "right") {
+          const post = activePosts[Math.min(postIdx, activePosts.length - 1)];
+          const art = post ? (post.artifact ?? findArtifactForMessage(post.message, activeArtifacts)) : undefined;
+          if (post && art) {
+            const total = deriveArtifactCardActions(art).length + (post.replyCount > 0 ? 1 : 0);
+            if (total > 1) {
+              key.preventDefault();
+              setCardActionIdx((i) =>
+                key.name === "left" ? (i - 1 + total) % total : (i + 1) % total,
+              );
+            }
+          }
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           const post = activePosts[Math.min(postIdx, activePosts.length - 1)];
@@ -1580,9 +1617,20 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
             setFocusRegion("composer");
           } else {
             const art = post.artifact ?? findArtifactForMessage(post.message, activeArtifacts);
-            if (art && post.replyCount === 0) {
-              // Keyboard Enter on a standalone artifact card opens it directly in the browser (review 487 #3)
-              void handleOpenArtifactBrowser(art.ref);
+            if (art) {
+              const actions = deriveArtifactCardActions(art);
+              const total = actions.length + (post.replyCount > 0 ? 1 : 0);
+              const idx = Math.max(0, Math.min(cardActionIdx, Math.max(0, total - 1)));
+              if (idx < actions.length) {
+                const chosen = actions[idx]!;
+                void handleOpenArtifactBrowser(art.ref, art.latestRevisionNumber, {
+                  view: chosen.kind,
+                  target: chosen.partName ?? chosen.url,
+                });
+              } else {
+                setSidePanel({ kind: "thread", threadId: post.id });
+                setFocusRegion("panel-composer");
+              }
             } else {
               setSidePanel({ kind: "thread", threadId: post.id });
               setFocusRegion("panel-composer");
@@ -1829,6 +1877,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                     : "other"
               }
               selectedPostIndex={postIdx}
+              selectedCardActionIndex={cardActionIdx}
               unreadBelowCount={unreadBelowCount}
               searchQuery={searchQuery}
               scrollboxRef={streamScrollRef}
@@ -1881,7 +1930,9 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                 setSidePanel({ kind: "thread", threadId });
                 setFocusRegion("panel-composer");
               }}
-              onOpenArtifactBrowser={(ref) => void handleOpenArtifactBrowser(ref)}
+              onOpenArtifactBrowser={(ref, revision, opts) =>
+                void handleOpenArtifactBrowser(ref, revision, opts)
+              }
               onReviewPermission={(sessionId, interaction) => {
                 const s = snapshot.sessions.find((x) => x.id === sessionId);
                 setDialog({

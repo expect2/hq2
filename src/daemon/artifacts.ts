@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -16,13 +17,25 @@ import {
   parseArtifactRef,
   type ArtifactAnnotation,
   type ArtifactAnnotationAnchor,
+  type ArtifactChangedFile,
+  type ArtifactChangeSnapshot,
   type ArtifactPart,
   type ArtifactPartKind,
   type ArtifactRecord,
   type ArtifactRevision,
   type ArtifactSummary,
+  type ArtifactWalkthroughStop,
   type QuoteMatchCandidate,
 } from "../shared/artifacts.js";
+
+export interface WalkthroughStopInput {
+  target?: string;
+  title: string;
+  body: string;
+  startLine?: number;
+  endLine?: number;
+  side?: "old" | "new";
+}
 
 export interface PublishArtifactInput {
   title?: string;
@@ -38,6 +51,12 @@ export interface PublishArtifactInput {
   texts?: Array<{ name?: string; content: string }>;
   /** External links (PR, commit, run URL). */
   links?: Array<{ url: string; name?: string; pinnedRef?: string }>;
+  /** Optional Git diff range (`<base>..<head>`) snapshotted immutably at publish time. */
+  diffRange?: string;
+  /** Optional repository directory for `--diff` (defaults to `cwd`). */
+  repoPath?: string;
+  /** Optional ordered walkthrough stops saved with this revision. */
+  walkthroughStops?: WalkthroughStopInput[];
   /** Optional idempotency key so retries never create duplicate cards/revisions. */
   idempotencyKey?: string;
   /** Working directory for resolving relative `--file` paths. */
@@ -55,12 +74,14 @@ export interface AnnotateArtifactInput {
   author: string;
   text: string;
   part?: string;
+  side?: "old" | "new";
   quote?: string;
   occurrence?: number;
   contextBefore?: string;
   contextAfter?: string;
   startLine?: number;
   endLine?: number;
+  stopId?: string;
   threadMessageId?: string;
   idempotencyKey?: string;
 }
@@ -284,6 +305,11 @@ export class ArtifactStore {
           originHost: a.originHost,
           summary: latest.summary,
           parts: latest.parts,
+          ...(latest.change?.files.length ? { changeFileCount: latest.change.files.length } : {}),
+          ...(latest.walkthrough?.length ? { walkthroughStopCount: latest.walkthrough.length } : {}),
+          ...(a.lastReviewedRevision !== undefined
+            ? { lastReviewedRevision: a.lastReviewedRevision }
+            : {}),
           annotationCount: a.annotations.length,
           updatedAt: a.updatedAt,
         };
@@ -306,11 +332,24 @@ export class ArtifactStore {
     const fileInputs = input.files ?? [];
     const textInputs = input.texts ?? [];
     const linkInputs = input.links ?? [];
-    if (fileInputs.length === 0 && textInputs.length === 0 && linkInputs.length === 0) {
-      throw new Error("Artifact publish requires at least one --file, --text, or --link.");
+    const diffRange = input.diffRange?.trim() || undefined;
+    const walkthroughInputs = input.walkthroughStops ?? [];
+    if (
+      fileInputs.length === 0 &&
+      textInputs.length === 0 &&
+      linkInputs.length === 0 &&
+      !diffRange &&
+      walkthroughInputs.length === 0
+    ) {
+      throw new Error(
+        "Artifact publish requires at least one --file, --text, --link, --diff, or --walkthrough.",
+      );
     }
 
     const baseCwd = input.cwd ?? process.cwd();
+    const stagedChange = diffRange
+      ? this.prepareGitDiffSnapshot(diffRange, input.repoPath ?? baseCwd)
+      : undefined;
 
     // Validate ALL local files and HTML relative assets BEFORE mutating any state!
     const stagedFiles: Array<{
@@ -417,6 +456,10 @@ export class ArtifactStore {
         return `t:${p.name}:`;
       });
       if (
+        !stagedChange &&
+        walkthroughInputs.length === 0 &&
+        !latest.change &&
+        !(latest.walkthrough?.length) &&
         latest.summary === summary &&
         latest.author === input.author &&
         incomingSignature.length === latestSignature.length &&
@@ -428,6 +471,20 @@ export class ArtifactStore {
       const nextNum = latest.number + 1;
       const revRef = `${existing.ref}@${nextNum}`;
       const parts = this.materializeParts(existing.ref, nextNum, stagedFiles, textInputs, linkInputs, uniqueName);
+      const change = stagedChange
+        ? this.materializeChangeSnapshot(existing.ref, nextNum, stagedChange)
+        : undefined;
+      const walkthrough =
+        walkthroughInputs.length > 0
+          ? this.materializeWalkthrough(
+              existing.ref,
+              nextNum,
+              walkthroughInputs,
+              parts,
+              change,
+              input.repoPath ?? baseCwd,
+            )
+          : undefined;
       const revision: ArtifactRevision = {
         number: nextNum,
         ref: revRef,
@@ -435,6 +492,8 @@ export class ArtifactStore {
         author: input.author,
         summary,
         parts,
+        ...(change ? { change } : {}),
+        ...(walkthrough ? { walkthrough } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       };
       if (input.title?.trim()) {
@@ -463,6 +522,20 @@ export class ArtifactStore {
     const ref = `A${this.nextNumber++}`;
     const revRef = `${ref}@1`;
     const parts = this.materializeParts(ref, 1, stagedFiles, textInputs, linkInputs, uniqueName);
+    const change = stagedChange
+      ? this.materializeChangeSnapshot(ref, 1, stagedChange)
+      : undefined;
+    const walkthrough =
+      walkthroughInputs.length > 0
+        ? this.materializeWalkthrough(
+            ref,
+            1,
+            walkthroughInputs,
+            parts,
+            change,
+            input.repoPath ?? baseCwd,
+          )
+        : undefined;
     const revision: ArtifactRevision = {
       number: 1,
       ref: revRef,
@@ -470,6 +543,8 @@ export class ArtifactStore {
       author: input.author,
       summary,
       parts,
+      ...(change ? { change } : {}),
+      ...(walkthrough ? { walkthrough } : {}),
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     };
     const record: ArtifactRecord = {
@@ -680,32 +755,74 @@ export class ArtifactStore {
     }
 
     const anchor: ArtifactAnnotationAnchor = {};
+    if (input.side) anchor.side = input.side;
+    if (input.stopId) anchor.stopId = input.stopId;
+    if (input.startLine !== undefined) anchor.startLine = input.startLine;
+    if (input.endLine !== undefined) anchor.endLine = input.endLine;
+
     let partName = input.part?.trim();
+    let matchedChangeFile: ArtifactChangedFile | undefined;
     if (partName) {
       const matchedPart = revision.parts.find((p) => p.name === partName);
-      if (!matchedPart) {
+      matchedChangeFile = revision.change?.files.find((f) => f.path === partName);
+      if (!matchedPart && !matchedChangeFile) {
+        const available = [
+          ...revision.parts.map((p) => p.name),
+          ...(revision.change?.files.map((f) => f.path) ?? []),
+        ];
         throw new Error(
-          `Part "${partName}" not found in ${revision.ref}. Available: ${revision.parts.map((p) => p.name).join(", ") || "none"}.`,
+          `Part "${partName}" not found in ${revision.ref}. Available: ${available.join(", ") || "none"}.`,
         );
       }
-      anchor.part = matchedPart.name;
+      anchor.part = matchedPart ? matchedPart.name : matchedChangeFile!.path;
     } else if (input.quote) {
-      // Infer the sole text/markdown part if only one exists
+      // Infer the sole text/markdown part (or sole changed file) if only one exists
       const textParts = revision.parts.filter((p) => p.kind === "markdown" || p.kind === "text");
       if (textParts.length === 1) {
         partName = textParts[0]!.name;
         anchor.part = partName;
+      } else if (textParts.length === 0 && revision.change?.files.length === 1) {
+        matchedChangeFile = revision.change.files[0]!;
+        partName = matchedChangeFile.path;
+        anchor.part = partName;
       } else {
+        const available = [
+          ...revision.parts.map((p) => p.name),
+          ...(revision.change?.files.map((f) => f.path) ?? []),
+        ];
         throw new Error(
-          `--quote requires --part when ${revision.ref} has multiple parts (${revision.parts.map((p) => p.name).join(", ")}).`,
+          `--quote requires --part when ${revision.ref} has multiple parts (${available.join(", ")}).`,
         );
       }
     }
 
     if (input.quote && partName) {
-      const partObj = revision.parts.find((p) => p.name === partName)!;
-      const content = this.readPartText(artifact.ref, revision.number, partObj) ?? "";
-      const candidates = findQuoteOccurrences(content, input.quote);
+      const partObj = revision.parts.find((p) => p.name === partName);
+      let content = partObj ? (this.readPartText(artifact.ref, revision.number, partObj) ?? "") : "";
+      let candidates: QuoteMatchCandidate[] = [];
+      if (!partObj && matchedChangeFile) {
+        const snap = this.readChangeFileTexts(artifact.ref, revision.number, matchedChangeFile);
+        if (input.side === "old") {
+          content = snap.baseText ?? "";
+          candidates = findQuoteOccurrences(content, input.quote);
+          anchor.side = "old";
+        } else if (input.side === "new") {
+          content = snap.headText ?? "";
+          candidates = findQuoteOccurrences(content, input.quote);
+          anchor.side = "new";
+        } else {
+          // Search head first; fall back to base (removed lines) and stamp side="old" (review 606)
+          content = snap.headText ?? "";
+          candidates = findQuoteOccurrences(content, input.quote);
+          if (candidates.length === 0 && snap.baseText !== undefined) {
+            content = snap.baseText;
+            candidates = findQuoteOccurrences(content, input.quote);
+            if (candidates.length > 0) anchor.side = "old";
+          }
+        }
+      } else {
+        candidates = findQuoteOccurrences(content, input.quote);
+      }
       if (candidates.length === 0) {
         throw new Error(`Quoted text not found in ${revision.ref} (${partName}).`);
       }
@@ -767,5 +884,436 @@ export class ArtifactStore {
     if (rev) rev.cardPosted = true;
     if (originHost && !rec.originHost) rec.originHost = originHost;
     this.saveRecord(rec);
+  }
+
+  markRevisionReviewed(ref: string, revisionNumber: number): void {
+    const rec = this.get(ref);
+    if (!rec) return;
+    if (!rec.revisions.some((r) => r.number === revisionNumber)) return;
+    rec.lastReviewedRevision = Math.max(rec.lastReviewedRevision ?? 0, revisionNumber);
+    this.saveRecord(rec);
+  }
+
+  private getRevisionDir(ref: string, revNumber: number): string {
+    return join(this.rootDir, ref.toUpperCase(), `v${revNumber}`);
+  }
+
+  private runReadOnlyGit(cwd: string, args: string[]): string {
+    return execFileSync("git", ["--no-optional-locks", ...args], {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+
+  private tryReadOnlyGit(cwd: string, args: string[]): string | null {
+    try {
+      return this.runReadOnlyGit(cwd, args);
+    } catch {
+      return null;
+    }
+  }
+
+  private prepareGitDiffSnapshot(
+    diffRange: string,
+    repoDir: string,
+  ): {
+    baseRef: string;
+    headRef: string;
+    baseSha: string;
+    headSha: string;
+    repoName: string;
+    repoPath: string;
+    patch: string;
+    files: Array<{
+      path: string;
+      oldPath?: string;
+      status: "added" | "modified" | "deleted" | "renamed";
+      additions: number;
+      deletions: number;
+      baseText?: string;
+      headText?: string;
+    }>;
+  } {
+    const dotsIdx = diffRange.indexOf("..");
+    if (dotsIdx <= 0 || dotsIdx >= diffRange.length - 2) {
+      throw new Error(
+        `Invalid --diff range "${diffRange}". Use "<base>..<head>", e.g. --diff main..HEAD.`,
+      );
+    }
+    const baseRef = diffRange.slice(0, dotsIdx).trim();
+    const headRef = diffRange.slice(dotsIdx + 2).replace(/^\./, "").trim();
+    if (!baseRef || !headRef || baseRef.startsWith("-") || headRef.startsWith("-")) {
+      throw new Error(`Invalid --diff range "${diffRange}".`);
+    }
+
+    const topLevel = this.runReadOnlyGit(repoDir, ["rev-parse", "--show-toplevel"]).trim();
+    const baseSha = this.runReadOnlyGit(topLevel, ["rev-parse", "--verify", `${baseRef}^{commit}`]).trim();
+    const headSha = this.runReadOnlyGit(topLevel, ["rev-parse", "--verify", `${headRef}^{commit}`]).trim();
+    const nameStatus = this.runReadOnlyGit(topLevel, ["diff", "--name-status", "-M", baseSha, headSha]);
+    const numstat = this.runReadOnlyGit(topLevel, ["diff", "--numstat", "-M", baseSha, headSha]);
+    const patch = this.runReadOnlyGit(topLevel, ["diff", "--no-ext-diff", "-M", "-U3", baseSha, headSha]);
+
+    const resolveNumstatPath = (raw: string): string => {
+      const brace = raw.match(/^(.*)\{[^}]* => ([^}]*)\}(.*)$/);
+      if (brace) {
+        return `${brace[1]}${brace[2]}${brace[3]}`.replace(/\/+/g, "/").replace(/^\//, "");
+      }
+      const arrow = raw.indexOf(" => ");
+      return arrow >= 0 ? raw.slice(arrow + 4).trim() : raw.trim();
+    };
+    const statsMap = new Map<string, { additions: number; deletions: number }>();
+    for (const line of numstat.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const cols = line.split("\t");
+      const adds = cols[0] === "-" ? 0 : Number.parseInt(cols[0] ?? "0", 10) || 0;
+      const dels = cols[1] === "-" ? 0 : Number.parseInt(cols[1] ?? "0", 10) || 0;
+      const filePath = resolveNumstatPath(cols[cols.length - 1] ?? "");
+      if (filePath) statsMap.set(filePath, { additions: adds, deletions: dels });
+    }
+
+    const files: Array<{
+      path: string;
+      oldPath?: string;
+      status: "added" | "modified" | "deleted" | "renamed";
+      additions: number;
+      deletions: number;
+      baseText?: string;
+      headText?: string;
+    }> = [];
+
+    for (const line of nameStatus.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const cols = line.split("\t");
+      const code = cols[0] ?? "";
+      let status: "added" | "modified" | "deleted" | "renamed" = "modified";
+      let path = cols[1] ?? "";
+      let oldPath: string | undefined;
+      if (code.startsWith("A")) {
+        status = "added";
+      } else if (code.startsWith("D")) {
+        status = "deleted";
+      } else if (code.startsWith("R")) {
+        status = "renamed";
+        oldPath = cols[1];
+        path = cols[2] ?? cols[1] ?? "";
+      }
+      if (!path) continue;
+      const counts = statsMap.get(path) ?? { additions: 0, deletions: 0 };
+      const baseText =
+        status === "added"
+          ? undefined
+          : (this.tryReadOnlyGit(topLevel, ["show", `${baseSha}:${oldPath ?? path}`]) ?? undefined);
+      const headText =
+        status === "deleted"
+          ? undefined
+          : (this.tryReadOnlyGit(topLevel, ["show", `${headSha}:${path}`]) ?? undefined);
+      files.push({
+        path,
+        ...(oldPath ? { oldPath } : {}),
+        status,
+        additions: counts.additions,
+        deletions: counts.deletions,
+        ...(baseText !== undefined ? { baseText } : {}),
+        ...(headText !== undefined ? { headText } : {}),
+      });
+    }
+
+    return {
+      baseRef,
+      headRef,
+      baseSha,
+      headSha,
+      repoName: basename(topLevel),
+      repoPath: topLevel,
+      patch,
+      files,
+    };
+  }
+
+  private materializeChangeSnapshot(
+    ref: string,
+    revNumber: number,
+    staged: ReturnType<ArtifactStore["prepareGitDiffSnapshot"]>,
+  ): ArtifactChangeSnapshot {
+    const changeDir = join(this.getRevisionDir(ref, revNumber), "change");
+    const baseDir = join(changeDir, "base");
+    const headDir = join(changeDir, "head");
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(headDir, { recursive: true });
+    writeFileSync(join(changeDir, "diff.patch"), staged.patch, "utf8");
+
+    const materializedFiles: ArtifactChangedFile[] = [];
+    for (const f of staged.files) {
+      let baseRelPath: string | undefined;
+      let headRelPath: string | undefined;
+      if (f.baseText !== undefined) {
+        const safeDest = this.assertSafePartDest(baseDir, f.path, f.path);
+        mkdirSync(dirname(safeDest), { recursive: true });
+        writeFileSync(safeDest, f.baseText, "utf8");
+        baseRelPath = `base/${f.path}`;
+      }
+      if (f.headText !== undefined) {
+        const safeDest = this.assertSafePartDest(headDir, f.path, f.path);
+        mkdirSync(dirname(safeDest), { recursive: true });
+        writeFileSync(safeDest, f.headText, "utf8");
+        headRelPath = `head/${f.path}`;
+      }
+      materializedFiles.push({
+        path: f.path,
+        ...(f.oldPath ? { oldPath: f.oldPath } : {}),
+        status: f.status,
+        additions: f.additions,
+        deletions: f.deletions,
+        ...(baseRelPath ? { baseRelPath } : {}),
+        ...(headRelPath ? { headRelPath } : {}),
+      });
+    }
+
+    return {
+      baseRef: staged.baseRef,
+      headRef: staged.headRef,
+      baseSha: staged.baseSha,
+      headSha: staged.headSha,
+      repoName: staged.repoName,
+      repoPath: staged.repoPath,
+      files: materializedFiles,
+      patchRelPath: "diff.patch",
+    };
+  }
+
+  private materializeWalkthrough(
+    ref: string,
+    revNumber: number,
+    inputs: WalkthroughStopInput[],
+    parts: ArtifactPart[],
+    change?: ArtifactChangeSnapshot,
+    sourceDir?: string,
+  ): ArtifactWalkthroughStop[] {
+    const filesDir = this.getRevisionFilesDir(ref, revNumber);
+    const stops: ArtifactWalkthroughStop[] = inputs.map((item, idx) => {
+      const stepNumber = idx + 1;
+      const rawTarget = (item.target ?? "overview").trim();
+      let targetKind: ArtifactWalkthroughStop["targetKind"] = "overview";
+      let targetPath: string | undefined;
+      let startLine = item.startLine;
+      let endLine = item.endLine;
+
+      const parsePathLines = (spec: string): { path: string; start?: number; end?: number } => {
+        const m = spec.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+        if (!m) return { path: spec };
+        return {
+          path: m[1]!,
+          start: Number.parseInt(m[2]!, 10),
+          end: m[3] ? Number.parseInt(m[3], 10) : Number.parseInt(m[2]!, 10),
+        };
+      };
+
+      if (!rawTarget || rawTarget === "overview") {
+        targetKind = "overview";
+      } else if (rawTarget.startsWith("diff:")) {
+        targetKind = "diff";
+        const parsed = parsePathLines(rawTarget.slice("diff:".length));
+        targetPath = parsed.path;
+        startLine = startLine ?? parsed.start;
+        endLine = endLine ?? parsed.end;
+      } else if (rawTarget.startsWith("part:")) {
+        targetKind = "part";
+        const parsed = parsePathLines(rawTarget.slice("part:".length));
+        targetPath = parsed.path;
+        startLine = startLine ?? parsed.start;
+        endLine = endLine ?? parsed.end;
+      } else if (rawTarget.startsWith("preview:")) {
+        targetKind = "preview";
+        targetPath = rawTarget.slice("preview:".length).trim() || undefined;
+      } else if (rawTarget.startsWith("link:")) {
+        targetKind = "link";
+        targetPath = rawTarget.slice("link:".length).trim() || undefined;
+      } else if (rawTarget.startsWith("file:")) {
+        const parsed = parsePathLines(rawTarget.slice("file:".length));
+        targetPath = parsed.path;
+        startLine = startLine ?? parsed.start;
+        endLine = endLine ?? parsed.end;
+        targetKind = change?.files.some((f) => f.path === parsed.path) ? "diff" : "file";
+      } else {
+        const parsed = parsePathLines(rawTarget);
+        targetPath = parsed.path;
+        startLine = startLine ?? parsed.start;
+        endLine = endLine ?? parsed.end;
+        if (parts.some((p) => p.name === parsed.path && p.kind === "html")) {
+          targetKind = "preview";
+        } else if (parts.some((p) => p.name === parsed.path)) {
+          targetKind = "part";
+        } else if (change?.files.some((f) => f.path === parsed.path)) {
+          targetKind = "diff";
+        } else {
+          targetKind = "file";
+        }
+      }
+
+      // Snapshot walkthrough-only `file` stop bytes at publish time so replay works after checkout removal (review 606)
+      if (
+        targetKind === "file" &&
+        targetPath &&
+        !parts.some((p) => p.name === targetPath) &&
+        !change?.files.some((f) => f.path === targetPath) &&
+        sourceDir
+      ) {
+        const cleanRel = targetPath.replace(/^\/+/, "");
+        const candidate = resolve(sourceDir, cleanRel);
+        const relCheck = relative(resolve(sourceDir), candidate);
+        if (
+          relCheck &&
+          !relCheck.startsWith("..") &&
+          !isAbsolute(relCheck) &&
+          existsSync(candidate) &&
+          statSync(candidate).isFile()
+        ) {
+          mkdirSync(filesDir, { recursive: true });
+          const dest = this.assertSafePartDest(filesDir, cleanRel, cleanRel);
+          mkdirSync(dirname(dest), { recursive: true });
+          copyFileSync(candidate, dest);
+          parts.push({
+            name: targetPath,
+            kind: detectPartKind(candidate) === "markdown" ? "markdown" : "text",
+            storedRelPath: cleanRel,
+            sizeBytes: statSync(candidate).size,
+          });
+        }
+      }
+
+      return {
+        id: `stop-${stepNumber}`,
+        stepNumber,
+        title: item.title.trim() || `Stop ${stepNumber}`,
+        body: item.body ?? "",
+        targetKind,
+        ...(targetPath ? { targetPath } : {}),
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+        ...(item.side ? { side: item.side } : {}),
+      };
+    });
+
+    const revDir = this.getRevisionDir(ref, revNumber);
+    mkdirSync(revDir, { recursive: true });
+    writeFileSync(
+      join(revDir, "review.json"),
+      `${JSON.stringify({ ref: `${ref}@${revNumber}`, stops }, null, 2)}\n`,
+      "utf8",
+    );
+    return stops;
+  }
+
+  readChangeFileTexts(
+    ref: string,
+    revNumber: number,
+    file: ArtifactChangedFile,
+  ): { baseText?: string; headText?: string } {
+    const changeDir = join(this.getRevisionDir(ref, revNumber), "change");
+    let baseText: string | undefined;
+    let headText: string | undefined;
+    if (file.baseRelPath) {
+      const p = join(changeDir, file.baseRelPath);
+      if (existsSync(p)) baseText = readFileSync(p, "utf8");
+    }
+    if (file.headRelPath) {
+      const p = join(changeDir, file.headRelPath);
+      if (existsSync(p)) headText = readFileSync(p, "utf8");
+    }
+    return { baseText, headText };
+  }
+
+  compareRevisions(
+    ref: string,
+    fromRevNum: number,
+    toRevNum: number,
+  ): {
+    fromRevision: number;
+    toRevision: number;
+    files: Array<{
+      path: string;
+      status: "added" | "modified" | "deleted";
+      additions: number;
+      deletions: number;
+      baseText?: string;
+      headText?: string;
+    }>;
+    earlierAnnotations: ArtifactAnnotation[];
+  } {
+    const artifact = this.get(ref);
+    if (!artifact) throw new Error(`Artifact "${ref}" not found.`);
+    const fromRev = artifact.revisions.find((r) => r.number === fromRevNum);
+    const toRev = artifact.revisions.find((r) => r.number === toRevNum);
+    if (!fromRev || !toRev) {
+      throw new Error(`Revision @${fromRevNum} or @${toRevNum} not found for ${ref}.`);
+    }
+
+    const fromMap = new Map<string, string>();
+    const toMap = new Map<string, string>();
+    for (const p of fromRev.parts) {
+      const txt = this.readPartText(artifact.ref, fromRev.number, p);
+      if (txt !== undefined) fromMap.set(p.name, txt);
+    }
+    for (const f of fromRev.change?.files ?? []) {
+      const txt = this.readChangeFileTexts(artifact.ref, fromRev.number, f).headText;
+      if (txt !== undefined && !fromMap.has(f.path)) fromMap.set(f.path, txt);
+    }
+    for (const p of toRev.parts) {
+      const txt = this.readPartText(artifact.ref, toRev.number, p);
+      if (txt !== undefined) toMap.set(p.name, txt);
+    }
+    for (const f of toRev.change?.files ?? []) {
+      const txt = this.readChangeFileTexts(artifact.ref, toRev.number, f).headText;
+      if (txt !== undefined && !toMap.has(f.path)) toMap.set(f.path, txt);
+    }
+
+    const allKeys = new Set([...fromMap.keys(), ...toMap.keys()]);
+    const files: Array<{
+      path: string;
+      status: "added" | "modified" | "deleted";
+      additions: number;
+      deletions: number;
+      baseText?: string;
+      headText?: string;
+    }> = [];
+
+    for (const path of allKeys) {
+      const a = fromMap.get(path);
+      const b = toMap.get(path);
+      if (a === b) continue;
+      if (a === undefined && b !== undefined) {
+        files.push({
+          path,
+          status: "added",
+          additions: b.split("\n").length,
+          deletions: 0,
+          headText: b,
+        });
+      } else if (a !== undefined && b === undefined) {
+        files.push({
+          path,
+          status: "deleted",
+          additions: 0,
+          deletions: a.split("\n").length,
+          baseText: a,
+        });
+      } else if (a !== undefined && b !== undefined) {
+        files.push({
+          path,
+          status: "modified",
+          additions: b.split("\n").length,
+          deletions: a.split("\n").length,
+          baseText: a,
+          headText: b,
+        });
+      }
+    }
+
+    const earlierAnnotations = artifact.annotations.filter(
+      (ann) => ann.revisionNumber === fromRevNum,
+    );
+    return { fromRevision: fromRevNum, toRevision: toRevNum, files, earlierAnnotations };
   }
 }

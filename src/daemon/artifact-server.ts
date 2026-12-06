@@ -1,9 +1,23 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { extname } from "node:path";
 import type { ArtifactStore, ReadArtifactResult } from "./artifacts.js";
 import { locateAnnotationInText, type ArtifactAnnotation } from "../shared/artifacts.js";
+
+export interface ReviewBatchNoteInput {
+  idempotencyKey?: string;
+  part?: string;
+  side?: "old" | "new";
+  quote?: string;
+  occurrence?: number;
+  contextBefore?: string;
+  contextAfter?: string;
+  startLine?: number;
+  endLine?: number;
+  stopId?: string;
+  text: string;
+}
 
 export interface ArtifactServerCallbacks {
   onAnnotate: (params: {
@@ -17,7 +31,36 @@ export interface ArtifactServerCallbacks {
     contextAfter?: string;
     startLine?: number;
     endLine?: number;
+    stopId?: string;
   }) => Promise<{ ok: true; annotation: ArtifactAnnotation } | { ok: false; error: string }>;
+  /** Batched Send from ide2 review views: posts each note once to thread, wakes author ONCE, and optionally settles matching revision review request. */
+  onSendReviewBatch?: (params: {
+    artifactRef: string;
+    revisionNumber: number;
+    author: string;
+    notes: ReviewBatchNoteInput[];
+    finishReview?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    annotations: ArtifactAnnotation[];
+    reviewSettled?: boolean;
+    settledRevision?: number;
+    error?: string;
+  }>;
+  /** Optional host-aware revision comparison (preserves remote host prefix instead of reading Desk local store). */
+  compareArtifactRevisions?: (
+    artifactRef: string,
+    fromRevision: number,
+    toRevision: number,
+  ) => Promise<ReturnType<ArtifactStore["compareRevisions"]>>;
+  /** Optional open review request metadata + destination label for ide2 review header/Send button. */
+  getReviewMeta?: (
+    artifactRef: string,
+    revisionNumber: number,
+  ) => Promise<{
+    destinationLabel?: string;
+    openReviewRequest?: { decisionId: string; revisionNumber: number; requestedBy: string };
+  }>;
   getThreadReplies?: (
     artifactRef: string,
     threadId?: string,
@@ -140,6 +183,19 @@ export class ArtifactBrowserServer {
     return revNumber !== undefined
       ? `http://127.0.0.1:${this.port}/a/${encodeURIComponent(clean)}/${revNumber}`
       : `http://127.0.0.1:${this.port}/a/${encodeURIComponent(clean)}`;
+  }
+
+  getBaseUrl(): string | null {
+    return this.port ? `http://127.0.0.1:${this.port}` : null;
+  }
+
+  private hasValidReviewToken(req: IncomingMessage): boolean {
+    const provided = req.headers["x-hq2-csrf"] ?? req.headers["x-hq2-token"];
+    if (typeof provided !== "string" || !provided) return false;
+    const a = Buffer.from(provided, "utf8");
+    const b = Buffer.from(this.csrfToken, "utf8");
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
   }
 
   async close(): Promise<void> {
@@ -306,6 +362,190 @@ export class ArtifactBrowserServer {
         return;
       }
       sendJson(res, 201, { annotation: result.annotation });
+      return;
+    }
+
+    // 3b. Published review bridge API for ide2 serve (--review-hq2)
+    if (pathname.startsWith("/api/review/")) {
+      if (!this.hasValidReviewToken(req)) {
+        sendJson(res, 403, { error: "Missing or invalid hq2 review token." });
+        return;
+      }
+
+      const compareMatch = pathname.match(
+        /^\/api\/review\/((?:[a-zA-Z0-9._-]+:)?A\d+)\/(\d+)\/compare\/(\d+)$/i,
+      );
+      if (req.method === "GET" && compareMatch) {
+        const rawRef = compareMatch[1]!;
+        const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+        const ref = qualified
+          ? `${qualified[1]}:${qualified[2]!.toUpperCase()}`
+          : rawRef.toUpperCase();
+        const toRev = Number.parseInt(compareMatch[2]!, 10);
+        const fromRev = Number.parseInt(compareMatch[3]!, 10);
+        try {
+          const compared = this.callbacks.compareArtifactRevisions
+            ? await this.callbacks.compareArtifactRevisions(ref, fromRev, toRev)
+            : qualified
+              ? (() => {
+                  throw new Error(`Remote host "${qualified[1]}" is unavailable for compare.`);
+                })()
+              : this.store.compareRevisions(ref, fromRev, toRev);
+          sendJson(res, 200, compared);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = /offline|unavailable|not connected/i.test(msg) ? 503 : 404;
+          sendJson(res, status, { error: msg });
+        }
+        return;
+      }
+
+      const sendMatch = pathname.match(
+        /^\/api\/review\/((?:[a-zA-Z0-9._-]+:)?A\d+)\/(\d+)\/send$/i,
+      );
+      if (req.method === "POST" && sendMatch) {
+        const rawRef = sendMatch[1]!;
+        const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+        const ref = qualified
+          ? `${qualified[1]}:${qualified[2]!.toUpperCase()}`
+          : rawRef.toUpperCase();
+        const revNum = Number.parseInt(sendMatch[2]!, 10);
+        const body = await readBodyJson(req);
+        const notes = Array.isArray(body.notes) ? (body.notes as ReviewBatchNoteInput[]) : [];
+        const finishReview = body.finishReview === true;
+
+        if (this.callbacks.onSendReviewBatch) {
+          const result = await this.callbacks.onSendReviewBatch({
+            artifactRef: ref,
+            revisionNumber: revNum,
+            author: "you",
+            notes,
+            finishReview,
+          });
+          sendJson(res, result.ok ? 200 : 400, result);
+          return;
+        }
+
+        // Fallback: store notes sequentially via onAnnotate
+        const created: ArtifactAnnotation[] = [];
+        for (const n of notes) {
+          if (!n.text?.trim()) continue;
+          const r = await this.callbacks.onAnnotate({
+            revisionRef: `${ref}@${revNum}`,
+            author: "you",
+            text: n.text,
+            part: n.part,
+            quote: n.quote,
+            occurrence: n.occurrence,
+            contextBefore: n.contextBefore,
+            contextAfter: n.contextAfter,
+            startLine: n.startLine,
+            endLine: n.endLine,
+            stopId: n.stopId,
+          });
+          if (!r.ok) {
+            sendJson(res, 400, { ok: false, annotations: created, error: r.error });
+            return;
+          }
+          created.push(r.annotation);
+        }
+        if (finishReview && !qualified) {
+          this.store.markRevisionReviewed(ref, revNum);
+        }
+        sendJson(res, 200, {
+          ok: true,
+          annotations: created,
+          reviewSettled: finishReview,
+          settledRevision: finishReview ? revNum : undefined,
+        });
+        return;
+      }
+
+      const reviewGetMatch = pathname.match(
+        /^\/api\/review\/((?:[a-zA-Z0-9._-]+:)?A\d+)\/(latest|\d+)$/i,
+      );
+      if (req.method === "GET" && reviewGetMatch) {
+        const rawRef = reviewGetMatch[1]!;
+        const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
+        const ref = qualified
+          ? `${qualified[1]}:${qualified[2]!.toUpperCase()}`
+          : rawRef.toUpperCase();
+        const revSeg = reviewGetMatch[2]!;
+        const target = revSeg === "latest" ? ref : `${ref}@${revSeg}`;
+        try {
+          const data = this.callbacks.readArtifact
+            ? await this.callbacks.readArtifact(target)
+            : this.store.read(target);
+          const meta = this.callbacks.getReviewMeta
+            ? await this.callbacks.getReviewMeta(ref, data.revision.number)
+            : {};
+          const parts = data.revision.parts.map((p) => ({
+            name: p.name,
+            kind: p.kind,
+            content: data.partContents[p.name],
+            url: p.url,
+            pinnedRef: p.pinnedRef,
+            ...(p.kind === "html" && p.storedRelPath
+              ? {
+                  previewUrl: `http://127.0.0.1:${this.port}/raw/${encodeURIComponent(ref)}/${data.revision.number}/${p.storedRelPath}`,
+                }
+              : {}),
+          }));
+          const change = data.revision.change
+            ? {
+                baseRef: data.revision.change.baseRef,
+                headRef: data.revision.change.headRef,
+                baseSha: data.revision.change.baseSha,
+                headSha: data.revision.change.headSha,
+                repoName: data.revision.change.repoName,
+                repoPath: data.revision.change.repoPath,
+                files: data.revision.change.files.map((f) => {
+                  const texts = qualified
+                    ? {}
+                    : this.store.readChangeFileTexts(data.artifact.ref, data.revision.number, f);
+                  return {
+                    path: f.path,
+                    oldPath: f.oldPath,
+                    status: f.status,
+                    additions: f.additions,
+                    deletions: f.deletions,
+                    ...texts,
+                  };
+                }),
+              }
+            : undefined;
+          sendJson(res, 200, {
+            artifactRef: ref,
+            revisionRef: `${ref}@${data.revision.number}`,
+            revisionNumber: data.revision.number,
+            title: data.artifact.title,
+            author: data.revision.author,
+            summary: data.revision.summary,
+            destinationLabel:
+              meta.destinationLabel ??
+              `${data.artifact.channel ? `#${data.artifact.channel}` : data.artifact.conversationId} › ${data.artifact.title}`,
+            revisions: data.artifact.revisions.map((r) => ({
+              number: r.number,
+              ref: `${ref}@${r.number}`,
+              createdAt: r.createdAt,
+              author: r.author,
+              summary: r.summary,
+            })),
+            parts,
+            ...(change ? { change } : {}),
+            ...(data.revision.walkthrough ? { walkthrough: data.revision.walkthrough } : {}),
+            annotations: data.annotations,
+            earlierAnnotations: data.earlierAnnotations,
+            lastReviewedRevision: data.artifact.lastReviewedRevision,
+            openReviewRequest: meta.openReviewRequest,
+          });
+        } catch (err) {
+          sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      sendJson(res, 404, { error: "Unknown review API route" });
       return;
     }
 

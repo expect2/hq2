@@ -471,12 +471,17 @@ export function buildActivityItems(options: {
     }
 
     if (!th.isHuman) {
+      const isReviewThread =
+        th.labels?.request === "review" || th.labels?.kind === "review";
+      if (isReviewThread && settledSet.has(th.id)) {
+        continue;
+      }
       const lowerPreview = `${th.title} ${th.preview}`.toLowerCase();
       const mentionsUser =
         lowerPreview.includes("@you") ||
         (vercelUser !== undefined && lowerPreview.includes(`@${vercelUser}`));
       const explicitReview =
-        th.labels?.request === "review" ||
+        isReviewThread ||
         th.labels?.for_user === "true" ||
         (Boolean(th.labels?.artifact) && mentionsUser);
       // Tighten "For you" strictly to mentions of you or explicit review requests (never every unread thread; review 456 #2)

@@ -6,7 +6,11 @@ import type {
   DaemonSnapshot,
   PendingInteraction,
 } from "../../shared/protocol.js";
-import type { ArtifactSummary } from "../../shared/artifacts.js";
+import {
+  deriveArtifactCardActions,
+  type ArtifactCardAction,
+  type ArtifactSummary,
+} from "../../shared/artifacts.js";
 import { renderMarkdownLines } from "../markdown.js";
 import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
@@ -57,6 +61,7 @@ export interface ConversationPaneProps {
   sessions?: readonly AgentSession[];
   focusedRegion: "main" | "composer" | "other";
   selectedPostIndex: number;
+  selectedCardActionIndex?: number;
   unreadBelowCount: number;
   draft: string;
   audience: ComposerAudiencePreview;
@@ -79,7 +84,11 @@ export interface ConversationPaneProps {
   onOpenArtifacts?: () => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
-  onOpenArtifactBrowser: (ref: string) => void;
+  onOpenArtifactBrowser: (
+    ref: string,
+    revision?: number,
+    opts?: { view?: ArtifactCardAction["kind"]; target?: string },
+  ) => void;
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
   onAnswerRequest: (post: StreamPostItem) => void;
   onRemoveGroup?: () => void;
@@ -336,8 +345,19 @@ export function ConversationPane(props: ConversationPaneProps) {
                     </text>
                   ))}
 
-                  {/* Artifact Card (raised T.elevated surface, no drawn box frame per spec §5) */}
-                  {artifact ? (
+                  {/* Artifact Card (raised T.elevated surface, direct independent actions per Design §3 & §8) */}
+                  {artifact ? (() => {
+                    const cardActions = deriveArtifactCardActions(artifact);
+                    const totalActions = cardActions.length + (post.replyCount > 0 ? 1 : 0);
+                    const activeActionIdx = isSelected && totalActions > 0
+                      ? Math.max(0, Math.min(props.selectedCardActionIndex ?? 0, totalActions - 1))
+                      : -1;
+                    const compactActions = innerW < 92;
+                    const selectedAction =
+                      activeActionIdx >= 0 && activeActionIdx < cardActions.length
+                        ? cardActions[activeActionIdx]
+                        : undefined;
+                    return (
                     <box
                       flexDirection="column"
                       width={Math.max(20, innerW - 2)}
@@ -345,7 +365,6 @@ export function ConversationPane(props: ConversationPaneProps) {
                       paddingLeft={1}
                       paddingRight={1}
                       backgroundColor={T.elevated}
-                      onMouseDown={() => props.onOpenArtifactBrowser(artifact.ref)}
                     >
                       <box height={1} flexDirection="row" justifyContent="space-between">
                         <text>
@@ -376,20 +395,65 @@ export function ConversationPane(props: ConversationPaneProps) {
                           {artifact.annotationCount === 1 ? "annotation" : "annotations"}
                         </text>
                       </box>
-                      <box height={1} paddingLeft={2}>
-                        <text fg={T.focus}>
-                          <b>Open in browser ↗</b>
-                          {isSelected ? (
-                            <span fg={T.muted}>
-                              {post.replyCount === 0
-                                ? "  (Enter)"
-                                : "  (Ctrl+K open · Enter thread)"}
-                            </span>
-                          ) : null}
-                        </text>
+                      <box height={1} paddingLeft={2} flexDirection="row" gap={compactActions ? 1 : 2}>
+                        {cardActions.map((act, aIdx) => {
+                          const focused = activeActionIdx === aIdx;
+                          const labelText =
+                            !compactActions && act.detail
+                              ? `${act.label} · ${act.detail}`
+                              : act.label;
+                          return (
+                            <text
+                              key={act.id}
+                              fg={focused ? T.paper : T.focus}
+                              bg={focused ? T.focus : T.elevated}
+                              onMouseDown={() =>
+                                props.onOpenArtifactBrowser(
+                                  artifact.ref,
+                                  artifact.latestRevisionNumber,
+                                  {
+                                    view: act.kind,
+                                    target: act.partName ?? act.url,
+                                  },
+                                )
+                              }
+                            >
+                              <b>{focused ? ` ${labelText} ` : labelText}</b>
+                            </text>
+                          );
+                        })}
+                        {post.replyCount > 0 ? (
+                          <text
+                            fg={activeActionIdx === cardActions.length ? T.paper : T.dim}
+                            bg={activeActionIdx === cardActions.length ? T.focus : T.elevated}
+                            onMouseDown={() => props.onOpenThread(post.id)}
+                          >
+                            <b>
+                              {activeActionIdx === cardActions.length
+                                ? ` Thread (${post.replyCount}) `
+                                : `Thread (${post.replyCount})`}
+                            </b>
+                          </text>
+                        ) : null}
+                        {!compactActions && isSelected && totalActions > 0 ? (
+                          <text fg={T.muted}>
+                            {totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}
+                          </text>
+                        ) : null}
                       </box>
+                      {compactActions && isSelected && totalActions > 0 ? (
+                        <box height={1} paddingLeft={2}>
+                          <text fg={T.muted}>
+                            {truncateToWidth(
+                              `${selectedAction?.detail ? `${selectedAction.label}: ${selectedAction.detail}  ` : ""}${totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}`,
+                              Math.max(16, innerW - 6),
+                            )}
+                          </text>
+                        </box>
+                      ) : null}
                     </box>
-                  ) : post.message.labels?.artifact ? (
+                    );
+                  })() : post.message.labels?.artifact ? (
                     <box
                       height={1}
                       width={Math.max(20, innerW - 2)}
