@@ -2021,39 +2021,57 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         ) : null}
       </box>
 
-      {/* Single global two-tone KeyHints footer (AGENTS.md invariant #1 & review 487 #2/#3) */}
+      {/* Single global two-tone KeyHints footer (AGENTS.md invariant #1 & reviews 487, 495, 497) */}
       <box height={1} flexShrink={0} width={columns} backgroundColor={T.pane} paddingLeft={1}>
-        <KeyHints
-          width={Math.max(20, columns - 2)}
-          hints={[
-            {
-              key: "Enter",
-              label:
-                focusRegion === "composer" || focusRegion === "panel-composer"
-                  ? "send"
-                  : focusRegion === "main" &&
-                      target.kind !== "activity" &&
-                      (() => {
-                        const p = activePosts[Math.min(postIdx, Math.max(0, activePosts.length - 1))];
-                        return Boolean(
-                          p && p.replyCount === 0 && (p.artifact ?? findArtifactForMessage(p.message, activeArtifacts)),
-                        );
-                      })()
-                    ? "open artifact"
-                    : "open",
-            },
-            { key: "Tab", label: "next region" },
-            { key: "Ctrl+K", label: "jump / agents" },
-            ...(activeTeam || activeGroup
-              ? [
-                  { key: "/agents", label: "agents" },
-                  { key: "/panes", label: "side by side" },
-                ]
-              : []),
-            { key: "/artifacts", label: "artifacts" },
-            { key: "Esc", label: "back" },
-          ]}
-        />
+        {(() => {
+          const activeCompletions =
+            (focusRegion === "composer" && mainCompletions.length > 0) ||
+            (focusRegion === "panel-composer" && threadCompletions.length > 0);
+          const selectedPost =
+            focusRegion === "main" && target.kind !== "activity"
+              ? activePosts[Math.min(postIdx, Math.max(0, activePosts.length - 1))]
+              : undefined;
+          const selectedArt = selectedPost
+            ? (selectedPost.artifact ?? findArtifactForMessage(selectedPost.message, activeArtifacts))
+            : undefined;
+          const enterLabel = activeCompletions
+            ? "insert"
+            : focusRegion === "composer" || focusRegion === "panel-composer"
+              ? "send"
+              : selectedArt && selectedPost?.replyCount === 0
+                ? "open artifact"
+                : selectedArt
+                  ? "thread"
+                  : "open";
+          const isNarrowFooter = columns < 100;
+          const hints = isNarrowFooter
+            ? [
+                { key: "Enter", label: enterLabel },
+                { key: "Ctrl+K", label: "jump" },
+                ...(activeTeam || activeGroup
+                  ? [
+                      { key: "/agents", label: "" },
+                      { key: "/panes", label: "" },
+                    ]
+                  : []),
+                { key: "/artifacts", label: "" },
+                { key: "Esc", label: "back" },
+              ]
+            : [
+                { key: "Enter", label: enterLabel },
+                { key: "Tab", label: "region" },
+                { key: "Ctrl+K", label: "jump / agents" },
+                ...(activeTeam || activeGroup
+                  ? [
+                      { key: "/agents", label: "agents" },
+                      { key: "/panes", label: "side by side" },
+                    ]
+                  : []),
+                { key: "/artifacts", label: "artifacts" },
+                { key: "Esc", label: "back" },
+              ];
+          return <KeyHints width={Math.max(20, columns - 2)} hints={hints} />;
+        })()}
       </box>
 
       {/* Floating OpenCode-style ToastStack (never steals focus) */}

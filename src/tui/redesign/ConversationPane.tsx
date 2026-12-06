@@ -379,7 +379,13 @@ export function ConversationPane(props: ConversationPaneProps) {
                       <box height={1} paddingLeft={2}>
                         <text fg={T.focus}>
                           <b>Open in browser ↗</b>
-                          {isSelected ? <span fg={T.muted}>  (Enter)</span> : null}
+                          {isSelected ? (
+                            <span fg={T.muted}>
+                              {post.replyCount === 0
+                                ? "  (Enter)"
+                                : "  (Ctrl+K open · Enter thread)"}
+                            </span>
+                          ) : null}
                         </text>
                       </box>
                     </box>
