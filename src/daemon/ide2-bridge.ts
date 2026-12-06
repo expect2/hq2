@@ -21,7 +21,9 @@ export interface Ide2BridgeOpenResult {
 /**
  * Resolves an installed `ide2` executable cleanly with zero hardcoded personal paths:
  * 1. `HQ2_IDE2_BIN` environment override (useful in tests, preview, or custom installs).
- * 2. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
+ * 2. When `HQ2_PREVIEW === "1"`, checks a relative sibling `../ide2-web/bin/ide2.mjs` checkout
+ *    (so `HQ2_PREVIEW=1` finds the companion worktree automatically without manual env wiring).
+ * 3. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
  */
 export function resolveIde2Binary(): { command: string; prefixArgs: string[] } | null {
   const override = process.env.HQ2_IDE2_BIN?.trim();
@@ -33,6 +35,18 @@ export function resolveIde2Binary(): { command: string; prefixArgs: string[] } |
       return { command: override, prefixArgs: [] };
     }
     return null;
+  }
+
+  if (process.env.HQ2_PREVIEW === "1") {
+    const siblingCandidates = [
+      resolve(import.meta.dirname, "../../../ide2-web/bin/ide2.mjs"),
+      resolve(process.cwd(), "../ide2-web/bin/ide2.mjs"),
+    ];
+    for (const candidate of siblingCandidates) {
+      if (existsSync(candidate)) {
+        return { command: process.execPath, prefixArgs: [candidate] };
+      }
+    }
   }
 
   const probe = spawnSync("ide2", ["serve", "--help"], {
@@ -82,6 +96,8 @@ export class Ide2BridgeManager {
         "serve",
         "--review-hq2",
         hq2BaseUrl,
+        "--parent-pid",
+        String(process.pid),
         "--no-open",
         "--json",
         "--no-tour",
@@ -267,27 +283,39 @@ export class Ide2BridgeManager {
 }
 
 /**
- * Helper to launch `ide2 serve` on a live repository workspace (Step 4: "Open workspace in ide2").
+ * Helper to launch `ide2 serve` on a live repository workspace (Steps 3 & 4:
+ * "Open workspace in ide2" and live interactive walkthroughs).
  */
 export async function launchIde2WorkspaceBrowser(params: {
   repoPath: string;
   diff?: boolean;
   base?: string;
   worktree?: string;
-}): Promise<{ ok: boolean; url?: string; error?: string }> {
+  hq2BaseUrl?: string;
+  hq2Token?: string;
+  tourRunDir?: string;
+  noOpen?: boolean;
+}): Promise<{ ok: boolean; url?: string; port?: number; pid?: number; error?: string }> {
   const bin = resolveIde2Binary();
   if (!bin) {
     return { ok: false, error: "ide2 CLI (with `ide2 serve`) is not installed on PATH." };
   }
   const absRepo = resolve(params.repoPath);
   const args = [...bin.prefixArgs, "serve", absRepo, "--json"];
+  if (params.noOpen) args.push("--no-open");
   if (params.diff) args.push("--diff");
   if (params.base) args.push("--base", params.base);
   if (params.worktree) args.push("--worktree", params.worktree);
+  if (params.hq2BaseUrl) args.push("--review-hq2", params.hq2BaseUrl);
+  if (params.tourRunDir) args.push("--tour-run-dir", params.tourRunDir);
 
   const child = spawn(bin.command, args, {
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      ...(params.hq2Token ? { HQ2_REVIEW_TOKEN: params.hq2Token } : {}),
+    },
   });
 
   try {
@@ -314,8 +342,8 @@ export async function launchIde2WorkspaceBrowser(params: {
       });
     });
     child.unref();
-    const parsed = JSON.parse(line) as { url?: string };
-    return { ok: true, url: parsed.url };
+    const parsed = JSON.parse(line) as { url?: string; port?: number; pid?: number };
+    return { ok: true, url: parsed.url, port: parsed.port, pid: parsed.pid };
   } catch (err) {
     try {
       child.kill("SIGTERM");

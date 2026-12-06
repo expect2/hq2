@@ -23,6 +23,66 @@ export interface ThreadGuestEntry {
   homeLabel: string;
 }
 
+export interface ArtifactPassageLink {
+  ref: string;
+  revision?: number;
+  view?: "read" | "diff" | "walkthrough";
+  target?: string;
+  quote?: string;
+  occurrence?: number;
+  noteId?: string;
+}
+
+/**
+ * Resolves a durable artifact passage reference from a thread reply (either structured labels
+ * on local messages or the clean `Annotated **A1@2** (part · ...)` header on Board replies)
+ * so hq2 can always open the passage dynamically on the active daemon/ide2 port across restarts.
+ */
+export function extractArtifactPassageRef(msg: BoardMessage): ArtifactPassageLink | null {
+  const labels = msg.labels;
+  if (labels?.artifact) {
+    const hostPrefix =
+      labels.artifact_host && labels.artifact_host !== "local"
+        ? `${labels.artifact_host}:`
+        : "";
+    const revNum = labels.artifact_rev ? Number.parseInt(labels.artifact_rev, 10) : NaN;
+    const occNum = labels.artifact_occ ? Number.parseInt(labels.artifact_occ, 10) : NaN;
+    const rawView = labels.artifact_view;
+    const view =
+      rawView === "walkthrough" || rawView === "diff" || rawView === "read" ? rawView : undefined;
+    return {
+      ref: `${hostPrefix}${labels.artifact}`,
+      revision: Number.isFinite(revNum) ? revNum : undefined,
+      view,
+      target: labels.artifact_part || undefined,
+      quote: labels.artifact_quote || undefined,
+      occurrence: Number.isFinite(occNum) && occNum > 1 ? occNum : undefined,
+      noteId: labels.artifact_note || undefined,
+    };
+  }
+  const match = msg.text.match(
+    /^Annotated \*\*((?:[a-zA-Z0-9._-]+:)?A\d+)@(\d+)\*\*(?:\s*\(([^)]+)\))?:/m,
+  );
+  if (!match) return null;
+  const ref = match[1]!;
+  const revision = Number.parseInt(match[2]!, 10);
+  const locPart = match[3]?.split("·")[0]?.trim();
+  const target =
+    locPart && !/^L\d+$/i.test(locPart) && locPart !== "removed" ? locPart : undefined;
+  const view: ArtifactPassageLink["view"] =
+    match[3]?.includes("stop-")
+      ? "walkthrough"
+      : match[3]?.includes("removed")
+        ? "diff"
+        : undefined;
+  return {
+    ref,
+    revision: Number.isFinite(revision) ? revision : undefined,
+    view,
+    target,
+  };
+}
+
 export interface ThreadDrawerProps {
   width: number;
   height: number;
@@ -45,6 +105,7 @@ export interface ThreadDrawerProps {
   onPickCompletion?: (item: PromptCompletionItem) => void;
   onFocusComposer: () => void;
   onRemoveGuest: (profile: string) => void;
+  onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
   onClose: () => void;
 }
 
@@ -56,6 +117,7 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
     const rawAuthor = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "you";
     const author = resolveDisplayAuthorName(rawAuthor, sessions ?? []);
     const time = formatSpecTimestamp(msg.createdAt);
+    const passage = extractArtifactPassageRef(msg);
     const lines = renderMarkdownLines(msg.text, Math.max(16, innerW), {
       keyPrefix: msg.id,
       baseFg: isRoot ? T.ink : T.dim,
@@ -69,12 +131,22 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
         marginBottom={1}
         backgroundColor={T.pane}
       >
-        <text>
-          <span fg={T.ink}>
-            <b>{author}</b>
-          </span>
-          <span fg={T.muted}>  {time}</span>
-        </text>
+        <box flexDirection="row" justifyContent="space-between">
+          <text>
+            <span fg={T.ink}>
+              <b>{author}</b>
+            </span>
+            <span fg={T.muted}>  {time}</span>
+          </text>
+          {passage && props.onOpenArtifactPassage ? (
+            <text
+              fg={T.focus}
+              onMouseDown={() => props.onOpenArtifactPassage?.(passage)}
+            >
+              Open passage ↗
+            </text>
+          ) : null}
+        </box>
         {lines.map((l) => (
           <text key={l.key} bg={l.bg ?? T.pane}>
             {l.spans.map((sp, i) => (
@@ -215,6 +287,7 @@ export interface AgentsDrawerProps {
   narrowMode: boolean;
   onOpenPanes: () => void;
   onOpenSession: (sessionId: string) => void;
+  onOpenWorkspace?: (session: AgentSession) => void;
   onSetPointPerson: (sessionId: string) => void;
   onClose: () => void;
 }
@@ -309,6 +382,11 @@ export function AgentsDrawer(props: AgentsDrawerProps) {
                   <text fg={T.focus} onMouseDown={() => props.onOpenSession(m.id)}>
                     Open session
                   </text>
+                  {props.onOpenWorkspace && m.cwd ? (
+                    <text fg={T.focus} onMouseDown={() => props.onOpenWorkspace?.(m)}>
+                      Open workspace
+                    </text>
+                  ) : null}
                   {!isPoint ? (
                     <text fg={T.muted} onMouseDown={() => props.onSetPointPerson(m.id)}>
                       Set point person

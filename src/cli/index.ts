@@ -990,6 +990,16 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
       ),
     openIde2Workspace: (params) =>
       client.call<{ ok: boolean; url?: string; error?: string }>("ide2.openWorkspace", params),
+    openProposedEdit: (params) =>
+      client.call<{
+        ok: boolean;
+        url?: string;
+        usedIde2?: boolean;
+        reusedTab?: boolean;
+        error?: string;
+      }>("ide2.openProposedEdit", params),
+    startLiveWalkthrough: (params) =>
+      client.call<{ ok: boolean; url?: string; error?: string }>("ide2.startLiveWalkthrough", params),
     openUrlInBrowser: (url) => {
       try {
         const opener =

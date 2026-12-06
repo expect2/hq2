@@ -850,6 +850,12 @@ export interface PendingInteraction {
   toolName?: string;
   title: string;
   detail?: string;
+  /** Optional structured proposed file edit carried by an Edit/Write permission prompt (Step 4). */
+  proposedEdit?: {
+    filePath: string;
+    oldText?: string;
+    newText: string;
+  };
   options: InteractionOption[];
   allowComment?: boolean;
   questions?: InteractionQuestion[];

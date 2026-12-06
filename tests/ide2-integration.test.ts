@@ -361,13 +361,35 @@ describe("hq2 ↔ ide2 focused review integration (Design §7 Step 2 + overnight
     });
     expect(replaySend.status).toBe(200);
 
-    // Verify note reached the thread ONCE and includes a direct link back to the passage (review 607)
+    // Verify note reached the thread ONCE with NO ephemeral 127.0.0.1:<port> URL and WITH durable passage labels (reviews 611, 613, 615 #4)
+    const { extractArtifactPassageRef } = await import("../src/tui/redesign/SidePanels.js");
     const threadMsgs = daemon.workspaceStore
       .getLocalMessages("team:payments")
       .filter((m) => m.text.includes("Does this cover 429 Retry-After: 90s?"));
     expect(threadMsgs).toHaveLength(1);
-    expect(threadMsgs[0]!.text).toContain("/a/A1/2?");
-    expect(threadMsgs[0]!.text).toContain("occ=2");
+    expect(threadMsgs[0]!.text).not.toContain("127.0.0.1:");
+    expect(threadMsgs[0]!.text).toContain("Annotated **A1@2**");
+    expect(threadMsgs[0]!.labels?.artifact).toBe("A1");
+    expect(threadMsgs[0]!.labels?.artifact_rev).toBe("2");
+    expect(threadMsgs[0]!.labels?.artifact_occ).toBe("2");
+    expect(threadMsgs[0]!.labels?.artifact_note).toBeTruthy();
+    const resolvedFromLabels = extractArtifactPassageRef(threadMsgs[0]!);
+    expect(resolvedFromLabels).toMatchObject({
+      ref: "A1",
+      revision: 2,
+      target: "retry-policy.md",
+      occurrence: 2,
+    });
+    // Also resolves cleanly from plain Board reply text even without labels (survives daemon restarts!)
+    const resolvedFromText = extractArtifactPassageRef({
+      ...threadMsgs[0]!,
+      labels: undefined,
+    });
+    expect(resolvedFromText).toMatchObject({
+      ref: "A1",
+      revision: 2,
+      target: "retry-policy.md",
+    });
 
     // Verify Finish review of @2 settled @2's review request and left @3 OPEN!
     const settledIds = daemon.workspaceStore.getState().settledDecisionIds;
@@ -529,5 +551,264 @@ describe("hq2 ↔ ide2 focused review integration (Design §7 Step 2 + overnight
     await expect(
       daemon.compareArtifactRevisionsWithFederation("builder:A1", 1, 2),
     ).rejects.toThrow(/offline/i);
+  });
+
+  it("supports Step 3 companion-tab reuse over SSE and Step 4 read-only proposed-edit diff + fleet agent badges", async () => {
+    const { extractProposedEditFromInteraction } = await import(
+      "../src/tui/redesign/RequestReviewDialog.js"
+    );
+
+    // 1. Proposed-edit extractor returns diff ONLY when toolInput carries file edits (null for shell/DB commands)
+    expect(
+      extractProposedEditFromInteraction({
+        id: "req_bash",
+        kind: "permission",
+        toolName: "Bash",
+        title: "Run psql",
+        detail: JSON.stringify({ command: "psql -c 'DROP TABLE temp;'" }),
+        options: [],
+        requestedAt: new Date().toISOString(),
+      }),
+    ).toBeNull();
+
+    const extracted = extractProposedEditFromInteraction({
+      id: "req_edit",
+      kind: "permission",
+      toolName: "Edit",
+      title: "Raise MAX to 60",
+      detail: JSON.stringify({
+        file_path: "src/retry.ts",
+        old_string: "export const MAX = 30;",
+        new_string: "export const MAX = 60;",
+      }),
+      options: [],
+      requestedAt: new Date().toISOString(),
+    });
+    expect(extracted).toEqual({
+      filePath: "src/retry.ts",
+      oldText: "export const MAX = 30;",
+      newText: "export const MAX = 60;",
+    });
+
+    // 1b. Real ClaudeStreamDriver control_request populates interaction.proposedEdit for Edit and omits it for Bash (review 616)
+    const { ClaudeStreamDriver } = await import("../src/daemon/protocol/claude-stream-driver.js");
+    const { defaultSpawnProcess } = await import("../src/daemon/protocol/types.js");
+    const receivedInteractions: import("../src/shared/protocol.js").PendingInteraction[] = [];
+    const fakeDriver = new ClaudeStreamDriver({
+      argv: ["claude"],
+      cwd: process.cwd(),
+      env: {},
+      spawnProcess: defaultSpawnProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: () => {},
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest: (interaction) => receivedInteractions.push(interaction),
+        onInteractionResolved: () => {},
+        onTurnCompleted: () => {},
+        onError: () => {},
+        onNotice: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    const handleLine = (fakeDriver as unknown as { handleLine(line: string): void }).handleLine.bind(fakeDriver);
+    handleLine(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "claude_req_edit",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Edit",
+          input: {
+            file_path: "src/retry.ts",
+            old_string: "export const MAX = 30;",
+            new_string: "export const MAX = 60;",
+          },
+        },
+      }),
+    );
+    handleLine(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "claude_req_bash",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "rm -rf /tmp/scratch" },
+        },
+      }),
+    );
+    expect(receivedInteractions).toHaveLength(2);
+    expect(receivedInteractions[0]!.detail).toBe("src/retry.ts");
+    expect(receivedInteractions[0]!.proposedEdit).toEqual({
+      filePath: "src/retry.ts",
+      oldText: "export const MAX = 30;",
+      newText: "export const MAX = 60;",
+    });
+    expect(extractProposedEditFromInteraction(receivedInteractions[0]!)).toEqual({
+      filePath: "src/retry.ts",
+      oldText: "export const MAX = 30;",
+      newText: "export const MAX = 60;",
+    });
+    expect(receivedInteractions[1]!.proposedEdit).toBeUndefined();
+    expect(extractProposedEditFromInteraction(receivedInteractions[1]!)).toBeNull();
+
+    // 1c. HQ2_PREVIEW=1 resolves sibling ide2-web binary automatically without manual HQ2_IDE2_BIN (review 615 #1)
+    if (existsSync(IDE2_WEB_BIN)) {
+      const { resolveIde2Binary } = await import("../src/daemon/ide2-bridge.js");
+      const prevBin = process.env.HQ2_IDE2_BIN;
+      const prevPreview = process.env.HQ2_PREVIEW;
+      try {
+        delete process.env.HQ2_IDE2_BIN;
+        process.env.HQ2_PREVIEW = "1";
+        const resolved = resolveIde2Binary();
+        expect(resolved).not.toBeNull();
+        expect(resolved!.prefixArgs.join(" ")).toContain("ide2-web/bin/ide2.mjs");
+      } finally {
+        if (prevBin === undefined) delete process.env.HQ2_IDE2_BIN;
+        else process.env.HQ2_IDE2_BIN = prevBin;
+        if (prevPreview === undefined) delete process.env.HQ2_PREVIEW;
+        else process.env.HQ2_PREVIEW = prevPreview;
+      }
+    }
+
+    // 2. Proposed-edit preview is strictly read-only (POST /send -> 403) and /api/fleet/agents requires CSRF
+    const home = mkdtempSync(join(tmpdir(), "hq2-ide2-step34-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await daemon.start({ listenSocket: false });
+    cleanups.push(() => daemon.shutdown());
+
+    await daemon.artifactServer.ensureStarted();
+    const hq2Base = new URL(daemon.artifactServer.getBaseUrl()!);
+    const hq2Port = Number(hq2Base.port);
+
+    const proposedId = daemon.artifactServer.registerProposedEdit({
+      id: "req_edit",
+      title: "Proposed edit · src/retry.ts",
+      author: "wayne",
+      summary: "Raise MAX to 60",
+      filePath: "src/retry.ts",
+      oldText: "export const MAX = 30;",
+      newText: "export const MAX = 60;",
+    });
+
+    const getProposed = await rawHttpRequest({
+      port: hq2Port,
+      method: "GET",
+      path: `/api/review/${proposedId}/1`,
+      headers: {
+        Host: `127.0.0.1:${hq2Port}`,
+        "X-HQ2-CSRF": daemon.artifactServer.csrfToken,
+      },
+    });
+    expect(getProposed.status).toBe(200);
+    expect(JSON.parse(getProposed.body).change.files[0].headText).toBe("export const MAX = 60;");
+
+    const postProposed = await rawHttpRequest({
+      port: hq2Port,
+      method: "POST",
+      path: `/api/review/${proposedId}/1/send`,
+      headers: {
+        Host: `127.0.0.1:${hq2Port}`,
+        "X-HQ2-CSRF": daemon.artifactServer.csrfToken,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ notes: [], finishReview: true }),
+    });
+    expect(postProposed.status).toBe(403);
+
+    const fleetUnauth = await rawHttpRequest({
+      port: hq2Port,
+      method: "GET",
+      path: "/api/fleet/agents",
+      headers: { Host: `127.0.0.1:${hq2Port}` },
+    });
+    expect(fleetUnauth.status).toBe(403);
+
+    const fleetAuth = await rawHttpRequest({
+      port: hq2Port,
+      method: "GET",
+      path: "/api/fleet/agents",
+      headers: {
+        Host: `127.0.0.1:${hq2Port}`,
+        "X-HQ2-CSRF": daemon.artifactServer.csrfToken,
+      },
+    });
+    expect(fleetAuth.status).toBe(200);
+    expect(Array.isArray(JSON.parse(fleetAuth.body).agents)).toBe(true);
+
+    // 3. Companion-tab SSE reuse (Step 3): once a tab is connected to /api/events, second openArtifactUrl returns reusedTab: true!
+    if (existsSync(IDE2_WEB_BIN)) {
+      process.env.HQ2_IDE2_BIN = IDE2_WEB_BIN;
+      await daemon.publishArtifact({
+        title: "Companion doc",
+        summary: "v1",
+        author: "ella",
+        conversationId: "team:payments",
+        channel: "payments",
+        texts: [{ name: "spec.md", content: "# Spec\nHello\n" }],
+      });
+      const firstOpen = await daemon.openArtifactUrl("A1", 1, { view: "read" });
+      expect(firstOpen.usedIde2).toBe(true);
+      expect(firstOpen.reusedTab).toBe(false);
+
+      const u = new URL(firstOpen.url);
+      const ide2Port = Number(u.port);
+      const auth = await rawHttpRequest({
+        port: ide2Port,
+        method: "GET",
+        path: `${u.pathname}${u.search}`,
+        headers: { Host: `127.0.0.1:${ide2Port}` },
+      });
+      const cookie = (auth.headers["set-cookie"]?.[0] ?? "").split(";")[0]!;
+
+      const sseNav = new Promise<string>((resolveNav) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: ide2Port,
+            method: "GET",
+            path: "/api/events",
+            headers: { Host: `127.0.0.1:${ide2Port}`, Cookie: cookie },
+          },
+          (res) => {
+            let buf = "";
+            res.on("data", (c: Buffer) => {
+              buf += c.toString("utf8");
+              if (buf.includes("navigate-review")) {
+                req.destroy();
+                resolveNav(buf);
+              }
+            });
+          },
+        );
+        req.on("error", () => {});
+        req.end();
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+      const secondOpen = await daemon.openArtifactUrl("A1", 1, { view: "read", target: "spec.md" });
+      expect(secondOpen.usedIde2).toBe(true);
+      expect(secondOpen.reusedTab).toBe(true);
+      expect(await sseNav).toContain("/review/doc/A1/1/spec.md");
+    }
   });
 });

@@ -22,6 +22,65 @@ export interface RequestReviewResponseChoice {
   answers?: Record<string, string[]>;
 }
 
+export interface ProposedPermissionEdit {
+  filePath: string;
+  oldText?: string;
+  newText: string;
+}
+
+/**
+ * Extracts proposed file edits from a pending permission interaction ONLY when
+ * the request genuinely carries file edit content (e.g. Edit/Write tool input).
+ * Returns null for shell/DB commands so "View proposed edit" is omitted cleanly (Design §7 Step 4).
+ */
+export function extractProposedEditFromInteraction(
+  interaction: PendingInteraction,
+): ProposedPermissionEdit | null {
+  if (interaction.kind !== "permission") return null;
+  if (interaction.proposedEdit?.filePath) {
+    return interaction.proposedEdit;
+  }
+  const detail = interaction.detail?.trim();
+  if (!detail || !detail.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(detail);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const rec = parsed as Record<string, unknown>;
+  const filePath =
+    (typeof rec.file_path === "string" && rec.file_path.trim()) ||
+    (typeof rec.path === "string" && rec.path.trim()) ||
+    (typeof rec.target_file === "string" && rec.target_file.trim()) ||
+    "";
+  if (!filePath) return null;
+
+  if (typeof rec.new_string === "string") {
+    return {
+      filePath,
+      oldText: typeof rec.old_string === "string" ? rec.old_string : "",
+      newText: rec.new_string,
+    };
+  }
+  if (typeof rec.replacement === "string") {
+    return {
+      filePath,
+      oldText: typeof rec.target === "string" ? rec.target : "",
+      newText: rec.replacement,
+    };
+  }
+  if (typeof rec.content === "string") {
+    return {
+      filePath,
+      oldText: undefined,
+      newText: rec.content,
+    };
+  }
+  return null;
+}
+
 export interface RequestReviewDialogProps {
   request: FrozenPermissionRequest;
   /** Live session state to detect if the request was already answered or withdrawn elsewhere. */
@@ -30,6 +89,7 @@ export interface RequestReviewDialogProps {
   columns: number;
   rows: number;
   onRespond: (choice: RequestReviewResponseChoice) => Promise<void>;
+  onOpenProposedEdit?: (edit: ProposedPermissionEdit) => Promise<void>;
   onLeavePending: () => void;
 }
 
@@ -47,9 +107,11 @@ export function RequestReviewDialog({
   columns,
   rows,
   onRespond,
+  onOpenProposedEdit,
   onLeavePending,
 }: RequestReviewDialogProps) {
   const isQuestion = request.interaction.kind === "question";
+  const proposedEdit = extractProposedEditFromInteraction(request.interaction);
   const questions = request.interaction.questions ?? [];
   const hasMultipleQuestions = questions.length > 1;
 
@@ -509,6 +571,18 @@ export function RequestReviewDialog({
                   </box>
                 );
               })}
+              {proposedEdit && onOpenProposedEdit ? (
+                <box
+                  paddingLeft={1}
+                  paddingRight={1}
+                  backgroundColor={T.elevated}
+                  onMouseDown={() => void onOpenProposedEdit(proposedEdit)}
+                >
+                  <text fg={T.focus}>
+                    <b>View proposed edit</b>
+                  </text>
+                </box>
+              ) : null}
             </box>
           </box>
         )}

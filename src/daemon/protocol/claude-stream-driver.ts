@@ -7,6 +7,7 @@ import type {
 import {
   estimateModelContextWindow,
   extractPlanFromToolInput,
+  extractProposedEditFromToolInput,
   killProcessTree,
   type InteractionResponsePayload,
   type ProtocolDriver,
@@ -435,12 +436,14 @@ export class ClaudeStreamDriver implements ProtocolDriver {
           { id: "allow_always", label: "Allow always", decision: "allow_always" },
           { id: "deny", label: "Deny", decision: "deny" },
         ];
+        const proposedEdit = extractProposedEditFromToolInput(toolName, input);
         const interaction: PendingInteraction = {
           id: requestId,
           kind: "permission",
           toolName,
           title: `Allow ${toolName}?`,
           detail,
+          ...(proposedEdit ? { proposedEdit } : {}),
           options,
           allowComment: true,
           requestedAt: new Date().toISOString(),

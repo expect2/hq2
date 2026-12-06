@@ -340,6 +340,19 @@ export class Hq2Daemon {
         this.compareArtifactRevisionsWithFederation(ref, fromRev, toRev),
       getReviewMeta: (artifactRef, revisionNumber) =>
         this.getArtifactReviewMeta(artifactRef, revisionNumber),
+      getFleetAgents: () => {
+        const teamById = new Map(this.getMergedTeams().map((t) => [t.id, t.name]));
+        return this.getMergedSessions()
+          .filter((s) => s.status !== "stopped" && s.kind !== "assistant")
+          .map((s) => ({
+            id: s.id,
+            name: s.name,
+            host: s.host || "local",
+            cwd: s.cwd,
+            status: s.status,
+            ...(s.teamId && teamById.get(s.teamId) ? { teamName: teamById.get(s.teamId) } : {}),
+          }));
+      },
       getThreadReplies: async (_artifactRef, threadId) => {
         if (!threadId) return [];
         try {
@@ -1591,19 +1604,6 @@ export class Hq2Daemon {
     const mentionedSessions = new Map<string, ReturnType<Hq2Daemon["getMergedSessions"]>[number]>();
     let targetArtifact = this.artifactStore.get(cleanRef);
 
-    const buildPassageLink = (ann: import("../shared/artifacts.js").ArtifactAnnotation): string => {
-      const base = this.artifactServer.getBaseUrl();
-      if (!base) return `${ann.revisionRef}${ann.anchor.part ? ` (${ann.anchor.part})` : ""}`;
-      const qs = new URLSearchParams();
-      if (ann.anchor.part) qs.set("part", ann.anchor.part);
-      if (ann.anchor.quote) qs.set("quote", ann.anchor.quote);
-      if (ann.anchor.occurrence && ann.anchor.occurrence > 1) {
-        qs.set("occ", String(ann.anchor.occurrence));
-      }
-      qs.set("note", ann.id);
-      return `${base}/a/${encodeURIComponent(cleanRef)}/${ann.revisionNumber}?${qs.toString()}`;
-    };
-
     for (const note of params.notes) {
       const text = note.text?.trim();
       if (!text) continue;
@@ -1633,7 +1633,9 @@ export class Hq2Daemon {
       const ann = stored.annotation;
       created.push(ann);
 
-      // Post to thread if this note has not been delivered yet (idempotent retry after Board offline; reviews 604 #1 & 607)
+      // Post to thread if this note has not been delivered yet (idempotent retry after Board offline; reviews 604 #1 & 607).
+      // NEVER embed ephemeral 127.0.0.1:<port> URLs in durable thread text — use durable ref + structured labels so
+      // hq2 resolves live passage links dynamically across daemon restarts (reviews 611, 613, 615 #4).
       if (!ann.threadMessageId) {
         const occSuffix =
           ann.anchor.occurrence && ann.anchor.occurrence > 1
@@ -1650,8 +1652,36 @@ export class Hq2Daemon {
           : locBits.length > 0
             ? `> on ${locBits.join(" · ")}\n`
             : "";
-        const passageLink = buildPassageLink(ann);
-        const threadText = `Annotated **${ann.revisionRef}** (${passageLink}):\n${quotePrefix}${ann.text}`;
+        const revObj = stored.artifact.revisions.find((r) => r.number === ann.revisionNumber);
+        const isDiffPart = Boolean(
+          ann.anchor.side ||
+            (ann.anchor.part &&
+              revObj?.change?.files.some((f) => f.path === ann.anchor.part)),
+        );
+        const artifactView = ann.anchor.stopId
+          ? "walkthrough"
+          : isDiffPart
+            ? "diff"
+            : "read";
+        const displayRef =
+          this.hostAlias && this.hostAlias !== "local"
+            ? `${this.hostAlias}:${ann.revisionRef}`
+            : ann.revisionRef;
+        const locHeader = locBits.length > 0 ? ` (${locBits.join(" · ")})` : "";
+        const threadText = `Annotated **${displayRef}**${locHeader}:\n${quotePrefix}${ann.text}`;
+        const passageLabels: Record<string, string> = {
+          kind: "artifact-annotation",
+          artifact: cleanRef,
+          artifact_rev: String(ann.revisionNumber),
+          artifact_note: ann.id,
+          artifact_view: artifactView,
+          ...(ann.anchor.part ? { artifact_part: ann.anchor.part } : {}),
+          ...(ann.anchor.quote ? { artifact_quote: ann.anchor.quote.slice(0, 200) } : {}),
+          ...(ann.anchor.occurrence && ann.anchor.occurrence > 1
+            ? { artifact_occ: String(ann.anchor.occurrence) }
+            : {}),
+          ...(this.hostAlias && this.hostAlias !== "local" ? { artifact_host: this.hostAlias } : {}),
+        };
 
         const boardReady =
           this.boardRouter.getResolvedTarget().configured &&
@@ -1693,6 +1723,7 @@ export class Hq2Daemon {
             parentId: stored.artifact.threadId,
             text: threadText,
             by: { name: params.author || "you" },
+            labels: passageLabels,
           });
           this.artifactStore.attachAnnotationThreadMessageId(
             stored.artifact.ref,
@@ -8382,13 +8413,99 @@ export class Hq2Daemon {
             noteId: typeof p.noteId === "string" ? p.noteId : undefined,
           },
         );
-      case "ide2.openWorkspace":
+      case "ide2.openWorkspace": {
+        await this.artifactServer.ensureStarted();
         return launchIde2WorkspaceBrowser({
           repoPath: String(p.repoPath ?? ""),
           diff: p.diff !== false,
           base: typeof p.base === "string" ? p.base : undefined,
           worktree: typeof p.worktree === "string" ? p.worktree : undefined,
+          hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
+          hq2Token: this.artifactServer.csrfToken,
+          noOpen: p.noOpen === true,
         });
+      }
+      case "ide2.openProposedEdit": {
+        await this.artifactServer.ensureStarted();
+        const hq2BaseUrl = this.artifactServer.getBaseUrl();
+        const filePath = String(p.filePath ?? "").trim();
+        const newText = typeof p.newText === "string" ? p.newText : "";
+        const oldText = typeof p.oldText === "string" ? p.oldText : undefined;
+        if (!filePath || !hq2BaseUrl) {
+          return { ok: false, error: "Proposed edit has no file path to preview." };
+        }
+        const proposedId = this.artifactServer.registerProposedEdit({
+          id: String(p.requestId ?? randomUUID().slice(0, 8)),
+          title: `Proposed edit · ${filePath}`,
+          author: String(p.agentName ?? "agent"),
+          summary: String(p.summary ?? "Pending permission proposed edit (answer in hq2)"),
+          filePath,
+          oldText,
+          newText,
+        });
+        const reviewPath = `/review/diff/${encodeURIComponent(proposedId)}/1`;
+        const fallbackUrl = `${hq2BaseUrl}/a/${encodeURIComponent(proposedId)}/1`;
+        const opened = await this.ide2Bridge.openFocusedReview({
+          hq2BaseUrl,
+          hq2Token: this.artifactServer.csrfToken,
+          reviewPath,
+          fallbackUrl,
+        });
+        return {
+          ok: true,
+          url: opened.url,
+          usedIde2: opened.usedIde2,
+          reusedTab: opened.reusedTab,
+          proposedId,
+        };
+      }
+      case "ide2.startLiveWalkthrough": {
+        const sessionId = String(p.sessionId ?? "").trim();
+        const topic = String(p.topic ?? "").trim() || "the current codebase and recent changes";
+        const session = this.getMergedSessions().find((s) => s.id === sessionId);
+        if (!session) {
+          return { ok: false, error: `Session "${sessionId}" not found.` };
+        }
+        await this.artifactServer.ensureStarted();
+        const tourRunDir = join(this.hq2Home, "ide2-tour", session.id.replace(/[^a-zA-Z0-9_-]/g, "_"));
+        const launched = await launchIde2WorkspaceBrowser({
+          repoPath: session.cwd,
+          diff: false,
+          hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
+          hq2Token: this.artifactServer.csrfToken,
+          tourRunDir,
+          noOpen: p.noOpen === true,
+        });
+        if (!launched.ok) {
+          return launched;
+        }
+        const prompt = [
+          `The user requested a live interactive walkthrough in ide2 (browser mode) about: ${topic}.`,
+          `Run your walkthrough commands with \`IDE2_RUN_DIR="${tourRunDir}"\` so they connect directly to the browser walkthrough session without touching desktop ide2:`,
+          `1. Plan the stops up front and start with \`IDE2_RUN_DIR="${tourRunDir}" ide2 tour start --title "..." --total <N>\`.`,
+          `2. Push each step via \`IDE2_RUN_DIR="${tourRunDir}" ide2 tour step ...\` and adapt whenever the user sends a steering question.`,
+        ].join("\n");
+        await this.sendWakeupToSession(
+          session.id,
+          {
+            id: randomUUID(),
+            threadId: `walkthrough:${session.id}`,
+            channel: session.teamId ?? session.id,
+            reason: "mention",
+            summary: prompt,
+            receivedAt: new Date().toISOString(),
+          },
+          prompt,
+        );
+        return {
+          ok: true,
+          url: launched.url,
+          port: launched.port,
+          pid: launched.pid,
+          sessionId: session.id,
+          tourRunDir,
+        };
+      }
       case "artifact.readRaw":
         return this.readArtifactRawFile(
           String(p.ref ?? ""),

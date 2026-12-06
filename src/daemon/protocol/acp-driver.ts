@@ -13,6 +13,7 @@ import {
 } from "./jsonrpc.js";
 import {
   extractPlanFromToolInput,
+  extractProposedEditFromToolInput,
   killProcessTree,
   parseUnifiedDiffPreview,
   type InteractionResponsePayload,
@@ -661,12 +662,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
       return mapped;
     })();
 
+    const proposedEdit = extractProposedEditFromToolInput(toolName, rawInput);
     const interaction: PendingInteraction = {
       id: interactionId,
       kind: "permission",
       toolName,
       title: `Allow ${toolName}?`,
       detail,
+      ...(proposedEdit ? { proposedEdit } : {}),
       options,
       allowComment: true,
       requestedAt: new Date().toISOString(),

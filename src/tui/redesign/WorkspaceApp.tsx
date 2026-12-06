@@ -101,13 +101,37 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
   openArtifactUrl?(
     ref: string,
     revision?: number,
-    opts?: { view?: ArtifactCardAction["kind"]; target?: string },
+    opts?: {
+      view?: ArtifactCardAction["kind"];
+      target?: string;
+      quote?: string;
+      occurrence?: number;
+      noteId?: string;
+    },
   ): Promise<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }>;
   openIde2Workspace?(params: {
     repoPath: string;
     diff?: boolean;
     base?: string;
     worktree?: string;
+  }): Promise<{ ok: boolean; url?: string; error?: string }>;
+  openProposedEdit?(params: {
+    requestId: string;
+    agentName: string;
+    summary: string;
+    filePath: string;
+    oldText?: string;
+    newText: string;
+  }): Promise<{
+    ok: boolean;
+    url?: string;
+    usedIde2?: boolean;
+    reusedTab?: boolean;
+    error?: string;
+  }>;
+  startLiveWalkthrough?(params: {
+    sessionId: string;
+    topic?: string;
   }): Promise<{ ok: boolean; url?: string; error?: string }>;
   openUrlInBrowser?(url: string): boolean;
   openLegacySetupModal?(kind: "new-team" | "new-agent" | "board-setup" | "settings" | "help"): void;
@@ -125,6 +149,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-control", label: "/control", detail: "Take control of focused agent CLI", insertText: "/control" },
   { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
   { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
+  { id: "cmd-walkthrough", label: "/walkthrough", detail: "Start live interactive walkthrough in browser", insertText: "/walkthrough " },
   { id: "cmd-group", label: "/group", detail: "Create a new group conversation", insertText: "/group" },
   { id: "cmd-ranking", label: "/ranking", detail: "Configure point person model ranking", insertText: "/ranking" },
   { id: "cmd-help", label: "/help", detail: "Show keyboard & slash shortcuts", insertText: "/help" },
@@ -766,7 +791,13 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     async (
       ref: string,
       revision?: number,
-      opts?: { view?: ArtifactCardAction["kind"]; target?: string },
+      opts?: {
+        view?: ArtifactCardAction["kind"];
+        target?: string;
+        quote?: string;
+        occurrence?: number;
+        noteId?: string;
+      },
     ) => {
       if (!backend.openArtifactUrl) {
         pushToast("warn", "Artifact browser viewer requires the updated hq2d daemon.");
@@ -775,11 +806,21 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       try {
         const res = await backend.openArtifactUrl(ref, revision, opts);
         if (res.reusedTab) {
-          pushToast("info", `Switched review tab to ${res.ref}.`);
+          pushToast("info", `Switched ide2 review tab to ${res.ref}.`);
           return;
         }
         const opened = backend.openUrlInBrowser ? backend.openUrlInBrowser(res.url) : false;
-        pushToast("info", opened ? `Opened ${res.ref} in browser.` : `Artifact URL: ${res.url}`);
+        if (!opened) {
+          pushToast("info", `Artifact URL: ${res.url}`);
+          return;
+        }
+        if (res.usedIde2) {
+          pushToast("info", `Opened ${res.ref} in ide2.`);
+        } else if (opts?.view === "preview" || opts?.view === "link") {
+          pushToast("info", `Opened ${res.ref} in browser.`);
+        } else {
+          pushToast("info", `Opened ${res.ref} in hq2 built-in viewer (ide2 not found).`);
+        }
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
       }
@@ -865,6 +906,31 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       }
       if (cmd === "/panes" || cmd === "/watch") {
         await handleOpenPanes();
+        return true;
+      }
+      if (cmd === "/walkthrough") {
+        const topic = raw.trim().slice(cmd.length).trim();
+        const targetSession = activeTier2Session ?? activePointPerson ?? activeMembers[0];
+        if (!targetSession) {
+          pushToast("warn", "No active agent in this conversation for a live walkthrough.");
+          return true;
+        }
+        if (!backend.startLiveWalkthrough) {
+          pushToast("warn", "Live walkthrough requires the updated hq2d daemon.");
+          return true;
+        }
+        const res = await backend.startLiveWalkthrough({
+          sessionId: targetSession.id,
+          topic: topic || undefined,
+        });
+        if (!res.ok) {
+          pushToast("error", res.error ?? "Failed to start live walkthrough.");
+          return true;
+        }
+        if (res.url && backend.openUrlInBrowser) {
+          backend.openUrlInBrowser(res.url);
+        }
+        pushToast("info", `Started live walkthrough with ${targetSession.name}.`);
         return true;
       }
       if (cmd === "/control" || cmd === "/take-control") {
@@ -2018,6 +2084,15 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                     pushToast("info", `Removed ${profile} from this thread.`);
                   });
                 }}
+                onOpenArtifactPassage={(passage) => {
+                  void handleOpenArtifactBrowser(passage.ref, passage.revision, {
+                    view: passage.view,
+                    target: passage.target,
+                    quote: passage.quote,
+                    occurrence: passage.occurrence,
+                    noteId: passage.noteId,
+                  });
+                }}
                 onClose={() => {
                   setSidePanel(null);
                   setFocusRegion("composer");
@@ -2039,6 +2114,21 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                   setSidePanel(null);
                   setTarget({ kind: "session", sessionId, returnTo: target });
                   setFocusRegion("composer");
+                }}
+                onOpenWorkspace={(session) => {
+                  if (!backend.openIde2Workspace) {
+                    pushToast("warn", "Workspace browser view requires the updated hq2d daemon.");
+                    return;
+                  }
+                  void backend
+                    .openIde2Workspace({ repoPath: session.cwd, diff: true })
+                    .then((res) => {
+                      if (!res.ok) {
+                        pushToast("error", res.error ?? "Could not open workspace in ide2.");
+                        return;
+                      }
+                      pushToast("info", `Opened ${session.name}'s workspace diff in browser.`);
+                    });
                 }}
                 onSetPointPerson={(sessionId) => {
                   void backend.setPointPerson?.(activeConvId, sessionId).then(() => {
@@ -2181,6 +2271,28 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                     : `Authorized ${dialog.request.agentName}'s command.`,
               );
             }}
+            onOpenProposedEdit={
+              backend.openProposedEdit
+                ? async (edit) => {
+                    const res = await backend.openProposedEdit!({
+                      requestId: dialog.request.interaction.id,
+                      agentName: dialog.request.agentName,
+                      summary: dialog.request.interaction.title || "Proposed file edit",
+                      filePath: edit.filePath,
+                      oldText: edit.oldText,
+                      newText: edit.newText,
+                    });
+                    if (!res.ok || !res.url) {
+                      pushToast("error", res.error ?? "Could not open proposed edit.");
+                      return;
+                    }
+                    if (!res.reusedTab && backend.openUrlInBrowser) {
+                      backend.openUrlInBrowser(res.url);
+                    }
+                    pushToast("info", `Showing proposed edit for ${edit.filePath} (answer stays in hq2).`);
+                  }
+                : undefined
+            }
             onLeavePending={() => setDialog(null)}
           />
         );

@@ -53,6 +53,15 @@ export interface ArtifactServerCallbacks {
     fromRevision: number,
     toRevision: number,
   ) => Promise<ReturnType<ArtifactStore["compareRevisions"]>>;
+  /** Optional live fleet agent list for ide2 worktree badges (Step 4). */
+  getFleetAgents?: () => Array<{
+    id: string;
+    name: string;
+    host: string;
+    cwd: string;
+    status: string;
+    teamName?: string;
+  }>;
   /** Optional open review request metadata + destination label for ide2 review header/Send button. */
   getReviewMeta?: (
     artifactRef: string,
@@ -141,11 +150,48 @@ export class ArtifactBrowserServer {
   private port = 0;
   /** Per-server secret token injected ONLY into the same-origin viewer page (never into sandboxed iframes). */
   readonly csrfToken = randomBytes(24).toString("hex");
+  /** Ephemeral read-only proposed-edit snapshots for waiting permission context (Step 4). */
+  private readonly proposedEdits = new Map<
+    string,
+    {
+      id: string;
+      title: string;
+      author: string;
+      summary: string;
+      filePath: string;
+      oldText?: string;
+      newText: string;
+      createdAt: string;
+    }
+  >();
 
   constructor(
     private readonly store: ArtifactStore,
     private readonly callbacks: ArtifactServerCallbacks,
   ) {}
+
+  registerProposedEdit(params: {
+    id: string;
+    title: string;
+    author: string;
+    summary: string;
+    filePath: string;
+    oldText?: string;
+    newText: string;
+  }): string {
+    const cleanId = `P${params.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || randomBytes(4).toString("hex")}`;
+    this.proposedEdits.set(cleanId, {
+      ...params,
+      id: cleanId,
+      createdAt: new Date().toISOString(),
+    });
+    // Bound in-memory cache to 50 most recent proposed-edit previews
+    if (this.proposedEdits.size > 50) {
+      const oldest = this.proposedEdits.keys().next().value;
+      if (oldest) this.proposedEdits.delete(oldest);
+    }
+    return cleanId;
+  }
 
   async ensureStarted(): Promise<{ port: number; baseUrl: string }> {
     if (this.server && this.port > 0) {
@@ -365,10 +411,73 @@ export class ArtifactBrowserServer {
       return;
     }
 
+    // 3a. Live fleet agents endpoint for ide2 worktree badges (Step 4; CSRF-protected)
+    if (req.method === "GET" && pathname === "/api/fleet/agents") {
+      if (!this.hasValidReviewToken(req)) {
+        sendJson(res, 403, { error: "Missing or invalid hq2 review token." });
+        return;
+      }
+      const agents = this.callbacks.getFleetAgents ? this.callbacks.getFleetAgents() : [];
+      sendJson(res, 200, { agents });
+      return;
+    }
+
     // 3b. Published review bridge API for ide2 serve (--review-hq2)
     if (pathname.startsWith("/api/review/")) {
       if (!this.hasValidReviewToken(req)) {
         sendJson(res, 403, { error: "Missing or invalid hq2 review token." });
+        return;
+      }
+
+      // Read-only proposed-edit preview for a waiting permission (Step 4 — NEVER allows approval from browser!)
+      const proposedGet = pathname.match(/^\/api\/review\/(P[a-zA-Z0-9_-]+)\/(latest|1)$/);
+      if (req.method === "GET" && proposedGet) {
+        const entry = this.proposedEdits.get(proposedGet[1]!);
+        if (!entry) {
+          sendJson(res, 404, { error: "Proposed edit preview not found or expired." });
+          return;
+        }
+        sendJson(res, 200, {
+          artifactRef: entry.id,
+          revisionRef: `${entry.id}@1`,
+          revisionNumber: 1,
+          title: entry.title,
+          author: entry.author,
+          summary: entry.summary,
+          destinationLabel: "Read-only proposed edit (answer permission in hq2)",
+          revisions: [
+            {
+              number: 1,
+              ref: `${entry.id}@1`,
+              createdAt: entry.createdAt,
+              author: entry.author,
+              summary: entry.summary,
+            },
+          ],
+          parts: [],
+          change: {
+            baseRef: "current file",
+            headRef: "proposed edit",
+            files: [
+              {
+                path: entry.filePath,
+                status: entry.oldText === undefined ? "added" : "modified",
+                additions: entry.newText.split("\n").length,
+                deletions: entry.oldText ? entry.oldText.split("\n").length : 0,
+                ...(entry.oldText !== undefined ? { baseText: entry.oldText } : {}),
+                headText: entry.newText,
+              },
+            ],
+          },
+          annotations: [],
+          earlierAnnotations: [],
+        });
+        return;
+      }
+      if (req.method === "POST" && /^\/api\/review\/P[a-zA-Z0-9_-]+\//.test(pathname)) {
+        sendJson(res, 403, {
+          error: "Proposed permission edits are strictly read-only; answer the permission in hq2.",
+        });
         return;
       }
 

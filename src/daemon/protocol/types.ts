@@ -238,3 +238,108 @@ export function estimateModelContextWindow(model?: string): number | undefined {
   if (lower.includes("grok")) return 131_072;
   return undefined;
 }
+
+/**
+ * Extracts structured `{ filePath, oldText?, newText }` from a file-edit permission request
+ * (`Edit`, `Write`, `MultiEdit`, `edit_file`, `write_file`, etc.) so `RequestReviewDialog`
+ * can open a read-only proposed-edit diff in ide2 (Step 4, review 616).
+ * Returns `undefined` for non-edit tools (e.g. `Bash`, `Read`, web fetches).
+ */
+export function extractProposedEditFromToolInput(
+  toolName: string,
+  input: unknown,
+): PendingInteraction["proposedEdit"] | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const rec = input as Record<string, unknown>;
+  const lowerTool = toolName.toLowerCase();
+  if (
+    lowerTool.includes("bash") ||
+    lowerTool.includes("shell") ||
+    lowerTool.includes("command") ||
+    lowerTool === "read" ||
+    lowerTool === "read_file"
+  ) {
+    return undefined;
+  }
+
+  const filePath =
+    (typeof rec.file_path === "string" && rec.file_path.trim()) ||
+    (typeof rec.path === "string" && rec.path.trim()) ||
+    (typeof rec.Path === "string" && rec.Path.trim()) ||
+    "";
+  if (!filePath) return undefined;
+
+  const directNew =
+    typeof rec.new_string === "string"
+      ? rec.new_string
+      : typeof rec.newText === "string"
+        ? rec.newText
+        : typeof rec.replacement === "string"
+          ? rec.replacement
+          : typeof rec.Replacement === "string"
+            ? rec.Replacement
+            : typeof rec.content === "string"
+              ? rec.content
+              : typeof rec.Content === "string"
+                ? rec.Content
+                : undefined;
+
+  const directOld =
+    typeof rec.old_string === "string"
+      ? rec.old_string
+      : typeof rec.oldText === "string"
+        ? rec.oldText
+        : typeof rec.Target === "string"
+          ? rec.Target
+          : typeof rec.original === "string"
+            ? rec.original
+            : undefined;
+
+  if (directNew !== undefined) {
+    return {
+      filePath,
+      ...(directOld !== undefined ? { oldText: directOld } : {}),
+      newText: directNew,
+    };
+  }
+
+  // Handle MultiEdit / batched edits arrays (`edits: [{ old_string, new_string }]` or `{ Target, Replacement }`)
+  const edits = Array.isArray(rec.edits)
+    ? rec.edits
+    : Array.isArray(rec.Edits)
+      ? rec.Edits
+      : null;
+  if (edits && edits.length > 0) {
+    const oldParts: string[] = [];
+    const newParts: string[] = [];
+    for (const item of edits) {
+      if (!item || typeof item !== "object") continue;
+      const e = item as Record<string, unknown>;
+      const o =
+        typeof e.old_string === "string"
+          ? e.old_string
+          : typeof e.Target === "string"
+            ? e.Target
+            : "";
+      const n =
+        typeof e.new_string === "string"
+          ? e.new_string
+          : typeof e.Replacement === "string"
+            ? e.Replacement
+            : undefined;
+      if (n !== undefined) {
+        oldParts.push(o);
+        newParts.push(n);
+      }
+    }
+    if (newParts.length > 0) {
+      return {
+        filePath,
+        oldText: oldParts.join("\n...\n"),
+        newText: newParts.join("\n...\n"),
+      };
+    }
+  }
+
+  return undefined;
+}
