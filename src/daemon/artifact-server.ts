@@ -609,9 +609,11 @@ export class ArtifactBrowserServer {
                 repoName: data.revision.change.repoName,
                 repoPath: data.revision.change.repoPath,
                 files: data.revision.change.files.map((f) => {
-                  const texts = qualified
-                    ? {}
-                    : this.store.readChangeFileTexts(data.artifact.ref, data.revision.number, f);
+                  const texts =
+                    data.changeFileContents?.[f.path] ??
+                    (qualified
+                      ? {}
+                      : this.store.readChangeFileTexts(data.artifact.ref, data.revision.number, f));
                   return {
                     path: f.path,
                     oldPath: f.oldPath,
@@ -655,6 +657,23 @@ export class ArtifactBrowserServer {
       }
 
       sendJson(res, 404, { error: "Unknown review API route" });
+      return;
+    }
+
+    // 3c. Built-in read-only HTML fallback for proposed permission edits when ide2 is unavailable (review 619 #3)
+    const proposedPageMatch = pathname.match(/^\/a\/(P[a-zA-Z0-9_-]+)(?:\/1)?$/);
+    if (req.method === "GET" && proposedPageMatch) {
+      const entry = this.proposedEdits.get(proposedPageMatch[1]!);
+      if (!entry) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Proposed edit preview not found or expired");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(buildProposedEditFallbackHtml(entry));
       return;
     }
 
@@ -1286,6 +1305,69 @@ document.getElementById("submit-note").onclick = async () => {
 
 load(currentRev);
 </script>
+</body>
+</html>`;
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function buildProposedEditFallbackHtml(entry: {
+  id: string;
+  title: string;
+  author: string;
+  summary: string;
+  filePath: string;
+  oldText?: string;
+  newText: string;
+}): string {
+  const oldLines = entry.oldText !== undefined ? entry.oldText.split("\n") : [];
+  const newLines = entry.newText.split("\n");
+  const rows: string[] = [];
+  for (const line of oldLines) {
+    rows.push(`<div class="line del"><span class="sig">-</span><span>${escapeHtmlText(line)}</span></div>`);
+  }
+  for (const line of newLines) {
+    rows.push(`<div class="line add"><span class="sig">+</span><span>${escapeHtmlText(line)}</span></div>`);
+  }
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>hq2 · ${escapeHtmlText(entry.title)}</title>
+<style>
+  html, body { margin: 0; background: #0a0a0c; color: #ededf0; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 14px; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 24px 20px; }
+  .banner { background: #19191f; border: 1px solid #444452; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; color: #ffe45c; font-size: 13px; }
+  .hdr { margin-bottom: 12px; }
+  .hdr h1 { margin: 0 0 4px; font-size: 18px; color: #ededf0; }
+  .meta { color: #90909c; font-size: 13px; }
+  .diff { background: #101014; border: 1px solid #2e2e38; border-radius: 8px; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  .file { padding: 8px 12px; background: #19191f; border-bottom: 1px solid #2e2e38; color: #ededf0; font-weight: 600; }
+  .line { display: flex; gap: 10px; padding: 2px 12px; white-space: pre-wrap; word-break: break-word; }
+  .line.del { background: rgba(255, 93, 77, 0.14); color: #ffb3aa; }
+  .line.add { background: rgba(109, 255, 166, 0.12); color: #b8ffd3; }
+  .sig { opacity: 0.7; user-select: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="banner">Read-only proposed edit preview (hq2 built-in fallback) — approve or deny this permission inside hq2.</div>
+  <div class="hdr">
+    <h1>${escapeHtmlText(entry.title)}</h1>
+    <div class="meta">Agent: ${escapeHtmlText(entry.author)} · ${escapeHtmlText(entry.summary)}</div>
+  </div>
+  <div class="diff">
+    <div class="file">${escapeHtmlText(entry.filePath)}</div>
+    ${rows.join("\n")}
+  </div>
+</div>
 </body>
 </html>`;
 }

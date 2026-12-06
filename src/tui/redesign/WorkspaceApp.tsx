@@ -107,13 +107,17 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
       quote?: string;
       occurrence?: number;
       noteId?: string;
+      threadMessageId?: string;
     },
   ): Promise<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }>;
   openIde2Workspace?(params: {
     repoPath: string;
+    host?: string;
+    sessionId?: string;
     diff?: boolean;
     base?: string;
     worktree?: string;
+    noOpen?: boolean;
   }): Promise<{ ok: boolean; url?: string; error?: string }>;
   openProposedEdit?(params: {
     requestId: string;
@@ -132,6 +136,7 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
   startLiveWalkthrough?(params: {
     sessionId: string;
     topic?: string;
+    noOpen?: boolean;
   }): Promise<{ ok: boolean; url?: string; error?: string }>;
   openUrlInBrowser?(url: string): boolean;
   openLegacySetupModal?(kind: "new-team" | "new-agent" | "board-setup" | "settings" | "help"): void;
@@ -797,6 +802,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         quote?: string;
         occurrence?: number;
         noteId?: string;
+        threadMessageId?: string;
       },
     ) => {
       if (!backend.openArtifactUrl) {
@@ -922,6 +928,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         const res = await backend.startLiveWalkthrough({
           sessionId: targetSession.id,
           topic: topic || undefined,
+          noOpen: true,
         });
         if (!res.ok) {
           pushToast("error", res.error ?? "Failed to start live walkthrough.");
@@ -2091,6 +2098,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                     quote: passage.quote,
                     occurrence: passage.occurrence,
                     noteId: passage.noteId,
+                    threadMessageId: passage.threadMessageId,
                   });
                 }}
                 onClose={() => {
@@ -2121,13 +2129,22 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                     return;
                   }
                   void backend
-                    .openIde2Workspace({ repoPath: session.cwd, diff: true })
+                    .openIde2Workspace({
+                      repoPath: session.cwd,
+                      host: session.host,
+                      sessionId: session.id,
+                      diff: true,
+                      noOpen: true,
+                    })
                     .then((res) => {
                       if (!res.ok) {
                         pushToast("error", res.error ?? "Could not open workspace in ide2.");
                         return;
                       }
-                      pushToast("info", `Opened ${session.name}'s workspace diff in browser.`);
+                      if (res.url && backend.openUrlInBrowser) {
+                        backend.openUrlInBrowser(res.url);
+                      }
+                      pushToast("info", `Opened ${session.name}'s workspace diff in ide2.`);
                     });
                 }}
                 onSetPointPerson={(sessionId) => {

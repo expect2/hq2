@@ -31,6 +31,7 @@ export interface ArtifactPassageLink {
   quote?: string;
   occurrence?: number;
   noteId?: string;
+  threadMessageId?: string;
 }
 
 /**
@@ -58,6 +59,7 @@ export function extractArtifactPassageRef(msg: BoardMessage): ArtifactPassageLin
       quote: labels.artifact_quote || undefined,
       occurrence: Number.isFinite(occNum) && occNum > 1 ? occNum : undefined,
       noteId: labels.artifact_note || undefined,
+      threadMessageId: msg.id,
     };
   }
   const match = msg.text.match(
@@ -80,6 +82,7 @@ export function extractArtifactPassageRef(msg: BoardMessage): ArtifactPassageLin
     revision: Number.isFinite(revision) ? revision : undefined,
     view,
     target,
+    threadMessageId: msg.id,
   };
 }
 

@@ -1752,8 +1752,36 @@ export class Hq2Daemon {
       }
     }
 
-    // Deliver ONE consolidated message to the artifact author (+ any explicitly @mentioned teammates) for newly delivered notes
-    if (newlyDelivered.length > 0 && targetArtifact) {
+    // Deliver ONE consolidated message to the artifact author (+ any explicitly @mentioned teammates)
+    // containing EVERY annotation in this batch that has posted to the thread and not yet been delivered
+    // to the author (so partial-failure retry delivers the complete batch: notes 1 + 2, review 619 #2!).
+    const pendingAuthorNotify = created.filter((a) => Boolean(a.threadMessageId) && !a.authorNotified);
+    if (pendingAuthorNotify.length > 0 && targetArtifact) {
+      // Re-scan mentions across all pending notes (e.g., if note 1 mentioned a peer before note 2 failed on Board)
+      for (const ann of pendingAuthorNotify) {
+        const syntheticMsg: import("../shared/protocol.js").BoardMessage = {
+          id: ann.threadMessageId ?? ann.id,
+          channel: targetArtifact.channel || targetArtifact.conversationId,
+          threadId: targetArtifact.threadId,
+          text: ann.text,
+          createdAt: ann.createdAt,
+          by: { name: ann.author },
+        };
+        const wakeups = this.boardRouter.evaluateWakeups(
+          [syntheticMsg],
+          this.state.sessions,
+          this.state.teams,
+          Date.now(),
+          this.buildWorkspaceRoutingContext(),
+        );
+        for (const w of wakeups) {
+          if (w.event.reason === "mention") {
+            const s = this.state.sessions.find((sess) => sess.id === w.sessionId);
+            if (s) mentionedSessions.set(s.id, s);
+          }
+        }
+      }
+
       const rev = targetArtifact.revisions.find((r) => r.number === params.revisionNumber);
       const authorName = (rev?.author ?? targetArtifact.author ?? "").trim().toLowerCase();
       const authorSession = this.state.sessions.find((s) => {
@@ -1766,7 +1794,7 @@ export class Hq2Daemon {
         mentionedSessions.set(authorSession.id, authorSession);
       }
 
-      const summaryLines = newlyDelivered.map((a, idx) => {
+      const summaryLines = pendingAuthorNotify.map((a, idx) => {
         const where = [
           a.anchor.part,
           a.anchor.side === "old" ? "removed" : undefined,
@@ -1779,7 +1807,7 @@ export class Hq2Daemon {
         return `${idx + 1}. [${a.revisionRef}${where ? ` · ${where}` : ""}]${quoteBit}: ${a.text}`;
       });
       const batchPrompt = [
-        `Review feedback on ${revRef} (${targetArtifact.title}) from ${params.author || "you"} (${newlyDelivered.length} ${newlyDelivered.length === 1 ? "annotation" : "annotations"}):`,
+        `Review feedback on ${revRef} (${targetArtifact.title}) from ${params.author || "you"} (${pendingAuthorNotify.length} ${pendingAuthorNotify.length === 1 ? "annotation" : "annotations"}):`,
         ...summaryLines,
         `Read full details with \`hq2 artifact read ${revRef}\` and reply in the artifact thread.`,
       ].join("\n");
@@ -1797,6 +1825,14 @@ export class Hq2Daemon {
           },
           batchPrompt,
         );
+      }
+
+      this.artifactStore.markAnnotationsAuthorNotified(
+        targetArtifact.ref,
+        pendingAuthorNotify.map((a) => a.id),
+      );
+      for (const ann of pendingAuthorNotify) {
+        ann.authorNotified = true;
       }
     }
 
@@ -2015,6 +2051,7 @@ export class Hq2Daemon {
       quote?: string;
       occurrence?: number;
       noteId?: string;
+      threadMessageId?: string;
     },
   ): Promise<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }> {
     // ALWAYS serve through THIS daemon's local loopback ArtifactBrowserServer (127.0.0.1:<localPort>),
@@ -2027,16 +2064,51 @@ export class Hq2Daemon {
     const urlRef = isRemote ? `${originHost}:${parsed.artifact.ref}` : parsed.artifact.ref;
     const displayOpenedRef = isRemote ? `${originHost}:${parsed.openedRef}` : parsed.openedRef;
 
+    // Recover exact stored annotation anchor via noteId OR hosted reply threadMessageId across daemon restarts (review 620)
+    const matchedAnnotation =
+      (opts?.noteId
+        ? parsed.artifact.annotations.find((a) => a.id === opts.noteId)
+        : undefined) ??
+      (opts?.threadMessageId
+        ? parsed.artifact.annotations.find((a) => a.threadMessageId === opts.threadMessageId)
+        : undefined);
+    const effectiveTarget = opts?.target ?? matchedAnnotation?.anchor.part;
+    const effectiveQuote = opts?.quote ?? matchedAnnotation?.anchor.quote;
+    const effectiveOccurrence = opts?.occurrence ?? matchedAnnotation?.anchor.occurrence;
+    const effectiveNoteId = opts?.noteId ?? matchedAnnotation?.id;
+    const effectiveView =
+      opts?.view ??
+      (matchedAnnotation?.anchor.stopId
+        ? "walkthrough"
+        : matchedAnnotation?.anchor.side ||
+            (matchedAnnotation?.anchor.part &&
+              parsed.revision.change?.files.some((f) => f.path === matchedAnnotation.anchor.part))
+          ? "diff"
+          : matchedAnnotation?.anchor.part
+            ? "read"
+            : undefined);
+
     await this.artifactServer.ensureStarted();
-    const fallbackUrl =
+    const baseFallbackUrl =
       this.artifactServer.getArtifactUrl(urlRef, parsed.revision.number) ?? "";
+    const fallbackQs = new URLSearchParams();
+    if (effectiveTarget) fallbackQs.set("part", effectiveTarget);
+    if (effectiveQuote) fallbackQs.set("quote", effectiveQuote);
+    if (effectiveOccurrence && effectiveOccurrence > 1) {
+      fallbackQs.set("occ", String(effectiveOccurrence));
+    }
+    if (effectiveNoteId) fallbackQs.set("note", effectiveNoteId);
+    const fallbackUrl =
+      baseFallbackUrl && fallbackQs.toString()
+        ? `${baseFallbackUrl}?${fallbackQs.toString()}`
+        : baseFallbackUrl;
 
     // Direct link action -> external URL directly (never goes through ide2)
-    if (opts?.view === "link") {
+    if (effectiveView === "link") {
       const linkPart =
-        (opts.target &&
+        (effectiveTarget &&
           parsed.revision.parts.find(
-            (p) => p.kind === "link" && (p.name === opts.target || p.url === opts.target),
+            (p) => p.kind === "link" && (p.name === effectiveTarget || p.url === effectiveTarget),
           )) ||
         parsed.revision.parts.find((p) => p.kind === "link" && p.url);
       if (linkPart?.url) {
@@ -2045,10 +2117,10 @@ export class Hq2Daemon {
     }
 
     // Direct HTML preview action -> hq2's own isolated preview directly (never goes through ide2)
-    if (opts?.view === "preview") {
+    if (effectiveView === "preview") {
       const htmlPart =
-        (opts.target &&
-          parsed.revision.parts.find((p) => p.kind === "html" && p.name === opts.target)) ||
+        (effectiveTarget &&
+          parsed.revision.parts.find((p) => p.kind === "html" && p.name === effectiveTarget)) ||
         parsed.revision.parts.find((p) => p.kind === "html");
       const base = this.artifactServer.getBaseUrl();
       if (htmlPart?.storedRelPath && base) {
@@ -2080,20 +2152,20 @@ export class Hq2Daemon {
       !hasOnlyHtml &&
       parsed.revision.parts.some((p) => p.kind === "link" && p.url);
 
-    if (!opts?.view && hasOnlyLink) {
+    if (!effectiveView && hasOnlyLink) {
       const lp = parsed.revision.parts.find((p) => p.kind === "link" && p.url)!;
       return { url: lp.url!, ref: displayOpenedRef, usedIde2: false, reusedTab: false };
     }
-    if (!opts?.view && hasOnlyHtml) {
+    if (!effectiveView && hasOnlyHtml) {
       return { url: fallbackUrl, ref: displayOpenedRef, usedIde2: false, reusedTab: false };
     }
 
     const kindSeg =
-      opts?.view === "walkthrough"
+      effectiveView === "walkthrough"
         ? "walkthrough"
-        : opts?.view === "diff"
+        : effectiveView === "diff"
           ? "diff"
-          : opts?.view === "read"
+          : effectiveView === "read"
             ? "doc"
             : hasWalkthrough
               ? "walkthrough"
@@ -2103,11 +2175,13 @@ export class Hq2Daemon {
 
     const hq2BaseUrl = this.artifactServer.getBaseUrl();
     if (hq2BaseUrl) {
-      const targetSeg = opts?.target ? `/${encodeURIComponent(opts.target)}` : "";
+      const targetSeg = effectiveTarget ? `/${encodeURIComponent(effectiveTarget)}` : "";
       const qs = new URLSearchParams();
-      if (opts?.quote) qs.set("quote", opts.quote);
-      if (opts?.occurrence && opts.occurrence > 1) qs.set("occ", String(opts.occurrence));
-      if (opts?.noteId) qs.set("note", opts.noteId);
+      if (effectiveQuote) qs.set("quote", effectiveQuote);
+      if (effectiveOccurrence && effectiveOccurrence > 1) {
+        qs.set("occ", String(effectiveOccurrence));
+      }
+      if (effectiveNoteId) qs.set("note", effectiveNoteId);
       const query = qs.toString() ? `?${qs.toString()}` : "";
       const reviewPath = `/review/${kindSeg}/${encodeURIComponent(urlRef)}/${parsed.revision.number}${targetSeg}${query}`;
 
@@ -8411,18 +8485,33 @@ export class Hq2Daemon {
             quote: typeof p.quote === "string" ? p.quote : undefined,
             occurrence: typeof p.occurrence === "number" ? p.occurrence : undefined,
             noteId: typeof p.noteId === "string" ? p.noteId : undefined,
+            threadMessageId:
+              typeof p.threadMessageId === "string" ? p.threadMessageId : undefined,
           },
         );
       case "ide2.openWorkspace": {
+        const sessionId = typeof p.sessionId === "string" ? p.sessionId.trim() : "";
+        const linkedSession = sessionId
+          ? this.getMergedSessions().find((s) => s.id === sessionId)
+          : undefined;
+        const targetHost =
+          (typeof p.host === "string" && p.host.trim()) || linkedSession?.host || "local";
+        if (targetHost !== "local" && targetHost !== this.hostAlias) {
+          return {
+            ok: false,
+            error: `Live workspace browser view is unavailable for remote host "${targetHost}" — publish an artifact or use \`ide2 --ssh ${targetHost}\` instead.`,
+          };
+        }
         await this.artifactServer.ensureStarted();
         return launchIde2WorkspaceBrowser({
-          repoPath: String(p.repoPath ?? ""),
+          repoPath: String(p.repoPath ?? linkedSession?.cwd ?? ""),
           diff: p.diff !== false,
           base: typeof p.base === "string" ? p.base : undefined,
           worktree: typeof p.worktree === "string" ? p.worktree : undefined,
           hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
           hq2Token: this.artifactServer.csrfToken,
-          noOpen: p.noOpen === true,
+          // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
+          noOpen: p.noOpen !== false,
         });
       }
       case "ide2.openProposedEdit": {
@@ -8466,6 +8555,12 @@ export class Hq2Daemon {
         if (!session) {
           return { ok: false, error: `Session "${sessionId}" not found.` };
         }
+        if (session.host && session.host !== "local" && session.host !== this.hostAlias) {
+          return {
+            ok: false,
+            error: `Live interactive walkthrough is unavailable for remote agent "${session.name}" on host "${session.host}" — ask the agent to publish a saved walkthrough artifact instead.`,
+          };
+        }
         await this.artifactServer.ensureStarted();
         const tourRunDir = join(this.hq2Home, "ide2-tour", session.id.replace(/[^a-zA-Z0-9_-]/g, "_"));
         const launched = await launchIde2WorkspaceBrowser({
@@ -8474,7 +8569,8 @@ export class Hq2Daemon {
           hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
           hq2Token: this.artifactServer.csrfToken,
           tourRunDir,
-          noOpen: p.noOpen === true,
+          // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
+          noOpen: p.noOpen !== false,
         });
         if (!launched.ok) {
           return launched;

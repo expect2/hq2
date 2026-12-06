@@ -811,4 +811,322 @@ describe("hq2 ↔ ide2 focused review integration (Design §7 Step 2 + overnight
       expect(await sseNav).toContain("/review/doc/A1/1/spec.md");
     }
   });
+
+  it("closes Astra 617/619/620: federated diff bytes, partial-batch author wakeup, proposed-edit HTML fallback, hosted reply anchor recovery across restart, and remote host refusals", async () => {
+    // 1. Federated remote diff (`builder:A1` on Desk returns actual 5 -> 60 baseText/headText from Builder; review 619 #1)
+    const builderHome = mkdtempSync(join(tmpdir(), "hq2-builder-home-"));
+    const deskHome = mkdtempSync(join(tmpdir(), "hq2-desk-home-"));
+    const repoDir = mkdtempSync(join(tmpdir(), "hq2-fed-repo-"));
+    cleanups.push(
+      () => rmSync(builderHome, { recursive: true, force: true }),
+      () => rmSync(deskHome, { recursive: true, force: true }),
+      () => rmSync(repoDir, { recursive: true, force: true }),
+    );
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Wayne",
+      GIT_AUTHOR_EMAIL: "wayne@example.com",
+      GIT_COMMITTER_NAME: "Wayne",
+      GIT_COMMITTER_EMAIL: "wayne@example.com",
+    };
+    const git = (args: string[]) =>
+      execFileSync("git", args, { cwd: repoDir, env: gitEnv, encoding: "utf8" }).trim();
+    git(["init", "-b", "main"]);
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(join(repoDir, "src/retry.ts"), "export const MAX_RETRY = 5;\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "base"]);
+    const baseSha = git(["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/retry.ts"), "export const MAX_RETRY = 60;\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "raise to 60"]);
+    const headSha = git(["rev-parse", "HEAD"]);
+
+    const builderDaemon = new Hq2Daemon({
+      hq2Home: builderHome,
+      hostAlias: "builder",
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await builderDaemon.start({ listenSocket: false });
+    cleanups.push(() => builderDaemon.shutdown());
+
+    await builderDaemon.publishArtifact({
+      title: "Builder retry fix",
+      summary: "5 -> 60",
+      author: "wayne",
+      conversationId: "team:payments",
+      channel: "payments",
+      repoPath: repoDir,
+      diffRange: `${baseSha}..${headSha}`,
+    });
+
+    const deskDaemon = new Hq2Daemon({
+      hq2Home: deskHome,
+      hostAlias: "local",
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await deskDaemon.start({ listenSocket: false });
+    cleanups.push(() => deskDaemon.shutdown());
+
+    // Wire connected mock proxy to Builder
+    (
+      deskDaemon as unknown as {
+        remoteProxies: Map<
+          string,
+          {
+            state: { status: string };
+            call: (m: string, p: Record<string, unknown>) => Promise<unknown>;
+            dispose: () => void;
+          }
+        >;
+      }
+    ).remoteProxies.set("builder", {
+      state: { status: "connected" },
+      call: async (method, p) => {
+        if (method === "artifact.read") {
+          return builderDaemon.artifactStore.read(String(p.ref ?? ""));
+        }
+        throw new Error(`Unexpected remote call: ${method}`);
+      },
+      dispose: () => {},
+    });
+
+    await deskDaemon.artifactServer.ensureStarted();
+    const deskPort = Number(new URL(deskDaemon.artifactServer.getBaseUrl()!).port);
+    const fedRes = await rawHttpRequest({
+      port: deskPort,
+      method: "GET",
+      path: "/api/review/builder:A1/1",
+      headers: {
+        Host: `127.0.0.1:${deskPort}`,
+        "X-HQ2-CSRF": deskDaemon.artifactServer.csrfToken,
+      },
+    });
+    expect(fedRes.status).toBe(200);
+    const fedBody = JSON.parse(fedRes.body);
+    const retryFile = fedBody.change.files.find((f: { path: string }) => f.path === "src/retry.ts");
+    expect(retryFile).toBeTruthy();
+    expect(retryFile.baseText).toContain("MAX_RETRY = 5");
+    expect(retryFile.headText).toContain("MAX_RETRY = 60");
+
+    // 2. Proposed-edit fallback HTML returns 200 OK when ide2 is unavailable (review 619 #3)
+    process.env.HQ2_IDE2_BIN = "/nonexistent/ide2";
+    const handleRpc = deskDaemon.handleRpcRequest.bind(deskDaemon);
+    const proposedOpen = (await handleRpc("ide2.openProposedEdit", {
+      requestId: "perm_fallback",
+      agentName: "wayne",
+      summary: "Raise cap",
+      filePath: "src/retry.ts",
+      oldText: "const CAP = 5;",
+      newText: "const CAP = 60;",
+    })) as { ok: boolean; url: string; usedIde2: boolean };
+    expect(proposedOpen.ok).toBe(true);
+    expect(proposedOpen.usedIde2).toBe(false);
+    const fbUrl = new URL(proposedOpen.url);
+    const fbHtml = await rawHttpRequest({
+      port: Number(fbUrl.port),
+      method: "GET",
+      path: fbUrl.pathname,
+      headers: { Host: `127.0.0.1:${fbUrl.port}` },
+    });
+    expect(fbHtml.status).toBe(200);
+    expect(fbHtml.body).toContain("src/retry.ts");
+    expect(fbHtml.body).toContain("const CAP = 5;");
+    expect(fbHtml.body).toContain("const CAP = 60;");
+
+    // 3. Remote host refusal on ide2.openWorkspace & ide2.startLiveWalkthrough (review 617 #2)
+    const remoteWs = (await handleRpc("ide2.openWorkspace", {
+      repoPath: "/shared/payments",
+      host: "builder",
+    })) as { ok: boolean; error?: string };
+    expect(remoteWs.ok).toBe(false);
+    expect(remoteWs.error).toMatch(/unavailable for remote host "builder"/i);
+
+    const fakeRemoteSession = {
+      id: "sess_remote_wayne",
+      name: "wayne",
+      harness: "claude",
+      host: "builder",
+      cwd: "/shared/payments",
+      status: "idle",
+      desiredState: "running",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    (deskDaemon as unknown as { state: { sessions: unknown[] } }).state.sessions.push(fakeRemoteSession);
+    const remoteTour = (await handleRpc("ide2.startLiveWalkthrough", {
+      sessionId: "sess_remote_wayne",
+      topic: "retry logic",
+    })) as { ok: boolean; error?: string };
+    expect(remoteTour.ok).toBe(false);
+    expect(remoteTour.error).toMatch(/unavailable for remote agent "wayne" on host "builder"/i);
+
+    // 4. Partial-batch Board failure + retry delivers BOTH notes in ONE author wakeup & 0 duplicates (review 619 #2)
+    const batchHome = mkdtempSync(join(tmpdir(), "hq2-partial-batch-"));
+    cleanups.push(() => rmSync(batchHome, { recursive: true, force: true }));
+    const batchDaemon = new Hq2Daemon({
+      hq2Home: batchHome,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await batchDaemon.start({ listenSocket: false });
+    cleanups.push(() => batchDaemon.shutdown());
+
+    const docText = "# Plan\n\nRetry for up to 60 seconds.\n\n## Edge\n\nRetry for up to 60 seconds.\n";
+    const pub = await batchDaemon.publishArtifact({
+      title: "Plan",
+      summary: "v1",
+      author: "wayne",
+      conversationId: "team:payments",
+      channel: "payments",
+      texts: [{ name: "Plan.md", content: docText }],
+    });
+    // Attach hosted threadId so Board reply path runs
+    batchDaemon.artifactStore.setThreadId(pub.artifact.ref, "msg_hosted_root_1");
+
+    // Register local wayne session & capture wakeups
+    const wayneWakeups: string[] = [];
+    (batchDaemon as unknown as { state: { sessions: unknown[] } }).state.sessions.push({
+      id: "sess_local_wayne",
+      name: "wayne",
+      boardProfile: "payments-wayne",
+      harness: "claude",
+      host: "local",
+      cwd: process.cwd(),
+      status: "idle",
+      desiredState: "running",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    (
+      batchDaemon as unknown as {
+        sendWakeupToSession: (sid: string, ev: unknown, prompt: string) => Promise<void>;
+      }
+    ).sendWakeupToSession = async (_sid, _ev, prompt) => {
+      wayneWakeups.push(prompt);
+    };
+
+    // Mock Board: configured=true; 1st reply succeeds (`msg_hosted_note_1`), 2nd fails offline, retry succeeds (`msg_hosted_note_2`)
+    const boardReplies: string[] = [];
+    let replyAttempt = 0;
+    (
+      batchDaemon as unknown as {
+        boardRouter: {
+          getResolvedTarget: () => { configured: boolean };
+          replyToThread: (p: { threadId: string; text: string }) => Promise<{ id: string; channel: string; text: string; createdAt: string }>;
+          evaluateWakeups: () => unknown[];
+          stopPolling: () => void;
+        };
+      }
+    ).boardRouter = {
+      getResolvedTarget: () => ({ configured: true }),
+      replyToThread: async (p) => {
+        replyAttempt += 1;
+        if (replyAttempt === 2) {
+          throw new Error("Simulated Board offline on note 2");
+        }
+        boardReplies.push(p.text);
+        return {
+          id: `msg_hosted_note_${boardReplies.length}`,
+          channel: "payments",
+          text: p.text,
+          createdAt: new Date().toISOString(),
+        };
+      },
+      evaluateWakeups: () => [],
+      stopPolling: () => {},
+    };
+
+    const twoNotes = [
+      {
+        idempotencyKey: "k_note_1",
+        part: "Plan.md",
+        quote: "Retry for up to 60 seconds.",
+        occurrence: 2,
+        startLine: 7,
+        text: "Note one on second occurrence",
+      },
+      {
+        idempotencyKey: "k_note_2",
+        part: "Plan.md",
+        quote: "Retry for up to 60 seconds.",
+        occurrence: 1,
+        startLine: 3,
+        text: "Note two on first occurrence",
+      },
+    ];
+
+    // First attempt fails on note 2 -> ok: false, note 1 posted once, 0 wakeups sent yet
+    const failBatch = await batchDaemon.sendArtifactReviewBatch({
+      artifactRef: "A1",
+      revisionNumber: 1,
+      author: "you",
+      notes: twoNotes,
+    });
+    expect(failBatch.ok).toBe(false);
+    expect(boardReplies).toHaveLength(1);
+    expect(wayneWakeups).toHaveLength(0);
+
+    // Retry when Board is back -> note 2 posts once (total 2 replies), Wayne gets ONE wakeup containing BOTH notes!
+    const okBatch = await batchDaemon.sendArtifactReviewBatch({
+      artifactRef: "A1",
+      revisionNumber: 1,
+      author: "you",
+      notes: twoNotes,
+    });
+    expect(okBatch.ok).toBe(true);
+    expect(boardReplies).toHaveLength(2);
+    expect(wayneWakeups).toHaveLength(1);
+    expect(wayneWakeups[0]).toContain("2 annotations");
+    expect(wayneWakeups[0]).toContain("Note one on second occurrence");
+    expect(wayneWakeups[0]).toContain("Note two on first occurrence");
+
+    // Replaying the completed batch again sends 0 extra replies and 0 extra wakeups!
+    const replayOk = await batchDaemon.sendArtifactReviewBatch({
+      artifactRef: "A1",
+      revisionNumber: 1,
+      author: "you",
+      notes: twoNotes,
+    });
+    expect(replayOk.ok).toBe(true);
+    expect(boardReplies).toHaveLength(2);
+    expect(wayneWakeups).toHaveLength(1);
+
+    // 5. Hosted reply (ZERO labels!) recovers exact quote, occurrence #2, and note ID after daemon restart (review 620)
+    await batchDaemon.shutdown();
+    const restartedDaemon = new Hq2Daemon({
+      hq2Home: batchHome,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await restartedDaemon.start({ listenSocket: false });
+    cleanups.push(() => restartedDaemon.shutdown());
+
+    const { extractArtifactPassageRef } = await import("../src/tui/redesign/SidePanels.js");
+    const hostedReplyNoLabels = {
+      id: "msg_hosted_note_1",
+      channel: "payments",
+      threadId: "msg_hosted_root_1",
+      text: boardReplies[0]!,
+      createdAt: new Date().toISOString(),
+    };
+    const passage = extractArtifactPassageRef(hostedReplyNoLabels);
+    expect(passage?.threadMessageId).toBe("msg_hosted_note_1");
+
+    // Open using ONLY ref/rev/threadMessageId (exactly what ThreadDrawer sends for a hosted Board reply)
+    const reopened = await restartedDaemon.openArtifactUrl(passage!.ref, passage!.revision, {
+      target: passage!.target,
+      threadMessageId: passage!.threadMessageId,
+    });
+    expect(reopened.url).toContain("occ=2");
+    expect(reopened.url).toContain("quote=Retry+for+up+to+60+seconds.");
+    expect(reopened.url).toContain(`note=${okBatch.annotations[0]!.id}`);
+  });
 });

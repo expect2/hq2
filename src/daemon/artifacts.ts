@@ -108,6 +108,8 @@ export interface ReadArtifactResult {
   openedRef: string;
   /** Part contents (for text/markdown/html parts). */
   partContents: Record<string, string>;
+  /** Snapshotted Git change file contents (`baseText`/`headText`) keyed by file path (enables federated diffs over SSH; review 619 #1). */
+  changeFileContents?: Record<string, { baseText?: string; headText?: string }>;
   /** Annotations on this revision. */
   annotations: ArtifactAnnotation[];
   /** Annotations from earlier revisions when reading the latest revision. */
@@ -711,6 +713,14 @@ export class ArtifactStore {
       }
     }
 
+    let changeFileContents: Record<string, { baseText?: string; headText?: string }> | undefined;
+    if (revision.change && revision.change.files.length > 0) {
+      changeFileContents = {};
+      for (const f of revision.change.files) {
+        changeFileContents[f.path] = this.readChangeFileTexts(artifact.ref, revision.number, f);
+      }
+    }
+
     const annotations = artifact.annotations.filter((a) => a.revisionNumber === revision.number);
     const earlierAnnotations =
       revision.number === latest.number
@@ -722,6 +732,7 @@ export class ArtifactStore {
       revision,
       openedRef: revision.ref,
       partContents,
+      ...(changeFileContents ? { changeFileContents } : {}),
       annotations,
       earlierAnnotations,
     };
@@ -875,6 +886,23 @@ export class ArtifactStore {
     if (!ann) return;
     ann.threadMessageId = threadMessageId;
     this.saveRecord(rec);
+  }
+
+  markAnnotationsAuthorNotified(ref: string, annotationIds: readonly string[]): void {
+    if (annotationIds.length === 0) return;
+    const rec = this.get(ref);
+    if (!rec) return;
+    const idSet = new Set(annotationIds);
+    let changed = false;
+    for (const ann of rec.annotations) {
+      if (idSet.has(ann.id) && !ann.authorNotified) {
+        ann.authorNotified = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.saveRecord(rec);
+    }
   }
 
   markRevisionCardPosted(ref: string, revisionNumber: number, originHost?: string): void {

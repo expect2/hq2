@@ -121,6 +121,8 @@ export interface ArtifactAnnotation {
   text: string;
   /** Linked message ID in the artifact card's thread so terminal and browser share one record. */
   threadMessageId?: string;
+  /** True once this annotation has been delivered in a consolidated author/mention wakeup (review 619 #2). */
+  authorNotified?: boolean;
   /** Optional idempotency key to avoid duplicate annotations on retry. */
   idempotencyKey?: string;
 }
