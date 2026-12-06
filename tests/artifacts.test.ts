@@ -1,0 +1,320 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { ArtifactBrowserServer } from "../src/daemon/artifact-server.js";
+import { ArtifactStore } from "../src/daemon/artifacts.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { AgentSession, Team } from "../src/shared/protocol.js";
+
+const dirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (dirs.length > 0) {
+    rmSync(dirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("Artifacts store, CLI semantics, browser server & wakeup discipline", () => {
+  it("publishes, enforces stale-base revision checks, deduplicates retries, and validates HTML relative assets", () => {
+    const home = tempDir("hq2-art-home-");
+    const work = tempDir("hq2-art-work-");
+    const store = new ArtifactStore(home);
+
+    const specV1 = join(work, "spec.md");
+    writeFileSync(
+      specV1,
+      "# Migration Plan\n\nStep 1: drain queue.\nStep 2: cutover traffic.\nStep 3: drain queue.\n",
+      "utf8",
+    );
+
+    // 1. Initial publish -> A1@1
+    const pub1 = store.publish({
+      title: "Migration Plan",
+      summary: "Initial rollout plan",
+      conversationId: "team:alpha",
+      channel: "hq/alpha",
+      author: "alpha-ella",
+      files: [specV1],
+    });
+    expect(pub1.artifact.ref).toBe("A1");
+    expect(pub1.revision.number).toBe(1);
+    expect(pub1.deduplicated).toBe(false);
+
+    // 2. Idempotent retry with identical content -> deduplicated, still @1!
+    const retry = store.publish({
+      title: "Migration Plan",
+      summary: "Initial rollout plan",
+      conversationId: "team:alpha",
+      channel: "hq/alpha",
+      author: "alpha-ella",
+      revise: "A1@1",
+      files: [specV1],
+    });
+    expect(retry.deduplicated).toBe(true);
+    expect(retry.revision.number).toBe(1);
+
+    // 3. Annotate with repeated quote -> returns AmbiguousQuoteResult with candidates
+    const ambig = store.annotate({
+      revisionRef: "A1@1",
+      part: "spec.md",
+      quote: "drain queue",
+      text: "Verify timeout here",
+      author: "meir",
+    });
+    expect(ambig.ok).toBe(false);
+    if (!ambig.ok) {
+      expect(ambig.candidates).toHaveLength(2);
+    }
+
+    // 4. Disambiguate with --occurrence 2 -> succeeds with context lines
+    const pinned = store.annotate({
+      revisionRef: "A1@1",
+      part: "spec.md",
+      quote: "drain queue",
+      occurrence: 2,
+      text: "Second drain needs 30s grace",
+      author: "meir",
+    });
+    expect(pinned.ok).toBe(true);
+    if (pinned.ok) {
+      expect(pinned.annotation.revisionNumber).toBe(1);
+      expect(pinned.annotation.anchor.occurrence).toBe(2);
+    }
+
+    // 5. Publish revision @2 based on A1@1
+    const specV2 = join(work, "spec-v2.md");
+    writeFileSync(
+      specV2,
+      "# Migration Plan (v2)\n\nIntro paragraph added.\n\nStep 1: drain queue.\nStep 2: cutover traffic.\nStep 3: drain queue.\n",
+      "utf8",
+    );
+    const pub2 = store.publish({
+      title: "Migration Plan",
+      summary: "Added intro + grace period",
+      conversationId: "team:alpha",
+      channel: "hq/alpha",
+      author: "alpha-ella",
+      revise: "A1@1",
+      files: [specV2],
+    });
+    expect(pub2.deduplicated).toBe(false);
+    expect(pub2.revision.number).toBe(2);
+
+    // 6. Stale-base refusal: trying --revise A1@1 now MUST fail and name current revision @2!
+    const specV3 = join(work, "spec-v3.md");
+    writeFileSync(specV3, "# Competing edit\n", "utf8");
+    expect(() =>
+      store.publish({
+        title: "Migration Plan",
+        summary: "Stale edit",
+        conversationId: "team:alpha",
+        channel: "hq/alpha",
+        author: "alpha-neon",
+        revise: "A1@1",
+        files: [specV3],
+      }),
+    ).toThrow(/A1@2/);
+
+    // 7. Read exact @1 vs latest (@2) carrying forward @1 annotations
+    const readV1 = store.read("A1@1");
+    expect(readV1.revision.number).toBe(1);
+    expect(readV1.partContents["spec.md"]).not.toContain("Intro paragraph added");
+    expect(readV1.annotations).toHaveLength(1);
+
+    const readLatest = store.read("A1");
+    expect(readLatest.revision.number).toBe(2);
+    expect(readLatest.partContents["spec-v2.md"]).toContain("Intro paragraph added");
+    expect(readLatest.earlierAnnotations).toHaveLength(1);
+    expect(readLatest.earlierAnnotations[0]!.revisionNumber).toBe(1);
+
+    // 8. HTML relative asset check: missing asset MUST be refused by name!
+    const badHtml = join(work, "mockup.html");
+    writeFileSync(
+      badHtml,
+      `<html><head><link rel="stylesheet" href="./styles.css"></head><body><img src="./hero.png"></body></html>`,
+      "utf8",
+    );
+    expect(() =>
+      store.publish({
+        title: "UI Mockup",
+        summary: "Broken asset ref",
+        conversationId: "team:alpha",
+        channel: "hq/alpha",
+        author: "alpha-neon",
+        files: [badHtml],
+      }),
+    ).toThrow(/styles\.css/);
+
+    // Adding both referenced assets allows publish to succeed!
+    const cssFile = join(work, "styles.css");
+    const pngFile = join(work, "hero.png");
+    writeFileSync(cssFile, "body { background: #0a0a0c; }", "utf8");
+    writeFileSync(pngFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const goodHtmlPub = store.publish({
+      title: "UI Mockup",
+      summary: "Complete HTML + assets",
+      conversationId: "team:alpha",
+      channel: "hq/alpha",
+      author: "alpha-neon",
+      files: [badHtml, cssFile, pngFile],
+    });
+    expect(goodHtmlPub.artifact.ref).toBe("A2");
+    expect(goodHtmlPub.revision.parts.map((p) => p.name)).toEqual([
+      "mockup.html",
+      "styles.css",
+      "hero.png",
+    ]);
+  });
+
+  it("serves obsidian HTML viewer, JSON API, immutable raw assets, and browser annotations over loopback HTTP", async () => {
+    const home = tempDir("hq2-art-srv-");
+    const work = tempDir("hq2-art-srv-work-");
+    const store = new ArtifactStore(home);
+
+    const htmlFile = join(work, "demo.html");
+    const cssFile = join(work, "demo.css");
+    writeFileSync(htmlFile, `<!doctype html><link rel="stylesheet" href="./demo.css"><p>Hello viewer</p>`, "utf8");
+    writeFileSync(cssFile, "p { color: #ededf0; }", "utf8");
+
+    store.publish({
+      title: "Interactive Demo",
+      summary: "Preview",
+      conversationId: "team:alpha",
+      channel: "hq/alpha",
+      author: "alpha-neon",
+      files: [htmlFile, cssFile],
+    });
+
+    const server = new ArtifactBrowserServer(store, {
+      onAnnotate: async (params) => {
+        const res = store.annotate(params);
+        if (!res.ok) return { ok: false, error: "ambiguous" };
+        return { ok: true, annotation: res.annotation };
+      },
+    });
+    try {
+      const started = await server.ensureStarted();
+      const baseUrl = started.baseUrl;
+      expect(baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+      const pageRes = await fetch(`${baseUrl}/a/A1/1`);
+      expect(pageRes.status).toBe(200);
+      const html = await pageRes.text();
+      expect(html).toContain("#0a0a0c");
+      expect(html).toContain("sandbox");
+
+      const apiRes = await fetch(`${baseUrl}/api/artifact/A1/1`);
+      expect(apiRes.status).toBe(200);
+      const json = (await apiRes.json()) as { artifact: { ref: string }; revision: { parts: Array<{ name: string }> } };
+      expect(json.artifact.ref).toBe("A1");
+      expect(json.revision.parts.map((p) => p.name)).toEqual(["demo.html", "demo.css"]);
+
+      const rawCss = await fetch(`${baseUrl}/raw/A1/1/demo.css`);
+      expect(rawCss.status).toBe(200);
+      expect(rawCss.headers.get("content-type")).toContain("text/css");
+      expect(await rawCss.text()).toContain("#ededf0");
+
+      const postAnn = await fetch(`${baseUrl}/api/artifact/A1/1/annotate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          part: "demo.html",
+          text: "Tighten spacing on the header",
+        }),
+      });
+      expect(postAnn.status).toBe(201);
+      const annJson = (await postAnn.json()) as { annotation?: { text: string } };
+      expect(annJson.annotation?.text).toBe("Tighten spacing on the header");
+      expect(store.read("A1@1").annotations).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("wakes agents on annotations ONLY when explicitly @mentioned", async () => {
+    const home = tempDir("hq2-art-wake-");
+    const work = tempDir("hq2-art-wake-work-");
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+
+    const team: Team = {
+      id: "t1",
+      name: "alpha",
+      boardChannel: "hq/alpha",
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const ella: AgentSession = {
+      id: "s_ella",
+      name: "ella",
+      teamId: "t1",
+      boardProfile: "alpha-ella",
+      host: "local",
+      harness: "claude",
+      model: "claude-sonnet-4-6",
+      settings: {},
+      cwd: work,
+      tmuxSession: "hq2-alpha-ella",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-12-06T10:00:00Z",
+      lastActivityAt: "2026-12-06T10:00:00Z",
+    };
+    (daemon as unknown as { state: { teams: Team[]; sessions: AgentSession[] } }).state.teams.push(team);
+    (daemon as unknown as { state: { teams: Team[]; sessions: AgentSession[] } }).state.sessions.push(ella);
+
+    const woken: string[] = [];
+    (daemon as unknown as { sendWakeupToSession: (id: string) => Promise<void> }).sendWakeupToSession =
+      async (id: string) => {
+        woken.push(id);
+      };
+
+    const doc = join(work, "plan.md");
+    writeFileSync(doc, "# Plan\n\nRun benchmark before merge.\n", "utf8");
+    const pub = await daemon.publishArtifact({
+      title: "Plan",
+      summary: "Benchmark plan",
+      conversationId: "team:t1",
+      channel: "hq/alpha",
+      author: "alpha-ella",
+      files: [doc],
+    });
+    expect(pub.artifact.ref).toBe("A1");
+
+    // Plain annotation without @mention -> ZERO wakeups
+    const plain = await daemon.annotateArtifact({
+      revisionRef: "A1@1",
+      part: "plan.md",
+      quote: "Run benchmark",
+      text: "Note to self: check P95 too",
+      author: "meir",
+    });
+    expect(plain.ok).toBe(true);
+    expect(woken).toEqual([]);
+
+    // Annotation with explicit @hq2/alpha-ella -> wakes ONLY ella
+    const tagged = await daemon.annotateArtifact({
+      revisionRef: "A1@1",
+      part: "plan.md",
+      quote: "Run benchmark",
+      text: "@hq2/alpha-ella please add P99 latency",
+      author: "meir",
+    });
+    expect(tagged.ok).toBe(true);
+    expect(woken).toEqual(["s_ella"]);
+
+    await daemon.shutdown();
+  });
+});
