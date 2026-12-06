@@ -741,9 +741,17 @@ function buildArtifactViewerHtml(ref: string, csrfToken: string, initialRev?: nu
     padding: 12px 20px; background: var(--pane); border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
-  .brand { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 700; letter-spacing: -0.02em; }
-  .brand-trail { color: var(--cobalt); }
-  .title-block { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .brand-badge {
+    display: inline-flex; align-items: center; gap: 1px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; line-height: 1; flex-shrink: 0;
+  }
+  .brand-hq { color: var(--ink); font-weight: 700; letter-spacing: -0.02em; }
+  .brand-two {
+    background: var(--ink); color: var(--paper); font-weight: 700;
+    padding: 1px 3px; border-radius: 2px; margin-right: 2px;
+  }
+  .brand-bar { display: inline-block; width: 3px; height: 11px; border-radius: 1px; }
+  .title-block { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .ref-pill {
     font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; font-weight: 600;
     color: var(--focus); background: var(--selection); padding: 2px 8px; border-radius: 5px;
@@ -845,7 +853,7 @@ function buildArtifactViewerHtml(ref: string, csrfToken: string, initialRev?: nu
 <div class="shell">
   <header>
     <div class="title-block">
-      <span class="brand">hq2 <span class="brand-trail">━</span></span>
+      <span class="brand-badge" aria-label="hq2" title="hq2"><strong class="brand-hq">hq</strong><span class="brand-two">2</span><span class="brand-bar" style="background:#6dffa6"></span><span class="brand-bar" style="background:#ffe45c"></span><span class="brand-bar" style="background:#ff5d4d"></span><span class="brand-bar" style="background:#3d6bff"></span></span>
       <span id="ref-pill" class="ref-pill">${ref}</span>
       <h1 id="title">Loading…</h1>
       <span id="meta" class="meta"></span>
@@ -1344,6 +1352,14 @@ function buildProposedEditFallbackHtml(entry: {
 <style>
   html, body { margin: 0; background: #0a0a0c; color: #ededf0; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 14px; }
   .wrap { max-width: 960px; margin: 0 auto; padding: 24px 20px; }
+  .topbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .brand-badge {
+    display: inline-flex; align-items: center; gap: 1px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1; flex-shrink: 0;
+  }
+  .brand-hq { color: #ededf0; font-weight: 700; letter-spacing: -0.02em; }
+  .brand-two { background: #ededf0; color: #0a0a0c; font-weight: 700; padding: 1px 3px; border-radius: 2px; margin-right: 2px; }
+  .brand-bar { display: inline-block; width: 3px; height: 11px; border-radius: 1px; }
   .banner { background: #19191f; border: 1px solid #444452; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; color: #ffe45c; font-size: 13px; }
   .hdr { margin-bottom: 12px; }
   .hdr h1 { margin: 0 0 4px; font-size: 18px; color: #ededf0; }
@@ -1358,6 +1374,9 @@ function buildProposedEditFallbackHtml(entry: {
 </head>
 <body>
 <div class="wrap">
+  <div class="topbar">
+    <span class="brand-badge" aria-label="hq2" title="hq2"><strong class="brand-hq">hq</strong><span class="brand-two">2</span><span class="brand-bar" style="background:#6dffa6"></span><span class="brand-bar" style="background:#ffe45c"></span><span class="brand-bar" style="background:#ff5d4d"></span><span class="brand-bar" style="background:#3d6bff"></span></span>
+  </div>
   <div class="banner">Read-only proposed edit preview (hq2 built-in fallback) — approve or deny this permission inside hq2.</div>
   <div class="hdr">
     <h1>${escapeHtmlText(entry.title)}</h1>

@@ -6,8 +6,9 @@ import { createElement } from "react";
 import { parseBoardMessagesJson } from "../daemon/board-router.js";
 import { installBootPersistence } from "../daemon/boot.js";
 import { Hq2Client } from "../daemon/client.js";
-import { loadHq2Config, loadRosterPresets } from "../daemon/config.js";
+import { loadHq2Config, loadRosterPresets, readJsonFile, saveGlobalHq2Config } from "../daemon/config.js";
 import { runDaemonCli } from "../daemon/entry.js";
+import { resolveIde2Binary } from "../daemon/ide2-bridge.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
 import {
   installPlugin,
@@ -177,6 +178,11 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (cmd === "plugin") {
     await handlePlugin(rest);
+    return;
+  }
+
+  if (cmd === "config") {
+    await handleConfig(rest);
     return;
   }
 
@@ -3254,6 +3260,7 @@ function printDiagnosticsSummary(diag: Record<string, unknown>): void {
   console.log(`hq2 Diagnostics (hq2d pid=${String(diag.daemonPid ?? "?")} · host=${String(diag.hostAlias ?? "local")})`);
   console.log(`  home:        ${String(diag.hq2Home ?? "")}`);
   console.log(`  socket:      ${String(diag.socketPath ?? "")}`);
+  console.log(`  ide2Bin:     ${String(diag.ide2Bin ?? "(auto / PATH)")}`);
   console.log(`  sourceRepo:  ${String(diag.sourceRepoPath ?? "(not detected)")}`);
   console.log(`  daemonLog:   ${logs.daemonLogPath ?? ""}`);
   console.log(`  tuiLog:      ${logs.tuiLogPath ?? ""}`);
@@ -3291,6 +3298,7 @@ Usage:
   hq2 assistant status | set-harness <h> | send | reset Manage the built-in hq2 Assistant
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
   hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
+  hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or persist global settings (e.g. ide2 path for launchd)
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
   hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
@@ -3317,6 +3325,117 @@ Usage:
   hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
   hq2 daemon [--stdio]                                 Run the hq2d supervisor daemon
   hq2 down                                             Stop local sessions and shut down hq2d`);
+}
+
+async function handleConfig(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const flags = parseFlags(sub === "show" || sub === "ide2-bin" ? rest : args);
+  const paths = getHq2Paths();
+
+  if (flags.has("help") || args.includes("-h")) {
+    console.log(
+      [
+        "hq2 config — inspect or update persistent global hq2 settings (~/.hq2/config.json)",
+        "",
+        "Usage:",
+        "  hq2 config [show] [--json]           Show active config and resolved ide2 binary",
+        "  hq2 config ide2-bin                  Show configured ide2 binary path",
+        "  hq2 config ide2-bin <path>           Persist ide2 binary/entrypoint path (works under launchd)",
+        "  hq2 config ide2-bin --clear          Clear persisted ide2 binary path (revert to PATH)",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  const updateLiveDaemonIfRunning = async (ide2Bin: string | null): Promise<boolean> => {
+    if (!existsSync(paths.socketPath)) return false;
+    const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+    try {
+      await client.call("config.update", { ide2Bin });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      client.close();
+    }
+  };
+
+  if (!sub || sub === "show") {
+    const cfg = loadHq2Config({ hq2Home: paths.home });
+    const resolved = resolveIde2Binary({ configuredBin: cfg.ide2Bin });
+    const summary = {
+      configPath: paths.configPath,
+      ide2Bin: cfg.ide2Bin ?? null,
+      resolvedIde2: resolved
+        ? [resolved.command, ...resolved.prefixArgs].join(" ")
+        : null,
+      defaultHarness: cfg.defaultHarness ?? null,
+      board: cfg.board ?? null,
+    };
+    if (flags.has("json")) {
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+    console.log(`configPath:     ${summary.configPath}`);
+    console.log(`ide2Bin:        ${summary.ide2Bin ?? "(not set)"}`);
+    console.log(`resolvedIde2:   ${summary.resolvedIde2 ?? "(unavailable — using built-in viewer)"}`);
+    console.log(`defaultHarness: ${summary.defaultHarness ?? "(auto)"}`);
+    return;
+  }
+
+  if (sub === "ide2-bin") {
+    const rawValue = flags.positionals[0]?.trim();
+    const shouldClear =
+      flags.has("clear") ||
+      flags.has("unset") ||
+      rawValue === "none" ||
+      rawValue === "off";
+
+    if (shouldClear) {
+      const updatedLive = await updateLiveDaemonIfRunning(null);
+      if (!updatedLive) {
+        const existing = readJsonFile<Record<string, unknown>>(paths.configPath) ?? {};
+        delete existing.ide2Bin;
+        saveGlobalHq2Config(existing, paths.home);
+      }
+      console.log(
+        `Cleared ide2Bin in ${paths.configPath}${updatedLive ? " (live hq2d updated)." : "."}`,
+      );
+      return;
+    }
+
+    if (!rawValue) {
+      const cfg = loadHq2Config({ hq2Home: paths.home });
+      console.log(cfg.ide2Bin ?? "(not set)");
+      return;
+    }
+
+    const expanded =
+      rawValue === "~"
+        ? homedir()
+        : rawValue.startsWith("~/")
+          ? join(homedir(), rawValue.slice(2))
+          : rawValue;
+    const absPath = resolve(expanded);
+    if (!existsSync(absPath)) {
+      throw new Error(`ide2 binary path not found: ${absPath}`);
+    }
+
+    const updatedLive = await updateLiveDaemonIfRunning(absPath);
+    if (!updatedLive) {
+      const existing = readJsonFile<Record<string, unknown>>(paths.configPath) ?? {};
+      existing.ide2Bin = absPath;
+      saveGlobalHq2Config(existing, paths.home);
+    }
+    console.log(
+      `Saved ide2Bin = ${absPath} in ${paths.configPath}${updatedLive ? " (live hq2d updated)." : " (takes effect on next hq2d start)."}`,
+    );
+    return;
+  }
+
+  throw new Error(
+    "Usage: hq2 config [show [--json] | ide2-bin [<path> | --clear]]",
+  );
 }
 
 if (import.meta.main) {

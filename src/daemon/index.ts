@@ -879,6 +879,7 @@ export class Hq2Daemon {
       hosts: this.getHostRuntimeStates(),
       harnesses: this.cachedProbes,
       defaultHarness: this.config.defaultHarness,
+      ide2Bin: this.config.ide2Bin,
       assistant: this.getAssistantSnapshot(),
       boardConfigured: target.configured && this.cachedBoardAuth?.state !== "error" && this.cachedBoardAuth?.state !== "unauthenticated" && this.cachedBoardAuth?.state !== "missing_cli",
       boardStatus: target.configured
@@ -2196,6 +2197,7 @@ export class Hq2Daemon {
         hq2Token: this.artifactServer.csrfToken,
         reviewPath,
         fallbackUrl,
+        configuredBin: this.config.ide2Bin,
       });
       return {
         url: opened.url,
@@ -2278,10 +2280,24 @@ export class Hq2Daemon {
     const paths = getHq2Paths(this.hq2Home);
     const existingGlobal = readJsonFile<Hq2Config>(paths.configPath) ?? {};
     const prevAssistant = this.config.assistant ?? {};
+    const prevIde2Bin = this.config.ide2Bin;
     const nextConfig: Hq2Config = { ...existingGlobal };
 
     if (params.defaultHarness !== undefined) {
       nextConfig.defaultHarness = params.defaultHarness ?? undefined;
+    }
+
+    let shouldResetIde2Bridge = false;
+    if (params.ide2Bin !== undefined) {
+      const cleaned = typeof params.ide2Bin === "string" ? params.ide2Bin.trim() : "";
+      if (!cleaned) {
+        delete nextConfig.ide2Bin;
+      } else {
+        nextConfig.ide2Bin = cleaned;
+      }
+      if (nextConfig.ide2Bin !== prevIde2Bin) {
+        shouldResetIde2Bridge = true;
+      }
     }
 
     let shouldResetAssistantSession = false;
@@ -2319,6 +2335,10 @@ export class Hq2Daemon {
 
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
+
+    if (shouldResetIde2Bridge) {
+      await this.ide2Bridge.shutdown();
+    }
 
     if (shouldResetAssistantSession) {
       await this.resetAssistantSession({ preserveTranscriptHint: true });
@@ -2869,6 +2889,7 @@ export class Hq2Daemon {
       hostAlias: this.hostAlias,
       hq2Home: paths.home,
       socketPath: paths.socketPath,
+      ide2Bin: this.config.ide2Bin ?? null,
       sourceRepoPath: this.getResolvedAssistantSourceRepo() ?? null,
       logs: {
         daemonLogPath: paths.logPath,
@@ -7359,7 +7380,10 @@ export class Hq2Daemon {
    */
   getAgentCliCommand(): string {
     if (!this.previewMode) return "hq2";
-    return `HQ2_HOME=${JSON.stringify(this.hq2Home)} HQ2_SOCKET=${JSON.stringify(this.socketPath)} HQ2_TMUX_SOCKET=${JSON.stringify(this.tmux.socketName)} HQ2_PREVIEW=1 ${JSON.stringify(this.hq2Bin)}`;
+    const tmuxPart = this.tmux.socketName
+      ? ` HQ2_TMUX_SOCKET=${JSON.stringify(this.tmux.socketName)}`
+      : "";
+    return `HQ2_HOME=${JSON.stringify(this.hq2Home)} HQ2_SOCKET=${JSON.stringify(this.socketPath)}${tmuxPart} HQ2_PREVIEW=1 ${JSON.stringify(this.hq2Bin)}`;
   }
 
   private async renderThreadNotes(session: AgentSession, wakeups: WakeupEvent[]): Promise<string> {
@@ -8516,6 +8540,7 @@ export class Hq2Daemon {
           worktree: typeof p.worktree === "string" ? p.worktree : undefined,
           hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
           hq2Token: this.artifactServer.csrfToken,
+          configuredBin: this.config.ide2Bin,
           // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
           noOpen: p.noOpen !== false,
         });
@@ -8545,6 +8570,7 @@ export class Hq2Daemon {
           hq2Token: this.artifactServer.csrfToken,
           reviewPath,
           fallbackUrl,
+          configuredBin: this.config.ide2Bin,
         });
         return {
           ok: true,
@@ -8575,6 +8601,7 @@ export class Hq2Daemon {
           hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
           hq2Token: this.artifactServer.csrfToken,
           tourRunDir,
+          configuredBin: this.config.ide2Bin,
           // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
           noOpen: p.noOpen !== false,
         });

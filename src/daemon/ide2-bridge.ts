@@ -1,6 +1,23 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+
+function expandHome(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+function resolveBinEntry(rawPath: string): { command: string; prefixArgs: string[] } | null {
+  const expanded = resolve(expandHome(rawPath));
+  if (!existsSync(expanded)) return null;
+  if (expanded.endsWith(".mjs") || expanded.endsWith(".js") || expanded.endsWith(".cjs")) {
+    return { command: process.execPath, prefixArgs: [expanded] };
+  }
+  return { command: expanded, prefixArgs: [] };
+}
 
 export interface Ide2ReviewServerHandle {
   baseUrl: string;
@@ -20,24 +37,26 @@ export interface Ide2BridgeOpenResult {
 
 /**
  * Resolves an installed `ide2` executable cleanly with zero hardcoded personal paths:
- * 1. `HQ2_IDE2_BIN` environment override (useful in tests, preview, or custom installs).
- * 2. When `HQ2_PREVIEW === "1"`, checks sibling `ide2-web/bin/ide2.mjs` relative to the
+ * 1. `HQ2_IDE2_BIN` environment override (useful in tests, preview, or one-off runs).
+ * 2. Persisted `ide2Bin` from `~/.hq2/config.json` (works reliably when `hq2d` is started
+ *    by macOS `launchd` or systemd without interactive shell environment variables).
+ * 3. When `HQ2_PREVIEW === "1"`, checks sibling `ide2-web/bin/ide2.mjs` relative to the
  *    compiled `dist/` dir (2 levels up), source `src/daemon/` dir (3 levels up), or `cwd`,
  *    so preview finds the companion worktree regardless of the working directory it is launched from.
- * 3. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
+ * 4. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
  */
 export function resolveIde2Binary(opts?: {
+  configuredBin?: string;
   searchBaseDirs?: readonly string[];
 }): { command: string; prefixArgs: string[] } | null {
   const override = process.env.HQ2_IDE2_BIN?.trim();
   if (override) {
-    if (existsSync(override)) {
-      if (override.endsWith(".mjs") || override.endsWith(".js") || override.endsWith(".cjs")) {
-        return { command: process.execPath, prefixArgs: [override] };
-      }
-      return { command: override, prefixArgs: [] };
-    }
-    return null;
+    return resolveBinEntry(override);
+  }
+
+  const configured = opts?.configuredBin?.trim();
+  if (configured) {
+    return resolveBinEntry(configured);
   }
 
   if (process.env.HQ2_PREVIEW === "1") {
@@ -72,19 +91,29 @@ export function resolveIde2Binary(opts?: {
  * Manages a single lazy-started `ide2 serve --review-hq2` helper process for `hq2d`.
  * - Passes `HQ2_REVIEW_TOKEN` via environment (never CLI argv).
  * - Reuses an already-open companion browser tab via `/api/control/navigate` when connected.
+ * - Restarts cleanly when the configured `ide2Bin` path changes.
  * - Falls back cleanly when `ide2` is not installed.
  */
 export class Ide2BridgeManager {
   private handle: Ide2ReviewServerHandle | null = null;
   private starting: Promise<Ide2ReviewServerHandle | null> | null = null;
+  private activeBinKey: string | null = null;
 
-  async ensureStarted(hq2BaseUrl: string, hq2Token: string): Promise<Ide2ReviewServerHandle | null> {
+  async ensureStarted(
+    hq2BaseUrl: string,
+    hq2Token: string,
+    configuredBin?: string,
+  ): Promise<Ide2ReviewServerHandle | null> {
+    const nextBinKey = process.env.HQ2_IDE2_BIN?.trim() || configuredBin?.trim() || "";
     if (this.handle && this.handle.process.exitCode === null && !this.handle.process.killed) {
-      return this.handle;
+      if (this.activeBinKey === nextBinKey) {
+        return this.handle;
+      }
+      await this.shutdown();
     }
     if (this.starting) return this.starting;
 
-    this.starting = this.startInternal(hq2BaseUrl, hq2Token).finally(() => {
+    this.starting = this.startInternal(hq2BaseUrl, hq2Token, configuredBin, nextBinKey).finally(() => {
       this.starting = null;
     });
     return this.starting;
@@ -93,8 +122,10 @@ export class Ide2BridgeManager {
   private async startInternal(
     hq2BaseUrl: string,
     hq2Token: string,
+    configuredBin: string | undefined,
+    binKey: string,
   ): Promise<Ide2ReviewServerHandle | null> {
-    const bin = resolveIde2Binary();
+    const bin = resolveIde2Binary({ configuredBin });
     if (!bin) return null;
 
     const child = spawn(
@@ -169,9 +200,11 @@ export class Ide2BridgeManager {
       child.once("exit", () => {
         if (this.handle?.process === child) {
           this.handle = null;
+          this.activeBinKey = null;
         }
       });
       this.handle = handle;
+      this.activeBinKey = binKey;
       return handle;
     } catch {
       try {
@@ -194,8 +227,13 @@ export class Ide2BridgeManager {
     reviewPath: string;
     fallbackUrl: string;
     preferReuseTab?: boolean;
+    configuredBin?: string;
   }): Promise<Ide2BridgeOpenResult> {
-    const handle = await this.ensureStarted(params.hq2BaseUrl, params.hq2Token);
+    const handle = await this.ensureStarted(
+      params.hq2BaseUrl,
+      params.hq2Token,
+      params.configuredBin,
+    );
     if (!handle) {
       return { url: params.fallbackUrl, usedIde2: false, reusedTab: false };
     }
@@ -266,6 +304,7 @@ export class Ide2BridgeManager {
   async shutdown(): Promise<void> {
     const h = this.handle;
     this.handle = null;
+    this.activeBinKey = null;
     if (!h || h.process.exitCode !== null) return;
     await new Promise<void>((resolveStop) => {
       const timer = setTimeout(() => {
@@ -303,10 +342,15 @@ export async function launchIde2WorkspaceBrowser(params: {
   hq2Token?: string;
   tourRunDir?: string;
   noOpen?: boolean;
+  configuredBin?: string;
 }): Promise<{ ok: boolean; url?: string; port?: number; pid?: number; error?: string }> {
-  const bin = resolveIde2Binary();
+  const bin = resolveIde2Binary({ configuredBin: params.configuredBin });
   if (!bin) {
-    return { ok: false, error: "ide2 CLI (with `ide2 serve`) is not installed on PATH." };
+    return {
+      ok: false,
+      error:
+        "ide2 CLI (with `ide2 serve`) is not configured or installed on PATH. Set it with `hq2 config ide2-bin <path>`.",
+    };
   }
   const absRepo = resolve(params.repoPath);
   const args = [...bin.prefixArgs, "serve", absRepo, "--json"];

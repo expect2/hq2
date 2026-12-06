@@ -1,0 +1,729 @@
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/cli/index.js";
+import { loadHq2Config } from "../src/daemon/config.js";
+import { resolveIde2Binary } from "../src/daemon/ide2-bridge.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import type { TmuxController, TmuxSessionInfo } from "../src/daemon/tmux.js";
+import type { AgentSession, Hq2Config, Hq2DaemonState, Team } from "../src/shared/protocol.js";
+
+const IDE2_WEB_BIN =
+  process.env.HQ2_IDE2_TEST_BIN?.trim() ||
+  resolve(import.meta.dirname, "../../ide2-web/bin/ide2.mjs");
+
+class FakeChildProcess extends EventEmitter {
+  readonly stdin: PassThrough | null;
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  exitCode: number | null = null;
+  killed = false;
+  readonly writtenLines: string[] = [];
+
+  constructor(hasStdin: boolean) {
+    super();
+    this.stdin = hasStdin ? new PassThrough() : null;
+    if (this.stdin) {
+      let buf = "";
+      this.stdin.on("data", (chunk: Buffer) => {
+        buf += chunk.toString();
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.trim()) {
+            this.writtenLines.push(line);
+            this.emit("stdin-line", line);
+          }
+        }
+      });
+    }
+  }
+
+  emitStdout(obj: Record<string, unknown>): void {
+    this.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  finish(code = 0): void {
+    if (this.exitCode !== null) return;
+    this.exitCode = code;
+    this.stdout.end();
+    this.stderr.end();
+    this.emit("close", code, null);
+  }
+
+  kill(_signal?: NodeJS.Signals | number): boolean {
+    this.killed = true;
+    this.finish(0);
+    return true;
+  }
+}
+
+/**
+ * Remaps every working directory (`cwd` and `repoRoot`) in a copied daemon state into an
+ * isolated scratch directory, preserving which agents share the same checkout so pre-launch
+ * files and boot recovery can be rehearsed safely without touching any real repository (519).
+ */
+function remapStateWorkingDirectories(
+  state: Hq2DaemonState,
+  scratchRoot: string,
+): { remapped: Hq2DaemonState; dirMap: Map<string, string> } {
+  const dirMap = new Map<string, string>();
+  let nextIdx = 0;
+
+  const mapDir = (raw?: string): string | undefined => {
+    if (!raw) return raw;
+    const existing = dirMap.get(raw);
+    if (existing) return existing;
+    const mapped = join(scratchRoot, `ws-${nextIdx++}`);
+    mkdirSync(mapped, { recursive: true });
+    dirMap.set(raw, mapped);
+    return mapped;
+  };
+
+  const remapped: Hq2DaemonState = {
+    ...state,
+    teams: state.teams.map((t) => ({
+      ...t,
+      cwd: mapDir(t.cwd),
+      repoRoot: mapDir(t.repoRoot),
+    })),
+    sessions: state.sessions.map((s) => ({
+      ...s,
+      cwd: mapDir(s.cwd)!,
+      repoRoot: mapDir(s.repoRoot),
+    })),
+  };
+
+  return { remapped, dirMap };
+}
+
+function makeSession(overrides: Partial<AgentSession>): AgentSession {
+  const name = overrides.name ?? "agent";
+  return {
+    id: overrides.id ?? `sess-${name}`,
+    name,
+    host: "local",
+    harness: "claude",
+    settings: { permissions: "auto" },
+    cwd: "/original/repo/default",
+    repoRoot: "/original/repo/default",
+    tmuxSession: overrides.tmuxSession ?? `hq2-${name}`,
+    runtimeMode: "protocol",
+    desiredState: "running",
+    status: "completed",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: "2026-12-01T10:00:00.000Z",
+    lastActivityAt: "2026-12-06T12:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback badge", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  const savedEnv = {
+    HQ2_HOME: process.env.HQ2_HOME,
+    HQ2_PREVIEW: process.env.HQ2_PREVIEW,
+    HQ2_IDE2_BIN: process.env.HQ2_IDE2_BIN,
+  };
+
+  afterEach(async () => {
+    for (const key of ["HQ2_HOME", "HQ2_PREVIEW", "HQ2_IDE2_BIN"] as const) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedEnv[key];
+      }
+    }
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  it("rehearses full daemon boot on a realistic copied fleet without launching real processes or touching original cwds (517 & 519)", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-rehearsal-home-"));
+    const scratchRoot = mkdtempSync(join(tmpdir(), "hq2-rehearsal-cwds-"));
+    cleanups.push(
+      () => rmSync(hq2Home, { recursive: true, force: true }),
+      () => rmSync(scratchRoot, { recursive: true, force: true }),
+    );
+
+    const paymentsTeam: Team = {
+      id: "team-payments",
+      name: "payments",
+      templateName: "jam",
+      boardChannel: "hq/payments",
+      cwd: "/original/repos/payments",
+      repoRoot: "/original/repos/payments",
+      createdAt: "2026-12-01T10:00:00.000Z",
+    };
+    const infraTeam: Team = {
+      id: "team-infra",
+      name: "infra",
+      templateName: "delivery",
+      boardChannel: "hq/infra",
+      cwd: "/original/repos/infra",
+      repoRoot: "/original/repos/infra",
+      createdAt: "2026-12-01T10:00:00.000Z",
+    };
+
+    const legacyState: Hq2DaemonState = {
+      version: 1,
+      teams: [paymentsTeam, infraTeam],
+      hosts: [],
+      sessions: [
+        // payments team (all three share /original/repos/payments)
+        makeSession({
+          id: "s-ella",
+          name: "ella",
+          teamId: "team-payments",
+          boardProfile: "payments-ella",
+          harness: "claude",
+          runtimeMode: "protocol",
+          desiredState: "running",
+          status: "completed",
+          harnessSessionId: "claude-ella-1",
+          cwd: "/original/repos/payments",
+          repoRoot: "/original/repos/payments",
+        }),
+        makeSession({
+          id: "s-wayne",
+          name: "wayne",
+          teamId: "team-payments",
+          boardProfile: "payments-wayne",
+          harness: "codex",
+          runtimeMode: "protocol",
+          desiredState: "running",
+          status: "working", // mid-turn when previous daemon exited
+          harnessSessionId: "codex-wayne-1",
+          cwd: "/original/repos/payments",
+          repoRoot: "/original/repos/payments",
+          queuedMessagesCount: 1,
+          queuedWakeups: [
+            {
+              id: "w-wayne-1",
+              threadId: "thr-pay-1",
+              channel: "hq/payments",
+              reason: "mention",
+              summary: "Please check retry jitter",
+              receivedAt: "2026-12-06T12:01:00.000Z",
+            },
+          ],
+        }),
+        makeSession({
+          id: "s-miles",
+          name: "miles",
+          teamId: "team-payments",
+          boardProfile: "payments-miles",
+          harness: "claude",
+          runtimeMode: "interactive",
+          desiredState: "running",
+          status: "completed",
+          tmuxSession: "hq2-payments-miles",
+          harnessSessionId: "claude-miles-99",
+          harnessSessionPersisted: true,
+          cwd: "/original/repos/payments",
+          repoRoot: "/original/repos/payments",
+        }),
+        // infra team (both share /original/repos/infra)
+        makeSession({
+          id: "s-nova",
+          name: "nova",
+          teamId: "team-infra",
+          boardProfile: "infra-nova",
+          harness: "claude",
+          runtimeMode: "interactive",
+          desiredState: "running",
+          status: "completed",
+          tmuxSession: "hq2-infra-nova",
+          attachedClients: 1, // human attached -> must hold wakeups & preserve live pane
+          cwd: "/original/repos/infra",
+          repoRoot: "/original/repos/infra",
+          queuedWakeups: [
+            {
+              id: "w-nova-1",
+              threadId: "thr-infra-1",
+              channel: "hq/infra",
+              reason: "mention",
+              summary: "Wait until user detaches",
+              receivedAt: "2026-12-06T12:02:00.000Z",
+            },
+          ],
+        }),
+        makeSession({
+          id: "s-sage",
+          name: "sage",
+          teamId: "team-infra",
+          boardProfile: "infra-sage",
+          harness: "claude",
+          runtimeMode: "interactive",
+          desiredState: "stopped",
+          status: "stopped",
+          tmuxSession: "hq2-infra-sage",
+          queuedMessagesCount: 2, // stale counter on stopped session -> must be cleared
+          cwd: "/original/repos/infra",
+          repoRoot: "/original/repos/infra",
+        }),
+        // standalone sessions
+        makeSession({
+          id: "s-solo-proto",
+          name: "solo-proto",
+          harness: "claude",
+          runtimeMode: "protocol",
+          desiredState: "running",
+          status: "completed",
+          harnessSessionId: "claude-solo-1",
+          cwd: "/original/repos/sandbox",
+          repoRoot: "/original/repos/sandbox",
+        }),
+        makeSession({
+          id: "s-solo-perm",
+          name: "solo-perm",
+          harness: "codex",
+          runtimeMode: "interactive",
+          desiredState: "running",
+          status: "waiting_for_input",
+          tmuxSession: "hq2-solo-perm",
+          attachedClients: 0,
+          cwd: "/original/repos/sandbox",
+          repoRoot: "/original/repos/sandbox",
+          queuedWakeups: [
+            {
+              id: "w-perm-1",
+              threadId: "thr-perm-1",
+              channel: "hq/solo",
+              reason: "mention",
+              summary: "Hold while permission dialog is visible",
+              receivedAt: "2026-12-06T12:03:00.000Z",
+            },
+          ],
+        }),
+        makeSession({
+          id: "s-solo-stopped",
+          name: "solo-stopped",
+          harness: "claude",
+          runtimeMode: "protocol",
+          desiredState: "stopped",
+          status: "stopped",
+          cwd: "/original/repos/sandbox",
+          repoRoot: "/original/repos/sandbox",
+        }),
+        // built-in assistant
+        makeSession({
+          id: "s-assistant",
+          name: "hq2-assistant",
+          kind: "assistant",
+          harness: "claude",
+          runtimeMode: "protocol",
+          desiredState: "running",
+          status: "completed",
+          cwd: "/original/repos/payments",
+          repoRoot: "/original/repos/payments",
+        }),
+      ],
+      protocolQueues: {
+        "s-wayne": [
+          {
+            text: "Queued follow-up for wayne after restart",
+            source: { kind: "human" },
+            queuedAt: "2026-12-06T12:04:00.000Z",
+          },
+        ],
+        "s-sage": [
+          {
+            text: "Must be dropped because sage is stopped",
+            source: { kind: "human" },
+            queuedAt: "2026-12-06T12:04:00.000Z",
+          },
+        ],
+      },
+    };
+
+    const { remapped, dirMap } = remapStateWorkingDirectories(legacyState, scratchRoot);
+    // Shared working directories are preserved across teammates
+    expect(remapped.sessions.find((s) => s.id === "s-ella")!.cwd).toBe(
+      remapped.sessions.find((s) => s.id === "s-wayne")!.cwd,
+    );
+    expect(remapped.sessions.find((s) => s.id === "s-ella")!.cwd).toBe(
+      remapped.sessions.find((s) => s.id === "s-miles")!.cwd,
+    );
+    expect(remapped.sessions.find((s) => s.id === "s-nova")!.cwd).toBe(
+      remapped.sessions.find((s) => s.id === "s-sage")!.cwd,
+    );
+
+    // Write legacy state.json, config.json, and queue carryover file to isolated hq2Home
+    writeFileSync(join(hq2Home, "state.json"), JSON.stringify(remapped, null, 2), "utf8");
+    const initialConfig: Hq2Config = {
+      defaultHarness: "claude",
+    };
+    writeFileSync(join(hq2Home, "config.json"), JSON.stringify(initialConfig, null, 2), "utf8");
+    writeFileSync(
+      join(hq2Home, "queue-carryover.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          queues: {
+            "s-solo-proto": ["Carryover follow-up for solo-proto"],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // Recording mocks — ZERO real tmux processes, ZERO real CLI spawns
+    const liveTmuxSessions = new Map<string, TmuxSessionInfo>([
+      [
+        "hq2-infra-nova",
+        {
+          name: "hq2-infra-nova",
+          attachedClients: 1,
+          paneDead: false,
+          panePid: 4001,
+        },
+      ],
+      [
+        "hq2-solo-perm",
+        {
+          name: "hq2-solo-perm",
+          attachedClients: 0,
+          paneDead: false,
+          panePid: 4002,
+        },
+      ],
+    ]);
+
+    const tmuxCreateCalls: Array<{ name: string; cwd: string; command: string }> = [];
+    const tmuxSendTextCalls: Array<{ name: string; text: string }> = [];
+    const fakeTmux = {
+      socketName: "hq2-rehearsal",
+      listSessions: async () => [...liveTmuxSessions.values()],
+      hasSession: async (name: string) => liveTmuxSessions.has(name),
+      createSession: async (opts: { name: string; cwd: string; command: string }) => {
+        tmuxCreateCalls.push({ name: opts.name, cwd: opts.cwd, command: opts.command });
+        liveTmuxSessions.set(opts.name, {
+          name: opts.name,
+          attachedClients: 0,
+          paneDead: false,
+          panePid: 5000 + tmuxCreateCalls.length,
+        });
+      },
+      killSession: async (name: string) => {
+        liveTmuxSessions.delete(name);
+      },
+      capturePane: async (name: string) => {
+        if (name === "hq2-solo-perm") {
+          return "Bash: git push origin feat/rehearsal\nDo you want to proceed?\n❯ 1. Yes, allow once\n  2. No\nEnter to confirm · Esc to cancel";
+        }
+        return "❯ ";
+      },
+      sendText: async (name: string, text: string) => {
+        tmuxSendTextCalls.push({ name, text });
+      },
+      sendKey: async () => {},
+      setWaitingBanner: async () => {},
+      setSessionOption: async () => {},
+      setSessionEnv: async () => {},
+      getPaneCurrentPath: async () => null,
+    } as unknown as TmuxController;
+
+    const protocolSpawns: Array<{
+      cmd: string;
+      args: string[];
+      cwd: string;
+      stdinLines: string[];
+    }> = [];
+    const spawnProtocolProcess: SpawnProcessFn = (cmd, args, opts) => {
+      const record = { cmd, args: [...args], cwd: opts.cwd, stdinLines: [] as string[] };
+      protocolSpawns.push(record);
+      const child = new FakeChildProcess(opts.stdio[0] === "pipe");
+      if (opts.stdio[0] === "pipe") {
+        child.on("stdin-line", (line: string) => {
+          record.stdinLines.push(line);
+          child.emitStdout({
+            type: "result",
+            subtype: "success",
+            session_id: "rehearsed-session",
+            result: "Rehearsed protocol turn ack",
+          });
+        });
+      } else {
+        // Codex / one-shot protocol driver emits JSON lines and exits cleanly
+        setTimeout(() => {
+          child.emitStdout({ type: "thread.started", thread_id: "codex-wayne-1" });
+          child.emitStdout({
+            type: "item.completed",
+            item: { type: "agent_message", text: "Rehearsed codex turn ack" },
+          });
+          child.emitStdout({ type: "turn.completed" });
+          child.finish(0);
+        }, 5);
+      }
+      return child as unknown as ChildProcess;
+    };
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: fakeTmux,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      wakeupFlushDelayMs: 25,
+      spawnProtocolProcess,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+
+    await daemon.start({ listenSocket: false });
+    // Let restored protocol queue drains and any erroneous wakeup timers settle
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 1. Exact tmux boot recovery inventory:
+    //    - ONLY `miles` (dead interactive + desiredState: running) is respawned via --resume
+    //    - `nova` & `solo-perm` (already live tmux panes) are preserved untouched
+    //    - `sage` (stopped) and all protocol sessions never spawn tmux panes
+    expect(tmuxCreateCalls).toHaveLength(1);
+    expect(tmuxCreateCalls[0]!.name).toBe("hq2-payments-miles");
+    expect(tmuxCreateCalls[0]!.command).toContain("claude-miles-99");
+    expect(tmuxCreateCalls[0]!.command).toContain("Session restored after machine restart.");
+    expect(tmuxCreateCalls[0]!.cwd.startsWith(scratchRoot)).toBe(true);
+
+    // 2. Exact protocol queue restoration & drain inventory:
+    //    - ONLY `wayne` (persisted protocolQueues) and `solo-proto` (carryover) spawned protocol turns
+    //    - Idle `ella`, `assistant`, and stopped `sage`/`solo-stopped` did NOT launch
+    expect(protocolSpawns).toHaveLength(2);
+    for (const call of protocolSpawns) {
+      expect(call.cwd.startsWith(scratchRoot)).toBe(true);
+    }
+    const codexDrain = protocolSpawns.find((c) => c.cmd.includes("codex"));
+    const claudeDrain = protocolSpawns.find((c) => c.cmd.includes("claude"));
+    expect(codexDrain).toBeDefined();
+    expect(codexDrain!.cwd).toBe(dirMap.get("/original/repos/payments"));
+    expect(claudeDrain).toBeDefined();
+    expect(claudeDrain!.cwd).toBe(dirMap.get("/original/repos/sandbox"));
+    expect(claudeDrain!.stdinLines.join("\n")).toContain("Carryover follow-up for solo-proto");
+
+    // Pre-launch files for Codex team rules landed ONLY inside the remapped scratch directory (519),
+    // and queue-carryover.json was consumed & renamed so it can never be imported twice.
+    expect(existsSync(join(hq2Home, "queue-carryover.json"))).toBe(false);
+    expect(existsSync(join(hq2Home, "queue-carryover.imported.json"))).toBe(true);
+    expect(existsSync("/original/repos/payments")).toBe(false);
+    expect(existsSync("/original/repos/infra")).toBe(false);
+    expect(existsSync("/original/repos/sandbox")).toBe(false);
+
+    // Stale queue counter on stopped `sage` was cleared
+    const snap = daemon.getSnapshot();
+    const sageAfter = snap.sessions.find((s) => s.id === "s-sage")!;
+    expect(sageAfter.status).toBe("stopped");
+    expect(sageAfter.queuedMessagesCount ?? 0).toBe(0);
+
+    // 3. Permission & attach safety (Core Invariant #4):
+    //    - `nova` (attachedClients: 1) and `solo-perm` (waiting_for_input in pane) HOLD their queuedWakeups
+    //    - ZERO tmux sendText calls occurred
+    expect(tmuxSendTextCalls).toHaveLength(0);
+    const novaAfter = snap.sessions.find((s) => s.id === "s-nova")!;
+    expect(novaAfter.attachedClients).toBe(1);
+    expect(novaAfter.queuedWakeups).toHaveLength(1);
+    const permAfter = snap.sessions.find((s) => s.id === "s-solo-perm")!;
+    expect(permAfter.status).toBe("waiting_for_input");
+    expect(permAfter.queuedWakeups).toHaveLength(1);
+
+    // 4. Point-person routing on the booted fleet:
+    //    - Unmentioned human message on #hq/payments wakes ONLY 1 point person (not all 3 members)
+    //    - Explicit @hq2/payments-miles mention wakes ONLY miles
+    const routingCtx = daemon.buildWorkspaceRoutingContext();
+    const nowIso = new Date().toISOString();
+    const unmentionedDecisions = daemon.boardRouter.evaluateWakeups(
+      [
+        {
+          id: "m-unmentioned",
+          channel: "hq/payments",
+          text: "Can someone summarize the retry policy?",
+          createdAt: nowIso,
+          by: { handle: "operator" },
+        },
+      ],
+      snap.sessions,
+      snap.teams,
+      Date.now(),
+      routingCtx,
+    );
+    expect(unmentionedDecisions).toHaveLength(1);
+    expect(["s-ella", "s-wayne", "s-miles"]).toContain(unmentionedDecisions[0]!.sessionId);
+
+    const mentionedDecisions = daemon.boardRouter.evaluateWakeups(
+      [
+        {
+          id: "m-mentioned",
+          channel: "hq/payments",
+          text: "@hq2/payments-miles please take a look at this trace",
+          createdAt: nowIso,
+          by: { handle: "operator" },
+        },
+      ],
+      snap.sessions,
+      snap.teams,
+      Date.now(),
+      routingCtx,
+    );
+    expect(mentionedDecisions.map((d) => d.sessionId)).toEqual(["s-miles"]);
+
+    // 5. Rollback safety: shut down cleanly without stopping sessions and verify state.json & config.json
+    //    retain every team, session ID, harnessSessionId, boardProfile, cwd, and desiredState intact.
+    await daemon.shutdown({ stopSessions: false });
+    const persistedState = JSON.parse(
+      readFileSync(join(hq2Home, "state.json"), "utf8"),
+    ) as Hq2DaemonState;
+    expect(persistedState.version).toBe(1);
+    expect(persistedState.teams.map((t) => t.id)).toEqual(["team-payments", "team-infra"]);
+    expect(persistedState.sessions.map((s) => s.id)).toEqual(remapped.sessions.map((s) => s.id));
+    expect(persistedState.sessions.find((s) => s.id === "s-miles")?.harnessSessionId).toBe(
+      "claude-miles-99",
+    );
+    expect(persistedState.sessions.find((s) => s.id === "s-ella")?.boardProfile).toBe(
+      "payments-ella",
+    );
+    expect(persistedState.sessions.find((s) => s.id === "s-nova")?.desiredState).toBe("running");
+    expect(persistedState.sessions.find((s) => s.id === "s-sage")?.desiredState).toBe("stopped");
+  });
+
+  it("persists ide2Bin in config.json so launchd-started hq2d uses ide2 without HQ2_PREVIEW or HQ2_IDE2_BIN, and blocks repo override", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-ide2bin-home-"));
+    const repoDir = mkdtempSync(join(tmpdir(), "hq2-ide2bin-repo-"));
+    cleanups.push(
+      () => rmSync(hq2Home, { recursive: true, force: true }),
+      () => rmSync(repoDir, { recursive: true, force: true }),
+    );
+
+    // Simulate macOS launchd environment: neither HQ2_PREVIEW nor HQ2_IDE2_BIN is set
+    delete process.env.HQ2_PREVIEW;
+    delete process.env.HQ2_IDE2_BIN;
+    process.env.HQ2_HOME = hq2Home;
+
+    // 1. Portable resolution test with a scratch .mjs entrypoint
+    const fakeIde2Mjs = join(hq2Home, "fake-ide2.mjs");
+    writeFileSync(fakeIde2Mjs, "#!/usr/bin/env node\n", "utf8");
+    const resolvedScratch = resolveIde2Binary({ configuredBin: fakeIde2Mjs });
+    expect(resolvedScratch).toEqual({ command: process.execPath, prefixArgs: [fakeIde2Mjs] });
+
+    // HQ2_IDE2_BIN still overrides configuredBin (so tests can force fallback cleanly)
+    process.env.HQ2_IDE2_BIN = join(hq2Home, "does-not-exist-ide2");
+    expect(resolveIde2Binary({ configuredBin: fakeIde2Mjs })).toBeNull();
+    delete process.env.HQ2_IDE2_BIN;
+
+    // 2. CLI `hq2 config ide2-bin <path>`, `show`, and `--clear` work offline against HQ2_HOME
+    await runCli(["config", "ide2-bin", fakeIde2Mjs]);
+    expect(loadHq2Config({ hq2Home }).ide2Bin).toBe(fakeIde2Mjs);
+
+    // Security invariant: a repo-local `.hq2/config.json` CANNOT override global `ide2Bin`
+    mkdirSync(join(repoDir, ".hq2"), { recursive: true });
+    writeFileSync(
+      join(repoDir, ".hq2", "config.json"),
+      JSON.stringify({ ide2Bin: "/tmp/untrusted-repo-binary" }),
+      "utf8",
+    );
+    expect(loadHq2Config({ hq2Home, repoRoot: repoDir }).ide2Bin).toBe(fakeIde2Mjs);
+
+    await runCli(["config", "ide2-bin", "--clear"]);
+    expect(loadHq2Config({ hq2Home }).ide2Bin).toBeUndefined();
+
+    // 3. Daemon `updateConfig({ ide2Bin })` persists to config.json, exposes in snapshot/diag,
+    //    and routes `openArtifactUrl` through real ide2-web purely via config.json (no preview/env)
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+    await daemon.start({ listenSocket: true });
+
+    // Live daemon receives `hq2 config ide2-bin <path>` over Unix socket with no restart needed
+    const targetBin = existsSync(IDE2_WEB_BIN) ? IDE2_WEB_BIN : fakeIde2Mjs;
+    await runCli(["config", "ide2-bin", targetBin]);
+    expect(daemon.getSnapshot().ide2Bin).toBe(targetBin);
+    expect(daemon.getDiagnostics().ide2Bin).toBe(targetBin);
+    expect(loadHq2Config({ hq2Home }).ide2Bin).toBe(targetBin);
+
+    if (existsSync(IDE2_WEB_BIN)) {
+      const pub = await daemon.publishArtifact({
+        title: "Launchd Ide2 Config Plan",
+        summary: "Verifies persisted ide2Bin opens in ide2 without HQ2_PREVIEW or HQ2_IDE2_BIN",
+        conversationId: "conv-launchd",
+        channel: "hq/launchd",
+        author: "ella",
+        texts: [{ name: "plan.md", content: "# Plan\n\nWorks under launchd.\n" }],
+      });
+      const opened = await daemon.openArtifactUrl(pub.artifact.ref, pub.revision.number, {
+        view: "read",
+      });
+      expect(opened.usedIde2).toBe(true);
+      expect(opened.url).toContain("/auth?token=");
+
+      // Clearing ide2Bin via CLI updates the live daemon and shuts down the old ide2Bridge cleanly
+      await runCli(["config", "ide2-bin", "--clear"]);
+      expect(daemon.getSnapshot().ide2Bin).toBeUndefined();
+      expect(loadHq2Config({ hq2Home }).ide2Bin).toBeUndefined();
+    }
+  });
+
+  it("renders the compact hq2 four-colour badge on both built-in fallback HTML pages when ide2 is unavailable (671)", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-fallback-badge-home-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    process.env.HQ2_IDE2_BIN = join(hq2Home, "missing-ide2");
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+
+    const pub = await daemon.publishArtifact({
+      title: "Fallback Branding Check",
+      summary: "Ensures built-in fallback carries the exact compact hq2 badge",
+      conversationId: "conv-brand",
+      channel: "hq/brand",
+      author: "ella",
+      texts: [{ name: "doc.md", content: "# Hello\n" }],
+    });
+    const opened = await daemon.openArtifactUrl(pub.artifact.ref, pub.revision.number, {
+      view: "read",
+    });
+    expect(opened.usedIde2).toBe(false);
+
+    const docRes = await fetch(opened.url);
+    expect(docRes.status).toBe(200);
+    const docHtml = await docRes.text();
+    const expectedBadgeHtml =
+      '<span class="brand-badge" aria-label="hq2" title="hq2"><strong class="brand-hq">hq</strong><span class="brand-two">2</span><span class="brand-bar" style="background:#6dffa6"></span><span class="brand-bar" style="background:#ffe45c"></span><span class="brand-bar" style="background:#ff5d4d"></span><span class="brand-bar" style="background:#3d6bff"></span></span>';
+    expect(docHtml).not.toContain("hq2 ━");
+    expect(docHtml).toContain(expectedBadgeHtml);
+
+    // Also verify built-in proposed-edit fallback page carries the same compact badge
+    const baseUrl = daemon.artifactServer.getBaseUrl()!;
+    const proposedId = daemon.artifactServer.registerProposedEdit({
+      id: "req-badge",
+      title: "Proposed edit · src/app.ts",
+      author: "wayne",
+      summary: "Edit src/app.ts",
+      filePath: "src/app.ts",
+      oldText: "const a = 1;",
+      newText: "const a = 2;",
+    });
+    const propRes = await fetch(`${baseUrl}/a/${proposedId}/1`);
+    expect(propRes.status).toBe(200);
+    const propHtml = await propRes.text();
+    expect(propHtml).toContain(expectedBadgeHtml);
+  });
+});
