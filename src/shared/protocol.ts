@@ -1,3 +1,6 @@
+import type { ArtifactSummary } from "./artifacts.js";
+import type { WorkspaceState } from "./workspace.js";
+
 export type HarnessId = "claude" | "agy" | "grok" | "codex" | (string & {});
 
 export type SessionRuntimeStatus =
@@ -560,6 +563,10 @@ export interface DaemonSnapshot {
   pendingNotificationAuthRequests?: PendingNotificationAuthRequest[];
   pluginViews: PluginViewRegistration[];
   plugins: InstalledPluginStatus[];
+  /** Additive redesign workspace state (groups, point person, layouts, local conversations). */
+  workspace?: WorkspaceState;
+  /** Published artifact summaries across conversations. */
+  artifacts?: ArtifactSummary[];
 }
 
 export interface PluginViewRegistration {
