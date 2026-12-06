@@ -1997,8 +1997,8 @@ export function WorkspaceApp({
           <text fg={T.warn}>
             {truncateToWidth(
               snapshot.previewMode
-                ? "▲ Background preview daemon is an older build — /quit, run: kill $(cat ~/.hq2-preview/hq2d.pid), then relaunch preview."
-                : "▲ Background daemon (hq2d) is a different build — restart hq2d so all features work.",
+                ? `▲ Older preview daemon (pid ${snapshot.daemonPid}) — /quit, kill ${snapshot.daemonPid}, relaunch`
+                : `▲ Older daemon (pid ${snapshot.daemonPid}) — /quit, kill ${snapshot.daemonPid}, relaunch`,
               Math.max(20, columns - 4),
             )}
           </text>

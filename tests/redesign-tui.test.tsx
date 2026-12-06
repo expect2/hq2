@@ -1389,8 +1389,9 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
-  it("makes the empty welcome screen keyboard-operable on launch (arrows, Enter, 1-3) and warns on daemon/client build mismatch (reviews 639, 640)", async () => {
+  it("makes the empty welcome screen keyboard-operable on launch (arrows, Enter, 1-3) and warns on daemon/client build mismatch (reviews 639, 640, 644)", async () => {
     const emptySnap = makeSnapshot({
+      daemonPid: 4242,
       teams: [],
       sessions: [],
       previewMode: true,
@@ -1405,14 +1406,15 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         cwd="/repo"
         clientBuildId="831dbaf-999"
       />,
-      { columns: 120, rows: 32 },
+      { columns: 80, rows: 24 },
     );
     try {
       await tui.settle();
       const initial = tui.lastFrame();
-      // 1. Mismatch banner is visible immediately when daemon build differs or is missing
-      expect(initial).toContain("Background preview daemon is an older build");
-      expect(initial).toContain("kill $(cat ~/.hq2-preview/hq2d.pid)");
+      // 1. Mismatch banner fits completely at 80 cols and targets the exact connected daemonPid (never a hardcoded path; review 644)
+      expect(initial).toContain("Older preview daemon (pid 4242)");
+      expect(initial).toContain("kill 4242, relaunch");
+      expect(initial).not.toContain("~/.hq2-preview");
       // 2. Empty welcome screen shows keyboard-numbered controls and hints immediately
       expect(initial).toContain("Welcome to hq2.");
       expect(initial).toContain("1 New team");
@@ -1437,6 +1439,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
 
     // Matching build IDs show NO mismatch banner
     const matchedSnap = makeSnapshot({
+      daemonPid: 4242,
       teams: [],
       sessions: [],
       previewMode: true,
@@ -1449,11 +1452,11 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         cwd="/repo"
         clientBuildId="831dbaf-999"
       />,
-      { columns: 120, rows: 32 },
+      { columns: 80, rows: 24 },
     );
     try {
       await tuiMatched.settle();
-      expect(tuiMatched.lastFrame()).not.toContain("older build");
+      expect(tuiMatched.lastFrame()).not.toContain("Older preview daemon");
     } finally {
       tuiMatched.unmount();
     }
