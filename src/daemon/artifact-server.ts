@@ -908,7 +908,8 @@ document.getElementById("submit-note").onclick = async () => {
   if (!text) return;
   const tgt = getEffectiveTarget();
   status.textContent = "Posting annotation on " + (tgt.revisionRef || state.revision.ref) + "…";
-  const res = await fetch("/api/artifact/" + encodeURIComponent(state.artifact.ref) + "/" + tgt.revisionNumber + "/annotate", {
+  const postRef = state.displayRef || ARTIFACT_REF || state.artifact.ref;
+  const res = await fetch("/api/artifact/" + encodeURIComponent(postRef) + "/" + tgt.revisionNumber + "/annotate", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

@@ -648,7 +648,7 @@ describe("Point person model classification & configurable ranking", () => {
       await daemon.shutdown();
     }
 
-    // Case 5: Preview mode blocks live SSH remote commands unless an isolated remotePreviewCommand is configured (review 484 #4)
+    // Case 5: Preview mode blocks live SSH remote commands (including addHost before save/bootstrap!) unless an isolated remotePreviewCommand is configured (reviews 484 #4, 492 #1, 493)
     const liveHost = {
       alias: "builder",
       target: "meir@builder.tailnet",
@@ -658,6 +658,19 @@ describe("Point person model classification & configurable ranking", () => {
     expect(() => buildSshAttachArgs(liveHost, "s_parker", { previewMode: true })).toThrow(
       /preview mode blocks ssh/i,
     );
+    const previewDaemon = new Hq2Daemon({
+      hq2Home: tempHome(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    try {
+      await expect(previewDaemon.addHost(liveHost)).rejects.toThrow(/preview mode blocks ssh/i);
+      // Host MUST NOT have been saved or left in "connecting" state!
+      expect(previewDaemon.getSnapshot().hosts.some((h) => h.alias === "builder")).toBe(false);
+    } finally {
+      await previewDaemon.shutdown();
+    }
     const previewHost = {
       ...liveHost,
       remotePreviewCommand: "HQ2_HOME=/tmp/p HQ2_PREVIEW=1 /opt/hq2-preview/bin/hq2",

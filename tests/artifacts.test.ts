@@ -616,23 +616,41 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
       expect(opened.ref).toBe("builder:A1@1");
       expect(opened.url).toContain("/a/builder%3AA1/1");
 
+      // Browser HTML viewer's Post handler MUST use `displayRef` (`builder:A1`), NOT bare `state.artifact.ref` (review 492 #2)!
+      const pageHtml = await (await fetch(opened.url)).text();
+      expect(pageHtml).toContain("const postRef = state.displayRef || ARTIFACT_REF || state.artifact.ref;");
+
       // Fetching Desk's own local API for `builder:A1` returns Builder's document (NOT Desk's!)
       const apiUrl = opened.url.replace("/a/builder%3AA1/1", "/api/artifact/builder%3AA1/1");
       const apiRes = await fetch(apiUrl);
       expect(apiRes.status).toBe(200);
-      const apiJson = (await apiRes.json()) as { artifact: { title: string }; partContents: Record<string, string> };
+      const apiJson = (await apiRes.json()) as {
+        displayRef: string;
+        artifact: { title: string };
+        partContents: Record<string, string>;
+      };
+      expect(apiJson.displayRef).toBe("builder:A1");
       expect(apiJson.artifact.title).toBe("Builder study");
       expect(apiJson.partContents["builder.md"]).toContain("Builder only content.");
 
-      // Annotating `builder:A1@1` through Desk forwards to Builder and persists on Builder's A1!
-      const annRes = await desk.annotateArtifact({
-        revisionRef: "builder:A1@1",
-        part: "builder.md",
-        quote: "Builder only content.",
-        text: "Looks great on builder!",
-        author: "you",
+      // Annotating `builder:A1@1` through Desk's HTTP API forwards ONLY to Builder (review 492 #2)!
+      const postUrl = opened.url.replace("/a/builder%3AA1/1", "/api/artifact/builder%3AA1/1/annotate");
+      const tokenMatch = pageHtml.match(/const HQ2_TOKEN = "([a-f0-9]+)"/);
+      expect(tokenMatch?.[1]).toBeTruthy();
+      const postRes = await fetch(postUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: new URL(opened.url).origin,
+          "x-hq2-token": tokenMatch![1]!,
+        },
+        body: JSON.stringify({
+          part: "builder.md",
+          quote: "Builder only content.",
+          text: "Looks great on builder!",
+        }),
       });
-      expect(annRes.ok).toBe(true);
+      expect(postRes.status).toBe(201);
       expect(builder.artifactStore.read("A1@1").annotations).toHaveLength(1);
       expect(desk.artifactStore.read("A1@1").annotations).toHaveLength(0);
     } finally {

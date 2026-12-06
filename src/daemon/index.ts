@@ -167,6 +167,7 @@ import {
   bootstrapSshHost,
   doctorSshHost,
   RemoteHostProxy,
+  resolveRemoteHq2Cli,
   type RemoteHostConnectionOptions,
 } from "./ssh-host.js";
 import { formatShellCommand, TmuxController } from "./tmux.js";
@@ -4913,6 +4914,11 @@ export class Hq2Daemon {
   // --- Host Management ---
 
   async addHost(host: HostConfig, options?: { skipBootstrap?: boolean }): Promise<HostRuntimeState> {
+    // In Preview mode, validate the isolated remote preview endpoint BEFORE saving state or invoking SSH/bootstrap (reviews 492 #1, 493)!
+    if (this.previewMode && !this.spawnRemoteTransport) {
+      resolveRemoteHq2Cli(host, true);
+    }
+
     const existingIdx = this.state.hosts.findIndex((h) => h.alias === host.alias);
     if (existingIdx >= 0) {
       this.state.hosts[existingIdx] = host;
@@ -4926,7 +4932,7 @@ export class Hq2Daemon {
     saveGlobalHq2Config(this.config, this.hq2Home);
 
     if (!options?.skipBootstrap) {
-      await bootstrapSshHost(host);
+      await bootstrapSshHost(host, { previewMode: this.previewMode });
     }
 
     const proxy = this.ensureRemoteProxy(host, false);
@@ -4955,7 +4961,7 @@ export class Hq2Daemon {
   async doctorHost(alias: string) {
     const host = this.state.hosts.find((h) => h.alias === alias);
     if (!host) throw new Error(`Host "${alias}" not found.`);
-    return doctorSshHost(host);
+    return doctorSshHost(host, { previewMode: this.previewMode });
   }
 
   // --- Templates & Board ---

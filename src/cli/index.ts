@@ -2052,6 +2052,7 @@ async function runInteractiveAttach(snap: DaemonSnapshot, session: AgentSession)
   const sshArgs = buildSshAttachArgs(
     { alias: session.host, target, addedAt: "" },
     session.id,
+    { previewMode: Boolean(snap.previewMode || process.env.HQ2_PREVIEW === "1") },
   );
   spawnSync("ssh", sshArgs, { stdio: "inherit" });
 }

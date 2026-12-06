@@ -77,7 +77,12 @@ export function buildSshAttachArgs(
 /**
  * Runs a non-interactive diagnostic check against a remote SSH host.
  */
-export async function doctorSshHost(host: HostConfig): Promise<HostDoctorReport> {
+export async function doctorSshHost(
+  host: HostConfig,
+  options?: { previewMode?: boolean },
+): Promise<HostDoctorReport> {
+  // Refuse probing live remote hosts from preview mode unless an isolated remote preview endpoint is configured (reviews 492 #1, 493)
+  resolveRemoteHq2Cli(host, options?.previewMode);
   const probeScript = [
     'printf "PLATFORM=%s\\n" "$(uname -s)"',
     'printf "TMUX=%s\\n" "$(tmux -V 2>/dev/null || true)"',
@@ -132,16 +137,29 @@ export async function doctorSshHost(host: HostConfig): Promise<HostDoctorReport>
  * Bootstraps `~/.hq2/` directories and installs user-space boot persistence on the remote host
  * if `hq2` is installed there.
  */
-export async function bootstrapSshHost(host: HostConfig): Promise<{
+export async function bootstrapSshHost(
+  host: HostConfig,
+  options?: { previewMode?: boolean },
+): Promise<{
   doctor: HostDoctorReport;
   bootMessage?: string;
 }> {
-  const doctor = await doctorSshHost(host);
+  const isPreview = options?.previewMode ?? process.env.HQ2_PREVIEW === "1";
+  resolveRemoteHq2Cli(host, isPreview);
+  const doctor = await doctorSshHost(host, { previewMode: isPreview });
   if (!doctor.sshReachable) {
     throw new Error(`Unable to reach SSH host "${host.target}": ${doctor.error ?? "SSH failed"}`);
   }
   if (!doctor.tmuxVersion) {
     throw new Error(`Remote host "${host.alias}" does not have tmux installed.`);
+  }
+
+  // NEVER modify live remote boot persistence (launchd/systemd/crontab) from Preview mode (reviews 492 #1, 493)!
+  if (isPreview) {
+    return {
+      doctor,
+      bootMessage: "Skipped live remote boot persistence installation in preview mode.",
+    };
   }
 
   let bootMessage: string | undefined;

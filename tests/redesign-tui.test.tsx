@@ -1243,5 +1243,21 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     const matched = findArtifactForMessage(builderCardMsg, [deskArt, builderArt]);
     expect(matched?.title).toBe("Builder study");
     expect(matched?.ref).toBe("builder:A1");
+
+    // Even when BOTH daemons use default `hostAlias === "local"` (so both cards say artifact_host="local"),
+    // matching by globally unique Board threadId MUST select Builder's study (review 492 #3)!
+    const defaultHostCard = {
+      id: "msg_board_builder_thread",
+      channel: "hq/alpha",
+      text: "Published A1@1 — Builder study",
+      createdAt: "2026-12-06T10:01:00Z",
+      labels: { artifact: "A1", artifact_host: "local" },
+    };
+    const matchedByThread = findArtifactForMessage(defaultHostCard, [
+      { ...deskArt, threadId: "msg_board_desk_thread" },
+      { ...builderArt, threadId: "msg_board_builder_thread" },
+    ]);
+    expect(matchedByThread?.title).toBe("Builder study");
+    expect(matchedByThread?.ref).toBe("builder:A1");
   });
 });
