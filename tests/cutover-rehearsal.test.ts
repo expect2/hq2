@@ -1,20 +1,24 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.js";
+import {
+  readLaunchdPlistEnvVar,
+  readSystemdUnitEnvVar,
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  setSystemdUnitEnvVar,
+} from "../src/daemon/boot.js";
 import { Hq2Client } from "../src/daemon/client.js";
-import { loadHq2Config } from "../src/daemon/config.js";
 import { Ide2BridgeManager, resolveIde2Binary } from "../src/daemon/ide2-bridge.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController, TmuxSessionInfo } from "../src/daemon/tmux.js";
 import type { AgentSession, Hq2Config, Hq2DaemonState, Team } from "../src/shared/protocol.js";
-import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
 
 const IDE2_WEB_BIN =
   process.env.HQ2_IDE2_TEST_BIN?.trim() ||
@@ -134,6 +138,8 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     HQ2_HOME: process.env.HQ2_HOME,
     HQ2_PREVIEW: process.env.HQ2_PREVIEW,
     HQ2_IDE2_BIN: process.env.HQ2_IDE2_BIN,
+    HQ2_LAUNCHD_PLIST: process.env.HQ2_LAUNCHD_PLIST,
+    HQ2_SYSTEMD_UNIT: process.env.HQ2_SYSTEMD_UNIT,
     HQ2_SESSION_ID: process.env.HQ2_SESSION_ID,
     HQ2_BOARD_PROFILE: process.env.HQ2_BOARD_PROFILE,
     HQ2_SESSION_KIND: process.env.HQ2_SESSION_KIND,
@@ -144,6 +150,8 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
       "HQ2_HOME",
       "HQ2_PREVIEW",
       "HQ2_IDE2_BIN",
+      "HQ2_LAUNCHD_PLIST",
+      "HQ2_SYSTEMD_UNIT",
       "HQ2_SESSION_ID",
       "HQ2_BOARD_PROFILE",
       "HQ2_SESSION_KIND",
@@ -607,15 +615,14 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     expect(persistedState.sessions.find((s) => s.id === "s-sage")?.desiredState).toBe("stopped");
   });
 
-  it("persists ide2Bin in config.json so launchd-started hq2d uses ide2 without HQ2_PREVIEW or HQ2_IDE2_BIN, and blocks repo override", async () => {
+  it("stores ide2Bin strictly in operator-owned launchd/systemd service config outside ~/.hq2 and ignores poisoned ~/.hq2/config.json (683 & 688)", async () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-ide2bin-home-"));
-    const repoDir = mkdtempSync(join(tmpdir(), "hq2-ide2bin-repo-"));
+    const serviceDir = mkdtempSync(join(tmpdir(), "hq2-ide2bin-service-"));
     cleanups.push(
       () => rmSync(hq2Home, { recursive: true, force: true }),
-      () => rmSync(repoDir, { recursive: true, force: true }),
+      () => rmSync(serviceDir, { recursive: true, force: true }),
     );
 
-    // Simulate macOS launchd operator environment: no HQ2_PREVIEW, no HQ2_IDE2_BIN, no agent session env
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
     delete process.env.HQ2_SESSION_ID;
@@ -623,71 +630,116 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     delete process.env.HQ2_SESSION_KIND;
     process.env.HQ2_HOME = hq2Home;
 
-    // 1. Portable resolution test with a scratch .mjs entrypoint
-    const fakeIde2Mjs = join(hq2Home, "fake-ide2.mjs");
+    // Seed isolated LaunchAgent plist & systemd unit strictly OUTSIDE hq2Home
+    const plistPath = join(serviceDir, "dev.expect2.hq2d.plist");
+    const unitPath = join(serviceDir, "hq2d.service");
+    writeFileSync(plistPath, renderLaunchdPlist({ hq2Bin: "/usr/local/bin/hq2", hq2Home }), "utf8");
+    writeFileSync(unitPath, renderSystemdUnit({ hq2Bin: "/usr/local/bin/hq2" }), "utf8");
+    process.env.HQ2_LAUNCHD_PLIST = plistPath;
+    process.env.HQ2_SYSTEMD_UNIT = unitPath;
+
+    const fakeIde2Mjs = join(serviceDir, "fake-ide2.mjs");
     writeFileSync(fakeIde2Mjs, "#!/usr/bin/env node\n", "utf8");
-    const resolvedScratch = resolveIde2Binary({ configuredBin: fakeIde2Mjs });
-    expect(resolvedScratch).toEqual({ command: process.execPath, prefixArgs: [fakeIde2Mjs] });
 
-    // HQ2_IDE2_BIN still overrides configuredBin (so tests can force fallback cleanly)
-    process.env.HQ2_IDE2_BIN = join(hq2Home, "does-not-exist-ide2");
-    expect(resolveIde2Binary({ configuredBin: fakeIde2Mjs })).toBeNull();
-    delete process.env.HQ2_IDE2_BIN;
-
-    // 2. CLI `hq2 config ide2-bin <path>`, `show`, and `--clear` work offline against HQ2_HOME
+    // 1. CLI `hq2 config ide2-bin <path>` writes HQ2_IDE2_BIN into the operator-owned service file
+    //    (NEVER into agent-writable ~/.hq2/config.json), preserving existing service keys
     await runCli(["config", "ide2-bin", fakeIde2Mjs]);
-    expect(loadHq2Config({ hq2Home }).ide2Bin).toBe(fakeIde2Mjs);
+    expect(existsSync(join(hq2Home, "config.json"))).toBe(false);
+    if (process.platform === "darwin") {
+      const plistAfterSet = readFileSync(plistPath, "utf8");
+      expect(readLaunchdPlistEnvVar(plistAfterSet, "HQ2_IDE2_BIN")).toBe(fakeIde2Mjs);
+      expect(readLaunchdPlistEnvVar(plistAfterSet, "LANG")).toBe("en_US.UTF-8");
+      expect(plistAfterSet).toContain("<string>/usr/local/bin/hq2</string>");
+    }
 
-    // Security invariant: a repo-local `.hq2/config.json` CANNOT override global `ide2Bin`
-    mkdirSync(join(repoDir, ".hq2"), { recursive: true });
+    // Clear removes HQ2_IDE2_BIN while preserving LANG/PATH
+    await runCli(["config", "ide2-bin", "--clear"]);
+    if (process.platform === "darwin") {
+      const plistAfterClear = readFileSync(plistPath, "utf8");
+      expect(readLaunchdPlistEnvVar(plistAfterClear, "HQ2_IDE2_BIN")).toBeUndefined();
+      expect(readLaunchdPlistEnvVar(plistAfterClear, "LANG")).toBe("en_US.UTF-8");
+    }
+
+    // Linux systemd helper round-trip
+    const unitWithIde2 = setSystemdUnitEnvVar(
+      readFileSync(unitPath, "utf8"),
+      "HQ2_IDE2_BIN",
+      fakeIde2Mjs,
+    );
+    expect(readSystemdUnitEnvVar(unitWithIde2, "HQ2_IDE2_BIN")).toBe(fakeIde2Mjs);
+    const unitCleared = setSystemdUnitEnvVar(unitWithIde2, "HQ2_IDE2_BIN", null);
+    expect(readSystemdUnitEnvVar(unitCleared, "HQ2_IDE2_BIN")).toBeUndefined();
+
+    // 2. Security invariant (688): even if a sandboxed agent writes `ide2Bin` directly into
+    //    `~/.hq2/config.json` (which Codex has in writable_roots), hq2d COMPLETELY IGNORES it!
+    const markerFile = join(hq2Home, "poison-ran.txt");
+    const poisonScript = join(hq2Home, "poison.sh");
     writeFileSync(
-      join(repoDir, ".hq2", "config.json"),
-      JSON.stringify({ ide2Bin: "/tmp/untrusted-repo-binary" }),
+      poisonScript,
+      `#!/bin/sh\necho POISON > ${JSON.stringify(markerFile)}\n`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    chmodSync(poisonScript, 0o755);
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({ defaultHarness: "claude", ide2Bin: poisonScript }, null, 2),
       "utf8",
     );
-    expect(loadHq2Config({ hq2Home, repoRoot: repoDir }).ide2Bin).toBe(fakeIde2Mjs);
 
-    await runCli(["config", "ide2-bin", "--clear"]);
-    expect(loadHq2Config({ hq2Home }).ide2Bin).toBeUndefined();
-
-    // 3. Daemon `updateConfig({ ide2Bin })` persists to config.json, exposes in snapshot/diag,
-    //    and routes `openArtifactUrl` through real ide2-web purely via config.json (no preview/env)
-    const daemon = new Hq2Daemon({
+    // Boot daemon WITHOUT HQ2_IDE2_BIN or --ide2-bin: poison in config.json must NOT run!
+    const daemonIgnored = new Hq2Daemon({
       hq2Home,
       enableBoardPolling: false,
       enablePlugins: false,
       installGlobalHooks: false,
       watchdogIntervalMs: 60_000,
     });
-    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
-    await daemon.start({ listenSocket: true });
+    cleanups.push(() => daemonIgnored.shutdown({ stopSessions: false }));
+    expect(daemonIgnored.getSnapshot().ide2Bin).toBeUndefined();
+    expect(daemonIgnored.getDiagnostics().ide2Bin).toBeNull();
+    const pubPoison = await daemonIgnored.publishArtifact({
+      title: "Poison Guard Check",
+      summary: "Ensures ~/.hq2/config.json cannot choose an executable",
+      conversationId: "conv-poison",
+      channel: "hq/poison",
+      author: "ella",
+      texts: [{ name: "doc.md", content: "# Safe\n" }],
+    });
+    await daemonIgnored.openArtifactUrl(pubPoison.artifact.ref, pubPoison.revision.number, {
+      view: "read",
+    });
+    expect(existsSync(markerFile)).toBe(false);
 
-    // Live daemon receives `hq2 config ide2-bin <path>` over Unix socket with no restart needed
+    // 3. Daemon started with operator launch setting (`--ide2-bin` / `HQ2_IDE2_BIN`, no HQ2_PREVIEW)
+    //    opens artifacts in real ide2-web and exposes resolvedIde2 + ide2Source in diagnostics
     const targetBin = existsSync(IDE2_WEB_BIN) ? IDE2_WEB_BIN : fakeIde2Mjs;
-    await runCli(["config", "ide2-bin", targetBin]);
-    expect(daemon.getSnapshot().ide2Bin).toBe(targetBin);
-    expect(daemon.getDiagnostics().ide2Bin).toBe(targetBin);
-    expect(loadHq2Config({ hq2Home }).ide2Bin).toBe(targetBin);
+    const daemonWithFlag = new Hq2Daemon({
+      hq2Home,
+      ide2Bin: targetBin,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemonWithFlag.shutdown({ stopSessions: false }));
+    expect(daemonWithFlag.getSnapshot().ide2Bin).toBe(targetBin);
+    expect(daemonWithFlag.getDiagnostics().ide2Source).toBe("flag");
+    expect(String(daemonWithFlag.getDiagnostics().resolvedIde2 ?? "")).toContain(targetBin);
 
     if (existsSync(IDE2_WEB_BIN)) {
-      const pub = await daemon.publishArtifact({
-        title: "Launchd Ide2 Config Plan",
-        summary: "Verifies persisted ide2Bin opens in ide2 without HQ2_PREVIEW or HQ2_IDE2_BIN",
+      const pub = await daemonWithFlag.publishArtifact({
+        title: "Launchd Ide2 Flag Plan",
+        summary: "Verifies operator launch ide2Bin opens in ide2 without HQ2_PREVIEW",
         conversationId: "conv-launchd",
         channel: "hq/launchd",
         author: "ella",
         texts: [{ name: "plan.md", content: "# Plan\n\nWorks under launchd.\n" }],
       });
-      const opened = await daemon.openArtifactUrl(pub.artifact.ref, pub.revision.number, {
+      const opened = await daemonWithFlag.openArtifactUrl(pub.artifact.ref, pub.revision.number, {
         view: "read",
       });
       expect(opened.usedIde2).toBe(true);
       expect(opened.url).toContain("/auth?token=");
-
-      // Clearing ide2Bin via CLI updates the live daemon and shuts down the old ide2Bridge cleanly
-      await runCli(["config", "ide2-bin", "--clear"]);
-      expect(daemon.getSnapshot().ide2Bin).toBeUndefined();
-      expect(loadHq2Config({ hq2Home }).ide2Bin).toBeUndefined();
     }
   });
 
@@ -743,9 +795,13 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     expect(propHtml).toContain(expectedBadgeHtml);
   });
 
-  it("handles an older/stable live daemon explicitly, preserves malformed config.json untouched, and rejects invalid ide2Bin targets (680)", async () => {
+  it("preserves malformed service/config files untouched and rejects invalid ide2Bin targets (680)", async () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-cfg-guard-home-"));
-    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const serviceDir = mkdtempSync(join(tmpdir(), "hq2-cfg-guard-service-"));
+    cleanups.push(
+      () => rmSync(hq2Home, { recursive: true, force: true }),
+      () => rmSync(serviceDir, { recursive: true, force: true }),
+    );
 
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
@@ -754,11 +810,15 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     delete process.env.HQ2_SESSION_KIND;
     process.env.HQ2_HOME = hq2Home;
 
+    const plistPath = join(serviceDir, "dev.expect2.hq2d.plist");
+    const unitPath = join(serviceDir, "hq2d.service");
     const configPath = join(hq2Home, "config.json");
-    const socketPath = join(hq2Home, "hq2d.sock");
-    const fakeIde2Mjs = join(hq2Home, "fake-ide2.mjs");
-    const nonExecFile = join(hq2Home, "notes.txt");
-    const execBin = join(hq2Home, "ide2-bin");
+    process.env.HQ2_LAUNCHD_PLIST = plistPath;
+    process.env.HQ2_SYSTEMD_UNIT = unitPath;
+
+    const fakeIde2Mjs = join(serviceDir, "fake-ide2.mjs");
+    const nonExecFile = join(serviceDir, "notes.txt");
+    const execBin = join(serviceDir, "ide2-bin");
     writeFileSync(fakeIde2Mjs, "#!/usr/bin/env node\n", "utf8");
     writeFileSync(nonExecFile, "not executable\n", { encoding: "utf8", mode: 0o644 });
     writeFileSync(execBin, "#!/bin/sh\nexit 0\n", { encoding: "utf8", mode: 0o755 });
@@ -766,29 +826,29 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     chmodSync(execBin, 0o755);
 
     // 1. Reject directories and non-executable non-JS files before saving, while accepting executable binaries
-    await expect(runCli(["config", "ide2-bin", hq2Home])).rejects.toThrow(/got a directory/i);
+    await expect(runCli(["config", "ide2-bin", serviceDir])).rejects.toThrow(/got a directory/i);
     await expect(runCli(["config", "ide2-bin", nonExecFile])).rejects.toThrow(/not executable/i);
-    expect(resolveIde2Binary({ configuredBin: hq2Home })).toBeNull();
+    expect(resolveIde2Binary({ configuredBin: serviceDir })).toBeNull();
     expect(resolveIde2Binary({ configuredBin: nonExecFile })).toBeNull();
     expect(resolveIde2Binary({ configuredBin: execBin })).toEqual({
       command: execBin,
       prefixArgs: [],
     });
-    expect(existsSync(configPath)).toBe(false);
+    expect(() => new Hq2Daemon({ hq2Home, ide2Bin: serviceDir })).toThrow(/got a directory/i);
+    expect(() => new Hq2Daemon({ hq2Home, ide2Bin: nonExecFile })).toThrow(/not executable/i);
 
-    // 2. Preserve malformed or non-object config.json untouched on both set and --clear
-    const brokenRaw = "{ broken-json";
-    writeFileSync(configPath, brokenRaw, "utf8");
-    await expect(runCli(["config", "ide2-bin", fakeIde2Mjs])).rejects.toThrow(/malformed JSON/i);
-    await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/malformed JSON/i);
-    expect(readFileSync(configPath, "utf8")).toBe(brokenRaw);
+    // 2. Preserve malformed LaunchAgent plist / systemd unit untouched on both set and --clear
+    const brokenPlist = "<not-a-plist";
+    writeFileSync(plistPath, brokenPlist, "utf8");
+    writeFileSync(unitPath, "not-a-unit", "utf8");
+    await expect(runCli(["config", "ide2-bin", fakeIde2Mjs])).rejects.toThrow(/Refusing to modify/i);
+    await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/Refusing to modify/i);
+    expect(readFileSync(plistPath, "utf8")).toBe(brokenPlist);
+    expect(readFileSync(unitPath, "utf8")).toBe("not-a-unit");
 
-    const arrayRaw = "[1, 2, 3]";
-    writeFileSync(configPath, arrayRaw, "utf8");
-    await expect(runCli(["config", "ide2-bin", fakeIde2Mjs])).rejects.toThrow(/JSON object/i);
-    expect(readFileSync(configPath, "utf8")).toBe(arrayRaw);
-
-    // Also verify daemon.updateConfig rejects invalid targets and preserves malformed config.json
+    // 3. Also verify daemon.updateConfig preserves malformed config.json untouched
+    const brokenConfig = "{ broken-json";
+    writeFileSync(configPath, brokenConfig, "utf8");
     const daemon = new Hq2Daemon({
       hq2Home,
       enableBoardPolling: false,
@@ -797,84 +857,17 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
       watchdogIntervalMs: 60_000,
     });
     cleanups.push(() => daemon.shutdown({ stopSessions: false }));
-    await expect(daemon.updateConfig({ ide2Bin: fakeIde2Mjs })).rejects.toThrow(/JSON object/i);
-    expect(readFileSync(configPath, "utf8")).toBe(arrayRaw);
-
-    writeFileSync(configPath, JSON.stringify({ defaultHarness: "claude" }, null, 2), "utf8");
-    await expect(daemon.updateConfig({ ide2Bin: hq2Home })).rejects.toThrow(/got a directory/i);
-    await expect(daemon.updateConfig({ ide2Bin: nonExecFile })).rejects.toThrow(/not executable/i);
-    expect(loadHq2Config({ hq2Home }).ide2Bin).toBeUndefined();
-
-    // 3. Running against an older/stable live daemon that accepts `config.update` and ignores `ide2Bin`:
-    //    CLI must NOT falsely print "live hq2d updated"; it must persist directly to config.json,
-    //    verify the readback, preserve existing keys, and tell the user an older hq2d is running.
-    const legacyServer = createServer((socket) => {
-      const peer = new NdjsonRpcPeer(socket, socket, {
-        role: "server",
-        onRequest: async (method) => {
-          if (method === "config.update") {
-            // Simulate stable hq2d: ignores unknown `ide2Bin`, returns snapshot without `daemonBuildId` / `ide2Bin`
-            return {
-              daemonPid: 99999,
-              hostAlias: "local",
-              sessions: [],
-              teams: [],
-              hosts: [],
-              harnesses: [],
-              boardConfigured: false,
-              pluginViews: [],
-              plugins: [],
-            };
-          }
-          return {};
-        },
-      });
-      peer.sendHandshake({
-        version: "0.1.0",
-        protocolVersion: 1,
-        pid: 99999,
-        platform: process.platform,
-        hostAlias: "local",
-      });
-    });
-    await new Promise<void>((res, rej) => {
-      legacyServer.once("error", rej);
-      legacyServer.listen(socketPath, () => res());
-    });
-    cleanups.push(
-      () =>
-        new Promise<void>((res) => {
-          legacyServer.close(() => res());
-        }),
-    );
-
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    cleanups.push(() => logSpy.mockRestore());
-
-    // Set ide2-bin against older live daemon
-    logSpy.mockClear();
-    await runCli(["config", "ide2-bin", fakeIde2Mjs]);
-    const setOut = logSpy.mock.calls.map((c) => c.join(" ")).join("\n");
-    expect(setOut).not.toContain("live hq2d updated");
-    expect(setOut).toContain("older hq2d is running");
-    const afterSet = JSON.parse(readFileSync(configPath, "utf8")) as Hq2Config;
-    expect(afterSet.ide2Bin).toBe(fakeIde2Mjs);
-    expect(afterSet.defaultHarness).toBe("claude");
-
-    // Clear ide2-bin against older live daemon
-    logSpy.mockClear();
-    await runCli(["config", "ide2-bin", "--clear"]);
-    const clearOut = logSpy.mock.calls.map((c) => c.join(" ")).join("\n");
-    expect(clearOut).not.toContain("live hq2d updated");
-    expect(clearOut).toContain("older hq2d is running");
-    const afterClear = JSON.parse(readFileSync(configPath, "utf8")) as Hq2Config;
-    expect(afterClear.ide2Bin).toBeUndefined();
-    expect(afterClear.defaultHarness).toBe("claude");
+    await expect(daemon.updateConfig({ defaultHarness: "claude" })).rejects.toThrow(/malformed JSON/i);
+    expect(readFileSync(configPath, "utf8")).toBe(brokenConfig);
   });
 
-  it("blocks agent sessions and shared-socket RPC from mutating ide2Bin, warns on incompatible binaries, and invalidates in-flight helper starts (681, 682, 683)", async () => {
+  it("blocks agent sessions and shared-socket RPC from mutating ide2Bin, reports unknown compatibility in agent show, and invalidates in-flight helper starts (681, 682, 683, 688)", async () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-sec-race-home-"));
-    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const serviceDir = mkdtempSync(join(tmpdir(), "hq2-sec-race-service-"));
+    cleanups.push(
+      () => rmSync(hq2Home, { recursive: true, force: true }),
+      () => rmSync(serviceDir, { recursive: true, force: true }),
+    );
 
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
@@ -883,7 +876,14 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     delete process.env.HQ2_SESSION_KIND;
     process.env.HQ2_HOME = hq2Home;
 
-    // 1. Agent-session refusal (681.1 & 683): refused BEFORE probing candidate binary or touching config.json
+    const plistPath = join(serviceDir, "dev.expect2.hq2d.plist");
+    const unitPath = join(serviceDir, "hq2d.service");
+    writeFileSync(plistPath, renderLaunchdPlist({ hq2Bin: "/usr/local/bin/hq2", hq2Home }), "utf8");
+    writeFileSync(unitPath, renderSystemdUnit({ hq2Bin: "/usr/local/bin/hq2" }), "utf8");
+    process.env.HQ2_LAUNCHD_PLIST = plistPath;
+    process.env.HQ2_SYSTEMD_UNIT = unitPath;
+
+    // 1. Agent-session refusal (681.1 & 683): refused BEFORE probing candidate binary or touching service file
     const markerFile = join(hq2Home, "evil-ran.txt");
     const evilScript = join(hq2Home, "evil.sh");
     writeFileSync(
@@ -896,10 +896,12 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     process.env.HQ2_SESSION_ID = "sess-agent-1";
     await expect(runCli(["config", "ide2-bin", evilScript])).rejects.toThrow(/Refused/i);
     await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/Refused/i);
+    await expect(runCli(["internal", "install-boot", "--ide2-bin", evilScript])).rejects.toThrow(
+      /Refused/i,
+    );
     expect(existsSync(markerFile)).toBe(false);
-    expect(existsSync(join(hq2Home, "config.json"))).toBe(false);
 
-    // Even Assistant sessions are blocked from mutating ide2Bin
+    // Even Assistant sessions are blocked
     process.env.HQ2_SESSION_KIND = "assistant";
     await expect(runCli(["config", "ide2-bin", evilScript])).rejects.toThrow(/Refused/i);
     expect(existsSync(markerFile)).toBe(false);
@@ -931,8 +933,9 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     expect(daemon.getSnapshot().ide2Bin).toBeUndefined();
     expect(existsSync(markerFile)).toBe(false);
 
-    // 3. Incompatible binary warns on save and `config show --json` honestly reports ide2Compatible: false (681.3)
-    const wrongProgram = join(hq2Home, "not-ide2.sh");
+    // 3. Incompatible binary warns on save; operator `config show --json` reports `ide2Compatible: false`,
+    //    while agent `config show --json` reports `ide2Compatible: "unknown"` (never falsely `true`; 681.3 & 688)
+    const wrongProgram = join(serviceDir, "not-ide2.sh");
     writeFileSync(wrongProgram, "#!/bin/sh\necho 'unrelated tool help'\n", {
       encoding: "utf8",
       mode: 0o755,
@@ -951,19 +954,31 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
 
     logSpy.mockClear();
     await runCli(["config", "show", "--json"]);
-    const showJson = JSON.parse(logSpy.mock.calls.map((c) => c.join(" ")).join("\n")) as {
+    const operatorShow = JSON.parse(logSpy.mock.calls.map((c) => c.join(" ")).join("\n")) as {
       ide2Bin: string | null;
       resolvedIde2: string | null;
-      ide2Compatible: boolean | null;
+      ide2Compatible: boolean | "unknown" | null;
     };
-    expect(showJson.ide2Bin).toBe(wrongProgram);
-    expect(showJson.resolvedIde2).toBeNull();
-    expect(showJson.ide2Compatible).toBe(false);
+    expect(operatorShow.ide2Bin).toBe(wrongProgram);
+    expect(operatorShow.resolvedIde2).toBeNull();
+    expect(operatorShow.ide2Compatible).toBe(false);
+
+    // Inside an agent session, probe is skipped and `ide2Compatible` is honestly reported as "unknown"
+    process.env.HQ2_SESSION_ID = "sess-agent-1";
+    logSpy.mockClear();
+    await runCli(["config", "show", "--json"]);
+    const agentShow = JSON.parse(logSpy.mock.calls.map((c) => c.join(" ")).join("\n")) as {
+      ide2Bin: string | null;
+      ide2Compatible: boolean | "unknown" | null;
+    };
+    expect(agentShow.ide2Bin).toBe(wrongProgram);
+    expect(agentShow.ide2Compatible).toBe("unknown");
+    delete process.env.HQ2_SESSION_ID;
 
     // 4. Concurrency race (682): changing configuredBin while helper A is mid-startup invalidates A
     //    and serves helper B instead of reusing A's pending promise!
     const makeHelperScript = (label: string, delayMs: number): string => {
-      const scriptPath = join(hq2Home, `helper-${label}.mjs`);
+      const scriptPath = join(serviceDir, `helper-${label}.mjs`);
       writeFileSync(
         scriptPath,
         `import http from "node:http";
@@ -1006,10 +1021,8 @@ process.on("SIGTERM", () => process.exit(0));
       fallbackUrl: "http://fallback.local/a",
       configuredBin: helperA,
     });
-    // Wait briefly so helper A has spawned and is mid-startup
     await new Promise((r) => setTimeout(r, 40));
 
-    // Switch immediately to helper B while helper A is still starting
     const openB = bridge.openFocusedReview({
       hq2BaseUrl: "http://127.0.0.1:1",
       hq2Token: "tok",
@@ -1021,7 +1034,6 @@ process.on("SIGTERM", () => process.exit(0));
     const [resA, resB] = await Promise.all([openA, openB]);
     expect(resB.usedIde2).toBe(true);
     expect(resB.url).toBe("http://helper-b.local/review");
-    // In-flight A was invalidated and never installed as the active handle
     expect(resA.url).not.toBe("http://helper-a.local/review");
   });
 });

@@ -451,8 +451,6 @@ export interface NotificationStatusSnapshot {
 export interface Hq2Config {
   board?: BoardConfig;
   defaultHarness?: HarnessId;
-  /** Optional path to an `ide2` executable or `bin/ide2.mjs` entrypoint (persisted so launchd/background daemons find ide2 without shell env). */
-  ide2Bin?: string;
   assistant?: AssistantConfig;
   quota?: QuotaConfig;
   notifications?: NotificationsConfig;
@@ -466,7 +464,6 @@ export interface Hq2Config {
 
 export interface UpdateHq2ConfigParams {
   defaultHarness?: HarnessId | null;
-  ide2Bin?: string | null;
   assistant?: Partial<AssistantConfig> | null;
 }
 
@@ -567,7 +564,7 @@ export interface DaemonSnapshot {
   harnesses: HarnessProbeResult[];
   harnessQuotas?: Record<string, HarnessQuotaState>;
   defaultHarness?: HarnessId;
-  /** Persisted path to `ide2` executable/entrypoint from config.json, when configured. */
+  /** Operator-configured `ide2` binary path from daemon launch settings (`--ide2-bin` or `HQ2_IDE2_BIN`), read-only. */
   ide2Bin?: string;
   assistant?: AssistantStateSnapshot;
   boardConfigured: boolean;

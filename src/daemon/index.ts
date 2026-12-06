@@ -116,7 +116,7 @@ import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-ser
 import {
   Ide2BridgeManager,
   launchIde2WorkspaceBrowser,
-  resolveIde2Binary,
+  resolveIde2BinaryWithSource,
   validateIde2BinPath,
 } from "./ide2-bridge.js";
 import { WorkspaceStore } from "./workspace-store.js";
@@ -199,6 +199,8 @@ export interface Hq2DaemonOptions {
   registry?: HarnessRegistry;
   boardRouter?: BoardRouter;
   hq2Bin?: string;
+  /** Operator-provided `ide2` binary path from daemon launch arguments (`hq2 daemon --ide2-bin <path>`). */
+  ide2Bin?: string;
   watchdogIntervalMs?: number;
   wakeupFlushDelayMs?: number;
   enableBoardPolling?: boolean;
@@ -233,6 +235,8 @@ export class Hq2Daemon {
   readonly ide2Bridge: Ide2BridgeManager;
 
   private readonly hq2Bin: string;
+  /** Immutable operator-provided `ide2` path from daemon launch args (never read from agent-writable `~/.hq2/config.json`). */
+  private readonly launchIde2Bin?: string;
   private readonly watchdogIntervalMs: number;
   private readonly wakeupFlushDelayMs: number;
   private readonly enableBoardPolling: boolean;
@@ -289,6 +293,13 @@ export class Hq2Daemon {
     this.hq2Home = getHq2Paths(options?.hq2Home).home;
     this.hostAlias = options?.hostAlias ?? "local";
     this.hq2Bin = options?.hq2Bin ?? resolveDefaultHq2Bin();
+    if (options?.ide2Bin?.trim()) {
+      const checked = validateIde2BinPath(options.ide2Bin);
+      if (!checked.ok) {
+        throw new Error(checked.error);
+      }
+      this.launchIde2Bin = checked.absPath;
+    }
     this.watchdogIntervalMs = options?.watchdogIntervalMs ?? 2_000;
     this.wakeupFlushDelayMs = options?.wakeupFlushDelayMs ?? WAKEUP_FLUSH_DELAY_MS;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
@@ -884,7 +895,7 @@ export class Hq2Daemon {
       hosts: this.getHostRuntimeStates(),
       harnesses: this.cachedProbes,
       defaultHarness: this.config.defaultHarness,
-      ide2Bin: this.config.ide2Bin,
+      ide2Bin: this.launchIde2Bin || process.env.HQ2_IDE2_BIN?.trim() || undefined,
       assistant: this.getAssistantSnapshot(),
       boardConfigured: target.configured && this.cachedBoardAuth?.state !== "error" && this.cachedBoardAuth?.state !== "unauthenticated" && this.cachedBoardAuth?.state !== "missing_cli",
       boardStatus: target.configured
@@ -2202,7 +2213,7 @@ export class Hq2Daemon {
         hq2Token: this.artifactServer.csrfToken,
         reviewPath,
         fallbackUrl,
-        configuredBin: this.config.ide2Bin,
+        configuredBin: this.launchIde2Bin,
       });
       return {
         url: opened.url,
@@ -2284,28 +2295,10 @@ export class Hq2Daemon {
   async updateConfig(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot> {
     const existingGlobal = readGlobalConfigStrict(this.hq2Home);
     const prevAssistant = this.config.assistant ?? {};
-    const prevIde2Bin = this.config.ide2Bin;
     const nextConfig: Hq2Config = { ...existingGlobal };
 
     if (params.defaultHarness !== undefined) {
       nextConfig.defaultHarness = params.defaultHarness ?? undefined;
-    }
-
-    let shouldResetIde2Bridge = false;
-    if (params.ide2Bin !== undefined) {
-      const cleaned = typeof params.ide2Bin === "string" ? params.ide2Bin.trim() : "";
-      if (!cleaned) {
-        delete nextConfig.ide2Bin;
-      } else {
-        const checked = validateIde2BinPath(cleaned);
-        if (!checked.ok) {
-          throw new Error(checked.error);
-        }
-        nextConfig.ide2Bin = checked.absPath;
-      }
-      if (nextConfig.ide2Bin !== prevIde2Bin) {
-        shouldResetIde2Bridge = true;
-      }
     }
 
     let shouldResetAssistantSession = false;
@@ -2344,10 +2337,6 @@ export class Hq2Daemon {
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
 
-    if (shouldResetIde2Bridge) {
-      await this.ide2Bridge.shutdown();
-    }
-
     if (shouldResetAssistantSession) {
       await this.resetAssistantSession({ preserveTranscriptHint: true });
     }
@@ -2359,32 +2348,6 @@ export class Hq2Daemon {
       boardFlags: this.boardRouter.getResolvedTarget().flagsString,
     });
 
-    this.broadcastSnapshot();
-    return this.getSnapshot();
-  }
-
-  /**
-   * Reloads `ide2Bin` strictly from global `~/.hq2/config.json` (never accepting a path over the
-   * shared daemon socket; reviews 681.1 & 683) and invalidates any running or in-flight ide2 helper
-   * when the configured path changed.
-   */
-  async reloadIde2BinFromDisk(): Promise<DaemonSnapshot> {
-    const prevIde2Bin = this.config.ide2Bin;
-    const diskCfg = readGlobalConfigStrict(this.hq2Home);
-    const nextIde2Bin =
-      typeof diskCfg.ide2Bin === "string" && diskCfg.ide2Bin.trim()
-        ? diskCfg.ide2Bin.trim()
-        : undefined;
-    if (nextIde2Bin) {
-      const checked = validateIde2BinPath(nextIde2Bin);
-      if (!checked.ok) {
-        throw new Error(checked.error);
-      }
-    }
-    this.config = loadHq2Config({ hq2Home: this.hq2Home });
-    if (this.config.ide2Bin !== prevIde2Bin) {
-      await this.ide2Bridge.shutdown();
-    }
     this.broadcastSnapshot();
     return this.getSnapshot();
   }
@@ -2918,16 +2881,17 @@ export class Hq2Daemon {
     const recentDaemonErrors = daemonLogTail.filter((l) => /\[(ERROR|WARN)\]/i.test(l)).slice(-15);
     const recentTuiErrors = tuiLogTail.filter((l) => /\[(ERROR|WARN)\]/i.test(l)).slice(-10);
 
-    const envIde2Bin = process.env.HQ2_IDE2_BIN?.trim();
-    const resolvedIde2 = resolveIde2Binary({ configuredBin: this.config.ide2Bin });
+    const { bin: resolvedIde2, source: ide2Source } = resolveIde2BinaryWithSource({
+      configuredBin: this.launchIde2Bin,
+    });
 
     return {
       daemonPid: process.pid,
       hostAlias: this.hostAlias,
       hq2Home: paths.home,
       socketPath: paths.socketPath,
-      ide2Bin: envIde2Bin || this.config.ide2Bin || null,
-      ide2Source: envIde2Bin ? "env" : this.config.ide2Bin ? "config" : "auto",
+      ide2Bin: this.launchIde2Bin || process.env.HQ2_IDE2_BIN?.trim() || null,
+      ide2Source,
       resolvedIde2: resolvedIde2
         ? [resolvedIde2.command, ...resolvedIde2.prefixArgs].join(" ")
         : null,
@@ -8170,17 +8134,15 @@ export class Hq2Daemon {
       case "team.updateTemplate":
         return this.updateTeamTemplate(params as UpdateTeamTemplateParams);
       case "config.update": {
-        // Security invariant (reviews 681.1 & 683): never allow `ide2Bin` executable selection
-        // to be mutated over the shared Unix socket accessible to agent sessions.
+        // Security invariant (reviews 681.1, 683, 688): viewer selection is operator-owned
+        // launch configuration (launchd/systemd/flag/PATH), never mutable over the shared socket.
         if (Object.prototype.hasOwnProperty.call(p, "ide2Bin")) {
           throw new Error(
-            "Refused to update `ide2Bin` over the shared daemon socket. Run `hq2 config ide2-bin <path>` from your operator terminal.",
+            "Refused to update `ide2Bin` over the shared daemon socket. Configure `HQ2_IDE2_BIN` via operator launch settings (`hq2 config ide2-bin <path>` or `hq2 daemon --ide2-bin <path>`).",
           );
         }
         return this.updateConfig(params as UpdateHq2ConfigParams);
       }
-      case "config.reloadIde2Bin":
-        return this.reloadIde2BinFromDisk();
       case "assistant.send":
         return this.sendAssistantMessage(String(p.text ?? ""));
       case "assistant.reset":
@@ -8591,7 +8553,7 @@ export class Hq2Daemon {
           worktree: typeof p.worktree === "string" ? p.worktree : undefined,
           hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
           hq2Token: this.artifactServer.csrfToken,
-          configuredBin: this.config.ide2Bin,
+          configuredBin: this.launchIde2Bin,
           // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
           noOpen: p.noOpen !== false,
         });
@@ -8621,7 +8583,7 @@ export class Hq2Daemon {
           hq2Token: this.artifactServer.csrfToken,
           reviewPath,
           fallbackUrl,
-          configuredBin: this.config.ide2Bin,
+          configuredBin: this.launchIde2Bin,
         });
         return {
           ok: true,
@@ -8652,7 +8614,7 @@ export class Hq2Daemon {
           hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
           hq2Token: this.artifactServer.csrfToken,
           tourRunDir,
-          configuredBin: this.config.ide2Bin,
+          configuredBin: this.launchIde2Bin,
           // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
           noOpen: p.noOpen !== false,
         });

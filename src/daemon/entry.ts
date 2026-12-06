@@ -10,9 +10,12 @@ export async function runDaemonCli(args: string[]): Promise<void> {
   const isStdio = args.includes("--stdio");
   const hostAliasIdx = args.indexOf("--host-alias");
   const hostAlias = hostAliasIdx >= 0 ? args[hostAliasIdx + 1] : undefined;
+  const ide2BinIdx = args.indexOf("--ide2-bin");
+  const ide2Bin = ide2BinIdx >= 0 ? args[ide2BinIdx + 1] : undefined;
 
   const daemon = new Hq2Daemon({
     hostAlias,
+    ide2Bin,
   });
 
   // In --stdio mode, if a local Unix socket daemon is already running we still

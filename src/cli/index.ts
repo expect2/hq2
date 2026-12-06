@@ -4,19 +4,18 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createElement } from "react";
 import { parseBoardMessagesJson } from "../daemon/board-router.js";
-import { installBootPersistence } from "../daemon/boot.js";
-import { Hq2Client } from "../daemon/client.js";
 import {
-  loadHq2Config,
-  loadRosterPresets,
-  readGlobalConfigStrict,
-  saveGlobalHq2Config,
-} from "../daemon/config.js";
+  installBootPersistence,
+  readBootServiceIde2Bin,
+  updateBootServiceIde2Bin,
+} from "../daemon/boot.js";
+import { Hq2Client } from "../daemon/client.js";
+import { loadHq2Config, loadRosterPresets } from "../daemon/config.js";
 import { runDaemonCli } from "../daemon/entry.js";
 import {
   probeIde2SupportsReview,
   resolveBinEntry,
-  resolveIde2Binary,
+  resolveIde2BinaryWithSource,
   validateIde2BinPath,
 } from "../daemon/ide2-bridge.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
@@ -2058,10 +2057,19 @@ async function handleInternal(args: string[]): Promise<void> {
   }
 
   if (sub === "install-boot") {
+    assertNotBlockedInAgentSession("internal install-boot");
+    const flags = parseFlags(rest);
+    const rawIde2Bin = flags.get("ide2-bin")?.trim();
+    let validatedIde2Bin: string | undefined;
+    if (rawIde2Bin) {
+      const checked = validateIde2BinPath(rawIde2Bin);
+      if (!checked.ok) throw new Error(checked.error);
+      validatedIde2Bin = checked.absPath;
+    }
     const binDir = process.env.HQ2_BIN_DIR?.trim() || join(homedir(), ".local", "bin");
     const installedBin = join(binDir, "hq2");
     const hq2Bin = existsSync(installedBin) ? installedBin : resolve(process.argv[1] ?? installedBin);
-    const res = await installBootPersistence({ hq2Bin });
+    const res = await installBootPersistence({ hq2Bin, ide2Bin: validatedIde2Bin });
     console.log(res.message);
     return;
   }
@@ -2104,7 +2112,13 @@ function findSessionInSnapshot(snap: DaemonSnapshot, target: string): AgentSessi
   return undefined;
 }
 
-const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set(["tui", "attach", "down", "config ide2-bin"]);
+const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
+  "tui",
+  "attach",
+  "down",
+  "config ide2-bin",
+  "internal install-boot",
+]);
 
 function assertNotBlockedInAgentSession(commandLabel: string): void {
   const agentSessionId =
@@ -3311,7 +3325,7 @@ Usage:
   hq2 assistant status | set-harness <h> | send | reset Manage the built-in hq2 Assistant
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
   hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
-  hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or persist global settings (e.g. ide2 path for launchd)
+  hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned launchd/systemd ide2 path
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
   hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
@@ -3336,7 +3350,7 @@ Usage:
   hq2 plugin init | list | update | disable | remove   Manage plugins
   hq2 x <subcommand> [args...]                         Run plugin-contributed agent CLI command
   hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
-  hq2 daemon [--stdio]                                 Run the hq2d supervisor daemon
+  hq2 daemon [--stdio] [--ide2-bin <path>]             Run the hq2d supervisor daemon
   hq2 down                                             Stop local sessions and shut down hq2d`);
 }
 
@@ -3348,90 +3362,68 @@ async function handleConfig(args: string[]): Promise<void> {
   if (flags.has("help") || args.includes("-h")) {
     console.log(
       [
-        "hq2 config — inspect or update persistent global hq2 settings (~/.hq2/config.json)",
+        "hq2 config — inspect settings or manage operator-owned background service ide2 path",
         "",
         "Usage:",
-        "  hq2 config [show] [--json]           Show active config and resolved ide2 binary",
-        "  hq2 config ide2-bin                  Show configured ide2 binary path",
-        "  hq2 config ide2-bin <path>           Persist ide2 binary/entrypoint path (works under launchd)",
-        "  hq2 config ide2-bin --clear          Clear persisted ide2 binary path (revert to PATH)",
+        "  hq2 config [show] [--json]           Show config, launchd/systemd ide2 setting, and live daemon viewer",
+        "  hq2 config ide2-bin                  Show ide2 path configured in launchd/systemd or HQ2_IDE2_BIN",
+        "  hq2 config ide2-bin <path>           Set HQ2_IDE2_BIN in operator-owned launchd/systemd service file",
+        "  hq2 config ide2-bin --clear          Remove HQ2_IDE2_BIN from launchd/systemd service file",
       ].join("\n"),
     );
     return;
   }
 
-  const persistIde2Bin = async (
-    nextValue: string | null,
-  ): Promise<"live" | "older-daemon" | "offline"> => {
-    // 1. Validate existing config.json strictly BEFORE touching anything so malformed/unreadable
-    //    config files are NEVER overwritten (review 680).
-    const existing = readGlobalConfigStrict(paths.home);
-    const expected = nextValue ?? undefined;
-
-    // 2. Persist directly to operator's global ~/.hq2/config.json (preserving all other keys)
-    //    and read back strictly to verify persistence before reporting success.
-    const nextConfig: Record<string, unknown> = { ...existing };
-    if (nextValue === null) {
-      delete nextConfig.ide2Bin;
-    } else {
-      nextConfig.ide2Bin = nextValue;
-    }
-    saveGlobalHq2Config(nextConfig, paths.home);
-    const verified = readGlobalConfigStrict(paths.home);
-    if (verified.ide2Bin !== expected) {
-      throw new Error(
-        `Failed to verify persisted ide2Bin in ${paths.configPath} (expected ${expected ?? "(unset)"}, found ${verified.ide2Bin ?? "(unset)"}).`,
-      );
-    }
-
-    // 3. Notify a live daemon to reload from global config.json via parameter-less RPC
-    //    (so no path is ever accepted over the shared socket; reviews 681.1 & 683).
-    if (!existsSync(paths.socketPath)) {
-      return "offline";
-    }
-    const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
-    try {
-      const snap = await client.call<DaemonSnapshot>("config.reloadIde2Bin", {});
-      const daemonSupportsIde2Bin =
-        Boolean(snap && typeof snap.daemonBuildId === "string" && snap.daemonBuildId.length > 0) &&
-        snap.ide2Bin === expected;
-      return daemonSupportsIde2Bin ? "live" : "older-daemon";
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/unknown method|not found|unsupported/i.test(msg)) {
-        return "older-daemon";
-      }
-      // Distinguish a live older daemon that responded to snapshot vs a dead/stale socket
-      try {
-        await client.snapshot();
-        return "older-daemon";
-      } catch {
-        return "offline";
-      }
-    } finally {
-      client.close();
-    }
-  };
-
   if (!sub || sub === "show") {
     const cfg = loadHq2Config({ hq2Home: paths.home });
-    const resolved = resolveIde2Binary({ configuredBin: cfg.ide2Bin });
+    const bootInfo = readBootServiceIde2Bin();
+    const envIde2Bin = process.env.HQ2_IDE2_BIN?.trim() || null;
+    const effectiveCandidate = envIde2Bin || bootInfo.ide2Bin || undefined;
+    const { bin: resolved, source: localSource } = effectiveCandidate
+      ? { bin: resolveBinEntry(effectiveCandidate), source: envIde2Bin ? ("env" as const) : ("service" as const) }
+      : resolveIde2BinaryWithSource();
+
     const inAgentSession = Boolean(
       process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim(),
     );
-    const supportsReview = resolved
+    const ide2Compatible: boolean | "unknown" | null = resolved
       ? inAgentSession
-        ? true
+        ? "unknown"
         : probeIde2SupportsReview(resolved)
-      : false;
+      : null;
+
+    // Also query live daemon diagnostics when running so operator sees the active service's viewer
+    let liveDaemonIde2: string | null = null;
+    let liveDaemonIde2Source: string | null = null;
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+      try {
+        const diag = await client.call<Record<string, unknown>>("daemon.diag");
+        if (typeof diag.resolvedIde2 === "string" || diag.resolvedIde2 === null) {
+          liveDaemonIde2 = (diag.resolvedIde2 as string | null) ?? null;
+        }
+        if (typeof diag.ide2Source === "string") {
+          liveDaemonIde2Source = diag.ide2Source;
+        }
+      } catch {
+        // Daemon offline or older daemon without resolvedIde2
+      } finally {
+        client.close();
+      }
+    }
+
+    const resolvedCmd = resolved ? [resolved.command, ...resolved.prefixArgs].join(" ") : null;
     const summary = {
       configPath: paths.configPath,
-      ide2Bin: cfg.ide2Bin ?? null,
-      resolvedIde2:
-        resolved && supportsReview
-          ? [resolved.command, ...resolved.prefixArgs].join(" ")
-          : null,
-      ide2Compatible: resolved ? supportsReview : null,
+      serviceConfigPath: bootInfo.servicePath,
+      serviceIde2Bin: bootInfo.ide2Bin ?? null,
+      envIde2Bin,
+      ide2Bin: envIde2Bin ?? bootInfo.ide2Bin ?? null,
+      ide2Source: localSource,
+      resolvedIde2: ide2Compatible === false ? null : resolvedCmd,
+      ide2Compatible,
+      daemonResolvedIde2: liveDaemonIde2,
+      daemonIde2Source: liveDaemonIde2Source,
       defaultHarness: cfg.defaultHarness ?? null,
       board: cfg.board ?? null,
     };
@@ -3440,15 +3432,22 @@ async function handleConfig(args: string[]): Promise<void> {
       return;
     }
     console.log(`configPath:     ${summary.configPath}`);
+    console.log(`serviceConfig:  ${summary.serviceConfigPath ?? "(none)"}`);
     console.log(`ide2Bin:        ${summary.ide2Bin ?? "(not set)"}`);
     console.log(
       `resolvedIde2:   ${
-        summary.resolvedIde2 ??
-        (resolved
-          ? "(configured binary does not support `serve --review-hq2` — using built-in viewer)"
-          : "(unavailable — using built-in viewer)")
+        ide2Compatible === "unknown"
+          ? `${resolvedCmd} (compatibility unknown — probe skipped inside agent session)`
+          : ide2Compatible === false
+            ? "(configured binary does not support `serve --review-hq2` — using built-in viewer)"
+            : (resolvedCmd ?? "(unavailable — using built-in viewer)")
       }`,
     );
+    if (liveDaemonIde2Source) {
+      console.log(
+        `daemonIde2:     ${liveDaemonIde2 ?? "(unavailable — built-in viewer)"} (${liveDaemonIde2Source})`,
+      );
+    }
     console.log(`defaultHarness: ${summary.defaultHarness ?? "(auto)"}`);
     return;
   }
@@ -3462,24 +3461,19 @@ async function handleConfig(args: string[]): Promise<void> {
       rawValue === "off";
 
     if (!rawValue && !shouldClear) {
-      const cfg = loadHq2Config({ hq2Home: paths.home });
-      console.log(cfg.ide2Bin ?? "(not set)");
+      const bootInfo = readBootServiceIde2Bin();
+      console.log(process.env.HQ2_IDE2_BIN?.trim() || bootInfo.ide2Bin || "(not set)");
       return;
     }
 
-    // Security invariant (reviews 681.1 & 683): check operator authority BEFORE probing
-    // any candidate binary, reading/writing config.json, or touching the daemon socket!
+    // Security invariant (reviews 681.1, 683, 688): enforce operator authority BEFORE probing
+    // any candidate binary or touching any service file.
     assertNotBlockedInAgentSession("config ide2-bin");
 
     if (shouldClear) {
-      const mode = await persistIde2Bin(null);
-      const suffix =
-        mode === "live"
-          ? " (live hq2d updated)."
-          : mode === "older-daemon"
-            ? " (older hq2d is running — takes effect after switching/restarting hq2d)."
-            : ".";
-      console.log(`Cleared ide2Bin in ${paths.configPath}${suffix}`);
+      const { servicePath, reloadCommand } = updateBootServiceIde2Bin(null);
+      console.log(`Cleared HQ2_IDE2_BIN in ${servicePath}.`);
+      console.log(`Reload background daemon to apply: ${reloadCommand}`);
       return;
     }
 
@@ -3495,14 +3489,9 @@ async function handleConfig(args: string[]): Promise<void> {
       );
     }
 
-    const mode = await persistIde2Bin(checked.absPath);
-    const suffix =
-      mode === "live"
-        ? " (live hq2d updated)."
-        : mode === "older-daemon"
-          ? " (older hq2d is running — takes effect after switching/restarting hq2d)."
-          : " (takes effect on next hq2d start).";
-    console.log(`Saved ide2Bin = ${checked.absPath} in ${paths.configPath}${suffix}`);
+    const { servicePath, reloadCommand } = updateBootServiceIde2Bin(checked.absPath);
+    console.log(`Saved HQ2_IDE2_BIN = ${checked.absPath} in ${servicePath}.`);
+    console.log(`Reload background daemon to apply: ${reloadCommand}`);
     return;
   }
 

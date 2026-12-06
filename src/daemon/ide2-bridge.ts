@@ -105,28 +105,29 @@ export interface Ide2BridgeOpenResult {
   reusedTab: boolean;
 }
 
+export type Ide2ResolutionSource = "flag" | "env" | "preview" | "path" | "none";
+
 /**
- * Resolves an installed `ide2` executable cleanly with zero hardcoded personal paths:
- * 1. `HQ2_IDE2_BIN` environment override (useful in tests, preview, or one-off runs).
- * 2. Persisted `ide2Bin` from `~/.hq2/config.json` (works reliably when `hq2d` is started
- *    by macOS `launchd` or systemd without interactive shell environment variables).
+ * Resolves an installed `ide2` executable strictly from operator-owned launch inputs
+ * (never from agent-writable `~/.hq2/config.json` or repo configs; reviews 681.1, 683, 688):
+ * 1. Explicit daemon launch flag (`hq2 daemon --ide2-bin <path>` / `Hq2DaemonOptions.ide2Bin`).
+ * 2. `HQ2_IDE2_BIN` environment variable (operator launchd plist, systemd unit, or shell env).
  * 3. When `HQ2_PREVIEW === "1"`, checks sibling `ide2-web/bin/ide2.mjs` relative to the
- *    compiled `dist/` dir (2 levels up), source `src/daemon/` dir (3 levels up), or `cwd`,
- *    so preview finds the companion worktree regardless of the working directory it is launched from.
+ *    compiled `dist/` dir (2 levels up), source `src/daemon/` dir (3 levels up), or `cwd`.
  * 4. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
  */
-export function resolveIde2Binary(opts?: {
+export function resolveIde2BinaryWithSource(opts?: {
   configuredBin?: string;
   searchBaseDirs?: readonly string[];
-}): { command: string; prefixArgs: string[] } | null {
-  const override = process.env.HQ2_IDE2_BIN?.trim();
-  if (override) {
-    return resolveBinEntry(override);
+}): { bin: { command: string; prefixArgs: string[] } | null; source: Ide2ResolutionSource } {
+  const flagBin = opts?.configuredBin?.trim();
+  if (flagBin) {
+    return { bin: resolveBinEntry(flagBin), source: "flag" };
   }
 
-  const configured = opts?.configuredBin?.trim();
-  if (configured) {
-    return resolveBinEntry(configured);
+  const envBin = process.env.HQ2_IDE2_BIN?.trim();
+  if (envBin) {
+    return { bin: resolveBinEntry(envBin), source: "env" };
   }
 
   if (process.env.HQ2_PREVIEW === "1") {
@@ -141,7 +142,7 @@ export function resolveIde2Binary(opts?: {
         ];
     for (const candidate of siblingCandidates) {
       if (existsSync(candidate)) {
-        return { command: process.execPath, prefixArgs: [candidate] };
+        return { bin: { command: process.execPath, prefixArgs: [candidate] }, source: "preview" };
       }
     }
   }
@@ -152,9 +153,16 @@ export function resolveIde2Binary(opts?: {
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (probe.status === 0 && (probe.stdout ?? "").includes("--review-hq2")) {
-    return { command: "ide2", prefixArgs: [] };
+    return { bin: { command: "ide2", prefixArgs: [] }, source: "path" };
   }
-  return null;
+  return { bin: null, source: "none" };
+}
+
+export function resolveIde2Binary(opts?: {
+  configuredBin?: string;
+  searchBaseDirs?: readonly string[];
+}): { command: string; prefixArgs: string[] } | null {
+  return resolveIde2BinaryWithSource(opts).bin;
 }
 
 /**
@@ -181,7 +189,7 @@ export class Ide2BridgeManager {
     hq2Token: string,
     configuredBin?: string,
   ): Promise<Ide2ReviewServerHandle | null> {
-    const nextBinKey = process.env.HQ2_IDE2_BIN?.trim() || configuredBin?.trim() || "";
+    const nextBinKey = configuredBin?.trim() || process.env.HQ2_IDE2_BIN?.trim() || "";
 
     if (this.handle && this.handle.process.exitCode === null && !this.handle.process.killed) {
       if (this.activeBinKey === nextBinKey) {
