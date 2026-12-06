@@ -2072,10 +2072,6 @@ export class Hq2Daemon {
       (opts?.threadMessageId
         ? parsed.artifact.annotations.find((a) => a.threadMessageId === opts.threadMessageId)
         : undefined);
-    const effectiveTarget = opts?.target ?? matchedAnnotation?.anchor.part;
-    const effectiveQuote = opts?.quote ?? matchedAnnotation?.anchor.quote;
-    const effectiveOccurrence = opts?.occurrence ?? matchedAnnotation?.anchor.occurrence;
-    const effectiveNoteId = opts?.noteId ?? matchedAnnotation?.id;
     const effectiveView =
       opts?.view ??
       (matchedAnnotation?.anchor.stopId
@@ -2087,6 +2083,14 @@ export class Hq2Daemon {
           : matchedAnnotation?.anchor.part
             ? "read"
             : undefined);
+    // For walkthrough annotations, route by the stored stopId (two stops can target the same file; review 630)
+    const effectiveTarget =
+      effectiveView === "walkthrough" && matchedAnnotation?.anchor.stopId
+        ? matchedAnnotation.anchor.stopId
+        : opts?.target ?? matchedAnnotation?.anchor.part;
+    const effectiveQuote = opts?.quote ?? matchedAnnotation?.anchor.quote;
+    const effectiveOccurrence = opts?.occurrence ?? matchedAnnotation?.anchor.occurrence;
+    const effectiveNoteId = opts?.noteId ?? matchedAnnotation?.id;
 
     await this.artifactServer.ensureStarted();
     const baseFallbackUrl =

@@ -1135,5 +1135,45 @@ describe("hq2 ↔ ide2 focused review integration (Design §7 Step 2 + overnight
     expect(reopened.url).toContain("occ=2");
     expect(reopened.url).toContain("quote=Retry+for+up+to+60+seconds.");
     expect(reopened.url).toContain(`note=${okBatch.annotations[0]!.id}`);
+
+    // 6. Saved walkthrough stop-2 annotation routes by stopId (`stop-2`), NEVER filename (`Tests.md`), even after restart (review 630)
+    const wtPub = await restartedDaemon.publishArtifact({
+      title: "Guided tour",
+      summary: "2 stops on same file",
+      author: "wayne",
+      conversationId: "team:payments",
+      channel: "payments",
+      texts: [{ name: "Tests.md", content: "# Tests\n\nStop 1 line.\n\nStop 2 line.\n" }],
+      walkthroughStops: [
+        { target: "part:Tests.md:3", title: "Stop 1", body: "Intro" },
+        { target: "part:Tests.md:5", title: "Stop 2", body: "Deep dive" },
+      ],
+    });
+    const stop2Note = await restartedDaemon.sendArtifactReviewBatch({
+      artifactRef: wtPub.artifact.ref,
+      revisionNumber: 1,
+      author: "you",
+      notes: [
+        {
+          idempotencyKey: "k_wt_stop2",
+          part: "Tests.md",
+          stopId: "stop-2",
+          quote: "Stop 2 line.",
+          text: "Question on stop 2",
+        },
+      ],
+    });
+    expect(stop2Note.ok).toBe(true);
+    const stop2MsgId = stop2Note.annotations[0]!.threadMessageId!;
+    if (existsSync(IDE2_WEB_BIN)) {
+      process.env.HQ2_IDE2_BIN = IDE2_WEB_BIN;
+      const reopenedStop2 = await restartedDaemon.openArtifactUrl(wtPub.artifact.ref, 1, {
+        target: "Tests.md",
+        threadMessageId: stop2MsgId,
+      });
+      const decodedUrl = decodeURIComponent(reopenedStop2.url);
+      expect(decodedUrl).toContain(`/review/walkthrough/${wtPub.artifact.ref}/1/stop-2`);
+      expect(decodedUrl).not.toContain(`/review/walkthrough/${wtPub.artifact.ref}/1/Tests.md`);
+    }
   });
 });
