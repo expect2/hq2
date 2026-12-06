@@ -160,10 +160,14 @@ export interface WorkspaceAppProps {
 
 const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-new", label: "/new", detail: "Create a new team or standalone agent", insertText: "/new" },
+  { id: "cmd-team", label: "/team", detail: "Create a new team", insertText: "/team" },
+  { id: "cmd-agent", label: "/agent", detail: "Create a new standalone agent", insertText: "/agent" },
   { id: "cmd-board", label: "/board", detail: "Connect or configure Vercel Board", insertText: "/board" },
   { id: "cmd-agents", label: "/agents", detail: "Open team agents / participants list", insertText: "/agents" },
   { id: "cmd-panes", label: "/panes", detail: "Open team split panes (side by side)", insertText: "/panes" },
+  { id: "cmd-watch", label: "/watch", detail: "Open live Watching view for standalone agent", insertText: "/watch" },
   { id: "cmd-control", label: "/control", detail: "Take control of focused agent CLI", insertText: "/control" },
+  { id: "cmd-review", label: "/review", detail: "Review waiting permission or question", insertText: "/review" },
   { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
   { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
   { id: "cmd-walkthrough", label: "/walkthrough", detail: "Start live interactive walkthrough in browser", insertText: "/walkthrough " },
@@ -938,7 +942,7 @@ export function WorkspaceApp({
         setFocusRegion("panel");
         return true;
       }
-      if (cmd === "/panes" || cmd === "/watch") {
+      if (cmd === "/panes") {
         await handleOpenPanes();
         return true;
       }
@@ -966,6 +970,65 @@ export function WorkspaceApp({
           backend.openUrlInBrowser(res.url);
         }
         pushToast("info", `Started live walkthrough with ${targetSession.name}.`);
+        return true;
+      }
+      if (cmd === "/watch") {
+        if (activeSolo) {
+          setSidePanel(null);
+          setTarget({ kind: "session", sessionId: activeSolo.id, returnTo: target });
+          setFocusRegion("composer");
+          return true;
+        }
+        if (activeTier2Session) {
+          pushToast("info", `Already watching ${activeTier2Session.name}. Use /control to take control.`);
+          return true;
+        }
+        pushToast("info", "Open a standalone agent conversation first, or use /agents to pick a teammate.");
+        return true;
+      }
+      if (cmd === "/review") {
+        const candidateSession = activeTier2Session ?? activeSolo;
+        const candidatePending =
+          candidateSession?.pendingInteraction ??
+          (candidateSession ? transcripts.get(candidateSession.id)?.pendingInteraction : undefined);
+        if (candidateSession && candidatePending) {
+          setDialog({
+            kind: "review",
+            request: {
+              sessionId: candidateSession.id,
+              host: candidateSession.host,
+              agentName: candidateSession.name,
+              cwd: candidateSession.cwd,
+              interaction: candidatePending,
+            },
+          });
+          return true;
+        }
+        const pendingPost = activePosts.find((p) => p.pendingInteraction && p.sessionId);
+        if (pendingPost?.pendingInteraction && pendingPost.sessionId) {
+          const s = snapshot.sessions.find((x) => x.id === pendingPost.sessionId);
+          setDialog({
+            kind: "review",
+            request: {
+              sessionId: pendingPost.sessionId,
+              host: s?.host ?? "local",
+              agentName: s?.name ?? pendingPost.authorName,
+              cwd: s?.cwd ?? "",
+              interaction: pendingPost.pendingInteraction,
+            },
+          });
+          return true;
+        }
+        const openReq = activePosts.find((p) => p.isOpenRequest);
+        if (openReq) {
+          setAnsweringRequest({
+            threadId: openReq.id,
+            label: `Answer ${openReq.authorName}'s question`,
+          });
+          setFocusRegion("composer");
+          return true;
+        }
+        pushToast("info", "No pending permission or question in this view.");
         return true;
       }
       if (cmd === "/control" || cmd === "/take-control") {
@@ -1025,7 +1088,19 @@ export function WorkspaceApp({
       }
       return false;
     },
-    [handleOpenPanes, activeTier2Session, activeSolo, handleTakeControlRequest, pushToast, backend, app],
+    [
+      handleOpenPanes,
+      activeTier2Session,
+      activeSolo,
+      target,
+      transcripts,
+      activePosts,
+      snapshot.sessions,
+      handleTakeControlRequest,
+      pushToast,
+      backend,
+      app,
+    ],
   );
 
   // Send handler for main composer
@@ -1313,6 +1388,48 @@ export function WorkspaceApp({
         run: () => void handleOpenPanes(),
       });
     }
+    if (activeGroup) {
+      cmds.push({
+        id: "remove-group",
+        title: `Remove group "${activeGroup.name}"`,
+        section: "Actions",
+        detail: "keeps all agents running",
+        run: () =>
+          setDialog({
+            kind: "remove-group",
+            groupId: activeGroup.id,
+            groupName: activeGroup.name,
+          }),
+      });
+    }
+    const workingTarget =
+      activeTier2Session?.status === "working"
+        ? activeTier2Session
+        : activeSolo?.status === "working"
+          ? activeSolo
+          : undefined;
+    if (workingTarget) {
+      cmds.push({
+        id: "interrupt-session",
+        title: `Interrupt ${workingTarget.name}`,
+        section: "Actions",
+        detail: "stop current turn",
+        run: () => void backend.interruptSession?.(workingTarget.id),
+      });
+    }
+    if (activeSolo) {
+      cmds.push({
+        id: "watch-session",
+        title: `Watch ${activeSolo.name} session`,
+        section: "Actions",
+        shortcut: "/watch",
+        run: () => {
+          setSidePanel(null);
+          setTarget({ kind: "session", sessionId: activeSolo.id, returnTo: target });
+          setFocusRegion("composer");
+        },
+      });
+    }
     for (const team of snapshot.teams) {
       cmds.push({
         id: `team-${team.id}`,
@@ -1381,6 +1498,9 @@ export function WorkspaceApp({
     handleOpenPanes,
     snapshot.teams,
     snapshot.sessions,
+    activeTier2Session,
+    activeSolo,
+    backend,
     target,
     artifacts,
     handleOpenArtifactBrowser,
@@ -1766,11 +1886,21 @@ export function WorkspaceApp({
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           runWelcomeAction(welcomeActionIdx);
-        } else if (key.sequence === "1" || key.sequence === "2" || key.sequence === "3") {
+        } else if (
+          !key.ctrl &&
+          !key.meta &&
+          key.sequence &&
+          key.sequence.length === 1 &&
+          key.sequence >= " "
+        ) {
+          // Typing ANY printable character on the empty screen always types straight into the message box
+          // (no plain-letter or digit command hijacking; reviews 645 #1 & #2)!
           key.preventDefault();
-          const idx = Number(key.sequence) - 1;
-          setWelcomeActionIdx(idx);
-          runWelcomeAction(idx);
+          const nextDraft = `${mainDraft}${key.sequence}`;
+          setDraftForKey(mainDraftKey, nextDraft);
+          syncTextareaValue(mainComposerRef.current, nextDraft);
+          setCompletionIdx(0);
+          setFocusRegion("composer");
         }
       } else {
         if (key.name === "up") {
@@ -2378,9 +2508,8 @@ export function WorkspaceApp({
             ? [
                 { key: "←/→", label: "choose" },
                 { key: "Enter", label: "open" },
-                { key: "1–3", label: "jump" },
                 { key: "Ctrl+K", label: "commands" },
-                { key: "Tab", label: "composer" },
+                { key: "Tab", label: "message box" },
               ]
             : isNarrowFooter
               ? [

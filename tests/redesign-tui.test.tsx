@@ -1389,7 +1389,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
-  it("makes the empty welcome screen keyboard-operable on launch (arrows, Enter, 1-3) and warns on daemon/client build mismatch (reviews 639, 640, 644)", async () => {
+  it("makes the empty welcome screen keyboard-operable without plain-digit hijacking, lets typing flow into message box, registers /agent /watch /review & Ctrl+K actions, and warns on daemon mismatch (reviews 639-648)", async () => {
     const emptySnap = makeSnapshot({
       daemonPid: 4242,
       teams: [],
@@ -1411,54 +1411,99 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     try {
       await tui.settle();
       const initial = tui.lastFrame();
-      // 1. Mismatch banner fits completely at 80 cols and targets the exact connected daemonPid (never a hardcoded path; review 644)
+      // 1. Mismatch banner fits completely at 80 cols and targets exact daemonPid (review 644)
       expect(initial).toContain("Older preview daemon (pid 4242)");
       expect(initial).toContain("kill 4242, relaunch");
       expect(initial).not.toContain("~/.hq2-preview");
-      // 2. Empty welcome screen shows keyboard-numbered controls and hints immediately
+      // 2. Empty welcome screen shows neutral selectable controls with ZERO digit hotkeys (reviews 645 #2, 648)
       expect(initial).toContain("Welcome to hq2.");
-      expect(initial).toContain("1 New team");
-      expect(initial).toContain("2 New agent");
-      expect(initial).toContain("3 Connect Board");
+      expect(initial).toContain("New team");
+      expect(initial).toContain("New agent");
+      expect(initial).toContain("Connect Board");
       expect(initial).toContain("←/→ choose");
+      expect(initial).not.toContain("1–3 jump");
+      expect(initial).toContain("Tab message box");
 
-      // 3. Arrow Right + Enter opens New agent (Solo mode) directly from keyboard with mouse OFF!
+      // 3. Arrow Right + Enter opens New agent (Solo mode) directly from keyboard with mouse OFF
       await keys(tui, "\x1b[C", "\r");
       await tui.settle();
-      const agentModalFrame = tui.lastFrame();
-      expect(agentModalFrame).toMatch(/New Team|Standalone|Solo/i);
+      expect(tui.lastFrame()).toMatch(/Standalone|Solo/i);
 
-      // Esc closes modal back to empty welcome screen; pressing "3" jumps straight to Board settings
-      await keys(tui, "\x1b", "3");
+      // 4. Esc closes modal; typing "2hello" immediately flows into the message box (NO digit command hijacking, NO dropped chars; review 645 #1 & #2)
+      await keys(tui, "\x1b");
       await tui.settle();
-      const boardModalFrame = tui.lastFrame();
-      expect(boardModalFrame).toMatch(/Settings|Vercel Board/i);
+      await keys(tui, "2", "h", "i");
+      await tui.settle();
+      const typedFrame = tui.lastFrame();
+      expect(typedFrame).toContain("2hi");
+      expect(typedFrame).not.toMatch(/New Standalone Session/i);
+
+      // 5. Exact `/agent` + Enter opens Standalone modal instead of expanding to `/agents` (review 648 #1)
+      await keys(tui, "\x7f", "\x7f", "\x7f", "/", "a", "g", "e", "n", "t", "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toMatch(/Standalone|Solo/i);
     } finally {
       tui.unmount();
     }
 
-    // Matching build IDs show NO mismatch banner
-    const matchedSnap = makeSnapshot({
+    // 6. Ctrl+K registers Remove group & Interrupt; standalone /watch opens Watching WITHOUT attachSession (review 646)
+    const attachSpy = vi.fn(async () => {});
+    const interruptSpy = vi.fn(async () => ({ interrupted: true }));
+    const soloSnap = makeSnapshot({
       daemonPid: 4242,
-      teams: [],
-      sessions: [],
-      previewMode: true,
       daemonBuildId: "831dbaf-999",
+      teams: [],
+      sessions: [
+        makeAgent("sess_solo_1", "solo-ella", {
+          teamId: undefined,
+          status: "working",
+        }),
+      ],
+      workspace: {
+        ...createEmptyWorkspaceState(),
+        lastConversationId: "standalone:sess_solo_1",
+        groups: [
+          {
+            id: "grp_1",
+            name: "Launch Sync",
+            boardChannel: "hq/launch-sync",
+            memberTeamIds: [],
+            memberSessionIds: ["sess_solo_1"],
+            createdAt: "2026-12-06T10:00:00Z",
+          },
+        ],
+      },
     });
-    const tuiMatched = await renderTui(
+    const soloBackend = makeBackend(soloSnap);
+    soloBackend.backend.attachSession = attachSpy;
+    soloBackend.backend.interruptSession = interruptSpy;
+
+    const tuiSolo = await renderTui(
       <WorkspaceApp
-        initialSnapshot={matchedSnap}
-        backend={makeBackend(matchedSnap).backend}
+        initialSnapshot={soloSnap}
+        backend={soloBackend.backend}
         cwd="/repo"
         clientBuildId="831dbaf-999"
       />,
-      { columns: 80, rows: 24 },
+      { columns: 120, rows: 32 },
     );
     try {
-      await tuiMatched.settle();
-      expect(tuiMatched.lastFrame()).not.toContain("Older preview daemon");
+      await tuiSolo.settle();
+      expect(tuiSolo.lastFrame()).not.toContain("Older preview daemon");
+      expect(tuiSolo.lastFrame()).toContain("/watch session");
+
+      // Typing `/watch` opens Tier-2 Watching view WITHOUT calling attachSession!
+      await keys(tuiSolo, "/", "w", "a", "t", "c", "h", "\r");
+      await tuiSolo.settle();
+      expect(attachSpy).not.toHaveBeenCalled();
+      expect(tuiSolo.lastFrame()).toContain("Take control");
+
+      // Ctrl+K -> "interrupt" matches and triggers interruptSession
+      await keys(tuiSolo, "\x0b", "i", "n", "t", "e", "r", "r", "u", "p", "t", "\r");
+      await tuiSolo.settle();
+      expect(interruptSpy).toHaveBeenCalledWith("sess_solo_1");
     } finally {
-      tuiMatched.unmount();
+      tuiSolo.unmount();
     }
   });
 });

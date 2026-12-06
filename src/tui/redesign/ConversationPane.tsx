@@ -188,7 +188,7 @@ export function ConversationPane(props: ConversationPaneProps) {
                 }
               }}
             >
-              <span fg={T.muted}>/control</span> session
+              <span fg={T.muted}>/watch</span> session
             </text>
           ) : null}
           <text fg={T.dim} onMouseDown={props.onOpenArtifacts}>
@@ -249,28 +249,30 @@ export function ConversationPane(props: ConversationPaneProps) {
             </text>
             <box flexDirection="row" gap={2} marginTop={1}>
               {[
-                { key: "1", label: "New team", onRun: props.onCreateTeam },
-                { key: "2", label: "New agent", onRun: props.onCreateAgent },
-                { key: "3", label: "Connect Board", onRun: props.onConnectBoard },
+                { label: "New team", onRun: props.onCreateTeam },
+                { label: "New agent", onRun: props.onCreateAgent },
+                { label: "Connect Board", onRun: props.onConnectBoard },
               ].map((act, idx) => {
                 const active =
                   focusedRegion === "main" && (props.welcomeActionIndex ?? 0) === idx;
                 return (
                   <text
                     key={act.label}
-                    fg={active ? T.paper : T.ink}
-                    bg={active ? T.focus : T.elevated}
+                    fg={T.ink}
+                    bg={active ? T.selection : T.elevated}
                     onMouseDown={act.onRun}
                   >
-                    <b>{` ${act.key} ${act.label} `}</b>
+                    {active ? <span fg={T.focus}>▸ </span> : "  "}
+                    <b>{act.label}</b>
+                    {"  "}
                   </text>
                 );
               })}
             </box>
             <text fg={T.muted}>
               {focusedRegion === "main"
-                ? "←/→ choose  ↵ open  1–3 jump  Ctrl+K commands"
-                : "Tab focus actions  Ctrl+K commands"}
+                ? "←/→ choose  ↵ open  type to message  Ctrl+K commands"
+                : "Shift+Tab focus actions  Ctrl+K commands"}
             </text>
           </box>
         ) : posts.length === 0 ? (
@@ -502,10 +504,10 @@ export function ConversationPane(props: ConversationPaneProps) {
                             {post.pendingInteraction.kind === "question"
                               ? isSelected
                                 ? "    ↵ Answer"
-                                : "    Answer (Tab → ↵)"
+                                : "    /review · Answer"
                               : isSelected
                                 ? "    ↵ Review"
-                                : "    Review (Tab → ↵)"}
+                                : "    /review · Review"}
                           </b>
                         </span>
                       </text>
@@ -520,7 +522,7 @@ export function ConversationPane(props: ConversationPaneProps) {
                       <text onMouseDown={() => props.onAnswerRequest(post)}>
                         <span fg={T.warn}>▲ awaiting your answer · {timeStr}</span>
                         <span fg={isSelected ? T.focus : T.dim}>
-                          <b>{isSelected ? "    ↵ Answer" : "    Answer (Tab → ↵)"}</b>
+                          <b>{isSelected ? "    ↵ Answer" : "    Shift+Tab → ↵ Answer"}</b>
                         </span>
                       </text>
                     </box>
@@ -573,7 +575,7 @@ export function ConversationPane(props: ConversationPaneProps) {
           standalonePendingStatus && props.target.kind === "standalone"
             ? {
                 label: standalonePendingStatus,
-                actionLabel: "Open session",
+                actionLabel: "/watch · Open session",
                 onAction: () => {
                   if (props.target.kind === "standalone") {
                     props.onOpenSession?.(props.target.sessionId);

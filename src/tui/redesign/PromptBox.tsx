@@ -114,7 +114,7 @@ export function PromptBox({
         >
           <text fg={T.working}>● {truncateToWidth(extraTopBar.label, innerW - 18)}</text>
           {extraTopBar.actionLabel ? (
-            <text fg={T.focus} onMouseDown={extraTopBar.onAction}>
+            <text fg={T.dim} onMouseDown={extraTopBar.onAction}>
               {extraTopBar.actionLabel}
             </text>
           ) : null}

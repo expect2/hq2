@@ -108,10 +108,10 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
               {livePending.kind === "question"
                 ? props.focusedRegion === "main"
                   ? "↵ Answer"
-                  : "Tab → ↵ Answer"
+                  : "/review · Shift+Tab → ↵ Answer"
                 : props.focusedRegion === "main"
                   ? "↵ Review"
-                  : "Tab → ↵ Review"}
+                  : "/review · Shift+Tab → ↵ Review"}
             </b>
           </text>
         </box>
