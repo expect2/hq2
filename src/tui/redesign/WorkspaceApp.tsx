@@ -237,6 +237,10 @@ export function WorkspaceApp({
   const [focusRegion, setFocusRegion] = useState<FocusRegion>("composer");
   const [sidebarIdx, setSidebarIdx] = useState(0);
   const [postIdx, setPostIdx] = useState(0);
+  const [selectedPendingKey, setSelectedPendingKey] = useState<{
+    convId: string;
+    postId: string;
+  } | null>(null);
   const [cardActionIdx, setCardActionIdx] = useState(0);
   const [welcomeActionIdx, setWelcomeActionIdx] = useState(0);
   const [activityIdx, setActivityIdx] = useState(0);
@@ -1041,10 +1045,12 @@ export function WorkspaceApp({
           return true;
         }
 
-        // 3. Honor the currently highlighted post if it is a waiting request (review 656)
-        const selectedPost = activePosts[Math.min(postIdx, Math.max(0, activePosts.length - 1))];
-        if (selectedPost && ((selectedPost.pendingInteraction && selectedPost.sessionId) || selectedPost.isOpenRequest)) {
-          if (openPendingPost(selectedPost)) return true;
+        // 3. Honor the last deliberately selected pending request by stable post ID within this conversation (review 660)
+        if (selectedPendingKey && selectedPendingKey.convId === activeConvId) {
+          const explicitPost = pendingPosts.find((p) => p.id === selectedPendingKey.postId);
+          if (explicitPost && openPendingPost(explicitPost)) {
+            return true;
+          }
         }
 
         // 4. Single waiting request in the conversation -> open directly
@@ -1129,7 +1135,8 @@ export function WorkspaceApp({
       target,
       transcripts,
       activePosts,
-      postIdx,
+      activeConvId,
+      selectedPendingKey,
       snapshot.sessions,
       handleTakeControlRequest,
       pushToast,
@@ -1604,11 +1611,12 @@ export function WorkspaceApp({
     lastPostCountRef.current = count;
   }, [activePosts.length, scrolledUp]);
 
-  // Reset scroll state when switching conversations
+  // Reset scroll state and explicit post selection when switching conversations
   useEffect(() => {
     setScrolledUp(false);
     setUnreadBelowCount(0);
     setSearchQuery(undefined);
+    setSelectedPendingKey(null);
     lastPostCountRef.current = 0;
   }, [activeConvId]);
 
@@ -1934,12 +1942,18 @@ export function WorkspaceApp({
       } else {
         if (key.name === "up") {
           key.preventDefault();
-          setPostIdx((i) => Math.max(0, i - 1));
+          const nextIdx = Math.max(0, postIdx - 1);
+          setPostIdx(nextIdx);
           setCardActionIdx(0);
+          const nextPost = activePosts[nextIdx];
+          if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
         } else if (key.name === "down") {
           key.preventDefault();
-          setPostIdx((i) => Math.min(Math.max(0, activePosts.length - 1), i + 1));
+          const nextIdx = Math.min(Math.max(0, activePosts.length - 1), postIdx + 1);
+          setPostIdx(nextIdx);
           setCardActionIdx(0);
+          const nextPost = activePosts[nextIdx];
+          if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
         } else if (key.name === "left" || key.name === "right") {
           const post = activePosts[Math.min(postIdx, activePosts.length - 1)];
           const art = post ? (post.artifact ?? findArtifactForMessage(post.message, activeArtifacts)) : undefined;
@@ -1957,6 +1971,7 @@ export function WorkspaceApp({
           const post = activePosts[Math.min(postIdx, activePosts.length - 1)];
           if (!post) return;
           if (post.pendingInteraction && post.sessionId) {
+            setSelectedPendingKey({ convId: activeConvId, postId: post.id });
             const s = snapshot.sessions.find((x) => x.id === post.sessionId);
             setDialog({
               kind: "review",
@@ -2370,6 +2385,8 @@ export function WorkspaceApp({
               onConnectBoard={() => setLegacyModal({ kind: "settings", section: "board" })}
               onSelectPost={(idx) => {
                 setPostIdx(idx);
+                const chosen = activePosts[idx];
+                if (chosen) setSelectedPendingKey({ convId: activeConvId, postId: chosen.id });
                 setFocusRegion("main");
               }}
             />

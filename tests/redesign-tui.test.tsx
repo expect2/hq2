@@ -1579,25 +1579,62 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         lastConversationId: "team:t_pay",
       },
     });
+    const twoWaitBackend = makeBackend(twoWaitSnap);
     const tuiTwoWait = await renderTui(
       <WorkspaceApp
         initialSnapshot={twoWaitSnap}
-        backend={makeBackend(twoWaitSnap).backend}
+        backend={twoWaitBackend.backend}
         cwd="/repo"
       />,
       { columns: 120, rows: 32 },
     );
     try {
       await tuiTwoWait.settle();
-      // Shift+Tab to stream (main), Down to highlight Wayne (index 1), Tab back to composer, type /review
-      await keys(tuiTwoWait, "\x1b[Z", "\x1b[B", TAB, "/", "r", "e", "v", "i", "e", "w", "\r");
+      // (a) Fresh team box with NO post deliberately selected -> `/review` opens Activity chooser instead of blindly picking Ella! (review 660 #1)
+      await keys(tuiTwoWait, "/", "r", "e", "v", "i", "e", "w", "\r");
+      await tuiTwoWait.settle();
+      expect(tuiTwoWait.lastFrame()).toContain("Multiple waiting (ella, wayne)");
+      expect(tuiTwoWait.lastFrame()).not.toContain("Ella wants to run tests");
+
+      // Return to #payments via sidebar (Tab -> sidebar -> Down to #payments -> Enter)
+      await keys(tuiTwoWait, "\x1b[Z", "\x1b[B", "\x1b[B", "\r");
+      await tuiTwoWait.settle();
+
+      // (b) Highlight Wayne (index 1), return to box, THEN Ella clears & Miles starts waiting (shifting Wayne to index 0 and Miles to index 1); `/review` STILL opens Wayne! (review 660 #2)
+      await keys(tuiTwoWait, "\x1b[Z", "\x1b[B", TAB);
+      await tuiTwoWait.settle();
+      twoWaitBackend.backend.emit({
+        type: "snapshot",
+        snapshot: {
+          ...twoWaitSnap,
+          sessions: [
+            makeAgent("s_ella", "ella", { teamId: "t_pay" }),
+            twoWaitSnap.sessions[1]!, // wayne still pending (now at index 0!)
+            makeAgent("s_miles", "miles", {
+              teamId: "t_pay",
+              status: "waiting_for_input",
+              pendingInteraction: {
+                id: "int_miles",
+                kind: "permission",
+                toolName: "Bash",
+                title: "Miles wants to run migrate",
+                options: [{ id: "allow", label: "Allow", decision: "allow" }],
+                requestedAt: "2026-12-06T12:02:00Z",
+              },
+            }),
+          ],
+        },
+      });
+      await tuiTwoWait.settle();
+      await keys(tuiTwoWait, "/", "r", "e", "v", "i", "e", "w", "\r");
       await tuiTwoWait.settle();
       expect(tuiTwoWait.lastFrame()).toContain("Wayne wants to edit retry.ts");
+      expect(tuiTwoWait.lastFrame()).not.toContain("Miles wants to run migrate");
 
-      // Esc dismisses Wayne's dialog; `/review ella` explicitly opens Ella's dialog
-      await keys(tuiTwoWait, "\x1b", "/", "r", "e", "v", "i", "e", "w", " ", "e", "l", "l", "a", "\r");
+      // Esc dismisses Wayne's dialog; `/review miles` explicitly opens Miles's dialog
+      await keys(tuiTwoWait, "\x1b", "/", "r", "e", "v", "i", "e", "w", " ", "m", "i", "l", "e", "s", "\r");
       await tuiTwoWait.settle();
-      expect(tuiTwoWait.lastFrame()).toContain("Ella wants to run tests");
+      expect(tuiTwoWait.lastFrame()).toContain("Miles wants to run migrate");
     } finally {
       tuiTwoWait.unmount();
     }
