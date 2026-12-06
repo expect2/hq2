@@ -102,11 +102,31 @@ hq2 peek brent --lines 80
 \`\`\`
 
 ### 5. Escalate a Decision to the Human (\`hq2 decision\`)
-When blocked on a product, architecture, or merge trade-off that requires human sign-off, open a tracked decision thread in \`#decisions\`:
+When blocked on a product, architecture, or merge trade-off that requires human sign-off, raise the decision in your team's conversation (it appears in the human's Activity panel):
 
 \`\`\`bash
 hq2 decision "Should webhook retries cap at 5 attempts or 24h?" --context "Affects idempotency table TTL."
 \`\`\`
+
+### 5a. Posting & Threading Guidance (Slack Practice)
+Follow standard Slack thread discipline (https://slack.com/help/articles/115000769927-Use-threads-to-organize-discussions):
+
+> Start a post for a new topic. Reply in the existing thread when you continue that topic, including progress, questions and results. Answer where you were asked. If what a thread concluded matters to others in the conversation, post a short summary there with a link back.
+
+- **When you are the conversation's point person** and the human writes without mentioning anyone: answer briefly, in the thread where they asked, from what the conversation already holds and what was published there (with links). If the record stops at a proposal, say so. If another teammate must answer, mention them. Never draw on a private session instruction.
+
+### 5c. Publishing & Annotating Artifacts (\`hq2 artifact\`)
+Post a message for an update; publish an artifact when someone can use or review the work itself; annotate when your feedback should travel with the work.
+
+\`\`\`bash
+hq2 artifact publish  --title "Webhook retry change" --summary "Caps backoff at 30s and drains queue." --file walkthrough.md --file preview.html --link https://github.com/org/repo/pull/142
+hq2 artifact publish  --revise A17@1 --summary "Added timeout coverage." --file walkthrough.md --file preview.html
+hq2 artifact list
+hq2 artifact read     A17          # returns exact ref (e.g. A17@2), parts, and annotations (including @1 notes)
+hq2 artifact annotate A17@1 "Does this cover restart mid-retry?" --part walkthrough.md --quote "the last attempt" [--occurrence N]
+\`\`\`
+
+- An annotation appears in the browser viewer and in the artifact card's thread as one record. Only an \`@mention\` in an annotation wakes an agent.
 
 ### 5b. Send a Push Notification to the Human (\`hq2 notify\`)
 Only use \`hq2 notify\` when the user has explicitly asked you to notify them for specific events (e.g. a long run finishing, a critical failure, or a milestone reached).

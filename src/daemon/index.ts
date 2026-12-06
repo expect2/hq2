@@ -107,7 +107,20 @@ import {
   formatInlineWakeupMessages,
   formatWakeupPrompt,
   normalizeChannel,
+  type WorkspaceRoutingContext,
 } from "./board-router.js";
+import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
+import { ArtifactBrowserServer } from "./artifact-server.js";
+import { WorkspaceStore } from "./workspace-store.js";
+import { formatArtifactPostText } from "../shared/artifacts.js";
+import {
+  groupConversationId,
+  resolveGroupMemberSessions,
+  standaloneConversationId,
+  teamConversationId,
+  type PointPersonRankingConfig,
+  type SavedPaneSlot,
+} from "../shared/workspace.js";
 import { loadHq2Config, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
@@ -204,6 +217,9 @@ export class Hq2Daemon {
   readonly protocolManager: ProtocolSessionManager;
   readonly quotaManager: QuotaManager;
   readonly notificationService: NotificationService;
+  readonly workspaceStore: WorkspaceStore;
+  readonly artifactStore: ArtifactStore;
+  readonly artifactServer: ArtifactBrowserServer;
 
   private readonly hq2Bin: string;
   private readonly watchdogIntervalMs: number;
@@ -229,6 +245,15 @@ export class Hq2Daemon {
   >();
   private readonly preToolUseSince = new Map<string, number>();
   private readonly attachingSessions = new Set<string>();
+  /**
+   * Queue of Tier-1 local conversation reply targets per session (standalone or no-Board team/group).
+   * Tier-2 private session steering (`label: "session"`) never enqueues here, so its replies stay
+   * strictly inside the agent's private session view.
+   */
+  private readonly pendingLocalReplies = new Map<
+    string,
+    Array<{ conversationId: string; threadId?: string }>
+  >();
   private assistantCodeEditGrant: AssistantCodeEditGrant | null = null;
   private pendingAssistantCodeEditRequest: AssistantCodeEditRequest | null = null;
   private readonly assistantCodeEditWaiters = new Map<
@@ -279,6 +304,36 @@ export class Hq2Daemon {
       });
 
     this.state = this.loadStateFromDisk();
+    this.workspaceStore = new WorkspaceStore(this.hq2Home);
+    this.artifactStore = new ArtifactStore(this.hq2Home);
+    this.artifactServer = new ArtifactBrowserServer(this.artifactStore, {
+      onAnnotate: async (params) => {
+        try {
+          const res = await this.annotateArtifact(params);
+          if (!res.ok) {
+            return { ok: false, error: `Ambiguous quote (${res.candidates.length} matches).` };
+          }
+          return { ok: true, annotation: res.annotation };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      getThreadReplies: async (_artifactRef, threadId) => {
+        if (!threadId) return [];
+        try {
+          const th = await this.readBoardThread(threadId, { tail: 80 });
+          if (!th) return [];
+          return th.replies.map((r) => ({
+            id: r.id,
+            author: r.by?.profile ?? r.by?.handle ?? r.by?.name ?? "human",
+            text: r.text,
+            createdAt: r.createdAt,
+          }));
+        } catch {
+          return [];
+        }
+      },
+    });
     this.quotaManager = new QuotaManager({
       config: this.config.quota,
       onResetReady: (host, harness, prevState) => {
@@ -475,6 +530,32 @@ export class Hq2Daemon {
             this.saveState();
             this.broadcast({ type: "session.updated", session: s });
           }
+          // Mirror final assistant reply into Tier 1 local conversation ONLY for Tier-1-originated turns
+          const localQueue = this.pendingLocalReplies.get(sessionId);
+          if (localQueue && localQueue.length > 0) {
+            const replyTarget = localQueue.shift()!;
+            if (localQueue.length === 0) this.pendingLocalReplies.delete(sessionId);
+            const tr = this.protocolManager.getTranscript(s, 12);
+            const lastAssistant = [...tr.items]
+              .reverse()
+              .find(
+                (it): it is Extract<typeof it, { kind: "assistant" }> =>
+                  it.kind === "assistant" && !it.streaming && it.text.trim().length > 0,
+              );
+            if (lastAssistant) {
+              this.workspaceStore.appendLocalMessage(replyTarget.conversationId, {
+                channel: replyTarget.conversationId,
+                threadId: replyTarget.threadId,
+                parentId: replyTarget.threadId,
+                text: lastAssistant.text.trim(),
+                by: {
+                  profile: s.kind === "assistant" ? "hq2" : (s.boardProfile ?? s.name),
+                  name: s.kind === "assistant" ? "hq2" : s.name,
+                },
+              });
+              this.broadcastSnapshot();
+            }
+          }
           this.handlePostResetProbeTurnCompleted(s);
           if (info?.succeeded && info?.hadApiActivity) {
             void this.handleHealthyTurnQuotaRecovery(s);
@@ -617,7 +698,11 @@ export class Hq2Daemon {
     // Start Board poller
     if (this.enableBoardPolling) {
       this.boardRouter.startPolling(
-        () => ({ sessions: this.state.sessions, teams: this.state.teams }),
+        () => ({
+          sessions: this.state.sessions,
+          teams: this.state.teams,
+          workspace: this.buildWorkspaceRoutingContext(),
+        }),
         (res) => {
           let stateDirty = false;
           if (res.cursor && res.cursor !== this.state.boardCursor) {
@@ -714,6 +799,7 @@ export class Hq2Daemon {
     this.remoteProxies.clear();
 
     await this.pluginHost.shutdown();
+    await this.artifactServer.close();
 
     for (const peer of [...this.clientPeers]) {
       peer.dispose(new Error("hq2d shutting down"));
@@ -772,7 +858,469 @@ export class Hq2Daemon {
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.quotaManager.getAllStates(),
+      workspace: this.workspaceStore.getState(),
+      artifacts: this.artifactStore.list(),
     };
+  }
+
+  buildWorkspaceRoutingContext(): WorkspaceRoutingContext {
+    const ws = this.workspaceStore.getState();
+    return {
+      groups: ws.groups,
+      removedGroupChannels: ws.removedGroupChannels,
+      pointPersonByConversation: ws.pointPersonByConversation,
+      pointPersonRanking: ws.pointPersonRanking,
+      removedThreadGuests: ws.removedThreadGuests,
+      assistantSession: this.getAssistantSession(),
+      onGuestReinvited: (threadId, profile) => {
+        this.workspaceStore.reinviteThreadGuest(threadId, profile);
+      },
+    };
+  }
+
+  // --- Redesign Workspace: Groups, Point Person, Guests, Panes & Artifacts ---
+
+  removeGroupConversation(groupId: string): { ok: true; removedId: string } {
+    // Spec §3.4: Regular team conversations can NEVER be removed — enforce in daemon!
+    if (
+      groupId.startsWith("team:") ||
+      this.state.teams.some((t) => t.id === groupId || t.name === groupId)
+    ) {
+      throw new Error("Regular team conversations cannot be removed.");
+    }
+    const cleanId = groupId.startsWith("group:") ? groupId.slice(6) : groupId;
+    const removed = this.workspaceStore.removeGroup(cleanId);
+    const removedChannel = normalizeChannel(removed.boardChannel);
+
+    // Purge any queued wakeups targeting the removed group's channel so nothing revives it
+    let sessionsDirty = false;
+    for (const s of this.state.sessions) {
+      const before = s.queuedWakeups.length;
+      s.queuedWakeups = s.queuedWakeups.filter(
+        (w) => normalizeChannel(w.channel) !== removedChannel,
+      );
+      if (s.queuedWakeups.length !== before) {
+        sessionsDirty = true;
+      }
+    }
+    if (sessionsDirty) {
+      this.saveState();
+    }
+    this.broadcastSnapshot();
+    return { ok: true, removedId: removed.id };
+  }
+
+  removeThreadGuestFromConversation(threadId: string, profile: string): { ok: true } {
+    this.workspaceStore.removeThreadGuest(threadId, profile);
+    const profLower = profile.trim().toLowerCase().replace(/^@?(?:hq2\/)?/, "");
+    let dirty = false;
+    for (const s of this.state.sessions) {
+      if (s.boardProfile?.toLowerCase() !== profLower) continue;
+      const before = s.queuedWakeups.length;
+      s.queuedWakeups = s.queuedWakeups.filter((w) => w.threadId !== threadId);
+      if (s.queuedWakeups.length !== before) {
+        dirty = true;
+      }
+    }
+    if (dirty) this.saveState();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  async sendLocalConversationPost(params: {
+    conversationId: string;
+    text: string;
+    threadId?: string;
+  }): Promise<{ message: import("../shared/workspace.js").LocalConversationMessage }> {
+    const text = params.text.trim();
+    if (!text) throw new Error("Message cannot be empty.");
+    const convId = params.conversationId;
+    const msg = this.workspaceStore.appendLocalMessage(convId, {
+      channel: convId,
+      threadId: params.threadId,
+      parentId: params.threadId,
+      text,
+      by: { name: "you" },
+    });
+
+    const enqueueLocalReply = (sessionId: string) => {
+      const q = this.pendingLocalReplies.get(sessionId) ?? [];
+      q.push({ conversationId: convId, threadId: params.threadId });
+      this.pendingLocalReplies.set(sessionId, q);
+    };
+
+    // If standalone conversation, dispatch directly to that session!
+    if (convId.startsWith("standalone:")) {
+      const sessionId = convId.slice("standalone:".length);
+      enqueueLocalReply(sessionId);
+      await this.sendInputToSession(sessionId, text, {
+        source: { kind: "human", label: "conversation", channel: convId },
+      });
+    } else if (convId.startsWith("group:")) {
+      const gid = convId.slice("group:".length);
+      const group = this.workspaceStore.getState().groups.find((g) => g.id === gid);
+      if (group) {
+        const members = resolveGroupMemberSessions(
+          group,
+          this.getMergedSessions(),
+          this.getAssistantSession(),
+        );
+        const wakeups = this.boardRouter.evaluateWakeups(
+          [
+            {
+              id: msg.id,
+              channel: group.boardChannel,
+              threadId: params.threadId,
+              parentId: params.threadId,
+              text,
+              createdAt: msg.createdAt,
+            },
+          ],
+          members,
+          this.getMergedTeams(),
+          Date.now(),
+          this.buildWorkspaceRoutingContext(),
+        );
+        for (const w of wakeups) {
+          enqueueLocalReply(w.sessionId);
+          const sess = members.find((m) => m.id === w.sessionId);
+          const routedText =
+            sess?.kind === "assistant"
+              ? `[Group: ${group.name}${params.threadId ? ` · thread ${params.threadId}` : ""}]\n${text}`
+              : text;
+          await this.sendInputToSession(w.sessionId, routedText, {
+            source: { kind: "human", label: group.name, channel: group.boardChannel },
+          });
+        }
+      }
+    } else if (convId.startsWith("team:")) {
+      const tid = convId.slice("team:".length);
+      const team = this.getMergedTeams().find((t) => t.id === tid);
+      if (team) {
+        const members = this.getMergedSessions().filter(
+          (s) => s.teamId === team.id && s.kind !== "assistant",
+        );
+        const wakeups = this.boardRouter.evaluateWakeups(
+          [
+            {
+              id: msg.id,
+              channel: team.boardChannel,
+              threadId: params.threadId,
+              parentId: params.threadId,
+              text,
+              createdAt: msg.createdAt,
+            },
+          ],
+          members,
+          this.getMergedTeams(),
+          Date.now(),
+          this.buildWorkspaceRoutingContext(),
+        );
+        for (const w of wakeups) {
+          enqueueLocalReply(w.sessionId);
+          await this.sendInputToSession(w.sessionId, text, {
+            source: { kind: "human", label: `#${team.name}`, channel: team.boardChannel },
+          });
+        }
+      }
+    }
+
+    this.broadcastSnapshot();
+    return { message: msg };
+  }
+
+  async openTeamPanes(params: {
+    conversationId: string;
+    sessionIds?: string[];
+    cols?: number;
+    rows?: number;
+  }): Promise<{ tmuxSession: string; panes: SavedPaneSlot[] }> {
+    const convId = params.conversationId;
+    const allSessions = this.getMergedSessions();
+    let title = convId;
+    let members: AgentSession[] = [];
+
+    if (convId.startsWith("team:")) {
+      const tid = convId.slice(5);
+      const team = this.getMergedTeams().find((t) => t.id === tid || t.name === tid);
+      if (!team) throw new Error(`Team "${tid}" not found.`);
+      title = `#${team.name}`;
+      members = allSessions.filter((s) => s.teamId === team.id && s.kind !== "assistant");
+    } else if (convId.startsWith("group:")) {
+      const gid = convId.slice(6);
+      const group = this.workspaceStore.getState().groups.find((g) => g.id === gid);
+      if (!group) throw new Error(`Group "${gid}" not found.`);
+      title = group.name;
+      members = resolveGroupMemberSessions(group, allSessions, this.getAssistantSession());
+    } else {
+      throw new Error(`Panes require a team or group conversation, got "${convId}".`);
+    }
+
+    const saved = this.workspaceStore.getPaneLayout(convId);
+    let chosen: AgentSession[];
+    if (params.sessionIds && params.sessionIds.length > 0) {
+      const idSet = new Set(params.sessionIds);
+      chosen = params.sessionIds
+        .map((id) => members.find((m) => m.id === id))
+        .filter((s): s is AgentSession => Boolean(s));
+      if (chosen.length === 0) {
+        chosen = members.filter((m) => idSet.has(m.id));
+      }
+    } else if (saved && saved.panes.length > 0) {
+      // Restore saved pane order/hosts cleanly; ignore vanished sessions without reusing slots for wrong agents
+      chosen = saved.panes
+        .map((slot) => members.find((m) => m.id === slot.sessionId && m.host === slot.host))
+        .filter((s): s is AgentSession => Boolean(s));
+      if (chosen.length === 0) chosen = members;
+    } else {
+      chosen = members;
+    }
+
+    if (chosen.length === 0) {
+      throw new Error(`No agents in ${title} to display in Panes.`);
+    }
+
+    const safeSlug = convId.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 32);
+    const tmuxSession = `hq2-panes-${safeSlug}`;
+    const envPrefix = `HQ2_HOME=${JSON.stringify(this.hq2Home)}`;
+    const panes = chosen.map((s) => ({
+      label: s.name,
+      command: `${envPrefix} ${JSON.stringify(this.hq2Bin)} watch ${JSON.stringify(s.id)}`,
+    }));
+    const savedLayout =
+      saved && saved.panes.length === chosen.length ? saved.tmuxLayout : undefined;
+
+    await this.tmux.openPanesSession({
+      sessionName: tmuxSession,
+      teamTitle: title,
+      panes,
+      savedLayout,
+      cols: params.cols,
+      rows: params.rows,
+    });
+
+    return {
+      tmuxSession,
+      panes: chosen.map((s) => ({ sessionId: s.id, host: s.host })),
+    };
+  }
+
+  async saveAndCloseTeamPanes(params: {
+    conversationId: string;
+    tmuxSession: string;
+    panes: SavedPaneSlot[];
+  }): Promise<{ savedLayout?: string }> {
+    const layout = await this.tmux.capturePanesLayout(params.tmuxSession);
+    if (layout && params.panes.length > 0) {
+      this.workspaceStore.savePaneLayout({
+        conversationId: params.conversationId,
+        tmuxLayout: layout,
+        panes: params.panes,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    await this.tmux.closePanesSession(params.tmuxSession);
+    this.broadcastSnapshot();
+    return { savedLayout: layout };
+  }
+
+  async publishArtifact(
+    params: PublishArtifactInput & { callerSessionId?: string },
+  ): Promise<{
+    artifact: import("../shared/artifacts.js").ArtifactRecord;
+    revision: import("../shared/artifacts.js").ArtifactRevision;
+    deduplicated: boolean;
+    url: string;
+  }> {
+    const caller = params.callerSessionId
+      ? this.getMergedSessions().find((s) => s.id === params.callerSessionId)
+      : undefined;
+    const author = params.author?.trim() || caller?.boardProfile || caller?.name || "you";
+
+    let conversationId = params.conversationId?.trim() || "";
+    let channel = params.channel?.trim() || "";
+    if (!conversationId && caller) {
+      if (caller.teamId) {
+        const team = this.getMergedTeams().find((t) => t.id === caller.teamId);
+        conversationId = teamConversationId(caller.teamId);
+        channel = team?.boardChannel ?? `hq/${caller.teamId}`;
+      } else {
+        conversationId = standaloneConversationId(caller.id);
+        channel = conversationId;
+      }
+    }
+    if (!conversationId && params.revise) {
+      const refOnly = params.revise.split("@")[0]!;
+      const existing = this.artifactStore.get(refOnly);
+      if (existing) {
+        conversationId = existing.conversationId;
+        channel = existing.channel;
+      }
+    }
+    if (!conversationId) {
+      throw new Error("Could not infer conversation; pass --to <team|group|standalone>.");
+    }
+    if (!channel) {
+      channel = conversationId;
+    }
+
+    const res = this.artifactStore.publish({
+      ...params,
+      author,
+      conversationId,
+      channel,
+    });
+
+    // Post or update one card in the artifact's home conversation (idempotent on retry)
+    if (!res.deduplicated) {
+      const cardText = formatArtifactPostText(
+        res.artifact,
+        res.revision,
+        res.revision.number > 1,
+      );
+      const boardReady =
+        this.boardRouter.getResolvedTarget().configured &&
+        !conversationId.startsWith("standalone:");
+
+      if (boardReady) {
+        try {
+          if (res.artifact.threadId) {
+            await this.boardRouter.replyToThread({
+              threadId: res.artifact.threadId,
+              text: cardText,
+              asProfile: caller?.boardProfile ?? author,
+            });
+          } else {
+            const posted = await this.boardRouter.postMessage({
+              channel,
+              text: cardText,
+              asProfile: caller?.boardProfile ?? author,
+              labels: { artifact: res.artifact.ref },
+            });
+            if (posted?.id) {
+              this.artifactStore.setThreadId(res.artifact.ref, posted.id);
+              res.artifact.threadId = posted.id;
+              this.boardRouter.seedSeenMessageIds([posted.id]);
+            }
+          }
+        } catch {
+          // Keep artifact persisted locally even if Board is momentarily offline
+        }
+      } else {
+        const localMsg = this.workspaceStore.appendLocalMessage(conversationId, {
+          channel,
+          threadId: res.artifact.threadId,
+          parentId: res.artifact.threadId,
+          text: cardText,
+          by: { profile: author, name: author },
+          labels: { artifact: res.artifact.ref },
+        });
+        if (!res.artifact.threadId) {
+          this.artifactStore.setThreadId(res.artifact.ref, localMsg.id);
+          res.artifact.threadId = localMsg.id;
+        }
+      }
+    }
+
+    await this.artifactServer.ensureStarted();
+    const url =
+      this.artifactServer.getArtifactUrl(res.artifact.ref, res.revision.number) ?? "";
+    this.broadcastSnapshot();
+    return { ...res, url };
+  }
+
+  async annotateArtifact(
+    params: AnnotateArtifactInput & { callerSessionId?: string },
+  ) {
+    const caller = params.callerSessionId
+      ? this.getMergedSessions().find((s) => s.id === params.callerSessionId)
+      : undefined;
+    const author = params.author?.trim() || caller?.boardProfile || caller?.name || "you";
+
+    const res = this.artifactStore.annotate({
+      ...params,
+      author,
+    });
+    if (!res.ok) return res;
+
+    if (!res.deduplicated) {
+      const ann = res.annotation;
+      const quotePrefix = ann.anchor.quote
+        ? `> "${ann.anchor.quote}"${ann.anchor.part ? ` (${ann.anchor.part})` : ""}\n`
+        : ann.anchor.part
+          ? `> on ${ann.anchor.part}\n`
+          : "";
+      const threadText = `Annotated **${ann.revisionRef}**:\n${quotePrefix}${ann.text}`;
+
+      const boardReady =
+        this.boardRouter.getResolvedTarget().configured &&
+        !res.artifact.conversationId.startsWith("standalone:") &&
+        Boolean(res.artifact.threadId);
+
+      if (boardReady && res.artifact.threadId) {
+        try {
+          const posted = await this.boardRouter.replyToThread({
+            threadId: res.artifact.threadId,
+            text: threadText,
+            asProfile: caller?.boardProfile,
+          });
+          if (posted?.id) {
+            this.artifactStore.attachAnnotationThreadMessageId(
+              res.artifact.ref,
+              ann.id,
+              posted.id,
+            );
+            ann.threadMessageId = posted.id;
+            // Only an explicit @mention inside an annotation wakes an agent (spec §7)
+            const wakeups = this.boardRouter.evaluateWakeups(
+              [posted],
+              this.state.sessions,
+              this.state.teams,
+              Date.now(),
+            );
+            const mentionOnly = wakeups.filter((w) => w.event.reason === "mention");
+            if (mentionOnly.length > 0) {
+              this.dispatchBoardWakeupBatch(mentionOnly);
+            }
+          }
+        } catch {
+          // Annotation stays saved in ArtifactStore
+        }
+      } else {
+        const localMsg = this.workspaceStore.appendLocalMessage(res.artifact.conversationId, {
+          channel: res.artifact.channel,
+          threadId: res.artifact.threadId,
+          parentId: res.artifact.threadId,
+          text: threadText,
+          by: caller?.boardProfile ? { profile: caller.boardProfile, name: author } : { name: author },
+        });
+        this.artifactStore.attachAnnotationThreadMessageId(res.artifact.ref, ann.id, localMsg.id);
+        ann.threadMessageId = localMsg.id;
+        // Same wakeup discipline in local/no-Board mode: ONLY explicit @mention wakes an agent
+        const localWakeups = this.boardRouter.evaluateWakeups(
+          [localMsg],
+          this.state.sessions,
+          this.state.teams,
+          Date.now(),
+          this.buildWorkspaceRoutingContext(),
+        );
+        const mentionOnly = localWakeups.filter((w) => w.event.reason === "mention");
+        if (mentionOnly.length > 0) {
+          this.dispatchBoardWakeupBatch(mentionOnly);
+        }
+      }
+      this.broadcastSnapshot();
+    }
+
+    return res;
+  }
+
+  async openArtifactUrl(ref: string, revision?: number): Promise<{ url: string; ref: string }> {
+    const parsed = this.artifactStore.read(revision !== undefined ? `${ref}@${revision}` : ref);
+    await this.artifactServer.ensureStarted();
+    const url =
+      this.artifactServer.getArtifactUrl(parsed.artifact.ref, parsed.revision.number) ?? "";
+    return { url, ref: parsed.openedRef };
   }
 
   getAssistantSession(): AgentSession | undefined {
@@ -4651,27 +5199,41 @@ export class Hq2Daemon {
       ? `${question}\n\nContext:\n${params.context.trim()}`
       : question;
 
+    // Spec §8 / Meir #390: raise decisions in the team's conversation (and Activity) instead of
+    // requiring `#decisions` as a separate user surface.
+    const targetChannel = team?.boardChannel ?? "decisions";
+    const labels: Record<string, string> = { status: "open", request: "decision" };
+    if (team) labels.team = team.name;
+
     if (!this.boardRouter.getResolvedTarget().configured) {
+      if (sender && !sender.teamId) {
+        const convId = standaloneConversationId(sender.id);
+        const local = this.workspaceStore.appendLocalMessage(convId, {
+          channel: convId,
+          text: fullText,
+          by: { profile: sender.boardProfile ?? sender.name, name: sender.name },
+          labels,
+        });
+        this.broadcastSnapshot();
+        return { channel: convId, threadId: local.id, posted: true };
+      }
       throw new Error(
         "Vercel Board is not configured yet. Ask the user directly or configure Board via `hq2 board setup`.",
       );
     }
 
-    const labels: Record<string, string> = { status: "open" };
-    if (team) labels.team = team.name;
-
     const posted = await this.boardRouter.postMessage({
-      channel: "decisions",
+      channel: targetChannel,
       text: fullText,
       asProfile: sender?.boardProfile ?? "hq2",
       labels,
     });
     if (posted?.id) {
       this.boardRouter.seedSeenMessageIds([posted.id]);
-      this.broadcast({ type: "board.activity", channel: "decisions", threadId: posted.id });
+      this.broadcast({ type: "board.activity", channel: targetChannel, threadId: posted.id });
     }
     return {
-      channel: "decisions",
+      channel: targetChannel,
       threadId: posted?.id,
       posted: Boolean(posted),
     };
@@ -5204,6 +5766,8 @@ export class Hq2Daemon {
       [msg],
       this.state.sessions,
       this.state.teams,
+      Date.now(),
+      this.buildWorkspaceRoutingContext(),
     );
     this.dispatchBoardWakeupBatch(wakeups);
   }
@@ -5740,7 +6304,7 @@ export class Hq2Daemon {
     const hashed = (channel: string) => (channel.startsWith("#") ? channel : `#${channel}`);
     const only = wakeups[0]!;
     if (wakeups.length === 1 && (only.count ?? 1) === 1) {
-      return this.renderSystemPrompt(
+      const rendered = await this.renderSystemPrompt(
         "board-wakeup",
         {
           "event.threadId": only.threadId,
@@ -5751,16 +6315,20 @@ export class Hq2Daemon {
           "board.flags": boardFlags,
           "board.flagSuffix": flagSuffix,
           "agent.name": session.name,
-          "agent.profile": session.boardProfile ?? session.name,
+          "agent.profile": session.kind === "assistant" ? "hq2" : (session.boardProfile ?? session.name),
         },
         {
           repoRoot: session.repoRoot,
           fallback: formatWakeupPrompt(only, boardFlags),
         },
       );
+      if (session.kind === "assistant") {
+        return `${rendered}\n\n(Target routing: post your reply explicitly to ${hashed(only.channel)} thread \`${only.threadId}\` with \`hq2 board reply ${only.threadId} "..." --as hq2\` so concurrent conversations never mix.)`;
+      }
+      return rendered;
     }
     const threadNotes = formatThreadNotes(wakeups);
-    return this.renderSystemPrompt(
+    const renderedBatch = await this.renderSystemPrompt(
       "board-wakeup-batch",
       {
         count: wakeups.length,
@@ -5770,13 +6338,17 @@ export class Hq2Daemon {
         "board.flags": boardFlags,
         "board.flagSuffix": flagSuffix,
         "agent.name": session.name,
-        "agent.profile": session.boardProfile ?? session.name,
+        "agent.profile": session.kind === "assistant" ? "hq2" : (session.boardProfile ?? session.name),
       },
       {
         repoRoot: session.repoRoot,
         fallback: `New activity on Vercel Board in ${wakeups.length} threads:\n${threadNotes}\n\nReply directly with \`hq2 board reply <id> "..."\` (fast) where the inline messages have everything you need, or read earlier context with \`hq2 board read <id> --tail 10\` (fallback: \`vercel board read <id>${flagSuffix}\`). When mentioning hq2 agents in Board posts/replies, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
       },
     );
+    if (session.kind === "assistant") {
+      return `${renderedBatch}\n\n(Target routing: reply to each thread separately with \`hq2 board reply <threadId> "..." --as hq2\` so concurrent group conversations never mix.)`;
+    }
+    return renderedBatch;
   }
 
   private persistProtocolQueue(sessionId: string): void {
@@ -6673,6 +7245,103 @@ export class Hq2Daemon {
         return { ok: true };
       case "plugin.cli":
         return this.pluginHost.invokeCli(String(p.subcommand), Array.isArray(p.args) ? (p.args as string[]) : []);
+      case "workspace.get":
+        return this.workspaceStore.getState();
+      case "workspace.setLastConversation":
+        this.workspaceStore.setLastConversationId(String(p.conversationId ?? ""));
+        return { ok: true };
+      case "workspace.markActivityRead":
+        this.workspaceStore.markActivityRead(Array.isArray(p.ids) ? (p.ids as string[]) : []);
+        this.broadcastSnapshot();
+        return { ok: true };
+      case "workspace.setPointPerson":
+        this.workspaceStore.setPointPerson(
+          String(p.conversationId ?? ""),
+          typeof p.sessionId === "string" && p.sessionId.trim() ? p.sessionId.trim() : null,
+        );
+        this.broadcastSnapshot();
+        return { ok: true };
+      case "workspace.updatePointPersonRanking": {
+        const next = this.workspaceStore.updatePointPersonRanking(
+          p as Partial<PointPersonRankingConfig>,
+        );
+        this.broadcastSnapshot();
+        return next;
+      }
+      case "workspace.removeThreadGuest":
+        return this.removeThreadGuestFromConversation(
+          String(p.threadId ?? ""),
+          String(p.profile ?? ""),
+        );
+      case "workspace.localPost":
+        return this.sendLocalConversationPost({
+          conversationId: String(p.conversationId ?? ""),
+          text: String(p.text ?? ""),
+          threadId: typeof p.threadId === "string" ? p.threadId : undefined,
+        });
+      case "group.create": {
+        const created = this.workspaceStore.createGroup({
+          name: String(p.name ?? ""),
+          memberSessionIds: Array.isArray(p.memberSessionIds)
+            ? (p.memberSessionIds as string[])
+            : undefined,
+          memberTeamIds: Array.isArray(p.memberTeamIds)
+            ? (p.memberTeamIds as string[])
+            : undefined,
+          includesAssistant: Boolean(p.includesAssistant),
+          pointPersonId: typeof p.pointPersonId === "string" ? p.pointPersonId : undefined,
+        });
+        this.broadcastSnapshot();
+        return created;
+      }
+      case "group.updateMembers": {
+        const updated = this.workspaceStore.updateGroupMembers(String(p.groupId ?? ""), {
+          memberSessionIds: Array.isArray(p.memberSessionIds)
+            ? (p.memberSessionIds as string[])
+            : undefined,
+          memberTeamIds: Array.isArray(p.memberTeamIds)
+            ? (p.memberTeamIds as string[])
+            : undefined,
+          includesAssistant:
+            typeof p.includesAssistant === "boolean" ? p.includesAssistant : undefined,
+        });
+        this.broadcastSnapshot();
+        return updated;
+      }
+      case "group.remove":
+        return this.removeGroupConversation(String(p.groupId ?? ""));
+      case "panes.open":
+        return this.openTeamPanes({
+          conversationId: String(p.conversationId ?? ""),
+          sessionIds: Array.isArray(p.sessionIds) ? (p.sessionIds as string[]) : undefined,
+          cols: typeof p.cols === "number" ? p.cols : undefined,
+          rows: typeof p.rows === "number" ? p.rows : undefined,
+        });
+      case "panes.saveAndClose":
+        return this.saveAndCloseTeamPanes({
+          conversationId: String(p.conversationId ?? ""),
+          tmuxSession: String(p.tmuxSession ?? ""),
+          panes: Array.isArray(p.panes) ? (p.panes as SavedPaneSlot[]) : [],
+        });
+      case "artifact.publish":
+        return this.publishArtifact(p as unknown as PublishArtifactInput & { callerSessionId?: string });
+      case "artifact.read":
+        return this.artifactStore.read(String(p.ref ?? ""));
+      case "artifact.annotate":
+        return this.annotateArtifact(
+          p as unknown as AnnotateArtifactInput & { callerSessionId?: string },
+        );
+      case "artifact.list":
+        return this.artifactStore.list(
+          typeof p.conversationId === "string" && p.conversationId.trim()
+            ? p.conversationId.trim()
+            : undefined,
+        );
+      case "artifact.openUrl":
+        return this.openArtifactUrl(
+          String(p.ref ?? ""),
+          typeof p.revision === "number" ? p.revision : undefined,
+        );
       case "plugin.rpc":
         return this.pluginHost.invokePluginRpc(String(p.pluginId), String(p.method), p.params);
       case "daemon.down":

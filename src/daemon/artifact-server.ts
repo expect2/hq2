@@ -1,0 +1,741 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { readFileSync } from "node:fs";
+import { extname } from "node:path";
+import type { ArtifactStore } from "./artifacts.js";
+import { locateAnnotationInText, type ArtifactAnnotation } from "../shared/artifacts.js";
+
+export interface ArtifactServerCallbacks {
+  onAnnotate: (params: {
+    revisionRef: string;
+    author: string;
+    text: string;
+    part?: string;
+    quote?: string;
+    occurrence?: number;
+    contextBefore?: string;
+    contextAfter?: string;
+    startLine?: number;
+    endLine?: number;
+  }) => Promise<{ ok: true; annotation: ArtifactAnnotation } | { ok: false; error: string }>;
+  getThreadReplies?: (
+    artifactRef: string,
+    threadId?: string,
+  ) => Promise<Array<{ id: string; author: string; text: string; createdAt: string }>>;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".md": "text/markdown; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+function readBodyJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > 2 * 1024 * 1024) {
+        rejectBody(new Error("Request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        resolveBody(raw ? (JSON.parse(raw) as Record<string, unknown>) : {});
+      } catch (err) {
+        rejectBody(err);
+      }
+    });
+    req.on("error", rejectBody);
+  });
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+/**
+ * Local loopback HTTP server (`127.0.0.1`, ephemeral port) serving the read-only
+ * pure-black obsidian Artifact Viewer inspired by `expect2/ide2`.
+ * - Renders Markdown (headings, tables, code, Mermaid blocks, revision diffs).
+ * - Renders HTML parts in a sandboxed iframe serving co-located immutable assets.
+ * - Accepts text-selection annotations (with surrounding context) and whole-part HTML
+ *   comments, posting them straight back to `hq2d` and the conversation thread.
+ */
+export class ArtifactBrowserServer {
+  private server: Server | null = null;
+  private port = 0;
+
+  constructor(
+    private readonly store: ArtifactStore,
+    private readonly callbacks: ArtifactServerCallbacks,
+  ) {}
+
+  async ensureStarted(): Promise<{ port: number; baseUrl: string }> {
+    if (this.server && this.port > 0) {
+      return { port: this.port, baseUrl: `http://127.0.0.1:${this.port}` };
+    }
+    const server = createServer((req, res) => {
+      void this.handleRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", rejectListen);
+        resolveListen();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      server.close();
+      throw new Error("Failed to bind local artifact viewer server");
+    }
+    this.server = server;
+    this.port = addr.port;
+    return { port: this.port, baseUrl: `http://127.0.0.1:${this.port}` };
+  }
+
+  getArtifactUrl(ref: string, revNumber?: number): string | null {
+    if (!this.port) return null;
+    const clean = ref.trim().toUpperCase();
+    return revNumber !== undefined
+      ? `http://127.0.0.1:${this.port}/a/${encodeURIComponent(clean)}/${revNumber}`
+      : `http://127.0.0.1:${this.port}/a/${encodeURIComponent(clean)}`;
+  }
+
+  async close(): Promise<void> {
+    if (!this.server) return;
+    const srv = this.server;
+    this.server = null;
+    this.port = 0;
+    await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.port || 80}`);
+    const pathname = decodeURIComponent(url.pathname);
+
+    // 1. Serve immutable stored file/asset for sandboxed HTML iframe or download
+    const rawMatch = pathname.match(/^\/raw\/(A\d+)\/(\d+)\/(.+)$/i);
+    if (req.method === "GET" && rawMatch) {
+      const ref = rawMatch[1]!.toUpperCase();
+      const revNum = Number.parseInt(rawMatch[2]!, 10);
+      const relPath = rawMatch[3]!;
+      const fullPath = this.store.resolveStoredFilePath(ref, revNum, relPath);
+      if (!fullPath) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Asset not found");
+        return;
+      }
+      const mime = MIME_BY_EXT[extname(fullPath).toLowerCase()] ?? "application/octet-stream";
+      res.writeHead(200, {
+        "Content-Type": mime,
+        "Cache-Control": "public, max-age=31536000, immutable",
+      });
+      res.end(readFileSync(fullPath));
+      return;
+    }
+
+    // 2. JSON API: read artifact revision + anchored annotations + thread replies
+    const apiReadMatch = pathname.match(/^\/api\/artifact\/(A\d+)(?:\/(\d+))?$/i);
+    if (req.method === "GET" && apiReadMatch) {
+      const ref = apiReadMatch[1]!.toUpperCase();
+      const revParam = apiReadMatch[2] ?? url.searchParams.get("rev");
+      const target = revParam ? `${ref}@${revParam}` : ref;
+      try {
+        const data = this.store.read(target);
+        const prevRev =
+          data.revision.number > 1
+            ? data.artifact.revisions.find((r) => r.number === data.revision.number - 1)
+            : undefined;
+        const prevContents: Record<string, string> = {};
+        if (prevRev) {
+          for (const p of prevRev.parts) {
+            const txt = this.store.readPartText(data.artifact.ref, prevRev.number, p);
+            if (txt !== undefined) prevContents[p.name] = txt;
+          }
+        }
+        // Compute drift-resilient anchoring for earlier-revision annotations
+        const earlierResolved = data.earlierAnnotations.map((ann) => {
+          const partTxt = ann.anchor.part ? data.partContents[ann.anchor.part] : undefined;
+          const loc =
+            partTxt && ann.anchor.quote
+              ? locateAnnotationInText(partTxt, ann.anchor)
+              : { matched: false };
+          return { annotation: ann, locatedInCurrent: loc };
+        });
+        const replies = this.callbacks.getThreadReplies
+          ? await this.callbacks.getThreadReplies(data.artifact.ref, data.artifact.threadId)
+          : [];
+        sendJson(res, 200, {
+          ...data,
+          prevRevisionNumber: prevRev?.number ?? null,
+          prevContents,
+          earlierResolved,
+          replies,
+        });
+      } catch (err) {
+        sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    // 3. JSON API: create annotation from browser viewer
+    const apiAnnotateMatch = pathname.match(/^\/api\/artifact\/(A\d+)\/(\d+)\/annotate$/i);
+    if (req.method === "POST" && apiAnnotateMatch) {
+      const ref = apiAnnotateMatch[1]!.toUpperCase();
+      const revNum = Number.parseInt(apiAnnotateMatch[2]!, 10);
+      const body = await readBodyJson(req);
+      const text = typeof body.text === "string" ? body.text : "";
+      if (!text.trim()) {
+        sendJson(res, 400, { error: "Annotation text is required." });
+        return;
+      }
+      const result = await this.callbacks.onAnnotate({
+        revisionRef: `${ref}@${revNum}`,
+        author: typeof body.author === "string" && body.author.trim() ? body.author.trim() : "you",
+        text,
+        part: typeof body.part === "string" ? body.part : undefined,
+        quote: typeof body.quote === "string" ? body.quote : undefined,
+        occurrence: typeof body.occurrence === "number" ? body.occurrence : undefined,
+        contextBefore: typeof body.contextBefore === "string" ? body.contextBefore : undefined,
+        contextAfter: typeof body.contextAfter === "string" ? body.contextAfter : undefined,
+        startLine: typeof body.startLine === "number" ? body.startLine : undefined,
+        endLine: typeof body.endLine === "number" ? body.endLine : undefined,
+      });
+      if (!result.ok) {
+        sendJson(res, 400, { error: result.error });
+        return;
+      }
+      sendJson(res, 201, { annotation: result.annotation });
+      return;
+    }
+
+    // 4. Viewer HTML page
+    const pageMatch = pathname.match(/^\/a\/(A\d+)(?:\/(\d+))?$/i);
+    if (req.method === "GET" && pageMatch) {
+      const ref = pageMatch[1]!.toUpperCase();
+      const rev = pageMatch[2] ? Number.parseInt(pageMatch[2], 10) : undefined;
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(buildArtifactViewerHtml(ref, rev));
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not found");
+  }
+}
+
+function buildArtifactViewerHtml(ref: string, initialRev?: number): string {
+  const safeRef = JSON.stringify(ref);
+  const safeRev = initialRev !== undefined ? String(initialRev) : "null";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>hq2 · ${ref}</title>
+<style>
+  :root {
+    --paper: #0a0a0c;
+    --pane: #101014;
+    --elevated: #19191f;
+    --selection: #27272f;
+    --border: #2e2e38;
+    --border-strong: #444452;
+    --ink: #ededf0;
+    --dim: #a4a4b0;
+    --muted: #90909c;
+    --faint: #5c5c68;
+    --working: #6dffa6;
+    --warn: #ffe45c;
+    --danger: #ff5d4d;
+    --focus: #6c92ff;
+    --cobalt: #3d6bff;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: var(--paper); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font-size: 14px; line-height: 1.55;
+  }
+  a { color: var(--focus); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .shell { display: flex; flex-direction: column; height: 100vh; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 12px 20px; background: var(--pane); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .brand { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 700; letter-spacing: -0.02em; }
+  .brand-trail { color: var(--cobalt); }
+  .title-block { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .ref-pill {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; font-weight: 600;
+    color: var(--focus); background: var(--selection); padding: 2px 8px; border-radius: 5px;
+  }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .revs { display: flex; align-items: center; gap: 6px; }
+  .btn {
+    background: var(--elevated); color: var(--ink); border: 1px solid var(--border-strong);
+    border-radius: 6px; padding: 5px 11px; font-size: 12px; cursor: pointer; font-weight: 500;
+  }
+  .btn:hover { border-color: var(--focus); }
+  .btn.active { background: var(--selection); border-color: var(--focus); color: var(--ink); }
+  .btn.primary { background: var(--selection); border-color: var(--focus); color: var(--focus); }
+  .parts-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 20px; background: var(--paper); border-bottom: 1px solid var(--border);
+    flex-shrink: 0; flex-wrap: wrap;
+  }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; flex: 1; min-height: 0; }
+  @media (max-width: 960px) { .main { grid-template-columns: 1fr; } }
+  .doc-pane { overflow: auto; padding: 24px 32px 60px; background: var(--paper); }
+  .summary-box {
+    background: var(--elevated); border-left: 2px solid var(--focus);
+    padding: 10px 14px; border-radius: 6px; margin-bottom: 20px; color: var(--dim);
+  }
+  .md-content { max-width: 820px; }
+  .md-content h1, .md-content h2, .md-content h3 { color: var(--ink); margin-top: 22px; margin-bottom: 8px; }
+  .md-content h2 { font-size: 17px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+  .md-content p { color: var(--dim); margin: 0 0 12px; }
+  .md-content pre {
+    background: var(--pane); border: 1px solid var(--border); border-radius: 6px;
+    padding: 12px 14px; overflow: auto; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; color: var(--ink);
+  }
+  .md-content code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px;
+    background: var(--elevated); padding: 1px 5px; border-radius: 4px; color: var(--ink);
+  }
+  .md-content pre code { background: none; padding: 0; }
+  .md-content table { border-collapse: collapse; margin: 12px 0; width: 100%; }
+  .md-content th, .md-content td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; font-size: 13px; }
+  .md-content th { background: var(--pane); color: var(--ink); }
+  .md-content blockquote { margin: 10px 0; padding: 6px 14px; border-left: 2px solid var(--border-strong); color: var(--muted); }
+  .md-content ul, .md-content ol { color: var(--dim); padding-left: 22px; }
+  .diff-view { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; white-space: pre-wrap; }
+  .diff-add { background: #0f2419; color: var(--working); display: block; padding: 1px 8px; }
+  .diff-del { background: #261214; color: var(--danger); display: block; padding: 1px 8px; }
+  .diff-ctx { color: var(--muted); display: block; padding: 1px 8px; }
+  iframe.html-preview {
+    width: 100%; height: calc(100vh - 180px); border: 1px solid var(--border);
+    border-radius: 8px; background: #fff;
+  }
+  .notes-pane {
+    display: flex; flex-direction: column; background: var(--pane);
+    border-left: 1px solid var(--border); min-height: 0;
+  }
+  .notes-header {
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 13px;
+  }
+  .notes-list { flex: 1; overflow: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .note-card {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  }
+  .note-card.earlier { border-color: var(--border); opacity: 0.92; }
+  .note-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+  .note-author { font-weight: 600; color: var(--ink); }
+  .rev-tag { font-family: ui-monospace, monospace; font-size: 11px; color: var(--warn); background: var(--selection); padding: 1px 6px; border-radius: 4px; }
+  .note-quote {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px;
+    color: var(--muted); border-left: 2px solid var(--focus); padding-left: 8px; margin: 4px 0 8px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .note-body { color: var(--ink); font-size: 13px; white-space: pre-wrap; }
+  .composer {
+    padding: 12px 16px; border-top: 1px solid var(--border); background: var(--pane);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .target-label { font-size: 12px; color: var(--focus); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  textarea {
+    width: 100%; min-height: 68px; resize: vertical;
+    background: var(--elevated); color: var(--ink); border: 1px solid var(--border-strong);
+    border-radius: 6px; padding: 8px 10px; font: inherit; font-size: 13px;
+  }
+  textarea:focus { outline: none; border-color: var(--focus); }
+  .composer-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .hint { font-size: 11px; color: var(--muted); }
+  .selection-fab {
+    position: fixed; display: none; z-index: 50;
+    background: var(--elevated); color: var(--focus); border: 1px solid var(--focus);
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+  }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="title-block">
+      <span class="brand">hq2 <span class="brand-trail">━</span></span>
+      <span id="ref-pill" class="ref-pill">${ref}</span>
+      <h1 id="title">Loading…</h1>
+      <span id="meta" class="meta"></span>
+    </div>
+    <div id="revs" class="revs"></div>
+  </header>
+  <div class="parts-bar">
+    <div id="part-tabs" class="tabs"></div>
+    <div class="tabs">
+      <button id="diff-toggle" class="btn" style="display:none">Changed since prev</button>
+    </div>
+  </div>
+  <div class="main">
+    <div class="doc-pane">
+      <div id="summary" class="summary-box"></div>
+      <div id="viewer"></div>
+    </div>
+    <aside class="notes-pane">
+      <div class="notes-header">
+        <span id="notes-title">Annotations</span>
+        <button id="whole-part-btn" class="btn">Comment on whole part</button>
+      </div>
+      <div id="notes-list" class="notes-list"></div>
+      <div class="composer">
+        <div class="target-label">
+          <span id="target-text">Annotate revision</span>
+          <button id="clear-quote" class="btn" style="display:none;padding:2px 6px;font-size:11px">Clear selection</button>
+        </div>
+        <textarea id="note-input" placeholder="Add an annotation… (@mention wakes an agent; plain notes do not)"></textarea>
+        <div class="composer-actions">
+          <span id="status-msg" class="hint">Select text in the document to anchor a quote</span>
+          <button id="submit-note" class="btn primary">Post annotation</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+<button id="selection-fab" class="selection-fab">Annotate selection</button>
+
+<script>
+const ARTIFACT_REF = ${safeRef};
+let currentRev = ${safeRev};
+let state = null;
+let activePart = null;
+let showDiff = false;
+let selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
+
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+
+// Lightweight GFM Markdown renderer (headings, fenced code, tables, lists, blockquotes, inline formatting)
+function renderMarkdown(md) {
+  const lines = md.replace(/\\r\\n/g, "\\n").split("\\n");
+  let out = [];
+  let inCode = false, codeLines = [];
+  let inList = false;
+  let inTable = false, tableRows = [];
+
+  const flushList = () => { if (inList) { out.push("</ul>"); inList = false; } };
+  const flushTable = () => {
+    if (!inTable) return;
+    let html = "<table>";
+    tableRows.forEach((row, idx) => {
+      if (idx === 1 && row.every(c => /^:?-{2,}:?$/.test(c.trim()))) return;
+      const tag = idx === 0 ? "th" : "td";
+      html += "<tr>" + row.map(c => "<" + tag + ">" + inlineMd(c.trim()) + "</" + tag + ">").join("") + "</tr>";
+    });
+    html += "</table>";
+    out.push(html);
+    inTable = false; tableRows = [];
+  };
+
+  function inlineMd(s) {
+    let x = esc(s);
+    x = x.replace(/\`([^\`]+)\`/g, "<code>$1</code>");
+    x = x.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
+    x = x.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    return x;
+  }
+
+  for (const line of lines) {
+    if (line.trim().startsWith("\`\`\`")) {
+      flushList(); flushTable();
+      if (!inCode) { inCode = true; codeLines = []; }
+      else { out.push("<pre><code>" + esc(codeLines.join("\\n")) + "</code></pre>"); inCode = false; }
+      continue;
+    }
+    if (inCode) { codeLines.push(line); continue; }
+    if (line.trim().startsWith("|") && line.trim().endsWith("|")) {
+      flushList();
+      inTable = true;
+      tableRows.push(line.trim().slice(1, -1).split("|"));
+      continue;
+    } else { flushTable(); }
+
+    const h = line.match(/^(#{1,4})\\s+(.+)$/);
+    if (h) {
+      flushList();
+      const lvl = h[1].length;
+      out.push("<h" + lvl + ">" + inlineMd(h[2]) + "</h" + lvl + ">");
+      continue;
+    }
+    const li = line.match(/^\\s*[-*]\\s+(.+)$/);
+    if (li) {
+      if (!inList) { out.push("<ul>"); inList = true; }
+      out.push("<li>" + inlineMd(li[1]) + "</li>");
+      continue;
+    } else { flushList(); }
+
+    if (line.startsWith("> ")) {
+      out.push("<blockquote>" + inlineMd(line.slice(2)) + "</blockquote>");
+      continue;
+    }
+    if (line.trim() === "---") { out.push("<hr style=\\"border:none;border-top:1px solid var(--border)\\" />"); continue; }
+    if (!line.trim()) continue;
+    out.push("<p>" + inlineMd(line) + "</p>");
+  }
+  flushList(); flushTable();
+  if (inCode) out.push("<pre><code>" + esc(codeLines.join("\\n")) + "</code></pre>");
+  return '<div class="md-content">' + out.join("\\n") + "</div>";
+}
+
+function renderSimpleDiff(prevText, nextText) {
+  const a = (prevText || "").split("\\n");
+  const b = (nextText || "").split("\\n");
+  const bSet = new Set(b);
+  const aSet = new Set(a);
+  const out = [];
+  for (const line of a) {
+    if (!bSet.has(line)) out.push('<span class="diff-del">- ' + esc(line) + "</span>");
+  }
+  for (const line of b) {
+    if (!aSet.has(line)) out.push('<span class="diff-add">+ ' + esc(line) + "</span>");
+    else out.push('<span class="diff-ctx">  ' + esc(line) + "</span>");
+  }
+  return '<div class="diff-view">' + out.join("") + "</div>";
+}
+
+async function load(rev) {
+  const q = rev ? "?rev=" + rev : "";
+  const res = await fetch("/api/artifact/" + encodeURIComponent(ARTIFACT_REF) + q);
+  if (!res.ok) {
+    document.getElementById("title").textContent = "Artifact not found";
+    return;
+  }
+  state = await res.json();
+  currentRev = state.revision.number;
+  if (!activePart || !state.revision.parts.some(p => p.name === activePart)) {
+    activePart = state.revision.parts[0]?.name || null;
+  }
+  render();
+}
+
+function updateTargetLabel() {
+  const label = document.getElementById("target-text");
+  const clearBtn = document.getElementById("clear-quote");
+  const revRef = state ? state.revision.ref : ARTIFACT_REF;
+  if (selectedAnchor.quote) {
+    const short = selectedAnchor.quote.length > 42 ? selectedAnchor.quote.slice(0, 40) + "…" : selectedAnchor.quote;
+    label.textContent = "Annotate " + revRef + " · “" + short + "”" + (activePart ? " in " + activePart : "");
+    clearBtn.style.display = "inline-block";
+  } else if (activePart) {
+    label.textContent = "Annotate " + revRef + " · whole part (" + activePart + ")";
+    clearBtn.style.display = "none";
+  } else {
+    label.textContent = "Annotate " + revRef + " (whole artifact)";
+    clearBtn.style.display = "none";
+  }
+}
+
+function render() {
+  if (!state) return;
+  document.getElementById("ref-pill").textContent = state.revision.ref;
+  document.getElementById("title").textContent = state.artifact.title;
+  document.getElementById("meta").textContent = state.revision.author + " · " + new Date(state.revision.createdAt).toLocaleString();
+  document.getElementById("summary").textContent = state.revision.summary;
+
+  // Revision switcher
+  const revsEl = document.getElementById("revs");
+  revsEl.innerHTML = "";
+  for (const r of state.artifact.revisions) {
+    const b = document.createElement("button");
+    b.className = "btn" + (r.number === state.revision.number ? " active" : "");
+    b.textContent = "@" + r.number;
+    b.onclick = () => { showDiff = false; selectedAnchor = { quote: null, contextBefore: null, contextAfter: null }; load(r.number); };
+    revsEl.appendChild(b);
+  }
+
+  // Part tabs
+  const tabsEl = document.getElementById("part-tabs");
+  tabsEl.innerHTML = "";
+  for (const p of state.revision.parts) {
+    if (p.kind === "link") {
+      const a = document.createElement("a");
+      a.className = "btn";
+      a.href = p.url;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = p.name + (p.pinnedRef ? " (" + p.pinnedRef + ")" : "") + " ↗";
+      tabsEl.appendChild(a);
+      continue;
+    }
+    const b = document.createElement("button");
+    b.className = "btn" + (p.name === activePart ? " active" : "");
+    b.textContent = p.name;
+    b.onclick = () => { activePart = p.name; showDiff = false; selectedAnchor = { quote: null, contextBefore: null, contextAfter: null }; render(); };
+    tabsEl.appendChild(b);
+  }
+
+  // Diff toggle
+  const diffBtn = document.getElementById("diff-toggle");
+  const curPartObj = state.revision.parts.find(p => p.name === activePart);
+  const canDiff = state.prevRevisionNumber && curPartObj && (curPartObj.kind === "markdown" || curPartObj.kind === "text") && state.prevContents[curPartObj.name] !== undefined;
+  diffBtn.style.display = canDiff ? "inline-block" : "none";
+  diffBtn.className = "btn" + (showDiff ? " active" : "");
+  diffBtn.textContent = "Changed since @" + state.prevRevisionNumber;
+  diffBtn.onclick = () => { showDiff = !showDiff; render(); };
+
+  // Main viewer
+  const viewer = document.getElementById("viewer");
+  if (!curPartObj) {
+    viewer.innerHTML = '<div class="empty">No readable part selected.</div>';
+  } else if (curPartObj.kind === "html") {
+    const src = "/raw/" + encodeURIComponent(state.artifact.ref) + "/" + state.revision.number + "/" + encodeURIComponent(curPartObj.storedRelPath || curPartObj.name);
+    viewer.innerHTML = '<iframe class="html-preview" sandbox="allow-scripts" src="' + src + '"></iframe>';
+  } else if (showDiff && canDiff) {
+    viewer.innerHTML = renderSimpleDiff(state.prevContents[curPartObj.name], state.partContents[curPartObj.name] || "");
+  } else if (curPartObj.kind === "markdown") {
+    viewer.innerHTML = renderMarkdown(state.partContents[curPartObj.name] || "");
+  } else {
+    viewer.innerHTML = '<pre style="background:var(--pane);padding:14px;border-radius:6px;overflow:auto">' + esc(state.partContents[curPartObj.name] || "") + "</pre>";
+  }
+
+  // Annotations list (current revision + earlier revisions clearly labelled)
+  const listEl = document.getElementById("notes-list");
+  const totalNotes = state.annotations.length + (state.earlierResolved?.length || 0);
+  document.getElementById("notes-title").textContent = "Annotations (" + totalNotes + ")";
+  const cards = [];
+  for (const ann of state.annotations) {
+    cards.push(renderNoteCard(ann, false));
+  }
+  for (const item of (state.earlierResolved || [])) {
+    cards.push(renderNoteCard(item.annotation, true, item.locatedInCurrent));
+  }
+  listEl.innerHTML = cards.length ? cards.join("") : '<div class="empty">No annotations yet. Select any text in the document to annotate it.</div>';
+
+  // Wire "view @1" links
+  listEl.querySelectorAll("[data-jump-rev]").forEach(el => {
+    el.onclick = () => load(Number(el.getAttribute("data-jump-rev")));
+  });
+
+  updateTargetLabel();
+}
+
+function renderNoteCard(ann, isEarlier, loc) {
+  const quoteHtml = ann.anchor?.quote
+    ? '<div class="note-quote">' + esc(ann.anchor.quote) + "</div>"
+    : (ann.anchor?.part ? '<div class="note-quote">on whole ' + esc(ann.anchor.part) + "</div>" : "");
+  const badge = isEarlier
+    ? '<button class="rev-tag" data-jump-rev="' + ann.revisionNumber + '" style="border:none;cursor:pointer">on @' + ann.revisionNumber + (loc && !loc.matched ? " · changed · view" : "") + "</button>"
+    : '<span class="meta">@' + ann.revisionNumber + "</span>";
+  return '<div class="note-card' + (isEarlier ? " earlier" : "") + '">' +
+    '<div class="note-head"><span class="note-author">' + esc(ann.author) + "</span>" + badge + "</div>" +
+    quoteHtml +
+    '<div class="note-body">' + esc(ann.text) + "</div></div>";
+}
+
+// Selection popover for Markdown/text parts (ide2 pattern)
+const fab = document.getElementById("selection-fab");
+document.addEventListener("mouseup", () => {
+  const sel = window.getSelection();
+  const txt = sel ? sel.toString().trim() : "";
+  const viewer = document.getElementById("viewer");
+  if (!txt || !sel.rangeCount || !viewer.contains(sel.anchorNode)) {
+    fab.style.display = "none";
+    return;
+  }
+  const rect = sel.getRangeAt(0).getBoundingClientRect();
+  fab.style.left = Math.max(12, Math.min(window.innerWidth - 160, rect.left)) + "px";
+  fab.style.top = Math.max(12, rect.top - 36) + "px";
+  fab.style.display = "block";
+});
+
+fab.onclick = () => {
+  const sel = window.getSelection();
+  const txt = sel ? sel.toString().trim() : "";
+  fab.style.display = "none";
+  if (!txt) return;
+  selectedAnchor = { quote: txt, contextBefore: null, contextAfter: null };
+  updateTargetLabel();
+  document.getElementById("note-input").focus();
+};
+
+document.getElementById("whole-part-btn").onclick = () => {
+  selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
+  updateTargetLabel();
+  document.getElementById("note-input").focus();
+};
+
+document.getElementById("clear-quote").onclick = () => {
+  selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
+  updateTargetLabel();
+};
+
+document.getElementById("submit-note").onclick = async () => {
+  if (!state) return;
+  const input = document.getElementById("note-input");
+  const status = document.getElementById("status-msg");
+  const text = input.value.trim();
+  if (!text) return;
+  status.textContent = "Posting annotation…";
+  const res = await fetch("/api/artifact/" + encodeURIComponent(state.artifact.ref) + "/" + state.revision.number + "/annotate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      part: activePart,
+      quote: selectedAnchor.quote || undefined,
+      text,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    status.textContent = data.error || "Failed to post annotation";
+    return;
+  }
+  input.value = "";
+  selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
+  status.textContent = "Annotation posted and mirrored to thread.";
+  await load(currentRev);
+};
+
+load(currentRev);
+</script>
+</body>
+</html>`;
+}

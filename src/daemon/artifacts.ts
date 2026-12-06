@@ -1,0 +1,719 @@
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { getHq2Paths } from "../shared/paths.js";
+import {
+  findQuoteOccurrences,
+  parseArtifactRef,
+  type ArtifactAnnotation,
+  type ArtifactAnnotationAnchor,
+  type ArtifactPart,
+  type ArtifactPartKind,
+  type ArtifactRecord,
+  type ArtifactRevision,
+  type ArtifactSummary,
+  type QuoteMatchCandidate,
+} from "../shared/artifacts.js";
+
+export interface PublishArtifactInput {
+  title?: string;
+  summary: string;
+  author: string;
+  conversationId: string;
+  channel: string;
+  /** Optional base revision when revising an existing artifact (e.g. `A17@1`). */
+  revise?: string;
+  /** Local file paths to snapshot into this revision. */
+  files?: string[];
+  /** Inline text/Markdown snippets to store as parts. */
+  texts?: Array<{ name?: string; content: string }>;
+  /** External links (PR, commit, run URL). */
+  links?: Array<{ url: string; name?: string; pinnedRef?: string }>;
+  /** Optional idempotency key so retries never create duplicate cards/revisions. */
+  idempotencyKey?: string;
+  /** Working directory for resolving relative `--file` paths. */
+  cwd?: string;
+}
+
+export interface PublishArtifactResult {
+  artifact: ArtifactRecord;
+  revision: ArtifactRevision;
+  deduplicated: boolean;
+}
+
+export interface AnnotateArtifactInput {
+  revisionRef: string;
+  author: string;
+  text: string;
+  part?: string;
+  quote?: string;
+  occurrence?: number;
+  contextBefore?: string;
+  contextAfter?: string;
+  startLine?: number;
+  endLine?: number;
+  threadMessageId?: string;
+  idempotencyKey?: string;
+}
+
+export interface AnnotateArtifactResult {
+  ok: true;
+  artifact: ArtifactRecord;
+  annotation: ArtifactAnnotation;
+  deduplicated: boolean;
+}
+
+export interface AmbiguousQuoteResult {
+  ok: false;
+  ambiguous: true;
+  part: string;
+  quote: string;
+  candidates: QuoteMatchCandidate[];
+}
+
+export interface ReadArtifactResult {
+  artifact: ArtifactRecord;
+  revision: ArtifactRevision;
+  /** Exact opened revision reference, e.g. `A17@2`. */
+  openedRef: string;
+  /** Part contents (for text/markdown/html parts). */
+  partContents: Record<string, string>;
+  /** Annotations on this revision. */
+  annotations: ArtifactAnnotation[];
+  /** Annotations from earlier revisions when reading the latest revision. */
+  earlierAnnotations: ArtifactAnnotation[];
+}
+
+/**
+ * Extracts local relative asset references (img src, script src, link href) from an HTML file.
+ * Ignores absolute URLs (`http://`, `https://`, `data:`, `//`, `#`, `mailto:`).
+ */
+export function extractHtmlRelativeAssets(html: string): string[] {
+  const found = new Set<string>();
+  const attrRe = /(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(html)) !== null) {
+    const raw = (match[1] ?? match[2] ?? "").trim();
+    if (!raw) continue;
+    if (
+      raw.startsWith("http://") ||
+      raw.startsWith("https://") ||
+      raw.startsWith("//") ||
+      raw.startsWith("data:") ||
+      raw.startsWith("mailto:") ||
+      raw.startsWith("javascript:") ||
+      raw.startsWith("#") ||
+      raw.startsWith("/")
+    ) {
+      continue;
+    }
+    const clean = raw.split(/[?#]/, 1)[0]?.trim();
+    if (clean) found.add(clean);
+  }
+  return [...found];
+}
+
+function detectPartKind(filePath: string): ArtifactPartKind {
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".md" || ext === ".markdown" || ext === ".mdx") return "markdown";
+  if (ext === ".html" || ext === ".htm") return "html";
+  if (
+    ext === ".txt" ||
+    ext === ".ts" ||
+    ext === ".tsx" ||
+    ext === ".js" ||
+    ext === ".jsx" ||
+    ext === ".json" ||
+    ext === ".diff" ||
+    ext === ".patch" ||
+    ext === ".yaml" ||
+    ext === ".yml" ||
+    ext === ".sh"
+  ) {
+    return "text";
+  }
+  return "file";
+}
+
+function inferLinkName(url: string): string {
+  const pr = url.match(/\/pull\/(\d+)/);
+  if (pr) return `PR #${pr[1]}`;
+  const commit = url.match(/\/commit\/([0-9a-f]{7,40})/i);
+  if (commit) return `commit ${commit[1]!.slice(0, 7)}`;
+  try {
+    const u = new URL(url);
+    const tail = u.pathname.split("/").filter(Boolean).slice(-2).join("/");
+    return tail ? `${u.hostname}/${tail}` : u.hostname;
+  } catch {
+    return url.slice(0, 48);
+  }
+}
+
+/**
+ * Immutable artifact store under `<hq2Home>/artifacts/`.
+ * - Used directly as the store for standalone / no-Board sessions.
+ * - Acts as the immutable local cache for Board-backed teams so the browser viewer
+ *   can serve remote-host artifacts and their relative assets reliably.
+ */
+export class ArtifactStore {
+  readonly rootDir: string;
+  private readonly indexPath: string;
+  private nextNumber = 1;
+  private readonly records = new Map<string, ArtifactRecord>();
+
+  constructor(hq2Home?: string) {
+    this.rootDir = getHq2Paths(hq2Home).artifactsDir;
+    this.indexPath = join(this.rootDir, "index.json");
+    this.loadIndex();
+  }
+
+  private loadIndex(): void {
+    this.records.clear();
+    this.nextNumber = 1;
+    if (!existsSync(this.indexPath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.indexPath, "utf8")) as {
+        nextNumber?: number;
+        refs?: string[];
+      };
+      if (typeof parsed.nextNumber === "number" && parsed.nextNumber >= 1) {
+        this.nextNumber = parsed.nextNumber;
+      }
+      const refs = Array.isArray(parsed.refs) ? parsed.refs : [];
+      for (const ref of refs) {
+        const recPath = this.recordPath(ref);
+        if (!existsSync(recPath)) continue;
+        try {
+          const rec = JSON.parse(readFileSync(recPath, "utf8")) as ArtifactRecord;
+          if (rec && rec.ref) {
+            this.records.set(rec.ref.toUpperCase(), rec);
+            const num = Number.parseInt(rec.ref.slice(1), 10);
+            if (Number.isFinite(num) && num >= this.nextNumber) {
+              this.nextNumber = num + 1;
+            }
+          }
+        } catch {
+          // Skip malformed artifact record
+        }
+      }
+    } catch {
+      // Fall back to scanning directories if index.json is missing/corrupt
+      if (existsSync(this.rootDir)) {
+        for (const entry of readdirSync(this.rootDir)) {
+          if (!/^A\d+$/i.test(entry)) continue;
+          const recPath = this.recordPath(entry);
+          if (!existsSync(recPath)) continue;
+          try {
+            const rec = JSON.parse(readFileSync(recPath, "utf8")) as ArtifactRecord;
+            if (rec?.ref) {
+              this.records.set(rec.ref.toUpperCase(), rec);
+              const num = Number.parseInt(rec.ref.slice(1), 10);
+              if (Number.isFinite(num) && num >= this.nextNumber) {
+                this.nextNumber = num + 1;
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  private recordPath(ref: string): string {
+    return join(this.rootDir, ref.toUpperCase(), "artifact.json");
+  }
+
+  getRevisionFilesDir(ref: string, revNumber: number): string {
+    return join(this.rootDir, ref.toUpperCase(), `v${revNumber}`, "files");
+  }
+
+  private saveRecord(record: ArtifactRecord): void {
+    const dir = join(this.rootDir, record.ref);
+    mkdirSync(dir, { recursive: true });
+    const recPath = this.recordPath(record.ref);
+    const tmp = `${recPath}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+    renameSync(tmp, recPath);
+
+    mkdirSync(this.rootDir, { recursive: true });
+    const idxTmp = `${this.indexPath}.${process.pid}.tmp`;
+    const index = {
+      nextNumber: this.nextNumber,
+      refs: [...this.records.keys()].sort((a, b) => {
+        const na = Number.parseInt(a.slice(1), 10) || 0;
+        const nb = Number.parseInt(b.slice(1), 10) || 0;
+        return na - nb;
+      }),
+    };
+    writeFileSync(idxTmp, `${JSON.stringify(index, null, 2)}\n`, "utf8");
+    renameSync(idxTmp, this.indexPath);
+  }
+
+  get(ref: string): ArtifactRecord | undefined {
+    return this.records.get(ref.trim().toUpperCase());
+  }
+
+  list(conversationId?: string): ArtifactSummary[] {
+    const all = [...this.records.values()];
+    const filtered = conversationId
+      ? all.filter((a) => a.conversationId === conversationId)
+      : all;
+    return filtered
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .map((a) => {
+        const latest = a.revisions[a.revisions.length - 1]!;
+        return {
+          ref: a.ref,
+          latestRevisionRef: latest.ref,
+          latestRevisionNumber: latest.number,
+          title: a.title,
+          author: a.author,
+          conversationId: a.conversationId,
+          channel: a.channel,
+          threadId: a.threadId,
+          summary: latest.summary,
+          parts: latest.parts,
+          annotationCount: a.annotations.length,
+          updatedAt: a.updatedAt,
+        };
+      });
+  }
+
+  setThreadId(ref: string, threadId: string): void {
+    const rec = this.get(ref);
+    if (!rec || rec.threadId === threadId) return;
+    rec.threadId = threadId;
+    this.saveRecord(rec);
+  }
+
+  publish(input: PublishArtifactInput): PublishArtifactResult {
+    const summary = input.summary?.trim();
+    if (!summary) {
+      throw new Error("Artifact --summary is required (plain text describing the work).");
+    }
+
+    const fileInputs = input.files ?? [];
+    const textInputs = input.texts ?? [];
+    const linkInputs = input.links ?? [];
+    if (fileInputs.length === 0 && textInputs.length === 0 && linkInputs.length === 0) {
+      throw new Error("Artifact publish requires at least one --file, --text, or --link.");
+    }
+
+    const baseCwd = input.cwd ?? process.cwd();
+
+    // Validate ALL local files and HTML relative assets BEFORE mutating any state!
+    const stagedFiles: Array<{
+      absPath: string;
+      name: string;
+      kind: ArtifactPartKind;
+      assets: Array<{ rel: string; absPath: string }>;
+    }> = [];
+    const usedNames = new Set<string>();
+    const uniqueName = (preferred: string): string => {
+      if (!usedNames.has(preferred)) {
+        usedNames.add(preferred);
+        return preferred;
+      }
+      const ext = extname(preferred);
+      const stem = ext ? preferred.slice(0, -ext.length) : preferred;
+      let i = 2;
+      while (usedNames.has(`${stem}-${i}${ext}`)) i++;
+      const chosen = `${stem}-${i}${ext}`;
+      usedNames.add(chosen);
+      return chosen;
+    };
+
+    for (const rawFile of fileInputs) {
+      const absPath = isAbsolute(rawFile) ? rawFile : resolve(baseCwd, rawFile);
+      if (!existsSync(absPath)) {
+        throw new Error(`Artifact file not found: ${rawFile}`);
+      }
+      const st = statSync(absPath);
+      if (!st.isFile()) {
+        throw new Error(`Artifact path is not a file: ${rawFile}`);
+      }
+      const kind = detectPartKind(absPath);
+      const assets: Array<{ rel: string; absPath: string }> = [];
+      if (kind === "html") {
+        const html = readFileSync(absPath, "utf8");
+        const relAssets = extractHtmlRelativeAssets(html);
+        const htmlDir = dirname(absPath);
+        for (const rel of relAssets) {
+          const assetAbs = resolve(htmlDir, rel);
+          if (!existsSync(assetAbs) || !statSync(assetAbs).isFile()) {
+            throw new Error(
+              `Missing local asset "${rel}" referenced by HTML file "${basename(absPath)}". Publish refused.`,
+            );
+          }
+          // Ensure asset stays cleanly representable under files/
+          const normalizedRel = normalize(rel).replace(/^(\.\.\/)+/, "");
+          assets.push({ rel: normalizedRel, absPath: assetAbs });
+        }
+      }
+      stagedFiles.push({
+        absPath,
+        name: uniqueName(basename(absPath)),
+        kind,
+        assets,
+      });
+    }
+
+    const now = new Date().toISOString();
+
+    // Case 1: Revising an existing artifact (`--revise A17@1`)
+    if (input.revise) {
+      const parsed = parseArtifactRef(input.revise);
+      if (!parsed || parsed.revision === undefined) {
+        throw new Error(
+          `Invalid --revise target "${input.revise}". Pass the exact base revision you read, e.g. --revise A17@1.`,
+        );
+      }
+      const existing = this.get(parsed.ref);
+      if (!existing) {
+        throw new Error(`Artifact "${parsed.ref}" not found.`);
+      }
+      const latest = existing.revisions[existing.revisions.length - 1]!;
+      // Idempotent retry check (explicit key OR identical summary + part hashes against latest revision)
+      if (input.idempotencyKey && latest.idempotencyKey === input.idempotencyKey) {
+        return { artifact: existing, revision: latest, deduplicated: true };
+      }
+      if (latest.number !== parsed.revision) {
+        throw new Error(
+          `Stale base revision ${input.revise}: current revision is ${latest.ref}. Read ${latest.ref} before revising.`,
+        );
+      }
+
+      // If retrying an identical revision right against the base (same author, summary, and exact part content),
+      // treat it as an idempotent retry rather than spawning a duplicate revision.
+      const incomingSignature = [
+        ...stagedFiles.map((f) => `f:${f.name}:${readFileSync(f.absPath).toString("base64")}`),
+        ...textInputs.map((t, i) => `t:${t.name ?? `note-${i + 1}.md`}:${t.content}`),
+        ...linkInputs.map((l) => `l:${l.url}:${l.pinnedRef ?? ""}`),
+      ];
+      const latestFilesDir = this.getRevisionFilesDir(existing.ref, latest.number);
+      const latestSignature = latest.parts.map((p) => {
+        if (p.kind === "link") return `l:${p.url ?? ""}:${p.pinnedRef ?? ""}`;
+        if (p.storedRelPath) {
+          const full = join(latestFilesDir, p.storedRelPath);
+          if (existsSync(full)) {
+            return `f:${p.name}:${readFileSync(full).toString("base64")}`;
+          }
+        }
+        return `t:${p.name}:`;
+      });
+      if (
+        latest.summary === summary &&
+        latest.author === input.author &&
+        incomingSignature.length === latestSignature.length &&
+        incomingSignature.every((s, idx) => s === latestSignature[idx])
+      ) {
+        return { artifact: existing, revision: latest, deduplicated: true };
+      }
+
+      const nextNum = latest.number + 1;
+      const revRef = `${existing.ref}@${nextNum}`;
+      const parts = this.materializeParts(existing.ref, nextNum, stagedFiles, textInputs, linkInputs, uniqueName);
+      const revision: ArtifactRevision = {
+        number: nextNum,
+        ref: revRef,
+        createdAt: now,
+        author: input.author,
+        summary,
+        parts,
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      };
+      if (input.title?.trim()) {
+        existing.title = input.title.trim();
+      }
+      existing.revisions.push(revision);
+      existing.updatedAt = now;
+      this.saveRecord(existing);
+      return { artifact: existing, revision, deduplicated: false };
+    }
+
+    // Case 2: Publishing a brand new artifact (`A17@1`)
+    const title = input.title?.trim();
+    if (!title) {
+      throw new Error("Artifact --title is required when publishing a new artifact.");
+    }
+    if (input.idempotencyKey) {
+      for (const rec of this.records.values()) {
+        const rev1 = rec.revisions[0];
+        if (rev1?.idempotencyKey === input.idempotencyKey) {
+          return { artifact: rec, revision: rev1, deduplicated: true };
+        }
+      }
+    }
+
+    const ref = `A${this.nextNumber++}`;
+    const revRef = `${ref}@1`;
+    const parts = this.materializeParts(ref, 1, stagedFiles, textInputs, linkInputs, uniqueName);
+    const revision: ArtifactRevision = {
+      number: 1,
+      ref: revRef,
+      createdAt: now,
+      author: input.author,
+      summary,
+      parts,
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    };
+    const record: ArtifactRecord = {
+      ref,
+      title,
+      author: input.author,
+      conversationId: input.conversationId,
+      channel: input.channel,
+      createdAt: now,
+      updatedAt: now,
+      revisions: [revision],
+      annotations: [],
+    };
+    this.records.set(ref, record);
+    this.saveRecord(record);
+    return { artifact: record, revision, deduplicated: false };
+  }
+
+  private materializeParts(
+    ref: string,
+    revNumber: number,
+    stagedFiles: Array<{
+      absPath: string;
+      name: string;
+      kind: ArtifactPartKind;
+      assets: Array<{ rel: string; absPath: string }>;
+    }>,
+    textInputs: Array<{ name?: string; content: string }>,
+    linkInputs: Array<{ url: string; name?: string; pinnedRef?: string }>,
+    uniqueName: (preferred: string) => string,
+  ): ArtifactPart[] {
+    const filesDir = this.getRevisionFilesDir(ref, revNumber);
+    mkdirSync(filesDir, { recursive: true });
+    const parts: ArtifactPart[] = [];
+
+    for (const t of textInputs) {
+      const name = uniqueName(t.name?.trim() || "note.md");
+      const dest = join(filesDir, name);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, t.content, "utf8");
+      parts.push({
+        name,
+        kind: detectPartKind(name) === "file" ? "markdown" : detectPartKind(name),
+        storedRelPath: name,
+        sizeBytes: Buffer.byteLength(t.content, "utf8"),
+      });
+    }
+
+    for (const f of stagedFiles) {
+      const dest = join(filesDir, f.name);
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(f.absPath, dest);
+      const bundledAssets: string[] = [];
+      for (const asset of f.assets) {
+        const assetDest = join(filesDir, asset.rel);
+        // Prevent path traversal outside filesDir
+        const relCheck = relative(filesDir, assetDest);
+        if (relCheck.startsWith("..")) continue;
+        mkdirSync(dirname(assetDest), { recursive: true });
+        copyFileSync(asset.absPath, assetDest);
+        bundledAssets.push(asset.rel);
+      }
+      parts.push({
+        name: f.name,
+        kind: f.kind,
+        storedRelPath: f.name,
+        ...(bundledAssets.length > 0 ? { bundledAssets } : {}),
+        sizeBytes: statSync(dest).size,
+      });
+    }
+
+    for (const l of linkInputs) {
+      const name = uniqueName(l.name?.trim() || inferLinkName(l.url));
+      parts.push({
+        name,
+        kind: "link",
+        url: l.url,
+        ...(l.pinnedRef ? { pinnedRef: l.pinnedRef } : {}),
+      });
+    }
+
+    return parts;
+  }
+
+  readPartText(ref: string, revNumber: number, part: ArtifactPart): string | undefined {
+    if (!part.storedRelPath) return undefined;
+    const full = join(this.getRevisionFilesDir(ref, revNumber), part.storedRelPath);
+    if (!existsSync(full)) return undefined;
+    if (part.kind === "file") return undefined;
+    return readFileSync(full, "utf8");
+  }
+
+  resolveStoredFilePath(ref: string, revNumber: number, relPath: string): string | null {
+    const base = this.getRevisionFilesDir(ref, revNumber);
+    const full = resolve(base, relPath);
+    const check = relative(base, full);
+    if (check.startsWith("..") || isAbsolute(check)) return null;
+    return existsSync(full) ? full : null;
+  }
+
+  read(refInput: string): ReadArtifactResult {
+    const parsed = parseArtifactRef(refInput);
+    if (!parsed) {
+      throw new Error(`Invalid artifact reference "${refInput}". Expected e.g. A17 or A17@1.`);
+    }
+    const artifact = this.get(parsed.ref);
+    if (!artifact) {
+      throw new Error(`Artifact "${parsed.ref}" not found.`);
+    }
+    const latest = artifact.revisions[artifact.revisions.length - 1]!;
+    const revision =
+      parsed.revision !== undefined
+        ? artifact.revisions.find((r) => r.number === parsed.revision)
+        : latest;
+    if (!revision) {
+      throw new Error(
+        `Revision ${parsed.ref}@${parsed.revision} not found (latest is ${latest.ref}).`,
+      );
+    }
+
+    const partContents: Record<string, string> = {};
+    for (const p of revision.parts) {
+      const txt = this.readPartText(artifact.ref, revision.number, p);
+      if (txt !== undefined) {
+        partContents[p.name] = txt;
+      }
+    }
+
+    const annotations = artifact.annotations.filter((a) => a.revisionNumber === revision.number);
+    const earlierAnnotations =
+      revision.number === latest.number
+        ? artifact.annotations.filter((a) => a.revisionNumber < revision.number)
+        : [];
+
+    return {
+      artifact,
+      revision,
+      openedRef: revision.ref,
+      partContents,
+      annotations,
+      earlierAnnotations,
+    };
+  }
+
+  annotate(input: AnnotateArtifactInput): AnnotateArtifactResult | AmbiguousQuoteResult {
+    const parsed = parseArtifactRef(input.revisionRef);
+    if (!parsed || parsed.revision === undefined) {
+      throw new Error(
+        `annotate requires an exact revision reference (e.g. A17@1), got "${input.revisionRef}".`,
+      );
+    }
+    const text = input.text.trim();
+    if (!text) {
+      throw new Error("Annotation comment text cannot be empty.");
+    }
+    const artifact = this.get(parsed.ref);
+    if (!artifact) {
+      throw new Error(`Artifact "${parsed.ref}" not found.`);
+    }
+    const revision = artifact.revisions.find((r) => r.number === parsed.revision);
+    if (!revision) {
+      throw new Error(`Revision ${input.revisionRef} not found.`);
+    }
+
+    if (input.idempotencyKey) {
+      const dup = artifact.annotations.find((a) => a.idempotencyKey === input.idempotencyKey);
+      if (dup) {
+        return { ok: true, artifact, annotation: dup, deduplicated: true };
+      }
+    }
+
+    const anchor: ArtifactAnnotationAnchor = {};
+    let partName = input.part?.trim();
+    if (partName) {
+      const matchedPart = revision.parts.find((p) => p.name === partName);
+      if (!matchedPart) {
+        throw new Error(
+          `Part "${partName}" not found in ${revision.ref}. Available: ${revision.parts.map((p) => p.name).join(", ") || "none"}.`,
+        );
+      }
+      anchor.part = matchedPart.name;
+    } else if (input.quote) {
+      // Infer the sole text/markdown part if only one exists
+      const textParts = revision.parts.filter((p) => p.kind === "markdown" || p.kind === "text");
+      if (textParts.length === 1) {
+        partName = textParts[0]!.name;
+        anchor.part = partName;
+      } else {
+        throw new Error(
+          `--quote requires --part when ${revision.ref} has multiple parts (${revision.parts.map((p) => p.name).join(", ")}).`,
+        );
+      }
+    }
+
+    if (input.quote && partName) {
+      const partObj = revision.parts.find((p) => p.name === partName)!;
+      const content = this.readPartText(artifact.ref, revision.number, partObj) ?? "";
+      const candidates = findQuoteOccurrences(content, input.quote);
+      if (candidates.length === 0) {
+        throw new Error(`Quoted text not found in ${revision.ref} (${partName}).`);
+      }
+      if (candidates.length > 1 && input.occurrence === undefined) {
+        return {
+          ok: false,
+          ambiguous: true,
+          part: partName,
+          quote: input.quote,
+          candidates,
+        };
+      }
+      const idx = (input.occurrence ?? 1) - 1;
+      const chosen = candidates[idx];
+      if (!chosen) {
+        throw new Error(
+          `Occurrence ${input.occurrence} out of range for quote in ${revision.ref} (${partName}); found ${candidates.length} match(es).`,
+        );
+      }
+      anchor.quote = input.quote;
+      anchor.occurrence = chosen.occurrence;
+      anchor.contextBefore = input.contextBefore ?? chosen.contextBefore;
+      anchor.contextAfter = input.contextAfter ?? chosen.contextAfter;
+      anchor.startLine = input.startLine ?? chosen.line;
+      anchor.endLine = input.endLine ?? chosen.line + input.quote.split("\n").length - 1;
+    }
+
+    const annotation: ArtifactAnnotation = {
+      id: `ann_${randomUUID().slice(0, 8)}`,
+      artifactRef: artifact.ref,
+      revisionRef: revision.ref,
+      revisionNumber: revision.number,
+      author: input.author,
+      createdAt: new Date().toISOString(),
+      anchor,
+      text,
+      ...(input.threadMessageId ? { threadMessageId: input.threadMessageId } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    };
+    artifact.annotations.push(annotation);
+    artifact.updatedAt = annotation.createdAt;
+    this.saveRecord(artifact);
+    return { ok: true, artifact, annotation, deduplicated: false };
+  }
+
+  attachAnnotationThreadMessageId(ref: string, annotationId: string, threadMessageId: string): void {
+    const rec = this.get(ref);
+    if (!rec) return;
+    const ann = rec.annotations.find((a) => a.id === annotationId);
+    if (!ann) return;
+    ann.threadMessageId = threadMessageId;
+    this.saveRecord(rec);
+  }
+}

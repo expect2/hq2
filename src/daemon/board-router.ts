@@ -18,6 +18,24 @@ import {
   readVercelCliToken,
   type FetchLike,
 } from "./board-http.js";
+import {
+  groupConversationId,
+  resolveConversationPointPerson,
+  resolveGroupMemberSessions,
+  teamConversationId,
+  type GroupChat,
+  type PointPersonRankingConfig,
+} from "../shared/workspace.js";
+
+export interface WorkspaceRoutingContext {
+  groups: readonly GroupChat[];
+  removedGroupChannels: readonly string[];
+  pointPersonByConversation: Readonly<Record<string, string>>;
+  pointPersonRanking?: PointPersonRankingConfig;
+  removedThreadGuests: Readonly<Record<string, readonly string[]>>;
+  assistantSession?: AgentSession;
+  onGuestReinvited?: (threadId: string, profile: string) => void;
+}
 
 const RUNNER_MAX_BUFFER = 16 * 1024 * 1024;
 const RUNNER_KILL_GRACE_MS = 1_000;
@@ -932,6 +950,7 @@ export class BoardRouter {
     sessions: AgentSession[],
     teams: Team[],
     nowMs = Date.now(),
+    workspace?: WorkspaceRoutingContext,
   ): Promise<{
     messages: BoardMessage[];
     wakeups: WakeupDecision[];
@@ -1046,7 +1065,7 @@ export class BoardRouter {
         return true;
       });
 
-      const wakeups = this.evaluateWakeups(wakeupCandidates, sessions, teams, nowMs);
+      const wakeups = this.evaluateWakeups(wakeupCandidates, sessions, teams, nowMs, workspace);
       return { messages: newlySeen, wakeups, cursor: this.cursor, lastMessageAt };
     } finally {
       this.polling = false;
@@ -1056,18 +1075,35 @@ export class BoardRouter {
   /**
    * Pure wakeup matching logic + anti-loop chatter circuit breaker.
    * Exposed publicly so unit tests can verify every rule deterministically.
+   *
+   * When `workspace` is supplied (spec §§3.3–3.5):
+   * - Removed group channels produce zero wakeups.
+   * - Human posts and thread replies use one exclusive recipient decision:
+   *   `@all` -> every member once; explicit `@mention` -> only those mentioned;
+   *   no mention -> conversation's point person only.
+   * - Removed thread guests never wake on subsequent replies unless explicitly re-mentioned.
    */
   evaluateWakeups(
     newMessages: BoardMessage[],
     sessions: AgentSession[],
     teams: Team[],
     nowMs = Date.now(),
+    workspace?: WorkspaceRoutingContext,
   ): WakeupDecision[] {
     const teamsById = new Map(teams.map((t) => [t.id, t]));
+    const teamsByChannel = new Map(teams.map((t) => [normalizeChannel(t.boardChannel), t]));
+    const groupsByChannel = new Map(
+      (workspace?.groups ?? []).map((g) => [normalizeChannel(g.boardChannel), g]),
+    );
+    const removedChannels = new Set(
+      (workspace?.removedGroupChannels ?? []).map((c) => normalizeChannel(c)),
+    );
     const decisions: WakeupDecision[] = [];
 
     for (const msg of newMessages) {
       const channel = normalizeChannel(msg.channel);
+      if (removedChannels.has(channel)) continue;
+
       const threadId = msg.threadId ?? msg.parentId ?? msg.id;
       const authorProfile = msg.by?.profile?.toLowerCase();
       const isHuman = !authorProfile;
@@ -1083,7 +1119,122 @@ export class BoardRouter {
       }
 
       const mentions = extractMentions(msg.text);
+      const removedGuestsInThread = new Set(
+        (workspace?.removedThreadGuests[threadId] ?? []).map((p) => p.toLowerCase()),
+      );
 
+      const makeEvent = (reason: WakeupEvent["reason"]): WakeupEvent => {
+        const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
+        const trimmedText = msg.text.trim();
+        const inlineText =
+          trimmedText.length > MAX_INLINE_WAKEUP_MESSAGE_CHARS
+            ? `${trimmedText.slice(0, MAX_INLINE_WAKEUP_MESSAGE_CHARS - 14).trimEnd()}… [truncated]`
+            : trimmedText;
+        return {
+          id: randomUUID(),
+          threadId,
+          channel,
+          reason,
+          summary: trimmedText.slice(0, 140),
+          author,
+          messageId: msg.id,
+          messages: [
+            {
+              id: msg.id,
+              author,
+              createdAt: msg.createdAt,
+              text: inlineText,
+            },
+          ],
+          receivedAt: new Date(nowMs).toISOString(),
+        };
+      };
+
+      // Redesigned unified single-decision human routing (spec §§3.3–3.5)
+      if (workspace && isHuman) {
+        const channelTeam = teamsByChannel.get(channel);
+        const channelGroup = groupsByChannel.get(channel);
+        const channelMembers: AgentSession[] = channelGroup
+          ? resolveGroupMemberSessions(channelGroup, sessions, workspace.assistantSession)
+          : channelTeam
+            ? sessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
+            : [];
+        const channelMemberIds = new Set(channelMembers.map((s) => s.id));
+        const runningSessions = sessions.filter((s) => s.desiredState === "running");
+
+        // Identify explicit mentions targeting specific sessions (including guests / hq2)
+        const explicitlyMentioned = new Map<string, AgentSession>();
+        const hasAllMention = mentions.has("all");
+
+        if (hasAllMention) {
+          for (const member of channelMembers) {
+            if (member.desiredState === "running") {
+              explicitlyMentioned.set(member.id, member);
+            }
+          }
+        }
+
+        for (const session of runningSessions) {
+          const profileLower = session.boardProfile?.toLowerCase();
+          const nameLower = session.name.toLowerCase();
+          const team = session.teamId ? teamsById.get(session.teamId) : undefined;
+          const teamNameLower = team?.name.toLowerCase();
+          const isMember = channelMemberIds.has(session.id);
+
+          const teamMention = Boolean(
+            teamNameLower &&
+              (mentions.has(teamNameLower) || mentions.has(`team/${teamNameLower}`)),
+          );
+          const assistantMention = session.kind === "assistant" && mentions.has("hq2");
+          const matched =
+            (profileLower !== undefined && mentions.has(profileLower)) ||
+            teamMention ||
+            assistantMention ||
+            (isMember && mentions.has(nameLower));
+
+          if (matched) {
+            // Re-inviting a previously removed guest clears their removal mark on this thread
+            if (profileLower && removedGuestsInThread.has(profileLower)) {
+              workspace.onGuestReinvited?.(threadId, profileLower);
+            }
+            explicitlyMentioned.set(session.id, session);
+          }
+        }
+
+        if (explicitlyMentioned.size > 0) {
+          for (const targetSession of explicitlyMentioned.values()) {
+            decisions.push({
+              sessionId: targetSession.id,
+              event: makeEvent("mention"),
+            });
+          }
+          continue;
+        }
+
+        // No explicit mention -> route ONLY to the conversation's point person
+        if (channelTeam || channelGroup) {
+          const convId = channelGroup
+            ? groupConversationId(channelGroup.id)
+            : teamConversationId(channelTeam!.id);
+          const overrideId =
+            workspace.pointPersonByConversation[convId] ?? channelGroup?.pointPersonId;
+          const pointPerson = resolveConversationPointPerson({
+            conversationId: convId,
+            participants: channelMembers,
+            overrideSessionId: overrideId,
+            ranking: workspace.pointPersonRanking,
+          });
+          if (pointPerson && pointPerson.desiredState === "running") {
+            decisions.push({
+              sessionId: pointPerson.id,
+              event: makeEvent("human_reply"),
+            });
+          }
+        }
+        continue;
+      }
+
+      // Agent-to-agent messages (and legacy compatibility when `workspace` is omitted)
       for (const session of sessions) {
         if (session.desiredState !== "running") continue;
         if (!session.boardProfile) continue;
@@ -1094,7 +1245,14 @@ export class BoardRouter {
 
         const team = session.teamId ? teamsById.get(session.teamId) : undefined;
         const teamChannel = team ? normalizeChannel(team.boardChannel) : undefined;
-        const inOwnTeamChannel = teamChannel === channel;
+        const channelGroup = groupsByChannel.get(channel);
+        const inOwnGroupChannel = Boolean(
+          channelGroup &&
+            resolveGroupMemberSessions(channelGroup, sessions, workspace?.assistantSession).some(
+              (m) => m.id === session.id,
+            ),
+        );
+        const inOwnTeamChannel = teamChannel === channel || inOwnGroupChannel;
         const teamNameLower = team?.name.toLowerCase();
 
         const teamMention = Boolean(
@@ -1107,10 +1265,14 @@ export class BoardRouter {
           teamMention ||
           (inOwnTeamChannel && (mentions.has(session.name.toLowerCase()) || mentions.has("all")));
 
+        const isRemovedGuest = removedGuestsInThread.has(profileLower);
+        if (isRemovedGuest && !explicitMention) continue;
+
         const humanReplyInAgentThread =
           isHuman &&
           (msg.threadId !== undefined || msg.parentId !== undefined) &&
-          participants.has(profileLower);
+          participants.has(profileLower) &&
+          !isRemovedGuest;
 
         if (!explicitMention && !humanReplyInAgentThread) continue;
 
@@ -1122,33 +1284,9 @@ export class BoardRouter {
           this.recordChannelWakeup(channel, nowMs);
         }
 
-        const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
-        const trimmedText = msg.text.trim();
-        const inlineText =
-          trimmedText.length > MAX_INLINE_WAKEUP_MESSAGE_CHARS
-            ? `${trimmedText.slice(0, MAX_INLINE_WAKEUP_MESSAGE_CHARS - 14).trimEnd()}… [truncated]`
-            : trimmedText;
-
         decisions.push({
           sessionId: session.id,
-          event: {
-            id: randomUUID(),
-            threadId,
-            channel,
-            reason: explicitMention ? "mention" : "human_reply",
-            summary: trimmedText.slice(0, 140),
-            author,
-            messageId: msg.id,
-            messages: [
-              {
-                id: msg.id,
-                author,
-                createdAt: msg.createdAt,
-                text: inlineText,
-              },
-            ],
-            receivedAt: new Date(nowMs).toISOString(),
-          },
+          event: makeEvent(explicitMention ? "mention" : "human_reply"),
         });
       }
     }
@@ -1190,7 +1328,11 @@ export class BoardRouter {
   }
 
   startPolling(
-    getState: () => { sessions: AgentSession[]; teams: Team[] },
+    getState: () => {
+      sessions: AgentSession[];
+      teams: Team[];
+      workspace?: WorkspaceRoutingContext;
+    },
     onResult: (result: {
       messages: BoardMessage[];
       wakeups: WakeupDecision[];
@@ -1201,9 +1343,9 @@ export class BoardRouter {
     this.stopPolling();
     const tick = async () => {
       try {
-        const { sessions, teams } = getState();
+        const { sessions, teams, workspace } = getState();
         if (teams.length === 0 && !this.getResolvedTarget().configured) return;
-        const res = await this.pollOnce(sessions, teams);
+        const res = await this.pollOnce(sessions, teams, Date.now(), workspace);
         if (res.messages.length > 0 || res.wakeups.length > 0) {
           onResult(res);
         }

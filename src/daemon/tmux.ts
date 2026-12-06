@@ -280,6 +280,124 @@ export class TmuxController {
   buildAttachArgs(sessionName: string): string[] {
     return ["-L", this.socketName, "attach-session", "-d", "-t", sessionName];
   }
+
+  /**
+   * Opens a dedicated tmux session for watching a team's agents side by side (spec §3.9).
+   * - Each pane runs `hq2 watch <sessionId>` (never attaches to an agent's own PTY).
+   * - Enables tmux's `Ctrl+B` prefix + built-in layout menu strictly on this Panes session,
+   *   keeping `prefix None` untouched for single-agent harness attach sessions.
+   */
+  async openPanesSession(options: {
+    sessionName: string;
+    teamTitle: string;
+    panes: Array<{ label: string; command: string }>;
+    savedLayout?: string;
+    cols?: number;
+    rows?: number;
+  }): Promise<void> {
+    if (options.panes.length === 0) {
+      throw new Error("At least one agent pane is required.");
+    }
+    this.ensureConfig();
+    await this.killSession(options.sessionName);
+
+    const first = options.panes[0]!;
+    const createArgs = [
+      "new-session",
+      "-d",
+      "-s",
+      options.sessionName,
+      "-x",
+      String(Math.max(80, options.cols ?? 120)),
+      "-y",
+      String(Math.max(24, options.rows ?? 32)),
+      first.command,
+    ];
+    await this.run(createArgs);
+
+    for (let i = 1; i < options.panes.length; i++) {
+      const pane = options.panes[i]!;
+      await this.run(["split-window", "-t", options.sessionName, pane.command]);
+    }
+
+    // Session-scoped tmux prefix + built-in layout menu (never re-enables prefix on agent harnesses!)
+    await this.run(["set-option", "-t", options.sessionName, "prefix", "C-b"], { ignoreError: true });
+    await this.run(
+      [
+        "set-option",
+        "-t",
+        options.sessionName,
+        "status-left",
+        ` #[fg=#6c92ff,bold]‹ ${options.teamTitle} · Panes #[fg=#7e7e8a](${options.panes.length}) `,
+      ],
+      { ignoreError: true },
+    );
+    await this.run(
+      [
+        "set-option",
+        "-t",
+        options.sessionName,
+        "status-right",
+        " #[fg=#90909c]Ctrl+B m layout · Ctrl+B z zoom · Ctrl+\\ back to hq2 ",
+      ],
+      { ignoreError: true },
+    );
+    await this.run(
+      [
+        "bind-key",
+        "-T",
+        "prefix",
+        "m",
+        "display-menu",
+        "-T",
+        "Panes layout",
+        "Columns",
+        "c",
+        "select-layout even-horizontal",
+        "Rows",
+        "r",
+        "select-layout even-vertical",
+        "Grid",
+        "g",
+        "select-layout tiled",
+        "Main + stack",
+        "s",
+        "select-layout main-vertical",
+        "Zoom pane",
+        "z",
+        "resize-pane -Z",
+        "Swap next",
+        "n",
+        "swap-pane -D",
+      ],
+      { ignoreError: true },
+    );
+
+    if (options.savedLayout) {
+      try {
+        await this.run(["select-layout", "-t", options.sessionName, options.savedLayout]);
+      } catch {
+        const fallback = options.panes.length === 2 ? "even-horizontal" : "tiled";
+        await this.run(["select-layout", "-t", options.sessionName, fallback], { ignoreError: true });
+      }
+    } else {
+      const initial = options.panes.length === 2 ? "even-horizontal" : "tiled";
+      await this.run(["select-layout", "-t", options.sessionName, initial], { ignoreError: true });
+    }
+  }
+
+  async capturePanesLayout(sessionName: string): Promise<string | undefined> {
+    const out = await this.run(
+      ["display-message", "-p", "-t", sessionName, "#{window_layout}"],
+      { ignoreError: true },
+    );
+    const trimmed = out.trim();
+    return trimmed || undefined;
+  }
+
+  async closePanesSession(sessionName: string): Promise<void> {
+    await this.killSession(sessionName);
+  }
 }
 
 export function shellQuote(arg: string): string {
