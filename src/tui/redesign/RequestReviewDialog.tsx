@@ -34,12 +34,12 @@ export interface RequestReviewDialogProps {
 }
 
 /**
- * Shared Request Review dialog (spec §3.7 & review 471):
+ * Shared Request Review dialog (spec §3.7 & reviews 471, 482):
  * - Opened identically from Conversation, Activity, or Agent session.
  * - Freezes (host, sessionId, requestId) on open; detects answered/withdrawn races.
  * - Permission mode: no button has focus on arrival (`focusedIdx = -1`) so incoming Enter never approves!
- * - Question mode (`interaction.kind === "question"`): shows question prompt(s), optional preset choices,
- *   and a free-text answer input; submits `{ answers, comment, decision: "allow" }`.
+ * - Question mode (`interaction.kind === "question"`): preserves an independent answer/choice per question,
+ *   stepping through multi-question prompts without copying one answer into other question IDs.
  */
 export function RequestReviewDialog({
   request,
@@ -51,29 +51,36 @@ export function RequestReviewDialog({
 }: RequestReviewDialogProps) {
   const isQuestion = request.interaction.kind === "question";
   const questions = request.interaction.questions ?? [];
-  const primaryQuestion = questions[0];
+  const hasMultipleQuestions = questions.length > 1;
 
   // Deliberately -1 on arrival for permissions so no choice is pre-selected (spec §3.7 & §4 Rule 4)
   const [focusedIdx, setFocusedIdx] = useState(-1);
+  const [questionIdx, setQuestionIdx] = useState(0);
+  const [answersById, setAnswersById] = useState<Record<string, string>>({});
   const [answerText, setAnswerText] = useState("");
   const [questionFocus, setQuestionFocus] = useState<"input" | "option">("input");
   const [optionIdx, setOptionIdx] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Preset choices for question interactions (from structured `questions[0].options` or `interaction.options`)
+  const activeQuestion = questions[Math.min(questionIdx, Math.max(0, questions.length - 1))];
+  const activeQuestionId = activeQuestion?.id ?? request.interaction.id;
+
+  // Preset choices strictly for the active question (from structured `activeQuestion.options` or `interaction.options`)
   const questionOptions: Array<{ id: string; label: string; description?: string }> =
-    primaryQuestion?.options && primaryQuestion.options.length > 0
-      ? primaryQuestion.options.map((o, idx) => ({
+    activeQuestion?.options && activeQuestion.options.length > 0
+      ? activeQuestion.options.map((o, idx) => ({
           id: `opt_${idx}`,
           label: o.label,
           description: o.description,
         }))
-      : (request.interaction.options ?? []).map((o) => ({
-          id: o.id,
-          label: o.label,
-          description: o.description,
-        }));
+      : questions.length === 0
+        ? (request.interaction.options ?? []).map((o) => ({
+            id: o.id,
+            label: o.label,
+            description: o.description,
+          }))
+        : [];
 
   const rawOptions = request.interaction.options ?? [];
   const choices: Array<{
@@ -104,7 +111,23 @@ export function RequestReviewDialog({
     { id: "leave_pending", label: "Leave pending", tone: "default" as const, leavePending: true },
   ];
 
-  const submitQuestionAnswer = async (value: string, optionId?: string) => {
+  const switchToQuestion = (nextIdx: number, updatedAnswers?: Record<string, string>) => {
+    if (questions.length === 0) return;
+    const clamped = Math.max(0, Math.min(questions.length - 1, nextIdx));
+    const map = updatedAnswers ?? {
+      ...answersById,
+      ...(answerText.trim() ? { [activeQuestionId]: answerText } : {}),
+    };
+    setAnswersById(map);
+    setQuestionIdx(clamped);
+    const nextQ = questions[clamped]!;
+    setAnswerText(map[nextQ.id] ?? "");
+    setQuestionFocus("input");
+    setOptionIdx(0);
+    setErrorMsg(null);
+  };
+
+  const submitQuestionStep = async (value: string, optionId?: string) => {
     if (submitting) return;
     if (!stillPending) {
       onLeavePending();
@@ -112,24 +135,44 @@ export function RequestReviewDialog({
     }
     const clean = value.trim();
     if (!clean) {
-      setErrorMsg("Type an answer or select an option before submitting.");
+      setErrorMsg("Type an answer or select an option before continuing.");
       return;
     }
-    setSubmitting(true);
-    setErrorMsg(null);
+
+    const nextAnswersMap: Record<string, string> = {
+      ...answersById,
+      [activeQuestionId]: clean,
+    };
+
+    // Multi-question prompt: save this question's independent answer and advance to the next question!
+    if (hasMultipleQuestions && questionIdx < questions.length - 1) {
+      switchToQuestion(questionIdx + 1, nextAnswersMap);
+      return;
+    }
+
+    // Final step: submit ONLY the answers the user actually gave per question ID (never duplicate across IDs; review 482)!
     const answers: Record<string, string[]> = {};
     if (questions.length > 0) {
       for (const q of questions) {
-        answers[q.id] = [clean];
+        const val = nextAnswersMap[q.id]?.trim();
+        if (val) {
+          answers[q.id] = [val];
+        }
       }
     } else {
       answers[request.interaction.id] = [clean];
     }
+    const summaryComment = Object.values(answers)
+      .map((arr) => arr.join(", "))
+      .join("; ");
+
+    setSubmitting(true);
+    setErrorMsg(null);
     try {
       await onRespond({
-        optionId,
+        optionId: hasMultipleQuestions ? undefined : optionId,
         decision: "allow",
-        comment: clean,
+        comment: summaryComment,
         answers,
       });
     } catch (err) {
@@ -173,6 +216,12 @@ export function RequestReviewDialog({
     }
 
     if (isQuestion) {
+      if (key.name === "tab" && key.shift && hasMultipleQuestions && questionIdx > 0) {
+        key.preventDefault();
+        key.stopPropagation();
+        switchToQuestion(questionIdx - 1);
+        return;
+      }
       if (key.name === "tab" && questionOptions.length > 0) {
         key.preventDefault();
         key.stopPropagation();
@@ -197,7 +246,7 @@ export function RequestReviewDialog({
           key.stopPropagation();
           const chosen = questionOptions[optionIdx];
           if (chosen) {
-            void submitQuestionAnswer(chosen.label, chosen.id);
+            void submitQuestionStep(chosen.label, chosen.id);
           }
           return;
         }
@@ -205,7 +254,7 @@ export function RequestReviewDialog({
       if (questionFocus === "input" && (key.name === "return" || key.name === "kpenter")) {
         key.preventDefault();
         key.stopPropagation();
-        void submitQuestionAnswer(answerText);
+        void submitQuestionStep(answerText);
         return;
       }
       return;
@@ -235,17 +284,25 @@ export function RequestReviewDialog({
   const modalW = Math.min(82, Math.max(54, columns - 6));
   const innerW = modalW - 4;
   const promptText = isQuestion
-    ? questions.length > 0
-      ? questions
-          .map((q) => (q.header ? `${q.header}: ${q.question}` : q.question))
-          .join("\n\n")
+    ? activeQuestion
+      ? activeQuestion.header
+        ? `${activeQuestion.header}: ${activeQuestion.question}`
+        : activeQuestion.question
       : request.interaction.detail || request.interaction.title
     : request.interaction.detail || request.interaction.title;
   const promptLines = wrapTextLines(promptText, Math.max(24, innerW - 2));
 
+  const modalTitle = !isQuestion
+    ? "Review permission"
+    : hasMultipleQuestions
+      ? `Answer question (${questionIdx + 1} of ${questions.length})`
+      : "Answer question";
+
+  const isFinalQuestion = !hasMultipleQuestions || questionIdx === questions.length - 1;
+
   return (
     <ModalOverlay
-      title={isQuestion ? "Answer question" : "Review permission"}
+      title={modalTitle}
       width={modalW}
       tone={stillPending ? "warn" : "neutral"}
     >
@@ -280,9 +337,33 @@ export function RequestReviewDialog({
           </box>
         ) : null}
 
-        {/* Full unclipped command or question text (scrollable) */}
+        {/* Multi-question progress bar (each question keeps its own independent answer) */}
+        {isQuestion && hasMultipleQuestions ? (
+          <box flexDirection="column">
+            {questions.map((q, idx) => {
+              const answered = answersById[q.id]?.trim();
+              const isCurrent = idx === questionIdx;
+              return (
+                <text
+                  key={q.id}
+                  onMouseDown={() => switchToQuestion(idx)}
+                >
+                  <span fg={isCurrent ? T.focus : answered ? T.working : T.muted}>
+                    {isCurrent ? "▸ " : answered ? "✓ " : "· "}
+                  </span>
+                  <span fg={isCurrent ? T.ink : T.dim}>
+                    {isCurrent ? <b>{idx + 1}. {q.header || q.question}</b> : `${idx + 1}. ${q.header || q.question}`}
+                  </span>
+                  {answered ? <span fg={T.muted}>  → {answered}</span> : null}
+                </text>
+              );
+            })}
+          </box>
+        ) : null}
+
+        {/* Full unclipped command or active question text (scrollable) */}
         <scrollbox
-          height={Math.min(Math.max(4, rows - 16), Math.max(3, promptLines.length + 1))}
+          height={Math.min(Math.max(3, rows - 18), Math.max(3, promptLines.length + 1))}
           width={innerW}
           backgroundColor={T.codeBg}
           paddingLeft={1}
@@ -316,7 +397,7 @@ export function RequestReviewDialog({
                         onMouseDown={() => {
                           setQuestionFocus("option");
                           setOptionIdx(idx);
-                          void submitQuestionAnswer(opt.label, opt.id);
+                          void submitQuestionStep(opt.label, opt.id);
                         }}
                       >
                         <text fg={sel ? T.paper : T.ink}>
@@ -330,7 +411,11 @@ export function RequestReviewDialog({
             ) : null}
 
             <box flexDirection="column">
-              <text fg={T.muted}>Your answer:</text>
+              <text fg={T.muted}>
+                {hasMultipleQuestions
+                  ? `Answer for question ${questionIdx + 1}:`
+                  : "Your answer:"}
+              </text>
               <box
                 border
                 borderStyle="single"
@@ -342,20 +427,34 @@ export function RequestReviewDialog({
                   value={answerText}
                   onChange={setAnswerText}
                   focused={stillPending && questionFocus === "input"}
-                  placeholder="Type your answer and press Enter…"
+                  placeholder={
+                    isFinalQuestion
+                      ? "Type your answer and press Enter…"
+                      : "Type answer and press Enter for next question…"
+                  }
                 />
               </box>
             </box>
 
             <box flexDirection="row" gap={2}>
+              {hasMultipleQuestions && questionIdx > 0 ? (
+                <box
+                  paddingLeft={1}
+                  paddingRight={1}
+                  backgroundColor={T.selection}
+                  onMouseDown={() => switchToQuestion(questionIdx - 1)}
+                >
+                  <text fg={T.dim}>Back</text>
+                </box>
+              ) : null}
               <box
                 paddingLeft={1}
                 paddingRight={1}
                 backgroundColor={answerText.trim() ? T.working : T.selection}
-                onMouseDown={() => void submitQuestionAnswer(answerText)}
+                onMouseDown={() => void submitQuestionStep(answerText)}
               >
                 <text fg={answerText.trim() ? T.paper : T.muted}>
-                  <b>Send answer</b>
+                  <b>{isFinalQuestion ? "Send answer" : "Next question"}</b>
                 </text>
               </box>
               <box
@@ -411,7 +510,10 @@ export function RequestReviewDialog({
               ? [{ key: "Esc / Enter", label: "close" }]
               : isQuestion
                 ? [
-                    { key: "Enter", label: "send answer" },
+                    { key: "Enter", label: isFinalQuestion ? "send answer" : "next question" },
+                    ...(hasMultipleQuestions && questionIdx > 0
+                      ? [{ key: "Shift+Tab", label: "previous" }]
+                      : []),
                     ...(questionOptions.length > 0
                       ? [{ key: "Tab", label: "switch options/input" }]
                       : []),

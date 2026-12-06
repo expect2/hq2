@@ -1033,4 +1033,71 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("preserves independent answers per question in a multi-question interaction (review 482)", async () => {
+    const ella = makeAgent("s_ella", "ella", {
+      teamId: "t1",
+      boardProfile: "alpha-ella",
+      status: "waiting_for_input",
+      pendingInteraction: {
+        id: "q_multi",
+        kind: "question",
+        title: "Report settings",
+        options: [],
+        questions: [
+          { id: "report-date", header: "Start date", question: "Start date?" },
+          { id: "report-zone", header: "Timezone", question: "Timezone?" },
+        ],
+        requestedAt: "2026-12-06T10:20:00Z",
+      },
+    });
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+    });
+    const { backend, respondInteraction } = makeBackend(snap);
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await keys(tui, CTRL_K);
+      for (const ch of "Activity") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+
+      // Step 1: Start date?
+      expect(tui.lastFrame()).toContain("Answer question (1 of 2)");
+      expect(tui.lastFrame()).toContain("Start date?");
+      for (const ch of "Monday") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+
+      // MUST NOT have submitted yet or copied "Monday" into report-zone!
+      expect(respondInteraction).not.toHaveBeenCalled();
+      expect(tui.lastFrame()).toContain("Answer question (2 of 2)");
+      expect(tui.lastFrame()).toContain("Timezone?");
+
+      // Step 2: Timezone?
+      for (const ch of "UTC") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+
+      expect(respondInteraction).toHaveBeenCalledTimes(1);
+      expect(respondInteraction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "s_ella",
+          interactionId: "q_multi",
+          answers: {
+            "report-date": ["Monday"],
+            "report-zone": ["UTC"],
+          },
+        }),
+      );
+    } finally {
+      tui.unmount();
+    }
+  });
 });
