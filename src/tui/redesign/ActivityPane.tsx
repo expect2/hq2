@@ -1,5 +1,6 @@
 import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
+import { Hq2CompactBadge } from "../wordmark.js";
 import { formatSpecTimestamp, type ActivityItem } from "./model.js";
 
 export interface ActivityPaneProps {
@@ -118,13 +119,21 @@ export function ActivityPane({
         flexDirection="row"
         justifyContent="space-between"
       >
-        <text onMouseDown={narrowMode ? onOpenMenu : undefined}>
-          {narrowMode ? <span fg={T.focus}>☰ </span> : null}
-          <span fg={T.ink}>
-            <b>Activity</b>
-          </span>
-          {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
-        </text>
+        <box flexDirection="row" onMouseDown={narrowMode ? onOpenMenu : undefined}>
+          {narrowMode ? (
+            <>
+              <text fg={T.dim}>☰ </text>
+              <Hq2CompactBadge ground={T.paper} />
+              <text fg={T.muted}> · </text>
+            </>
+          ) : null}
+          <text>
+            <span fg={T.ink}>
+              <b>Activity</b>
+            </span>
+            {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
+          </text>
+        </box>
         <text fg={T.muted}>
           {narrowMode ? "select to jump" : "newest first · select to jump to the message"}
         </text>

@@ -2,6 +2,7 @@ import type { AgentSession, DaemonSnapshot, Team } from "../../shared/protocol.j
 import type { GroupChat } from "../../shared/workspace.js";
 import { statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
+import { Hq2CompactBadge } from "../wordmark.js";
 import type { WorkspaceNavTarget } from "./model.js";
 
 export type SidebarItem =
@@ -172,15 +173,16 @@ export function Sidebar({
       justifyContent="space-between"
     >
       <box flexDirection="column" flexGrow={1}>
-        {/* Brand wordmark (cobalt trail only; clear PREVIEW badge in preview mode) */}
-        <box height={2} paddingLeft={2} paddingTop={1} backgroundColor={T.pane}>
-          <text>
-            <span fg={T.ink}>
-              <b>hq2</b>
-            </span>
-            <span fg={T.cobalt}> ━</span>
-            {snapshot.previewMode ? <span fg={T.warn}>  PREVIEW</span> : null}
-          </text>
+        {/* Retrofuture hq2 compact badge (`hq` + inverted `2` + 4-colour trail) + optional PREVIEW */}
+        <box
+          height={2}
+          paddingLeft={2}
+          paddingTop={1}
+          flexDirection="row"
+          backgroundColor={T.pane}
+        >
+          <Hq2CompactBadge ground={T.pane} />
+          {snapshot.previewMode ? <text fg={T.warn}>  PREVIEW</text> : null}
         </box>
 
         {activityItem ? renderRow(activityItem) : null}

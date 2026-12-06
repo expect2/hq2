@@ -1415,7 +1415,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(initial).toContain("Older preview daemon (pid 4242)");
       expect(initial).toContain("kill 4242, relaunch");
       expect(initial).not.toContain("~/.hq2-preview");
-      // 2. Empty welcome screen shows neutral controls + explicit Shift+Tab / Up setup hint (reviews 654, 655)
+      // 2. Empty welcome screen shows the retrofuture hq2 branding (wordmark + 80-col compact trail badge) & neutral controls (reviews 654, 655, 666)
+      expect(initial).toContain("hq2▌▌▌▌");
       expect(initial).toContain("Welcome to hq2.");
       expect(initial).toContain("New team");
       expect(initial).toContain("New agent");

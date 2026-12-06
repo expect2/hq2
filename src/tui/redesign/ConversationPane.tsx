@@ -14,6 +14,7 @@ import {
 import { renderMarkdownLines } from "../markdown.js";
 import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
+import { Hq2CompactBadge, Hq2Wordmark } from "../wordmark.js";
 import {
   findArtifactForMessage,
   formatSpecTimestamp,
@@ -149,19 +150,30 @@ export function ConversationPane(props: ConversationPaneProps) {
         justifyContent="space-between"
         backgroundColor={T.paper}
       >
-        <text onMouseDown={narrowMode ? props.onOpenMenu : undefined}>
+        <box flexDirection="row" onMouseDown={narrowMode ? props.onOpenMenu : undefined}>
           {narrowMode ? (
             <>
-              <span fg={T.focus}>☰ </span>
-              {awaitingTotal > 0 ? <span fg={T.warn}>▲{awaitingTotal}  </span> : null}
+              <text fg={T.dim}>☰ </text>
+              <Hq2CompactBadge ground={T.paper} />
+              {title !== "hq2" ? <text fg={T.muted}> · </text> : null}
+              {awaitingTotal > 0 ? <text fg={T.warn}> ▲{awaitingTotal} </text> : null}
             </>
           ) : null}
-          <span fg={T.ink}>
-            <b>{truncateToWidth(title, Math.max(12, Math.floor(innerW * 0.45)))}</b>
-          </span>
-          {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
-          {localBadge ? <span fg={T.muted}>  local</span> : null}
-        </text>
+          <text>
+            {!(narrowMode && title === "hq2") ? (
+              <span fg={T.ink}>
+                <b>
+                  {truncateToWidth(
+                    title,
+                    Math.max(10, Math.floor(innerW * (narrowMode ? 0.3 : 0.45))),
+                  )}
+                </b>
+              </span>
+            ) : null}
+            {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
+            {localBadge ? <span fg={T.muted}>  local</span> : null}
+          </text>
+        </box>
         <box flexDirection="row" gap={2}>
           {headerDoors.agentsCount !== undefined ? (
             <text fg={T.dim} onMouseDown={props.onOpenAgents}>
@@ -241,6 +253,11 @@ export function ConversationPane(props: ConversationPaneProps) {
       >
         {emptyWorkspace ? (
           <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} gap={1}>
+            {height >= 18 && width >= 44 ? (
+              <Hq2Wordmark ground={T.paper} />
+            ) : (
+              <Hq2CompactBadge ground={T.paper} />
+            )}
             <text fg={T.ink}>
               <b>Welcome to hq2.</b>
             </text>
