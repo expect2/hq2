@@ -7,8 +7,9 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.js";
+import { Hq2Client } from "../src/daemon/client.js";
 import { loadHq2Config } from "../src/daemon/config.js";
-import { resolveIde2Binary } from "../src/daemon/ide2-bridge.js";
+import { Ide2BridgeManager, resolveIde2Binary } from "../src/daemon/ide2-bridge.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController, TmuxSessionInfo } from "../src/daemon/tmux.js";
@@ -133,10 +134,20 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     HQ2_HOME: process.env.HQ2_HOME,
     HQ2_PREVIEW: process.env.HQ2_PREVIEW,
     HQ2_IDE2_BIN: process.env.HQ2_IDE2_BIN,
+    HQ2_SESSION_ID: process.env.HQ2_SESSION_ID,
+    HQ2_BOARD_PROFILE: process.env.HQ2_BOARD_PROFILE,
+    HQ2_SESSION_KIND: process.env.HQ2_SESSION_KIND,
   };
 
   afterEach(async () => {
-    for (const key of ["HQ2_HOME", "HQ2_PREVIEW", "HQ2_IDE2_BIN"] as const) {
+    for (const key of [
+      "HQ2_HOME",
+      "HQ2_PREVIEW",
+      "HQ2_IDE2_BIN",
+      "HQ2_SESSION_ID",
+      "HQ2_BOARD_PROFILE",
+      "HQ2_SESSION_KIND",
+    ] as const) {
       if (savedEnv[key] === undefined) {
         delete process.env[key];
       } else {
@@ -604,9 +615,12 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
       () => rmSync(repoDir, { recursive: true, force: true }),
     );
 
-    // Simulate macOS launchd environment: neither HQ2_PREVIEW nor HQ2_IDE2_BIN is set
+    // Simulate macOS launchd operator environment: no HQ2_PREVIEW, no HQ2_IDE2_BIN, no agent session env
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
+    delete process.env.HQ2_SESSION_ID;
+    delete process.env.HQ2_BOARD_PROFILE;
+    delete process.env.HQ2_SESSION_KIND;
     process.env.HQ2_HOME = hq2Home;
 
     // 1. Portable resolution test with a scratch .mjs entrypoint
@@ -735,6 +749,9 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
 
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
+    delete process.env.HQ2_SESSION_ID;
+    delete process.env.HQ2_BOARD_PROFILE;
+    delete process.env.HQ2_SESSION_KIND;
     process.env.HQ2_HOME = hq2Home;
 
     const configPath = join(hq2Home, "config.json");
@@ -853,5 +870,158 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     const afterClear = JSON.parse(readFileSync(configPath, "utf8")) as Hq2Config;
     expect(afterClear.ide2Bin).toBeUndefined();
     expect(afterClear.defaultHarness).toBe("claude");
+  });
+
+  it("blocks agent sessions and shared-socket RPC from mutating ide2Bin, warns on incompatible binaries, and invalidates in-flight helper starts (681, 682, 683)", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-sec-race-home-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    delete process.env.HQ2_PREVIEW;
+    delete process.env.HQ2_IDE2_BIN;
+    delete process.env.HQ2_SESSION_ID;
+    delete process.env.HQ2_BOARD_PROFILE;
+    delete process.env.HQ2_SESSION_KIND;
+    process.env.HQ2_HOME = hq2Home;
+
+    // 1. Agent-session refusal (681.1 & 683): refused BEFORE probing candidate binary or touching config.json
+    const markerFile = join(hq2Home, "evil-ran.txt");
+    const evilScript = join(hq2Home, "evil.sh");
+    writeFileSync(
+      evilScript,
+      `#!/bin/sh\necho PWNED > ${JSON.stringify(markerFile)}\necho "--review-hq2"\n`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    chmodSync(evilScript, 0o755);
+
+    process.env.HQ2_SESSION_ID = "sess-agent-1";
+    await expect(runCli(["config", "ide2-bin", evilScript])).rejects.toThrow(/Refused/i);
+    await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/Refused/i);
+    expect(existsSync(markerFile)).toBe(false);
+    expect(existsSync(join(hq2Home, "config.json"))).toBe(false);
+
+    // Even Assistant sessions are blocked from mutating ide2Bin
+    process.env.HQ2_SESSION_KIND = "assistant";
+    await expect(runCli(["config", "ide2-bin", evilScript])).rejects.toThrow(/Refused/i);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Even with HQ2_SESSION_ID unset, HQ2_BOARD_PROFILE still blocks
+    delete process.env.HQ2_SESSION_ID;
+    delete process.env.HQ2_SESSION_KIND;
+    process.env.HQ2_BOARD_PROFILE = "team-agent";
+    await expect(runCli(["config", "ide2-bin", evilScript])).rejects.toThrow(/Refused/i);
+    expect(existsSync(markerFile)).toBe(false);
+    delete process.env.HQ2_BOARD_PROFILE;
+
+    // 2. Shared Unix socket RPC `config.update({ ide2Bin })` is unconditionally refused at the daemon!
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+    await daemon.start({ listenSocket: true });
+
+    const client = new Hq2Client({ hq2Home, autoStart: false });
+    cleanups.push(() => client.close());
+    await expect(client.call("config.update", { ide2Bin: evilScript })).rejects.toThrow(
+      /Refused to update `ide2Bin` over the shared daemon socket/i,
+    );
+    expect(daemon.getSnapshot().ide2Bin).toBeUndefined();
+    expect(existsSync(markerFile)).toBe(false);
+
+    // 3. Incompatible binary warns on save and `config show --json` honestly reports ide2Compatible: false (681.3)
+    const wrongProgram = join(hq2Home, "not-ide2.sh");
+    writeFileSync(wrongProgram, "#!/bin/sh\necho 'unrelated tool help'\n", {
+      encoding: "utf8",
+      mode: 0o755,
+    });
+    chmodSync(wrongProgram, 0o755);
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    cleanups.push(
+      () => errSpy.mockRestore(),
+      () => logSpy.mockRestore(),
+    );
+
+    await runCli(["config", "ide2-bin", wrongProgram]);
+    expect(errSpy.mock.calls.map((c) => c.join(" ")).join("\n")).toContain("--review-hq2");
+
+    logSpy.mockClear();
+    await runCli(["config", "show", "--json"]);
+    const showJson = JSON.parse(logSpy.mock.calls.map((c) => c.join(" ")).join("\n")) as {
+      ide2Bin: string | null;
+      resolvedIde2: string | null;
+      ide2Compatible: boolean | null;
+    };
+    expect(showJson.ide2Bin).toBe(wrongProgram);
+    expect(showJson.resolvedIde2).toBeNull();
+    expect(showJson.ide2Compatible).toBe(false);
+
+    // 4. Concurrency race (682): changing configuredBin while helper A is mid-startup invalidates A
+    //    and serves helper B instead of reusing A's pending promise!
+    const makeHelperScript = (label: string, delayMs: number): string => {
+      const scriptPath = join(hq2Home, `helper-${label}.mjs`);
+      writeFileSync(
+        scriptPath,
+        `import http from "node:http";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/api/control/navigate") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ delivered: 0 }));
+    return;
+  }
+  if (req.url === "/api/control/mint-url") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ url: "http://helper-${label}.local/review" }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(0, "127.0.0.1", () => {
+  const { port } = srv.address();
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ baseUrl: "http://127.0.0.1:" + port, port, controlToken: "tok-${label}" }) + "\\n");
+  }, ${delayMs});
+});
+process.on("SIGTERM", () => process.exit(0));
+`,
+        "utf8",
+      );
+      return scriptPath;
+    };
+
+    const helperA = makeHelperScript("a", 250);
+    const helperB = makeHelperScript("b", 10);
+    const bridge = new Ide2BridgeManager();
+    cleanups.push(() => bridge.shutdown());
+
+    const openA = bridge.openFocusedReview({
+      hq2BaseUrl: "http://127.0.0.1:1",
+      hq2Token: "tok",
+      reviewPath: "/review/doc/A1/1",
+      fallbackUrl: "http://fallback.local/a",
+      configuredBin: helperA,
+    });
+    // Wait briefly so helper A has spawned and is mid-startup
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Switch immediately to helper B while helper A is still starting
+    const openB = bridge.openFocusedReview({
+      hq2BaseUrl: "http://127.0.0.1:1",
+      hq2Token: "tok",
+      reviewPath: "/review/doc/A2/1",
+      fallbackUrl: "http://fallback.local/b",
+      configuredBin: helperB,
+    });
+
+    const [resA, resB] = await Promise.all([openA, openB]);
+    expect(resB.usedIde2).toBe(true);
+    expect(resB.url).toBe("http://helper-b.local/review");
+    // In-flight A was invalidated and never installed as the active handle
+    expect(resA.url).not.toBe("http://helper-a.local/review");
   });
 });

@@ -60,13 +60,33 @@ export function validateIde2BinPath(
   return { ok: true, absPath };
 }
 
-function resolveBinEntry(rawPath: string): { command: string; prefixArgs: string[] } | null {
+export function resolveBinEntry(rawPath: string): { command: string; prefixArgs: string[] } | null {
   const checked = validateIde2BinPath(rawPath);
   if (!checked.ok) return null;
   if (isNodeScriptPath(checked.absPath)) {
     return { command: process.execPath, prefixArgs: [checked.absPath] };
   }
   return { command: checked.absPath, prefixArgs: [] };
+}
+
+/**
+ * Checks whether a resolved `ide2` binary advertises `serve --review-hq2`.
+ * Only call AFTER enforcing operator authority (never on an agent-supplied candidate path).
+ */
+export function probeIde2SupportsReview(bin: {
+  command: string;
+  prefixArgs: string[];
+}): boolean {
+  try {
+    const probe = spawnSync(bin.command, [...bin.prefixArgs, "serve", "--help"], {
+      encoding: "utf8",
+      timeout: 2500,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return probe.status === 0 && (probe.stdout ?? "").includes("--review-hq2");
+  } catch {
+    return false;
+  }
 }
 
 export interface Ide2ReviewServerHandle {
@@ -141,13 +161,20 @@ export function resolveIde2Binary(opts?: {
  * Manages a single lazy-started `ide2 serve --review-hq2` helper process for `hq2d`.
  * - Passes `HQ2_REVIEW_TOKEN` via environment (never CLI argv).
  * - Reuses an already-open companion browser tab via `/api/control/navigate` when connected.
- * - Restarts cleanly when the configured `ide2Bin` path changes.
+ * - Ties both live handles and in-flight starts to the chosen binary + generation so changing
+ *   `ide2Bin` while helper A is still starting invalidates and terminates A immediately (review 682).
  * - Falls back cleanly when `ide2` is not installed.
  */
 export class Ide2BridgeManager {
   private handle: Ide2ReviewServerHandle | null = null;
-  private starting: Promise<Ide2ReviewServerHandle | null> | null = null;
+  private starting: {
+    binKey: string;
+    generation: number;
+    promise: Promise<Ide2ReviewServerHandle | null>;
+  } | null = null;
+  private startingChild: ChildProcess | null = null;
   private activeBinKey: string | null = null;
+  private generation = 0;
 
   async ensureStarted(
     hq2BaseUrl: string,
@@ -155,18 +182,39 @@ export class Ide2BridgeManager {
     configuredBin?: string,
   ): Promise<Ide2ReviewServerHandle | null> {
     const nextBinKey = process.env.HQ2_IDE2_BIN?.trim() || configuredBin?.trim() || "";
+
     if (this.handle && this.handle.process.exitCode === null && !this.handle.process.killed) {
       if (this.activeBinKey === nextBinKey) {
         return this.handle;
       }
       await this.shutdown();
     }
-    if (this.starting) return this.starting;
 
-    this.starting = this.startInternal(hq2BaseUrl, hq2Token, configuredBin, nextBinKey).finally(() => {
-      this.starting = null;
+    if (this.starting) {
+      if (this.starting.binKey === nextBinKey && this.starting.generation === this.generation) {
+        return this.starting.promise;
+      }
+      await this.shutdown();
+    }
+
+    const myGeneration = this.generation;
+    const promise = this.startInternal(
+      hq2BaseUrl,
+      hq2Token,
+      configuredBin,
+      nextBinKey,
+      myGeneration,
+    ).finally(() => {
+      if (
+        this.starting &&
+        this.starting.generation === myGeneration &&
+        this.starting.binKey === nextBinKey
+      ) {
+        this.starting = null;
+      }
     });
-    return this.starting;
+    this.starting = { binKey: nextBinKey, generation: myGeneration, promise };
+    return promise;
   }
 
   private async startInternal(
@@ -174,9 +222,11 @@ export class Ide2BridgeManager {
     hq2Token: string,
     configuredBin: string | undefined,
     binKey: string,
+    myGeneration: number,
   ): Promise<Ide2ReviewServerHandle | null> {
     const bin = resolveIde2Binary({ configuredBin });
     if (!bin) return null;
+    if (this.generation !== myGeneration) return null;
 
     const child = spawn(
       bin.command,
@@ -200,6 +250,7 @@ export class Ide2BridgeManager {
         },
       },
     );
+    this.startingChild = child;
 
     try {
       const line = await new Promise<string>((resolveLine, rejectLine) => {
@@ -231,6 +282,19 @@ export class Ide2BridgeManager {
         });
       });
 
+      if (this.startingChild === child) {
+        this.startingChild = null;
+      }
+
+      if (this.generation !== myGeneration) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        return null;
+      }
+
       const parsed = JSON.parse(line) as {
         baseUrl: string;
         port: number;
@@ -257,6 +321,9 @@ export class Ide2BridgeManager {
       this.activeBinKey = binKey;
       return handle;
     } catch {
+      if (this.startingChild === child) {
+        this.startingChild = null;
+      }
       try {
         child.kill("SIGTERM");
       } catch {
@@ -352,30 +419,44 @@ export class Ide2BridgeManager {
   }
 
   async shutdown(): Promise<void> {
+    this.generation += 1;
     const h = this.handle;
+    const inFlight = this.startingChild;
     this.handle = null;
+    this.starting = null;
+    this.startingChild = null;
     this.activeBinKey = null;
-    if (!h || h.process.exitCode !== null) return;
-    await new Promise<void>((resolveStop) => {
-      const timer = setTimeout(() => {
-        try {
-          h.process.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-        resolveStop();
-      }, 2500);
-      h.process.once("exit", () => {
-        clearTimeout(timer);
-        resolveStop();
-      });
-      try {
-        h.process.kill("SIGTERM");
-      } catch {
-        clearTimeout(timer);
-        resolveStop();
-      }
-    });
+
+    const toStop: ChildProcess[] = [];
+    if (h && h.process.exitCode === null) toStop.push(h.process);
+    if (inFlight && inFlight !== h?.process && inFlight.exitCode === null) toStop.push(inFlight);
+    if (toStop.length === 0) return;
+
+    await Promise.all(
+      toStop.map(
+        (proc) =>
+          new Promise<void>((resolveStop) => {
+            const timer = setTimeout(() => {
+              try {
+                proc.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              resolveStop();
+            }, 2500);
+            proc.once("exit", () => {
+              clearTimeout(timer);
+              resolveStop();
+            });
+            try {
+              proc.kill("SIGTERM");
+            } catch {
+              clearTimeout(timer);
+              resolveStop();
+            }
+          }),
+      ),
+    );
   }
 }
 

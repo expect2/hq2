@@ -113,7 +113,12 @@ import {
 } from "./board-router.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
-import { Ide2BridgeManager, launchIde2WorkspaceBrowser, validateIde2BinPath } from "./ide2-bridge.js";
+import {
+  Ide2BridgeManager,
+  launchIde2WorkspaceBrowser,
+  resolveIde2Binary,
+  validateIde2BinPath,
+} from "./ide2-bridge.js";
 import { WorkspaceStore } from "./workspace-store.js";
 import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
@@ -2358,6 +2363,32 @@ export class Hq2Daemon {
     return this.getSnapshot();
   }
 
+  /**
+   * Reloads `ide2Bin` strictly from global `~/.hq2/config.json` (never accepting a path over the
+   * shared daemon socket; reviews 681.1 & 683) and invalidates any running or in-flight ide2 helper
+   * when the configured path changed.
+   */
+  async reloadIde2BinFromDisk(): Promise<DaemonSnapshot> {
+    const prevIde2Bin = this.config.ide2Bin;
+    const diskCfg = readGlobalConfigStrict(this.hq2Home);
+    const nextIde2Bin =
+      typeof diskCfg.ide2Bin === "string" && diskCfg.ide2Bin.trim()
+        ? diskCfg.ide2Bin.trim()
+        : undefined;
+    if (nextIde2Bin) {
+      const checked = validateIde2BinPath(nextIde2Bin);
+      if (!checked.ok) {
+        throw new Error(checked.error);
+      }
+    }
+    this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    if (this.config.ide2Bin !== prevIde2Bin) {
+      await this.ide2Bridge.shutdown();
+    }
+    this.broadcastSnapshot();
+    return this.getSnapshot();
+  }
+
   async ensureAssistantSession(): Promise<AgentSession> {
     const cfg = this.config.assistant ?? {};
     if (cfg.enabled === false || !cfg.harness) {
@@ -2887,12 +2918,19 @@ export class Hq2Daemon {
     const recentDaemonErrors = daemonLogTail.filter((l) => /\[(ERROR|WARN)\]/i.test(l)).slice(-15);
     const recentTuiErrors = tuiLogTail.filter((l) => /\[(ERROR|WARN)\]/i.test(l)).slice(-10);
 
+    const envIde2Bin = process.env.HQ2_IDE2_BIN?.trim();
+    const resolvedIde2 = resolveIde2Binary({ configuredBin: this.config.ide2Bin });
+
     return {
       daemonPid: process.pid,
       hostAlias: this.hostAlias,
       hq2Home: paths.home,
       socketPath: paths.socketPath,
-      ide2Bin: this.config.ide2Bin ?? null,
+      ide2Bin: envIde2Bin || this.config.ide2Bin || null,
+      ide2Source: envIde2Bin ? "env" : this.config.ide2Bin ? "config" : "auto",
+      resolvedIde2: resolvedIde2
+        ? [resolvedIde2.command, ...resolvedIde2.prefixArgs].join(" ")
+        : null,
       sourceRepoPath: this.getResolvedAssistantSourceRepo() ?? null,
       logs: {
         daemonLogPath: paths.logPath,
@@ -8131,8 +8169,18 @@ export class Hq2Daemon {
         return this.updateTeamContext(params as UpdateTeamContextParams);
       case "team.updateTemplate":
         return this.updateTeamTemplate(params as UpdateTeamTemplateParams);
-      case "config.update":
+      case "config.update": {
+        // Security invariant (reviews 681.1 & 683): never allow `ide2Bin` executable selection
+        // to be mutated over the shared Unix socket accessible to agent sessions.
+        if (Object.prototype.hasOwnProperty.call(p, "ide2Bin")) {
+          throw new Error(
+            "Refused to update `ide2Bin` over the shared daemon socket. Run `hq2 config ide2-bin <path>` from your operator terminal.",
+          );
+        }
         return this.updateConfig(params as UpdateHq2ConfigParams);
+      }
+      case "config.reloadIde2Bin":
+        return this.reloadIde2BinFromDisk();
       case "assistant.send":
         return this.sendAssistantMessage(String(p.text ?? ""));
       case "assistant.reset":
