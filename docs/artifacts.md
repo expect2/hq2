@@ -23,7 +23,7 @@ hq2 artifact publish \
   --summary "Updated metering schema and failure-mode table" \
   --file ./docs/billing.md \
   --file ./preview/demo.html \
-  --link "https://github.com/org/repo/pull/142" --link-name "PR #142"
+  --link "https://github.com/org/repo/pull/142"
 
 # Publish a new revision against the exact revision you read (stale base is refused)
 hq2 artifact publish \
@@ -37,9 +37,9 @@ hq2 artifact read A1@1
 
 # Add an annotation anchored to an exact passage (use --occurrence N if repeated)
 hq2 artifact annotate A1@1 \
+  "@hq2/billing-ella cap total retry budget at 30s" \
   --part billing.md \
-  --quote "retry with exponential backoff" \
-  --text "@hq2/billing-ella cap total retry budget at 30s"
+  --quote "retry with exponential backoff"
 
 # List artifacts in the current conversation (or all)
 hq2 artifact list

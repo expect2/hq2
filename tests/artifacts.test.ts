@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ArtifactBrowserServer } from "../src/daemon/artifact-server.js";
 import { ArtifactStore } from "../src/daemon/artifacts.js";
@@ -739,6 +739,63 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
     } finally {
       await desk.shutdown();
       await builder.shutdown();
+    }
+  });
+
+  it("validates every fenced `hq2 artifact` CLI example in docs/artifacts.md against supported flags (review 521)", () => {
+    const docPath = resolve(process.cwd(), "docs/artifacts.md");
+    const md = readFileSync(docPath, "utf8");
+    const fencedBlocks = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1] ?? "");
+    expect(fencedBlocks.length).toBeGreaterThan(0);
+
+    const allowedFlags: Record<string, Set<string>> = {
+      publish: new Set(["title", "summary", "revise", "file", "link", "text", "to", "idempotency-key", "json"]),
+      annotate: new Set(["part", "quote", "occurrence", "idempotency-key"]),
+      read: new Set(["json"]),
+      list: new Set(["to", "json"]),
+      ls: new Set(["to", "json"]),
+      open: new Set([]),
+    };
+    const booleanFlags = new Set(["json"]);
+
+    const commands: string[] = [];
+    for (const block of fencedBlocks) {
+      const joined = block.replace(/\\\r?\n/g, " ");
+      for (const rawLine of joined.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.startsWith("hq2 artifact ")) commands.push(line);
+      }
+    }
+    expect(commands.length).toBeGreaterThanOrEqual(5);
+
+    for (const cmd of commands) {
+      // Tokenize respecting double-quoted strings
+      const tokens = [...cmd.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(
+        (m) => m[1] ?? m[2] ?? m[3] ?? "",
+      );
+      expect(tokens[0]).toBe("hq2");
+      expect(tokens[1]).toBe("artifact");
+      const sub = tokens[2]!;
+      const allowed = allowedFlags[sub];
+      expect(allowed, `Unsupported subcommand "${sub}" in: ${cmd}`).toBeDefined();
+
+      const positionals: string[] = [];
+      for (let i = 3; i < tokens.length; i++) {
+        const tok = tokens[i]!;
+        if (tok.startsWith("--")) {
+          const flagName = tok.slice(2);
+          expect(allowed!.has(flagName), `Unknown flag "--${flagName}" in: ${cmd}`).toBe(true);
+          if (!booleanFlags.has(flagName)) i += 1;
+        } else {
+          positionals.push(tok);
+        }
+      }
+      if (sub === "annotate") {
+        expect(positionals.length, `annotate example must have <ref> and positional comment: ${cmd}`).toBeGreaterThanOrEqual(2);
+      }
+      if (sub === "read" || sub === "open") {
+        expect(positionals.length, `${sub} example must have <ref>: ${cmd}`).toBeGreaterThanOrEqual(1);
+      }
     }
   });
 });

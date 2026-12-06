@@ -8,7 +8,7 @@
 
 ## Workspace Layout
 
-The screen follows three clean tiers with zero mode switching:
+The screen is organized into three regions across **two tiers** (Conversation and Agent Session) with zero mode switching:
 
 1. **Left Sidebar (fixed order):** `Activity` → `hq2` (assistant) → **TEAMS** → **GROUPS** (shown only when groups exist) → **STANDALONE** → `Settings` + machine count. Never reorders under you.
 2. **Main Conversation Stream:** Chronological posts, inline open requests (`Review` / `Answer`), Artifact cards, and an always-visible destination-labeled composer at the bottom.
@@ -60,7 +60,7 @@ There are **no plain-letter navigation shortcuts** — typing always goes cleanl
 
 - **Watching (Tier 2):** Open any agent from `/agents` or `Ctrl+K` to watch its quiet tool one-liners and streaming transcript. Messages sent from the Tier-2 composer go **strictly to that agent's private session** (never mirrored to Board or the team stream).
 - **Panes (Side by Side):** Run `/panes` (or click `Panes (side by side)`) in any team or group to watch every member simultaneously in a dedicated tmux session (`Ctrl+B m` layout menu, `Ctrl+B z` zoom, `Ctrl+\` back to `hq2`). Your split geometry and pane order are saved automatically on exit.
-- **Take Control (Tier 3):** Click `Take control` or run `/control` to hand your keyboard directly to the agent's native CLI (`claude`, `codex`, `agy`, `grok`) in `tmux -L hq2`. If the agent is mid-turn or waiting on a permission prompt, `hq2` always guards the handoff with three explicit choices (**Wait then attach**, **Interrupt & attach**, **Stay watching**) and never interrupts silently.
+- **Take Control (stepping into the session):** Click `Take control` or run `/control` to hand your keyboard directly to the agent's native CLI (`claude`, `codex`, `agy`, `grok`) in `tmux -L hq2`. If the agent is mid-turn or waiting on a permission prompt, `hq2` always guards the handoff with three explicit choices (**Wait then attach**, **Interrupt & attach**, **Stay watching**) and never interrupts silently.
 
 ---
 
