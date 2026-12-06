@@ -6,9 +6,14 @@ import { createElement } from "react";
 import { parseBoardMessagesJson } from "../daemon/board-router.js";
 import { installBootPersistence } from "../daemon/boot.js";
 import { Hq2Client } from "../daemon/client.js";
-import { loadHq2Config, loadRosterPresets, readJsonFile, saveGlobalHq2Config } from "../daemon/config.js";
+import {
+  loadHq2Config,
+  loadRosterPresets,
+  readGlobalConfigStrict,
+  saveGlobalHq2Config,
+} from "../daemon/config.js";
 import { runDaemonCli } from "../daemon/entry.js";
-import { resolveIde2Binary } from "../daemon/ide2-bridge.js";
+import { resolveIde2Binary, validateIde2BinPath } from "../daemon/ide2-bridge.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
 import {
   installPlugin,
@@ -3347,17 +3352,51 @@ async function handleConfig(args: string[]): Promise<void> {
     return;
   }
 
-  const updateLiveDaemonIfRunning = async (ide2Bin: string | null): Promise<boolean> => {
-    if (!existsSync(paths.socketPath)) return false;
-    const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
-    try {
-      await client.call("config.update", { ide2Bin });
-      return true;
-    } catch {
-      return false;
-    } finally {
-      client.close();
+  const persistIde2Bin = async (
+    nextValue: string | null,
+  ): Promise<"live" | "older-daemon" | "offline"> => {
+    // 1. Validate existing config.json BEFORE touching anything or calling an older daemon
+    //    so malformed/unreadable config files are NEVER overwritten (review 680).
+    const existing = readGlobalConfigStrict(paths.home);
+    const expected = nextValue ?? undefined;
+
+    // 2. If a daemon socket exists, try RPC first and verify BOTH snapshot support AND disk persistence.
+    let daemonResponded = false;
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+      try {
+        const snap = await client.call<DaemonSnapshot>("config.update", { ide2Bin: nextValue });
+        daemonResponded = true;
+        const persistedAfterRpc = readGlobalConfigStrict(paths.home);
+        const daemonSupportsIde2Bin =
+          Boolean(snap && typeof snap.daemonBuildId === "string" && snap.daemonBuildId.length > 0) &&
+          snap.ide2Bin === expected;
+        if (daemonSupportsIde2Bin && persistedAfterRpc.ide2Bin === expected) {
+          return "live";
+        }
+      } catch {
+        // Socket may be stale or daemon offline — fall through to direct persistence below.
+      } finally {
+        client.close();
+      }
     }
+
+    // 3. Persist directly to config.json (offline OR older daemon that ignored ide2Bin)
+    //    preserving all existing keys, then read back and verify before reporting success.
+    const nextConfig: Record<string, unknown> = { ...existing };
+    if (nextValue === null) {
+      delete nextConfig.ide2Bin;
+    } else {
+      nextConfig.ide2Bin = nextValue;
+    }
+    saveGlobalHq2Config(nextConfig, paths.home);
+    const verified = readGlobalConfigStrict(paths.home);
+    if (verified.ide2Bin !== expected) {
+      throw new Error(
+        `Failed to verify persisted ide2Bin in ${paths.configPath} (expected ${expected ?? "(unset)"}, found ${verified.ide2Bin ?? "(unset)"}).`,
+      );
+    }
+    return daemonResponded ? "older-daemon" : "offline";
   };
 
   if (!sub || sub === "show") {
@@ -3392,15 +3431,14 @@ async function handleConfig(args: string[]): Promise<void> {
       rawValue === "off";
 
     if (shouldClear) {
-      const updatedLive = await updateLiveDaemonIfRunning(null);
-      if (!updatedLive) {
-        const existing = readJsonFile<Record<string, unknown>>(paths.configPath) ?? {};
-        delete existing.ide2Bin;
-        saveGlobalHq2Config(existing, paths.home);
-      }
-      console.log(
-        `Cleared ide2Bin in ${paths.configPath}${updatedLive ? " (live hq2d updated)." : "."}`,
-      );
+      const mode = await persistIde2Bin(null);
+      const suffix =
+        mode === "live"
+          ? " (live hq2d updated)."
+          : mode === "older-daemon"
+            ? " (older hq2d is running — takes effect after switching/restarting hq2d)."
+            : ".";
+      console.log(`Cleared ide2Bin in ${paths.configPath}${suffix}`);
       return;
     }
 
@@ -3410,26 +3448,19 @@ async function handleConfig(args: string[]): Promise<void> {
       return;
     }
 
-    const expanded =
-      rawValue === "~"
-        ? homedir()
-        : rawValue.startsWith("~/")
-          ? join(homedir(), rawValue.slice(2))
-          : rawValue;
-    const absPath = resolve(expanded);
-    if (!existsSync(absPath)) {
-      throw new Error(`ide2 binary path not found: ${absPath}`);
+    const checked = validateIde2BinPath(rawValue);
+    if (!checked.ok) {
+      throw new Error(checked.error);
     }
 
-    const updatedLive = await updateLiveDaemonIfRunning(absPath);
-    if (!updatedLive) {
-      const existing = readJsonFile<Record<string, unknown>>(paths.configPath) ?? {};
-      existing.ide2Bin = absPath;
-      saveGlobalHq2Config(existing, paths.home);
-    }
-    console.log(
-      `Saved ide2Bin = ${absPath} in ${paths.configPath}${updatedLive ? " (live hq2d updated)." : " (takes effect on next hq2d start)."}`,
-    );
+    const mode = await persistIde2Bin(checked.absPath);
+    const suffix =
+      mode === "live"
+        ? " (live hq2d updated)."
+        : mode === "older-daemon"
+          ? " (older hq2d is running — takes effect after switching/restarting hq2d)."
+          : " (takes effect on next hq2d start).";
+    console.log(`Saved ide2Bin = ${checked.absPath} in ${paths.configPath}${suffix}`);
     return;
   }
 

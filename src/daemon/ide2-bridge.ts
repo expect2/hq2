@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -10,13 +10,63 @@ function expandHome(rawPath: string): string {
   return trimmed;
 }
 
-function resolveBinEntry(rawPath: string): { command: string; prefixArgs: string[] } | null {
-  const expanded = resolve(expandHome(rawPath));
-  if (!existsSync(expanded)) return null;
-  if (expanded.endsWith(".mjs") || expanded.endsWith(".js") || expanded.endsWith(".cjs")) {
-    return { command: process.execPath, prefixArgs: [expanded] };
+function isNodeScriptPath(filePath: string): boolean {
+  return filePath.endsWith(".mjs") || filePath.endsWith(".js") || filePath.endsWith(".cjs");
+}
+
+/**
+ * Validates and normalizes an explicit `ide2Bin` path:
+ * - Expands `~` and resolves to an absolute path.
+ * - Must exist and be a regular file (rejects directories, sockets, etc.).
+ * - JS entrypoints (`.mjs`/`.js`/`.cjs`) must be readable; native/shell binaries must be executable.
+ */
+export function validateIde2BinPath(
+  rawPath: string,
+): { ok: true; absPath: string } | { ok: false; error: string } {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return { ok: false, error: "ide2 binary path cannot be empty." };
   }
-  return { command: expanded, prefixArgs: [] };
+  const absPath = resolve(expandHome(trimmed));
+  if (!existsSync(absPath)) {
+    return { ok: false, error: `ide2 binary path not found: ${absPath}` };
+  }
+  let stat;
+  try {
+    stat = statSync(absPath);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Cannot inspect ide2 binary path ${absPath}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!stat.isFile()) {
+    const kind = stat.isDirectory() ? "a directory" : "not a regular file";
+    return {
+      ok: false,
+      error: `Invalid ide2 binary path (expected a file, got ${kind}): ${absPath}`,
+    };
+  }
+  try {
+    accessSync(absPath, isNodeScriptPath(absPath) ? constants.R_OK : constants.X_OK);
+  } catch {
+    return {
+      ok: false,
+      error: isNodeScriptPath(absPath)
+        ? `Invalid ide2 binary path (file is not readable): ${absPath}`
+        : `Invalid ide2 binary path (file is not executable): ${absPath}`,
+    };
+  }
+  return { ok: true, absPath };
+}
+
+function resolveBinEntry(rawPath: string): { command: string; prefixArgs: string[] } | null {
+  const checked = validateIde2BinPath(rawPath);
+  if (!checked.ok) return null;
+  if (isNodeScriptPath(checked.absPath)) {
+    return { command: process.execPath, prefixArgs: [checked.absPath] };
+  }
+  return { command: checked.absPath, prefixArgs: [] };
 }
 
 export interface Ide2ReviewServerHandle {

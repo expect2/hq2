@@ -113,7 +113,7 @@ import {
 } from "./board-router.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
-import { Ide2BridgeManager, launchIde2WorkspaceBrowser } from "./ide2-bridge.js";
+import { Ide2BridgeManager, launchIde2WorkspaceBrowser, validateIde2BinPath } from "./ide2-bridge.js";
 import { WorkspaceStore } from "./workspace-store.js";
 import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
@@ -125,7 +125,7 @@ import {
   type PointPersonRankingConfig,
   type SavedPaneSlot,
 } from "../shared/workspace.js";
-import { loadHq2Config, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
+import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
 import { HarnessRegistry } from "./harnesses/registry.js";
@@ -2277,8 +2277,7 @@ export class Hq2Daemon {
   }
 
   async updateConfig(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot> {
-    const paths = getHq2Paths(this.hq2Home);
-    const existingGlobal = readJsonFile<Hq2Config>(paths.configPath) ?? {};
+    const existingGlobal = readGlobalConfigStrict(this.hq2Home);
     const prevAssistant = this.config.assistant ?? {};
     const prevIde2Bin = this.config.ide2Bin;
     const nextConfig: Hq2Config = { ...existingGlobal };
@@ -2293,7 +2292,11 @@ export class Hq2Daemon {
       if (!cleaned) {
         delete nextConfig.ide2Bin;
       } else {
-        nextConfig.ide2Bin = cleaned;
+        const checked = validateIde2BinPath(cleaned);
+        if (!checked.ok) {
+          throw new Error(checked.error);
+        }
+        nextConfig.ide2Bin = checked.absPath;
       }
       if (nextConfig.ide2Bin !== prevIde2Bin) {
         shouldResetIde2Bridge = true;

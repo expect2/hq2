@@ -12,6 +12,38 @@ export function readJsonFile<T>(filePath: string): T | null {
   }
 }
 
+/**
+ * Strictly reads `~/.hq2/config.json` before a write/update so unreadable or malformed JSON
+ * is NEVER silently overwritten with a partial config object.
+ * Returns `{}` only when the config file does not exist yet.
+ */
+export function readGlobalConfigStrict(hq2Home?: string): Hq2Config {
+  const paths = getHq2Paths(hq2Home);
+  if (!existsSync(paths.configPath)) return {};
+  let raw: string;
+  try {
+    raw = readFileSync(paths.configPath, "utf8");
+  } catch (err) {
+    throw new Error(
+      `Refusing to modify ${paths.configPath}: cannot read existing file (${err instanceof Error ? err.message : String(err)}); existing file preserved untouched.`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Refusing to modify ${paths.configPath}: existing file is malformed JSON (${err instanceof Error ? err.message : String(err)}); existing file preserved untouched.`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Refusing to modify ${paths.configPath}: expected a JSON object; existing file preserved untouched.`,
+    );
+  }
+  return parsed as Hq2Config;
+}
+
 export function writeJsonAtomic(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
