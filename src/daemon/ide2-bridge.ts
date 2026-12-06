@@ -105,19 +105,27 @@ export interface Ide2BridgeOpenResult {
   reusedTab: boolean;
 }
 
-export type Ide2ResolutionSource = "flag" | "env" | "preview" | "path" | "none";
+export type Ide2ResolutionSource =
+  | "flag"
+  | "env"
+  | "preference"
+  | "preview"
+  | "path"
+  | "none";
 
 /**
- * Resolves an installed `ide2` executable strictly from operator-owned launch inputs
- * (never from agent-writable `~/.hq2/config.json` or repo configs; reviews 681.1, 683, 688):
+ * Resolves an installed `ide2` executable strictly from operator-owned inputs
+ * (never from agent-writable `~/.hq2/config.json` or repo configs; reviews 681.1, 683, 688, 696):
  * 1. Explicit daemon launch flag (`hq2 daemon --ide2-bin <path>` / `Hq2DaemonOptions.ide2Bin`).
- * 2. `HQ2_IDE2_BIN` environment variable (operator launchd plist, systemd unit, or shell env).
- * 3. When `HQ2_PREVIEW === "1"`, checks sibling `ide2-web/bin/ide2.mjs` relative to the
+ * 2. `HQ2_IDE2_BIN` environment variable (shell/service override).
+ * 3. Operator-owned preference file outside `~/.hq2` (`~/.config/hq2/viewer.json`, read at daemon start, never in Preview).
+ * 4. When `HQ2_PREVIEW === "1"`, checks sibling `ide2-web/bin/ide2.mjs` relative to the
  *    compiled `dist/` dir (2 levels up), source `src/daemon/` dir (3 levels up), or `cwd`.
- * 4. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
+ * 5. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
  */
 export function resolveIde2BinaryWithSource(opts?: {
   configuredBin?: string;
+  preferenceBin?: string;
   searchBaseDirs?: readonly string[];
 }): { bin: { command: string; prefixArgs: string[] } | null; source: Ide2ResolutionSource } {
   const flagBin = opts?.configuredBin?.trim();
@@ -128,6 +136,13 @@ export function resolveIde2BinaryWithSource(opts?: {
   const envBin = process.env.HQ2_IDE2_BIN?.trim();
   if (envBin) {
     return { bin: resolveBinEntry(envBin), source: "env" };
+  }
+
+  if (process.env.HQ2_PREVIEW !== "1") {
+    const prefBin = opts?.preferenceBin?.trim();
+    if (prefBin) {
+      return { bin: resolveBinEntry(prefBin), source: "preference" };
+    }
   }
 
   if (process.env.HQ2_PREVIEW === "1") {
@@ -160,6 +175,7 @@ export function resolveIde2BinaryWithSource(opts?: {
 
 export function resolveIde2Binary(opts?: {
   configuredBin?: string;
+  preferenceBin?: string;
   searchBaseDirs?: readonly string[];
 }): { command: string; prefixArgs: string[] } | null {
   return resolveIde2BinaryWithSource(opts).bin;
@@ -188,8 +204,13 @@ export class Ide2BridgeManager {
     hq2BaseUrl: string,
     hq2Token: string,
     configuredBin?: string,
+    preferenceBin?: string,
   ): Promise<Ide2ReviewServerHandle | null> {
-    const nextBinKey = configuredBin?.trim() || process.env.HQ2_IDE2_BIN?.trim() || "";
+    const nextBinKey =
+      configuredBin?.trim() ||
+      process.env.HQ2_IDE2_BIN?.trim() ||
+      (process.env.HQ2_PREVIEW !== "1" ? preferenceBin?.trim() : "") ||
+      "";
 
     if (this.handle && this.handle.process.exitCode === null && !this.handle.process.killed) {
       if (this.activeBinKey === nextBinKey) {
@@ -210,6 +231,7 @@ export class Ide2BridgeManager {
       hq2BaseUrl,
       hq2Token,
       configuredBin,
+      preferenceBin,
       nextBinKey,
       myGeneration,
     ).finally(() => {
@@ -229,10 +251,11 @@ export class Ide2BridgeManager {
     hq2BaseUrl: string,
     hq2Token: string,
     configuredBin: string | undefined,
+    preferenceBin: string | undefined,
     binKey: string,
     myGeneration: number,
   ): Promise<Ide2ReviewServerHandle | null> {
-    const bin = resolveIde2Binary({ configuredBin });
+    const bin = resolveIde2Binary({ configuredBin, preferenceBin });
     if (!bin) return null;
     if (this.generation !== myGeneration) return null;
 
@@ -353,11 +376,13 @@ export class Ide2BridgeManager {
     fallbackUrl: string;
     preferReuseTab?: boolean;
     configuredBin?: string;
+    preferenceBin?: string;
   }): Promise<Ide2BridgeOpenResult> {
     const handle = await this.ensureStarted(
       params.hq2BaseUrl,
       params.hq2Token,
       params.configuredBin,
+      params.preferenceBin,
     );
     if (!handle) {
       return { url: params.fallbackUrl, usedIde2: false, reusedTab: false };
@@ -482,8 +507,12 @@ export async function launchIde2WorkspaceBrowser(params: {
   tourRunDir?: string;
   noOpen?: boolean;
   configuredBin?: string;
+  preferenceBin?: string;
 }): Promise<{ ok: boolean; url?: string; port?: number; pid?: number; error?: string }> {
-  const bin = resolveIde2Binary({ configuredBin: params.configuredBin });
+  const bin = resolveIde2Binary({
+    configuredBin: params.configuredBin,
+    preferenceBin: params.preferenceBin,
+  });
   if (!bin) {
     return {
       ok: false,

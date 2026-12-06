@@ -119,6 +119,7 @@ import {
   resolveIde2BinaryWithSource,
   validateIde2BinPath,
 } from "./ide2-bridge.js";
+import { readOperatorViewerIde2Bin } from "./viewer-pref.js";
 import { WorkspaceStore } from "./workspace-store.js";
 import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
@@ -237,6 +238,8 @@ export class Hq2Daemon {
   private readonly hq2Bin: string;
   /** Immutable operator-provided `ide2` path from daemon launch args (never read from agent-writable `~/.hq2/config.json`). */
   private readonly launchIde2Bin?: string;
+  /** Operator-owned viewer preference read once at startup from outside `~/.hq2` (`~/.config/hq2/viewer.json`, never in Preview). */
+  private readonly preferenceIde2Bin?: string;
   private readonly watchdogIntervalMs: number;
   private readonly wakeupFlushDelayMs: number;
   private readonly enableBoardPolling: boolean;
@@ -300,6 +303,7 @@ export class Hq2Daemon {
       }
       this.launchIde2Bin = checked.absPath;
     }
+    this.preferenceIde2Bin = readOperatorViewerIde2Bin().ide2Bin;
     this.watchdogIntervalMs = options?.watchdogIntervalMs ?? 2_000;
     this.wakeupFlushDelayMs = options?.wakeupFlushDelayMs ?? WAKEUP_FLUSH_DELAY_MS;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
@@ -895,7 +899,11 @@ export class Hq2Daemon {
       hosts: this.getHostRuntimeStates(),
       harnesses: this.cachedProbes,
       defaultHarness: this.config.defaultHarness,
-      ide2Bin: this.launchIde2Bin || process.env.HQ2_IDE2_BIN?.trim() || undefined,
+      ide2Bin:
+        this.launchIde2Bin ||
+        process.env.HQ2_IDE2_BIN?.trim() ||
+        (process.env.HQ2_PREVIEW !== "1" ? this.preferenceIde2Bin : undefined) ||
+        undefined,
       assistant: this.getAssistantSnapshot(),
       boardConfigured: target.configured && this.cachedBoardAuth?.state !== "error" && this.cachedBoardAuth?.state !== "unauthenticated" && this.cachedBoardAuth?.state !== "missing_cli",
       boardStatus: target.configured
@@ -2214,6 +2222,7 @@ export class Hq2Daemon {
         reviewPath,
         fallbackUrl,
         configuredBin: this.launchIde2Bin,
+        preferenceBin: this.preferenceIde2Bin,
       });
       return {
         url: opened.url,
@@ -2883,6 +2892,7 @@ export class Hq2Daemon {
 
     const { bin: resolvedIde2, source: ide2Source } = resolveIde2BinaryWithSource({
       configuredBin: this.launchIde2Bin,
+      preferenceBin: this.preferenceIde2Bin,
     });
 
     return {
@@ -2890,7 +2900,11 @@ export class Hq2Daemon {
       hostAlias: this.hostAlias,
       hq2Home: paths.home,
       socketPath: paths.socketPath,
-      ide2Bin: this.launchIde2Bin || process.env.HQ2_IDE2_BIN?.trim() || null,
+      ide2Bin:
+        this.launchIde2Bin ||
+        process.env.HQ2_IDE2_BIN?.trim() ||
+        (process.env.HQ2_PREVIEW !== "1" ? this.preferenceIde2Bin : undefined) ||
+        null,
       ide2Source,
       resolvedIde2: resolvedIde2
         ? [resolvedIde2.command, ...resolvedIde2.prefixArgs].join(" ")
@@ -8554,6 +8568,7 @@ export class Hq2Daemon {
           hq2BaseUrl: this.artifactServer.getBaseUrl() ?? undefined,
           hq2Token: this.artifactServer.csrfToken,
           configuredBin: this.launchIde2Bin,
+          preferenceBin: this.preferenceIde2Bin,
           // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
           noOpen: p.noOpen !== false,
         });
@@ -8584,6 +8599,7 @@ export class Hq2Daemon {
           reviewPath,
           fallbackUrl,
           configuredBin: this.launchIde2Bin,
+          preferenceBin: this.preferenceIde2Bin,
         });
         return {
           ok: true,
@@ -8615,6 +8631,7 @@ export class Hq2Daemon {
           hq2Token: this.artifactServer.csrfToken,
           tourRunDir,
           configuredBin: this.launchIde2Bin,
+          preferenceBin: this.preferenceIde2Bin,
           // Default to noOpen:true so the calling UI opens the single-use URL exactly once (review 617 #1)
           noOpen: p.noOpen !== false,
         });

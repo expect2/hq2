@@ -4,11 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createElement } from "react";
 import { parseBoardMessagesJson } from "../daemon/board-router.js";
-import {
-  installBootPersistence,
-  readBootServiceIde2Bin,
-  updateBootServiceIde2Bin,
-} from "../daemon/boot.js";
+import { installBootPersistence } from "../daemon/boot.js";
 import { Hq2Client } from "../daemon/client.js";
 import { loadHq2Config, loadRosterPresets } from "../daemon/config.js";
 import { runDaemonCli } from "../daemon/entry.js";
@@ -18,6 +14,11 @@ import {
   resolveIde2BinaryWithSource,
   validateIde2BinPath,
 } from "../daemon/ide2-bridge.js";
+import {
+  getOperatorViewerPrefPath,
+  readOperatorViewerIde2Bin,
+  writeOperatorViewerIde2Bin,
+} from "../daemon/viewer-pref.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
 import {
   installPlugin,
@@ -2063,21 +2064,10 @@ async function handleInternal(args: string[]): Promise<void> {
         "Refused to modify the live background service from Preview mode ($HQ2_PREVIEW=1). Leave Preview to update the live service.",
       );
     }
-    const flags = parseFlags(rest);
-    const clearIde2 = flags.has("clear-ide2-bin");
-    const rawIde2Bin = flags.get("ide2-bin")?.trim();
-    let validatedIde2Bin: string | null | undefined;
-    if (clearIde2) {
-      validatedIde2Bin = null;
-    } else if (rawIde2Bin) {
-      const checked = validateIde2BinPath(rawIde2Bin);
-      if (!checked.ok) throw new Error(checked.error);
-      validatedIde2Bin = checked.absPath;
-    }
     const binDir = process.env.HQ2_BIN_DIR?.trim() || join(homedir(), ".local", "bin");
     const installedBin = join(binDir, "hq2");
     const hq2Bin = existsSync(installedBin) ? installedBin : resolve(process.argv[1] ?? installedBin);
-    const res = await installBootPersistence({ hq2Bin, ide2Bin: validatedIde2Bin });
+    const res = await installBootPersistence({ hq2Bin });
     console.log(res.message);
     return;
   }
@@ -3333,7 +3323,7 @@ Usage:
   hq2 assistant status | set-harness <h> | send | reset Manage the built-in hq2 Assistant
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
   hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
-  hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned launchd/systemd ide2 path
+  hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned viewer preference (~/.config/hq2/viewer.json)
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
   hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
@@ -3370,13 +3360,13 @@ async function handleConfig(args: string[]): Promise<void> {
   if (flags.has("help") || args.includes("-h")) {
     console.log(
       [
-        "hq2 config — inspect settings or manage operator-owned background service ide2 path",
+        "hq2 config — inspect settings or manage operator-owned viewer preference (~/.config/hq2/viewer.json)",
         "",
         "Usage:",
-        "  hq2 config [show] [--json]           Show config, launchd/systemd ide2 setting, and live daemon viewer",
-        "  hq2 config ide2-bin                  Show ide2 path configured in launchd/systemd or HQ2_IDE2_BIN",
-        "  hq2 config ide2-bin <path>           Set HQ2_IDE2_BIN in operator-owned launchd/systemd service file",
-        "  hq2 config ide2-bin --clear          Remove HQ2_IDE2_BIN from launchd/systemd service file",
+        "  hq2 config [show] [--json]           Show config, operator viewer preference, overrides, and live daemon viewer",
+        "  hq2 config ide2-bin                  Show active ide2 viewer path (override or saved preference)",
+        "  hq2 config ide2-bin <path>           Save ide2 path to operator preference file (outside ~/.hq2; restart hq2d to apply)",
+        "  hq2 config ide2-bin --clear          Clear saved ide2 path from operator preference file",
       ].join("\n"),
     );
     return;
@@ -3384,12 +3374,14 @@ async function handleConfig(args: string[]): Promise<void> {
 
   if (!sub || sub === "show") {
     const cfg = loadHq2Config({ hq2Home: paths.home });
-    const bootInfo = readBootServiceIde2Bin();
+    const inPreview = process.env.HQ2_PREVIEW === "1";
+    const prefInfo = inPreview
+      ? { prefPath: getOperatorViewerPrefPath(), ide2Bin: undefined }
+      : readOperatorViewerIde2Bin();
     const envIde2Bin = process.env.HQ2_IDE2_BIN?.trim() || null;
-    const effectiveCandidate = envIde2Bin || bootInfo.ide2Bin || undefined;
-    const { bin: resolved, source: localSource } = effectiveCandidate
-      ? { bin: resolveBinEntry(effectiveCandidate), source: envIde2Bin ? ("env" as const) : ("service" as const) }
-      : resolveIde2BinaryWithSource();
+    const { bin: resolved, source: localSource } = resolveIde2BinaryWithSource({
+      preferenceBin: prefInfo.ide2Bin,
+    });
 
     const inAgentSession = Boolean(
       process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim(),
@@ -3400,7 +3392,7 @@ async function handleConfig(args: string[]): Promise<void> {
         : probeIde2SupportsReview(resolved)
       : null;
 
-    // Also query live daemon diagnostics when running so operator sees the active service's viewer
+    // Also query live daemon diagnostics when running so operator sees the active service's viewer & override
     let liveDaemonIde2: string | null = null;
     let liveDaemonIde2Source: string | null = null;
     if (existsSync(paths.socketPath)) {
@@ -3423,11 +3415,12 @@ async function handleConfig(args: string[]): Promise<void> {
     const resolvedCmd = resolved ? [resolved.command, ...resolved.prefixArgs].join(" ") : null;
     const summary = {
       configPath: paths.configPath,
-      serviceConfigPath: bootInfo.servicePath,
-      serviceIde2Bin: bootInfo.ide2Bin ?? null,
+      viewerPrefPath: inPreview ? null : prefInfo.prefPath,
+      preferenceIde2Bin: prefInfo.ide2Bin ?? null,
       envIde2Bin,
-      ide2Bin: envIde2Bin ?? bootInfo.ide2Bin ?? null,
+      ide2Bin: envIde2Bin ?? prefInfo.ide2Bin ?? null,
       ide2Source: localSource,
+      previewMode: inPreview,
       resolvedIde2: ide2Compatible === false ? null : resolvedCmd,
       ide2Compatible,
       daemonResolvedIde2: liveDaemonIde2,
@@ -3440,8 +3433,13 @@ async function handleConfig(args: string[]): Promise<void> {
       return;
     }
     console.log(`configPath:     ${summary.configPath}`);
-    console.log(`serviceConfig:  ${summary.serviceConfigPath ?? "(none)"}`);
-    console.log(`ide2Bin:        ${summary.ide2Bin ?? "(not set)"}`);
+    console.log(
+      `viewerPref:     ${inPreview ? "(ignored in Preview mode)" : summary.viewerPrefPath}`,
+    );
+    console.log(`ide2Bin:        ${summary.ide2Bin ?? "(not set)"} (${localSource})`);
+    if (envIde2Bin && prefInfo.ide2Bin && envIde2Bin !== prefInfo.ide2Bin) {
+      console.log(`savedPref:      ${prefInfo.ide2Bin} (overridden by HQ2_IDE2_BIN)`);
+    }
     console.log(
       `resolvedIde2:   ${
         ide2Compatible === "unknown"
@@ -3469,25 +3467,25 @@ async function handleConfig(args: string[]): Promise<void> {
       rawValue === "off";
 
     if (!rawValue && !shouldClear) {
-      const bootInfo = readBootServiceIde2Bin();
-      console.log(process.env.HQ2_IDE2_BIN?.trim() || bootInfo.ide2Bin || "(not set)");
+      const inPreview = process.env.HQ2_PREVIEW === "1";
+      const prefVal = inPreview ? undefined : readOperatorViewerIde2Bin().ide2Bin;
+      console.log(process.env.HQ2_IDE2_BIN?.trim() || prefVal || "(not set)");
       return;
     }
 
-    // Security & preview-isolation invariants (reviews 681.1, 683, 688, 693):
-    // enforce operator authority and refuse modifying the live service from Preview mode
-    // BEFORE probing any candidate binary or touching any service file.
+    // Security & preview-isolation invariants (reviews 681.1, 683, 688, 693, 696):
+    // enforce operator authority and refuse Preview writes BEFORE probing or touching any file.
     assertNotBlockedInAgentSession("config ide2-bin");
     if (process.env.HQ2_PREVIEW === "1") {
       throw new Error(
-        "Refused to modify the live background service from Preview mode ($HQ2_PREVIEW=1). Use HQ2_IDE2_BIN=<path> for a per-launch preview override, or leave Preview to configure the live service.",
+        "Refused to modify the operator viewer preference from Preview mode ($HQ2_PREVIEW=1). Use HQ2_IDE2_BIN=<path> for a per-launch preview override, or leave Preview to configure the live service.",
       );
     }
 
     if (shouldClear) {
-      const { servicePath, reloadCommand } = updateBootServiceIde2Bin(null);
-      console.log(`Cleared HQ2_IDE2_BIN in ${servicePath}.`);
-      console.log(`Reload background daemon to apply: ${reloadCommand}`);
+      const { prefPath } = writeOperatorViewerIde2Bin(null);
+      console.log(`Cleared ide2Bin in ${prefPath}.`);
+      console.log(`Restart hq2d to apply: kill $(cat ${paths.pidPath})`);
       return;
     }
 
@@ -3503,9 +3501,9 @@ async function handleConfig(args: string[]): Promise<void> {
       );
     }
 
-    const { servicePath, reloadCommand } = updateBootServiceIde2Bin(checked.absPath);
-    console.log(`Saved HQ2_IDE2_BIN = ${checked.absPath} in ${servicePath}.`);
-    console.log(`Reload background daemon to apply: ${reloadCommand}`);
+    const { prefPath } = writeOperatorViewerIde2Bin(checked.absPath);
+    console.log(`Saved ide2Bin = ${checked.absPath} in ${prefPath}.`);
+    console.log(`Restart hq2d to apply: kill $(cat ${paths.pidPath})`);
     return;
   }
 
