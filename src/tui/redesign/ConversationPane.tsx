@@ -435,17 +435,12 @@ export function ConversationPane(props: ConversationPaneProps) {
                             </b>
                           </text>
                         ) : null}
-                        {!compactActions && isSelected && totalActions > 0 ? (
-                          <text fg={T.muted}>
-                            {totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}
-                          </text>
-                        ) : null}
                       </box>
-                      {compactActions && isSelected && totalActions > 0 ? (
+                      {isSelected && totalActions > 0 ? (
                         <box height={1} paddingLeft={2}>
                           <text fg={T.muted}>
                             {truncateToWidth(
-                              `${selectedAction?.detail ? `${selectedAction.label}: ${selectedAction.detail}  ` : ""}${totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}`,
+                              `${compactActions && selectedAction?.detail ? `${selectedAction.label}: ${selectedAction.detail}  ` : ""}${totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}`,
                               Math.max(16, innerW - 6),
                             )}
                           </text>

@@ -25,6 +25,15 @@ hq2 artifact publish \
   --file ./preview/demo.html \
   --link "https://github.com/org/repo/pull/142"
 
+# Publish a code change snapshot (`base..head`) and/or a saved guided walkthrough
+# (immutable snapshots stay readable even after the branch or worktree is deleted)
+hq2 artifact publish \
+  --title "Webhook retries" \
+  --summary "Cap retry window at 60s with exponential backoff" \
+  --diff main..HEAD \
+  --walkthrough ./walkthrough.json \
+  --file ./docs/retry-policy.md
+
 # Publish a new revision against the exact revision you read (stale base is refused)
 hq2 artifact publish \
   --revise A1@1 \
@@ -49,9 +58,11 @@ hq2 artifact list
 
 ## Reviewing in the Browser
 
-- Click **Open in browser ↗** on any Artifact card, press **`Enter`** on a selected 0-reply Artifact card, or run `/artifacts` (or `Ctrl+K`) to open the local loopback viewer (`http://127.0.0.1:<port>/a/A1/1`).
-- **Revision switcher:** Compare `@1`, `@2`, … and toggle **Changed since @prev** without losing an unsent annotation draft.
-- **Anchored text selection:** Highlight any text with mouse or keyboard and click **Annotate selection**—exact occurrence count (`#2`, `#3`) and surrounding lines are captured automatically.
+- **Direct card actions:** Every Artifact card lists only the actions matching what was published — **Walkthrough**, **Diff**, **Read**, **Preview**, external links, and **Thread** (when replies exist). Use **`←`/`→`** and **`Enter`** (or click an action directly) to open that exact view.
+- **Focused `ide2` review views:** When `ide2` (`ide2 serve --review-hq2`) is installed on `PATH` (or configured via `HQ2_IDE2_BIN`), **Read**, **Diff**, and **Walkthrough** open directly into zero-chrome focused browser pages without dumping you into a full IDE workspace. If `ide2` is unavailable, `hq2` falls back cleanly to its built-in viewer and states so in the status toast.
+- **Drafts, batched Send, and Finish review:** Passage and diff annotations stay as local drafts (surviving reloads) until you click **Send** — which shows the exact destination, posts each note once to the artifact's thread with a durable passage link, and delivers one consolidated wakeup to the author. **Finish review** settles only the review request for that exact revision.
+- **Live interactive walkthroughs:** Run `/walkthrough [topic]` in a local agent session to launch a live browser walkthrough where you can steer the agent interactively, or open a saved walkthrough asynchronously at any time.
+- **Revision switcher:** Compare `@1`, `@2`, … and toggle **Compare with @prev** without losing an unsent annotation draft.
 - **Sandboxed HTML previews:** HTML parts and their co-located relative assets render inside a strict `sandbox allow-scripts` iframe (`connect-src 'none'`), and the loopback server enforces strict `Host` header + same-origin CSRF token validation.
 
 ---

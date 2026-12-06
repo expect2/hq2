@@ -664,17 +664,24 @@ describe("hq2 ↔ ide2 focused review integration (Design §7 Step 2 + overnight
     expect(receivedInteractions[1]!.proposedEdit).toBeUndefined();
     expect(extractProposedEditFromInteraction(receivedInteractions[1]!)).toBeNull();
 
-    // 1c. HQ2_PREVIEW=1 resolves sibling ide2-web binary automatically without manual HQ2_IDE2_BIN (review 615 #1)
-    if (existsSync(IDE2_WEB_BIN)) {
+    // 1c. HQ2_PREVIEW=1 resolves sibling ide2-web binary in a portable scratch fixture (reviews 615 #1, 622, 623)
+    {
+      const { mkdirSync } = await import("node:fs");
       const { resolveIde2Binary } = await import("../src/daemon/ide2-bridge.js");
+      const scratchRoot = mkdtempSync(join(tmpdir(), "hq2-preview-discover-"));
+      cleanups.push(() => rmSync(scratchRoot, { recursive: true, force: true }));
+      const fakeBin = join(scratchRoot, "ide2-web", "bin", "ide2.mjs");
+      mkdirSync(join(scratchRoot, "ide2-web", "bin"), { recursive: true });
+      writeFileSync(fakeBin, "#!/usr/bin/env node\n", "utf8");
+
       const prevBin = process.env.HQ2_IDE2_BIN;
       const prevPreview = process.env.HQ2_PREVIEW;
       try {
         delete process.env.HQ2_IDE2_BIN;
         process.env.HQ2_PREVIEW = "1";
-        const resolved = resolveIde2Binary();
+        const resolved = resolveIde2Binary({ searchBaseDirs: [scratchRoot] });
         expect(resolved).not.toBeNull();
-        expect(resolved!.prefixArgs.join(" ")).toContain("ide2-web/bin/ide2.mjs");
+        expect(resolved!.prefixArgs).toEqual([fakeBin]);
       } finally {
         if (prevBin === undefined) delete process.env.HQ2_IDE2_BIN;
         else process.env.HQ2_IDE2_BIN = prevBin;

@@ -749,7 +749,20 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
     expect(fencedBlocks.length).toBeGreaterThan(0);
 
     const allowedFlags: Record<string, Set<string>> = {
-      publish: new Set(["title", "summary", "revise", "file", "link", "text", "to", "idempotency-key", "json"]),
+      publish: new Set([
+        "title",
+        "summary",
+        "revise",
+        "file",
+        "link",
+        "text",
+        "diff",
+        "repo",
+        "walkthrough",
+        "to",
+        "idempotency-key",
+        "json",
+      ]),
       annotate: new Set(["part", "quote", "occurrence", "idempotency-key"]),
       read: new Set(["json"]),
       list: new Set(["to", "json"]),

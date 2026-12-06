@@ -21,11 +21,14 @@ export interface Ide2BridgeOpenResult {
 /**
  * Resolves an installed `ide2` executable cleanly with zero hardcoded personal paths:
  * 1. `HQ2_IDE2_BIN` environment override (useful in tests, preview, or custom installs).
- * 2. When `HQ2_PREVIEW === "1"`, checks a relative sibling `../ide2-web/bin/ide2.mjs` checkout
- *    (so `HQ2_PREVIEW=1` finds the companion worktree automatically without manual env wiring).
+ * 2. When `HQ2_PREVIEW === "1"`, checks sibling `ide2-web/bin/ide2.mjs` relative to the
+ *    compiled `dist/` dir (2 levels up), source `src/daemon/` dir (3 levels up), or `cwd`,
+ *    so preview finds the companion worktree regardless of the working directory it is launched from.
  * 3. `ide2` on `PATH` (if it supports `ide2 serve --review-hq2`).
  */
-export function resolveIde2Binary(): { command: string; prefixArgs: string[] } | null {
+export function resolveIde2Binary(opts?: {
+  searchBaseDirs?: readonly string[];
+}): { command: string; prefixArgs: string[] } | null {
   const override = process.env.HQ2_IDE2_BIN?.trim();
   if (override) {
     if (existsSync(override)) {
@@ -38,10 +41,15 @@ export function resolveIde2Binary(): { command: string; prefixArgs: string[] } |
   }
 
   if (process.env.HQ2_PREVIEW === "1") {
-    const siblingCandidates = [
-      resolve(import.meta.dirname, "../../../ide2-web/bin/ide2.mjs"),
-      resolve(process.cwd(), "../ide2-web/bin/ide2.mjs"),
-    ];
+    const siblingCandidates = opts?.searchBaseDirs
+      ? opts.searchBaseDirs.map((dir) => resolve(dir, "ide2-web/bin/ide2.mjs"))
+      : [
+          // Compiled `dist/hq2d.mjs` -> 2 levels up to sibling workspace root
+          resolve(import.meta.dirname, "../../ide2-web/bin/ide2.mjs"),
+          // Source `src/daemon/ide2-bridge.ts` -> 3 levels up to sibling workspace root
+          resolve(import.meta.dirname, "../../../ide2-web/bin/ide2.mjs"),
+          resolve(process.cwd(), "../ide2-web/bin/ide2.mjs"),
+        ];
     for (const candidate of siblingCandidates) {
       if (existsSync(candidate)) {
         return { command: process.execPath, prefixArgs: [candidate] };
