@@ -129,6 +129,7 @@ function makeSession(overrides: Partial<AgentSession>): AgentSession {
 describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback badge", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
   const savedEnv = {
+    HOME: process.env.HOME,
     HQ2_HOME: process.env.HQ2_HOME,
     HQ2_PREVIEW: process.env.HQ2_PREVIEW,
     HQ2_IDE2_BIN: process.env.HQ2_IDE2_BIN,
@@ -141,6 +142,7 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
 
   afterEach(async () => {
     for (const key of [
+      "HOME",
       "HQ2_HOME",
       "HQ2_PREVIEW",
       "HQ2_IDE2_BIN",
@@ -609,12 +611,15 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     expect(persistedState.sessions.find((s) => s.id === "s-sage")?.desiredState).toBe("stopped");
   });
 
-  it("stores viewer preference outside ~/.hq2, passes set A -> change B -> clear across ordinary restarts, honors overrides, isolates preview, and ignores poisoned ~/.hq2/config.json (696)", async () => {
-    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-viewerpref-home-"));
+  it("stores viewer preference outside ~/.hq2, passes set A -> change B -> clear across ordinary restarts, honors overrides, isolates both Preview entry points, and ignores poisoned ~/.hq2/config.json (696 & 701)", async () => {
+    const fakeUserHome = mkdtempSync(join(tmpdir(), "hq2-viewerpref-userhome-"));
+    const hq2Home = join(fakeUserHome, ".hq2");
+    const separatePreviewHome = mkdtempSync(join(tmpdir(), "hq2-viewerpref-altpreview-"));
     const xdgConfigHome = mkdtempSync(join(tmpdir(), "hq2-viewerpref-xdg-"));
     const helpersDir = mkdtempSync(join(tmpdir(), "hq2-viewerpref-bins-"));
     cleanups.push(
-      () => rmSync(hq2Home, { recursive: true, force: true }),
+      () => rmSync(fakeUserHome, { recursive: true, force: true }),
+      () => rmSync(separatePreviewHome, { recursive: true, force: true }),
       () => rmSync(xdgConfigHome, { recursive: true, force: true }),
       () => rmSync(helpersDir, { recursive: true, force: true }),
     );
@@ -622,10 +627,11 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
     delete process.env.HQ2_VIEWER_PREF_PATH;
+    delete process.env.HQ2_HOME;
     delete process.env.HQ2_SESSION_ID;
     delete process.env.HQ2_BOARD_PROFILE;
     delete process.env.HQ2_SESSION_KIND;
-    process.env.HQ2_HOME = hq2Home;
+    process.env.HOME = fakeUserHome;
     process.env.XDG_CONFIG_HOME = xdgConfigHome;
 
     const prefPath = getOperatorViewerPrefPath();
@@ -791,13 +797,17 @@ process.on("SIGTERM", () => process.exit(0));
     expect(envShow.preferenceIde2Bin).toBe(helperA);
     delete process.env.HQ2_IDE2_BIN;
 
-    // 5. Preview mode (HQ2_PREVIEW=1) never reads or writes the operator preference file
+    // 5. Preview isolation — BOTH explicit HQ2_PREVIEW=1 AND alternate non-default HQ2_HOME without flag (701):
+    //    Set B in the ordinary home, then verify both Preview entry points ignore B and refuse to clear it!
+    await runCli(["config", "ide2-bin", helperB]);
+    const savedBPrefRaw = readFileSync(prefPath, "utf8");
+
+    // 5a. Explicit HQ2_PREVIEW=1
     process.env.HQ2_PREVIEW = "1";
-    const beforePreviewRaw = readFileSync(prefPath, "utf8");
-    await expect(runCli(["config", "ide2-bin", helperB])).rejects.toThrow(/Preview mode/i);
+    await expect(runCli(["config", "ide2-bin", helperA])).rejects.toThrow(/Preview mode/i);
     await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/Preview mode/i);
     await expect(runCli(["internal", "install-boot"])).rejects.toThrow(/Preview mode/i);
-    expect(readFileSync(prefPath, "utf8")).toBe(beforePreviewRaw);
+    expect(readFileSync(prefPath, "utf8")).toBe(savedBPrefRaw);
 
     const daemonPreview = new Hq2Daemon({
       hq2Home,
@@ -807,10 +817,54 @@ process.on("SIGTERM", () => process.exit(0));
       watchdogIntervalMs: 60_000,
     });
     cleanups.push(() => daemonPreview.shutdown({ stopSessions: false }));
+    expect(daemonPreview.getSnapshot().previewMode).toBe(true);
     expect(daemonPreview.getSnapshot().ide2Bin).toBeUndefined();
     expect(daemonPreview.getDiagnostics().ide2Source).not.toBe("preference");
     await daemonPreview.shutdown({ stopSessions: false });
     delete process.env.HQ2_PREVIEW;
+
+    // 5b. Alternate Preview entry point: separate HQ2_HOME WITHOUT HQ2_PREVIEW=1 (regression case from 701)
+    process.env.HQ2_HOME = separatePreviewHome;
+    logSpy.mockClear();
+    await runCli(["config", "show", "--json"]);
+    const altPreviewShow = JSON.parse(logSpy.mock.calls.map((c) => c.join(" ")).join("\n")) as {
+      previewMode: boolean;
+      preferenceIde2Bin: string | null;
+      ide2Source: string;
+    };
+    expect(altPreviewShow.previewMode).toBe(true);
+    expect(altPreviewShow.preferenceIde2Bin).toBeNull();
+    expect(altPreviewShow.ide2Source).not.toBe("preference");
+
+    await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/Preview mode/i);
+    await expect(runCli(["config", "ide2-bin", helperA])).rejects.toThrow(/Preview mode/i);
+    expect(readFileSync(prefPath, "utf8")).toBe(savedBPrefRaw);
+
+    const daemonAltPreview = new Hq2Daemon({
+      hq2Home: separatePreviewHome,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemonAltPreview.shutdown({ stopSessions: false }));
+    expect(daemonAltPreview.getSnapshot().previewMode).toBe(true);
+    expect(daemonAltPreview.getSnapshot().ide2Bin).toBeUndefined();
+    expect(daemonAltPreview.getDiagnostics().ide2Source).not.toBe("preference");
+    const pubAlt = await daemonAltPreview.publishArtifact({
+      title: "Alt Preview Check",
+      summary: "Must not open operator preference B",
+      conversationId: "conv-alt",
+      channel: "hq/alt",
+      author: "ella",
+      texts: [{ name: "alt.md", content: "# Alt\n" }],
+    });
+    const openAlt = await daemonAltPreview.openArtifactUrl(pubAlt.artifact.ref, pubAlt.revision.number, {
+      view: "read",
+    });
+    expect(openAlt.url).not.toBe("http://helper-b.local/review");
+    await daemonAltPreview.shutdown({ stopSessions: false });
+    delete process.env.HQ2_HOME;
 
     // 6. Real ide2-web opens cleanly purely from the operator preference file (no HQ2_PREVIEW, no HQ2_IDE2_BIN)
     if (existsSync(IDE2_WEB_BIN)) {
@@ -885,21 +939,24 @@ process.on("SIGTERM", () => process.exit(0));
   });
 
   it("preserves malformed preference/config files untouched and rejects invalid ide2Bin targets (680)", async () => {
-    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-cfg-guard-home-"));
+    const fakeUserHome = mkdtempSync(join(tmpdir(), "hq2-cfg-guard-userhome-"));
+    const hq2Home = join(fakeUserHome, ".hq2");
     const xdgDir = mkdtempSync(join(tmpdir(), "hq2-cfg-guard-xdg-"));
     cleanups.push(
-      () => rmSync(hq2Home, { recursive: true, force: true }),
+      () => rmSync(fakeUserHome, { recursive: true, force: true }),
       () => rmSync(xdgDir, { recursive: true, force: true }),
     );
 
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
     delete process.env.HQ2_VIEWER_PREF_PATH;
+    delete process.env.HQ2_HOME;
     delete process.env.HQ2_SESSION_ID;
     delete process.env.HQ2_BOARD_PROFILE;
     delete process.env.HQ2_SESSION_KIND;
-    process.env.HQ2_HOME = hq2Home;
+    process.env.HOME = fakeUserHome;
     process.env.XDG_CONFIG_HOME = xdgDir;
+    mkdirSync(hq2Home, { recursive: true });
 
     const prefPath = getOperatorViewerPrefPath();
     const configPath = join(hq2Home, "config.json");
@@ -955,21 +1012,24 @@ process.on("SIGTERM", () => process.exit(0));
   });
 
   it("blocks agent sessions and shared-socket RPC from mutating ide2Bin, reports unknown compatibility in agent show, and invalidates in-flight helper starts (681, 682, 683, 688)", async () => {
-    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-sec-race-home-"));
+    const fakeUserHome = mkdtempSync(join(tmpdir(), "hq2-sec-race-userhome-"));
+    const hq2Home = join(fakeUserHome, ".hq2");
     const xdgDir = mkdtempSync(join(tmpdir(), "hq2-sec-race-xdg-"));
     cleanups.push(
-      () => rmSync(hq2Home, { recursive: true, force: true }),
+      () => rmSync(fakeUserHome, { recursive: true, force: true }),
       () => rmSync(xdgDir, { recursive: true, force: true }),
     );
 
     delete process.env.HQ2_PREVIEW;
     delete process.env.HQ2_IDE2_BIN;
     delete process.env.HQ2_VIEWER_PREF_PATH;
+    delete process.env.HQ2_HOME;
     delete process.env.HQ2_SESSION_ID;
     delete process.env.HQ2_BOARD_PROFILE;
     delete process.env.HQ2_SESSION_KIND;
-    process.env.HQ2_HOME = hq2Home;
+    process.env.HOME = fakeUserHome;
     process.env.XDG_CONFIG_HOME = xdgDir;
+    mkdirSync(hq2Home, { recursive: true });
 
     // 1. Agent-session refusal (681.1 & 683): refused BEFORE probing candidate binary or touching viewer.json
     const markerFile = join(hq2Home, "evil-ran.txt");

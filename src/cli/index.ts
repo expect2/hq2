@@ -40,7 +40,7 @@ import { ensureHq2AgentSkills } from "../daemon/skill-install.js";
 import { TmuxController } from "../daemon/tmux.js";
 import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
 import { getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
-import { getHq2Paths } from "../shared/paths.js";
+import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
 import type {
   AgentBroadcastParams,
   AgentBroadcastResult,
@@ -2059,9 +2059,9 @@ async function handleInternal(args: string[]): Promise<void> {
 
   if (sub === "install-boot") {
     assertNotBlockedInAgentSession("internal install-boot");
-    if (process.env.HQ2_PREVIEW === "1") {
+    if (isPreviewHq2Home()) {
       throw new Error(
-        "Refused to modify the live background service from Preview mode ($HQ2_PREVIEW=1). Leave Preview to update the live service.",
+        "Refused to modify the live background service from Preview mode (HQ2_PREVIEW=1 or non-default HQ2_HOME). Leave Preview to update the live service.",
       );
     }
     const binDir = process.env.HQ2_BIN_DIR?.trim() || join(homedir(), ".local", "bin");
@@ -3374,10 +3374,10 @@ async function handleConfig(args: string[]): Promise<void> {
 
   if (!sub || sub === "show") {
     const cfg = loadHq2Config({ hq2Home: paths.home });
-    const inPreview = process.env.HQ2_PREVIEW === "1";
+    const inPreview = isPreviewHq2Home(paths.home);
     const prefInfo = inPreview
       ? { prefPath: getOperatorViewerPrefPath(), ide2Bin: undefined }
-      : readOperatorViewerIde2Bin();
+      : readOperatorViewerIde2Bin({ hq2Home: paths.home });
     const envIde2Bin = process.env.HQ2_IDE2_BIN?.trim() || null;
     const { bin: resolved, source: localSource } = resolveIde2BinaryWithSource({
       preferenceBin: prefInfo.ide2Bin,
@@ -3467,18 +3467,19 @@ async function handleConfig(args: string[]): Promise<void> {
       rawValue === "off";
 
     if (!rawValue && !shouldClear) {
-      const inPreview = process.env.HQ2_PREVIEW === "1";
-      const prefVal = inPreview ? undefined : readOperatorViewerIde2Bin().ide2Bin;
+      const inPreview = isPreviewHq2Home(paths.home);
+      const prefVal = inPreview ? undefined : readOperatorViewerIde2Bin({ hq2Home: paths.home }).ide2Bin;
       console.log(process.env.HQ2_IDE2_BIN?.trim() || prefVal || "(not set)");
       return;
     }
 
-    // Security & preview-isolation invariants (reviews 681.1, 683, 688, 693, 696):
-    // enforce operator authority and refuse Preview writes BEFORE probing or touching any file.
+    // Security & preview-isolation invariants (reviews 681.1, 683, 688, 693, 696, 701):
+    // enforce operator authority and refuse Preview writes (explicit flag OR non-default HQ2_HOME)
+    // BEFORE probing or touching any file.
     assertNotBlockedInAgentSession("config ide2-bin");
-    if (process.env.HQ2_PREVIEW === "1") {
+    if (isPreviewHq2Home(paths.home)) {
       throw new Error(
-        "Refused to modify the operator viewer preference from Preview mode ($HQ2_PREVIEW=1). Use HQ2_IDE2_BIN=<path> for a per-launch preview override, or leave Preview to configure the live service.",
+        "Refused to modify the operator viewer preference from Preview mode (HQ2_PREVIEW=1 or non-default HQ2_HOME). Use HQ2_IDE2_BIN=<path> for a per-launch preview override, or leave Preview to configure the live service.",
       );
     }
 

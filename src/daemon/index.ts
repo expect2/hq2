@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { HQ2_BUILD_ID } from "../shared/build-info.js";
 import { allocateCallsign, sanitizeAgentName, sanitizeSlug } from "../shared/callsigns.js";
 import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
-import { getHq2Paths } from "../shared/paths.js";
+import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
 import type {
   AgentBroadcastParams,
   AgentBroadcastResult,
@@ -303,15 +303,15 @@ export class Hq2Daemon {
       }
       this.launchIde2Bin = checked.absPath;
     }
-    this.preferenceIde2Bin = readOperatorViewerIde2Bin().ide2Bin;
     this.watchdogIntervalMs = options?.watchdogIntervalMs ?? 2_000;
     this.wakeupFlushDelayMs = options?.wakeupFlushDelayMs ?? WAKEUP_FLUSH_DELAY_MS;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
     this.enablePlugins = options?.enablePlugins ?? true;
-    const defaultGlobalHome = resolve(join(homedir(), ".hq2"));
-    const isNonDefaultHome = resolve(this.hq2Home) !== defaultGlobalHome;
-    this.previewMode = process.env.HQ2_PREVIEW === "1" || isNonDefaultHome;
+    this.previewMode = isPreviewHq2Home(this.hq2Home);
     this.requirePreviewGreeting = process.env.HQ2_PREVIEW === "1";
+    this.preferenceIde2Bin = this.previewMode
+      ? undefined
+      : readOperatorViewerIde2Bin({ hq2Home: this.hq2Home }).ide2Bin;
     // NEVER touch global harness hooks (~/.codex/hooks.json, ~/.gemini/config/hooks.json) or shared
     // ~/.agents/skills/hq2 when running in preview mode, non-default HQ2_HOME, or tests!
     this.installGlobalHooks =
@@ -902,7 +902,7 @@ export class Hq2Daemon {
       ide2Bin:
         this.launchIde2Bin ||
         process.env.HQ2_IDE2_BIN?.trim() ||
-        (process.env.HQ2_PREVIEW !== "1" ? this.preferenceIde2Bin : undefined) ||
+        (!this.previewMode ? this.preferenceIde2Bin : undefined) ||
         undefined,
       assistant: this.getAssistantSnapshot(),
       boardConfigured: target.configured && this.cachedBoardAuth?.state !== "error" && this.cachedBoardAuth?.state !== "unauthenticated" && this.cachedBoardAuth?.state !== "missing_cli",
@@ -2903,7 +2903,7 @@ export class Hq2Daemon {
       ide2Bin:
         this.launchIde2Bin ||
         process.env.HQ2_IDE2_BIN?.trim() ||
-        (process.env.HQ2_PREVIEW !== "1" ? this.preferenceIde2Bin : undefined) ||
+        (!this.previewMode ? this.preferenceIde2Bin : undefined) ||
         null,
       ide2Source,
       resolvedIde2: resolvedIde2

@@ -3,11 +3,28 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
+/** Effective user home directory (respects runtime `$HOME` overrides consistently across Node & Bun). */
+export function getEffectiveHomeDir(): string {
+  const envHome = process.env.HOME?.trim();
+  if (envHome) return resolve(envHome);
+  return homedir();
+}
+
 /** Root state directory for hq2 (overridable via HQ2_HOME for tests and isolated runs). */
 export function getHq2Home(): string {
   const envHome = process.env.HQ2_HOME?.trim();
   if (envHome) return resolve(envHome);
-  return join(homedir(), ".hq2");
+  return join(getEffectiveHomeDir(), ".hq2");
+}
+
+/**
+ * Single authoritative Preview-mode rule shared by `hq2d`, `hq2 config`, and `viewer-pref`:
+ * true when `HQ2_PREVIEW=1` OR `hq2Home` is a non-default data home (`!== ~/.hq2`).
+ */
+export function isPreviewHq2Home(hq2Home = getHq2Home()): boolean {
+  if (process.env.HQ2_PREVIEW === "1") return true;
+  const defaultGlobalHome = resolve(join(getEffectiveHomeDir(), ".hq2"));
+  return resolve(hq2Home) !== defaultGlobalHome;
 }
 
 export function getHq2Paths(home = getHq2Home()) {

@@ -8,8 +8,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { getEffectiveHomeDir, getHq2Home, isPreviewHq2Home } from "../shared/paths.js";
 
 export interface OperatorViewerPreference {
   version: 1;
@@ -25,7 +25,7 @@ export interface OperatorViewerPreference {
  * 2. `$XDG_CONFIG_HOME/hq2/viewer.json` (when `XDG_CONFIG_HOME` is set)
  * 3. `~/.config/hq2/viewer.json`
  */
-export function getOperatorViewerPrefPath(homeDir = homedir()): string {
+export function getOperatorViewerPrefPath(homeDir = getEffectiveHomeDir()): string {
   const explicit = process.env.HQ2_VIEWER_PREF_PATH?.trim();
   if (explicit) return resolve(explicit);
   const xdg = process.env.XDG_CONFIG_HOME?.trim();
@@ -33,12 +33,14 @@ export function getOperatorViewerPrefPath(homeDir = homedir()): string {
   return join(base, "hq2", "viewer.json");
 }
 
-function shouldSkipHostPrefInVitest(customPath?: string): boolean {
+function shouldSkipHostPrefInVitest(customPath?: string, hq2Home?: string): boolean {
   if (customPath) return false;
+  if (isPreviewHq2Home(hq2Home ?? getHq2Home())) return true;
   return Boolean(
     process.env.VITEST &&
       !process.env.HQ2_VIEWER_PREF_PATH?.trim() &&
-      !process.env.XDG_CONFIG_HOME?.trim(),
+      !process.env.XDG_CONFIG_HOME?.trim() &&
+      !process.env.HQ2_TEST_ALLOW_HOME_PREF,
   );
 }
 
@@ -90,17 +92,19 @@ export function readOperatorViewerPrefStrict(prefPath?: string): {
 
 /**
  * Reads the operator-owned `ide2Bin` preference on daemon startup (or `config show`).
- * Returns `undefined` in Preview mode (`HQ2_PREVIEW === "1"`), when missing, or when unreadable/invalid.
+ * Returns `undefined` in Preview mode (`HQ2_PREVIEW === "1"` or non-default `HQ2_HOME`),
+ * when missing, or when unreadable/invalid.
  */
 export function readOperatorViewerIde2Bin(opts?: {
   prefPath?: string;
+  hq2Home?: string;
   ignorePreview?: boolean;
 }): { prefPath: string; ide2Bin?: string } {
   const prefPath = opts?.prefPath ? resolve(opts.prefPath) : getOperatorViewerPrefPath();
-  if (!opts?.ignorePreview && process.env.HQ2_PREVIEW === "1") {
+  if (!opts?.ignorePreview && isPreviewHq2Home(opts?.hq2Home ?? getHq2Home())) {
     return { prefPath, ide2Bin: undefined };
   }
-  if (shouldSkipHostPrefInVitest(opts?.prefPath)) {
+  if (shouldSkipHostPrefInVitest(opts?.prefPath, opts?.hq2Home)) {
     return { prefPath, ide2Bin: undefined };
   }
   if (!existsSync(prefPath)) {
