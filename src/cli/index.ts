@@ -2058,10 +2058,18 @@ async function handleInternal(args: string[]): Promise<void> {
 
   if (sub === "install-boot") {
     assertNotBlockedInAgentSession("internal install-boot");
+    if (process.env.HQ2_PREVIEW === "1") {
+      throw new Error(
+        "Refused to modify the live background service from Preview mode ($HQ2_PREVIEW=1). Leave Preview to update the live service.",
+      );
+    }
     const flags = parseFlags(rest);
+    const clearIde2 = flags.has("clear-ide2-bin");
     const rawIde2Bin = flags.get("ide2-bin")?.trim();
-    let validatedIde2Bin: string | undefined;
-    if (rawIde2Bin) {
+    let validatedIde2Bin: string | null | undefined;
+    if (clearIde2) {
+      validatedIde2Bin = null;
+    } else if (rawIde2Bin) {
       const checked = validateIde2BinPath(rawIde2Bin);
       if (!checked.ok) throw new Error(checked.error);
       validatedIde2Bin = checked.absPath;
@@ -3466,9 +3474,15 @@ async function handleConfig(args: string[]): Promise<void> {
       return;
     }
 
-    // Security invariant (reviews 681.1, 683, 688): enforce operator authority BEFORE probing
-    // any candidate binary or touching any service file.
+    // Security & preview-isolation invariants (reviews 681.1, 683, 688, 693):
+    // enforce operator authority and refuse modifying the live service from Preview mode
+    // BEFORE probing any candidate binary or touching any service file.
     assertNotBlockedInAgentSession("config ide2-bin");
+    if (process.env.HQ2_PREVIEW === "1") {
+      throw new Error(
+        "Refused to modify the live background service from Preview mode ($HQ2_PREVIEW=1). Use HQ2_IDE2_BIN=<path> for a per-launch preview override, or leave Preview to configure the live service.",
+      );
+    }
 
     if (shouldClear) {
       const { servicePath, reloadCommand } = updateBootServiceIde2Bin(null);

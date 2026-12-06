@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -93,18 +93,25 @@ WantedBy=default.target
 export async function installBootPersistence(params: {
   hq2Bin: string;
   hq2Home?: string;
-  ide2Bin?: string;
+  /** Pass a string to set `HQ2_IDE2_BIN`, `null` to clear it, or omit (`undefined`) to preserve any existing saved choice. */
+  ide2Bin?: string | null;
   platform?: NodeJS.Platform;
   dryRun?: boolean;
+  /** Set `false` in tests to write/validate the service file without calling `launchctl`/`systemctl`. */
+  activate?: boolean;
 }): Promise<BootInstallResult> {
   const platform = params.platform ?? process.platform;
 
   if (platform === "darwin") {
     const plistPath = getLaunchdPlistPath();
+    const effectiveIde2Bin =
+      params.ide2Bin === undefined
+        ? readBootServiceIde2Bin({ platform: "darwin", servicePath: plistPath }).ide2Bin
+        : params.ide2Bin || undefined;
     const xml = renderLaunchdPlist({
       hq2Bin: params.hq2Bin,
       hq2Home: params.hq2Home,
-      ide2Bin: params.ide2Bin,
+      ide2Bin: effectiveIde2Bin,
     });
     if (params.dryRun) {
       return {
@@ -114,15 +121,23 @@ export async function installBootPersistence(params: {
         message: `Would write LaunchAgent to ${plistPath}`,
       };
     }
+    const existingMode = existsSync(plistPath) ? statSync(plistPath).mode & 0o777 : undefined;
     mkdirSync(dirname(plistPath), { recursive: true });
-    writeFileSync(plistPath, xml, "utf8");
+    writeFileAtomicWithValidation({
+      targetPath: plistPath,
+      content: xml,
+      mode: existingMode,
+      validatePlist: true,
+    });
     let activated = false;
-    try {
-      await execFileAsync("launchctl", ["unload", plistPath]).catch(() => {});
-      await execFileAsync("launchctl", ["load", "-w", plistPath]);
-      activated = true;
-    } catch {
-      activated = false;
+    if (params.activate !== false) {
+      try {
+        await execFileAsync("launchctl", ["unload", plistPath]).catch(() => {});
+        await execFileAsync("launchctl", ["load", "-w", plistPath]);
+        activated = true;
+      } catch {
+        activated = false;
+      }
     }
     return {
       method: "launchd",
@@ -136,7 +151,11 @@ export async function installBootPersistence(params: {
 
   if (platform === "linux") {
     const unitPath = getSystemdUnitPath();
-    const unit = renderSystemdUnit({ hq2Bin: params.hq2Bin, ide2Bin: params.ide2Bin });
+    const effectiveIde2Bin =
+      params.ide2Bin === undefined
+        ? readBootServiceIde2Bin({ platform: "linux", servicePath: unitPath }).ide2Bin
+        : params.ide2Bin || undefined;
+    const unit = renderSystemdUnit({ hq2Bin: params.hq2Bin, ide2Bin: effectiveIde2Bin });
     if (params.dryRun) {
       return {
         method: "systemd",
@@ -145,8 +164,22 @@ export async function installBootPersistence(params: {
         message: `Would write systemd user unit to ${unitPath}`,
       };
     }
+    const existingMode = existsSync(unitPath) ? statSync(unitPath).mode & 0o777 : undefined;
     mkdirSync(dirname(unitPath), { recursive: true });
-    writeFileSync(unitPath, unit, "utf8");
+    writeFileAtomicWithValidation({
+      targetPath: unitPath,
+      content: unit,
+      mode: existingMode,
+      validatePlist: false,
+    });
+    if (params.activate === false) {
+      return {
+        method: "systemd",
+        filePath: unitPath,
+        activated: false,
+        message: `Wrote ${unitPath}`,
+      };
+    }
     try {
       await execFileAsync("systemctl", ["--user", "daemon-reload"]);
       await execFileAsync("systemctl", ["--user", "enable", "--now", "hq2d.service"]);
@@ -295,9 +328,32 @@ export function setLaunchdPlistEnvVar(
 
 export function readSystemdUnitEnvVar(unit: string, key: string): string | undefined {
   if (!ENV_VAR_NAME_RE.test(key)) return undefined;
-  const re = new RegExp(`^Environment="${key}=((?:\\\\.|[^"\\n])*)"\\s*$`, "m");
-  const m = unit.match(re);
-  return m ? unescapeSystemdEnvValue(m[1]!).trim() || undefined : undefined;
+  // Support double-quoted, single-quoted, and unquoted Environment=KEY=... lines (review 693 #3)
+  const quotedDouble = new RegExp(`^\\s*Environment\\s*=\\s*"${key}=((?:\\\\.|[^"\\n])*)"\\s*$`, "gm");
+  const quotedSingle = new RegExp(`^\\s*Environment\\s*=\\s*'${key}=([^'\\n]*)'\\s*$`, "gm");
+  const unquoted = new RegExp(`^\\s*Environment\\s*=\\s*${key}=([^\\r\\n]*?)\\s*$`, "gm");
+
+  let lastValue: string | undefined;
+  for (const line of unit.split(/\r?\n/)) {
+    quotedDouble.lastIndex = 0;
+    quotedSingle.lastIndex = 0;
+    unquoted.lastIndex = 0;
+    const md = quotedDouble.exec(line);
+    if (md) {
+      lastValue = unescapeSystemdEnvValue(md[1]!).trim() || undefined;
+      continue;
+    }
+    const ms = quotedSingle.exec(line);
+    if (ms) {
+      lastValue = ms[1]!.trim() || undefined;
+      continue;
+    }
+    const mu = unquoted.exec(line);
+    if (mu) {
+      lastValue = mu[1]!.trim() || undefined;
+    }
+  }
+  return lastValue;
 }
 
 export function setSystemdUnitEnvVar(
@@ -311,11 +367,55 @@ export function setSystemdUnitEnvVar(
       `Refusing to modify ${filePath ?? "systemd unit"}: missing [Service] section (preserved untouched).`,
     );
   }
-  const lineRe = new RegExp(`^Environment="${key}=(?:\\\\.|[^"\\n])*"\\r?\\n?`, "gm");
-  const stripped = unit.replace(lineRe, "");
+  // Remove ALL existing quoted (double/single) AND unquoted Environment=KEY=... lines (review 693 #3)
+  const anyLineRe = new RegExp(
+    `^[ \\t]*Environment\\s*=\\s*(?:"${key}=(?:\\\\.|[^"\\n])*"|'${key}=[^'\\n]*'|${key}=[^\\r\\n]*)[ \\t]*\\r?\\n?`,
+    "gm",
+  );
+  const stripped = unit.replace(anyLineRe, "");
   if (value === null) return stripped;
   const newLine = `Environment="${key}=${escapeSystemdEnvValue(value)}"\n`;
   return stripped.replace(/^(\[Service\]\r?\n)/m, `$1${newLine}`);
+}
+
+function writeFileAtomicWithValidation(params: {
+  targetPath: string;
+  content: string;
+  mode?: number;
+  validatePlist: boolean;
+}): void {
+  const tmpPath = `${params.targetPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmpPath, params.content, {
+      encoding: "utf8",
+      ...(params.mode !== undefined ? { mode: params.mode } : {}),
+    });
+    if (params.mode !== undefined) {
+      chmodSync(tmpPath, params.mode);
+    }
+    if (params.validatePlist && process.platform === "darwin") {
+      const lint = spawnSync("plutil", ["-lint", tmpPath], {
+        encoding: "utf8",
+        timeout: 2500,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (lint.error || lint.status !== 0) {
+        const detail =
+          (lint.stderr || lint.stdout || lint.error?.message || `exit ${lint.status}`).trim();
+        throw new Error(
+          `Refusing to modify ${params.targetPath}: plist failed plutil validation (${detail}); existing file preserved untouched.`,
+        );
+      }
+    }
+    renameSync(tmpPath, params.targetPath);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 export interface BootServiceIde2Info {
@@ -391,7 +491,9 @@ export function updateBootServiceIde2Bin(
     );
   }
   let raw: string;
+  let existingMode: number;
   try {
+    existingMode = statSync(servicePath).mode & 0o777;
     raw = readFileSync(servicePath, "utf8");
   } catch (err) {
     throw new Error(
@@ -403,9 +505,12 @@ export function updateBootServiceIde2Bin(
       ? setLaunchdPlistEnvVar(raw, "HQ2_IDE2_BIN", nextValue, servicePath)
       : setSystemdUnitEnvVar(raw, "HQ2_IDE2_BIN", nextValue, servicePath);
 
-  const tmpPath = `${servicePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, updated, "utf8");
-  renameSync(tmpPath, servicePath);
+  writeFileAtomicWithValidation({
+    targetPath: servicePath,
+    content: updated,
+    mode: existingMode,
+    validatePlist: platform === "darwin",
+  });
 
   const verifiedRaw = readFileSync(servicePath, "utf8");
   const verifiedValue =

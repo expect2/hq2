@@ -1,12 +1,13 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.js";
 import {
+  installBootPersistence,
   readLaunchdPlistEnvVar,
   readSystemdUnitEnvVar,
   renderLaunchdPlist,
@@ -642,33 +643,71 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     writeFileSync(fakeIde2Mjs, "#!/usr/bin/env node\n", "utf8");
 
     // 1. CLI `hq2 config ide2-bin <path>` writes HQ2_IDE2_BIN into the operator-owned service file
-    //    (NEVER into agent-writable ~/.hq2/config.json), preserving existing service keys
+    //    (NEVER into agent-writable ~/.hq2/config.json), preserves existing service keys and 0600 permissions
+    chmodSync(plistPath, 0o600);
     await runCli(["config", "ide2-bin", fakeIde2Mjs]);
     expect(existsSync(join(hq2Home, "config.json"))).toBe(false);
     if (process.platform === "darwin") {
+      expect(statSync(plistPath).mode & 0o777).toBe(0o600);
       const plistAfterSet = readFileSync(plistPath, "utf8");
       expect(readLaunchdPlistEnvVar(plistAfterSet, "HQ2_IDE2_BIN")).toBe(fakeIde2Mjs);
       expect(readLaunchdPlistEnvVar(plistAfterSet, "LANG")).toBe("en_US.UTF-8");
       expect(plistAfterSet).toContain("<string>/usr/local/bin/hq2</string>");
+
+      // Re-running `installBootPersistence` without an ide2Bin arg preserves the saved choice and 0600 mode (693 #1 & #2)
+      await installBootPersistence({
+        hq2Bin: "/usr/local/bin/hq2",
+        hq2Home,
+        platform: "darwin",
+        activate: false,
+      });
+      expect(readLaunchdPlistEnvVar(readFileSync(plistPath, "utf8"), "HQ2_IDE2_BIN")).toBe(
+        fakeIde2Mjs,
+      );
+      expect(statSync(plistPath).mode & 0o777).toBe(0o600);
     }
 
-    // Clear removes HQ2_IDE2_BIN while preserving LANG/PATH
+    // Preview mode (HQ2_PREVIEW=1) refuses to mutate the live background service (693)
+    process.env.HQ2_PREVIEW = "1";
+    const beforePreviewRaw = readFileSync(plistPath, "utf8");
+    await expect(runCli(["config", "ide2-bin", fakeIde2Mjs])).rejects.toThrow(/Preview mode/i);
+    await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/Preview mode/i);
+    await expect(runCli(["internal", "install-boot"])).rejects.toThrow(/Preview mode/i);
+    expect(readFileSync(plistPath, "utf8")).toBe(beforePreviewRaw);
+    delete process.env.HQ2_PREVIEW;
+
+    // Clear removes HQ2_IDE2_BIN while preserving LANG/PATH and 0600 mode
     await runCli(["config", "ide2-bin", "--clear"]);
     if (process.platform === "darwin") {
+      expect(statSync(plistPath).mode & 0o777).toBe(0o600);
       const plistAfterClear = readFileSync(plistPath, "utf8");
       expect(readLaunchdPlistEnvVar(plistAfterClear, "HQ2_IDE2_BIN")).toBeUndefined();
       expect(readLaunchdPlistEnvVar(plistAfterClear, "LANG")).toBe("en_US.UTF-8");
     }
 
-    // Linux systemd helper round-trip
-    const unitWithIde2 = setSystemdUnitEnvVar(
-      readFileSync(unitPath, "utf8"),
-      "HQ2_IDE2_BIN",
-      fakeIde2Mjs,
-    );
-    expect(readSystemdUnitEnvVar(unitWithIde2, "HQ2_IDE2_BIN")).toBe(fakeIde2Mjs);
-    const unitCleared = setSystemdUnitEnvVar(unitWithIde2, "HQ2_IDE2_BIN", null);
+    // Linux systemd helper handles quoted AND unquoted Environment=HQ2_IDE2_BIN=... lines cleanly (693 #3)
+    const unquotedUnit = `[Unit]\nDescription=hq2\n\n[Service]\nExecStart=/usr/local/bin/hq2 daemon\nEnvironment=HQ2_IDE2_BIN=/old/unquoted/ide2\n`;
+    expect(readSystemdUnitEnvVar(unquotedUnit, "HQ2_IDE2_BIN")).toBe("/old/unquoted/ide2");
+    const replacedUnit = setSystemdUnitEnvVar(unquotedUnit, "HQ2_IDE2_BIN", fakeIde2Mjs);
+    expect(readSystemdUnitEnvVar(replacedUnit, "HQ2_IDE2_BIN")).toBe(fakeIde2Mjs);
+    expect(replacedUnit).not.toContain("/old/unquoted/ide2");
+    expect((replacedUnit.match(/HQ2_IDE2_BIN=/g) ?? []).length).toBe(1);
+    const unitCleared = setSystemdUnitEnvVar(replacedUnit, "HQ2_IDE2_BIN", null);
     expect(readSystemdUnitEnvVar(unitCleared, "HQ2_IDE2_BIN")).toBeUndefined();
+    expect(unitCleared).not.toContain("HQ2_IDE2_BIN=");
+
+    // Linux installBootPersistence preserves existing unquoted HQ2_IDE2_BIN when omitted (693 #1)
+    writeFileSync(unitPath, unquotedUnit, "utf8");
+    chmodSync(unitPath, 0o600);
+    await installBootPersistence({
+      hq2Bin: "/usr/local/bin/hq2",
+      platform: "linux",
+      activate: false,
+    });
+    expect(readSystemdUnitEnvVar(readFileSync(unitPath, "utf8"), "HQ2_IDE2_BIN")).toBe(
+      "/old/unquoted/ide2",
+    );
+    expect(statSync(unitPath).mode & 0o777).toBe(0o600);
 
     // 2. Security invariant (688): even if a sandboxed agent writes `ide2Bin` directly into
     //    `~/.hq2/config.json` (which Codex has in writable_roots), hq2d COMPLETELY IGNORES it!
@@ -838,6 +877,7 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     expect(() => new Hq2Daemon({ hq2Home, ide2Bin: nonExecFile })).toThrow(/not executable/i);
 
     // 2. Preserve malformed LaunchAgent plist / systemd unit untouched on both set and --clear
+    //    (including XML that looks plist-shaped but fails native `plutil -lint` on macOS; 693 #2)
     const brokenPlist = "<not-a-plist";
     writeFileSync(plistPath, brokenPlist, "utf8");
     writeFileSync(unitPath, "not-a-unit", "utf8");
@@ -845,6 +885,14 @@ describe("Cutover startup rehearsal, persisted ide2Bin setting, and fallback bad
     await expect(runCli(["config", "ide2-bin", "--clear"])).rejects.toThrow(/Refusing to modify/i);
     expect(readFileSync(plistPath, "utf8")).toBe(brokenPlist);
     expect(readFileSync(unitPath, "utf8")).toBe("not-a-unit");
+
+    if (process.platform === "darwin") {
+      const plutilInvalidPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><unclosed><key>EnvironmentVariables</key><dict></dict></dict></plist>`;
+      writeFileSync(plistPath, plutilInvalidPlist, "utf8");
+      await expect(runCli(["config", "ide2-bin", fakeIde2Mjs])).rejects.toThrow(/plutil/i);
+      expect(readFileSync(plistPath, "utf8")).toBe(plutilInvalidPlist);
+    }
 
     // 3. Also verify daemon.updateConfig preserves malformed config.json untouched
     const brokenConfig = "{ broken-json";
