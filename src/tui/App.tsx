@@ -156,6 +156,7 @@ export interface Hq2TuiBackend {
     options?: {
       literal?: boolean;
       enter?: boolean;
+      textOnly?: boolean;
       source?: import("../shared/protocol.js").UserMessageSource;
     },
   ): Promise<void>;

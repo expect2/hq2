@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { allocateCallsign, sanitizeAgentName, sanitizeSlug } from "../shared/callsigns.js";
@@ -116,6 +117,7 @@ import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
   groupConversationId,
   resolveGroupMemberSessions,
+  resolveHumanMessageRecipients,
   standaloneConversationId,
   teamConversationId,
   type PointPersonRankingConfig,
@@ -227,6 +229,7 @@ export class Hq2Daemon {
   private readonly enableBoardPolling: boolean;
   private readonly enablePlugins: boolean;
   private readonly installGlobalHooks: boolean;
+  private readonly previewMode: boolean;
   private readonly spawnRemoteTransport?: RemoteHostConnectionOptions["spawnTransport"];
   private readonly execGh?: ExecGhFn;
   private readonly openBrowser?: (url: string) => boolean;
@@ -245,15 +248,6 @@ export class Hq2Daemon {
   >();
   private readonly preToolUseSince = new Map<string, number>();
   private readonly attachingSessions = new Set<string>();
-  /**
-   * Queue of Tier-1 local conversation reply targets per session (standalone or no-Board team/group).
-   * Tier-2 private session steering (`label: "session"`) never enqueues here, so its replies stay
-   * strictly inside the agent's private session view.
-   */
-  private readonly pendingLocalReplies = new Map<
-    string,
-    Array<{ conversationId: string; threadId?: string }>
-  >();
   private assistantCodeEditGrant: AssistantCodeEditGrant | null = null;
   private pendingAssistantCodeEditRequest: AssistantCodeEditRequest | null = null;
   private readonly assistantCodeEditWaiters = new Map<
@@ -287,7 +281,16 @@ export class Hq2Daemon {
     this.wakeupFlushDelayMs = options?.wakeupFlushDelayMs ?? WAKEUP_FLUSH_DELAY_MS;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
     this.enablePlugins = options?.enablePlugins ?? true;
-    this.installGlobalHooks = options?.installGlobalHooks ?? !process.env.VITEST;
+    const defaultGlobalHome = resolve(join(homedir(), ".hq2"));
+    const isNonDefaultHome = resolve(this.hq2Home) !== defaultGlobalHome;
+    this.previewMode = process.env.HQ2_PREVIEW === "1" || isNonDefaultHome;
+    // NEVER touch global harness hooks (~/.codex/hooks.json, ~/.gemini/config/hooks.json) or shared
+    // ~/.agents/skills/hq2 when running in preview mode, non-default HQ2_HOME, or tests!
+    this.installGlobalHooks =
+      options?.installGlobalHooks ??
+      (!process.env.VITEST &&
+        !this.previewMode &&
+        process.env.HQ2_NO_GLOBAL_HOOKS !== "1");
     this.spawnRemoteTransport = options?.spawnRemoteTransport;
     this.execGh = options?.execGh;
     this.openBrowser = options?.openBrowser;
@@ -529,32 +532,6 @@ export class Hq2Daemon {
           if (this.refreshSessionMetadataFromDisk(s)) {
             this.saveState();
             this.broadcast({ type: "session.updated", session: s });
-          }
-          // Mirror final assistant reply into Tier 1 local conversation ONLY for Tier-1-originated turns
-          const localQueue = this.pendingLocalReplies.get(sessionId);
-          if (localQueue && localQueue.length > 0) {
-            const replyTarget = localQueue.shift()!;
-            if (localQueue.length === 0) this.pendingLocalReplies.delete(sessionId);
-            const tr = this.protocolManager.getTranscript(s, 12);
-            const lastAssistant = [...tr.items]
-              .reverse()
-              .find(
-                (it): it is Extract<typeof it, { kind: "assistant" }> =>
-                  it.kind === "assistant" && !it.streaming && it.text.trim().length > 0,
-              );
-            if (lastAssistant) {
-              this.workspaceStore.appendLocalMessage(replyTarget.conversationId, {
-                channel: replyTarget.conversationId,
-                threadId: replyTarget.threadId,
-                parentId: replyTarget.threadId,
-                text: lastAssistant.text.trim(),
-                by: {
-                  profile: s.kind === "assistant" ? "hq2" : (s.boardProfile ?? s.name),
-                  name: s.kind === "assistant" ? "hq2" : s.name,
-                },
-              });
-              this.broadcastSnapshot();
-            }
           }
           this.handlePostResetProbeTurnCompleted(s);
           if (info?.succeeded && info?.hadApiActivity) {
@@ -858,8 +835,10 @@ export class Hq2Daemon {
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.quotaManager.getAllStates(),
-      workspace: this.workspaceStore.getState(),
+      workspace: this.workspaceStore.getSnapshotState(),
       artifacts: this.artifactStore.list(),
+      previewMode: this.previewMode || undefined,
+      workspaceWarning: this.workspaceStore.loadWarning,
     };
   }
 
@@ -931,102 +910,148 @@ export class Hq2Daemon {
     conversationId: string;
     text: string;
     threadId?: string;
-  }): Promise<{ message: import("../shared/workspace.js").LocalConversationMessage }> {
+  }): Promise<{
+    message: import("../shared/workspace.js").LocalConversationMessage;
+    queuedSessionIds: string[];
+    stoppedTargetNames: string[];
+  }> {
     const text = params.text.trim();
     if (!text) throw new Error("Message cannot be empty.");
-    const convId = params.conversationId;
+    const convId = params.conversationId.trim();
+
+    // 1. Validate destination BEFORE storing anything (spec §4 / reviews 457, 458)
+    const allSessions = this.getMergedSessions();
+    const allTeams = this.getMergedTeams();
+    const asst = this.getAssistantSession();
+    const allPool = asst ? [...allSessions, asst] : allSessions;
+
+    let conversationKind: "team" | "group" | "standalone" | "other" = "other";
+    let participants: AgentSession[] = [];
+    let channel = convId;
+    let pointPersonOverrideId: string | undefined;
+
+    if (convId.startsWith("standalone:")) {
+      const sessionId = convId.slice("standalone:".length);
+      const solo = allSessions.find((s) => s.id === sessionId);
+      if (!solo) {
+        throw new Error(`Standalone session "${sessionId}" no longer exists.`);
+      }
+      if (solo.desiredState !== "running" || solo.status === "stopped") {
+        throw new Error(`Agent "${solo.name}" is stopped. Start it before sending messages.`);
+      }
+      conversationKind = "standalone";
+      participants = [solo];
+      channel = convId;
+    } else if (convId.startsWith("group:")) {
+      const gid = convId.slice("group:".length);
+      if (this.workspaceStore.isGroupRemoved(convId)) {
+        throw new Error("Group removed — cannot post to a removed group conversation.");
+      }
+      const group = this.workspaceStore.getState().groups.find((g) => g.id === gid);
+      if (!group) {
+        throw new Error(`Group "${gid}" not found.`);
+      }
+      conversationKind = "group";
+      participants = resolveGroupMemberSessions(group, allSessions, asst);
+      channel = group.boardChannel;
+      pointPersonOverrideId =
+        this.workspaceStore.getState().pointPersonByConversation[convId] ?? group.pointPersonId;
+    } else if (convId.startsWith("team:")) {
+      const tid = convId.slice("team:".length);
+      const team = allTeams.find((t) => t.id === tid);
+      if (!team) {
+        throw new Error(`Team "${tid}" not found.`);
+      }
+      conversationKind = "team";
+      participants = allSessions.filter((s) => s.teamId === team.id && s.kind !== "assistant");
+      channel = team.boardChannel;
+      pointPersonOverrideId = this.workspaceStore.getState().pointPersonByConversation[convId];
+    } else {
+      throw new Error(`Unknown local conversation "${convId}".`);
+    }
+
+    const removedGuests = new Set(
+      params.threadId
+        ? (this.workspaceStore.getState().removedThreadGuests[params.threadId] ?? []).map((p) =>
+            p.toLowerCase(),
+          )
+        : [],
+    );
+
+    const resolved = resolveHumanMessageRecipients({
+      text,
+      conversationKind,
+      conversationId: convId,
+      isThreadReply: Boolean(params.threadId),
+      allSessions: allPool,
+      teams: allTeams,
+      participants,
+      pointPersonOverrideId,
+      pointPersonRanking: this.workspaceStore.getState().pointPersonRanking,
+      removedGuestProfiles: removedGuests,
+    });
+
+    if (resolved.recipients.length === 0 && resolved.stoppedTargets.length > 0) {
+      const names = resolved.stoppedTargets.map((s) => s.name).join(", ");
+      throw new Error(`Cannot deliver: ${names} ${resolved.stoppedTargets.length === 1 ? "is" : "are"} stopped.`);
+    }
+
+    for (const prof of resolved.reinvitedGuestProfiles) {
+      if (params.threadId) this.workspaceStore.reinviteThreadGuest(params.threadId, prof);
+    }
+
+    // 2. Persist locally ONLY after validation succeeded
     const msg = this.workspaceStore.appendLocalMessage(convId, {
-      channel: convId,
+      channel,
       threadId: params.threadId,
       parentId: params.threadId,
       text,
       by: { name: "you" },
     });
 
-    const enqueueLocalReply = (sessionId: string) => {
-      const q = this.pendingLocalReplies.get(sessionId) ?? [];
-      q.push({ conversationId: convId, threadId: params.threadId });
-      this.pendingLocalReplies.set(sessionId, q);
-    };
+    const rootThreadId = params.threadId ?? msg.id;
+    const queuedSessionIds: string[] = [];
+    const reason: WakeupEvent["reason"] =
+      resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
 
-    // If standalone conversation, dispatch directly to that session!
-    if (convId.startsWith("standalone:")) {
-      const sessionId = convId.slice("standalone:".length);
-      enqueueLocalReply(sessionId);
-      await this.sendInputToSession(sessionId, text, {
-        source: { kind: "human", label: "conversation", channel: convId },
-      });
-    } else if (convId.startsWith("group:")) {
-      const gid = convId.slice("group:".length);
-      const group = this.workspaceStore.getState().groups.find((g) => g.id === gid);
-      if (group) {
-        const members = resolveGroupMemberSessions(
-          group,
-          this.getMergedSessions(),
-          this.getAssistantSession(),
-        );
-        const wakeups = this.boardRouter.evaluateWakeups(
-          [
-            {
-              id: msg.id,
-              channel: group.boardChannel,
-              threadId: params.threadId,
-              parentId: params.threadId,
-              text,
-              createdAt: msg.createdAt,
-            },
-          ],
-          members,
-          this.getMergedTeams(),
-          Date.now(),
-          this.buildWorkspaceRoutingContext(),
-        );
-        for (const w of wakeups) {
-          enqueueLocalReply(w.sessionId);
-          const sess = members.find((m) => m.id === w.sessionId);
-          const routedText =
-            sess?.kind === "assistant"
-              ? `[Group: ${group.name}${params.threadId ? ` · thread ${params.threadId}` : ""}]\n${text}`
-              : text;
-          await this.sendInputToSession(w.sessionId, routedText, {
-            source: { kind: "human", label: group.name, channel: group.boardChannel },
-          });
-        }
+    // 3. Deliver via sendWakeupToSession so hold-and-queue (working/waiting_for_input/attached)
+    //    applies identically to Board messages, and agents reply explicitly via `hq2 board reply local_...`!
+    for (const target of resolved.recipients) {
+      const event: WakeupEvent = {
+        id: randomUUID(),
+        threadId: rootThreadId,
+        channel,
+        reason,
+        summary: text.slice(0, 140),
+        author: "you",
+        messageId: msg.id,
+        receivedAt: msg.createdAt,
+        messages: [
+          {
+            id: msg.id,
+            author: "you",
+            text,
+            createdAt: msg.createdAt,
+          },
+        ],
+      };
+      if (
+        target.status === "working" ||
+        target.status === "waiting_for_input" ||
+        target.attachedClients > 0
+      ) {
+        queuedSessionIds.push(target.id);
       }
-    } else if (convId.startsWith("team:")) {
-      const tid = convId.slice("team:".length);
-      const team = this.getMergedTeams().find((t) => t.id === tid);
-      if (team) {
-        const members = this.getMergedSessions().filter(
-          (s) => s.teamId === team.id && s.kind !== "assistant",
-        );
-        const wakeups = this.boardRouter.evaluateWakeups(
-          [
-            {
-              id: msg.id,
-              channel: team.boardChannel,
-              threadId: params.threadId,
-              parentId: params.threadId,
-              text,
-              createdAt: msg.createdAt,
-            },
-          ],
-          members,
-          this.getMergedTeams(),
-          Date.now(),
-          this.buildWorkspaceRoutingContext(),
-        );
-        for (const w of wakeups) {
-          enqueueLocalReply(w.sessionId);
-          await this.sendInputToSession(w.sessionId, text, {
-            source: { kind: "human", label: `#${team.name}`, channel: team.boardChannel },
-          });
-        }
-      }
+      await this.sendWakeupToSession(target.id, event);
     }
 
+    this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
     this.broadcastSnapshot();
-    return { message: msg };
+    return {
+      message: msg,
+      queuedSessionIds,
+      stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
+    };
   }
 
   async openTeamPanes(params: {
@@ -1067,10 +1092,13 @@ export class Hq2Daemon {
         chosen = members.filter((m) => idSet.has(m.id));
       }
     } else if (saved && saved.panes.length > 0) {
-      // Restore saved pane order/hosts cleanly; ignore vanished sessions without reusing slots for wrong agents
-      chosen = saved.panes
+      // Restore saved pane order/hosts cleanly AND reconcile newly joined members (reviews 460, 462)!
+      const orderedSaved = saved.panes
         .map((slot) => members.find((m) => m.id === slot.sessionId && m.host === slot.host))
         .filter((s): s is AgentSession => Boolean(s));
+      const seenIds = new Set(orderedSaved.map((s) => s.id));
+      const newlyJoined = members.filter((m) => !seenIds.has(m.id));
+      chosen = [...orderedSaved, ...newlyJoined];
       if (chosen.length === 0) chosen = members;
     } else {
       chosen = members;
@@ -1082,9 +1110,16 @@ export class Hq2Daemon {
 
     const safeSlug = convId.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 32);
     const tmuxSession = `hq2-panes-${safeSlug}`;
-    const envPrefix = `HQ2_HOME=${JSON.stringify(this.hq2Home)}`;
+    const envParts = [
+      `HQ2_HOME=${JSON.stringify(this.hq2Home)}`,
+      `HQ2_TMUX_SOCKET=${JSON.stringify(this.tmux.socketName)}`,
+    ];
+    if (this.previewMode) envParts.push("HQ2_PREVIEW=1");
+    const envPrefix = envParts.join(" ");
     const panes = chosen.map((s) => ({
       label: s.name,
+      sessionId: s.id,
+      host: s.host,
       command: `${envPrefix} ${JSON.stringify(this.hq2Bin)} watch ${JSON.stringify(s.id)}`,
     }));
     const savedLayout =
@@ -1109,19 +1144,22 @@ export class Hq2Daemon {
     conversationId: string;
     tmuxSession: string;
     panes: SavedPaneSlot[];
-  }): Promise<{ savedLayout?: string }> {
-    const layout = await this.tmux.capturePanesLayout(params.tmuxSession);
-    if (layout && params.panes.length > 0) {
+  }): Promise<{ savedLayout?: string; panes: SavedPaneSlot[] }> {
+    // Capture BOTH tmux geometry AND live pane order from @hq2_pane_session/@hq2_pane_host options
+    // so pane swaps persist accurately!
+    const captured = await this.tmux.capturePanesState(params.tmuxSession);
+    const finalPanes = captured.panes.length > 0 ? captured.panes : params.panes;
+    if (captured.layout && finalPanes.length > 0) {
       this.workspaceStore.savePaneLayout({
         conversationId: params.conversationId,
-        tmuxLayout: layout,
-        panes: params.panes,
+        tmuxLayout: captured.layout,
+        panes: finalPanes,
         updatedAt: new Date().toISOString(),
       });
     }
     await this.tmux.closePanesSession(params.tmuxSession);
     this.broadcastSnapshot();
-    return { savedLayout: layout };
+    return { savedLayout: captured.layout, panes: finalPanes };
   }
 
   async publishArtifact(
@@ -3314,6 +3352,7 @@ export class Hq2Daemon {
     options?: {
       literal?: boolean;
       enter?: boolean;
+      textOnly?: boolean;
       source?: import("../shared/protocol.js").UserMessageSource;
     },
   ): Promise<void> {
@@ -3331,8 +3370,14 @@ export class Hq2Daemon {
 
     const session = resolved.session;
 
-    // 1. Structured permission approval/denial in protocol mode (1/y/a or n/Escape)
-    if (this.protocolManager.hasPendingPermission(session.id)) {
+    // 1. Structured permission approval/denial ONLY on explicit key-passthrough (`literal === false`
+    //    and NOT `textOnly`). Ordinary composer text (`y`, `1`, `a`, `n`, `escape`) NEVER settles a
+    //    waiting permission (spec §3.7; reviews 457, 458)!
+    if (
+      options?.literal === false &&
+      options?.textOnly !== true &&
+      this.protocolManager.hasPendingPermission(session.id)
+    ) {
       const lowered = input.trim().toLowerCase();
       if (lowered === "1" || lowered === "y") {
         this.protocolManager.respondInteraction(session.id, { decision: "allow" });
@@ -5711,6 +5756,19 @@ export class Hq2Daemon {
     threadId: string,
     options?: { tail?: number; after?: string },
   ): Promise<BoardThread | null> {
+    if (threadId.startsWith("local_")) {
+      const found = this.workspaceStore.findLocalThread(threadId);
+      if (!found) return Promise.resolve(null);
+      let replies = found.thread.replies;
+      if (options?.after) {
+        const idx = replies.findIndex((r) => r.id === options.after);
+        if (idx >= 0) replies = replies.slice(idx + 1);
+      }
+      if (options?.tail && replies.length > options.tail) {
+        replies = replies.slice(-options.tail);
+      }
+      return Promise.resolve({ root: found.thread.root, replies });
+    }
     return this.boardRouter.readThread(threadId, options);
   }
 
@@ -5719,6 +5777,37 @@ export class Hq2Daemon {
     text: string,
     options?: { asProfile?: string; after?: string },
   ) {
+    // Local threads (`local_...`) stay local forever even if hosted Board is connected later (review 463)!
+    if (threadId.startsWith("local_")) {
+      const found = this.workspaceStore.findLocalThread(threadId);
+      if (!found) {
+        throw new Error("Group removed or local thread not found.");
+      }
+      if (this.workspaceStore.isGroupRemoved(found.conversationId)) {
+        throw new Error("Group removed — cannot reply to a removed group conversation.");
+      }
+      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+      const authorSession = cleanProfile
+        ? this.getMergedSessions().find(
+            (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
+          )
+        : undefined;
+      const msg = this.workspaceStore.appendLocalMessage(found.conversationId, {
+        channel: found.thread.root.channel,
+        threadId,
+        parentId: threadId,
+        text,
+        by: cleanProfile
+          ? { profile: cleanProfile, name: authorSession?.name ?? cleanProfile }
+          : { name: "you" },
+        sessionId: authorSession?.id,
+      });
+      this.dispatchImmediateBoardWakeups(msg);
+      this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
+      this.broadcastSnapshot();
+      return msg;
+    }
+
     if (!this.boardRouter.hasThreadParticipants(threadId)) {
       await this.boardRouter.readThread(threadId, { tail: 20 }).catch(() => null);
     }
@@ -5743,6 +5832,35 @@ export class Hq2Daemon {
     labels?: Record<string, string>,
     options?: { asProfile?: string },
   ) {
+    if (this.workspaceStore.isGroupRemoved(channel)) {
+      throw new Error("Group removed — cannot post to a removed group conversation.");
+    }
+    if (
+      channel.startsWith("standalone:") ||
+      channel.startsWith("group:") ||
+      channel.startsWith("team:")
+    ) {
+      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+      if (!cleanProfile) {
+        const res = await this.sendLocalConversationPost({ conversationId: channel, text });
+        return res.message;
+      }
+      const authorSession = this.getMergedSessions().find(
+        (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
+      );
+      const msg = this.workspaceStore.appendLocalMessage(channel, {
+        channel,
+        text,
+        labels,
+        by: { profile: cleanProfile, name: authorSession?.name ?? cleanProfile },
+        sessionId: authorSession?.id,
+      });
+      this.dispatchImmediateBoardWakeups(msg);
+      this.broadcast({ type: "board.activity", channel, threadId: msg.id });
+      this.broadcastSnapshot();
+      return msg;
+    }
+
     const msg = await this.boardRouter.postMessage({
       channel,
       text,
@@ -6304,6 +6422,11 @@ export class Hq2Daemon {
     const hashed = (channel: string) => (channel.startsWith("#") ? channel : `#${channel}`);
     const only = wakeups[0]!;
     if (wakeups.length === 1 && (only.count ?? 1) === 1) {
+      if (only.threadId.startsWith("local_")) {
+        const inline = formatInlineWakeupMessages(only);
+        const asFlag = session.kind === "assistant" ? " --as hq2" : "";
+        return `New message in local conversation ${hashed(only.channel)} (thread ${only.threadId}):\n\n${inline}\n\nReply directly with \`hq2 board reply ${only.threadId} "..."${asFlag}\`, or read earlier messages with \`hq2 board read ${only.threadId} --tail 10\`.`;
+      }
       const rendered = await this.renderSystemPrompt(
         "board-wakeup",
         {
@@ -7247,6 +7370,8 @@ export class Hq2Daemon {
         return this.pluginHost.invokeCli(String(p.subcommand), Array.isArray(p.args) ? (p.args as string[]) : []);
       case "workspace.get":
         return this.workspaceStore.getState();
+      case "workspace.getLocalMessages":
+        return this.workspaceStore.getLocalMessages(String(p.conversationId ?? ""));
       case "workspace.setLastConversation":
         this.workspaceStore.setLastConversationId(String(p.conversationId ?? ""));
         return { ok: true };
@@ -7413,7 +7538,12 @@ export class Hq2Daemon {
   }
 
   private getMergedSessions(): AgentSession[] {
-    const merged: AgentSession[] = this.state.sessions.filter((s) => s.kind !== "assistant");
+    const merged: AgentSession[] = this.state.sessions
+      .filter((s) => s.kind !== "assistant")
+      .map((s) => {
+        const pending = this.protocolManager.getPendingInteraction(s.id);
+        return pending ? { ...s, pendingInteraction: pending } : s;
+      });
     for (const [alias, snap] of this.remoteSnapshots.entries()) {
       for (const s of snap.sessions) {
         if (s.kind !== "assistant") {

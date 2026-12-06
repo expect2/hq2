@@ -483,6 +483,23 @@ export class ArtifactStore {
     return { artifact: record, revision, deduplicated: false };
   }
 
+  private assertSafePartDest(filesDir: string, relPath: string, label: string): string {
+    const trimmed = relPath.trim();
+    if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\") || isAbsolute(trimmed)) {
+      throw new Error(`Invalid artifact part name "${label}": must be a safe relative filename.`);
+    }
+    const segs = trimmed.split("/");
+    if (segs.some((s) => s === "" || s === "." || s === "..")) {
+      throw new Error(`Invalid artifact part name "${label}": path traversal is not allowed.`);
+    }
+    const dest = resolve(filesDir, trimmed);
+    const check = relative(filesDir, dest);
+    if (!check || check.startsWith("..") || isAbsolute(check)) {
+      throw new Error(`Invalid artifact part name "${label}": escapes revision directory.`);
+    }
+    return dest;
+  }
+
   private materializeParts(
     ref: string,
     revNumber: number,
@@ -501,8 +518,11 @@ export class ArtifactStore {
     const parts: ArtifactPart[] = [];
 
     for (const t of textInputs) {
-      const name = uniqueName(t.name?.trim() || "note.md");
-      const dest = join(filesDir, name);
+      const rawName = t.name?.trim() || "note.md";
+      // Validate BEFORE deduplicating or writing so `../../../../escaped.md` is always refused!
+      this.assertSafePartDest(filesDir, rawName, rawName);
+      const name = uniqueName(rawName);
+      const dest = this.assertSafePartDest(filesDir, name, name);
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, t.content, "utf8");
       parts.push({
@@ -513,24 +533,42 @@ export class ArtifactStore {
       });
     }
 
+    let htmlSlotIdx = 0;
     for (const f of stagedFiles) {
-      const dest = join(filesDir, f.name);
+      // Isolate each HTML part + its relative assets in its own subdirectory (`parts/html-N/`)
+      // so `before/demo.html` + `./chart.js` and `after/demo.html` + `./chart.js` NEVER collide (review 449)!
+      const baseRel =
+        f.kind === "html" ? `parts/html-${htmlSlotIdx++}/${basename(f.absPath)}` : f.name;
+      const dest = this.assertSafePartDest(filesDir, baseRel, f.name);
       mkdirSync(dirname(dest), { recursive: true });
       copyFileSync(f.absPath, dest);
+      const baseDir = dirname(dest);
+      const baseDirRel = dirname(baseRel);
+
       const bundledAssets: string[] = [];
       for (const asset of f.assets) {
-        const assetDest = join(filesDir, asset.rel);
-        // Prevent path traversal outside filesDir
-        const relCheck = relative(filesDir, assetDest);
-        if (relCheck.startsWith("..")) continue;
+        const assetRelNormalized = normalize(asset.rel).replace(/^\.\//, "");
+        const assetDest = resolve(baseDir, assetRelNormalized);
+        const checkWithinBase = relative(baseDir, assetDest);
+        const checkWithinFiles = relative(filesDir, assetDest);
+        if (
+          checkWithinBase.startsWith("..") ||
+          isAbsolute(checkWithinBase) ||
+          checkWithinFiles.startsWith("..") ||
+          isAbsolute(checkWithinFiles)
+        ) {
+          continue;
+        }
         mkdirSync(dirname(assetDest), { recursive: true });
         copyFileSync(asset.absPath, assetDest);
-        bundledAssets.push(asset.rel);
+        bundledAssets.push(
+          baseDirRel === "." ? assetRelNormalized : `${baseDirRel}/${assetRelNormalized}`,
+        );
       }
       parts.push({
         name: f.name,
         kind: f.kind,
-        storedRelPath: f.name,
+        storedRelPath: baseRel,
         ...(bundledAssets.length > 0 ? { bundledAssets } : {}),
         sizeBytes: statSync(dest).size,
       });

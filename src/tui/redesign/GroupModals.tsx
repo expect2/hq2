@@ -1,7 +1,13 @@
 import { useKeyboard } from "@opentui/react";
 import { useState } from "react";
 import type { AgentSession, DaemonSnapshot, Team } from "../../shared/protocol.js";
-import type { ModelFamily, PointPersonRankingConfig } from "../../shared/workspace.js";
+import {
+  normalizeCriteriaOrder,
+  resolveConversationPointPerson,
+  type ModelFamily,
+  type PointPersonCriterion,
+  type PointPersonRankingConfig,
+} from "../../shared/workspace.js";
 import { SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 import { KeyHints } from "../ui/KeyHints.js";
@@ -324,26 +330,65 @@ export function RemoveGroupConfirm({
 
 export interface PointPersonRankingModalProps {
   ranking: PointPersonRankingConfig;
+  rosterPreviewSessions?: readonly import("../../shared/protocol.js").AgentSession[];
   columns: number;
   rows: number;
   onSave: (next: PointPersonRankingConfig) => Promise<void>;
   onClose: () => void;
 }
 
+const CRITERIA_PRESETS: PointPersonCriterion[][] = [
+  ["family", "size", "effort"],
+  ["size", "effort", "family"],
+  ["effort", "size", "family"],
+  ["family", "effort", "size"],
+  ["size", "family", "effort"],
+  ["effort", "family", "size"],
+];
+
+const CRITERION_LABELS: Record<PointPersonCriterion, string> = {
+  family: "Family",
+  size: "Smaller model",
+  effort: "Lower thinking",
+};
+
 export function PointPersonRankingModal({
   ranking,
+  rosterPreviewSessions = [],
   columns,
   rows,
   onSave,
   onClose,
 }: PointPersonRankingModalProps) {
-  const [primaryOrder, setPrimaryOrder] = useState(ranking.primaryOrder);
+  const initialOrder = normalizeCriteriaOrder(ranking);
+  const [presetIdx, setPresetIdx] = useState(() => {
+    const idx = CRITERIA_PRESETS.findIndex((p) => p.join(",") === initialOrder.join(","));
+    return idx >= 0 ? idx : 0;
+  });
   const [familyOrder, setFamilyOrder] = useState<ModelFamily[]>([...ranking.familyOrder]);
   const [cursor, setCursor] = useState(0);
 
+  const criteriaOrder = CRITERIA_PRESETS[presetIdx]!;
+  const primaryOrder = criteriaOrder[0] === "size" ? "size-first" : "family-first";
+
+  const cycleCriteria = (dir: 1 | -1 = 1) => {
+    setPresetIdx((i) => (i + dir + CRITERIA_PRESETS.length) % CRITERIA_PRESETS.length);
+  };
   const rotateFamilies = () => {
     setFamilyOrder((prev) => (prev.length > 1 ? [...prev.slice(1), prev[0]!] : prev));
   };
+
+  const draftRanking: PointPersonRankingConfig = {
+    primaryOrder,
+    criteriaOrder,
+    familyOrder,
+    smallModelPatterns: ranking.smallModelPatterns,
+  };
+  const previewWinner = resolveConversationPointPerson({
+    conversationId: "preview",
+    participants: rosterPreviewSessions,
+    ranking: draftRanking,
+  });
 
   useKeyboard((key) => {
     if (key.name === "escape") {
@@ -362,7 +407,7 @@ export function PointPersonRankingModal({
       key.preventDefault();
       key.stopPropagation();
       if (cursor === 0) {
-        setPrimaryOrder((p) => (p === "family-first" ? "size-first" : "family-first"));
+        cycleCriteria(key.name === "left" ? -1 : 1);
       } else {
         rotateFamilies();
       }
@@ -371,15 +416,11 @@ export function PointPersonRankingModal({
     if (key.name === "return" || key.name === "kpenter") {
       key.preventDefault();
       key.stopPropagation();
-      void onSave({
-        primaryOrder,
-        familyOrder,
-        smallModelPatterns: ranking.smallModelPatterns,
-      });
+      void onSave(draftRanking);
     }
   });
 
-  const modalW = Math.min(68, Math.max(52, columns - 6));
+  const modalW = Math.min(72, Math.max(54, columns - 6));
   const innerW = modalW - 4;
 
   return (
@@ -396,12 +437,12 @@ export function PointPersonRankingModal({
           justifyContent="space-between"
           onMouseDown={() => {
             setCursor(0);
-            setPrimaryOrder((p) => (p === "family-first" ? "size-first" : "family-first"));
+            cycleCriteria(1);
           }}
         >
-          <text fg={T.ink}>Primary order:</text>
+          <text fg={T.ink}>Criteria order:</text>
           <text fg={T.focus}>
-            <b>{primaryOrder === "family-first" ? "Family first (then smaller / lower thinking)" : "Smaller / lower thinking first (then family)"}</b>
+            <b>{criteriaOrder.map((c) => CRITERION_LABELS[c]).join(" → ")}</b>
           </text>
         </box>
         <box
@@ -420,13 +461,18 @@ export function PointPersonRankingModal({
             <b>{familyOrder.join(" → ")}</b>
           </text>
         </box>
+        {previewWinner ? (
+          <text fg={T.dim}>
+            Roster preview: <span fg={T.ink}><b>{previewWinner.name}</b></span> ({previewWinner.model || previewWinner.settings.model || "unknown"}) answers by default
+          </text>
+        ) : null}
         <text fg={T.muted}>
-          Small-model matches: {ranking.smallModelPatterns.join(", ")}
+          Small-model tokens: {ranking.smallModelPatterns.join(", ")}
         </text>
         <KeyHints
           hints={[
             { key: "↑/↓", label: "select" },
-            { key: "Space", label: "change" },
+            { key: "Space / ←→", label: "change" },
             { key: "Enter", label: "save" },
             { key: "Esc", label: "cancel" },
           ]}

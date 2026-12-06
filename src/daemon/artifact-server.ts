@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { extname } from "node:path";
@@ -86,6 +87,8 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 export class ArtifactBrowserServer {
   private server: Server | null = null;
   private port = 0;
+  /** Per-server secret token injected ONLY into the same-origin viewer page (never into sandboxed iframes). */
+  readonly csrfToken = randomBytes(24).toString("hex");
 
   constructor(
     private readonly store: ArtifactStore,
@@ -156,6 +159,9 @@ export class ArtifactBrowserServer {
       res.writeHead(200, {
         "Content-Type": mime,
         "Cache-Control": "public, max-age=31536000, immutable",
+        // Block sandboxed artifact HTML/JS from calling /api/* or exfiltrating over network (review 453 C)
+        "Content-Security-Policy":
+          "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'",
       });
       res.end(readFileSync(fullPath));
       return;
@@ -205,9 +211,20 @@ export class ArtifactBrowserServer {
       return;
     }
 
-    // 3. JSON API: create annotation from browser viewer
+    // 3. JSON API: create annotation from browser viewer (CSRF + same-origin protected; review 453 C)
     const apiAnnotateMatch = pathname.match(/^\/api\/artifact\/(A\d+)\/(\d+)\/annotate$/i);
     if (req.method === "POST" && apiAnnotateMatch) {
+      const origin = req.headers.origin;
+      const expectedOrigin = `http://127.0.0.1:${this.port}`;
+      if (origin && origin !== expectedOrigin) {
+        sendJson(res, 403, { error: "Cross-origin or sandboxed annotation requests are forbidden." });
+        return;
+      }
+      const providedToken = req.headers["x-hq2-token"];
+      if (providedToken !== this.csrfToken) {
+        sendJson(res, 403, { error: "Missing or invalid viewer session token." });
+        return;
+      }
       const ref = apiAnnotateMatch[1]!.toUpperCase();
       const revNum = Number.parseInt(apiAnnotateMatch[2]!, 10);
       const body = await readBodyJson(req);
@@ -216,9 +233,10 @@ export class ArtifactBrowserServer {
         sendJson(res, 400, { error: "Annotation text is required." });
         return;
       }
+      // Server-stamped author — NEVER trust client-supplied body.author!
       const result = await this.callbacks.onAnnotate({
         revisionRef: `${ref}@${revNum}`,
-        author: typeof body.author === "string" && body.author.trim() ? body.author.trim() : "you",
+        author: "you",
         text,
         part: typeof body.part === "string" ? body.part : undefined,
         quote: typeof body.quote === "string" ? body.quote : undefined,
@@ -245,7 +263,7 @@ export class ArtifactBrowserServer {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
       });
-      res.end(buildArtifactViewerHtml(ref, rev));
+      res.end(buildArtifactViewerHtml(ref, this.csrfToken, rev));
       return;
     }
 
@@ -254,8 +272,9 @@ export class ArtifactBrowserServer {
   }
 }
 
-function buildArtifactViewerHtml(ref: string, initialRev?: number): string {
+function buildArtifactViewerHtml(ref: string, csrfToken: string, initialRev?: number): string {
   const safeRef = JSON.stringify(ref);
+  const safeToken = JSON.stringify(csrfToken);
   const safeRev = initialRev !== undefined ? String(initialRev) : "null";
 
   return `<!doctype html>
@@ -443,11 +462,14 @@ function buildArtifactViewerHtml(ref: string, initialRev?: number): string {
 
 <script>
 const ARTIFACT_REF = ${safeRef};
+const HQ2_TOKEN = ${safeToken};
 let currentRev = ${safeRev};
 let state = null;
 let activePart = null;
 let showDiff = false;
-let selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
+// Pinned annotation draft target: stays bound to the revision, part, quote and occurrence
+// where the draft started, even if the reviewer opens another revision to compare (review 451 #1).
+let pinnedTarget = null;
 
 function esc(s) {
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -556,17 +578,34 @@ async function load(rev) {
   render();
 }
 
+function getEffectiveTarget() {
+  if (pinnedTarget) return pinnedTarget;
+  return {
+    revisionNumber: state ? state.revision.number : currentRev,
+    revisionRef: state ? state.revision.ref : ARTIFACT_REF,
+    part: activePart,
+    quote: null,
+    occurrence: undefined,
+    contextBefore: undefined,
+    contextAfter: undefined,
+  };
+}
+
 function updateTargetLabel() {
   const label = document.getElementById("target-text");
   const clearBtn = document.getElementById("clear-quote");
-  const revRef = state ? state.revision.ref : ARTIFACT_REF;
-  if (selectedAnchor.quote) {
-    const short = selectedAnchor.quote.length > 42 ? selectedAnchor.quote.slice(0, 40) + "…" : selectedAnchor.quote;
-    label.textContent = "Annotate " + revRef + " · “" + short + "”" + (activePart ? " in " + activePart : "");
+  const submitBtn = document.getElementById("submit-note");
+  const tgt = getEffectiveTarget();
+  const revRef = tgt.revisionRef || ARTIFACT_REF;
+  submitBtn.textContent = "Post on " + revRef;
+  if (tgt.quote) {
+    const short = tgt.quote.length > 42 ? tgt.quote.slice(0, 40) + "…" : tgt.quote;
+    const occLabel = tgt.occurrence && tgt.occurrence > 1 ? " (#" + tgt.occurrence + ")" : "";
+    label.textContent = "Annotate " + revRef + " · “" + short + "”" + occLabel + (tgt.part ? " in " + tgt.part : "");
     clearBtn.style.display = "inline-block";
-  } else if (activePart) {
-    label.textContent = "Annotate " + revRef + " · whole part (" + activePart + ")";
-    clearBtn.style.display = "none";
+  } else if (tgt.part) {
+    label.textContent = "Annotate " + revRef + " · whole part (" + tgt.part + ")";
+    clearBtn.style.display = pinnedTarget ? "inline-block" : "none";
   } else {
     label.textContent = "Annotate " + revRef + " (whole artifact)";
     clearBtn.style.display = "none";
@@ -580,14 +619,21 @@ function render() {
   document.getElementById("meta").textContent = state.revision.author + " · " + new Date(state.revision.createdAt).toLocaleString();
   document.getElementById("summary").textContent = state.revision.summary;
 
-  // Revision switcher
+  // Revision switcher (NEVER drops an active pinned draft/anchor when comparing revisions!)
   const revsEl = document.getElementById("revs");
   revsEl.innerHTML = "";
   for (const r of state.artifact.revisions) {
     const b = document.createElement("button");
     b.className = "btn" + (r.number === state.revision.number ? " active" : "");
     b.textContent = "@" + r.number;
-    b.onclick = () => { showDiff = false; selectedAnchor = { quote: null, contextBefore: null, contextAfter: null }; load(r.number); };
+    b.onclick = () => {
+      const draftVal = document.getElementById("note-input").value.trim();
+      if (draftVal && !pinnedTarget) {
+        pinnedTarget = getEffectiveTarget();
+      }
+      showDiff = false;
+      load(r.number);
+    };
     revsEl.appendChild(b);
   }
 
@@ -608,7 +654,15 @@ function render() {
     const b = document.createElement("button");
     b.className = "btn" + (p.name === activePart ? " active" : "");
     b.textContent = p.name;
-    b.onclick = () => { activePart = p.name; showDiff = false; selectedAnchor = { quote: null, contextBefore: null, contextAfter: null }; render(); };
+    b.onclick = () => {
+      const draftVal = document.getElementById("note-input").value.trim();
+      if (draftVal && !pinnedTarget) {
+        pinnedTarget = getEffectiveTarget();
+      }
+      activePart = p.name;
+      showDiff = false;
+      render();
+    };
     tabsEl.appendChild(b);
   }
 
@@ -621,12 +675,13 @@ function render() {
   diffBtn.textContent = "Changed since @" + state.prevRevisionNumber;
   diffBtn.onclick = () => { showDiff = !showDiff; render(); };
 
-  // Main viewer
+  // Main viewer (preserve subdirectory path segments so relative HTML assets resolve cleanly)
   const viewer = document.getElementById("viewer");
   if (!curPartObj) {
     viewer.innerHTML = '<div class="empty">No readable part selected.</div>';
   } else if (curPartObj.kind === "html") {
-    const src = "/raw/" + encodeURIComponent(state.artifact.ref) + "/" + state.revision.number + "/" + encodeURIComponent(curPartObj.storedRelPath || curPartObj.name);
+    const encodedPath = (curPartObj.storedRelPath || curPartObj.name).split("/").map(encodeURIComponent).join("/");
+    const src = "/raw/" + encodeURIComponent(state.artifact.ref) + "/" + state.revision.number + "/" + encodedPath;
     viewer.innerHTML = '<iframe class="html-preview" sandbox="allow-scripts" src="' + src + '"></iframe>';
   } else if (showDiff && canDiff) {
     viewer.innerHTML = renderSimpleDiff(state.prevContents[curPartObj.name], state.partContents[curPartObj.name] || "");
@@ -636,7 +691,7 @@ function render() {
     viewer.innerHTML = '<pre style="background:var(--pane);padding:14px;border-radius:6px;overflow:auto">' + esc(state.partContents[curPartObj.name] || "") + "</pre>";
   }
 
-  // Annotations list (current revision + earlier revisions clearly labelled)
+  // Annotations list + thread replies (review 451 #3)
   const listEl = document.getElementById("notes-list");
   const totalNotes = state.annotations.length + (state.earlierResolved?.length || 0);
   document.getElementById("notes-title").textContent = "Annotations (" + totalNotes + ")";
@@ -646,6 +701,19 @@ function render() {
   }
   for (const item of (state.earlierResolved || [])) {
     cards.push(renderNoteCard(item.annotation, true, item.locatedInCurrent));
+  }
+  const replies = Array.isArray(state.replies) ? state.replies : [];
+  const annIds = new Set([...state.annotations, ...(state.earlierResolved || []).map(x => x.annotation)].map(a => a.threadMessageId).filter(Boolean));
+  const extraReplies = replies.filter(r => !annIds.has(r.id));
+  if (extraReplies.length > 0) {
+    cards.push('<div class="meta" style="margin-top:8px;text-transform:uppercase;letter-spacing:0.06em">Thread replies (' + extraReplies.length + ")</div>");
+    for (const r of extraReplies) {
+      cards.push(
+        '<div class="note-card" style="border-left-color:var(--working)">' +
+        '<div class="note-head"><span class="note-author">' + esc(r.author) + '</span><span class="meta">' + new Date(r.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + "</span></div>" +
+        '<div class="note-body">' + esc(r.text) + "</div></div>"
+      );
+    }
   }
   listEl.innerHTML = cards.length ? cards.join("") : '<div class="empty">No annotations yet. Select any text in the document to annotate it.</div>';
 
@@ -670,40 +738,101 @@ function renderNoteCard(ann, isEarlier, loc) {
     '<div class="note-body">' + esc(ann.text) + "</div></div>";
 }
 
-// Selection popover for Markdown/text parts (ide2 pattern)
-const fab = document.getElementById("selection-fab");
-document.addEventListener("mouseup", () => {
+function computeSelectionAnchor() {
   const sel = window.getSelection();
-  const txt = sel ? sel.toString().trim() : "";
   const viewer = document.getElementById("viewer");
-  if (!txt || !sel.rangeCount || !viewer.contains(sel.anchorNode)) {
+  if (!sel || !sel.rangeCount || !viewer.contains(sel.anchorNode)) return null;
+  const txt = sel.toString().trim();
+  if (!txt) return null;
+  const range = sel.getRangeAt(0);
+  // Compute exact 1-based occurrence & surrounding context from DOM Range before selection (review 451 #2)
+  const preRange = document.createRange();
+  preRange.selectNodeContents(viewer);
+  preRange.setEnd(range.startContainer, range.startOffset);
+  const beforeText = preRange.toString();
+  let occurrence = 1;
+  let idx = 0;
+  while (true) {
+    const hit = beforeText.indexOf(txt, idx);
+    if (hit < 0) break;
+    occurrence += 1;
+    idx = hit + Math.max(1, txt.length);
+  }
+  const postRange = document.createRange();
+  postRange.selectNodeContents(viewer);
+  postRange.setStart(range.endContainer, range.endOffset);
+  const afterText = postRange.toString();
+  const beforeLines = beforeText.split(/\\r?\\n/).filter(Boolean);
+  const afterLines = afterText.split(/\\r?\\n/).filter(Boolean);
+  return {
+    quote: txt,
+    occurrence,
+    contextBefore: beforeLines.slice(-2).join("\\n") || undefined,
+    contextAfter: afterLines.slice(0, 2).join("\\n") || undefined,
+    rect: range.getBoundingClientRect(),
+  };
+}
+
+// Selection popover for both mouse AND keyboard selections (ide2 pattern; review 451 #2)
+const fab = document.getElementById("selection-fab");
+let pendingSelection = null;
+function handleSelectionChange() {
+  const anchor = computeSelectionAnchor();
+  if (!anchor) {
     fab.style.display = "none";
+    pendingSelection = null;
     return;
   }
-  const rect = sel.getRangeAt(0).getBoundingClientRect();
-  fab.style.left = Math.max(12, Math.min(window.innerWidth - 160, rect.left)) + "px";
-  fab.style.top = Math.max(12, rect.top - 36) + "px";
+  pendingSelection = anchor;
+  fab.style.left = Math.max(12, Math.min(window.innerWidth - 160, anchor.rect.left)) + "px";
+  fab.style.top = Math.max(12, anchor.rect.top - 36) + "px";
   fab.style.display = "block";
-});
+}
+document.addEventListener("mouseup", handleSelectionChange);
+document.addEventListener("keyup", handleSelectionChange);
 
 fab.onclick = () => {
-  const sel = window.getSelection();
-  const txt = sel ? sel.toString().trim() : "";
+  const anchor = pendingSelection || computeSelectionAnchor();
   fab.style.display = "none";
-  if (!txt) return;
-  selectedAnchor = { quote: txt, contextBefore: null, contextAfter: null };
+  if (!anchor || !state) return;
+  pinnedTarget = {
+    revisionNumber: state.revision.number,
+    revisionRef: state.revision.ref,
+    part: activePart,
+    quote: anchor.quote,
+    occurrence: anchor.occurrence,
+    contextBefore: anchor.contextBefore,
+    contextAfter: anchor.contextAfter,
+  };
   updateTargetLabel();
   document.getElementById("note-input").focus();
 };
 
+document.getElementById("note-input").addEventListener("input", () => {
+  const val = document.getElementById("note-input").value.trim();
+  if (val && !pinnedTarget && state) {
+    pinnedTarget = getEffectiveTarget();
+    updateTargetLabel();
+  }
+});
+
 document.getElementById("whole-part-btn").onclick = () => {
-  selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
+  if (!state) return;
+  pinnedTarget = {
+    revisionNumber: state.revision.number,
+    revisionRef: state.revision.ref,
+    part: activePart,
+    quote: null,
+    occurrence: undefined,
+    contextBefore: undefined,
+    contextAfter: undefined,
+  };
   updateTargetLabel();
   document.getElementById("note-input").focus();
 };
 
 document.getElementById("clear-quote").onclick = () => {
-  selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
+  pinnedTarget = null;
   updateTargetLabel();
 };
 
@@ -713,13 +842,20 @@ document.getElementById("submit-note").onclick = async () => {
   const status = document.getElementById("status-msg");
   const text = input.value.trim();
   if (!text) return;
-  status.textContent = "Posting annotation…";
-  const res = await fetch("/api/artifact/" + encodeURIComponent(state.artifact.ref) + "/" + state.revision.number + "/annotate", {
+  const tgt = getEffectiveTarget();
+  status.textContent = "Posting annotation on " + (tgt.revisionRef || state.revision.ref) + "…";
+  const res = await fetch("/api/artifact/" + encodeURIComponent(state.artifact.ref) + "/" + tgt.revisionNumber + "/annotate", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Hq2-Token": HQ2_TOKEN,
+    },
     body: JSON.stringify({
-      part: activePart,
-      quote: selectedAnchor.quote || undefined,
+      part: tgt.part,
+      quote: tgt.quote || undefined,
+      occurrence: tgt.occurrence,
+      contextBefore: tgt.contextBefore,
+      contextAfter: tgt.contextAfter,
       text,
     }),
   });
@@ -729,8 +865,8 @@ document.getElementById("submit-note").onclick = async () => {
     return;
   }
   input.value = "";
-  selectedAnchor = { quote: null, contextBefore: null, contextAfter: null };
-  status.textContent = "Annotation posted and mirrored to thread.";
+  pinnedTarget = null;
+  status.textContent = "Annotation posted on " + (tgt.revisionRef || state.revision.ref) + " and mirrored to thread.";
   await load(currentRev);
 };
 

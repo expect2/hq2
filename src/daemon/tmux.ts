@@ -290,7 +290,7 @@ export class TmuxController {
   async openPanesSession(options: {
     sessionName: string;
     teamTitle: string;
-    panes: Array<{ label: string; command: string }>;
+    panes: Array<{ label: string; command: string; sessionId?: string; host?: string }>;
     savedLayout?: string;
     cols?: number;
     rows?: number;
@@ -298,26 +298,73 @@ export class TmuxController {
     if (options.panes.length === 0) {
       throw new Error("At least one agent pane is required.");
     }
-    this.ensureConfig();
+    const configPath = this.ensureConfig();
     await this.killSession(options.sessionName);
 
     const first = options.panes[0]!;
     const createArgs = [
+      "-f",
+      configPath,
       "new-session",
       "-d",
+      "-P",
+      "-F",
+      "#{pane_id}",
       "-s",
       options.sessionName,
+      "-n",
+      "panes",
       "-x",
       String(Math.max(80, options.cols ?? 120)),
       "-y",
       String(Math.max(24, options.rows ?? 32)),
       first.command,
     ];
-    await this.run(createArgs);
+    try {
+      const firstPaneId = (await this.run(createArgs)).trim();
+      // Ensure hq2's config (including `Ctrl+\` detach binding) is active even on a fresh tmux server!
+      await this.run(["source-file", configPath], { ignoreError: true });
+      if (firstPaneId && first.sessionId) {
+        await this.run(["set-option", "-p", "-t", firstPaneId, "@hq2_pane_session", first.sessionId], {
+          ignoreError: true,
+        });
+        await this.run(
+          ["set-option", "-p", "-t", firstPaneId, "@hq2_pane_host", first.host ?? "local"],
+          { ignoreError: true },
+        );
+      }
 
-    for (let i = 1; i < options.panes.length; i++) {
-      const pane = options.panes[i]!;
-      await this.run(["split-window", "-t", options.sessionName, pane.command]);
+      for (let i = 1; i < options.panes.length; i++) {
+        const pane = options.panes[i]!;
+        const paneId = (
+          await this.run([
+            "split-window",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            options.sessionName,
+            pane.command,
+          ])
+        ).trim();
+        if (paneId && pane.sessionId) {
+          await this.run(["set-option", "-p", "-t", paneId, "@hq2_pane_session", pane.sessionId], {
+            ignoreError: true,
+          });
+          await this.run(
+            ["set-option", "-p", "-t", paneId, "@hq2_pane_host", pane.host ?? "local"],
+            { ignoreError: true },
+          );
+        }
+        // Re-tile after EVERY split so 6+ panes NEVER fail with "no space for new pane" at 80x24 or 120x32!
+        await this.run(["select-layout", "-t", options.sessionName, "tiled"], {
+          ignoreError: true,
+        });
+      }
+    } catch (err) {
+      // Remove any partial panes session on failure so no orphan watchers are left behind
+      await this.killSession(options.sessionName).catch(() => {});
+      throw err;
     }
 
     // Session-scoped tmux prefix + built-in layout menu (never re-enables prefix on agent harnesses!)
@@ -386,13 +433,41 @@ export class TmuxController {
     }
   }
 
-  async capturePanesLayout(sessionName: string): Promise<string | undefined> {
-    const out = await this.run(
+  async capturePanesState(
+    sessionName: string,
+  ): Promise<{ layout?: string; panes: Array<{ sessionId: string; host: string }> }> {
+    const layoutOut = await this.run(
       ["display-message", "-p", "-t", sessionName, "#{window_layout}"],
       { ignoreError: true },
     );
-    const trimmed = out.trim();
-    return trimmed || undefined;
+    const panesOut = await this.run(
+      [
+        "list-panes",
+        "-t",
+        sessionName,
+        "-F",
+        "#{pane_index}\t#{@hq2_pane_session}\t#{@hq2_pane_host}",
+      ],
+      { ignoreError: true },
+    );
+    const panes: Array<{ sessionId: string; host: string }> = [];
+    for (const line of panesOut.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split("\t");
+      const sessionId = parts[1]?.trim();
+      const host = parts[2]?.trim() || "local";
+      if (sessionId) {
+        panes.push({ sessionId, host });
+      }
+    }
+    const layout = layoutOut.trim() || undefined;
+    return { layout, panes };
+  }
+
+  async capturePanesLayout(sessionName: string): Promise<string | undefined> {
+    const state = await this.capturePanesState(sessionName);
+    return state.layout;
   }
 
   async closePanesSession(sessionName: string): Promise<void> {

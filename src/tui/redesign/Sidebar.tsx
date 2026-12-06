@@ -170,13 +170,14 @@ export function Sidebar({
       justifyContent="space-between"
     >
       <box flexDirection="column" flexGrow={1}>
-        {/* Brand wordmark (cobalt trail only — AGENTS.md invariant #1) */}
+        {/* Brand wordmark (cobalt trail only; clear PREVIEW badge in preview mode) */}
         <box height={2} paddingLeft={2} paddingTop={1} backgroundColor={T.pane}>
           <text>
             <span fg={T.ink}>
               <b>hq2</b>
             </span>
             <span fg={T.cobalt}> ━</span>
+            {snapshot.previewMode ? <span fg={T.warn}>  PREVIEW</span> : null}
           </text>
         </box>
 

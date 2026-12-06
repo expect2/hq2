@@ -186,9 +186,84 @@ describe("Point person model classification & configurable ranking", () => {
     expect(classifyAgentModel(unknown)).toEqual({
       family: "other",
       sizeTier: 3,
-      effortTier: 1,
+      effortTier: 5,
       known: false,
     });
+
+    // Review 453 B: "mini" inside "gemini" MUST NOT classify Gemini Pro / Neon as small!
+    const geminiPro = makeSession({
+      id: "s4",
+      harness: "agy",
+      model: "gemini-3-pro",
+      settings: { effort: "low" },
+    });
+    expect(classifyAgentModel(geminiPro).sizeTier).toBe(1);
+    const geminiNeon = makeSession({
+      id: "s5",
+      harness: "agy",
+      model: "gemini-4-neon",
+      settings: { effort: "low" },
+    });
+    expect(classifyAgentModel(geminiNeon).sizeTier).toBe(2);
+
+    // Review 449: unlisted model with known family prefix MUST be unknown and rank after known Gemini Flash
+    const unlistedClaude = makeSession({
+      id: "s6",
+      harness: "claude",
+      model: "claude-undocumented-preview",
+      settings: { effort: "low" },
+    });
+    const knownFlash = makeSession({
+      id: "s7",
+      harness: "agy",
+      model: "gemini-3-flash",
+      settings: { effort: "medium" },
+    });
+    expect(classifyAgentModel(unlistedClaude).known).toBe(false);
+    expect(
+      resolveConversationPointPerson({
+        conversationId: "team:t1",
+        participants: [unlistedClaude, knownFlash],
+        ranking: DEFAULT_POINT_PERSON_RANKING,
+      })?.id,
+    ).toBe("s7");
+
+    // Review 453 B: agent with unset effort MUST NOT outrank one with explicit high effort
+    const unsetEffort = makeSession({ id: "s8", model: "claude-sonnet-4-6", settings: {} });
+    const explicitHigh = makeSession({
+      id: "s9",
+      model: "claude-sonnet-4-6",
+      settings: { effort: "high" },
+    });
+    expect(
+      resolveConversationPointPerson({
+        conversationId: "team:t1",
+        participants: [unsetEffort, explicitHigh],
+        ranking: DEFAULT_POINT_PERSON_RANKING,
+      })?.id,
+    ).toBe("s9");
+
+    // Review 449: 3-criteria order can put thinking effort first!
+    const claudeHigh = makeSession({
+      id: "s10",
+      model: "claude-haiku-4-5",
+      settings: { effort: "high" },
+    });
+    const astraLow = makeSession({
+      id: "s11",
+      model: "gpt-6.2-astra",
+      settings: { effort: "low" },
+    });
+    expect(
+      resolveConversationPointPerson({
+        conversationId: "team:t1",
+        participants: [claudeHigh, astraLow],
+        ranking: {
+          ...DEFAULT_POINT_PERSON_RANKING,
+          criteriaOrder: ["effort", "size", "family"],
+        },
+      })?.id,
+    ).toBe("s11");
   });
 
   it("ranks family-first by default (Claude > Gemini > Astra, then size, then thinking) and supports size-first config", () => {
@@ -277,5 +352,71 @@ describe("Point person model classification & configurable ranking", () => {
       ranking: DEFAULT_POINT_PERSON_RANKING,
     });
     expect(manual?.id).toBe("s2");
+  });
+
+  it("preserves corrupt workspace.json backup, disables global hooks in preview/non-default home, and protects permissions from text-only input", async () => {
+    const home = tempHome();
+    const paths = getHq2Paths(home);
+    writeFileSync(paths.workspacePath, "{corrupt json!!!", "utf8");
+
+    const store = new WorkspaceStore(home);
+    expect(store.loadWarning).toContain("corrupt");
+
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+    });
+    // Non-default HQ2_HOME MUST enable previewMode and disable global hook writes (reviews 453, 465, 466)
+    expect(daemon.getSnapshot().previewMode).toBe(true);
+    expect((daemon as unknown as { installGlobalHooks: boolean }).installGlobalHooks).toBe(false);
+
+    // Local post validation: removed group and vanished standalone session are rejected BEFORE saving (reviews 457, 458)
+    const grp = daemon.workspaceStore.createGroup({ name: "Temp", memberSessionIds: ["s_missing"] });
+    daemon.removeGroupConversation(grp.id);
+    await expect(
+      daemon.sendLocalConversationPost({ conversationId: groupConversationId(grp.id), text: "late msg" }),
+    ).rejects.toThrow(/group removed/i);
+    expect(daemon.workspaceStore.getLocalMessages(groupConversationId(grp.id))).toHaveLength(0);
+
+    await expect(
+      daemon.sendLocalConversationPost({ conversationId: "standalone:s_vanished", text: "hello" }),
+    ).rejects.toThrow(/no longer exists/i);
+    expect(daemon.workspaceStore.getLocalMessages("standalone:s_vanished")).toHaveLength(0);
+
+    // Text-only composer input ("y") MUST NOT settle a pending permission (reviews 457, 458)!
+    const solo = makeSession({ id: "s_perm", name: "ella", status: "waiting_for_input", runtimeMode: "protocol" });
+    (daemon as unknown as { state: { sessions: AgentSession[] } }).state.sessions.push(solo);
+    let settled = false;
+    (daemon.protocolManager as unknown as { hasPendingPermission: () => boolean }).hasPendingPermission = () => true;
+    (daemon.protocolManager as unknown as { respondInteraction: () => boolean }).respondInteraction = () => {
+      settled = true;
+      return true;
+    };
+    (daemon.protocolManager as unknown as { sendMessage: () => Promise<void> }).sendMessage = async () => {};
+    await daemon.sendInputToSession("s_perm", "y", { literal: true, enter: true, textOnly: true });
+    expect(settled).toBe(false);
+
+    // Local threads support hq2 board read / reply directly and stay local (reviews 462, 463)
+    const liveSolo = makeSession({ id: "s_live", name: "miles", status: "completed", runtimeMode: "protocol" });
+    (daemon as unknown as { state: { sessions: AgentSession[] } }).state.sessions.push(liveSolo);
+    const woken: string[] = [];
+    (daemon as unknown as { sendWakeupToSession: (id: string) => Promise<void> }).sendWakeupToSession = async (id) => {
+      woken.push(id);
+    };
+    const posted = await daemon.sendLocalConversationPost({
+      conversationId: "standalone:s_live",
+      text: "Check status",
+    });
+    expect(posted.message.id).toMatch(/^local_/);
+    expect(woken).toEqual(["s_live"]);
+
+    await daemon.replyBoardThread(posted.message.id, "All green!", { asProfile: "miles" });
+    const readBack = await daemon.readBoardThread(posted.message.id);
+    expect(readBack?.root.text).toBe("Check status");
+    expect(readBack?.replies).toHaveLength(1);
+    expect(readBack?.replies[0]!.text).toBe("All green!");
+
+    await daemon.shutdown();
   });
 });

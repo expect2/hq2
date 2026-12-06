@@ -69,6 +69,7 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
     text: string;
     threadId?: string;
   }): Promise<{ message: BoardMessage }>;
+  getLocalMessages?(conversationId: string): Promise<BoardMessage[]>;
   createGroup?(params: {
     name: string;
     memberSessionIds?: string[];
@@ -137,6 +138,8 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
 
   const [threads, setThreads] = useState<BoardThreadSummary[]>([]);
   const [threadCache, setThreadCache] = useState<Record<string, BoardThread>>({});
+  const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
+  const [boardActivityTick, setBoardActivityTick] = useState(0);
   const [transcripts, setTranscripts] = useState<Map<string, SessionTranscriptSnapshot>>(
     () => new Map(),
   );
@@ -225,6 +228,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
           return { ...prev, sessions: next };
         });
       } else if (evt.type === "board.activity") {
+        setBoardActivityTick((n) => n + 1);
         void refreshThreads();
       } else if (evt.type === "notice") {
         pushToast(evt.level, evt.text);
@@ -248,10 +252,20 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
 
     const refreshTranscripts = async () => {
       if (!backend.getTranscript) return;
-      const sessions = snapshot.sessions.filter(
-        (s) => s.desiredState === "running" || s.status === "waiting_for_input",
-      );
-      for (const s of sessions.slice(0, 12)) {
+      // NEVER cap waiting_for_input sessions (fixes 25-agent roster blind spot; review 459)!
+      const waiting = snapshot.sessions.filter((s) => s.status === "waiting_for_input");
+      const activeIds = new Set(waiting.map((s) => s.id));
+      const focusedSessionId =
+        target.kind === "session"
+          ? target.sessionId
+          : target.kind === "standalone"
+            ? target.sessionId
+            : target.kind === "assistant"
+              ? snapshot.assistant?.session?.id
+              : undefined;
+      if (focusedSessionId) activeIds.add(focusedSessionId);
+      const targets = snapshot.sessions.filter((s) => activeIds.has(s.id));
+      for (const s of targets) {
         try {
           const tr = await backend.getTranscript(s.id, 80);
           if (!alive) return;
@@ -278,11 +292,10 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     };
   }, [backend, pushToast, snapshot.boardConfigured, snapshot.sessions.length]);
 
-  // Fetch active thread when ThreadDrawer is open
+  // Fetch active thread whenever ThreadDrawer is open OR a new reply arrives (`boardActivityTick`; review 459!)
   useEffect(() => {
     if (sidePanel?.kind !== "thread" || !backend.readBoardThread) return;
     const tid = sidePanel.threadId;
-    if (tid.startsWith("local_")) return;
     let alive = true;
     void backend
       .readBoardThread(tid)
@@ -295,7 +308,14 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     return () => {
       alive = false;
     };
-  }, [sidePanel, backend, threads.length]);
+  }, [sidePanel, backend, threads.length, boardActivityTick]);
+
+  // Surface any corrupt workspace.json load warning once on boot (review 453)
+  useEffect(() => {
+    if (initialSnapshot.workspaceWarning) {
+      pushToast("warn", initialSnapshot.workspaceWarning);
+    }
+  }, [initialSnapshot.workspaceWarning, pushToast]);
 
   // Persist last conversation on change
   useEffect(() => {
@@ -363,6 +383,24 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
 
   // Active conversation metadata & posts
   const activeConvId = navTargetToConversationId(target) ?? "activity";
+
+  // Fetch local conversation messages on demand (keeps DaemonSnapshot lean; review 453/454)
+  useEffect(() => {
+    if (!backend.getLocalMessages) return;
+    if (activeConvId === "activity" || activeConvId === "assistant") return;
+    let alive = true;
+    void backend
+      .getLocalMessages(activeConvId)
+      .then((msgs) => {
+        if (alive) {
+          setLocalMessagesByConv((prev) => ({ ...prev, [activeConvId]: msgs }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeConvId, backend, boardActivityTick]);
   const activeTeam = target.kind === "team" ? snapshot.teams.find((t) => t.id === target.teamId) : undefined;
   const activeGroup = target.kind === "group" ? workspace.groups.find((g) => g.id === target.groupId) : undefined;
   const activeSolo = target.kind === "standalone" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
@@ -434,14 +472,12 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         });
       }
 
-      // Also show local posts (e.g. when Board is unconfigured)
-      const localMsgs = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
-        (m) => !m.threadId,
-      );
+      // Also show local posts (fetched via RPC or embedded in snapshot)
+      const allLocal =
+        localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? [];
+      const localMsgs = allLocal.filter((m) => !m.threadId);
       for (const m of localMsgs) {
-        const replies = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
-          (r) => r.threadId === m.id,
-        );
+        const replies = allLocal.filter((r) => r.threadId === m.id);
         items.push({
           id: m.id,
           message: m,
@@ -452,7 +488,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
 
       // Inline live permission requests for members of this team/group (Review button only!)
       for (const member of activeMembers) {
-        const pending = transcripts.get(member.id)?.pendingInteraction;
+        const pending = member.pendingInteraction ?? transcripts.get(member.id)?.pendingInteraction;
         if (!pending) continue;
         items.push({
           id: `perm:${member.id}:${pending.id}`,
@@ -475,13 +511,11 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       }
     } else if (activeSolo) {
       // Standalone conversation (same shape as a 1-agent team!)
-      const localMsgs = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
-        (m) => !m.threadId,
-      );
+      const allSoloLocal =
+        localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? [];
+      const localMsgs = allSoloLocal.filter((m) => !m.threadId);
       for (const m of localMsgs) {
-        const replies = (workspace.localConversations[activeConvId]?.messages ?? []).filter(
-          (r) => r.threadId === m.id,
-        );
+        const replies = allSoloLocal.filter((r) => r.threadId === m.id);
         items.push({
           id: m.id,
           message: m,
@@ -580,7 +614,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, workspace.localConversations, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session]);
 
   // Draft key & active draft
   const mainDraftKey = answeringRequest
@@ -821,10 +855,11 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     setSending(true);
     try {
       if (target.kind === "session") {
-        // Direct private session input — NEVER mirrors to Board!
+        // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
         await backend.sendInput(target.sessionId, text, {
           literal: true,
           enter: true,
+          textOnly: true,
           source: { kind: "human", label: "session" },
         });
         setDraftForKey(mainDraftKey, "");
@@ -859,6 +894,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         await backend.sendInput(activeSolo.id, text, {
           literal: true,
           enter: true,
+          textOnly: true,
           source: { kind: "human", label: "conversation" },
         });
         setDraftForKey(mainDraftKey, "");
@@ -1478,14 +1514,18 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   // Active thread object + thread guests
   const activeThreadObj = useMemo<BoardThread | null>(() => {
     if (sidePanel?.kind !== "thread") return null;
+    if (threadCache[sidePanel.threadId]) return threadCache[sidePanel.threadId]!;
     if (sidePanel.threadId.startsWith("local_")) {
-      const msgs = workspace.localConversations[activeConvId]?.messages ?? [];
+      const msgs =
+        localMessagesByConv[activeConvId] ??
+        workspace.localConversations[activeConvId]?.messages ??
+        [];
       const root = msgs.find((m) => m.id === sidePanel.threadId);
       if (!root) return null;
       return { root, replies: msgs.filter((m) => m.threadId === root.id) };
     }
-    return threadCache[sidePanel.threadId] ?? null;
-  }, [sidePanel, workspace.localConversations, activeConvId, threadCache]);
+    return null;
+  }, [sidePanel, localMessagesByConv, workspace.localConversations, activeConvId, threadCache]);
 
   const activeThreadGuests = useMemo<ThreadGuestEntry[]>(() => {
     if (sidePanel?.kind !== "thread" || !activeThreadObj) return [];
@@ -1919,12 +1959,13 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       {dialog?.kind === "ranking" ? (
         <PointPersonRankingModal
           ranking={workspace.pointPersonRanking}
+          rosterPreviewSessions={activeMembers.length > 0 ? activeMembers : snapshot.sessions.filter((s) => s.kind !== "assistant")}
           columns={columns}
           rows={rows}
           onSave={async (next) => {
             await backend.updatePointPersonRanking?.(next);
             setDialog(null);
-            pushToast("info", `Point person ranking updated (${next.primaryOrder}).`);
+            pushToast("info", `Point person ranking updated (${next.criteriaOrder.join(" → ")}).`);
           }}
           onClose={() => setDialog(null)}
         />

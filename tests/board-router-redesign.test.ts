@@ -342,4 +342,143 @@ describe("BoardRouter unified redesign routing (point person, @mention, @all, gr
     expect(reinvited.map((w) => w.sessionId)).toEqual(["s_guest"]);
     expect(onGuestReinvited).toHaveBeenCalledWith("msg_thr", "other-dizzy");
   });
+
+  it("never wakes hq2 on @hq2/<profile>, never redirects stopped explicit mentions, and routes decision answers & non-team replies accurately", () => {
+    const ella = makeSession({
+      id: "s_ella",
+      name: "ella",
+      teamId: "t_alpha",
+      boardProfile: "alpha-ella",
+      model: "claude-haiku-4-5",
+      settings: { effort: "low" },
+    });
+    const wayne = makeSession({
+      id: "s_wayne",
+      name: "wayne",
+      teamId: "t_alpha",
+      boardProfile: "alpha-wayne",
+      model: "gemini-3-pro",
+      settings: { effort: "high" },
+    });
+    const stoppedMiles = makeSession({
+      id: "s_miles",
+      name: "miles",
+      teamId: "t_alpha",
+      boardProfile: "alpha-miles",
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const solo = makeSession({
+      id: "s_solo",
+      name: "dizzy",
+      boardProfile: "solo-dizzy",
+    });
+    const asst = makeSession({
+      id: "s_hq2",
+      name: "hq2-assistant",
+      kind: "assistant",
+      model: "claude-haiku-4-5",
+    });
+
+    const router = new BoardRouter();
+    const wsCtx: WorkspaceRoutingContext = {
+      groups: [],
+      removedGroupChannels: [],
+      pointPersonByConversation: {},
+      pointPersonRanking: DEFAULT_POINT_PERSON_RANKING,
+      removedThreadGuests: {},
+      assistantSession: asst,
+    };
+
+    // 1. Qualified @hq2/alpha-wayne wakes ONLY wayne — NEVER hq2 assistant (review 450 #1, 453 B)!
+    const qual = router.evaluateWakeups(
+      [
+        {
+          id: "m_q1",
+          channel: "hq/alpha",
+          text: "@hq2/alpha-wayne status?",
+          createdAt: "2026-12-06T11:00:00Z",
+          by: { handle: "meir" },
+        },
+      ],
+      [ella, wayne, stoppedMiles, solo, asst],
+      [teamAlpha],
+      4_000_000,
+      wsCtx,
+    );
+    expect(qual.map((w) => w.sessionId)).toEqual(["s_wayne"]);
+
+    // 2. Addressing stopped @miles does NOT silently redirect to ella or hq2 (review 450 #1, 453 B)!
+    const toStopped = router.evaluateWakeups(
+      [
+        {
+          id: "m_q2",
+          channel: "hq/alpha",
+          text: "@miles status?",
+          createdAt: "2026-12-06T11:01:00Z",
+          by: { handle: "meir" },
+        },
+      ],
+      [ella, wayne, stoppedMiles, solo, asst],
+      [teamAlpha],
+      4_001_000,
+      wsCtx,
+    );
+    expect(toStopped).toHaveLength(0);
+
+    // 3. Unmentioned human answer to Wayne's open decision wakes WAYNE (the asking agent), NOT point person ella (review 453 B)!
+    router.evaluateWakeups(
+      [
+        {
+          id: "m_dec_root",
+          channel: "hq/alpha",
+          text: "Should we enable strict mode?",
+          labels: { status: "open", request: "decision" },
+          createdAt: "2026-12-06T11:02:00Z",
+          by: { profile: "alpha-wayne" },
+        },
+      ],
+      [ella, wayne, stoppedMiles, solo, asst],
+      [teamAlpha],
+      4_002_000,
+      wsCtx,
+    );
+    const decAnswer = router.evaluateWakeups(
+      [
+        {
+          id: "m_dec_rep",
+          channel: "hq/alpha",
+          threadId: "m_dec_root",
+          text: "Yes, enable strict mode.",
+          createdAt: "2026-12-06T11:03:00Z",
+          by: { handle: "meir" },
+        },
+      ],
+      [ella, wayne, stoppedMiles, solo, asst],
+      [teamAlpha],
+      4_003_000,
+      wsCtx,
+    );
+    expect(decAnswer.map((w) => w.sessionId)).toEqual(["s_wayne"]);
+
+    // 4. Unmentioned reply in a non-team/group thread wakes the active thread participant (review 453 B)!
+    router.seedThreadParticipation("m_solo_thr", "solo-dizzy");
+    const nonTeamReply = router.evaluateWakeups(
+      [
+        {
+          id: "m_solo_rep",
+          channel: "hq/messages",
+          threadId: "m_solo_thr",
+          text: "Looks good, ship it",
+          createdAt: "2026-12-06T11:04:00Z",
+          by: { handle: "meir" },
+        },
+      ],
+      [ella, wayne, stoppedMiles, solo, asst],
+      [teamAlpha],
+      4_004_000,
+      wsCtx,
+    );
+    expect(nonTeamReply.map((w) => w.sessionId)).toEqual(["s_solo"]);
+  });
 });

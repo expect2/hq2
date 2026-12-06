@@ -1,10 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getHq2Paths } from "../shared/paths.js";
+import type { BoardThread } from "../shared/protocol.js";
 import {
   createEmptyWorkspaceState,
   DEFAULT_POINT_PERSON_RANKING,
+  normalizeCriteriaOrder,
   type GroupChat,
   type LocalConversationMessage,
   type ModelFamily,
@@ -22,6 +24,8 @@ import {
 export class WorkspaceStore {
   private readonly filePath: string;
   private state: WorkspaceState;
+  /** Non-null if workspace.json failed to parse on load (backed up before fallback). */
+  loadWarning: string | null = null;
 
   constructor(hq2Home?: string) {
     this.filePath = getHq2Paths(hq2Home).workspacePath;
@@ -30,6 +34,18 @@ export class WorkspaceStore {
 
   getState(): WorkspaceState {
     return this.state;
+  }
+
+  /**
+   * Snapshot-safe lean view of workspace state: omits bulk `localConversations`
+   * message arrays so snapshots stay small even with thousands of local messages.
+   * Clients fetch local messages on demand via `workspace.getLocalMessages`.
+   */
+  getSnapshotState(): WorkspaceState {
+    return {
+      ...this.state,
+      localConversations: {},
+    };
   }
 
   reload(): WorkspaceState {
@@ -53,6 +69,9 @@ export class WorkspaceStore {
         ? rankingRaw.smallModelPatterns.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
         : [...DEFAULT_POINT_PERSON_RANKING.smallModelPatterns];
 
+      const criteriaOrder = normalizeCriteriaOrder(rankingRaw);
+      const primaryOrder = criteriaOrder[0] === "size" ? "size-first" : "family-first";
+
       return {
         version: 1,
         groups: Array.isArray(raw.groups) ? raw.groups : [],
@@ -62,8 +81,8 @@ export class WorkspaceStore {
             ? { ...raw.pointPersonByConversation }
             : {},
         pointPersonRanking: {
-          primaryOrder:
-            rankingRaw?.primaryOrder === "size-first" ? "size-first" : "family-first",
+          primaryOrder,
+          criteriaOrder,
           familyOrder:
             familyOrder.length > 0 ? familyOrder : [...DEFAULT_POINT_PERSON_RANKING.familyOrder],
           smallModelPatterns:
@@ -85,7 +104,15 @@ export class WorkspaceStore {
         lastConversationId:
           typeof raw.lastConversationId === "string" ? raw.lastConversationId : undefined,
       };
-    } catch {
+    } catch (err) {
+      // Never silently wipe a corrupt workspace.json — preserve a timestamped backup and record a loud warning!
+      const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
+      try {
+        copyFileSync(this.filePath, backupPath);
+        this.loadWarning = `workspace.json was unreadable (${err instanceof Error ? err.message : String(err)}); preserved backup at ${backupPath}`;
+      } catch {
+        this.loadWarning = `workspace.json was unreadable (${err instanceof Error ? err.message : String(err)})`;
+      }
       return base;
     }
   }
@@ -198,8 +225,16 @@ export class WorkspaceStore {
 
   updatePointPersonRanking(patch: Partial<PointPersonRankingConfig>): PointPersonRankingConfig {
     const current = this.state.pointPersonRanking;
+    const criteriaOrder =
+      patch.criteriaOrder !== undefined
+        ? normalizeCriteriaOrder({ criteriaOrder: patch.criteriaOrder })
+        : patch.primaryOrder !== undefined
+          ? normalizeCriteriaOrder({ primaryOrder: patch.primaryOrder })
+          : normalizeCriteriaOrder(current);
+    const primaryOrder = criteriaOrder[0] === "size" ? "size-first" : "family-first";
     const next: PointPersonRankingConfig = {
-      primaryOrder: patch.primaryOrder ?? current.primaryOrder,
+      primaryOrder,
+      criteriaOrder,
       familyOrder: patch.familyOrder ? [...patch.familyOrder] : [...current.familyOrder],
       smallModelPatterns: patch.smallModelPatterns
         ? [...patch.smallModelPatterns]
@@ -290,6 +325,37 @@ export class WorkspaceStore {
     this.state.localConversations[conversationId] = store;
     this.save();
     return full;
+  }
+
+  /** Look up a local thread (`local_...`) across all local conversations. */
+  findLocalThread(threadId: string): {
+    conversationId: string;
+    thread: BoardThread;
+  } | null {
+    for (const [convId, store] of Object.entries(this.state.localConversations)) {
+      const root = store.messages.find((m) => m.id === threadId);
+      if (!root) continue;
+      const replies = store.messages.filter((m) => m.threadId === threadId || m.parentId === threadId);
+      return { conversationId: convId, thread: { root, replies } };
+    }
+    return null;
+  }
+
+  /** True if the given group ID or channel belongs to a previously removed group. */
+  isGroupRemoved(groupIdOrChannel: string): boolean {
+    const raw = groupIdOrChannel.trim().toLowerCase().replace(/^#/, "");
+    if (this.state.removedGroupChannels.includes(raw)) return true;
+    const gid = raw.startsWith("group:") ? raw.slice(6) : raw;
+    if (gid.startsWith("grp_")) {
+      const suffix = gid.slice(4);
+      if (
+        !this.state.groups.some((g) => g.id.toLowerCase() === gid) &&
+        this.state.removedGroupChannels.some((ch) => ch.endsWith(`-${suffix}`) || ch === gid)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getLocalMessages(conversationId: string): LocalConversationMessage[] {

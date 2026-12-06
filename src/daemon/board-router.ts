@@ -19,9 +19,10 @@ import {
   type FetchLike,
 } from "./board-http.js";
 import {
+  extractNormalizedMentions,
   groupConversationId,
-  resolveConversationPointPerson,
   resolveGroupMemberSessions,
+  resolveHumanMessageRecipients,
   teamConversationId,
   type GroupChat,
   type PointPersonRankingConfig,
@@ -256,7 +257,11 @@ export class BoardRouter {
   private readonly threadListCache = new Map<string, { at: number; result: BoardThreadSummary[] }>();
   private readonly threadListInFlight = new Map<string, Promise<BoardThreadSummary[]>>();
   private readonly chatterByChannel = new Map<string, ChatterBucket>();
-  private readonly threadParticipants = new Map<string, Set<string>>(); // threadId -> Set<boardProfile>
+  private readonly threadParticipants = new Map<string, Set<string>>();
+  private readonly threadRootMeta = new Map<
+    string,
+    { authorProfile?: string; labels?: Record<string, string>; channel?: string }
+  >(); // threadId -> Set<boardProfile>
   private readonly seenMessageIds = new Set<string>();
   private cachedMessages: BoardMessage[] = [];
   private cursor?: string;
@@ -1150,6 +1155,16 @@ export class BoardRouter {
         };
       };
 
+      // Record root metadata so unmentioned human replies to open agent decisions wake the asking agent!
+      const isRootMsg = msg.threadId === undefined && msg.parentId === undefined;
+      if (isRootMsg) {
+        this.threadRootMeta.set(msg.id, {
+          authorProfile,
+          labels: msg.labels,
+          channel,
+        });
+      }
+
       // Redesigned unified single-decision human routing (spec §§3.3–3.5)
       if (workspace && isHuman) {
         const channelTeam = teamsByChannel.get(channel);
@@ -1159,77 +1174,52 @@ export class BoardRouter {
           : channelTeam
             ? sessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
             : [];
-        const channelMemberIds = new Set(channelMembers.map((s) => s.id));
-        const runningSessions = sessions.filter((s) => s.desiredState === "running");
+        const allPool: AgentSession[] =
+          workspace.assistantSession && !sessions.some((s) => s.id === workspace.assistantSession!.id)
+            ? [...sessions, workspace.assistantSession]
+            : sessions;
+        const convId = channelGroup
+          ? groupConversationId(channelGroup.id)
+          : channelTeam
+            ? teamConversationId(channelTeam.id)
+            : undefined;
+        const rootMeta = this.threadRootMeta.get(threadId);
+        const isDecisionRoot = Boolean(
+          rootMeta?.authorProfile &&
+            (rootMeta.labels?.request === "decision" ||
+              rootMeta.labels?.request === "question" ||
+              rootMeta.channel === "decisions" ||
+              channel === "decisions"),
+        );
 
-        // Identify explicit mentions targeting specific sessions (including guests / hq2)
-        const explicitlyMentioned = new Map<string, AgentSession>();
-        const hasAllMention = mentions.has("all");
+        const resolved = resolveHumanMessageRecipients({
+          text: msg.text,
+          conversationKind: channelGroup ? "group" : channelTeam ? "team" : "other",
+          conversationId: convId,
+          isThreadReply: !isRootMsg,
+          allSessions: allPool,
+          teams,
+          participants: channelMembers,
+          pointPersonOverrideId: convId
+            ? (workspace.pointPersonByConversation[convId] ?? channelGroup?.pointPersonId)
+            : undefined,
+          pointPersonRanking: workspace.pointPersonRanking,
+          removedGuestProfiles: removedGuestsInThread,
+          threadParticipantProfiles: participants,
+          decisionAuthorProfile: isDecisionRoot ? rootMeta?.authorProfile : undefined,
+        });
 
-        if (hasAllMention) {
-          for (const member of channelMembers) {
-            if (member.desiredState === "running") {
-              explicitlyMentioned.set(member.id, member);
-            }
-          }
+        for (const prof of resolved.reinvitedGuestProfiles) {
+          workspace.onGuestReinvited?.(threadId, prof);
         }
 
-        for (const session of runningSessions) {
-          const profileLower = session.boardProfile?.toLowerCase();
-          const nameLower = session.name.toLowerCase();
-          const team = session.teamId ? teamsById.get(session.teamId) : undefined;
-          const teamNameLower = team?.name.toLowerCase();
-          const isMember = channelMemberIds.has(session.id);
-
-          const teamMention = Boolean(
-            teamNameLower &&
-              (mentions.has(teamNameLower) || mentions.has(`team/${teamNameLower}`)),
-          );
-          const assistantMention = session.kind === "assistant" && mentions.has("hq2");
-          const matched =
-            (profileLower !== undefined && mentions.has(profileLower)) ||
-            teamMention ||
-            assistantMention ||
-            (isMember && mentions.has(nameLower));
-
-          if (matched) {
-            // Re-inviting a previously removed guest clears their removal mark on this thread
-            if (profileLower && removedGuestsInThread.has(profileLower)) {
-              workspace.onGuestReinvited?.(threadId, profileLower);
-            }
-            explicitlyMentioned.set(session.id, session);
-          }
-        }
-
-        if (explicitlyMentioned.size > 0) {
-          for (const targetSession of explicitlyMentioned.values()) {
-            decisions.push({
-              sessionId: targetSession.id,
-              event: makeEvent("mention"),
-            });
-          }
-          continue;
-        }
-
-        // No explicit mention -> route ONLY to the conversation's point person
-        if (channelTeam || channelGroup) {
-          const convId = channelGroup
-            ? groupConversationId(channelGroup.id)
-            : teamConversationId(channelTeam!.id);
-          const overrideId =
-            workspace.pointPersonByConversation[convId] ?? channelGroup?.pointPersonId;
-          const pointPerson = resolveConversationPointPerson({
-            conversationId: convId,
-            participants: channelMembers,
-            overrideSessionId: overrideId,
-            ranking: workspace.pointPersonRanking,
+        const reason: WakeupEvent["reason"] =
+          resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
+        for (const targetSession of resolved.recipients) {
+          decisions.push({
+            sessionId: targetSession.id,
+            event: makeEvent(reason),
           });
-          if (pointPerson && pointPerson.desiredState === "running") {
-            decisions.push({
-              sessionId: pointPerson.id,
-              event: makeEvent("human_reply"),
-            });
-          }
         }
         continue;
       }
@@ -1463,30 +1453,7 @@ export function normalizeChannel(channel: string): string {
 }
 
 export function extractMentions(text: string): Set<string> {
-  const mentions = new Set<string>();
-
-  // 1. Vercel Board canonical actor mentions: `@[vercel:user:<principal>+<profile>]`
-  const canonicalRe = /@\[[^\]\s]+\+([a-zA-Z0-9][a-zA-Z0-9_-]*)\]/g;
-  let match: RegExpExecArray | null;
-  while ((match = canonicalRe.exec(text)) !== null) {
-    mentions.add(match[1]!.toLowerCase());
-  }
-
-  // 2. Qualified handle/profile mentions: `@alice/red-team-keith`
-  const qualifiedRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_.-]*)\/([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
-  while ((match = qualifiedRe.exec(text)) !== null) {
-    const handle = match[1]!.toLowerCase();
-    const profile = match[2]!.toLowerCase();
-    mentions.add(`${handle}/${profile}`);
-    mentions.add(profile);
-  }
-
-  // 3. Plain mentions: `@red-team-keith`, `@keith`, `@all`
-  const plainRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
-  while ((match = plainRe.exec(text)) !== null) {
-    mentions.add(match[1]!.toLowerCase());
-  }
-  return mentions;
+  return extractNormalizedMentions(text);
 }
 
 function parseJsonFromCli(rawStdout: string): unknown | undefined {

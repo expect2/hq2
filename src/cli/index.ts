@@ -96,6 +96,20 @@ import { mount } from "../tui/session.js";
 export async function runCli(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
 
+  if (cmd === "preview") {
+    assertNotBlockedInAgentSession("preview");
+    // Isolated preview launcher (reviews 453, 465, 466): dedicated home, socket, and tmux server;
+    // NEVER writes global ~/.codex/hooks.json, ~/.gemini/config/hooks.json, or ~/.agents/skills/hq2!
+    const previewHome = process.env.HQ2_PREVIEW_HOME?.trim() || join(homedir(), ".hq2-preview");
+    process.env.HQ2_HOME = previewHome;
+    process.env.HQ2_TMUX_SOCKET = process.env.HQ2_PREVIEW_TMUX_SOCKET?.trim() || "hq2-preview";
+    process.env.HQ2_PREVIEW = "1";
+    process.env.HQ2_NO_GLOBAL_HOOKS = "1";
+    const useLegacy = rest.includes("--legacy");
+    await launchTui({ legacy: useLegacy });
+    return;
+  }
+
   if (!cmd || cmd === "--legacy" || cmd === "--redesign") {
     assertNotBlockedInAgentSession("tui");
     const useLegacy =
@@ -252,27 +266,81 @@ export async function runCli(argv: string[]): Promise<void> {
           throw new Error("Usage: hq2 watch <agent-id-or-name>");
         }
         await client.connect();
-        let takeControlTarget: AgentSession | null = null;
-        const mounted = await mount(
-          createElement(WatchAgentView, {
-            client,
-            target,
-            onTakeControl: (s) => {
-              takeControlTarget = s;
-              mounted.unmount();
-            },
-          }),
-        );
-        await mounted.waitUntilExit();
-        if (takeControlTarget) {
-          const s = takeControlTarget as AgentSession;
-          const prep = await client.call<{ session: AgentSession; tmuxSession: string; host: string }>(
-            "session.prepareAttach",
-            { target: s.id },
+        // Loop so taking control from inside a pane never destroys the pane on return (review 454)!
+        while (true) {
+          let takeControlReq: { session: AgentSession; allowInterrupt?: boolean } | null = null;
+          const mounted = await mount(
+            createElement(WatchAgentView, {
+              client,
+              target,
+              onTakeControl: (s, opts) => {
+                takeControlReq = { session: s, allowInterrupt: opts?.allowInterrupt };
+                mounted.unmount();
+              },
+            }),
           );
-          const tmux = new TmuxController();
-          const attachArgs = tmux.buildAttachArgs(prep.tmuxSession);
-          spawnSync("tmux", attachArgs, { stdio: "inherit" });
+          await mounted.waitUntilExit();
+          if (!takeControlReq) break;
+
+          const req = takeControlReq as { session: AgentSession; allowInterrupt?: boolean };
+          let snap = await client.snapshot();
+          if (req.allowInterrupt === false) {
+            const cur = snap.sessions.find((x) => x.id === req.session.id);
+            if (
+              cur?.runtimeMode === "protocol" &&
+              (cur.status === "working" || cur.status === "waiting_for_input")
+            ) {
+              await new Promise<void>((resolveWait) => {
+                const unsub = client.onEvent((evt) => {
+                  const updated =
+                    evt.type === "session.updated" && evt.session.id === req.session.id
+                      ? evt.session
+                      : evt.type === "snapshot"
+                        ? evt.snapshot.sessions.find((x) => x.id === req.session.id)
+                        : undefined;
+                  if (
+                    updated &&
+                    (updated.runtimeMode !== "protocol" ||
+                      (updated.status !== "working" && updated.status !== "waiting_for_input"))
+                  ) {
+                    unsub();
+                    resolveWait();
+                  }
+                });
+              });
+              snap = await client.snapshot();
+            }
+          }
+
+          const prep = await client.call<{
+            session: AgentSession;
+            tmuxSession: string;
+            host: string;
+          }>("session.prepareAttach", {
+            target: req.session.id,
+            allowInterrupt: req.allowInterrupt ?? true,
+          });
+          snap = await client.snapshot();
+
+          // Never nest `tmux attach-session` inside a tmux pane (review 454)!
+          if (
+            process.env.TMUX &&
+            (prep.session.host === "local" || prep.session.host === snap.hostAlias)
+          ) {
+            const tmux = new TmuxController();
+            spawnSync(tmux.tmuxBin, ["-L", tmux.socketName, "switch-client", "-t", prep.tmuxSession], {
+              stdio: "inherit",
+            });
+          } else {
+            // Remote host or outside tmux: reuse runInteractiveAttach cleanly with TMUX unset
+            const prevTmux = process.env.TMUX;
+            delete process.env.TMUX;
+            try {
+              await runInteractiveAttach(snap, prep.session);
+            } finally {
+              if (prevTmux !== undefined) process.env.TMUX = prevTmux;
+            }
+          }
         }
         break;
       }
@@ -894,6 +962,8 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
     },
     sendLocalConversationPost: (params) =>
       client.call<{ message: BoardMessage }>("workspace.localPost", params),
+    getLocalMessages: (conversationId) =>
+      client.call<BoardMessage[]>("workspace.getLocalMessages", { conversationId }),
     createGroup: (params) =>
       client.call<{ id: string; name: string; boardChannel: string }>("group.create", params),
     removeGroup: (groupId) =>
@@ -1282,7 +1352,7 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
   if (sub === "read") {
     const flags = parseFlags(rest);
     const target = flags.positionals[0]?.trim();
-    const isThreadId = Boolean(target && /^(?:msg_|thr_)/i.test(target));
+    const isThreadId = Boolean(target && /^(?:msg_|thr_|local_)/i.test(target));
 
     if (isThreadId && target) {
       const allFlag = flags.has("all");
@@ -2745,7 +2815,15 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
         (s.id === clean || s.name.toLowerCase() === lower || s.boardProfile?.toLowerCase() === lower),
     );
     if (solo) return { conversationId: `standalone:${solo.id}`, channel: `standalone:${solo.id}` };
-    return { conversationId: clean, channel: clean };
+    const validTeams = snap.teams.map((t) => `#${t.name}`);
+    const validGroups = (snap.workspace?.groups ?? []).map((g) => g.name);
+    const validSolos = snap.sessions
+      .filter((s) => !s.teamId && s.kind !== "assistant")
+      .map((s) => s.name);
+    const allValid = [...validTeams, ...validGroups, ...validSolos];
+    throw new Error(
+      `Unknown destination "${raw}". Valid conversations: ${allValid.length > 0 ? allValid.join(", ") : "(none)"}`,
+    );
   };
 
   if (sub === "publish") {
@@ -2780,7 +2858,25 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
       return;
     }
     console.log(`${res.revision.ref} · ${res.artifact.title}`);
-    if (res.url) console.log(`Open: ${res.url}`);
+    if (res.url) {
+      console.log(
+        `Viewer (active while hq2d runs; reopen anytime via \`hq2 artifact open ${res.revision.ref}\`): ${res.url}`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "open") {
+    const flags = parseFlags(rest);
+    const ref = flags.positionals[0];
+    if (!ref) throw new Error("Usage: hq2 artifact open <A17|A17@1>");
+    const parts = ref.split("@");
+    const rev = parts[1] ? Number.parseInt(parts[1], 10) : undefined;
+    const res = await client.call<{ url: string; ref: string }>("artifact.openUrl", {
+      ref: parts[0],
+      revision: Number.isFinite(rev) ? rev : undefined,
+    });
+    console.log(res.url);
     return;
   }
 

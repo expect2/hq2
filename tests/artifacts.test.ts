@@ -170,6 +170,67 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
       "styles.css",
       "hero.png",
     ]);
+
+    // 9. Review 449: two HTML parts with identically named `./chart.js` MUST NOT collide!
+    const beforeDir = join(work, "before");
+    const afterDir = join(work, "after");
+    rmSync(beforeDir, { recursive: true, force: true });
+    rmSync(afterDir, { recursive: true, force: true });
+    const { mkdirSync, readFileSync } = require("node:fs") as typeof import("node:fs");
+    mkdirSync(beforeDir, { recursive: true });
+    mkdirSync(afterDir, { recursive: true });
+    writeFileSync(join(beforeDir, "demo.html"), `<script src="./chart.js"></script><div>BEFORE</div>`, "utf8");
+    writeFileSync(join(beforeDir, "chart.js"), `console.log("BEFORE_CHART");`, "utf8");
+    writeFileSync(join(afterDir, "demo.html"), `<script src="./chart.js"></script><div>AFTER</div>`, "utf8");
+    writeFileSync(join(afterDir, "chart.js"), `console.log("AFTER_CHART");`, "utf8");
+
+    const pairPub = store.publish({
+      title: "Before vs After",
+      summary: "Two HTML pages with same relative asset name",
+      conversationId: "team:alpha",
+      channel: "hq/alpha",
+      author: "alpha-neon",
+      files: [join(beforeDir, "demo.html"), join(afterDir, "demo.html")],
+    });
+    const part0 = pairPub.revision.parts[0]!;
+    const part1 = pairPub.revision.parts[1]!;
+    expect(part0.storedRelPath).not.toBe(part1.storedRelPath);
+    const js0 = store.resolveStoredFilePath(pairPub.artifact.ref, 1, part0.bundledAssets![0]!);
+    const js1 = store.resolveStoredFilePath(pairPub.artifact.ref, 1, part1.bundledAssets![0]!);
+    expect(readFileSync(js0!, "utf8")).toContain("BEFORE_CHART");
+    expect(readFileSync(js1!, "utf8")).toContain("AFTER_CHART");
+
+    // 10. Review 453 C: path traversal in text part name MUST be refused!
+    expect(() =>
+      store.publish({
+        title: "Traversal Attempt",
+        summary: "Malicious name",
+        conversationId: "team:alpha",
+        channel: "hq/alpha",
+        author: "alpha-neon",
+        texts: [{ name: "../../../../escaped.md", content: "bad" }],
+      }),
+    ).toThrow(/traversal|safe relative/i);
+
+    // 11. Review 453 C: selecting text crossing **bold** and [link](url) anchors cleanly!
+    const fmtDoc = join(work, "formatted.md");
+    writeFileSync(fmtDoc, "Check **strict mode** and [the docs](https://example.com) first.\n", "utf8");
+    const fmtPub = store.publish({
+      title: "Formatted",
+      summary: "Markdown inline formatting",
+      conversationId: "team:alpha",
+      channel: "hq/alpha",
+      author: "alpha-neon",
+      files: [fmtDoc],
+    });
+    const fmtAnn = store.annotate({
+      revisionRef: `${fmtPub.artifact.ref}@1`,
+      part: "formatted.md",
+      quote: "strict mode and the docs",
+      text: "Cross-tag quote works!",
+      author: "you",
+    });
+    expect(fmtAnn.ok).toBe(true);
   });
 
   it("serves obsidian HTML viewer, JSON API, immutable raw assets, and browser annotations over loopback HTTP", async () => {
@@ -218,19 +279,46 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
       const rawCss = await fetch(`${baseUrl}/raw/A1/1/demo.css`);
       expect(rawCss.status).toBe(200);
       expect(rawCss.headers.get("content-type")).toContain("text/css");
+      expect(rawCss.headers.get("content-security-policy")).toContain("connect-src 'none'");
       expect(await rawCss.text()).toContain("#ededf0");
 
-      const postAnn = await fetch(`${baseUrl}/api/artifact/A1/1/annotate`, {
+      // Review 453 C: POST without CSRF token or from cross-origin / sandboxed iframe MUST be rejected (403)!
+      const noToken = await fetch(`${baseUrl}/api/artifact/A1/1/annotate`, {
         method: "POST",
         headers: { "content-type": "application/json" },
+        body: JSON.stringify({ part: "demo.html", author: "meir", text: "unauthorized" }),
+      });
+      expect(noToken.status).toBe(403);
+
+      const crossOrigin = await fetch(`${baseUrl}/api/artifact/A1/1/annotate`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "null",
+          "x-hq2-token": server.csrfToken,
+        },
+        body: JSON.stringify({ part: "demo.html", author: "meir", text: "from iframe" }),
+      });
+      expect(crossOrigin.status).toBe(403);
+
+      // Valid same-origin token succeeds and stamps server-side author ("you"), ignoring spoofed author!
+      const postAnn = await fetch(`${baseUrl}/api/artifact/A1/1/annotate`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: baseUrl,
+          "x-hq2-token": server.csrfToken,
+        },
         body: JSON.stringify({
           part: "demo.html",
+          author: "spoofed-attacker",
           text: "Tighten spacing on the header",
         }),
       });
       expect(postAnn.status).toBe(201);
-      const annJson = (await postAnn.json()) as { annotation?: { text: string } };
+      const annJson = (await postAnn.json()) as { annotation?: { text: string; author: string } };
       expect(annJson.annotation?.text).toBe("Tighten spacing on the header");
+      expect(annJson.annotation?.author).toBe("you");
       expect(store.read("A1@1").annotations).toHaveLength(1);
     } finally {
       await server.close();

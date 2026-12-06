@@ -5,17 +5,22 @@ export type ModelFamily = "claude" | "gemini" | "astra" | "other";
 
 export type PointPersonPrimaryOrder = "family-first" | "size-first";
 
+export type PointPersonCriterion = "family" | "size" | "effort";
+
 export interface PointPersonRankingConfig {
-  /** Whether model family or model size/thinking comes first (default: `"family-first"`). */
+  /** Legacy 2-way alias kept synchronized with `criteriaOrder[0]`. */
   primaryOrder: PointPersonPrimaryOrder;
+  /** Full 3-criteria priority order (default: `["family", "size", "effort"]`). */
+  criteriaOrder: PointPersonCriterion[];
   /** Ordered model families from highest priority to lowest (default: `["claude", "gemini", "astra"]`). */
   familyOrder: ModelFamily[];
-  /** Substrings treated as smaller/faster models within a family (case-insensitive). */
+  /** Token patterns treated as smaller/faster models within a family (matched on token boundaries). */
   smallModelPatterns: string[];
 }
 
 export const DEFAULT_POINT_PERSON_RANKING: Readonly<PointPersonRankingConfig> = {
   primaryOrder: "family-first",
+  criteriaOrder: ["family", "size", "effort"],
   familyOrder: ["claude", "gemini", "astra"],
   smallModelPatterns: ["haiku", "flash-lite", "flash", "mini", "nano", "small", "fast"],
 };
@@ -45,13 +50,13 @@ export interface SavedPaneLayout {
   conversationId: string;
   /** Raw tmux `#{window_layout}` string captured on detach/save. */
   tmuxLayout: string;
-  /** Ordered list of agent sessions mapped to tmux panes. */
+  /** Ordered list of agent sessions mapped to tmux panes (captured from live pane options at close). */
   panes: SavedPaneSlot[];
   updatedAt: string;
 }
 
 export interface LocalConversationMessage extends BoardMessage {
-  /** True for local-only standalone/group messages never synced to Vercel Board. */
+  /** True for local-only standalone/group/team messages never synced to Vercel Board. */
   localOnly: true;
   /** Optional explicit author session id. */
   sessionId?: string;
@@ -98,6 +103,7 @@ export function createEmptyWorkspaceState(): WorkspaceState {
     pointPersonByConversation: {},
     pointPersonRanking: {
       primaryOrder: DEFAULT_POINT_PERSON_RANKING.primaryOrder,
+      criteriaOrder: [...DEFAULT_POINT_PERSON_RANKING.criteriaOrder],
       familyOrder: [...DEFAULT_POINT_PERSON_RANKING.familyOrder],
       smallModelPatterns: [...DEFAULT_POINT_PERSON_RANKING.smallModelPatterns],
     },
@@ -108,13 +114,42 @@ export function createEmptyWorkspaceState(): WorkspaceState {
   };
 }
 
+export function normalizeCriteriaOrder(
+  ranking?: Partial<PointPersonRankingConfig>,
+): PointPersonCriterion[] {
+  if (Array.isArray(ranking?.criteriaOrder) && ranking.criteriaOrder.length > 0) {
+    const valid = ranking.criteriaOrder.filter(
+      (c): c is PointPersonCriterion => c === "family" || c === "size" || c === "effort",
+    );
+    const dedup = [...new Set(valid)];
+    for (const fallback of DEFAULT_POINT_PERSON_RANKING.criteriaOrder) {
+      if (!dedup.includes(fallback)) dedup.push(fallback);
+    }
+    // If caller overrode legacy `primaryOrder: "size-first"` while spreading the default `criteriaOrder`,
+    // honor the explicit `primaryOrder` override.
+    if (
+      ranking.primaryOrder === "size-first" &&
+      dedup[0] === "family" &&
+      dedup[1] === "size" &&
+      dedup[2] === "effort"
+    ) {
+      return ["size", "effort", "family"];
+    }
+    return dedup;
+  }
+  if (ranking?.primaryOrder === "size-first") {
+    return ["size", "effort", "family"];
+  }
+  return ["family", "size", "effort"];
+}
+
 /** Model tier table: 0 = small/fast, 1 = mid/standard, 2 = frontier/large, 3 = unknown (never treated as small). */
 export interface ClassifiedModel {
   family: ModelFamily;
   known: boolean;
   /** 0 = small, 1 = standard, 2 = large, 3 = unknown. */
   sizeTier: 0 | 1 | 2 | 3;
-  /** 0 = low/none, 1 = medium, 2 = high, 3 = xhigh/max, 2 = default when unspecified. */
+  /** 0 = low, 1 = medium, 2 = high, 3 = xhigh, 4 = max, 5 = unset/unknown (never outranks explicit levels). */
   effortTier: number;
 }
 
@@ -133,8 +168,24 @@ const KNOWN_FAMILY_RULES: Array<{ family: ModelFamily; patterns: RegExp[] }> = [
   },
 ];
 
-const MID_MODEL_PATTERNS = [/\bsonnet\b/i, /\bpro\b/i, /\bgpt-4o\b/i, /\bgpt-5(?:\.\d)?\b/i, /\bgpt-6(?:\.\d)?\b/i];
-const LARGE_MODEL_PATTERNS = [/\bopus\b/i, /\bfable\b/i, /\bneon\b/i, /\bastra\b/i, /\bultra\b/i, /\bo1\b/i, /\bo3\b/i];
+const MID_MODEL_PATTERNS = [
+  /\bsonnet\b/i,
+  /\bpro\b/i,
+  /\bgpt-4o\b/i,
+  /\bgpt-5(?:\.\d)?\b/i,
+  /\bgpt-6(?:\.\d)?\b/i,
+  /\bcodex\b/i,
+];
+const LARGE_MODEL_PATTERNS = [
+  /\bopus\b/i,
+  /\bfable\b/i,
+  /\bneon\b/i,
+  /\bastra\b/i,
+  /\bultra\b/i,
+  /\bo1\b/i,
+  /\bo3\b/i,
+  /\bo4\b/i,
+];
 
 const EFFORT_RANK: Record<EffortLevel, number> = {
   low: 0,
@@ -144,11 +195,26 @@ const EFFORT_RANK: Record<EffortLevel, number> = {
   max: 4,
 };
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesTokenPattern(rawModel: string, pattern: string): boolean {
+  const clean = pattern.trim().toLowerCase();
+  if (!clean) return false;
+  // Token-boundary match so "mini" NEVER matches inside "gemini"!
+  const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(clean)}(?:$|[^a-z0-9])`, "i");
+  return re.test(rawModel);
+}
+
 /**
  * Classifies an agent's effective model (detected model, falling back to configured model)
- * and configured thinking effort. Deliberately ignores which CLI binary hosts the session
- * (spec §3.5: "which CLI hosts it does not decide its family; one whose model is not in the
- * table ranks last, and is never treated as small").
+ * and configured thinking effort.
+ * - Deliberately ignores which CLI binary hosts the session.
+ * - Uses token-boundary matching so "mini" never matches inside "gemini".
+ * - Requires BOTH a known family AND a recognized model tier in the table; unrecognized
+ *   variants like "claude-undocumented-preview" return `known: false` and rank last (never small).
+ * - Unspecified thinking effort returns `effortTier: 5` (never outranking explicit effort levels).
  */
 export function classifyAgentModel(
   session: Pick<AgentSession, "model" | "settings">,
@@ -156,28 +222,28 @@ export function classifyAgentModel(
 ): ClassifiedModel {
   const rawModel = (session.model?.trim() || session.settings?.model?.trim() || "").toLowerCase();
   const effort = session.settings?.effort;
-  const effortTier = effort ? (EFFORT_RANK[effort] ?? 2) : 1;
+  const effortTier = effort !== undefined ? (EFFORT_RANK[effort] ?? 5) : 5;
 
   if (!rawModel) {
     return { family: "other", known: false, sizeTier: 3, effortTier };
   }
 
   let family: ModelFamily = "other";
-  let known = false;
+  let matchedFamily = false;
   for (const rule of KNOWN_FAMILY_RULES) {
     if (rule.patterns.some((re) => re.test(rawModel))) {
       family = rule.family;
-      known = true;
+      matchedFamily = true;
       break;
     }
   }
 
-  if (!known) {
+  if (!matchedFamily) {
     return { family: "other", known: false, sizeTier: 3, effortTier };
   }
 
   const smallPatterns = ranking.smallModelPatterns.map((p) => p.trim().toLowerCase()).filter(Boolean);
-  if (smallPatterns.some((p) => rawModel.includes(p))) {
+  if (smallPatterns.some((p) => matchesTokenPattern(rawModel, p))) {
     return { family, known: true, sizeTier: 0, effortTier };
   }
   if (LARGE_MODEL_PATTERNS.some((re) => re.test(rawModel))) {
@@ -187,8 +253,9 @@ export function classifyAgentModel(
     return { family, known: true, sizeTier: 1, effortTier };
   }
 
-  // Known family, unrecognized variant -> treat as standard/large rather than small
-  return { family, known: true, sizeTier: 2, effortTier };
+  // Known family prefix, but model variant is NOT in the table (e.g. "claude-undocumented-preview")
+  // -> must rank last as unknown and never beat a known model!
+  return { family, known: false, sizeTier: 3, effortTier };
 }
 
 function familyRankIndex(family: ModelFamily, order: ModelFamily[]): number {
@@ -198,7 +265,8 @@ function familyRankIndex(family: ModelFamily, order: ModelFamily[]): number {
 
 /**
  * Compares two candidate sessions for point-person priority (negative = `a` ranks higher).
- * Preserves deterministic member order (`indexA - indexB`) on ties.
+ * Applies the configured 3-criteria order (`criteriaOrder`, default `["family", "size", "effort"]`)
+ * and preserves deterministic member order (`indexA - indexB`) on ties.
  */
 export function comparePointPersonCandidates(
   a: { session: AgentSession; index: number },
@@ -208,22 +276,21 @@ export function comparePointPersonCandidates(
   const ca = classifyAgentModel(a.session, ranking);
   const cb = classifyAgentModel(b.session, ranking);
 
-  // Unknown models always rank last regardless of primaryOrder.
+  // Unknown models always rank last regardless of criteriaOrder.
   if (ca.known !== cb.known) {
     return ca.known ? -1 : 1;
   }
 
   const famA = familyRankIndex(ca.family, ranking.familyOrder);
   const famB = familyRankIndex(cb.family, ranking.familyOrder);
+  const order = normalizeCriteriaOrder(ranking);
 
-  if (ranking.primaryOrder === "family-first") {
-    if (famA !== famB) return famA - famB;
-    if (ca.sizeTier !== cb.sizeTier) return ca.sizeTier - cb.sizeTier;
-    if (ca.effortTier !== cb.effortTier) return ca.effortTier - cb.effortTier;
-  } else {
-    if (ca.sizeTier !== cb.sizeTier) return ca.sizeTier - cb.sizeTier;
-    if (ca.effortTier !== cb.effortTier) return ca.effortTier - cb.effortTier;
-    if (famA !== famB) return famA - famB;
+  for (const criterion of order) {
+    if (criterion === "family" && famA !== famB) return famA - famB;
+    if (criterion === "size" && ca.sizeTier !== cb.sizeTier) return ca.sizeTier - cb.sizeTier;
+    if (criterion === "effort" && ca.effortTier !== cb.effortTier) {
+      return ca.effortTier - cb.effortTier;
+    }
   }
 
   return a.index - b.index;
@@ -288,6 +355,301 @@ export function resolveConversationPointPerson(options: {
     .sort((a, b) => comparePointPersonCandidates(a, b, ranking));
 
   return ranked[0]?.session;
+}
+
+/**
+ * Extracts normalized mentions from text without polluting qualified `@hq2/<profile>`
+ * mentions with a spurious bare `"hq2"` token.
+ */
+export function extractNormalizedMentions(text: string): Set<string> {
+  const mentions = new Set<string>();
+
+  // 1. Vercel Board canonical actor mentions: `@[vercel:user:<principal>+<profile>]`
+  const canonicalRe = /@\[[^\]\s]+\+([a-zA-Z0-9][a-zA-Z0-9_-]*)\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = canonicalRe.exec(text)) !== null) {
+    mentions.add(match[1]!.toLowerCase());
+  }
+
+  // 2. Qualified handle/profile mentions: `@hq2/red-team-keith`, `@alice/payments-wayne`
+  const qualifiedRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_.-]*)\/([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
+  while ((match = qualifiedRe.exec(text)) !== null) {
+    const handle = match[1]!.toLowerCase();
+    const profile = match[2]!.toLowerCase();
+    mentions.add(`${handle}/${profile}`);
+    mentions.add(profile);
+  }
+
+  // 3. Plain mentions NOT followed by `/`: `@red-team-keith`, `@keith`, `@all`, `@hq2`
+  const plainRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_-]*)(?!\/)/g;
+  while ((match = plainRe.exec(text)) !== null) {
+    mentions.add(match[1]!.toLowerCase());
+  }
+
+  return mentions;
+}
+
+export interface HumanMessageRecipientInput {
+  text: string;
+  /** Conversation kind & identity (`team`, `group`, `standalone`, `other`). */
+  conversationKind: "team" | "group" | "standalone" | "other";
+  conversationId?: string;
+  /** True when replying inside an existing thread rather than posting a new root. */
+  isThreadReply?: boolean;
+  /** All known sessions across the workspace (running AND stopped, optionally including assistant). */
+  allSessions: readonly AgentSession[];
+  /** All teams (used to resolve `@<team>` mentions and home labels). */
+  teams: readonly Team[];
+  /** Current members of this conversation (team members, group members, or `[soloSession]`). */
+  participants: readonly AgentSession[];
+  /** Manual point-person override for this conversation, if any. */
+  pointPersonOverrideId?: string;
+  /** Configurable point-person ranking. */
+  pointPersonRanking?: PointPersonRankingConfig;
+  /** Lowercase profiles explicitly removed as guests from this thread. */
+  removedGuestProfiles?: ReadonlySet<string>;
+  /** Lowercase profiles that participated in this thread (for non-team/group threads). */
+  threadParticipantProfiles?: ReadonlySet<string>;
+  /** Lowercase profile of the agent that authored an open decision/question root, if applicable. */
+  decisionAuthorProfile?: string;
+}
+
+export interface HumanMessageRecipientResult {
+  /** Routing mode that produced this exclusive recipient set. */
+  mode: "all" | "mention" | "decision_author" | "point_person" | "thread_participants" | "none";
+  /** Running sessions that WILL receive this message (deduplicated). */
+  recipients: AgentSession[];
+  /** Explicitly addressed sessions that are currently stopped/unavailable (never redirected!). */
+  stoppedTargets: AgentSession[];
+  /** Running recipients that are busy/blocked/attached so the message will queue/hold. */
+  queuedTargets: AgentSession[];
+  /** Running outside-conversation sessions invited as thread guests by an explicit mention. */
+  guestInvites: Array<{ session: AgentSession; homeLabel: string }>;
+  /** Previously removed thread guests being explicitly re-invited by this message. */
+  reinvitedGuestProfiles: string[];
+}
+
+export function isSessionBusyOrHeld(session: AgentSession): boolean {
+  return (
+    session.status === "working" ||
+    session.status === "waiting_for_input" ||
+    session.attachedClients > 0
+  );
+}
+
+/**
+ * Single authoritative recipient resolution function used by BOTH `BoardRouter.evaluateWakeups`
+ * (daemon delivery) AND `resolveComposerAudience` (live TUI composer preview).
+ *
+ * Guarantees the UI label and daemon delivery NEVER disagree:
+ * - Qualified `@hq2/<profile>` never wakes the `hq2` assistant.
+ * - Addressing a stopped agent never silently falls back to the point person.
+ * - `@all` addresses every currently running conversation member once.
+ * - Unmentioned replies to an open agent decision go to the asking agent, not the point person.
+ * - Unmentioned replies in non-team/group threads wake active non-removed thread participants.
+ * - Unmentioned posts/replies in team/group conversations wake ONLY the point person.
+ */
+export function resolveHumanMessageRecipients(
+  input: HumanMessageRecipientInput,
+): HumanMessageRecipientResult {
+  const mentions = extractNormalizedMentions(input.text);
+  const memberIds = new Set(input.participants.map((p) => p.id));
+  const teamsById = new Map(input.teams.map((t) => [t.id, t]));
+  const removed = input.removedGuestProfiles ?? new Set<string>();
+
+  const recipientsMap = new Map<string, AgentSession>();
+  const stoppedMap = new Map<string, AgentSession>();
+  const guestInvites: Array<{ session: AgentSession; homeLabel: string }> = [];
+  const reinvitedGuestProfiles: string[] = [];
+
+  const isRunning = (s: AgentSession) => s.desiredState === "running" && s.status !== "stopped";
+
+  const hasAll = mentions.has("all") && (input.conversationKind === "team" || input.conversationKind === "group");
+  if (hasAll) {
+    for (const member of input.participants) {
+      if (isRunning(member)) {
+        recipientsMap.set(member.id, member);
+      }
+    }
+  }
+
+  // Match explicit mentions against ALL sessions (running + stopped) so stopped targets are never redirected!
+  let matchedExplicitIntent = hasAll;
+  for (const s of input.allSessions) {
+    const profileLower = s.boardProfile?.toLowerCase();
+    const nameLower = s.name.toLowerCase();
+    const team = s.teamId ? teamsById.get(s.teamId) : undefined;
+    const teamNameLower = team?.name.toLowerCase();
+    const isMember = memberIds.has(s.id);
+
+    const teamMention = Boolean(
+      teamNameLower &&
+        s.kind !== "assistant" &&
+        (mentions.has(teamNameLower) || mentions.has(`team/${teamNameLower}`)),
+    );
+    const assistantMention = s.kind === "assistant" && mentions.has("hq2");
+    const profileMention = profileLower !== undefined && mentions.has(profileLower);
+    const memberBareMention = isMember && mentions.has(nameLower);
+
+    if (!profileMention && !teamMention && !assistantMention && !memberBareMention) continue;
+    matchedExplicitIntent = true;
+
+    if (!isRunning(s)) {
+      // Only mark stopped on direct profile/name/assistant mention (not broad @team where others run)
+      if (profileMention || assistantMention || memberBareMention) {
+        stoppedMap.set(s.id, s);
+      }
+      continue;
+    }
+
+    if (profileLower && removed.has(profileLower) && !reinvitedGuestProfiles.includes(profileLower)) {
+      reinvitedGuestProfiles.push(profileLower);
+    }
+
+    if (!recipientsMap.has(s.id)) {
+      recipientsMap.set(s.id, s);
+      if (!isMember && (input.conversationKind === "team" || input.conversationKind === "group")) {
+        const homeLabel =
+          s.kind === "assistant"
+            ? "hq2 assistant"
+            : team
+              ? `#${team.name} · ${s.host}`
+              : `standalone · ${s.host}`;
+        guestInvites.push({ session: s, homeLabel });
+      }
+    }
+  }
+
+  if (matchedExplicitIntent) {
+    const recipients = [...recipientsMap.values()];
+    return {
+      mode: hasAll && guestInvites.length === 0 ? "all" : "mention",
+      recipients,
+      stoppedTargets: [...stoppedMap.values()],
+      queuedTargets: recipients.filter(isSessionBusyOrHeld),
+      guestInvites,
+      reinvitedGuestProfiles,
+    };
+  }
+
+  // No explicit mention:
+  // 1. Replying to an open agent decision/question -> wake the asking agent!
+  if (input.isThreadReply && input.decisionAuthorProfile) {
+    const targetProf = input.decisionAuthorProfile.toLowerCase();
+    const authorSession = input.allSessions.find(
+      (s) => s.boardProfile?.toLowerCase() === targetProf,
+    );
+    if (authorSession) {
+      if (isRunning(authorSession)) {
+        return {
+          mode: "decision_author",
+          recipients: [authorSession],
+          stoppedTargets: [],
+          queuedTargets: isSessionBusyOrHeld(authorSession) ? [authorSession] : [],
+          guestInvites: [],
+          reinvitedGuestProfiles: [],
+        };
+      }
+      return {
+        mode: "decision_author",
+        recipients: [],
+        stoppedTargets: [authorSession],
+        queuedTargets: [],
+        guestInvites: [],
+        reinvitedGuestProfiles: [],
+      };
+    }
+  }
+
+  // 2. Standalone conversation -> wake that standalone agent directly
+  if (input.conversationKind === "standalone") {
+    const solo = input.participants[0];
+    if (!solo) {
+      return {
+        mode: "none",
+        recipients: [],
+        stoppedTargets: [],
+        queuedTargets: [],
+        guestInvites: [],
+        reinvitedGuestProfiles: [],
+      };
+    }
+    if (!isRunning(solo)) {
+      return {
+        mode: "point_person",
+        recipients: [],
+        stoppedTargets: [solo],
+        queuedTargets: [],
+        guestInvites: [],
+        reinvitedGuestProfiles: [],
+      };
+    }
+    return {
+      mode: "point_person",
+      recipients: [solo],
+      stoppedTargets: [],
+      queuedTargets: isSessionBusyOrHeld(solo) ? [solo] : [],
+      guestInvites: [],
+      reinvitedGuestProfiles: [],
+    };
+  }
+
+  // 3. Team or Group conversation -> wake ONLY the conversation's point person
+  if (input.conversationKind === "team" || input.conversationKind === "group") {
+    const pointPerson = resolveConversationPointPerson({
+      conversationId: input.conversationId ?? "",
+      participants: input.participants,
+      overrideSessionId: input.pointPersonOverrideId,
+      ranking: input.pointPersonRanking,
+    });
+    if (pointPerson && isRunning(pointPerson)) {
+      return {
+        mode: "point_person",
+        recipients: [pointPerson],
+        stoppedTargets: [],
+        queuedTargets: isSessionBusyOrHeld(pointPerson) ? [pointPerson] : [],
+        guestInvites: [],
+        reinvitedGuestProfiles: [],
+      };
+    }
+    return {
+      mode: "none",
+      recipients: [],
+      stoppedTargets: pointPerson ? [pointPerson] : [],
+      queuedTargets: [],
+      guestInvites: [],
+      reinvitedGuestProfiles: [],
+    };
+  }
+
+  // 4. Thread outside a team/group channel (e.g. #decisions, standalone Board thread) -> wake active non-removed participants
+  if (input.isThreadReply && input.threadParticipantProfiles && input.threadParticipantProfiles.size > 0) {
+    const recs: AgentSession[] = [];
+    for (const s of input.allSessions) {
+      if (!isRunning(s) || !s.boardProfile) continue;
+      const prof = s.boardProfile.toLowerCase();
+      if (input.threadParticipantProfiles.has(prof) && !removed.has(prof)) {
+        recs.push(s);
+      }
+    }
+    return {
+      mode: recs.length > 0 ? "thread_participants" : "none",
+      recipients: recs,
+      stoppedTargets: [],
+      queuedTargets: recs.filter(isSessionBusyOrHeld),
+      guestInvites: [],
+      reinvitedGuestProfiles: [],
+    };
+  }
+
+  return {
+    mode: "none",
+    recipients: [],
+    stoppedTargets: [],
+    queuedTargets: [],
+    guestInvites: [],
+    reinvitedGuestProfiles: [],
+  };
 }
 
 /** Helper to normalize a conversation ID for a team, group, standalone agent, or assistant. */

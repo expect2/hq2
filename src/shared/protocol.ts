@@ -111,6 +111,8 @@ export interface AgentSession {
   lastActivityAt: string;
   /** Timestamp of the most recent user/assistant message or input-wait event (used for sidebar recency sorting). */
   lastMessageAt?: string;
+  /** Transient live pending interaction (populated in snapshots only, never persisted to state.json). */
+  pendingInteraction?: PendingInteraction | null;
 }
 
 export interface Team {
@@ -563,10 +565,14 @@ export interface DaemonSnapshot {
   pendingNotificationAuthRequests?: PendingNotificationAuthRequest[];
   pluginViews: PluginViewRegistration[];
   plugins: InstalledPluginStatus[];
-  /** Additive redesign workspace state (groups, point person, layouts, local conversations). */
+  /** Additive redesign workspace state (groups, point person, layouts; bulk local messages fetched via RPC). */
   workspace?: WorkspaceState;
   /** Published artifact summaries across conversations. */
   artifacts?: ArtifactSummary[];
+  /** True when running in isolated preview mode (global hooks/skills untouched). */
+  previewMode?: boolean;
+  /** Non-null warning if workspace.json was corrupt and backed up on load. */
+  workspaceWarning?: string | null;
 }
 
 export interface PluginViewRegistration {

@@ -11,6 +11,8 @@ import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
 import {
   buildActivityItems,
   computeResponsiveLayout,
+  findArtifactForMessage,
+  formatSpecTimestamp,
   resolveComposerAudience,
 } from "../src/tui/redesign/model.js";
 import {
@@ -271,6 +273,95 @@ describe("Redesign model: responsive layout, Activity split & live composer audi
     expect(awaiting[0]!.interaction?.id).toBe("perm_1");
     expect(forYou).toHaveLength(1);
     expect(forYou[0]!.unread).toBe(true);
+
+    // Review 456 #2, #3, #4, #5, #6 + 459:
+    // - 25-agent roster with pendingInteraction on agent #25 appears immediately via snapshot!
+    const agents25 = Array.from({ length: 25 }, (_, i) =>
+      makeAgent(`s_${i + 1}`, `agent${i + 1}`, {
+        teamId: "t1",
+        status: i === 24 ? "waiting_for_input" : "completed",
+        pendingInteraction: i === 24 ? interaction : undefined,
+      }),
+    );
+    const act25 = buildActivityItems({
+      snapshot: makeSnapshot({
+        teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+        sessions: agents25,
+      }),
+      workspace: createEmptyWorkspaceState(),
+      threads: [
+        // Ordinary unread thread without user mention MUST NOT clutter "For you"!
+        {
+          id: "msg_chatter",
+          channel: "hq/alpha",
+          title: "Routine test pass",
+          preview: "Tests green",
+          authorLabel: "alpha-ella",
+          isHuman: false,
+          labels: {},
+          replyCount: 0,
+          unread: true,
+          createdAt: "2026-12-06T10:10:00Z",
+          updatedAt: "2026-12-06T10:10:00Z",
+        },
+        // Unmapped channel thread MUST NOT fall back to teams[0]!
+        {
+          id: "msg_other_chan",
+          channel: "random-unmapped",
+          title: "@you check this",
+          preview: "ping @you",
+          authorLabel: "ext-bot",
+          isHuman: false,
+          labels: {},
+          replyCount: 0,
+          createdAt: "2026-12-06T10:12:00Z",
+          updatedAt: "2026-12-06T10:12:00Z",
+        },
+      ],
+      transcriptsBySession: new Map(),
+    });
+    expect(act25.awaiting.map((a) => a.sessionId)).toEqual(["s_25"]);
+    expect(act25.forYou).toHaveLength(1);
+    expect(act25.forYou[0]!.target.kind).toBe("activity");
+
+    // Timestamps: hours up to 24h, then date
+    const now = Date.parse("2026-12-06T12:00:00Z");
+    expect(formatSpecTimestamp("2026-12-06T10:00:00Z", now)).toBe("2h");
+    expect(formatSpecTimestamp("2026-12-05T08:00:00Z", now)).toBe("Dec 5");
+
+    // Ordinary prose citing A17@2 is NOT matched as an Artifact card (only labels.artifact or threadId)
+    const dummyArtifact = {
+      ref: "A17",
+      title: "Plan",
+      author: "ella",
+      conversationId: "team:t1",
+      channel: "hq/alpha",
+      threadId: "msg_card_root",
+      latestRevisionNumber: 2,
+      latestRevisionRef: "A17@2",
+      summary: "s",
+      updatedAt: "2026-12-06T10:00:00Z",
+      parts: [],
+      annotationCount: 0,
+    };
+    expect(
+      findArtifactForMessage(
+        { id: "msg_reply", channel: "hq/alpha", text: "See A17@2 for details", createdAt: "2026-12-06T10:00:00Z" },
+        [dummyArtifact],
+      ),
+    ).toBeUndefined();
+    expect(
+      findArtifactForMessage(
+        {
+          id: "msg_other",
+          channel: "hq/alpha",
+          text: "Published A17@2",
+          labels: { artifact: "A17" },
+          createdAt: "2026-12-06T10:00:00Z",
+        },
+        [dummyArtifact],
+      )?.ref,
+    ).toBe("A17");
   });
 });
 
@@ -507,6 +598,25 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(f).toContain("Participants (1)");
       expect(f).toContain("Remove");
       expect(removeGroup).not.toHaveBeenCalled();
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("displays PREVIEW badge when previewMode is enabled", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+      previewMode: true,
+    });
+    const { backend } = makeBackend(snap);
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      expect(tui.lastFrame()).toContain("PREVIEW");
     } finally {
       tui.unmount();
     }

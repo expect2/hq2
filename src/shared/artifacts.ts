@@ -121,41 +121,73 @@ export function parseArtifactRef(raw: string): { ref: string; revision?: number 
   return { ref, revision };
 }
 
+function stripInlineMarkdown(line: string): string {
+  return line
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/_([^_]+)_/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^>\s+/, "")
+    .replace(/^\s*[-*+]\s+/, "");
+}
+
 /**
  * Finds all exact occurrences of `quote` inside `content` with 1-based line numbers
  * and up to 2 lines of surrounding context (inspired by ide2's annotation anchor).
+ * Falls back to Markdown-stripped text matching when a browser selection crosses
+ * inline bold/code/link formatting (review 453 C).
  */
 export function findQuoteOccurrences(content: string, quote: string): QuoteMatchCandidate[] {
   if (!quote) return [];
-  const results: QuoteMatchCandidate[] = [];
-  const lines = content.split("\n");
-  let searchFrom = 0;
-  let occ = 0;
+  const collect = (haystack: string, needle: string, origLines: string[]): QuoteMatchCandidate[] => {
+    const results: QuoteMatchCandidate[] = [];
+    let searchFrom = 0;
+    let occ = 0;
+    while (searchFrom <= haystack.length) {
+      const idx = haystack.indexOf(needle, searchFrom);
+      if (idx < 0) break;
+      occ += 1;
+      const beforeAll = haystack.slice(0, idx);
+      const lineIdx = beforeAll.split("\n").length - 1;
+      const endLineIdx = haystack.slice(0, idx + needle.length).split("\n").length - 1;
+      const contextBefore = origLines.slice(Math.max(0, lineIdx - 2), lineIdx).join("\n");
+      const contextAfter = origLines.slice(endLineIdx + 1, endLineIdx + 3).join("\n");
+      const rawLine = origLines[lineIdx] ?? "";
+      const snippet =
+        rawLine.length > 96
+          ? `…${rawLine.slice(Math.max(0, rawLine.indexOf(needle.split("\n")[0] ?? "") - 20), Math.max(0, rawLine.indexOf(needle.split("\n")[0] ?? "") - 20) + 92)}…`
+          : rawLine.trim();
+      results.push({
+        occurrence: occ,
+        line: lineIdx + 1,
+        snippet,
+        contextBefore,
+        contextAfter,
+      });
+      searchFrom = idx + Math.max(1, needle.length);
+    }
+    return results;
+  };
 
-  while (searchFrom <= content.length) {
-    const idx = content.indexOf(quote, searchFrom);
-    if (idx < 0) break;
-    occ += 1;
-    const beforeAll = content.slice(0, idx);
-    const lineIdx = beforeAll.split("\n").length - 1; // 0-based
-    const endLineIdx = content.slice(0, idx + quote.length).split("\n").length - 1;
-    const contextBefore = lines.slice(Math.max(0, lineIdx - 2), lineIdx).join("\n");
-    const contextAfter = lines.slice(endLineIdx + 1, endLineIdx + 3).join("\n");
-    const rawLine = lines[lineIdx] ?? "";
-    const snippet =
-      rawLine.length > 96
-        ? `…${rawLine.slice(Math.max(0, rawLine.indexOf(quote.split("\n")[0] ?? "") - 20), Math.max(0, rawLine.indexOf(quote.split("\n")[0] ?? "") - 20) + 92)}…`
-        : rawLine.trim();
-    results.push({
-      occurrence: occ,
-      line: lineIdx + 1,
-      snippet,
-      contextBefore,
-      contextAfter,
-    });
-    searchFrom = idx + Math.max(1, quote.length);
-  }
-  return results;
+  const rawLines = content.split("\n");
+  const exact = collect(content, quote, rawLines);
+  if (exact.length > 0) return exact;
+
+  // Fallback for rendered Markdown selections crossing **bold**, `code`, or [links](url)
+  const strippedContent = rawLines.map(stripInlineMarkdown).join("\n");
+  const cleanQuote = quote.replace(/\r\n/g, "\n").trim();
+  const stripped = collect(strippedContent, cleanQuote, rawLines);
+  if (stripped.length > 0) return stripped;
+
+  // Collapse multi-line whitespace differences between DOM text and Markdown source
+  const normHaystack = strippedContent.replace(/[ \t]+/g, " ");
+  const normNeedle = cleanQuote.replace(/[ \t]+/g, " ");
+  return collect(normHaystack, normNeedle, rawLines);
 }
 
 /**

@@ -11,14 +11,16 @@ import type { ArtifactSummary } from "../../shared/artifacts.js";
 import {
   createEmptyWorkspaceState,
   groupConversationId,
+  isSessionBusyOrHeld,
   resolveConversationPointPerson,
   resolveGroupMemberSessions,
+  resolveHumanMessageRecipients,
   standaloneConversationId,
   teamConversationId,
   type GroupChat,
   type WorkspaceState,
 } from "../../shared/workspace.js";
-import { extractMentions, normalizeChannel } from "../../daemon/board-router.js";
+import { normalizeChannel } from "../../daemon/board-router.js";
 
 export type WorkspaceNavTarget =
   | { kind: "activity" }
@@ -292,10 +294,11 @@ export function buildActivityItems(options: {
   const awaiting: ActivityItem[] = [];
   const forYou: ActivityItem[] = [];
 
-  // 1. Live harness permission & question interactions across all sessions
+  // 1. Live harness permission & question interactions across ALL sessions
+  //    (reads from snapshot `session.pendingInteraction` first so 25+ agents never miss a wait; review 456 #4 & 459!)
   for (const session of snapshot.sessions) {
-    const tr = transcriptsBySession.get(session.id);
-    const pending = tr?.pendingInteraction;
+    const pending =
+      session.pendingInteraction ?? transcriptsBySession.get(session.id)?.pendingInteraction;
     if (!pending) continue;
     const team = session.teamId ? teamsById.get(session.teamId) : undefined;
     const target: WorkspaceNavTarget =
@@ -381,13 +384,12 @@ export function buildActivityItems(options: {
     if (removedChannels.has(chan)) continue;
     const team = teamsByChannel.get(chan);
     const group = groupsByChannel.get(chan);
+    // Never silently open an unmapped channel as the first team (review 456 #3)
     const target: WorkspaceNavTarget = team
       ? { kind: "team", teamId: team.id }
       : group
         ? { kind: "group", groupId: group.id }
-        : snapshot.teams[0]
-          ? { kind: "team", teamId: snapshot.teams[0]!.id }
-          : { kind: "activity" };
+        : { kind: "activity" };
     const placeLabel = team ? `#${team.name}` : group ? group.name : `#${chan}`;
 
     const isOpenDecision =
@@ -415,13 +417,17 @@ export function buildActivityItems(options: {
       const mentionsUser =
         lowerPreview.includes("@you") ||
         (vercelUser !== undefined && lowerPreview.includes(`@${vercelUser}`));
-      const isArtifactReview = Boolean(th.labels?.artifact) && mentionsUser;
-      if (mentionsUser || th.unread) {
+      const explicitReview =
+        th.labels?.request === "review" ||
+        th.labels?.for_user === "true" ||
+        (Boolean(th.labels?.artifact) && mentionsUser);
+      // Tighten "For you" strictly to mentions of you or explicit review requests (never every unread thread; review 456 #2)
+      if (mentionsUser || explicitReview) {
         const itemId = `board:${th.id}:${th.updatedAt}`;
         forYou.push({
           id: itemId,
           group: "for_you",
-          kind: isArtifactReview ? "review" : "mention",
+          kind: explicitReview ? "review" : "mention",
           title: th.title,
           detail: th.preview,
           authorLabel: th.authorLabel,
@@ -483,7 +489,7 @@ export function resolveComposerAudience(options: {
   if (target.kind === "session") {
     const s = snapshot.sessions.find((x) => x.id === target.sessionId);
     const name = s?.name ?? target.sessionId;
-    const busy = s?.status === "working";
+    const busy = s ? isSessionBusyOrHeld(s) : false;
     const label = busy
       ? `Message ${name} (queues until turn ends · session only)`
       : `Message ${name} (session only)`;
@@ -499,17 +505,23 @@ export function resolveComposerAudience(options: {
     const s = snapshot.sessions.find((x) => x.id === target.sessionId);
     const name = s?.name ?? "agent";
     const localTag = snapshot.boardConfigured ? "" : " · local";
-    const busy = s?.status === "working";
+    const busy = s ? isSessionBusyOrHeld(s) : false;
+    const stopped = s ? s.desiredState !== "running" || s.status === "stopped" : false;
     const prefix = isThread ? `Reply in thread · ${name}` : `Message ${name}`;
     return {
-      label: busy ? `${prefix} · Queued for ${name}${localTag}` : `${prefix}${localTag}`,
+      label: stopped
+        ? `${prefix} · ${name} is stopped${localTag}`
+        : busy
+          ? `${prefix} · Queued for ${name}${localTag}`
+          : `${prefix}${localTag}`,
       compactLabel: `${prefix}${localTag}`,
       guestInvites: [],
-      tone: "default",
+      tone: stopped ? "warn" : "default",
     };
   }
 
-  // Team or Group conversation
+  // Team or Group conversation — delegates to the SINGLE shared `resolveHumanMessageRecipients`
+  // function used by `BoardRouter` so UI labels and daemon delivery NEVER disagree (review 456 #1)!
   const teamsById = new Map(snapshot.teams.map((t) => [t.id, t]));
   let convName = "#team";
   let convId = "";
@@ -535,79 +547,77 @@ export function resolveComposerAudience(options: {
   }
 
   const basePrefix = isThread ? `Reply in thread · ${convName}` : `Message ${convName}`;
-  const mentions = extractMentions(draft);
-  const memberIds = new Set(participants.map((p) => p.id));
+  const allPool: AgentSession[] =
+    snapshot.assistant?.session &&
+    !snapshot.sessions.some((s) => s.id === snapshot.assistant!.session!.id)
+      ? [...snapshot.sessions, snapshot.assistant.session]
+      : snapshot.sessions;
 
-  if (mentions.has("all")) {
+  const resolved = resolveHumanMessageRecipients({
+    text: draft,
+    conversationKind: target.kind === "group" ? "group" : "team",
+    conversationId: convId,
+    isThreadReply: isThread,
+    allSessions: allPool,
+    teams: snapshot.teams,
+    participants,
+    pointPersonOverrideId: overrideId,
+    pointPersonRanking: workspace.pointPersonRanking,
+  });
+
+  if (resolved.recipients.length === 0 && resolved.stoppedTargets.length > 0) {
+    const stoppedNames = resolved.stoppedTargets.map((s) => s.name).join(", ");
     return {
-      label: `${basePrefix} · → everyone (${participants.length})`,
+      label: `${basePrefix} · ${stoppedNames} is stopped (not delivered)`,
+      compactLabel: `${stoppedNames} stopped`,
+      guestInvites: [],
+      tone: "warn",
+    };
+  }
+
+  if (resolved.mode === "all") {
+    return {
+      label: `${basePrefix} · → everyone (${resolved.recipients.length})`,
       compactLabel: `${basePrefix} · → everyone`,
       guestInvites: [],
       tone: "focus",
     };
   }
 
-  const addressedMembers: AgentSession[] = [];
-  const guestInvites: Array<{ session: AgentSession; homeLabel: string }> = [];
-  for (const s of snapshot.sessions) {
-    if (s.desiredState !== "running") continue;
-    const profLower = s.boardProfile?.toLowerCase();
-    const isMember = memberIds.has(s.id);
-    const matched =
-      (profLower !== undefined && mentions.has(profLower)) ||
-      (s.kind === "assistant" && mentions.has("hq2")) ||
-      (isMember && mentions.has(s.name.toLowerCase()));
-    if (!matched) continue;
-    if (isMember) {
-      addressedMembers.push(s);
-    } else {
-      const homeTeam = s.teamId ? teamsById.get(s.teamId) : undefined;
-      const homeLabel =
-        s.kind === "assistant"
-          ? "hq2 assistant"
-          : homeTeam
-            ? `#${homeTeam.name} · ${s.host}`
-            : `standalone · ${s.host}`;
-      guestInvites.push({ session: s, homeLabel });
-    }
-  }
-
-  if (guestInvites.length > 0) {
-    const first = guestInvites[0]!;
+  if (resolved.guestInvites.length > 0) {
+    const first = resolved.guestInvites[0]!;
     const inviteText =
-      guestInvites.length === 1
+      resolved.guestInvites.length === 1
         ? `Invite ${first.session.name} (${first.homeLabel}) to this thread`
-        : `Invite ${guestInvites.map((g) => g.session.name).join(", ")} to this thread`;
+        : `Invite ${resolved.guestInvites.map((g) => g.session.name).join(", ")} to this thread`;
     return {
       label: `${basePrefix} · ${inviteText}`,
       compactLabel: `Invite ${first.session.name} to thread`,
-      guestInvites,
+      guestInvites: resolved.guestInvites,
       tone: "focus",
     };
   }
 
-  if (addressedMembers.length > 0) {
-    const names = addressedMembers.map((m) => m.name).join(", ");
+  if (resolved.mode === "mention" && resolved.recipients.length > 0) {
+    const names = resolved.recipients.map((m) => m.name).join(", ");
+    const queuedSuffix =
+      resolved.queuedTargets.length > 0
+        ? ` · Queued for ${resolved.queuedTargets.map((q) => q.name).join(", ")}`
+        : "";
     return {
-      label: `${basePrefix} · → ${names}`,
+      label: `${basePrefix} · → ${names}${queuedSuffix}`,
       compactLabel: `${basePrefix} · → ${names}`,
       guestInvites: [],
       tone: "focus",
     };
   }
 
-  const pointPerson = resolveConversationPointPerson({
-    conversationId: convId,
-    participants,
-    overrideSessionId: overrideId,
-    ranking: workspace.pointPersonRanking,
-  });
-
-  if (pointPerson) {
-    const busySuffix = pointPerson.status === "working" ? ` · Queued for ${pointPerson.name}` : "";
+  if (resolved.mode === "point_person" && resolved.recipients[0]) {
+    const pp = resolved.recipients[0];
+    const busySuffix = isSessionBusyOrHeld(pp) ? ` · Queued for ${pp.name}` : "";
     return {
-      label: `${basePrefix} · ${pointPerson.name} answers unless you @mention someone${busySuffix}`,
-      compactLabel: `${basePrefix} · → ${pointPerson.name}`,
+      label: `${basePrefix} · ${pp.name} answers unless you @mention someone${busySuffix}`,
+      compactLabel: `${basePrefix} · → ${pp.name}`,
       guestInvites: [],
       tone: "default",
     };
@@ -621,7 +631,10 @@ export function resolveComposerAudience(options: {
   };
 }
 
-/** Formats relative times (<1h) and HH:MM clock times (>=1h) per spec §5 Rule 6. */
+/**
+ * Formats timestamps clearly across days (review 456 #5):
+ * `< 1m` -> "now", `< 60m` -> "14m", `1h–24h` -> "2h"/"10h", `>= 24h` -> "Dec 5".
+ */
 export function formatSpecTimestamp(iso?: string, nowMs = Date.now()): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
@@ -630,13 +643,17 @@ export function formatSpecTimestamp(iso?: string, nowMs = Date.now()): string {
   if (diffSec < 60) return "now";
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
   const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[d.getMonth()]} ${d.getDate()}`;
 }
 
-/** Extracts an artifact card match for a message (via labels.artifact or `A17@2` prefix). */
+/**
+ * Matches ONLY an artifact's own published card message (`labels.artifact` or `artifact.threadId === msg.id`).
+ * Ordinary messages that merely cite `A17@2` in prose are NOT drawn as artifact cards (review 456 #6).
+ */
 export function findArtifactForMessage(
   msg: BoardMessage,
   artifacts: readonly ArtifactSummary[],
@@ -648,9 +665,5 @@ export function findArtifactForMessage(
   }
   const byThread = artifacts.find((a) => a.threadId && a.threadId === msg.id);
   if (byThread) return byThread;
-  const match = msg.text.match(/\b(A\d+)@\d+\b/);
-  if (match) {
-    return artifacts.find((a) => a.ref.toUpperCase() === match[1]!.toUpperCase());
-  }
   return undefined;
 }
