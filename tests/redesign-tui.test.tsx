@@ -1389,7 +1389,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
-  it("makes the empty welcome screen keyboard-operable without plain-digit hijacking, lets typing flow into message box, registers /agent /watch /review & Ctrl+K actions, and warns on daemon mismatch (reviews 639-648)", async () => {
+  it("keeps initial focus in the message box on the empty screen (so paste, emoji, digits, and /agent work natively) while Shift+Tab / Up reach setup actions (reviews 639-655)", async () => {
     const emptySnap = makeSnapshot({
       daemonPid: 4242,
       teams: [],
@@ -1415,35 +1415,74 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(initial).toContain("Older preview daemon (pid 4242)");
       expect(initial).toContain("kill 4242, relaunch");
       expect(initial).not.toContain("~/.hq2-preview");
-      // 2. Empty welcome screen shows neutral selectable controls with ZERO digit hotkeys (reviews 645 #2, 648)
+      // 2. Empty welcome screen shows neutral controls + explicit Shift+Tab / Up setup hint (reviews 654, 655)
       expect(initial).toContain("Welcome to hq2.");
       expect(initial).toContain("New team");
       expect(initial).toContain("New agent");
       expect(initial).toContain("Connect Board");
-      expect(initial).toContain("←/→ choose");
+      expect(initial).toContain("Shift+Tab or ↑ setup actions");
       expect(initial).not.toContain("1–3 jump");
-      expect(initial).toContain("Tab message box");
 
-      // 3. Arrow Right + Enter opens New agent (Solo mode) directly from keyboard with mouse OFF
-      await keys(tui, "\x1b[C", "\r");
+      // 3. Up arrow from empty box reaches setup actions; Arrow Right + Enter opens New agent (Solo mode) directly!
+      await keys(tui, "\x1b[A", "\x1b[C", "\r");
       await tui.settle();
       expect(tui.lastFrame()).toMatch(/Standalone|Solo/i);
 
-      // 4. Esc closes modal; typing "2hello" immediately flows into the message box (NO digit command hijacking, NO dropped chars; review 645 #1 & #2)
-      await keys(tui, "\x1b");
+      // Esc closes modal, Tab returns to message box
+      await keys(tui, "\x1b", TAB);
       await tui.settle();
-      await keys(tui, "2", "h", "i");
-      await tui.settle();
-      const typedFrame = tui.lastFrame();
-      expect(typedFrame).toContain("2hi");
-      expect(typedFrame).not.toMatch(/New Standalone Session/i);
-
-      // 5. Exact `/agent` + Enter opens Standalone modal instead of expanding to `/agents` (review 648 #1)
-      await keys(tui, "\x7f", "\x7f", "\x7f", "/", "a", "g", "e", "n", "t", "\r");
-      await tui.settle();
-      expect(tui.lastFrame()).toMatch(/Standalone|Solo/i);
     } finally {
       tui.unmount();
+    }
+
+    // 4. First input on a fresh empty screen: bracketed paste works natively! (reviews 654, 655)
+    const tuiPaste = await renderTui(
+      <WorkspaceApp initialSnapshot={emptySnap} backend={makeBackend(emptySnap).backend} cwd="/repo" />,
+      { columns: 100, rows: 28 },
+    );
+    try {
+      await tuiPaste.settle();
+      await keys(tuiPaste, "\x1b[200~pasted welcome sentence\x1b[201~");
+      await tuiPaste.settle();
+      expect(tuiPaste.lastFrame()).toContain("pasted welcome sentence");
+    } finally {
+      tuiPaste.unmount();
+    }
+
+    // 5. First input on a fresh empty screen: surrogate-pair emoji ("🧩 notes") + Shift+Tab draft preservation + exact `/agent` (reviews 648, 654, 655)
+    const tuiEmoji = await renderTui(
+      <WorkspaceApp initialSnapshot={emptySnap} backend={makeBackend(emptySnap).backend} cwd="/repo" />,
+      { columns: 100, rows: 28 },
+    );
+    try {
+      await tuiEmoji.settle();
+      await keys(tuiEmoji, "🧩", " ", "n", "o", "t", "e", "s");
+      await tuiEmoji.settle();
+      expect(tuiEmoji.lastFrame()).toContain("🧩 notes");
+
+      // Shift+Tab reaches setup actions while keeping draft intact; Tab returns to draft
+      await keys(tuiEmoji, "\x1b[Z");
+      await tuiEmoji.settle();
+      expect(tuiEmoji.lastFrame()).toContain("←/→ choose");
+      await keys(tuiEmoji, TAB);
+      await tuiEmoji.settle();
+      expect(tuiEmoji.lastFrame()).toContain("🧩 notes");
+    } finally {
+      tuiEmoji.unmount();
+    }
+
+    // 6. Exact `/agent` + Enter from fresh empty screen opens Standalone modal instead of expanding to `/agents` (review 648 #1)
+    const tuiSlash = await renderTui(
+      <WorkspaceApp initialSnapshot={emptySnap} backend={makeBackend(emptySnap).backend} cwd="/repo" />,
+      { columns: 100, rows: 28 },
+    );
+    try {
+      await tuiSlash.settle();
+      await keys(tuiSlash, "/", "a", "g", "e", "n", "t", "\r");
+      await tuiSlash.settle();
+      expect(tuiSlash.lastFrame()).toMatch(/Standalone|Solo/i);
+    } finally {
+      tuiSlash.unmount();
     }
 
     // 6. Ctrl+K registers Remove group & Interrupt; standalone /watch opens Watching WITHOUT attachSession (review 646)

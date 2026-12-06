@@ -226,21 +226,15 @@ export function WorkspaceApp({
   const [searchQuery, setSearchQuery] = useState<string | undefined>(undefined);
   const lastPostCountRef = useRef<number>(0);
 
-  // Navigation & panel state — start on `"main"` when the workspace is empty so the 3 welcome actions
-  // are immediately reachable via arrow keys + Enter without a mouse (reviews 639, 640)!
+  // Navigation & panel state — always start in the message box (`"composer"`) so typing,
+  // bracketed paste, and multi-code-unit Unicode/emoji all work natively from launch (reviews 654, 655).
+  // On the empty screen, Shift+Tab or Up arrow (on empty box) jumps cleanly to the 3 setup actions.
   const [target, setTarget] = useState<WorkspaceNavTarget>(() =>
     resolveInitialNavTarget(initialSnapshot, initialSnapshot.workspace ?? createEmptyWorkspaceState(), 0),
   );
   const [sidePanel, setSidePanel] = useState<SidePanelState>(null);
   const [sidebarRevealed, setSidebarRevealed] = useState(false);
-  const [focusRegion, setFocusRegion] = useState<FocusRegion>(() => {
-    const ws = initialSnapshot.workspace ?? createEmptyWorkspaceState();
-    const emptyOnLaunch =
-      initialSnapshot.teams.length === 0 &&
-      ws.groups.length === 0 &&
-      initialSnapshot.sessions.filter((s) => s.kind !== "assistant").length === 0;
-    return emptyOnLaunch ? "main" : "composer";
-  });
+  const [focusRegion, setFocusRegion] = useState<FocusRegion>("composer");
   const [sidebarIdx, setSidebarIdx] = useState(0);
   const [postIdx, setPostIdx] = useState(0);
   const [cardActionIdx, setCardActionIdx] = useState(0);
@@ -1813,6 +1807,12 @@ export function WorkspaceApp({
           }
         }
       }
+      // On the empty welcome screen, Up arrow from an empty message box jumps straight to the setup actions (reviews 654, 655)
+      if (isWorkspaceEmpty && !isPanel && mainDraft.length === 0 && key.name === "up") {
+        key.preventDefault();
+        setFocusRegion("main");
+        return;
+      }
       if ((key.name === "return" || key.name === "kpenter") && !key.shift && !key.meta) {
         key.preventDefault();
         if (isPanel) void submitThreadDraft();
@@ -1880,27 +1880,15 @@ export function WorkspaceApp({
         if (key.name === "left" || key.name === "up") {
           key.preventDefault();
           setWelcomeActionIdx((i) => (i + 2) % 3);
-        } else if (key.name === "right" || key.name === "down") {
+        } else if (key.name === "right") {
           key.preventDefault();
           setWelcomeActionIdx((i) => (i + 1) % 3);
+        } else if (key.name === "down") {
+          key.preventDefault();
+          setFocusRegion("composer");
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           runWelcomeAction(welcomeActionIdx);
-        } else if (
-          !key.ctrl &&
-          !key.meta &&
-          key.sequence &&
-          key.sequence.length === 1 &&
-          key.sequence >= " "
-        ) {
-          // Typing ANY printable character on the empty screen always types straight into the message box
-          // (no plain-letter or digit command hijacking; reviews 645 #1 & #2)!
-          key.preventDefault();
-          const nextDraft = `${mainDraft}${key.sequence}`;
-          setDraftForKey(mainDraftKey, nextDraft);
-          syncTextareaValue(mainComposerRef.current, nextDraft);
-          setCompletionIdx(0);
-          setFocusRegion("composer");
         }
       } else {
         if (key.name === "up") {
@@ -2508,9 +2496,15 @@ export function WorkspaceApp({
             ? [
                 { key: "←/→", label: "choose" },
                 { key: "Enter", label: "open" },
-                { key: "Ctrl+K", label: "commands" },
                 { key: "Tab", label: "message box" },
+                { key: "Ctrl+K", label: "commands" },
               ]
+            : isWorkspaceEmpty && focusRegion === "composer"
+              ? [
+                  { key: "Enter", label: enterLabel },
+                  { key: "Shift+Tab", label: "setup actions" },
+                  { key: "Ctrl+K", label: "commands" },
+                ]
             : isNarrowFooter
               ? [
                   { key: "Enter", label: enterLabel },

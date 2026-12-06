@@ -271,8 +271,8 @@ export function ConversationPane(props: ConversationPaneProps) {
             </box>
             <text fg={T.muted}>
               {focusedRegion === "main"
-                ? "←/→ choose  ↵ open  type to message  Ctrl+K commands"
-                : "Shift+Tab focus actions  Ctrl+K commands"}
+                ? "←/→ choose  ↵ open  Tab message box"
+                : "Shift+Tab or ↑ setup actions  ·  /team  /agent  /board  ·  Ctrl+K commands"}
             </text>
           </box>
         ) : posts.length === 0 ? (
