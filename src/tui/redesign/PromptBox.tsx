@@ -78,6 +78,7 @@ export function PromptBox({
           paddingLeft={1}
           paddingRight={1}
         >
+          <text fg={T.muted}>Suggestions (↑↓ choose · Enter insert · keep typing to ignore)</text>
           {completions.slice(0, 6).map((c, idx) => {
             const sel = idx === completionIndex;
             return (

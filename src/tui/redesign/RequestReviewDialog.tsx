@@ -468,39 +468,48 @@ export function RequestReviewDialog({
             </box>
           </box>
         ) : (
-          /* Deliberate permission choice buttons (none pre-selected on arrival) */
-          <box flexDirection="row" gap={2} marginTop={1}>
-            {choices.map((ch, idx) => {
-              const sel = idx === focusedIdx;
-              const fg = sel
-                ? T.paper
-                : ch.tone === "working"
-                  ? T.working
-                  : ch.tone === "danger"
-                    ? T.danger
-                    : T.dim;
-              const bg = sel
-                ? ch.tone === "working"
-                  ? T.working
-                  : ch.tone === "danger"
-                    ? T.danger
-                    : T.focus
-                : T.selection;
-              return (
-                <box
-                  key={ch.id}
-                  paddingLeft={1}
-                  paddingRight={1}
-                  backgroundColor={bg}
-                  onMouseDown={() => {
-                    setFocusedIdx(idx);
-                    void activate(idx);
-                  }}
-                >
-                  <text fg={fg}>{sel ? <b>{ch.label}</b> : ch.label}</text>
-                </box>
-              );
-            })}
+          /* Deliberate permission choice buttons (none pre-selected on arrival; explicitly stated per review 487 #1) */
+          <box flexDirection="column" gap={1} marginTop={1}>
+            {stillPending ? (
+              <text fg={focusedIdx < 0 ? T.warn : T.muted}>
+                {focusedIdx < 0
+                  ? "Nothing is selected yet. Choose with Tab or ←→, then press Enter."
+                  : `Selected: ${choices[focusedIdx]?.label ?? ""} — press Enter to confirm.`}
+              </text>
+            ) : null}
+            <box flexDirection="row" gap={2}>
+              {choices.map((ch, idx) => {
+                const sel = idx === focusedIdx;
+                const fg = sel
+                  ? T.paper
+                  : ch.tone === "working"
+                    ? T.working
+                    : ch.tone === "danger"
+                      ? T.danger
+                      : T.dim;
+                const bg = sel
+                  ? ch.tone === "working"
+                    ? T.working
+                    : ch.tone === "danger"
+                      ? T.danger
+                      : T.focus
+                  : T.selection;
+                return (
+                  <box
+                    key={ch.id}
+                    paddingLeft={1}
+                    paddingRight={1}
+                    backgroundColor={bg}
+                    onMouseDown={() => {
+                      setFocusedIdx(idx);
+                      void activate(idx);
+                    }}
+                  >
+                    <text fg={fg}>{sel ? <b>{ch.label}</b> : ch.label}</text>
+                  </box>
+                );
+              })}
+            </box>
           </box>
         )}
 

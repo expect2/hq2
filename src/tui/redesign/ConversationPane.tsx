@@ -140,15 +140,17 @@ export function ConversationPane(props: ConversationPaneProps) {
         backgroundColor={T.paper}
       >
         <text onMouseDown={narrowMode ? props.onOpenMenu : undefined}>
-          {narrowMode ? <span fg={T.focus}>☰ </span> : null}
+          {narrowMode ? (
+            <>
+              <span fg={T.focus}>☰ </span>
+              {awaitingTotal > 0 ? <span fg={T.warn}>▲{awaitingTotal}  </span> : null}
+            </>
+          ) : null}
           <span fg={T.ink}>
             <b>{truncateToWidth(title, Math.max(12, Math.floor(innerW * 0.45)))}</b>
           </span>
           {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
           {localBadge ? <span fg={T.muted}>  local</span> : null}
-          {narrowMode && awaitingTotal > 0 ? (
-            <span fg={T.warn}>  ▲{awaitingTotal}</span>
-          ) : null}
         </text>
         <box flexDirection="row" gap={2}>
           {headerDoors.agentsCount !== undefined ? (
@@ -163,7 +165,7 @@ export function ConversationPane(props: ConversationPaneProps) {
           ) : null}
           {headerDoors.showPanes ? (
             <text fg={T.focus} onMouseDown={props.onOpenPanes}>
-              Panes
+              {width >= 100 ? "Panes (side by side)" : "Panes"}
             </text>
           ) : null}
           {headerDoors.showOpenSession ? (
@@ -377,6 +379,7 @@ export function ConversationPane(props: ConversationPaneProps) {
                       <box height={1} paddingLeft={2}>
                         <text fg={T.focus}>
                           <b>Open in browser ↗</b>
+                          {isSelected ? <span fg={T.muted}>  (Enter)</span> : null}
                         </text>
                       </box>
                     </box>

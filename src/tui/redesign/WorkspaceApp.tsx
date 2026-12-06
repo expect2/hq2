@@ -41,6 +41,8 @@ import { NewGroupModal, PointPersonRankingModal, RemoveGroupConfirm } from "./Gr
 import {
   buildActivityItems,
   computeResponsiveLayout,
+  findArtifactForMessage,
+  formatHumanStatus,
   navTargetToConversationId,
   resolveComposerAudience,
   resolveDisplayAuthorName,
@@ -104,7 +106,8 @@ export interface WorkspaceAppProps {
 }
 
 const SLASH_COMMANDS: PromptCompletionItem[] = [
-  { id: "cmd-panes", label: "/panes", detail: "Open team split panes in tmux", insertText: "/panes" },
+  { id: "cmd-agents", label: "/agents", detail: "Open team agents / participants list", insertText: "/agents" },
+  { id: "cmd-panes", label: "/panes", detail: "Open team split panes (side by side)", insertText: "/panes" },
   { id: "cmd-control", label: "/control", detail: "Take control of focused agent CLI", insertText: "/control" },
   { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
   { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
@@ -710,7 +713,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         const isMember = memberIds.has(s.id);
         const homeTeam = s.teamId ? teamsById.get(s.teamId) : undefined;
         const detail = isMember
-          ? `${s.status}`
+          ? formatHumanStatus(s.status)
           : s.kind === "assistant"
             ? "invite hq2 assistant (guest)"
             : `invite from ${homeTeam ? `#${homeTeam.name}` : "standalone"} · ${s.host}`;
@@ -831,6 +834,12 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   const runSlashCommand = useCallback(
     async (raw: string): Promise<boolean> => {
       const cmd = raw.trim().split(/\s+/)[0]?.toLowerCase();
+      if (cmd === "/agents" || cmd === "/participants") {
+        setSidePanel({ kind: "agents" });
+        setPanelIdx(0);
+        setFocusRegion("panel");
+        return true;
+      }
       if (cmd === "/panes" || cmd === "/watch") {
         await handleOpenPanes();
         return true;
@@ -1570,8 +1579,14 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
             });
             setFocusRegion("composer");
           } else {
-            setSidePanel({ kind: "thread", threadId: post.id });
-            setFocusRegion("panel-composer");
+            const art = post.artifact ?? findArtifactForMessage(post.message, activeArtifacts);
+            if (art && post.replyCount === 0) {
+              // Keyboard Enter on a standalone artifact card opens it directly in the browser (review 487 #3)
+              void handleOpenArtifactBrowser(art.ref);
+            } else {
+              setSidePanel({ kind: "thread", threadId: post.id });
+              setFocusRegion("panel-composer");
+            }
           }
         }
       }
@@ -2006,15 +2021,36 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         ) : null}
       </box>
 
-      {/* Single global two-tone KeyHints footer (AGENTS.md invariant #1) */}
+      {/* Single global two-tone KeyHints footer (AGENTS.md invariant #1 & review 487 #2/#3) */}
       <box height={1} flexShrink={0} width={columns} backgroundColor={T.pane} paddingLeft={1}>
         <KeyHints
           width={Math.max(20, columns - 2)}
           hints={[
-            { key: "Enter", label: focusRegion === "composer" || focusRegion === "panel-composer" ? "send" : "open" },
+            {
+              key: "Enter",
+              label:
+                focusRegion === "composer" || focusRegion === "panel-composer"
+                  ? "send"
+                  : focusRegion === "main" &&
+                      target.kind !== "activity" &&
+                      (() => {
+                        const p = activePosts[Math.min(postIdx, Math.max(0, activePosts.length - 1))];
+                        return Boolean(
+                          p && p.replyCount === 0 && (p.artifact ?? findArtifactForMessage(p.message, activeArtifacts)),
+                        );
+                      })()
+                    ? "open artifact"
+                    : "open",
+            },
             { key: "Tab", label: "next region" },
-            { key: "Ctrl+K", label: "jump to…" },
-            { key: "/", label: "commands" },
+            { key: "Ctrl+K", label: "jump / agents" },
+            ...(activeTeam || activeGroup
+              ? [
+                  { key: "/agents", label: "agents" },
+                  { key: "/panes", label: "side by side" },
+                ]
+              : []),
+            { key: "/artifacts", label: "artifacts" },
             { key: "Esc", label: "back" },
           ]}
         />
