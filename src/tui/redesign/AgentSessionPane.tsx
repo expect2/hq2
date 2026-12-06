@@ -8,7 +8,7 @@ import type {
 import { buildConversationRenderLines } from "../ConversationView.js";
 import { statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
-import type { ComposerAudiencePreview } from "./model.js";
+import { formatHumanStatus, type ComposerAudiencePreview } from "./model.js";
 import { PromptBox } from "./PromptBox.js";
 
 export interface AgentSessionPaneProps {
@@ -16,6 +16,7 @@ export interface AgentSessionPaneProps {
   height: number;
   session: AgentSession;
   returnLabel: string;
+  previewBadge?: boolean;
   transcript: SessionTranscriptSnapshot | null;
   focusedRegion: "main" | "composer" | "other";
   draft: string;
@@ -37,7 +38,7 @@ export interface AgentSessionPaneProps {
  * - Explicit `Interrupt` and `Take control` actions in the 1-line header.
  */
 export function AgentSessionPane(props: AgentSessionPaneProps) {
-  const { width, height, session, returnLabel, transcript, focusedRegion } = props;
+  const { width, height, session, returnLabel, previewBadge, transcript, focusedRegion } = props;
   const innerW = Math.max(24, width - 4);
   const g = statusGlyph(session.status);
 
@@ -46,7 +47,8 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
     return buildConversationRenderLines(transcript, Math.max(20, innerW), { verbose: false });
   }, [transcript, innerW]);
 
-  const meta = `${session.status === "waiting_for_input" ? "awaiting input" : session.status} · ${session.model ?? session.harness} · ${session.host}`;
+  const meta = `${formatHumanStatus(session.status)} · ${session.model ?? session.harness} · ${session.host}`;
+  const livePending = session.pendingInteraction ?? transcript?.pendingInteraction ?? null;
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -66,6 +68,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
           <span fg={T.ink}>
             <b>{session.name}</b>
           </span>
+          {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
           <span fg={T.muted}>  {truncateToWidth(meta, Math.max(12, Math.floor(innerW * 0.42)))}</span>
         </text>
         <box flexDirection="row" gap={2}>
@@ -83,8 +86,8 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
 
-      {/* Pending permission banner inside Watching view */}
-      {transcript?.pendingInteraction ? (
+      {/* Pending permission/question banner inside Watching view */}
+      {livePending ? (
         <box
           height={1}
           flexShrink={0}
@@ -94,15 +97,14 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
           backgroundColor={T.elevated}
           flexDirection="row"
           justifyContent="space-between"
-          onMouseDown={() =>
-            props.onReviewPermission(session.id, transcript.pendingInteraction!)
-          }
+          onMouseDown={() => props.onReviewPermission(session.id, livePending)}
         >
           <text fg={T.warn}>
-            ▲ awaiting permission: {truncateToWidth(transcript.pendingInteraction.title, Math.max(16, innerW - 14))}
+            {livePending.kind === "question" ? "▲ awaiting your answer: " : "▲ awaiting permission: "}
+            {truncateToWidth(livePending.title, Math.max(16, innerW - 24))}
           </text>
           <text fg={T.focus}>
-            <b>Review</b>
+            <b>{livePending.kind === "question" ? "Answer" : "Review"}</b>
           </text>
         </box>
       ) : null}

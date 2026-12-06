@@ -5,7 +5,12 @@ import type { ArtifactSummary } from "../../shared/artifacts.js";
 import { renderMarkdownLines } from "../markdown.js";
 import { statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
-import { formatSpecTimestamp, type ComposerAudiencePreview } from "./model.js";
+import {
+  formatHumanStatus,
+  formatSpecTimestamp,
+  resolveDisplayAuthorName,
+  type ComposerAudiencePreview,
+} from "./model.js";
 import { PromptBox, type PromptCompletionItem } from "./PromptBox.js";
 
 // =========================================================================
@@ -23,6 +28,8 @@ export interface ThreadDrawerProps {
   height: number;
   channelTitle: string;
   thread: BoardThread | null;
+  loadingError?: string | null;
+  sessions?: readonly AgentSession[];
   guests: readonly ThreadGuestEntry[];
   narrowMode: boolean;
   focusedRegion: "panel" | "panel-composer" | "other";
@@ -42,11 +49,12 @@ export interface ThreadDrawerProps {
 }
 
 export function ThreadDrawer(props: ThreadDrawerProps) {
-  const { width, height, channelTitle, thread, guests, narrowMode, focusedRegion } = props;
+  const { width, height, channelTitle, thread, loadingError, sessions, guests, narrowMode, focusedRegion } = props;
   const innerW = Math.max(20, width - 4);
 
   const renderMsg = (msg: BoardMessage, isRoot: boolean) => {
-    const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "you";
+    const rawAuthor = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "you";
+    const author = resolveDisplayAuthorName(rawAuthor, sessions ?? []);
     const time = formatSpecTimestamp(msg.createdAt);
     const lines = renderMarkdownLines(msg.text, Math.max(16, innerW), {
       keyPrefix: msg.id,
@@ -131,7 +139,11 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
       ) : null}
 
       <scrollbox flexGrow={1} flexShrink={1} flexBasis={0} width={width} backgroundColor={T.pane} paddingTop={1}>
-        {!thread ? (
+        {loadingError ? (
+          <box paddingLeft={2} paddingRight={2}>
+            <text fg={T.danger}>Failed to load thread: {loadingError}</text>
+          </box>
+        ) : !thread ? (
           <box paddingLeft={2}>
             <text fg={T.muted}>Loading thread…</text>
           </box>
@@ -153,12 +165,28 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
         width={width}
         value={props.draft}
         onChange={props.onDraftChange}
-        focused={focusedRegion === "panel-composer"}
-        audience={props.audience}
-        completions={props.completions}
+        focused={focusedRegion === "panel-composer" && Boolean(thread)}
+        audience={
+          loadingError
+            ? {
+                label: "Thread unavailable — close and retry",
+                compactLabel: "Thread unavailable",
+                guestInvites: [],
+                tone: "warn",
+              }
+            : !thread
+              ? {
+                  label: "Loading thread…",
+                  compactLabel: "Loading…",
+                  guestInvites: [],
+                  tone: "default",
+                }
+              : props.audience
+        }
+        completions={thread ? props.completions : []}
         completionIndex={props.completionIndex}
         onPickCompletion={props.onPickCompletion}
-        sending={props.sending}
+        sending={props.sending || !thread}
         checkboxLine={{
           label: `Also send to ${channelTitle}`,
           checked: props.alsoSendToChannel,
@@ -249,7 +277,7 @@ export function AgentsDrawer(props: AgentsDrawerProps) {
             const isSel = focused && selectedIndex === rowIdx;
             const isPoint = m.id === pointPersonId;
             const g = statusGlyph(m.status);
-            const activity = m.statusDetail?.trim() || m.status.replace(/_/g, " ");
+            const activity = m.statusDetail?.trim() || formatHumanStatus(m.status);
             return (
               <box
                 key={m.id}
@@ -305,6 +333,7 @@ export interface ArtifactsDrawerProps {
   height: number;
   channelTitle: string;
   artifacts: readonly ArtifactSummary[];
+  sessions?: readonly AgentSession[];
   selectedIndex: number;
   focused: boolean;
   narrowMode: boolean;
@@ -313,7 +342,7 @@ export interface ArtifactsDrawerProps {
 }
 
 export function ArtifactsDrawer(props: ArtifactsDrawerProps) {
-  const { width, height, channelTitle, artifacts, selectedIndex, focused, narrowMode } = props;
+  const { width, height, channelTitle, artifacts, sessions, selectedIndex, focused, narrowMode } = props;
   const innerW = Math.max(20, width - 4);
 
   return (
@@ -377,7 +406,8 @@ export function ArtifactsDrawer(props: ArtifactsDrawerProps) {
                 <text fg={T.dim}>{truncateToWidth(a.summary, Math.max(14, innerW - 2))}</text>
                 <box height={1} flexDirection="row" justifyContent="space-between">
                   <text fg={T.muted}>
-                    {a.author} · {a.annotationCount} {a.annotationCount === 1 ? "note" : "notes"}
+                    {resolveDisplayAuthorName(a.author, sessions ?? [])} · {a.annotationCount}{" "}
+                    {a.annotationCount === 1 ? "note" : "notes"}
                   </text>
                   <text fg={T.focus}>Open in browser ↗</text>
                 </box>

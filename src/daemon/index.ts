@@ -230,6 +230,8 @@ export class Hq2Daemon {
   private readonly enablePlugins: boolean;
   private readonly installGlobalHooks: boolean;
   private readonly previewMode: boolean;
+  private readonly requirePreviewGreeting: boolean;
+  private readonly greetedPreviewPeers = new WeakSet<NdjsonRpcPeer>();
   private readonly spawnRemoteTransport?: RemoteHostConnectionOptions["spawnTransport"];
   private readonly execGh?: ExecGhFn;
   private readonly openBrowser?: (url: string) => boolean;
@@ -238,6 +240,7 @@ export class Hq2Daemon {
   private config: Hq2Config;
   private server: Server | null = null;
   private readonly clientPeers = new Set<NdjsonRpcPeer>();
+  private readonly clientSockets = new Set<Socket>();
   private readonly remoteProxies = new Map<string, RemoteHostProxy>();
   private readonly remoteSnapshots = new Map<string, DaemonSnapshot>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -284,6 +287,7 @@ export class Hq2Daemon {
     const defaultGlobalHome = resolve(join(homedir(), ".hq2"));
     const isNonDefaultHome = resolve(this.hq2Home) !== defaultGlobalHome;
     this.previewMode = process.env.HQ2_PREVIEW === "1" || isNonDefaultHome;
+    this.requirePreviewGreeting = process.env.HQ2_PREVIEW === "1";
     // NEVER touch global harness hooks (~/.codex/hooks.json, ~/.gemini/config/hooks.json) or shared
     // ~/.agents/skills/hq2 when running in preview mode, non-default HQ2_HOME, or tests!
     this.installGlobalHooks =
@@ -295,7 +299,13 @@ export class Hq2Daemon {
     this.execGh = options?.execGh;
     this.openBrowser = options?.openBrowser;
 
-    this.tmux = options?.tmux ?? new TmuxController({ hq2Home: this.hq2Home });
+    const previewSocket = process.env.HQ2_TMUX_SOCKET?.trim();
+    const previewCliForTmux = this.previewMode
+      ? `HQ2_HOME=${JSON.stringify(this.hq2Home)} HQ2_SOCKET=${JSON.stringify(this.socketPath)}${previewSocket ? ` HQ2_TMUX_SOCKET=${JSON.stringify(previewSocket)}` : ""} HQ2_PREVIEW=1 ${JSON.stringify(this.hq2Bin)}`
+      : "hq2";
+    this.tmux =
+      options?.tmux ??
+      new TmuxController({ hq2Home: this.hq2Home, hq2CliCommand: previewCliForTmux });
     this.registry = options?.registry ?? new HarnessRegistry();
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
     this.boardRouter =
@@ -782,6 +792,14 @@ export class Hq2Daemon {
       peer.dispose(new Error("hq2d shutting down"));
     }
     this.clientPeers.clear();
+    for (const sock of [...this.clientSockets]) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    this.clientSockets.clear();
 
     if (this.server) {
       const srv = this.server;
@@ -850,9 +868,13 @@ export class Hq2Daemon {
       pointPersonByConversation: ws.pointPersonByConversation,
       pointPersonRanking: ws.pointPersonRanking,
       removedThreadGuests: ws.removedThreadGuests,
+      decisionThreadAuthors: ws.decisionThreadAuthors,
       assistantSession: this.getAssistantSession(),
       onGuestReinvited: (threadId, profile) => {
         this.workspaceStore.reinviteThreadGuest(threadId, profile);
+      },
+      onDecisionThreadRoot: (threadId, authorProfile) => {
+        this.workspaceStore.recordDecisionThreadAuthor(threadId, authorProfile);
       },
     };
   }
@@ -912,6 +934,7 @@ export class Hq2Daemon {
     threadId?: string;
   }): Promise<{
     message: import("../shared/workspace.js").LocalConversationMessage;
+    deliveredSessionIds: string[];
     queuedSessionIds: string[];
     stoppedTargetNames: string[];
   }> {
@@ -1010,12 +1033,17 @@ export class Hq2Daemon {
     });
 
     const rootThreadId = params.threadId ?? msg.id;
+    const rootMsg =
+      params.threadId
+        ? (this.workspaceStore.findLocalThread(params.threadId)?.thread.root ?? msg)
+        : msg;
+    const deliveredSessionIds: string[] = [];
     const queuedSessionIds: string[] = [];
     const reason: WakeupEvent["reason"] =
       resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
 
-    // 3. Deliver via sendWakeupToSession so hold-and-queue (working/waiting_for_input/attached)
-    //    applies identically to Board messages, and agents reply explicitly via `hq2 board reply local_...`!
+    // 3. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
+    //    strictly from the ACTUAL `{ delivered, queued }` result (reviews 479 #1, 480 #1)!
     for (const target of resolved.recipients) {
       const event: WakeupEvent = {
         id: randomUUID(),
@@ -1035,20 +1063,22 @@ export class Hq2Daemon {
           },
         ],
       };
-      if (
-        target.status === "working" ||
-        target.status === "waiting_for_input" ||
-        target.attachedClients > 0
-      ) {
+      const delivery = await this.sendWakeupToSession(target.id, event, undefined, {
+        conversationId: convId,
+        rootMessage: rootMsg,
+      });
+      if (delivery?.delivered) {
+        deliveredSessionIds.push(target.id);
+      } else if (delivery?.queued) {
         queuedSessionIds.push(target.id);
       }
-      await this.sendWakeupToSession(target.id, event);
     }
 
     this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
     this.broadcastSnapshot();
     return {
       message: msg,
+      deliveredSessionIds,
       queuedSessionIds,
       stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
     };
@@ -1112,6 +1142,7 @@ export class Hq2Daemon {
     const tmuxSession = `hq2-panes-${safeSlug}`;
     const envParts = [
       `HQ2_HOME=${JSON.stringify(this.hq2Home)}`,
+      `HQ2_SOCKET=${JSON.stringify(this.socketPath)}`,
       `HQ2_TMUX_SOCKET=${JSON.stringify(this.tmux.socketName)}`,
     ];
     if (this.previewMode) envParts.push("HQ2_PREVIEW=1");
@@ -1209,8 +1240,11 @@ export class Hq2Daemon {
       channel,
     });
 
-    // Post or update one card in the artifact's home conversation (idempotent on retry)
-    if (!res.deduplicated) {
+    // Post or update one card in the artifact's home conversation.
+    // On idempotent retry (`res.deduplicated`), ALSO retry posting if Board was previously offline
+    // and the card/reply wasn't delivered yet (`!res.revision.cardPosted` or `!res.artifact.threadId`; review 468 #3)!
+    const needsCardPost = !res.deduplicated || !res.revision.cardPosted || !res.artifact.threadId;
+    if (needsCardPost) {
       const cardText = formatArtifactPostText(
         res.artifact,
         res.revision,
@@ -1228,6 +1262,12 @@ export class Hq2Daemon {
               text: cardText,
               asProfile: caller?.boardProfile ?? author,
             });
+            this.artifactStore.markRevisionCardPosted(
+              res.artifact.ref,
+              res.revision.number,
+              caller?.host ?? this.hostAlias,
+            );
+            res.revision.cardPosted = true;
           } else {
             const posted = await this.boardRouter.postMessage({
               channel,
@@ -1237,12 +1277,18 @@ export class Hq2Daemon {
             });
             if (posted?.id) {
               this.artifactStore.setThreadId(res.artifact.ref, posted.id);
+              this.artifactStore.markRevisionCardPosted(
+                res.artifact.ref,
+                res.revision.number,
+                caller?.host ?? this.hostAlias,
+              );
               res.artifact.threadId = posted.id;
+              res.revision.cardPosted = true;
               this.boardRouter.seedSeenMessageIds([posted.id]);
             }
           }
         } catch {
-          // Keep artifact persisted locally even if Board is momentarily offline
+          // Keep artifact persisted locally so an idempotent retry can deliver the card once Board reconnects
         }
       } else {
         const localMsg = this.workspaceStore.appendLocalMessage(conversationId, {
@@ -1257,6 +1303,12 @@ export class Hq2Daemon {
           this.artifactStore.setThreadId(res.artifact.ref, localMsg.id);
           res.artifact.threadId = localMsg.id;
         }
+        this.artifactStore.markRevisionCardPosted(
+          res.artifact.ref,
+          res.revision.number,
+          caller?.host ?? this.hostAlias,
+        );
+        res.revision.cardPosted = true;
       }
     }
 
@@ -1353,12 +1405,128 @@ export class Hq2Daemon {
     return res;
   }
 
+  async readArtifactWithFederation(ref: string): Promise<import("./artifacts.js").ReadArtifactResult> {
+    // Support host-qualified refs (`mini:A1@1`) so independent stores on different machines never collide (review 479)
+    const qualified = ref.trim().match(/^([a-zA-Z0-9._-]+):(A\d+(?:@\d+)?)$/i);
+    if (qualified) {
+      const targetHost = qualified[1]!;
+      const innerRef = qualified[2]!;
+      if (targetHost === "local" || targetHost === this.hostAlias) {
+        return this.artifactStore.read(innerRef);
+      }
+      const proxy = this.remoteProxies.get(targetHost);
+      if (!proxy || proxy.state.status !== "connected") {
+        throw new Error(`Remote host "${targetHost}" is not connected; cannot read ${ref}.`);
+      }
+      const remote = await proxy.call<import("./artifacts.js").ReadArtifactResult>(
+        "artifact.read",
+        { ref: innerRef },
+      );
+      if (remote?.artifact && !remote.artifact.originHost) {
+        remote.artifact.originHost = targetHost;
+      }
+      return remote;
+    }
+
+    try {
+      return this.artifactStore.read(ref);
+    } catch (localErr) {
+      for (const [alias, proxy] of this.remoteProxies.entries()) {
+        if (proxy.state.status !== "connected") continue;
+        try {
+          const remote = await proxy.call<import("./artifacts.js").ReadArtifactResult>(
+            "artifact.read",
+            { ref },
+          );
+          if (remote?.artifact) {
+            if (!remote.artifact.originHost) remote.artifact.originHost = alias;
+            return remote;
+          }
+        } catch {
+          // Try next connected host
+        }
+      }
+      throw localErr;
+    }
+  }
+
+  async listArtifactsWithFederation(
+    conversationId?: string,
+  ): Promise<import("../shared/artifacts.js").ArtifactSummary[]> {
+    const local = this.artifactStore.list(conversationId);
+    const out: import("../shared/artifacts.js").ArtifactSummary[] = [...local];
+    const localRefs = new Set(local.map((a) => a.ref.toUpperCase()));
+    for (const [alias, proxy] of this.remoteProxies.entries()) {
+      if (proxy.state.status !== "connected") continue;
+      try {
+        const remote = await proxy.call<import("../shared/artifacts.js").ArtifactSummary[]>(
+          "artifact.list",
+          conversationId ? { conversationId } : {},
+        );
+        for (const item of remote ?? []) {
+          const collides = localRefs.has(item.ref.toUpperCase());
+          out.push(
+            collides
+              ? {
+                  ...item,
+                  ref: `${alias}:${item.ref}`,
+                  latestRevisionRef: `${alias}:${item.latestRevisionRef}`,
+                }
+              : item,
+          );
+        }
+      } catch {
+        // Ignore remote host errors during listing
+      }
+    }
+    return out.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  }
+
   async openArtifactUrl(ref: string, revision?: number): Promise<{ url: string; ref: string }> {
-    const parsed = this.artifactStore.read(revision !== undefined ? `${ref}@${revision}` : ref);
-    await this.artifactServer.ensureStarted();
-    const url =
-      this.artifactServer.getArtifactUrl(parsed.artifact.ref, parsed.revision.number) ?? "";
-    return { url, ref: parsed.openedRef };
+    const qualified = ref.trim().match(/^([a-zA-Z0-9._-]+):(A\d+(?:@\d+)?)$/i);
+    if (qualified) {
+      const targetHost = qualified[1]!;
+      const innerRef = qualified[2]!;
+      if (targetHost !== "local" && targetHost !== this.hostAlias) {
+        const proxy = this.remoteProxies.get(targetHost);
+        if (!proxy || proxy.state.status !== "connected") {
+          throw new Error(`Remote host "${targetHost}" is not connected; cannot open ${ref}.`);
+        }
+        const remote = await proxy.call<{ url: string; ref: string }>("artifact.openUrl", {
+          ref: innerRef,
+          revision,
+        });
+        return { url: remote.url, ref: `${targetHost}:${remote.ref}` };
+      }
+      ref = innerRef;
+    }
+    const fullRef = revision !== undefined ? `${ref}@${revision}` : ref;
+    try {
+      const parsed = this.artifactStore.read(fullRef);
+      await this.artifactServer.ensureStarted();
+      const url =
+        this.artifactServer.getArtifactUrl(parsed.artifact.ref, parsed.revision.number) ?? "";
+      return { url, ref: parsed.openedRef };
+    } catch (localErr) {
+      for (const [alias, proxy] of this.remoteProxies.entries()) {
+        if (proxy.state.status !== "connected") continue;
+        try {
+          const remote = await proxy.call<{ url: string; ref: string }>("artifact.openUrl", {
+            ref,
+            revision,
+          });
+          if (remote?.url) {
+            return {
+              url: remote.url,
+              ref: `${alias}:${remote.ref}`,
+            };
+          }
+        } catch {
+          // Try next host
+        }
+      }
+      throw localErr;
+    }
   }
 
   getAssistantSession(): AgentSession | undefined {
@@ -3639,9 +3807,47 @@ export class Hq2Daemon {
     sessionId: string,
     event: WakeupEvent,
     customPromptText?: string,
+    mirrorLocalRoot?: {
+      conversationId: string;
+      rootMessage: import("../shared/protocol.js").BoardMessage;
+    },
   ): Promise<{ delivered: boolean; queued: boolean }> {
-    const session = this.state.sessions.find((s) => s.id === sessionId);
-    if (!session || session.desiredState !== "running") {
+    if (mirrorLocalRoot && mirrorLocalRoot.rootMessage.id.startsWith("local_")) {
+      this.workspaceStore.appendLocalMessage(mirrorLocalRoot.conversationId, {
+        id: mirrorLocalRoot.rootMessage.id,
+        channel: mirrorLocalRoot.rootMessage.channel,
+        threadId: mirrorLocalRoot.rootMessage.threadId,
+        parentId: mirrorLocalRoot.rootMessage.parentId,
+        text: mirrorLocalRoot.rootMessage.text,
+        createdAt: mirrorLocalRoot.rootMessage.createdAt,
+        by: mirrorLocalRoot.rootMessage.by,
+        labels: mirrorLocalRoot.rootMessage.labels,
+      });
+    }
+
+    const resolved = this.findSession(sessionId);
+    if (!resolved) {
+      return { delivered: false, queued: false };
+    }
+    if (resolved.remoteHost) {
+      const proxy = this.remoteProxies.get(resolved.remoteHost);
+      if (!proxy || proxy.state.status !== "connected") {
+        return { delivered: false, queued: false };
+      }
+      try {
+        return await proxy.call<{ delivered: boolean; queued: boolean }>("session.wakeup", {
+          sessionId: resolved.session.id,
+          event,
+          customPromptText,
+          mirrorLocalRoot,
+        });
+      } catch {
+        return { delivered: false, queued: false };
+      }
+    }
+
+    const session = resolved.session;
+    if (session.desiredState !== "running") {
       return { delivered: false, queued: false };
     }
 
@@ -3684,7 +3890,7 @@ export class Hq2Daemon {
         },
         {
           repoRoot: session.repoRoot,
-          fallback: formatWakeupPrompt(event, boardFlags),
+          fallback: formatWakeupPrompt(event, boardFlags, this.getAgentCliCommand()),
         },
       ));
     if (!promptText) {
@@ -5259,6 +5465,7 @@ export class Hq2Daemon {
           by: { profile: sender.boardProfile ?? sender.name, name: sender.name },
           labels,
         });
+        this.workspaceStore.recordDecisionThreadAuthor(local.id, sender.boardProfile ?? sender.name);
         this.broadcastSnapshot();
         return { channel: convId, threadId: local.id, posted: true };
       }
@@ -5274,6 +5481,7 @@ export class Hq2Daemon {
       labels,
     });
     if (posted?.id) {
+      this.workspaceStore.recordDecisionThreadAuthor(posted.id, sender?.boardProfile ?? "hq2");
       this.boardRouter.seedSeenMessageIds([posted.id]);
       this.broadcast({ type: "board.activity", channel: targetChannel, threadId: posted.id });
     }
@@ -5803,6 +6011,7 @@ export class Hq2Daemon {
         sessionId: authorSession?.id,
       });
       this.dispatchImmediateBoardWakeups(msg);
+      this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: msg });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
       this.broadcastSnapshot();
       return msg;
@@ -6415,8 +6624,19 @@ export class Hq2Daemon {
    * thread with a single new message uses the `board-wakeup` prompt; anything else lists
    * every thread with its count, "since" time and authors.
    */
+  /**
+   * Returns the exact CLI command agents & tmux bindings should invoke.
+   * In preview mode, binds the absolute `hq2Bin`, `HQ2_HOME`, `HQ2_SOCKET`, and `HQ2_TMUX_SOCKET`
+   * so shell startup PATH reordering can NEVER hit the stable `hq2` binary (reviews 472–474).
+   */
+  getAgentCliCommand(): string {
+    if (!this.previewMode) return "hq2";
+    return `HQ2_HOME=${JSON.stringify(this.hq2Home)} HQ2_SOCKET=${JSON.stringify(this.socketPath)} HQ2_TMUX_SOCKET=${JSON.stringify(this.tmux.socketName)} HQ2_PREVIEW=1 ${JSON.stringify(this.hq2Bin)}`;
+  }
+
   private async renderThreadNotes(session: AgentSession, wakeups: WakeupEvent[]): Promise<string> {
     if (wakeups.length === 0) return "";
+    const cli = this.getAgentCliCommand();
     const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
     const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
     const hashed = (channel: string) => (channel.startsWith("#") ? channel : `#${channel}`);
@@ -6425,7 +6645,7 @@ export class Hq2Daemon {
       if (only.threadId.startsWith("local_")) {
         const inline = formatInlineWakeupMessages(only);
         const asFlag = session.kind === "assistant" ? " --as hq2" : "";
-        return `New message in local conversation ${hashed(only.channel)} (thread ${only.threadId}):\n\n${inline}\n\nReply directly with \`hq2 board reply ${only.threadId} "..."${asFlag}\`, or read earlier messages with \`hq2 board read ${only.threadId} --tail 10\`.`;
+        return `New message in local conversation ${hashed(only.channel)} (thread ${only.threadId}):\n\n${inline}\n\nReply directly with \`${cli} board reply ${only.threadId} "..."${asFlag}\`, or read earlier messages with \`${cli} board read ${only.threadId} --tail 10\`.`;
       }
       const rendered = await this.renderSystemPrompt(
         "board-wakeup",
@@ -6442,13 +6662,16 @@ export class Hq2Daemon {
         },
         {
           repoRoot: session.repoRoot,
-          fallback: formatWakeupPrompt(only, boardFlags),
+          fallback: formatWakeupPrompt(only, boardFlags, this.getAgentCliCommand()),
         },
       );
+      const previewRewritten = this.previewMode
+        ? rendered.replace(/\bhq2 (board|artifact|send|peers)\b/g, `${cli} $1`)
+        : rendered;
       if (session.kind === "assistant") {
-        return `${rendered}\n\n(Target routing: post your reply explicitly to ${hashed(only.channel)} thread \`${only.threadId}\` with \`hq2 board reply ${only.threadId} "..." --as hq2\` so concurrent conversations never mix.)`;
+        return `${previewRewritten}\n\n(Target routing: post your reply explicitly to ${hashed(only.channel)} thread \`${only.threadId}\` with \`${cli} board reply ${only.threadId} "..." --as hq2\` so concurrent conversations never mix.)`;
       }
-      return rendered;
+      return previewRewritten;
     }
     const threadNotes = formatThreadNotes(wakeups);
     const renderedBatch = await this.renderSystemPrompt(
@@ -6863,8 +7086,9 @@ export class Hq2Daemon {
     const rawProfile = session.boardProfile ?? session.name;
     const roleSnippet = session.role ? `, role \`${session.role}\`` : "";
     const modeSnippet = team?.templateName ? `, mode \`${team.templateName}\`` : "";
+    const cli = this.getAgentCliCommand();
     parts.push(
-      `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}). Load the \`hq2\` skill (\`hq2 peers\`, \`hq2 send\`, \`hq2 broadcast\`, \`hq2 peek\`, \`hq2 decision\`, \`hq2 notify\`) whenever you need to inspect the org chart or message other agents. If the user asks you to notify them later about specific events, run \`hq2 notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`hq2 notify "<msg>"\` when the event occurs. On Vercel Board (\`vercel board post\` / \`reply\`), always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
+      `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}).${this.previewMode ? ` PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH) — e.g. \`${cli} board reply <id> "..."\`, \`${cli} artifact publish ...\`, \`${cli} peers\`.` : ""} Load the \`hq2\` skill (\`${cli} peers\`, \`${cli} send\`, \`${cli} broadcast\`, \`${cli} peek\`, \`${cli} decision\`, \`${cli} notify\`, \`${cli} artifact\`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run \`${cli} notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`${cli} notify "<msg>"\` when the event occurs. On Vercel Board (\`vercel board post\` / \`reply\`), always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
     );
     if (team?.context?.trim()) {
       parts.push(`## Shared Team Context (${team.name})\n\n${team.context.trim()}`);
@@ -6996,11 +7220,32 @@ export class Hq2Daemon {
     const server = createServer((socket: Socket) => {
       const peer = new NdjsonRpcPeer(socket, socket, {
         role: "server",
-        onRequest: (method, params) => this.handleRpcRequest(method, params),
+        onRequest: (method, params) => {
+          if (method === "client.hello") {
+            this.greetedPreviewPeers.add(peer);
+            return {
+              ok: true,
+              previewMode: this.previewMode,
+              buildTag: "redesign-preview",
+              cliCommand: this.getAgentCliCommand(),
+            };
+          }
+          if (this.requirePreviewGreeting && !this.greetedPreviewPeers.has(peer)) {
+            throw new Error(
+              `CLI/daemon version mismatch: this daemon is running an isolated hq2 preview. Run the preview CLI instead: ${this.getAgentCliCommand()}`,
+            );
+          }
+          return this.handleRpcRequest(method, params);
+        },
       });
       this.clientPeers.add(peer);
+      this.clientSockets.add(socket);
+      socket.once("close", () => {
+        this.clientSockets.delete(socket);
+      });
       peer.onClose(() => {
         this.clientPeers.delete(peer);
+        this.clientSockets.delete(socket);
       });
       peer.sendHandshake({
         version: HQ2_VERSION,
@@ -7008,6 +7253,13 @@ export class Hq2Daemon {
         pid: process.pid,
         platform: process.platform,
         hostAlias: this.hostAlias,
+        ...(this.previewMode
+          ? {
+              previewMode: true,
+              buildTag: "redesign-preview",
+              cliCommand: this.getAgentCliCommand(),
+            }
+          : {}),
       });
     });
 
@@ -7099,6 +7351,18 @@ export class Hq2Daemon {
         return this.prepareAttachSession(String(p.target), {
           allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),
         });
+      case "session.wakeup":
+        return this.sendWakeupToSession(
+          String(p.sessionId ?? ""),
+          p.event as WakeupEvent,
+          typeof p.customPromptText === "string" ? p.customPromptText : undefined,
+          p.mirrorLocalRoot && typeof p.mirrorLocalRoot === "object"
+            ? (p.mirrorLocalRoot as {
+                conversationId: string;
+                rootMessage: import("../shared/protocol.js").BoardMessage;
+              })
+            : undefined,
+        );
       case "session.nextWaiting": {
         const next = this.state.sessions.find((s) => s.status === "waiting_for_input");
         if (next) {
@@ -7379,6 +7643,10 @@ export class Hq2Daemon {
         this.workspaceStore.markActivityRead(Array.isArray(p.ids) ? (p.ids as string[]) : []);
         this.broadcastSnapshot();
         return { ok: true };
+      case "workspace.markDecisionSettled":
+        this.workspaceStore.markDecisionSettled(String(p.threadId ?? ""));
+        this.broadcastSnapshot();
+        return { ok: true };
       case "workspace.setPointPerson":
         this.workspaceStore.setPointPerson(
           String(p.conversationId ?? ""),
@@ -7451,13 +7719,13 @@ export class Hq2Daemon {
       case "artifact.publish":
         return this.publishArtifact(p as unknown as PublishArtifactInput & { callerSessionId?: string });
       case "artifact.read":
-        return this.artifactStore.read(String(p.ref ?? ""));
+        return this.readArtifactWithFederation(String(p.ref ?? ""));
       case "artifact.annotate":
         return this.annotateArtifact(
           p as unknown as AnnotateArtifactInput & { callerSessionId?: string },
         );
       case "artifact.list":
-        return this.artifactStore.list(
+        return this.listArtifactsWithFederation(
           typeof p.conversationId === "string" && p.conversationId.trim()
             ? p.conversationId.trim()
             : undefined,
@@ -7498,6 +7766,24 @@ export class Hq2Daemon {
       onRemoteEvent: (alias, evt) => {
         if (evt.type === "snapshot") {
           this.remoteSnapshots.set(alias, evt.snapshot);
+        } else if (evt.type === "local.reply") {
+          // Mirror remote agent's local thread reply back into the hub's workspaceStore (review 479 #1)
+          const m = evt.message;
+          this.workspaceStore.appendLocalMessage(evt.conversationId, {
+            id: m.id,
+            channel: m.channel,
+            threadId: m.threadId,
+            parentId: m.parentId,
+            text: m.text,
+            createdAt: m.createdAt,
+            by: m.by,
+            labels: m.labels,
+          });
+          this.broadcast({
+            type: "board.activity",
+            channel: m.channel,
+            threadId: m.threadId ?? m.id,
+          });
         }
         this.broadcastSnapshot();
       },

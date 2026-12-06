@@ -136,13 +136,18 @@ export function WatchAgentView({ client, target, onTakeControl }: WatchAgentView
 
   const initiateTakeControl = useCallback(() => {
     if (!session) return;
-    if (session.status === "working" && session.runtimeMode === "protocol") {
+    const hasPending = Boolean(transcript?.pendingInteraction ?? session.pendingInteraction);
+    if (
+      session.runtimeMode === "protocol" &&
+      (session.status === "working" || session.status === "waiting_for_input" || hasPending)
+    ) {
       setGuardIdx(0);
       setGuardOpen(true);
       return;
     }
-    onTakeControl?.(session, { allowInterrupt: true });
-  }, [session, onTakeControl]);
+    // Never pass allowInterrupt: true unless the operator explicitly chose "Interrupt & attach" (reviews 479 #2, 480 #2)!
+    onTakeControl?.(session, { allowInterrupt: false });
+  }, [session, transcript?.pendingInteraction, onTakeControl]);
 
   const sendDraft = async () => {
     if (!session) return;
@@ -433,14 +438,26 @@ export function WatchAgentView({ client, target, onTakeControl }: WatchAgentView
           columns={columns}
           rows={rows}
           onRespond={async (choice) => {
-            await client.call("session.respondInteraction", {
+            const res = await client.call<{ ok?: boolean }>("session.respondInteraction", {
               sessionId: reviewReq.sessionId,
               interactionId: reviewReq.interaction.id,
               optionId: choice.optionId,
               decision: choice.decision,
+              comment: choice.comment,
+              answers: choice.answers,
             });
             setReviewReq(null);
-            setStatusMsg(choice.decision === "deny" ? "Denied command." : "Authorized command.");
+            if (!res?.ok) {
+              setStatusMsg("Already answered or expired elsewhere.");
+              return;
+            }
+            setStatusMsg(
+              reviewReq.interaction.kind === "question"
+                ? "Answer sent."
+                : choice.decision === "deny"
+                  ? "Denied command."
+                  : "Authorized command.",
+            );
           }}
           onLeavePending={() => setReviewReq(null)}
         />

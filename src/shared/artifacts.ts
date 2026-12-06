@@ -35,6 +35,8 @@ export interface ArtifactRevision {
   parts: ArtifactPart[];
   /** Optional idempotency key to prevent duplicate revisions on retry. */
   idempotencyKey?: string;
+  /** True once this revision's conversation card/reply has been posted (allows safe retry if Board was offline). */
+  cardPosted?: boolean;
 }
 
 export interface ArtifactAnnotationAnchor {
@@ -80,6 +82,8 @@ export interface ArtifactRecord {
   channel: string;
   /** Thread root message ID of the artifact card in its conversation. */
   threadId?: string;
+  /** Host alias where this artifact was published (used for cross-host lookup). */
+  originHost?: string;
   createdAt: string;
   updatedAt: string;
   revisions: ArtifactRevision[];

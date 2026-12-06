@@ -140,6 +140,19 @@ export class ArtifactBrowserServer {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // Reject foreign Host headers on EVERY route (DNS rebinding defense; review 476 #4)
+    const hostHeader = (req.headers.host ?? "").trim().toLowerCase();
+    const allowedHosts = new Set([
+      `127.0.0.1:${this.port}`,
+      `localhost:${this.port}`,
+      `[::1]:${this.port}`,
+    ]);
+    if (!hostHeader || !allowedHosts.has(hostHeader)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden: invalid Host header");
+      return;
+    }
+
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.port || 80}`);
     const pathname = decodeURIComponent(url.pathname);
 

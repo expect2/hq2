@@ -43,7 +43,9 @@ import {
   computeResponsiveLayout,
   navTargetToConversationId,
   resolveComposerAudience,
+  resolveDisplayAuthorName,
   resolveInitialNavTarget,
+  stripInlineMarkdown,
   type ActivityItem,
   type FocusRegion,
   type SidePanelState,
@@ -61,6 +63,7 @@ import { Sidebar, type SidebarItem } from "./Sidebar.js";
 export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
   setLastConversation?(conversationId: string): Promise<void>;
   markActivityRead?(ids: string[]): Promise<void>;
+  markDecisionSettled?(threadId: string): Promise<void>;
   setPointPerson?(conversationId: string, sessionId: string | null): Promise<void>;
   updatePointPersonRanking?(patch: Partial<PointPersonRankingConfig>): Promise<PointPersonRankingConfig>;
   removeThreadGuest?(threadId: string, profile: string): Promise<void>;
@@ -138,6 +141,8 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
 
   const [threads, setThreads] = useState<BoardThreadSummary[]>([]);
   const [threadCache, setThreadCache] = useState<Record<string, BoardThread>>({});
+  const [threadLoadErrors, setThreadLoadErrors] = useState<Record<string, string>>({});
+  const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
   const [boardActivityTick, setBoardActivityTick] = useState(0);
   const [transcripts, setTranscripts] = useState<Map<string, SessionTranscriptSnapshot>>(
@@ -296,15 +301,31 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   useEffect(() => {
     if (sidePanel?.kind !== "thread" || !backend.readBoardThread) return;
     const tid = sidePanel.threadId;
+    if (tid.startsWith("local_")) return;
     let alive = true;
+    setThreadLoadErrors((prev) => {
+      if (!(tid in prev)) return prev;
+      const next = { ...prev };
+      delete next[tid];
+      return next;
+    });
     void backend
       .readBoardThread(tid)
       .then((th) => {
-        if (alive && th) {
+        if (!alive) return;
+        if (th) {
           setThreadCache((prev) => ({ ...prev, [tid]: th }));
+        } else {
+          setThreadLoadErrors((prev) => ({ ...prev, [tid]: "Thread not found." }));
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!alive) return;
+        setThreadLoadErrors((prev) => ({
+          ...prev,
+          [tid]: err instanceof Error ? err.message : String(err),
+        }));
+      });
     return () => {
       alive = false;
     };
@@ -325,16 +346,27 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     }
   }, [target, workspace.lastConversationId, backend]);
 
+  // Effective workspace including optimistic settled decisions so Activity updates immediately
+  const effectiveWorkspace = useMemo<WorkspaceState>(
+    () => ({
+      ...workspace,
+      settledDecisionIds: [
+        ...new Set([...(workspace.settledDecisionIds ?? []), ...localSettledDecisions]),
+      ],
+    }),
+    [workspace, localSettledDecisions],
+  );
+
   // Activity items (awaiting vs forYou)
   const { awaiting, forYou } = useMemo(
     () =>
       buildActivityItems({
         snapshot,
-        workspace,
+        workspace: effectiveWorkspace,
         threads,
         transcriptsBySession: transcripts,
       }),
-    [snapshot, workspace, threads, transcripts],
+    [snapshot, effectiveWorkspace, threads, transcripts],
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
 
@@ -447,23 +479,29 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         .filter((th) => normalizeChannel(th.channel) === chan)
         .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 
+      const settledSet = new Set(effectiveWorkspace.settledDecisionIds ?? []);
       for (const th of matchingThreads) {
-        const authorSession = sessionsByProfile.get(th.authorLabel.toLowerCase().replace(/^@/, ""));
+        const cleanAuthor = th.authorLabel.toLowerCase().replace(/^@?(?:hq2\/)?/, "");
+        const authorSession =
+          sessionsByProfile.get(cleanAuthor) ??
+          snapshot.sessions.find((s) => s.name.toLowerCase() === cleanAuthor);
         const isOpenReq =
           th.labels?.status === "open" &&
-          (th.labels?.request === "decision" || th.labels?.request === "question");
+          (th.labels?.request === "decision" || th.labels?.request === "question") &&
+          !settledSet.has(th.id);
         items.push({
           id: th.id,
           message: {
             id: th.id,
             channel: th.channel,
-            text: th.title === th.preview ? th.title : `${th.title}\n${th.preview}`,
+            // Always show the real root message text — NEVER concatenate the latest reply preview under the root author (review 469 #1)!
+            text: th.rootText ?? th.title,
             createdAt: th.createdAt,
             by: { name: th.authorLabel, profile: th.isHuman ? undefined : th.authorLabel },
             labels: th.labels,
             replyCount: th.replyCount,
           },
-          authorName: authorSession?.name ?? th.authorLabel,
+          authorName: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
           authorRole: authorSession?.role,
           authorSession,
           replyCount: th.replyCount,
@@ -481,21 +519,25 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         items.push({
           id: m.id,
           message: m,
-          authorName: m.by?.name ?? m.by?.profile ?? "you",
+          authorName: resolveDisplayAuthorName(m.by?.name ?? m.by?.profile ?? "you", snapshot.sessions),
           replyCount: replies.length,
         });
       }
 
-      // Inline live permission requests for members of this team/group (Review button only!)
+      // Inline live permission/question requests for members of this team/group (Review/Answer button only!)
       for (const member of activeMembers) {
         const pending = member.pendingInteraction ?? transcripts.get(member.id)?.pendingInteraction;
         if (!pending) continue;
+        const promptText =
+          pending.kind === "question"
+            ? pending.questions?.[0]?.question || pending.detail || pending.title
+            : `Wants to run \`${pending.detail || pending.title}\``;
         items.push({
           id: `perm:${member.id}:${pending.id}`,
           message: {
             id: `perm:${member.id}:${pending.id}`,
             channel: chan,
-            text: `Wants to run \`${pending.detail || pending.title}\``,
+            text: promptText,
             createdAt: pending.requestedAt,
             by: { name: member.name, profile: member.boardProfile },
           },
@@ -510,7 +552,8 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         });
       }
     } else if (activeSolo) {
-      // Standalone conversation (same shape as a 1-agent team!)
+      // Standalone Tier-1 conversation shows ONLY explicit conversation posts + live pending requests.
+      // NEVER splice private Tier-2 session transcript items into the Tier-1 stream (review 469 #3)!
       const allSoloLocal =
         localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? [];
       const localMsgs = allSoloLocal.filter((m) => !m.threadId);
@@ -519,63 +562,34 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
         items.push({
           id: m.id,
           message: m,
-          authorName: m.by?.name ?? m.by?.profile ?? "you",
+          authorName: resolveDisplayAuthorName(m.by?.name ?? m.by?.profile ?? "you", snapshot.sessions),
           replyCount: replies.length,
         });
       }
-      // Show transcript user prompts + final assistant replies when no local posts mirror them yet
-      const tr = transcripts.get(activeSolo.id);
-      if (tr) {
-        for (const it of tr.items) {
-          if (it.kind === "user" && it.source?.label !== "session") {
-            if (items.some((x) => x.message.text.trim() === it.text.trim())) continue;
-            items.push({
-              id: `tr-u:${it.id}`,
-              message: {
-                id: `tr-u:${it.id}`,
-                channel: activeConvId,
-                text: it.text,
-                createdAt: it.timestamp ?? activeSolo.lastActivityAt,
-                by: { name: "you" },
-              },
-              authorName: "you",
-              replyCount: 0,
-            });
-          } else if (it.kind === "assistant" && !it.streaming && it.text.trim()) {
-            items.push({
-              id: `tr-a:${it.id}`,
-              message: {
-                id: `tr-a:${it.id}`,
-                channel: activeConvId,
-                text: it.text,
-                createdAt: it.timestamp ?? activeSolo.lastActivityAt,
-                by: { name: activeSolo.name, profile: activeSolo.boardProfile },
-              },
-              authorName: activeSolo.name,
-              authorSession: activeSolo,
-              replyCount: 0,
-            });
-          }
-        }
-        if (tr.pendingInteraction) {
-          items.push({
-            id: `perm:${activeSolo.id}:${tr.pendingInteraction.id}`,
-            message: {
-              id: `perm:${activeSolo.id}:${tr.pendingInteraction.id}`,
-              channel: activeConvId,
-              text: `Wants to run \`${tr.pendingInteraction.detail || tr.pendingInteraction.title}\``,
-              createdAt: tr.pendingInteraction.requestedAt,
-              by: { name: activeSolo.name, profile: activeSolo.boardProfile },
-            },
-            authorName: activeSolo.name,
-            authorSession: activeSolo,
-            replyCount: 0,
-            isOpenRequest: true,
-            requestKind: tr.pendingInteraction.kind === "question" ? "question" : "permission",
-            pendingInteraction: tr.pendingInteraction,
-            sessionId: activeSolo.id,
-          });
-        }
+      const soloPending =
+        activeSolo.pendingInteraction ?? transcripts.get(activeSolo.id)?.pendingInteraction;
+      if (soloPending) {
+        const promptText =
+          soloPending.kind === "question"
+            ? soloPending.questions?.[0]?.question || soloPending.detail || soloPending.title
+            : `Wants to run \`${soloPending.detail || soloPending.title}\``;
+        items.push({
+          id: `perm:${activeSolo.id}:${soloPending.id}`,
+          message: {
+            id: `perm:${activeSolo.id}:${soloPending.id}`,
+            channel: activeConvId,
+            text: promptText,
+            createdAt: soloPending.requestedAt,
+            by: { name: activeSolo.name, profile: activeSolo.boardProfile },
+          },
+          authorName: activeSolo.name,
+          authorSession: activeSolo,
+          replyCount: 0,
+          isOpenRequest: true,
+          requestKind: soloPending.kind === "question" ? "question" : "permission",
+          pendingInteraction: soloPending,
+          sessionId: activeSolo.id,
+        });
       }
     } else if (target.kind === "assistant") {
       const asstSession = snapshot.assistant?.session;
@@ -614,7 +628,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session]);
 
   // Draft key & active draft
   const mainDraftKey = answeringRequest
@@ -644,23 +658,37 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       }),
     [target, mainDraft, snapshot, workspace, answeringRequest],
   );
-  const threadAudience = useMemo(
-    () =>
-      resolveComposerAudience({
-        target,
-        draft: threadDraft,
-        isThread: true,
-        snapshot,
-        workspace,
-      }),
-    [target, threadDraft, snapshot, workspace],
-  );
+  const threadAudience = useMemo(() => {
+    const base = resolveComposerAudience({
+      target,
+      draft: threadDraft,
+      isThread: true,
+      snapshot,
+      workspace,
+    });
+    if (sidePanel?.kind !== "thread") return base;
+    const rawTopic =
+      threadCache[sidePanel.threadId]?.root.text ??
+      threads.find((t) => t.id === sidePanel.threadId)?.title ??
+      (localMessagesByConv[activeConvId] ?? []).find((m) => m.id === sidePanel.threadId)?.text;
+    const cleanTopic = rawTopic
+      ? stripInlineMarkdown(rawTopic.split(/\r?\n/)[0] ?? rawTopic).slice(0, 32)
+      : "";
+    if (!cleanTopic) return base;
+    return {
+      ...base,
+      label: base.label.replace(/^Reply in thread/, `Reply to "${cleanTopic}"`),
+      compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply: ${cleanTopic}`),
+    };
+  }, [target, threadDraft, snapshot, workspace, sidePanel, threadCache, threads, localMessagesByConv, activeConvId]);
 
   // Inline `@` mention & `/` slash-command completions
   const computeCompletions = useCallback(
     (text: string): PromptCompletionItem[] => {
       if (text.startsWith("/") && !text.includes(" ")) {
         const q = text.toLowerCase();
+        // Once the user has typed an exact slash command (e.g. `/control`), close completions so Enter executes immediately!
+        if (SLASH_COMMANDS.some((c) => c.label === q)) return [];
         return SLASH_COMMANDS.filter((c) => c.label.startsWith(q));
       }
       const m = text.match(/(?:^|\s)@([a-zA-Z0-9_/-]*)$/);
@@ -757,14 +785,22 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   }, [activeTeam, activeGroup, activeConvId, backend, columns, rows, app, pushToast]);
 
   const executeTakeControl = useCallback(
-    async (session: AgentSession, allowInterrupt?: boolean) => {
+    async (session: AgentSession, allowInterrupt = false) => {
       try {
         await app.suspendTerminal(async () => {
           await backend.attachSession(session, { allowInterrupt });
         });
         pushToast("info", `Returned from ${session.name}'s native CLI.`);
       } catch (err) {
-        pushToast("error", err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        // Never interrupt without asking — if the daemon says the session became busy after our last snapshot,
+        // open the 3-choice guard right now (reviews 479 #2, 480 #2)!
+        if (!allowInterrupt && /busy|mid-turn|in progress|waiting|permission|interrupt/i.test(msg)) {
+          setGuardIdx(0);
+          setDialog({ kind: "take-control-guard", session });
+          return;
+        }
+        pushToast("error", msg);
       }
     },
     [app, backend, pushToast],
@@ -772,14 +808,21 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
 
   const handleTakeControlRequest = useCallback(
     (session: AgentSession) => {
-      if (session.status === "working" && session.runtimeMode === "protocol") {
+      const hasPending = Boolean(
+        session.pendingInteraction ?? transcripts.get(session.id)?.pendingInteraction,
+      );
+      if (
+        session.runtimeMode === "protocol" &&
+        (session.status === "working" || session.status === "waiting_for_input" || hasPending)
+      ) {
         setGuardIdx(0);
         setDialog({ kind: "take-control-guard", session });
         return;
       }
-      void executeTakeControl(session, true);
+      // Never send allowInterrupt: true unless the operator explicitly picked "Interrupt & attach" (review 480 #2)!
+      void executeTakeControl(session, false);
     },
-    [executeTakeControl],
+    [executeTakeControl, transcripts],
   );
 
   const runSlashCommand = useCallback(
@@ -839,11 +882,13 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
 
   // Send handler for main composer
   const submitMainDraft = useCallback(async () => {
-    const text = mainDraft.trim();
+    const submittedRaw = mainDraft;
+    const text = submittedRaw.trim();
     if (!text || sending) return;
+    const submittedKey = mainDraftKey;
 
     if (text.startsWith("/")) {
-      setDraftForKey(mainDraftKey, "");
+      setDraftForKey(submittedKey, "");
       syncTextareaValue(mainComposerRef.current, "");
       const handled = await runSlashCommand(text);
       if (!handled) {
@@ -852,56 +897,68 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       return;
     }
 
+    // Clear the submitted draft synchronously BEFORE awaiting the RPC so anything the user
+    // types while the send is in flight is NEVER erased by the send acknowledgement (review 468 #1)!
+    const answeringTarget = answeringRequest;
+    const currentTarget = target;
+    const currentConvId = activeConvId;
+    const currentTeam = activeTeam;
+    const currentGroup = activeGroup;
+    const currentSolo = activeSolo;
+    setDraftForKey(submittedKey, "");
+    syncTextareaValue(mainComposerRef.current, "");
+    if (answeringTarget) setAnsweringRequest(null);
+
     setSending(true);
     try {
-      if (target.kind === "session") {
+      if (currentTarget.kind === "session") {
         // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
-        await backend.sendInput(target.sessionId, text, {
+        await backend.sendInput(currentTarget.sessionId, text, {
           literal: true,
           enter: true,
           textOnly: true,
           source: { kind: "human", label: "session" },
         });
-        setDraftForKey(mainDraftKey, "");
-        syncTextareaValue(mainComposerRef.current, "");
-        const s = snapshot.sessions.find((x) => x.id === target.sessionId);
+        const s = snapshot.sessions.find((x) => x.id === currentTarget.sessionId);
         if (s?.status === "working") {
           pushToast("info", `Queued for ${s.name} (session only).`);
         }
-      } else if (target.kind === "assistant") {
+      } else if (currentTarget.kind === "assistant") {
         await backend.sendAssistantMessage?.(text);
-        setDraftForKey(mainDraftKey, "");
-        syncTextareaValue(mainComposerRef.current, "");
-      } else if (answeringRequest && backend.replyBoardThread) {
-        await backend.replyBoardThread(answeringRequest.threadId, text);
-        setDraftForKey(mainDraftKey, "");
-        syncTextareaValue(mainComposerRef.current, "");
-        setAnsweringRequest(null);
-        pushToast("info", "Answer sent.");
-      } else if ((activeTeam || activeGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
-        const channel = activeTeam ? activeTeam.boardChannel : activeGroup!.boardChannel;
+      } else if (answeringTarget && backend.replyBoardThread) {
+        await backend.replyBoardThread(answeringTarget.threadId, text);
+        // Settle the answered decision immediately & durably so it leaves AWAITING YOUR RESPONSE (review 469 #2)
+        setLocalSettledDecisions((prev) => {
+          const next = new Set(prev);
+          next.add(answeringTarget.threadId);
+          return next;
+        });
+        await backend.markDecisionSettled?.(answeringTarget.threadId).catch(() => {});
+        pushToast("info", "Answer sent and decision settled.");
+      } else if ((currentTeam || currentGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
+        const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
         await backend.postBoardMessage(channel, text);
-        setDraftForKey(mainDraftKey, "");
-        syncTextareaValue(mainComposerRef.current, "");
       } else if (backend.sendLocalConversationPost) {
         await backend.sendLocalConversationPost({
-          conversationId: activeConvId,
+          conversationId: currentConvId,
           text,
         });
-        setDraftForKey(mainDraftKey, "");
-        syncTextareaValue(mainComposerRef.current, "");
-      } else if (activeSolo) {
-        await backend.sendInput(activeSolo.id, text, {
+      } else if (currentSolo) {
+        await backend.sendInput(currentSolo.id, text, {
           literal: true,
           enter: true,
           textOnly: true,
           source: { kind: "human", label: "conversation" },
         });
-        setDraftForKey(mainDraftKey, "");
-        syncTextareaValue(mainComposerRef.current, "");
       }
     } catch (err) {
-      // Failure keeps draft intact and reports the actual error (spec §4 Rule 6)
+      // Failure restores the failed text WITHOUT clobbering any newer text typed mid-flight (spec §4 Rule 6, review 468 #1)
+      setDrafts((prev) => {
+        const newer = prev[submittedKey] ?? "";
+        const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+        return { ...prev, [submittedKey]: restored };
+      });
+      if (answeringTarget) setAnsweringRequest(answeringTarget);
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
@@ -927,27 +984,53 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
   // Send handler for ThreadDrawer composer
   const submitThreadDraft = useCallback(async () => {
     if (sidePanel?.kind !== "thread" || !threadDraftKey) return;
-    const text = threadDraft.trim();
+    const tid = sidePanel.threadId;
+    const isLocalThread = tid.startsWith("local_");
+    const hasLoadedThread = isLocalThread
+      ? (localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? []).some(
+          (m) => m.id === tid,
+        )
+      : Boolean(threadCache[tid]);
+    // Block sending while thread is still loading or failed to load (review 469 #9)
+    if (!hasLoadedThread || threadLoadErrors[tid]) {
+      pushToast("warn", threadLoadErrors[tid] ? "Cannot reply: thread failed to load." : "Wait for thread to finish loading.");
+      return;
+    }
+    const submittedRaw = threadDraft;
+    const text = submittedRaw.trim();
     if (!text || sending) return;
+    const submittedKey = threadDraftKey;
+    const currentConvId = activeConvId;
+    const currentTeam = activeTeam;
+    const currentGroup = activeGroup;
+    const sendToChannel = alsoSendToChannel;
+
+    // Clear BEFORE awaiting RPC so typing while in flight is NEVER erased (review 468 #1)
+    setDraftForKey(submittedKey, "");
+    syncTextareaValue(panelComposerRef.current, "");
+    setAlsoSendToChannel(false);
+
     setSending(true);
     try {
-      if (sidePanel.threadId.startsWith("local_") && backend.sendLocalConversationPost) {
+      if (isLocalThread && backend.sendLocalConversationPost) {
         await backend.sendLocalConversationPost({
-          conversationId: activeConvId,
-          threadId: sidePanel.threadId,
+          conversationId: currentConvId,
+          threadId: tid,
           text,
         });
       } else if (backend.replyBoardThread) {
-        await backend.replyBoardThread(sidePanel.threadId, text);
-        if (alsoSendToChannel && (activeTeam || activeGroup) && backend.postBoardMessage) {
-          const channel = activeTeam ? activeTeam.boardChannel : activeGroup!.boardChannel;
+        await backend.replyBoardThread(tid, text);
+        if (sendToChannel && (currentTeam || currentGroup) && backend.postBoardMessage) {
+          const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
           await backend.postBoardMessage(channel, text);
         }
       }
-      setDraftForKey(threadDraftKey, "");
-      syncTextareaValue(panelComposerRef.current, "");
-      setAlsoSendToChannel(false);
     } catch (err) {
+      setDrafts((prev) => {
+        const newer = prev[submittedKey] ?? "";
+        const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+        return { ...prev, [submittedKey]: restored };
+      });
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
@@ -964,6 +1047,10 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     activeGroup,
     setDraftForKey,
     pushToast,
+    threadCache,
+    threadLoadErrors,
+    localMessagesByConv,
+    workspace.localConversations,
   ]);
 
   // Quick Switcher commands (Ctrl+K / Ctrl+O)
@@ -1442,6 +1529,13 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                 interaction: post.pendingInteraction,
               },
             });
+          } else if (post.isOpenRequest) {
+            // Keyboard Enter on an open decision/question enters Answer mode directly (review 469 #2)
+            setAnsweringRequest({
+              threadId: post.id,
+              label: `Answer ${post.authorName}'s question`,
+            });
+            setFocusRegion("composer");
           } else {
             setSidePanel({ kind: "thread", threadId: post.id });
             setFocusRegion("panel-composer");
@@ -1490,28 +1584,8 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     }
   });
 
-  // Below 80x24: plain resize notice preserving all drafts and state (spec §3.14)
-  if (layout.tooSmall) {
-    return (
-      <box
-        width={columns}
-        height={rows}
-        backgroundColor={T.paper}
-        flexDirection="column"
-        justifyContent="center"
-        alignItems="center"
-      >
-        <text fg={T.ink}>
-          <b>Resize terminal to at least 80×24</b>
-        </text>
-        <text fg={T.muted}>
-          Current: {columns}×{rows} · drafts and selection are preserved.
-        </text>
-      </box>
-    );
-  }
-
-  // Active thread object + thread guests
+  // Active thread object + thread guests — MUST stay above ANY early return so React hook count
+  // never changes across terminal resize (fixes React Error #300 on 80x24 -> 79x23; reviews 477, 478)!
   const activeThreadObj = useMemo<BoardThread | null>(() => {
     if (sidePanel?.kind !== "thread") return null;
     if (threadCache[sidePanel.threadId]) return threadCache[sidePanel.threadId]!;
@@ -1551,12 +1625,34 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     return out;
   }, [sidePanel, activeThreadObj, activeMembers, workspace.removedThreadGuests, snapshot.sessions]);
 
+  // Below 80x24: plain resize notice preserving all drafts and state (spec §3.14; placed AFTER all hooks!)
+  if (layout.tooSmall) {
+    return (
+      <box
+        width={columns}
+        height={rows}
+        backgroundColor={T.paper}
+        flexDirection="column"
+        justifyContent="center"
+        alignItems="center"
+      >
+        <text fg={T.ink}>
+          <b>Resize terminal to at least 80×24</b>
+          {snapshot.previewMode ? <span fg={T.warn}>  PREVIEW</span> : null}
+        </text>
+        <text fg={T.muted}>
+          Current: {columns}×{rows} · drafts and selection are preserved.
+        </text>
+      </box>
+    );
+  }
+
   const convTitle = activeTeam
     ? `#${activeTeam.name}`
     : activeGroup
       ? activeGroup.name
       : activeSolo
-        ? activeSolo.title || activeSolo.name
+        ? activeSolo.name
         : "hq2";
 
   const isWorkspaceEmpty =
@@ -1565,6 +1661,8 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
     workspace.groups.length === 0 &&
     snapshot.sessions.filter((s) => s.kind !== "assistant").length === 0 &&
     activePosts.length === 0;
+  // Never let background composers capture keystrokes while Ctrl+K palette or any modal dialog is open!
+  const overlayOpen = Boolean(paletteOpen || legacyModal || dialog);
 
   return (
     <box flexDirection="column" width={columns} height={rows} backgroundColor={T.paper}>
@@ -1575,7 +1673,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
             <Sidebar
               width={layout.sidebarWidth}
               height={rows - 1}
-              focused={focusRegion === "sidebar"}
+              focused={!overlayOpen && focusRegion === "sidebar"}
               items={sidebarItems}
               selectedIndex={sidebarIdx}
               activeTarget={target}
@@ -1600,6 +1698,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
               forYou={forYou}
               selectedIndex={activityIdx}
               narrowMode={layout.narrowMode}
+              previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
               onOpenMenu={() => {
                 setSidebarRevealed(true);
                 setFocusRegion("sidebar");
@@ -1619,8 +1718,15 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                   ? `#${snapshot.teams.find((t) => t.id === (target.returnTo as { teamId: string }).teamId)?.name ?? "team"}`
                   : "back"
               }
+              previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
               transcript={transcripts.get(activeTier2Session.id) ?? null}
-              focusedRegion={focusRegion === "composer" ? "composer" : focusRegion === "main" ? "main" : "other"}
+              focusedRegion={
+                !overlayOpen && focusRegion === "composer"
+                  ? "composer"
+                  : !overlayOpen && focusRegion === "main"
+                    ? "main"
+                    : "other"
+              }
               draft={mainDraft}
               audience={mainAudience}
               sending={sending}
@@ -1653,6 +1759,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
               target={target}
               title={convTitle}
               localBadge={target.kind === "standalone" && !snapshot.boardConfigured}
+              previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
               headerDoors={{
                 agentsCount: activeTeam ? activeMembers.length : undefined,
                 participantsCount: activeGroup ? activeMembers.length : undefined,
@@ -1665,8 +1772,13 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
               awaitingTotal={awaiting.length}
               posts={displayedPosts}
               artifacts={activeArtifacts}
+              sessions={snapshot.sessions}
               focusedRegion={
-                focusRegion === "composer" ? "composer" : focusRegion === "main" ? "main" : "other"
+                !overlayOpen && focusRegion === "composer"
+                  ? "composer"
+                  : !overlayOpen && focusRegion === "main"
+                    ? "main"
+                    : "other"
               }
               selectedPostIndex={postIdx}
               unreadBelowCount={unreadBelowCount}
@@ -1777,12 +1889,14 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                 height={rows - 1}
                 channelTitle={convTitle}
                 thread={activeThreadObj}
+                loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
+                sessions={snapshot.sessions}
                 guests={activeThreadGuests}
                 narrowMode={layout.narrowMode}
                 focusedRegion={
-                  focusRegion === "panel-composer"
+                  !overlayOpen && focusRegion === "panel-composer"
                     ? "panel-composer"
-                    : focusRegion === "panel"
+                    : !overlayOpen && focusRegion === "panel"
                       ? "panel"
                       : "other"
                 }
@@ -1844,6 +1958,7 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
                 height={rows - 1}
                 channelTitle={convTitle}
                 artifacts={activeArtifacts}
+                sessions={snapshot.sessions}
                 selectedIndex={panelIdx}
                 focused={focusRegion === "panel"}
                 narrowMode={layout.narrowMode}
@@ -1892,34 +2007,46 @@ export function WorkspaceApp({ initialSnapshot, backend, cwd = process.cwd() }: 
       ) : null}
 
       {/* Modals */}
-      {dialog?.kind === "review" ? (
-        <RequestReviewDialog
-          request={dialog.request}
-          stillPending={
-            transcripts.get(dialog.request.sessionId)?.pendingInteraction?.id ===
-            dialog.request.interaction.id
-          }
-          liveSession={snapshot.sessions.find((s) => s.id === dialog.request.sessionId)}
-          columns={columns}
-          rows={rows}
-          onRespond={async (choice) => {
-            await backend.respondInteraction?.({
-              sessionId: dialog.request.sessionId,
-              interactionId: dialog.request.interaction.id,
-              optionId: choice.optionId,
-              decision: choice.decision,
-            });
-            setDialog(null);
-            pushToast(
-              "info",
-              choice.decision === "deny"
-                ? `Denied ${dialog.request.agentName}'s command.`
-                : `Authorized ${dialog.request.agentName}'s command.`,
-            );
-          }}
-          onLeavePending={() => setDialog(null)}
-        />
-      ) : null}
+      {dialog?.kind === "review" ? (() => {
+        const liveSession = snapshot.sessions.find((s) => s.id === dialog.request.sessionId);
+        const livePending =
+          liveSession?.pendingInteraction ??
+          transcripts.get(dialog.request.sessionId)?.pendingInteraction;
+        return (
+          <RequestReviewDialog
+            request={dialog.request}
+            stillPending={livePending?.id === dialog.request.interaction.id}
+            liveSession={liveSession}
+            columns={columns}
+            rows={rows}
+            onRespond={async (choice) => {
+              const res = await backend.respondInteraction?.({
+                sessionId: dialog.request.sessionId,
+                interactionId: dialog.request.interaction.id,
+                optionId: choice.optionId,
+                decision: choice.decision,
+                comment: choice.comment,
+                answers: choice.answers,
+              });
+              setDialog(null);
+              // Never claim success when daemon rejected/expired the interaction (review 468 #2)!
+              if (!res || res.ok === false) {
+                pushToast("warn", "Already answered or expired elsewhere.");
+                return;
+              }
+              pushToast(
+                "info",
+                dialog.request.interaction.kind === "question"
+                  ? `Answer sent to ${dialog.request.agentName}.`
+                  : choice.decision === "deny"
+                    ? `Denied ${dialog.request.agentName}'s command.`
+                    : `Authorized ${dialog.request.agentName}'s command.`,
+              );
+            }}
+            onLeavePending={() => setDialog(null)}
+          />
+        );
+      })() : null}
 
       {dialog?.kind === "new-group" ? (
         <NewGroupModal

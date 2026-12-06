@@ -85,8 +85,9 @@ export function Sidebar({
 
     if (item.kind === "activity") {
       leftText = "Activity";
+      // Show one clean badge: awaiting count takes priority over unread count (review 469 #7)
       if (item.awaiting > 0) {
-        rightBadge = item.unread > 0 ? `▲${item.awaiting} ${item.unread}` : `▲${item.awaiting}`;
+        rightBadge = `▲${item.awaiting}`;
         rightColor = T.warn;
       } else if (item.unread > 0) {
         rightBadge = String(item.unread);
@@ -125,7 +126,8 @@ export function Sidebar({
       const g = statusGlyph(item.session.status);
       dotText = item.awaiting > 0 ? "▲ " : `${g.glyph} `;
       dotColor = item.awaiting > 0 ? T.warn : g.color;
-      leftText = item.session.title || item.session.name;
+      // Match the conversation header name cleanly (review 469 #7)
+      leftText = item.session.name;
       if (item.awaiting > 0) {
         rightBadge = `▲${item.awaiting}`;
         rightColor = T.warn;

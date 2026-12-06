@@ -18,6 +18,7 @@ export interface TmuxControllerOptions {
   socketName?: string;
   tmuxBin?: string;
   hq2Home?: string;
+  hq2CliCommand?: string;
 }
 
 /**
@@ -31,12 +32,14 @@ export class TmuxController {
   readonly socketName: string;
   readonly tmuxBin: string;
   readonly configPath: string;
+  readonly hq2CliCommand: string;
   private configWritten = false;
 
   constructor(options?: TmuxControllerOptions) {
     this.socketName = options?.socketName ?? getTmuxSocketName();
     this.tmuxBin = options?.tmuxBin ?? "tmux";
     this.configPath = getHq2Paths(options?.hq2Home).tmuxConfPath;
+    this.hq2CliCommand = options?.hq2CliCommand?.trim() || "hq2";
   }
 
   ensureConfig(): string {
@@ -68,7 +71,7 @@ export class TmuxController {
       "bind-key -n C-_ detach-client",
       "",
       "# Jump to next agent needing attention with Ctrl+]",
-      'bind-key -n C-] run-shell -b "hq2 internal next-waiting >/dev/null 2>&1 || true"',
+      `bind-key -n C-] run-shell -b "${this.hq2CliCommand.replace(/"/g, '\\"')} internal next-waiting >/dev/null 2>&1 || true"`,
       "",
       "# Minimal pure-black 1-line top status bar (shown only while attached)",
       "set -g status on",

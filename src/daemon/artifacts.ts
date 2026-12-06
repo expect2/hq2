@@ -350,14 +350,18 @@ export class ArtifactStore {
         const htmlDir = dirname(absPath);
         for (const rel of relAssets) {
           const assetAbs = resolve(htmlDir, rel);
+          const relFromHtml = relative(htmlDir, assetAbs);
+          if (relFromHtml.startsWith("..") || isAbsolute(relFromHtml)) {
+            throw new Error(
+              `HTML asset "${rel}" referenced by "${basename(absPath)}" escapes the HTML file's directory (parent paths are not allowed). Publish refused.`,
+            );
+          }
           if (!existsSync(assetAbs) || !statSync(assetAbs).isFile()) {
             throw new Error(
               `Missing local asset "${rel}" referenced by HTML file "${basename(absPath)}". Publish refused.`,
             );
           }
-          // Ensure asset stays cleanly representable under files/
-          const normalizedRel = normalize(rel).replace(/^(\.\.\/)+/, "");
-          assets.push({ rel: normalizedRel, absPath: assetAbs });
+          assets.push({ rel: relFromHtml, absPath: assetAbs });
         }
       }
       stagedFiles.push({
@@ -752,6 +756,15 @@ export class ArtifactStore {
     const ann = rec.annotations.find((a) => a.id === annotationId);
     if (!ann) return;
     ann.threadMessageId = threadMessageId;
+    this.saveRecord(rec);
+  }
+
+  markRevisionCardPosted(ref: string, revisionNumber: number, originHost?: string): void {
+    const rec = this.get(ref);
+    if (!rec) return;
+    const rev = rec.revisions.find((r) => r.number === revisionNumber);
+    if (rev) rev.cardPosted = true;
+    if (originHost && !rec.originHost) rec.originHost = originHost;
     this.saveRecord(rec);
   }
 }

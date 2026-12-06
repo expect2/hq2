@@ -102,6 +102,7 @@ export async function runCli(argv: string[]): Promise<void> {
     // NEVER writes global ~/.codex/hooks.json, ~/.gemini/config/hooks.json, or ~/.agents/skills/hq2!
     const previewHome = process.env.HQ2_PREVIEW_HOME?.trim() || join(homedir(), ".hq2-preview");
     process.env.HQ2_HOME = previewHome;
+    process.env.HQ2_SOCKET = join(previewHome, "hq2d.sock");
     process.env.HQ2_TMUX_SOCKET = process.env.HQ2_PREVIEW_TMUX_SOCKET?.trim() || "hq2-preview";
     process.env.HQ2_PREVIEW = "1";
     process.env.HQ2_NO_GLOBAL_HOOKS = "1";
@@ -318,7 +319,8 @@ export async function runCli(argv: string[]): Promise<void> {
             host: string;
           }>("session.prepareAttach", {
             target: req.session.id,
-            allowInterrupt: req.allowInterrupt ?? true,
+            // Never force an interrupt unless the user explicitly chose "Interrupt & attach" (review 480 #2)
+            allowInterrupt: req.allowInterrupt === true,
           });
           snap = await client.snapshot();
 
@@ -951,6 +953,9 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
     },
     markActivityRead: async (ids) => {
       await client.call("workspace.markActivityRead", { ids });
+    },
+    markDecisionSettled: async (threadId) => {
+      await client.call("workspace.markDecisionSettled", { threadId });
     },
     setPointPerson: async (conversationId, sessionId) => {
       await client.call("workspace.setPointPerson", { conversationId, sessionId });
@@ -1940,10 +1945,16 @@ async function handlePlugin(args: string[]): Promise<void> {
 }
 
 async function notifyDaemonPluginReload(): Promise<void> {
-  try {
-    ensureHq2AgentSkills();
-  } catch {
-    // ignore
+  // Never overwrite global ~/.agents/skills/hq2 when running in preview or non-default HQ2_HOME (review 476 #1)
+  const isDefaultHome = resolve(getHq2Paths().home) === resolve(join(homedir(), ".hq2"));
+  const allowGlobalSkills =
+    isDefaultHome && process.env.HQ2_PREVIEW !== "1" && process.env.HQ2_NO_GLOBAL_HOOKS !== "1";
+  if (allowGlobalSkills) {
+    try {
+      ensureHq2AgentSkills();
+    } catch {
+      // ignore
+    }
   }
   const client = new Hq2Client({ autoStart: false });
   try {

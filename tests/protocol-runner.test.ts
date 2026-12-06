@@ -1661,8 +1661,11 @@ describe("Merged delivery of queued board traffic", () => {
     await daemon.sendInputToSession(session.id, "operator task");
 
     const result = await new Promise<{ code: number | null; out: string }>((resolve) => {
+      const childEnv: NodeJS.ProcessEnv = { ...process.env, HQ2_HOME: hq2Home };
+      delete childEnv.HQ2_SOCKET;
+      delete childEnv.HQ2_PREVIEW;
       const child = spawn("bun", ["scripts/export-queues.ts"], {
-        env: { ...process.env, HQ2_HOME: hq2Home },
+        env: childEnv,
       });
       let out = "";
       child.stdout.on("data", (d: Buffer) => (out += d.toString()));

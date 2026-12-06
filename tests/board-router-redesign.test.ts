@@ -480,5 +480,57 @@ describe("BoardRouter unified redesign routing (point person, @mention, @all, gr
       wsCtx,
     );
     expect(nonTeamReply.map((w) => w.sessionId)).toEqual(["s_solo"]);
+
+    // 5. Durable decision routing across daemon restart (review 476 #2):
+    //    Fresh BoardRouter with empty in-memory threadRootMeta MUST still route an unmentioned
+    //    decision answer to the asking agent using persisted `decisionThreadAuthors`!
+    const persistedDecisionAuthors: Record<string, string> = {};
+    const routerBeforeRestart = new BoardRouter({ useDirectHttp: false });
+    routerBeforeRestart.evaluateWakeups(
+      [
+        {
+          id: "m_dec_durable",
+          channel: "hq/alpha",
+          text: "Should we enable strict TLS?",
+          createdAt: "2026-12-06T12:00:00Z",
+          by: { profile: "alpha-wayne" },
+          labels: { status: "open", request: "decision" },
+        },
+      ],
+      [ella, wayne, stoppedMiles, solo, asst],
+      [teamAlpha],
+      5_000_000,
+      {
+        ...wsCtx,
+        decisionThreadAuthors: persistedDecisionAuthors,
+        onDecisionThreadRoot: (tid, prof) => {
+          persistedDecisionAuthors[tid] = prof;
+        },
+      },
+    );
+    expect(persistedDecisionAuthors["m_dec_durable"]).toBe("alpha-wayne");
+
+    // Brand new BoardRouter instance (simulates daemon restart!)
+    const routerAfterRestart = new BoardRouter({ useDirectHttp: false });
+    const afterRestartReply = routerAfterRestart.evaluateWakeups(
+      [
+        {
+          id: "m_dec_durable_rep",
+          channel: "hq/alpha",
+          threadId: "m_dec_durable",
+          text: "Yes, enforce TLS 1.3",
+          createdAt: "2026-12-06T12:30:00Z",
+          by: { handle: "meir" },
+        },
+      ],
+      [ella, wayne, stoppedMiles, solo, asst],
+      [teamAlpha],
+      5_010_000,
+      {
+        ...wsCtx,
+        decisionThreadAuthors: persistedDecisionAuthors,
+      },
+    );
+    expect(afterRestartReply.map((w) => w.sessionId)).toEqual(["s_wayne"]);
   });
 });

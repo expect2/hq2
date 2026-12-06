@@ -91,6 +91,10 @@ export interface WorkspaceState {
   localConversations: Record<string, LocalConversationStore>;
   /** Per-reader read IDs for Activity "For you" items (never settles awaiting requests). */
   activityReadIds: string[];
+  /** Board thread IDs for open decisions/questions already answered & settled by the human. */
+  settledDecisionIds: string[];
+  /** Persisted map of decision/question threadId -> asking agent profile so replies route to the asker across restarts (review 476 #2). */
+  decisionThreadAuthors?: Record<string, string>;
   /** Last open conversation ID (`team:<id>`, `group:<id>`, `standalone:<id>`, `assistant`, `activity`). */
   lastConversationId?: string;
 }
@@ -111,6 +115,8 @@ export function createEmptyWorkspaceState(): WorkspaceState {
     removedThreadGuests: {},
     localConversations: {},
     activityReadIds: [],
+    settledDecisionIds: [],
+    decisionThreadAuthors: {},
   };
 }
 

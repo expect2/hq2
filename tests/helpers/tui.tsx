@@ -66,6 +66,7 @@ export interface RenderedTui {
   paste(text: string): void;
   spans(): { text: string; fg?: Token; bg?: Token; bold: boolean }[][];
   settle(): Promise<void>;
+  resize(columns: number, rows: number): Promise<void>;
   suspended(): boolean;
   unmount(): Promise<void>;
 }
@@ -138,6 +139,11 @@ export async function renderTui(
       );
     },
     settle,
+    async resize(columns: number, rows: number) {
+      if (setup.renderer.isDestroyed) return;
+      setup.resize(columns, rows);
+      await settle();
+    },
     suspended: () => suspended,
     async unmount() {
       live.delete(mounted);

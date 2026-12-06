@@ -13,6 +13,12 @@ export interface Hq2HandshakePayload {
   pid: number;
   platform: NodeJS.Platform;
   hostAlias: string;
+  /** Set by preview daemons so clients can verify build/endpoint identity before sending RPCs. */
+  previewMode?: boolean;
+  /** Build capability tag (e.g. `"redesign-preview"`). */
+  buildTag?: string;
+  /** Bound absolute CLI command for this preview daemon. */
+  cliCommand?: string;
 }
 
 export type RpcFrame =

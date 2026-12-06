@@ -101,6 +101,11 @@ export class WorkspaceStore {
             ? { ...raw.localConversations }
             : {},
         activityReadIds: Array.isArray(raw.activityReadIds) ? raw.activityReadIds : [],
+        settledDecisionIds: Array.isArray(raw.settledDecisionIds) ? raw.settledDecisionIds : [],
+        decisionThreadAuthors:
+          raw.decisionThreadAuthors && typeof raw.decisionThreadAuthors === "object"
+            ? { ...raw.decisionThreadAuthors }
+            : {},
         lastConversationId:
           typeof raw.lastConversationId === "string" ? raw.lastConversationId : undefined,
       };
@@ -320,6 +325,10 @@ export class WorkspaceStore {
       messages: [],
       updatedAt: now,
     };
+    const existing = store.messages.find((m) => m.id === full.id);
+    if (existing) {
+      return existing;
+    }
     store.messages.push(full);
     store.updatedAt = now;
     this.state.localConversations[conversationId] = store;
@@ -378,6 +387,35 @@ export class WorkspaceStore {
       this.state.activityReadIds = [...set].slice(-2000);
       this.save();
     }
+  }
+
+  markDecisionSettled(threadId: string): void {
+    const clean = threadId.trim();
+    if (!clean) return;
+    if (!this.state.settledDecisionIds.includes(clean)) {
+      this.state.settledDecisionIds = [...this.state.settledDecisionIds, clean].slice(-2000);
+      this.save();
+    }
+  }
+
+  isDecisionSettled(threadId: string): boolean {
+    return this.state.settledDecisionIds.includes(threadId.trim());
+  }
+
+  recordDecisionThreadAuthor(threadId: string, authorProfile: string): void {
+    const tid = threadId.trim();
+    const prof = authorProfile.trim().toLowerCase().replace(/^@?(?:hq2\/)?/, "");
+    if (!tid || !prof) return;
+    const map = this.state.decisionThreadAuthors ?? {};
+    if (map[tid] === prof) return;
+    map[tid] = prof;
+    // Keep bounded to most recent 1000 decision threads
+    const keys = Object.keys(map);
+    if (keys.length > 1000) {
+      for (const k of keys.slice(0, keys.length - 1000)) delete map[k];
+    }
+    this.state.decisionThreadAuthors = map;
+    this.save();
   }
 
   setLastConversationId(conversationId: string): void {

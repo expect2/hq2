@@ -273,6 +273,62 @@ export interface ActivityItem {
   artifactRef?: string;
 }
 
+export function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s).,!?:;]|$)/g, "$1$2")
+    .replace(/(^|[\s(])_([^_\n]+?)_(?=[\s).,!?:;]|$)/g, "$1$2")
+    .replace(/`([^`\n]+?)`/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function formatHumanStatus(status: string | undefined): string {
+  switch (status) {
+    case "needs_permission":
+      return "awaiting permission";
+    case "waiting_for_input":
+      return "awaiting input";
+    case "quota_limited":
+      return "quota limited";
+    case "working":
+      return "working";
+    case "starting":
+      return "starting";
+    case "idle":
+      return "idle";
+    case "stopped":
+      return "stopped";
+    case "error":
+      return "error";
+    case "completed":
+      return "idle";
+    default:
+      return status ? status.replace(/_/g, " ") : "idle";
+  }
+}
+
+export function resolveDisplayAuthorName(
+  rawLabel: string | undefined,
+  sessions: readonly AgentSession[],
+): string {
+  if (!rawLabel) return "you";
+  const cleaned = rawLabel.trim().replace(/^@?(?:hq2\/)?/i, "");
+  if (!cleaned) return "you";
+  const lower = cleaned.toLowerCase();
+  if (lower === "you" || lower === "human") return "you";
+  if (lower === "hq2" || lower === "assistant") return "hq2";
+  const match = sessions.find(
+    (s) =>
+      s.boardProfile?.toLowerCase() === lower ||
+      s.name.toLowerCase() === lower ||
+      s.id.toLowerCase() === lower,
+  );
+  return match?.name ?? cleaned;
+}
+
 export function buildActivityItems(options: {
   snapshot: DaemonSnapshot;
   workspace?: WorkspaceState;
@@ -282,6 +338,7 @@ export function buildActivityItems(options: {
   const { snapshot, threads, transcriptsBySession } = options;
   const ws = options.workspace ?? createEmptyWorkspaceState();
   const readSet = new Set(ws.activityReadIds);
+  const settledSet = new Set(ws.settledDecisionIds ?? []);
   const removedChannels = new Set(ws.removedGroupChannels.map((c) => normalizeChannel(c)));
   const teamsById = new Map(snapshot.teams.map((t) => [t.id, t]));
   const teamsByChannel = new Map(
@@ -394,15 +451,16 @@ export function buildActivityItems(options: {
 
     const isOpenDecision =
       th.labels?.status === "open" &&
-      (th.labels?.request === "decision" || chan === "decisions");
+      (th.labels?.request === "decision" || chan === "decisions") &&
+      !settledSet.has(th.id);
     if (isOpenDecision) {
       awaiting.push({
         id: `decision:${th.id}`,
         group: "awaiting",
         kind: "decision",
-        title: th.title,
-        detail: th.preview,
-        authorLabel: th.authorLabel,
+        title: stripInlineMarkdown(th.title),
+        detail: stripInlineMarkdown(th.preview),
+        authorLabel: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
         placeLabel,
         createdAt: th.updatedAt,
         unread: true,
@@ -428,9 +486,9 @@ export function buildActivityItems(options: {
           id: itemId,
           group: "for_you",
           kind: explicitReview ? "review" : "mention",
-          title: th.title,
-          detail: th.preview,
-          authorLabel: th.authorLabel,
+          title: stripInlineMarkdown(th.title),
+          detail: stripInlineMarkdown(th.preview),
+          authorLabel: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
           placeLabel,
           createdAt: th.updatedAt,
           unread: !readSet.has(itemId),

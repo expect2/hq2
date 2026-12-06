@@ -2,8 +2,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createConnection } from "node:net";
+import { Hq2Client } from "../src/daemon/client.js";
+import { formatWakeupPrompt } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { TmuxController } from "../src/daemon/tmux.js";
 import { WorkspaceStore } from "../src/daemon/workspace-store.js";
+import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
 import { getHq2Paths } from "../src/shared/paths.js";
 import type { AgentSession, Team } from "../src/shared/protocol.js";
 import {
@@ -401,8 +406,9 @@ describe("Point person model classification & configurable ranking", () => {
     const liveSolo = makeSession({ id: "s_live", name: "miles", status: "completed", runtimeMode: "protocol" });
     (daemon as unknown as { state: { sessions: AgentSession[] } }).state.sessions.push(liveSolo);
     const woken: string[] = [];
-    (daemon as unknown as { sendWakeupToSession: (id: string) => Promise<void> }).sendWakeupToSession = async (id) => {
+    (daemon as unknown as { sendWakeupToSession: (id: string) => Promise<{ delivered: boolean; queued: boolean }> }).sendWakeupToSession = async (id) => {
       woken.push(id);
+      return { delivered: true, queued: false };
     };
     const posted = await daemon.sendLocalConversationPost({
       conversationId: "standalone:s_live",
@@ -418,5 +424,157 @@ describe("Point person model classification & configurable ranking", () => {
     expect(readBack?.replies[0]!.text).toBe("All green!");
 
     await daemon.shutdown();
+  });
+
+  it("persists settled decisions across restarts", () => {
+    const home = tempHome();
+    const store = new WorkspaceStore(home);
+    expect(store.isDecisionSettled("th_dec_1")).toBe(false);
+    store.markDecisionSettled("th_dec_1");
+    expect(store.isDecisionSettled("th_dec_1")).toBe(true);
+
+    const reloaded = new WorkspaceStore(home);
+    expect(reloaded.isDecisionSettled("th_dec_1")).toBe(true);
+    expect(reloaded.getSnapshotState().settledDecisionIds).toContain("th_dec_1");
+  });
+
+  it("enforces preview CLI/daemon greeting, rejects HQ2_SOCKET vs HQ2_HOME mismatch, and binds preview CLI commands (reviews 472, 474)", async () => {
+    // 1. HQ2_SOCKET vs HQ2_HOME mismatch MUST fail loud
+    const origHome = process.env.HQ2_HOME;
+    const origSocket = process.env.HQ2_SOCKET;
+    const origPreview = process.env.HQ2_PREVIEW;
+    try {
+      process.env.HQ2_HOME = "/tmp/hq2-home-a";
+      process.env.HQ2_SOCKET = "/tmp/hq2-home-b/hq2d.sock";
+      expect(() => new Hq2Client()).toThrow(/mismatch/i);
+    } finally {
+      if (origHome === undefined) delete process.env.HQ2_HOME;
+      else process.env.HQ2_HOME = origHome;
+      if (origSocket === undefined) delete process.env.HQ2_SOCKET;
+      else process.env.HQ2_SOCKET = origSocket;
+      if (origPreview === undefined) delete process.env.HQ2_PREVIEW;
+      else process.env.HQ2_PREVIEW = origPreview;
+    }
+
+    // 2. Preview daemon rejects un-greeted legacy peer and accepts greeted preview Hq2Client
+    const home = tempHome();
+    const sockPath = getHq2Paths(home).socketPath;
+    process.env.HQ2_PREVIEW = "1";
+    let daemon: Hq2Daemon | null = null;
+    try {
+      daemon = new Hq2Daemon({
+        hq2Home: home,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+      });
+      await daemon.start({ listenSocket: true });
+      // Raw peer without `client.hello` simulates legacy `5d37857` CLI hitting a preview daemon
+      const rawSock = await new Promise<ReturnType<typeof createConnection>>((resolve, reject) => {
+        const s = createConnection(sockPath, () => resolve(s));
+        s.once("error", reject);
+      });
+      const legacyPeer = new NdjsonRpcPeer(rawSock, rawSock, { role: "client" });
+      await legacyPeer.waitForHandshake(3_000);
+      await expect(legacyPeer.call("snapshot", {})).rejects.toThrow(/version mismatch/i);
+      rawSock.destroy();
+
+      // Current redesigned Hq2Client greets automatically and succeeds
+      const client = new Hq2Client({ hq2Home: home, autoStart: false });
+      try {
+        const snap = await client.snapshot();
+        expect(snap.previewMode).toBe(true);
+      } finally {
+        client.close();
+      }
+    } finally {
+      if (origPreview === undefined) delete process.env.HQ2_PREVIEW;
+      else process.env.HQ2_PREVIEW = origPreview;
+      await daemon?.shutdown();
+    }
+
+    // 3. TmuxController & formatWakeupPrompt embed bound preview CLI command instead of bare `hq2`
+    const tmuxHome = tempHome();
+    const boundCli = 'HQ2_HOME="/tmp/p" HQ2_PREVIEW=1 "/abs/hq2"';
+    const tmux = new TmuxController({ hq2Home: tmuxHome, hq2CliCommand: boundCli });
+    const confPath = tmux.ensureConfig();
+    const conf = readFileSync(confPath, "utf8");
+    expect(conf).toContain('/abs/hq2');
+    expect(conf).toContain("internal next-waiting");
+
+    const prompt = formatWakeupPrompt(
+      {
+        id: "w_1",
+        channel: "hq/alpha",
+        threadId: "th_1",
+        reason: "mention",
+        summary: "ping",
+        receivedAt: "2026-12-06T10:00:00Z",
+      },
+      undefined,
+      boundCli,
+    );
+    expect(prompt).toContain(`${boundCli} board reply th_1`);
+    expect(prompt).toContain(`${boundCli} board read th_1`);
+  });
+
+  it("builds local conversation receipts from actual delivery results and forwards remote sessions over RemoteHostProxy (reviews 479 #1, 480 #1)", async () => {
+    const home = tempHome();
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    try {
+      const remoteParker = makeSession({
+        id: "s_parker",
+        name: "parker",
+        host: "mini",
+        status: "working",
+        desiredState: "running",
+      });
+      // Inject remote snapshot containing Parker on "mini"
+      (daemon as unknown as {
+        remoteSnapshots: Map<string, { sessions: AgentSession[]; teams: Team[]; hosts: unknown[]; harnesses: unknown[] }>;
+      }).remoteSnapshots.set("mini", {
+        sessions: [remoteParker],
+        teams: [],
+        hosts: [],
+        harnesses: [],
+      });
+
+      // Case 1: Remote proxy is NOT connected -> MUST NOT emit a false "queued" receipt!
+      const noProxy = await daemon.sendLocalConversationPost({
+        conversationId: "standalone:s_parker",
+        text: "Hello Parker while offline",
+      });
+      expect(noProxy.deliveredSessionIds).toEqual([]);
+      expect(noProxy.queuedSessionIds).toEqual([]);
+
+      // Case 2: Remote proxy IS connected -> forwards `session.wakeup` with `mirrorLocalRoot` and returns real queued receipt!
+      const remoteCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      (daemon as unknown as {
+        remoteProxies: Map<string, { state: { status: string }; call: (m: string, p: Record<string, unknown>) => Promise<unknown>; dispose: () => void }>;
+      }).remoteProxies.set("mini", {
+        state: { status: "connected" },
+        call: async (method, params) => {
+          remoteCalls.push({ method, params });
+          return { delivered: false, queued: true };
+        },
+        dispose: () => {},
+      });
+      const withProxy = await daemon.sendLocalConversationPost({
+        conversationId: "standalone:s_parker",
+        text: "Hello Parker while busy",
+      });
+      expect(withProxy.queuedSessionIds).toEqual(["s_parker"]);
+      expect(remoteCalls).toHaveLength(1);
+      expect(remoteCalls[0]!.method).toBe("session.wakeup");
+      expect(remoteCalls[0]!.params.sessionId).toBe("s_parker");
+      expect(remoteCalls[0]!.params.mirrorLocalRoot).toBeTruthy();
+    } finally {
+      await daemon.shutdown();
+    }
   });
 });

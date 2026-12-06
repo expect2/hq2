@@ -508,6 +508,8 @@ export interface BoardThreadSummary {
   id: string;
   channel: string;
   title: string;
+  /** Full text of the root post (used in conversation streams so latest replies never replace root content). */
+  rootText?: string;
   preview: string;
   authorLabel: string;
   isHuman: boolean;
@@ -961,4 +963,5 @@ export type DaemonEvent =
   | { type: "team.removed"; teamId: string }
   | { type: "host.updated"; host: HostRuntimeState }
   | { type: "board.activity"; channel: string; threadId: string }
+  | { type: "local.reply"; conversationId: string; message: BoardMessage }
   | { type: "notice"; level: "info" | "warn" | "error"; text: string };

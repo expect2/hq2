@@ -59,10 +59,29 @@ export class Hq2Client {
   private readonly eventListeners = new Set<(event: DaemonEvent) => void>();
 
   constructor(options?: Hq2ClientOptions) {
-    const paths = getHq2Paths(options?.hq2Home);
-    this.hq2Home = paths.home;
-    this.socketPath = paths.socketPath;
-    this.pidPath = paths.pidPath;
+    const optHome = options?.hq2Home?.trim();
+    if (optHome) {
+      const paths = getHq2Paths(optHome);
+      this.hq2Home = paths.home;
+      this.socketPath = paths.socketPath;
+      this.pidPath = paths.pidPath;
+    } else {
+      const envSocket = process.env.HQ2_SOCKET?.trim();
+      const envHome = process.env.HQ2_HOME?.trim();
+      const paths = getHq2Paths(envHome);
+      if (envSocket && envHome) {
+        const expectedSocket = resolve(paths.socketPath);
+        const providedSocket = resolve(envSocket);
+        if (expectedSocket !== providedSocket) {
+          throw new Error(
+            `hq2 endpoint mismatch: HQ2_SOCKET (${providedSocket}) disagrees with HQ2_HOME (${expectedSocket}). Unset one or use the preview launcher command.`,
+          );
+        }
+      }
+      this.hq2Home = envSocket && !envHome ? dirname(resolve(envSocket)) : paths.home;
+      this.socketPath = envSocket ? resolve(envSocket) : paths.socketPath;
+      this.pidPath = envSocket && !envHome ? resolve(this.hq2Home, "hq2d.pid") : paths.pidPath;
+    }
     this.autoStart = options?.autoStart ?? true;
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 8_000;
   }
@@ -170,7 +189,19 @@ export class Hq2Client {
     });
 
     try {
-      await peer.waitForHandshake(5_000);
+      const meta = await peer.waitForHandshake(5_000);
+      // Preview CLI MUST refuse to talk to a non-preview (stable) daemon (reviews 472, 473, 474)!
+      if (process.env.HQ2_PREVIEW === "1" && !meta.previewMode) {
+        throw new Error(
+          `Preview CLI reached a non-preview hq2 daemon (pid ${meta.pid}) at ${this.socketPath}. Refusing to mix versions — launch with \`hq2 preview\`.`,
+        );
+      }
+      if (meta.previewMode) {
+        await peer.call("client.hello", {
+          previewMode: true,
+          buildTag: "redesign-preview",
+        });
+      }
       this.socket = socket;
       this.peer = peer;
     } catch (err) {

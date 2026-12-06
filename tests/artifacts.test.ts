@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -404,5 +405,147 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
     expect(woken).toEqual(["s_ella"]);
 
     await daemon.shutdown();
+  });
+
+  it("retries posting the Board card on an idempotent retry after Board reconnects (review 468 #3)", async () => {
+    const home = tempDir("hq2-art-retry-");
+    const work = tempDir("hq2-art-retry-work-");
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    try {
+      const doc = join(work, "spec.md");
+      writeFileSync(doc, "# Spec\n\nContent.\n", "utf8");
+
+      let failBoard = true;
+      let postAttempts = 0;
+      const router = (daemon as unknown as {
+        boardRouter: {
+          getResolvedTarget: () => { configured: boolean };
+          postMessage: (p: unknown) => Promise<{ id: string }>;
+          seedSeenMessageIds: (ids: string[]) => void;
+        };
+      }).boardRouter;
+      router.getResolvedTarget = () => ({ configured: true });
+      router.postMessage = async () => {
+        postAttempts += 1;
+        if (failBoard) throw new Error("Board temporarily offline");
+        return { id: "msg_board_card_1" };
+      };
+      router.seedSeenMessageIds = () => {};
+
+      // First publish: Board is offline -> artifact persisted locally, card NOT posted yet
+      const first = await daemon.publishArtifact({
+        title: "Spec",
+        summary: "Initial spec",
+        conversationId: "team:t1",
+        channel: "hq/alpha",
+        author: "alpha-ella",
+        files: [doc],
+        idempotencyKey: "k_retry_1",
+      });
+      expect(first.artifact.ref).toBe("A1");
+      expect(first.artifact.threadId).toBeUndefined();
+      expect(first.revision.cardPosted).toBeFalsy();
+      expect(postAttempts).toBe(1);
+
+      // Board reconnects -> idempotent retry MUST NOT create A2, MUST deliver the missing Board card!
+      failBoard = false;
+      const second = await daemon.publishArtifact({
+        title: "Spec",
+        summary: "Initial spec",
+        conversationId: "team:t1",
+        channel: "hq/alpha",
+        author: "alpha-ella",
+        files: [doc],
+        idempotencyKey: "k_retry_1",
+      });
+      expect(second.deduplicated).toBe(true);
+      expect(second.artifact.ref).toBe("A1");
+      expect(second.artifact.threadId).toBe("msg_board_card_1");
+      expect(second.revision.cardPosted).toBe(true);
+      expect(postAttempts).toBe(2);
+
+      // Third retry after card is already posted -> MUST NOT double-post to Board!
+      const third = await daemon.publishArtifact({
+        title: "Spec",
+        summary: "Initial spec",
+        conversationId: "team:t1",
+        channel: "hq/alpha",
+        author: "alpha-ella",
+        files: [doc],
+        idempotencyKey: "k_retry_1",
+      });
+      expect(third.deduplicated).toBe(true);
+      expect(postAttempts).toBe(2);
+    } finally {
+      await daemon.shutdown();
+    }
+  });
+
+  it("refuses HTML parent-folder asset references at publish time (review 476 #3) and rejects foreign Host headers (review 476 #4)", async () => {
+    const home = tempDir("hq2-art-sec-");
+    const work = tempDir("hq2-art-sec-work-");
+    const subDir = join(work, "nested");
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(work, "secret.js"), "console.log('parent');", "utf8");
+    const escapingHtml = join(subDir, "page.html");
+    writeFileSync(escapingHtml, '<script src="../secret.js"></script>', "utf8");
+
+    const store = new ArtifactStore(home);
+    expect(() =>
+      store.publish({
+        title: "Escaping HTML",
+        summary: "Should fail",
+        conversationId: "team:t1",
+        channel: "hq/alpha",
+        author: "ella",
+        files: [escapingHtml],
+      }),
+    ).toThrow(/escapes the HTML file's directory/i);
+
+    // Valid artifact + foreign Host header check on ArtifactBrowserServer
+    const goodHtml = join(subDir, "good.html");
+    writeFileSync(goodHtml, "<h1>Safe</h1>", "utf8");
+    store.publish({
+      title: "Safe HTML",
+      summary: "OK",
+      conversationId: "team:t1",
+      channel: "hq/alpha",
+      author: "ella",
+      files: [goodHtml],
+    });
+    const server = new ArtifactBrowserServer(store, {
+      onAnnotate: async () => ({ ok: false, error: "noop" }),
+    });
+    const { port } = await server.ensureStarted();
+    try {
+      // Raw HTTP request with foreign Host header (DNS rebinding simulation) MUST get 403 on viewer & API!
+      const rawHttp = (path: string, hostHeader: string) =>
+        new Promise<string>((resolveHttp, rejectHttp) => {
+          const sock = createConnection(port, "127.0.0.1", () => {
+            sock.write(`GET ${path} HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: close\r\n\r\n`);
+          });
+          let data = "";
+          sock.on("data", (d) => (data += d.toString("utf8")));
+          sock.on("end", () => resolveHttp(data));
+          sock.on("error", rejectHttp);
+        });
+
+      const evilViewer = await rawHttp("/a/A1/1", `evil.example:${port}`);
+      expect(evilViewer).toMatch(/^HTTP\/1\.1 403 /);
+      expect(evilViewer).not.toContain(server.csrfToken);
+
+      const evilApi = await rawHttp("/api/artifact/A1/1", `evil.example:${port}`);
+      expect(evilApi).toMatch(/^HTTP\/1\.1 403 /);
+
+      const validViewer = await rawHttp("/a/A1/1", `127.0.0.1:${port}`);
+      expect(validViewer).toMatch(/^HTTP\/1\.1 200 /);
+    } finally {
+      await server.close();
+    }
   });
 });

@@ -34,8 +34,11 @@ export interface WorkspaceRoutingContext {
   pointPersonByConversation: Readonly<Record<string, string>>;
   pointPersonRanking?: PointPersonRankingConfig;
   removedThreadGuests: Readonly<Record<string, readonly string[]>>;
+  /** Persisted decision/question threadId -> asking agent profile (survives daemon restarts; review 476 #2). */
+  decisionThreadAuthors?: Readonly<Record<string, string>>;
   assistantSession?: AgentSession;
   onGuestReinvited?: (threadId: string, profile: string) => void;
+  onDecisionThreadRoot?: (threadId: string, authorProfile: string) => void;
 }
 
 const RUNNER_MAX_BUFFER = 16 * 1024 * 1024;
@@ -1163,6 +1166,14 @@ export class BoardRouter {
           labels: msg.labels,
           channel,
         });
+        if (
+          authorProfile &&
+          (msg.labels?.request === "decision" ||
+            msg.labels?.request === "question" ||
+            channel === "decisions")
+        ) {
+          workspace?.onDecisionThreadRoot?.(msg.id, authorProfile);
+        }
       }
 
       // Redesigned unified single-decision human routing (spec §§3.3–3.5)
@@ -1184,13 +1195,18 @@ export class BoardRouter {
             ? teamConversationId(channelTeam.id)
             : undefined;
         const rootMeta = this.threadRootMeta.get(threadId);
+        const persistedDecisionAuthor = workspace.decisionThreadAuthors?.[threadId];
         const isDecisionRoot = Boolean(
-          rootMeta?.authorProfile &&
-            (rootMeta.labels?.request === "decision" ||
-              rootMeta.labels?.request === "question" ||
-              rootMeta.channel === "decisions" ||
-              channel === "decisions"),
+          persistedDecisionAuthor ||
+            (rootMeta?.authorProfile &&
+              (rootMeta.labels?.request === "decision" ||
+                rootMeta.labels?.request === "question" ||
+                rootMeta.channel === "decisions" ||
+                channel === "decisions")),
         );
+        const decisionAuthorProfile = isDecisionRoot
+          ? (persistedDecisionAuthor ?? rootMeta?.authorProfile)
+          : undefined;
 
         const resolved = resolveHumanMessageRecipients({
           text: msg.text,
@@ -1206,7 +1222,7 @@ export class BoardRouter {
           pointPersonRanking: workspace.pointPersonRanking,
           removedGuestProfiles: removedGuestsInThread,
           threadParticipantProfiles: participants,
-          decisionAuthorProfile: isDecisionRoot ? rootMeta?.authorProfile : undefined,
+          decisionAuthorProfile,
         });
 
         for (const prof of resolved.reinvitedGuestProfiles) {
@@ -1440,12 +1456,17 @@ export function formatInlineWakeupMessages(event: WakeupEvent): string {
   return blocks.join("\n\n");
 }
 
-export function formatWakeupPrompt(event: WakeupEvent, boardFlags?: string): string {
+export function formatWakeupPrompt(
+  event: WakeupEvent,
+  boardFlags?: string,
+  cliCommand = "hq2",
+): string {
   const ch = event.channel.startsWith("#") ? event.channel : `#${event.channel}`;
   const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
   const inline = formatInlineWakeupMessages(event);
   const inlineSection = inline ? `\n\n${inline}\n\n` : " ";
-  return `New activity on Vercel Board in thread ${event.threadId} (${ch}).${inlineSection}Reply directly with \`hq2 board reply ${event.threadId} "..."\` (fast) if this message has everything you need, or read earlier context with \`hq2 board read ${event.threadId} --tail 10\` (fallback: \`vercel board read ${event.threadId}${flagSuffix}\`). When mentioning hq2 agents in Board posts/replies, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`;
+  const cli = cliCommand.trim() || "hq2";
+  return `New activity on Vercel Board in thread ${event.threadId} (${ch}).${inlineSection}Reply directly with \`${cli} board reply ${event.threadId} "..."\` (fast) if this message has everything you need, or read earlier context with \`${cli} board read ${event.threadId} --tail 10\` (fallback: \`vercel board read ${event.threadId}${flagSuffix}\`). When mentioning hq2 agents in Board posts/replies, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`;
 }
 
 export function normalizeChannel(channel: string): string {
@@ -1701,6 +1722,7 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
       id: root.id,
       channel: normalizeChannel(root.channel),
       title: firstLine.slice(0, 96),
+      rootText: root.text,
       preview: latest.text.replace(/\s+/g, " ").trim().slice(0, 140),
       authorLabel,
       isHuman: !root.by?.profile,

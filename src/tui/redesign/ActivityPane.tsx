@@ -10,6 +10,7 @@ export interface ActivityPaneProps {
   forYou: readonly ActivityItem[];
   selectedIndex: number;
   narrowMode: boolean;
+  previewBadge?: boolean;
   onOpenMenu?: () => void;
   onSelect: (item: ActivityItem, index: number) => void;
 }
@@ -46,6 +47,7 @@ export function ActivityPane({
   forYou,
   selectedIndex,
   narrowMode,
+  previewBadge,
   onOpenMenu,
   onSelect,
 }: ActivityPaneProps) {
@@ -121,6 +123,7 @@ export function ActivityPane({
           <span fg={T.ink}>
             <b>Activity</b>
           </span>
+          {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
         </text>
         <text fg={T.muted}>
           {narrowMode ? "select to jump" : "newest first · select to jump to the message"}

@@ -13,6 +13,7 @@ import { truncateToWidth } from "../text-wrap.js";
 import {
   findArtifactForMessage,
   formatSpecTimestamp,
+  resolveDisplayAuthorName,
   type ComposerAudiencePreview,
   type WorkspaceNavTarget,
 } from "./model.js";
@@ -40,6 +41,7 @@ export interface ConversationPaneProps {
   title: string;
   subtitle?: string;
   localBadge?: boolean;
+  previewBadge?: boolean;
   headerDoors: {
     agentsCount?: number;
     participantsCount?: number;
@@ -52,6 +54,7 @@ export interface ConversationPaneProps {
   awaitingTotal: number;
   posts: readonly StreamPostItem[];
   artifacts: readonly ArtifactSummary[];
+  sessions?: readonly AgentSession[];
   focusedRegion: "main" | "composer" | "other";
   selectedPostIndex: number;
   unreadBelowCount: number;
@@ -99,11 +102,13 @@ export function ConversationPane(props: ConversationPaneProps) {
     height,
     title,
     localBadge,
+    previewBadge,
     headerDoors,
     narrowMode,
     awaitingTotal,
     posts,
     artifacts,
+    sessions,
     focusedRegion,
     selectedPostIndex,
     unreadBelowCount,
@@ -139,6 +144,7 @@ export function ConversationPane(props: ConversationPaneProps) {
           <span fg={T.ink}>
             <b>{truncateToWidth(title, Math.max(12, Math.floor(innerW * 0.45)))}</b>
           </span>
+          {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
           {localBadge ? <span fg={T.muted}>  local</span> : null}
           {narrowMode && awaitingTotal > 0 ? (
             <span fg={T.warn}>  ▲{awaitingTotal}</span>
@@ -269,10 +275,21 @@ export function ConversationPane(props: ConversationPaneProps) {
               const isSelected = streamFocused && idx === selectedPostIndex;
               const rowBg = isSelected ? T.selection : T.paper;
               const timeStr = formatSpecTimestamp(post.message.createdAt);
-              const mdLines = renderMarkdownLines(post.message.text, Math.max(20, innerW - 2), {
-                keyPrefix: post.id,
-                baseFg: T.dim,
-              });
+              // Suppress redundant auto-generated "Published A17@2 — Title" boilerplate prose above an Artifact card (review 469 #4)
+              const suppressProse =
+                Boolean(artifact) &&
+                /^\s*(?:\*\*)?(?:Published|Revised|Updated)\s+A\d+(?:@\d+)?\b/i.test(
+                  post.message.text,
+                );
+              const mdLines = suppressProse
+                ? []
+                : renderMarkdownLines(post.message.text, Math.max(20, innerW - 2), {
+                    keyPrefix: post.id,
+                    baseFg: T.dim,
+                  });
+              const artifactAuthor = artifact
+                ? resolveDisplayAuthorName(artifact.author, sessions ?? [])
+                : "";
 
               return (
                 <box
@@ -339,7 +356,7 @@ export function ConversationPane(props: ConversationPaneProps) {
                           </span>
                         </text>
                         <text fg={T.muted}>
-                          {artifact.author} · {formatSpecTimestamp(artifact.updatedAt)}
+                          {artifactAuthor} · {formatSpecTimestamp(artifact.updatedAt)}
                         </text>
                       </box>
                       <box paddingLeft={2}>
@@ -379,9 +396,15 @@ export function ConversationPane(props: ConversationPaneProps) {
                       }
                     >
                       <text>
-                        <span fg={T.warn}>▎ ▲ awaiting your permission · {formatSpecTimestamp(post.pendingInteraction.requestedAt)}</span>
+                        <span fg={T.warn}>
+                          {post.pendingInteraction.kind === "question"
+                            ? `▎ ▲ awaiting your answer · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`
+                            : `▎ ▲ awaiting your permission · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`}
+                        </span>
                         <span fg={T.focus}>
-                          <b>    Review</b>
+                          <b>
+                            {post.pendingInteraction.kind === "question" ? "    Answer" : "    Review"}
+                          </b>
                         </span>
                       </text>
                     </box>

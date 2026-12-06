@@ -8,12 +8,16 @@ import type {
   SessionTranscriptSnapshot,
 } from "../src/shared/protocol.js";
 import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
+import { buildThreadSummaries } from "../src/daemon/board-router.js";
 import {
   buildActivityItems,
   computeResponsiveLayout,
   findArtifactForMessage,
+  formatHumanStatus,
   formatSpecTimestamp,
   resolveComposerAudience,
+  resolveDisplayAuthorName,
+  stripInlineMarkdown,
 } from "../src/tui/redesign/model.js";
 import {
   WorkspaceApp,
@@ -617,6 +621,414 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     );
     try {
       expect(tui.lastFrame()).toContain("PREVIEW");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("shows real rootText under root author and never concatenates latest reply preview (review 469 #1)", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const summaries = buildThreadSummaries([
+      {
+        id: "th_root_1",
+        channel: "hq/alpha",
+        text: "Root proposal line one.\nRoot proposal line two.",
+        createdAt: "2026-12-06T10:00:00Z",
+        by: { profile: "alpha-ella" },
+      },
+      {
+        id: "th_rep_1",
+        channel: "hq/alpha",
+        threadId: "th_root_1",
+        text: "Reply from another agent that MUST NOT appear under ella's root post",
+        createdAt: "2026-12-06T10:05:00Z",
+        by: { profile: "alpha-neon" },
+      },
+    ]);
+    expect(summaries[0]!.rootText).toBe("Root proposal line one.\nRoot proposal line two.");
+
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+    });
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => summaries,
+    });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      const frame = tui.lastFrame();
+      expect(frame).toContain("Root proposal line one.");
+      expect(frame).toContain("Root proposal line two.");
+      expect(frame).not.toContain("MUST NOT appear under ella's root post");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("lets keyboard Enter on an open decision answer & settle it out of AWAITING (review 469 #2)", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const decThread: BoardThreadSummary = {
+      id: "th_dec_42",
+      channel: "hq/alpha",
+      title: "Ship canary today?",
+      rootText: "Ship canary today?",
+      preview: "Ship canary today?",
+      authorLabel: "@alpha-ella",
+      isHuman: false,
+      labels: { status: "open", request: "decision" },
+      replyCount: 0,
+      createdAt: "2026-12-06T10:00:00Z",
+      updatedAt: "2026-12-06T10:00:00Z",
+    };
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+    });
+    const markDecisionSettled = vi.fn(async () => {});
+    const { backend, replyBoardThread } = makeBackend(snap, {
+      listBoardThreads: async () => [decThread],
+      markDecisionSettled,
+    });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Activity badge initially shows ▲1
+      expect(tui.lastFrame()).toContain("▲1");
+
+      // Tab from composer -> sidebar -> main stream, then press Enter on the open decision
+      await keys(tui, TAB, TAB, "\r");
+      expect(tui.lastFrame()).toContain("Answer ella's question");
+
+      // Type answer and press Enter
+      for (const ch of "Yes, ship it") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+
+      expect(replyBoardThread).toHaveBeenCalledWith("th_dec_42", "Yes, ship it");
+      expect(markDecisionSettled).toHaveBeenCalledWith("th_dec_42");
+      // Settled immediately: ▲1 badge disappears from Activity!
+      expect(tui.lastFrame()).not.toContain("▲1");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("never leaks private Tier-2 session transcript items into Standalone Tier-1 conversation (review 469 #3)", async () => {
+    const solo = makeAgent("s_solo", "miles", { title: "Long raw prompt title that should not appear in sidebar" });
+    const ws = createEmptyWorkspaceState();
+    ws.lastConversationId = "standalone:s_solo";
+    const snap = makeSnapshot({
+      sessions: [solo],
+      workspace: ws,
+    });
+    const { backend } = makeBackend(snap, {
+      getLocalMessages: async () => [
+        {
+          id: "local_1",
+          channel: "standalone:s_solo",
+          text: "Explicit conversation note",
+          createdAt: "2026-12-06T10:00:00Z",
+          by: { name: "you" },
+        },
+      ],
+      getTranscript: async () => ({
+        sessionId: "s_solo",
+        items: [
+          { id: "u1", kind: "user", text: "PRIVATE_SESSION_ONLY_NOTE", source: { kind: "human", label: "session" } },
+          { id: "a1", kind: "assistant", text: "PRIVATE_ASSISTANT_TRANSCRIPT_LEAK" },
+        ],
+        queuedMessages: [],
+      }),
+    });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      const frame = tui.lastFrame();
+      expect(frame).toContain("Explicit conversation note");
+      expect(frame).not.toContain("PRIVATE_SESSION_ONLY_NOTE");
+      expect(frame).not.toContain("PRIVATE_ASSISTANT_TRANSCRIPT_LEAK");
+      // Sidebar and header both show `miles` cleanly (not raw prompt title; review 469 #7)
+      expect(frame).toContain("miles");
+      expect(frame).not.toContain("Long raw prompt title");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("opens Answer question dialog for question interactions and submits answers payload (review 471)", async () => {
+    const ella = makeAgent("s_ella", "ella", {
+      teamId: "t1",
+      boardProfile: "alpha-ella",
+      status: "waiting_for_input",
+      pendingInteraction: {
+        id: "q_env",
+        kind: "question",
+        title: "Clarifying question",
+        options: [],
+        questions: [{ id: "q1", question: "Which region should we target?" }],
+        requestedAt: "2026-12-06T10:20:00Z",
+      },
+    });
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+    });
+    const { backend, respondInteraction } = makeBackend(snap);
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await keys(tui, CTRL_K);
+      for (const ch of "Activity") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+
+      const frame = tui.lastFrame();
+      expect(frame).toContain("Answer question");
+      expect(frame).toContain("Which region should we target?");
+      expect(frame).not.toContain("Review permission");
+
+      for (const ch of "us-east-1") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+
+      expect(respondInteraction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "s_ella",
+          interactionId: "q_env",
+          comment: "us-east-1",
+          answers: { q1: ["us-east-1"] },
+        }),
+      );
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("preserves text typed while a send is in flight (review 468 #1) and reports expired respondInteraction honestly (review 468 #2)", async () => {
+    const ella = makeAgent("s_ella", "ella", {
+      teamId: "t1",
+      boardProfile: "alpha-ella",
+      pendingInteraction: {
+        id: "perm_race",
+        kind: "permission",
+        title: "Run deploy",
+        detail: "npm run deploy",
+        options: [{ id: "allow", label: "Allow once", decision: "allow" }],
+        requestedAt: "2026-12-06T10:20:00Z",
+      },
+    });
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+    });
+    let resolveSend!: () => void;
+    const postBoardMessage = vi.fn(
+      () =>
+        new Promise<void>((res) => {
+          resolveSend = res;
+        }),
+    );
+    const respondInteraction = vi.fn(async () => ({ ok: false }));
+    const { backend } = makeBackend(snap, { postBoardMessage, respondInteraction });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      // Type first message and press Enter -> send is now in flight
+      for (const ch of "first message") await keys(tui, ch);
+      await keys(tui, "\r");
+      expect(postBoardMessage).toHaveBeenCalledWith("hq/alpha", "first message");
+
+      // User starts typing next message BEFORE first send resolves
+      for (const ch of "next thought") await keys(tui, ch);
+      resolveSend();
+      await tui.settle();
+
+      // Next thought MUST still be in the composer!
+      expect(tui.lastFrame()).toContain("next thought");
+
+      // Now open the permission dialog and confirm Allow when daemon returns { ok: false }
+      await keys(tui, CTRL_K);
+      for (const ch of "Activity") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+      await keys(tui, TAB, "\r");
+      await tui.settle();
+
+      const afterFrame = tui.lastFrame();
+      expect(respondInteraction).toHaveBeenCalled();
+      expect(afterFrame).toContain("Already answered or expired elsewhere");
+      expect(afterFrame).not.toContain("Authorized ella's command");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("normalizes names/statuses/markdown previews and surfaces ThreadDrawer load errors (review 469 #4–#9)", async () => {
+    const wayne = makeAgent("s_wayne", "wayne", { teamId: "t1", boardProfile: "payments-wayne" });
+    expect(resolveDisplayAuthorName("@hq2/payments-wayne", [wayne])).toBe("wayne");
+    expect(formatHumanStatus("needs_permission")).toBe("awaiting permission");
+    expect(formatHumanStatus("completed")).toBe("idle");
+    expect(stripInlineMarkdown("**Bold** and *italic* `code`")).toBe("Bold and italic code");
+
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "payments", boardChannel: "hq/payments", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [wayne],
+    });
+    const brokenThread: BoardThreadSummary = {
+      id: "th_broken",
+      channel: "hq/payments",
+      title: "Broken thread",
+      rootText: "Broken thread",
+      preview: "Broken thread",
+      authorLabel: "@payments-wayne",
+      isHuman: false,
+      labels: {},
+      replyCount: 1,
+      createdAt: "2026-12-06T10:00:00Z",
+      updatedAt: "2026-12-06T10:00:00Z",
+    };
+    const { backend, replyBoardThread } = makeBackend(snap, {
+      listBoardThreads: async () => [brokenThread],
+      readBoardThread: async () => {
+        throw new Error("network timeout");
+      },
+    });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 160, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Open broken thread via Tab -> sidebar -> main -> Enter
+      await keys(tui, TAB, TAB, "\r");
+      await tui.settle();
+      const frame = tui.lastFrame();
+      expect(frame).toContain("Failed to load thread: network timeout");
+      expect(frame).toContain("Thread unavailable");
+      // Attempting to send while failed MUST be blocked
+      for (const ch of "should not send") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(replyBoardThread).not.toHaveBeenCalled();
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("survives mounted terminal resize 120x32 -> 80x24 -> 79x23 -> 120x32 keeping draft and PREVIEW badge (reviews 477, 478)", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+      previewMode: true,
+    });
+    const { backend } = makeBackend(snap);
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      for (const ch of "keep this draft") await keys(tui, ch);
+      expect(tui.lastFrame()).toContain("PREVIEW");
+      expect(tui.lastFrame()).toContain("keep this draft");
+
+      // Shrink to 80x24: sidebar collapses, PREVIEW stays visible in header, draft preserved
+      await tui.resize(80, 24);
+      const frame80 = tui.lastFrame();
+      expect(frame80).toContain("PREVIEW");
+      expect(frame80).toContain("keep this draft");
+
+      // Shrink to 79x23: MUST NOT crash with React Error #300; shows resize notice + PREVIEW
+      await tui.resize(79, 23);
+      const frame79 = tui.lastFrame();
+      expect(frame79).toContain("Resize terminal to at least 80×24");
+      expect(frame79).toContain("PREVIEW");
+
+      // Grow back to 120x32: draft is STILL intact!
+      await tui.resize(120, 32);
+      expect(tui.lastFrame()).toContain("keep this draft");
+      expect(tui.lastFrame()).toContain("PREVIEW");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("never interrupts silently on /control when pending permission or stale snapshot (reviews 479 #2, 480 #2)", async () => {
+    const waitingAgent = makeAgent("s_wait", "echo", {
+      teamId: "t1",
+      boardProfile: "alpha-echo",
+      status: "waiting_for_input",
+      pendingInteraction: {
+        id: "p1",
+        kind: "permission",
+        title: "Run deploy",
+        detail: "npm run deploy",
+        options: [{ id: "allow", label: "Allow once", decision: "allow" }],
+        requestedAt: "2026-12-06T10:00:00Z",
+      },
+    });
+    const idleAgent = makeAgent("s_idle", "miles", {
+      teamId: "t1",
+      boardProfile: "alpha-miles",
+      status: "completed",
+    });
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [waitingAgent, idleAgent],
+    });
+    const attachSession = vi.fn(async (_s, opts?: { allowInterrupt?: boolean }) => {
+      if (!opts?.allowInterrupt) {
+        throw new Error("Session is mid-turn / busy — pass allowInterrupt to force.");
+      }
+    });
+    const { backend } = makeBackend(snap, { attachSession });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      // 1. Open waitingAgent's session and run /control -> opens 3-choice guard WITHOUT calling attachSession!
+      await keys(tui, CTRL_K);
+      for (const ch of "echo") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      for (const ch of "/control") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Interrupt & attach");
+      expect(attachSession).not.toHaveBeenCalled();
+
+      // Dismiss guard via Esc, jump to idleAgent whose daemon state raced to busy
+      await keys(tui, ESC);
+      await keys(tui, CTRL_K);
+      for (const ch of "miles") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      for (const ch of "/control") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+
+      // MUST have tried allowInterrupt: false first (never true!) and opened the 3-choice guard on busy error!
+      expect(attachSession).toHaveBeenCalledWith(idleAgent, { allowInterrupt: false });
+      expect(tui.lastFrame()).toContain("Interrupt & attach");
     } finally {
       tui.unmount();
     }
