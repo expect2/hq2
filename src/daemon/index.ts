@@ -1348,40 +1348,27 @@ export class Hq2Daemon {
     const explicitThreadId = params.threadId?.trim() || undefined;
     let conversationId = params.conversationId?.trim() || "";
     let channel = params.channel?.trim() || "";
-    if (!conversationId && caller) {
-      if (caller.teamId) {
-        const team = this.getMergedTeams().find((t) => t.id === caller.teamId);
-        conversationId = teamConversationId(caller.teamId);
-        channel = team?.boardChannel ?? `hq/${caller.teamId}`;
-      } else {
-        conversationId = standaloneConversationId(caller.id);
-        channel = conversationId;
-      }
-    }
-    if (!conversationId && params.revise) {
-      const refOnly = params.revise.split("@")[0]!;
-      const existing = this.artifactStore.get(refOnly);
-      if (existing) {
-        conversationId = existing.conversationId;
-        channel = existing.channel;
-      }
-    }
+
+    // 1. Explicit `--thread` ALWAYS resolves the thread's owning conversation BEFORE falling back to
+    //    the caller's home team or standalone session (so invited guests publish into the work team; astra 941 #1).
     if (!conversationId && explicitThreadId) {
       if (explicitThreadId.startsWith("local_")) {
-        for (const [convId, store] of Object.entries(this.workspaceStore.getAllLocalConversations())) {
-          const found = store.messages.find(
-            (m) => m.id === explicitThreadId || m.threadId === explicitThreadId,
-          );
-          if (found) {
-            conversationId = convId;
-            channel = found.channel || convId;
-            break;
-          }
+        const foundLocal = this.workspaceStore.findLocalThread(explicitThreadId);
+        if (foundLocal) {
+          conversationId = foundLocal.conversationId;
+          channel = foundLocal.thread.root.channel || foundLocal.conversationId;
         }
       } else {
-        const cached = this.boardRouter.getCachedMessage?.(explicitThreadId);
-        if (cached?.channel) {
-          const chNorm = cached.channel.trim().toLowerCase().replace(/^#/, "");
+        let threadChannel =
+          this.boardRouter.getCachedMessage?.(explicitThreadId)?.channel ||
+          (caller?.activeBoardThreadId === explicitThreadId ? caller.activeBoardChannel : undefined) ||
+          "";
+        if (!threadChannel && this.boardRouter.getResolvedTarget().configured) {
+          const remoteThread = await this.boardRouter.readThread?.(explicitThreadId).catch(() => null);
+          threadChannel = remoteThread?.root.channel || "";
+        }
+        if (threadChannel) {
+          const chNorm = threadChannel.trim().toLowerCase().replace(/^#/, "");
           const team = this.getMergedTeams().find(
             (t) => t.boardChannel.trim().toLowerCase().replace(/^#/, "") === chNorm,
           );
@@ -1395,9 +1382,31 @@ export class Hq2Daemon {
             if (grp) {
               conversationId = `group:${grp.id}`;
               channel = grp.boardChannel;
+            } else {
+              channel = threadChannel;
             }
           }
         }
+      }
+    }
+    // 2. When revising an existing artifact, preserve its owning conversation
+    if (!conversationId && params.revise) {
+      const refOnly = params.revise.split("@")[0]!;
+      const existing = this.artifactStore.get(refOnly);
+      if (existing) {
+        conversationId = existing.conversationId;
+        channel = existing.channel;
+      }
+    }
+    // 3. Fallback to caller's home team or standalone conversation
+    if (!conversationId && caller) {
+      if (caller.teamId) {
+        const team = this.getMergedTeams().find((t) => t.id === caller.teamId);
+        conversationId = teamConversationId(caller.teamId);
+        channel = channel || team?.boardChannel || `hq/${caller.teamId}`;
+      } else {
+        conversationId = standaloneConversationId(caller.id);
+        channel = channel || conversationId;
       }
     }
     if (!conversationId) {
@@ -1430,8 +1439,8 @@ export class Hq2Daemon {
       const isLocalTargetThread = Boolean(targetThreadId?.startsWith("local_"));
       const boardReady =
         this.boardRouter.getResolvedTarget().configured &&
-        !conversationId.startsWith("standalone:") &&
-        !isLocalTargetThread;
+        !isLocalTargetThread &&
+        (Boolean(targetThreadId) || !conversationId.startsWith("standalone:"));
       const cardLabels: Record<string, string> = {
         kind: "artifact-card",
         artifact: res.artifact.ref,
@@ -1492,33 +1501,41 @@ export class Hq2Daemon {
         } catch {
           // Keep artifact persisted locally so an idempotent retry can deliver the card once Board reconnects
         }
-      } else {
-        const localMsg = this.workspaceStore.appendLocalMessage(conversationId, {
-          channel,
-          threadId: targetThreadId,
-          parentId: targetThreadId,
-          text: cardText,
-          by: { profile: author, name: author },
-          labels: cardLabels,
-        });
-        if (!targetThreadId) {
-          this.artifactStore.setThreadId(res.artifact.ref, localMsg.id, false);
-          res.artifact.threadId = localMsg.id;
-        } else if (!res.artifact.threadId || (explicitThreadId && explicitThreadId !== res.artifact.threadId)) {
-          this.artifactStore.setThreadId(res.artifact.ref, targetThreadId, true);
-          res.artifact.threadId = targetThreadId;
-          res.artifact.publishedInThread = true;
+      } else if (!targetThreadId || isLocalTargetThread) {
+        // Confirm target local thread's actual owning conversation before recording `cardPosted: true` (astra 941 #1)
+        const targetLocal = isLocalTargetThread && targetThreadId
+          ? this.workspaceStore.findLocalThread(targetThreadId)
+          : undefined;
+        if (!isLocalTargetThread || targetLocal) {
+          const destConvId = targetLocal?.conversationId ?? conversationId;
+          const destChannel = targetLocal?.thread.root.channel || channel;
+          const localMsg = this.workspaceStore.appendLocalMessage(destConvId, {
+            channel: destChannel,
+            threadId: targetThreadId,
+            parentId: targetThreadId,
+            text: cardText,
+            by: { profile: author, name: author },
+            labels: cardLabels,
+          });
+          if (!targetThreadId) {
+            this.artifactStore.setThreadId(res.artifact.ref, localMsg.id, false);
+            res.artifact.threadId = localMsg.id;
+          } else if (!res.artifact.threadId || (explicitThreadId && explicitThreadId !== res.artifact.threadId)) {
+            this.artifactStore.setThreadId(res.artifact.ref, targetThreadId, true);
+            res.artifact.threadId = targetThreadId;
+            res.artifact.publishedInThread = true;
+          }
+          this.artifactStore.markRevisionCardPosted(
+            res.artifact.ref,
+            res.revision.number,
+            this.hostAlias,
+            localMsg.id,
+          );
+          res.artifact.cardMessageId = localMsg.id;
+          res.artifact.originHost = res.artifact.originHost ?? this.hostAlias;
+          res.revision.cardMessageId = localMsg.id;
+          res.revision.cardPosted = true;
         }
-        this.artifactStore.markRevisionCardPosted(
-          res.artifact.ref,
-          res.revision.number,
-          this.hostAlias,
-          localMsg.id,
-        );
-        res.artifact.cardMessageId = localMsg.id;
-        res.artifact.originHost = res.artifact.originHost ?? this.hostAlias;
-        res.revision.cardMessageId = localMsg.id;
-        res.revision.cardPosted = true;
       }
     }
 

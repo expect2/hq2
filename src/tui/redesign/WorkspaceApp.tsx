@@ -117,6 +117,7 @@ import {
   AgentsDrawer,
   ArtifactsDrawer,
   extractArtifactPassageRef,
+  replyArtifactCardId,
   THREAD_ARTIFACT_CARD_ID,
   ThreadDrawer,
   type ThreadGuestEntry,
@@ -3857,7 +3858,7 @@ export function WorkspaceApp({
     }
     return slots;
   }, [activeThreadObj, activeArtifacts]);
-  /** Where a thread's openable sits: `scrollId` is brought into view, `rowId` is the row that must show for Enter. */
+  /** Where a thread's openable sits: `scrollId` is brought into view, `rowId` is the row that must show for Enter (fable 925, astra 941 #2). */
   const threadOpenableTarget = useCallback(
     (idx: number): { scrollId: string; rowId: string; replyIdx: number } | null => {
       const t = activeThreadObjRef.current;
@@ -3865,23 +3866,23 @@ export function WorkspaceApp({
       if (idx < threadCardActions.length) {
         return { scrollId: THREAD_ARTIFACT_CARD_ID, rowId: `${THREAD_ARTIFACT_CARD_ID}-actions`, replyIdx: 0 };
       }
-      // Then the cards of artifacts published or revised in replies, one openable per action.
-      const slot = threadReplyCardSlots[idx - threadCardActions.length];
-      if (slot) {
-        const cardId = `tcard-${slot.messageId}`;
-        const at = Math.max(0, t.replies.findIndex((r) => r.id === slot.messageId));
-        return { scrollId: cardId, rowId: `${cardId}-actions`, replyIdx: at };
+      const replySlotIdx = idx - threadCardActions.length;
+      if (replySlotIdx < threadReplyCardSlots.length) {
+        const slot = threadReplyCardSlots[replySlotIdx];
+        if (!slot) return null;
+        const cardId = replyArtifactCardId(slot.messageId);
+        const replyIdx = Math.max(0, t.replies.findIndex((r) => r.id === slot.messageId));
+        return { scrollId: cardId, rowId: `${cardId}-actions`, replyIdx };
       }
       const msgs = [t.root, ...t.replies].filter((m) => Boolean(extractArtifactPassageRef(m)));
-      const msg = msgs[Math.min(idx - threadCardActions.length - threadReplyCardSlots.length, msgs.length - 1)];
+      const msg = msgs[Math.min(replySlotIdx - threadReplyCardSlots.length, msgs.length - 1)];
       if (!msg) return null;
       const replyIdx = Math.max(0, t.replies.findIndex((r) => r.id === msg.id));
       return { scrollId: `tmsg-${msg.id}`, rowId: `tmsg-${msg.id}`, replyIdx };
     },
     [threadCardActions, threadReplyCardSlots],
   );
-  /** Brings the lit openable's row into view, mounting older replies first when it sits above the loaded window
-   * (the card is under the first post, so everything between must be mounted for the scroll to stay put). */
+  /** Brings the lit openable's row into view, mounting older replies first when it sits above the loaded window. */
   const revealThreadOpenable = useCallback(
     (idx: number) => {
       const target = threadOpenableTarget(idx);
@@ -6160,7 +6161,7 @@ export function WorkspaceApp({
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           const litIdx = Math.max(0, Math.min(threadPassageIdx, openables - 1));
-          // A lit openable scrolled out of view is not opened blind: Enter then does what it does with nothing to open.
+          // A lit openable scrolled out of view is not opened blind: Enter then moves to the thread's message box (fable 925, astra 941 #2).
           const litShown = openables > 0 && isThreadOpenableInView(litIdx);
           if (!litShown) {
             key.stopPropagation();
@@ -6171,7 +6172,7 @@ export function WorkspaceApp({
               view: act.kind,
               target: act.partName ?? act.url,
             });
-          } else if (openables > 0 && litIdx < cardActions.length + replyCardSlots.length) {
+          } else if (litIdx < cardActions.length + replyCardSlots.length) {
             const slot = replyCardSlots[litIdx - cardActions.length];
             if (slot) {
               void handleOpenArtifactBrowser(slot.ref, slot.revisionNumber, {
