@@ -106,13 +106,20 @@ function makeFakeTmux(): TmuxController {
 }
 
 function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
+  const cwd =
+    overrides.cwd ??
+    (() => {
+      const dir = mkdtempSync(join(tmpdir(), "hq2-quota-cwd-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      return dir;
+    })();
   return {
     id: "sess-1",
     name: "miles",
     host: "local",
     harness: "agy",
     settings: { permissions: "auto" },
-    cwd: "/tmp",
+    cwd,
     tmuxSession: "hq2-solo-miles",
     runtimeMode: "protocol",
     desiredState: "running",
