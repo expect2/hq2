@@ -4485,9 +4485,14 @@ export class Hq2Daemon {
    * Spawns a headless ephemeral helper (`kind: "work"`) in a managed worktree under
    * `~/.hq2/worktrees/<workId>` on behalf of a persistent agent.
    *
-   * Known limit: caller identity is currently self-reported via `HQ2_SESSION_ID` /
-   * `HQ2_SESSION_KIND` (backed by harness command deny rules for helpers); full cryptographic
-   * isolation requires per-session daemon auth tokens (tracked for a later pass).
+   * Known limits (tracked for a later pass):
+   * - Caller identity is currently self-reported via `HQ2_SESSION_ID` / `HQ2_SESSION_KIND`
+   *   (backed by harness command deny rules for helpers); full cryptographic isolation requires
+   *   per-session daemon auth tokens.
+   * - The Codex helper command deny fires on `item/commandExecution/requestApproval`. A helper
+   *   whose owner runs Codex without approvals (`auto` / `bypass` with network enabled) never
+   *   requests approval, so direct `vercel board` invocations rely on `developerInstructions`
+   *   (daemon-mediated `hq2 board` / `hq2 send` / `hq2 spawn` are still refused by `hq2d`).
    */
   async spawnWork(params: SpawnWorkParams): Promise<SpawnWorkResult> {
     const brief = params.brief?.trim();
