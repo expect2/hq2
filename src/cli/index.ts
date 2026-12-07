@@ -437,8 +437,12 @@ export async function runCli(argv: string[]): Promise<void> {
         const flags = parseFlags(rest);
         const target = flags.positionals[0];
         const message = flags.positionals.slice(1).join(" ").trim();
+        const threadId = flags.get("thread")?.trim();
+        if (flags.has("thread") && !threadId) {
+          throw new Error('Usage: hq2 send <target> "<message>" [--thread <threadId>]');
+        }
         if (!target || !message) {
-          throw new Error('Usage: hq2 send <target> "<message>" [--no-board]');
+          throw new Error('Usage: hq2 send <target> "<message>" [--thread <threadId>]');
         }
         const snap = await client.snapshot();
         const senderSessionId = resolveCallerSessionId(snap);
@@ -446,6 +450,7 @@ export async function runCli(argv: string[]): Promise<void> {
           senderSessionId,
           target,
           message,
+          ...(threadId ? { threadId } : {}),
           mirrorToBoard: !flags.has("no-board"),
         } satisfies AgentSendParams);
         if (res.chatterBlocked) {
@@ -457,7 +462,7 @@ export async function runCli(argv: string[]): Promise<void> {
         }
         const profileTag = res.recipientProfile ? ` (@${res.recipientProfile})` : "";
         const deliveryState = res.queued ? "queued (recipient busy)" : "delivered";
-        const boardTag = res.boardThreadId ? ` · board:${res.boardThreadId}` : "";
+        const boardTag = res.boardThreadId ? ` · thread:${res.boardThreadId}` : "";
         console.log(`Sent to ${res.recipientLabel}${profileTag} [${deliveryState}${boardTag}]`);
         break;
       }
@@ -3277,7 +3282,7 @@ Usage:
   hq2 ls [--json]                                      List teams, sessions, profiles, and statuses
   hq2 whoami [--json]                                  Show calling agent's hq2 identity & profile
   hq2 peers [--json]                                   Show complete org chart (teams & standalone)
-  hq2 send <target> "<message>" [--no-board]           Send direct message to a teammate or peer
+  hq2 send <target> "<message>" [--thread <id>]        Send a channel thread reply to a teammate or peer
   hq2 broadcast "<message>" [--team <name>]            Broadcast message to team channel & members
   hq2 peek <target> [--lines 40]                       Read-only tail of a peer's recent output
   hq2 decision "<question>" [--context "..."]          Escalate an open decision to #decisions
