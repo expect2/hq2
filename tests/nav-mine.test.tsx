@@ -211,7 +211,7 @@ async function openApp(): Promise<RenderedTui> {
     const store = createMemoryReadStateStore(seeded);
     return renderTui(
       <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" readStateStore={store} />,
-      { columns: 150, rows: 40 },
+      { columns: 150, rows: 50 },
     );
 }
 
