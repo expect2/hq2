@@ -60,7 +60,7 @@ function extractAcpContentText(content: unknown): string {
   return "";
 }
 
-function isExplicitAcpBusyRejection(err: unknown): boolean {
+function isExplicitAcpOverlapRefusal(err: unknown): boolean {
   const code =
     err &&
     typeof err === "object" &&
@@ -68,11 +68,29 @@ function isExplicitAcpBusyRejection(err: unknown): boolean {
     typeof (err as { code?: unknown }).code === "number"
       ? (err as { code: number }).code
       : undefined;
-  if (code === -32602) return true;
   const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /\b(busy|already\s+(?:running|active|in\s+progress)|concurrent\s+prompt|overlapping\s+prompt|cannot\s+accept\s+this\s+prompt|prompt\s+already\s+in\s+progress)\b/i.test(
-    msg,
-  );
+
+  // Never misclassify genuine provider/capacity/upstream/rate-limit/invalid-input errors as
+  // an overlapping-session prompt refusal (even if they mention "busy" or use -32602).
+  if (
+    /\b(model\s+provider|provider\s+busy|service\s+capacity|capacity\s+exhausted|rate[\s-]?limit|quota|upstream|overloaded|500|502|503|504|invalid\s+params?|unsupported|schema|malformed|content\s+block)\b/i.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+
+  // Positive evidence of an explicit session-overlap refusal:
+  if (
+    /\b(concurrent\s+prompts?|overlapping\s+prompts?|cannot\s+accept\s+(?:this\s+)?prompt|session\s+is\s+(?:currently\s+)?busy|prompt\s+(?:is\s+)?already\s+(?:running|active|in\s+progress)|already\s+(?:handling|processing|running)\s+(?:a\s+)?(?:prompt|turn|request))\b/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+
+  // JSON-RPC -32602 with a session-busy refusal message (after excluding invalid params / provider errors above)
+  return code === -32602 && /\bbusy\b/i.test(msg);
 }
 
 /**
@@ -295,7 +313,11 @@ export class AcpProtocolDriver implements ProtocolDriver {
    * latest prompt once the full run completes. `activePromptCount` ensures `onTurnCompleted`
    * fires exactly once when the final overlapping prompt finishes.
    */
-  async steerTurn(prompt: string, source?: UserMessageSource): Promise<boolean> {
+  async steerTurn(
+    prompt: string,
+    source?: UserMessageSource,
+    steerSeq?: number,
+  ): Promise<boolean> {
     if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
     if (this.pendingPermissions.size > 0) return false;
     try {
@@ -326,8 +348,11 @@ export class AcpProtocolDriver implements ProtocolDriver {
         },
         (err) => {
           if (settled === null) {
-            settled = false;
-            resolveOutcome(false);
+            // Only explicit session-overlap refusals should tell sendMessage to queue & replay;
+            // genuine provider/invalid-input errors are surfaced once via trackPromptRequest.
+            const isOverlapRefusal = isExplicitAcpOverlapRefusal(err);
+            settled = !isOverlapRefusal;
+            resolveOutcome(!isOverlapRefusal);
           }
           throw err;
         },
@@ -335,6 +360,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       void this.trackPromptRequest(guarded, {
         steerPrompt: prompt,
         steerSource: source,
+        steerSeq,
         wasRejectedBeforeReturn: () => settled === false,
       });
 
@@ -397,6 +423,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     options?: {
       steerPrompt?: string;
       steerSource?: UserMessageSource;
+      steerSeq?: number;
       wasRejectedBeforeReturn?: () => boolean;
     },
   ): Promise<void> {
@@ -422,13 +449,29 @@ export class AcpProtocolDriver implements ProtocolDriver {
     } catch (err) {
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
       const errMsg = err instanceof Error ? err.message : String(err);
+      const isOverlapRefusal = Boolean(options?.steerPrompt) && isExplicitAcpOverlapRefusal(err);
       if (this.activePromptCount > 0) {
-        // An overlapping steering prompt was rejected while another prompt in this run is still active.
-        // If steerTurn() already returned `true`, notify the manager so it re-queues the prompt
-        // with its original source; if steerTurn() caught it before returning, steerTurn() returns
-        // `false` so the caller queues cleanly right away.
-        if (options?.steerPrompt && !options.wasRejectedBeforeReturn?.()) {
-          this.opts.callbacks.onSteerRejected?.(options.steerPrompt, errMsg, options.steerSource);
+        if (!this.stopping) {
+          if (isOverlapRefusal) {
+            // Explicit session-overlap refusal while another prompt in this run is still active:
+            // re-queue in original send order if steerTurn() already returned `true`.
+            if (!options?.wasRejectedBeforeReturn?.()) {
+              this.opts.callbacks.onSteerRejected?.(
+                options!.steerPrompt!,
+                errMsg,
+                options!.steerSource,
+                options!.steerSeq,
+              );
+            }
+          } else {
+            // Genuine provider/input error: surface once in the transcript and NEVER replay!
+            const quotaSignal = detectQuotaSignalFromText("agy", errMsg);
+            if (quotaSignal) {
+              this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+            } else {
+              this.opts.callbacks.onError(errMsg);
+            }
+          }
         }
         return;
       }
@@ -438,13 +481,16 @@ export class AcpProtocolDriver implements ProtocolDriver {
       this.hadPriorResolvedInTurn = false;
       this.lastPriorResolvedResult = null;
       if (!this.stopping) {
-        // If the original prompt already resolved cleanly and this overlapping steer prompt then
-        // explicitly rejected as busy, recover the correction into the queue and finish the
-        // original turn cleanly so the queue immediately retries the correction once — while
-        // preserving genuine run errors (non-busy failures) on the normal error path!
-        if (options?.steerPrompt && hadPriorResolved && isExplicitAcpBusyRejection(err)) {
-          if (!options.wasRejectedBeforeReturn?.()) {
-            this.opts.callbacks.onSteerRejected?.(options.steerPrompt, errMsg, options.steerSource);
+        // Same error classification in reverse response order: only an explicit session-overlap
+        // refusal after the original prompt resolved cleanly triggers a single queued replay!
+        if (isOverlapRefusal && hadPriorResolved) {
+          if (!options?.wasRejectedBeforeReturn?.()) {
+            this.opts.callbacks.onSteerRejected?.(
+              options!.steerPrompt!,
+              errMsg,
+              options!.steerSource,
+              options!.steerSeq,
+            );
           }
           this.emitPromptCompletion(priorRes);
           return;

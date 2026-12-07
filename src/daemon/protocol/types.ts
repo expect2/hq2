@@ -73,8 +73,13 @@ export interface ProtocolDriverCallbacks {
   }): void;
   onError(message: string, options?: { fatal?: boolean; headlessPermissionDenied?: string }): void;
   onQuotaSignal?(signal: QuotaSignal): void;
-  /** Called if an accepted overlapping steer request is asynchronously rejected while the original run continues or just completed. */
-  onSteerRejected?(prompt: string, reason: string, source?: UserMessageSource): void;
+  /** Called if an accepted overlapping steer request is asynchronously refused as busy while the original run continues or just completed. */
+  onSteerRejected?(
+    prompt: string,
+    reason: string,
+    source?: UserMessageSource,
+    steerSeq?: number,
+  ): void;
   onNotice(message: string): void;
   onProcessExit(
     code: number | null,
@@ -90,7 +95,7 @@ export interface ProtocolDriver {
   readonly supportsSteer: boolean;
   isAlive(): boolean;
   startTurn(prompt: string): Promise<void>;
-  steerTurn?(prompt: string, source?: UserMessageSource): Promise<boolean>;
+  steerTurn?(prompt: string, source?: UserMessageSource, steerSeq?: number): Promise<boolean>;
   interruptTurn?(): Promise<boolean>;
   respondInteraction(
     interactionId: string,

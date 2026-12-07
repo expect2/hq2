@@ -88,9 +88,11 @@ interface ProtocolRuntimeEntry {
   busy: boolean;
   /** Monotonic counter incremented on every dispatched turn so delayed steers never cross into a later run. */
   runSeq: number;
+  /** Monotonic counter assigned when each steer request is accepted so late refusals preserve original send order. */
+  nextSteerSeq: number;
   /** True while the next turn is being assembled (board notes are being collected). */
   draining: boolean;
-  queue: QueuedPrompt[];
+  queue: Array<QueuedPrompt & { steerOrder?: number }>;
   /** Serializes concurrent native steering writes so back-to-back corrections preserve strict send order. */
   steerChain: Promise<unknown>;
   closingForAttach: boolean;
@@ -276,6 +278,7 @@ export class ProtocolSessionManager {
         driver: null,
         busy: false,
         runSeq: 0,
+        nextSteerSeq: 0,
         draining: false,
         queue: [],
         steerChain: Promise.resolve(),
@@ -455,7 +458,11 @@ export class ProtocolSessionManager {
 
   /** Copy of a session's queue, for persisting across daemon restarts. */
   getQueueSnapshot(sessionId: string): QueuedPrompt[] {
-    return (this.entries.get(sessionId)?.queue ?? []).map((q) => ({ ...q }));
+    return (this.entries.get(sessionId)?.queue ?? []).map(({ text, source, queuedAt }) => ({
+      text,
+      source,
+      queuedAt,
+    }));
   }
 
   /** Appends previously persisted prompts to a session's queue without starting a turn. */
@@ -521,13 +528,36 @@ export class ProtocolSessionManager {
   }
 
   /**
+   * Inserts a queued prompt into `entry.queue` in original receipt order (`steerOrder`),
+   * keeping restored/unnumbered items ahead of newly received items.
+   */
+  private insertQueuedPrompt(
+    entry: ProtocolRuntimeEntry,
+    item: QueuedPrompt & { steerOrder?: number },
+  ): void {
+    const itemOrder = item.steerOrder ?? ++entry.nextSteerSeq;
+    const tagged = { ...item, steerOrder: itemOrder };
+    const idx = entry.queue.findIndex(
+      (existing) => (existing.steerOrder ?? 0) > itemOrder,
+    );
+    if (idx >= 0) {
+      entry.queue.splice(idx, 0, tagged);
+    } else {
+      entry.queue.push(tagged);
+    }
+    this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+  }
+
+  /**
    * Removes and returns all queued prompts for a session (used when flushing queued DMs
    * to a non-protocol interactive tmux session once it becomes idle and detached).
    */
   takeQueuedPrompts(sessionId: string): QueuedPrompt[] {
     const entry = this.entries.get(sessionId);
     if (!entry || entry.queue.length === 0) return [];
-    const items = entry.queue.splice(0, entry.queue.length);
+    const items = entry.queue
+      .splice(0, entry.queue.length)
+      .map(({ text, source, queuedAt }) => ({ text, source, queuedAt }));
     this.hooks.onQueueChanged(sessionId, 0);
     return items;
   }
@@ -540,18 +570,19 @@ export class ProtocolSessionManager {
   async tryNativeSteer(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; expectedRunSeq?: number },
+    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number },
   ): Promise<boolean> {
     const trimmed = prompt.trim();
     if (!trimmed) return false;
     const entry = this.entries.get(session.id);
     if (!entry) return false;
 
-    // Bind to the active run synchronously BEFORE queueing on `steerChain` so a delayed ack
-    // from an earlier steer can never let this correction spill into a later unrelated run.
+    // Bind to the active run and original send order synchronously BEFORE queueing on `steerChain`
+    // so a delayed ack can never spill into a later run and late refusals drain in send order.
     const expectedRunSeq =
       options?.expectedRunSeq ?? (entry.busy && !entry.draining ? entry.runSeq : null);
     if (expectedRunSeq === null) return false;
+    const steerSeq = options?.steerSeq ?? ++entry.nextSteerSeq;
 
     const run = async (): Promise<boolean> => {
       if (
@@ -564,7 +595,7 @@ export class ProtocolSessionManager {
       ) {
         return false;
       }
-      const ok = await entry.driver.steerTurn(trimmed, options?.source);
+      const ok = await entry.driver.steerTurn(trimmed, options?.source, steerSeq);
       if (!ok) return false;
       const store = this.getStore(entry.sessionId);
       store.push({
@@ -605,6 +636,7 @@ export class ProtocolSessionManager {
     // Explicit human composer messages (`source.kind === "human"`) act as a live probe when quota-paused
     // (e.g. after upgrading a subscription), while automated/board/peer/programmatic prompts stay parked.
     const isDirectHumanMessage = options?.source?.kind === "human";
+    let attemptedSteerSeq: number | undefined;
     if (
       entry.busy &&
       !entry.draining &&
@@ -613,9 +645,11 @@ export class ProtocolSessionManager {
       options?.steerIfBusy === true
     ) {
       const expectedRunSeq = entry.runSeq;
+      attemptedSteerSeq = ++entry.nextSteerSeq;
       const steered = await this.tryNativeSteer(session, trimmed, {
         source: options?.source,
         expectedRunSeq,
+        steerSeq: attemptedSteerSeq,
       });
       if (steered) {
         return { queued: false, steered: true };
@@ -630,12 +664,12 @@ export class ProtocolSessionManager {
         !isDirectHumanMessage &&
         this.hooks.isQuotaPaused?.(session.id))
     ) {
-      entry.queue.push({
+      this.insertQueuedPrompt(entry, {
         text: trimmed,
         source: options?.source,
         queuedAt: new Date().toISOString(),
+        steerOrder: attemptedSteerSeq,
       });
-      this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { queued: true, steered: false };
     }
 
@@ -1340,15 +1374,15 @@ export class ProtocolSessionManager {
         });
       },
 
-      onSteerRejected: (prompt, reason, source) => {
+      onSteerRejected: (prompt, reason, source, steerSeq) => {
         const trimmed = prompt.trim();
         if (trimmed) {
-          entry.queue.push({
+          this.insertQueuedPrompt(entry, {
             text: trimmed,
             source,
             queuedAt: new Date().toISOString(),
+            steerOrder: steerSeq,
           });
-          this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
         }
         store.push({
           id: store.nextId("n"),

@@ -710,6 +710,161 @@ describe("Mid-run steering drivers (Claude, Codex, Antigravity ACP)", () => {
     expect(queued).toMatchObject({ text: "first correction", source: boardSource });
     await mgr.shutdownAll();
   });
+
+  it.each([
+    ["original completed first", -32000, "Upstream model provider 500"],
+    ["correction failed first", -32000, "Upstream model provider 500"],
+    ["original completed first", -32602, "Invalid params: unsupported content block"],
+    ["original completed first", -32000, "Model provider busy: service capacity exhausted"],
+  ] as const)(
+    "surfaces a genuine ACP error once without replay in either response order (%s; %s; %s)",
+    async (order, code, message) => {
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-steer-acp-err-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const session = makeSession({ id: `s-acp-err-${order}-${code}`, harness: "agy", cwd: hq2Home });
+      const adapter = new AgyHarnessAdapter(hq2Home);
+      const wire: Array<Record<string, unknown>> = [];
+      let proc!: FakeProtocolChild;
+
+      const mgr = new ProtocolSessionManager(
+        {
+          buildCommand: async (s, prompt) => ({
+            built: adapter.buildProtocolCommand({
+              session: s,
+              prompt,
+              socketPath: join(hq2Home, "unused.sock"),
+            }),
+            env: {},
+          }),
+          onSessionIdDiscovered() {},
+          onSessionPersisted() {},
+          onStatusChange() {},
+          onQueueChanged() {},
+          onTurnCompleted() {},
+        },
+        {
+          hq2Home,
+          spawnProcess: () => {
+            proc = new FakeProtocolChild((line, c) => {
+              const msg = JSON.parse(line) as { id?: number; method?: string };
+              wire.push(msg);
+              if (msg.method === "initialize") {
+                c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+              } else if (msg.method === "session/new") {
+                c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-err-1" } });
+              }
+            });
+            return proc as unknown as ChildProcess;
+          },
+        },
+      );
+
+      const prompts = () => wire.filter((r) => r.method === "session/prompt") as Array<{ id: number }>;
+      const finishOriginal = () =>
+        proc.emitJson({ jsonrpc: "2.0", id: prompts()[0]!.id, result: { stopReason: "end_turn" } });
+
+      await mgr.sendMessage(session, "prepare note");
+      const receipt = await mgr.sendMessage(session, "amend the note", {
+        steerIfBusy: true,
+        source: { kind: "human" },
+      });
+      expect(receipt.steered).toBe(true);
+
+      if (order === "original completed first") finishOriginal();
+      proc.emitJson({ jsonrpc: "2.0", id: prompts()[1]!.id, error: { code, message } });
+      if (order === "correction failed first") {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        finishOriginal();
+      }
+      await vi.waitFor(() => expect(prompts().length > 2 || !mgr.isBusy(session.id)).toBe(true));
+      const errorVisible = mgr
+        .getTranscript(session)
+        .items.some((item) => item.kind === "error" && item.text.includes(message));
+      expect({ attempts: prompts().length, errorVisible }).toEqual({
+        attempts: 2,
+        errorVisible: true,
+      });
+      await mgr.shutdownAll();
+    },
+  );
+
+  it("replays two refused ACP corrections in original send order even when the second refusal arrives first", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-steer-acp-sendorder-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const session = makeSession({ id: "s-acp-sendorder", harness: "agy", cwd: hq2Home });
+    const adapter = new AgyHarnessAdapter(hq2Home);
+    const wire: Array<Record<string, unknown>> = [];
+    let proc!: FakeProtocolChild;
+
+    const mgr = new ProtocolSessionManager(
+      {
+        buildCommand: async (s, prompt) => ({
+          built: adapter.buildProtocolCommand({
+            session: s,
+            prompt,
+            socketPath: join(hq2Home, "unused.sock"),
+          }),
+          env: {},
+        }),
+        onSessionIdDiscovered() {},
+        onSessionPersisted() {},
+        onStatusChange() {},
+        onQueueChanged() {},
+        onTurnCompleted() {},
+      },
+      {
+        hq2Home,
+        spawnProcess: () => {
+          proc = new FakeProtocolChild((line, c) => {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            wire.push(msg);
+            if (msg.method === "initialize") {
+              c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+            } else if (msg.method === "session/new") {
+              c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-sendorder-1" } });
+            }
+          });
+          return proc as unknown as ChildProcess;
+        },
+      },
+    );
+
+    const prompts = () =>
+      wire.filter((r) => r.method === "session/prompt") as Array<{
+        id: number;
+        params: { prompt: Array<{ text: string }> };
+      }>;
+    const finish = (id: number) =>
+      proc.emitJson({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+
+    await mgr.sendMessage(session, "prepare note");
+    const corrections = ["use the long title", "actually use the short title"];
+    for (const text of corrections) {
+      const receipt = await mgr.sendMessage(session, text, {
+        steerIfBusy: true,
+        source: { kind: "human" },
+      });
+      expect(receipt.steered).toBe(true);
+    }
+    const [original, first, second] = prompts();
+    for (const req of [second!, first!]) {
+      proc.emitJson({
+        jsonrpc: "2.0",
+        id: req.id,
+        error: {
+          code: -32602,
+          message: "Concurrent prompts are not supported while the session is busy",
+        },
+      });
+    }
+    await vi.waitFor(() => expect(mgr.getQueuedCount(session.id)).toBe(2));
+    finish(original!.id);
+    await vi.waitFor(() => expect(prompts()).toHaveLength(4));
+    finish(prompts()[3]!.id);
+    await vi.waitFor(() => expect(prompts()).toHaveLength(5));
+    expect(prompts().slice(3).map((req) => req.params.prompt[0]!.text)).toEqual(corrections);
+    await mgr.shutdownAll();
+  });
 });
 
 describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated/permission queueing", () => {
