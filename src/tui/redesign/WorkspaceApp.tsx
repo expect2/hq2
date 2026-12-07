@@ -3754,6 +3754,15 @@ export function WorkspaceApp({
   }, [sidebarItems, boardTyping.typingChannels]);
 
   activeThreadObjRef.current = activeThreadObj;
+  // The artifact published by the thread's first post, and the ways of opening it.
+  const threadRootArtifact = useMemo(
+    () => (activeThreadObj ? findArtifactForMessage(activeThreadObj.root, activeArtifacts) : undefined),
+    [activeThreadObj, activeArtifacts],
+  );
+  const threadCardActions = useMemo(
+    () => (threadRootArtifact ? deriveArtifactCardActions(threadRootArtifact) : []),
+    [threadRootArtifact],
+  );
   const serverReplyCount = useMemo(
     () =>
       activeThreadObj
@@ -5874,9 +5883,13 @@ export function WorkspaceApp({
               .map((m) => extractArtifactPassageRef(m))
               .filter((p): p is NonNullable<typeof p> => Boolean(p))
           : [];
+        // What ↑ ↓ choose and Enter opens here: the actions of the artifact card on the first post, then the
+        // passages replies point to.
+        const cardActions = threadCardActions;
+        const openables = cardActions.length + passages.length;
         if (
           handleLessScrollKey("thread", {
-            arrowsSelectItems: passages.length > 0,
+            arrowsSelectItems: openables > 0,
             enterOpensItem: true,
           })
         ) {
@@ -5894,16 +5907,23 @@ export function WorkspaceApp({
           key.preventDefault();
           key.stopPropagation();
           setFocusRegionSync("panel-composer");
-        } else if (key.name === "up" && passages.length > 0) {
+        } else if (key.name === "up" && openables > 0) {
           key.preventDefault();
-          setThreadPassageIdx((i) => (i - 1 + passages.length) % passages.length);
-        } else if (key.name === "down" && passages.length > 0) {
+          setThreadPassageIdx((i) => (i - 1 + openables) % openables);
+        } else if (key.name === "down" && openables > 0) {
           key.preventDefault();
-          setThreadPassageIdx((i) => (i + 1) % passages.length);
+          setThreadPassageIdx((i) => (i + 1) % openables);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
-          if (passages.length > 0) {
-            const chosen = passages[Math.max(0, Math.min(threadPassageIdx, passages.length - 1))];
+          const litIdx = Math.max(0, Math.min(threadPassageIdx, openables - 1));
+          if (openables > 0 && litIdx < cardActions.length && threadRootArtifact) {
+            const act = cardActions[litIdx]!;
+            void handleOpenArtifactBrowser(threadRootArtifact.ref, threadRootArtifact.latestRevisionNumber, {
+              view: act.kind,
+              target: act.partName ?? act.url,
+            });
+          } else if (passages.length > 0) {
+            const chosen = passages[litIdx - cardActions.length];
             if (chosen) {
               void handleOpenArtifactBrowser(chosen.ref, chosen.revision, {
                 view: chosen.view,
@@ -6278,6 +6298,18 @@ export function WorkspaceApp({
                 ground={T.paper}
                 previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
                 newMarker={threadNewMarker}
+                rootArtifact={threadRootArtifact}
+                rootArtifactAuthor={
+                  threadRootArtifact ? resolveDisplayAuthorName(threadRootArtifact.author, snapshot.sessions) : undefined
+                }
+                selectedCardActionIndex={threadPassageIdx < threadCardActions.length ? threadPassageIdx : -1}
+                onOpenArtifactAction={(act) => {
+                  if (!threadRootArtifact) return;
+                  void handleOpenArtifactBrowser(threadRootArtifact.ref, threadRootArtifact.latestRevisionNumber, {
+                    view: act.kind,
+                    target: act.partName ?? act.url,
+                  });
+                }}
                 thread={activeThreadObj}
                 loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
                 sessions={snapshot.sessions}
@@ -6292,7 +6324,7 @@ export function WorkspaceApp({
                       ? "panel"
                       : "other"
                 }
-                selectedPassageIndex={threadPassageIdx}
+                selectedPassageIndex={threadPassageIdx - threadCardActions.length}
                 scrollboxRef={threadScrollRef}
                 expandHistoryRef={threadExpandRef}
                 historyBridgeRef={threadHistoryBridgeRef}

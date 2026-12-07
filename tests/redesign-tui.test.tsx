@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
 import { createRef, useState } from "react";
+import { deriveArtifactCardActions } from "../src/shared/artifacts.js";
 import { describe, expect, it, vi } from "vitest";
 import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
 import type {
@@ -1579,7 +1580,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
   // Preview can no longer be chosen there; only the /artifacts drawer and Ctrl+K open it, both in the default view.
   // Missing in src: the card (ConversationPostRow's artifact block in ConversationPane.tsx) on the thread's first
   // post in ThreadDrawer, with ←/→ + Enter in the thread's reading mode. Marked `fails` until it exists.
-  it.fails("TODO: a team's artifact thread offers the card actions (Walkthrough, Diff, Read, Preview)", async () => {
+  it("a team's artifact thread shows the card on its first post; in reading mode ↑ ↓ choose an action and Enter opens it", async () => {
     const wayne = makeAgent("s_wayne", "wayne", { teamId: "t1", boardProfile: "payments-wayne" });
     const snap = makeSnapshot({
       teams: [{ id: "t1", name: "payments", boardChannel: "hq/payments", createdAt: "2026-12-06T10:00:00Z" }],
@@ -1594,9 +1595,15 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       by: { profile: "payments-wayne" },
       labels: { artifact: "A17" },
     };
+    const openArtifactUrl = vi.fn(async (ref: string, _rev?: number, _opts?: { view?: string; target?: string }) => ({
+      url: `http://127.0.0.1:1/a/${ref}`,
+      ref,
+    }));
     const { backend } = makeBackend(snap, {
       listBoardThreads: async () => buildThreadSummaries([root]),
       readBoardThread: async () => ({ root, replies: [] }),
+      openArtifactUrl,
+      openUrlInBrowser: vi.fn(() => true),
     });
     const tui = await renderTui(
       <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
@@ -1607,6 +1614,19 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
       expect(tui.lastFrame()).toContain("#payments  /  Published A17@2");
       expect(tui.lastFrame()).toContain("Diff · 3 files");
+      // Typing: no action is lit. Esc (reading): the first action is lit and the keys are named.
+      expect(tui.lastFrame()).not.toContain("↑↓ choose  ↵ open");
+      await keys(tui, ESC);
+      expect(tui.lastFrame()).toContain("↑↓ choose  ↵ open");
+      const litBefore = tui.lastFrame();
+      await keys(tui, DOWN);
+      expect(tui.lastFrame()).not.toBe(litBefore);
+      const firstView = deriveArtifactCardActions(artifact17("team:t1", "hq/payments"))[0]!.kind;
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(openArtifactUrl).toHaveBeenCalledTimes(1);
+      expect(openArtifactUrl.mock.calls[0]![0]).toBe("A17");
+      expect(openArtifactUrl.mock.calls[0]![2]?.view).not.toBe(firstView);
     } finally {
       tui.unmount();
     }

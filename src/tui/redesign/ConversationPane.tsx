@@ -33,6 +33,7 @@ import {
   type NativeSearchController,
 } from "./native-search.js";
 import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
+import { ArtifactCard } from "./ArtifactCard.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
 
@@ -175,11 +176,6 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
   const suppressProse =
     Boolean(artifact) &&
     /^\s*(?:\*\*)?(?:Published|Revised|Updated)\s+A\d+(?:@\d+)?\b/i.test(post.message.text);
-  const cardActions = useMemo(
-    () => (artifact ? deriveArtifactCardActions(artifact) : []),
-    [artifact],
-  );
-  const compactActions = innerW < 92;
 
   return (
     <box
@@ -230,108 +226,27 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
       ) : null}
 
       {/* Artifact Card (raised T.elevated surface, direct independent actions) */}
-      {artifact ? (() => {
-        const totalActions = cardActions.length + (post.replyCount > 0 ? 1 : 0);
-        const activeActionIdx =
-          isSelected && totalActions > 0
-            ? Math.max(0, Math.min(selectedCardActionIndex, totalActions - 1))
-            : -1;
-        const selectedAction =
-          activeActionIdx >= 0 && activeActionIdx < cardActions.length
-            ? cardActions[activeActionIdx]
-            : undefined;
-        return (
-          <box
-            flexDirection="column"
-            width={Math.max(20, innerW - 2)}
-            marginTop={1}
-            paddingLeft={1}
-            paddingRight={1}
-            backgroundColor={T.elevated}
-          >
-            <box height={1} flexDirection="row" justifyContent="space-between">
-              <text wrapMode="none">
-                <span fg={T.focus}>▎ </span>
-                <span fg={T.focus}>
-                  <b>{artifact.latestRevisionRef}</b>
-                </span>
-                <span fg={T.ink}>
-                  <b>  {truncateToWidth(artifact.title, Math.max(12, innerW - 30))}</b>
-                </span>
-              </text>
-              <text fg={T.muted} wrapMode="none">
-                {artifactAuthor} · {formatSpecTimestamp(artifact.updatedAt)}
-              </text>
-            </box>
-            <box paddingLeft={2}>
-              <text fg={T.dim}>{truncateToWidth(artifact.summary, Math.max(16, innerW - 6))}</text>
-            </box>
-            <box height={1} paddingLeft={2} flexDirection="row" justifyContent="space-between">
-              <text fg={T.muted} wrapMode="none">
-                {truncateToWidth(
-                  artifact.parts.map((p) => p.name).join(" · "),
-                  Math.max(12, innerW - 24),
-                )}
-              </text>
-              <text fg={T.muted} wrapMode="none">
-                {artifact.annotationCount}{" "}
-                {artifact.annotationCount === 1 ? "annotation" : "annotations"}
-              </text>
-            </box>
-            <box height={1} paddingLeft={2} flexDirection="row" gap={compactActions ? 1 : 2}>
-              {cardActions.map((act, aIdx) => {
-                const focused = activeActionIdx === aIdx;
-                const labelText =
-                  !compactActions && act.detail ? `${act.label} · ${act.detail}` : act.label;
-                return (
-                  <text
-                    key={act.id}
-                    wrapMode="none"
-                    fg={focused ? T.paper : T.focus}
-                    bg={focused ? T.focus : T.elevated}
-                    onMouseDown={() =>
-                      props.onOpenArtifactBrowser(
-                        artifact.ref,
-                        artifact.latestRevisionNumber,
-                        {
-                          view: act.kind,
-                          target: act.partName ?? act.url,
-                        },
-                      )
-                    }
-                  >
-                    <b>{focused ? ` ${labelText} ` : labelText}</b>
-                  </text>
-                );
-              })}
-              {post.replyCount > 0 ? (
-                <text
-                  wrapMode="none"
-                  fg={activeActionIdx === cardActions.length ? T.paper : T.dim}
-                  bg={activeActionIdx === cardActions.length ? T.focus : T.elevated}
-                  onMouseDown={() => props.onOpenThread(post.id)}
-                >
-                  <b>
-                    {activeActionIdx === cardActions.length
-                      ? ` Thread (${post.replyCount}) `
-                      : `Thread (${post.replyCount})`}
-                  </b>
-                </text>
-              ) : null}
-            </box>
-            {isSelected && totalActions > 0 ? (
-              <box height={1} paddingLeft={2}>
-                <text fg={T.muted} wrapMode="none">
-                  {truncateToWidth(
-                    `${compactActions && selectedAction?.detail ? `${selectedAction.label}: ${selectedAction.detail}  ` : ""}${totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}`,
-                    Math.max(16, innerW - 6),
-                  )}
-                </text>
-              </box>
-            ) : null}
-          </box>
-        );
-      })() : post.message.labels?.artifact ? (
+      {artifact ? (
+        <ArtifactCard
+          artifact={artifact}
+          author={artifactAuthor}
+          innerW={innerW}
+          activeIndex={isSelected ? Math.max(0, selectedCardActionIndex) : -1}
+          trailing={
+            post.replyCount > 0
+              ? { label: `Thread (${post.replyCount})`, onOpen: () => props.onOpenThread(post.id) }
+              : null
+          }
+          chooseHint="←/→ choose  ↵ open"
+          openHint="↵ open"
+          onOpenAction={(act) =>
+            props.onOpenArtifactBrowser(artifact.ref, artifact.latestRevisionNumber, {
+              view: act.kind,
+              target: act.partName ?? act.url,
+            })
+          }
+        />
+      ) : post.message.labels?.artifact ? (
         <box
           height={1}
           width={Math.max(20, innerW - 2)}

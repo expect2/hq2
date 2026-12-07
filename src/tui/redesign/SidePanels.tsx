@@ -2,7 +2,8 @@ import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRendera
 import { useRenderer } from "@opentui/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { AgentSession, BoardMessage, BoardThread } from "../../shared/protocol.js";
-import type { ArtifactSummary } from "../../shared/artifacts.js";
+import type { ArtifactCardAction, ArtifactSummary } from "../../shared/artifacts.js";
+import { ArtifactCard } from "./ArtifactCard.js";
 import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
 import { getActiveThemeName, statusGlyph, T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
@@ -144,6 +145,12 @@ export interface ThreadDrawerProps {
   previewBadge?: boolean;
   /** Where to draw "new since you left": before the reply at index `afterCount`. */
   newMarker?: { afterCount: number; count: number } | null;
+  /** The artifact published by the thread's first post; its card is drawn under that post. */
+  rootArtifact?: ArtifactSummary;
+  rootArtifactAuthor?: string;
+  /** Lit action of that card, or -1. */
+  selectedCardActionIndex?: number;
+  onOpenArtifactAction?: (action: ArtifactCardAction) => void;
 }
 
 const ThreadMessageRow = memo(function ThreadMessageRow(props: {
@@ -211,6 +218,10 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   width: number;
   ground: string;
   newMarker?: { afterCount: number; count: number } | null;
+  rootArtifact?: ArtifactSummary;
+  rootArtifactAuthor?: string;
+  selectedCardActionIndex?: number;
+  onOpenArtifactAction?: (action: ArtifactCardAction) => void;
   thread: BoardThread | null;
   loadingError?: string | null;
   sessions?: readonly AgentSession[];
@@ -274,9 +285,10 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       .map((m) => m.id);
   }, [thread]);
 
+  // A negative index means the lit item is not a passage (it is an action of the artifact card).
   const activePassageMsgId =
-    panelFocused && passageMsgIds.length > 0
-      ? passageMsgIds[Math.max(0, Math.min(selectedPassageIndex, passageMsgIds.length - 1))]
+    panelFocused && passageMsgIds.length > 0 && selectedPassageIndex >= 0
+      ? passageMsgIds[Math.min(selectedPassageIndex, passageMsgIds.length - 1)]
       : undefined;
 
   const setRef = (el: ScrollBoxRenderable | null) => {
@@ -362,6 +374,19 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       ) : (
         <box flexDirection="column" paddingBottom={1}>
           {renderMsg(thread.root, true)}
+          {props.rootArtifact ? (
+            <box paddingLeft={2} marginBottom={1}>
+              <ArtifactCard
+                artifact={props.rootArtifact}
+                author={props.rootArtifactAuthor ?? ""}
+                innerW={innerW}
+                activeIndex={panelFocused ? (props.selectedCardActionIndex ?? -1) : -1}
+                chooseHint="↑↓ choose  ↵ open"
+                openHint="↵ open"
+                onOpenAction={(act) => props.onOpenArtifactAction?.(act)}
+              />
+            </box>
+          ) : null}
           <box height={1} paddingLeft={2} marginBottom={1}>
             <text fg={T.border} wrapMode="none">
               {`${thread.replies.length} ${thread.replies.length === 1 ? "reply" : "replies"} `}
@@ -573,6 +598,10 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         onOpenArtifactPassage={props.onOpenArtifactPassage}
         ground={ground}
         newMarker={props.newMarker}
+        rootArtifact={props.rootArtifact}
+        rootArtifactAuthor={props.rootArtifactAuthor}
+        selectedCardActionIndex={props.selectedCardActionIndex}
+        onOpenArtifactAction={props.onOpenArtifactAction}
       />
 
       {props.readerStatusSlot ?? null}
