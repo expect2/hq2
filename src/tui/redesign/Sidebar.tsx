@@ -114,7 +114,8 @@ export const Sidebar = memo(function Sidebar({
         rightText = needsYou(item.awaiting);
         rightColor = T.warn;
       } else if (item.unread > 0) {
-        rightText = `${item.unread} unread`;
+        rightText = `${item.unread} new for you`;
+        rightColor = T.ink;
       }
     } else if (item.kind === "assistant") {
       leftText = "hq2 assistant";

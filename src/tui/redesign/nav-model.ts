@@ -43,6 +43,12 @@ export function parseAgentMessage(text: string): { to: string; body: string } | 
   return { to: m[1]!, body: trimmed.slice(m[0].length) };
 }
 
+/** True when the thread's first post is written to the human by handle (`@you: ...`, `@hq2/<board user>: ...`). */
+export function addressesHuman(th: BoardThreadSummary, humanHandles?: readonly string[]): boolean {
+  const parsed = parseAgentMessage(th.rootText ?? th.title);
+  return parsed !== null && isHumanHandle(parsed.to, humanHandles);
+}
+
 export function classifyPost(th: BoardThreadSummary, opts: ClassifyOptions = {}): PostClass {
   if (th.isHuman) return "thread";
   if (opts.joinedThreadIds?.has(th.id)) return "thread";

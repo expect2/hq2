@@ -1850,7 +1850,9 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await keys(tuiTwoWait, "/", "r", "e", "v", "i", "e", "w", "\r");
       await tuiTwoWait.settle();
       expect(tuiTwoWait.lastFrame()).toContain("Multiple waiting (ella, wayne)");
-      expect(tuiTwoWait.lastFrame()).not.toContain("Ella wants to run tests");
+      // Activity now shows each request's own words, so check that no review dialog opened for Ella
+      expect(tuiTwoWait.lastFrame()).not.toContain("Review permission");
+      expect(tuiTwoWait.lastFrame()).toContain("NEEDS YOU (2)");
 
       // Return to #payments through the list (Esc from Activity -> the list, Down to #payments, Enter)
       await keys(tuiTwoWait, ESC, "\x1b[B", "\x1b[B", "\r");
