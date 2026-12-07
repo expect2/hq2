@@ -8,6 +8,7 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { getHq2Home } from "../../shared/paths.js";
@@ -68,22 +69,44 @@ export function createFileReadStateStore(path: string = getReadStatePath()): Rea
    * (another screen still holds it) or cannot be had at all (e.g. the directory is not writable): the caller retries
    * later. Never writes without the lock.
    */
+  /**
+   * The lock file holds its owner: "<pid>:<token>". It is taken over only when that process no longer exists (a
+   * paused or slow owner keeps it, however old the file is), or when it names no owner and is over ten seconds old.
+   * A former owner never removes a successor's lock: release checks the token first.
+   */
+  const myToken = `${process.pid}:${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+  const ownerGone = (): boolean => {
+    let content = "";
+    let ageMs = 0;
+    try {
+      content = readFileSync(lockPath, "utf8");
+      ageMs = Date.now() - statSync(lockPath).mtimeMs;
+    } catch {
+      return false; // just released, or unreadable: the next open attempt decides
+    }
+    const pid = Number.parseInt(content.split(":")[0] ?? "", 10);
+    if (!Number.isInteger(pid) || pid <= 0) return ageMs > 10_000;
+    if (pid === process.pid) return content !== myToken && ageMs > 10_000;
+    try {
+      process.kill(pid, 0);
+      return false; // alive
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ESRCH"; // EPERM means it exists
+    }
+  };
   const withLock = (run: () => void): boolean => {
     const deadline = Date.now() + 400;
     let fd = -1;
     while (fd < 0) {
       try {
         fd = openSync(lockPath, "wx", 0o600);
+        writeSync(fd, myToken);
         break;
       } catch (error) {
+        if (fd >= 0) break; // opened; only writing the owner failed
         if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") return false; // can never take it: give up now
       }
-      let stale = false;
-      try {
-        stale = Date.now() - statSync(lockPath).mtimeMs > 2_000;
-      } catch {
-        // the other screen just released it: try again (still bounded by the deadline below)
-      }
+      const stale = ownerGone();
       if (stale) {
         try {
           unlinkSync(lockPath);
@@ -100,7 +123,11 @@ export function createFileReadStateStore(path: string = getReadStatePath()): Rea
     } finally {
       try {
         closeSync(fd);
-        unlinkSync(lockPath);
+      } catch {
+        // already closed
+      }
+      try {
+        if (readFileSync(lockPath, "utf8") === myToken) unlinkSync(lockPath);
       } catch {
         // already gone
       }

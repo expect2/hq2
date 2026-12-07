@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -247,15 +248,28 @@ describe("read state", () => {
     expect(onDisk.threads.beta?.seen).toBe(4);
   });
 
-  it("a stale lock (older than 2 s) is taken over and the save reports it was written", () => {
+  it("a lock whose owner process no longer exists is taken over at once, whatever its age", () => {
     const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
     const path = join(dir, "tui-read-state.json");
-    writeFileSync(`${path}.lock`, "");
-    const old = Date.now() / 1000 - 3;
-    utimesSync(`${path}.lock`, old, old);
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!; // has exited by now
+    writeFileSync(`${path}.lock`, `${dead}:left-behind`);
     const store = createFileReadStateStore(path);
     expect(store.save(markThreadSeen(store.load(), "t", 5, BASE))).toBe(true);
     expect(createFileReadStateStore(path).load().threads.t?.seen).toBe(5);
+    expect(existsSync(`${path}.lock`)).toBe(false);
+  });
+
+  it("an old lock whose owner is still alive is not taken: the save is deferred and the lock is left alone", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const owner = `${process.ppid}:paused-writer`; // a live process that is not this one
+    writeFileSync(`${path}.lock`, owner);
+    const old = Date.now() / 1000 - 60;
+    utimesSync(`${path}.lock`, old, old);
+    const store = createFileReadStateStore(path);
+    expect(store.save(markThreadSeen(store.load(), "t", 5, BASE))).toBe(false);
+    expect(readFileSync(`${path}.lock`, "utf8")).toBe(owner);
+    expect(existsSync(path)).toBe(false);
   });
 
   it("survives a damaged file and drops malformed marks", () => {
