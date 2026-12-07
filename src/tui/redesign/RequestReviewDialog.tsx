@@ -463,6 +463,8 @@ export function RequestReviewDialog({
       title={modalTitle}
       width={modalW}
       tone={stillPending ? "warn" : "neutral"}
+      // The card's own hint row says what Esc does here; the frame repeats nothing.
+      closeHint=""
     >
       <box flexDirection="column" gap={1}>
         {!stillPending ? (

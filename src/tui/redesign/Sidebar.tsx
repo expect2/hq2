@@ -130,7 +130,8 @@ export const Sidebar = memo(function Sidebar({
         leftBold = true;
       }
       if (item.awaiting > 0) {
-        rightText = needsYou(item.awaiting);
+        // Short words so the team's name keeps its room: "asks you", or "3 ask you" for several requests.
+        rightText = item.awaiting === 1 ? "asks you" : `${item.awaiting} ask you`;
         rightColor = T.warn;
       } else if (item.unread > 0) {
         rightText = `${item.unread} new`;

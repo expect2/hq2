@@ -270,7 +270,7 @@ describe("threads-first navigation", () => {
       expect(side).toMatch(/ {4}jerry\s+stopped/);
       // An agent waiting for you is counted by Activity and shown on its own row; its team's row is not doubled
       expect(side).toMatch(/Activity\s+1 needs you/);
-      expect(side).not.toMatch(/#web\s+1 needs you/);
+      expect(side).not.toMatch(/#web\s+(1 needs you|asks you)/);
       // The team on screen is the lit row
       expect(side).toMatch(/▎ #web/);
 
@@ -799,7 +799,7 @@ describe("threads-first navigation", () => {
       const row = tui.lastFrame().split("\n").find((l) => l.includes("▸ Ship the canary today?"));
       expect(row).toContain("asks you");
       expect(tui.lastFrame()).toMatch(/Activity\s+1 needs you/);
-      expect(tui.lastFrame()).toMatch(/#web\s+1 needs you/);
+      expect(tui.lastFrame()).toMatch(/#web\s+asks you/);
 
       // Open it and answer in its box
       await keys(tui, ENTER);
