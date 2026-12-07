@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ScrollBoxRenderable } from "@opentui/core";
+import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
 import { createRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
@@ -31,6 +31,7 @@ import {
   type WorkspaceRedesignBackend,
 } from "../src/tui/redesign/WorkspaceApp.js";
 import { ThreadDrawer } from "../src/tui/redesign/SidePanels.js";
+import { PromptBox, type PromptBoxHandle } from "../src/tui/redesign/PromptBox.js";
 import { afterSettledLayout } from "../src/tui/redesign/native-list.js";
 import { filterUnmatchedOptimisticEntries } from "../src/tui/redesign/optimistic-send.js";
 import { loadTuiPrefs } from "../src/tui/prefs.js";
@@ -4193,6 +4194,60 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).toContain("VISIBLE_THREAD_REPLY_ABOVE_COMPOSER");
     } finally {
       tui.unmount();
+    }
+  });
+
+  it("aligns textarea flex width to PromptBox measurement budget across wrap and maxLines boundaries (astra 895)", async () => {
+    const editor = { current: null as TextareaRenderable | null };
+    const handle = { current: null as PromptBoxHandle | null };
+    const drafts = { current: {} as Record<string, string> };
+    const ui = await renderTui(
+      <PromptBox
+        width={52}
+        maxLines={6}
+        draftKey="wrap-check"
+        focused
+        draftsRef={drafts}
+        resolveAudience={() => ({
+          label: "Reply",
+          compactLabel: "Reply",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmit={() => {}}
+        textareaRef={editor}
+        controlRef={handle}
+      />,
+      { columns: 80, rows: 24 },
+    );
+    try {
+      await ui.settle();
+      const node = editor.current!;
+      expect(node.width).toBe(47);
+
+      // 47 chars fit on 1 row; 48 chars wrap to 2 rows (drawn cells agree with allocated height)
+      handle.current!.setText("x".repeat(47));
+      await ui.settle();
+      expect(node.height).toBe(1);
+      expect(ui.lastFrame()).not.toMatch(/↑↓ \d+L/);
+
+      handle.current!.setText("x".repeat(48));
+      await ui.settle();
+      expect(node.height).toBe(2);
+      expect(ui.lastFrame()).not.toMatch(/↑↓ \d+L/);
+
+      // 6 * 47 = 282 chars fit in 6 rows with NO overflow badge; 283 chars show ↑↓ 7L
+      handle.current!.setText("x".repeat(282));
+      await ui.settle();
+      expect(node.height).toBe(6);
+      expect(ui.lastFrame()).not.toMatch(/↑↓ \d+L/);
+
+      handle.current!.setText("x".repeat(283));
+      await ui.settle();
+      expect(node.height).toBe(6);
+      expect(ui.lastFrame()).toContain("↑↓ 7L");
+    } finally {
+      await ui.unmount();
     }
   });
 

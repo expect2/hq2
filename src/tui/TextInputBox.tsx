@@ -136,6 +136,8 @@ export interface ComposerTextareaProps {
   onSubmit?: (plainText: string) => void;
   focused: boolean;
   height: number;
+  flexBasis?: number;
+  minWidth?: number;
   /** Destination identity (e.g. channel or thread draft key). Changing it loads that destination's draft. */
   syncKey?: string | number;
   placeholder?: string;
@@ -201,6 +203,8 @@ export function ComposerTextarea(props: ComposerTextareaProps) {
       showCursor={props.focused}
       height={props.height}
       flexGrow={1}
+      flexBasis={props.flexBasis}
+      minWidth={props.minWidth}
       wrapMode="word"
       keyBindings={props.onSubmit ? COMPOSER_SUBMIT_KEY_BINDINGS : COMPOSER_KEY_BINDINGS}
       placeholder={props.placeholder ?? ""}
