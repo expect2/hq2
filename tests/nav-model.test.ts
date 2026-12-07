@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -203,6 +203,53 @@ describe("read state", () => {
     store.save(markThreadSeen(store.load(), "t", 3, BASE));
     expect(createFileReadStateStore(path).load().threads.t?.seen).toBe(3);
     expect(existsSync(`${path}.lock`)).toBe(false);
+  });
+
+  it("a save into a directory it cannot write returns false at once instead of freezing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const store = createFileReadStateStore(path);
+    const state = markThreadSeen(store.load(), "t", 3, BASE);
+    chmodSync(dir, 0o500);
+    try {
+      const start = Date.now();
+      expect(store.save(state)).toBe(false);
+      expect(Date.now() - start).toBeLessThan(200); // ends at once, well inside the 500 ms budget
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("does not write while another screen holds a fresh lock; a later save keeps both screens' marks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const other = createFileReadStateStore(path);
+    expect(other.save(markThreadSeen(other.load(), "beta", 4, BASE))).toBe(true);
+    const before = readFileSync(path, "utf8");
+    const store = createFileReadStateStore(path);
+    const mine = markThreadSeen(store.load(), "alpha", 7, BASE);
+    writeFileSync(`${path}.lock`, "");
+    const start = Date.now();
+    expect(store.save(mine)).toBe(false);
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect(readFileSync(path, "utf8")).toBe(before);
+    unlinkSync(`${path}.lock`);
+    expect(store.save(mine)).toBe(true);
+    const onDisk = createFileReadStateStore(path).load();
+    expect(onDisk.threads.alpha?.seen).toBe(7);
+    expect(onDisk.threads.beta?.seen).toBe(4);
+  });
+
+  it("a stale lock (older than 2 s) is taken over and the save reports it was written", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    writeFileSync(`${path}.lock`, "");
+    const old = Date.now() / 1000 - 3;
+    utimesSync(`${path}.lock`, old, old);
+    const store = createFileReadStateStore(path);
+    expect(store.save(markThreadSeen(store.load(), "t", 5, BASE))).toBe(true);
+    expect(createFileReadStateStore(path).load().threads.t?.seen).toBe(5);
   });
 
   it("survives a damaged file and drops malformed marks", () => {

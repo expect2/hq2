@@ -21,13 +21,16 @@ export interface ArtifactCardProps {
   chooseHint: string;
   openHint: string;
   ground?: string;
+  /** Stable node id for the card; its actions row gets `${id}-actions`, so either can be found and scrolled to. */
+  id?: string;
   onOpenAction: (action: ArtifactCardAction) => void;
 }
 
 /**
  * An artifact as it appears in a conversation or on a thread's first post: what it is, who published it, its
- * parts, and one word per way of opening it (Walkthrough, Diff, Read, Preview). The lit action is drawn inverted
- * and named in words underneath; every action can also be clicked.
+ * parts, and one word per way of opening it (Walkthrough, Diff, Read, Preview). The lit action sits on the neutral
+ * selection surface behind a focus-coloured ▸ marker and is named in words underneath; every action can also be
+ * clicked.
  */
 export const ArtifactCard = memo(function ArtifactCard(props: ArtifactCardProps) {
   const { artifact, author, innerW, activeIndex, trailing, chooseHint, openHint } = props;
@@ -41,6 +44,7 @@ export const ArtifactCard = memo(function ArtifactCard(props: ArtifactCardProps)
 
   return (
     <box
+      id={props.id}
       flexDirection="column"
       width={Math.max(20, innerW - 2)}
       marginTop={1}
@@ -73,7 +77,13 @@ export const ArtifactCard = memo(function ArtifactCard(props: ArtifactCardProps)
           {artifact.annotationCount} {artifact.annotationCount === 1 ? "annotation" : "annotations"}
         </text>
       </box>
-      <box height={1} paddingLeft={2} flexDirection="row" gap={compactActions ? 1 : 2}>
+      <box
+        id={props.id ? `${props.id}-actions` : undefined}
+        height={1}
+        paddingLeft={2}
+        flexDirection="row"
+        gap={compactActions ? 1 : 2}
+      >
         {cardActions.map((act, aIdx) => {
           const focused = activeActionIdx === aIdx;
           const labelText = !compactActions && act.detail ? `${act.label} · ${act.detail}` : act.label;
@@ -81,22 +91,24 @@ export const ArtifactCard = memo(function ArtifactCard(props: ArtifactCardProps)
             <text
               key={act.id}
               wrapMode="none"
-              fg={focused ? T.paper : T.focus}
-              bg={focused ? T.focus : ground}
+              fg={focused ? T.ink : T.focus}
+              bg={focused ? T.selection : ground}
               onMouseDown={() => props.onOpenAction(act)}
             >
-              <b>{focused ? ` ${labelText} ` : labelText}</b>
+              {focused ? <span fg={T.focus}>{" ▸ "}</span> : null}
+              <b>{focused ? `${labelText} ` : labelText}</b>
             </text>
           );
         })}
         {trailing ? (
           <text
             wrapMode="none"
-            fg={activeActionIdx === cardActions.length ? T.paper : T.dim}
-            bg={activeActionIdx === cardActions.length ? T.focus : ground}
+            fg={activeActionIdx === cardActions.length ? T.ink : T.dim}
+            bg={activeActionIdx === cardActions.length ? T.selection : ground}
             onMouseDown={trailing.onOpen}
           >
-            <b>{activeActionIdx === cardActions.length ? ` ${trailing.label} ` : trailing.label}</b>
+            {activeActionIdx === cardActions.length ? <span fg={T.focus}>{" ▸ "}</span> : null}
+            <b>{activeActionIdx === cardActions.length ? `${trailing.label} ` : trailing.label}</b>
           </text>
         ) : null}
       </box>
