@@ -71,7 +71,10 @@ export interface ProtocolDriverCallbacks {
     model?: string;
     interrupted?: boolean;
   }): void;
-  onError(message: string, options?: { fatal?: boolean; headlessPermissionDenied?: string }): void;
+  onError(
+    message: string,
+    options?: { fatal?: boolean; headlessPermissionDenied?: string; steerFailure?: boolean },
+  ): void;
   onQuotaSignal?(signal: QuotaSignal): void;
   /** Called if an accepted overlapping steer request is asynchronously refused as busy while the original run continues or just completed. */
   onSteerRejected?(
@@ -95,7 +98,17 @@ export interface ProtocolDriver {
   readonly supportsSteer: boolean;
   isAlive(): boolean;
   startTurn(prompt: string): Promise<void>;
-  steerTurn?(prompt: string, source?: UserMessageSource, steerSeq?: number): Promise<boolean>;
+  /**
+   * Attempts native in-place steering.
+   * Returns `true` if accepted, `false` if unavailable/busy (caller should queue),
+   * or `"rejected"` if the driver already rejected the correction with a non-overlap error
+   * (caller must NOT queue and must NOT emit a success notice).
+   */
+  steerTurn?(
+    prompt: string,
+    source?: UserMessageSource,
+    steerSeq?: number,
+  ): Promise<boolean | "rejected">;
   interruptTurn?(): Promise<boolean>;
   respondInteraction(
     interactionId: string,

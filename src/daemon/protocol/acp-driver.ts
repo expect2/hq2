@@ -70,17 +70,17 @@ function isExplicitAcpOverlapRefusal(err: unknown): boolean {
       : undefined;
   const msg = err instanceof Error ? err.message : String(err ?? "");
 
-  // Never misclassify genuine provider/capacity/upstream/rate-limit/invalid-input errors as
+  // Never misclassify genuine provider/capacity/upstream/rate-limit/input-validation errors as
   // an overlapping-session prompt refusal (even if they mention "busy" or use -32602).
   if (
-    /\b(model\s+provider|provider\s+busy|service\s+capacity|capacity\s+exhausted|rate[\s-]?limit|quota|upstream|overloaded|500|502|503|504|invalid\s+params?|unsupported|schema|malformed|content\s+block)\b/i.test(
+    /\b(model\s+provider|provider\s+busy|service\s+capacity|capacity\s+exhausted|rate[\s-]?limit|quota|upstream|overloaded|500|502|503|504|invalid\s+params?|content\s+block|schema|malformed)\b/i.test(
       msg,
     )
   ) {
     return false;
   }
 
-  // Positive evidence of an explicit session-overlap refusal:
+  // Positive evidence of an explicit session-overlap refusal (including "not supported" and "unsupported"):
   if (
     /\b(concurrent\s+prompts?|overlapping\s+prompts?|cannot\s+accept\s+(?:this\s+)?prompt|session\s+is\s+(?:currently\s+)?busy|prompt\s+(?:is\s+)?already\s+(?:running|active|in\s+progress)|already\s+(?:handling|processing|running)\s+(?:a\s+)?(?:prompt|turn|request))\b/i.test(
       msg,
@@ -89,7 +89,12 @@ function isExplicitAcpOverlapRefusal(err: unknown): boolean {
     return true;
   }
 
-  // JSON-RPC -32602 with a session-busy refusal message (after excluding invalid params / provider errors above)
+  // Exclude remaining generic unsupported-feature errors before the -32602 + busy check.
+  if (/\bunsupported\b/i.test(msg)) {
+    return false;
+  }
+
+  // JSON-RPC -32602 with a session-busy refusal message
   return code === -32602 && /\bbusy\b/i.test(msg);
 }
 
@@ -317,13 +322,13 @@ export class AcpProtocolDriver implements ProtocolDriver {
     prompt: string,
     source?: UserMessageSource,
     steerSeq?: number,
-  ): Promise<boolean> {
+  ): Promise<boolean | "rejected"> {
     if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
     if (this.pendingPermissions.size > 0) return false;
     try {
-      let settled: boolean | null = null;
-      let resolveOutcome!: (accepted: boolean) => void;
-      const outcome = new Promise<boolean>((resolve) => {
+      let settled: boolean | "rejected" | null = null;
+      let resolveOutcome!: (outcome: boolean | "rejected") => void;
+      const outcome = new Promise<boolean | "rejected">((resolve) => {
         resolveOutcome = resolve;
       });
       const onHandoff = () => {
@@ -348,11 +353,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
         },
         (err) => {
           if (settled === null) {
-            // Only explicit session-overlap refusals should tell sendMessage to queue & replay;
-            // genuine provider/invalid-input errors are surfaced once via trackPromptRequest.
-            const isOverlapRefusal = isExplicitAcpOverlapRefusal(err);
-            settled = !isOverlapRefusal;
-            resolveOutcome(!isOverlapRefusal);
+            // Explicit session-overlap refusal -> return `false` so sendMessage queues & replays once.
+            // Genuine input/provider error -> return `"rejected"` so sendMessage neither queues nor
+            // emits a success receipt, while trackPromptRequest records the correction's own error.
+            const nextOutcome: boolean | "rejected" = isExplicitAcpOverlapRefusal(err)
+              ? false
+              : "rejected";
+            settled = nextOutcome;
+            resolveOutcome(nextOutcome);
           }
           throw err;
         },
@@ -365,11 +373,11 @@ export class AcpProtocolDriver implements ProtocolDriver {
       });
 
       // Give the ACP server a brief window to either hand off the earlier prompt (2–10ms in agy acp)
-      // or explicitly reject the overlapping `session/prompt` (e.g. JSON-RPC -32602 busy error).
+      // or explicitly reject the overlapping `session/prompt` (overlap refusal or input error).
       let timer: ReturnType<typeof setTimeout> | undefined;
       const accepted = await Promise.race([
         outcome,
-        new Promise<boolean>((resolve) => {
+        new Promise<boolean | "rejected">((resolve) => {
           timer = setTimeout(() => {
             if (settled === null) {
               settled = true;
@@ -464,12 +472,13 @@ export class AcpProtocolDriver implements ProtocolDriver {
               );
             }
           } else {
-            // Genuine provider/input error: surface once in the transcript and NEVER replay!
+            // Genuine provider/input error on the rejected correction while the original request is
+            // still running: record the correction's error once without failing the original run!
             const quotaSignal = detectQuotaSignalFromText("agy", errMsg);
             if (quotaSignal) {
               this.opts.callbacks.onQuotaSignal?.(quotaSignal);
             } else {
-              this.opts.callbacks.onError(errMsg);
+              this.opts.callbacks.onError(errMsg, { steerFailure: true });
             }
           }
         }

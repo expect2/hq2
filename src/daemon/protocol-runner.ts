@@ -572,19 +572,28 @@ export class ProtocolSessionManager {
     prompt: string,
     options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number },
   ): Promise<boolean> {
+    const outcome = await this.tryNativeSteerOutcome(session, prompt, options);
+    return outcome === "steered";
+  }
+
+  private async tryNativeSteerOutcome(
+    session: AgentSession,
+    prompt: string,
+    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number },
+  ): Promise<"steered" | "queue" | "rejected"> {
     const trimmed = prompt.trim();
-    if (!trimmed) return false;
+    if (!trimmed) return "queue";
     const entry = this.entries.get(session.id);
-    if (!entry) return false;
+    if (!entry) return "queue";
 
     // Bind to the active run and original send order synchronously BEFORE queueing on `steerChain`
     // so a delayed ack can never spill into a later run and late refusals drain in send order.
     const expectedRunSeq =
       options?.expectedRunSeq ?? (entry.busy && !entry.draining ? entry.runSeq : null);
-    if (expectedRunSeq === null) return false;
+    if (expectedRunSeq === null) return "queue";
     const steerSeq = options?.steerSeq ?? ++entry.nextSteerSeq;
 
-    const run = async (): Promise<boolean> => {
+    const run = async (): Promise<"steered" | "queue" | "rejected"> => {
       if (
         entry.runSeq !== expectedRunSeq ||
         !entry.busy ||
@@ -593,10 +602,11 @@ export class ProtocolSessionManager {
         !entry.driver?.supportsSteer ||
         !entry.driver.steerTurn
       ) {
-        return false;
+        return "queue";
       }
-      const ok = await entry.driver.steerTurn(trimmed, options?.source, steerSeq);
-      if (!ok) return false;
+      const res = await entry.driver.steerTurn(trimmed, options?.source, steerSeq);
+      if (res === "rejected") return "rejected";
+      if (!res) return "queue";
       const store = this.getStore(entry.sessionId);
       store.push({
         id: store.nextId("u"),
@@ -606,7 +616,7 @@ export class ProtocolSessionManager {
         timestamp: new Date().toISOString(),
       });
       this.appendNotice(entry.sessionId, "Sent to active run");
-      return true;
+      return "steered";
     };
 
     const next = entry.steerChain.then(run, run);
@@ -624,7 +634,7 @@ export class ProtocolSessionManager {
     session: AgentSession,
     prompt: string,
     options?: { source?: UserMessageSource; bypassQuotaPause?: boolean; steerIfBusy?: boolean },
-  ): Promise<{ queued: boolean; steered: boolean }> {
+  ): Promise<{ queued: boolean; steered: boolean; rejected?: boolean }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { queued: false, steered: false };
 
@@ -646,13 +656,18 @@ export class ProtocolSessionManager {
     ) {
       const expectedRunSeq = entry.runSeq;
       attemptedSteerSeq = ++entry.nextSteerSeq;
-      const steered = await this.tryNativeSteer(session, trimmed, {
+      const outcome = await this.tryNativeSteerOutcome(session, trimmed, {
         source: options?.source,
         expectedRunSeq,
         steerSeq: attemptedSteerSeq,
       });
-      if (steered) {
+      if (outcome === "steered") {
         return { queued: false, steered: true };
+      }
+      if (outcome === "rejected") {
+        // Correction was explicitly rejected with a non-overlap error (already surfaced in transcript):
+        // do NOT emit a success receipt and do NOT queue it for replay.
+        return { queued: false, steered: false, rejected: true };
       }
     }
 
@@ -1361,11 +1376,13 @@ export class ProtocolSessionManager {
       },
 
       onError: (message, options) => {
-        entry.turnFailedError = message;
-        if (options?.headlessPermissionDenied) {
-          entry.headlessPermissionDenied = options.headlessPermissionDenied;
+        if (!options?.steerFailure) {
+          entry.turnFailedError = message;
+          if (options?.headlessPermissionDenied) {
+            entry.headlessPermissionDenied = options.headlessPermissionDenied;
+          }
+          store.markRunningToolsFinished("error");
         }
-        store.markRunningToolsFinished("error");
         store.push({
           id: store.nextId("err"),
           kind: "error",

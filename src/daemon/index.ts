@@ -4583,7 +4583,7 @@ export class Hq2Daemon {
           steerIfBusy,
         });
         return {
-          delivered: !res?.queued,
+          delivered: !res?.queued && !res?.rejected,
           steered: Boolean(res?.steered),
           queued: Boolean(res?.queued),
         };
