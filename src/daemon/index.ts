@@ -1410,13 +1410,16 @@ export class Hq2Daemon {
       }
     }
     // If an explicit `--thread` was requested without `--to`, never silently assign the artifact to the
-    // caller's home team when the thread's owner could not be resolved; fail before persisting so the
-    // caller can retry cleanly with the same idempotency key once reachable (astra 950).
-    if (!conversationId && explicitThreadId && !channel) {
+    // caller's home team when the thread's owning conversation could not be resolved (including lookup
+    // timeouts OR channels not mapped to any team/group known to this daemon); fail before persisting
+    // so the caller can retry cleanly with the same idempotency key (astra 950, 955).
+    if (!conversationId && explicitThreadId) {
       throw new Error(
         explicitThreadLookupError
           ? `Could not resolve owning conversation for thread "${explicitThreadId}": ${explicitThreadLookupError}`
-          : `Could not resolve owning conversation for thread "${explicitThreadId}". Pass --to <team|group> or retry once the thread is reachable.`,
+          : channel
+            ? `Could not resolve owning team or group for thread "${explicitThreadId}" in channel "#${channel}". Pass --to <team|group> or retry once the owning conversation is registered.`
+            : `Could not resolve owning conversation for thread "${explicitThreadId}". Pass --to <team|group> or retry once the thread is reachable.`,
       );
     }
     // 3. Fallback to caller's home team or standalone conversation

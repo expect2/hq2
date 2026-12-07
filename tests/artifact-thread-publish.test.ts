@@ -1170,4 +1170,57 @@ describe("Package 4 — publishing and revising artifacts inside existing work t
       }
     },
   );
+
+  it("10. refuses to file an unmapped hosted --thread channel under the guest's home team before posting anything (astra 955)", async () => {
+    const home = tempDir("hq2-art-unmapped-");
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    try {
+      const log = attachMockHostedBoard(daemon);
+      const { team: homeTeam } = await daemon.createTeam({ name: "home", cwd: home, slots: [] });
+      const guest = await daemon.createSession({
+        name: "ella",
+        harness: "claude",
+        cwd: home,
+        teamId: homeTeam.id,
+        boardProfile: "home-ella",
+      });
+
+      const targetThreadId = "msg_remote_team_1";
+      const router = (daemon as unknown as { boardRouter: Record<string, unknown> }).boardRouter;
+      router.readThread = async () => ({
+        root: {
+          id: targetThreadId,
+          channel: "hq/team-on-another-host",
+          text: "Target work",
+          createdAt: "2026-12-07T14:30:00Z",
+          by: { handle: "operator" },
+        },
+        replies: [],
+      });
+
+      await expect(
+        daemon.publishArtifact({
+          callerSessionId: guest.id,
+          threadId: targetThreadId,
+          title: "Review",
+          summary: "For that work thread",
+          texts: [{ name: "readme.md", content: "Check this" }],
+          author: "",
+          conversationId: "",
+          channel: "",
+          idempotencyKey: "unmapped-publish-1",
+        }),
+      ).rejects.toThrow(/hq\/team-on-another-host/);
+
+      expect(daemon.artifactStore.list(teamConversationId(homeTeam.id))).toHaveLength(0);
+      expect(log.replies.filter((r) => r.threadId === targetThreadId)).toHaveLength(0);
+    } finally {
+      await daemon.shutdown({ stopSessions: true });
+    }
+  });
 });
