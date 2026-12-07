@@ -232,9 +232,15 @@ export function rememberThreadForConversation(rs: ReadState, convId: string, thr
 
 /**
  * What to write when another hq2 screen may have saved since this one loaded: per thread the mark that was made
- * last, and for "where was I" this screen's answer where it has one. Nothing either screen recorded is dropped.
+ * last. For "where was I" only the conversations this screen moved in since its last save are applied
+ * (`myNavChanges`); without that list every entry of this screen is applied. Nothing either screen recorded is
+ * dropped, and a screen never undoes another screen's move in a conversation it did not touch.
  */
-export function mergeReadStates(onDisk: ReadState, mine: ReadState): ReadState {
+export function mergeReadStates(
+  onDisk: ReadState,
+  mine: ReadState,
+  myNavChanges?: ReadonlySet<string>,
+): ReadState {
   const threads: Record<string, ThreadReadMark> = { ...onDisk.threads };
   for (const [id, mark] of Object.entries(mine.threads)) {
     const other = threads[id];
@@ -248,7 +254,14 @@ export function mergeReadStates(onDisk: ReadState, mine: ReadState): ReadState {
     version: 1,
     baselineAt: onDisk.baselineAt.localeCompare(mine.baselineAt) <= 0 ? onDisk.baselineAt : mine.baselineAt,
     threads,
-    lastThreadByConv: { ...onDisk.lastThreadByConv, ...mine.lastThreadByConv },
+    lastThreadByConv: myNavChanges
+      ? {
+          ...onDisk.lastThreadByConv,
+          ...Object.fromEntries(
+            Object.entries(mine.lastThreadByConv).filter(([conv]) => myNavChanges.has(conv)),
+          ),
+        }
+      : { ...onDisk.lastThreadByConv, ...mine.lastThreadByConv },
   };
 }
 

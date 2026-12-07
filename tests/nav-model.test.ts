@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -173,6 +173,36 @@ describe("read state", () => {
     const onDisk = createFileReadStateStore(path).load();
     expect(onDisk.threads.alpha?.seen).toBe(7);
     expect(onDisk.threads.beta?.seen).toBe(4);
+  });
+
+  it("a screen that only moved in one team does not undo another screen's move in a different team", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const seed = createFileReadStateStore(path);
+    seed.save(rememberThreadForConversation(seed.load(), "team:A", "first"));
+    const one = createFileReadStateStore(path);
+    const two = createFileReadStateStore(path);
+    const s1 = one.load();
+    const s2 = two.load();
+    one.save(rememberThreadForConversation(s1, "team:A", "second"));
+    two.save(rememberThreadForConversation(s2, "team:B", "other")); // still holds A = first in memory
+    expect(createFileReadStateStore(path).load().lastThreadByConv).toEqual({ "team:A": "second", "team:B": "other" });
+    // an explicit return to the list of threads is a move too
+    one.save(rememberThreadForConversation(rememberThreadForConversation(s1, "team:A", "second"), "team:A", null));
+    two.save(rememberThreadForConversation(rememberThreadForConversation(s2, "team:B", "other"), "team:B", "later"));
+    expect(createFileReadStateStore(path).load().lastThreadByConv).toEqual({ "team:A": "", "team:B": "later" });
+  });
+
+  it("takes over a lock file left behind by a dead process", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    writeFileSync(`${path}.lock`, "");
+    const old = Date.now() / 1000 - 60;
+    utimesSync(`${path}.lock`, old, old);
+    const store = createFileReadStateStore(path);
+    store.save(markThreadSeen(store.load(), "t", 3, BASE));
+    expect(createFileReadStateStore(path).load().threads.t?.seen).toBe(3);
+    expect(existsSync(`${path}.lock`)).toBe(false);
   });
 
   it("survives a damaged file and drops malformed marks", () => {
