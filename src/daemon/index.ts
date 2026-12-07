@@ -6201,10 +6201,44 @@ export class Hq2Daemon {
       this.broadcast({ type: "board.activity", channel: resolvedChannel, threadId });
     }
 
+    // Resolve exact recipients through the shared BoardRouter mention rules so every peer
+    // explicitly addressed in `formattedText` (not just the primary target) wakes once (astra 939).
+    const allSessions = this.getMergedSessions();
+    const sessionsById = new Map(allSessions.map((s) => [s.id, s]));
+    const effectiveRecipients = new Map<string, AgentSession>();
+    for (const r of recipients) {
+      if (r.id !== sender.id && r.desiredState === "running") {
+        effectiveRecipients.set(r.id, r);
+      }
+    }
+    const storedReplyMsg: BoardMessage = {
+      id: postedMessageId,
+      channel: resolvedChannel,
+      threadId,
+      parentId: threadId,
+      text: formattedText,
+      createdAt: postedCreatedAt,
+      by: { profile: authorLabel, name: sender.name },
+    };
+    const routerDecisions = this.boardRouter.evaluateWakeups(
+      [storedReplyMsg],
+      allSessions,
+      this.getMergedTeams(),
+      Date.now(),
+      this.buildWorkspaceRoutingContext(),
+    );
+    for (const decision of routerDecisions) {
+      if (decision.sessionId === sender.id) continue;
+      const targetSession = sessionsById.get(decision.sessionId);
+      if (targetSession && targetSession.desiredState === "running") {
+        effectiveRecipients.set(targetSession.id, targetSession);
+      }
+    }
+
     const deliveredIds: string[] = [];
     const queuedIds: string[] = [];
 
-    for (const recipient of recipients) {
+    for (const recipient of effectiveRecipients.values()) {
       const wakeupEvent: WakeupEvent = {
         id: randomUUID(),
         threadId,

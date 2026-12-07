@@ -10,7 +10,8 @@ import { Hq2Daemon } from "../src/daemon/index.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import { runCli } from "../src/cli/index.js";
-import { teamConversationId } from "../src/shared/workspace.js";
+import { createEmptyWorkspaceState, teamConversationId } from "../src/shared/workspace.js";
+import { resolveComposerAudience } from "../src/tui/redesign/model.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -809,5 +810,137 @@ describe("agent-to-agent `hq2 send` channel thread replies (#912 / #920 / #921)"
     expect(boardRecords).toHaveLength(0);
     expect(childrenBySession.get(solo2.id)!.receivedMessages).toHaveLength(1);
     expect(childrenBySession.get(solo2.id)!.receivedMessages[0]).toContain("Direct solo ping");
+  });
+
+  it("keeps writer, composer, and router recipient rules identical for quoted targets, extra addressees, and local blockquotes (astra 939)", async () => {
+    // 1. Quoted target + additional addressee on hosted Board
+    for (const kind of ["quoted-target", "additional-addressee"] as const) {
+      const { daemon, hq2Home, boardRecords, childrenBySession } = createHarness({
+        boardConfigured: true,
+      });
+      await daemon.start({ listenSocket: false });
+      const { team } = await daemon.createTeam({ name: "core", cwd: hq2Home, slots: [] });
+      const alice = await daemon.createSession({
+        name: "alice",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-alice",
+      });
+      const bob = await daemon.createSession({
+        name: "bob",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-bob",
+      });
+      const carol = await daemon.createSession({
+        name: "carol",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-carol",
+      });
+      const sessions = [alice, bob, carol];
+
+      const body =
+        kind === "quoted-target"
+          ? "Example only: `@hq2/core-bob`. Is this correct?"
+          : "@hq2/core-carol could you check too?";
+      const sent = await daemon.agentSend({
+        senderSessionId: alice.id,
+        target: "bob",
+        threadId: "work",
+        message: body,
+      });
+      expect(sent.delivered).toBe(true);
+      expect(boardRecords).toHaveLength(1);
+      const stored = boardRecords[0]!;
+
+      const freshReader = new BoardRouter();
+      const decisions = freshReader.evaluateWakeups(
+        [
+          {
+            id: stored.id,
+            threadId: "work",
+            channel: team.boardChannel,
+            text: stored.text,
+            by: { profile: "core-alice" },
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        sessions,
+        [team],
+      );
+      const routerNames = sessions
+        .filter((s) => decisions.some((d) => d.sessionId === s.id))
+        .map((s) => s.name);
+      await new Promise((r) => setTimeout(r, 30));
+      const deliveredNames = sessions
+        .filter((s) => (childrenBySession.get(s.id)?.receivedMessages.length ?? 0) > 0)
+        .map((s) => s.name);
+
+      expect(routerNames).toEqual(kind === "quoted-target" ? ["bob"] : ["bob", "carol"]);
+      expect(deliveredNames).toEqual(routerNames);
+    }
+
+    // 2. Local human post with quoted handle keeps composer preview AND local delivery on point person
+    {
+      const { daemon, hq2Home } = createHarness({ boardConfigured: false });
+      await daemon.start({ listenSocket: false });
+      const { team } = await daemon.createTeam({ name: "core", cwd: hq2Home, slots: [] });
+      const alice = await daemon.createSession({
+        name: "alice",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-alice",
+      });
+      const bob = await daemon.createSession({
+        name: "bob",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-bob",
+      });
+      const carol = await daemon.createSession({
+        name: "carol",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-carol",
+      });
+      const sessions = [alice, bob, carol];
+      const snapshot = daemon.getSnapshot();
+      const workspace = snapshot.workspace ?? createEmptyWorkspaceState();
+
+      const quotedDraft = "Compare the example below.\n\n> @hq2/core-carol";
+      const plainPreview = resolveComposerAudience({
+        target: { kind: "team", teamId: team.id },
+        draft: "Compare the example below.",
+        isThread: false,
+        snapshot,
+        workspace,
+      });
+      const quotedPreview = resolveComposerAudience({
+        target: { kind: "team", teamId: team.id },
+        draft: quotedDraft,
+        isThread: false,
+        snapshot,
+        workspace,
+      });
+      const res = await daemon.sendLocalConversationPost({
+        conversationId: teamConversationId(team.id),
+        text: quotedDraft,
+      });
+      const woken = sessions
+        .filter(
+          (s) =>
+            res.deliveredSessionIds.includes(s.id) || res.queuedSessionIds.includes(s.id),
+        )
+        .map((s) => s.name);
+      expect(quotedPreview.compactLabel).toBe(plainPreview.compactLabel);
+      expect(woken).toEqual(["alice"]);
+    }
   });
 });

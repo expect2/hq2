@@ -479,4 +479,42 @@ describe("BoardRouter.evaluateWakeups code-span & quote-safe mention routing", (
     expect(quotedAmbiguousWakeups.map((w) => w.sessionId)).toEqual(["s_ella"]);
     expect(onAmbiguousMention).not.toHaveBeenCalled();
   });
+
+  it("deduplicates repeated message IDs inside a single pollOnce batch and evaluateWakeups batch (astra 931/939)", async () => {
+    const ella = makeSession({ id: "s_ella", name: "ella", teamId: teamAlpha.id, boardProfile: "alpha-ella" });
+    const astra = makeSession({ id: "s_astra", name: "astra", teamId: teamAlpha.id, boardProfile: "alpha-astra" });
+    const dupMsg = {
+      id: "reply_dup_37",
+      threadId: "th_topic",
+      channel: "hq/alpha",
+      text: "@hq2/alpha-ella please check",
+      createdAt: "2026-12-07T13:00:00.000Z",
+      by: { profile: "alpha-astra" },
+    };
+
+    // 1. Direct evaluateWakeups with duplicated message ID in the same batch
+    const directRouter = new BoardRouter();
+    const directDecisions = directRouter.evaluateWakeups(
+      [dupMsg, { ...dupMsg }],
+      [ella, astra],
+      [teamAlpha],
+      Date.parse(dupMsg.createdAt),
+    );
+    expect(directDecisions).toHaveLength(1);
+    expect(directDecisions[0]?.sessionId).toBe("s_ella");
+
+    // 2. pollOnce with duplicated message ID in the same response
+    const pollRouter = new BoardRouter({
+      runner: async () => ({
+        stdout: JSON.stringify({ messages: [dupMsg, { ...dupMsg }], cursor: "c2" }),
+        stderr: "",
+      }),
+    });
+    pollRouter.setCursor("c1");
+    pollRouter.seedSeenMessageIds(["th_topic"]);
+    const first = await pollRouter.pollOnce([ella, astra], [teamAlpha], Date.parse(dupMsg.createdAt));
+    expect(first.wakeups).toHaveLength(1);
+    expect(first.wakeups[0]?.sessionId).toBe("s_ella");
+    expect(first.wakeups[0]?.event.messageId).toBe("reply_dup_37");
+  });
 });

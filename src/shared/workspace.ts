@@ -372,15 +372,150 @@ export function resolveConversationPointPerson(options: {
  * Extracts normalized mentions from text without polluting qualified `@hq2/<profile>`
  * mentions with a spurious bare `"hq2"` token.
  */
+/**
+ * Strips Markdown fenced code blocks (``` / ~~~), blockquote lines (leading `>`),
+ * and CommonMark inline code spans (matching equal-length backtick delimiters)
+ * so that quoted or code-formatted `@mentions` never trigger wakeups or audience changes.
+ */
+export function stripQuotedAndCodeMentions(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const filteredLines: string[] = [];
+
+  let activeFenceChar: "`" | "~" | null = null;
+  let activeFenceLen = 0;
+
+  for (const line of lines) {
+    if (activeFenceChar !== null) {
+      const closeMatch =
+        activeFenceChar === "`"
+          ? /^[ \t]*(`{3,})[ \t]*$/.exec(line)
+          : /^[ \t]*(~{3,})[ \t]*$/.exec(line);
+      if (closeMatch && closeMatch[1]!.length >= activeFenceLen) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      filteredLines.push("");
+      continue;
+    }
+
+    // Markdown blockquote line (optional leading whitespace + `>`, including nested `>>` / `> >`).
+    if (/^[ \t]*>/.test(line)) {
+      filteredLines.push("");
+      continue;
+    }
+
+    // Backtick fenced code block opening (CommonMark: info string cannot contain backticks).
+    const btFence = /^[ \t]*(`{3,})([^`]*)$/.exec(line);
+    if (btFence) {
+      activeFenceChar = "`";
+      activeFenceLen = btFence[1]!.length;
+      filteredLines.push("");
+      continue;
+    }
+
+    // Tilde fenced code block opening.
+    const tildeFence = /^[ \t]*(~{3,})/.exec(line);
+    if (tildeFence) {
+      activeFenceChar = "~";
+      activeFenceLen = tildeFence[1]!.length;
+      filteredLines.push("");
+      continue;
+    }
+
+    filteredLines.push(line);
+  }
+
+  // Strip CommonMark inline code spans within each contiguous non-blank paragraph so
+  // multi-line inline spans work while stray unclosed backticks never swallow later paragraphs.
+  const outLines: string[] = [];
+  let paragraph: string[] = [];
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return;
+    const stripped = stripInlineCodeSpans(paragraph.join("\n"));
+    outLines.push(...stripped.split("\n"));
+    paragraph = [];
+  };
+
+  for (const line of filteredLines) {
+    if (line.trim() === "") {
+      flushParagraph();
+      outLines.push("");
+    } else {
+      paragraph.push(line);
+    }
+  }
+  flushParagraph();
+
+  return outLines.join("\n");
+}
+
+function stripInlineCodeSpans(text: string): string {
+  let out = "";
+  let i = 0;
+
+  while (i < text.length) {
+    // Outside code spans, backslash escapes `\` and `` ` `` per CommonMark.
+    if (text[i] === "\\" && i + 1 < text.length && (text[i + 1] === "\\" || text[i + 1] === "`")) {
+      out += text[i]! + text[i + 1]!;
+      i += 2;
+      continue;
+    }
+
+    if (text[i] !== "`") {
+      out += text[i]!;
+      i += 1;
+      continue;
+    }
+
+    let runEnd = i;
+    while (runEnd < text.length && text[runEnd] === "`") {
+      runEnd += 1;
+    }
+    const delimLen = runEnd - i;
+
+    // CommonMark 6.1: closing backtick run must have exact length `delimLen`
+    // (backslashes inside code spans are literal, not escapes).
+    let closeStart = -1;
+    let j = runEnd;
+    while (j < text.length) {
+      if (text[j] === "`") {
+        let k = j;
+        while (k < text.length && text[k] === "`") {
+          k += 1;
+        }
+        if (k - j === delimLen) {
+          closeStart = j;
+          break;
+        }
+        j = k;
+      } else {
+        j += 1;
+      }
+    }
+
+    if (closeStart !== -1) {
+      out += " ";
+      i = closeStart + delimLen;
+    } else {
+      // Unclosed backtick run: preserve literally so subsequent real mentions remain intact.
+      out += text.slice(i, runEnd);
+      i = runEnd;
+    }
+  }
+
+  return out;
+}
+
 export function parseAgentMentions(text: string) {
+  const cleaned = stripQuotedAndCodeMentions(text);
   const bare = new Set<string>();
   const profiles = new Set<string>();
   const qualified = new Set<string>();
-  for (const match of text.matchAll(/@\[[^\]\s]+\+([a-zA-Z0-9][a-zA-Z0-9_-]*)\]/g)) {
+  for (const match of cleaned.matchAll(/@\[[^\]\s]+\+([a-zA-Z0-9][a-zA-Z0-9_-]*)\]/g)) {
     profiles.add(match[1]!.toLowerCase());
   }
   // Parse each ordinary mention once. A qualified profile cannot also be a bare callsign.
-  for (const match of text.matchAll(/(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_-]*|[a-zA-Z0-9][a-zA-Z0-9_-]*)/g)) {
+  for (const match of cleaned.matchAll(/(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_-]*|[a-zA-Z0-9][a-zA-Z0-9_-]*)/g)) {
     const value = match[1]!.toLowerCase();
     const slash = value.indexOf("/");
     if (slash < 0) {
