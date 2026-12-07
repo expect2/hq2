@@ -66,6 +66,8 @@ export interface CodexAppServerProtocolConfig {
   sandbox?: "read-only" | "workspace-write" | "danger-full-access";
   developerInstructions?: string;
   config?: Record<string, unknown>;
+  /** Command prefixes unconditionally declined on approval requests (e.g. `hq2 spawn`, `vercel board` for helpers). */
+  deniedCommandPrefixes?: string[];
 }
 
 export interface BuiltProtocolCommand {

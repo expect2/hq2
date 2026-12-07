@@ -647,6 +647,25 @@ export class CodexAppServerDriver implements ProtocolDriver {
 
     if (req.method === "item/commandExecution/requestApproval") {
       const cmd = typeof params.command === "string" ? params.command : "";
+      const deniedPrefixes = this.opts.config?.deniedCommandPrefixes;
+      if (deniedPrefixes && deniedPrefixes.length > 0 && cmd.trim()) {
+        const lowerCmd = cmd.trim().toLowerCase();
+        const blocked = deniedPrefixes.some((p) => {
+          const prefix = p.trim().toLowerCase();
+          return Boolean(
+            prefix &&
+              (lowerCmd === prefix ||
+                lowerCmd.startsWith(`${prefix} `) ||
+                lowerCmd.includes(`&& ${prefix}`) ||
+                lowerCmd.includes(`; ${prefix}`) ||
+                lowerCmd.includes(`| ${prefix}`)),
+          );
+        });
+        if (blocked) {
+          this.rpc?.respondResult(req.id, { decision: "decline" });
+          return;
+        }
+      }
       const reason = typeof params.reason === "string" ? params.reason : "";
       const detail = [cmd, reason].filter(Boolean).join(" — ");
       this.pendingRequests.set(interactionId, {

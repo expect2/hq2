@@ -15,6 +15,7 @@ import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon, WORK_SUBAGENTS_ALLOWED_LINE, WORK_SUBAGENTS_DISABLED_LINE } from "../src/daemon/index.js";
 import { inspectWorktreeState, removeManagedWorktree } from "../src/daemon/worktree.js";
 import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
+import { CodexAppServerDriver } from "../src/daemon/protocol/codex-app-server-driver.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
@@ -1420,5 +1421,180 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(seenPerms.map((p) => p.toolName)).toEqual(["Edit swarm_docs.md"]);
     expect(fakeAcp.writtenLines.find((l) => l.includes('"id":102'))).toContain("deny-2");
     await acp.stop(true);
+  });
+
+  it("10. Follow-up polish: Codex/Grok deny rules, no duplicate result for stopped interactive owner, strict callerSessionId check, and double-restart stopped-owner boot notice", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-followup-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    // 10a. Codex & Grok deny rules for helpers
+    const workCodexSession: AgentSession = {
+      id: "w-codex-1",
+      name: "w-codex-1",
+      kind: "work",
+      host: "local",
+      harness: "codex",
+      settings: { permissions: "accept-edits" },
+      cwd: repoDir,
+      tmuxSession: "hq2-work-codex",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+    const codexBuilt = new CodexHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: workCodexSession,
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(codexBuilt.codexAppServerConfig?.deniedCommandPrefixes).toEqual(
+      expect.arrayContaining(["hq2 spawn", "vercel board", "hq2 board", "hq2 send"]),
+    );
+
+    const grokBuilt = new GrokHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: { ...workCodexSession, id: "w-grok-1", harness: "grok" },
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(grokBuilt.argv).toContain("--deny");
+    expect(grokBuilt.argv).toContain("Bash(hq2 spawn*)");
+    expect(grokBuilt.argv).toContain("Bash(vercel board*)");
+
+    // Verify CodexAppServerDriver auto-declines `vercel board` & `hq2 spawn` command approval requests
+    const fakeCodexProc = new FakeChildProcess();
+    const codexPerms: PendingInteraction[] = [];
+    const codexDriver = new CodexAppServerDriver({
+      argv: ["codex", "app-server"],
+      cwd: repoDir,
+      env: {},
+      config: codexBuilt.codexAppServerConfig,
+      spawnProcess: () => fakeCodexProc as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: () => {},
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest: (i) => codexPerms.push(i),
+        onInteractionResolved: () => {},
+        onTurnCompleted: () => {},
+        onError: () => {},
+        onNotice: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    fakeCodexProc.on("stdin-line", (line: string) => {
+      const msg = JSON.parse(line) as { id?: number; method?: string };
+      if (msg.method === "initialize") {
+        fakeCodexProc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "thread/start") {
+        fakeCodexProc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr-1" } } });
+      } else if (msg.method === "turn/start") {
+        fakeCodexProc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn-1" } } });
+        fakeCodexProc.emitStdout({
+          jsonrpc: "2.0",
+          id: 201,
+          method: "item/commandExecution/requestApproval",
+          params: { command: 'vercel board post hq/team "hello"' },
+        });
+        fakeCodexProc.emitStdout({
+          jsonrpc: "2.0",
+          id: 202,
+          method: "item/commandExecution/requestApproval",
+          params: { command: "bun test" },
+        });
+      }
+    });
+    await codexDriver.startTurn("test");
+    await waitFor(() => fakeCodexProc.writtenLines.some((l) => l.includes('"id":201')));
+    await waitFor(() => codexPerms.length === 1);
+    expect(fakeCodexProc.writtenLines.find((l) => l.includes('"id":201'))).toContain("decline");
+    expect(codexPerms[0]!.detail).toContain("bun test");
+    await codexDriver.stop(true);
+
+    // 10b. Missing callerSessionId without operatorOverride is rejected on send/stop/done
+    const sp1 = createFakeClaudeSpawner();
+    const d1 = createTestDaemon({ hq2Home, spawnProcess: sp1.spawnProcess });
+    await d1.start({ listenSocket: false });
+    const { sessions } = await d1.createTeam({
+      name: "followup-team",
+      cwd: repoDir,
+      slots: [
+        { name: "fable", harness: "claude" },
+        { name: "neon", harness: "claude" },
+      ],
+    });
+    const fable = sessions[0]!;
+    const neon = sessions[1]!;
+    const w1 = await d1.spawnWork({ callerSessionId: fable.id, brief: "Check owner guard" });
+    await waitFor(() => sp1.spawned.some((s) => s.env.HQ2_SESSION_ID === w1.sessionId));
+    await expect(d1.sendToWork({ workId: w1.workId, message: "sneaky" })).rejects.toThrow(/requires callerSessionId/i);
+    await expect(d1.stopWork({ workId: w1.workId })).rejects.toThrow(/requires callerSessionId/i);
+    await expect(d1.completeWork({ workId: w1.workId })).rejects.toThrow(/requires callerSessionId/i);
+
+    // 10c. Stopped interactive owner receives result in queuedWakeups without duplicate on startSession
+    const internalD1 = d1 as unknown as { state: { sessions: AgentSession[] }; saveState(): void };
+    const neonState = internalD1.state.sessions.find((s) => s.id === neon.id)!;
+    const wInteractive = await d1.spawnWork({ callerSessionId: neon.id, brief: "Interactive owner test" });
+    await waitFor(() => sp1.spawned.some((s) => s.env.HQ2_SESSION_ID === wInteractive.sessionId));
+    const wIntProc = sp1.spawned.find((s) => s.env.HQ2_SESSION_ID === wInteractive.sessionId)!.proc;
+    neonState.runtimeMode = "interactive";
+    neonState.desiredState = "stopped";
+    neonState.status = "stopped";
+    wIntProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Interactive owner result" }] },
+    });
+    wIntProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(() => neonState.queuedWakeups.some((w) => w.id === `work-${wInteractive.workId}-1`));
+    const wIntState = internalD1.state.sessions.find((s) => s.id === wInteractive.sessionId)!;
+    expect(wIntState.work?.resultDelivered).toBe(true);
+    expect(wIntState.work?.lastDeliveredPassSeq).toBe(1);
+    await d1.startSession(neon.id);
+    // Must NOT have duplicated into protocol queue in addition to queuedWakeups!
+    expect(d1.protocolManager.getQueuedMessages(neon.id)).toEqual([]);
+
+    // 10d. Double daemon restart while owner is stopped: interruption notice STILL delivered once when owner starts!
+    const fableState = internalD1.state.sessions.find((s) => s.id === fable.id)!;
+    fableState.desiredState = "stopped";
+    fableState.status = "stopped";
+    internalD1.saveState();
+    await d1.shutdown();
+
+    // Restart #1 (fable still stopped)
+    const sp2 = createFakeClaudeSpawner();
+    const d2 = createTestDaemon({ hq2Home, spawnProcess: sp2.spawnProcess });
+    await d2.start({ listenSocket: false });
+    await d2.shutdown();
+
+    // Restart #2 (fable still stopped -> then starts!)
+    const sp3 = createFakeClaudeSpawner();
+    const d3 = createTestDaemon({ hq2Home, spawnProcess: sp3.spawnProcess });
+    await d3.start({ listenSocket: false });
+    expect(sp3.spawned.some((s) => s.env.HQ2_SESSION_ID === fable.id)).toBe(false);
+    await d3.startSession(fable.id);
+    await waitFor(() =>
+      sp3.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === fable.id &&
+          s.proc.writtenLines.some((l) => l.includes(`Work interrupted: ${w1.workId}`)),
+      ),
+    );
+    const fableProc3 = sp3.spawned.find((s) => s.env.HQ2_SESSION_ID === fable.id)!.proc;
+    expect(fableProc3.writtenLines.filter((l) => l.includes(`Work interrupted: ${w1.workId}`))).toHaveLength(1);
   });
 });

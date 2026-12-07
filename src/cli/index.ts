@@ -1394,7 +1394,7 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
       throw new Error('Usage: hq2 spawn send <id> "<more>"');
     }
     const res = await client.call<WorkSendResult>("work.send", {
-      ...(callerSessionId ? { callerSessionId } : {}),
+      ...(callerSessionId ? { callerSessionId } : { operatorOverride: true }),
       workId,
       message,
     } satisfies WorkSendParams);
@@ -1411,7 +1411,7 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
       throw new Error("Usage: hq2 spawn done <id>");
     }
     const res = await client.call<WorkDoneResult>("work.done", {
-      ...(callerSessionId ? { callerSessionId } : {}),
+      ...(callerSessionId ? { callerSessionId } : { operatorOverride: true }),
       workId,
     } satisfies WorkDoneParams);
     if (res.removedWorktree) {
@@ -1431,7 +1431,7 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
       throw new Error("Usage: hq2 spawn stop <id>");
     }
     const res = await client.call<WorkListItem>("work.stop", {
-      ...(callerSessionId ? { callerSessionId } : {}),
+      ...(callerSessionId ? { callerSessionId } : { operatorOverride: true }),
       workId,
     } satisfies WorkStopParams);
     console.log(`Stopped work ${res.workId} [${res.state}] (${res.worktreePath}).`);

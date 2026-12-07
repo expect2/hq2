@@ -65,7 +65,20 @@ function buildGrokCommonFlags(
     env.GROK_GOAL = "0";
   }
 
-  if (!options.isWorkSession) {
+  if (options.isWorkSession) {
+    const deniedForWork = [
+      "Bash(hq2 spawn*)",
+      "Bash(hq2 work*)",
+      "Bash(hq2 board*)",
+      "Bash(hq2 send*)",
+      "Bash(hq2 broadcast*)",
+      "Bash(hq2 decision*)",
+      "Bash(vercel board*)",
+    ];
+    for (const rule of deniedForWork) {
+      args.push("--deny", rule);
+    }
+  } else {
     const safeHq2Rules = [
       "Bash(hq2 whoami*)",
       "Bash(hq2 peers*)",

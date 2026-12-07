@@ -829,6 +829,8 @@ export interface SpawnWorkResult {
 
 export interface WorkSendParams {
   callerSessionId?: string;
+  /** True only for explicit human operator CLI or internal daemon calls when no agent session env is present. */
+  operatorOverride?: boolean;
   workId: string;
   message: string;
 }
@@ -844,6 +846,8 @@ export interface WorkSendResult {
 
 export interface WorkDoneParams {
   callerSessionId?: string;
+  /** True only for explicit human operator CLI or internal daemon calls when no agent session env is present. */
+  operatorOverride?: boolean;
   workId: string;
 }
 
@@ -859,6 +863,8 @@ export interface WorkDoneResult {
 
 export interface WorkStopParams {
   callerSessionId?: string;
+  /** True only for explicit human operator CLI or internal daemon calls when no agent session env is present. */
+  operatorOverride?: boolean;
   workId: string;
 }
 

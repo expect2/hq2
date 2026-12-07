@@ -4481,6 +4481,14 @@ export class Hq2Daemon {
     );
   }
 
+  /**
+   * Spawns a headless ephemeral helper (`kind: "work"`) in a managed worktree under
+   * `~/.hq2/worktrees/<workId>` on behalf of a persistent agent.
+   *
+   * Known limit: caller identity is currently self-reported via `HQ2_SESSION_ID` /
+   * `HQ2_SESSION_KIND` (backed by harness command deny rules for helpers); full cryptographic
+   * isolation requires per-session daemon auth tokens (tracked for a later pass).
+   */
   async spawnWork(params: SpawnWorkParams): Promise<SpawnWorkResult> {
     const brief = params.brief?.trim();
     if (!brief) {
@@ -4665,6 +4673,11 @@ export class Hq2Daemon {
       throw new Error(`Work "${params.workId}" not found.`);
     }
     const callerId = params.callerSessionId?.trim();
+    if (!callerId && !params.operatorOverride) {
+      throw new Error(
+        `Work "${workSession.work.workId}" requires callerSessionId (owner: ${workSession.work.ownerName}) or explicit operatorOverride.`,
+      );
+    }
     if (callerId && callerId !== workSession.work.ownerSessionId) {
       throw new Error(
         `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}; only its owner can send follow-up instructions.`,
@@ -4710,6 +4723,11 @@ export class Hq2Daemon {
       throw new Error(`Work "${params.workId}" not found.`);
     }
     const callerId = params.callerSessionId?.trim();
+    if (!callerId && !params.operatorOverride) {
+      throw new Error(
+        `Work "${workSession.work.workId}" requires callerSessionId (owner: ${workSession.work.ownerName}) or explicit operatorOverride.`,
+      );
+    }
     if (callerId && callerId !== workSession.work.ownerSessionId) {
       throw new Error(
         `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}.`,
@@ -4735,6 +4753,11 @@ export class Hq2Daemon {
       throw new Error(`Work "${params.workId}" not found.`);
     }
     const callerId = params.callerSessionId?.trim();
+    if (!callerId && !params.operatorOverride) {
+      throw new Error(
+        `Work "${workSession.work.workId}" requires callerSessionId (owner: ${workSession.work.ownerName}) or explicit operatorOverride.`,
+      );
+    }
     if (callerId && callerId !== workSession.work.ownerSessionId) {
       throw new Error(
         `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}.`,
@@ -5025,22 +5048,27 @@ export class Hq2Daemon {
       return true;
     }
 
-    // Interactive tmux fallback: hold cleanly in queuedWakeups with isHuman: false
-    owner.queuedWakeups.push({
-      id: `work-${work.workId}-${work.passSeq}`,
-      threadId: work.threadId ?? `work:${work.workId}`,
-      channel: work.channel ?? "work",
-      reason: "manual",
-      summary: message,
-      author: `work:${work.workId}`,
-      isHuman: false,
-      receivedAt: new Date().toISOString(),
-    });
-    this.saveState();
+    // Interactive tmux fallback: hold durably in `queuedWakeups` with isHuman: false.
+    // Because `queuedWakeups` persists in state.json and drains on startup/detach, this counts
+    // as durably delivered (preventing duplicate delivery if `startSession` switches to protocol).
+    const wakeupId = `work-${work.workId}-${work.passSeq}`;
+    if (!owner.queuedWakeups.some((w) => w.id === wakeupId)) {
+      owner.queuedWakeups.push({
+        id: wakeupId,
+        threadId: work.threadId ?? `work:${work.workId}`,
+        channel: work.channel ?? "work",
+        reason: "manual",
+        summary: message,
+        author: `work:${work.workId}`,
+        isHuman: false,
+        receivedAt: new Date().toISOString(),
+      });
+      this.saveState();
+    }
     if (owner.desiredState === "running" && owner.status === "completed" && owner.attachedClients === 0) {
       this.scheduleWakeupFlush(owner.id);
     }
-    return owner.desiredState === "running";
+    return true;
   }
 
   private async flushUndeliveredWorkResultsForOwner(owner: AgentSession): Promise<void> {
@@ -5050,28 +5078,40 @@ export class Hq2Daemon {
         s.kind === "work" &&
         s.work &&
         s.work.ownerSessionId === owner.id &&
-        s.work.state === "review" &&
+        (s.work.state === "review" || s.work.state === "interrupted") &&
         s.work.lastDeliveredPassSeq !== s.work.passSeq,
     );
     if (pendingWorks.length === 0) return;
-    // Skip any work already sitting in the owner's in-memory protocol queue
     const alreadyQueued = this.protocolManager.getQueuedMessages(owner.id);
     for (const ws of pendingWorks) {
       const work = ws.work!;
-      if (alreadyQueued.some((m) => m.includes(`[Work result: ${work.workId}`))) {
+      const wakeupId = `work-${work.workId}-${work.passSeq}`;
+      const alreadyInWakeups = owner.queuedWakeups.some((w) => w.id === wakeupId);
+      const alreadyInProto = alreadyQueued.some(
+        (m) =>
+          m.includes(`[Work result: ${work.workId}`) ||
+          m.includes(`[Work interrupted: ${work.workId}`),
+      );
+      if (alreadyInWakeups || alreadyInProto) {
         work.lastDeliveredPassSeq = work.passSeq;
         work.resultDelivered = true;
         continue;
       }
-      const threadTag = work.threadId ? ` · thread ${work.threadId}` : "";
-      const diffBlock = work.lastDiffStat?.trim() || "(no diff)";
-      const message = [
-        `[Work result: ${work.workId} — "${work.title}"${threadTag}]`,
-        `Status: completed · state: ${work.state} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
-        `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
-        `Diff stat:\n${diffBlock}`,
-        `\nSummary:\n${work.lastResultSummary ?? "(no summary text produced)"}`,
-      ].join("\n");
+      const message =
+        work.state === "interrupted"
+          ? [
+              `[Work interrupted: ${work.workId} — "${work.title}"]`,
+              `hq2d restarted while this work was running. Nothing was re-run automatically.`,
+              `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
+              `Resume with \`hq2 spawn send ${work.workId} "<instructions>"\` or close with \`hq2 spawn done ${work.workId}\`.`,
+            ].join("\n")
+          : [
+              `[Work result: ${work.workId} — "${work.title}"${work.threadId ? ` · thread ${work.threadId}` : ""}]`,
+              `Status: completed · state: ${work.state} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+              `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
+              `Diff stat:\n${work.lastDiffStat?.trim() || "(no diff)"}`,
+              `\nSummary:\n${work.lastResultSummary ?? "(no summary text produced)"}`,
+            ].join("\n");
       const ok = await this.deliverMessageToWorkOwner(owner, message, work);
       if (ok) {
         work.lastDeliveredPassSeq = work.passSeq;
@@ -5083,11 +5123,18 @@ export class Hq2Daemon {
 
   private async flushPendingBootWorkNotices(): Promise<void> {
     const notices = this.pendingBootWorkNotices.splice(0, this.pendingBootWorkNotices.length);
+    let anyMarked = false;
     for (const item of notices) {
       const owner = this.state.sessions.find((s) => s.id === item.ownerId);
       if (!owner) continue;
-      await this.deliverMessageToWorkOwner(owner, item.message, item.work);
+      const deliveredNow = await this.deliverMessageToWorkOwner(owner, item.message, item.work);
+      if (deliveredNow) {
+        item.work.lastDeliveredPassSeq = item.work.passSeq;
+        item.work.resultDelivered = true;
+        anyMarked = true;
+      }
     }
+    if (anyMarked) this.saveState();
   }
 
   private enrichSessionWithPending(s: AgentSession): AgentSession {
@@ -5130,7 +5177,7 @@ export class Hq2Daemon {
       (s) => s.teamId === team.id && s.kind === "work" && Boolean(s.work),
     );
     for (const w of teamWorks) {
-      const doneRes = await this.completeWork({ workId: w.work!.workId }).catch(() => null);
+      const doneRes = await this.completeWork({ workId: w.work!.workId, operatorOverride: true }).catch(() => null);
       if (doneRes?.removedWorktree) {
         await this.removeSession(w.id);
       } else {
@@ -8737,8 +8784,6 @@ export class Hq2Daemon {
           session.lastActivityAt = new Date(nowMs).toISOString();
           anyChanged = true;
           if (session.work.lastDeliveredPassSeq !== session.work.passSeq) {
-            session.work.lastDeliveredPassSeq = session.work.passSeq;
-            session.work.resultDelivered = true;
             const workRef = session.work;
             const repoRoot = session.repoRoot ?? dirname(workRef.worktreePath);
             const owner = this.state.sessions.find((x) => x.id === workRef.ownerSessionId);
@@ -8763,6 +8808,8 @@ export class Hq2Daemon {
                 `Resume with \`hq2 spawn send ${workRef.workId} "<instructions>"\` or close with \`hq2 spawn done ${workRef.workId}\`.`,
               ].join("\n");
               // Defer delivery until AFTER `restoreProtocolQueues()` so saved owner queues are never clobbered!
+              // `lastDeliveredPassSeq` is marked only once `flushPendingBootWorkNotices()` confirms delivery,
+              // so a stopped owner still receives the notice even across a double restart.
               this.pendingBootWorkNotices.push({
                 ownerId: owner.id,
                 message: notice,
