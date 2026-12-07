@@ -217,6 +217,53 @@ describe("Vercel Board resolution, wakeup triggers & anti-loop circuit breaker",
     expect(verifyCall).not.toContain("--ensure");
   });
 
+  it("populates exact vercelUserId from `vercel api /v2/user` when available and omits it cleanly on failure (astra 946, fable 949)", async () => {
+    const calls: string[][] = [];
+    const withUserId = new BoardRouter({
+      boardConfig: { scope: "acme", name: "hq2" },
+      runner: async (_cmd, args) => {
+        calls.push(args);
+        if (args[0] === "--version") return { stdout: "Vercel CLI 66.2.0", stderr: "" };
+        if (args[0] === "whoami") return { stdout: "alice\n", stderr: "" };
+        if (args[0] === "api" && args[1] === "/v2/user") {
+          return {
+            stdout: JSON.stringify({ user: { id: "Aa12Bb34Cc56Dd78Ee90Ff12", username: "alice" } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "board" && args[1] === "whoami") {
+          return { stdout: JSON.stringify({ board: { scope: "acme", name: "hq2" } }), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const ready = await withUserId.inspectAuthStatus();
+    expect(ready.state).toBe("ready");
+    expect(ready.vercelUser).toBe("alice");
+    expect(ready.vercelUserId).toBe("Aa12Bb34Cc56Dd78Ee90Ff12");
+    expect(calls).toContainEqual(["api", "/v2/user", "--scope", "acme"]);
+
+    // Failure of `vercel api /v2/user` must NOT fail auth; vercelUserId stays undefined
+    const failingUserApi = new BoardRouter({
+      boardConfig: { scope: "acme", name: "hq2" },
+      runner: async (_cmd, args) => {
+        if (args[0] === "--version") return { stdout: "Vercel CLI 66.2.0", stderr: "" };
+        if (args[0] === "whoami") return { stdout: "alice\n", stderr: "" };
+        if (args[0] === "api" && args[1] === "/v2/user") {
+          throw new Error("network timeout");
+        }
+        if (args[0] === "board" && args[1] === "whoami") {
+          return { stdout: JSON.stringify({ board: { scope: "acme", name: "hq2" } }), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const fallback = await failingUserApi.inspectAuthStatus();
+    expect(fallback.state).toBe("ready");
+    expect(fallback.vercelUser).toBe("alice");
+    expect(fallback.vercelUserId).toBeUndefined();
+  });
+
   it("parses real Vercel Board thread listings, single-thread reads, CLI banners, and uses positional channel args", async () => {
     const calls: string[][] = [];
     const router = new BoardRouter({

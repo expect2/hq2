@@ -115,6 +115,7 @@ function createFakeTmux(hq2Home: string): TmuxController {
 }
 
 function createHarness(options?: {
+  holdReply?: () => Promise<void>;
   boardConfigured?: boolean;
   failBoardWrites?: boolean | ((op: "post" | "reply") => boolean);
   chatterMaxWakeups?: number;
@@ -172,6 +173,7 @@ function createHarness(options?: {
         const id = `msg_reply_${nextNum++}`;
         const channel = threadChannels.get(threadId) ?? "hq/core";
         boardRecords.push({ id, kind: "reply", channel, threadId, text, asProfile });
+        await options?.holdReply?.();
         return {
           stdout: JSON.stringify({
             id,
@@ -943,4 +945,95 @@ describe("agent-to-agent `hq2 send` channel thread replies (#912 / #920 / #921)"
       expect(woken).toEqual(["alice"]);
     }
   });
+
+  it.each(["poll first", "receipt first"] as const)(
+    "delivers exactly once per recipient when Board polling overlaps a delayed send receipt (astra 944): %s",
+    async (order) => {
+      let release!: () => void;
+      let staged!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const ready = new Promise<void>((r) => {
+        staged = r;
+      });
+      const { daemon, hq2Home, boardRouter, boardRecords, childrenBySession } = createHarness({
+        holdReply: async () => {
+          staged();
+          await gate;
+        },
+      });
+      const poll = async () => {
+        const s = daemon.getSnapshot();
+        const res = await boardRouter.pollOnce(s.sessions, s.teams);
+        (daemon as unknown as { dispatchBoardWakeupBatch: (w: typeof res.wakeups) => void }).dispatchBoardWakeupBatch(
+          res.wakeups,
+        );
+      };
+
+      await daemon.start({ listenSocket: false });
+      const { team } = await daemon.createTeam({ name: "core", cwd: hq2Home, slots: [] });
+      const alice = await daemon.createSession({
+        name: "alice",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-alice",
+      });
+      const bob = await daemon.createSession({
+        name: "bob",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-bob",
+      });
+      const carol = await daemon.createSession({
+        name: "carol",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "core-carol",
+      });
+      await poll();
+
+      const send = daemon.agentSend({
+        senderSessionId: alice.id,
+        target: "bob",
+        threadId: "work",
+        message: "Check these docs @hq2/core-carol",
+      });
+      await Promise.race([
+        ready,
+        send.then((r) => {
+          throw new Error(`Unexpected early receipt ${JSON.stringify(r)}`);
+        }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("no staged reply")), 2000)),
+      ]);
+      const wait = () => new Promise((r) => setTimeout(r, 50));
+      if (order === "poll first") {
+        await poll();
+        await wait();
+      }
+      release();
+      const res = await send;
+      await wait();
+      await poll();
+      await wait();
+
+      const bobTimes =
+        childrenBySession
+          .get(bob.id)
+          ?.receivedMessages.filter((x) => x.includes("Check these docs")).length ?? 0;
+      const carolTimes =
+        childrenBySession
+          .get(carol.id)
+          ?.receivedMessages.filter((x) => x.includes("Check these docs")).length ?? 0;
+      expect(boardRecords).toHaveLength(1);
+      expect(res.delivered).toBe(true);
+      expect(bobTimes).toBe(1);
+      expect(carolTimes).toBe(1);
+      expect(daemon.getSnapshot().sessions.find((x) => x.id === bob.id)?.queuedWakeups).toHaveLength(0);
+      expect(daemon.getSnapshot().sessions.find((x) => x.id === carol.id)?.queuedWakeups).toHaveLength(0);
+    },
+  );
 });

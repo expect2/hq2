@@ -447,6 +447,28 @@ export class BoardRouter {
   }
 
   /**
+   * Fetches the authenticated Vercel account ID (`user.id` from `vercel api /v2/user`), which
+   * matches Vercel Board human message `by.handle` byte-for-byte. Read-only and best-effort:
+   * returns `undefined` on any failure and never fails auth inspection (astra 946, fable 949).
+   */
+  async fetchVercelUserId(scope?: string): Promise<string | undefined> {
+    const args = ["api", "/v2/user"];
+    const effectiveScope = scope?.trim() || this.boardConfig?.scope?.trim();
+    if (effectiveScope) {
+      args.push("--scope", effectiveScope);
+    }
+    try {
+      const { stdout } = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        timeoutMs: 8_000,
+      });
+      return parseVercelUserIdJson(stdout);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Inspects full Vercel CLI + auth + Board readiness so CLI and TUI can guide setup cleanly.
    */
   async inspectAuthStatus(options?: { includeTeams?: boolean }): Promise<BoardAuthStatus> {
@@ -517,7 +539,11 @@ export class BoardRouter {
       };
     }
 
-    const availableTeams = options?.includeTeams ? await this.listVercelTeams() : [];
+    const [availableTeams, initialVercelUserId] = await Promise.all([
+      options?.includeTeams ? this.listVercelTeams() : Promise.resolve<VercelTeamInfo[]>([]),
+      this.fetchVercelUserId(),
+    ]);
+    let vercelUserId = initialVercelUserId;
 
     // 4. Require explicit Board configuration (`~/.hq2/config.json`, `<repo>/.hq2/config.json`, or `BOARD_URL`)
     //    so first-run hq2 prompts the user instead of silently attaching to an empty default board.
@@ -526,6 +552,7 @@ export class BoardRouter {
         state: "unconfigured",
         vercelCliAvailable: true,
         vercelUser,
+        ...(vercelUserId ? { vercelUserId } : {}),
         availableTeams,
         error: "Configure a Vercel Board so agents can coordinate (choose a team and default or named board).",
         checkedAt,
@@ -539,10 +566,14 @@ export class BoardRouter {
       if (parsed.boardUrl) {
         this.setResolvedBoardUrl(parsed.boardUrl);
       }
+      if (!vercelUserId && parsed.scope && parsed.scope !== this.boardConfig?.scope) {
+        vercelUserId = await this.fetchVercelUserId(parsed.scope);
+      }
       return {
         state: "ready",
         vercelCliAvailable: true,
         vercelUser,
+        ...(vercelUserId ? { vercelUserId } : {}),
         scope: this.boardConfig?.scope ?? parsed.scope,
         boardName: this.boardConfig?.name ?? parsed.boardName,
         boardUrl: parsed.boardUrl,
@@ -559,6 +590,7 @@ export class BoardRouter {
       state: looksUnconfigured ? "unconfigured" : "error",
       vercelCliAvailable: true,
       vercelUser,
+      ...(vercelUserId ? { vercelUserId } : {}),
       scope: this.boardConfig?.scope,
       boardName: this.boardConfig?.name,
       availableTeams,
@@ -1786,6 +1818,24 @@ function extractCliError(err: unknown): string {
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("Vercel CLI"));
   return lines[0] ?? raw.slice(0, 180);
+}
+
+export function parseVercelUserIdJson(rawStdout: string): string | undefined {
+  const parsed = parseJsonFromCli(rawStdout);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  const userObj =
+    obj.user && typeof obj.user === "object" && !Array.isArray(obj.user)
+      ? (obj.user as Record<string, unknown>)
+      : undefined;
+  const raw =
+    (typeof userObj?.id === "string" && userObj.id) ||
+    (typeof userObj?.uid === "string" && userObj.uid) ||
+    (typeof obj.id === "string" && obj.id) ||
+    (typeof obj.uid === "string" && obj.uid) ||
+    undefined;
+  const trimmed = raw?.trim();
+  return trimmed || undefined;
 }
 
 export function parseVercelTeamsJson(rawStdout: string): VercelTeamInfo[] {

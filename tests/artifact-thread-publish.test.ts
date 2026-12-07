@@ -1098,4 +1098,76 @@ describe("Package 4 — publishing and revising artifacts inside existing work t
       }
     },
   );
+
+  it.each(["write available", "write unavailable"] as const)(
+    "9. leaves explicit --thread guest publish retryable without assigning to caller's home when hosted thread lookup times out (astra 950): %s",
+    async (mode) => {
+      const home = tempDir(`hq2-art-lookup-${mode.replace(/\s+/g, "-")}-`);
+      let online = false;
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+      });
+      try {
+        const log = attachMockHostedBoard(daemon, {
+          failNextReply: () => !online && mode === "write unavailable",
+        });
+        const { team: homeTeam } = await daemon.createTeam({ name: "home", cwd: home, slots: [] });
+        const { team: workTeam } = await daemon.createTeam({ name: "work", cwd: home, slots: [] });
+        const guest = await daemon.createSession({
+          name: "ella",
+          harness: "claude",
+          cwd: home,
+          teamId: homeTeam.id,
+          boardProfile: "guest-ella",
+        });
+
+        const targetThreadId = "msg_work_timeout_1";
+        const workRoot: BoardMessage = {
+          id: targetThreadId,
+          channel: workTeam.boardChannel,
+          text: "Review here",
+          createdAt: "2026-12-07T14:00:00Z",
+          by: { handle: "operator" },
+        };
+        const router = (daemon as unknown as { boardRouter: Record<string, unknown> }).boardRouter;
+        router.readThread = async () => {
+          if (!online) throw new Error("Temporary Board read timeout");
+          return { root: workRoot, replies: [] };
+        };
+
+        const input = {
+          callerSessionId: guest.id,
+          threadId: targetThreadId,
+          title: "Review",
+          summary: "First draft",
+          texts: [{ content: "My notes", name: "note.md" }],
+          author: "",
+          conversationId: "",
+          channel: "",
+          idempotencyKey: "same-publish",
+        };
+
+        await expect(daemon.publishArtifact(input)).rejects.toThrow(/Temporary Board read timeout/);
+        expect(daemon.artifactStore.list(teamConversationId(homeTeam.id))).toHaveLength(0);
+        expect(daemon.artifactStore.list(teamConversationId(workTeam.id))).toHaveLength(0);
+        expect(log.replies).toHaveLength(0);
+
+        online = true;
+        const again = await daemon.publishArtifact(input);
+        expect(again.artifact.conversationId).toBe(teamConversationId(workTeam.id));
+        expect(again.artifact.channel).toBe(workTeam.boardChannel);
+        expect(again.artifact.threadId).toBe(targetThreadId);
+        expect(again.revision.author).toBe("guest-ella");
+        expect(again.revision.cardPosted).toBe(true);
+        expect(daemon.artifactStore.list(teamConversationId(homeTeam.id))).toHaveLength(0);
+        expect(daemon.artifactStore.list(teamConversationId(workTeam.id))).toHaveLength(1);
+        expect(log.replies.filter((r) => r.threadId === targetThreadId)).toHaveLength(1);
+      } finally {
+        await daemon.shutdown({ stopSessions: true });
+      }
+    },
+  );
 });

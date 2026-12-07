@@ -288,6 +288,12 @@ export class Hq2Daemon {
   >();
   private previousAssistantTranscriptPath: string | undefined;
   private readonly standingThreadCreation = new Map<string, Promise<string>>();
+  /**
+   * Delivery claims keyed by `${sessionId}\0${boardMessageId}` so concurrent Board polling
+   * (`dispatchBoardWakeupBatch`) and direct send receipt delivery (`deliverAgentChannelReply`)
+   * never enqueue or deliver the same Board message to the same recipient twice (astra 944).
+   */
+  private readonly claimedBoardDeliveries = new Map<string, "delivering" | "delivered" | "queued">();
   private cachedProbes: HarnessProbeResult[] = [];
   private cachedBoardAuth?: BoardAuthStatus;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -1350,7 +1356,8 @@ export class Hq2Daemon {
     let channel = params.channel?.trim() || "";
 
     // 1. Explicit `--thread` ALWAYS resolves the thread's owning conversation BEFORE falling back to
-    //    the caller's home team or standalone session (so invited guests publish into the work team; astra 941 #1).
+    //    the caller's home team or standalone session (so invited guests publish into the work team; astra 941 #1, 950).
+    let explicitThreadLookupError: string | undefined;
     if (!conversationId && explicitThreadId) {
       if (explicitThreadId.startsWith("local_")) {
         const foundLocal = this.workspaceStore.findLocalThread(explicitThreadId);
@@ -1364,8 +1371,12 @@ export class Hq2Daemon {
           (caller?.activeBoardThreadId === explicitThreadId ? caller.activeBoardChannel : undefined) ||
           "";
         if (!threadChannel && this.boardRouter.getResolvedTarget().configured) {
-          const remoteThread = await this.boardRouter.readThread?.(explicitThreadId).catch(() => null);
-          threadChannel = remoteThread?.root.channel || "";
+          try {
+            const remoteThread = await this.boardRouter.readThread?.(explicitThreadId);
+            threadChannel = remoteThread?.root.channel || "";
+          } catch (err) {
+            explicitThreadLookupError = err instanceof Error ? err.message : String(err);
+          }
         }
         if (threadChannel) {
           const chNorm = threadChannel.trim().toLowerCase().replace(/^#/, "");
@@ -1397,6 +1408,16 @@ export class Hq2Daemon {
         conversationId = existing.conversationId;
         channel = existing.channel;
       }
+    }
+    // If an explicit `--thread` was requested without `--to`, never silently assign the artifact to the
+    // caller's home team when the thread's owner could not be resolved; fail before persisting so the
+    // caller can retry cleanly with the same idempotency key once reachable (astra 950).
+    if (!conversationId && explicitThreadId && !channel) {
+      throw new Error(
+        explicitThreadLookupError
+          ? `Could not resolve owning conversation for thread "${explicitThreadId}": ${explicitThreadLookupError}`
+          : `Could not resolve owning conversation for thread "${explicitThreadId}". Pass --to <team|group> or retry once the thread is reachable.`,
+      );
     }
     // 3. Fallback to caller's home team or standalone conversation
     if (!conversationId && caller) {
@@ -4692,6 +4713,100 @@ export class Hq2Daemon {
     return { ok: true };
   }
 
+  private claimWakeupEventDelivery(
+    sessionId: string,
+    event: WakeupEvent,
+  ): {
+    claimedKeys: string[];
+    effectiveEvent: WakeupEvent;
+    alreadyClaimedStatus?: "delivering" | "delivered" | "queued";
+  } {
+    const rawIds: string[] = [];
+    const seen = new Set<string>();
+    const addId = (raw: string | undefined) => {
+      const id = raw?.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        rawIds.push(id);
+      }
+    };
+    addId(event.messageId);
+    if (event.messages) {
+      for (const m of event.messages) addId(m.id);
+    }
+    if (rawIds.length === 0) {
+      return { claimedKeys: [], effectiveEvent: event };
+    }
+
+    const claimedKeys: string[] = [];
+    const unclaimedIds = new Set<string>();
+    let priorStatus: "delivering" | "delivered" | "queued" | undefined;
+    for (const msgId of rawIds) {
+      const key = `${sessionId}\0${msgId}`;
+      const existing = this.claimedBoardDeliveries.get(key);
+      if (existing) {
+        if (!priorStatus || existing === "delivered") priorStatus = existing;
+        continue;
+      }
+      this.claimedBoardDeliveries.set(key, "delivering");
+      claimedKeys.push(key);
+      unclaimedIds.add(msgId);
+    }
+
+    const MAX_CLAIMED_DELIVERIES = 10_000;
+    if (this.claimedBoardDeliveries.size > MAX_CLAIMED_DELIVERIES) {
+      const overflow = this.claimedBoardDeliveries.size - MAX_CLAIMED_DELIVERIES;
+      let removed = 0;
+      for (const oldKey of this.claimedBoardDeliveries.keys()) {
+        this.claimedBoardDeliveries.delete(oldKey);
+        removed += 1;
+        if (removed >= overflow) break;
+      }
+    }
+
+    if (claimedKeys.length === 0) {
+      return {
+        claimedKeys: [],
+        effectiveEvent: event,
+        alreadyClaimedStatus: priorStatus ?? "delivered",
+      };
+    }
+
+    if (unclaimedIds.size === rawIds.length) {
+      return { claimedKeys, effectiveEvent: event };
+    }
+
+    const filteredMessages = event.messages?.filter(
+      (m) => !m.id?.trim() || unclaimedIds.has(m.id.trim()),
+    );
+    const effectiveEvent: WakeupEvent = {
+      ...event,
+      messageId:
+        event.messageId?.trim() && unclaimedIds.has(event.messageId.trim())
+          ? event.messageId
+          : filteredMessages?.[0]?.id,
+      ...(filteredMessages ? { messages: filteredMessages } : {}),
+    };
+    return { claimedKeys, effectiveEvent };
+  }
+
+  private markClaimedBoardDeliveries(
+    claimedKeys: readonly string[],
+    status: "delivered" | "queued",
+  ): void {
+    for (const key of claimedKeys) {
+      if (this.claimedBoardDeliveries.has(key)) {
+        this.claimedBoardDeliveries.set(key, status);
+      }
+    }
+  }
+
+  private releaseClaimedBoardDeliveries(claimedKeys: readonly string[]): void {
+    for (const key of claimedKeys) {
+      this.claimedBoardDeliveries.delete(key);
+    }
+  }
+
   /**
    * Queues or immediately delivers a Board/plugin wakeup while strictly respecting
    * `waiting_for_input`, `working`, and `attachedClients > 0` safety guards!
@@ -4705,7 +4820,11 @@ export class Hq2Daemon {
       rootMessage: import("../shared/protocol.js").BoardMessage;
       messages?: import("../shared/protocol.js").BoardMessage[];
     },
-  ): Promise<{ delivered: boolean; queued: boolean }> {
+  ): Promise<{
+    delivered: boolean;
+    queued: boolean;
+    alreadyClaimed?: "delivering" | "delivered" | "queued";
+  }> {
     if (mirrorLocalRoot) {
       // Never mirror messages for a tombstoned/removed group (review 484 #2)
       const isRemoved =
@@ -4736,93 +4855,130 @@ export class Hq2Daemon {
     if (!resolved) {
       return { delivered: false, queued: false };
     }
+    if (!resolved.remoteHost && resolved.session.desiredState !== "running") {
+      return { delivered: false, queued: false };
+    }
+
+    // Atomically claim `(boardMessageId, recipientSessionId)` BEFORE any `await`, queue write,
+    // or turn start so polling and send-receipt paths can never double-deliver (astra 944).
+    const claim = this.claimWakeupEventDelivery(resolved.session.id, event);
+    if (claim.alreadyClaimedStatus) {
+      return {
+        delivered: false,
+        queued: false,
+        alreadyClaimed: claim.alreadyClaimedStatus,
+      };
+    }
+    const effectiveEvent = claim.effectiveEvent;
+
     if (resolved.remoteHost) {
       const proxy = this.remoteProxies.get(resolved.remoteHost);
       if (!proxy || proxy.state.status !== "connected") {
+        this.releaseClaimedBoardDeliveries(claim.claimedKeys);
         return { delivered: false, queued: false };
       }
       try {
-        return await proxy.call<{ delivered: boolean; queued: boolean }>("session.wakeup", {
-          sessionId: resolved.session.id,
-          event,
-          customPromptText,
-          mirrorLocalRoot,
-        });
+        const remoteRes = await proxy.call<{ delivered: boolean; queued: boolean }>(
+          "session.wakeup",
+          {
+            sessionId: resolved.session.id,
+            event: effectiveEvent,
+            customPromptText,
+            mirrorLocalRoot,
+          },
+        );
+        if (remoteRes.delivered) {
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        } else if (remoteRes.queued) {
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
+        } else {
+          this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        }
+        return remoteRes;
       } catch {
+        this.releaseClaimedBoardDeliveries(claim.claimedKeys);
         return { delivered: false, queued: false };
       }
     }
 
     const session = resolved.session;
-    if (session.desiredState !== "running") {
-      return { delivered: false, queued: false };
-    }
+    try {
+      const inProtocol = session.runtimeMode === "protocol";
+      const quotaPaused = this.isSessionQuotaPaused(session.id);
+      const canDeliverNow =
+        !quotaPaused &&
+        (inProtocol
+          ? session.status === "completed" &&
+            !this.protocolManager.isBusy(session.id) &&
+            !this.protocolManager.isDraining(session.id)
+          : session.status === "completed" &&
+            session.attachedClients === 0 &&
+            (await this.tmux.hasSession(session.tmuxSession)));
 
-    const inProtocol = session.runtimeMode === "protocol";
-    const quotaPaused = this.isSessionQuotaPaused(session.id);
-    const canDeliverNow =
-      !quotaPaused &&
-      (inProtocol
-        ? session.status === "completed" &&
-          !this.protocolManager.isBusy(session.id) &&
-          !this.protocolManager.isDraining(session.id)
-        : session.status === "completed" &&
-          session.attachedClients === 0 &&
-          (await this.tmux.hasSession(session.tmuxSession)));
+      if (!canDeliverNow) {
+        coalesceWakeup(session.queuedWakeups, effectiveEvent);
+        this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        return { delivered: false, queued: true };
+      }
 
-    if (!canDeliverNow) {
-      coalesceWakeup(session.queuedWakeups, event);
-      this.saveState();
-      this.broadcast({ type: "session.updated", session });
-      return { delivered: false, queued: true };
-    }
+      const ch = effectiveEvent.channel.startsWith("#")
+        ? effectiveEvent.channel
+        : `#${effectiveEvent.channel}`;
+      const promptText = customPromptText ?? (await this.renderThreadNotes(session, [effectiveEvent]));
+      if (!promptText) {
+        this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        return { delivered: false, queued: false };
+      }
 
-    const ch = event.channel.startsWith("#") ? event.channel : `#${event.channel}`;
-    const promptText = customPromptText ?? (await this.renderThreadNotes(session, [event]));
-    if (!promptText) {
-      return { delivered: false, queued: false };
-    }
+      const cleanChannel = effectiveEvent.channel.trim().replace(/^#/, "") || undefined;
+      const cleanThreadId = effectiveEvent.threadId.trim() || undefined;
+      const activeThreadIds = cleanThreadId ? [cleanThreadId] : undefined;
 
-    const cleanChannel = event.channel.trim().replace(/^#/, "") || undefined;
-    const cleanThreadId = event.threadId.trim() || undefined;
-    const activeThreadIds = cleanThreadId ? [cleanThreadId] : undefined;
+      if (inProtocol) {
+        session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
+        session.activeBoardThreadId = cleanThreadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = cleanChannel;
+        await this.protocolManager.sendMessage(session, promptText, {
+          source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+        });
+        this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        return { delivered: true, queued: false };
+      }
 
-    if (inProtocol) {
-      session.statusDetail = `Wakeup: ${event.threadId}`;
+      if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+        await this.tmux.killSession(session.tmuxSession);
+        session.runtimeMode = "protocol";
+        session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
+        session.activeBoardThreadId = cleanThreadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = cleanChannel;
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        await this.protocolManager.sendMessage(session, promptText, {
+          source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+        });
+        this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        return { delivered: true, queued: false };
+      }
+
+      await this.tmux.sendText(session.tmuxSession, promptText, true);
+      session.status = "working";
+      session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
       session.activeBoardThreadId = cleanThreadId;
       session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = cleanChannel;
-      await this.protocolManager.sendMessage(session, promptText, {
-        source: { kind: "board", channel: ch, label: event.reason },
-      });
-      return { delivered: true, queued: false };
-    }
-
-    if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
-      await this.tmux.killSession(session.tmuxSession);
-      session.runtimeMode = "protocol";
-      session.statusDetail = `Wakeup: ${event.threadId}`;
-      session.activeBoardThreadId = cleanThreadId;
-      session.activeBoardThreadIds = activeThreadIds;
-      session.activeBoardChannel = cleanChannel;
+      session.lastActivityAt = new Date().toISOString();
+      this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
       this.saveState();
       this.broadcast({ type: "session.updated", session });
-      await this.protocolManager.sendMessage(session, promptText, {
-        source: { kind: "board", channel: ch, label: event.reason },
-      });
       return { delivered: true, queued: false };
+    } catch (err) {
+      this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+      throw err;
     }
-
-    await this.tmux.sendText(session.tmuxSession, promptText, true);
-    session.status = "working";
-    session.statusDetail = `Wakeup: ${event.threadId}`;
-    session.activeBoardThreadId = cleanThreadId;
-    session.activeBoardThreadIds = activeThreadIds;
-    session.activeBoardChannel = cleanChannel;
-    session.lastActivityAt = new Date().toISOString();
-    this.saveState();
-    this.broadcast({ type: "session.updated", session });
-    return { delivered: true, queued: false };
   }
 
   // --- Quota Management (Detection, Channel Handoff & Post-Reset Auto-Resume) ---
@@ -6281,9 +6437,13 @@ export class Hq2Daemon {
         undefined,
         mirrorLocalRoot,
       );
-      if (delivery.delivered) {
+      if (
+        delivery.delivered ||
+        delivery.alreadyClaimed === "delivered" ||
+        delivery.alreadyClaimed === "delivering"
+      ) {
         deliveredIds.push(recipient.id);
-      } else if (delivery.queued) {
+      } else if (delivery.queued || delivery.alreadyClaimed === "queued") {
         queuedIds.push(recipient.id);
       }
 
