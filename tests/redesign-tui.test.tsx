@@ -32,6 +32,7 @@ import {
 } from "../src/tui/redesign/WorkspaceApp.js";
 import { ThreadDrawer } from "../src/tui/redesign/SidePanels.js";
 import { afterSettledLayout } from "../src/tui/redesign/native-list.js";
+import { filterUnmatchedOptimisticEntries } from "../src/tui/redesign/optimistic-send.js";
 import { loadTuiPrefs } from "../src/tui/prefs.js";
 import { T } from "../src/tui/tokens.js";
 import { renderTui, type RenderedTui } from "./helpers/tui.js";
@@ -2020,9 +2021,15 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     const alphaPending = new Promise<null>((_resolve, reject) => {
       rejectAlpha = reject;
     });
-    const postBoardMessage = vi.fn(async (channel: string, _text: string) => {
+    const postBoardMessage = vi.fn(async (channel: string, text: string) => {
       if (channel === "hq/alpha") return alphaPending;
-      return null;
+      return {
+        id: "beta-ack-1",
+        channel,
+        text,
+        createdAt: "2026-12-06T10:05:00Z",
+        by: { name: "you" },
+      };
     });
     const { backend } = makeBackend(snap, { postBoardMessage });
 
@@ -4811,6 +4818,291 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
           }
         }
       }
+    }
+  });
+
+  it("hardens optimistic send across stale/early refreshes, intentional duplicates, null receipts, local failures, pending decision answers, and channel-scoped settlement retries (astra 881, 882, 883)", async () => {
+    // 0. Unit check: 1-to-1 correlation keeps two intentional identical sends as 2 rows
+    const baseIds = new Set(["root"]);
+    const dupEntries = [
+      {
+        message: { id: "optimistic:1", channel: "hq/a", text: "MINTPEAR", createdAt: "2026-12-07T11:00:00Z", by: { name: "you" } },
+        pending: true,
+        baselineServerIds: baseIds,
+      },
+      {
+        message: { id: "optimistic:2", channel: "hq/a", text: "MINTPEAR", createdAt: "2026-12-07T11:00:01Z", by: { name: "you" } },
+        pending: true,
+        baselineServerIds: baseIds,
+      },
+    ];
+    expect(
+      filterUnmatchedOptimisticEntries(dupEntries, [
+        { id: "root", text: "root", isHuman: false },
+        { id: "real-1", text: "MINTPEAR", isHuman: true },
+      ]),
+    ).toHaveLength(1);
+    expect(
+      filterUnmatchedOptimisticEntries(dupEntries, [
+        { id: "root", text: "root", isHuman: false },
+        { id: "real-1", text: "MINTPEAR", isHuman: true },
+        { id: "real-2", text: "MINTPEAR", isHuman: true },
+      ]),
+    ).toHaveLength(0);
+
+    const when = "2026-11-20T08:01:00Z";
+    const teamA = { id: "t-hard-a", name: "atlas", boardChannel: "hq/atlas", createdAt: when };
+    const teamB = { id: "t-hard-b", name: "zeta", boardChannel: "hq/zeta", createdAt: when };
+    const hostMsg: BoardMessage = {
+      id: "root_hard",
+      text: "Initial root",
+      channel: teamA.boardChannel,
+      by: { profile: "atlas-ella" },
+      createdAt: when,
+    };
+    const mkSummary = (m: BoardMessage): BoardThreadSummary => ({
+      id: m.id,
+      title: m.text,
+      rootText: m.text,
+      preview: m.text,
+      channel: m.channel,
+      authorLabel: m.by?.name ?? m.by?.profile ?? "ella",
+      isHuman: !m.by?.profile,
+      createdAt: m.createdAt,
+      updatedAt: m.createdAt,
+      labels: m.labels ?? {},
+      replyCount: 0,
+    });
+
+    // 1. Receipt -> stale refresh -> fresh refresh (1 -> 1 -> 1) AND early publish -> receipt (1 -> 1 -> 1) in both channel & thread
+    for (const where of ["channel", "thread"] as const) {
+      for (const order of ["stale-after-receipt", "early-before-receipt"] as const) {
+        const snap = makeSnapshot({
+          teams: [teamA],
+          sessions: [makeAgent("s1", "ella", { teamId: teamA.id, boardProfile: "atlas-ella" })],
+        });
+        snap.workspace!.lastConversationId = `team:${teamA.id}`;
+        const roots: BoardMessage[] = [hostMsg];
+        const replies: BoardMessage[] = [];
+        let resolveWrite!: (m: BoardMessage | null) => void;
+        const confirmed: BoardMessage = {
+          id: `real-${where}-${order}`,
+          threadId: where === "thread" ? hostMsg.id : undefined,
+          channel: teamA.boardChannel,
+          text: "MINTPEAR",
+          by: { name: "you" },
+          createdAt: "2026-12-07T11:31:00Z",
+        };
+        const writeFn = vi.fn(
+          () =>
+            new Promise<BoardMessage | null>((res) => {
+              resolveWrite = res;
+            }),
+        );
+        const { backend } = makeBackend(snap, {
+          listBoardThreads: async () => roots.map(mkSummary),
+          readBoardThread: async () => ({ root: hostMsg, replies: [...replies] }),
+          postBoardMessage: writeFn,
+          replyBoardThread: writeFn,
+        });
+        const tui = await renderTui(
+          <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+          { columns: 156, rows: 38 },
+        );
+        try {
+          await tui.settle();
+          if (where === "thread") await keys(tui, ESC, "\r");
+          const count = () => tui.lastFrame().split("MINTPEAR").length - 1;
+          const refresh = async () => {
+            backend.emit({ type: "board.activity", channel: teamA.boardChannel, threadId: hostMsg.id });
+            await tui.settle();
+            await tui.settle();
+          };
+          const expose = () => {
+            (where === "thread" ? replies : roots).push(confirmed);
+          };
+
+          await keys(tui, "MINTPEAR\r");
+          expect(count(), `${where} ${order} initial`).toBe(1);
+          if (order === "stale-after-receipt") {
+            resolveWrite(confirmed);
+            await tui.settle();
+            expect(count(), `${where} after receipt`).toBe(1);
+            await refresh();
+            expect(count(), `${where} after stale refresh`).toBe(1);
+            expose();
+            await refresh();
+            expect(count(), `${where} after fresh refresh`).toBe(1);
+          } else {
+            expose();
+            await refresh();
+            expect(count(), `${where} early server echo`).toBe(1);
+            resolveWrite(confirmed);
+            await tui.settle();
+            expect(count(), `${where} after late receipt`).toBe(1);
+          }
+        } finally {
+          await tui.unmount();
+        }
+      }
+    }
+
+    // 2. Missing (null) receipt with absent stored message restores draft & shows unconfirmed warning (astra 881 #3)
+    for (const where of ["channel", "thread"] as const) {
+      const snap = makeSnapshot({
+        teams: [teamA],
+        sessions: [makeAgent("s1", "ella", { teamId: teamA.id, boardProfile: "atlas-ella" })],
+      });
+      snap.workspace!.lastConversationId = `team:${teamA.id}`;
+      const { backend } = makeBackend(snap, {
+        listBoardThreads: async () => [mkSummary(hostMsg)],
+        readBoardThread: async () => ({ root: hostMsg, replies: [] }),
+        postBoardMessage: vi.fn(async () => null),
+        replyBoardThread: vi.fn(async () => null),
+      });
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 156, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        if (where === "thread") await keys(tui, ESC, "\r");
+        await keys(tui, "MINTPEAR\r");
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("MINTPEAR");
+        expect(tui.lastFrame()).toContain("Delivery unconfirmed");
+      } finally {
+        await tui.unmount();
+      }
+    }
+
+    // 3. Local write receipt ({ message }) survives a failed follow-up getLocalMessages read (astra 882)
+    for (const where of ["channel", "thread"] as const) {
+      const localRoot: BoardMessage = { ...hostMsg, id: "local_123", channel: `team:${teamA.id}` };
+      const localAck: BoardMessage = {
+        id: "local_ack",
+        threadId: where === "thread" ? localRoot.id : undefined,
+        channel: `team:${teamA.id}`,
+        text: "MINTPEAR",
+        by: { name: "you" },
+        createdAt: "2026-12-07T11:31:00Z",
+      };
+      const snap = makeSnapshot({
+        teams: [teamA],
+        sessions: [makeAgent("s1", "ella", { teamId: teamA.id })],
+        boardConfigured: false,
+      });
+      snap.workspace!.lastConversationId = `team:${teamA.id}`;
+      let failReads = false;
+      const { backend } = makeBackend(snap, {
+        getLocalMessages: vi.fn(async () => {
+          if (failReads) throw new Error("read not available");
+          return [localRoot];
+        }),
+        sendLocalConversationPost: vi.fn(async () => {
+          failReads = true;
+          return { message: localAck };
+        }),
+      });
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 156, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        if (where === "thread") await keys(tui, ESC, "\r");
+        await keys(tui, "MINTPEAR\r");
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("MINTPEAR");
+      } finally {
+        await tui.unmount();
+      }
+    }
+
+    // 4. Pending decision answer shows beneath the question while saving AND failed settlement never hijacks #zeta (astra 882, 883)
+    const decisionSummary: BoardThreadSummary = {
+      ...mkSummary(hostMsg),
+      authorLabel: "atlas-ella",
+      isHuman: false,
+      labels: { status: "open", request: "decision" },
+    };
+    const decSnap = makeSnapshot({
+      teams: [teamA, teamB],
+      sessions: [
+        makeAgent("s1", "ella", { teamId: teamA.id, boardProfile: "atlas-ella" }),
+        makeAgent("s2", "wayne", { teamId: teamB.id, boardProfile: "zeta-wayne" }),
+      ],
+    });
+    decSnap.workspace!.lastConversationId = `team:${teamA.id}`;
+    let resolveAnswer!: (m: BoardMessage) => void;
+    let rejectSettle!: (e: Error) => void;
+    const replyBoardThread = vi.fn(
+      () =>
+        new Promise<BoardMessage>((res) => {
+          resolveAnswer = res;
+        }),
+    );
+    const markDecisionSettled = vi.fn(
+      () =>
+        new Promise<void>((_res, rej) => {
+          rejectSettle = rej;
+        }),
+    );
+    const postBoardMessage = vi.fn(async (ch: string, text: string) => ({
+      id: "zeta_msg",
+      channel: ch,
+      text,
+      by: { name: "you" },
+      createdAt: "2026-12-07T11:32:00Z",
+    }));
+    const { backend: decBackend } = makeBackend(decSnap, {
+      listBoardThreads: async () => [decisionSummary],
+      replyBoardThread,
+      markDecisionSettled,
+      postBoardMessage,
+    });
+    const decTui = await renderTui(
+      <WorkspaceApp backend={decBackend} initialSnapshot={decSnap} cwd="/repo" />,
+      { columns: 156, rows: 38 },
+    );
+    try {
+      await decTui.settle();
+      await keys(decTui, ESC, "\r");
+      expect(decTui.lastFrame()).toContain("Answer ella's question");
+      await keys(decTui, "MINTPEAR\r");
+      // Pending answer text is visible directly beneath the question while saving (astra 882)
+      expect(decTui.lastFrame()).toContain("MINTPEAR");
+      expect(decTui.lastFrame()).toContain("sending…");
+
+      // Switch to #zeta and type a draft there BEFORE settlement fails (astra 883)
+      await keys(decTui, "\x1b[D", DOWN, "\x1b[C", "LATERDRAFT");
+      expect(decTui.lastFrame()).toContain("Message #zeta");
+      expect(decTui.lastFrame()).toContain("LATERDRAFT");
+
+      // Resolve reply, then fail BOTH settlement attempts -> #zeta MUST stay focused with LATERDRAFT intact!
+      resolveAnswer({
+        id: "dec_reply_real",
+        threadId: hostMsg.id,
+        channel: teamA.boardChannel,
+        text: "MINTPEAR",
+        by: { name: "you" },
+        createdAt: "2026-12-07T11:31:00Z",
+      });
+      await decTui.settle();
+      rejectSettle(new Error("settlement unavailable"));
+      await decTui.settle();
+      rejectSettle(new Error("settlement unavailable"));
+      await decTui.settle();
+      expect(decTui.lastFrame()).toContain("Message #zeta");
+      expect(decTui.lastFrame()).toContain("LATERDRAFT");
+      expect(decTui.lastFrame()).not.toContain("Answer posted — press Enter to retry settling decision");
+
+      // Pressing Enter in #zeta delivers LATERDRAFT to #zeta (never hijacked by #atlas settlement!)
+      await keys(decTui, "\r");
+      await decTui.settle();
+      expect(postBoardMessage).toHaveBeenCalledWith(teamB.boardChannel, "LATERDRAFT");
+    } finally {
+      await decTui.unmount();
     }
   });
 });

@@ -49,6 +49,8 @@ export interface StreamPostItem {
   pendingInteraction?: PendingInteraction;
   sessionId?: string;
   pending?: boolean;
+  pendingAnswerText?: string;
+  unsettledRetry?: boolean;
 }
 
 export interface ConversationPaneProps {
@@ -376,13 +378,37 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
           </text>
         </box>
       ) : post.isOpenRequest ? (
-        <box height={1} marginTop={1} flexDirection="row" justifyContent="space-between">
-          <text wrapMode="none" onMouseDown={() => props.onAnswerRequest(post)}>
-            <span fg={T.warn}>▲ awaiting your answer · {timeStr}</span>
-            <span fg={isSelected ? T.focus : T.dim}>
-              <b>{isSelected ? "    ↵ Answer" : "    Esc → ↵ Answer"}</b>
-            </span>
-          </text>
+        <box flexDirection="column" marginTop={1}>
+          <box height={1} flexDirection="row" justifyContent="space-between">
+            <text wrapMode="none" onMouseDown={() => props.onAnswerRequest(post)}>
+              <span fg={T.warn}>
+                {post.unsettledRetry
+                  ? `▲ answer posted — settling failed · ${timeStr}`
+                  : `▲ awaiting your answer · ${timeStr}`}
+              </span>
+              <span fg={isSelected ? T.focus : T.dim}>
+                <b>
+                  {post.unsettledRetry
+                    ? isSelected
+                      ? "    ↵ Retry settle"
+                      : "    Esc → ↵ Retry settle"
+                    : isSelected
+                      ? "    ↵ Answer"
+                      : "    Esc → ↵ Answer"}
+                </b>
+              </span>
+            </text>
+          </box>
+          {post.pendingAnswerText ? (
+            <box height={1} paddingLeft={2}>
+              <text wrapMode="none">
+                <span fg={T.muted}>↳ you  sending…  </span>
+                <span fg={T.dim}>
+                  {truncateToWidth(post.pendingAnswerText.replace(/\s+/g, " ").trim(), Math.max(12, innerW - 20))}
+                </span>
+              </text>
+            </box>
+          ) : null}
         </box>
       ) : null}
 

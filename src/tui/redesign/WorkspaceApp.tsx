@@ -110,6 +110,20 @@ import {
 } from "./SidePanels.js";
 import { Sidebar, type SidebarItem } from "./Sidebar.js";
 import { resolveWorkspaceTypingIndicators } from "./TypingIndicatorBar.js";
+import {
+  extractCreatedMessage,
+  filterUnmatchedOptimisticEntries,
+  hasServerEchoForEntry,
+  isHumanBoardMessage,
+  nextOptimisticId,
+  pruneConfirmedOptimisticPosts,
+  pruneConfirmedOptimisticReplies,
+  type OptimisticPostEntry,
+  type OptimisticReplyEntry,
+  type PendingChannelCopyRetry,
+  type ServerMessageLite,
+  type UnsettledDecisionRetry,
+} from "./optimistic-send.js";
 
 /**
  * Extended backend methods for the redesigned workspace (all optional so the TUI degrades
@@ -192,47 +206,6 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
 }
 
 const EMPTY_TYPING_NAMES: readonly string[] = [];
-
-interface OptimisticPostEntry {
-  tempId: string;
-  convId: string;
-  channel: string;
-  message: BoardMessage;
-  pending: boolean;
-  confirmedId?: string;
-}
-
-interface OptimisticReplyEntry {
-  tempId: string;
-  threadId: string;
-  channel: string;
-  message: BoardMessage;
-  pending: boolean;
-  confirmedId?: string;
-}
-
-let optimisticIdSeq = 0;
-function nextOptimisticId(): string {
-  optimisticIdSeq += 1;
-  return `${OPTIMISTIC_ID_PREFIX}${Date.now()}-${optimisticIdSeq}`;
-}
-
-function boardMessageToThreadSummary(msg: BoardMessage): BoardThreadSummary {
-  const firstLine = msg.text.split(/\r?\n/)[0]?.trim() || msg.text.trim();
-  return {
-    id: msg.threadId || msg.id,
-    channel: msg.channel,
-    authorLabel: msg.by?.name ?? msg.by?.handle ?? msg.by?.profile ?? "you",
-    isHuman: !msg.by?.profile,
-    title: firstLine.slice(0, 120),
-    preview: msg.text.replace(/\s+/g, " ").trim().slice(0, 140),
-    rootText: msg.text,
-    replyCount: msg.replyCount ?? 0,
-    labels: msg.labels ?? {},
-    createdAt: msg.createdAt,
-    updatedAt: msg.createdAt,
-  };
-}
 
 export interface WorkspaceAppProps {
   initialSnapshot: DaemonSnapshot;
@@ -321,6 +294,8 @@ export function WorkspaceApp({
   const [threadLoadErrors, setThreadLoadErrors] = useState<Record<string, string>>({});
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
   const [optimisticReplies, setOptimisticReplies] = useState<Record<string, OptimisticReplyEntry[]>>({});
+  const [pendingChannelCopyRetry, setPendingChannelCopyRetry] = useState<PendingChannelCopyRetry | null>(null);
+  const [unsettledDecisionRetries, setUnsettledDecisionRetries] = useState<Record<string, UnsettledDecisionRetry>>({});
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
   const [boardActivityTick, setBoardActivityTick] = useState(0);
@@ -916,42 +891,14 @@ export function WorkspaceApp({
     };
   }, [sidePanel, backend, threads.length, boardActivityTick]);
 
-  // Reconcile confirmed optimistic posts/replies out of local state once server state reflects them
+  // Reconcile confirmed optimistic posts/replies ONLY once an independent server read reflects them (astra 881 #1)
   useEffect(() => {
-    setOptimisticPosts((prev) => {
-      if (prev.length === 0) return prev;
-      const serverIds = new Set(threads.map((t) => t.id));
-      const filtered = prev.filter((p) => {
-        if (!p.confirmedId) return true;
-        if (serverIds.has(p.confirmedId)) return false;
-        const localList = localMessagesByConv[p.convId];
-        if (localList?.some((m) => m.id === p.confirmedId)) return false;
-        return true;
-      });
-      return filtered.length === prev.length ? prev : filtered;
-    });
+    setOptimisticPosts((prev) => pruneConfirmedOptimisticPosts(prev, threads, localMessagesByConv));
   }, [threads, localMessagesByConv]);
 
   useEffect(() => {
-    setOptimisticReplies((prev) => {
-      const keys = Object.keys(prev);
-      if (keys.length === 0) return prev;
-      let changed = false;
-      const next: Record<string, OptimisticReplyEntry[]> = {};
-      for (const tid of keys) {
-        const list = prev[tid] ?? [];
-        const cachedReplies = threadCache[tid]?.replies;
-        const filtered = list.filter((r) => {
-          if (!r.confirmedId) return true;
-          if (cachedReplies?.some((m) => m.id === r.confirmedId)) return false;
-          return true;
-        });
-        if (filtered.length !== list.length) changed = true;
-        if (filtered.length > 0) next[tid] = filtered;
-      }
-      return changed ? next : prev;
-    });
-  }, [threadCache]);
+    setOptimisticReplies((prev) => pruneConfirmedOptimisticReplies(prev, threadCache, localMessagesByConv));
+  }, [threadCache, localMessagesByConv]);
 
   // Surface any corrupt workspace.json load warning once on boot (review 453)
   useEffect(() => {
@@ -1177,6 +1124,11 @@ export function WorkspaceApp({
           th.labels?.status === "open" &&
           (th.labels?.request === "decision" || th.labels?.request === "question") &&
           !settledSet.has(th.id);
+        const pendingRepliesForThread = (optimisticReplies[th.id] ?? []).filter((r) => r.pending);
+        const latestPendingAnswer =
+          isOpenReq && pendingRepliesForThread.length > 0
+            ? pendingRepliesForThread[pendingRepliesForThread.length - 1]!.message.text
+            : undefined;
         items.push({
           id: th.id,
           message: {
@@ -1192,10 +1144,11 @@ export function WorkspaceApp({
           authorName: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
           authorRole: authorSession?.role,
           authorSession,
-          replyCount:
-            th.replyCount + (optimisticReplies[th.id]?.filter((r) => r.pending).length ?? 0),
+          replyCount: th.replyCount + pendingRepliesForThread.length,
           isOpenRequest: isOpenReq,
           requestKind: isOpenReq ? "decision" : undefined,
+          pendingAnswerText: latestPendingAnswer,
+          unsettledRetry: isOpenReq && Boolean(unsettledDecisionRetries[th.id]),
         });
       }
 
@@ -1213,11 +1166,16 @@ export function WorkspaceApp({
         });
       }
 
-      // Append optimistic posts for this team/group (skip any already confirmed & present in server state)
-      const seenTeamIds = new Set(items.map((it) => it.id));
-      for (const opt of optimisticPosts) {
-        if (opt.convId !== activeConvId && normalizeChannel(opt.channel) !== chan) continue;
-        if (opt.confirmedId && seenTeamIds.has(opt.confirmedId)) continue;
+      // Append unmatched optimistic posts (1-to-1 correlated against independent server reads; astra 881 #1)
+      const serverPostsLite: ServerMessageLite[] = items.map((it) => ({
+        id: it.id,
+        text: it.message.text,
+        isHuman: isHumanBoardMessage(it.message),
+      }));
+      const scopedOptPosts = optimisticPosts.filter(
+        (opt) => opt.convId === activeConvId || normalizeChannel(opt.channel) === chan,
+      );
+      for (const opt of filterUnmatchedOptimisticEntries(scopedOptPosts, serverPostsLite)) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
@@ -1272,10 +1230,13 @@ export function WorkspaceApp({
           replyCount: replies.length,
         });
       }
-      const seenSoloIds = new Set(items.map((it) => it.id));
-      for (const opt of optimisticPosts) {
-        if (opt.convId !== activeConvId) continue;
-        if (opt.confirmedId && seenSoloIds.has(opt.confirmedId)) continue;
+      const soloServerLite: ServerMessageLite[] = items.map((it) => ({
+        id: it.id,
+        text: it.message.text,
+        isHuman: isHumanBoardMessage(it.message),
+      }));
+      const scopedSoloOpt = optimisticPosts.filter((opt) => opt.convId === activeConvId);
+      for (const opt of filterUnmatchedOptimisticEntries(scopedSoloOpt, soloServerLite)) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
@@ -1349,7 +1310,7 @@ export function WorkspaceApp({
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries]);
 
   // Draft destination keys (kept in refs so async send completion/failure ALWAYS targets
   // the original destination and NEVER overwrites a different channel/thread composer!)
@@ -1389,6 +1350,19 @@ export function WorkspaceApp({
         workspace,
       });
       if (sidePanel?.kind !== "thread") return base;
+      if (
+        pendingChannelCopyRetry &&
+        pendingChannelCopyRetry.threadId === sidePanel.threadId &&
+        !draftText.trim()
+      ) {
+        const chName = activeTeam ? `#${activeTeam.name}` : activeGroup?.name ?? "channel";
+        return {
+          label: `Thread reply posted — press Enter to retry copy to ${chName}`,
+          compactLabel: "↵ retry channel copy",
+          guestInvites: [],
+          tone: "warn" as const,
+        };
+      }
       const rawTopic =
         threadCache[sidePanel.threadId]?.root.text ??
         threads.find((t) => t.id === sidePanel.threadId)?.title ??
@@ -1405,7 +1379,7 @@ export function WorkspaceApp({
         compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply (${shortTopic})`),
       };
     },
-    [target, snapshot, workspace, sidePanel, threadCache, threads, localMessagesByConv, activeConvId],
+    [target, snapshot, workspace, sidePanel, pendingChannelCopyRetry, activeTeam, activeGroup, threadCache, threads, localMessagesByConv, activeConvId],
   );
 
   // Inline `@` mention & `/` slash-command completions (run locally inside PromptBox)
@@ -1904,6 +1878,9 @@ export function WorkspaceApp({
               : currentGroup
                 ? currentGroup.boardChannel
                 : "decisions";
+            const baselineReplyIds = new Set(
+              (threadCache[answeringTarget.threadId]?.replies ?? []).map((r) => r.id),
+            );
             setOptimisticReplies((prev) => ({
               ...prev,
               [answeringTarget.threadId]: [
@@ -1913,6 +1890,7 @@ export function WorkspaceApp({
                   threadId: answeringTarget.threadId,
                   channel,
                   pending: true,
+                  baselineServerIds: baselineReplyIds,
                   message: {
                     id: tempId,
                     threadId: answeringTarget.threadId,
@@ -1934,17 +1912,13 @@ export function WorkspaceApp({
             confirmOptReply(answeringTarget.threadId, tempId, posted);
             optAnswerTempId = null;
             void backend.readBoardThread?.(answeringTarget.threadId).then((th) => {
-              if (!th) return;
-              const merged: BoardThread = th.replies.some((r) => r.id === posted.id)
-                ? th
-                : { ...th, replies: [...th.replies, posted] };
-              setThreadCache((prev) => ({ ...prev, [answeringTarget.threadId]: merged }));
+              if (th) setThreadCache((prev) => ({ ...prev, [answeringTarget.threadId]: th }));
             }).catch(() => {});
             void backend.listBoardThreads?.().then((list) => {
               if (list) setThreads(list);
             }).catch(() => {});
           }
-          // 2. Persist settlement (retry once automatically; if still failing, keep retry-settle-only state without reposting!)
+          // 2. Persist settlement (retry once automatically; if still failing, keep retry-settle-only scoped to the original decision!)
           if (backend.markDecisionSettled) {
             try {
               await backend.markDecisionSettled(answeringTarget.threadId);
@@ -1952,6 +1926,12 @@ export function WorkspaceApp({
               await backend.markDecisionSettled(answeringTarget.threadId);
             }
           }
+          setUnsettledDecisionRetries((prev) => {
+            if (!(answeringTarget.threadId in prev)) return prev;
+            const next = { ...prev };
+            delete next[answeringTarget.threadId];
+            return next;
+          });
           setLocalSettledDecisions((prev) => {
             const next = new Set(prev);
             next.add(answeringTarget.threadId);
@@ -1960,79 +1940,96 @@ export function WorkspaceApp({
           pushToast("info", "Answer sent and decision settled.");
         } else if ((currentTeam || currentGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
           const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
+          const normCh = normalizeChannel(channel);
+          const baselineIds = new Set(
+            threads.filter((th) => normalizeChannel(th.channel) === normCh).map((th) => th.id),
+          );
           const tempId = nextOptimisticId();
           optPostTempId = tempId;
-          setOptimisticPosts((prev) => [
-            ...prev,
-            {
-              tempId,
-              convId: currentConvId,
+          const optEntry: OptimisticPostEntry = {
+            tempId,
+            convId: currentConvId,
+            channel,
+            pending: true,
+            baselineServerIds: baselineIds,
+            message: {
+              id: tempId,
               channel,
-              pending: true,
-              message: {
-                id: tempId,
-                channel,
-                text,
-                createdAt: new Date().toISOString(),
-                by: { name: "you" },
-              },
+              text,
+              createdAt: new Date().toISOString(),
+              by: { name: "you" },
             },
-          ]);
+          };
+          setOptimisticPosts((prev) => [...prev, optEntry]);
           scrollPaneTo("stream", "bottom");
-          const created = await backend.postBoardMessage(channel, text);
-          if (created && typeof created === "object" && "id" in created && created.id) {
+          const created = extractCreatedMessage(await backend.postBoardMessage(channel, text));
+          if (created) {
+            // Confirm receipt WITHOUT self-populating `threads` so stale refreshes keep count 1->1->1 (astra 881 #1)
             confirmOptPost(tempId, created);
             optPostTempId = null;
-            const realId = created.threadId || created.id;
             const updated = await backend.listBoardThreads?.().catch(() => null);
-            if (updated) {
-              const withCreated = updated.some((t) => t.id === realId)
-                ? updated
-                : [...updated, boardMessageToThreadSummary(created)];
-              setThreads(withCreated);
-            } else {
-              setThreads((prev) =>
-                prev.some((t) => t.id === realId)
-                  ? prev
-                  : [...prev, boardMessageToThreadSummary(created)],
-              );
-            }
+            if (updated) setThreads(updated);
           } else {
             const updated = await backend.listBoardThreads?.().catch(() => null);
             if (updated) setThreads(updated);
+            const serverLite: ServerMessageLite[] = (updated ?? [])
+              .filter((th) => normalizeChannel(th.channel) === normCh)
+              .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
             removeOptPost(tempId);
             optPostTempId = null;
+            if (!hasServerEchoForEntry(optEntry, serverLite)) {
+              // Missing receipt AND absent from server -> keep draft recoverable with unconfirmed notice (astra 881 #3)
+              const newer = draftsRef.current[submittedKey] ?? "";
+              const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+              draftsRef.current[submittedKey] = restored;
+              if (activeMainDraftKeyRef.current === submittedKey) {
+                mainPromptRef.current?.setText(restored);
+              }
+              pushToast("warn", "Delivery unconfirmed — draft restored; check before resending.");
+            }
           }
         } else if (backend.sendLocalConversationPost) {
+          const curLocal =
+            localMessagesByConv[currentConvId] ??
+            workspace.localConversations[currentConvId]?.messages ??
+            [];
+          const baselineIds = new Set(curLocal.filter((m) => !m.threadId).map((m) => m.id));
           const tempId = nextOptimisticId();
           optPostTempId = tempId;
-          setOptimisticPosts((prev) => [
-            ...prev,
-            {
-              tempId,
-              convId: currentConvId,
+          const optEntry: OptimisticPostEntry = {
+            tempId,
+            convId: currentConvId,
+            channel: currentConvId,
+            pending: true,
+            baselineServerIds: baselineIds,
+            message: {
+              id: tempId,
               channel: currentConvId,
-              pending: true,
-              message: {
-                id: tempId,
-                channel: currentConvId,
-                text,
-                createdAt: new Date().toISOString(),
-                by: { name: "you" },
-              },
+              text,
+              createdAt: new Date().toISOString(),
+              by: { name: "you" },
             },
-          ]);
+          };
+          setOptimisticPosts((prev) => [...prev, optEntry]);
           scrollPaneTo("stream", "bottom");
-          await backend.sendLocalConversationPost({
+          const localRes = await backend.sendLocalConversationPost({
             conversationId: currentConvId,
             text,
           });
+          const createdLocal = extractCreatedMessage(localRes);
+          if (createdLocal) {
+            // Keep confirmed local receipt even if follow-up getLocalMessages fails (astra 882)
+            confirmOptPost(tempId, createdLocal);
+            optPostTempId = null;
+          }
           const refreshed = await backend.getLocalMessages?.(currentConvId).catch(() => null);
           if (refreshed) {
             setLocalMessagesByConv((prev) => ({ ...prev, [currentConvId]: refreshed }));
           }
-          removeOptPost(tempId);
-          optPostTempId = null;
+          if (!createdLocal) {
+            removeOptPost(tempId);
+            optPostTempId = null;
+          }
         } else if (currentSolo) {
           await backend.sendInput(currentSolo.id, text, {
             literal: true,
@@ -2045,15 +2042,31 @@ export function WorkspaceApp({
         if (optPostTempId) removeOptPost(optPostTempId);
         if (optAnswerTempId && answeringTarget) removeOptReply(answeringTarget.threadId, optAnswerTempId);
         if (answeringTarget && answerPostedNow) {
-          // Reply IS posted, settlement write failed -> keep retry-settle-only so operator NEVER double-posts!
-          setAnsweringRequest({
-            threadId: answeringTarget.threadId,
-            label: "Answer posted — press Enter to retry settling decision",
-            postedAlready: true,
-          });
+          // Reply IS posted, settlement write failed -> keep retry-settle-only scoped to the original decision
+          // and NEVER hijack another channel's active composer if the operator switched away (astra 883)!
+          const retryLabel = "Answer posted — press Enter to retry settling decision";
+          setUnsettledDecisionRetries((prev) => ({
+            ...prev,
+            [answeringTarget.threadId]: {
+              threadId: answeringTarget.threadId,
+              convId: currentConvId,
+              label: retryLabel,
+            },
+          }));
+          const stillOnOriginalConv = activeConvIdRef.current === currentConvId;
+          if (stillOnOriginalConv) {
+            setAnsweringRequest({
+              threadId: answeringTarget.threadId,
+              label: retryLabel,
+              postedAlready: true,
+            });
+          }
+          const errMsg = err instanceof Error ? err.message : String(err);
           pushToast(
             "warn",
-            `Answer posted, but settling failed (${err instanceof Error ? err.message : String(err)}). Press Enter to retry settling without reposting.`,
+            stillOnOriginalConv
+              ? `Answer posted, but settling failed (${errMsg}). Press Enter to retry settling without reposting.`
+              : `Answer posted in ${destinationLabel}, but settling failed (${errMsg}) — reopen that decision to retry settling.`,
           );
         } else {
           // Failure restores the failed text STRICTLY to its original destination (`submittedKey`).
@@ -2097,6 +2110,10 @@ export function WorkspaceApp({
       activeGroup,
       activeSolo,
       activeConvId,
+      threads,
+      threadCache,
+      localMessagesByConv,
+      workspace.localConversations,
       scrollPaneTo,
     ],
   );
@@ -2120,18 +2137,28 @@ export function WorkspaceApp({
       const submittedRaw = livePlainText;
       const text = submittedRaw.trim();
       const submittedKey = activeThreadDraftKeyRef.current;
-      if (!text || inFlightSendKeysRef.current.has(submittedKey)) return;
-      if (hasAmbiguousRecipient(text, true)) return;
+      const channelCopyRetry =
+        !text && pendingChannelCopyRetry && pendingChannelCopyRetry.threadId === tid
+          ? pendingChannelCopyRetry
+          : null;
+      if ((!text && !channelCopyRetry) || inFlightSendKeysRef.current.has(submittedKey)) return;
+      if (!channelCopyRetry && hasAmbiguousRecipient(text, true)) return;
 
       const currentConvId = activeConvId;
       const currentTeam = activeTeam;
       const currentGroup = activeGroup;
-      const sendToChannel = alsoSendToChannel;
+      const sendToChannel = channelCopyRetry ? false : alsoSendToChannel;
+
+      if (pendingChannelCopyRetry?.threadId === tid) {
+        setPendingChannelCopyRetry(null);
+      }
 
       // Clear synchronously BEFORE awaiting RPC so typing while in flight is NEVER erased
-      draftsRef.current[submittedKey] = "";
-      panelPromptRef.current?.setText("");
-      setAlsoSendToChannel(false);
+      if (!channelCopyRetry) {
+        draftsRef.current[submittedKey] = "";
+        panelPromptRef.current?.setText("");
+        setAlsoSendToChannel(false);
+      }
 
       inFlightSendKeysRef.current.add(submittedKey);
       setSendingKeys((prev) => {
@@ -2141,6 +2168,10 @@ export function WorkspaceApp({
       });
       let replyTempId: string | null = null;
       let channelTempId: string | null = null;
+      let replyAlreadySucceeded = Boolean(channelCopyRetry);
+      let channelCopyTarget: { channel: string; text: string } | null = channelCopyRetry
+        ? { channel: channelCopyRetry.channel, text: channelCopyRetry.text }
+        : null;
       const removeOptReply = (tempId: string) => {
         setOptimisticReplies((prev) => {
           const remaining = (prev[tid] ?? []).filter((r) => r.tempId !== tempId);
@@ -2182,7 +2213,52 @@ export function WorkspaceApp({
         (currentTeam ? currentTeam.boardChannel : currentGroup?.boardChannel ?? currentConvId);
 
       try {
-        if (isLocalThread && backend.sendLocalConversationPost) {
+        if (channelCopyRetry && backend.postBoardMessage) {
+          // Retry ONLY the failed channel copy without reposting the succeeded thread reply (astra 881 #2)
+          const normCh = normalizeChannel(channelCopyRetry.channel);
+          const baselinePostIds = new Set(
+            threads.filter((th) => normalizeChannel(th.channel) === normCh).map((th) => th.id),
+          );
+          const cTempId = nextOptimisticId();
+          channelTempId = cTempId;
+          const optPost: OptimisticPostEntry = {
+            tempId: cTempId,
+            convId: channelCopyRetry.convId,
+            channel: channelCopyRetry.channel,
+            pending: true,
+            baselineServerIds: baselinePostIds,
+            message: {
+              id: cTempId,
+              channel: channelCopyRetry.channel,
+              text: channelCopyRetry.text,
+              createdAt: new Date().toISOString(),
+              by: { name: "you" },
+            },
+          };
+          setOptimisticPosts((prev) => [...prev, optPost]);
+          const postedCh = extractCreatedMessage(
+            await backend.postBoardMessage(channelCopyRetry.channel, channelCopyRetry.text),
+          );
+          if (postedCh) {
+            confirmOptPost(cTempId, postedCh);
+            channelTempId = null;
+            const updated = await backend.listBoardThreads?.().catch(() => null);
+            if (updated) setThreads(updated);
+          } else {
+            const updated = await backend.listBoardThreads?.().catch(() => null);
+            if (updated) setThreads(updated);
+            removeOptPost(cTempId);
+            channelTempId = null;
+          }
+          pushToast("info", "Copied reply to channel.");
+        } else if (isLocalThread && backend.sendLocalConversationPost) {
+          const curLocal =
+            localMessagesByConv[currentConvId] ??
+            workspace.localConversations[currentConvId]?.messages ??
+            [];
+          const baselineReplyIds = new Set(
+            curLocal.filter((m) => m.threadId === tid).map((m) => m.id),
+          );
           const tempId = nextOptimisticId();
           replyTempId = tempId;
           setOptimisticReplies((prev) => ({
@@ -2194,6 +2270,7 @@ export function WorkspaceApp({
                 threadId: tid,
                 channel: currentConvId,
                 pending: true,
+                baselineServerIds: baselineReplyIds,
                 message: {
                   id: tempId,
                   threadId: tid,
@@ -2206,39 +2283,48 @@ export function WorkspaceApp({
             ],
           }));
           scrollPaneTo("thread", "bottom");
-          await backend.sendLocalConversationPost({
+          const localRes = await backend.sendLocalConversationPost({
             conversationId: currentConvId,
             threadId: tid,
             text,
           });
+          const createdLocal = extractCreatedMessage(localRes);
+          if (createdLocal) {
+            // Keep confirmed local reply receipt even if follow-up getLocalMessages fails (astra 882)
+            confirmOptReply(tempId, createdLocal);
+            replyTempId = null;
+            replyAlreadySucceeded = true;
+          }
           const refreshed = await backend.getLocalMessages?.(currentConvId).catch(() => null);
           if (refreshed) {
             setLocalMessagesByConv((prev) => ({ ...prev, [currentConvId]: refreshed }));
           }
-          removeOptReply(tempId);
-          replyTempId = null;
+          if (!createdLocal) {
+            removeOptReply(tempId);
+            replyTempId = null;
+          }
         } else if (backend.replyBoardThread) {
+          const baselineReplyIds = new Set((threadCache[tid]?.replies ?? []).map((r) => r.id));
           const tempId = nextOptimisticId();
           replyTempId = tempId;
+          const optReplyEntry: OptimisticReplyEntry = {
+            tempId,
+            threadId: tid,
+            channel: threadChannel,
+            pending: true,
+            baselineServerIds: baselineReplyIds,
+            message: {
+              id: tempId,
+              threadId: tid,
+              channel: threadChannel,
+              text,
+              createdAt: new Date().toISOString(),
+              by: { name: "you" },
+            },
+          };
           setOptimisticReplies((prev) => ({
             ...prev,
-            [tid]: [
-              ...(prev[tid] ?? []),
-              {
-                tempId,
-                threadId: tid,
-                channel: threadChannel,
-                pending: true,
-                message: {
-                  id: tempId,
-                  threadId: tid,
-                  channel: threadChannel,
-                  text,
-                  createdAt: new Date().toISOString(),
-                  by: { name: "you" },
-                },
-              },
-            ],
+            [tid]: [...(prev[tid] ?? []), optReplyEntry],
           }));
           scrollPaneTo("thread", "bottom");
 
@@ -2248,43 +2334,41 @@ export function WorkspaceApp({
                 ? currentTeam.boardChannel
                 : currentGroup!.boardChannel
               : null;
+          let optChannelEntry: OptimisticPostEntry | null = null;
           if (channelForAlso) {
+            const normCh = normalizeChannel(channelForAlso);
+            const baselinePostIds = new Set(
+              threads.filter((th) => normalizeChannel(th.channel) === normCh).map((th) => th.id),
+            );
             const cTempId = nextOptimisticId();
             channelTempId = cTempId;
-            setOptimisticPosts((prev) => [
-              ...prev,
-              {
-                tempId: cTempId,
-                convId: currentConvId,
+            channelCopyTarget = { channel: channelForAlso, text };
+            optChannelEntry = {
+              tempId: cTempId,
+              convId: currentConvId,
+              channel: channelForAlso,
+              pending: true,
+              baselineServerIds: baselinePostIds,
+              message: {
+                id: cTempId,
                 channel: channelForAlso,
-                pending: true,
-                message: {
-                  id: cTempId,
-                  channel: channelForAlso,
-                  text,
-                  createdAt: new Date().toISOString(),
-                  by: { name: "you" },
-                },
+                text,
+                createdAt: new Date().toISOString(),
+                by: { name: "you" },
               },
-            ]);
+            };
+            setOptimisticPosts((prev) => [...prev, optChannelEntry!]);
           }
 
-          const created = await backend.replyBoardThread(tid, text);
-          if (created && typeof created === "object" && "id" in created && created.id) {
+          const created = extractCreatedMessage(await backend.replyBoardThread(tid, text));
+          if (created) {
+            // Confirm receipt WITHOUT self-populating threadCache so stale refreshes keep count 1->1->1 (astra 881 #1)
             confirmOptReply(tempId, created);
             replyTempId = null;
+            replyAlreadySucceeded = true;
             const refreshedThread = await backend.readBoardThread?.(tid).catch(() => null);
             if (refreshedThread) {
-              const merged: BoardThread = refreshedThread.replies.some((r) => r.id === created.id)
-                ? refreshedThread
-                : { ...refreshedThread, replies: [...refreshedThread.replies, created] };
-              setThreadCache((prev) => ({ ...prev, [tid]: merged }));
-            } else {
-              setThreadCache((prev) => {
-                const cur = prev[tid];
-                if (!cur || cur.replies.some((r) => r.id === created.id)) return prev;
-                return { ...prev, [tid]: { ...cur, replies: [...cur.replies, created] } };
-              });
+              setThreadCache((prev) => ({ ...prev, [tid]: refreshedThread }));
             }
             void backend.listBoardThreads?.().then((list) => {
               if (list) setThreads(list);
@@ -2294,24 +2378,37 @@ export function WorkspaceApp({
             if (refreshedThread) {
               setThreadCache((prev) => ({ ...prev, [tid]: refreshedThread }));
             }
+            const serverRepliesLite: ServerMessageLite[] = (refreshedThread?.replies ?? []).map(
+              (r) => ({ id: r.id, text: r.text, isHuman: isHumanBoardMessage(r) }),
+            );
             removeOptReply(tempId);
             replyTempId = null;
+            if (!hasServerEchoForEntry(optReplyEntry, serverRepliesLite)) {
+              // Missing receipt AND absent from server -> keep draft recoverable with unconfirmed notice (astra 881 #3)
+              const newer = draftsRef.current[submittedKey] ?? "";
+              const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+              draftsRef.current[submittedKey] = restored;
+              if (activeThreadDraftKeyRef.current === submittedKey) {
+                panelPromptRef.current?.setText(restored);
+              }
+              pushToast("warn", "Delivery unconfirmed — draft restored; check before resending.");
+              if (channelTempId) {
+                removeOptPost(channelTempId);
+                channelTempId = null;
+              }
+              return;
+            }
+            replyAlreadySucceeded = true;
           }
 
           if (channelForAlso && channelTempId && backend.postBoardMessage) {
             const cTempId = channelTempId;
-            const postedCh = await backend.postBoardMessage(channelForAlso, text);
-            if (postedCh && typeof postedCh === "object" && "id" in postedCh && postedCh.id) {
+            const postedCh = extractCreatedMessage(await backend.postBoardMessage(channelForAlso, text));
+            if (postedCh) {
               confirmOptPost(cTempId, postedCh);
               channelTempId = null;
-              const realId = postedCh.threadId || postedCh.id;
               const updated = await backend.listBoardThreads?.().catch(() => null);
-              if (updated) {
-                const withCreated = updated.some((t) => t.id === realId)
-                  ? updated
-                  : [...updated, boardMessageToThreadSummary(postedCh)];
-                setThreads(withCreated);
-              }
+              if (updated) setThreads(updated);
             } else {
               const updated = await backend.listBoardThreads?.().catch(() => null);
               if (updated) setThreads(updated);
@@ -2323,18 +2420,33 @@ export function WorkspaceApp({
       } catch (err) {
         if (replyTempId) removeOptReply(replyTempId);
         if (channelTempId) removeOptPost(channelTempId);
-        const newer = draftsRef.current[submittedKey] ?? "";
-        const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
-        draftsRef.current[submittedKey] = restored;
-        const stillOnSubmitted = activeThreadDraftKeyRef.current === submittedKey;
-        if (stillOnSubmitted) {
-          panelPromptRef.current?.setText(restored);
-        }
         const errMsg = err instanceof Error ? err.message : String(err);
-        pushToast(
-          "error",
-          stillOnSubmitted ? errMsg : `Thread reply failed (${errMsg}) — draft kept in that thread.`,
-        );
+        if (replyAlreadySucceeded && channelCopyTarget) {
+          // Thread reply ALREADY succeeded; only channel copy failed -> keep thread receipt intact
+          // and offer retry for the channel copy alone so Enter never double-posts the thread reply (astra 881 #2)!
+          setPendingChannelCopyRetry({
+            threadId: tid,
+            convId: currentConvId,
+            channel: channelCopyTarget.channel,
+            text: channelCopyTarget.text,
+          });
+          pushToast(
+            "warn",
+            `Thread reply posted, but channel copy failed (${errMsg}). Press Enter to retry channel copy only.`,
+          );
+        } else {
+          const newer = draftsRef.current[submittedKey] ?? "";
+          const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+          draftsRef.current[submittedKey] = restored;
+          const stillOnSubmitted = activeThreadDraftKeyRef.current === submittedKey;
+          if (stillOnSubmitted) {
+            panelPromptRef.current?.setText(restored);
+          }
+          pushToast(
+            "error",
+            stillOnSubmitted ? errMsg : `Thread reply failed (${errMsg}) — draft kept in that thread.`,
+          );
+        }
       } finally {
         inFlightSendKeysRef.current.delete(submittedKey);
         setSendingKeys((prev) => {
@@ -2358,6 +2470,8 @@ export function WorkspaceApp({
       threadLoadErrors,
       localMessagesByConv,
       workspace.localConversations,
+      threads,
+      pendingChannelCopyRetry,
       scrollPaneTo,
     ],
   );
@@ -2747,13 +2861,18 @@ export function WorkspaceApp({
     },
     [],
   );
-  const handleAnswerRequest = useCallback((post: StreamPostItem) => {
-    setAnsweringRequest({
-      threadId: post.id,
-      label: `Answer ${post.authorName}'s question`,
-    });
-    setFocusRegion("composer");
-  }, []);
+  const handleAnswerRequest = useCallback(
+    (post: StreamPostItem) => {
+      const retry = unsettledDecisionRetries[post.id];
+      setAnsweringRequest(
+        retry
+          ? { threadId: post.id, label: retry.label, postedAlready: true }
+          : { threadId: post.id, label: `Answer ${post.authorName}'s question` },
+      );
+      setFocusRegionSync("composer");
+    },
+    [unsettledDecisionRetries, setFocusRegionSync],
+  );
   const handleCreateTeam = useCallback(() => setLegacyModal({ kind: "new", initialMode: "team" }), []);
   const handleCreateAgent = useCallback(() => setLegacyModal({ kind: "new", initialMode: "solo" }), []);
   const handleConnectBoard = useCallback(() => setLegacyModal({ kind: "settings", section: "board" }), []);
@@ -2803,9 +2922,12 @@ export function WorkspaceApp({
     if (!base) return null;
     const pendingList = optimisticReplies[sidePanel.threadId];
     if (!pendingList || pendingList.length === 0) return base;
-    const extra = pendingList.filter(
-      (opt) => !(opt.confirmedId && base!.replies.some((r) => r.id === opt.confirmedId)),
-    );
+    const serverRepliesLite: ServerMessageLite[] = base.replies.map((r) => ({
+      id: r.id,
+      text: r.text,
+      isHuman: isHumanBoardMessage(r),
+    }));
+    const extra = filterUnmatchedOptimisticEntries(pendingList, serverRepliesLite);
     if (extra.length === 0) return base;
     return {
       ...base,
@@ -4695,11 +4817,14 @@ export function WorkspaceApp({
             });
           } else if (post.isOpenRequest) {
             // Keyboard Enter on an open decision/question enters Answer mode directly (review 469 #2)
-            setAnsweringRequest({
-              threadId: post.id,
-              label: `Answer ${post.authorName}'s question`,
-            });
-            setFocusRegion("composer");
+            // If settlement previously failed on this decision, reopen in retry-settle-only mode (astra 883)
+            const retry = unsettledDecisionRetries[post.id];
+            setAnsweringRequest(
+              retry
+                ? { threadId: post.id, label: retry.label, postedAlready: true }
+                : { threadId: post.id, label: `Answer ${post.authorName}'s question` },
+            );
+            setFocusRegionSync("composer");
           } else {
             const art = post.artifact ?? findArtifactForMessage(post.message, activeArtifacts);
             if (art) {
