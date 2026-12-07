@@ -40,12 +40,20 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
   }
 }
 
-/** The right-hand words of a "new for you" row: "5 new", "new replies", "review asked". */
+/** The right-hand words of a "new for you" row: "3 for you", "review asked". */
 export function newForYouWord(item: ActivityItem): string {
   if (item.kind === "review") return "review asked";
   if (item.kind === "mention") return "mentions you";
+  if (item.forMeCount !== undefined) return `${item.forMeCount} for you`;
   if (item.newExact === false) return "new replies";
   return `${item.newCount ?? 1} new`;
+}
+
+/** The muted words after it: all the unread replies of that thread, "of 12 new" ("" when not counted exactly). */
+export function newForYouOf(item: ActivityItem): string {
+  if (item.kind !== "new_replies" || item.forMeCount === undefined) return "";
+  if (item.newExact === false || item.newCount === undefined) return "";
+  return `of ${item.newCount} new`;
 }
 
 /** Text over at most `maxLines` lines of `width` columns; the last line ends in "…" when there is more. */
@@ -64,8 +72,9 @@ const LIT_HELP = "Enter opens the request. Opening it does not answer it.";
  * Activity: two lists that say only what is true.
  * - NEEDS YOU: an agent waiting for permission or an answer, an open decision, an assistant request. A row stays
  *   until it is answered; opening it does not answer it.
- * - NEW FOR YOU: the human's own threads (started by them, written in by them, or addressed to them) with replies
- *   they have not read, and review requests. A row leaves once it has been read.
+ * - NEW FOR YOU: threads with unread replies that are for the human (by the one rule, `repliesForMe`: naming
+ *   them, answering a message of theirs, or right after one), and review requests. A row leaves once it has been
+ *   read.
  */
 export const ActivityPane = memo(function ActivityPane({
   width,
@@ -155,7 +164,9 @@ export const ActivityPane = memo(function ActivityPane({
 
   const renderNewForYou = (item: ActivityItem, flatIndex: number) => {
     const word = newForYouWord(item);
-    const headW = Math.max(8, lineW - displayWidth(word) - 2);
+    const of = newForYouOf(item);
+    const right = of ? `${word} ${of}` : word;
+    const headW = Math.max(8, lineW - displayWidth(right) - 2);
     const head = `${item.placeLabel} / ${item.title}`;
     const ago = formatAgo(item.createdAt, nowMs);
     const suffix = ago ? ` · newest ${ago}` : "";
@@ -173,7 +184,10 @@ export const ActivityPane = memo(function ActivityPane({
               <b>{truncateToWidth(head, headW)}</b>
             </span>
           </text>
-          <text fg={T.ink}>{word}</text>
+          <text wrapMode="none">
+            <span fg={T.ink}>{word}</span>
+            {of ? <span fg={T.muted}>{` ${of}`}</span> : null}
+          </text>
         </box>
         <box height={1} paddingLeft={2}>
           <text wrapMode="none">

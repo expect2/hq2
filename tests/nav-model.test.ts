@@ -25,8 +25,9 @@ import {
   rememberThreadForConversation,
   resolveLandingThread,
   mineToggleAnchor,
-  selectRepliesForHuman,
-  textNamesHuman,
+  boardMe,
+  mineReplyIds,
+  textNamesMe,
   type TeamFoldRow,
   type TeamThreadRow,
 } from "../src/tui/redesign/nav-model.js";
@@ -398,7 +399,7 @@ describe("words", () => {
 });
 
 describe("only mine: replies by the human or to him", () => {
-  const NAMES = humanNamesFromHandles(["meir-amsellem"]);
+  const NAMES = boardMe(["meir-amsellem"]);
   let n = 0;
   const agent = (text: string, profile = "web-monk"): BoardMessage => ({
     id: `r${++n}`,
@@ -427,40 +428,42 @@ describe("only mine: replies by the human or to him", () => {
     const mine = human("ship it");
     const asYou = agent("from the cockpit", "hq2/you");
     const other = agent("done with the tests");
-    const ids = selectRepliesForHuman(thread([other, mine, asYou]), NAMES);
+    const ids = mineReplyIds(thread([other, mine, asYou]), NAMES);
     expect(ids.has(mine.id)).toBe(true);
     expect(ids.has(asYou.id)).toBe(true);
     expect(ids.has(other.id)).toBe(false);
   });
 
-  it("selects a reply that mentions him with an at-sign (his names or @you), case-insensitive, not a longer name", () => {
-    expect(textNamesHuman("ping @meir about the deploy", NAMES)).toBe(true);
-    expect(textNamesHuman("ping @Meir-Amsellem", NAMES)).toBe(true);
-    expect(textNamesHuman("cc @hq2/meir", NAMES)).toBe(true);
-    expect(textNamesHuman("@you: the build is red", NAMES)).toBe(true);
-    expect(textNamesHuman("(@MEIR) see above", NAMES)).toBe(true);
-    expect(textNamesHuman("@meirbot ran it", NAMES)).toBe(false);
-    expect(textNamesHuman("@monk please rebase", NAMES)).toBe(false);
-    expect(textNamesHuman("mail meir@example.com", NAMES)).toBe(false);
-    expect(textNamesHuman("@youssef said so", NAMES)).toBe(false);
+  it("selects a reply that mentions exactly his handle with an at-sign, case-insensitive, not a shorter or longer name", () => {
+    // Package H: only the exact handle counts ("@meir" and "@you" could be another human on a shared Board).
+    expect(textNamesMe("ping @meir about the deploy", NAMES)).toBe(false);
+    expect(textNamesMe("ping @Meir-Amsellem", NAMES)).toBe(true);
+    expect(textNamesMe("cc @hq2/meir-amsellem", NAMES)).toBe(true);
+    expect(textNamesMe("cc @hq2/meir", NAMES)).toBe(false);
+    expect(textNamesMe("@you: the build is red", NAMES)).toBe(false);
+    expect(textNamesMe("(@MEIR-AMSELLEM) see above", NAMES)).toBe(true);
+    expect(textNamesMe("@meirbot ran it", NAMES)).toBe(false);
+    expect(textNamesMe("@monk please rebase", NAMES)).toBe(false);
+    expect(textNamesMe("mail meir@example.com", NAMES)).toBe(false);
+    expect(textNamesMe("@youssef said so", NAMES)).toBe(false);
   });
 
   it("selects a reply that starts by addressing him by name with a comma or colon, only at the start", () => {
-    expect(textNamesHuman("Meir, the canary is green", NAMES)).toBe(true);
-    expect(textNamesHuman("  meir: one question", NAMES)).toBe(true);
-    expect(textNamesHuman("Meir-Amsellem, done", NAMES)).toBe(true);
-    expect(textNamesHuman("Meir said we should wait", NAMES)).toBe(false);
-    expect(textNamesHuman("I asked meir, he agreed", NAMES)).toBe(false);
+    expect(textNamesMe("Meir, the canary is green", NAMES)).toBe(true);
+    expect(textNamesMe("  meir: one question", NAMES)).toBe(true);
+    expect(textNamesMe("Meir-Amsellem, done", NAMES)).toBe(true);
+    expect(textNamesMe("Meir said we should wait", NAMES)).toBe(false);
+    expect(textNamesMe("I asked meir, he agreed", NAMES)).toBe(false);
   });
 
   it("does not count a mention inside inline code or a fenced code block", () => {
-    expect(textNamesHuman("run `notify @meir` later", NAMES)).toBe(false);
-    expect(textNamesHuman("see:\n```\n@meir hello\n```\ndone", NAMES)).toBe(false);
-    expect(textNamesHuman("~~~sh\nmeir, ok\n~~~", NAMES)).toBe(false);
-    expect(textNamesHuman("```\nunclosed @meir", NAMES)).toBe(false);
+    expect(textNamesMe("run `notify @meir-amsellem` later", NAMES)).toBe(false);
+    expect(textNamesMe("see:\n```\n@meir-amsellem hello\n```\ndone", NAMES)).toBe(false);
+    expect(textNamesMe("~~~sh\nmeir, ok\n~~~", NAMES)).toBe(false);
+    expect(textNamesMe("```\nunclosed @meir-amsellem", NAMES)).toBe(false);
     // outside the code it still counts
-    expect(textNamesHuman("`x` then @meir", NAMES)).toBe(true);
-    expect(textNamesHuman("```\ncode\n```\n@meir look", NAMES)).toBe(true);
+    expect(textNamesMe("`x` then @meir-amsellem", NAMES)).toBe(true);
+    expect(textNamesMe("```\ncode\n```\n@meir-amsellem look", NAMES)).toBe(true);
   });
 
   it("selects the first reply after each of his as the answer to him, and nothing else from agents", () => {
@@ -470,28 +473,28 @@ describe("only mine: replies by the human or to him", () => {
     const after = agent("I agree with dizzy");
     const h2 = human("ok");
     const answer2 = agent("noted");
-    const ids = selectRepliesForHuman(thread([a1, h1, answer, after, h2, answer2]), NAMES);
+    const ids = mineReplyIds(thread([a1, h1, answer, after, h2, answer2]), NAMES);
     expect([...ids]).toEqual([h1.id, answer.id, h2.id, answer2.id]);
   });
 
   it("builds the short view with the counts of replies left out before, between and after", () => {
-    const rs = [agent("a"), agent("b"), human("c"), agent("d"), agent("e"), agent("f"), agent("@meir g"), agent("h")];
-    const sel = selectRepliesForHuman(thread(rs), NAMES);
+    const rs = [agent("a"), agent("b"), human("c"), agent("d"), agent("e"), agent("f"), agent("@meir-amsellem g"), agent("h")];
+    const sel = mineReplyIds(thread(rs), NAMES);
     const view = buildMineThreadView(rs, sel);
     expect(view.total).toBe(8);
     expect(view.hiddenBefore).toBe(2);
     expect(view.shown.map((s) => [s.reply.text, s.index, s.hiddenAfter])).toEqual([
       ["c", 2, 0],
       ["d", 3, 2],
-      ["@meir g", 6, 1],
+      ["@meir-amsellem g", 6, 1],
     ]);
-    expect(hiddenRepliesLabel(2)).toBe("… 2 replies between agents not shown");
-    expect(hiddenRepliesLabel(1)).toBe("… 1 reply between agents not shown");
+    expect(hiddenRepliesLabel(2)).toBe("… 2 replies not for you, not shown");
+    expect(hiddenRepliesLabel(1)).toBe("… 1 reply not for you, not shown");
   });
 
   it("keeps the reply at the top across the switch: the same one, else the nearest shown one after it, else the end", () => {
     const rs = [agent("a"), human("b"), agent("c"), agent("d"), agent("e")];
-    const sel = selectRepliesForHuman(thread(rs), NAMES); // b and c
+    const sel = mineReplyIds(thread(rs), NAMES); // b and c
     expect(mineToggleAnchor(rs, sel, { id: rs[0]!.id, offset: 2 }, true)).toEqual({ id: rs[1]!.id, offset: 0 });
     expect(mineToggleAnchor(rs, sel, { id: rs[2]!.id, offset: 1 }, true)).toEqual({ id: rs[2]!.id, offset: 1 });
     expect(mineToggleAnchor(rs, sel, { id: rs[3]!.id, offset: 0 }, true)).toBe("end");

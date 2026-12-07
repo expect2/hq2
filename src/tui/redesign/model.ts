@@ -22,10 +22,11 @@ import {
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
 import {
-  addressesHuman,
+  boardMe,
   classifyPost,
   isNewCountExact,
   newCountForThread,
+  textNamesMe,
   type ReadState,
 } from "./nav-model.js";
 
@@ -317,7 +318,7 @@ export type ActivityItemKind =
   | "notify_auth"
   | "review"
   | "mention"
-  /** A thread of the human's with replies they have not read. */
+  /** A thread with unread replies that are for the human. */
   | "new_replies";
 
 export interface ActivityItem {
@@ -332,6 +333,8 @@ export interface ActivityItem {
   newCount?: number;
   /** False when `newCount` only knows that something was added (see `isNewCountExact`). */
   newExact?: boolean;
+  /** For a thread with new replies: how many of the unread ones are for the human (see `repliesForMe`). */
+  forMeCount?: number;
   authorLabel: string;
   placeLabel: string;
   createdAt: string;
@@ -406,13 +409,18 @@ export function buildActivityItems(options: {
   threads: readonly BoardThreadSummary[];
   transcriptsBySession: ReadonlyMap<string, SessionTranscriptSnapshot>;
   /**
-   * What the human has read. With it, "new for you" lists the human's own threads (started by them, written in by
-   * them, or addressed to them by handle) that have replies they have not read, plus unread review requests.
+   * What the human has read. With it, "new for you" lists threads with unread replies that are for the human
+   * (`repliesForMe`; counted in `forMeByThread`), plus unread review requests.
    * Without it, only review requests and literal mentions are listed.
    */
   readState?: ReadState;
   /** Handles that mean "the human" (the Board user). Defaults to the Board user of the snapshot. */
   humanHandles?: readonly string[];
+  /**
+   * For threads whose unread replies have been read: how many of them are for the human (`countRepliesForMe`).
+   * A thread with replies that is missing here is not listed under NEW FOR YOU (never guessed).
+   */
+  forMeByThread?: ReadonlyMap<string, { forMe: number }>;
 }): { awaiting: ActivityItem[]; forYou: ActivityItem[] } {
   const { snapshot, threads, transcriptsBySession, readState } = options;
   const ws = options.workspace ?? createEmptyWorkspaceState();
@@ -523,6 +531,7 @@ export function buildActivityItems(options: {
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
   const humanHandles = options.humanHandles ?? (vercelUser ? [vercelUser] : []);
+  const me = boardMe(humanHandles);
   const joined = new Set(
     Object.entries(readState?.threads ?? {})
       .filter(([, mark]) => mark.joined)
@@ -588,10 +597,17 @@ export function buildActivityItems(options: {
           continue;
         }
       }
-      const mine = th.isHuman || joined.has(th.id) || addressesHuman(th, humanHandles);
-      if (!mine) continue;
+      // Listed only when unread replies are for the human by the one rule (`repliesForMe`): those replies have to
+      // be read first (`forMeByThread`); a thread whose replies have not been read yet is not listed.
       const newCount = newCountForThread(th, readState);
       if (newCount <= 0) continue;
+      const forMe =
+        th.replyCount === 0
+          ? !th.isHuman && textNamesMe(th.rootText ?? th.title, me)
+            ? 1
+            : 0
+          : (options.forMeByThread?.get(th.id)?.forMe ?? 0);
+      if (forMe <= 0) continue;
       forYou.push({
         id: `new:${th.id}`,
         group: "for_you",
@@ -604,6 +620,7 @@ export function buildActivityItems(options: {
         unread: true,
         newCount,
         newExact: isNewCountExact(th, readState),
+        forMeCount: forMe,
         target,
         threadId: th.id,
       });
