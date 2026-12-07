@@ -126,7 +126,7 @@ Follow standard Slack thread discipline (https://slack.com/help/articles/1150007
 
 \`\`\`bash
 hq2 artifact publish  --thread <thread-id> --title "Webhook retry change" --summary "Caps backoff at 30s and drains queue. Feedback needed: confirm 30s cap." --diff main..HEAD --walkthrough stops.json --file walkthrough.md --file preview.html --link https://github.com/org/repo/pull/142
-hq2 artifact publish  --thread <thread-id> --revise A17@1 --summary "Added timeout coverage." --diff main..HEAD --file walkthrough.md
+hq2 artifact publish  --revise A17@1 [--thread <thread-id>] --summary "Added timeout coverage." --diff main..HEAD --file walkthrough.md
 hq2 artifact list
 hq2 artifact read     A17          # returns exact ref (e.g. A17@2), parts, and annotations (including @1 notes)
 hq2 artifact annotate A17@1 "Does this cover restart mid-retry?" --part walkthrough.md --quote "the last attempt" [--occurrence N]

@@ -91,6 +91,7 @@ import {
   findArtifactForMessage,
   formatHumanStatus,
   navTargetToConversationId,
+  resolveArtifactCardForMessage,
   resolveComposerAudience,
   resolveDisplayAuthorName,
   resolveInitialNavTarget,
@@ -3614,6 +3615,31 @@ export function WorkspaceApp({
     () => (threadRootArtifact ? deriveArtifactCardActions(threadRootArtifact) : []),
     [threadRootArtifact],
   );
+  const threadReplyCardSlots = useMemo(() => {
+    if (!activeThreadObj || activeArtifacts.length === 0) return [];
+    const slots: Array<{
+      messageId: string;
+      actionIndex: number;
+      ref: string;
+      revisionNumber: number;
+      action: ArtifactCardAction;
+    }> = [];
+    for (const reply of activeThreadObj.replies) {
+      const resolved = resolveArtifactCardForMessage(reply, activeArtifacts);
+      if (!resolved) continue;
+      const actions = deriveArtifactCardActions(resolved.artifact);
+      actions.forEach((action, actionIndex) => {
+        slots.push({
+          messageId: reply.id,
+          actionIndex,
+          ref: resolved.artifact.ref,
+          revisionNumber: resolved.revisionNumber,
+          action,
+        });
+      });
+    }
+    return slots;
+  }, [activeThreadObj, activeArtifacts]);
   const serverReplyCount = useMemo(
     () =>
       activeThreadObj
@@ -5734,10 +5760,11 @@ export function WorkspaceApp({
               .map((m) => extractArtifactPassageRef(m))
               .filter((p): p is NonNullable<typeof p> => Boolean(p))
           : [];
-        // What ↑ ↓ choose and Enter opens here: the actions of the artifact card on the first post, then the
-        // passages replies point to.
+        // What ↑ ↓ choose and Enter opens here: the actions of the artifact card on the first post,
+        // any inline artifact cards on thread replies, then the passages replies point to.
         const cardActions = threadCardActions;
-        const openables = cardActions.length + passages.length;
+        const replyCardSlots = threadReplyCardSlots;
+        const openables = cardActions.length + replyCardSlots.length + passages.length;
         if (
           handleLessScrollKey("thread", {
             arrowsSelectItems: openables > 0,
@@ -5773,8 +5800,16 @@ export function WorkspaceApp({
               view: act.kind,
               target: act.partName ?? act.url,
             });
+          } else if (openables > 0 && litIdx < cardActions.length + replyCardSlots.length) {
+            const slot = replyCardSlots[litIdx - cardActions.length];
+            if (slot) {
+              void handleOpenArtifactBrowser(slot.ref, slot.revisionNumber, {
+                view: slot.action.kind,
+                target: slot.action.partName ?? slot.action.url,
+              });
+            }
           } else if (passages.length > 0) {
-            const chosen = passages[litIdx - cardActions.length];
+            const chosen = passages[litIdx - cardActions.length - replyCardSlots.length];
             if (chosen) {
               void handleOpenArtifactBrowser(chosen.ref, chosen.revision, {
                 view: chosen.view,
@@ -6161,6 +6196,22 @@ export function WorkspaceApp({
                     target: act.partName ?? act.url,
                   });
                 }}
+                artifacts={activeArtifacts}
+                selectedReplyCardAction={
+                  threadPassageIdx >= threadCardActions.length &&
+                  threadPassageIdx < threadCardActions.length + threadReplyCardSlots.length
+                    ? {
+                        messageId: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.messageId,
+                        actionIndex: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.actionIndex,
+                      }
+                    : null
+                }
+                onOpenReplyArtifactAction={(ref, revisionNumber, act) => {
+                  void handleOpenArtifactBrowser(ref, revisionNumber, {
+                    view: act.kind,
+                    target: act.partName ?? act.url,
+                  });
+                }}
                 thread={activeThreadObj}
                 loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
                 sessions={snapshot.sessions}
@@ -6175,7 +6226,7 @@ export function WorkspaceApp({
                       ? "panel"
                       : "other"
                 }
-                selectedPassageIndex={threadPassageIdx - threadCardActions.length}
+                selectedPassageIndex={threadPassageIdx - threadCardActions.length - threadReplyCardSlots.length}
                 scrollboxRef={threadScrollRef}
                 expandHistoryRef={threadExpandRef}
                 historyBridgeRef={threadHistoryBridgeRef}

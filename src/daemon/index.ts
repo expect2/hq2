@@ -946,6 +946,14 @@ export class Hq2Daemon {
           originHost: alias,
           ref: `${alias}:${bareRef}`,
           latestRevisionRef: `${alias}:${bareRevRef}`,
+          ...(item.revisionCards?.length
+            ? {
+                revisionCards: item.revisionCards.map((rc) => ({
+                  ...rc,
+                  revisionRef: `${alias}:${rc.revisionRef.replace(/^[^:]+:/, "")}`,
+                })),
+              }
+            : {}),
         });
       }
     }
@@ -1337,6 +1345,7 @@ export class Hq2Daemon {
       : undefined;
     const author = params.author?.trim() || caller?.boardProfile || caller?.name || "you";
 
+    const explicitThreadId = params.threadId?.trim() || undefined;
     let conversationId = params.conversationId?.trim() || "";
     let channel = params.channel?.trim() || "";
     if (!conversationId && caller) {
@@ -1357,6 +1366,40 @@ export class Hq2Daemon {
         channel = existing.channel;
       }
     }
+    if (!conversationId && explicitThreadId) {
+      if (explicitThreadId.startsWith("local_")) {
+        for (const [convId, store] of Object.entries(this.workspaceStore.getAllLocalConversations())) {
+          const found = store.messages.find(
+            (m) => m.id === explicitThreadId || m.threadId === explicitThreadId,
+          );
+          if (found) {
+            conversationId = convId;
+            channel = found.channel || convId;
+            break;
+          }
+        }
+      } else {
+        const cached = this.boardRouter.getCachedMessage?.(explicitThreadId);
+        if (cached?.channel) {
+          const chNorm = cached.channel.trim().toLowerCase().replace(/^#/, "");
+          const team = this.getMergedTeams().find(
+            (t) => t.boardChannel.trim().toLowerCase().replace(/^#/, "") === chNorm,
+          );
+          if (team) {
+            conversationId = teamConversationId(team.id);
+            channel = team.boardChannel;
+          } else {
+            const grp = this.workspaceStore
+              .getState()
+              .groups.find((g) => g.boardChannel.trim().toLowerCase().replace(/^#/, "") === chNorm);
+            if (grp) {
+              conversationId = `group:${grp.id}`;
+              channel = grp.boardChannel;
+            }
+          }
+        }
+      }
+    }
     if (!conversationId) {
       throw new Error("Could not infer conversation; pass --to <team|group|standalone>.");
     }
@@ -1366,13 +1409,14 @@ export class Hq2Daemon {
 
     const res = this.artifactStore.publish({
       ...params,
+      ...(explicitThreadId ? { threadId: explicitThreadId } : {}),
       authorSessionId: caller?.id,
       author,
       conversationId,
       channel,
     });
 
-    // Post or update one card in the artifact's home conversation.
+    // Post or update one card in the artifact's home conversation (or into an existing work thread via `--thread`).
     // On idempotent retry (`res.deduplicated`), ALSO retry posting if Board was previously offline
     // and the card/reply wasn't delivered yet (`!res.revision.cardPosted` or `!res.artifact.threadId`; review 468 #3)!
     const needsCardPost = !res.deduplicated || !res.revision.cardPosted || !res.artifact.threadId;
@@ -1382,42 +1426,67 @@ export class Hq2Daemon {
         res.revision,
         res.revision.number > 1,
       );
+      const targetThreadId = explicitThreadId || res.artifact.threadId;
+      const isLocalTargetThread = Boolean(targetThreadId?.startsWith("local_"));
       const boardReady =
         this.boardRouter.getResolvedTarget().configured &&
-        !conversationId.startsWith("standalone:");
+        !conversationId.startsWith("standalone:") &&
+        !isLocalTargetThread;
+      const cardLabels: Record<string, string> = {
+        kind: "artifact-card",
+        artifact: res.artifact.ref,
+        artifact_rev: String(res.revision.number),
+        artifact_host: this.hostAlias,
+      };
 
       if (boardReady) {
         try {
-          if (res.artifact.threadId) {
-            await this.boardRouter.replyToThread({
-              threadId: res.artifact.threadId,
+          if (targetThreadId) {
+            const posted = await this.boardRouter.replyToThread({
+              threadId: targetThreadId,
               text: cardText,
               asProfile: caller?.boardProfile ?? author,
             });
-            this.artifactStore.markRevisionCardPosted(
-              res.artifact.ref,
-              res.revision.number,
-              caller?.host ?? this.hostAlias,
-            );
-            res.revision.cardPosted = true;
+            if (posted?.id) {
+              if (!res.artifact.threadId || (explicitThreadId && explicitThreadId !== res.artifact.threadId)) {
+                this.artifactStore.setThreadId(res.artifact.ref, targetThreadId, true);
+                res.artifact.threadId = targetThreadId;
+                res.artifact.publishedInThread = true;
+              }
+              const originHost = caller?.host ?? this.hostAlias;
+              this.artifactStore.markRevisionCardPosted(
+                res.artifact.ref,
+                res.revision.number,
+                originHost,
+                posted.id,
+              );
+              res.artifact.cardMessageId = posted.id;
+              res.artifact.originHost = res.artifact.originHost ?? originHost;
+              res.revision.cardMessageId = posted.id;
+              res.revision.cardPosted = true;
+              this.boardRouter.seedSeenMessageIds?.([posted.id]);
+            }
           } else {
             const posted = await this.boardRouter.postMessage({
               channel,
               text: cardText,
               asProfile: caller?.boardProfile ?? author,
-              labels: { artifact: res.artifact.ref, artifact_host: this.hostAlias },
+              labels: cardLabels,
             });
             if (posted?.id) {
-              this.artifactStore.setThreadId(res.artifact.ref, posted.id);
+              this.artifactStore.setThreadId(res.artifact.ref, posted.id, false);
               this.artifactStore.markRevisionCardPosted(
                 res.artifact.ref,
                 res.revision.number,
                 this.hostAlias,
+                posted.id,
               );
               res.artifact.threadId = posted.id;
+              res.artifact.cardMessageId = posted.id;
               res.artifact.originHost = this.hostAlias;
+              res.revision.cardMessageId = posted.id;
               res.revision.cardPosted = true;
-              this.boardRouter.seedSeenMessageIds([posted.id]);
+              this.boardRouter.seedSeenMessageIds?.([posted.id]);
             }
           }
         } catch {
@@ -1426,22 +1495,29 @@ export class Hq2Daemon {
       } else {
         const localMsg = this.workspaceStore.appendLocalMessage(conversationId, {
           channel,
-          threadId: res.artifact.threadId,
-          parentId: res.artifact.threadId,
+          threadId: targetThreadId,
+          parentId: targetThreadId,
           text: cardText,
           by: { profile: author, name: author },
-          labels: { artifact: res.artifact.ref, artifact_host: this.hostAlias },
+          labels: cardLabels,
         });
-        if (!res.artifact.threadId) {
-          this.artifactStore.setThreadId(res.artifact.ref, localMsg.id);
+        if (!targetThreadId) {
+          this.artifactStore.setThreadId(res.artifact.ref, localMsg.id, false);
           res.artifact.threadId = localMsg.id;
+        } else if (!res.artifact.threadId || (explicitThreadId && explicitThreadId !== res.artifact.threadId)) {
+          this.artifactStore.setThreadId(res.artifact.ref, targetThreadId, true);
+          res.artifact.threadId = targetThreadId;
+          res.artifact.publishedInThread = true;
         }
         this.artifactStore.markRevisionCardPosted(
           res.artifact.ref,
           res.revision.number,
           this.hostAlias,
+          localMsg.id,
         );
-        res.artifact.originHost = this.hostAlias;
+        res.artifact.cardMessageId = localMsg.id;
+        res.artifact.originHost = res.artifact.originHost ?? this.hostAlias;
+        res.revision.cardMessageId = localMsg.id;
         res.revision.cardPosted = true;
       }
     }
@@ -1742,7 +1818,8 @@ export class Hq2Daemon {
         const boardReady =
           this.boardRouter.getResolvedTarget().configured &&
           !stored.artifact.conversationId.startsWith("standalone:") &&
-          Boolean(stored.artifact.threadId);
+          Boolean(stored.artifact.threadId) &&
+          !stored.artifact.threadId?.startsWith("local_");
 
         let postedMsg: import("../shared/protocol.js").BoardMessage | null = null;
         if (boardReady && stored.artifact.threadId) {
@@ -1951,7 +2028,8 @@ export class Hq2Daemon {
       const boardReady =
         this.boardRouter.getResolvedTarget().configured &&
         !res.artifact.conversationId.startsWith("standalone:") &&
-        Boolean(res.artifact.threadId);
+        Boolean(res.artifact.threadId) &&
+        !res.artifact.threadId?.startsWith("local_");
 
       if (boardReady && res.artifact.threadId) {
         try {

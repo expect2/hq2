@@ -23,6 +23,7 @@ import {
   type ArtifactPartKind,
   type ArtifactRecord,
   type ArtifactRevision,
+  type ArtifactRevisionCardSummary,
   type ArtifactSummary,
   type ArtifactWalkthroughStop,
   type QuoteMatchCandidate,
@@ -44,7 +45,9 @@ export interface PublishArtifactInput {
   author: string;
   conversationId: string;
   channel: string;
-  /** Optional base revision when revising an existing artifact (e.g. `A17@1`). */
+  /** Optional existing thread ID (Board thread ID or `local_...` thread ID) to publish this artifact into as a reply. */
+  threadId?: string;
+  /** Optional base revision when revising an existing artifact (e.g. `A17@1` or `A17`). */
   revise?: string;
   /** Local file paths to snapshot into this revision. */
   files?: string[];
@@ -296,6 +299,18 @@ export class ArtifactStore {
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
       .map((a) => {
         const latest = a.revisions[a.revisions.length - 1]!;
+        const revisionCards: ArtifactRevisionCardSummary[] = a.revisions
+          .filter((r) => Boolean(r.cardMessageId))
+          .map((r) => ({
+            revision: r.number,
+            revisionRef: r.ref,
+            messageId: r.cardMessageId!,
+            summary: r.summary,
+            parts: r.parts,
+            ...(r.change?.files.length ? { changeFileCount: r.change.files.length } : {}),
+            ...(r.walkthrough?.length ? { walkthroughStopCount: r.walkthrough.length } : {}),
+            createdAt: r.createdAt,
+          }));
         return {
           ref: a.ref,
           latestRevisionRef: latest.ref,
@@ -305,6 +320,9 @@ export class ArtifactStore {
           conversationId: a.conversationId,
           channel: a.channel,
           threadId: a.threadId,
+          ...(a.cardMessageId ? { cardMessageId: a.cardMessageId } : {}),
+          ...(a.publishedInThread ? { publishedInThread: true } : {}),
+          ...(revisionCards.length > 0 ? { revisionCards } : {}),
           originHost: a.originHost,
           summary: latest.summary,
           parts: latest.parts,
@@ -319,10 +337,17 @@ export class ArtifactStore {
       });
   }
 
-  setThreadId(ref: string, threadId: string): void {
+  setThreadId(ref: string, threadId: string, publishedInThread?: boolean): void {
     const rec = this.get(ref);
-    if (!rec || rec.threadId === threadId) return;
+    if (!rec) return;
+    const changed =
+      rec.threadId !== threadId ||
+      (publishedInThread !== undefined && rec.publishedInThread !== publishedInThread);
+    if (!changed) return;
     rec.threadId = threadId;
+    if (publishedInThread !== undefined) {
+      rec.publishedInThread = publishedInThread;
+    }
     this.saveRecord(rec);
   }
 
@@ -417,12 +442,12 @@ export class ArtifactStore {
 
     const now = new Date().toISOString();
 
-    // Case 1: Revising an existing artifact (`--revise A17@1`)
+    // Case 1: Revising an existing artifact (`--revise A17@1` or `--revise A17`)
     if (input.revise) {
       const parsed = parseArtifactRef(input.revise);
-      if (!parsed || parsed.revision === undefined) {
+      if (!parsed) {
         throw new Error(
-          `Invalid --revise target "${input.revise}". Pass the exact base revision you read, e.g. --revise A17@1.`,
+          `Invalid --revise target "${input.revise}". Pass an artifact reference such as --revise A17@1.`,
         );
       }
       const existing = this.get(parsed.ref);
@@ -434,7 +459,7 @@ export class ArtifactStore {
       if (input.idempotencyKey && latest.idempotencyKey === input.idempotencyKey) {
         return { artifact: existing, revision: latest, deduplicated: true };
       }
-      if (latest.number !== parsed.revision) {
+      if (parsed.revision !== undefined && latest.number !== parsed.revision) {
         throw new Error(
           `Stale base revision ${input.revise}: current revision is ${latest.ref}. Read ${latest.ref} before revising.`,
         );
@@ -552,12 +577,14 @@ export class ArtifactStore {
       ...(walkthrough ? { walkthrough } : {}),
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     };
+    const explicitThreadId = input.threadId?.trim() || undefined;
     const record: ArtifactRecord = {
       ref,
       title,
       author: input.author,
       conversationId: input.conversationId,
       channel: input.channel,
+      ...(explicitThreadId ? { threadId: explicitThreadId, publishedInThread: true } : {}),
       createdAt: now,
       updatedAt: now,
       revisions: [revision],
@@ -908,11 +935,20 @@ export class ArtifactStore {
     }
   }
 
-  markRevisionCardPosted(ref: string, revisionNumber: number, originHost?: string): void {
+  markRevisionCardPosted(
+    ref: string,
+    revisionNumber: number,
+    originHost?: string,
+    cardMessageId?: string,
+  ): void {
     const rec = this.get(ref);
     if (!rec) return;
     const rev = rec.revisions.find((r) => r.number === revisionNumber);
-    if (rev) rev.cardPosted = true;
+    if (rev) {
+      rev.cardPosted = true;
+      if (cardMessageId) rev.cardMessageId = cardMessageId;
+    }
+    if (cardMessageId) rec.cardMessageId = cardMessageId;
     if (originHost && !rec.originHost) rec.originHost = originHost;
     this.saveRecord(rec);
   }

@@ -2792,7 +2792,7 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
         "hq2 artifact — publish, read, annotate, and list versioned work artifacts",
         "",
         "Usage:",
-        '  hq2 artifact publish  --title "..." --summary "..." [--file <path>]... [--link <url>]... [--text "..."] [--diff <base>..<head>] [--walkthrough <steps.json>] [--to <conv>] [--revise A17@1]',
+        '  hq2 artifact publish  --title "..." --summary "..." [--file <path>]... [--link <url>]... [--text "..."] [--diff <base>..<head>] [--walkthrough <steps.json>] [--to <conv>] [--thread <threadId>] [--revise A17@1]',
         "  hq2 artifact read     <A17|A17@1> [--json]",
         '  hq2 artifact annotate <A17@1> "comment..." [--part <name>] [--quote "exact words"] [--occurrence N]',
         "  hq2 artifact list     [--to <conv>] [--json]",
@@ -2886,6 +2886,7 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
       });
     }
     const toResolved = resolveConvTarget(flags.get("to"));
+    const threadId = flags.get("thread")?.trim() || undefined;
     const res = await client.call<{
       artifact: import("../shared/artifacts.js").ArtifactRecord;
       revision: import("../shared/artifacts.js").ArtifactRevision;
@@ -2895,6 +2896,7 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
       title: flags.get("title"),
       summary: flags.get("summary") ?? "",
       revise: flags.get("revise"),
+      ...(threadId ? { threadId } : {}),
       files,
       texts: textValues.map((content, idx) => ({
         name: textValues.length === 1 ? "note.md" : `note-${idx + 1}.md`,

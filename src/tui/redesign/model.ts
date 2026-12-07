@@ -774,45 +774,178 @@ export function formatSpecTimestamp(iso?: string, nowMs = Date.now()): string {
   return `${months[d.getMonth()]} ${d.getDate()}`;
 }
 
+export interface ResolvedArtifactCard {
+  /** Artifact summary projected to the matched revision when this card message represents a specific revision. */
+  artifact: ArtifactSummary;
+  /** Exact revision number represented by this card message. */
+  revisionNumber: number;
+  /** Exact revision ref (e.g. `A1@1` or `builder:A1@2`). */
+  revisionRef: string;
+}
+
+function isArtifactAnnotationMessage(msg: BoardMessage): boolean {
+  if (msg.labels?.kind === "artifact-annotation") return true;
+  if (msg.labels?.artifact_note) return true;
+  if (/^Annotated \*\*(?:[a-zA-Z0-9._-]+:)?A\d+@\d+\*\*/m.test(msg.text)) return true;
+  return false;
+}
+
+function matchArtifactCardInternal(
+  msg: BoardMessage,
+  artifacts: readonly ArtifactSummary[],
+): {
+  raw: ArtifactSummary;
+  revisionNumber: number;
+  revisionRef: string;
+  revisionCard?: NonNullable<ArtifactSummary["revisionCards"]>[number];
+} | undefined {
+  if (isArtifactAnnotationMessage(msg)) return undefined;
+
+  // 1. Prefer an exact globally-unique revision card message ID match FIRST — works unambiguously
+  //    across hosts, inside shared work threads with multiple artifacts, and even when hosted Board
+  //    replies carry no custom labels (#892)!
+  for (const a of artifacts) {
+    const rc = a.revisionCards?.find((c) => c.messageId === msg.id);
+    if (rc) {
+      return {
+        raw: a,
+        revisionNumber: rc.revision,
+        revisionRef: rc.revisionRef,
+        revisionCard: rc,
+      };
+    }
+  }
+
+  // 1b. Exact latest cardMessageId match (when revisionCards wasn't populated)
+  const byCardMsgId = artifacts.find((a) => a.cardMessageId && a.cardMessageId === msg.id);
+  if (byCardMsgId) {
+    const labelRev = msg.labels?.artifact_rev ? Number.parseInt(msg.labels.artifact_rev, 10) : NaN;
+    const revNum =
+      Number.isFinite(labelRev) && labelRev >= 1 ? labelRev : byCardMsgId.latestRevisionNumber;
+    return {
+      raw: byCardMsgId,
+      revisionNumber: revNum,
+      revisionRef: `${byCardMsgId.ref}@${revNum}`,
+    };
+  }
+
+  // 2. Top-level artifact root match — ONLY when the artifact owns its thread root (`!publishedInThread`),
+  //    so a work thread's root post never falsely binds to an artifact published inside it as a reply!
+  const byThread = artifacts.find(
+    (a) => !a.publishedInThread && a.threadId && a.threadId === msg.id,
+  );
+  if (byThread) {
+    return {
+      raw: byThread,
+      revisionNumber: byThread.latestRevisionNumber,
+      revisionRef: byThread.latestRevisionRef,
+    };
+  }
+
+  const byLabel = msg.labels?.artifact?.trim();
+  const byHost = msg.labels?.artifact_host?.trim();
+  if (!byLabel) return undefined;
+
+  const labelRevRaw = msg.labels?.artifact_rev ? Number.parseInt(msg.labels.artifact_rev, 10) : NaN;
+  const labelRev = Number.isFinite(labelRevRaw) && labelRevRaw >= 1 ? labelRevRaw : undefined;
+
+  // Exclude candidates that already belong to a DIFFERENT known Board thread/card from ALL fallback paths
+  // so removing a remote host NEVER causes its Board card (`board_2`) to bind to Desk's `board_1` (review 500 #2)!
+  const compatibleArtifact = (a: ArtifactSummary): boolean => {
+    if (a.publishedInThread) {
+      if (a.threadId && msg.id === a.threadId) return false;
+      if (a.threadId && msg.threadId !== a.threadId && msg.parentId !== a.threadId) return false;
+    } else if (a.threadId && a.threadId !== msg.id) {
+      const isReplyInOwnThread = msg.threadId === a.threadId || msg.parentId === a.threadId;
+      if (!isReplyInOwnThread || labelRev === undefined) return false;
+    }
+    if (a.revisionCards && a.revisionCards.length > 0) {
+      if (labelRev !== undefined) {
+        const existingForRev = a.revisionCards.find((c) => c.revision === labelRev);
+        if (existingForRev && existingForRev.messageId !== msg.id) return false;
+      } else {
+        return false;
+      }
+    } else if (a.cardMessageId && a.cardMessageId !== msg.id) {
+      return false;
+    }
+    return true;
+  };
+
+  const labelUpper = byLabel.toUpperCase();
+  const buildResult = (a: ArtifactSummary) => {
+    const revNum = labelRev ?? a.latestRevisionNumber;
+    const rc = a.revisionCards?.find((c) => c.revision === revNum);
+    return {
+      raw: a,
+      revisionNumber: revNum,
+      revisionRef: rc?.revisionRef ?? `${a.ref}@${revNum}`,
+      revisionCard: rc,
+    };
+  };
+
+  if (byHost) {
+    const hostLower = byHost.toLowerCase();
+    const qualifiedMatch = artifacts.find((a) => {
+      if (!compatibleArtifact(a)) return false;
+      const bare = a.ref.replace(/^[^:]+:/, "").toUpperCase();
+      const aHost =
+        a.originHost?.toLowerCase() ??
+        (a.ref.includes(":") ? a.ref.split(":")[0]!.toLowerCase() : undefined);
+      return bare === labelUpper && aHost === hostLower;
+    });
+    if (qualifiedMatch) return buildResult(qualifiedMatch);
+  }
+  const exact = artifacts.find(
+    (a) => compatibleArtifact(a) && a.ref.toUpperCase() === labelUpper,
+  );
+  if (exact && (!byHost || !exact.originHost || exact.originHost.toLowerCase() === byHost.toLowerCase())) {
+    return buildResult(exact);
+  }
+  return undefined;
+}
+
 /**
- * Matches ONLY an artifact's own published card message (`labels.artifact` or `artifact.threadId === msg.id`).
- * Ordinary messages that merely cite `A17@2` in prose are NOT drawn as artifact cards (review 456 #6).
+ * Resolves an artifact card message (top-level root OR in-thread reply) to its exact artifact
+ * and revision summary so each revision card in a thread displays and opens its own revision.
+ */
+export function resolveArtifactCardForMessage(
+  msg: BoardMessage,
+  artifacts: readonly ArtifactSummary[],
+): ResolvedArtifactCard | undefined {
+  const hit = matchArtifactCardInternal(msg, artifacts);
+  if (!hit) return undefined;
+  const rc = hit.revisionCard;
+  const projected: ArtifactSummary = rc
+    ? {
+        ...hit.raw,
+        latestRevisionNumber: rc.revision,
+        latestRevisionRef: rc.revisionRef,
+        summary: rc.summary,
+        parts: rc.parts,
+        changeFileCount: rc.changeFileCount,
+        walkthroughStopCount: rc.walkthroughStopCount,
+        updatedAt: rc.createdAt,
+      }
+    : {
+        ...hit.raw,
+        latestRevisionNumber: hit.revisionNumber,
+        latestRevisionRef: hit.revisionRef,
+      };
+  return {
+    artifact: projected,
+    revisionNumber: hit.revisionNumber,
+    revisionRef: hit.revisionRef,
+  };
+}
+
+/**
+ * Matches ONLY an artifact's own published card message (`revisionCards`, `cardMessageId`, `labels.artifact`,
+ * or top-level `artifact.threadId === msg.id`). Ordinary messages and annotations are NOT drawn as artifact cards.
  */
 export function findArtifactForMessage(
   msg: BoardMessage,
   artifacts: readonly ArtifactSummary[],
 ): ArtifactSummary | undefined {
-  // 1. Prefer the globally unique Board threadId match FIRST — works unambiguously even when
-  //    two independent daemons both use default `hostAlias === "local"` and publish `A1` (review 492 #3)!
-  const byThread = artifacts.find((a) => a.threadId && a.threadId === msg.id);
-  if (byThread) return byThread;
-
-  // Exclude candidates that already belong to a DIFFERENT known Board thread from ALL fallback paths
-  // so removing a remote host NEVER causes its Board card (`board_2`) to bind to Desk's `board_1` (review 500 #2)!
-  const compatibleThread = (a: ArtifactSummary) => !a.threadId || a.threadId === msg.id;
-
-  const byLabel = msg.labels?.artifact?.trim();
-  const byHost = msg.labels?.artifact_host?.trim();
-  if (byLabel) {
-    const labelUpper = byLabel.toUpperCase();
-    if (byHost) {
-      const hostLower = byHost.toLowerCase();
-      const qualifiedMatch = artifacts.find((a) => {
-        if (!compatibleThread(a)) return false;
-        const bare = a.ref.replace(/^[^:]+:/, "").toUpperCase();
-        const aHost =
-          a.originHost?.toLowerCase() ??
-          (a.ref.includes(":") ? a.ref.split(":")[0]!.toLowerCase() : undefined);
-        return bare === labelUpper && aHost === hostLower;
-      });
-      if (qualifiedMatch) return qualifiedMatch;
-    }
-    const exact = artifacts.find(
-      (a) => compatibleThread(a) && a.ref.toUpperCase() === labelUpper,
-    );
-    if (exact && (!byHost || !exact.originHost || exact.originHost.toLowerCase() === byHost.toLowerCase())) {
-      return exact;
-    }
-  }
-  return undefined;
+  return matchArtifactCardInternal(msg, artifacts)?.raw;
 }
