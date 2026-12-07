@@ -388,15 +388,11 @@ export function WorkspaceApp({
     ) {
       return null;
     }
+    // Hosted receipt confirmation uses ONLY the exact authenticated Vercel account ID
+    // (`vercelUserId`), never falling back to mutable usernames (astra 946, 951, 953).
     const userId = normalizeVerifiedAuthorId(snapshot.boardAuth?.vercelUserId);
-    const username = normalizeAuthorHandle(snapshot.boardAuth?.vercelUser);
-    if (!userId && !username) return null;
-    return { userId, username };
-  }, [
-    snapshot.boardAuth?.state,
-    snapshot.boardAuth?.vercelUserId,
-    snapshot.boardAuth?.vercelUser,
-  ]);
+    return userId ? { userId } : null;
+  }, [snapshot.boardAuth?.state, snapshot.boardAuth?.vercelUserId]);
   const [unsettledDecisionRetries, setUnsettledDecisionRetries] = useState<Record<string, UnsettledDecisionRetry>>({});
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
@@ -1395,7 +1391,7 @@ export function WorkspaceApp({
         id: it.id,
         text: it.message.text,
         isHuman: isHumanBoardMessage(it.message),
-        authorHandle: it.message.by?.handle ?? it.message.by?.name,
+        authorHandle: it.message.by?.handle,
       }));
       const scopedOptPosts = optimisticPosts.filter(
         (opt) => opt.convId === activeConvId || normalizeChannel(opt.channel) === chan,
@@ -1464,7 +1460,7 @@ export function WorkspaceApp({
         id: it.id,
         text: it.message.text,
         isHuman: isHumanBoardMessage(it.message),
-        authorHandle: it.message.by?.handle ?? it.message.by?.name,
+        authorHandle: it.message.by?.handle,
       }));
       const scopedSoloOpt = optimisticPosts.filter((opt) => opt.convId === activeConvId);
       for (const opt of filterUnmatchedOptimisticEntries(
@@ -2735,7 +2731,7 @@ export function WorkspaceApp({
                 id: r.id,
                 text: r.text,
                 isHuman: isHumanBoardMessage(r),
-                authorHandle: r.by?.handle ?? r.by?.name,
+                authorHandle: r.by?.handle,
               }),
             );
             removeOptReply(tempId);
@@ -3546,7 +3542,7 @@ export function WorkspaceApp({
       id: r.id,
       text: r.text,
       isHuman: isHumanBoardMessage(r),
-      authorHandle: r.by?.handle ?? r.by?.name,
+      authorHandle: r.by?.handle,
     }));
     const extra = filterUnmatchedOptimisticEntries(
       pendingList,

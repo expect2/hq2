@@ -197,23 +197,29 @@ function normalizeHttpMessage(
       ? byObj.profile.trim()
       : undefined);
 
+  const principalUserId =
+    typeof principalObj?.userId === "string" && principalObj.userId.trim() && !profile
+      ? principalObj.userId.trim()
+      : undefined;
+  const principalUsername =
+    typeof principalObj?.username === "string" && principalObj.username.trim()
+      ? principalObj.username.trim()
+      : undefined;
+
   const handle =
     (typeof authorObj?.handle === "string" && authorObj.handle.trim()
       ? authorObj.handle.trim()
       : undefined) ??
     (typeof byObj?.handle === "string" && byObj.handle.trim() ? byObj.handle.trim() : undefined) ??
-    (typeof principalObj?.username === "string" && principalObj.username.trim()
-      ? principalObj.username.trim()
-      : undefined) ??
-    (typeof principalObj?.userId === "string" && principalObj.userId.trim() && !profile
-      ? principalObj.userId.trim()
-      : undefined);
+    principalUserId ??
+    principalUsername;
 
   const name =
     (typeof authorObj?.name === "string" && authorObj.name.trim()
       ? authorObj.name.trim()
       : undefined) ??
-    (typeof byObj?.name === "string" && byObj.name.trim() ? byObj.name.trim() : undefined);
+    (typeof byObj?.name === "string" && byObj.name.trim() ? byObj.name.trim() : undefined) ??
+    principalUsername;
 
   const labels: Record<string, string> = {};
   if (m.labels && typeof m.labels === "object" && !Array.isArray(m.labels)) {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { DirectBoardHttpClient } from "../src/daemon/board-http.js";
 import {
   BoardRouter,
   extractMentions,
@@ -1163,5 +1164,38 @@ describe("Vercel Board resolution, wakeup triggers & anti-loop circuit breaker",
     });
     expect(cliCalls).toHaveLength(1);
     expect(fallback?.id).toBe("msg_cli_fallback_1");
+  });
+
+  it("preserves principal.userId in by.handle and principal.username in by.name when both are present on HTTP reads (astra 953)", async () => {
+    const accountId = "Aa12Bb34Cc56Dd78Ee90Ff12";
+    const otherId = "Gg12Hh34Ii56Jj78Kk90Ll12";
+    const rootId = "msg_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_1";
+    const raw = [
+      { id: rootId, sequence: 1, text: "Review" },
+      {
+        id: "r1",
+        sequence: 2,
+        text: "Original author",
+        createdBy: { principal: { userId: accountId, username: "former-reader" } },
+      },
+      {
+        id: "r2",
+        sequence: 3,
+        text: "Another author",
+        createdBy: { principal: { userId: otherId, username: "current-reader" } },
+      },
+    ];
+    const client = new DirectBoardHttpClient({
+      fetchImpl: (async () => Response.json({ messages: raw })) as unknown as typeof fetch,
+    });
+    const thread = await client.readThread(
+      "https://example.test/v1/messageboard/boards/brd_fixture",
+      "fixture",
+      rootId,
+      { cachedChannel: "hq/demo" },
+    );
+    expect(thread).toBeTruthy();
+    expect(thread!.replies.map((r) => r.by?.handle)).toEqual([accountId, otherId]);
+    expect(thread!.replies.map((r) => r.by?.name)).toEqual(["former-reader", "current-reader"]);
   });
 });

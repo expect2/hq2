@@ -122,13 +122,14 @@ export function matchesVerifiedBoardAuthor(
   const obj = verified as { userId?: string | null; username?: string | null };
   const wantId = normalizeVerifiedAuthorId(obj.userId);
   if (wantId !== null) {
+    // When an exact account ID is known, never fall back to matching mutable usernames (astra 953).
     const candId = normalizeVerifiedAuthorId(candidateRaw);
-    if (candId !== null && candId === wantId) return true;
+    return candId !== null && candId === wantId;
   }
   const wantUser = normalizeAuthorHandle(obj.username);
   if (wantUser !== null) {
     const candUser = normalizeAuthorHandle(candidateRaw);
-    if (candUser !== null && candUser === wantUser) return true;
+    return candUser !== null && candUser === wantUser;
   }
   return false;
 }
