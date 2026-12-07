@@ -31,6 +31,7 @@ import {
   type WorkspaceRedesignBackend,
 } from "../src/tui/redesign/WorkspaceApp.js";
 import { ThreadDrawer } from "../src/tui/redesign/SidePanels.js";
+import { afterSettledLayout } from "../src/tui/redesign/native-list.js";
 import { T } from "../src/tui/tokens.js";
 import { renderTui, type RenderedTui } from "./helpers/tui.js";
 
@@ -3608,23 +3609,23 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     const snap = makeSnapshot({ teams: [team] });
     snap.workspace!.lastConversationId = "team:t-tables";
 
+    const wrappedCell = Array.from({ length: 30 }, () => "TBLWRAP abcdefghijklmnop").join(" ");
     const richTable = [
-      "| Key | Description | Notes |",
-      "|---|---|---|",
-      "| alpha | A long wrapped cell value spanning multiple display lines inside an offscreen table | TBLROW1 |",
-      "| beta | Another long wrapped cell value spanning multiple display lines inside an offscreen table | TBLROW2 |",
-      "| gamma | Third wrapped cell value ensuring rowOffsets and cell lineInfo are ready on first scan | TBLROW3 |",
+      "| First column | Second column |",
+      "|---|---|",
+      `| narrow | ${wrappedCell} |`,
+      `| next | ${wrappedCell} |`,
     ].join("\n");
 
-    const posts = Array.from({ length: 110 }, (_, i) => ({
+    const posts = Array.from({ length: 70 }, (_, i) => ({
       id: `item${i}`,
       channel: "hq/atlas",
       by: { profile: "writer" },
       createdAt: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
       text:
-        i >= 5 && i <= 14
+        i === 3
           ? `Table section ${i}\n\n${richTable}`
-          : i === 90
+          : i === 55
             ? "PRISM9 initial"
             : `ordinary message ${1000 + i}`,
     }));
@@ -3666,49 +3667,35 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
           .map((l) => l.split("│").at(-1) ?? l)
           .join("\n");
 
-      // First `&` filter immediately after opening
-      tui.stdin.write("&PRISM9\r");
+      // First `&` filter immediately after opening (reply 3 table is initially unmounted/offscreen!):
+      // With settled layout, the two 30-rep cells wrap into many lines (>> 2); without settled layout,
+      // offscreen table cells stay unwrapped and collapse to just 2 lines (fable 807/813/818, astra 808/816).
+      tui.stdin.write("&TBLWRAP\r");
       await tui.settle();
       await tui.settle();
-      const m1 = threadPane().match(/Filtered: &PRISM9 \((\d+)\/(\d+) lines\)/);
+      const m1 = threadPane().match(/Filtered: &TBLWRAP \((\d+)\/(\d+) lines\)/);
       expect(m1).toBeTruthy();
       const firstKept = Number(m1![1]);
       const firstTotal = Number(m1![2]);
-      expect(firstKept).toBe(1);
+      expect(firstKept).toBeGreaterThanOrEqual(20);
 
-      // Verify off-screen table cells did NOT collide with the table header row on first use (fable 807/813, astra 808)
-      tui.stdin.write("&TBLROW1\r");
-      await tui.settle();
-      const tbl1Frame = threadPane();
-      expect(tbl1Frame).toMatch(/Filtered: &TBLROW1 \(10\/\d+ lines\)/);
-      const tbl1Lines = tbl1Frame.split("\n").filter((l) => l.includes("TBLROW1"));
-      expect(tbl1Lines.length).toBeGreaterThan(0);
-      for (const l of tbl1Lines) {
-        expect(l).not.toContain("Description");
-      }
-
-      tui.stdin.write("&TBLROW2\r");
-      await tui.settle();
-      const mt = threadPane().match(/Filtered: &TBLROW2 \((\d+)\/(\d+) lines\)/);
-      expect(mt).toBeTruthy();
-      expect(Number(mt![1])).toBe(10);
-      expect(Number(mt![2])).toBe(firstTotal);
-
-      // Clear filter, jump to top (`g`) so the early tables actually paint on screen, then re-filter -> total MUST match firstTotal!
+      // Clear filter, jump to top (`g`) so reply 3's table actually paints on screen, then re-filter -> kept & total MUST match!
       tui.stdin.write("&\r");
       await tui.settle();
       await tui.settle();
       await keys(tui, "g");
       await tui.settle();
-      tui.stdin.write("&PRISM9\r");
+      tui.stdin.write("&TBLWRAP\r");
       await tui.settle();
       await tui.settle();
-      const m2 = threadPane().match(/Filtered: &PRISM9 \((\d+)\/(\d+) lines\)/);
+      const m2 = threadPane().match(/Filtered: &TBLWRAP \((\d+)\/(\d+) lines\)/);
       expect(m2).toBeTruthy();
       expect(Number(m2![1])).toBe(firstKept);
       expect(Number(m2![2])).toBe(firstTotal);
 
       // Live arrival while `&PRISM9` is active: never flash excluded messages in ANY painted frame during rebuild!
+      tui.stdin.write("&PRISM9\r");
+      await tui.settle();
       const frameIdxBefore = tui.frames.length;
       posts.push({
         id: "arrival-live-prism",
@@ -3732,12 +3719,92 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       );
       // None of the painted frames during live-update rebuild should flash excluded `ordinary message` rows!
       for (const f of paintedFrames) {
-        expect(f).not.toContain("ordinary message 1109");
+        expect(f).not.toContain("ordinary message 1069");
       }
       expect(threadPane()).toContain("PRISM9 second arrival");
     } finally {
       tui.unmount();
     }
+  });
+
+  it("afterSettledLayout waits for two consecutive agreeing afterLayout passes (even with constant scrollHeight) and caps at maxPasses (fable 810/818, astra 811/816)", () => {
+    // Case 1: constant scrollHeight (e.g. offscreen Markdown table whose height is known on pass 1
+    // while cells still finish wrapping on pass 2) -> MUST require 2 passes, NOT fire on pass 1!
+    const q1: Array<() => void> = [];
+    let fired1 = 0;
+    const sb1 = {
+      isDestroyed: false,
+      scrollHeight: 16235,
+      afterLayout: (cb: () => void) => {
+        q1.push(cb);
+      },
+    } as unknown as ScrollBoxRenderable;
+    afterSettledLayout(sb1, () => {
+      fired1 += 1;
+    });
+    expect(q1.length).toBe(1);
+    q1.shift()!();
+    expect(fired1).toBe(0);
+    expect(q1.length).toBe(1);
+    q1.shift()!();
+    expect(fired1).toBe(1);
+    expect(q1.length).toBe(0);
+
+    // Case 2: scrollHeight grows on pass 2 (135 -> 175 -> 175) -> fires on pass 3 once two consecutive heights agree
+    const q2: Array<() => void> = [];
+    const heights2 = [135, 175, 175];
+    let idx2 = 0;
+    let fired2 = 0;
+    const sb2 = {
+      isDestroyed: false,
+      get scrollHeight() {
+        return heights2[Math.min(idx2, heights2.length - 1)]!;
+      },
+      afterLayout: (cb: () => void) => {
+        q2.push(cb);
+      },
+    } as unknown as ScrollBoxRenderable;
+    afterSettledLayout(sb2, () => {
+      fired2 += 1;
+    });
+    q2.shift()!(); // pass 1: 135
+    expect(fired2).toBe(0);
+    idx2 = 1;
+    q2.shift()!(); // pass 2: 175 (differs from 135)
+    expect(fired2).toBe(0);
+    idx2 = 2;
+    q2.shift()!(); // pass 3: 175 (matches pass 2 -> settled!)
+    expect(fired2).toBe(1);
+
+    // Case 3: continuously changing scrollHeight caps at maxPasses (4) so it can never spin
+    const q3: Array<() => void> = [];
+    let h3 = 100;
+    let fired3 = 0;
+    const sb3 = {
+      isDestroyed: false,
+      get scrollHeight() {
+        return h3;
+      },
+      afterLayout: (cb: () => void) => {
+        q3.push(cb);
+      },
+    } as unknown as ScrollBoxRenderable;
+    afterSettledLayout(
+      sb3,
+      () => {
+        fired3 += 1;
+      },
+      4,
+    );
+    for (let pass = 1; pass <= 3; pass++) {
+      h3 += 10;
+      q3.shift()!();
+      expect(fired3).toBe(0);
+    }
+    h3 += 10;
+    q3.shift()!();
+    expect(fired3).toBe(1);
+    expect(q3.length).toBe(0);
   });
 
   it("keeps the active ▸ search marker visible after widening the terminal (120 -> 123) inside a filtered view across Conversation, Thread, and Watching (astra 814)", async () => {
