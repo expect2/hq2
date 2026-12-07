@@ -34,6 +34,7 @@ import type {
   AssistantCodeEditRequest,
   AssistantStateSnapshot,
   BoardAuthStatus,
+  BoardMessage,
   BoardThread,
   BoardThreadSummary,
   ConfigureBoardParams,
@@ -125,6 +126,7 @@ import { WorkspaceStore } from "./workspace-store.js";
 import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
   groupConversationId,
+  parseAgentMentions,
   resolveGroupMemberSessions,
   resolveHumanMessageRecipients,
   standaloneConversationId,
@@ -285,6 +287,7 @@ export class Hq2Daemon {
     (decision: "allow" | "deny" | "cancel") => void
   >();
   private previousAssistantTranscriptPath: string | undefined;
+  private readonly standingThreadCreation = new Map<string, Promise<string>>();
   private cachedProbes: HarnessProbeResult[] = [];
   private cachedBoardAuth?: BoardAuthStatus;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -565,6 +568,7 @@ export class Hq2Daemon {
           s.statusDetail = detail;
           if (status !== "working" && status !== "waiting_for_input") {
             s.activeBoardThreadId = undefined;
+            s.activeBoardThreadIds = undefined;
             s.activeBoardChannel = undefined;
           }
           s.lastActivityAt = now;
@@ -711,6 +715,7 @@ export class Hq2Daemon {
     for (const s of this.state.sessions) {
       if (s.status !== "working" && s.status !== "waiting_for_input") {
         s.activeBoardThreadId = undefined;
+        s.activeBoardThreadIds = undefined;
         s.activeBoardChannel = undefined;
       }
     }
@@ -3710,6 +3715,7 @@ export class Hq2Daemon {
     session.status = "stopped";
     session.statusDetail = undefined;
     session.activeBoardThreadId = undefined;
+    session.activeBoardThreadIds = undefined;
     session.activeBoardChannel = undefined;
     session.queuedMessagesCount = 0;
     session.lastActivityAt = new Date().toISOString();
@@ -3741,6 +3747,7 @@ export class Hq2Daemon {
     session.status = nudgePrompt ? "working" : "completed";
     session.statusDetail = undefined;
     session.activeBoardThreadId = undefined;
+    session.activeBoardThreadIds = undefined;
     session.activeBoardChannel = undefined;
     session.lastActivityAt = new Date().toISOString();
 
@@ -4561,6 +4568,7 @@ export class Hq2Daemon {
     const res = applyHookEventToSession(session, payload);
     if (session.status !== "working" && session.status !== "waiting_for_input") {
       session.activeBoardThreadId = undefined;
+      session.activeBoardThreadIds = undefined;
       session.activeBoardChannel = undefined;
     }
     if (
@@ -4674,38 +4682,20 @@ export class Hq2Daemon {
       return { delivered: false, queued: true };
     }
 
-    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
     const ch = event.channel.startsWith("#") ? event.channel : `#${event.channel}`;
-    const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
-    const promptText =
-      customPromptText ??
-      (await this.renderSystemPrompt(
-        "board-wakeup",
-        {
-          "event.threadId": event.threadId,
-          "event.channel": ch,
-          "event.reason": event.reason,
-          "event.messageId": event.messageId ?? "",
-          "event.messages": formatInlineWakeupMessages(event),
-          "board.flags": boardFlags,
-          "board.flagSuffix": flagSuffix,
-          "agent.name": session.name,
-          "agent.profile": session.boardProfile ?? session.name,
-        },
-        {
-          repoRoot: session.repoRoot,
-          fallback: formatWakeupPrompt(event, boardFlags, this.getAgentCliCommand()),
-        },
-      ));
+    const promptText = customPromptText ?? (await this.renderThreadNotes(session, [event]));
     if (!promptText) {
       return { delivered: false, queued: false };
     }
 
     const cleanChannel = event.channel.trim().replace(/^#/, "") || undefined;
+    const cleanThreadId = event.threadId.trim() || undefined;
+    const activeThreadIds = cleanThreadId ? [cleanThreadId] : undefined;
 
     if (inProtocol) {
       session.statusDetail = `Wakeup: ${event.threadId}`;
-      session.activeBoardThreadId = event.threadId;
+      session.activeBoardThreadId = cleanThreadId;
+      session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = cleanChannel;
       await this.protocolManager.sendMessage(session, promptText, {
         source: { kind: "board", channel: ch, label: event.reason },
@@ -4717,7 +4707,8 @@ export class Hq2Daemon {
       await this.tmux.killSession(session.tmuxSession);
       session.runtimeMode = "protocol";
       session.statusDetail = `Wakeup: ${event.threadId}`;
-      session.activeBoardThreadId = event.threadId;
+      session.activeBoardThreadId = cleanThreadId;
+      session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = cleanChannel;
       this.saveState();
       this.broadcast({ type: "session.updated", session });
@@ -4730,7 +4721,8 @@ export class Hq2Daemon {
     await this.tmux.sendText(session.tmuxSession, promptText, true);
     session.status = "working";
     session.statusDetail = `Wakeup: ${event.threadId}`;
-    session.activeBoardThreadId = event.threadId;
+    session.activeBoardThreadId = cleanThreadId;
+    session.activeBoardThreadIds = activeThreadIds;
     session.activeBoardChannel = cleanChannel;
     session.lastActivityAt = new Date().toISOString();
     this.saveState();
@@ -5866,6 +5858,323 @@ export class Hq2Daemon {
     return session.title?.trim() || session.name;
   }
 
+  private getActiveWorkThreadIds(session?: AgentSession): string[] {
+    if (!session) return [];
+    if (Array.isArray(session.activeBoardThreadIds) && session.activeBoardThreadIds.length > 0) {
+      return [...new Set(session.activeBoardThreadIds.map((id) => id.trim()).filter(Boolean))];
+    }
+    const single = session.activeBoardThreadId?.trim();
+    return single ? [single] : [];
+  }
+
+  private formatAddressedReplyText(text: string, recipient: AgentSession): string {
+    const mentions = parseAgentMentions(text);
+    const profileLower = recipient.boardProfile?.toLowerCase();
+    const nameLower = recipient.name.toLowerCase();
+    const alreadyAddressed =
+      Boolean(
+        profileLower &&
+          (mentions.profiles.has(profileLower) || mentions.bare.has(profileLower)),
+      ) || mentions.bare.has(nameLower);
+    if (alreadyAddressed) return text;
+    const prefix = recipient.boardProfile ? `@hq2/${recipient.boardProfile}` : `@${recipient.name}`;
+    return `${prefix} ${text}`;
+  }
+
+  private formatTeamReplyText(text: string, team: Team): string {
+    const mentions = parseAgentMentions(text);
+    const teamLower = team.name.toLowerCase();
+    const alreadyAddressed =
+      mentions.bare.has("all") ||
+      mentions.bare.has(teamLower) ||
+      mentions.qualified.has(`team/${teamLower}`);
+    if (alreadyAddressed) return text;
+    return `@team/${team.name} ${text}`;
+  }
+
+  private resolveAgentSendThread(
+    sender: AgentSession,
+    destinationTeam: Team | undefined,
+    explicitThreadId?: string,
+  ):
+    | { mode: "thread"; threadId: string; explicit: boolean }
+    | { mode: "standing"; team: Team }
+    | { mode: "standalone-direct" } {
+    const cleanExplicit = explicitThreadId?.trim();
+    if (cleanExplicit) {
+      return { mode: "thread", threadId: cleanExplicit, explicit: true };
+    }
+
+    const activeIds = this.getActiveWorkThreadIds(sender);
+    if (activeIds.length >= 2) {
+      throw new Error(
+        `Multiple active threads (${activeIds.join(", ")}). Pass --thread <threadId> to choose where to post.`,
+      );
+    }
+    if (activeIds.length === 1) {
+      return { mode: "thread", threadId: activeIds[0]!, explicit: false };
+    }
+
+    if (destinationTeam) {
+      return { mode: "standing", team: destinationTeam };
+    }
+
+    return { mode: "standalone-direct" };
+  }
+
+  private async ensureStandingCoordinationThread(
+    team: Team,
+    sender: AgentSession,
+    useBoard: boolean,
+  ): Promise<string> {
+    const convId = teamConversationId(team.id);
+    const cacheKey = `${convId}:${useBoard ? "board" : "local"}`;
+    const existing = this.workspaceStore.getStandingThreadId(convId);
+    if (useBoard) {
+      if (existing && !existing.startsWith("local_")) {
+        return existing;
+      }
+    } else if (
+      existing &&
+      existing.startsWith("local_") &&
+      this.workspaceStore.findLocalThread(existing)
+    ) {
+      return existing;
+    }
+
+    const inflight = this.standingThreadCreation.get(cacheKey);
+    if (inflight) return inflight;
+
+    const createPromise = (async () => {
+      const again = this.workspaceStore.getStandingThreadId(convId);
+      if (useBoard) {
+        if (again && !again.startsWith("local_")) return again;
+        const rootText = `Team coordination thread (#${team.name})`;
+        const rootMsg = await this.boardRouter.postMessage({
+          channel: team.boardChannel,
+          text: rootText,
+          asProfile: sender.boardProfile ?? "hq2",
+          labels: { standing: "coordination", team: team.name },
+        });
+        if (!rootMsg?.id) {
+          throw new Error(
+            `Failed to create standing coordination thread for #${team.boardChannel}: empty response from Vercel Board.`,
+          );
+        }
+        this.boardRouter.seedSeenMessageIds([rootMsg.id]);
+        this.state.boardSeenMessageIds = this.boardRouter.getSeenMessageIds(2000);
+        this.saveState();
+        this.workspaceStore.setStandingThreadId(convId, rootMsg.id);
+        this.broadcast({
+          type: "board.activity",
+          channel: rootMsg.channel || team.boardChannel,
+          threadId: rootMsg.id,
+        });
+        return rootMsg.id;
+      }
+
+      if (again && again.startsWith("local_") && this.workspaceStore.findLocalThread(again)) {
+        return again;
+      }
+      const rootMsg = this.workspaceStore.appendLocalMessage(convId, {
+        channel: team.boardChannel,
+        text: `Team coordination thread (#${team.name})`,
+        by: {
+          profile: sender.boardProfile ?? sender.name,
+          name: sender.name,
+        },
+        labels: { standing: "coordination", team: team.name },
+        sessionId: sender.id,
+      });
+      this.workspaceStore.setStandingThreadId(convId, rootMsg.id);
+      this.broadcast({ type: "local.reply", conversationId: convId, message: rootMsg });
+      this.broadcast({
+        type: "board.activity",
+        channel: team.boardChannel,
+        threadId: rootMsg.id,
+      });
+      this.broadcastSnapshot();
+      return rootMsg.id;
+    })();
+
+    this.standingThreadCreation.set(cacheKey, createPromise);
+    try {
+      return await createPromise;
+    } finally {
+      if (this.standingThreadCreation.get(cacheKey) === createPromise) {
+        this.standingThreadCreation.delete(cacheKey);
+      }
+    }
+  }
+
+  private async deliverAgentChannelReply(params: {
+    sender: AgentSession;
+    recipients: AgentSession[];
+    rawText: string;
+    formattedText: string;
+    resolution:
+      | { mode: "thread"; threadId: string; explicit: boolean }
+      | { mode: "standing"; team: Team };
+    fallbackChannel: string;
+  }): Promise<{
+    threadId: string;
+    messageId: string;
+    channel: string;
+    deliveredIds: string[];
+    queuedIds: string[];
+  }> {
+    const { sender, recipients, rawText, formattedText, resolution, fallbackChannel } = params;
+    const boardConfigured = this.boardRouter.getResolvedTarget().configured;
+
+    let threadId: string;
+    if (resolution.mode === "standing") {
+      threadId = await this.ensureStandingCoordinationThread(
+        resolution.team,
+        sender,
+        boardConfigured,
+      );
+    } else {
+      threadId = resolution.threadId;
+    }
+
+    const isLocalThread = threadId.startsWith("local_");
+    const senderProfile = sender.boardProfile ?? "hq2";
+    const authorLabel = sender.boardProfile ?? sender.name;
+
+    let postedMessageId: string;
+    let postedCreatedAt: string;
+    let resolvedChannel: string;
+    let mirrorLocalRoot:
+      | {
+          conversationId: string;
+          rootMessage: BoardMessage;
+          messages: BoardMessage[];
+        }
+      | undefined;
+
+    if (isLocalThread || !boardConfigured) {
+      if (!isLocalThread) {
+        throw new Error(
+          `Cannot reply to Board thread "${threadId}": Vercel Board is not configured.`,
+        );
+      }
+      const found = this.workspaceStore.findLocalThread(threadId);
+      if (!found) {
+        throw new Error(`Local thread "${threadId}" not found.`);
+      }
+      if (this.workspaceStore.isGroupRemoved(found.conversationId)) {
+        throw new Error("Group removed — cannot reply to a removed group conversation.");
+      }
+      const localReply = this.workspaceStore.appendLocalMessage(found.conversationId, {
+        channel: found.thread.root.channel,
+        threadId,
+        parentId: threadId,
+        text: formattedText,
+        by: {
+          profile: authorLabel,
+          name: sender.name,
+        },
+        sessionId: sender.id,
+      });
+      postedMessageId = localReply.id;
+      postedCreatedAt = localReply.createdAt;
+      resolvedChannel = found.thread.root.channel || fallbackChannel;
+      mirrorLocalRoot = {
+        conversationId: found.conversationId,
+        rootMessage: found.thread.root,
+        messages:
+          found.thread.root.id !== localReply.id
+            ? [found.thread.root, localReply]
+            : [localReply],
+      };
+      this.broadcast({
+        type: "local.reply",
+        conversationId: found.conversationId,
+        message: localReply,
+      });
+      this.broadcast({ type: "board.activity", channel: resolvedChannel, threadId });
+      this.broadcastSnapshot();
+    } else {
+      // Configured Board write: always reply inside the resolved thread (never create a new root post or fall back to a hidden DM).
+      const posted = await this.boardRouter.replyToThread({
+        threadId,
+        text: formattedText,
+        asProfile: senderProfile,
+      });
+      if (!posted?.id) {
+        throw new Error(
+          `Failed to post reply to Board thread "${threadId}": empty response from Vercel Board.`,
+        );
+      }
+      this.boardRouter.seedSeenMessageIds([posted.id]);
+      const seenIds = this.boardRouter.getSeenMessageIds(2000);
+      if (seenIds.length > 0) {
+        this.state.boardSeenMessageIds = seenIds;
+        this.saveState();
+      }
+      postedMessageId = posted.id;
+      postedCreatedAt = posted.createdAt || new Date().toISOString();
+      const cachedChannel = this.boardRouter.getCachedMessage(threadId)?.channel;
+      resolvedChannel = normalizeChannel(
+        posted.channel && posted.channel !== "general"
+          ? posted.channel
+          : cachedChannel || fallbackChannel || posted.channel || "general",
+      );
+      this.broadcast({ type: "board.activity", channel: resolvedChannel, threadId });
+    }
+
+    const deliveredIds: string[] = [];
+    const queuedIds: string[] = [];
+
+    for (const recipient of recipients) {
+      const wakeupEvent: WakeupEvent = {
+        id: randomUUID(),
+        threadId,
+        channel: resolvedChannel,
+        reason: "mention",
+        summary: formattedText.slice(0, 140),
+        author: authorLabel,
+        messageId: postedMessageId,
+        messages: [
+          {
+            id: postedMessageId,
+            author: authorLabel,
+            createdAt: postedCreatedAt,
+            text: formattedText,
+          },
+        ],
+        receivedAt: postedCreatedAt,
+      };
+
+      const delivery = await this.sendWakeupToSession(
+        recipient.id,
+        wakeupEvent,
+        undefined,
+        mirrorLocalRoot,
+      );
+      if (delivery.delivered) {
+        deliveredIds.push(recipient.id);
+      } else if (delivery.queued) {
+        queuedIds.push(recipient.id);
+      }
+
+      if (this.isSessionQuotaPaused(recipient.id)) {
+        void this.maybeNotifyTeamForIncomingTask(recipient, {
+          originThreadId: threadId,
+          taskSummary: rawText,
+        });
+      }
+    }
+
+    return {
+      threadId,
+      messageId: postedMessageId,
+      channel: resolvedChannel,
+      deliveredIds,
+      queuedIds,
+    };
+  }
+
   async agentSend(params: AgentSendParams): Promise<AgentSendResult> {
     const text = params.message.trim();
     if (!text) throw new Error("Message cannot be empty.");
@@ -5882,6 +6191,49 @@ export class Hq2Daemon {
         (t) => t.id.toLowerCase() === teamQuery || t.name.toLowerCase() === teamQuery,
       );
       if (matchedTeam) {
+        if (sender) {
+          const resolution = this.resolveAgentSendThread(sender, matchedTeam, params.threadId);
+          if (resolution.mode === "standalone-direct") {
+            throw new Error(`Unable to resolve channel thread for team "${matchedTeam.name}".`);
+          }
+          if (!this.boardRouter.tryConsumeChatterBudget(`broadcast:${matchedTeam.boardChannel}`)) {
+            return {
+              delivered: false,
+              queued: false,
+              recipientId: matchedTeam.id,
+              recipientLabel: `team ${matchedTeam.name} (0 members)`,
+              chatterBlocked: true,
+            };
+          }
+          const recipients = this.getMergedSessions().filter(
+            (s) =>
+              s.desiredState === "running" &&
+              s.teamId === matchedTeam.id &&
+              s.id !== sender.id,
+          );
+          const formattedText = this.formatTeamReplyText(text, matchedTeam);
+          const fallbackChannel =
+            resolution.mode === "thread" && !resolution.explicit && sender.activeBoardChannel
+              ? sender.activeBoardChannel
+              : matchedTeam.boardChannel;
+          const sent = await this.deliverAgentChannelReply({
+            sender,
+            recipients,
+            rawText: text,
+            formattedText,
+            resolution,
+            fallbackChannel,
+          });
+          const total = sent.deliveredIds.length + sent.queuedIds.length;
+          return {
+            delivered: sent.deliveredIds.length > 0,
+            queued: sent.deliveredIds.length === 0 && sent.queuedIds.length > 0,
+            recipientId: matchedTeam.id,
+            recipientLabel: `team ${matchedTeam.name} (${total} member${total === 1 ? "" : "s"})`,
+            boardThreadId: sent.threadId,
+            boardMessageId: sent.messageId,
+          };
+        }
         const bres = await this.agentBroadcast({
           senderSessionId: params.senderSessionId,
           teamId: matchedTeam.id,
@@ -5914,8 +6266,17 @@ export class Hq2Daemon {
 
     const recipientLabel = this.formatSessionPeerLabel(recipient);
 
-    // Anti-loop chatter circuit breaker when invoked by an agent session
+    // Agent-to-agent sends route onto the channel as thread replies (never hidden DMs or stray root posts).
     if (sender) {
+      const teams = this.getMergedTeams();
+      const senderTeam = sender.teamId ? teams.find((t) => t.id === sender.teamId) : undefined;
+      const recipientTeam = recipient.teamId
+        ? teams.find((t) => t.id === recipient.teamId)
+        : undefined;
+      const destinationTeam = recipientTeam ?? senderTeam;
+      const resolution = this.resolveAgentSendThread(sender, destinationTeam, params.threadId);
+
+      // Anti-loop chatter circuit breaker (checked after thread resolution so rejected ambiguous calls don't burn budget)
       const pairKey = `direct:${[sender.id, recipient.id].sort().join(":")}`;
       if (!this.boardRouter.tryConsumeChatterBudget(pairKey)) {
         return {
@@ -5927,8 +6288,34 @@ export class Hq2Daemon {
           chatterBlocked: true,
         };
       }
+
+      if (resolution.mode !== "standalone-direct") {
+        const formattedText = this.formatAddressedReplyText(text, recipient);
+        const fallbackChannel =
+          resolution.mode === "thread" && !resolution.explicit && sender.activeBoardChannel
+            ? sender.activeBoardChannel
+            : (destinationTeam?.boardChannel ?? "general");
+        const sent = await this.deliverAgentChannelReply({
+          sender,
+          recipients: [recipient],
+          rawText: text,
+          formattedText,
+          resolution,
+          fallbackChannel,
+        });
+        return {
+          delivered: sent.deliveredIds.length > 0,
+          queued: sent.deliveredIds.length === 0 && sent.queuedIds.length > 0,
+          recipientId: recipient.id,
+          recipientLabel,
+          recipientProfile: recipient.boardProfile,
+          boardThreadId: sent.threadId,
+          boardMessageId: sent.messageId,
+        };
+      }
     }
 
+    // Human operator sends (and standalone-to-standalone direct sends with no team & no active thread)
     const senderLabel = sender
       ? `${this.formatSessionPeerLabel(sender)}${sender.boardProfile ? ` (@${sender.boardProfile})` : ""}`
       : "operator";
@@ -5942,17 +6329,14 @@ export class Hq2Daemon {
       ? `Message from ${senderLabel}:\n${text}\n\n(If a reply is needed, run: \`hq2 send ${replyHandle} "<reply>"\`)`
       : `Message from operator:\n${text}`;
 
-    // Best-effort mirror to Vercel Board when configured (and suppress duplicate wakeup!)
+    // Best-effort mirror to Vercel Board for human operator sends when configured
     let boardThreadId: string | undefined;
-    if (params.mirrorToBoard !== false && this.boardRouter.getResolvedTarget().configured) {
+    if (!sender && params.mirrorToBoard !== false && this.boardRouter.getResolvedTarget().configured) {
       const teams = this.getMergedTeams();
-      const senderTeam = sender?.teamId ? teams.find((t) => t.id === sender.teamId) : undefined;
       const recipientTeam = recipient.teamId
         ? teams.find((t) => t.id === recipient.teamId)
         : undefined;
-      const mirrorChannel =
-        recipientTeam?.boardChannel ?? senderTeam?.boardChannel ?? "hq/messages";
-      const asProfile = sender?.boardProfile ?? "hq2";
+      const mirrorChannel = recipientTeam?.boardChannel ?? "hq/messages";
       const mentionPrefix = recipient.boardProfile
         ? `@hq2/${recipient.boardProfile}: `
         : `@${recipient.name}: `;
@@ -5960,7 +6344,7 @@ export class Hq2Daemon {
         const posted = await this.boardRouter.postMessage({
           channel: mirrorChannel,
           text: `${mentionPrefix}${text}`,
-          asProfile,
+          asProfile: "hq2",
         });
         if (posted?.id) {
           boardThreadId = posted.id;
@@ -7613,8 +7997,13 @@ export class Hq2Daemon {
           }
         }
         session.statusDetail = `Wakeup (${taken.length})`;
+        const distinctThreadIds = [
+          ...new Set(taken.map((t) => t.threadId.trim()).filter(Boolean)),
+        ];
         if (lastTaken) {
           session.activeBoardThreadId = lastTaken.threadId;
+          session.activeBoardThreadIds =
+            distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
           session.activeBoardChannel = lastTaken.channel.trim().replace(/^#/, "") || undefined;
         }
         this.saveState();
@@ -7643,6 +8032,10 @@ export class Hq2Daemon {
     }
 
     const batch = session.queuedWakeups.splice(0, session.queuedWakeups.length);
+    const distinctThreadIds = [
+      ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
+    ];
+    const activeThreadIds = distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
     const lastBatch = batch[batch.length - 1];
     const lastChannel = lastBatch?.channel.trim().replace(/^#/, "") || undefined;
     const promptText = await this.renderThreadNotes(session, batch);
@@ -7655,6 +8048,7 @@ export class Hq2Daemon {
     if (inProtocol) {
       session.statusDetail = `Wakeup (${batch.length})`;
       session.activeBoardThreadId = lastBatch?.threadId;
+      session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = lastChannel;
       await this.protocolManager.sendMessage(session, promptText);
       return true;
@@ -7665,6 +8059,7 @@ export class Hq2Daemon {
       session.runtimeMode = "protocol";
       session.statusDetail = `Wakeup (${batch.length})`;
       session.activeBoardThreadId = lastBatch?.threadId;
+      session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = lastChannel;
       this.saveState();
       this.broadcast({ type: "session.updated", session });
@@ -7676,6 +8071,7 @@ export class Hq2Daemon {
     session.status = "working";
     session.statusDetail = `Wakeup (${batch.length})`;
     session.activeBoardThreadId = lastBatch?.threadId;
+    session.activeBoardThreadIds = activeThreadIds;
     session.activeBoardChannel = lastChannel;
     session.lastActivityAt = new Date().toISOString();
     this.saveState();

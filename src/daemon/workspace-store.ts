@@ -107,6 +107,10 @@ export class WorkspaceStore {
           raw.decisionThreadAuthors && typeof raw.decisionThreadAuthors === "object"
             ? { ...raw.decisionThreadAuthors }
             : {},
+        standingThreadByConv:
+          raw.standingThreadByConv && typeof raw.standingThreadByConv === "object"
+            ? { ...raw.standingThreadByConv }
+            : {},
         lastConversationId:
           typeof raw.lastConversationId === "string" ? raw.lastConversationId : undefined,
       };
@@ -442,6 +446,24 @@ export class WorkspaceStore {
       for (const k of keys.slice(0, keys.length - 1000)) delete map[k];
     }
     this.state.decisionThreadAuthors = map;
+    this.save();
+  }
+
+  getStandingThreadId(conversationId: string): string | undefined {
+    const clean = conversationId.trim();
+    if (!clean) return undefined;
+    const id = this.state.standingThreadByConv?.[clean];
+    return typeof id === "string" && id.trim() ? id.trim() : undefined;
+  }
+
+  setStandingThreadId(conversationId: string, threadId: string): void {
+    const cleanConv = conversationId.trim();
+    const cleanThread = threadId.trim();
+    if (!cleanConv || !cleanThread) return;
+    const map = this.state.standingThreadByConv ?? {};
+    if (map[cleanConv] === cleanThread) return;
+    map[cleanConv] = cleanThread;
+    this.state.standingThreadByConv = map;
     this.save();
   }
 

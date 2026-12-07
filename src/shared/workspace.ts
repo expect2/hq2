@@ -97,6 +97,8 @@ export interface WorkspaceState {
   settledDecisionIds: string[];
   /** Persisted map of decision/question threadId -> asking agent profile so replies route to the asker across restarts (review 476 #2). */
   decisionThreadAuthors?: Record<string, string>;
+  /** Persisted map of conversationId (`team:<id>`) -> standing coordination thread ID for stray agent-to-agent sends. */
+  standingThreadByConv?: Record<string, string>;
   /** Last open conversation ID (`team:<id>`, `group:<id>`, `standalone:<id>`, `assistant`, `activity`). */
   lastConversationId?: string;
 }
@@ -119,6 +121,7 @@ export function createEmptyWorkspaceState(): WorkspaceState {
     activityReadIds: [],
     settledDecisionIds: [],
     decisionThreadAuthors: {},
+    standingThreadByConv: {},
   };
 }
 
