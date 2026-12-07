@@ -6,6 +6,7 @@ import { T } from "../tokens.js";
 import { ModalOverlay } from "../ui/ModalOverlay.js";
 import { KeyHints } from "../ui/KeyHints.js";
 import { wrapTextLines } from "../text-wrap.js";
+import { NOTHING_CHOSEN_LINE, permissionChoiceLabel } from "./request-wording.js";
 
 export interface FrozenPermissionRequest {
   sessionId: string;
@@ -145,18 +146,18 @@ export function RequestReviewDialog({
         : [];
 
   const rawOptions = request.interaction.options ?? [];
+  // The choices in a row, in plain words. Leaving the request waiting is Esc, not a choice in the row.
   const choices: Array<{
     id: string;
     label: string;
     tone: "working" | "danger" | "default";
     optionId?: string;
     decision?: PermissionDecision;
-    leavePending?: boolean;
-  }> = [
-    ...(rawOptions.length > 0
+  }> =
+    rawOptions.length > 0
       ? rawOptions.map((o) => ({
           id: o.id,
-          label: o.label,
+          label: permissionChoiceLabel(o.decision, o.label),
           tone:
             o.decision === "deny"
               ? ("danger" as const)
@@ -167,11 +168,9 @@ export function RequestReviewDialog({
           decision: o.decision,
         }))
       : [
-          { id: "allow", label: "Allow once", tone: "working" as const, decision: "allow" as const },
-          { id: "deny", label: "Deny", tone: "danger" as const, decision: "deny" as const },
-        ]),
-    { id: "leave_pending", label: "Leave pending", tone: "default" as const, leavePending: true },
-  ];
+          { id: "allow", label: "Approve once", tone: "working" as const, decision: "allow" as const },
+          { id: "deny", label: "Refuse", tone: "danger" as const, decision: "deny" as const },
+        ];
 
   const switchToQuestion = (nextIdx: number, updatedAnswers?: Record<string, string>) => {
     if (questions.length === 0) return;
@@ -247,7 +246,7 @@ export function RequestReviewDialog({
     if (submitting) return;
     const ch = choices[idx];
     if (!ch) return;
-    if (ch.leavePending || !stillPending) {
+    if (!stillPending) {
       onLeavePending();
       return;
     }
@@ -290,14 +289,30 @@ export function RequestReviewDialog({
         setQuestionFocus((cur) => (cur === "input" ? "option" : "input"));
         return;
       }
+      // Up/Down walk the list: the options in order, then the free-text box (and around again).
+      if (questionOptions.length > 0 && (key.name === "up" || key.name === "down")) {
+        key.preventDefault();
+        key.stopPropagation();
+        const n = questionOptions.length;
+        // Positions 0..n-1 are the options, n is the text box.
+        const pos = questionFocus === "input" ? n : optionIdx;
+        const next = key.name === "down" ? (pos + 1) % (n + 1) : (pos - 1 + n + 1) % (n + 1);
+        if (next === n) {
+          setQuestionFocus("input");
+        } else {
+          setQuestionFocus("option");
+          setOptionIdx(next);
+        }
+        return;
+      }
       if (questionFocus === "option" && questionOptions.length > 0) {
-        if (key.name === "up" || key.name === "left") {
+        if (key.name === "left") {
           key.preventDefault();
           key.stopPropagation();
           setOptionIdx((i) => (i - 1 + questionOptions.length) % questionOptions.length);
           return;
         }
-        if (key.name === "down" || key.name === "right") {
+        if (key.name === "right") {
           key.preventDefault();
           key.stopPropagation();
           setOptionIdx((i) => (i + 1) % questionOptions.length);
@@ -345,20 +360,34 @@ export function RequestReviewDialog({
 
   const modalW = Math.min(82, Math.max(54, columns - 6));
   const innerW = modalW - 4;
+  const wrapW = Math.max(24, innerW - 2);
+  const interaction = request.interaction;
+
+  // What the agent wants to run, in full: the command, or the tool and what it acts on.
+  const toolName = interaction.toolName?.trim();
+  const rawDetail = interaction.detail?.trim();
+  const runText = rawDetail
+    ? toolName && !/^(bash|shell|exec|command)$/i.test(toolName)
+      ? `${toolName} ${rawDetail}`
+      : rawDetail
+    : null;
   const promptText = isQuestion
     ? activeQuestion
-      ? activeQuestion.header
+      ? activeQuestion.header && activeQuestion.header !== activeQuestion.question
         ? `${activeQuestion.header}: ${activeQuestion.question}`
         : activeQuestion.question
-      : request.interaction.detail || request.interaction.title
-    : request.interaction.detail || request.interaction.title;
-  const promptLines = wrapTextLines(promptText, Math.max(24, innerW - 2));
+      : interaction.detail || interaction.title
+    : (runText ?? interaction.title);
+  const promptLines = wrapTextLines(promptText, wrapW);
+  const whereLine = `in ${request.cwd || "an unknown folder"}${
+    request.host && request.host !== "local" ? ` on ${request.host}` : ""
+  }`;
 
-  const modalTitle = !isQuestion
-    ? "Review permission"
-    : hasMultipleQuestions
-      ? `Answer question (${questionIdx + 1} of ${questions.length})`
-      : "Answer question";
+  const modalTitle = isQuestion
+    ? hasMultipleQuestions
+      ? `${request.agentName} asks you a question (${questionIdx + 1} of ${questions.length})`
+      : `${request.agentName} asks you a question`
+    : `${request.agentName} asks permission`;
 
   const isFinalQuestion = !hasMultipleQuestions || questionIdx === questions.length - 1;
 
@@ -369,28 +398,6 @@ export function RequestReviewDialog({
       tone={stillPending ? "warn" : "neutral"}
     >
       <box flexDirection="column" gap={1}>
-        {/* Frozen provenance header */}
-        <box flexDirection="column">
-          <text>
-            <span fg={T.muted}>Agent:   </span>
-            <span fg={T.ink}>
-              <b>{request.agentName}</b>
-            </span>
-            <span fg={T.muted}>   Machine: </span>
-            <span fg={T.ink}>{request.host}</span>
-          </text>
-          <text>
-            <span fg={T.muted}>Dir:     </span>
-            <span fg={T.dim}>{request.cwd}</span>
-          </text>
-          {request.interaction.toolName ? (
-            <text>
-              <span fg={T.muted}>Tool:    </span>
-              <span fg={T.dim}>{request.interaction.toolName}</span>
-            </text>
-          ) : null}
-        </box>
-
         {!stillPending ? (
           <box padding={1} backgroundColor={T.selection}>
             <text fg={T.warn}>
@@ -399,7 +406,7 @@ export function RequestReviewDialog({
           </box>
         ) : null}
 
-        {/* Multi-question progress bar (each question keeps its own independent answer) */}
+        {/* Multi-question progress (each question keeps its own independent answer) */}
         {isQuestion && hasMultipleQuestions ? (
           <box flexDirection="column">
             {questions.map((q, idx) => {
@@ -416,29 +423,33 @@ export function RequestReviewDialog({
                   <span fg={isCurrent ? T.ink : T.dim}>
                     {isCurrent ? <b>{idx + 1}. {q.header || q.question}</b> : `${idx + 1}. ${q.header || q.question}`}
                   </span>
-                  {answered ? <span fg={T.muted}>  → {answered}</span> : null}
+                  {answered ? <span fg={T.muted}>  answered: {answered}</span> : null}
                 </text>
               );
             })}
           </box>
         ) : null}
 
-        {/* Full unclipped command or active question text (scrollable) */}
-        <scrollbox
-          height={Math.min(Math.max(3, rows - 18), Math.max(3, promptLines.length + 1))}
-          width={innerW}
-          backgroundColor={T.codeBg}
-          paddingLeft={1}
-          paddingRight={1}
-        >
-          <box flexDirection="column">
-            {promptLines.map((line, idx) => (
-              <text key={idx} fg={isQuestion ? T.ink : T.code}>
-                {line}
-              </text>
-            ))}
-          </box>
-        </scrollbox>
+        {/* The request in full: the whole command or question, wrapped, never cut (scrolls when very long) */}
+        <box flexDirection="column">
+          {!isQuestion && runText ? <text fg={T.muted}>Run:</text> : null}
+          <scrollbox
+            height={Math.min(Math.max(3, rows - 16), Math.max(1, promptLines.length))}
+            width={innerW}
+            backgroundColor={isQuestion ? T.paper : T.codeBg}
+            paddingLeft={1}
+            paddingRight={1}
+          >
+            <box flexDirection="column">
+              {promptLines.map((line, idx) => (
+                <text key={idx} fg={isQuestion || !runText ? T.ink : T.code}>
+                  {line}
+                </text>
+              ))}
+            </box>
+          </scrollbox>
+          {!isQuestion ? <text fg={T.dim}>{whereLine}</text> : null}
+        </box>
 
         {errorMsg ? <text fg={T.danger}>{errorMsg}</text> : null}
 
@@ -446,37 +457,32 @@ export function RequestReviewDialog({
           <box flexDirection="column" gap={1}>
             {questionOptions.length > 0 ? (
               <box flexDirection="column">
-                <text fg={T.muted}>Options (Tab to pick, or type below):</text>
-                <box flexDirection="row" gap={1} flexWrap="wrap">
-                  {questionOptions.map((opt, idx) => {
-                    const sel = questionFocus === "option" && idx === optionIdx;
-                    return (
-                      <box
-                        key={opt.id}
-                        paddingLeft={1}
-                        paddingRight={1}
-                        backgroundColor={sel ? T.focus : T.selection}
-                        onMouseDown={() => {
-                          setQuestionFocus("option");
-                          setOptionIdx(idx);
-                          void submitQuestionStep(opt.label, opt.id);
-                        }}
-                      >
-                        <text fg={sel ? T.paper : T.ink}>
-                          {sel ? <b>{opt.label}</b> : opt.label}
-                        </text>
-                      </box>
-                    );
-                  })}
-                </box>
+                {questionOptions.map((opt, idx) => {
+                  const sel = questionFocus === "option" && idx === optionIdx;
+                  return (
+                    <box
+                      key={opt.id}
+                      backgroundColor={sel ? T.selection : undefined}
+                      onMouseDown={() => {
+                        setQuestionFocus("option");
+                        setOptionIdx(idx);
+                        void submitQuestionStep(opt.label, opt.id);
+                      }}
+                    >
+                      <text>
+                        <span fg={T.focus}>{sel ? "▸ " : "  "}</span>
+                        <span fg={sel ? T.ink : T.dim}>{sel ? <b>{opt.label}</b> : opt.label}</span>
+                        {opt.description ? <span fg={T.muted}>{`  ${opt.description}`}</span> : null}
+                      </text>
+                    </box>
+                  );
+                })}
               </box>
             ) : null}
 
             <box flexDirection="column">
               <text fg={T.muted}>
-                {hasMultipleQuestions
-                  ? `Answer for question ${questionIdx + 1}:`
-                  : "Your answer:"}
+                {questionOptions.length > 0 ? "Or type your own answer:" : "Your answer:"}
               </text>
               <box
                 border
@@ -492,120 +498,88 @@ export function RequestReviewDialog({
                   placeholder={
                     isFinalQuestion
                       ? "Type your answer and press Enter…"
-                      : "Type answer and press Enter for next question…"
+                      : "Type your answer and press Enter for the next question…"
                   }
                 />
               </box>
+              <text fg={T.muted}>{`Your answer goes to ${request.agentName} only.`}</text>
             </box>
 
-            <box flexDirection="row" gap={2}>
+            {stillPending && questionOptions.length > 0 && questionFocus === "input" && !answerText.trim() ? (
+              <text fg={T.warn}>Nothing is chosen yet. Choose with ↑ ↓ or type an answer, then press Enter.</text>
+            ) : null}
+
+            <box flexDirection="row" gap={3}>
               {hasMultipleQuestions && questionIdx > 0 ? (
-                <box
-                  paddingLeft={1}
-                  paddingRight={1}
-                  backgroundColor={T.selection}
-                  onMouseDown={() => switchToQuestion(questionIdx - 1)}
-                >
-                  <text fg={T.dim}>Back</text>
-                </box>
+                <text fg={T.dim} onMouseDown={() => switchToQuestion(questionIdx - 1)}>
+                  Back
+                </text>
               ) : null}
-              <box
-                paddingLeft={1}
-                paddingRight={1}
-                backgroundColor={answerText.trim() ? T.working : T.selection}
+              <text
+                fg={answerText.trim() ? T.ink : T.muted}
                 onMouseDown={() => void submitQuestionStep(answerText)}
               >
-                <text fg={answerText.trim() ? T.paper : T.muted}>
-                  <b>{isFinalQuestion ? "Send answer" : "Next question"}</b>
-                </text>
-              </box>
-              <box
-                paddingLeft={1}
-                paddingRight={1}
-                backgroundColor={T.selection}
-                onMouseDown={onLeavePending}
-              >
-                <text fg={T.dim}>Leave pending</text>
-              </box>
+                <b>{isFinalQuestion ? "Send answer" : "Next question"}</b>
+              </text>
+              <text fg={T.dim} onMouseDown={onLeavePending}>
+                Leave it waiting
+              </text>
             </box>
           </box>
         ) : (
-          /* Deliberate permission choice buttons (none pre-selected on arrival; explicitly stated per review 487 #1) */
-          <box flexDirection="column" gap={1} marginTop={1}>
-            {stillPending ? (
-              <text fg={focusedIdx < 0 ? T.warn : T.muted}>
-                {focusedIdx < 0
-                  ? "Nothing is selected yet. Choose with Tab or ←→, then press Enter."
-                  : `Selected: ${choices[focusedIdx]?.label ?? ""} — press Enter to confirm.`}
-              </text>
-            ) : null}
-            <box flexDirection="row" gap={2}>
+          /* Deliberate permission choices (none lit on arrival, so a stray Enter approves nothing) */
+          <box flexDirection="column" gap={1}>
+            <box flexDirection="row" gap={2} flexWrap="wrap">
               {choices.map((ch, idx) => {
                 const sel = idx === focusedIdx;
-                const fg = sel
-                  ? T.paper
-                  : ch.tone === "working"
-                    ? T.working
-                    : ch.tone === "danger"
-                      ? T.danger
-                      : T.dim;
-                const bg = sel
-                  ? ch.tone === "working"
-                    ? T.working
-                    : ch.tone === "danger"
-                      ? T.danger
-                      : T.focus
-                  : T.selection;
+                const fg = ch.tone === "working" ? T.working : ch.tone === "danger" ? T.danger : T.dim;
                 return (
                   <box
                     key={ch.id}
-                    paddingLeft={1}
                     paddingRight={1}
-                    backgroundColor={bg}
+                    backgroundColor={sel ? T.selection : undefined}
                     onMouseDown={() => {
                       setFocusedIdx(idx);
                       void activate(idx);
                     }}
                   >
-                    <text fg={fg}>{sel ? <b>{ch.label}</b> : ch.label}</text>
+                    <text>
+                      <span fg={T.focus}>{sel ? "▸ " : "  "}</span>
+                      <span fg={sel ? T.ink : fg}>{sel ? <b>{ch.label}</b> : ch.label}</span>
+                    </text>
                   </box>
                 );
               })}
               {proposedEdit && onOpenProposedEdit ? (
-                <box
-                  paddingLeft={1}
-                  paddingRight={1}
-                  backgroundColor={T.elevated}
-                  onMouseDown={() => void onOpenProposedEdit(proposedEdit)}
-                >
-                  <text fg={T.focus}>
-                    <b>View proposed edit</b>
-                  </text>
+                <box paddingLeft={1} paddingRight={1} onMouseDown={() => void onOpenProposedEdit(proposedEdit)}>
+                  <text fg={T.focus}>View proposed edit</text>
                 </box>
               ) : null}
             </box>
+            {stillPending ? (
+              <text fg={focusedIdx < 0 ? T.warn : T.muted}>
+                {focusedIdx < 0
+                  ? NOTHING_CHOSEN_LINE
+                  : `Enter confirms your choice: ${choices[focusedIdx]?.label ?? ""}.`}
+              </text>
+            ) : null}
           </box>
         )}
 
         <KeyHints
           hints={
             !stillPending
-              ? [{ key: "Esc / Enter", label: "close" }]
+              ? [{ key: "Esc", label: "close" }]
               : isQuestion
                 ? [
-                    { key: "Enter", label: isFinalQuestion ? "send answer" : "next question" },
-                    ...(hasMultipleQuestions && questionIdx > 0
-                      ? [{ key: "Shift+Tab", label: "previous" }]
-                      : []),
-                    ...(questionOptions.length > 0
-                      ? [{ key: "Tab", label: "switch options/input" }]
-                      : []),
-                    { key: "Esc", label: "leave pending" },
+                    ...(questionOptions.length > 0 ? [{ key: "↑ ↓", label: "choose" }] : []),
+                    { key: "Enter", label: isFinalQuestion ? "send your answer" : "next question" },
+                    { key: "Esc", label: "leave it waiting" },
                   ]
                 : [
-                    { key: "Tab / ←→", label: "select choice" },
-                    { key: "Enter", label: "confirm selected" },
-                    { key: "Esc", label: "leave pending" },
+                    { key: "← →", label: "choose" },
+                    { key: "Enter", label: "confirm your choice" },
+                    { key: "Esc", label: "leave it waiting" },
                   ]
           }
           width={innerW}
