@@ -125,13 +125,11 @@ export interface ThreadDrawerProps {
   resolveAudience: (draftText: string) => ComposerAudiencePreview;
   computeCompletions?: (draftText: string) => PromptCompletionItem[];
   onSubmitDraft: (plainText: string) => void;
-  alsoSendToChannel: boolean;
   sending?: boolean;
   typingNames?: readonly string[];
   reducedMotion?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
-  onToggleAlsoSend: () => void;
   onFocusComposer: () => void;
   onRemoveGuest: (profile: string) => void;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;

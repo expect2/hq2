@@ -127,7 +127,6 @@ import { resolveWorkspaceTypingIndicators } from "./TypingIndicatorBar.js";
 import {
   extractCreatedMessage,
   filterUnmatchedOptimisticEntries,
-  findChannelCopyEcho,
   findServerEchoForEntry,
   isHumanBoardMessage,
   nextOptimisticId,
@@ -135,7 +134,6 @@ import {
   pruneConfirmedOptimisticReplies,
   type OptimisticPostEntry,
   type OptimisticReplyEntry,
-  type PendingChannelCopyRetry,
   type ServerMessageLite,
   type UnsettledDecisionRetry,
 } from "./optimistic-send.js";
@@ -372,7 +370,6 @@ export function WorkspaceApp({
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
   const [optimisticReplies, setOptimisticReplies] = useState<Record<string, OptimisticReplyEntry[]>>({});
   const knownReceiptIdsRef = useRef<Set<string>>(new Set());
-  const [pendingChannelCopyRetry, setPendingChannelCopyRetry] = useState<PendingChannelCopyRetry | null>(null);
   const [unsettledDecisionRetries, setUnsettledDecisionRetries] = useState<Record<string, UnsettledDecisionRetry>>({});
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
@@ -577,7 +574,6 @@ export function WorkspaceApp({
   const draftsRef = useRef<Record<string, string>>({});
   const inFlightSendKeysRef = useRef<Set<string>>(new Set());
   const [sendingKeys, setSendingKeys] = useState<Set<string>>(() => new Set());
-  const [alsoSendToChannel, setAlsoSendToChannel] = useState(false);
   const [answeringRequest, setAnsweringRequest] = useState<{
     threadId: string;
     label: string;
@@ -1075,22 +1071,6 @@ export function WorkspaceApp({
     setOptimisticReplies((prev) => pruneConfirmedOptimisticReplies(prev, threadCache, localMessagesByConv));
   }, [threadCache, localMessagesByConv]);
 
-  // Retire a pending channel-copy retry as soon as an independent channel read reflects the delayed copy (astra 900)
-  useEffect(() => {
-    if (!pendingChannelCopyRetry) return;
-    const echo = findChannelCopyEcho(
-      pendingChannelCopyRetry,
-      threads,
-      normalizeChannel,
-      knownReceiptIdsRef.current,
-    );
-    if (echo) {
-      knownReceiptIdsRef.current.add(echo.id);
-      setPendingChannelCopyRetry(null);
-      pushToast("info", "Channel copy confirmed.");
-    }
-  }, [pendingChannelCopyRetry, threads, pushToast]);
-
   // Surface any corrupt workspace.json load warning once on boot (review 453)
   useEffect(() => {
     if (initialSnapshot.workspaceWarning) {
@@ -1543,6 +1523,80 @@ export function WorkspaceApp({
     () => new Set(effectiveWorkspace.settledDecisionIds ?? []),
     [effectiveWorkspace.settledDecisionIds],
   );
+  // Threads that ask the human for a decision and have not been answered.
+  const openRequestIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const th of threads) {
+      const labels = th.labels ?? {};
+      if (labels.status !== "open") continue;
+      const isRequest =
+        labels.request === "decision" ||
+        labels.request === "question" ||
+        normalizeChannel(th.channel) === "decisions";
+      if (isRequest && !settledIdSet.has(th.id)) ids.add(th.id);
+    }
+    return ids;
+  }, [threads, settledIdSet]);
+  const openRequestIdsRef = useRef(openRequestIds);
+  openRequestIdsRef.current = openRequestIds;
+  const settleAnsweredThread = useCallback(
+    async (
+      threadId: string,
+      opts?: { convId?: string; isRetry?: boolean },
+    ): Promise<boolean> => {
+      const convId = opts?.convId ?? activeConvIdRef.current;
+      setUnsettledDecisionRetries((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      setLocalSettledDecisions((prev) => {
+        if (prev.has(threadId)) return prev;
+        const next = new Set(prev);
+        next.add(threadId);
+        return next;
+      });
+      const persist = backend.markDecisionSettled?.bind(backend);
+      if (!persist) return true;
+      try {
+        if (opts?.isRetry) {
+          await persist(threadId);
+        } else {
+          try {
+            await persist(threadId);
+          } catch {
+            await persist(threadId);
+          }
+        }
+        if (opts?.isRetry) {
+          pushToast("info", "Decision settled.");
+        }
+        return true;
+      } catch {
+        setLocalSettledDecisions((prev) => {
+          if (!prev.has(threadId)) return prev;
+          const next = new Set(prev);
+          next.delete(threadId);
+          return next;
+        });
+        setUnsettledDecisionRetries((prev) => ({
+          ...prev,
+          [threadId]: {
+            threadId,
+            convId,
+            label: "Answer sent — press Enter to retry marking as answered",
+          },
+        }));
+        pushToast(
+          "warn",
+          "Your answer was sent, but hq2 could not record the request as answered. Press Enter to retry without posting again.",
+        );
+        return false;
+      }
+    },
+    [backend, pushToast],
+  );
   const teamPageData = useMemo(() => {
     if (!activePageChannel) return null;
     const chan = normalizeChannel(activePageChannel);
@@ -1685,15 +1739,11 @@ export function WorkspaceApp({
         workspace,
       });
       if (sidePanel?.kind !== "thread") return base;
-      if (
-        pendingChannelCopyRetry &&
-        pendingChannelCopyRetry.threadId === sidePanel.threadId &&
-        !draftText.trim()
-      ) {
-        const chName = activeTeam ? `#${activeTeam.name}` : activeGroup?.name ?? "channel";
+      const pendingSettle = unsettledDecisionRetries[sidePanel.threadId];
+      if (pendingSettle && !draftText.trim()) {
         return {
-          label: `Thread reply posted — press Enter to retry copy to ${chName}`,
-          compactLabel: "↵ retry channel copy",
+          label: pendingSettle.label,
+          compactLabel: "↵ retry marking answered",
           guestInvites: [],
           tone: "warn" as const,
         };
@@ -1714,7 +1764,7 @@ export function WorkspaceApp({
         compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply (${shortTopic})`),
       };
     },
-    [target, snapshot, workspace, sidePanel, pendingChannelCopyRetry, activeTeam, activeGroup, threadCache, threads, localMessagesByConv, activeConvId],
+    [target, snapshot, workspace, sidePanel, unsettledDecisionRetries, threadCache, threads, localMessagesByConv, activeConvId],
   );
 
   // Inline `@` mention & `/` slash-command completions (run locally inside PromptBox)
@@ -2317,8 +2367,15 @@ export function WorkspaceApp({
             const updated = await backend.listBoardThreads?.().catch(() => null);
             if (updated) setThreads(updated);
           } else {
-            const updated = await backend.listBoardThreads?.().catch(() => null);
-            if (updated) setThreads(updated);
+            const updated = await backend.listBoardThreads
+              ?.(channel, { fresh: true, throwOnError: true })
+              .catch(() => null);
+            if (updated) {
+              setThreads((prev) => [
+                ...prev.filter((th) => normalizeChannel(th.channel) !== normCh),
+                ...updated,
+              ]);
+            }
             const serverLite: ServerMessageLite[] = (updated ?? [])
               .filter((th) => normalizeChannel(th.channel) === normCh)
               .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
@@ -2487,27 +2544,18 @@ export function WorkspaceApp({
       const submittedRaw = livePlainText;
       const text = submittedRaw.trim();
       const submittedKey = activeThreadDraftKeyRef.current;
-      const channelCopyRetry =
-        !text && pendingChannelCopyRetry && pendingChannelCopyRetry.threadId === tid
-          ? pendingChannelCopyRetry
-          : null;
-      if ((!text && !channelCopyRetry) || inFlightSendKeysRef.current.has(submittedKey)) return;
-      if (!channelCopyRetry && hasAmbiguousRecipient(text, true)) return;
+      const settleRetry = !text ? unsettledDecisionRetries[tid] ?? null : null;
+      if ((!text && !settleRetry) || inFlightSendKeysRef.current.has(submittedKey)) return;
+      if (!settleRetry && hasAmbiguousRecipient(text, true)) return;
 
       const currentConvId = activeConvId;
       const currentTeam = activeTeam;
       const currentGroup = activeGroup;
-      const sendToChannel = channelCopyRetry ? false : alsoSendToChannel;
-
-      if (pendingChannelCopyRetry?.threadId === tid) {
-        setPendingChannelCopyRetry(null);
-      }
 
       // Clear synchronously BEFORE awaiting RPC so typing while in flight is NEVER erased
-      if (!channelCopyRetry) {
+      if (!settleRetry) {
         draftsRef.current[submittedKey] = "";
         panelPromptRef.current?.setText("");
-        setAlsoSendToChannel(false);
       }
 
       inFlightSendKeysRef.current.add(submittedKey);
@@ -2517,19 +2565,6 @@ export function WorkspaceApp({
         return next;
       });
       let replyTempId: string | null = null;
-      let channelTempId: string | null = null;
-      let replyAlreadySucceeded = Boolean(channelCopyRetry);
-      let channelCopyTarget: {
-        channel: string;
-        text: string;
-        baselineServerIds: ReadonlySet<string>;
-      } | null = channelCopyRetry
-        ? {
-            channel: channelCopyRetry.channel,
-            text: channelCopyRetry.text,
-            baselineServerIds: channelCopyRetry.baselineServerIds,
-          }
-        : null;
       const removeOptReply = (tempId: string) => {
         setOptimisticReplies((prev) => {
           const remaining = (prev[tid] ?? []).filter((r) => r.tempId !== tempId);
@@ -2555,115 +2590,15 @@ export function WorkspaceApp({
           };
         });
       };
-      const removeOptPost = (tempId: string) => {
-        setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== tempId));
-      };
-      const confirmOptPost = (tempId: string, created: BoardMessage) => {
-        const realId = created.threadId || created.id;
-        knownReceiptIdsRef.current.add(realId);
-        knownReceiptIdsRef.current.add(created.id);
-        setOptimisticPosts((prev) =>
-          prev.map((p) =>
-            p.tempId === tempId ? { ...p, pending: false, confirmedId: realId, message: created } : p,
-          ),
-        );
-      };
 
       const threadChannel =
         threadCache[tid]?.root.channel ??
         (currentTeam ? currentTeam.boardChannel : currentGroup?.boardChannel ?? currentConvId);
 
       try {
-        if (channelCopyRetry && backend.postBoardMessage) {
-          // Recheck current & fresh uncached target-channel read BEFORE writing so a delayed copy is never double-posted (astra 900, 904)
-          const normCh = normalizeChannel(channelCopyRetry.channel);
-          const existingEcho = findChannelCopyEcho(
-            channelCopyRetry,
-            threads,
-            normalizeChannel,
-            knownReceiptIdsRef.current,
-          );
-          if (existingEcho) {
-            knownReceiptIdsRef.current.add(existingEcho.id);
-            pushToast("info", "Channel copy confirmed.");
-            return;
-          }
-          if (backend.listBoardThreads) {
-            let preCheckThreads: BoardThreadSummary[];
-            try {
-              preCheckThreads = await backend.listBoardThreads(channelCopyRetry.channel, {
-                fresh: true,
-                throwOnError: true,
-              });
-            } catch (checkErr) {
-              const checkMsg = checkErr instanceof Error ? checkErr.message : String(checkErr);
-              setPendingChannelCopyRetry(channelCopyRetry);
-              pushToast(
-                "warn",
-                `Could not verify channel copy (${checkMsg}) — retry kept pending; press Enter to try again.`,
-              );
-              return;
-            }
-            const delayedEcho = findChannelCopyEcho(
-              channelCopyRetry,
-              preCheckThreads,
-              normalizeChannel,
-              knownReceiptIdsRef.current,
-            );
-            if (delayedEcho) {
-              knownReceiptIdsRef.current.add(delayedEcho.id);
-              setThreads((prev) => [
-                ...prev.filter((th) => normalizeChannel(th.channel) !== normCh),
-                ...preCheckThreads,
-              ]);
-              pushToast("info", "Channel copy confirmed.");
-              return;
-            }
-          }
-          // Retry ONLY the failed channel copy without reposting the succeeded thread reply (astra 881 #2)
-          const cTempId = nextOptimisticId();
-          channelTempId = cTempId;
-          const optPost: OptimisticPostEntry = {
-            tempId: cTempId,
-            convId: channelCopyRetry.convId,
-            channel: channelCopyRetry.channel,
-            pending: true,
-            baselineServerIds: channelCopyRetry.baselineServerIds,
-            message: {
-              id: cTempId,
-              channel: channelCopyRetry.channel,
-              text: channelCopyRetry.text,
-              createdAt: new Date().toISOString(),
-              by: { name: "you" },
-            },
-          };
-          setOptimisticPosts((prev) => [...prev, optPost]);
-          const postedCh = extractCreatedMessage(
-            await backend.postBoardMessage(channelCopyRetry.channel, channelCopyRetry.text),
-          );
-          if (postedCh) {
-            confirmOptPost(cTempId, postedCh);
-            channelTempId = null;
-            const updated = await backend.listBoardThreads?.().catch(() => null);
-            if (updated) setThreads(updated);
-          } else {
-            const updated = await backend.listBoardThreads?.().catch(() => null);
-            if (updated) setThreads(updated);
-            const serverLite: ServerMessageLite[] = (updated ?? [])
-              .filter((th) => normalizeChannel(th.channel) === normCh)
-              .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
-            const echo = findServerEchoForEntry(optPost, serverLite, knownReceiptIdsRef.current);
-            removeOptPost(cTempId);
-            channelTempId = null;
-            if (echo) {
-              knownReceiptIdsRef.current.add(echo.id);
-            } else {
-              setPendingChannelCopyRetry(channelCopyRetry);
-              pushToast("warn", "Channel copy delivery unconfirmed — press Enter to retry copy only.");
-              return;
-            }
-          }
-          pushToast("info", "Copied reply to channel.");
+        if (settleRetry) {
+          // Retry ONLY settling this decision thread without reposting the answer (review 486, fable 910)
+          await settleAnsweredThread(tid, { convId: settleRetry.convId, isRetry: true });
         } else if (isLocalThread && backend.sendLocalConversationPost) {
           const curLocal =
             localMessagesByConv[currentConvId] ??
@@ -2706,7 +2641,6 @@ export function WorkspaceApp({
             // Keep confirmed local reply receipt even if follow-up getLocalMessages fails (astra 882)
             confirmOptReply(tempId, createdLocal);
             replyTempId = null;
-            replyAlreadySucceeded = true;
           }
           const refreshed = await backend.getLocalMessages?.(currentConvId).catch(() => null);
           if (refreshed) {
@@ -2741,42 +2675,6 @@ export function WorkspaceApp({
           }));
           scrollPaneTo("thread", "bottom");
 
-          const channelForAlso =
-            sendToChannel && (currentTeam || currentGroup) && backend.postBoardMessage
-              ? currentTeam
-                ? currentTeam.boardChannel
-                : currentGroup!.boardChannel
-              : null;
-          let optChannelEntry: OptimisticPostEntry | null = null;
-          if (channelForAlso) {
-            const normCh = normalizeChannel(channelForAlso);
-            const baselinePostIds = new Set(
-              threads.filter((th) => normalizeChannel(th.channel) === normCh).map((th) => th.id),
-            );
-            const cTempId = nextOptimisticId();
-            channelTempId = cTempId;
-            channelCopyTarget = {
-              channel: channelForAlso,
-              text,
-              baselineServerIds: baselinePostIds,
-            };
-            optChannelEntry = {
-              tempId: cTempId,
-              convId: currentConvId,
-              channel: channelForAlso,
-              pending: true,
-              baselineServerIds: baselinePostIds,
-              message: {
-                id: cTempId,
-                channel: channelForAlso,
-                text,
-                createdAt: new Date().toISOString(),
-                by: { name: "you" },
-              },
-            };
-            setOptimisticPosts((prev) => [...prev, optChannelEntry!]);
-          }
-
           const created = extractCreatedMessage(await backend.replyBoardThread(tid, text));
           if (created) {
             // Confirm receipt WITHOUT self-populating threadCache so stale refreshes keep count 1->1->1 (astra 881 #1)
@@ -2788,8 +2686,9 @@ export function WorkspaceApp({
             );
             // A reply in a thread that asks the human for a decision is the answer. Record it as settled, so it
             // leaves Activity and loses its "asks you" mark wherever the reply was written.
-            if (openRequestIdsRef.current.has(tid)) settleAnsweredThread(tid);
-            replyAlreadySucceeded = true;
+            if (openRequestIdsRef.current.has(tid)) {
+              void settleAnsweredThread(tid, { convId: currentConvId });
+            }
             const refreshedThread = await backend.readBoardThread?.(tid).catch(() => null);
             if (refreshedThread) {
               setThreadCache((prev) => ({ ...prev, [tid]: refreshedThread }));
@@ -2821,86 +2720,31 @@ export function WorkspaceApp({
                 panelPromptRef.current?.setText(restored);
               }
               pushToast("warn", "Delivery unconfirmed — draft restored; check before resending.");
-              if (channelTempId) {
-                removeOptPost(channelTempId);
-                channelTempId = null;
-              }
               return;
             }
             knownReceiptIdsRef.current.add(echo.id);
-            replyAlreadySucceeded = true;
-          }
-
-          if (channelForAlso && channelTempId && backend.postBoardMessage) {
-            const cTempId = channelTempId;
-            const postedCh = extractCreatedMessage(await backend.postBoardMessage(channelForAlso, text));
-            if (postedCh) {
-              confirmOptPost(cTempId, postedCh);
-              channelTempId = null;
-              const updated = await backend.listBoardThreads?.().catch(() => null);
-              if (updated) setThreads(updated);
-            } else {
-              const updated = await backend.listBoardThreads?.().catch(() => null);
-              if (updated) setThreads(updated);
-              const normCh = normalizeChannel(channelForAlso);
-              const serverLite: ServerMessageLite[] = (updated ?? [])
-                .filter((th) => normalizeChannel(th.channel) === normCh)
-                .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
-              const echo = optChannelEntry
-                ? findServerEchoForEntry(optChannelEntry, serverLite, knownReceiptIdsRef.current)
-                : null;
-              removeOptPost(cTempId);
-              channelTempId = null;
-              if (echo) {
-                knownReceiptIdsRef.current.add(echo.id);
-              } else {
-                // Thread reply succeeded; channel copy returned null with no server copy -> offer channel-only retry (astra 893 #2, 900)
-                setPendingChannelCopyRetry({
-                  threadId: tid,
-                  convId: currentConvId,
-                  channel: channelForAlso,
-                  text,
-                  baselineServerIds: optChannelEntry?.baselineServerIds ?? new Set<string>(),
-                });
-                pushToast(
-                  "warn",
-                  "Thread reply posted; channel copy unconfirmed — press Enter to retry copy only.",
-                );
-              }
+            updateReadState((prev) =>
+              markThreadSeen(prev, tid, prev.threads[tid]?.seen ?? 0, new Date().toISOString(), { joined: true }),
+            );
+            if (openRequestIdsRef.current.has(tid)) {
+              void settleAnsweredThread(tid, { convId: currentConvId });
             }
           }
         }
       } catch (err) {
         if (replyTempId) removeOptReply(replyTempId);
-        if (channelTempId) removeOptPost(channelTempId);
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (replyAlreadySucceeded && channelCopyTarget) {
-          // Thread reply ALREADY succeeded; only channel copy failed -> keep thread receipt intact
-          // and offer retry for the channel copy alone so Enter never double-posts the thread reply (astra 881 #2)!
-          setPendingChannelCopyRetry({
-            threadId: tid,
-            convId: currentConvId,
-            channel: channelCopyTarget.channel,
-            text: channelCopyTarget.text,
-            baselineServerIds: channelCopyTarget.baselineServerIds,
-          });
-          pushToast(
-            "warn",
-            `Thread reply posted, but channel copy failed (${errMsg}). Press Enter to retry channel copy only.`,
-          );
-        } else {
-          const newer = draftsRef.current[submittedKey] ?? "";
-          const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
-          draftsRef.current[submittedKey] = restored;
-          const stillOnSubmitted = activeThreadDraftKeyRef.current === submittedKey;
-          if (stillOnSubmitted) {
-            panelPromptRef.current?.setText(restored);
-          }
-          pushToast(
-            "error",
-            stillOnSubmitted ? errMsg : `Thread reply failed (${errMsg}) — draft kept in that thread.`,
-          );
+        const newer = draftsRef.current[submittedKey] ?? "";
+        const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+        draftsRef.current[submittedKey] = restored;
+        const stillOnSubmitted = activeThreadDraftKeyRef.current === submittedKey;
+        if (stillOnSubmitted) {
+          panelPromptRef.current?.setText(restored);
         }
+        pushToast(
+          "error",
+          stillOnSubmitted ? errMsg : `Thread reply failed (${errMsg}) — draft kept in that thread.`,
+        );
       } finally {
         inFlightSendKeysRef.current.delete(submittedKey);
         setSendingKeys((prev) => {
@@ -2915,7 +2759,6 @@ export function WorkspaceApp({
       sidePanel,
       backend,
       activeConvId,
-      alsoSendToChannel,
       activeTeam,
       activeGroup,
       pushToast,
@@ -2924,8 +2767,9 @@ export function WorkspaceApp({
       threadLoadErrors,
       localMessagesByConv,
       workspace.localConversations,
-      threads,
-      pendingChannelCopyRetry,
+      unsettledDecisionRetries,
+      settleAnsweredThread,
+      updateReadState,
       scrollPaneTo,
     ],
   );
@@ -3125,50 +2969,6 @@ export function WorkspaceApp({
     artifacts,
     handleOpenArtifactBrowser,
   ]);
-
-  // Threads that ask the human for a decision and have not been answered.
-  const openRequestIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const th of threads) {
-      const labels = th.labels ?? {};
-      if (labels.status !== "open") continue;
-      const isRequest =
-        labels.request === "decision" ||
-        labels.request === "question" ||
-        normalizeChannel(th.channel) === "decisions";
-      if (isRequest && !settledIdSet.has(th.id)) ids.add(th.id);
-    }
-    return ids;
-  }, [threads, settledIdSet]);
-  const openRequestIdsRef = useRef(openRequestIds);
-  openRequestIdsRef.current = openRequestIds;
-  const settleAnsweredThread = useCallback(
-    (threadId: string) => {
-      setLocalSettledDecisions((prev) => {
-        if (prev.has(threadId)) return prev;
-        const next = new Set(prev);
-        next.add(threadId);
-        return next;
-      });
-      const persist = backend.markDecisionSettled?.bind(backend);
-      if (!persist) return;
-      void persist(threadId)
-        .catch(() => persist(threadId))
-        .catch(() => {
-          setLocalSettledDecisions((prev) => {
-            if (!prev.has(threadId)) return prev;
-            const next = new Set(prev);
-            next.delete(threadId);
-            return next;
-          });
-          pushToast(
-            "warn",
-            "Your answer was sent, but hq2 could not record the request as answered. It stays listed for now.",
-          );
-        });
-    },
-    [backend, pushToast],
-  );
 
   // A paste that arrives before the message box exists (right after opening a thread) is held like typed text.
   useTextPaste((text, event) => {
@@ -6285,13 +6085,11 @@ export function WorkspaceApp({
                 resolveAudience={resolveThreadAudience}
                 computeCompletions={computeCompletions}
                 onSubmitDraft={submitThreadDraft}
-                alsoSendToChannel={alsoSendToChannel}
                 sending={sendingKeys.has(threadDraftKey)}
                 typingNames={threadTypingNames}
                 reducedMotion={reducedMotion}
                 textareaRef={panelComposerRef}
                 promptControlRef={panelPromptRef}
-                onToggleAlsoSend={() => setAlsoSendToChannel((v) => !v)}
                 onFocusComposer={() => setFocusRegion("panel-composer")}
                 onRemoveGuest={(profile) => {
                   void backend.removeThreadGuest?.(sidePanel.threadId, profile).then(() => {

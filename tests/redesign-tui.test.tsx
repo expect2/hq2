@@ -1388,10 +1388,10 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
-  // 2. Missing in `settleAnsweredThread`: after both attempts fail there is no way to retry the settlement alone.
-  //    The old path kept a "press Enter to retry settling" state on the answer box; the thread has nothing like
-  //    it, so the only thing the human can do is post a second reply.
-  it.fails("TODO review 486 on the thread path: a failed settlement can be retried without posting again", async () => {
+  // 2. When `settleAnsweredThread` exhausts its automatic retry, `unsettledDecisionRetries` keeps a
+  //    thread-scoped "press Enter to retry marking as answered" state so empty Enter retries ONLY
+  //    `markDecisionSettled` without posting a duplicate reply (review 486, fable 910).
+  it("review 486 on the thread path: a failed settlement can be retried without posting again", async () => {
     const { mountDecision, replyOk, flakySettle } = decision486();
     const reply = replyOk();
     const markSettledFlaky = flakySettle();
@@ -2467,8 +2467,6 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
             tone: "default",
           })}
           onSubmitDraft={() => {}}
-          alsoSendToChannel={false}
-          onToggleAlsoSend={() => {}}
           onFocusComposer={() => {}}
           onRemoveGuest={() => {}}
           onClose={() => {}}
