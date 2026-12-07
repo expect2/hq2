@@ -4367,4 +4367,185 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("shows optimistic posts and thread replies immediately with sending…, reconciles without duplicates, and rolls back on error (meir 845, astra 854)", async () => {
+    const team = {
+      id: "t-opt",
+      name: "atlas",
+      boardChannel: "hq/atlas",
+      createdAt: "2026-11-20T08:00:00Z",
+    };
+    const ella = makeAgent("s-ella", "ella", {
+      teamId: team.id,
+      boardProfile: "atlas-ella",
+      status: "completed",
+    });
+    const snap = makeSnapshot({ teams: [team], sessions: [ella] });
+    snap.workspace!.lastConversationId = "team:t-opt";
+
+    const rootMsg: BoardMessage = {
+      id: "th_opt_root",
+      channel: "hq/atlas",
+      by: { profile: "atlas-ella" },
+      createdAt: "2026-11-20T08:00:00Z",
+      text: "Existing kickoff post",
+    };
+    const summaries: BoardThreadSummary[] = [
+      {
+        id: rootMsg.id,
+        channel: rootMsg.channel,
+        authorLabel: "atlas-ella",
+        isHuman: false,
+        title: "Existing kickoff post",
+        preview: rootMsg.text,
+        rootText: rootMsg.text,
+        replyCount: 1,
+        labels: {},
+        createdAt: rootMsg.createdAt,
+        updatedAt: rootMsg.createdAt,
+      },
+    ];
+    const replies: BoardMessage[] = [
+      {
+        id: "r-initial",
+        threadId: rootMsg.id,
+        channel: rootMsg.channel,
+        by: { profile: "atlas-ella" },
+        createdAt: "2026-11-20T08:01:00Z",
+        text: "Initial reply in thread",
+      },
+    ];
+
+    let resolvePost!: (m: BoardMessage) => void;
+    let resolveReply!: (m: BoardMessage) => void;
+    let rejectNextReply = false;
+    const readBoardThread = vi.fn(async (tid: string) => {
+      expect(tid.startsWith("optimistic:")).toBe(false);
+      return { root: rootMsg, replies: [...replies] };
+    });
+
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [...summaries],
+      readBoardThread,
+      postBoardMessage: vi.fn(
+        () =>
+          new Promise<BoardMessage>((res) => {
+            resolvePost = res;
+          }),
+      ),
+      replyBoardThread: vi.fn((_tid: string, _text: string) => {
+        if (rejectNextReply) {
+          return Promise.reject(new Error("network offline"));
+        }
+        return new Promise<BoardMessage>((res) => {
+          resolveReply = res;
+        });
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 140, rows: 32 },
+    );
+    try {
+      await tui.settle();
+
+      // 1. Channel post appears optimistically IMMEDIATELY while RPC is still held
+      tui.stdin.write("OPTIMISTIC_CHANNEL_POST\r");
+      await tui.settle();
+      const pendingPostFrame = tui.lastFrame();
+      expect(pendingPostFrame).toContain("OPTIMISTIC_CHANNEL_POST");
+      expect(pendingPostFrame).toContain("sending…");
+
+      // Attempting to open a thread on the still-sending post shows a calm toast & never calls readBoardThread
+      await keys(tui, ESC, DOWN, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Still sending that post");
+      expect(readBoardThread).not.toHaveBeenCalled();
+
+      // Deliver confirmed post -> sending… clears and post appears exactly once
+      const confirmedPost: BoardMessage = {
+        id: "msg_real_post",
+        channel: "hq/atlas",
+        by: { name: "you" },
+        createdAt: "2026-11-20T08:05:00Z",
+        text: "OPTIMISTIC_CHANNEL_POST",
+      };
+      summaries.push({
+        id: confirmedPost.id,
+        channel: confirmedPost.channel,
+        authorLabel: "you",
+        isHuman: true,
+        title: confirmedPost.text,
+        preview: confirmedPost.text,
+        rootText: confirmedPost.text,
+        replyCount: 0,
+        labels: {},
+        createdAt: confirmedPost.createdAt,
+        updatedAt: confirmedPost.createdAt,
+      });
+      resolvePost(confirmedPost);
+      await tui.settle();
+      await tui.settle();
+      const confirmedPostFrame = tui.lastFrame();
+      expect(confirmedPostFrame).toContain("OPTIMISTIC_CHANNEL_POST");
+      expect(confirmedPostFrame).not.toContain("sending…");
+      expect(confirmedPostFrame.match(/OPTIMISTIC_CHANNEL_POST/g)?.length).toBe(1);
+
+      // 2. Open th_opt_root (post 0) and send a thread reply while RPC is held -> appears immediately with sending…
+      await keys(tui, "\x1b[A", "\r");
+      await tui.settle();
+      tui.stdin.write("OPTIMISTIC_THREAD_REPLY\r");
+      await tui.settle();
+      const splitRight = () =>
+        tui
+          .lastFrame()
+          .split("\n")
+          .map((l) => l.split("│").at(-1) ?? l)
+          .join("\n");
+      expect(splitRight()).toContain("OPTIMISTIC_THREAD_REPLY");
+      expect(splitRight()).toContain("sending…");
+
+      // Resolve reply even BEFORE server readBoardThread reflects it -> sending… clears, reply stays visible once!
+      const confirmedReply: BoardMessage = {
+        id: "msg_real_reply",
+        threadId: rootMsg.id,
+        channel: "hq/atlas",
+        by: { name: "you" },
+        createdAt: "2026-11-20T08:06:00Z",
+        text: "OPTIMISTIC_THREAD_REPLY",
+      };
+      resolveReply(confirmedReply);
+      await tui.settle();
+      await tui.settle();
+      expect(splitRight()).toContain("OPTIMISTIC_THREAD_REPLY");
+      expect(splitRight()).not.toContain("sending…");
+      expect(splitRight().match(/OPTIMISTIC_THREAD_REPLY/g)?.length).toBe(1);
+
+      // Now server catches up via board.activity -> STILL exactly one copy (zero duplicates!)
+      replies.push(confirmedReply);
+      backend.emit({ type: "board.activity", channel: "hq/atlas", threadId: rootMsg.id });
+      await tui.settle();
+      await tui.settle();
+      expect(splitRight().match(/OPTIMISTIC_THREAD_REPLY/g)?.length).toBe(1);
+
+      // 3. Rejected send rolls back optimistic reply, restores draft to composer, and shows error toast
+      rejectNextReply = true;
+      tui.stdin.write("WILL_FAIL_REPLY\r");
+      await tui.settle();
+      await tui.settle();
+      const afterFail = tui.lastFrame();
+      expect(afterFail).toContain("network offline");
+      expect(afterFail).not.toContain("sending…");
+      // Restored in composer (lines after the composer header), NOT stuck as a message in the thread stream
+      const rightLines = splitRight().split("\n");
+      const composerRuleIdx = rightLines.findIndex((l) => l.includes("Reply (Existing"));
+      const streamText = rightLines.slice(0, composerRuleIdx).join("\n");
+      const composerText = rightLines.slice(composerRuleIdx).join("\n");
+      expect(streamText).not.toContain("WILL_FAIL_REPLY");
+      expect(composerText).toContain("WILL_FAIL_REPLY");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

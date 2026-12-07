@@ -502,7 +502,9 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
       const groupedWithPrev =
         !isRequest &&
         !artifact &&
+        !post.pending &&
         prev !== undefined &&
+        !prev.pending &&
         prev.authorName === post.authorName &&
         !prev.isOpenRequest &&
         !prev.pendingInteraction &&

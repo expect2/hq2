@@ -3,6 +3,7 @@ import { useRenderer } from "@opentui/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { AgentSession, BoardMessage, BoardThread } from "../../shared/protocol.js";
 import type { ArtifactSummary } from "../../shared/artifacts.js";
+import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
 import { getActiveThemeName, statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import {
@@ -154,6 +155,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
     [searchController, msg.id],
   );
   const time = formatSpecTimestamp(msg.createdAt);
+  const isPending = msg.id.startsWith(OPTIMISTIC_ID_PREFIX);
 
   return (
     <box
@@ -170,6 +172,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
             <b>{author}</b>
           </span>
           <span fg={T.muted}>  {time}</span>
+          {isPending ? <span fg={T.muted}>  sending…</span> : null}
         </text>
         {passage && onOpenArtifactPassage ? (
           <text
