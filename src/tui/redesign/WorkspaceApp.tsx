@@ -282,7 +282,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-queue", label: "/queue", detail: "Queue a message for after the agent's current run", insertText: "/queue " },
   { id: "cmd-group", label: "/group", detail: "Create a new group conversation", insertText: "/group" },
   { id: "cmd-ranking", label: "/ranking", detail: "Configure point person model ranking", insertText: "/ranking" },
-  { id: "cmd-team-settings", label: "/team-settings", detail: "Team subagents & ephemeral agents settings", insertText: "/team-settings" },
+  { id: "cmd-team-settings", label: "/team-settings", detail: "Team subagents & helper settings", insertText: "/team-settings" },
   { id: "cmd-help", label: "/help", detail: "Show keyboard & slash shortcuts", insertText: "/help" },
   { id: "cmd-quit", label: "/quit", detail: "Close TUI (agents keep running)", insertText: "/quit" },
 ];
@@ -1837,7 +1837,7 @@ export function WorkspaceApp({
             id: `work-req:${s.id}:${pending.id}`,
             sessionId: s.id,
             interactionId: pending.id,
-            agentName: `${s.work.ownerName} › work "${s.work.title}"`,
+            agentName: `${s.work.ownerName}'s helper "${s.work.title}"`,
             requestKind: pending.kind === "question" ? "question" : "permission",
             text:
               pending.kind === "question"
@@ -3150,7 +3150,7 @@ export function WorkspaceApp({
         id: "team-settings",
         title: `Team settings: #${team.name}`,
         section: "Actions",
-        detail: `subagents: ${team.subagents ?? "on"} · ephemeral: ${team.ephemeralSubagents ?? "default"}`,
+        detail: `subagents: ${team.subagents ?? "on"} · helpers: ${team.ephemeralSubagents ?? "default"}`,
         shortcut: "/team-settings",
         run: () => setDialog({ kind: "team-settings", team }),
       });
@@ -7152,7 +7152,7 @@ export function WorkspaceApp({
             const updated = await backend.updateTeamSettings(params);
             pushToast(
               "info",
-              `Updated #${updated.name} settings (ephemeral subagents: ${updated.ephemeralSubagents ?? "default"}).`,
+              `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}).`,
             );
           }}
           onClose={() => setDialog(null)}
@@ -7167,7 +7167,7 @@ export function WorkspaceApp({
             request={{
               sessionId: req.workSessionId,
               host: "local",
-              agentName: `${req.ownerName} › work "${req.workTitle}"`,
+              agentName: `${req.ownerName}'s helper "${req.workTitle}"`,
               cwd: req.worktreePath,
               interaction: {
                 id: req.id,

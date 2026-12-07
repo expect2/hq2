@@ -134,9 +134,9 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
 
   const subagents = SUBAGENT_CYCLE[subIdx] ?? "inherit";
   const ephemeralSubagents = SUBAGENT_CYCLE[ephIdx] ?? "inherit";
-  const frameW = dialogWidth(columns, 90, 58);
+  const frameW = dialogWidth(columns, 86, 54);
   const innerW = frameW - DIALOG_CHROME_COLS;
-  const labelW = 36;
+  const labelW = 28;
   const valueW = Math.max(12, innerW - labelW - 2);
 
   return (
@@ -148,7 +148,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           width={valueW}
         />
       </FieldRow>
-      <FieldRow label="Ephemeral agents may use subagents" labelWidth={labelW} focused={focused === 1}>
+      <FieldRow label="Helpers may use subagents" labelWidth={labelW} focused={focused === 1}>
         <CycleValue
           value={formatEphemeralSubagentsLabel(ephemeralSubagents, subagents)}
           focused={focused === 1}
@@ -157,7 +157,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       </FieldRow>
 
       <Note
-        text="Enforced by harness flags and stated in each ephemeral agent's prompt. Ephemeral agents can never run hq2 spawn."
+        text="Enforced by harness flags and stated in each helper's prompt. Helpers can never run hq2 spawn."
         width={innerW}
       />
 

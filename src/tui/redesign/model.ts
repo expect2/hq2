@@ -518,7 +518,7 @@ export function buildActivityItems(options: {
             : { kind: "standalone", sessionId: session.id };
     const authorLabel =
       isWork && session.work
-        ? `${session.work.ownerName} › work "${session.work.title}"`
+        ? `${session.work.ownerName}'s helper "${session.work.title}"`
         : session.name;
     const placeLabel =
       isWork && session.work
@@ -562,7 +562,7 @@ export function buildActivityItems(options: {
       title: `Worktree cleanup: ${req.workId}`,
       detail: `${shortPath} · ${req.reason}`,
       requestText: `Worktree kept at ${shortPath} (${req.reason}). Keep folder or remove anyway?`,
-      authorLabel: `${req.ownerName} › work "${req.workTitle}"`,
+      authorLabel: `${req.ownerName}'s helper "${req.workTitle}"`,
       placeLabel: shortPath,
       createdAt: req.requestedAt,
       unread: true,

@@ -12,11 +12,8 @@ import { ClaudeHarnessAdapter } from "../src/daemon/harnesses/claude.js";
 import { CodexHarnessAdapter } from "../src/daemon/harnesses/codex.js";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
-import {
-  Hq2Daemon,
-  WORK_SUBAGENTS_ALLOWED_LINE,
-  WORK_SUBAGENTS_DISABLED_LINE,
-} from "../src/daemon/index.js";
+import { Hq2Daemon, WORK_SUBAGENTS_ALLOWED_LINE, WORK_SUBAGENTS_DISABLED_LINE } from "../src/daemon/index.js";
+import { inspectWorktreeState, removeManagedWorktree } from "../src/daemon/worktree.js";
 import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
@@ -240,8 +237,9 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(w1Rec.env.HQ2_SESSION_KIND).toBe("work");
     expect(w1Rec.args).toContain("acceptEdits");
     expect(w1Rec.args).not.toContain("--allowedTools");
-    expect(w1Rec.args.some((a) => a.includes("Bash(hq2 spawn"))).toBe(false);
-    expect(w1Rec.args.some((a) => a.includes("Bash(vercel board"))).toBe(false);
+    expect(w1Rec.args).toContain("--disallowedTools");
+    expect(w1Rec.args).toContain("Bash(hq2 spawn*)");
+    expect(w1Rec.args).toContain("Bash(vercel board*)");
 
     // Owner keeps talking directly with Meir while works are running!
     const sendSpy = vi.spyOn(daemon.protocolManager, "sendMessage");
@@ -604,7 +602,10 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(wExplicitOn.subagentsAllowed).toBe(true);
     await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === wExplicitOn.sessionId));
     const recOn = spawned.find((s) => s.env.HQ2_SESSION_ID === wExplicitOn.sessionId)!;
-    expect(recOn.args).not.toContain("--disallowedTools");
+    expect(recOn.args).not.toContain("Agent");
+    expect(recOn.args).toContain("--disallowedTools");
+    expect(recOn.args).toContain("Bash(hq2 spawn*)");
+    expect(recOn.args).toContain("Bash(vercel board*)");
     expect(recOn.args.join(" ")).toContain(WORK_SUBAGENTS_ALLOWED_LINE);
     expect(recOn.proc.writtenLines.join("\n")).toContain(WORK_SUBAGENTS_ALLOWED_LINE);
 
@@ -856,17 +857,17 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       { columns: 36, rows: 18 },
     );
     cleanups.push(() => sbTui.unmount());
-    expect(sbTui.lastFrame()).toContain("working · 2 works");
+    expect(sbTui.lastFrame()).toContain("working · 2 helpers");
     expect(sbTui.lastFrame()).toContain("1 live");
 
-    // 7b. Activity shows `fable › work "model picker fix"` + shortened `~/.hq2/worktrees/w7f2`
+    // 7b. Activity shows `fable's helper "model picker fix"` + shortened `~/.hq2/worktrees/w7f2`
     const { awaiting } = buildActivityItems({
       snapshot,
       threads: [],
       transcriptsBySession: new Map(),
     });
     expect(awaiting).toHaveLength(1);
-    expect(awaiting[0]!.authorLabel).toBe('fable › work "model picker fix"');
+    expect(awaiting[0]!.authorLabel).toBe('fable\'s helper "model picker fix"');
     expect(awaiting[0]!.placeLabel).toBe("~/.hq2/worktrees/w7f2");
     const actTui = await renderTui(
       <ActivityPane
@@ -882,11 +883,11 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       { columns: 100, rows: 20 },
     );
     cleanups.push(() => actTui.unmount());
-    expect(actTui.lastFrame()).toContain('fable › work "model picker fix"');
+    expect(actTui.lastFrame()).toContain('fable\'s helper "model picker fix"');
     expect(actTui.lastFrame()).toContain("~/.hq2/worktrees/w7f2");
     expect(actTui.lastFrame()).toContain("bun test");
 
-    // 7c. TeamPage renders bound works on their thread row
+    // 7c. TeamPage renders bound helpers on their thread row
     const threads: BoardThreadSummary[] = [
       {
         id: "th-1",
@@ -929,10 +930,10 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       { columns: 110, rows: 24 },
     );
     cleanups.push(() => tpTui.unmount());
-    expect(tpTui.lastFrame()).toContain('fable › work "model picker fix" (asks you)');
-    expect(tpTui.lastFrame()).toContain('fable › work "unit tests" (review)');
+    expect(tpTui.lastFrame()).toContain('fable\'s helper "model picker fix" (asks you)');
+    expect(tpTui.lastFrame()).toContain('fable\'s helper "unit tests" (review)');
 
-    // 7d. AgentSessionPane lists the agent's works with state
+    // 7d. AgentSessionPane lists the agent's helpers leading with title + state, id/branch dim on right
     const aspTui = await renderTui(
       <AgentSessionPane
         width={110}
@@ -955,12 +956,13 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       { columns: 110, rows: 24 },
     );
     cleanups.push(() => aspTui.unmount());
-    expect(aspTui.lastFrame()).toContain("Works (2)");
-    expect(aspTui.lastFrame()).toContain("w7f2");
-    expect(aspTui.lastFrame()).toContain("asks you");
-    expect(aspTui.lastFrame()).toContain("review");
+    const aspFrame = aspTui.lastFrame();
+    expect(aspFrame).toContain("Helpers (2)");
+    expect(aspFrame).toContain('"model picker fix" · asks you');
+    expect(aspFrame).toContain("w7f2 · hq2-work/w7f2");
+    expect(aspFrame).toContain('"unit tests" · review');
 
-    // 7e. TeamSettingsModal shows Subagents + Ephemeral agents may use subagents side-by-side and saves!
+    // 7e. TeamSettingsModal shows Subagents + Helpers may use subagents side-by-side and saves!
     const onSave = vi.fn(async () => {});
     const onClose = vi.fn();
     const tsTui = await renderTui(
@@ -969,7 +971,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     );
     cleanups.push(() => tsTui.unmount());
     expect(tsTui.lastFrame()).toContain("Subagents");
-    expect(tsTui.lastFrame()).toContain("Ephemeral agents may use subagents");
+    expect(tsTui.lastFrame()).toContain("Helpers may use subagents");
     expect(tsTui.lastFrame()).toContain("default (matches team: on)");
 
     // Move down to Ephemeral switch, toggle to "off" (2 right presses: inherit -> on -> off), press Enter
@@ -1152,16 +1154,16 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     cleanups.push(() => tui.unmount());
     await tui.settle();
     const frameTeam = tui.lastFrame();
-    expect(frameTeam).toContain("working · 1 work");
+    expect(frameTeam).toContain("working · 1 helper");
     expect(frameTeam).toContain("2 need you");
-    expect(frameTeam).toContain('fable › work "fix sidebar badge"');
+    expect(frameTeam).toContain('fable\'s helper "fix sidebar badge"');
 
     // Jump to /activity to verify BOTH work approval & dirty worktree cleanup appear, then approve w100
     tui.stdin.write("/activity\r");
     await tui.settle();
     const frameActivity = tui.lastFrame();
-    expect(frameActivity).toContain('fable › work "fix sidebar badge"');
-    expect(frameActivity).toContain('fable › work "unmerged refactor"');
+    expect(frameActivity).toContain('fable\'s helper "fix sidebar badge"');
+    expect(frameActivity).toContain('fable\'s helper "unmerged refactor"');
 
     // Open first awaiting item (w100 permission), move right to Approve once, press Enter
     tui.stdin.write("\r");
@@ -1191,5 +1193,232 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     await narrowTui.settle();
     expect(narrowTui.lastFrame()).toContain("Activity");
     expect(narrowTui.lastFrame()).toContain("fix sidebar badge");
+  });
+
+  it("9. Review hardening: boot preserves owner saved queue across 2 interrupted works, excludes works from broadcast/send/attach/startTeam, queues results for stopped owners, and enforces fail-closed merge/dirty/realpath checks", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-harden-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    // 9a. Boot order (#1): owner has a persisted human message AND 2 interrupted works -> saved queue preserved, zero dupes!
+    const sp1 = createFakeClaudeSpawner();
+    const d1 = createTestDaemon({ hq2Home, spawnProcess: sp1.spawnProcess });
+    await d1.start({ listenSocket: false });
+    const { team, sessions } = await d1.createTeam({
+      name: "harden-team",
+      cwd: repoDir,
+      slots: [
+        { name: "fable", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const fable = sessions[0]!;
+    const astra = sessions[1]!;
+
+    // Multi-thread ambiguity: 2 active threads leaves bound threadId unset instead of guessing
+    fable.activeBoardThreadIds = ["th-1", "th-2"];
+    fable.activeBoardThreadId = "th-1";
+    const wA = await d1.spawnWork({ callerSessionId: fable.id, brief: "Interrupted work A" });
+    expect(wA.threadId).toBeUndefined();
+
+    fable.activeBoardThreadIds = ["th-solo"];
+    fable.activeBoardThreadId = "th-solo";
+    const wB = await d1.spawnWork({ callerSessionId: fable.id, brief: "Interrupted work B" });
+    expect(wB.threadId).toBe("th-solo");
+
+    // Persist a saved human message in fable's protocol queue BEFORE restart
+    d1.protocolManager.enqueueMessage(fable, "Meir saved message before restart", {
+      source: { kind: "human", label: "meir" },
+    });
+    await d1.shutdown();
+
+    // Boot daemon #2: saved human message MUST run FIRST, and BOTH interruption notices arrive cleanly (no overwrite/dupe)!
+    const sp2 = createFakeClaudeSpawner();
+    const d2 = createTestDaemon({ hq2Home, spawnProcess: sp2.spawnProcess });
+    await d2.start({ listenSocket: false });
+
+    await waitFor(() => sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === fable.id));
+    const fableProc = sp2.spawned.find((s) => s.env.HQ2_SESSION_ID === fable.id)!.proc;
+    await waitFor(() => fableProc.writtenLines.some((l) => l.includes("Meir saved message before restart")));
+    // Complete turn 1 (Meir's saved message) so queued interruption notices drain in turn 2
+    fableProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(
+      () =>
+        fableProc.writtenLines.some((l) => l.includes(wA.workId)) &&
+        fableProc.writtenLines.some((l) => l.includes(wB.workId)),
+    );
+    const noticesForA = fableProc.writtenLines.filter((l) => l.includes(`Work interrupted: ${wA.workId}`));
+    const noticesForB = fableProc.writtenLines.filter((l) => l.includes(`Work interrupted: ${wB.workId}`));
+    expect(noticesForA).toHaveLength(1);
+    expect(noticesForB).toHaveLength(1);
+    // Interrupted works now have desiredState: "stopped"
+    expect(d2.getSnapshot().sessions.find((s) => s.id === wA.sessionId)?.desiredState).toBe("stopped");
+
+    // 9b. Work isolation (#2 & #3): broadcast, send <team>, send <workId>, work-as-caller, attach, startTeam
+    await expect(
+      d2.agentSend({ senderSessionId: astra.id, target: wA.workId, message: "hello work" }),
+    ).rejects.toThrow();
+    await expect(
+      d2.agentSend({ senderSessionId: wA.sessionId, target: astra.name, message: "from work" }),
+    ).rejects.toThrow(/cannot send peer messages/i);
+    await expect(
+      d2.agentBroadcast({ senderSessionId: wA.sessionId, teamId: team.id, message: "from work" }),
+    ).rejects.toThrow(/cannot broadcast/i);
+    await expect(
+      d2.agentDecision({ senderSessionId: wA.sessionId, question: "from work?" }),
+    ).rejects.toThrow(/cannot post decisions/i);
+    await expect(
+      d2.handleRpcRequest("board.postAs", { callerSessionId: wA.sessionId, channel: team.boardChannel, text: "hi" }),
+    ).rejects.toThrow(/cannot post or reply on Vercel Board/i);
+    await expect(d2.prepareAttachSession(wA.sessionId)).rejects.toThrow(/Cannot attach interactively/i);
+
+    const bcastRes = await d2.agentBroadcast({
+      senderSessionId: astra.id,
+      teamId: team.id,
+      message: "team ping",
+    });
+    expect(bcastRes.deliveredIds).not.toContain(wA.sessionId);
+    expect(bcastRes.deliveredIds).not.toContain(wB.sessionId);
+    expect(bcastRes.queuedIds).not.toContain(wA.sessionId);
+
+    // startTeam must NOT re-arm stopped/interrupted/done works
+    await d2.startTeam(team.id);
+    expect(d2.getSnapshot().sessions.find((s) => s.id === wA.sessionId)?.desiredState).toBe("stopped");
+
+    // 9c. Result for stopped owner (#6): work completes while owner is stopped -> queued, delivered on startSession!
+    const wC = await d2.spawnWork({ callerSessionId: astra.id, brief: "Finish while astra stopped" });
+    await waitFor(() => sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === wC.sessionId));
+    const wCProc = sp2.spawned.find((s) => s.env.HQ2_SESSION_ID === wC.sessionId)!.proc;
+    await d2.stopSession(astra.id);
+    wCProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Result while owner stopped." }] },
+    });
+    wCProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(
+      () => d2.getSnapshot().sessions.find((s) => s.id === wC.sessionId)?.work?.state === "review",
+    );
+    await waitFor(() => d2.protocolManager.getQueuedCount(astra.id) === 1);
+    expect(d2.getSnapshot().sessions.find((s) => s.id === wC.sessionId)?.desiredState).toBe("stopped");
+    await d2.startSession(astra.id);
+    await waitFor(() =>
+      sp2.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === astra.id &&
+          s.proc.writtenLines.some((l) => l.includes("Result while owner stopped.")),
+      ),
+    );
+
+    // 9d. Merge & dirty checks fail closed + realpath containment (#4 & #5)
+    const noMainRepo = mkdtempSync(join(tmpdir(), "hq2-nomain-repo-"));
+    cleanups.push(() => rmSync(noMainRepo, { recursive: true, force: true }));
+    execFileSync("git", ["init", "-b", "trunk"], { cwd: noMainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "t@e.c"], { cwd: noMainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "T"], { cwd: noMainRepo, stdio: "ignore" });
+    writeFileSync(join(noMainRepo, "f.txt"), "1\n", "utf8");
+    execFileSync("git", ["add", "f.txt"], { cwd: noMainRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: noMainRepo, stdio: "ignore" });
+    // Even with status.showUntrackedFiles=no, untracked file is caught as dirty AND missing main is unmerged!
+    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: noMainRepo, stdio: "ignore" });
+    writeFileSync(join(noMainRepo, "secret-untracked.txt"), "x\n", "utf8");
+    const insp = await inspectWorktreeState({
+      repoRoot: noMainRepo,
+      worktreePath: noMainRepo,
+      branch: "trunk",
+      baseRef: "trunk",
+    });
+    expect(insp.dirty).toBe(true);
+    expect(insp.merged).toBe(false);
+    expect(insp.reason).toContain("no main branch");
+
+    // removeManagedWorktree refuses paths outside <hq2Home>/worktrees even with force: true!
+    const outsideDir = mkdtempSync(join(tmpdir(), "hq2-outside-wt-"));
+    cleanups.push(() => rmSync(outsideDir, { recursive: true, force: true }));
+    const refusedRm = await removeManagedWorktree({
+      repoRoot: repoDir,
+      worktreePath: outsideDir,
+      force: true,
+      hq2Home,
+    });
+    expect(refusedRm.removed).toBe(false);
+    expect(refusedRm.reason).toMatch(/outside managed worktrees directory/i);
+    expect(existsSync(outsideDir)).toBe(true);
+
+    // 9e. AcpProtocolDriver exact tool match nit: denying "swarm" must NOT block unrelated tool containing "swarm"!
+    const fakeAcp = new FakeChildProcess();
+    const seenPerms: PendingInteraction[] = [];
+    const acp = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd: repoDir,
+      env: {},
+      acpConfig: { deniedTools: ["swarm", "command(hq2 spawn)"] },
+      spawnProcess: () => fakeAcp as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: () => {},
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest: (i) => seenPerms.push(i),
+        onInteractionResolved: () => {},
+        onTurnCompleted: () => {},
+        onError: () => {},
+        onNotice: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    fakeAcp.on("stdin-line", (line: string) => {
+      const msg = JSON.parse(line) as { id?: number; method?: string };
+      if (msg.method === "initialize") {
+        fakeAcp.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+      } else if (msg.method === "session/new") {
+        fakeAcp.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-exact" } });
+      } else if (msg.method === "session/prompt") {
+        // 1. Unrelated tool whose title contains "swarm" -> MUST NOT be auto-denied!
+        fakeAcp.emitStdout({
+          jsonrpc: "2.0",
+          id: 101,
+          method: "session/request_permission",
+          params: {
+            toolCall: { title: "Edit swarm_docs.md", kind: "edit_file" },
+            options: [
+              { optionId: "allow-1", name: "Allow", kind: "allow_once" },
+              { optionId: "deny-1", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+        // 2. Shell command invoking `hq2 spawn` -> MUST be auto-denied!
+        fakeAcp.emitStdout({
+          jsonrpc: "2.0",
+          id: 102,
+          method: "session/request_permission",
+          params: {
+            toolCall: {
+              title: "run_command",
+              kind: "bash",
+              rawInput: { command: 'hq2 spawn "nested"' },
+            },
+            options: [
+              { optionId: "allow-2", name: "Allow", kind: "allow_once" },
+              { optionId: "deny-2", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+      }
+    });
+    await acp.startTurn("check exact deny");
+    await waitFor(() => fakeAcp.writtenLines.some((l) => l.includes('"id":102')));
+    expect(seenPerms.map((p) => p.toolName)).toEqual(["Edit swarm_docs.md"]);
+    expect(fakeAcp.writtenLines.find((l) => l.includes('"id":102'))).toContain("deny-2");
+    await acp.stop(true);
   });
 });

@@ -360,7 +360,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         </box>
       ) : null}
 
-      {/* Ephemeral works spawned by this agent */}
+      {/* Helpers spawned by this agent */}
       {visibleWorks.length > 0 ? (
         <box
           flexDirection="column"
@@ -371,27 +371,33 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
           backgroundColor={T.pane}
         >
           <text fg={T.dim} wrapMode="none">
-            <b>Works ({visibleWorks.length})</b>
+            <b>Helpers ({visibleWorks.length})</b>
           </text>
           {visibleWorks.map((w) => {
             const metaWork = w.work!;
             const wPending = w.pendingInteraction ?? w.pendingInteractions?.[0] ?? null;
+            const needsUser = Boolean(wPending || metaWork.cleanupBlockedReason);
             const stateWord = wPending ? "asks you" : metaWork.state;
-            const stateColor =
-              wPending || metaWork.state === "interrupted" || metaWork.cleanupBlockedReason
-                ? T.warn
-                : metaWork.state === "running"
-                  ? T.working
-                  : T.muted;
-            const glyph =
-              wPending || metaWork.state === "interrupted"
+            // Colour semantics: gold only for needs-Meir (asks you / cleanup decision);
+            // interrupted waits on its owner, so render muted.
+            const stateColor = needsUser
+              ? T.warn
+              : metaWork.state === "running"
+                ? T.working
+                : T.muted;
+            const glyph = needsUser
+              ? "●"
+              : metaWork.state === "running"
                 ? "●"
-                : metaWork.state === "running"
-                  ? "●"
-                  : metaWork.state === "review"
-                    ? "◐"
+                : metaWork.state === "review"
+                  ? "◐"
+                  : metaWork.state === "interrupted"
+                    ? "○"
                     : "✓";
-            const line = `${metaWork.workId}  "${metaWork.title}"  ·  ${stateWord}  ·  ${metaWork.branch}`;
+            const rightMeta = `${metaWork.workId} · ${metaWork.branch}`;
+            const rightBudget = Math.min(rightMeta.length, Math.max(14, Math.floor(innerW * 0.36)));
+            const leftBudget = Math.max(14, innerW - rightBudget - 6);
+            const leftText = `"${metaWork.title}" · ${stateWord}`;
             return (
               <box
                 key={w.id}
@@ -402,9 +408,12 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
               >
                 <text wrapMode="none">
                   <span fg={stateColor}>{glyph} </span>
-                  <span fg={wPending ? T.ink : T.dim}>
-                    {truncateToWidth(line, Math.max(16, innerW - 4))}
+                  <span fg={needsUser ? T.ink : T.dim}>
+                    {truncateToWidth(leftText, leftBudget)}
                   </span>
+                </text>
+                <text fg={T.muted} wrapMode="none">
+                  {truncateToWidth(rightMeta, rightBudget)}
                 </text>
               </box>
             );

@@ -220,17 +220,17 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
         <text
           wrapMode="none"
           fg={
-            item.works.some((w) => w.asksYou || w.state === "interrupted")
+            item.works.some((w) => w.asksYou)
               ? T.warn
               : item.works.some((w) => w.state === "running")
                 ? T.working
-                : T.dim
+                : T.muted
           }
         >
           {"    "}
           {truncateToWidth(
             item.works
-              .map((w) => `${w.ownerName} › work "${w.title}" (${w.asksYou ? "asks you" : w.state})`)
+              .map((w) => `${w.ownerName}'s helper "${w.title}" (${w.asksYou ? "asks you" : w.state})`)
               .join(" · "),
             innerW - 2,
           )}

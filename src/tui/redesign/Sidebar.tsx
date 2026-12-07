@@ -145,7 +145,7 @@ export const Sidebar = memo(function Sidebar({
       leftText = item.session.name;
       const state = item.state;
       const worksCount = item.activeWorks ?? 0;
-      const worksSuffix = worksCount > 0 ? ` · ${worksCount} ${worksCount === 1 ? "work" : "works"}` : "";
+      const worksSuffix = worksCount > 0 ? ` · ${worksCount} ${worksCount === 1 ? "helper" : "helpers"}` : "";
       if (state) {
         const baseWord = worksSuffix ? state.word.replace(/…$/, "") : state.word;
         rightText = `${baseWord}${worksSuffix}`;
@@ -156,7 +156,7 @@ export const Sidebar = memo(function Sidebar({
           leftBold = true;
         }
       } else if (worksCount > 0) {
-        rightText = `${worksCount} ${worksCount === 1 ? "work" : "works"}`;
+        rightText = `${worksCount} ${worksCount === 1 ? "helper" : "helpers"}`;
         rightColor = T.working;
       }
     } else if (item.kind === "settings") {
