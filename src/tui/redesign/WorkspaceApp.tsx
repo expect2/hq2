@@ -108,6 +108,8 @@ import {
   AgentsDrawer,
   ArtifactsDrawer,
   extractArtifactPassageRef,
+  replyArtifactCardId,
+  THREAD_ARTIFACT_CARD_ID,
   ThreadDrawer,
   type ThreadGuestEntry,
 } from "./SidePanels.js";
@@ -3640,6 +3642,67 @@ export function WorkspaceApp({
     }
     return slots;
   }, [activeThreadObj, activeArtifacts]);
+  /** Where a thread's openable sits: `scrollId` is brought into view, `rowId` is the row that must show for Enter (fable 925, astra 941 #2). */
+  const threadOpenableTarget = useCallback(
+    (idx: number): { scrollId: string; rowId: string; replyIdx: number } | null => {
+      const t = activeThreadObjRef.current;
+      if (!t) return null;
+      if (idx < threadCardActions.length) {
+        return { scrollId: THREAD_ARTIFACT_CARD_ID, rowId: `${THREAD_ARTIFACT_CARD_ID}-actions`, replyIdx: 0 };
+      }
+      const replySlotIdx = idx - threadCardActions.length;
+      if (replySlotIdx < threadReplyCardSlots.length) {
+        const slot = threadReplyCardSlots[replySlotIdx];
+        if (!slot) return null;
+        const cardId = replyArtifactCardId(slot.messageId);
+        const replyIdx = Math.max(0, t.replies.findIndex((r) => r.id === slot.messageId));
+        return { scrollId: cardId, rowId: `${cardId}-actions`, replyIdx };
+      }
+      const msgs = [t.root, ...t.replies].filter((m) => Boolean(extractArtifactPassageRef(m)));
+      const msg = msgs[Math.min(replySlotIdx - threadReplyCardSlots.length, msgs.length - 1)];
+      if (!msg) return null;
+      const replyIdx = Math.max(0, t.replies.findIndex((r) => r.id === msg.id));
+      return { scrollId: `tmsg-${msg.id}`, rowId: `tmsg-${msg.id}`, replyIdx };
+    },
+    [threadCardActions, threadReplyCardSlots],
+  );
+  /** Brings the lit openable's row into view, mounting older replies first when it sits above the loaded window. */
+  const revealThreadOpenable = useCallback(
+    (idx: number) => {
+      const target = threadOpenableTarget(idx);
+      if (!target) return;
+      const scroll = () => {
+        const sb = threadScrollRef.current;
+        if (sb && !sb.isDestroyed && sb.findDescendantById(target.scrollId)) {
+          sb.scrollChildIntoView(target.scrollId, { align: "nearest" });
+        }
+      };
+      const bridge = threadHistoryBridgeRef.current;
+      if (!bridge) {
+        scroll();
+        return;
+      }
+      bridge.ensureIndexMounted(target.replyIdx, { scrollTop: false });
+      bridge.runAfterMount(scroll, { settled: true });
+    },
+    [threadOpenableTarget],
+  );
+  /** Whether the lit openable's row is at least partly on screen: only then does Enter open it. */
+  const isThreadOpenableInView = useCallback(
+    (idx: number): boolean => {
+      const target = threadOpenableTarget(idx);
+      const sb = threadScrollRef.current;
+      if (!target || !sb || sb.isDestroyed) return false;
+      const node = sb.findDescendantById(target.rowId);
+      if (!node || node.isDestroyed) return false;
+      const top = node.y - sb.content.y;
+      const bottom = top + Math.max(1, node.height);
+      const viewTop = sb.scrollTop;
+      const viewBottom = viewTop + Math.max(1, sb.viewport.height);
+      return bottom > viewTop && top < viewBottom;
+    },
+    [threadOpenableTarget],
+  );
   const serverReplyCount = useMemo(
     () =>
       activeThreadObj
@@ -5785,22 +5848,27 @@ export function WorkspaceApp({
           key.preventDefault();
           key.stopPropagation();
           setFocusRegionSync("panel-composer");
-        } else if (key.name === "up" && openables > 0) {
+        } else if ((key.name === "up" || key.name === "down") && openables > 0) {
           key.preventDefault();
-          setThreadPassageIdx((i) => (i - 1 + openables) % openables);
-        } else if (key.name === "down" && openables > 0) {
-          key.preventDefault();
-          setThreadPassageIdx((i) => (i + 1) % openables);
+          const cur = Math.max(0, Math.min(threadPassageIdx, openables - 1));
+          const next = (cur + (key.name === "up" ? openables - 1 : 1)) % openables;
+          setThreadPassageIdx(next);
+          revealThreadOpenable(next);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           const litIdx = Math.max(0, Math.min(threadPassageIdx, openables - 1));
-          if (openables > 0 && litIdx < cardActions.length && threadRootArtifact) {
+          // A lit openable scrolled out of view is not opened blind: Enter then moves to the thread's message box (fable 925, astra 941 #2).
+          const litShown = openables > 0 && isThreadOpenableInView(litIdx);
+          if (!litShown) {
+            key.stopPropagation();
+            setFocusRegionSync("panel-composer");
+          } else if (litIdx < cardActions.length && threadRootArtifact) {
             const act = cardActions[litIdx]!;
             void handleOpenArtifactBrowser(threadRootArtifact.ref, threadRootArtifact.latestRevisionNumber, {
               view: act.kind,
               target: act.partName ?? act.url,
             });
-          } else if (openables > 0 && litIdx < cardActions.length + replyCardSlots.length) {
+          } else if (litIdx < cardActions.length + replyCardSlots.length) {
             const slot = replyCardSlots[litIdx - cardActions.length];
             if (slot) {
               void handleOpenArtifactBrowser(slot.ref, slot.revisionNumber, {

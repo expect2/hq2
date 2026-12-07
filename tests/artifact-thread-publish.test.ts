@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hq2Daemon } from "../src/daemon/index.js";
-import { buildThreadSummaries } from "../src/daemon/board-router.js";
+import { BoardRouter, buildThreadSummaries } from "../src/daemon/board-router.js";
 import type { BoardMessage, DaemonSnapshot } from "../src/shared/protocol.js";
-import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
+import { createEmptyWorkspaceState, teamConversationId } from "../src/shared/workspace.js";
 import {
   findArtifactForMessage,
   resolveArtifactCardForMessage,
@@ -809,4 +809,293 @@ describe("Package 4 — publishing and revising artifacts inside existing work t
       await daemon.shutdown();
     }
   });
+
+  it.each(["local teammate", "local guest", "hosted guest", "hosted standalone"] as const)(
+    "7. resolves explicit --thread owning conversation before caller home for %s (astra 941 #1)",
+    async (mode) => {
+      const hosted = mode.startsWith("hosted");
+      const home = tempDir("hq2-art-guest-");
+      const boardRecords: Array<{ id: string; kind: "post" | "reply"; channel: string; threadId?: string; text: string }> = [];
+      const threadChannels = new Map<string, string>();
+      let seq = 1;
+      const boardRouter = new BoardRouter({
+        boardConfig: hosted ? { scope: "acme", name: "eng" } : {},
+        runner: async (_cmd, args) => {
+          const sub = args[1];
+          if (sub === "post") {
+            const channel = args[2]!;
+            const text = args[3]!;
+            const id = `msg_post_${seq++}`;
+            threadChannels.set(id, channel);
+            boardRecords.push({ id, kind: "post", channel, text });
+            return {
+              stdout: JSON.stringify({
+                id,
+                channel,
+                text,
+                createdAt: new Date().toISOString(),
+                by: { handle: "operator" },
+              }),
+              stderr: "",
+            };
+          }
+          if (sub === "reply") {
+            const threadId = args[2]!;
+            const text = args[3]!;
+            const id = `msg_reply_${seq++}`;
+            const channel = threadChannels.get(threadId) ?? "hq/work";
+            boardRecords.push({ id, kind: "reply", channel, threadId, text });
+            return {
+              stdout: JSON.stringify({
+                id,
+                channel,
+                threadId,
+                parentId: threadId,
+                text,
+                createdAt: new Date().toISOString(),
+                by: { profile: "guest-ella" },
+              }),
+              stderr: "",
+            };
+          }
+          return { stdout: JSON.stringify({ messages: [] }), stderr: "" };
+        },
+      });
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        boardRouter,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+      });
+      try {
+        const { team: homeTeam } = await daemon.createTeam({ name: "home", cwd: home, slots: [] });
+        const { team: workTeam } = await daemon.createTeam({ name: "work", cwd: home, slots: [] });
+        const guest = await daemon.createSession({
+          name: "ella",
+          harness: "claude",
+          cwd: home,
+          teamId:
+            mode === "hosted standalone"
+              ? undefined
+              : mode === "local teammate"
+                ? workTeam.id
+                : homeTeam.id,
+          boardProfile: "guest-ella",
+        });
+        const workConv = teamConversationId(workTeam.id);
+        const root = hosted
+          ? await boardRouter.postMessage({ channel: workTeam.boardChannel, text: "Review this change" })
+          : (await daemon.sendLocalConversationPost({ conversationId: workConv, text: "Review this change" })).message;
+        const pub = await daemon.publishArtifact({
+          callerSessionId: guest.id,
+          author: "",
+          conversationId: "",
+          channel: "",
+          threadId: root!.id,
+          title: "Change notes",
+          summary: "For the work team",
+          texts: [{ content: "Check the docs", name: "notes.md" }],
+        });
+        const visible = hosted
+          ? boardRecords.filter((p) => p.kind === "reply" && p.threadId === root!.id).length
+          : (await daemon.readBoardThread(root!.id))!.replies.filter((r) => r.id === pub.revision.cardMessageId).length;
+        expect(pub.revision.cardPosted).toBe(true);
+        expect(visible).toBe(1);
+        expect(pub.artifact.conversationId).toBe(workConv);
+        expect(pub.artifact.author).toBe("guest-ella");
+      } finally {
+        await daemon.shutdown({ stopSessions: true });
+      }
+    },
+  );
+
+  it.each([
+    [80, 24],
+    [140, 40],
+  ] as const)(
+    "8. brings reply artifact card into view on Down and blocks blind Enter off-screen at %ix%i (astra 941 #2)",
+    async (columns, rows) => {
+      const workRoot: BoardMessage = {
+        id: "th_work_long",
+        channel: "hq/payments",
+        text: "Implement webhook retries and publish review artifacts here",
+        createdAt: "2026-12-07T10:00:00Z",
+        by: { profile: "meir" },
+      };
+      const replyA1v1: BoardMessage = {
+        id: "msg_a1_v1",
+        channel: "hq/payments",
+        threadId: "th_work_long",
+        parentId: "th_work_long",
+        text: "Published artifact **A1@1 · Retry Design**\nInitial draft",
+        createdAt: "2026-12-07T10:01:00Z",
+        by: { profile: "payments-neon" },
+      };
+      const replyA2v1: BoardMessage = {
+        id: "msg_a2_v1",
+        channel: "hq/payments",
+        threadId: "th_work_long",
+        parentId: "th_work_long",
+        text: "Published artifact **A2@1 · Load Test**\nP99 numbers",
+        createdAt: "2026-12-07T10:02:00Z",
+        by: { profile: "payments-astra" },
+      };
+      const tailReplies: BoardMessage[] = Array.from({ length: 76 }, (_, i) => ({
+        id: `note-${i}`,
+        channel: "hq/payments",
+        threadId: "th_work_long",
+        parentId: "th_work_long",
+        text: `Other thread reply ${i}`,
+        createdAt: new Date(Date.UTC(2026, 11, 7, 10, 4 + i)).toISOString(),
+        by: { profile: "payments-neon" },
+      }));
+      const replies = [replyA1v1, replyA2v1, ...tailReplies];
+      const ws = createEmptyWorkspaceState();
+      const snap: DaemonSnapshot = {
+        daemonPid: 1,
+        hostAlias: "local",
+        teams: [{ id: "t1", name: "payments", boardChannel: "hq/payments", createdAt: "2026-12-07T09:00:00Z" }],
+        sessions: [
+          {
+            id: "s_neon",
+            name: "neon",
+            teamId: "t1",
+            boardProfile: "payments-neon",
+            host: "local",
+            harness: "claude",
+            model: "claude-sonnet-4-6",
+            settings: {},
+            cwd: "/repo",
+            tmuxSession: "hq2-neon",
+            runtimeMode: "protocol",
+            desiredState: "running",
+            status: "completed",
+            attachedClients: 0,
+            queuedWakeups: [],
+            restartCountWindow: [],
+            createdAt: "2026-12-07T09:00:00Z",
+            lastActivityAt: "2026-12-07T09:00:00Z",
+          },
+        ],
+        hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+        harnesses: [{ id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" }],
+        boardConfigured: true,
+        boardStatus: "eng/hq2",
+        pluginViews: [],
+        plugins: [],
+        workspace: ws,
+        artifacts: [
+          {
+            ref: "A1",
+            latestRevisionRef: "A1@1",
+            latestRevisionNumber: 1,
+            title: "Retry Design",
+            author: "payments-neon",
+            conversationId: "team:t1",
+            channel: "hq/payments",
+            threadId: "th_work_long",
+            cardMessageId: "msg_a1_v1",
+            publishedInThread: true,
+            summary: "Initial draft",
+            parts: [{ name: "design-v1.md", kind: "markdown" }],
+            annotationCount: 0,
+            updatedAt: "2026-12-07T10:01:00Z",
+            revisionCards: [
+              {
+                revision: 1,
+                revisionRef: "A1@1",
+                messageId: "msg_a1_v1",
+                summary: "Initial draft",
+                parts: [{ name: "design-v1.md", kind: "markdown" }],
+                createdAt: "2026-12-07T10:01:00Z",
+              },
+            ],
+          },
+          {
+            ref: "A2",
+            latestRevisionRef: "A2@1",
+            latestRevisionNumber: 1,
+            title: "Load Test",
+            author: "payments-astra",
+            conversationId: "team:t1",
+            channel: "hq/payments",
+            threadId: "th_work_long",
+            cardMessageId: "msg_a2_v1",
+            publishedInThread: true,
+            summary: "P99 numbers",
+            parts: [{ name: "bench.md", kind: "markdown" }],
+            annotationCount: 0,
+            updatedAt: "2026-12-07T10:02:00Z",
+            revisionCards: [
+              {
+                revision: 1,
+                revisionRef: "A2@1",
+                messageId: "msg_a2_v1",
+                summary: "P99 numbers",
+                parts: [{ name: "bench.md", kind: "markdown" }],
+                createdAt: "2026-12-07T10:02:00Z",
+              },
+            ],
+          },
+        ],
+      };
+      const openArtifactUrl = vi.fn(async (ref: string, rev?: number) => ({
+        url: `http://127.0.0.1:1/a/${ref}/${rev ?? 1}`,
+        ref: `${ref}@${rev ?? 1}`,
+      }));
+      const backend = {
+        subscribe: () => () => {},
+        getSnapshot: async () => snap,
+        listBoardThreads: async () => buildThreadSummaries([workRoot, ...replies]),
+        readBoardThread: async () => ({ root: workRoot, replies }),
+        openArtifactUrl,
+        openUrlInBrowser: vi.fn(() => true),
+        listTemplates: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        setLastConversation: async () => {},
+        markActivityRead: async () => {},
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+        sendInput: async () => {},
+        attachSession: async () => {},
+      } as unknown as WorkspaceRedesignBackend;
+
+      const tui = await renderTui(
+        createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: "/repo" }),
+        { columns, rows },
+      );
+      try {
+        await tui.settle();
+        await tui.settle();
+        tui.stdin.write(ESC);
+        await tui.settle();
+        tui.stdin.write("G");
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("Other thread reply 75");
+
+        // Enter while A1@1 is scrolled off-screen MUST NOT open it blind
+        tui.stdin.write("\r");
+        await tui.settle();
+        expect(openArtifactUrl).not.toHaveBeenCalled();
+
+        // Return to READER, press Down to select A2@1 -> brings bench.md into view, then Enter opens A2@1!
+        tui.stdin.write(ESC);
+        await tui.settle();
+        tui.stdin.write(DOWN);
+        await tui.settle();
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("bench.md");
+        tui.stdin.write("\r");
+        await tui.settle();
+        expect(openArtifactUrl).toHaveBeenCalledWith(
+          "A2",
+          1,
+          expect.objectContaining({ view: "read", target: "bench.md" }),
+        );
+      } finally {
+        await tui.unmount();
+      }
+    },
+  );
 });

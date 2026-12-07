@@ -9,6 +9,8 @@ import { truncateToWidth } from "../text-wrap.js";
 import { formatSpecTimestamp } from "./model.js";
 
 export interface ArtifactCardProps {
+  /** Optional stable OpenTUI node id (actions row gets `${id}-actions`) for scroll-into-view & visibility checks. */
+  id?: string;
   artifact: ArtifactSummary;
   /** Display name of who published it. */
   author: string;
@@ -41,6 +43,7 @@ export const ArtifactCard = memo(function ArtifactCard(props: ArtifactCardProps)
 
   return (
     <box
+      id={props.id}
       flexDirection="column"
       width={Math.max(20, innerW - 2)}
       marginTop={1}
@@ -73,7 +76,13 @@ export const ArtifactCard = memo(function ArtifactCard(props: ArtifactCardProps)
           {artifact.annotationCount} {artifact.annotationCount === 1 ? "annotation" : "annotations"}
         </text>
       </box>
-      <box height={1} paddingLeft={2} flexDirection="row" gap={compactActions ? 1 : 2}>
+      <box
+        id={props.id ? `${props.id}-actions` : undefined}
+        height={1}
+        paddingLeft={2}
+        flexDirection="row"
+        gap={compactActions ? 1 : 2}
+      >
         {cardActions.map((act, aIdx) => {
           const focused = activeActionIdx === aIdx;
           const labelText = !compactActions && act.detail ? `${act.label} · ${act.detail}` : act.label;
