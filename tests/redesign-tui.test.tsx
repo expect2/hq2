@@ -1972,8 +1972,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       // Spatial ← from READER jumps to sidebar (KEYS mode); navigate down to #beta and press →
       await keys(tui, LEFT);
       expect(tui.lastFrame()).toContain("KEYS");
-      // Sidebar order: Activity(0), hq2(1), #alpha(2), #beta(3), Settings(4)
-      await keys(tui, DOWN, DOWN, DOWN, RIGHT);
+      // Sidebar order: Activity(0), hq2(1), #alpha(2), #beta(3), Settings(4) — cursor starts on active #alpha(2)!
+      await keys(tui, DOWN, RIGHT);
       expect(tui.lastFrame()).toContain("TYPING");
       expect(tui.lastFrame()).toContain("Beta hello");
 
@@ -2024,8 +2024,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
       expect(postBoardMessage).toHaveBeenCalledWith("hq/alpha", "alpha draft");
 
-      // 2. Switch to #beta while #alpha's send is still in flight, and type "beta draft"
-      await keys(tui, LEFT, DOWN, DOWN, DOWN, RIGHT);
+      // 2. Switch to #beta while #alpha's send is still in flight, and type "beta draft" (cursor starts on #alpha!)
+      await keys(tui, LEFT, DOWN, RIGHT);
       expect(tui.lastFrame()).toContain("Message #beta");
       tui.stdin.write("beta draft");
       await tui.settle();
@@ -2100,12 +2100,29 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(topFrame).toContain("actagent20");
       expect(topFrame).not.toContain("actagent01");
 
-      // PgDn moves the Activity viewport down (top item leaves view)
+      // PgDn moves the Activity viewport AND moves selection onto a visible item on that page (astra 751/754)!
       await keys(tui, PGDN);
-      expect(tui.lastFrame()).not.toContain("actagent20");
+      const pagedFrame = tui.lastFrame();
+      expect(pagedFrame).not.toContain("actagent20");
+      const visibleOnPage = pagedFrame
+        .split("\n")
+        .map((line) => line.match(/actagent\d+/)?.[0])
+        .filter((x): x is string => Boolean(x));
+      expect(visibleOnPage.length).toBeGreaterThan(0);
 
-      // End jumps to the bottom (actagent01 becomes visible), Home returns to top (actagent20)
-      await keys(tui, END);
+      await keys(tui, "\r");
+      await tui.settle();
+      const pagedDialog = tui.lastFrame();
+      const openedAgent = pagedDialog
+        .split("\n")
+        .find((line) => line.includes("Agent:"))
+        ?.match(/actagent\d+/)?.[0];
+      expect(openedAgent).toBeDefined();
+      expect(visibleOnPage).toContain(openedAgent!);
+      expect(openedAgent).not.toBe("actagent20");
+
+      // Dismiss dialog, then End jumps to bottom (actagent01) and Home returns to top (actagent20)
+      await keys(tui, ESC, END);
       expect(tui.lastFrame()).toContain("actagent01");
       await keys(tui, HOME);
       expect(tui.lastFrame()).toContain("actagent20");
@@ -2204,6 +2221,120 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       addReplies(1);
       await tui.settle();
       expect(tui.lastFrame()).toContain("REFERENCE 0132");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("jumps to message 1 in one g press, syncs sidebar cursor to active conversation, and never clips header doors at 120 cols (fable 756)", async () => {
+    const t1 = {
+      id: "team-alpha",
+      name: "alpha",
+      mode: "jam",
+      boardChannel: "hq/alpha",
+      cwd: "/repo/alpha",
+      memberIds: ["s1"],
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const t2 = {
+      id: "team-beta",
+      name: "beta",
+      mode: "jam",
+      boardChannel: "hq/beta",
+      cwd: "/repo/beta",
+      memberIds: ["s2"],
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const grp = {
+      id: "grp-improve",
+      name: "improve-copy",
+      boardChannel: "hq/improve-copy",
+      memberSessionIds: [],
+      memberTeamIds: [],
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const s1 = makeAgent("s1", "Fable", { teamId: t1.id });
+    const s2 = makeAgent("s2", "Astra", { teamId: t2.id });
+    const snap = makeSnapshot({
+      teams: [t1, t2],
+      sessions: [s1, s2],
+    });
+    snap.workspace!.groups = [grp];
+    snap.workspace!.lastConversationId = "group:grp-improve";
+
+    const rootPost: BoardMessage = {
+      id: "root-improve",
+      channel: "hq/improve-copy",
+      by: { name: "hq2-assistant" },
+      createdAt: "2026-12-04T10:00:00Z",
+      text: "Kickoff — hq2 Visual Assessment",
+    };
+    const threadReplies: BoardMessage[] = Array.from({ length: 220 }, (_, i) => ({
+      id: `rep-${i + 1}`,
+      channel: "hq/improve-copy",
+      by: { name: "meir" },
+      createdAt: new Date(1800000000000 + i * 1000).toISOString(),
+      text: `THREAD_REPLY_${String(i + 1).padStart(4, "0")}`,
+    }));
+
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [
+        {
+          id: rootPost.id,
+          channel: "hq/improve-copy",
+          title: rootPost.text,
+          author: "hq2-assistant",
+          authorLabel: "hq2-assistant",
+          isHuman: false,
+          labels: {},
+          createdAt: rootPost.createdAt,
+          updatedAt: threadReplies[threadReplies.length - 1]!.createdAt,
+          preview: rootPost.text,
+          rootText: rootPost.text,
+          replyCount: threadReplies.length,
+        },
+      ],
+      readBoardThread: async () => ({
+        root: rootPost,
+        replies: threadReplies,
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 120, rows: 38 },
+    );
+    try {
+      await tui.settle();
+      // 1. Open the 220-reply thread in split view at 120x38
+      await keys(tui, ESC, "\r");
+      await tui.settle();
+      const splitFrame = tui.lastFrame();
+      const topLine = splitFrame.split("\n")[0] ?? "";
+      // ThreadDrawer is open beside improve-copy; header at 120 cols must NEVER clip "/panes" into a bare "/"
+      expect(splitFrame).toContain("Thread");
+      expect(splitFrame).toContain("THREAD_REPLY_0220");
+      expect(topLine).toContain("improve-copy");
+      expect(topLine).not.toMatch(/\s\/\s{2,}/);
+      expect(topLine).toContain("/agents");
+      expect(topLine).toContain("/artifacts");
+
+      // 2. Single 'g' press in ThreadDrawer READER lands directly on reply #1 (not 4+ presses!)
+      await keys(tui, ESC, "g");
+      await tui.settle();
+      const afterSingleG = tui.lastFrame();
+      expect(afterSingleG).toContain("THREAD_REPLY_0001");
+
+      // 3. Close thread (q/Esc -> Esc), move left into sidebar: cursor starts on active conversation (improve-copy),
+      // NOT Activity — so Up once moves directly to neighboring team `beta`!
+      await keys(tui, "q");
+      await tui.settle();
+      await keys(tui, "\x1b[D");
+      await tui.settle();
+      await keys(tui, "\x1b[A", "\r");
+      await tui.settle();
+      const switchedHeader = tui.lastFrame().split("\n")[0] ?? "";
+      expect(switchedHeader).toContain("beta");
     } finally {
       tui.unmount();
     }

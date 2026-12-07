@@ -366,6 +366,58 @@ export function WorkspaceApp({
     });
   }, []);
 
+  const syncActivitySelectionToViewport = useCallback(
+    (items: readonly ActivityItem[], preferEnd = false) => {
+      const sb = activityScrollRef.current;
+      if (!sb || sb.isDestroyed || items.length === 0) return;
+      const viewTop = sb.scrollTop;
+      const viewBottom = viewTop + Math.max(1, sb.viewport.height);
+      const contentY = sb.content.y;
+      const curIdx = Math.max(0, Math.min(activityIdxRef.current, items.length - 1));
+
+      const isVisible = (idx: number, strict: boolean): boolean => {
+        const item = items[idx];
+        if (!item) return false;
+        const node = sb.findDescendantById(`act-${item.id}`);
+        if (!node || node.isDestroyed) return false;
+        const itemTop = node.y - contentY;
+        const itemBottom = itemTop + Math.max(1, node.height);
+        return strict
+          ? itemTop >= viewTop && itemBottom <= viewBottom
+          : itemBottom > viewTop && itemTop < viewBottom;
+      };
+
+      // Keep current highlight if it is already fully visible on screen
+      if (isVisible(curIdx, true)) return;
+
+      const visibleFull: number[] = [];
+      const visibleAny: number[] = [];
+      for (let i = 0; i < items.length; i++) {
+        if (isVisible(i, true)) visibleFull.push(i);
+        else if (isVisible(i, false)) visibleAny.push(i);
+      }
+      const candidates = visibleFull.length > 0 ? visibleFull : visibleAny;
+      if (candidates.length === 0) return;
+      const next = preferEnd ? candidates[candidates.length - 1]! : candidates[0]!;
+      activityIdxRef.current = next;
+      setActivityIdx(next);
+    },
+    [],
+  );
+
+  const pageActivityBy = useCallback(
+    (delta: number, items: readonly ActivityItem[]) => {
+      const sb = activityScrollRef.current;
+      if (!sb || sb.isDestroyed) return;
+      sb.scrollBy(delta);
+      syncActivitySelectionToViewport(items, delta < 0);
+      sb.afterLayout(() => {
+        if (!sb.isDestroyed) syncActivitySelectionToViewport(items, delta < 0);
+      });
+    },
+    [syncActivitySelectionToViewport],
+  );
+
   const scrollPostIntoView = useCallback((nextPostIdx: number, postId?: string) => {
     streamExpandRef.current?.(nextPostIdx);
     const sb = streamScrollRef.current;
@@ -636,6 +688,32 @@ export function WorkspaceApp({
     out.push({ kind: "settings", label: "Settings" });
     return out;
   }, [snapshot.teams, snapshot.sessions, workspace.groups, awaiting, forYou, forYouUnread]);
+
+  const activeSidebarIndex = useMemo(() => {
+    const matchTarget = target.kind === "session" ? target.returnTo : target;
+    return sidebarItems.findIndex((item) => {
+      if (matchTarget.kind === "activity") return item.kind === "activity";
+      if (matchTarget.kind === "assistant") return item.kind === "assistant";
+      if (matchTarget.kind === "team") return item.kind === "team" && item.team.id === matchTarget.teamId;
+      if (matchTarget.kind === "group") return item.kind === "group" && item.group.id === matchTarget.groupId;
+      if (matchTarget.kind === "standalone") {
+        return item.kind === "standalone" && item.session.id === matchTarget.sessionId;
+      }
+      return false;
+    });
+  }, [sidebarItems, target]);
+
+  // Keep sidebar cursor synced to the active conversation on startup, Ctrl+K jumps,
+  // and whenever entering the sidebar from another region (fable 756 #2).
+  const prevFocusRegionRef = useRef<FocusRegion>(focusRegion);
+  useEffect(() => {
+    const enteringSidebar = focusRegion === "sidebar" && prevFocusRegionRef.current !== "sidebar";
+    prevFocusRegionRef.current = focusRegion;
+    if (activeSidebarIndex < 0) return;
+    if (focusRegion !== "sidebar" || enteringSidebar) {
+      setSidebarIdx(activeSidebarIndex);
+    }
+  }, [activeSidebarIndex, focusRegion]);
 
   // Responsive layout (check full terminal dimensions so 80x24 fits without triggering tooSmall)
   const hasPanel = sidePanel !== null && target.kind !== "activity" && target.kind !== "session";
@@ -2109,9 +2187,11 @@ export function WorkspaceApp({
     ) {
       key.preventDefault();
       if (key.name === "pageup") {
-        scrollPaneBy(activeScrollPane, -pageStep);
+        if (activeScrollPane === "activity") pageActivityBy(-pageStep, [...awaiting, ...forYou]);
+        else scrollPaneBy(activeScrollPane, -pageStep);
       } else if (key.name === "pagedown") {
-        scrollPaneBy(activeScrollPane, pageStep);
+        if (activeScrollPane === "activity") pageActivityBy(pageStep, [...awaiting, ...forYou]);
+        else scrollPaneBy(activeScrollPane, pageStep);
       } else if (key.name === "home") {
         scrollPaneTo(activeScrollPane, "top");
         if (activeScrollPane === "stream" && displayedPosts.length > 0) {
@@ -2437,22 +2517,22 @@ export function WorkspaceApp({
           scrollActivityIntoView(allAct[next]?.id);
         } else if (key.ctrl && key.name === "u") {
           key.preventDefault();
-          scrollPaneBy("activity", -halfPage);
+          pageActivityBy(-halfPage, allAct);
         } else if (key.ctrl && key.name === "d") {
           key.preventDefault();
-          scrollPaneBy("activity", halfPage);
+          pageActivityBy(halfPage, allAct);
         } else if (!key.ctrl && !key.meta && key.sequence === "u") {
           key.preventDefault();
-          scrollPaneBy("activity", -halfPage);
+          pageActivityBy(-halfPage, allAct);
         } else if (!key.ctrl && !key.meta && key.sequence === "d") {
           key.preventDefault();
-          scrollPaneBy("activity", halfPage);
+          pageActivityBy(halfPage, allAct);
         } else if (!key.ctrl && !key.meta && (key.sequence === "f" || key.sequence === " " || key.name === "space")) {
           key.preventDefault();
-          scrollPaneBy("activity", pageStep);
+          pageActivityBy(pageStep, allAct);
         } else if (!key.ctrl && !key.meta && (key.sequence === "b" || key.sequence === "w")) {
           key.preventDefault();
-          scrollPaneBy("activity", -pageStep);
+          pageActivityBy(-pageStep, allAct);
         } else if (!key.ctrl && !key.meta && key.sequence === "g") {
           key.preventDefault();
           activityIdxRef.current = 0;

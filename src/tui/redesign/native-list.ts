@@ -92,6 +92,7 @@ export function useWindowedHistory(params: {
   const pinnedStartRef = useRef<number | null>(null);
   const lastStartIndexRef = useRef<number | null>(null);
   const loadingMoreRef = useRef(false);
+  const pendingScrollTopRef = useRef(false);
 
   const resetChanged = resetKey !== lastResetKeyRef.current;
   if (resetChanged) {
@@ -99,6 +100,7 @@ export function useWindowedHistory(params: {
     pinnedStartRef.current = null;
     lastStartIndexRef.current = null;
     loadingMoreRef.current = false;
+    pendingScrollTopRef.current = false;
   }
 
   useEffect(() => {
@@ -110,7 +112,7 @@ export function useWindowedHistory(params: {
     if (pinnedStartRef.current === null && lastStartIndexRef.current !== null) {
       pinnedStartRef.current = lastStartIndexRef.current;
     }
-  } else if (!resetChanged) {
+  } else if (!resetChanged && !pendingScrollTopRef.current) {
     pinnedStartRef.current = null;
   }
 
@@ -164,11 +166,27 @@ export function useWindowedHistory(params: {
 
   const ensureIndexMounted = useCallback((index: number) => {
     const target = Math.max(0, Math.min(index, Math.max(0, totalCountRef.current - 1)));
+    if (target === 0) {
+      pendingScrollTopRef.current = true;
+    }
     if (target < startIndexRef.current) {
       pinnedStartRef.current = target;
+      startIndexRef.current = target;
       setLimit((prev) => Math.max(prev, totalCountRef.current - target));
     }
   }, []);
+
+  // Once g / Home finishes mounting index 0, land cleanly at scrollTop = 0 in one press (fable 756 #1)
+  useEffect(() => {
+    if (!pendingScrollTopRef.current || startIndex > 0) return;
+    pendingScrollTopRef.current = false;
+    const sb = scrollRef.current;
+    if (!sb || sb.isDestroyed) return;
+    sb.scrollTo(0);
+    sb.afterLayout(() => {
+      if (!sb.isDestroyed) sb.scrollTo(0);
+    });
+  }, [startIndex, totalCount, scrollRef]);
 
   // Expose synchronous expand callback for g / Home / ↑ navigation in WorkspaceApp
   useEffect(() => {
@@ -192,7 +210,7 @@ export function useWindowedHistory(params: {
         if (startIndexRef.current > 0 && sb.scrollTop <= 4) {
           loadMore();
         }
-      } else {
+      } else if (!pendingScrollTopRef.current) {
         pinnedStartRef.current = null;
       }
     };

@@ -11,7 +11,7 @@ import {
   type ArtifactSummary,
 } from "../../shared/artifacts.js";
 import { T } from "../tokens.js";
-import { truncateToWidth } from "../text-wrap.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge, Hq2Wordmark } from "../wordmark.js";
 import {
   findArtifactForMessage,
@@ -602,6 +602,114 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
   const streamFocused = focusedRegion === "main";
   const hasExtraTopBar = Boolean(standalonePendingStatus && props.target.kind === "standalone");
 
+  const titleMaxW = Math.max(10, Math.floor(innerW * (narrowMode ? 0.3 : 0.45)));
+  const shownTitle = !(narrowMode && title === "hq2") ? truncateToWidth(title, titleMaxW) : "";
+  const leftUsedW =
+    (narrowMode
+      ? 2 + 3 + (title !== "hq2" ? 3 : 0) + (awaitingTotal > 0 ? ` ▲${awaitingTotal} `.length : 0)
+      : 0) +
+    displayWidth(shownTitle) +
+    (previewBadge ? 9 : 0) +
+    (localBadge ? 7 : 0);
+  const rightBudget = Math.max(0, innerW - leftUsedW - 2);
+
+  interface HeaderDoorSpec {
+    id: string;
+    cmd: string;
+    fullSuffix: string;
+    compactSuffix: string;
+    dimCmd?: boolean;
+    onPress?: () => void;
+  }
+  const candidateDoors: HeaderDoorSpec[] = [];
+  if (headerDoors.agentsCount !== undefined) {
+    candidateDoors.push({
+      id: "agents",
+      cmd: "/agents",
+      fullSuffix: ` (${headerDoors.agentsCount})`,
+      compactSuffix: ` (${headerDoors.agentsCount})`,
+      onPress: props.onOpenAgents,
+    });
+  }
+  if (headerDoors.participantsCount !== undefined) {
+    candidateDoors.push({
+      id: "participants",
+      cmd: "/agents",
+      fullSuffix: ` Participants (${headerDoors.participantsCount})`,
+      compactSuffix: ` (${headerDoors.participantsCount})`,
+      onPress: props.onOpenAgents,
+    });
+  }
+  if (headerDoors.showPanes) {
+    candidateDoors.push({
+      id: "panes",
+      cmd: "/panes",
+      fullSuffix: width >= 100 ? " side by side" : "",
+      compactSuffix: "",
+      onPress: props.onOpenPanes,
+    });
+  }
+  if (headerDoors.showOpenSession) {
+    candidateDoors.push({
+      id: "watch",
+      cmd: "/watch",
+      fullSuffix: " session",
+      compactSuffix: "",
+      onPress: () => {
+        if (props.target.kind === "standalone") {
+          props.onOpenSession?.(props.target.sessionId);
+        }
+      },
+    });
+  }
+  candidateDoors.push({
+    id: "artifacts",
+    cmd: "/artifacts",
+    fullSuffix: ` (${headerDoors.artifactsCount})`,
+    compactSuffix: ` (${headerDoors.artifactsCount})`,
+    onPress: props.onOpenArtifacts,
+  });
+  if (headerDoors.showRemoveGroup) {
+    candidateDoors.push({
+      id: "remove",
+      cmd: "^K Remove",
+      fullSuffix: "",
+      compactSuffix: "",
+      dimCmd: true,
+      onPress: props.onRemoveGroup,
+    });
+  }
+
+  const measureDoors = (doors: HeaderDoorSpec[], useFull: boolean, gapSize: number) =>
+    doors.reduce((acc, d, idx) => {
+      const labelW = displayWidth(d.cmd) + displayWidth(useFull ? d.fullSuffix : d.compactSuffix);
+      return acc + labelW + (idx > 0 ? gapSize : 0);
+    }, 0);
+
+  let doorGap = 2;
+  let useFullLabels = measureDoors(candidateDoors, true, 2) <= rightBudget;
+  let fittedDoors: HeaderDoorSpec[];
+  if (useFullLabels) {
+    fittedDoors = candidateDoors;
+  } else if (measureDoors(candidateDoors, false, 2) <= rightBudget) {
+    fittedDoors = candidateDoors;
+  } else if (measureDoors(candidateDoors, false, 1) <= rightBudget) {
+    doorGap = 1;
+    fittedDoors = candidateDoors;
+  } else {
+    doorGap = 2;
+    fittedDoors = [];
+    let used = 0;
+    for (const d of candidateDoors) {
+      const w = displayWidth(d.cmd) + displayWidth(d.compactSuffix);
+      const nextUsed = used + (fittedDoors.length > 0 ? doorGap : 0) + w;
+      if (nextUsed <= rightBudget) {
+        fittedDoors.push(d);
+        used = nextUsed;
+      }
+    }
+  }
+
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
       {/* 1-line header */}
@@ -615,67 +723,41 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         justifyContent="space-between"
         backgroundColor={T.paper}
       >
-        <box flexDirection="row" onMouseDown={narrowMode ? props.onOpenMenu : undefined}>
+        <box flexDirection="row" flexShrink={0} onMouseDown={narrowMode ? props.onOpenMenu : undefined}>
           {narrowMode ? (
             <>
-              <text fg={T.dim}>☰ </text>
+              <text fg={T.dim} wrapMode="none">☰ </text>
               <Hq2CompactBadge ground={T.paper} />
-              {title !== "hq2" ? <text fg={T.muted}> · </text> : null}
-              {awaitingTotal > 0 ? <text fg={T.warn}> ▲{awaitingTotal} </text> : null}
+              {title !== "hq2" ? <text fg={T.muted} wrapMode="none"> · </text> : null}
+              {awaitingTotal > 0 ? <text fg={T.warn} wrapMode="none"> ▲{awaitingTotal} </text> : null}
             </>
           ) : null}
-          <text>
-            {!(narrowMode && title === "hq2") ? (
+          <text wrapMode="none">
+            {shownTitle ? (
               <span fg={T.ink}>
-                <b>
-                  {truncateToWidth(
-                    title,
-                    Math.max(10, Math.floor(innerW * (narrowMode ? 0.3 : 0.45))),
-                  )}
-                </b>
+                <b>{shownTitle}</b>
               </span>
             ) : null}
             {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
             {localBadge ? <span fg={T.muted}>  local</span> : null}
           </text>
         </box>
-        <box flexDirection="row" gap={2}>
-          {headerDoors.agentsCount !== undefined ? (
-            <text fg={T.dim} onMouseDown={props.onOpenAgents}>
-              <span fg={T.muted}>/agents</span> ({headerDoors.agentsCount})
-            </text>
-          ) : null}
-          {headerDoors.participantsCount !== undefined ? (
-            <text fg={T.dim} onMouseDown={props.onOpenAgents}>
-              <span fg={T.muted}>/agents</span> Participants ({headerDoors.participantsCount})
-            </text>
-          ) : null}
-          {headerDoors.showPanes ? (
-            <text fg={T.dim} onMouseDown={props.onOpenPanes}>
-              <span fg={T.muted}>/panes</span>
-              {width >= 100 ? " side by side" : ""}
-            </text>
-          ) : null}
-          {headerDoors.showOpenSession ? (
-            <text
-              fg={T.dim}
-              onMouseDown={() => {
-                if (props.target.kind === "standalone") {
-                  props.onOpenSession?.(props.target.sessionId);
-                }
-              }}
-            >
-              <span fg={T.muted}>/watch</span> session
-            </text>
-          ) : null}
-          <text fg={T.dim} onMouseDown={props.onOpenArtifacts}>
-            <span fg={T.muted}>/artifacts</span> ({headerDoors.artifactsCount})
-          </text>
-          {headerDoors.showRemoveGroup ? (
-            <text fg={T.muted} onMouseDown={props.onRemoveGroup}>
-              ^K Remove
-            </text>
-          ) : null}
+        <box flexDirection="row" flexShrink={0} gap={doorGap}>
+          {fittedDoors.map((d) => {
+            const suffix = useFullLabels ? d.fullSuffix : d.compactSuffix;
+            return (
+              <text
+                key={d.id}
+                wrapMode="none"
+                flexShrink={0}
+                fg={d.dimCmd ? T.muted : T.dim}
+                onMouseDown={d.onPress}
+              >
+                <span fg={T.muted}>{d.cmd}</span>
+                {suffix}
+              </text>
+            );
+          })}
         </box>
       </box>
 
