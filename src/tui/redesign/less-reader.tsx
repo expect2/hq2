@@ -284,6 +284,8 @@ export function buildReaderFooterHints(opts: {
   followMode: boolean;
   zoomed: boolean;
   enterLabel?: string;
+  /** Where Esc leads from here, in words ("threads of #web", "the list"). */
+  backLabel?: string;
 }): Array<{ key: string; label: string }> {
   const byId = new Map(READER_COMMANDS.map((c) => [c.id, c]));
   const pick = (id: ReaderCommandId, labelOverride?: string) => {
@@ -295,33 +297,18 @@ export function buildReaderFooterHints(opts: {
     return [
       { key: "Esc/q/^C", label: "stop follow" },
       pick("reader.zoom", opts.zoomed ? "unzoom" : "zoom"),
-      pick("reader.type"),
-      pick("reader.help"),
+      pick("reader.type", "write"),
+      pick("reader.help", "all keys"),
     ];
   }
 
-  if (opts.narrow) {
-    return [
-      pick("reader.line-down"),
-      pick("reader.top-or-line"),
-      pick("reader.follow"),
-      pick("reader.type"),
-      { key: "Esc", label: opts.isThread ? "close" : "back" },
-    ];
-  }
-
+  // At most five, the ones needed to move, find, write and leave. `h` lists the rest.
   return [
     pick("reader.line-down"),
-    pick("reader.half-down"),
-    pick("reader.top-or-line"),
     pick("reader.search-fwd"),
-    pick("reader.filter"),
-    pick("reader.follow"),
-    pick("reader.zoom", opts.zoomed ? "unzoom" : "zoom"),
-    ...(!opts.isWatching && opts.enterLabel ? [{ key: "↵", label: opts.enterLabel }] : []),
-    pick("reader.type"),
-    pick("reader.help"),
-    { key: "q/←", label: opts.isThread ? "channel" : opts.isWatching ? "back" : "sidebar" },
+    pick("reader.type", "write"),
+    { key: "Esc", label: opts.backLabel ?? (opts.isThread ? "threads" : "the list") },
+    pick("reader.help", "all keys"),
   ];
 }
 

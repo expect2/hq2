@@ -611,8 +611,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
           </box>
           <text fg={T.muted}>
             {streamFocused
-              ? "←/→ choose  ↵ open  Tab message box"
-              : "Shift+Tab or ↑ setup actions  ·  /team  /agent  /board  ·  Ctrl+K commands"}
+              ? "←/→ choose  ↵ open  ↓ message box"
+              : "↑ setup actions  ·  /team  /agent  /board  ·  Ctrl+K commands"}
           </text>
         </box>
       ) : filterView ? (

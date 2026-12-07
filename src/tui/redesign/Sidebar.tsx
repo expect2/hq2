@@ -1,18 +1,27 @@
-import { memo } from "react";
+import type { ScrollBoxRenderable } from "@opentui/core";
+import { memo, useEffect, useRef, type ReactNode } from "react";
 import type { AgentSession, DaemonSnapshot, Team } from "../../shared/protocol.js";
 import type { GroupChat } from "../../shared/workspace.js";
-import { statusGlyph, T } from "../tokens.js";
-import { truncateToWidth } from "../text-wrap.js";
+import { T } from "../tokens.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge } from "../wordmark.js";
 import type { WorkspaceNavTarget } from "./model.js";
+import type { AgentStateTone } from "./nav-model.js";
 import { nativeScrollbarOptions } from "./native-list.js";
+
+export interface SidebarAgentState {
+  word: string;
+  tone: AgentStateTone;
+}
 
 export type SidebarItem =
   | { kind: "activity"; label: string; awaiting: number; unread: number }
   | { kind: "assistant"; label: string; awaiting: number }
   | { kind: "team"; team: Team; awaiting: number; unread: number; typing?: boolean }
+  /** A member of the team listed just above it. */
+  | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; state: SidebarAgentState }
   | { kind: "group"; group: GroupChat; awaiting: number; unread: number; typing?: boolean }
-  | { kind: "standalone"; session: AgentSession; awaiting: number }
+  | { kind: "standalone"; session: AgentSession; awaiting: number; state?: SidebarAgentState }
   | { kind: "settings"; label: string };
 
 export interface SidebarProps {
@@ -26,22 +35,32 @@ export interface SidebarProps {
   onSelect: (item: SidebarItem, index: number) => void;
 }
 
-function isTargetMatch(item: SidebarItem, target: WorkspaceNavTarget): boolean {
-  const base = target.kind === "session" ? target.returnTo : target;
-  if (item.kind === "activity" && base.kind === "activity") return true;
-  if (item.kind === "assistant" && base.kind === "assistant") return true;
-  if (item.kind === "team" && base.kind === "team" && item.team.id === base.teamId) return true;
-  if (item.kind === "group" && base.kind === "group" && item.group.id === base.groupId) return true;
-  if (item.kind === "standalone" && base.kind === "standalone" && item.session.id === base.sessionId) {
-    return true;
+/** True for the one row that stands for what the right side is showing. */
+export function sidebarItemMatchesTarget(item: SidebarItem, target: WorkspaceNavTarget): boolean {
+  if (target.kind === "session") {
+    // An agent's own view lights the agent's row, not its team's.
+    if (item.kind === "agent" || item.kind === "standalone") return item.session.id === target.sessionId;
+    return false;
   }
+  if (item.kind === "activity") return target.kind === "activity";
+  if (item.kind === "assistant") return target.kind === "assistant";
+  if (item.kind === "team") return target.kind === "team" && item.team.id === target.teamId;
+  if (item.kind === "group") return target.kind === "group" && item.group.id === target.groupId;
+  if (item.kind === "standalone") return target.kind === "standalone" && item.session.id === target.sessionId;
   return false;
 }
 
+function toneColor(tone: AgentStateTone): string {
+  if (tone === "working") return T.working;
+  if (tone === "warn") return T.warn;
+  if (tone === "danger") return T.danger;
+  return T.muted;
+}
+
 /**
- * Fixed-order left sidebar (spec §3.1):
- * Activity -> hq2 -> TEAMS -> GROUPS (only when present) -> STANDALONE -> Settings + machine status.
- * Never reorders under the user; zero blue/tinted backgrounds.
+ * The list on the left: Activity, the hq2 assistant, every team with its agents under it, groups, agents without
+ * a team, Settings. The order is fixed and never changes under the user. Every row says its state in words on the
+ * right ("12 new", "asks you", "working…"); the row the right side is showing is lit, and so is the cursor row.
  */
 export const Sidebar = memo(function Sidebar({
   width,
@@ -54,12 +73,15 @@ export const Sidebar = memo(function Sidebar({
   onSelect,
 }: SidebarProps) {
   const innerW = Math.max(12, width - 2);
-  const teams = items.filter((i) => i.kind === "team");
-  const groups = items.filter((i) => i.kind === "group");
-  const standalone = items.filter((i) => i.kind === "standalone");
-  const activityItem = items.find((i) => i.kind === "activity");
-  const assistantItem = items.find((i) => i.kind === "assistant");
-  const settingsItem = items.find((i) => i.kind === "settings");
+  const scrollRef = useRef<ScrollBoxRenderable | null>(null);
+
+  // Keep the cursor row on screen when the list is taller than the terminal.
+  useEffect(() => {
+    if (!focused) return;
+    const sb = scrollRef.current;
+    if (!sb || sb.isDestroyed) return;
+    sb.scrollChildIntoView(`sb-row-${selectedIndex}`, { align: "nearest", inset: 1 });
+  }, [focused, selectedIndex, items.length]);
 
   const liveAgents = snapshot.sessions.filter(
     (s) => s.kind !== "assistant" && s.desiredState === "running" && s.status !== "stopped",
@@ -70,89 +92,77 @@ export const Sidebar = memo(function Sidebar({
   const compactMachineLine = `${hostCount} ${hostCount === 1 ? "host" : "hosts"} · ${liveAgents} live`;
   const machineLine = fullMachineLine.length + 2 <= innerW ? fullMachineLine : compactMachineLine;
 
-  const renderRow = (item: SidebarItem) => {
-    const idx = items.indexOf(item);
-    const isActive = isTargetMatch(item, activeTarget);
+  const renderRow = (item: SidebarItem, idx: number) => {
+    const isActive = sidebarItemMatchesTarget(item, activeTarget);
     const isCursor = focused && idx === selectedIndex;
     const bg = isCursor || isActive ? T.selection : T.pane;
     const marker = isCursor ? "▸" : isActive ? "▎" : " ";
     const markerColor = isCursor || isActive ? T.focus : T.faint;
 
+    let indent = "";
     let leftText = "";
     let leftColor = isActive || isCursor ? T.ink : T.dim;
     let leftBold = isActive || isCursor;
-    let dotText = "";
-    let dotColor = T.muted;
-    let rightBadge = "";
+    let rightText = "";
     let rightColor = T.muted;
+
+    const needsYou = (n: number) => `${n} ${n === 1 ? "needs" : "need"} you`;
 
     if (item.kind === "activity") {
       leftText = "Activity";
-      // Show one clean badge: awaiting count takes priority over unread count (review 469 #7)
       if (item.awaiting > 0) {
-        rightBadge = `▲${item.awaiting}`;
+        rightText = needsYou(item.awaiting);
         rightColor = T.warn;
       } else if (item.unread > 0) {
-        rightBadge = String(item.unread);
+        rightText = `${item.unread} unread`;
       }
     } else if (item.kind === "assistant") {
-      leftText = "hq2";
+      leftText = "hq2 assistant";
       if (item.awaiting > 0) {
-        rightBadge = `▲${item.awaiting}`;
+        rightText = "asks you";
         rightColor = T.warn;
       }
-    } else if (item.kind === "team") {
-      leftText = `#${item.team.name}`;
+    } else if (item.kind === "team" || item.kind === "group") {
+      leftText = item.kind === "team" ? `#${item.team.name}` : item.group.name;
       if (item.unread > 0 || item.awaiting > 0) {
         leftColor = T.ink;
         leftBold = true;
       }
       if (item.awaiting > 0) {
-        rightBadge = `▲${item.awaiting}`;
+        rightText = needsYou(item.awaiting);
         rightColor = T.warn;
       } else if (item.unread > 0) {
-        rightBadge = String(item.unread);
+        rightText = `${item.unread} new`;
+        rightColor = T.ink;
       } else if (item.typing) {
-        rightBadge = "●";
+        rightText = "typing…";
         rightColor = T.working;
       }
-    } else if (item.kind === "group") {
-      leftText = item.group.name;
-      if (item.unread > 0 || item.awaiting > 0) {
-        leftColor = T.ink;
-        leftBold = true;
-      }
-      if (item.awaiting > 0) {
-        rightBadge = `▲${item.awaiting}`;
-        rightColor = T.warn;
-      } else if (item.unread > 0) {
-        rightBadge = String(item.unread);
-      } else if (item.typing) {
-        rightBadge = "●";
-        rightColor = T.working;
-      }
-    } else if (item.kind === "standalone") {
-      const g = statusGlyph(item.session.status);
-      dotText = item.awaiting > 0 ? "▲ " : `${g.glyph} `;
-      dotColor = item.awaiting > 0 ? T.warn : g.color;
-      // Match the conversation header name cleanly (review 469 #7)
+    } else if (item.kind === "agent" || item.kind === "standalone") {
+      indent = "  ";
       leftText = item.session.name;
-      if (item.awaiting > 0) {
-        rightBadge = `▲${item.awaiting}`;
-        rightColor = T.warn;
+      const state = item.state;
+      if (state) {
+        rightText = state.word;
+        rightColor = toneColor(state.tone);
+        if (state.tone === "warn") {
+          leftColor = T.ink;
+          leftBold = true;
+        }
       }
     } else if (item.kind === "settings") {
       leftText = "Settings";
       leftColor = isCursor ? T.ink : T.muted;
     }
 
-    const badgeW = rightBadge ? rightBadge.length + 1 : 0;
-    const availW = Math.max(4, innerW - 2 - dotText.length - badgeW);
+    const rightW = rightText ? displayWidth(rightText) + 1 : 0;
+    const availW = Math.max(4, innerW - 2 - indent.length - rightW);
     const labelStr = truncateToWidth(leftText, availW);
 
     return (
       <box
         key={`sb-${idx}-${item.kind}`}
+        id={`sb-row-${idx}`}
         height={1}
         width={width}
         backgroundColor={bg}
@@ -162,15 +172,52 @@ export const Sidebar = memo(function Sidebar({
         justifyContent="space-between"
         onMouseDown={() => onSelect(item, idx)}
       >
-        <text>
+        <text wrapMode="none">
           <span fg={markerColor}>{marker} </span>
-          {dotText ? <span fg={dotColor}>{dotText}</span> : null}
+          {indent}
           <span fg={leftColor}>{leftBold ? <b>{labelStr}</b> : labelStr}</span>
         </text>
-        {rightBadge ? <text fg={rightColor}>{rightBadge}</text> : null}
+        {rightText ? (
+          <text wrapMode="none" fg={rightColor}>
+            {rightText}
+          </text>
+        ) : null}
       </box>
     );
   };
+
+  const sectionLabel = (key: string, label: string) => (
+    <box key={key} height={1} marginTop={1} paddingLeft={2}>
+      <text fg={T.muted} wrapMode="none">
+        {truncateToWidth(label, innerW)}
+      </text>
+    </box>
+  );
+
+  // Rows in the given order, with a heading where a new kind of row starts.
+  const body: ReactNode[] = [];
+  let settingsIdx = -1;
+  let seenTeams = false;
+  let seenGroups = false;
+  let seenSolo = false;
+  items.forEach((item, idx) => {
+    if (item.kind === "settings") {
+      settingsIdx = idx;
+      return;
+    }
+    if ((item.kind === "team" || item.kind === "agent") && !seenTeams) {
+      seenTeams = true;
+      body.push(sectionLabel("h-teams", "TEAMS"));
+    } else if (item.kind === "group" && !seenGroups) {
+      seenGroups = true;
+      body.push(sectionLabel("h-groups", "GROUPS"));
+    } else if (item.kind === "standalone" && !seenSolo) {
+      seenSolo = true;
+      body.push(sectionLabel("h-solo", "AGENTS WITHOUT A TEAM"));
+    }
+    body.push(renderRow(item, idx));
+  });
+  const settingsItem = settingsIdx >= 0 ? items[settingsIdx] : undefined;
 
   return (
     <box
@@ -180,7 +227,7 @@ export const Sidebar = memo(function Sidebar({
       backgroundColor={T.pane}
       justifyContent="space-between"
     >
-      {/* Retrofuture hq2 compact badge (`hq` + inverted `2` + 4-colour trail) + optional PREVIEW */}
+      {/* hq2 compact badge (`hq` + inverted `2` + 4-colour trail) + optional PREVIEW */}
       <box
         height={2}
         flexShrink={0}
@@ -194,6 +241,7 @@ export const Sidebar = memo(function Sidebar({
       </box>
 
       <scrollbox
+        ref={scrollRef}
         focused={focused}
         flexGrow={1}
         flexShrink={1}
@@ -203,44 +251,14 @@ export const Sidebar = memo(function Sidebar({
         viewportCulling={true}
         verticalScrollbarOptions={nativeScrollbarOptions(T.pane)}
       >
-        <box flexDirection="column">
-          {activityItem ? renderRow(activityItem) : null}
-          {assistantItem ? renderRow(assistantItem) : null}
-
-          {teams.length > 0 ? (
-            <>
-              <box height={1} marginTop={1} paddingLeft={2}>
-                <text fg={T.muted}>TEAMS</text>
-              </box>
-              {teams.map((t) => renderRow(t))}
-            </>
-          ) : null}
-
-          {groups.length > 0 ? (
-            <>
-              <box height={1} marginTop={1} paddingLeft={2}>
-                <text fg={T.muted}>GROUPS</text>
-              </box>
-              {groups.map((g) => renderRow(g))}
-            </>
-          ) : null}
-
-          {standalone.length > 0 ? (
-            <>
-              <box height={1} marginTop={1} paddingLeft={2}>
-                <text fg={T.muted}>STANDALONE</text>
-              </box>
-              {standalone.map((s) => renderRow(s))}
-            </>
-          ) : null}
-        </box>
+        <box flexDirection="column">{body}</box>
       </scrollbox>
 
       {/* Quiet bottom utility block */}
       <box flexDirection="column" flexShrink={0} backgroundColor={T.pane}>
-        {settingsItem ? renderRow(settingsItem) : null}
+        {settingsItem ? renderRow(settingsItem, settingsIdx) : null}
         <box height={1} paddingLeft={2} paddingRight={1}>
-          <text>
+          <text wrapMode="none">
             <span fg={liveAgents > 0 ? T.working : T.faint}>● </span>
             <span fg={T.muted}>{truncateToWidth(machineLine, Math.max(8, innerW - 3))}</span>
           </text>

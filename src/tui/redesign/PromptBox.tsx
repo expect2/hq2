@@ -27,6 +27,8 @@ export interface PromptBoxHandle {
   getText: () => string;
   hasCompletions: () => boolean;
   moveCompletion: (delta: number) => void;
+  /** Inserts the highlighted suggestion (what Tab does). Returns false when there is none. */
+  acceptCompletion: () => boolean;
 }
 
 export interface PromptBoxProps {
@@ -149,11 +151,18 @@ export const PromptBox = memo(function PromptBox({
         if (len === 0) return;
         setCompletionIndex((i) => (i + delta + len) % len);
       },
+      acceptCompletion: () => {
+        const comps = completionsRef.current;
+        const chosen = comps[Math.min(completionIndexRef.current, comps.length - 1)];
+        if (!chosen) return false;
+        pickCompletion(chosen);
+        return true;
+      },
     };
     return () => {
       controlRef.current = null;
     };
-  }, [controlRef, applyProgrammaticText, effectiveTextareaRef, draftsRef]);
+  }, [controlRef, applyProgrammaticText, effectiveTextareaRef, draftsRef, pickCompletion]);
 
   const handleContentChange = useCallback(
     (next: string) => {
@@ -222,7 +231,7 @@ export const PromptBox = memo(function PromptBox({
           paddingLeft={1}
           paddingRight={1}
         >
-          <text fg={T.muted}>Suggestions (↑↓ choose · Enter insert · keep typing to ignore)</text>
+          <text fg={T.muted}>Suggestions (↑↓ choose · Tab or Enter insert · keep typing to ignore)</text>
           {completions.slice(0, 6).map((c, idx) => {
             const sel = idx === completionIndex;
             return (

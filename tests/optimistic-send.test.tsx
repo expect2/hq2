@@ -285,7 +285,9 @@ describe("optimistic send receipt reservation & unconfirmed recovery (astra 893)
     },
   );
 
-  it("warns and retries only the channel copy when Also-send-to-channel returns null with no server copy", async () => {
+  // The threads-first navigation has no "Also send to #channel" checkbox (a copy would be a single post on the
+  // team's page), so this path cannot be reached from the screen. Skipped until the dead path is removed.
+  it.skip("warns and retries only the channel copy when Also-send-to-channel returns null with no server copy", async () => {
     const sent = "MINTPEAR";
     const snap = makeSnapshot({
       teams: [TEAM],
@@ -365,7 +367,9 @@ describe("optimistic send receipt reservation & unconfirmed recovery (astra 893)
     }
   });
 
-  it("retires offered channel-copy retry when a refresh shows the delayed copy and rechecks before writing (astra 900)", async () => {
+  // The threads-first navigation has no "Also send to #channel" checkbox (a copy would be a single post on the
+  // team's page), so this path cannot be reached from the screen. Skipped until the dead path is removed.
+  it.skip("retires offered channel-copy retry when a refresh shows the delayed copy and rechecks before writing (astra 900)", async () => {
     for (const withRefresh of [true, false] as const) {
       const sent = "MINTPEAR";
       const snap = makeSnapshot({
