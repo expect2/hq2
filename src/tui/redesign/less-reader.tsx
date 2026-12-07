@@ -521,6 +521,8 @@ export interface ReaderPositionInfo {
   totalItems: number;
   /** 0–100 scroll percentage across the full history. */
   percent: number;
+  /** True when all items are natively mounted (`startIndex === 0`); false when line counts are approximate. */
+  exact: boolean;
 }
 
 export function measureViewportPosition(
@@ -559,6 +561,7 @@ export function measureViewportPosition(
     itemIndex: found + 1,
     totalItems,
     percent,
+    exact: layout.exact,
   };
 }
 
@@ -621,7 +624,8 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
           prev.totalLines === next.totalLines &&
           prev.itemIndex === next.itemIndex &&
           prev.totalItems === next.totalItems &&
-          prev.percent === next.percent
+          prev.percent === next.percent &&
+          prev.exact === next.exact
         ) {
           return prev;
         }
@@ -648,11 +652,12 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
       ? statusMessage ?? "FOLLOW · Esc / q / ^C to stop"
       : statusMessage ?? (zoomed ? "ZOOM · o restore" : "READER");
 
+  const approxPrefix = pos && !pos.exact ? "~" : "";
   const fullPosText = pos
-    ? `${itemNoun} ${pos.itemIndex}/${pos.totalItems} · line ${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
+    ? `${itemNoun} ${pos.itemIndex}/${pos.totalItems} · ${approxPrefix}line ${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
     : "";
   const compactPosText = pos
-    ? `${pos.itemIndex}/${pos.totalItems} · L${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
+    ? `${pos.itemIndex}/${pos.totalItems} · ${approxPrefix}L${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
     : "";
   const posText =
     pos && innerW >= 54 && innerW - fullPosText.length - 2 >= Math.min(leftText.length, 24)

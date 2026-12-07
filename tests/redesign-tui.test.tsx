@@ -2521,23 +2521,26 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
 
       const extractLine = (frame: string): number | null => {
-        const m = frame.match(/(?:line |L)(\d+)\/(\d+)\s+\((\d+)%\)/);
+        const m = frame.match(/(?:~?line |~?L)(\d+)\/(\d+)\s+\((\d+)%\)/);
         return m ? Number(m[1]) : null;
       };
       const extractPct = (frame: string): number | null => {
-        const m = frame.match(/(?:line |L)(\d+)\/(\d+)\s+\((\d+)%\)/);
+        const m = frame.match(/(?:~?line |~?L)(\d+)\/(\d+)\s+\((\d+)%\)/);
         return m ? Number(m[3]) : null;
       };
 
       const readerStart = tui.lastFrame();
       expect(readerStart).toContain("READER");
       expect(readerStart).toContain("/751");
+      // Initial 40-reply window marks line numbers with `~` until natively expanded (fable 781)
+      expect(readerStart).toMatch(/~(?:line |L)\d+\/\d+/);
       expect(extractPct(readerStart)).toBe(100);
 
-      // 50% from initial 40-reply window mounts natively and lands on the EXACT same line as a pre-expanded 50% (astra 780)
+      // 50% from initial 40-reply window mounts natively (drops `~`) and lands on the EXACT same line as a pre-expanded 50% (astra 780)
       await keys(tui, "5", "0", "%");
       await tui.settle();
       const at50 = tui.lastFrame();
+      expect(at50).not.toMatch(/~(?:line |L)\d+\/\d+/);
       const line50 = extractLine(at50);
       const pct50 = extractPct(at50);
       expect(pct50).toBe(50);
@@ -2583,6 +2586,18 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(stoppedFollow).toContain("Thread");
       expect(stoppedFollow).toContain("READER");
 
+      // Re-enter F follow and wheel UP inside ThreadDrawer -> cancels follow while staying scrolled up (astra 782)!
+      await keys(tui, "F");
+      await tui.settle();
+      const followAtBottom = tui.lastFrame();
+      expect(followAtBottom).toContain("FOLLOW");
+      const bottomLine = extractLine(followAtBottom)!;
+      // SGR mouse wheel-up (button 64) at col 90, row 15 (inside ThreadDrawer on 120x38)
+      await keys(tui, "\x1b[<64;90;15M", "\x1b[<64;90;15M", "\x1b[<64;90;15M");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Follow mode stopped");
+      expect(extractLine(tui.lastFrame())!).toBeLessThan(bottomLine);
+
       // Re-enter F follow and stop via q -> still keeps ThreadDrawer READER open!
       await keys(tui, "F", "q");
       await tui.settle();
@@ -2599,12 +2614,13 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
       expect(tui.lastFrame().split("\n")[0]).toContain("/artifacts");
 
-      // `h` opens Help modal generated from READER_COMMANDS, and `h` closes it
+      // `h` opens Help modal generated from READER_COMMANDS with wrapped descriptions (zero ellipsis clipping, fable 781)
       await keys(tui, "h");
       await tui.settle();
       const helpFrame = tui.lastFrame();
       expect(helpFrame).toContain("hq2 shortcuts");
       expect(helpFrame).toContain("N% / %");
+      expect(helpFrame).toContain("while staying in READER");
       await keys(tui, "h");
       await tui.settle();
 

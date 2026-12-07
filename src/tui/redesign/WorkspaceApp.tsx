@@ -2172,6 +2172,47 @@ export function WorkspaceApp({
     [activeThreadObj],
   );
 
+  // Cancel explicit `F` follow mode immediately if the user scrolls UP via mouse wheel / scrollbar (astra 782)
+  useEffect(() => {
+    if (!streamFollowMode) return;
+    const sb = streamScrollRef.current;
+    if (!sb || sb.isDestroyed) return;
+    let lastTop = sb.scrollTop;
+    const onScrollChange = () => {
+      if (sb.isDestroyed) return;
+      const curTop = sb.scrollTop;
+      if (curTop < lastTop && isScrollBoxScrolledUp(sb)) {
+        setStreamFollowMode(false);
+        setReaderStatusMsg("Follow mode stopped");
+      }
+      lastTop = curTop;
+    };
+    sb.verticalScrollBar.on("change", onScrollChange);
+    return () => {
+      sb.verticalScrollBar.off("change", onScrollChange);
+    };
+  }, [streamFollowMode, isScrollBoxScrolledUp]);
+
+  useEffect(() => {
+    if (!threadFollowMode) return;
+    const sb = threadScrollRef.current;
+    if (!sb || sb.isDestroyed) return;
+    let lastTop = sb.scrollTop;
+    const onScrollChange = () => {
+      if (sb.isDestroyed) return;
+      const curTop = sb.scrollTop;
+      if (curTop < lastTop && isScrollBoxScrolledUp(sb)) {
+        setThreadFollowMode(false);
+        setReaderStatusMsg("Follow mode stopped");
+      }
+      lastTop = curTop;
+    };
+    sb.verticalScrollBar.on("change", onScrollChange);
+    return () => {
+      sb.verticalScrollBar.off("change", onScrollChange);
+    };
+  }, [threadFollowMode, isScrollBoxScrolledUp]);
+
   // Keep explicit `F` follow mode locked to the bottom as new posts/replies/transcript turns arrive
   useEffect(() => {
     if (!streamFollowMode) return;
@@ -3950,9 +3991,16 @@ export function WorkspaceApp({
             <text fg={T.ink}>{"Esc           TYPING → stop follow → clear count → READER → close / sidebar"}</text>
             <text fg={T.ink}>{"Ctrl+K / :    Quick Switcher · Ctrl+] jump to waiting · Tab/S-Tab cycle regions"}</text>
             {buildReaderHelpRows().map((row) => (
-              <text key={row.keys} fg={T.ink} wrapMode="none">
-                {`${row.keys.padEnd(16)} ${truncateToWidth(row.description, Math.max(24, Math.min(78, Math.max(56, columns - 6)) - 22))}`}
-              </text>
+              <box key={row.keys} flexDirection="row">
+                <box width={18} flexShrink={0}>
+                  <text fg={T.ink} wrapMode="none">
+                    {row.keys}
+                  </text>
+                </box>
+                <text fg={T.dim} flexGrow={1}>
+                  {row.description}
+                </text>
+              </box>
             ))}
             <box marginTop={1}>
               <KeyHints width={56} hints={[{ key: "Esc / Enter / q / h", label: "close" }]} />
