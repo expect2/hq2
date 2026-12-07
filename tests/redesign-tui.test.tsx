@@ -2480,7 +2480,11 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       channel: team.boardChannel,
       by: { name: "Fable", profile: "less-fable" },
       createdAt: new Date(1800000000000 + i * 1000).toISOString(),
-      text: `Reply ${String(i + 1).padStart(3, "0")}: **bold detail** for testing wrapped lines and counts.`,
+      // Include a giant early wrapped paragraph + CJK + bold table in reply #5 (astra 776/780)
+      text:
+        i === 4
+          ? `${"Long early paragraph with wide CJK 中文测试内容 ".repeat(60)}\n\n| Col | Val |\n|---|---|\n| **alpha** | beta |`
+          : `Reply ${String(i + 1).padStart(3, "0")}: **bold detail** for testing wrapped lines and counts.`,
     }));
 
     const { backend } = makeBackend(snap, {
@@ -2530,13 +2534,18 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(readerStart).toContain("/751");
       expect(extractPct(readerStart)).toBe(100);
 
-      // 50% jumps into the unmounted middle of the 751-reply thread and self-corrects to 50% ± 1%
+      // 50% from initial 40-reply window mounts natively and lands on the EXACT same line as a pre-expanded 50% (astra 780)
       await keys(tui, "5", "0", "%");
       await tui.settle();
       const at50 = tui.lastFrame();
+      const line50 = extractLine(at50);
       const pct50 = extractPct(at50);
-      expect(pct50).not.toBeNull();
-      expect(Math.abs(pct50! - 50)).toBeLessThanOrEqual(1);
+      expect(pct50).toBe(50);
+      expect(line50).not.toBeNull();
+      // Jump to top then 50% again (fully expanded reference) -> MUST land on the exact same native line!
+      await keys(tui, "g", "5", "0", "%");
+      await tui.settle();
+      expect(extractLine(tui.lastFrame())).toBe(line50);
 
       // 20G lands on exact displayed line 20
       await keys(tui, "2", "0", "G");

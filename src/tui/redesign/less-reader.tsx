@@ -1,7 +1,7 @@
-import type { KeyEvent, ScrollBoxRenderable } from "@opentui/core";
+import type { KeyEvent, Renderable, ScrollBoxRenderable } from "@opentui/core";
 import { memo, useEffect, useState, type MutableRefObject } from "react";
 import { T } from "../tokens.js";
-import { truncateToWidth, wrapTextLines } from "../text-wrap.js";
+import { truncateToWidth } from "../text-wrap.js";
 
 // =========================================================================
 // 1. Declarative READER command table (single source of truth for dispatch,
@@ -70,10 +70,10 @@ export const READER_COMMANDS: readonly ReaderCommandDef[] = [
     keys: "k / y / ↑",
     shortKey: "k/y",
     shortLabel: "up",
-    description: "Scroll up 1 line (or N lines with count, e.g. 20k; aliases: y, ^Y, ^P)",
+    description: "Scroll up 1 line (or N lines with count, e.g. 20k; aliases: y, ^P)",
     matches: (key, ctx) => {
       if (key.meta) return false;
-      if (key.ctrl) return key.name === "y" || key.name === "p";
+      if (key.ctrl) return key.name === "p";
       if (key.sequence === "k" || key.sequence === "y") return true;
       if (!ctx.arrowsSelectItems && key.name === "up") return true;
       return false;
@@ -332,231 +332,181 @@ export function buildReaderHelpRows(): Array<{ keys: string; description: string
 }
 
 // =========================================================================
-// 2. Single rendered-text basis + width-cached displayed-row estimation
+// 2. Single-pass native geometry measurement (0.1–0.2 ms, zero Markdown
+//    stripping or custom line wrapping — per #776, #777, #778, #780)
 // =========================================================================
 
-/**
- * Converts Markdown source into the plain visible lines that OpenTUI `<markdown conceal={true}>`
- * renders on screen (stripping syntax markers like `**`, `` ` ``, `[label](url)` -> `label`,
- * `# `, `> `, and fence delimiter lines while preserving code block content and table cell text).
- *
- * Used as the single shared text basis for displayed-row counting, whole-history search, and `&` filter.
- */
-export function stripMarkdownSyntaxToPlainLines(raw: string): string[] {
-  const inputLines = raw.replace(/\r\n/g, "\n").split("\n");
-  const out: string[] = [];
-  let inFence = false;
-
-  for (let i = 0; i < inputLines.length; i++) {
-    const line = inputLines[i]!;
-    const trimmed = line.trim();
-
-    if (/^```|^~~~/.test(trimmed)) {
-      inFence = !inFence;
-      continue;
-    }
-
-    if (inFence) {
-      out.push(line);
-      continue;
-    }
-
-    // Markdown table delimiter row (e.g. |---|---|) is drawn as a border, not prose text
-    if (/^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(trimmed)) {
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      out.push("───");
-      continue;
-    }
-
-    let plain = line;
-    // Strip leading blockquote markers
-    plain = plain.replace(/^\s*(?:>\s*)+/, "");
-    // Strip ATX heading markers
-    plain = plain.replace(/^\s*#{1,6}\s+/, "");
-    // Markdown links & images: ![alt](url) / [label](url) -> label
-    plain = plain.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
-    // Inline code spans: `code` -> code
-    plain = plain.replace(/`([^`]+)`/g, "$1");
-    // Bold / italic / strikethrough markers (preserve inner text cleanly)
-    plain = plain.replace(/\*\*([^*]+)\*\*/g, "$1");
-    plain = plain.replace(/__([^_]+)__/g, "$1");
-    plain = plain.replace(/~~([^~]+)~~/g, "$1");
-    plain = plain.replace(/(?<!\w)\*([^*]+)\*(?!\w)/g, "$1");
-    plain = plain.replace(/(?<!\w)_([^_]+)_(?!\w)/g, "$1");
-
-    // Table row: join cells cleanly
-    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
-      plain = trimmed
-        .slice(1, -1)
-        .split("|")
-        .map((cell) => cell.trim())
-        .join("  ");
-    }
-
-    out.push(plain);
-  }
-
-  return out;
-}
-
-export interface ReaderHistoryItem {
-  id: string;
-  /** Optional 1-line header (author + role + time) rendered above the body. */
-  headerText?: string;
-  /** Raw Markdown or plain body text. */
-  bodyText: string;
-  /** Whether bodyText is rendered via `<markdown>` (default true). */
-  isMarkdown?: boolean;
-  /** Extra chrome rows (e.g., top margin spacing, reply count link, artifact card rows). */
-  extraChromeRows?: number;
-}
-
-const DISPLAY_ROW_CACHE = new Map<string, number>();
-const DISPLAY_ROW_CACHE_MAX = 8000;
-
-/**
- * Computes wrapped terminal row count for a single item at active content width `innerW`.
- * Cached by `(id, innerW, textLength, headerLength, extraChromeRows)` and invalidated naturally
- * whenever terminal width, zoom, or message content changes.
- */
-export function estimateItemDisplayRows(item: ReaderHistoryItem, innerW: number): number {
-  const safeW = Math.max(12, innerW);
-  const chrome = item.extraChromeRows ?? 0;
-  const headerRows = item.headerText ? 1 : 0;
-  const key = `${item.id}@${safeW}:${item.bodyText.length}:${headerRows}:${chrome}:${item.isMarkdown === false ? 0 : 1}`;
-  const cached = DISPLAY_ROW_CACHE.get(key);
-  if (cached !== undefined) return cached;
-
-  const plainLines =
-    item.isMarkdown === false
-      ? item.bodyText.replace(/\r\n/g, "\n").split("\n")
-      : stripMarkdownSyntaxToPlainLines(item.bodyText);
-
-  let bodyRows = 0;
-  for (const line of plainLines) {
-    if (line.length === 0) {
-      bodyRows += 1;
-    } else {
-      bodyRows += wrapTextLines(line, safeW).length;
-    }
-  }
-  const total = Math.max(1, headerRows + Math.max(1, bodyRows) + chrome);
-
-  if (DISPLAY_ROW_CACHE.size >= DISPLAY_ROW_CACHE_MAX) {
-    DISPLAY_ROW_CACHE.clear();
-  }
-  DISPLAY_ROW_CACHE.set(key, total);
-  return total;
-}
-
-// =========================================================================
-// 3. Hybrid exact (mounted native geometry) + estimated (unmounted) layout
-// =========================================================================
-
-export interface HybridItemSpan {
+export interface NativeItemGeometry {
   itemIndex: number;
   id: string;
-  /** 0-based displayed terminal row offset from top of the FULL history. */
+  /** 0-based displayed terminal row offset relative to the full history. */
   globalTop: number;
-  /** Displayed terminal row height (exact native height when mounted, wrapped estimate when unmounted). */
+  /** Displayed terminal row height (exact native height when mounted). */
   height: number;
   mounted: boolean;
 }
 
-export interface HybridLineLayout {
-  items: HybridItemSpan[];
+export interface NativeScrollLayout {
+  items: NativeItemGeometry[];
   startIndex: number;
+  /** 0 whenever fully mounted (`startIndex === 0`); initial paint estimate only while windowed. */
   unmountedLinesAbove: number;
   mountedScrollHeight: number;
   viewportHeight: number;
   totalLines: number;
   maxGlobalScroll: number;
-  /** Leading rows inside scrollbox before the first mounted item (e.g. Thread root + divider + hidden banner). */
-  leadingMountedRows: number;
+  /** True when every item in the history is natively mounted and measured (`startIndex === 0`). */
+  exact: boolean;
 }
 
-export function buildHybridLineLayout(params: {
-  items: readonly ReaderHistoryItem[];
+interface CachedGeometryEntry {
+  cacheKey: string;
+  layout: NativeScrollLayout;
+}
+
+const GEOMETRY_CACHE = new WeakMap<ScrollBoxRenderable, CachedGeometryEntry>();
+
+/**
+ * Walks the scrollbox's laid-out child tree ONCE in O(N) (~0.1–0.2 ms for 751 items; avoids O(N²)
+ * `findDescendantById` loops) to collect exact native `(localTop, height)` for every rendered item row.
+ */
+function collectMountedItemRects(
+  sb: ScrollBoxRenderable,
+  nodeIdPrefix: string,
+): Map<string, { localTop: number; height: number }> {
+  const rects = new Map<string, { localTop: number; height: number }>();
+  const contentY = sb.content.y;
+  const stack: Renderable[] = [...sb.content.getChildren()];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.isDestroyed) continue;
+    const id = node.id;
+    if (typeof id === "string" && id.startsWith(nodeIdPrefix)) {
+      const itemId = id.slice(nodeIdPrefix.length);
+      if (!rects.has(itemId) && node.height > 0) {
+        rects.set(itemId, {
+          localTop: Math.max(0, Math.round(node.y - contentY)),
+          height: Math.max(1, Math.round(node.height)),
+        });
+      }
+      // Item rows do not nest other item rows — skip descending into Markdown leaf subtrees!
+      continue;
+    }
+    const children = node.getChildren();
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]!);
+    }
+  }
+  return rects;
+}
+
+/**
+ * Builds the pane's native display-row layout in one cached O(N) traversal.
+ * - When `startIndex === 0` (all items mounted, e.g. after `g`, `20G`, or `50%`): 100% exact native geometry.
+ * - When `startIndex > 0` (initial fast 40-item window): uses exact native geometry for mounted items and
+ *   a cheap average of mounted native heights ONLY for the initial position label paint (zero Markdown
+ *   stripping or custom line wrapping).
+ */
+export function buildNativeScrollLayout(params: {
+  itemIds: readonly string[];
   startIndex: number;
   scrollBox: ScrollBoxRenderable | null;
   nodeIdPrefix: string;
-  innerW: number;
+  widthKey: number;
   fallbackViewportHeight?: number;
-}): HybridLineLayout {
-  const { items, startIndex, scrollBox, nodeIdPrefix, innerW, fallbackViewportHeight = 20 } = params;
+}): NativeScrollLayout {
+  const { itemIds, startIndex, scrollBox, nodeIdPrefix, widthKey, fallbackViewportHeight = 20 } = params;
   const sb = scrollBox && !scrollBox.isDestroyed ? scrollBox : null;
-  const clampedStart = Math.max(0, Math.min(startIndex, items.length));
-  const viewportHeight = Math.max(1, sb && sb.viewport.height > 0 ? sb.viewport.height : fallbackViewportHeight);
-  const contentY = sb ? sb.content.y : 0;
+  const totalCount = itemIds.length;
+  const clampedStart = Math.max(0, Math.min(startIndex, totalCount));
+  const viewportHeight = Math.max(1, sb && sb.viewport.height > 0 ? Math.round(sb.viewport.height) : fallbackViewportHeight);
+  const scrollHeight = sb && sb.scrollHeight > 0 ? Math.round(sb.scrollHeight) : 0;
 
-  // 1. Estimate displayed terminal rows for unmounted items strictly above `clampedStart`
-  const spans: HybridItemSpan[] = new Array(items.length);
-  let unmountedLinesAbove = 0;
-  for (let i = 0; i < clampedStart; i++) {
-    const h = estimateItemDisplayRows(items[i]!, innerW);
-    spans[i] = {
-      itemIndex: i,
-      id: items[i]!.id,
-      globalTop: unmountedLinesAbove,
-      height: h,
-      mounted: false,
-    };
-    unmountedLinesAbove += h;
-  }
+  if (sb) {
+    const firstId = totalCount > 0 ? itemIds[0] : "";
+    const lastId = totalCount > 0 ? itemIds[totalCount - 1] : "";
+    const cacheKey = `${nodeIdPrefix}|${clampedStart}|${totalCount}|${firstId}|${lastId}|${widthKey}|${scrollHeight}|${viewportHeight}`;
+    const cached = GEOMETRY_CACHE.get(sb);
+    if (cached && cached.cacheKey === cacheKey) {
+      return cached.layout;
+    }
 
-  // 2. Measure exact native geometry for mounted items `[clampedStart .. items.length - 1]`
-  let leadingMountedRows = 0;
-  let runningY = 0;
-  let measuredAnyMounted = false;
-  for (let i = clampedStart; i < items.length; i++) {
-    const item = items[i]!;
-    const node = sb ? sb.findDescendantById(`${nodeIdPrefix}${item.id}`) : null;
-    if (node && !node.isDestroyed && node.height > 0) {
-      const localTop = Math.max(0, Math.round(node.y - contentY));
-      if (!measuredAnyMounted) {
-        leadingMountedRows = localTop;
-        measuredAnyMounted = true;
+    const rects = collectMountedItemRects(sb, nodeIdPrefix);
+    let mountedSum = 0;
+    let mountedCount = 0;
+    let maxLocalBottom = 0;
+    for (let i = clampedStart; i < totalCount; i++) {
+      const r = rects.get(itemIds[i]!);
+      if (r) {
+        mountedSum += r.height;
+        mountedCount += 1;
+        if (r.localTop + r.height > maxLocalBottom) maxLocalBottom = r.localTop + r.height;
       }
-      const h = Math.max(1, Math.round(node.height));
+    }
+    const avgHeight = mountedCount > 0 ? Math.max(1, Math.round(mountedSum / mountedCount)) : 3;
+    const unmountedLinesAbove = clampedStart === 0 ? 0 : clampedStart * avgHeight;
+
+    const spans: NativeItemGeometry[] = new Array(totalCount);
+    for (let i = 0; i < clampedStart; i++) {
       spans[i] = {
         itemIndex: i,
-        id: item.id,
-        globalTop: unmountedLinesAbove + localTop,
-        height: h,
-        mounted: true,
-      };
-      runningY = Math.max(runningY, localTop + h);
-    } else {
-      const h = estimateItemDisplayRows(item, innerW);
-      spans[i] = {
-        itemIndex: i,
-        id: item.id,
-        globalTop: unmountedLinesAbove + runningY,
-        height: h,
+        id: itemIds[i]!,
+        globalTop: i * avgHeight,
+        height: avgHeight,
         mounted: false,
       };
-      runningY += h;
     }
+    let cursorLocal = 0;
+    for (let i = clampedStart; i < totalCount; i++) {
+      const id = itemIds[i]!;
+      const r = rects.get(id);
+      if (r) {
+        spans[i] = {
+          itemIndex: i,
+          id,
+          globalTop: unmountedLinesAbove + r.localTop,
+          height: r.height,
+          mounted: true,
+        };
+        cursorLocal = Math.max(cursorLocal, r.localTop + r.height);
+      } else {
+        spans[i] = {
+          itemIndex: i,
+          id,
+          globalTop: unmountedLinesAbove + cursorLocal,
+          height: avgHeight,
+          mounted: false,
+        };
+        cursorLocal += avgHeight;
+      }
+    }
+
+    const mountedScrollHeight = Math.max(scrollHeight, maxLocalBottom, cursorLocal);
+    const totalLines = unmountedLinesAbove + mountedScrollHeight;
+    const maxGlobalScroll = Math.max(0, totalLines - viewportHeight);
+    const layout: NativeScrollLayout = {
+      items: spans,
+      startIndex: clampedStart,
+      unmountedLinesAbove,
+      mountedScrollHeight,
+      viewportHeight,
+      totalLines,
+      maxGlobalScroll,
+      exact: clampedStart === 0,
+    };
+    GEOMETRY_CACHE.set(sb, { cacheKey, layout });
+    return layout;
   }
 
-  const mountedScrollHeight =
-    sb && sb.scrollHeight > 0 ? Math.max(Math.round(sb.scrollHeight), runningY) : runningY;
-  const totalLines = unmountedLinesAbove + mountedScrollHeight;
-  const maxGlobalScroll = Math.max(0, totalLines - viewportHeight);
-
   return {
-    items: spans,
+    items: [],
     startIndex: clampedStart,
-    unmountedLinesAbove,
-    mountedScrollHeight,
+    unmountedLinesAbove: 0,
+    mountedScrollHeight: 0,
     viewportHeight,
-    totalLines,
-    maxGlobalScroll,
-    leadingMountedRows,
+    totalLines: 0,
+    maxGlobalScroll: 0,
+    exact: clampedStart === 0,
   };
 }
 
@@ -574,7 +524,7 @@ export interface ReaderPositionInfo {
 }
 
 export function measureViewportPosition(
-  layout: HybridLineLayout,
+  layout: NativeScrollLayout,
   scrollBox: ScrollBoxRenderable | null,
 ): ReaderPositionInfo | null {
   const totalItems = layout.items.length;
@@ -588,7 +538,7 @@ export function measureViewportPosition(
       ? 100
       : Math.max(0, Math.min(100, Math.round((globalTop / layout.maxGlobalScroll) * 100)));
 
-  // Find the first item whose bottom extends past globalTop (binary search on globalTop)
+  // Binary search for the first item whose bottom extends past globalTop (O(log N))
   let lo = 0;
   let hi = totalItems - 1;
   let found = totalItems - 1;
@@ -610,53 +560,6 @@ export function measureViewportPosition(
     totalItems,
     percent,
   };
-}
-
-export interface GlobalLineJumpTarget {
-  targetGlobalLine: number;
-  itemIndex: number;
-  /** Suggested startIndex to mount so target item has clean headroom above it. */
-  mountFromIndex: number;
-}
-
-export function resolveGlobalLineTarget(
-  layout: HybridLineLayout,
-  zeroBasedLine: number,
-): GlobalLineJumpTarget {
-  const clampedLine = Math.max(0, Math.min(layout.maxGlobalScroll, Math.round(zeroBasedLine)));
-  const totalItems = layout.items.length;
-  if (totalItems === 0) {
-    return { targetGlobalLine: 0, itemIndex: 0, mountFromIndex: 0 };
-  }
-  let lo = 0;
-  let hi = totalItems - 1;
-  let found = totalItems - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const span = layout.items[mid]!;
-    if (span.globalTop + span.height > clampedLine) {
-      found = mid;
-      hi = mid - 1;
-    } else {
-      lo = mid + 1;
-    }
-  }
-  // If jumping near the top (first ~15 items), mount all the way from 0 so line numbers are 100% exact!
-  const mountFromIndex = found <= 15 ? 0 : Math.max(0, found - 6);
-  return {
-    targetGlobalLine: clampedLine,
-    itemIndex: found,
-    mountFromIndex,
-  };
-}
-
-export function resolvePercentTarget(layout: HybridLineLayout, pct: number): GlobalLineJumpTarget {
-  const clampedPct = Math.max(0, Math.min(100, pct));
-  if (clampedPct === 0) {
-    return { targetGlobalLine: 0, itemIndex: 0, mountFromIndex: 0 };
-  }
-  const targetLine = Math.round((clampedPct / 100) * layout.maxGlobalScroll);
-  return resolveGlobalLineTarget(layout, targetLine);
 }
 
 // =========================================================================

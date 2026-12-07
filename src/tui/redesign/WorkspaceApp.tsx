@@ -49,16 +49,13 @@ import { AgentSessionPane } from "./AgentSessionPane.js";
 import { ConversationPane, type StreamPostItem } from "./ConversationPane.js";
 import { NewGroupModal, PointPersonRankingModal, RemoveGroupConfirm } from "./GroupModals.js";
 import {
-  buildHybridLineLayout,
+  buildNativeScrollLayout,
   buildReaderFooterHints,
   buildReaderHelpRows,
   matchReaderCommand,
   measureViewportPosition,
   ReaderStatusBar,
-  resolveGlobalLineTarget,
-  resolvePercentTarget,
-  type HybridLineLayout,
-  type ReaderHistoryItem,
+  type NativeScrollLayout,
   type ReaderPositionInfo,
 } from "./less-reader.js";
 import type { WindowedHistoryBridge } from "./native-list.js";
@@ -2159,75 +2156,21 @@ export function WorkspaceApp({
     setReaderStatusMsg(null);
   }, [activeConvId, target.kind, updateReaderCountPrefix]);
 
-  // Memoized whole-history item descriptors for hybrid display-row measurement (Commit (a))
+  // Memoized whole-history item ID arrays for single-pass native geometry lookup (0.1–0.2 ms, #778)
   const activeWatchingItems = useMemo(
     () => (target.kind === "session" && activeTier2Session ? (transcripts.get(activeTier2Session.id)?.items ?? []) : []),
     [target.kind, activeTier2Session, transcripts],
   );
 
-  const streamReaderItems = useMemo<ReaderHistoryItem[]>(() => {
-    if (target.kind === "session") {
-      return activeWatchingItems.map((item) => {
-        if (item.kind === "user") {
-          return { id: item.id, bodyText: item.text, isMarkdown: false, extraChromeRows: 2 };
-        }
-        if (item.kind === "assistant") {
-          return { id: item.id, bodyText: item.text, isMarkdown: true, extraChromeRows: 1 };
-        }
-        if (item.kind === "tool") {
-          return {
-            id: item.id,
-            bodyText: `${item.name}${item.target ? ` ${item.target}` : ""}`,
-            isMarkdown: false,
-            extraChromeRows: 0,
-          };
-        }
-        if (item.kind === "permission") {
-          return {
-            id: item.id,
-            bodyText: `${item.toolName}${item.summary ? ` · ${item.summary}` : ""} (${item.status})`,
-            isMarkdown: false,
-            extraChromeRows: 0,
-          };
-        }
-        const text = "text" in item && typeof item.text === "string" ? item.text : "";
-        return { id: item.id, bodyText: text, isMarkdown: false, extraChromeRows: 0 };
-      });
-    }
-    return displayedPosts.map((post, idx) => {
-      const prev = idx > 0 ? displayedPosts[idx - 1] : undefined;
-      const grouped =
-        Boolean(prev) &&
-        prev!.authorName === post.authorName &&
-        !post.isOpenRequest &&
-        !post.pendingInteraction &&
-        !post.artifact &&
-        Math.abs(Date.parse(post.message.createdAt) - Date.parse(prev!.message.createdAt)) < 120_000;
-      const extra =
-        (grouped ? 0 : idx === 0 ? 0 : 1) +
-        (post.replyCount > 0 ? 1 : 0) +
-        (post.artifact ? 4 : 0) +
-        (post.isOpenRequest || post.pendingInteraction ? 2 : 0);
-      return {
-        id: post.id,
-        headerText: grouped ? undefined : `${post.authorName}${post.authorRole ? `  ${post.authorRole}` : ""}`,
-        bodyText: post.message.text,
-        isMarkdown: true,
-        extraChromeRows: extra,
-      };
-    });
+  const streamItemIds = useMemo<string[]>(() => {
+    if (target.kind === "session") return activeWatchingItems.map((i) => i.id);
+    return displayedPosts.map((p) => p.id);
   }, [target.kind, activeWatchingItems, displayedPosts]);
 
-  const threadReaderItems = useMemo<ReaderHistoryItem[]>(() => {
-    const replies = activeThreadObj?.replies ?? [];
-    return replies.map((r) => ({
-      id: r.id,
-      headerText: r.by?.name ?? r.by?.profile ?? "you",
-      bodyText: r.text,
-      isMarkdown: true,
-      extraChromeRows: 1,
-    }));
-  }, [activeThreadObj]);
+  const threadItemIds = useMemo<string[]>(
+    () => (activeThreadObj?.replies ?? []).map((r) => r.id),
+    [activeThreadObj],
+  );
 
   // Keep explicit `F` follow mode locked to the bottom as new posts/replies/transcript turns arrive
   useEffect(() => {
@@ -2253,25 +2196,24 @@ export function WorkspaceApp({
   }, [threadFollowMode, activeThreadObj?.replies.length]);
 
   const measurePaneLayout = useCallback(
-    (which: "stream" | "thread"): HybridLineLayout => {
+    (which: "stream" | "thread"): NativeScrollLayout => {
       const isThread = which === "thread";
-      const items = isThread ? threadReaderItems : streamReaderItems;
+      const itemIds = isThread ? threadItemIds : streamItemIds;
       const sb = isThread ? threadScrollRef.current : streamScrollRef.current;
       const bridge = isThread ? threadHistoryBridgeRef.current : streamHistoryBridgeRef.current;
-      const startIndex = bridge ? bridge.getStartIndex() : Math.max(0, items.length - 40);
+      const startIndex = bridge ? bridge.getStartIndex() : Math.max(0, itemIds.length - 40);
       const nodeIdPrefix = isThread ? "tmsg-" : target.kind === "session" ? "titem-" : "post-";
       const paneW = isThread ? layout.panelWidth : layout.mainWidth;
-      const innerW = Math.max(18, paneW - 5);
-      return buildHybridLineLayout({
-        items,
+      return buildNativeScrollLayout({
+        itemIds,
         startIndex,
         scrollBox: sb,
         nodeIdPrefix,
-        innerW,
+        widthKey: paneW,
         fallbackViewportHeight: Math.max(8, rows - 8),
       });
     },
-    [threadReaderItems, streamReaderItems, target.kind, layout.panelWidth, layout.mainWidth, rows],
+    [threadItemIds, streamItemIds, target.kind, layout.panelWidth, layout.mainWidth, rows],
   );
 
   const measureStreamPosition = useCallback((): ReaderPositionInfo | null => {
@@ -2284,6 +2226,8 @@ export function WorkspaceApp({
     return measureViewportPosition(hl, threadScrollRef.current);
   }, [measurePaneLayout]);
 
+  // Exact native jumps (#776/#777/#778/#780): mount the full native history on demand (measured ~283 ms
+  // once on 751 real replies, 0 ms thereafter) so 50% and 20G land on the EXACT native OpenTUI row!
   const jumpPaneToGlobalLine = useCallback(
     (which: "stream" | "thread", oneBasedLine: number) => {
       const zeroLine = Math.max(0, Math.round(oneBasedLine) - 1);
@@ -2295,37 +2239,30 @@ export function WorkspaceApp({
         setReaderLayoutRev((n) => n + 1);
         return;
       }
-      const initial = measurePaneLayout(which);
-      const targetJump = resolveGlobalLineTarget(initial, zeroLine);
-      const land = (allowExpandAll: boolean) => {
+      const applyExact = () => {
         if (sb.isDestroyed) return;
-        const measured = measurePaneLayout(which);
-        if (allowExpandAll && zeroLine < measured.unmountedLinesAbove && measured.startIndex > 0 && bridge) {
-          bridge.ensureIndexMounted(0);
-          bridge.runAfterMount(() => land(false));
-          return;
-        }
-        const maxLocal = Math.max(0, sb.scrollHeight - sb.viewport.height);
-        const localY = Math.max(0, Math.min(maxLocal, zeroLine - measured.unmountedLinesAbove));
-        sb.scrollTo(localY);
+        const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)));
+        sb.scrollTo(Math.max(0, Math.min(maxScroll, zeroLine)));
         sb.afterLayout(() => {
           if (!sb.isDestroyed) {
-            const after = measurePaneLayout(which);
-            const maxAfter = Math.max(0, sb.scrollHeight - sb.viewport.height);
-            sb.scrollTo(Math.max(0, Math.min(maxAfter, zeroLine - after.unmountedLinesAbove)));
+            const maxAfter = Math.max(
+              0,
+              Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)),
+            );
+            sb.scrollTo(Math.max(0, Math.min(maxAfter, zeroLine)));
             setReaderLayoutRev((n) => n + 1);
           }
         });
         setReaderLayoutRev((n) => n + 1);
       };
-      if (bridge && targetJump.mountFromIndex < initial.startIndex) {
-        bridge.ensureIndexMounted(targetJump.mountFromIndex);
-        bridge.runAfterMount(() => land(true));
+      if (bridge && bridge.getStartIndex() > 0) {
+        bridge.ensureIndexMounted(0);
+        bridge.runAfterMount(applyExact);
       } else {
-        land(true);
+        applyExact();
       }
     },
-    [measurePaneLayout, scrollPaneTo],
+    [scrollPaneTo],
   );
 
   const jumpPaneToPercent = useCallback(
@@ -2344,40 +2281,30 @@ export function WorkspaceApp({
         setReaderLayoutRev((n) => n + 1);
         return;
       }
-      const initial = measurePaneLayout(which);
-      const targetJump = resolvePercentTarget(initial, clampedPct);
-      const land = (retriesLeft: number) => {
+      const applyExact = () => {
         if (sb.isDestroyed) return;
-        const measured = measurePaneLayout(which);
-        const desiredGlobal = Math.round((clampedPct / 100) * measured.maxGlobalScroll);
-        if (retriesLeft > 0 && desiredGlobal < measured.unmountedLinesAbove && measured.startIndex > 0 && bridge) {
-          const stepBack = Math.max(24, Math.ceil((measured.unmountedLinesAbove - desiredGlobal) / 3));
-          bridge.ensureIndexMounted(Math.max(0, measured.startIndex - stepBack));
-          bridge.runAfterMount(() => land(retriesLeft - 1));
-          return;
-        }
-        const maxLocal = Math.max(0, sb.scrollHeight - sb.viewport.height);
-        const localY = Math.max(0, Math.min(maxLocal, desiredGlobal - measured.unmountedLinesAbove));
-        sb.scrollTo(localY);
+        const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)));
+        sb.scrollTo(Math.round((clampedPct / 100) * maxScroll));
         sb.afterLayout(() => {
           if (!sb.isDestroyed) {
-            const after = measurePaneLayout(which);
-            const desiredAfter = Math.round((clampedPct / 100) * after.maxGlobalScroll);
-            const maxAfter = Math.max(0, sb.scrollHeight - sb.viewport.height);
-            sb.scrollTo(Math.max(0, Math.min(maxAfter, desiredAfter - after.unmountedLinesAbove)));
+            const maxAfter = Math.max(
+              0,
+              Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)),
+            );
+            sb.scrollTo(Math.round((clampedPct / 100) * maxAfter));
             setReaderLayoutRev((n) => n + 1);
           }
         });
         setReaderLayoutRev((n) => n + 1);
       };
-      if (bridge && targetJump.mountFromIndex < initial.startIndex) {
-        bridge.ensureIndexMounted(targetJump.mountFromIndex);
-        bridge.runAfterMount(() => land(2));
+      if (bridge && bridge.getStartIndex() > 0) {
+        bridge.ensureIndexMounted(0);
+        bridge.runAfterMount(applyExact);
       } else {
-        land(2);
+        applyExact();
       }
     },
-    [measurePaneLayout, scrollPaneTo],
+    [scrollPaneTo],
   );
 
   // Global keyboard handler:
