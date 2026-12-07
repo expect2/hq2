@@ -2631,17 +2631,18 @@ export class Hq2Daemon {
     return session;
   }
 
-  async sendAssistantMessage(text: string): Promise<AgentSession> {
+  async sendAssistantMessage(text: string): Promise<import("../shared/protocol.js").AssistantSendResult> {
     const clean = text.trim();
     if (!clean) throw new Error("Message cannot be empty.");
     const session = await this.ensureAssistantSession();
-    await this.sendInputToSession(session.id, clean, {
+    const send = await this.sendInputToSession(session.id, clean, {
       literal: true,
       enter: true,
       source: { kind: "human", label: "assistant" },
     });
     this.broadcastSnapshot();
-    return session;
+    // The screen needs to know whether the assistant was busy, so it can say so instead of staying silent.
+    return { ...session, send };
   }
 
   async resetAssistantSession(options?: {

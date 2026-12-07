@@ -55,6 +55,7 @@ import type {
   AgentSendResult,
   AgentSession,
   AssistantCodeEditPolicy,
+  AssistantSendResult,
   AssistantStateSnapshot,
   BoardAuthStatus,
   BoardMessage,
@@ -835,7 +836,7 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         templateName,
       } satisfies UpdateTeamTemplateParams),
     updateConfig: (params) => client.call<DaemonSnapshot>("config.update", params),
-    sendAssistantMessage: (text) => client.call<AgentSession>("assistant.send", { text }),
+    sendAssistantMessage: (text) => client.call<AssistantSendResult>("assistant.send", { text }),
     resetAssistant: () => client.call<AssistantStateSnapshot>("assistant.reset", {}),
     getAssistantTranscript: (maxItems) =>
       client.call<import("../shared/protocol.js").SessionTranscriptSnapshot>(

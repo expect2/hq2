@@ -807,6 +807,19 @@ export function readsLaterNote(
   return busyReadsLaterNote([session.name], canSessionSteerNow(session, context) ? "step" : "finish");
 }
 
+/**
+ * Plain words for a message that reached a busy agent: what happens to it, never jargon like "active run".
+ * Short enough for a one-line toast (60 columns), even for "hq2 assistant": "steered" = read after this step;
+ * "queued" = read when it is done; "rejected" = it could not take it.
+ */
+export function busyDeliveryText(names: readonly string[], outcome: "steered" | "queued" | "rejected"): string {
+  const who = names.join(", ");
+  const one = names.length === 1;
+  if (outcome === "steered") return `${who} ${one ? "is busy · reads" : "are busy · read"} this after this step`;
+  if (outcome === "queued") return `${who} ${one ? "is busy · reads" : "are busy · read"} this when done`;
+  return `${who} couldn't take this mid-task`;
+}
+
 /** Formats an honest post-send toast reflecting actual steered vs queued vs rejected delivery outcomes. */
 export function formatDeliveryStatusToast(
   delivery:
@@ -824,9 +837,9 @@ export function formatDeliveryStatusToast(
   const queued = (delivery.queuedSessionIds ?? []).map(nameFor);
   const rejected = (delivery.rejectedSessionIds ?? []).map(nameFor);
   const parts: string[] = [];
-  if (steered.length > 0) parts.push(`Sent to active run (${steered.join(", ")})`);
-  if (queued.length > 0) parts.push(`Queued for after this run (${queued.join(", ")})`);
-  if (rejected.length > 0) parts.push(`Rejected by active run (${rejected.join(", ")})`);
+  if (steered.length > 0) parts.push(busyDeliveryText(steered, "steered"));
+  if (queued.length > 0) parts.push(busyDeliveryText(queued, "queued"));
+  if (rejected.length > 0) parts.push(busyDeliveryText(rejected, "rejected"));
   if (parts.length === 0) return null;
   if (parts.length === 1) return parts[0]!;
   return `${parts[0]} · ${parts

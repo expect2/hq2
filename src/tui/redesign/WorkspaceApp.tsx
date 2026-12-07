@@ -95,6 +95,7 @@ import {
   buildActivityItems,
   computeResponsiveLayout,
   findArtifactForMessage,
+  busyDeliveryText,
   formatDeliveryStatusToast,
   formatHumanStatus,
   navTargetToConversationId,
@@ -2248,12 +2249,7 @@ export function WorkspaceApp({
           })
           .then((res) => {
             if (res?.queued) {
-              pushToast(
-                "info",
-                activeTier2Session
-                  ? `Queued for after this run (${directSession.name}). Only ${directSession.name} sees it.`
-                  : `Queued for after this run (${directSession.name}).`,
-              );
+              pushToast("info", busyDeliveryText([directSession.name], "queued"));
             }
           })
           .catch((err) => {
@@ -2452,13 +2448,23 @@ export function WorkspaceApp({
           }
           if (s) {
             if (sendRes?.steered) {
-              pushToast("info", `Sent to active run (${s.name}). Only ${s.name} sees it.`);
+              pushToast("info", busyDeliveryText([s.name], "steered"));
             } else if (sendRes?.queued || (!sendRes && s.status === "working")) {
-              pushToast("info", `Queued for after this run (${s.name}). Only ${s.name} sees it.`);
+              pushToast("info", busyDeliveryText([s.name], "queued"));
             }
           }
         } else if (currentTarget.kind === "assistant") {
-          await backend.sendAssistantMessage?.(text);
+          const assistantRes = await backend.sendAssistantMessage?.(text);
+          const assistantSend = assistantRes?.send;
+          if (assistantSend && !assistantSend.delivered && !assistantSend.queued && !assistantSend.steered) {
+            throw new Error(assistantSend.error || "The hq2 assistant could not take this message.");
+          }
+          // Say what happened when the assistant was busy; staying silent made it look broken.
+          if (assistantSend?.steered) {
+            pushToast("info", busyDeliveryText(["hq2 assistant"], "steered"));
+          } else if (assistantSend?.queued) {
+            pushToast("info", busyDeliveryText(["hq2 assistant"], "queued"));
+          }
         } else if (answeringTarget && backend.replyBoardThread) {
           // 1. Require a real acknowledged Board reply before settling (review 486)!
           if (!answeringTarget.postedAlready) {
@@ -2660,9 +2666,9 @@ export function WorkspaceApp({
             throw new Error(sendRes.error || `Message rejected by ${currentSolo.name}.`);
           }
           if (sendRes?.steered) {
-            pushToast("info", `Sent to active run (${currentSolo.name}).`);
+            pushToast("info", busyDeliveryText([currentSolo.name], "steered"));
           } else if (sendRes?.queued) {
-            pushToast("info", `Queued for after this run (${currentSolo.name}).`);
+            pushToast("info", busyDeliveryText([currentSolo.name], "queued"));
           }
         }
       } catch (err) {
@@ -6932,7 +6938,7 @@ export function WorkspaceApp({
 
       {/* Floating OpenCode-style ToastStack (never steals focus) */}
       {toasts.length > 0 ? (
-        <ToastStack toasts={toasts} width={Math.min(52, Math.max(24, columns - 4))} />
+        <ToastStack toasts={toasts} width={Math.min(60, Math.max(24, columns - 4))} />
       ) : null}
 
       {/* Ctrl+K Quick Switcher (reuses CommandPalette) */}
