@@ -97,6 +97,7 @@ import {
   findArtifactForMessage,
   formatHumanStatus,
   navTargetToConversationId,
+  resolveArtifactCardForMessage,
   resolveComposerAudience,
   resolveDisplayAuthorName,
   resolveInitialNavTarget,
@@ -151,6 +152,7 @@ import {
   findServerEchoForEntry,
   isHumanBoardMessage,
   nextOptimisticId,
+  normalizeAuthorHandle,
   pruneConfirmedOptimisticPosts,
   pruneConfirmedOptimisticReplies,
   type OptimisticPostEntry,
@@ -407,6 +409,14 @@ export function WorkspaceApp({
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
   const [optimisticReplies, setOptimisticReplies] = useState<Record<string, OptimisticReplyEntry[]>>({});
   const knownReceiptIdsRef = useRef<Set<string>>(new Set());
+  const verifiedBoardAuthor = useMemo(
+    () =>
+      snapshot.boardAuth?.state !== "unauthenticated" &&
+      snapshot.boardAuth?.state !== "missing_cli"
+        ? normalizeAuthorHandle(snapshot.boardAuth?.vercelUser)
+        : null,
+    [snapshot.boardAuth?.state, snapshot.boardAuth?.vercelUser],
+  );
   const [unsettledDecisionRetries, setUnsettledDecisionRetries] = useState<Record<string, UnsettledDecisionRetry>>({});
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
@@ -1490,11 +1500,12 @@ export function WorkspaceApp({
         });
       }
 
-      // Append unmatched optimistic posts (1-to-1 correlated against independent server reads; astra 881 #1)
+      // Append unmatched optimistic posts (1-to-1 correlated against independent server reads; astra 881 #1, 919)
       const serverPostsLite: ServerMessageLite[] = items.map((it) => ({
         id: it.id,
         text: it.message.text,
         isHuman: isHumanBoardMessage(it.message),
+        authorHandle: it.message.by?.handle ?? it.message.by?.name,
       }));
       const scopedOptPosts = optimisticPosts.filter(
         (opt) => opt.convId === activeConvId || normalizeChannel(opt.channel) === chan,
@@ -1503,6 +1514,7 @@ export function WorkspaceApp({
         scopedOptPosts,
         serverPostsLite,
         knownReceiptIdsRef.current,
+        verifiedBoardAuthor,
       )) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
@@ -1559,12 +1571,14 @@ export function WorkspaceApp({
         id: it.id,
         text: it.message.text,
         isHuman: isHumanBoardMessage(it.message),
+        authorHandle: it.message.by?.handle ?? it.message.by?.name,
       }));
       const scopedSoloOpt = optimisticPosts.filter((opt) => opt.convId === activeConvId);
       for (const opt of filterUnmatchedOptimisticEntries(
         scopedSoloOpt,
         soloServerLite,
         knownReceiptIdsRef.current,
+        verifiedBoardAuthor,
       )) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
@@ -1636,7 +1650,7 @@ export function WorkspaceApp({
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, humanHandles]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, humanHandles, verifiedBoardAuthor]);
 
   // ---- The team (or group) page: agents waiting for the human, then threads, then the folded agent messages ----
   const activePageChannel = activeTeam?.boardChannel ?? activeGroup?.boardChannel ?? null;
@@ -2505,10 +2519,20 @@ export function WorkspaceApp({
             }
             const serverLite: ServerMessageLite[] = (updated ?? [])
               .filter((th) => normalizeChannel(th.channel) === normCh)
-              .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
+              .map((th) => ({
+                id: th.id,
+                text: th.rootText ?? th.title,
+                isHuman: th.isHuman,
+                authorHandle: th.authorLabel,
+              }));
             removeOptPost(tempId);
             optPostTempId = null;
-            const echo = findServerEchoForEntry(optEntry, serverLite, knownReceiptIdsRef.current);
+            const echo = findServerEchoForEntry(
+              optEntry,
+              serverLite,
+              knownReceiptIdsRef.current,
+              verifiedBoardAuthor,
+            );
             if (echo) {
               knownReceiptIdsRef.current.add(echo.id);
             } else {
@@ -2639,6 +2663,7 @@ export function WorkspaceApp({
       backend,
       snapshot.sessions,
       snapshot.boardConfigured,
+      verifiedBoardAuthor,
       answeringRequest,
       activeTeam,
       activeGroup,
@@ -2830,7 +2855,12 @@ export function WorkspaceApp({
               setThreadCache((prev) => ({ ...prev, [tid]: refreshedThread }));
             }
             const serverRepliesLite: ServerMessageLite[] = (refreshedThread?.replies ?? []).map(
-              (r) => ({ id: r.id, text: r.text, isHuman: isHumanBoardMessage(r) }),
+              (r) => ({
+                id: r.id,
+                text: r.text,
+                isHuman: isHumanBoardMessage(r),
+                authorHandle: r.by?.handle ?? r.by?.name,
+              }),
             );
             removeOptReply(tempId);
             replyTempId = null;
@@ -2838,6 +2868,7 @@ export function WorkspaceApp({
               optReplyEntry,
               serverRepliesLite,
               knownReceiptIdsRef.current,
+              verifiedBoardAuthor,
             );
             if (!echo) {
               // Missing receipt AND absent (or ambiguous) on server -> keep draft recoverable with unconfirmed notice (astra 881 #3, 893 #1)
@@ -2897,6 +2928,7 @@ export function WorkspaceApp({
       workspace.localConversations,
       unsettledDecisionRetries,
       settleAnsweredThread,
+      verifiedBoardAuthor,
       updateReadState,
       scrollPaneTo,
     ],
@@ -3720,11 +3752,13 @@ export function WorkspaceApp({
       id: r.id,
       text: r.text,
       isHuman: isHumanBoardMessage(r),
+      authorHandle: r.by?.handle ?? r.by?.name,
     }));
     const extra = filterUnmatchedOptimisticEntries(
       pendingList,
       serverRepliesLite,
       knownReceiptIdsRef.current,
+      verifiedBoardAuthor,
     );
     if (extra.length === 0) return base;
     return {
@@ -3738,6 +3772,7 @@ export function WorkspaceApp({
     activeConvId,
     threadCache,
     optimisticReplies,
+    verifiedBoardAuthor,
   ]);
 
   // Live "who is typing…" indicators scoped to active channel, open thread, and sidebar (sam 843)
@@ -3797,6 +3832,31 @@ export function WorkspaceApp({
     () => (threadRootArtifact ? deriveArtifactCardActions(threadRootArtifact) : []),
     [threadRootArtifact],
   );
+  const threadReplyCardSlots = useMemo(() => {
+    if (!activeThreadObj || activeArtifacts.length === 0) return [];
+    const slots: Array<{
+      messageId: string;
+      actionIndex: number;
+      ref: string;
+      revisionNumber: number;
+      action: ArtifactCardAction;
+    }> = [];
+    for (const reply of activeThreadObj.replies) {
+      const resolved = resolveArtifactCardForMessage(reply, activeArtifacts);
+      if (!resolved) continue;
+      const actions = deriveArtifactCardActions(resolved.artifact);
+      actions.forEach((action, actionIndex) => {
+        slots.push({
+          messageId: reply.id,
+          actionIndex,
+          ref: resolved.artifact.ref,
+          revisionNumber: resolved.revisionNumber,
+          action,
+        });
+      });
+    }
+    return slots;
+  }, [activeThreadObj, activeArtifacts]);
   /** Where a thread's openable sits: `scrollId` is brought into view, `rowId` is the row that must show for Enter. */
   const threadOpenableTarget = useCallback(
     (idx: number): { scrollId: string; rowId: string; replyIdx: number } | null => {
@@ -3805,13 +3865,20 @@ export function WorkspaceApp({
       if (idx < threadCardActions.length) {
         return { scrollId: THREAD_ARTIFACT_CARD_ID, rowId: `${THREAD_ARTIFACT_CARD_ID}-actions`, replyIdx: 0 };
       }
+      // Then the cards of artifacts published or revised in replies, one openable per action.
+      const slot = threadReplyCardSlots[idx - threadCardActions.length];
+      if (slot) {
+        const cardId = `tcard-${slot.messageId}`;
+        const at = Math.max(0, t.replies.findIndex((r) => r.id === slot.messageId));
+        return { scrollId: cardId, rowId: `${cardId}-actions`, replyIdx: at };
+      }
       const msgs = [t.root, ...t.replies].filter((m) => Boolean(extractArtifactPassageRef(m)));
-      const msg = msgs[Math.min(idx - threadCardActions.length, msgs.length - 1)];
+      const msg = msgs[Math.min(idx - threadCardActions.length - threadReplyCardSlots.length, msgs.length - 1)];
       if (!msg) return null;
       const replyIdx = Math.max(0, t.replies.findIndex((r) => r.id === msg.id));
       return { scrollId: `tmsg-${msg.id}`, rowId: `tmsg-${msg.id}`, replyIdx };
     },
-    [threadCardActions],
+    [threadCardActions, threadReplyCardSlots],
   );
   /** Brings the lit openable's row into view, mounting older replies first when it sits above the loaded window
    * (the card is under the first post, so everything between must be mounted for the scroll to stay put). */
@@ -6028,10 +6095,11 @@ export function WorkspaceApp({
               .map((m) => extractArtifactPassageRef(m))
               .filter((p): p is NonNullable<typeof p> => Boolean(p))
           : [];
-        // What ↑ ↓ choose and Enter opens here: the actions of the artifact card on the first post, then the
-        // passages replies point to.
+        // What ↑ ↓ choose and Enter opens here: the actions of the artifact card on the first post,
+        // any inline artifact cards on thread replies, then the passages replies point to.
         const cardActions = threadCardActions;
-        const openables = cardActions.length + passages.length;
+        const replyCardSlots = threadReplyCardSlots;
+        const openables = cardActions.length + replyCardSlots.length + passages.length;
         // The guest strip: with it open ↑↓ choose a guest; `x` twice removes the lit guest (the only one when there
         // is a single guest). Any other key drops a removal waiting for its second `x`.
         const guests = activeThreadGuests;
@@ -6103,8 +6171,16 @@ export function WorkspaceApp({
               view: act.kind,
               target: act.partName ?? act.url,
             });
+          } else if (openables > 0 && litIdx < cardActions.length + replyCardSlots.length) {
+            const slot = replyCardSlots[litIdx - cardActions.length];
+            if (slot) {
+              void handleOpenArtifactBrowser(slot.ref, slot.revisionNumber, {
+                view: slot.action.kind,
+                target: slot.action.partName ?? slot.action.url,
+              });
+            }
           } else if (passages.length > 0) {
-            const chosen = passages[litIdx - cardActions.length];
+            const chosen = passages[litIdx - cardActions.length - replyCardSlots.length];
             if (chosen) {
               void handleOpenArtifactBrowser(chosen.ref, chosen.revision, {
                 view: chosen.view,
@@ -6498,6 +6574,22 @@ export function WorkspaceApp({
                     target: act.partName ?? act.url,
                   });
                 }}
+                artifacts={activeArtifacts}
+                selectedReplyCardAction={
+                  threadPassageIdx >= threadCardActions.length &&
+                  threadPassageIdx < threadCardActions.length + threadReplyCardSlots.length
+                    ? {
+                        messageId: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.messageId,
+                        actionIndex: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.actionIndex,
+                      }
+                    : null
+                }
+                onOpenReplyArtifactAction={(ref, revisionNumber, act) => {
+                  void handleOpenArtifactBrowser(ref, revisionNumber, {
+                    view: act.kind,
+                    target: act.partName ?? act.url,
+                  });
+                }}
                 thread={activeThreadObj}
                 loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
                 sessions={snapshot.sessions}
@@ -6518,7 +6610,7 @@ export function WorkspaceApp({
                       ? "panel"
                       : "other"
                 }
-                selectedPassageIndex={threadPassageIdx - threadCardActions.length}
+                selectedPassageIndex={threadPassageIdx - threadCardActions.length - threadReplyCardSlots.length}
                 scrollboxRef={threadScrollRef}
                 expandHistoryRef={threadExpandRef}
                 historyBridgeRef={threadHistoryBridgeRef}

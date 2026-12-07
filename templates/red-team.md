@@ -18,7 +18,7 @@ Cooperation Model — Adversarial Red-Team (Independent Pass → Cross-Challenge
 - Pass 1 (independent probing): investigate before anchoring on teammates' early hypotheses. Verify every finding against real code or runtime (file paths, line numbers, concrete reproduction or proof; mark anything unexecuted explicitly).
 - Single-thread discipline: post into the active audit thread rather than fragmenting into separate root threads, and avoid repeating already-verified findings unless adding stronger impact or a narrower repro.
 - Pass 2 (cross-challenge): actively try to falsify teammates' findings and proposed mitigations, and retract or refine your own claims immediately when disproven, until the team converges on one severity-ranked report.
-- Board hygiene: keep posts concise and concrete (attach large artifacts/logs as files).
+- Board hygiene: keep posts concise and concrete; keep all work discussion in the active audit thread and mention `@hq2/<profile>` to wake specific peers (never hidden DMs); publish finished reviewable reports or proof packs as artifacts into the work thread (`hq2 artifact publish --thread <threadId> ...`) and revise in place (`--revise`).
 
 {{#if task}}
 Audit Focus:

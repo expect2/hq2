@@ -225,11 +225,12 @@ describe("Org chart formatting (`hq2 peers`), direct messaging (`hq2 send`), Boa
     expect((json.standalone as Array<{ label: string }>)[0]!.label).toBe("Expect2 Lead");
   });
 
-  it("delivers agentSend immediately via protocol, mirrors to Board without duplicate poll wakeups, enforces chatter limit, and blocks destructive CLI commands inside agents", async () => {
+  it("routes agentSend as channel thread replies without duplicate poll wakeups, enforces chatter limit, and blocks destructive CLI commands inside agents", async () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-agent-send-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
 
     const boardPosts: Array<{ args: string[]; msgId: string }> = [];
+    const boardReplies: Array<{ args: string[]; msgId: string; threadId: string }> = [];
     let nextMsgNum = 1;
     const boardRouter = new BoardRouter({
       boardConfig: { scope: "acme", name: "eng" },
@@ -237,7 +238,7 @@ describe("Org chart formatting (`hq2 peers`), direct messaging (`hq2 send`), Boa
       chatterWindowMs: 60_000,
       runner: async (_cmd, args) => {
         if (args[1] === "post") {
-          const msgId = `msg_mirror_${nextMsgNum++}`;
+          const msgId = `msg_standing_${nextMsgNum++}`;
           boardPosts.push({ args, msgId });
           return {
             stdout: JSON.stringify({
@@ -250,17 +251,45 @@ describe("Org chart formatting (`hq2 peers`), direct messaging (`hq2 send`), Boa
             stderr: "",
           };
         }
-        // Poll returns all mirrored posts — verify seenMessageIds suppresses duplicate wakeups!
+        if (args[1] === "reply") {
+          const threadId = args[2]!;
+          const msgId = `msg_reply_${nextMsgNum++}`;
+          boardReplies.push({ args, msgId, threadId });
+          return {
+            stdout: JSON.stringify({
+              id: msgId,
+              channel: "hq/red-team",
+              threadId,
+              parentId: threadId,
+              text: args[3],
+              createdAt: new Date().toISOString(),
+              by: { profile: args[args.indexOf("--as") + 1] },
+            }),
+            stderr: "",
+          };
+        }
+        // Poll returns all posts & replies — verify seenMessageIds suppresses duplicate wakeups!
         return {
           stdout: JSON.stringify({
-            messages: boardPosts.map((p) => ({
-              id: p.msgId,
-              channel: p.args[2],
-              text: p.args[3],
-              createdAt: new Date().toISOString(),
-              by: { profile: p.args[p.args.indexOf("--as") + 1] },
-            })),
-            cursor: `c_${boardPosts.length}`,
+            messages: [
+              ...boardPosts.map((p) => ({
+                id: p.msgId,
+                channel: p.args[2],
+                text: p.args[3],
+                createdAt: new Date().toISOString(),
+                by: { profile: p.args[p.args.indexOf("--as") + 1] },
+              })),
+              ...boardReplies.map((r) => ({
+                id: r.msgId,
+                channel: "hq/red-team",
+                threadId: r.threadId,
+                parentId: r.threadId,
+                text: r.args[3],
+                createdAt: new Date().toISOString(),
+                by: { profile: r.args[r.args.indexOf("--as") + 1] },
+              })),
+            ],
+            cursor: `c_${boardPosts.length + boardReplies.length}`,
           }),
           stderr: "",
         };
@@ -325,7 +354,7 @@ describe("Org chart formatting (`hq2 peers`), direct messaging (`hq2 send`), Boa
       boardProfile: "red-team-donna",
     });
 
-    // 1. Keith sends direct message to short teammate name "donna"
+    // 1. Keith sends message to short teammate name "donna" -> lazily creates standing team thread and replies in it
     const res1 = await daemon.agentSend({
       senderSessionId: keith.id,
       target: "donna",
@@ -333,29 +362,37 @@ describe("Org chart formatting (`hq2 peers`), direct messaging (`hq2 send`), Boa
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(res1.delivered).toBe(true);
-    expect(res1.boardThreadId).toBe("msg_mirror_1");
+    expect(res1.boardThreadId).toBe("msg_standing_1");
     expect(boardPosts).toHaveLength(1);
+    expect(boardReplies).toHaveLength(1);
+    expect(boardReplies[0]!.threadId).toBe("msg_standing_1");
+    expect(boardReplies[0]!.args[3]).toContain("@hq2/red-team-donna");
 
     const donnaChild = childrenBySession.get(donna.id)!;
     expect(donnaChild.receivedMessages).toHaveLength(1);
-    expect(donnaChild.receivedMessages[0]).toContain("Message from red-team/keith (@red-team-keith):");
+    expect(donnaChild.receivedMessages[0]).toContain("msg_standing_1");
     expect(donnaChild.receivedMessages[0]).toContain("Check token validation in auth.ts:88");
+    expect(donnaChild.receivedMessages[0]).toContain("board reply msg_standing_1");
+    expect(donnaChild.receivedMessages[0]).not.toContain("hq2 send ");
 
-    // 2. Subsequent Board poll sees msg_mirror_1 -> MUST NOT double-wake donna!
+    // 2. Subsequent Board poll sees standing root + reply -> MUST NOT double-wake donna!
     const pollRes = await boardRouter.pollOnce(
       daemon.getSnapshot().sessions,
       daemon.getSnapshot().teams,
     );
     expect(pollRes.wakeups).toHaveLength(0);
 
-    // 3. Second message (also testing `@hq2/<profile>` target resolution) consumes remaining chatter slot (max=2); third message trips chatter breaker!
+    // 3. Second message (also testing `@hq2/<profile>` target resolution) reuses the SAME standing thread (no 2nd post!), consumes remaining chatter slot (max=2); third message trips chatter breaker!
     const res2 = await daemon.agentSend({
       senderSessionId: keith.id,
       target: "@hq2/red-team-donna",
       message: "Second follow-up",
     });
     expect(res2.delivered).toBe(true);
+    expect(res2.boardThreadId).toBe("msg_standing_1");
     expect(res2.chatterBlocked).toBeUndefined();
+    expect(boardPosts).toHaveLength(1);
+    expect(boardReplies).toHaveLength(2);
 
     const res3 = await daemon.agentSend({
       senderSessionId: keith.id,

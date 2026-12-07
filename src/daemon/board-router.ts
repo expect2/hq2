@@ -25,6 +25,7 @@ import {
   groupConversationId,
   resolveGroupMemberSessions,
   resolveHumanMessageRecipients,
+  stripQuotedAndCodeMentions,
   teamConversationId,
   type GroupChat,
   type PointPersonRankingConfig,
@@ -1028,13 +1029,16 @@ export class BoardRouter {
       // Record participation from all fetched messages first
       this.mergeCachedMessages(fetched);
 
-      // Filter strictly to newly observed messages
+      // Filter strictly to newly observed messages (deduping repeated IDs within the same batch; astra 931/939)
       const hadPriorCursor = Boolean(this.cursor);
       const hadSeededSeenIds = this.seenMessageIds.size > 0;
       const prevWatermarkMs = this.lastMessageAtMs;
-      const newlySeen = fetched.filter((m) => !this.seenMessageIds.has(m.id));
+      const newlySeen: BoardMessage[] = [];
       for (const m of fetched) {
-        this.seenMessageIds.add(m.id);
+        if (!this.seenMessageIds.has(m.id)) {
+          this.seenMessageIds.add(m.id);
+          newlySeen.push(m);
+        }
         const createdMs = Date.parse(m.createdAt);
         if (Number.isFinite(createdMs) && createdMs > this.lastMessageAtMs) {
           this.lastMessageAtMs = createdMs;
@@ -1126,8 +1130,13 @@ export class BoardRouter {
       (workspace?.removedGroupChannels ?? []).map((c) => normalizeChannel(c)),
     );
     const decisions: WakeupDecision[] = [];
+    const processedIds = new Set<string>();
 
     for (const msg of newMessages) {
+      if (msg.id) {
+        if (processedIds.has(msg.id)) continue;
+        processedIds.add(msg.id);
+      }
       const channel = normalizeChannel(msg.channel);
       if (removedChannels.has(channel)) continue;
 
@@ -1227,7 +1236,7 @@ export class BoardRouter {
           : undefined;
 
         const resolved = resolveHumanMessageRecipients({
-          text: msg.text,
+          text: stripQuotedAndCodeMentions(msg.text),
           conversationKind: channelGroup ? "group" : channelTeam ? "team" : "other",
           conversationId: convId,
           isThreadReply: !isRootMsg,
@@ -1260,7 +1269,7 @@ export class BoardRouter {
       }
 
       // Agent-to-agent messages (and legacy compatibility when `workspace` is omitted)
-      const mentions = parseAgentMentions(msg.text);
+      const mentions = parseAgentMentions(stripQuotedAndCodeMentions(msg.text));
       const ambiguity = ambiguousAgentMention(mentions, channelMembers, allPool);
       if (ambiguity) {
         workspace?.onAmbiguousMention?.(ambiguity);
@@ -1490,8 +1499,10 @@ export function normalizeChannel(channel: string): string {
   return channel.trim().replace(/^#/, "");
 }
 
+export { stripQuotedAndCodeMentions };
+
 export function extractMentions(text: string): Set<string> {
-  return extractNormalizedMentions(text);
+  return extractNormalizedMentions(stripQuotedAndCodeMentions(text));
 }
 
 function parseJsonFromCli(rawStdout: string): unknown | undefined {

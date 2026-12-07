@@ -11,6 +11,7 @@ import {
   formatHumanStatus,
   formatSpecTimestamp,
   messageAuthorName,
+  resolveArtifactCardForMessage,
   resolveDisplayAuthorName,
   type ComposerAudiencePreview,
 } from "./model.js";
@@ -64,7 +65,12 @@ export const THREAD_ARTIFACT_CARD_ID = "thread-artifact-card";
 
 export function extractArtifactPassageRef(msg: BoardMessage): ArtifactPassageLink | null {
   const labels = msg.labels;
-  if (labels?.artifact) {
+  if (
+    labels?.artifact &&
+    labels.kind !== "artifact-card" &&
+    (labels.kind === "artifact-annotation" ||
+      Boolean(labels.artifact_note || labels.artifact_view || labels.artifact_part || labels.artifact_quote))
+  ) {
     const hostPrefix =
       labels.artifact_host && labels.artifact_host !== "local"
         ? `${labels.artifact_host}:`
@@ -169,6 +175,11 @@ export interface ThreadDrawerProps {
   mineSwitch?: { top: { id: string; offset: number } | null } | null;
   /** Handles of the signed-in human (the Board user): their messages read "you". */
   humanHandles?: readonly string[];
+  /** All artifacts in the active conversation so replies publishing/revising artifacts render inline `ArtifactCard`s. */
+  artifacts?: readonly ArtifactSummary[];
+  /** Lit action on an inline reply artifact card, if any. */
+  selectedReplyCardAction?: { messageId: string; actionIndex: number } | null;
+  onOpenReplyArtifactAction?: (ref: string, revisionNumber: number, action: ArtifactCardAction) => void;
 }
 
 const ThreadMessageRow = memo(function ThreadMessageRow(props: {
@@ -240,6 +251,9 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   rootArtifactAuthor?: string;
   selectedCardActionIndex?: number;
   onOpenArtifactAction?: (action: ArtifactCardAction) => void;
+  artifacts?: readonly ArtifactSummary[];
+  selectedReplyCardAction?: { messageId: string; actionIndex: number } | null;
+  onOpenReplyArtifactAction?: (ref: string, revisionNumber: number, action: ArtifactCardAction) => void;
   thread: BoardThread | null;
   loadingError?: string | null;
   sessions?: readonly AgentSession[];
@@ -480,7 +494,36 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
             : null}
           {visibleReplies.flatMap((r, i) => {
             const row = renderMsg(r, false);
+            const replyCard = props.artifacts?.length
+              ? resolveArtifactCardForMessage(r, props.artifacts)
+              : undefined;
             const out = newMarker && history.startIndex + i === newMarker.afterCount ? [renderMarker(), row] : [row];
+            if (replyCard) {
+              out.push(
+                <box key={`tcard-${r.id}`} paddingLeft={2} marginBottom={1}>
+                  <ArtifactCard
+                    id={`tcard-${r.id}`}
+                    artifact={replyCard.artifact}
+                    author={resolveDisplayAuthorName(replyCard.artifact.author, sessions ?? [])}
+                    innerW={innerW}
+                    activeIndex={
+                      panelFocused && props.selectedReplyCardAction?.messageId === r.id
+                        ? props.selectedReplyCardAction.actionIndex
+                        : -1
+                    }
+                    chooseHint="↑↓ choose  ↵ open"
+                    openHint="↵ open"
+                    onOpenAction={(act) =>
+                      props.onOpenReplyArtifactAction?.(
+                        replyCard.artifact.ref,
+                        replyCard.revisionNumber,
+                        act,
+                      )
+                    }
+                  />
+                </box>,
+              );
+            }
             const hiddenAfter = mine?.shown[history.startIndex + i]?.hiddenAfter ?? 0;
             if (hiddenAfter > 0) out.push(renderHidden(`tgap-${r.id}`, hiddenAfter));
             return out;
@@ -707,6 +750,9 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         mineIds={props.mineIds}
         mineSwitch={props.mineSwitch}
         humanHandles={props.humanHandles}
+        artifacts={props.artifacts}
+        selectedReplyCardAction={props.selectedReplyCardAction}
+        onOpenReplyArtifactAction={props.onOpenReplyArtifactAction}
       />
 
       {props.readerStatusSlot ?? null}

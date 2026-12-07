@@ -98,6 +98,8 @@ export interface AgentSession {
   statusDetail?: string;
   /** Board thread ID this agent is actively working on (set on wakeup delivery, cleared when turn ends). */
   activeBoardThreadId?: string;
+  /** All distinct Board/local thread IDs from the wakeup(s) that triggered the current turn (cleared when turn ends). */
+  activeBoardThreadIds?: string[];
   /** Board channel (without leading `#`) this agent is actively working in. */
   activeBoardChannel?: string;
   /** ISO timestamp when this session's harness quota is expected to reset (when `status === "quota_limited"`). */
@@ -740,6 +742,9 @@ export interface AgentSendParams {
   senderSessionId?: string;
   target: string;
   message: string;
+  /** Explicit Board/local thread ID to reply in (overrides active wakeup thread resolution). */
+  threadId?: string;
+  /** @deprecated Legacy option retained for CLI backwards compatibility (ignored for agent-to-agent sends). */
   mirrorToBoard?: boolean;
 }
 
@@ -750,6 +755,7 @@ export interface AgentSendResult {
   recipientLabel: string;
   recipientProfile?: string;
   boardThreadId?: string;
+  boardMessageId?: string;
   chatterBlocked?: boolean;
 }
 

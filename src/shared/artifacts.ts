@@ -89,6 +89,8 @@ export interface ArtifactRevision {
   idempotencyKey?: string;
   /** True once this revision's conversation card/reply has been posted (allows safe retry if Board was offline). */
   cardPosted?: boolean;
+  /** Message ID of the card/reply posted for this specific revision (distinct from the containing threadId). */
+  cardMessageId?: string;
 }
 
 export interface ArtifactAnnotationAnchor {
@@ -138,8 +140,12 @@ export interface ArtifactRecord {
   conversationId: string;
   /** Board channel or local channel where the artifact card was posted. */
   channel: string;
-  /** Thread root message ID of the artifact card in its conversation. */
+  /** Containing thread ID (the artifact's own root post when published top-level, or the work thread when published via `--thread`). */
   threadId?: string;
+  /** Message ID of the latest published artifact card (distinct from `threadId` when published via `--thread` or revised). */
+  cardMessageId?: string;
+  /** True when published into an existing work thread via `--thread` (so the thread root is NOT this artifact's card). */
+  publishedInThread?: boolean;
   /** Host alias where this artifact was published (used for cross-host lookup). */
   originHost?: string;
   /** Revision number explicitly finished/reviewed by the operator (never auto-advanced on open). */
@@ -148,6 +154,17 @@ export interface ArtifactRecord {
   updatedAt: string;
   revisions: ArtifactRevision[];
   annotations: ArtifactAnnotation[];
+}
+
+export interface ArtifactRevisionCardSummary {
+  revision: number;
+  revisionRef: string;
+  messageId: string;
+  summary: string;
+  parts: ArtifactPart[];
+  changeFileCount?: number;
+  walkthroughStopCount?: number;
+  createdAt: string;
 }
 
 export interface ArtifactSummary {
@@ -159,6 +176,12 @@ export interface ArtifactSummary {
   conversationId: string;
   channel: string;
   threadId?: string;
+  /** Message ID of the latest published artifact card (distinct from `threadId` when published via `--thread` or revised). */
+  cardMessageId?: string;
+  /** True when published into an existing work thread via `--thread` (so the thread root is NOT this artifact's card). */
+  publishedInThread?: boolean;
+  /** Per-revision posted card entries mapping each card message ID to its exact revision metadata. */
+  revisionCards?: ArtifactRevisionCardSummary[];
   /** Host alias where this artifact was published (used to disambiguate identical refs across machines). */
   originHost?: string;
   summary: string;

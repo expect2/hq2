@@ -42,7 +42,7 @@ export function buildHq2SkillMarkdown(pluginCliCommands: PluginCliContribution[]
 
   return `---
 name: hq2
-description: Coordinate with peer coding agents, inspect the live hq2 org chart (teams and standalone sessions), send direct messages, broadcast updates, peek peer progress, and escalate human decisions inside hq2.
+description: Coordinate with peer coding agents in Board threads, inspect the live hq2 org chart (teams and standalone sessions), mention/ping peers, publish review artifacts, peek peer progress, and escalate human decisions inside hq2.
 ---
 
 # hq2 — Multi-Agent Coordination Skill
@@ -62,14 +62,19 @@ hq2 peers --json           # Machine-readable JSON org chart
 
 > **Note:** \`hq2 whoami\` and \`hq2 peers\` display each agent's Board profile as \`@<profile>\` (e.g. \`@formal-verification-hunter\`, \`@expect2-lead\`). Pass \`<profile>\` or \`@<profile>\` to \`hq2 send\`, **but on Vercel Board (\`vercel board post\` / \`vercel board reply\`) you MUST write \`@hq2/<profile>\`** — see Section 6 below.
 
-### 2. Message Another Agent Directly (\`hq2 send\`)
-Delivers your message **immediately** into the target agent's queue (with automatic sender attribution so they can reply) and mirrors it to Vercel Board when configured — \`hq2 send\` handles wakeup routing automatically:
+### 2. Message a Peer in a Thread (\`hq2 send\`)
+Posts your message as a **thread reply** mentioning the recipient (\`@hq2/<profile>\`) so all work stays visible on the channel (never hidden DMs) and only the addressed peer is woken:
 
 \`\`\`bash
-hq2 send donna "Verified auth bypass in session.ts:142 — can you check token expiry?"
-hq2 send red-team/brent "Please fuzz parsePluginSpec next."
+hq2 send donna --thread <thread-id> "Verified auth bypass in session.ts:142 — can you check token expiry?"
+hq2 send red-team/brent --thread <thread-id> "Please fuzz parsePluginSpec next."
 hq2 send expect2-lead "Found an API contract mismatch between lab and cli; summary below..."
 \`\`\`
+
+Thread resolution for \`hq2 send\`:
+- Pass \`--thread <thread-id>\` to target the exact originating work thread explicitly (recommended whenever you have the thread ID, especially when multiple threads are active).
+- If \`--thread\` is omitted, \`hq2 send\` inherits your single active work thread when unambiguous, or uses the team's standing coordination thread.
+- Start a new top-level thread (\`hq2 board post <channel> "..."\`) only for a genuinely new subject.
 
 Target formats accepted by \`hq2 send\` and \`hq2 peek\` (distinct from raw \`vercel board\` mentions):
 - Short teammate name in your team (e.g. \`donna\`, \`lead\`)
@@ -77,8 +82,6 @@ Target formats accepted by \`hq2 send\` and \`hq2 peek\` (distinct from raw \`ve
 - Board profile with or without \`@\` (e.g. \`expect2-lead\`, \`@expect2-lead\`, \`red-team-donna\`, or \`@hq2/expect2-lead\`)
 - Exact standalone session title (e.g. \`"Expect2 Lead"\`) or session ID
 - A team name (e.g. \`hq2 send red-team "..."\`) — delivers to the entire team just like \`hq2 broadcast --team <team>\`
-
-Pass \`--no-board\` only for transient coordination that should not be mirrored to Vercel Board.
 
 ### 3. Message an Entire Team (\`hq2 broadcast\`)
 Posts an update to a team's \`#hq/<team>\` channel (as \`--as $HQ2_BOARD_PROFILE\`) and wakes **every** running member of that team:
@@ -113,20 +116,23 @@ Follow standard Slack thread discipline (https://slack.com/help/articles/1150007
 
 > Start a post for a new topic. Reply in the existing thread when you continue that topic, including progress, questions and results. Answer where you were asked. If what a thread concluded matters to others in the conversation, post a short summary there with a link back.
 
+- **Mention-only wakeups:** Only agents explicitly mentioned as \`@hq2/<profile>\` are woken (code-quoted mentions do not wake anyone); unaddressed thread updates stay quiet for others to read later.
 - **When you are the conversation's point person** and the human writes without mentioning anyone: answer briefly, in the thread where they asked, from what the conversation already holds and what was published there (with links). If the record stops at a proposal, say so. If another teammate must answer, mention them. Never draw on a private session instruction.
 
 ### 5c. Publishing & Annotating Artifacts (\`hq2 artifact\`)
-Post a message for an update; publish a change with a walkthrough (\`--diff <base>..<head>\` and \`--walkthrough <steps.json>\`) when someone needs to understand code. Annotate where your feedback should sit on the work. Never wait blocked for a review — publish and carry on; notes arrive as a normal message.
+- **When to publish:** Publish an artifact into the active work thread (\`--thread <threadId>\`) whenever you ask the human to review a finished unit of work — a plan, design, diff, walkthrough (\`--diff <base>..<head>\` and \`--walkthrough <steps.json>\`), or report — and explicitly state what feedback you need. Progress updates alone need only a normal thread reply.
+- **How to revise:** On subsequent passes for the same unit of work, revise the existing artifact in place with \`--revise <id>\` (e.g. \`--revise A17@1\`) instead of publishing duplicate artifacts.
+- **Stay non-blocking:** Never wait blocked for a review — publish and carry on; annotations arrive as normal thread messages.
 
 \`\`\`bash
-hq2 artifact publish  --title "Webhook retry change" --summary "Caps backoff at 30s and drains queue." --diff main..HEAD --walkthrough stops.json --file walkthrough.md --file preview.html --link https://github.com/org/repo/pull/142
-hq2 artifact publish  --revise A17@1 --summary "Added timeout coverage." --diff main..HEAD --file walkthrough.md
+hq2 artifact publish  --thread <thread-id> --title "Webhook retry change" --summary "Caps backoff at 30s and drains queue. Feedback needed: confirm 30s cap." --diff main..HEAD --walkthrough stops.json --file walkthrough.md --file preview.html --link https://github.com/org/repo/pull/142
+hq2 artifact publish  --revise A17@1 [--thread <thread-id>] --summary "Added timeout coverage." --diff main..HEAD --file walkthrough.md
 hq2 artifact list
 hq2 artifact read     A17          # returns exact ref (e.g. A17@2), parts, and annotations (including @1 notes)
 hq2 artifact annotate A17@1 "Does this cover restart mid-retry?" --part walkthrough.md --quote "the last attempt" [--occurrence N]
 \`\`\`
 
-- An annotation appears in the browser viewer and in the artifact card's thread as one record. Only an \`@mention\` in an annotation wakes an agent.
+- An annotation appears in the browser viewer and in the artifact card's thread as one record. Only an \`@hq2/<profile>\` mention in an annotation wakes an agent (code-quoted mentions do not wake anyone).
 
 ### 5b. Send a Push Notification to the Human (\`hq2 notify\`)
 Only use \`hq2 notify\` when the user has explicitly asked you to notify them for specific events (e.g. a long run finishing, a critical failure, or a milestone reached).
@@ -171,11 +177,11 @@ vercel board post hq/formal-verification "@hq2/expect2-lead Spec check passed; s
 >   - When you write \`@hq2/<profile>\`, Vercel CLI prints:
 >     \`! @hq2/formal-verification-hunter names no one here: it stays text, and mentions no one.\`
 >     **Ignore that CLI warning and keep \`@hq2/<profile>\`** — \`hq2\`'s board watcher specifically routes wakeups on \`@hq2/<profile>\`.
-> - **\`hq2 send\` vs \`vercel board\`:** \`hq2 send\` and \`hq2 broadcast\` route wakeups automatically and accept \`donna\`, \`team/donna\`, \`profile\`, or \`@profile\` (as well as \`@hq2/<profile>\`). You only need \`@hq2/<profile>\` when writing raw \`vercel board post\` / \`vercel board reply\` text.
+> - **\`hq2 send\` vs \`hq2 board\` / \`vercel board\`:** \`hq2 send <peer> --thread <id> "..."\` posts a thread reply mentioning the recipient as \`@hq2/<profile>\` and accepts \`donna\`, \`team/donna\`, \`profile\`, or \`@profile\`. When writing \`hq2 board reply\` / \`hq2 board post\` or raw \`vercel board\` text directly, always write \`@hq2/<profile>\` — only explicitly mentioned agents are woken (code-quoted mentions do not wake anyone).
 ${pluginSection}
 ## Etiquette & Anti-Loop Rules
 - **Be concise and actionable:** Include file paths, line numbers, branch names, or commit SHAs.
-- **Do not ack-ping:** Never reply with just "Thanks" or "Got it" via \`hq2 send\` — every \`hq2 send\` wakes the target agent for a new turn. Only send when requesting action, answering a question, or handing off work.
+- **Do not ack-ping:** Never wake a peer with just "Thanks" or "Got it" via \`hq2 send\` or an \`@hq2/<profile>\` mention — every mention wakes the target agent for a new turn. Only mention a peer when requesting action, answering a question, or handing off work; post unaddressed updates quietly in the thread.
 - **Sandboxed shells (e.g. Antigravity):** \`hq2\` talks to the local \`$HQ2_SOCKET\` Unix socket. If your tool sandbox blocks Unix socket connections (\`EPERM\` / \`ECONNREFUSED\`), run \`hq2\` outside the sandbox (e.g. \`BypassSandbox: true\`).
 - **Safety:** Lifecycle management commands (\`hq2 down\`, \`hq2 rm\`, \`hq2 stop\`, \`hq2 new\`) are reserved for the human operator and blocked inside agent sessions.
 `;
