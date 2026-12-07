@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type MutableRefObject,
+  useLayoutEffect,
 } from "react";
 import { ComposerTextarea, syncTextareaValue } from "../TextInputBox.js";
 import { T } from "../tokens.js";
@@ -54,6 +55,20 @@ export interface PromptBoxProps {
   onFocusClick?: () => void;
 }
 
+/**
+ * Where the caret was in each destination's draft, per draft store. A draft reopened later gets its caret back;
+ * one that was never open here starts with the caret at its end.
+ */
+const draftCarets = new WeakMap<object, Map<string, number>>();
+function caretsFor(store: object): Map<string, number> {
+  let map = draftCarets.get(store);
+  if (!map) {
+    map = new Map();
+    draftCarets.set(store, map);
+  }
+  return map;
+}
+
 function insertCompletionText(currentText: string, item: PromptCompletionItem): string {
   if (item.insertText.startsWith("/")) {
     return item.insertText;
@@ -99,6 +114,26 @@ export const PromptBox = memo(function PromptBox({
     setDerivedText(saved);
     setCompletionIndex(0);
   }, [draftKey, draftsRef]);
+
+  // Remember the caret when this box is left (another destination, or the view closes) ...
+  useLayoutEffect(() => {
+    const key = draftKey;
+    return () => {
+      const node = effectiveTextareaRef.current;
+      if (node && !node.isDestroyed) caretsFor(draftsRef).set(key, node.cursorOffset);
+    };
+  }, [draftKey, draftsRef, effectiveTextareaRef]);
+  // ... and put it back once the draft has been loaded into the box (after the textarea's own sync effect).
+  useEffect(() => {
+    const node = effectiveTextareaRef.current;
+    if (!node || node.isDestroyed) return;
+    const text = node.plainText;
+    if (!text) return;
+    const saved = caretsFor(draftsRef).get(draftKey);
+    node.gotoBufferEnd();
+    const end = node.cursorOffset;
+    if (saved !== undefined && saved < end) node.cursorOffset = saved;
+  }, [draftKey, draftsRef, effectiveTextareaRef]);
 
   const audience = useMemo(() => resolveAudience(derivedText), [resolveAudience, derivedText]);
   const completions = useMemo(

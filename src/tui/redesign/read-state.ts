@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getHq2Home } from "../../shared/paths.js";
-import { emptyReadState, parseReadState, type ReadState } from "./nav-model.js";
+import { emptyReadState, mergeReadStates, parseReadState, type ReadState } from "./nav-model.js";
 
 /**
  * Where the human's read marks live. They are client-local (like `tui.json`): which replies this person has seen
@@ -29,24 +29,27 @@ export function createMemoryReadStateStore(initial?: ReadState): ReadStateStore 
 
 /**
  * File-backed store. A missing or damaged file yields a fresh state whose baseline is now, so nothing that already
- * exists is shown as new. Writes go through a temporary file so a crash cannot leave half a file.
+ * exists is shown as new. Writes go through a temporary file so a crash cannot leave half a file, and each write
+ * is merged with what is on disk, so two open hq2 screens do not erase each other's marks.
  */
 export function createFileReadStateStore(path: string = getReadStatePath()): ReadStateStore {
+  const readDisk = (): ReadState | null => {
+    try {
+      if (!existsSync(path)) return null;
+      return parseReadState(JSON.parse(readFileSync(path, "utf8")), new Date().toISOString());
+    } catch {
+      return null;
+    }
+  };
   return {
-    load: () => {
-      const nowIso = new Date().toISOString();
-      try {
-        if (!existsSync(path)) return emptyReadState(nowIso);
-        return parseReadState(JSON.parse(readFileSync(path, "utf8")), nowIso);
-      } catch {
-        return emptyReadState(nowIso);
-      }
-    },
+    load: () => readDisk() ?? emptyReadState(new Date().toISOString()),
     save: (state) => {
       try {
         mkdirSync(dirname(path), { recursive: true });
+        const onDisk = readDisk();
+        const merged = onDisk ? mergeReadStates(onDisk, state) : state;
         const tmp = `${path}.${process.pid}.tmp`;
-        writeFileSync(tmp, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+        writeFileSync(tmp, `${JSON.stringify(merged)}\n`, { mode: 0o600 });
         renameSync(tmp, path);
       } catch {
         // Losing a read mark is harmless; never let it break the screen.

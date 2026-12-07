@@ -12,6 +12,7 @@ import {
   foldLabel,
   formatAgo,
   markThreadSeen,
+  mergeReadStates,
   mergeThreadLists,
   newCountForThread,
   seedReadMarks,
@@ -137,7 +138,41 @@ describe("read state", () => {
     rs = rememberThreadForConversation(rs, "team:1", "t");
     expect(rs.lastThreadByConv["team:1"]).toBe("t");
     expect(rememberThreadForConversation(rs, "team:1", "t")).toBe(rs);
-    expect(rememberThreadForConversation(rs, "team:1", null).lastThreadByConv["team:1"]).toBeUndefined();
+    // leaving for the list of threads is recorded too (as ""), so another screen's older answer cannot return
+    expect(rememberThreadForConversation(rs, "team:1", null).lastThreadByConv["team:1"]).toBe("");
+    const never = emptyReadState(BASE);
+    expect(rememberThreadForConversation(never, "team:9", null)).toBe(never);
+  });
+
+  it("merges two screens' states: the later mark per thread wins and neither screen's threads are dropped", () => {
+    let a = emptyReadState(BASE);
+    let b = emptyReadState("2026-12-05T01:00:00.000Z");
+    a = markThreadSeen(a, "alpha", 7, "2026-12-06T10:00:00.000Z", { joined: true });
+    a = markThreadSeen(a, "shared", 9, "2026-12-06T12:00:00.000Z");
+    a = rememberThreadForConversation(a, "team:1", "alpha");
+    b = markThreadSeen(b, "beta", 4, "2026-12-06T11:00:00.000Z");
+    b = markThreadSeen(b, "shared", 5, "2026-12-06T11:00:00.000Z", { anchorId: "r3", anchorOffset: 2 });
+    b = rememberThreadForConversation(b, "team:2", "beta");
+    const merged = mergeReadStates(a, b); // b saves over what a wrote
+    expect(merged.threads.alpha).toEqual({ seen: 7, at: "2026-12-06T10:00:00.000Z", joined: true });
+    expect(merged.threads.beta?.seen).toBe(4);
+    expect(merged.threads.shared).toEqual({ seen: 9, at: "2026-12-06T12:00:00.000Z" });
+    expect(merged.lastThreadByConv).toEqual({ "team:1": "alpha", "team:2": "beta" });
+    expect(merged.baselineAt).toBe(BASE);
+  });
+
+  it("two file stores on one path keep each other's marks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const one = createFileReadStateStore(path);
+    const two = createFileReadStateStore(path);
+    const s1 = one.load();
+    const s2 = two.load();
+    one.save(markThreadSeen(s1, "alpha", 7, "2026-12-06T10:00:00.000Z"));
+    two.save(markThreadSeen(s2, "beta", 4, "2026-12-06T11:00:00.000Z"));
+    const onDisk = createFileReadStateStore(path).load();
+    expect(onDisk.threads.alpha?.seen).toBe(7);
+    expect(onDisk.threads.beta?.seen).toBe(4);
   });
 
   it("survives a damaged file and drops malformed marks", () => {

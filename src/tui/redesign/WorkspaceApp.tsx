@@ -56,7 +56,9 @@ import {
   buildNativeScrollLayout,
   buildReaderFooterHints,
   buildReaderHelpRows,
+  captureTopPassage,
   matchReaderCommand,
+  restoreTopPassage,
   measureViewportPosition,
   ReaderStatusBar,
   scrollboxContentOriginY,
@@ -368,6 +370,8 @@ export function WorkspaceApp({
     threadId: string;
     seen: number | null;
     total?: number;
+    /** Where the human was reading when they left while scrolled up. */
+    passage?: { id: string; offset: number } | null;
   } | null>(null);
   const [threadCache, setThreadCache] = useState<Record<string, BoardThread>>({});
   const [threadLoadErrors, setThreadLoadErrors] = useState<Record<string, string>>({});
@@ -3224,15 +3228,31 @@ export function WorkspaceApp({
   /** True from the moment a thread opens until its "new since you left" line has been brought into view. */
   const threadLandingPendingRef = useRef(false);
 
-  /** Records how far the human has read in the open thread: everything, when the newest reply is in view. */
+  /**
+   * Records where the human is in the open thread. With the newest reply in view: everything is read. Scrolled up:
+   * the passage at the top of the view, so coming back shows the same lines (what is read does not change).
+   */
   const commitThreadSeen = useCallback(
     (threadId: string) => {
       if (threadLandingPendingRef.current) return;
       const th = activeThreadObjRef.current;
       if (!th || th.root.id !== threadId) return;
-      if (isScrollBoxScrolledUp(threadScrollRef.current)) return;
+      const sb = threadScrollRef.current;
       const total = th.replies.filter((r) => !r.id.startsWith(OPTIMISTIC_ID_PREFIX)).length;
-      updateReadState((prev) => markThreadSeen(prev, threadId, total, new Date().toISOString()));
+      const now = new Date().toISOString();
+      if (!isScrollBoxScrolledUp(sb)) {
+        updateReadState((prev) => markThreadSeen(prev, threadId, total, now));
+        return;
+      }
+      const passage = sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
+      if (!passage) return;
+      updateReadState((prev) => {
+        const cur = prev.threads[threadId];
+        return markThreadSeen(prev, threadId, cur ? cur.seen : total, now, {
+          anchorId: passage.id,
+          anchorOffset: passage.offset,
+        });
+      });
     },
     [isScrollBoxScrolledUp, updateReadState],
   );
@@ -3253,7 +3273,11 @@ export function WorkspaceApp({
       const unreadFromStart =
         summary !== undefined && Date.parse(summary.createdAt) > Date.parse(rs.baselineAt);
       threadLandingPendingRef.current = true;
-      setThreadOpenMark({ threadId, seen: mark ? mark.seen : unreadFromStart ? 0 : null });
+      setThreadOpenMark({
+        threadId,
+        seen: mark ? mark.seen : unreadFromStart ? 0 : null,
+        passage: mark?.anchorId ? { id: mark.anchorId, offset: mark.anchorOffset ?? 0 } : null,
+      });
       updateReadState((prev) => rememberThreadForConversation(prev, conv, threadId));
       setTeamSelByConv((prev) => (prev[conv] === threadId ? prev : { ...prev, [conv]: threadId }));
       setAnsweringRequest(null);
@@ -3765,6 +3789,24 @@ export function WorkspaceApp({
     landedMarkRef.current = threadOpenMark;
     const marker = threadNewMarkerRef.current;
     const bridge = threadHistoryBridgeRef.current;
+    // Left while reading further up: back to those same lines. New replies are below, under their line.
+    const passage = threadOpenMark.passage;
+    const loaded = activeThreadObjRef.current;
+    if (passage && bridge && loaded) {
+      const replyIdx = loaded.replies.findIndex((r) => r.id === passage.id);
+      if (replyIdx >= 0 || loaded.root.id === passage.id) {
+        bridge.ensureIndexMounted(Math.max(0, replyIdx), { scrollTop: false });
+        bridge.runAfterMount(
+          () => {
+            const sb = threadScrollRef.current;
+            if (sb && !sb.isDestroyed) restoreTopPassage(sb, "tmsg-", passage);
+            threadLandingPendingRef.current = false;
+          },
+          { settled: true },
+        );
+        return;
+      }
+    }
     if (!marker || !bridge) {
       threadLandingPendingRef.current = false;
       return;

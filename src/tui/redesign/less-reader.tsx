@@ -377,6 +377,38 @@ export function scrollboxContentOriginY(sb: ScrollBoxRenderable): number {
   return sb.content.y;
 }
 
+/** The item at the top of the view and how many of its rows are already above it. */
+export function captureTopPassage(
+  sb: ScrollBoxRenderable,
+  nodeIdPrefix: string,
+): { id: string; offset: number } | null {
+  if (sb.isDestroyed) return null;
+  const top = Math.round(sb.scrollTop);
+  let best: { id: string; offset: number } | null = null;
+  let bestTop = -1;
+  for (const [id, rect] of collectMountedItemRects(sb, nodeIdPrefix)) {
+    if (rect.localTop + rect.height <= top) continue; // wholly above the view
+    if (best === null || rect.localTop < bestTop) {
+      best = { id, offset: Math.max(0, top - rect.localTop) };
+      bestTop = rect.localTop;
+    }
+  }
+  return best;
+}
+
+/** Puts that item back at the top of the view, the same rows above it. False when it is not mounted. */
+export function restoreTopPassage(
+  sb: ScrollBoxRenderable,
+  nodeIdPrefix: string,
+  passage: { id: string; offset: number },
+): boolean {
+  if (sb.isDestroyed) return false;
+  const rect = collectMountedItemRects(sb, nodeIdPrefix).get(passage.id);
+  if (!rect) return false;
+  sb.scrollTo(rect.localTop + Math.min(passage.offset, Math.max(0, rect.height - 1)));
+  return true;
+}
+
 /**
  * Walks the scrollbox's laid-out child tree ONCE in O(N) (~0.1–0.2 ms for 751 items; avoids O(N²)
  * `findDescendantById` loops) to collect exact native `(localTop, height)` for every rendered item row.

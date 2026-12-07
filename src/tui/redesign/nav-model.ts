@@ -96,6 +96,8 @@ export interface ThreadReadMark {
   at: string;
   /** Reply that was at the top of the view when they left while scrolled up. */
   anchorId?: string;
+  /** Rows of that reply that were already above the top of the view. */
+  anchorOffset?: number;
   /** True when the human has sent a message in this thread from this client. */
   joined?: boolean;
 }
@@ -126,13 +128,17 @@ export function parseReadState(raw: unknown, nowIso: string): ReadState {
         seen: Math.max(0, Math.floor(v.seen)),
         at: typeof v.at === "string" ? v.at : out.baselineAt,
         ...(typeof v.anchorId === "string" && v.anchorId ? { anchorId: v.anchorId } : {}),
+        ...(typeof v.anchorOffset === "number" && v.anchorOffset > 0
+          ? { anchorOffset: Math.floor(v.anchorOffset) }
+          : {}),
         ...(v.joined === true ? { joined: true } : {}),
       };
     }
   }
   if (obj.lastThreadByConv && typeof obj.lastThreadByConv === "object" && !Array.isArray(obj.lastThreadByConv)) {
     for (const [conv, id] of Object.entries(obj.lastThreadByConv as Record<string, unknown>)) {
-      if (typeof id === "string" && id) out.lastThreadByConv[conv] = id;
+      // "" is kept: it records that the human left this conversation on its list of threads.
+      if (typeof id === "string") out.lastThreadByConv[conv] = id;
     }
   }
   return out;
@@ -192,19 +198,23 @@ export function markThreadSeen(
   threadId: string,
   seen: number,
   nowIso: string,
-  extra: { anchorId?: string | null; joined?: boolean } = {},
+  extra: { anchorId?: string | null; anchorOffset?: number; joined?: boolean } = {},
 ): ReadState {
   const prev = rs.threads[threadId];
   const next: ThreadReadMark = {
     seen: Math.max(0, Math.floor(seen)),
     at: nowIso,
     ...(extra.anchorId ? { anchorId: extra.anchorId } : {}),
+    ...(extra.anchorId && extra.anchorOffset && extra.anchorOffset > 0
+      ? { anchorOffset: Math.floor(extra.anchorOffset) }
+      : {}),
     ...(extra.joined || prev?.joined ? { joined: true } : {}),
   };
   if (
     prev &&
     prev.seen === next.seen &&
     (prev.anchorId ?? null) === (next.anchorId ?? null) &&
+    (prev.anchorOffset ?? 0) === (next.anchorOffset ?? 0) &&
     Boolean(prev.joined) === Boolean(next.joined)
   ) {
     return rs;
@@ -212,12 +222,34 @@ export function markThreadSeen(
   return { ...rs, threads: { ...rs.threads, [threadId]: next } };
 }
 
+/** `null` records that the human left the conversation on its list of threads (stored as ""). */
 export function rememberThreadForConversation(rs: ReadState, convId: string, threadId: string | null): ReadState {
-  if ((rs.lastThreadByConv[convId] ?? null) === threadId) return rs;
-  const lastThreadByConv = { ...rs.lastThreadByConv };
-  if (threadId) lastThreadByConv[convId] = threadId;
-  else delete lastThreadByConv[convId];
-  return { ...rs, lastThreadByConv };
+  const value = threadId ?? "";
+  if (rs.lastThreadByConv[convId] === value) return rs;
+  if (value === "" && rs.lastThreadByConv[convId] === undefined) return rs;
+  return { ...rs, lastThreadByConv: { ...rs.lastThreadByConv, [convId]: value } };
+}
+
+/**
+ * What to write when another hq2 screen may have saved since this one loaded: per thread the mark that was made
+ * last, and for "where was I" this screen's answer where it has one. Nothing either screen recorded is dropped.
+ */
+export function mergeReadStates(onDisk: ReadState, mine: ReadState): ReadState {
+  const threads: Record<string, ThreadReadMark> = { ...onDisk.threads };
+  for (const [id, mark] of Object.entries(mine.threads)) {
+    const other = threads[id];
+    if (!other || mark.at.localeCompare(other.at) >= 0) {
+      threads[id] = other?.joined && !mark.joined ? { ...mark, joined: true } : mark;
+    } else if (mark.joined && !other.joined) {
+      threads[id] = { ...other, joined: true };
+    }
+  }
+  return {
+    version: 1,
+    baselineAt: onDisk.baselineAt.localeCompare(mine.baselineAt) <= 0 ? onDisk.baselineAt : mine.baselineAt,
+    threads,
+    lastThreadByConv: { ...onDisk.lastThreadByConv, ...mine.lastThreadByConv },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
