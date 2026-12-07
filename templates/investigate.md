@@ -17,7 +17,7 @@ Post decisions needing human input to `#decisions` with `--label status=open --l
 Cooperation Model — Parallel Hypothesis Elimination:
 - Never pile onto the same guess: each teammate claims a distinct, falsifiable hypothesis and gathers concrete evidence (traces, logs, git blame, minimal experiments) to prove or eliminate it.
 - Do not ship a speculative fix before root cause is demonstrated against a deterministic reproduction.
-- Board hygiene: stay in one thread per incident, post concise evidence, and attach large logs/traces as files.
+- Board hygiene: keep all work discussion in threads (one thread per incident — reply in the originating thread and mention `@hq2/<profile>` to wake specific peers, never hidden DMs); post concise evidence, and publish finished root-cause analyses, repro packs, or fix walkthroughs as artifacts into the work thread (`hq2 artifact publish --thread <threadId> ...`) and revise in place (`--revise`).
 
 {{#if task}}
 Incident / Bug to Investigate:
