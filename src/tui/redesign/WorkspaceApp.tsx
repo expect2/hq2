@@ -10,6 +10,7 @@ import type {
   PendingInteraction,
   PermissionDecision,
   SessionTranscriptSnapshot,
+  Team,
 } from "../../shared/protocol.js";
 import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
 import {
@@ -56,6 +57,7 @@ import {
   buildNativeScrollLayout,
   buildReaderFooterHints,
   buildReaderHelpRows,
+  captureShownThrough,
   captureTopPassage,
   matchReaderCommand,
   restoreTopPassage,
@@ -66,7 +68,11 @@ import {
   type PaneFilterView,
   type ReaderPositionInfo,
 } from "./less-reader.js";
-import { afterSettledLayout, type WindowedHistoryBridge } from "./native-list.js";
+import {
+  afterSettledLayout,
+  type WindowedHistoryBridge,
+  nativeScrollbarOptions,
+} from "./native-list.js";
 import {
   anchorForRow,
   applyLessLineFilter,
@@ -95,6 +101,9 @@ import {
   resolveComposerAudience,
   resolveDisplayAuthorName,
   resolveInitialNavTarget,
+  messageAuthorName,
+  threadDecisionAuthorProfile,
+  threadStarterName,
   stripInlineMarkdown,
   type ActivityItem,
   type FocusRegion,
@@ -118,18 +127,24 @@ import {
   agentStateWord,
   buildTeamPage,
   classifyPost,
+  newCountForThread,
   formatAgo,
   markThreadSeen,
   mergeThreadLists,
   rememberThreadForConversation,
   resolveLandingThread,
   seedReadMarks,
+  mineReadThrough,
+  mineReplyIds,
+  boardMe,
+  countRepliesForMe,
   type ReadState,
   type TeamPageItem,
   type TeamRequestRow,
 } from "./nav-model.js";
 import { createMemoryReadStateStore, type ReadStateStore } from "./read-state.js";
 import { TeamPage } from "./TeamPage.js";
+import { mergeAddedSession, mergeCreatedTeam } from "./setup-model.js";
 import { resolveWorkspaceTypingIndicators } from "./TypingIndicatorBar.js";
 import {
   extractCreatedMessage,
@@ -228,6 +243,9 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
 }
 
 const EMPTY_TYPING_NAMES: readonly string[] = [];
+/** A deferred read-mark save is retried this long after, at most this many times in a row. */
+const READ_SAVE_RETRY_MS = 1_000;
+const READ_SAVE_MAX_RETRIES = 5;
 
 export interface WorkspaceAppProps {
   initialSnapshot: DaemonSnapshot;
@@ -332,6 +350,19 @@ export function WorkspaceApp({
   const [readState, setReadState] = useState<ReadState>(() => readStore.load());
   const readStateRef = useRef(readState);
   const readSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const readSaveRetriesRef = useRef(0);
+  /** Saves now; a deferred save (another screen holds the lock, or the file cannot be written) is retried about a
+   * second later, at most a few times in a row so an unwritable directory does not spin. */
+  const flushReadState = useCallback(() => {
+    readSaveTimerRef.current = null;
+    if (readStore.save(readStateRef.current)) {
+      readSaveRetriesRef.current = 0;
+      return;
+    }
+    if (readSaveRetriesRef.current >= READ_SAVE_MAX_RETRIES) return;
+    readSaveRetriesRef.current += 1;
+    readSaveTimerRef.current = setTimeout(() => flushReadState(), READ_SAVE_RETRY_MS);
+  }, [readStore]);
   const updateReadState = useCallback(
     (fn: (prev: ReadState) => ReadState) => {
       const next = fn(readStateRef.current);
@@ -339,21 +370,19 @@ export function WorkspaceApp({
       readStateRef.current = next;
       setReadState(next);
       if (readSaveTimerRef.current) clearTimeout(readSaveTimerRef.current);
-      readSaveTimerRef.current = setTimeout(() => {
-        readSaveTimerRef.current = null;
-        readStore.save(readStateRef.current);
-      }, 300);
+      readSaveRetriesRef.current = 0;
+      readSaveTimerRef.current = setTimeout(flushReadState, 300);
     },
-    [readStore],
+    [flushReadState],
   );
   useEffect(
     () => () => {
       if (readSaveTimerRef.current) {
         clearTimeout(readSaveTimerRef.current);
-        readStore.save(readStateRef.current);
+        flushReadState();
       }
     },
-    [readStore],
+    [flushReadState],
   );
   // Threads that have not changed since tracking began are recorded as seen, so later counts are exact.
   useEffect(() => {
@@ -464,6 +493,9 @@ export function WorkspaceApp({
   const [agentActionIdx, setAgentActionIdx] = useState(0);
   const [threadPassageIdx, setThreadPassageIdx] = useState(0);
   const [threadGuestsExpanded, setThreadGuestsExpanded] = useState(false);
+  /** In the thread's guest strip: the lit guest, and the guest whose removal waits for a second `x`. */
+  const [threadGuestIdx, setThreadGuestIdx] = useState(0);
+  const [pendingGuestRemoval, setPendingGuestRemoval] = useState<string | null>(null);
 
   // Full `less` READER state (Commit (a): counts, explicit F follow, o zoom, status & position indicator)
   const [readerCountPrefix, setReaderCountPrefix] = useState("");
@@ -474,6 +506,13 @@ export function WorkspaceApp({
   }, []);
   const [streamFollowMode, setStreamFollowMode] = useState(false);
   const [threadFollowMode, setThreadFollowMode] = useState(false);
+  // "Only mine" in the open thread; `top` is the reply that was at the top of the view at the last switch;
+  // `byFilter` when the line filter switched it off.
+  const [threadMine, setThreadMine] = useState<{
+    on: boolean;
+    switched: { top: { id: string; offset: number } | null } | null;
+    byFilter?: boolean;
+  }>({ on: false, switched: null });
   const [readerStatusMsg, setReaderStatusMsg] = useState<string | null>(null);
   const [readerZoom, setReaderZoom] = useState<"main" | "panel" | null>(null);
   const [readerLayoutRev, setReaderLayoutRev] = useState(0);
@@ -1120,7 +1159,70 @@ export function WorkspaceApp({
     [workspace, localSettledDecisions],
   );
 
-  // Activity items (awaiting vs forYou)
+  // Who "the human" is: the sign-in's user name, plus the Board account id it reports (a human's Board messages
+  // carry only that id as handle). Written-by-me is an exact match (`isWrittenByMe`); the id is never a name.
+  const myAccountId = snapshot.boardAuth?.vercelUserId?.trim() || undefined;
+  // `humanHandles`: the user name, for mentions and for being addressed by name. `myAccountIds`: the exact id that
+  // decides who wrote a message.
+  const humanHandles = useMemo(
+    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
+    [snapshot.boardAuth?.vercelUser],
+  );
+  const myAccountIds = useMemo(() => (myAccountId ? [myAccountId] : []), [myAccountId]);
+
+  // NEW FOR YOU lists a thread only when unread replies in it are for the human, so those replies are read here:
+  // real threads with unread replies, at most 8, most recently active first, read again only when their reply
+  // count changed (only the tail: the unread replies and some before them, for "answers me" and "right after mine").
+  const [forMeReads, setForMeReads] = useState<Record<string, { replyCount: number; thread: BoardThread }>>({});
+  const forMeInFlightRef = useRef(new Map<string, number>());
+  const forMeCandidates = useMemo(() => {
+    const joinedIds = new Set(
+      Object.entries(readState.threads)
+        .filter(([, mark]) => mark.joined)
+        .map(([id]) => id),
+    );
+    return threads
+      .filter(
+        (th) =>
+          th.replyCount > 0 &&
+          !th.id.startsWith("local_") &&
+          !th.id.startsWith(OPTIMISTIC_ID_PREFIX) &&
+          classifyPost(th, { humanHandles, joinedThreadIds: joinedIds }) === "thread" &&
+          newCountForThread(th, readState) > 0,
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 8);
+  }, [threads, readState, humanHandles]);
+  useEffect(() => {
+    if (!backend.readBoardThread) return;
+    for (const th of forMeCandidates) {
+      if (forMeReads[th.id]?.replyCount === th.replyCount) continue;
+      if (forMeInFlightRef.current.get(th.id) === th.replyCount) continue;
+      forMeInFlightRef.current.set(th.id, th.replyCount);
+      const tail = Math.min(th.replyCount, newCountForThread(th, readState) + 40);
+      void backend
+        .readBoardThread(th.id, { tail })
+        .then((thread) => {
+          if (!thread) return;
+          setForMeReads((prev) => ({ ...prev, [th.id]: { replyCount: th.replyCount, thread } }));
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (forMeInFlightRef.current.get(th.id) === th.replyCount) forMeInFlightRef.current.delete(th.id);
+        });
+    }
+  }, [forMeCandidates, forMeReads, backend, readState]);
+  const forMeByThread = useMemo(() => {
+    const me = boardMe(humanHandles, myAccountId);
+    const out = new Map<string, { forMe: number }>();
+    for (const th of threads) {
+      const read = forMeReads[th.id];
+      if (read) out.set(th.id, countRepliesForMe(read.thread, th, readState, me));
+    }
+    return out;
+  }, [threads, forMeReads, readState, humanHandles, myAccountId]);
+
+  // Activity: what needs the human (stays until answered) and what is new for them (leaves once read).
   const { awaiting, forYou } = useMemo(
     () =>
       buildActivityItems({
@@ -1128,16 +1230,13 @@ export function WorkspaceApp({
         workspace: effectiveWorkspace,
         threads,
         transcriptsBySession: transcripts,
+        readState,
+        humanHandles,
+        forMeByThread,
       }),
-    [snapshot, effectiveWorkspace, threads, transcripts],
+    [snapshot, effectiveWorkspace, threads, transcripts, readState, humanHandles, forMeByThread],
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
-
-  // Handles that mean "the human" when deciding whether a post is addressed to them.
-  const humanHandles = useMemo(
-    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
-    [snapshot.boardAuth?.vercelUser],
-  );
 
   // The list on the left, in fixed order: Activity, the assistant, each team with its agents under it, groups,
   // agents without a team, Settings.
@@ -1238,7 +1337,10 @@ export function WorkspaceApp({
   const activeThreadPanelId = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
   useEffect(() => {
     setThreadGuestsExpanded(false);
+    setThreadGuestIdx(0);
+    setPendingGuestRemoval(null);
     setThreadFollowMode(false);
+    setThreadMine({ on: false, switched: null });
     updateReaderCountPrefix("");
     setReaderStatusMsg(null);
     if (readerPromptRef.current?.pane === "thread") {
@@ -1315,6 +1417,22 @@ export function WorkspaceApp({
     });
   }, [activeTeam, activeGroup, activeConvId, activeMembers, workspace]);
 
+  /** The team a row of the list belongs to: the team's own row or one of its agents. */
+  const sidebarItemTeam = useCallback(
+    (item: SidebarItem | undefined): Team | undefined => {
+      if (item?.kind === "team") return item.team;
+      if (item?.kind === "agent") return snapshot.teams.find((t) => t.id === item.teamId);
+      return undefined;
+    },
+    [snapshot.teams],
+  );
+
+  /** Opens "Add Teammate" for a team (the same dialog the older screen opens with `+`). */
+  const openAddAgent = useCallback((team: Team) => {
+    setPaletteOpen(false);
+    setLegacyModal({ kind: "add-member", team });
+  }, []);
+
   const activeArtifacts = useMemo(
     () => artifacts.filter((a) => a.conversationId === activeConvId),
     [artifacts, activeConvId],
@@ -1361,7 +1479,7 @@ export function WorkspaceApp({
             labels: th.labels,
             replyCount: th.replyCount,
           },
-          authorName: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
+          authorName: threadStarterName(th, snapshot.sessions, myAccountIds),
           authorRole: authorSession?.role,
           authorSession,
           replyCount: th.replyCount + pendingRepliesForThread.length,
@@ -1381,7 +1499,7 @@ export function WorkspaceApp({
         items.push({
           id: m.id,
           message: m,
-          authorName: resolveDisplayAuthorName(m.by?.name ?? m.by?.profile ?? "you", snapshot.sessions),
+          authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -1405,10 +1523,7 @@ export function WorkspaceApp({
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
-          authorName: resolveDisplayAuthorName(
-            opt.message.by?.name ?? opt.message.by?.profile ?? "you",
-            snapshot.sessions,
-          ),
+          authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -1452,7 +1567,7 @@ export function WorkspaceApp({
         items.push({
           id: m.id,
           message: m,
-          authorName: resolveDisplayAuthorName(m.by?.name ?? m.by?.profile ?? "you", snapshot.sessions),
+          authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -1472,10 +1587,7 @@ export function WorkspaceApp({
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
-          authorName: resolveDisplayAuthorName(
-            opt.message.by?.name ?? opt.message.by?.profile ?? "you",
-            snapshot.sessions,
-          ),
+          authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -1542,7 +1654,7 @@ export function WorkspaceApp({
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, verifiedBoardAuthor]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, humanHandles, verifiedBoardAuthor]);
 
   // ---- The team (or group) page: agents waiting for the human, then threads, then the folded agent messages ----
   const activePageChannel = activeTeam?.boardChannel ?? activeGroup?.boardChannel ?? null;
@@ -1681,6 +1793,7 @@ export function WorkspaceApp({
       readState,
       sessions: snapshot.sessions,
       humanHandles,
+      myAccountIds,
       settledIds: settledIdSet,
       foldExpanded: Boolean(foldExpandedByConv[activeConvId]),
     });
@@ -1758,12 +1871,29 @@ export function WorkspaceApp({
 
   const resolveThreadAudience = useCallback(
     (draftText: string) => {
+      // A thread that asks the human for a decision: the daemon delivers the unmentioned reply to the asker.
+      let decisionAuthorProfile: string | undefined;
+      if (sidePanel?.kind === "thread") {
+        const tid = sidePanel.threadId;
+        const summ = threads.find((th) => th.id === tid);
+        const root =
+          threadCache[tid]?.root ??
+          (summ
+            ? {
+                channel: summ.channel,
+                labels: summ.labels,
+                by: summ.isHuman ? undefined : { profile: summ.authorLabel.replace(/^@?(?:hq2\/)?/, "") },
+              }
+            : undefined);
+        decisionAuthorProfile = threadDecisionAuthorProfile(tid, root, workspace);
+      }
       const base = resolveComposerAudience({
         target,
         draft: draftText,
         isThread: true,
         snapshot,
         workspace,
+        decisionAuthorProfile,
       });
       if (sidePanel?.kind !== "thread") return base;
       const pendingSettle = unsettledDecisionRetries[sidePanel.threadId];
@@ -2813,7 +2943,7 @@ export function WorkspaceApp({
         id: "jump-activity",
         title: "Activity",
         section: "Actions",
-        detail: awaiting.length > 0 ? `${awaiting.length} awaiting` : `${forYouUnread} unread`,
+        detail: awaiting.length > 0 ? `${awaiting.length} need you` : `${forYouUnread} new for you`,
         run: () => {
           setSidePanel(null);
           setTarget({ kind: "activity" });
@@ -2879,6 +3009,38 @@ export function WorkspaceApp({
         run: () => setDialog({ kind: "help" }),
       },
     ];
+    if (activeTeam) {
+      const team = activeTeam;
+      cmds.push({
+        id: "add-agent",
+        title: `Add an agent to #${team.name}`,
+        section: "Actions",
+        run: () => openAddAgent(team),
+      });
+    }
+    if (activeTeam || activeGroup) {
+      // The point person answers when the human mentions no one. One action per member; the current one is marked.
+      const where = activeTeam ? `#${activeTeam.name}` : (activeGroup?.name ?? "");
+      for (const m of activeMembers) {
+        const isCurrent = m.id === activePointPerson?.id;
+        cmds.push({
+          id: `point-${m.id}`,
+          title: `Point person for ${where}: ${m.name}`,
+          section: "Actions",
+          detail: isCurrent ? "current" : "answers when you mention no one",
+          run: () => {
+            if (!backend.setPointPerson) {
+              pushToast("warn", "Choosing the point person needs the updated hq2d daemon.");
+              return;
+            }
+            // The page's top line ("<name> answers first") shows the change; a toast would cover that line.
+            void backend.setPointPerson(activeConvId, m.id).catch((err: unknown) => {
+              pushToast("error", `Could not make ${m.name} the point person: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          },
+        });
+      }
+    }
     if (activeTeam || activeGroup) {
       cmds.push({
         id: "open-panes",
@@ -3044,6 +3206,11 @@ export function WorkspaceApp({
     threads,
     teamPageData,
     humanHandles,
+    activeMembers,
+    activePointPerson,
+    activeConvId,
+    openAddAgent,
+    pushToast,
   ]);
 
   // A paste that arrives before the message box exists (right after opening a thread) is held like typed text.
@@ -3078,7 +3245,11 @@ export function WorkspaceApp({
   // ---- Opening and leaving a thread ----
   const sidePanelRef = useRef(sidePanel);
   sidePanelRef.current = sidePanel;
+  const threadOpenMarkRef = useRef(threadOpenMark);
+  threadOpenMarkRef.current = threadOpenMark;
   const activeThreadObjRef = useRef<BoardThread | null>(null);
+  /** The replies drawn while "only mine" is on (null: the whole thread is drawn). */
+  const threadMineIdsRef = useRef<ReadonlySet<string> | null>(null);
   /** Conversation whose page was just opened without a remembered thread, until its posts are known. */
   const pendingLandingConvRef = useRef<string | null>(null);
   /** True from the moment a thread opens until its "new since you left" line has been brought into view. */
@@ -3091,20 +3262,48 @@ export function WorkspaceApp({
   const commitThreadSeen = useCallback(
     (threadId: string) => {
       if (threadLandingPendingRef.current) return;
+      // A filtered view shows other rows than the thread's replies: its end is not the end of the thread, and
+      // "no lines match" has shown nothing. What is read stays as it was until the full thread is back.
+      if (threadFilterRef.current) return;
       const th = activeThreadObjRef.current;
       if (!th || th.root.id !== threadId) return;
       const sb = threadScrollRef.current;
       const total = th.replies.filter((r) => !r.id.startsWith(OPTIMISTIC_ID_PREFIX)).length;
       const now = new Date().toISOString();
       if (!isScrollBoxScrolledUp(sb)) {
-        updateReadState((prev) => markThreadSeen(prev, threadId, total, now));
+        // "Only mine": the end of the short view is read only up to the last reply drawn in it; the hidden ones
+        // after it stay unread, and the mark never goes back.
+        const mineIds = threadMineIdsRef.current;
+        const end = mineIds ? Math.min(total, mineReadThrough(th.replies, mineIds)) : total;
+        updateReadState((prev) =>
+          markThreadSeen(prev, threadId, mineIds ? Math.max(prev.threads[threadId]?.seen ?? 0, end) : end, now),
+        );
         return;
       }
       const passage = sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
-      if (!passage) return;
+      if (!passage || !sb) return;
+      // Reading on from the "new since you left" line: every reply whose end has been on screen is read, so the
+      // count goes down as the human reads and not only when they reach the newest reply.
+      const shown = captureShownThrough(sb, "tmsg-");
+      let readThrough = 0;
+      th.replies.forEach((r, i) => {
+        if (shown.has(r.id)) readThrough = i + 1;
+      });
+      readThrough = Math.min(readThrough, total);
       updateReadState((prev) => {
         const cur = prev.threads[threadId];
-        return markThreadSeen(prev, threadId, cur ? cur.seen : total, now, {
+        // No mark yet: a thread that is unread from its first reply (it appeared after tracking began) is read
+        // as far as it has been shown; only a thread that predates tracking counts as read in full.
+        const opened = threadOpenMarkRef.current;
+        const openedSeen = opened && opened.threadId === threadId ? opened.seen : null;
+        const seen = cur
+          ? Math.max(cur.seen, readThrough)
+          : openedSeen !== null
+            ? Math.max(openedSeen, readThrough)
+            : threadMineIdsRef.current
+              ? readThrough
+              : total;
+        return markThreadSeen(prev, threadId, seen, now, {
           anchorId: passage.id,
           anchorOffset: passage.offset,
         });
@@ -3191,6 +3390,19 @@ export function WorkspaceApp({
       }
     },
     [openThread, setFocusRegion],
+  );
+
+  /** After New Team: the team and its agents are in the list at once, and its page is open. */
+  const handleTeamCreated = useCallback(
+    (created: { team: Team; sessions: AgentSession[] }) => {
+      setSnapshot((prev) => mergeCreatedTeam(prev, created));
+      setSidebarRevealed(false);
+      setSidePanel(null);
+      // No toast: the page's top line ("2 agents · … answers first") and the list show the result, and a toast
+      // would cover that line.
+      openConversationPage({ kind: "team", teamId: created.team.id }, created.team.boardChannel);
+    },
+    [openConversationPage],
   );
 
   // A team with a single thread opens straight into it.
@@ -3565,7 +3777,7 @@ export function WorkspaceApp({
     verifiedBoardAuthor,
   ]);
 
-  // Live "who is typing…" indicators scoped to active channel, open thread, and sidebar (meir 843)
+  // Live "who is typing…" indicators scoped to active channel, open thread, and sidebar (sam 843)
   const activeBoardChannelKey = activeTeam
     ? normalizeChannel(activeTeam.boardChannel)
     : activeGroup
@@ -3883,9 +4095,15 @@ export function WorkspaceApp({
     return displayedPosts.map((p) => p.id);
   }, [target.kind, activeWatchingItems, displayedPosts]);
 
+  const threadMineIds = useMemo(
+    () => (threadMine.on && activeThreadObj ? mineReplyIds(activeThreadObj, boardMe(humanHandles, myAccountId)) : null),
+    [threadMine.on, activeThreadObj, humanHandles, myAccountId],
+  );
+  threadMineIdsRef.current = threadMineIds;
   const threadItemIds = useMemo<string[]>(
-    () => (activeThreadObj?.replies ?? []).map((r) => r.id),
-    [activeThreadObj],
+    () =>
+      (activeThreadObj?.replies ?? []).filter((r) => !threadMineIds || threadMineIds.has(r.id)).map((r) => r.id),
+    [activeThreadObj, threadMineIds],
   );
 
   // Content + width capture signatures for auto-refreshing an active `&pat` filter on resize, zoom, or arrivals
@@ -5049,6 +5267,15 @@ export function WorkspaceApp({
         return;
       }
       if (focusRegion === "panel" && sidePanel?.kind === "thread") {
+        // The guest strip closes first: a removal waiting for its second `x` is dropped, then the list folds.
+        if (pendingGuestRemoval) {
+          setPendingGuestRemoval(null);
+          return;
+        }
+        if (threadGuestsExpanded && activeThreadGuests.length > 1) {
+          setThreadGuestsExpanded(false);
+          return;
+        }
         closeThread();
         return;
       }
@@ -5211,7 +5438,43 @@ export function WorkspaceApp({
         case "reader.filter": {
           key.preventDefault();
           consumeCount();
+          if (which === "thread" && threadMine.on) {
+            // The line filter reads the whole thread: "only mine" is switched off first, and the status says so.
+            const sb = threadScrollRef.current;
+            const top = sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
+            setThreadMine({ on: false, switched: { top }, byFilter: true });
+          }
           openReaderPrompt(which, "filter");
+          return true;
+        }
+        case "reader.mine": {
+          // Only in a thread; elsewhere `m` is not a reading key.
+          if (which !== "thread") return false;
+          key.preventDefault();
+          consumeCount();
+          const sb = threadScrollRef.current;
+          const turningOn = !threadMine.on;
+          const top = !threadFollowMode && sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
+          let note: string | null = null;
+          if (turningOn && threadFilterRef.current) {
+            threadFilterRef.current = null;
+            setThreadFilter(null);
+            setThreadFilterRebuild(null);
+            note = "line filter cleared";
+          }
+          // Search marks point at rows of the view being left; the pattern is kept for n / N.
+          threadSearchRef.current = { ...threadSearchRef.current, activeRow: null, activeAnchor: null };
+          syncNativeSearchHighlights({
+            controller: threadSearchCtrl,
+            scrollbox: sb,
+            index: null,
+            query: null,
+            highlightOn: false,
+            activeRow: null,
+          });
+          setThreadMine({ on: turningOn, switched: { top } });
+          setReaderStatusMsg(note);
+          setReaderLayoutRev((n) => n + 1);
           return true;
         }
         case "reader.search-next": {
@@ -5410,6 +5673,12 @@ export function WorkspaceApp({
       } else if (!key.ctrl && !key.meta && key.sequence === "n") {
         key.preventDefault();
         setLegacyModal({ kind: "new", initialMode: "team" });
+      } else if (!key.ctrl && !key.meta && key.sequence === "a") {
+        const team = sidebarItemTeam(sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)]);
+        if (team) {
+          key.preventDefault();
+          openAddAgent(team);
+        }
       } else if (!key.ctrl && !key.meta && key.sequence === "m") {
         key.preventDefault();
         setLegacyModal({ kind: "import" });
@@ -5833,6 +6102,36 @@ export function WorkspaceApp({
         const cardActions = threadCardActions;
         const replyCardSlots = threadReplyCardSlots;
         const openables = cardActions.length + replyCardSlots.length + passages.length;
+        // The guest strip: with it open ↑↓ choose a guest; `x` twice removes the lit guest (the only one when there
+        // is a single guest). Any other key drops a removal waiting for its second `x`.
+        const guests = activeThreadGuests;
+        const plainKey = !key.ctrl && !key.meta;
+        const stripOpen = threadGuestsExpanded && guests.length > 1;
+        const isX = plainKey && key.sequence === "x";
+        if (pendingGuestRemoval && !isX) setPendingGuestRemoval(null);
+        if (stripOpen && (key.name === "up" || key.name === "down")) {
+          key.preventDefault();
+          setThreadGuestIdx((i) => {
+            const cur = Math.min(Math.max(0, i), guests.length - 1);
+            return key.name === "up" ? Math.max(0, cur - 1) : Math.min(guests.length - 1, cur + 1);
+          });
+          return;
+        }
+        if (isX && (stripOpen || guests.length === 1)) {
+          key.preventDefault();
+          const g = guests.length === 1 ? guests[0]! : guests[Math.min(Math.max(0, threadGuestIdx), guests.length - 1)]!;
+          if (pendingGuestRemoval === g.profile) {
+            setPendingGuestRemoval(null);
+            setThreadGuestIdx((i) => Math.max(0, Math.min(i, guests.length - 2)));
+            const threadId = sidePanel.threadId;
+            void backend.removeThreadGuest?.(threadId, g.profile).then(() => {
+              pushToast("info", `Removed ${g.name} from this thread.`);
+            });
+          } else {
+            setPendingGuestRemoval(g.profile);
+          }
+          return;
+        }
         if (
           handleLessScrollKey("thread", {
             arrowsSelectItems: openables > 0,
@@ -5844,6 +6143,7 @@ export function WorkspaceApp({
         if (!key.ctrl && !key.meta && key.sequence === "p" && activeThreadGuests.length > 1) {
           key.preventDefault();
           setThreadGuestsExpanded((v) => !v);
+          setPendingGuestRemoval(null);
           return;
         }
         if (key.name === "left") {
@@ -5992,6 +6292,7 @@ export function WorkspaceApp({
             />
           ) : target.kind === "session" && activeTier2Session ? (
             <AgentSessionPane
+              waitingCount={awaiting.length}
               width={layout.mainWidth}
               height={bodyHeight}
               session={activeTier2Session}
@@ -6108,6 +6409,7 @@ export function WorkspaceApp({
             />
           ) : (
             <ConversationPane
+              waitingCount={awaiting.length}
               width={layout.mainWidth}
               height={bodyHeight}
               target={target}
@@ -6244,6 +6546,11 @@ export function WorkspaceApp({
             ) : null}
             {sidePanel.kind === "thread" ? (
               <ThreadDrawer
+                asksYou={
+                  activeThreadObj && openRequestIds.has(sidePanel.threadId)
+                    ? { author: resolveDisplayAuthorName(activeThreadObj.root.by?.name ?? activeThreadObj.root.by?.profile, snapshot.sessions) }
+                    : null
+                }
                 width={layout.panelWidth}
                 height={bodyHeight}
                 channelTitle={convTitle}
@@ -6291,6 +6598,12 @@ export function WorkspaceApp({
                 guests={activeThreadGuests}
                 guestsExpanded={threadGuestsExpanded}
                 onToggleGuests={() => setThreadGuestsExpanded((v) => !v)}
+                selectedGuestIndex={
+                  threadGuestsExpanded && focusRegion === "panel"
+                    ? Math.min(threadGuestIdx, Math.max(0, activeThreadGuests.length - 1))
+                    : -1
+                }
+                pendingGuestRemoval={pendingGuestRemoval}
                 narrowMode={layout.narrowMode}
                 focusedRegion={
                   !overlayOpen && !readerPrompt && focusRegion === "panel-composer"
@@ -6306,6 +6619,9 @@ export function WorkspaceApp({
                 searchController={threadSearchCtrl}
                 filterView={threadFilterView}
                 rebuildingFilterView={threadRebuildingFilterView}
+                mineIds={threadMineIds}
+                mineSwitch={threadMine.switched}
+                myAccountIds={myAccountIds}
                 readerStatusSlot={
                   <ReaderStatusBar
                     width={layout.panelWidth}
@@ -6333,7 +6649,16 @@ export function WorkspaceApp({
                           }
                         : null
                     }
-                    statusMessage={focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null}
+                    statusMessage={(() => {
+                      const msg = focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null;
+                      if (threadMine.byFilter && threadFilter) {
+                        const note = "the filter reads the whole thread · m shows only yours";
+                        return msg ? `${msg} · ${note}` : note;
+                      }
+                      if (!threadMineIds || !activeThreadObj) return msg;
+                      const mineText = `showing ${threadMineIds.size} of ${activeThreadObj.replies.length} replies: by you or to you · m shows all`;
+                      return msg ? `${msg} · ${mineText}` : mineText;
+                    })()}
                     scrollboxRef={threadScrollRef}
                     measurePosition={measureThreadPosition}
                     layoutRevision={
@@ -6440,6 +6765,8 @@ export function WorkspaceApp({
         gap={1}
       >
         {(() => {
+          // A dialog, modal or the Ctrl+K list carries its own keys; the strip says nothing about the screen behind it.
+          if (overlayOpen) return null;
           const isTypingMode = focusRegion === "composer" || focusRegion === "panel-composer";
           const threadOpen = sidePanel?.kind === "thread";
           const isReaderMode =
@@ -6463,12 +6790,14 @@ export function WorkspaceApp({
           } else if (isWorkspaceEmpty && isTypingMode) {
             hints = [{ key: "↵", label: "send" }, { key: "↑", label: "setup actions" }, jumpHint];
           } else if (focusRegion === "sidebar") {
+            // On a team or one of its agents, `a` adds an agent to that team (in place of "? all keys").
+            const litTeam = sidebarItemTeam(sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)]);
             hints = [
               { key: "↑↓", label: "move" },
               { key: "↵", label: "open" },
               { key: "n", label: "new team" },
               jumpHint,
-              { key: "?", label: "all keys" },
+              litTeam ? { key: "a", label: "add agent" } : { key: "?", label: "all keys" },
             ];
           } else if (isTypingMode && onTeamPage && !answeringRequest) {
             hints = [
@@ -6701,40 +7030,71 @@ export function WorkspaceApp({
         </ModalOverlay>
       ) : null}
 
-      {dialog?.kind === "help" ? (
-        <ModalOverlay
-          title="hq2 shortcuts"
-          width={Math.min(78, Math.max(56, columns - 6))}
-        >
-          <box flexDirection="column" gap={0}>
-            <text fg={T.dim}>
-              In the message box, what you type is text. Esc stops typing; then letters are reading keys. Your text
-              is kept.
-            </text>
-            <text fg={T.ink}>{"Enter         open what is lit · in the message box: send"}</text>
-            <text fg={T.ink}>{"Esc           one step back: stop typing → the team's threads → the list"}</text>
-            <text fg={T.ink}>{"↑ ↓           choose · in your text: move the cursor · ← back · → open"}</text>
-            <text fg={T.ink}>{"Tab           complete a name after @ or a command after /"}</text>
-            <text fg={T.ink}>{"Ctrl+K / :    jump to a team, agent or command · Ctrl+] next request for you"}</text>
-            <text fg={T.dim}>Reading keys:</text>
-            {buildReaderHelpRows().map((row) => (
-              <box key={row.keys} flexDirection="row">
-                <box width={18} flexShrink={0}>
-                  <text fg={T.ink} wrapMode="none">
-                    {row.keys}
-                  </text>
-                </box>
-                <text fg={T.dim} flexGrow={1}>
-                  {row.description}
-                </text>
-              </box>
-            ))}
-            <box marginTop={1}>
-              <KeyHints width={56} hints={[{ key: "Esc / Enter / q / h", label: "close" }]} />
+      {dialog?.kind === "help" ? (() => {
+        // The reading keys are many. On a wide screen they go in two columns; when they still do not fit the
+        // height they scroll, so no key is ever silently cut off.
+        const helpW = Math.min(150, Math.max(56, columns - 6));
+        const innerHelpW = helpW - 4;
+        const twoCols = innerHelpW >= 116;
+        const colW = twoCols ? Math.floor((innerHelpW - 2) / 2) : innerHelpW;
+        const readerRows = buildReaderHelpRows();
+        const perCol = twoCols ? Math.ceil(readerRows.length / 2) : readerRows.length;
+        const cols = twoCols ? [readerRows.slice(0, perCol), readerRows.slice(perCol)] : [readerRows];
+        const listH = Math.max(3, Math.min(perCol, rows - 16));
+        const scrolls = perCol > listH;
+        const helpRow = (row: { keys: string; description: string }) => (
+          <box key={row.keys} height={1} width={colW} flexDirection="row">
+            <box width={16} flexShrink={0}>
+              <text fg={T.ink} wrapMode="none">
+                {truncateToWidth(row.keys, 15)}
+              </text>
             </box>
+            <text fg={T.dim} wrapMode="none">
+              {truncateToWidth(row.description, Math.max(10, colW - 17))}
+            </text>
           </box>
-        </ModalOverlay>
-      ) : null}
+        );
+        return (
+          <ModalOverlay title="hq2 shortcuts" width={helpW}>
+            <box flexDirection="column" gap={0}>
+              <text fg={T.dim}>
+                In the message box, what you type is text. Esc stops typing; then letters are reading keys. Your text
+                is kept.
+              </text>
+              <text fg={T.ink}>{"Enter         open what is lit · in the message box: send"}</text>
+              <text fg={T.ink}>{"Esc           one step back: stop typing → the team's threads → the list"}</text>
+              <text fg={T.ink}>{"↑ ↓           choose · in your text: move the cursor · ← back · → open"}</text>
+              <text fg={T.ink}>{"Tab           complete a name after @ or a command after /"}</text>
+              <text fg={T.ink}>{"Ctrl+K / :    jump to a team, agent or command · Ctrl+] next request for you"}</text>
+              <text fg={T.dim}>Reading keys:</text>
+              <scrollbox
+                focused={true}
+                height={listH}
+                width={innerHelpW}
+                backgroundColor={T.elevated}
+                verticalScrollbarOptions={nativeScrollbarOptions(T.elevated)}
+              >
+                <box flexDirection="row" gap={2}>
+                  {cols.map((col, i) => (
+                    <box key={i} flexDirection="column" width={colW}>
+                      {col.map(helpRow)}
+                    </box>
+                  ))}
+                </box>
+              </scrollbox>
+              <box marginTop={1}>
+                <KeyHints
+                  width={56}
+                  hints={[
+                    ...(scrolls ? [{ key: "↑ ↓", label: "more keys" }] : []),
+                    { key: "Esc / Enter / q / h", label: "close" },
+                  ]}
+                />
+              </box>
+            </box>
+          </ModalOverlay>
+        );
+      })() : null}
       {/* Reusable existing modals (New Team/Agent, Settings, Board Setup, Import) */}
       {legacyModal ? (
         <ModalHost
@@ -6755,6 +7115,9 @@ export function WorkspaceApp({
           setBoardThreads={setThreads}
           refreshTemplates={refreshTemplates}
           onAppearanceChange={() => setAppearanceTick((v) => v + 1)}
+          newTeamWithAgents
+          onTeamCreated={handleTeamCreated}
+          onMemberAdded={(session) => setSnapshot((prev) => mergeAddedSession(prev, session))}
         />
       ) : null}
     </box>

@@ -11,7 +11,7 @@ import {
 } from "react";
 import { ComposerTextarea, syncTextareaValue } from "../TextInputBox.js";
 import { T } from "../tokens.js";
-import { truncateToWidth } from "../text-wrap.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import type { ComposerAudiencePreview } from "./model.js";
 
 export interface PromptCompletionItem {
@@ -225,7 +225,18 @@ export const PromptBox = memo(function PromptBox({
   const innerW = Math.max(20, width - 4);
   const editorWidth = Math.max(12, width - 5);
   const clampedMaxLines = Math.max(3, Math.min(8, maxLines));
-  const labelText = innerW < 62 ? audience.compactLabel : audience.label;
+  // The longest label that fits the box in full; a cut label could say something untrue.
+  const labelRoom = innerW - 2;
+  const labelText =
+    innerW < 62
+      ? audience.compactLabel
+      : displayWidth(audience.label) <= labelRoom
+        ? audience.label
+        : audience.mediumLabel && displayWidth(audience.mediumLabel) <= labelRoom
+          ? audience.mediumLabel
+          : displayWidth(audience.compactLabel) <= labelRoom
+            ? audience.compactLabel
+            : audience.label;
   const labelColor =
     audience.tone === "warn"
       ? T.warn
@@ -333,7 +344,7 @@ export const PromptBox = memo(function PromptBox({
             <span fg={labelColor}>
               {truncateToWidth(
                 labelText,
-                Math.max(16, innerW - (sending ? 12 : overflowBadge ? overflowBadge.length + 3 : 0)),
+                Math.max(16, labelRoom - (sending ? 12 : overflowBadge ? overflowBadge.length + 3 : 0)),
               )}
             </span>
           </text>

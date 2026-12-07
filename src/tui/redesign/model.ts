@@ -21,6 +21,15 @@ import {
   type WorkspaceState,
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
+import {
+  boardMe,
+  classifyPost,
+  isNewCountExact,
+  isWrittenByMe,
+  newCountForThread,
+  textNamesMe,
+  type ReadState,
+} from "./nav-model.js";
 
 export type WorkspaceNavTarget =
   | { kind: "activity" }
@@ -309,7 +318,9 @@ export type ActivityItemKind =
   | "assistant_request"
   | "notify_auth"
   | "review"
-  | "mention";
+  | "mention"
+  /** A thread with unread replies that are for the human. */
+  | "new_replies";
 
 export interface ActivityItem {
   id: string;
@@ -317,6 +328,14 @@ export interface ActivityItem {
   kind: ActivityItemKind;
   title: string;
   detail: string;
+  /** For a request: the command or question itself, in full. */
+  requestText?: string;
+  /** For a thread with new replies: how many the human has not read. */
+  newCount?: number;
+  /** False when `newCount` only knows that something was added (see `isNewCountExact`). */
+  newExact?: boolean;
+  /** For a thread with new replies: how many of the unread ones are for the human (see `repliesForMe`). */
+  forMeCount?: number;
   authorLabel: string;
   placeLabel: string;
   createdAt: string;
@@ -385,13 +404,65 @@ export function resolveDisplayAuthorName(
   return match?.name ?? cleaned;
 }
 
+/** Shown over a human's message when it is not the signed-in human's and carries no display name. */
+export const UNKNOWN_HUMAN_LABEL = "someone";
+
+/**
+ * The name shown over a message in the new UI: the agent's name for an agent, "you" when the signed-in human wrote
+ * it (`isWrittenByMe`, against the Board account id the sign-in reports), else the other person's display name,
+ * or "someone" when it has none. A handle is never shown: the Board's is an opaque id.
+ */
+export function messageAuthorName(
+  by: BoardMessage["by"],
+  sessions: readonly AgentSession[],
+  myAccountIds: readonly string[] = [],
+): string {
+  if (by?.profile) return resolveDisplayAuthorName(by.profile, sessions);
+  if (isWrittenByMe(by, myAccountIds)) return "you";
+  const name = by?.name?.trim();
+  const shown = name ? resolveDisplayAuthorName(name, sessions) : "";
+  return shown && shown !== "you" ? shown : UNKNOWN_HUMAN_LABEL;
+}
+
+/**
+ * `messageAuthorName` for a thread summary's starter (`authorLabel`, `isHuman`). A human root's label is its handle
+ * (the account id), else its display name, else "human" (`buildThreadSummaries`); "you" marks a first post written
+ * in this client's own message box.
+ */
+export function threadStarterName(
+  th: Pick<BoardThreadSummary, "authorLabel" | "isHuman">,
+  sessions: readonly AgentSession[],
+  myAccountIds: readonly string[] = [],
+): string {
+  if (!th.isHuman) return resolveDisplayAuthorName(th.authorLabel, sessions);
+  const label = th.authorLabel?.trim() ?? "";
+  if (label.toLowerCase() === "you") return "you";
+  if (label && myAccountIds.some((id) => id === label)) return "you";
+  // Not mine: a display name is shown, an opaque account id or a missing author is not.
+  if (!label || label.toLowerCase() === "human" || /^[A-Za-z0-9]{20,}$/.test(label)) return UNKNOWN_HUMAN_LABEL;
+  return resolveDisplayAuthorName(label, sessions);
+}
+
 export function buildActivityItems(options: {
   snapshot: DaemonSnapshot;
   workspace?: WorkspaceState;
   threads: readonly BoardThreadSummary[];
   transcriptsBySession: ReadonlyMap<string, SessionTranscriptSnapshot>;
+  /**
+   * What the human has read. With it, "new for you" lists threads with unread replies that are for the human
+   * (`repliesForMe`; counted in `forMeByThread`), plus unread review requests.
+   * Without it, only review requests and literal mentions are listed.
+   */
+  readState?: ReadState;
+  /** Handles that mean "the human" (the Board user). Defaults to the Board user of the snapshot. */
+  humanHandles?: readonly string[];
+  /**
+   * For threads whose unread replies have been read: how many of them are for the human (`countRepliesForMe`).
+   * A thread with replies that is missing here is not listed under NEW FOR YOU (never guessed).
+   */
+  forMeByThread?: ReadonlyMap<string, { forMe: number }>;
 }): { awaiting: ActivityItem[]; forYou: ActivityItem[] } {
-  const { snapshot, threads, transcriptsBySession } = options;
+  const { snapshot, threads, transcriptsBySession, readState } = options;
   const ws = options.workspace ?? createEmptyWorkspaceState();
   const readSet = new Set(ws.activityReadIds);
   const settledSet = new Set(ws.settledDecisionIds ?? []);
@@ -426,6 +497,10 @@ export function buildActivityItems(options: {
       kind: pending.kind === "question" ? "question" : "permission",
       title: pending.title,
       detail: pending.detail ?? pending.toolName ?? "",
+      requestText:
+        (pending.kind === "question" ? pending.questions?.[0]?.question : undefined) ||
+        pending.detail ||
+        pending.title,
       authorLabel: session.name,
       placeLabel: team ? `#${team.name}` : session.kind === "assistant" ? "hq2" : session.name,
       createdAt: pending.requestedAt,
@@ -446,6 +521,7 @@ export function buildActivityItems(options: {
       kind: "assistant_request",
       title: "Code edit request",
       detail: req.reason,
+      requestText: req.reason,
       authorLabel: "hq2",
       placeLabel: "hq2",
       createdAt: req.requestedAt,
@@ -461,6 +537,7 @@ export function buildActivityItems(options: {
       kind: "assistant_request",
       title: `Bug report: ${req.title}`,
       detail: req.repo,
+      requestText: `${req.title} (${req.repo})`,
       authorLabel: "hq2",
       placeLabel: "hq2",
       createdAt: req.requestedAt,
@@ -479,6 +556,7 @@ export function buildActivityItems(options: {
       kind: "notify_auth",
       title: "Notification permission",
       detail: req.message,
+      requestText: req.message,
       authorLabel: req.agentName,
       placeLabel: team ? `#${team.name}` : req.agentLabel,
       createdAt: req.requestedAt,
@@ -492,6 +570,15 @@ export function buildActivityItems(options: {
 
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
+  const vercelUserId = snapshot.boardAuth?.vercelUserId;
+  const humanHandles = options.humanHandles ?? (vercelUser ? [vercelUser] : []);
+  const myAccountIds = vercelUserId ? [vercelUserId] : [];
+  const me = boardMe(humanHandles, vercelUserId);
+  const joined = new Set(
+    Object.entries(readState?.threads ?? {})
+      .filter(([, mark]) => mark.joined)
+      .map(([id]) => id),
+  );
   for (const th of threads) {
     const chan = normalizeChannel(th.channel);
     if (removedChannels.has(chan)) continue;
@@ -516,10 +603,66 @@ export function buildActivityItems(options: {
         kind: "decision",
         title: stripInlineMarkdown(th.title),
         detail: stripInlineMarkdown(th.preview),
+        requestText: stripInlineMarkdown(th.rootText ?? th.title),
         authorLabel: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
         placeLabel,
         createdAt: th.updatedAt,
         unread: true,
+        target,
+        threadId: th.id,
+      });
+      continue;
+    }
+
+    if (readState) {
+      // Agent-to-agent posts and hq2 notices are never for the human.
+      if (classifyPost(th, { humanHandles, joinedThreadIds: joined }) !== "thread") continue;
+      const isReviewThread = th.labels?.request === "review" || th.labels?.kind === "review";
+      if (isReviewThread && settledSet.has(th.id)) continue;
+      if (!th.isHuman && (isReviewThread || th.labels?.for_user === "true")) {
+        const itemId = `board:${th.id}:${th.updatedAt}`;
+        if (!readSet.has(itemId)) {
+          forYou.push({
+            id: itemId,
+            group: "for_you",
+            kind: "review",
+            title: stripInlineMarkdown(th.title),
+            detail: stripInlineMarkdown(th.preview),
+            authorLabel: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
+            placeLabel,
+            createdAt: th.updatedAt,
+            unread: true,
+            target,
+            threadId: th.id,
+            artifactRef: th.labels?.artifact,
+          });
+          continue;
+        }
+      }
+      // Listed only when unread replies are for the human by the one rule (`repliesForMe`): those replies have to
+      // be read first (`forMeByThread`); a thread whose replies have not been read yet is not listed.
+      const newCount = newCountForThread(th, readState);
+      if (newCount <= 0) continue;
+      const forMe =
+        th.replyCount === 0
+          ? !th.isHuman && textNamesMe(th.rootText ?? th.title, me)
+            ? 1
+            : 0
+          : (options.forMeByThread?.get(th.id)?.forMe ?? 0);
+      if (forMe <= 0) continue;
+      forYou.push({
+        id: `new:${th.id}`,
+        group: "for_you",
+        kind: "new_replies",
+        title: stripInlineMarkdown(th.title) || "(no text)",
+        detail: stripInlineMarkdown(th.replyCount > 0 ? th.preview : (th.rootText ?? th.title)),
+        authorLabel: threadStarterName(th, snapshot.sessions, myAccountIds),
+        placeLabel,
+        createdAt: th.updatedAt,
+        unread: true,
+        newCount,
+        newExact: isNewCountExact(th, readState),
+        forMeCount: forMe,
         target,
         threadId: th.id,
       });
@@ -570,12 +713,53 @@ export interface ComposerAudiencePreview {
   ambiguity?: string;
   /** Destination label shown cleanly above/inside the composer (never faint). */
   label: string;
-  /** Compact version for narrow terminals (< 66 cols). */
+  /** Compact version for narrow terminals (< 66 cols), or when nothing longer fits. */
   compactLabel: string;
+  /** A shorter full sentence, used when `label` does not fit the box but this does. */
+  mediumLabel?: string;
   /** Outside agents that will be invited as thread guests if sent. */
   guestInvites: Array<{ session: AgentSession; homeLabel: string }>;
   /** Highlight colour token name. */
   tone: "default" | "focus" | "warn";
+}
+
+/**
+ * The agent who asked for a decision (or a question) in this thread, as the daemon's router decides it
+ * (`BoardRouter.evaluateWakeups`): the author recorded in `decisionThreadAuthors`, else the agent who wrote a root
+ * labelled as a decision or question (or posted in the "decisions" channel). The human's unmentioned reply in such a
+ * thread is delivered to that agent, not to the point person. Undefined when the thread is no such request.
+ */
+export function threadDecisionAuthorProfile(
+  threadId: string,
+  root: Pick<BoardMessage, "channel" | "by" | "labels"> | undefined,
+  workspace: Pick<WorkspaceState, "decisionThreadAuthors">,
+): string | undefined {
+  const persisted = workspace.decisionThreadAuthors?.[threadId];
+  if (persisted) return persisted;
+  const authorProfile = root?.by?.profile?.toLowerCase();
+  if (!root || !authorProfile) return undefined;
+  const isRequest =
+    root.labels?.request === "decision" ||
+    root.labels?.request === "question" ||
+    normalizeChannel(root.channel) === "decisions";
+  return isRequest ? authorProfile : undefined;
+}
+
+/** "fable is busy and reads it after its current step"; for several: "monk and dizzy are busy and read it …". */
+export function busyReadsLaterNote(names: readonly string[]): string {
+  if (names.length <= 1) return `${names[0] ?? "the agent"} is busy and reads it after its current step`;
+  const list = `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return `${list} are busy and read it after their current step`;
+}
+
+/** The same note for one agent, saying the true reason: it is working, or it is waiting for the human. */
+export function readsLaterNote(session: AgentSession): string {
+  const status: string = session.status;
+  const waitsForYou =
+    Boolean(session.pendingInteraction) || status === "waiting_for_input" || status === "needs_permission";
+  return waitsForYou
+    ? `${session.name} is waiting for you and reads this after you answer`
+    : busyReadsLaterNote([session.name]);
 }
 
 export function resolveComposerAudience(options: {
@@ -585,8 +769,10 @@ export function resolveComposerAudience(options: {
   snapshot: DaemonSnapshot;
   workspace: WorkspaceState;
   answeringLabel?: string;
+  /** In a thread that asks the human for a decision: the asking agent's profile (`threadDecisionAuthorProfile`). */
+  decisionAuthorProfile?: string;
 }): ComposerAudiencePreview {
-  const { target, draft, isThread, snapshot, workspace, answeringLabel } = options;
+  const { target, draft, isThread, snapshot, workspace, answeringLabel, decisionAuthorProfile } = options;
 
   if (answeringLabel) {
     return {
@@ -615,7 +801,7 @@ export function resolveComposerAudience(options: {
       : `Message ${name} privately · only ${name} sees this`;
     return {
       label,
-      compactLabel: busy ? `Queue → ${name}` : `Message ${name}`,
+      compactLabel: busy ? `Message ${name} · busy` : `Message ${name}`,
       guestInvites: [],
       tone: "default",
     };
@@ -632,9 +818,9 @@ export function resolveComposerAudience(options: {
       label: stopped
         ? `${prefix} · ${name} is stopped${localTag}`
         : busy
-          ? `${prefix} · Queued for ${name}${localTag}`
+          ? `${prefix} · ${busyReadsLaterNote([name])}${localTag}`
           : `${prefix}${localTag}`,
-      compactLabel: `${prefix}${localTag}`,
+      compactLabel: busy && !stopped ? `${prefix} (busy)${localTag}` : `${prefix}${localTag}`,
       guestInvites: [],
       tone: stopped ? "warn" : "default",
     };
@@ -684,6 +870,7 @@ export function resolveComposerAudience(options: {
     participants,
     pointPersonOverrideId: overrideId,
     pointPersonRanking: workspace.pointPersonRanking,
+    decisionAuthorProfile: isThread ? decisionAuthorProfile : undefined,
   });
 
   if (resolved.ambiguity) {
@@ -726,22 +913,37 @@ export function resolveComposerAudience(options: {
     const names = resolved.recipients.map((m) => m.name).join(", ");
     const queuedSuffix =
       resolved.queuedTargets.length > 0
-        ? ` · Queued for ${resolved.queuedTargets.map((q) => q.name).join(", ")}`
+        ? ` · ${busyReadsLaterNote(resolved.queuedTargets.map((q) => q.name))}`
         : "";
     return {
       label: `${basePrefix} · → ${names}${queuedSuffix}`,
-      compactLabel: `${basePrefix} · → ${names}`,
+      mediumLabel: queuedSuffix ? `→ ${names}${queuedSuffix}` : undefined,
+      compactLabel: `${basePrefix} · → ${names}${queuedSuffix ? " (busy)" : ""}`,
       guestInvites: [],
       tone: "focus",
     };
   }
 
+  if (resolved.mode === "decision_author" && resolved.recipients[0]) {
+    // The daemon delivers an unmentioned reply here to the agent who asked, not to the point person.
+    const asker = resolved.recipients[0];
+    const busySuffix = isSessionBusyOrHeld(asker) ? ` · ${readsLaterNote(asker)}` : "";
+    return {
+      label: `${basePrefix} · your answer goes to ${asker.name}${busySuffix}`,
+      mediumLabel: busySuffix ? `Reply in this thread · your answer goes to ${asker.name}${busySuffix}` : undefined,
+      compactLabel: `${basePrefix} · → ${asker.name}${busySuffix ? " (busy)" : ""}`,
+      guestInvites: [],
+      tone: "default",
+    };
+  }
+
   if (resolved.mode === "point_person" && resolved.recipients[0]) {
     const pp = resolved.recipients[0];
-    const busySuffix = isSessionBusyOrHeld(pp) ? ` · Queued for ${pp.name}` : "";
+    const busySuffix = isSessionBusyOrHeld(pp) ? ` · ${readsLaterNote(pp)}` : "";
     return {
       label: `${basePrefix} · ${pp.name} answers unless you @mention someone${busySuffix}`,
-      compactLabel: `${basePrefix} · → ${pp.name}`,
+      mediumLabel: busySuffix ? `${basePrefix} · ${pp.name} answers${busySuffix}` : undefined,
+      compactLabel: `${basePrefix} · → ${pp.name}${busySuffix ? " (busy)" : ""}`,
       guestInvites: [],
       tone: "default",
     };

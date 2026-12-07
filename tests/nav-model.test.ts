@@ -1,16 +1,20 @@
-import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { BoardThreadSummary } from "../src/shared/protocol.js";
+import type { BoardMessage, BoardThread, BoardThreadSummary } from "../src/shared/protocol.js";
 import {
   agentStateWord,
+  buildMineThreadView,
   buildTeamPage,
   channelNewCount,
   classifyPost,
   emptyReadState,
   foldLabel,
   formatAgo,
+  hiddenRepliesLabel,
+  humanNamesFromHandles,
   markThreadSeen,
   mergeReadStates,
   mergeThreadLists,
@@ -20,6 +24,10 @@ import {
   parseReadState,
   rememberThreadForConversation,
   resolveLandingThread,
+  mineToggleAnchor,
+  boardMe,
+  mineReplyIds,
+  textNamesMe,
   type TeamFoldRow,
   type TeamThreadRow,
 } from "../src/tui/redesign/nav-model.js";
@@ -61,7 +69,7 @@ describe("classifyPost", () => {
 
   it("treats a post addressed to the human, or one the human wrote in, as a thread", () => {
     expect(classifyPost(post({ id: "y", rootText: "@you: the run is done" }))).toBe("thread");
-    expect(classifyPost(post({ id: "v", rootText: "@Meir: the run is done" }), { humanHandles: ["meir"] })).toBe(
+    expect(classifyPost(post({ id: "v", rootText: "@Sam: the run is done" }), { humanHandles: ["sam"] })).toBe(
       "thread",
     );
     expect(
@@ -205,6 +213,66 @@ describe("read state", () => {
     expect(existsSync(`${path}.lock`)).toBe(false);
   });
 
+  it("a save into a directory it cannot write returns false at once instead of freezing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const store = createFileReadStateStore(path);
+    const state = markThreadSeen(store.load(), "t", 3, BASE);
+    chmodSync(dir, 0o500);
+    try {
+      const start = Date.now();
+      expect(store.save(state)).toBe(false);
+      expect(Date.now() - start).toBeLessThan(200); // ends at once, well inside the 500 ms budget
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("does not write while another screen holds a fresh lock; a later save keeps both screens' marks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const other = createFileReadStateStore(path);
+    expect(other.save(markThreadSeen(other.load(), "beta", 4, BASE))).toBe(true);
+    const before = readFileSync(path, "utf8");
+    const store = createFileReadStateStore(path);
+    const mine = markThreadSeen(store.load(), "alpha", 7, BASE);
+    writeFileSync(`${path}.lock`, "");
+    const start = Date.now();
+    expect(store.save(mine)).toBe(false);
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect(readFileSync(path, "utf8")).toBe(before);
+    unlinkSync(`${path}.lock`);
+    expect(store.save(mine)).toBe(true);
+    const onDisk = createFileReadStateStore(path).load();
+    expect(onDisk.threads.alpha?.seen).toBe(7);
+    expect(onDisk.threads.beta?.seen).toBe(4);
+  });
+
+  it("a lock whose owner process no longer exists is taken over at once, whatever its age", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!; // has exited by now
+    writeFileSync(`${path}.lock`, `${dead}:left-behind`);
+    const store = createFileReadStateStore(path);
+    expect(store.save(markThreadSeen(store.load(), "t", 5, BASE))).toBe(true);
+    expect(createFileReadStateStore(path).load().threads.t?.seen).toBe(5);
+    expect(existsSync(`${path}.lock`)).toBe(false);
+  });
+
+  it("an old lock whose owner is still alive is not taken: the save is deferred and the lock is left alone", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "tui-read-state.json");
+    const owner = `${process.ppid}:paused-writer`; // a live process that is not this one
+    writeFileSync(`${path}.lock`, owner);
+    const old = Date.now() / 1000 - 60;
+    utimesSync(`${path}.lock`, old, old);
+    const store = createFileReadStateStore(path);
+    expect(store.save(markThreadSeen(store.load(), "t", 5, BASE))).toBe(false);
+    expect(readFileSync(`${path}.lock`, "utf8")).toBe(owner);
+    expect(existsSync(path)).toBe(false);
+  });
+
   it("survives a damaged file and drops malformed marks", () => {
     expect(parseReadState("nonsense", BASE).baselineAt).toBe(BASE);
     const parsed = parseReadState(
@@ -238,8 +306,8 @@ describe("read state", () => {
 
 describe("buildTeamPage", () => {
   const threads: BoardThreadSummary[] = [
-    post({ id: "main", isHuman: true, authorLabel: "meir", rootText: "Good morning, what did you get done?", replyCount: 388, updatedAt: "2026-12-06T23:54:00.000Z", preview: "consensus recorded" }),
-    post({ id: "second", isHuman: true, authorLabel: "meir", rootText: "team, status?", replyCount: 6, updatedAt: "2026-12-06T10:07:00.000Z" }),
+    post({ id: "main", isHuman: true, authorLabel: "sam", rootText: "Good morning, what did you get done?", replyCount: 388, updatedAt: "2026-12-06T23:54:00.000Z", preview: "consensus recorded" }),
+    post({ id: "second", isHuman: true, authorLabel: "sam", rootText: "team, status?", replyCount: 6, updatedAt: "2026-12-06T10:07:00.000Z" }),
     post({ id: "dec", rootText: "Which option?", labels: { status: "open", request: "decision" }, updatedAt: "2026-12-07T01:00:00.000Z" }),
     post({ id: "m1", rootText: "@hq2/web-dizzy: rerun", createdAt: "2026-12-06T12:00:00.000Z", updatedAt: "2026-12-06T12:00:00.000Z" }),
     post({ id: "m2", rootText: "@hq2/web-mingus: checked", replyCount: 1, updatedAt: "2026-12-07T02:00:00.000Z" }),
@@ -327,5 +395,113 @@ describe("words", () => {
     expect(formatAgo("2026-12-07T11:56:00.000Z", now)).toBe("4 minutes ago");
     expect(formatAgo("2026-12-07T04:00:00.000Z", now)).toBe("8 hours ago");
     expect(formatAgo("2026-12-04T11:00:00.000Z", now)).toBe("3 days ago");
+  });
+});
+
+describe("only mine: replies by the human or to him", () => {
+  // The Board gives the human's messages his opaque account id as handle; the sign-in reports it (`vercelUserId`).
+  const SAM_ID = "Sm1aLo2pEz3xYy4zZz5wWw6v";
+  const NAMES = boardMe(["sam-lopez"], SAM_ID);
+  let n = 0;
+  const agent = (text: string, profile = "web-monk"): BoardMessage => ({
+    id: `r${++n}`,
+    channel: "hq/web",
+    text,
+    createdAt: "2026-12-06T10:00:00.000Z",
+    by: { profile },
+  });
+  const human = (text: string): BoardMessage => ({
+    id: `r${++n}`,
+    channel: "hq/web",
+    text,
+    createdAt: "2026-12-06T10:00:00.000Z",
+    by: { handle: SAM_ID },
+  });
+  const thread = (replies: BoardMessage[]): BoardThread => ({ root: agent("kickoff"), replies });
+
+  it("takes the handle and the part of it before a digit or separator as names", () => {
+    expect(humanNamesFromHandles(["sam-lopez"])).toEqual(["sam-lopez", "sam"]);
+    expect(humanNamesFromHandles(["@Sam2"])).toEqual(["sam2", "sam"]);
+    expect(humanNamesFromHandles(["sam"])).toEqual(["sam"]);
+    expect(humanNamesFromHandles([])).toEqual([]);
+  });
+
+  it("selects the human's own replies, with no agent profile or with a profile that stands for him", () => {
+    const mine = human("ship it");
+    const asYou = agent("from the cockpit", "hq2/you");
+    const other = agent("done with the tests");
+    const ids = mineReplyIds(thread([other, mine, asYou]), NAMES);
+    expect(ids.has(mine.id)).toBe(true);
+    expect(ids.has(asYou.id)).toBe(true);
+    expect(ids.has(other.id)).toBe(false);
+  });
+
+  it("selects a reply that mentions exactly his handle with an at-sign, case-insensitive, not a shorter or longer name", () => {
+    // Package H: only the exact handle counts ("@sam" and "@you" could be another human on a shared Board).
+    expect(textNamesMe("ping @sam about the deploy", NAMES)).toBe(false);
+    expect(textNamesMe("ping @Sam-Lopez", NAMES)).toBe(true);
+    expect(textNamesMe("cc @hq2/sam-lopez", NAMES)).toBe(true);
+    expect(textNamesMe("cc @hq2/sam", NAMES)).toBe(false);
+    expect(textNamesMe("@you: the build is red", NAMES)).toBe(false);
+    expect(textNamesMe("(@SAM-LOPEZ) see above", NAMES)).toBe(true);
+    expect(textNamesMe("@sambot ran it", NAMES)).toBe(false);
+    expect(textNamesMe("@monk please rebase", NAMES)).toBe(false);
+    expect(textNamesMe("mail sam@example.com", NAMES)).toBe(false);
+    expect(textNamesMe("@youssef said so", NAMES)).toBe(false);
+  });
+
+  it("selects a reply that starts by addressing him by name with a comma or colon, only at the start", () => {
+    expect(textNamesMe("Sam, the canary is green", NAMES)).toBe(true);
+    expect(textNamesMe("  sam: one question", NAMES)).toBe(true);
+    expect(textNamesMe("Sam-Lopez, done", NAMES)).toBe(true);
+    expect(textNamesMe("Sam said we should wait", NAMES)).toBe(false);
+    expect(textNamesMe("I asked sam, he agreed", NAMES)).toBe(false);
+  });
+
+  it("does not count a mention inside inline code or a fenced code block", () => {
+    expect(textNamesMe("run `notify @sam-lopez` later", NAMES)).toBe(false);
+    expect(textNamesMe("see:\n```\n@sam-lopez hello\n```\ndone", NAMES)).toBe(false);
+    expect(textNamesMe("~~~sh\nsam, ok\n~~~", NAMES)).toBe(false);
+    expect(textNamesMe("```\nunclosed @sam-lopez", NAMES)).toBe(false);
+    // outside the code it still counts
+    expect(textNamesMe("`x` then @sam-lopez", NAMES)).toBe(true);
+    expect(textNamesMe("```\ncode\n```\n@sam-lopez look", NAMES)).toBe(true);
+  });
+
+  it("selects the first reply after each of his as the answer to him, and nothing else from agents", () => {
+    const a1 = agent("agent chatter");
+    const h1 = human("why is it slow?");
+    const answer = agent("because of the cache", "web-dizzy");
+    const after = agent("I agree with dizzy");
+    const h2 = human("ok");
+    const answer2 = agent("noted");
+    const ids = mineReplyIds(thread([a1, h1, answer, after, h2, answer2]), NAMES);
+    expect([...ids]).toEqual([h1.id, answer.id, h2.id, answer2.id]);
+  });
+
+  it("builds the short view with the counts of replies left out before, between and after", () => {
+    const rs = [agent("a"), agent("b"), human("c"), agent("d"), agent("e"), agent("f"), agent("@sam-lopez g"), agent("h")];
+    const sel = mineReplyIds(thread(rs), NAMES);
+    const view = buildMineThreadView(rs, sel);
+    expect(view.total).toBe(8);
+    expect(view.hiddenBefore).toBe(2);
+    expect(view.shown.map((s) => [s.reply.text, s.index, s.hiddenAfter])).toEqual([
+      ["c", 2, 0],
+      ["d", 3, 2],
+      ["@sam-lopez g", 6, 1],
+    ]);
+    expect(hiddenRepliesLabel(2)).toBe("… 2 replies not for you, not shown");
+    expect(hiddenRepliesLabel(1)).toBe("… 1 reply not for you, not shown");
+  });
+
+  it("keeps the reply at the top across the switch: the same one, else the nearest shown one after it, else the end", () => {
+    const rs = [agent("a"), human("b"), agent("c"), agent("d"), agent("e")];
+    const sel = mineReplyIds(thread(rs), NAMES); // b and c
+    expect(mineToggleAnchor(rs, sel, { id: rs[0]!.id, offset: 2 }, true)).toEqual({ id: rs[1]!.id, offset: 0 });
+    expect(mineToggleAnchor(rs, sel, { id: rs[2]!.id, offset: 1 }, true)).toEqual({ id: rs[2]!.id, offset: 1 });
+    expect(mineToggleAnchor(rs, sel, { id: rs[3]!.id, offset: 0 }, true)).toBe("end");
+    expect(mineToggleAnchor(rs, sel, { id: "root", offset: 3 }, true)).toEqual({ id: "root", offset: 3 });
+    expect(mineToggleAnchor(rs, sel, { id: rs[2]!.id, offset: 1 }, false)).toEqual({ id: rs[2]!.id, offset: 1 });
+    expect(mineToggleAnchor(rs, sel, null, true)).toBeNull();
   });
 });

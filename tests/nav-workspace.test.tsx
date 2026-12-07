@@ -33,6 +33,7 @@ const ENTER = "\r";
 
 /** Posts older than this are "already seen" for a store created with it as baseline. */
 const LONG_AGO = "2026-01-01T00:00:00.000Z";
+const SAM_ID = "Sm1aLo2pEz3xYy4zZz5wWw6v";
 
 async function keys(tui: RenderedTui, ...seq: string[]) {
   for (const s of seq) {
@@ -173,7 +174,7 @@ function twoThreads() {
   const main = summary({
     id: "th_main",
     isHuman: true,
-    authorLabel: "meir",
+    authorLabel: "sam",
     rootText: "Main thread",
     replyCount: 3,
     preview: "th_main reply 003",
@@ -182,7 +183,7 @@ function twoThreads() {
   const second = summary({
     id: "th_second",
     isHuman: true,
-    authorLabel: "meir",
+    authorLabel: "sam",
     rootText: "Second thread",
     replyCount: 1,
     preview: "th_second reply 001",
@@ -270,7 +271,7 @@ describe("threads-first navigation", () => {
       expect(side).toMatch(/ {4}jerry\s+stopped/);
       // An agent waiting for you is counted by Activity and shown on its own row; its team's row is not doubled
       expect(side).toMatch(/Activity\s+1 needs you/);
-      expect(side).not.toMatch(/#web\s+1 needs you/);
+      expect(side).not.toMatch(/#web\s+(1 needs you|asks you)/);
       // The team on screen is the lit row
       expect(side).toMatch(/▎ #web/);
 
@@ -304,7 +305,8 @@ describe("threads-first navigation", () => {
     const human = summary({
       id: "th_human",
       isHuman: true,
-      authorLabel: "meir",
+      // As the Board lists it: a human's thread is labelled with the opaque account id, never a name.
+      authorLabel: SAM_ID,
       rootText: "Good morning, what did you get done?",
       replyCount: 5,
       preview: "latest answer to the morning question",
@@ -338,7 +340,12 @@ describe("threads-first navigation", () => {
       updatedAt: "2026-12-06T07:00:00.000Z",
     });
     const list = [human, kickoff, ...agentPosts, notice];
-    const snap = webSnapshot();
+    // "started by you" needs the signed-in account: the human thread's handle is the account id the sign-in
+    // reports (`vercelUserId`), compared exactly (nav-identity).
+    const snap = {
+      ...webSnapshot(),
+      boardAuth: { state: "ready", vercelCliAvailable: true, vercelUser: "sam", vercelUserId: SAM_ID, availableTeams: [], checkedAt: LONG_AGO },
+    } as DaemonSnapshot;
     const backend = makeBackend(snap, { listBoardThreads: async () => list.slice() });
     // Everything here was posted after tracking began, so every reply in a thread is new and nothing was seen yet.
     const store = createMemoryReadStateStore(emptyReadState(LONG_AGO));
@@ -575,7 +582,7 @@ describe("threads-first navigation", () => {
     const main = summary({
       id: "th_main",
       isHuman: true,
-      authorLabel: "meir",
+      authorLabel: "sam",
       rootText: "Main thread",
       replyCount: 392,
       preview: "th_main reply 392",
@@ -625,12 +632,21 @@ describe("threads-first navigation", () => {
       const firstNew = lines.findIndex((l) => l.includes("th_main reply 381"));
       expect(firstNew).toBeGreaterThan(marker);
       expect(lines.findIndex((l) => l.includes("th_main reply 380"))).toBeLessThan(marker);
-      // Not at the end yet, so nothing is recorded as read
-      expect(tui.lastFrame()).not.toContain("th_main reply 392");
+      // Not at the end yet. The replies whose end is on screen are read, the ones below the view are not: the
+      // count in the list goes down by exactly what has been shown.
+      const beforeEnd = tui.lastFrame();
+      expect(beforeEnd).not.toContain("th_main reply 392");
+      let lastShown = 380;
+      for (let n = 381; n <= 392; n++) if (beforeEnd.includes(`th_main reply ${n}`)) lastShown = n;
+      expect(lastShown).toBeGreaterThan(380);
+      expect(lastShown).toBeLessThan(392);
       await new Promise((r) => setTimeout(r, 1300));
       await tui.settle();
-      expect(store.load().threads.th_main?.seen).toBe(380);
-      expect(tui.lastFrame()).toMatch(/#web\s+12 new/);
+      const seenSoFar = store.load().threads.th_main?.seen ?? -1;
+      // the reply cut by the bottom edge may or may not count, never one that is not on screen at all
+      expect(seenSoFar).toBeGreaterThanOrEqual(lastShown - 1);
+      expect(seenSoFar).toBeLessThanOrEqual(lastShown);
+      expect(tui.lastFrame()).toMatch(new RegExp(`#web\\s+${392 - seenSoFar} new`));
 
       // Read on to the end (PgDn, without leaving the box) and stay there for over a second
       await keys(tui, PGDN, PGDN, PGDN);
@@ -767,7 +783,7 @@ describe("threads-first navigation", () => {
         threadId,
         text,
         createdAt: "2026-12-06T13:05:00.000Z",
-        by: { handle: "meir" },
+        by: { handle: "sam" },
       };
       replies.push(posted);
       return posted;
@@ -790,7 +806,7 @@ describe("threads-first navigation", () => {
       const row = tui.lastFrame().split("\n").find((l) => l.includes("▸ Ship the canary today?"));
       expect(row).toContain("asks you");
       expect(tui.lastFrame()).toMatch(/Activity\s+1 needs you/);
-      expect(tui.lastFrame()).toMatch(/#web\s+1 needs you/);
+      expect(tui.lastFrame()).toMatch(/#web\s+asks you/);
 
       // Open it and answer in its box
       await keys(tui, ENTER);

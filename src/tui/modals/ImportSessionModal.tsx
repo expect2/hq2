@@ -45,6 +45,8 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
   ); // -1 = standalone
   const [forceFork, setForceFork] = useState(false);
   const [importing, setImporting] = useState(false);
+  // Set synchronously when the import starts: two Enters in one input burst must not import twice.
+  const importingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -212,7 +214,8 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
       setForceFork((v) => !v);
       return;
     }
-    if (key.name === "return" && selected && !importing) {
+    if (key.name === "return" && selected && !importingRef.current) {
+      importingRef.current = true;
       setImporting(true);
       setError(null);
       void props
@@ -228,6 +231,7 @@ export function ImportSessionModal(props: ImportSessionModalProps) {
         .then(() => props.onClose())
         .catch((err) => {
           setError(err instanceof Error ? err.message : String(err));
+          importingRef.current = false;
           setImporting(false);
         });
     }

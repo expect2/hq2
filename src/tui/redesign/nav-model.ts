@@ -1,6 +1,6 @@
-import type { AgentSession, BoardThreadSummary } from "../../shared/protocol.js";
+import type { AgentSession, BoardMessage, BoardThread, BoardThreadSummary } from "../../shared/protocol.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
-import { resolveDisplayAuthorName, stripInlineMarkdown } from "./model.js";
+import { resolveDisplayAuthorName, stripInlineMarkdown, threadStarterName } from "./model.js";
 
 /**
  * Navigation model for the "threads first" workspace (UX rework, steps 1 and 2).
@@ -41,6 +41,12 @@ export function parseAgentMessage(text: string): { to: string; body: string } | 
   const m = AGENT_MESSAGE_PREFIX.exec(trimmed);
   if (!m) return null;
   return { to: m[1]!, body: trimmed.slice(m[0].length) };
+}
+
+/** True when the thread's first post is written to the human by handle (`@you: ...`, `@hq2/<board user>: ...`). */
+export function addressesHuman(th: BoardThreadSummary, humanHandles?: readonly string[]): boolean {
+  const parsed = parseAgentMessage(th.rootText ?? th.title);
+  return parsed !== null && isHumanHandle(parsed.to, humanHandles);
 }
 
 export function classifyPost(th: BoardThreadSummary, opts: ClassifyOptions = {}): PostClass {
@@ -135,6 +141,8 @@ export function parseReadState(raw: unknown, nowIso: string): ReadState {
       };
     }
   }
+  // Older files may hold "myAccountIds" (ids this client once learned). They are ignored and not written back:
+  // who wrote a message is decided by the sign-in's account id only.
   if (obj.lastThreadByConv && typeof obj.lastThreadByConv === "object" && !Array.isArray(obj.lastThreadByConv)) {
     for (const [conv, id] of Object.entries(obj.lastThreadByConv as Record<string, unknown>)) {
       // "" is kept: it records that the human left this conversation on its list of threads.
@@ -338,6 +346,8 @@ export function buildTeamPage(options: {
   readState: ReadState;
   sessions: readonly AgentSession[];
   humanHandles?: readonly string[];
+  /** The signed-in human's Board account id (none while unknown): who "started by you" is. */
+  myAccountIds?: readonly string[];
   settledIds?: ReadonlySet<string>;
   foldExpanded?: boolean;
 }): TeamPage {
@@ -367,7 +377,7 @@ export function buildTeamPage(options: {
         replyCount: th.replyCount,
         newCount: newCountForThread(th, options.readState),
         newExact: isNewCountExact(th, options.readState),
-        startedBy: resolveDisplayAuthorName(th.isHuman ? undefined : th.authorLabel, options.sessions),
+        startedBy: threadStarterName(th, options.sessions, options.myAccountIds),
         latestText: th.replyCount > 0 ? oneLine(th.preview) : "",
         updatedAt: th.updatedAt,
         asksYou,
@@ -480,4 +490,264 @@ export function formatAgo(iso: string | undefined, nowMs = Date.now()): string {
   if (hr < 24) return `${hr} ${hr === 1 ? "hour" : "hours"} ago`;
   const days = Math.floor(hr / 24);
   return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// "Only mine" in a thread: the replies by the human or addressed to him.
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * Names that mean the human, from the Board user's handles: each handle itself and the part before its first
+ * digit or separator ("sam-lopez" and "sam2" also give "sam"). Lower case, without "@" or "hq2/".
+ */
+export function humanNamesFromHandles(handles: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of handles) {
+    const h = raw.trim().replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase();
+    if (!h) continue;
+    out.add(h);
+    const head = /^[a-z]+/.exec(h)?.[0];
+    if (head && head.length >= 2) out.add(head);
+  }
+  return [...out];
+}
+
+/** A reply written by the human: no agent profile, or a profile that stands for the human. */
+export function isReplyByHuman(msg: BoardMessage): boolean {
+  if (!msg.by?.profile) return true;
+  return resolveDisplayAuthorName(msg.by.profile, []) === "you";
+}
+
+/** The text without fenced code blocks and inline code spans, where names are not addressed to anyone. */
+function withoutCode(text: string): string {
+  return text
+    .replace(/^ {0,3}(```|~~~)[^\n]*\n[\s\S]*?(?:^ {0,3}\1[^\n]*$|(?![\s\S]))/gm, " ")
+    .replace(/(`+)[\s\S]*?\1/g, " ");
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** The text without code (see `withoutCode`) and without `>` quote lines: what the writer says in their own words. */
+function ownWords(text: string): string {
+  return withoutCode(text)
+    .split("\n")
+    .filter((line) => !/^\s*>/.test(line))
+    .join("\n");
+}
+
+/**
+ * The signed-in Board account ("me"):
+ * - `handles`: the user names it can be mentioned by (lower case, without "@" or "hq2/");
+ * - `names`: the names it can be addressed by at the start of a reply ("Sam," for "sam-lopez");
+ * - `ids`: the exact strings a message's `handle` must equal to be written by me (`isWrittenByMe`).
+ * The Board account id (`boardAuth.vercelUserId`) is only among `ids`: it is never a name anyone is addressed by.
+ */
+export interface BoardMe {
+  handles: string[];
+  names: string[];
+  ids: string[];
+}
+
+/** `handles`: the sign-in's user names (`humanHandles`, which may also hold the account id); `accountId`: the id. */
+export function boardMe(handles: readonly string[], accountId?: string): BoardMe {
+  const id = accountId?.trim() || undefined;
+  const userNames = handles.map((h) => h.trim()).filter((h) => h && h !== id);
+  const clean = [...new Set(userNames.map((h) => h.replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase()).filter(Boolean))];
+  return { handles: clean, names: humanNamesFromHandles(clean), ids: id ? [id] : [] };
+}
+
+/**
+ * The one rule for "written by the signed-in human", used by every screen (author labels, "only mine", NEW FOR YOU):
+ * - an agent's message (it has a profile) is not mine, unless the profile stands for the human ("you");
+ * - a message with no handle is mine only when it is known to come from this client's own message box: those are
+ *   created with the author name "you" (local conversations, messages still being sent). A hosted message that
+ *   merely lacks author data, or carries only someone's display name, is not mine;
+ * - otherwise the handle must equal the Board account id the sign-in reports (`boardAuth.vercelUserId`), exactly
+ *   and case-sensitively. The user name is never compared: it can change, and it is not what messages carry.
+ *   Nothing is guessed: while the account id is unknown, no hosted human message is mine.
+ */
+export function isWrittenByMe(by: BoardMessage["by"], myAccountIds: readonly string[]): boolean {
+  if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
+  const handle = by?.handle?.trim();
+  if (!handle) return (by?.name ?? "").trim().toLowerCase() === "you";
+  return myAccountIds.some((id) => id === handle);
+}
+
+/** Written by the signed-in account (`isWrittenByMe`). */
+export function isByMe(msg: BoardMessage, me: BoardMe): boolean {
+  return isWrittenByMe(msg.by, me.ids);
+}
+
+const MENTION = /(^|[^A-Za-z0-9_.\-/@])@((?:hq2\/)?[A-Za-z0-9_.-]*[A-Za-z0-9_])/g;
+
+/** The at-sign mentions in the writer's own words, lower case, without "hq2/". */
+function mentionsIn(text: string): string[] {
+  const out: string[] = [];
+  for (const m of ownWords(text).matchAll(MENTION)) out.push(m[2]!.replace(/^hq2\//i, "").toLowerCase());
+  return out;
+}
+
+/**
+ * True when the text names me: an at-sign mention of exactly one of my handles ("@sam-lopez", "@hq2/sam-lopez";
+ * not "@sam", not "@you"), or opening by addressing me by name followed by a comma or colon ("Sam, ..."). Code
+ * (inline, fenced with backticks or tildes) and `>` quote lines do not count.
+ */
+export function textNamesMe(text: string, me: BoardMe): boolean {
+  if (me.handles.length === 0) return false;
+  if (mentionsIn(text).some((m) => me.handles.includes(m))) return true;
+  // Opening by name: "Sam, ..." or "Sam: ...". People are addressed by a short form of their user name
+  // ("Sam" for "samlopez"), so the opening word counts when it is one of my names or begins one (3+ letters).
+  const opening = /^\s*([A-Za-z][A-Za-z'’-]{2,})\s*[,:]/.exec(ownWords(text))?.[1]?.toLowerCase();
+  if (!opening) return false;
+  return me.names.some((name) => name === opening || name.startsWith(opening));
+}
+
+/** True when the text addresses someone else: it mentions a handle that is not mine and does not name me. */
+function addressesSomeoneElse(text: string, me: BoardMe): boolean {
+  if (textNamesMe(text, me)) return false;
+  return mentionsIn(text).some((m) => !me.handles.includes(m));
+}
+
+/**
+ * Why a reply is "mine":
+ * - `by-me`: written by the signed-in account.
+ * - `names-me`: names me (see `textNamesMe`).
+ * - `answers-me`: its parent is a reply of mine. The Board's flat threads give every reply the thread's first post
+ *   as parent (`re` / `board reply <thread>`), so a parent equal to the first post carries no information and is
+ *   not a parent link; only a parent that is another reply is.
+ * - `after-mine`: the fallback for a reply with no parent link: it comes right after a message of mine (a reply,
+ *   or the first post when I wrote it), is written by an agent, and does not address someone else (it mentions no
+ *   handle, or mentions mine). This is how "a direct answer to my first post" is counted: only the reply right
+ *   after it, never every reply of a thread I started.
+ */
+export type MineReason = "by-me" | "names-me" | "answers-me" | "after-mine";
+
+/** For each reply in order: whether it is mine, and why (null: not mine). */
+export function repliesForMe(
+  thread: BoardThread,
+  me: BoardMe,
+): Array<{ id: string; reason: MineReason | null }> {
+  const { root, replies } = thread;
+  const byId = new Map<string, BoardMessage>(replies.map((r) => [r.id, r]));
+  const out: Array<{ id: string; reason: MineReason | null }> = [];
+  for (let i = 0; i < replies.length; i++) {
+    const r = replies[i]!;
+    let reason: MineReason | null = null;
+    const parent =
+      r.parentId && r.parentId !== root.id && r.parentId !== r.threadId && r.parentId !== r.id
+        ? r.parentId
+        : undefined;
+    if (isByMe(r, me)) reason = "by-me";
+    else if (textNamesMe(r.text, me)) reason = "names-me";
+    else if (parent) {
+      const p = byId.get(parent);
+      if (p && isByMe(p, me)) reason = "answers-me";
+    } else if (!isReplyByHuman(r)) {
+      const prev = i === 0 ? root : replies[i - 1]!;
+      if (isByMe(prev, me) && !addressesSomeoneElse(r.text, me)) reason = "after-mine";
+    }
+    out.push({ id: r.id, reason });
+  }
+  return out;
+}
+
+/** Ids of the replies that are mine (see `repliesForMe`). */
+export function mineReplyIds(thread: BoardThread, me: BoardMe): Set<string> {
+  return new Set(repliesForMe(thread, me).filter((x) => x.reason !== null).map((x) => x.id));
+}
+
+/**
+ * How many of a thread's unread replies are for me (mine, and not written by me), for NEW FOR YOU. `thread` may
+ * hold only the newest replies (`truncated`, `totalReplies`); indexes are counted from the end. Unread: from the
+ * read mark on; with no mark, a thread that appeared after tracking began is unread from its first reply (and its
+ * first post counts too when an agent wrote it to me), an older one from the replies written after tracking began.
+ */
+export function countRepliesForMe(
+  thread: BoardThread,
+  summary: BoardThreadSummary,
+  rs: ReadState,
+  me: BoardMe,
+): { forMe: number } {
+  const total = Math.max(thread.totalReplies ?? thread.replies.length, thread.replies.length);
+  const offset = total - thread.replies.length;
+  const mark = rs.threads[summary.id];
+  const baseline = Date.parse(rs.baselineAt);
+  const created = Date.parse(summary.createdAt);
+  const appearedLater = Number.isFinite(created) && Number.isFinite(baseline) && created > baseline;
+  const isUnread = (index: number, reply: BoardMessage): boolean => {
+    if (mark) return index >= mark.seen;
+    if (appearedLater) return true;
+    const at = Date.parse(reply.createdAt);
+    return Number.isFinite(at) && Number.isFinite(baseline) && at > baseline;
+  };
+  let forMe = 0;
+  if (!mark && appearedLater && !summary.isHuman && textNamesMe(thread.root.text, me)) forMe += 1;
+  repliesForMe(thread, me).forEach((x, i) => {
+    if (!x.reason || x.reason === "by-me") return;
+    if (isUnread(offset + i, thread.replies[i]!)) forMe += 1;
+  });
+  return { forMe };
+}
+
+/**
+ * How far the short view ("only mine") has been read when its end is on screen: up to and including the last reply
+ * drawn in it (the read mark counts the first N replies). Hidden replies after it stay unread.
+ */
+export function mineReadThrough(replies: readonly BoardMessage[], shown: ReadonlySet<string>): number {
+  let n = 0;
+  replies.forEach((r, i) => {
+    if (shown.has(r.id)) n = i + 1;
+  });
+  return n;
+}
+
+export interface MineThreadView {
+  /** Replies left out between the first post and the first shown reply. */
+  hiddenBefore: number;
+  /** The shown replies in order, each with its index in the whole thread and the replies left out after it. */
+  shown: Array<{ reply: BoardMessage; index: number; hiddenAfter: number }>;
+  total: number;
+}
+
+export function buildMineThreadView(replies: readonly BoardMessage[], selected: ReadonlySet<string>): MineThreadView {
+  const shown: MineThreadView["shown"] = [];
+  let hiddenBefore = 0;
+  replies.forEach((reply, index) => {
+    if (selected.has(reply.id)) {
+      shown.push({ reply, index, hiddenAfter: 0 });
+    } else if (shown.length === 0) {
+      hiddenBefore += 1;
+    } else {
+      shown[shown.length - 1]!.hiddenAfter += 1;
+    }
+  });
+  return { hiddenBefore, shown, total: replies.length };
+}
+
+/** "… 3 replies not for you, not shown" */
+export function hiddenRepliesLabel(n: number): string {
+  return `… ${n} ${n === 1 ? "reply" : "replies"} not for you, not shown`;
+}
+
+/**
+ * Which reply to put at the top after switching views. Switching to "only mine": the reply itself when shown,
+ * else the nearest shown one after it (null: none after it, go to the end). Switching back: the same reply.
+ */
+export function mineToggleAnchor(
+  replies: readonly BoardMessage[],
+  selected: ReadonlySet<string>,
+  top: { id: string; offset: number } | null,
+  turningOn: boolean,
+): { id: string; offset: number } | "end" | null {
+  if (!top) return null;
+  if (!turningOn) return top;
+  const idx = replies.findIndex((r) => r.id === top.id);
+  if (idx < 0) return top; // the first post, always shown
+  if (selected.has(top.id)) return top;
+  for (let i = idx + 1; i < replies.length; i++) {
+    if (selected.has(replies[i]!.id)) return { id: replies[i]!.id, offset: 0 };
+  }
+  return "end";
 }

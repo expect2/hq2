@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import type { BoardThreadSummary, DaemonSnapshot } from "../../shared/protocol.js";
+import type { AgentSession, BoardThreadSummary, DaemonSnapshot, Team } from "../../shared/protocol.js";
 import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
 import type { Hq2TuiBackend } from "../App.js";
 import { AddTeammateModal } from "../modals/AddTeammateModal.js";
@@ -50,6 +50,12 @@ export interface ModalHostProps {
    * motion / mouse) so the whole app can re-render with the new palette.
    */
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
+  /** New Team asks how many agents (and which kind) the team starts with. */
+  newTeamWithAgents?: boolean;
+  /** Called with what the daemon created, after New Team created a team. */
+  onTeamCreated?: (result: { team: Team; sessions: AgentSession[] }) => void;
+  /** Called with the new agent, after Add Teammate added one. */
+  onMemberAdded?: (session: AgentSession) => void;
 }
 
 /** Appearance prefs reported by Settings (the persisted `TuiPrefs`; all fields optional). */
@@ -77,6 +83,9 @@ export function ModalHost(props: ModalHostProps) {
     refreshTemplates,
     onClose,
     onAppearanceChange,
+    newTeamWithAgents,
+    onTeamCreated,
+    onMemberAdded,
   } = props;
   const app = useApp();
   const availableHarnesses = useMemo(
@@ -93,8 +102,10 @@ export function ModalHost(props: ModalHostProps) {
           teams={snapshot.teams}
           hosts={snapshot.hosts}
           availableHarnesses={availableHarnesses}
+          withAgents={newTeamWithAgents}
           onCreateTeam={async (p) => {
-            await backend.createTeam(p);
+            const created = await backend.createTeam(p);
+            if (created?.team) onTeamCreated?.(created);
           }}
           onCreateSession={async (p) => {
             await backend.createSession(p);
@@ -158,7 +169,8 @@ export function ModalHost(props: ModalHostProps) {
           hosts={snapshot.hosts}
           availableHarnesses={availableHarnesses}
           onAdd={async (p) => {
-            await backend.addTeamMember(p);
+            const session = await backend.addTeamMember(p);
+            if (session) onMemberAdded?.(session);
           }}
           onClose={onClose}
         />

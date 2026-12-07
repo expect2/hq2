@@ -586,7 +586,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
 
       const dialogFrame = tui.lastFrame();
-      expect(dialogFrame).toContain("Review permission");
+      expect(dialogFrame).toContain("ella asks permission");
       expect(dialogFrame).toContain("git push --force origin main");
 
       // Immediate Enter MUST NOT send any decision because no button is pre-focused!
@@ -951,9 +951,9 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
 
       const frame = tui.lastFrame();
-      expect(frame).toContain("Answer question");
+      expect(frame).toContain("ella asks you a question");
       expect(frame).toContain("Which region should we target?");
-      expect(frame).not.toContain("Review permission");
+      expect(frame).not.toContain("asks permission");
 
       for (const ch of "us-east-1") await keys(tui, ch);
       await keys(tui, "\r");
@@ -1223,7 +1223,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
 
       // Step 1: Start date?
-      expect(tui.lastFrame()).toContain("Answer question (1 of 2)");
+      expect(tui.lastFrame()).toContain("ella asks you a question (1 of 2)");
       expect(tui.lastFrame()).toContain("Start date?");
       for (const ch of "Monday") await keys(tui, ch);
       await keys(tui, "\r");
@@ -1231,7 +1231,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
 
       // MUST NOT have submitted yet or copied "Monday" into report-zone!
       expect(respondInteraction).not.toHaveBeenCalled();
-      expect(tui.lastFrame()).toContain("Answer question (2 of 2)");
+      expect(tui.lastFrame()).toContain("ella asks you a question (2 of 2)");
       expect(tui.lastFrame()).toContain("Timezone?");
 
       // Step 2: Timezone?
@@ -1850,7 +1850,9 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await keys(tuiTwoWait, "/", "r", "e", "v", "i", "e", "w", "\r");
       await tuiTwoWait.settle();
       expect(tuiTwoWait.lastFrame()).toContain("Multiple waiting (ella, wayne)");
-      expect(tuiTwoWait.lastFrame()).not.toContain("Ella wants to run tests");
+      // Activity now shows each request's own words, so check that no review dialog opened for Ella
+      expect(tuiTwoWait.lastFrame()).not.toContain("Review permission");
+      expect(tuiTwoWait.lastFrame()).toContain("NEEDS YOU (2)");
 
       // Return to #payments through the list (Esc from Activity -> the list, Down to #payments, Enter)
       await keys(tuiTwoWait, ESC, "\x1b[B", "\x1b[B", "\r");
@@ -1888,12 +1890,15 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await keys(tuiTwoWait, "/", "r", "e", "v", "i", "e", "w", "\r");
       await tuiTwoWait.settle();
       expect(tuiTwoWait.lastFrame()).toContain("Wayne wants to edit retry.ts");
-      expect(tuiTwoWait.lastFrame()).not.toContain("Miles wants to run migrate");
+      // The dialog is Wayne's: its title names him, and no dialog for Miles is open.
+      expect(tuiTwoWait.lastFrame()).toContain("wayne asks permission");
+      expect(tuiTwoWait.lastFrame()).not.toContain("miles asks permission");
 
       // Esc dismisses Wayne's dialog; `/review miles` explicitly opens Miles's dialog
       await keys(tuiTwoWait, "\x1b", "/", "r", "e", "v", "i", "e", "w", " ", "m", "i", "l", "e", "s", "\r");
       await tuiTwoWait.settle();
       expect(tuiTwoWait.lastFrame()).toContain("Miles wants to run migrate");
+      expect(tuiTwoWait.lastFrame()).toContain("miles asks permission");
     } finally {
       tuiTwoWait.unmount();
     }
@@ -2424,7 +2429,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       const pagedDialog = tui.lastFrame();
       const openedAgent = pagedDialog
         .split("\n")
-        .find((line) => line.includes("Agent:"))
+        .find((line) => line.includes("asks permission"))
         ?.match(/actagent\d+/)?.[0];
       expect(openedAgent).toBeDefined();
       expect(visibleOnPage).toContain(openedAgent!);
@@ -2444,8 +2449,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).toContain("actagent08");
       await keys(tui, "\r");
       await tui.settle();
-      expect(tui.lastFrame()).toContain("Review permission");
-      expect(tui.lastFrame()).toContain("actagent08");
+      expect(tui.lastFrame()).toContain("actagent08 asks permission");
       expect(tui.lastFrame()).toContain("run step 08");
     } finally {
       tui.unmount();
@@ -2726,22 +2730,23 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(narrowHeader.trimEnd().endsWith("  1 reply")).toBe(true);
 
       // The thread is in TYPING mode; invited guests appear before their first reply,
-      // uninvited poster is excluded, and hint says "▸ Esc p show" (not bare "▸ p show"!)
+      // uninvited poster is excluded, and the hint says in words that Esc comes first (not a bare "p shows the guests")
       expect(tui.lastFrame()).toContain("TYPING");
       const collapsedTyping = tui.lastFrame();
       expect(collapsedTyping).toContain("7 guests:");
-      expect(collapsedTyping).toContain("▸ Esc p show");
-      expect(collapsedTyping).not.toContain("· guest (");
+      expect(collapsedTyping).toContain("Esc, then p shows the guests");
+      expect(collapsedTyping).not.toContain("· guest, no team");
 
-      // Drop to Thread READER -> hint switches to "▸ p show"; pressing 'p' expands invited guests (excluding uninvited)
+      // Drop to Thread READER -> hint switches to "p shows the guests"; pressing 'p' expands invited guests (excluding uninvited)
       await keys(tui, ESC);
       await tui.settle();
-      expect(tui.lastFrame()).toContain("▸ p show");
+      expect(tui.lastFrame()).toContain("p shows the guests");
+      expect(tui.lastFrame()).not.toContain("Esc, then p");
       await keys(tui, "p");
       await tui.settle();
       const expanded = tui.lastFrame();
-      expect(expanded).toContain("▾ p hide");
-      expect(expanded).toContain("guest1 · guest (");
+      expect(expanded).toContain("p hides them");
+      expect(expanded).toContain("guest1 · guest, no team · local");
       expect(expanded).toContain("Remove");
       expect(expanded).not.toContain("uninvited-outsider · guest");
 
@@ -2749,8 +2754,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await keys(tui, "p");
       await tui.settle();
       const recollapsed = tui.lastFrame();
-      expect(recollapsed).toContain("▸ p show");
-      expect(recollapsed).not.toContain("· guest (");
+      expect(recollapsed).toContain("p shows the guests");
+      expect(recollapsed).not.toContain("· guest, no team");
     } finally {
       tui.unmount();
     }
