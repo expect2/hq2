@@ -345,6 +345,8 @@ export function WorkspaceApp({
   const [sidePanel, setSidePanel] = useState<SidePanelState>(null);
   const [sidebarRevealed, setSidebarRevealed] = useState(false);
   const [focusRegion, setFocusRegion] = useState<FocusRegion>("composer");
+  const focusRegionRef = useRef<FocusRegion>(focusRegion);
+  focusRegionRef.current = focusRegion;
   const [sidebarIdx, setSidebarIdx] = useState(0);
   const [postIdx, setPostIdx] = useState(0);
   const [selectedPendingKey, setSelectedPendingKey] = useState<{
@@ -504,6 +506,22 @@ export function WorkspaceApp({
 
   const mainComposerRef = useRef<TextareaRenderable | null>(null);
   const panelComposerRef = useRef<TextareaRenderable | null>(null);
+  const setFocusRegionSync = useCallback((next: FocusRegion) => {
+    focusRegionRef.current = next;
+    setFocusRegion(next);
+    if (next === "composer") {
+      const ta = mainComposerRef.current;
+      if (ta && !ta.isDestroyed && !ta.focused) ta.focus();
+    } else if (next === "panel-composer") {
+      const ta = panelComposerRef.current;
+      if (ta && !ta.isDestroyed && !ta.focused) ta.focus();
+    } else {
+      const mainTa = mainComposerRef.current;
+      if (mainTa && !mainTa.isDestroyed && mainTa.focused) mainTa.blur();
+      const panelTa = panelComposerRef.current;
+      if (panelTa && !panelTa.isDestroyed && panelTa.focused) panelTa.blur();
+    }
+  }, []);
   const mainPromptRef = useRef<PromptBoxHandle | null>(null);
   const panelPromptRef = useRef<PromptBoxHandle | null>(null);
   const streamScrollRef = useRef<ScrollBoxRenderable | null>(null);
@@ -3808,7 +3826,7 @@ export function WorkspaceApp({
         } else if (guardIdx === 1) {
           void executeTakeControl(s, true);
         } else {
-          setFocusRegion("composer");
+          setFocusRegionSync("composer");
         }
       }
       return;
@@ -3905,7 +3923,7 @@ export function WorkspaceApp({
           setSidePanel(null);
           setTarget({ kind: "activity" });
           setActivityIdx(0);
-          setFocusRegion("main");
+          setFocusRegionSync("main");
         }
       } else {
         pushToast("info", "All clear — nothing waiting for your response.");
@@ -3913,10 +3931,11 @@ export function WorkspaceApp({
       return;
     }
 
+    const curFocus = focusRegionRef.current;
     const activeScrollPane: "stream" | "thread" | "activity" =
       target.kind === "activity"
         ? "activity"
-        : sidePanel?.kind === "thread" && (focusRegion === "panel" || focusRegion === "panel-composer")
+        : sidePanel?.kind === "thread" && (curFocus === "panel" || curFocus === "panel-composer")
           ? "thread"
           : "stream";
     const activeScrollBox =
@@ -3935,10 +3954,10 @@ export function WorkspaceApp({
     const pageStep = fullPage;
 
     const isReaderFocused =
-      (focusRegion === "main" && target.kind !== "activity" && !isWorkspaceEmpty) ||
-      (focusRegion === "panel" && sidePanel?.kind === "thread");
+      (curFocus === "main" && target.kind !== "activity" && !isWorkspaceEmpty) ||
+      (curFocus === "panel" && sidePanel?.kind === "thread");
     const activeReaderPane: "stream" | "thread" =
-      focusRegion === "panel" && sidePanel?.kind === "thread" ? "thread" : "stream";
+      curFocus === "panel" && sidePanel?.kind === "thread" ? "thread" : "stream";
     const activeFollowMode = activeReaderPane === "thread" ? threadFollowMode : streamFollowMode;
     const setActiveFollowMode = (next: boolean) => {
       if (activeReaderPane === "thread") setThreadFollowMode(next);
@@ -3951,9 +3970,9 @@ export function WorkspaceApp({
       (key.name === "pageup" ||
         key.name === "pagedown" ||
         ((key.name === "home" || key.name === "end") &&
-          focusRegion !== "composer" &&
-          focusRegion !== "panel-composer" &&
-          focusRegion !== "sidebar"))
+          curFocus !== "composer" &&
+          curFocus !== "panel-composer" &&
+          curFocus !== "sidebar"))
     ) {
       key.preventDefault();
       if (key.name === "pageup") {
@@ -3999,12 +4018,12 @@ export function WorkspaceApp({
     ) {
       key.preventDefault();
       setSearchQuery((prev) => (prev === undefined ? "" : undefined));
-      setFocusRegion("main");
+      setFocusRegionSync("main");
       return;
     }
 
     // In-conversation search query typing when search bar is open and main is focused
-    if (searchQuery !== undefined && focusRegion === "main") {
+    if (searchQuery !== undefined && curFocus === "main") {
       if (key.name === "escape") {
         key.preventDefault();
         setSearchQuery(undefined);
@@ -4032,7 +4051,7 @@ export function WorkspaceApp({
         setReaderStatusMsg("Follow mode stopped");
         return;
       }
-      const activeText = readLiveDraft(focusRegion === "panel-composer");
+      const activeText = readLiveDraft(curFocus === "panel-composer");
       if (activeText.trim().length > 0) {
         pushToast("info", "Draft kept. Clear text or type /quit to exit hq2.");
       } else {
@@ -4050,14 +4069,14 @@ export function WorkspaceApp({
         regions.push("panel");
         if (sidePanel?.kind === "thread") regions.push("panel-composer");
       }
-      const curIdx = Math.max(0, regions.indexOf(focusRegion));
+      const curIdx = Math.max(0, regions.indexOf(curFocus));
       const next = regions[(curIdx + (key.shift ? -1 : 1) + regions.length) % regions.length]!;
       if (next === "sidebar" && !layout.showSidebar) {
         setSidebarRevealed(true);
       } else if (next !== "sidebar" && sidebarRevealed) {
         setSidebarRevealed(false);
       }
-      setFocusRegion(next);
+      setFocusRegionSync(next);
       return;
     }
 
@@ -4081,23 +4100,23 @@ export function WorkspaceApp({
         setAnsweringRequest(null);
         return;
       }
-      if (focusRegion === "panel-composer") {
-        setFocusRegion("panel");
+      if (curFocus === "panel-composer") {
+        setFocusRegionSync("panel");
         return;
       }
-      if (focusRegion === "composer") {
-        setFocusRegion("main");
+      if (curFocus === "composer") {
+        setFocusRegionSync("main");
         return;
       }
-      if (focusRegion === "sidebar" && sidebarRevealed) {
+      if (curFocus === "sidebar" && sidebarRevealed) {
         setSidebarRevealed(false);
-        setFocusRegion(target.kind === "activity" ? "main" : "composer");
+        setFocusRegionSync(target.kind === "activity" ? "main" : "composer");
         return;
       }
-      if (focusRegion === "panel" && sidePanel) {
+      if (curFocus === "panel" && sidePanel) {
         setSidePanel(null);
         setReaderZoom((z) => (z === "panel" ? null : z));
-        setFocusRegion(target.kind === "activity" ? "main" : "main");
+        setFocusRegionSync(target.kind === "activity" ? "main" : "main");
         return;
       }
       if (sidePanel) {
@@ -4107,16 +4126,16 @@ export function WorkspaceApp({
       if (target.kind === "session") {
         setReaderZoom(null);
         setTarget(target.returnTo);
-        setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+        setFocusRegionSync(target.returnTo.kind === "activity" ? "main" : "composer");
         return;
       }
-      if (focusRegion === "main") {
+      if (curFocus === "main") {
         if (readerZoom === "main") {
           setReaderZoom(null);
           return;
         }
         if (!layout.showSidebar) setSidebarRevealed(true);
-        setFocusRegion("sidebar");
+        setFocusRegionSync("sidebar");
       }
       return;
     }
@@ -4310,8 +4329,9 @@ export function WorkspaceApp({
         }
         case "reader.type": {
           key.preventDefault();
+          key.stopPropagation();
           consumeCount();
-          setFocusRegion(which === "thread" ? "panel-composer" : "composer");
+          setFocusRegionSync(which === "thread" ? "panel-composer" : "composer");
           return true;
         }
         case "reader.leave": {
@@ -4325,15 +4345,15 @@ export function WorkspaceApp({
           if (which === "thread") {
             setSidePanel(null);
             setReaderZoom((z) => (z === "panel" ? null : z));
-            setFocusRegion("main");
+            setFocusRegionSync("main");
           } else if (target.kind === "session") {
             setReaderZoom(null);
             setTarget(target.returnTo);
-            setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+            setFocusRegionSync(target.returnTo.kind === "activity" ? "main" : "composer");
           } else {
             if (readerZoom === "main") setReaderZoom(null);
             if (!layout.showSidebar) setSidebarRevealed(true);
-            setFocusRegion("sidebar");
+            setFocusRegionSync("sidebar");
           }
           return true;
         }
@@ -4344,8 +4364,8 @@ export function WorkspaceApp({
 
     // TYPING mode (main composer or thread drawer composer)
     // Plain Enter is handled natively by OpenTUI `<textarea onSubmit>` (OpenCode pattern)!
-    if (focusRegion === "composer" || focusRegion === "panel-composer") {
-      const isPanel = focusRegion === "panel-composer";
+    if (curFocus === "composer" || curFocus === "panel-composer") {
+      const isPanel = curFocus === "panel-composer";
       const activeRef = isPanel ? panelComposerRef.current : mainComposerRef.current;
       const activePrompt = isPanel ? panelPromptRef.current : mainPromptRef.current;
       const liveText = readLiveDraft(isPanel);
@@ -4364,17 +4384,17 @@ export function WorkspaceApp({
       // On the empty welcome screen, Up arrow from an empty message box jumps straight to the setup actions (reviews 654, 655)
       if (isWorkspaceEmpty && !isPanel && liveText.length === 0 && key.name === "up") {
         key.preventDefault();
-        setFocusRegion("main");
+        setFocusRegionSync("main");
         return;
       }
       // Spatial left arrow from an empty composer steps left (sidebar from main composer; thread reader from panel composer)
       if (key.name === "left" && !key.ctrl && !key.meta && !key.shift && liveText.length === 0) {
         key.preventDefault();
         if (isPanel) {
-          setFocusRegion("panel");
+          setFocusRegionSync("panel");
         } else {
           if (!layout.showSidebar) setSidebarRevealed(true);
-          setFocusRegion("sidebar");
+          setFocusRegionSync("sidebar");
         }
         return;
       }
@@ -4399,7 +4419,7 @@ export function WorkspaceApp({
     }
 
     // Sidebar navigation (KEYS mode — mirrors current hq2's Agent List ergonomics)
-    if (focusRegion === "sidebar") {
+    if (curFocus === "sidebar") {
       if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
         key.preventDefault();
         setSidebarIdx((i) => (sidebarItems.length ? (i - 1 + sidebarItems.length) % sidebarItems.length : 0));
@@ -4423,8 +4443,9 @@ export function WorkspaceApp({
         if (item) selectSidebarItem(item, sidebarIdx);
       } else if (!key.ctrl && !key.meta && (key.sequence === " " || key.name === "space" || key.sequence === "r" || key.sequence === "i")) {
         key.preventDefault();
+        key.stopPropagation();
         setSidebarRevealed(false);
-        setFocusRegion(target.kind === "activity" ? "main" : "composer");
+        setFocusRegionSync(target.kind === "activity" ? "main" : "composer");
       } else if (!key.ctrl && !key.meta && key.sequence === "n") {
         key.preventDefault();
         setLegacyModal({ kind: "new", initialMode: "team" });
@@ -4453,7 +4474,7 @@ export function WorkspaceApp({
     }
 
     // Main region (Activity list, Watching transcript READER, Welcome actions, or Channel stream READER)
-    if (focusRegion === "main") {
+    if (curFocus === "main") {
       if (target.kind === "activity") {
         const allAct = [...awaiting, ...forYou];
         if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
@@ -4519,12 +4540,13 @@ export function WorkspaceApp({
         if (handleLessScrollKey("stream", { arrowsSelectItems: false, enterOpensItem: Boolean(livePending) })) return;
         if (key.name === "right") {
           key.preventDefault();
-          setFocusRegion("composer");
+          key.stopPropagation();
+          setFocusRegionSync("composer");
         } else if (key.name === "left") {
           key.preventDefault();
           if (readerZoom === "main") setReaderZoom(null);
           if (!layout.showSidebar) setSidebarRevealed(true);
-          setFocusRegion("sidebar");
+          setFocusRegionSync("sidebar");
         } else if (!key.ctrl && !key.meta && key.sequence === ":") {
           key.preventDefault();
           setPaletteOpen(true);
@@ -4557,7 +4579,8 @@ export function WorkspaceApp({
           setWelcomeActionIdx((i) => (i + 1) % 3);
         } else if (key.name === "down" || (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i" || key.sequence === " "))) {
           key.preventDefault();
-          setFocusRegion("composer");
+          key.stopPropagation();
+          setFocusRegionSync("composer");
         } else if (!key.ctrl && !key.meta && key.sequence === "?") {
           key.preventDefault();
           setDialog({ kind: "help" });
@@ -4609,27 +4632,29 @@ export function WorkspaceApp({
             setCardActionIdx((i) => Math.max(0, i - 1));
           } else {
             if (!layout.showSidebar) setSidebarRevealed(true);
-            setFocusRegion("sidebar");
+            setFocusRegionSync("sidebar");
           }
         } else if (key.name === "right") {
           key.preventDefault();
+          key.stopPropagation();
           const post = displayedPosts[Math.min(postIdx, Math.max(0, displayedPosts.length - 1))];
           const art = post ? (post.artifact ?? findArtifactForMessage(post.message, activeArtifacts)) : undefined;
           const total = post && art ? deriveArtifactCardActions(art).length + (post.replyCount > 0 ? 1 : 0) : 0;
           if (total > 1 && cardActionIdx < total - 1) {
             setCardActionIdx((i) => Math.min(total - 1, i + 1));
           } else if (hasPanel) {
-            setFocusRegion("panel");
+            setFocusRegionSync("panel");
           } else {
-            setFocusRegion("composer");
+            setFocusRegionSync("composer");
           }
         } else if (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i")) {
           key.preventDefault();
-          setFocusRegion("composer");
+          key.stopPropagation();
+          setFocusRegionSync("composer");
         } else if (!key.ctrl && !key.meta && key.sequence === "q") {
           key.preventDefault();
           if (!layout.showSidebar) setSidebarRevealed(true);
-          setFocusRegion("sidebar");
+          setFocusRegionSync("sidebar");
         } else if (!key.ctrl && !key.meta && (key.sequence === "?" || key.sequence === "h")) {
           key.preventDefault();
           setDialog({ kind: "help" });
@@ -4688,7 +4713,7 @@ export function WorkspaceApp({
     }
 
     // Side panel navigation (Agents KEYS, Artifacts KEYS, or ThreadDrawer READER)
-    if (focusRegion === "panel" && sidePanel) {
+    if (curFocus === "panel" && sidePanel) {
       if (sidePanel.kind !== "thread") {
         if (!key.ctrl && !key.meta && key.sequence === "?") {
           key.preventDefault();
@@ -4816,10 +4841,11 @@ export function WorkspaceApp({
         if (key.name === "left") {
           key.preventDefault();
           if (readerZoom === "panel") setReaderZoom(null);
-          setFocusRegion("main");
+          setFocusRegionSync("main");
         } else if (key.name === "right") {
           key.preventDefault();
-          setFocusRegion("panel-composer");
+          key.stopPropagation();
+          setFocusRegionSync("panel-composer");
         } else if (key.name === "up" && passages.length > 0) {
           key.preventDefault();
           setThreadPassageIdx((i) => (i - 1 + passages.length) % passages.length);
@@ -4841,7 +4867,8 @@ export function WorkspaceApp({
               });
             }
           } else {
-            setFocusRegion("panel-composer");
+            key.stopPropagation();
+            setFocusRegionSync("panel-composer");
           }
         }
       }

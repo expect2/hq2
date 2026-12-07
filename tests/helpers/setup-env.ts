@@ -10,8 +10,6 @@ if (!process.env.PATH?.split(":").includes(stubBin)) {
   process.env.PATH = `${stubBin}:${process.env.PATH ?? ""}`;
 }
 
-// Keep test runs strictly out of the live ~/.hq2 directory and live hq2d socket (never append test traces to ~/.hq2/tui.log; fable 840 #3).
-if (!process.env.HQ2_HOME) {
-  process.env.HQ2_HOME = join(tmpdir(), `hq2-vitest-home-${process.pid}`);
-  delete process.env.HQ2_SOCKET;
-}
+// Always isolate test runs from any inherited HQ2_HOME / HQ2_SOCKET (never append test traces to live ~/.hq2/tui.log; fable 840 #3, 873).
+process.env.HQ2_HOME = join(tmpdir(), `hq2-vitest-home-${process.pid}`);
+delete process.env.HQ2_SOCKET;

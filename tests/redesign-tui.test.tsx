@@ -4661,4 +4661,76 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("focuses the composer synchronously on r, i, and Right so same-burst typing and bracketed paste never trigger READER commands (fable 867, astra 869)", async () => {
+    const team = {
+      id: "t-burst",
+      name: "alpha",
+      boardChannel: "hq/alpha",
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const ella = makeAgent("s-ella", "ella", { teamId: team.id, boardProfile: "alpha-ella" });
+    const snap = makeSnapshot({ teams: [team], sessions: [ella] });
+    snap.workspace!.lastConversationId = "team:t-burst";
+    const root: BoardMessage = {
+      id: "th_burst",
+      channel: team.boardChannel,
+      text: "Release thread",
+      by: { profile: "alpha-ella" },
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const reply: BoardMessage = {
+      id: "r_burst",
+      threadId: root.id,
+      channel: root.channel,
+      text: "Context reply",
+      by: { profile: "alpha-ella" },
+      createdAt: "2026-12-06T10:01:00Z",
+    };
+    const summaries = buildThreadSummaries([root, reply]);
+
+    for (const place of ["channel", "thread"] as const) {
+      for (const trigger of ["r", "i", "\x1b[C"] as const) {
+        for (const mode of ["typed", "paste", "pasteThenWait", "settled"] as const) {
+          const sent = vi.fn(async () => null);
+          const { backend } = makeBackend(snap, {
+            listBoardThreads: async () => summaries,
+            readBoardThread: async () => ({ root, replies: [reply] }),
+            postBoardMessage: sent,
+            replyBoardThread: sent,
+          });
+          const tui = await renderTui(
+            <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+            { columns: 120, rows: 32 },
+          );
+          const body = mode.startsWith("paste") ? "hello עולם /? 20G" : "hello world";
+          try {
+            await tui.settle();
+            await keys(tui, ESC);
+            if (place === "thread") await keys(tui, "\r", ESC);
+            expect(tui.lastFrame().split("\n").at(-1)).toContain("READER");
+            if (mode === "settled") {
+              await keys(tui, trigger);
+              tui.stdin.write(`${body}\r`);
+            } else if (mode === "typed") {
+              tui.stdin.write(`${trigger}${body}\r`);
+            } else {
+              tui.stdin.write(trigger);
+              tui.paste(body);
+              if (mode === "pasteThenWait") await tui.settle();
+              tui.stdin.write("\r");
+            }
+            await tui.settle();
+            const expectedTarget = place === "thread" ? root.id : team.boardChannel;
+            expect(sent.mock.calls, `${place} ${JSON.stringify(trigger)} ${mode}`).toEqual([
+              [expectedTarget, body],
+            ]);
+            expect(tui.lastFrame()).not.toContain("hq2 shortcuts");
+          } finally {
+            await tui.unmount();
+          }
+        }
+      }
+    }
+  });
 });
