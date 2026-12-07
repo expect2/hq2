@@ -55,14 +55,17 @@ export interface ResponsiveLayout {
 }
 
 /**
- * Exact responsive width calculation per spec §3.14 (updated for wide-thread reading per #756/#757):
- * - < 80x24: clean resize notice (drafts & selection kept).
- * - 160+: Sidebar (24) + Main + optional Panel:
- *     - ThreadDrawer (`panelKind === "thread"`): ~50% of remaining width after sidebar so long threads read comfortably.
- *     - Agents / Artifacts drawers: compact 46–54 cols.
- * - 120–159: Sidebar (22) + Main; when a Panel opens, Sidebar folds (unless explicitly revealed via Tab/Ctrl+K) -> Main + Panel (~50% for thread, compact 48–58 for drawers).
- * - 80–119: 1 column — Sidebar (when revealed), OR Panel (when open, with back link), OR Main.
+ * Responsive widths:
+ * - < 80x24: a resize notice (drafts and selection are kept).
+ * - 120+: the list (28 columns, 30 from 160) and one thing on the right. An open thread is that one thing: it takes
+ *   the whole right side. Only the agents and artifacts drawers sit beside the conversation (46–58 columns; between
+ *   120 and 159 the list folds while such a drawer is open).
+ * - 80–119: one column: the list (when called up), or the open thread or drawer, or the page.
  */
+/** The list shows a name and a state in words on each row ("#formal-verification  12 new"), so it needs room. */
+export const SIDEBAR_WIDTH_WIDE = 30;
+export const SIDEBAR_WIDTH_MEDIUM = 28;
+
 export function computeResponsiveLayout(
   columns: number,
   rows: number,
@@ -110,8 +113,24 @@ export function computeResponsiveLayout(
     };
   }
 
+  // A thread is the one thing being read: it takes the whole right side, next to the list. Only the agents and
+  // artifacts drawers still sit beside the conversation.
+  if (columns >= 120 && hasPanel && panelKind === "thread") {
+    const sidebarWidth = columns >= 160 ? SIDEBAR_WIDTH_WIDE : SIDEBAR_WIDTH_MEDIUM;
+    return {
+      tooSmall: false,
+      showSidebar: true,
+      sidebarWidth,
+      showMain: false,
+      mainWidth: 0,
+      showPanel: true,
+      panelWidth: columns - sidebarWidth - 1,
+      narrowMode: false,
+    };
+  }
+
   if (columns >= 160) {
-    const sidebarWidth = 24;
+    const sidebarWidth = SIDEBAR_WIDTH_WIDE;
     if (hasPanel) {
       const remaining = columns - sidebarWidth - 2;
       const panelWidth =
@@ -160,7 +179,7 @@ export function computeResponsiveLayout(
         narrowMode: false,
       };
     }
-    const sidebarWidth = 22;
+    const sidebarWidth = SIDEBAR_WIDTH_MEDIUM;
     if (hasPanel && sidebarRevealed) {
       // User tabbed to reveal the folded sidebar at 120: show Sidebar + Main (panel temporarily tucked)
       return {
@@ -647,7 +666,8 @@ export function resolveComposerAudience(options: {
     overrideId = workspace.pointPersonByConversation[convId] ?? group?.pointPersonId;
   }
 
-  const basePrefix = isThread ? `Reply in thread · ${convName}` : `Message ${convName}`;
+  // In a team or group, text sent from the page starts a new thread; text sent inside a thread is a reply there.
+  const basePrefix = isThread ? `Reply in this thread · ${convName}` : `New thread in ${convName}`;
   const allPool: AgentSession[] =
     snapshot.assistant?.session &&
     !snapshot.sessions.some((s) => s.id === snapshot.assistant!.session!.id)

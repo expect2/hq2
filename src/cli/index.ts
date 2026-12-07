@@ -102,6 +102,7 @@ import {
   WorkspaceApp,
   type WorkspaceRedesignBackend,
 } from "../tui/redesign/WorkspaceApp.js";
+import { createFileReadStateStore } from "../tui/redesign/read-state.js";
 import { WatchAgentView } from "./watch.js";
 import { mount } from "../tui/session.js";
 
@@ -1039,7 +1040,12 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
 
   const rootEl = options?.legacy
     ? createElement(Hq2App, { backend, cwd: process.cwd(), initialSnapshot })
-    : createElement(WorkspaceApp, { backend, cwd: process.cwd(), initialSnapshot });
+    : createElement(WorkspaceApp, {
+        backend,
+        cwd: process.cwd(),
+        initialSnapshot,
+        readStateStore: createFileReadStateStore(),
+      });
   const mounted = await mount(rootEl);
   await mounted.waitUntilExit();
   client.close();

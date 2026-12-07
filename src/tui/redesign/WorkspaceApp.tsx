@@ -108,7 +108,21 @@ import {
   ThreadDrawer,
   type ThreadGuestEntry,
 } from "./SidePanels.js";
-import { Sidebar, type SidebarItem } from "./Sidebar.js";
+import { Sidebar, sidebarItemMatchesTarget, type SidebarItem } from "./Sidebar.js";
+import {
+  agentStateWord,
+  buildTeamPage,
+  markThreadSeen,
+  mergeThreadLists,
+  rememberThreadForConversation,
+  resolveLandingThread,
+  seedReadMarks,
+  type ReadState,
+  type TeamPageItem,
+  type TeamRequestRow,
+} from "./nav-model.js";
+import { createMemoryReadStateStore, type ReadStateStore } from "./read-state.js";
+import { TeamPage } from "./TeamPage.js";
 
 /**
  * Extended backend methods for the redesigned workspace (all optional so the TUI degrades
@@ -239,6 +253,8 @@ export interface WorkspaceAppProps {
   cwd?: string;
   /** Optional override for client build ID (defaults to `HQ2_BUILD_ID`; useful in tests). */
   clientBuildId?: string;
+  /** Where read marks are kept. Defaults to memory only; the CLI passes the file-backed store. */
+  readStateStore?: ReadStateStore;
 }
 
 const SLASH_COMMANDS: PromptCompletionItem[] = [
@@ -273,10 +289,14 @@ type ActiveDialog =
  * Redesigned hq2 TUI shell implementing docs/redesign-spec.md (revision 6):
  * - Familiar Slack/Discord Tier 1 conversation + Activity + Threads + Groups + Point person.
  * - Zero plain-letter navigation shortcuts; always-visible destination-labeled composer.
- * - `Ctrl+K` Quick Switcher (intercepted before `<textarea>`), `Tab` / `Shift+Tab`, `PgUp`/`PgDn`, `Esc`.
+ * - `Ctrl+K` Quick Switcher (intercepted before `<textarea>`), `PgUp`/`PgDn`, `Esc` one step back, `Tab` completes only.
+ * - Threads first: a team's page lists its threads (`TeamPage`), a thread fills the right side, and the list on the
+ *   left carries every team's agents (`nav-model.ts` holds the rules).
  * - Tier 2 `Watching` + native CLI `Take control` + tmux `Panes`.
  * - Artifacts open in the local browser viewer (served by `hq2d`).
  */
+const EMPTY_TEAM_ITEMS: TeamPageItem[] = [];
+
 function threadsSignature(list: readonly BoardThreadSummary[]): string {
   if (list.length === 0) return "";
   return list
@@ -307,6 +327,7 @@ export function WorkspaceApp({
   backend,
   cwd = process.cwd(),
   clientBuildId = HQ2_BUILD_ID,
+  readStateStore,
 }: WorkspaceAppProps) {
   const { columns, rows } = useWindowSize();
   const app = useApp();
@@ -315,7 +336,60 @@ export function WorkspaceApp({
   const workspace: WorkspaceState = snapshot.workspace ?? createEmptyWorkspaceState();
   const artifacts = snapshot.artifacts ?? [];
 
-  const [threads, setThreads] = useState<BoardThreadSummary[]>([]);
+  // `globalThreads` is the board-wide listing (newest posts of the whole board, capped). `channelThreads` holds one
+  // listing per team/group channel, so a busy channel cannot push another team's threads out of sight.
+  const [globalThreads, setThreads] = useState<BoardThreadSummary[]>([]);
+  const [channelThreads, setChannelThreads] = useState<Record<string, BoardThreadSummary[]>>({});
+  const threads = useMemo(
+    () => mergeThreadLists(globalThreads, channelThreads),
+    [globalThreads, channelThreads],
+  );
+
+  // What the human has seen (client-local) and where they were in each conversation.
+  const readStore = useMemo(() => readStateStore ?? createMemoryReadStateStore(), [readStateStore]);
+  const [readState, setReadState] = useState<ReadState>(() => readStore.load());
+  const readStateRef = useRef(readState);
+  const readSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const updateReadState = useCallback(
+    (fn: (prev: ReadState) => ReadState) => {
+      const next = fn(readStateRef.current);
+      if (next === readStateRef.current) return;
+      readStateRef.current = next;
+      setReadState(next);
+      if (readSaveTimerRef.current) clearTimeout(readSaveTimerRef.current);
+      readSaveTimerRef.current = setTimeout(() => {
+        readSaveTimerRef.current = null;
+        readStore.save(readStateRef.current);
+      }, 300);
+    },
+    [readStore],
+  );
+  useEffect(
+    () => () => {
+      if (readSaveTimerRef.current) {
+        clearTimeout(readSaveTimerRef.current);
+        readStore.save(readStateRef.current);
+      }
+    },
+    [readStore],
+  );
+  // Threads that have not changed since tracking began are recorded as seen, so later counts are exact.
+  useEffect(() => {
+    if (threads.length > 0) updateReadState((prev) => seedReadMarks(prev, threads));
+  }, [threads, updateReadState]);
+  // (Posts addressed to the human by handle are threads whatever the seed decides; they are counted from their
+  // first reply once opened.)
+  /** Lit row on each team page, by id so it holds while posts arrive. */
+  const [teamSelByConv, setTeamSelByConv] = useState<Record<string, string>>({});
+  const [foldExpandedByConv, setFoldExpandedByConv] = useState<Record<string, boolean>>({});
+  /** Reply count the human had seen when the open thread was opened: where "new since you left" is drawn. */
+  // `total` is the number of replies the thread held when it finished loading: the line counts what was new at
+  // that moment, never what arrives (or what the human writes) while the thread is open.
+  const [threadOpenMark, setThreadOpenMark] = useState<{
+    threadId: string;
+    seen: number | null;
+    total?: number;
+  } | null>(null);
   const [threadCache, setThreadCache] = useState<Record<string, BoardThread>>({});
   const [threadLoadErrors, setThreadLoadErrors] = useState<Record<string, string>>({});
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
@@ -344,7 +418,34 @@ export function WorkspaceApp({
   );
   const [sidePanel, setSidePanel] = useState<SidePanelState>(null);
   const [sidebarRevealed, setSidebarRevealed] = useState(false);
-  const [focusRegion, setFocusRegion] = useState<FocusRegion>("composer");
+  const [focusRegion, setFocusRegionState] = useState<FocusRegion>("composer");
+  // The key handler reads the region from this ref, written at the moment of the switch. React state arrives one
+  // render later, and keys typed in the same burst (r, then text) were being read against the old region.
+  const focusRegionRef = useRef<FocusRegion>("composer");
+  const overlayOpenRef = useRef(false);
+  /** Text typed for a message box that is not on screen yet (a thread that is still opening). */
+  const pendingTypedRef = useRef<{ region: "composer" | "panel-composer"; text: string } | null>(null);
+  const setFocusRegion = useCallback((next: FocusRegion) => {
+    focusRegionRef.current = next;
+    setFocusRegionState(next);
+    if (pendingTypedRef.current && pendingTypedRef.current.region !== next) pendingTypedRef.current = null;
+    if (overlayOpenRef.current) return;
+    // Move the keyboard now, not after the next render, so the very next key lands where the screen says.
+    const main = mainComposerRef.current;
+    const panel = panelComposerRef.current;
+    const usable = (node: TextareaRenderable | null): node is TextareaRenderable =>
+      Boolean(node && !node.isDestroyed);
+    if (next === "composer") {
+      if (usable(panel) && panel.focused) panel.blur();
+      if (usable(main)) main.focus();
+    } else if (next === "panel-composer") {
+      if (usable(main) && main.focused) main.blur();
+      if (usable(panel)) panel.focus();
+    } else {
+      if (usable(main) && main.focused) main.blur();
+      if (usable(panel) && panel.focused) panel.blur();
+    }
+  }, []);
   const [sidebarIdx, setSidebarIdx] = useState(0);
   const [postIdx, setPostIdx] = useState(0);
   const [selectedPendingKey, setSelectedPendingKey] = useState<{
@@ -502,6 +603,7 @@ export function WorkspaceApp({
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [guardIdx, setGuardIdx] = useState(0);
 
+  overlayOpenRef.current = Boolean(paletteOpen || legacyModal || dialog || readerPrompt);
   const mainComposerRef = useRef<TextareaRenderable | null>(null);
   const panelComposerRef = useRef<TextareaRenderable | null>(null);
   const mainPromptRef = useRef<PromptBoxHandle | null>(null);
@@ -515,6 +617,41 @@ export function WorkspaceApp({
   const threadHistoryBridgeRef = useRef<WindowedHistoryBridge | null>(null);
   const targetRef = useRef<WorkspaceNavTarget>(target);
   targetRef.current = target;
+  // Board channels that have a page here, and the one on screen (read by the refresh loop).
+  const knownChannelsRef = useRef<string[]>([]);
+  knownChannelsRef.current = snapshot.boardConfigured
+    ? [
+        ...snapshot.teams.map((t) => t.boardChannel),
+        ...workspace.groups.map((g) => g.boardChannel),
+      ].filter((c): c is string => Boolean(c))
+    : [];
+  const activeChannelRef = useRef<string | null>(null);
+  {
+    const base = target.kind === "session" ? target.returnTo : target;
+    activeChannelRef.current = !snapshot.boardConfigured
+      ? null
+      : base.kind === "team"
+        ? (snapshot.teams.find((t) => t.id === base.teamId)?.boardChannel ?? null)
+        : base.kind === "group"
+          ? (workspace.groups.find((g) => g.id === base.groupId)?.boardChannel ?? null)
+          : null;
+  }
+  const activeChannelForFetch = activeChannelRef.current;
+  useEffect(() => {
+    if (!activeChannelForFetch || !backend.listBoardThreads) return;
+    let alive = true;
+    void backend
+      .listBoardThreads(activeChannelForFetch)
+      .then((list) => {
+        if (!alive) return;
+        const key = normalizeChannel(activeChannelForFetch);
+        setChannelThreads((prev) => ({ ...prev, [key]: list }));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeChannelForFetch, backend]);
   const expandedTranscriptSessionsRef = useRef<Set<string>>(new Set());
   const inFlightFullTranscriptRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const activityIdxRef = useRef(activityIdx);
@@ -747,6 +884,10 @@ export function WorkspaceApp({
       } else if (evt.type === "board.activity") {
         setBoardActivityTick((n) => n + 1);
         void refreshThreads();
+        const evtChannel = evt.channel;
+        if (evtChannel && knownChannelsRef.current.some((c) => normalizeChannel(c) === normalizeChannel(evtChannel))) {
+          void refreshChannel(evtChannel);
+        }
       } else if (evt.type === "notice") {
         pushToast(evt.level, evt.text);
       }
@@ -805,15 +946,56 @@ export function WorkspaceApp({
       }
     };
 
+    // One listing per team/group channel. The channel on screen is refreshed with the board-wide list; the others
+    // every 30 seconds, one after another, so the cost stays at about one Board read per tick.
+    const refreshChannel = async (channel: string) => {
+      if (!backend.listBoardThreads) return;
+      try {
+        const list = await backend.listBoardThreads(channel);
+        if (!alive) return;
+        const key = normalizeChannel(channel);
+        const nextSig = threadsSignature(list);
+        setChannelThreads((prev) =>
+          threadsSignature(prev[key] ?? []) === nextSig && key in prev ? prev : { ...prev, [key]: list },
+        );
+      } catch {
+        // The board-wide refresh reports a disconnected Board; a single channel failing is not shown.
+      }
+    };
+    const refreshActiveChannel = () => {
+      const channel = activeChannelRef.current;
+      if (channel) void refreshChannel(channel);
+    };
+    let channelCursor = 0;
+    const refreshNextOtherChannel = () => {
+      const all = knownChannelsRef.current;
+      if (all.length === 0) return;
+      channelCursor = (channelCursor + 1) % all.length;
+      const channel = all[channelCursor]!;
+      if (normalizeChannel(channel) !== normalizeChannel(activeChannelRef.current ?? "")) void refreshChannel(channel);
+    };
+    const refreshAllChannels = async () => {
+      for (const channel of knownChannelsRef.current) {
+        if (!alive) return;
+        await refreshChannel(channel);
+      }
+    };
+
     void refreshThreads();
+    void refreshAllChannels();
     void refreshTranscripts();
-    const t1 = setInterval(() => void refreshThreads(), 4_000);
+    const t1 = setInterval(() => {
+      void refreshThreads();
+      refreshActiveChannel();
+    }, 4_000);
+    const t3 = setInterval(refreshNextOtherChannel, 6_000);
     const t2 = setInterval(() => void refreshTranscripts(), 1_200);
     return () => {
       alive = false;
       unsub();
       clearInterval(t1);
       clearInterval(t2);
+      clearInterval(t3);
     };
   }, [backend, pushToast, snapshot.boardConfigured, snapshot.sessions.length]);
 
@@ -964,7 +1146,14 @@ export function WorkspaceApp({
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
 
-  // Sidebar items (fixed order: Activity, hq2, Teams, Groups when present, Standalone, Settings)
+  // Handles that mean "the human" when deciding whether a post is addressed to them.
+  const humanHandles = useMemo(
+    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
+    [snapshot.boardAuth?.vercelUser],
+  );
+
+  // The list on the left, in fixed order: Activity, the assistant, each team with its agents under it, groups,
+  // agents without a team, Settings.
   const sidebarItems = useMemo<SidebarItem[]>(() => {
     const out: SidebarItem[] = [
       { kind: "activity", label: "Activity", awaiting: awaiting.length, unread: forYouUnread },
@@ -974,22 +1163,45 @@ export function WorkspaceApp({
         awaiting: awaiting.filter((a) => a.target.kind === "assistant").length,
       },
     ];
+    const awaitingForSession = (sessionId: string) =>
+      awaiting.filter((a) => a.sessionId === sessionId).length;
     for (const team of snapshot.teams) {
+      // An agent waiting for the human is shown on the agent's own row; the team's row counts only requests made
+      // in its threads, and otherwise what is new there.
       const aw = awaiting.filter(
-        (a) => a.target.kind === "team" && a.target.teamId === team.id,
+        (a) => a.target.kind === "team" && a.target.teamId === team.id && !a.sessionId,
       ).length;
-      const un = forYou.filter(
-        (a) => a.unread && a.target.kind === "team" && a.target.teamId === team.id,
-      ).length;
+      const un = buildTeamPage({
+        threads,
+        channel: team.boardChannel,
+        readState,
+        sessions: [],
+        humanHandles,
+      }).newTotal;
       out.push({ kind: "team", team, awaiting: aw, unread: un });
+      for (const session of snapshot.sessions) {
+        if (session.teamId !== team.id || session.kind === "assistant") continue;
+        const sessionAwaiting = awaitingForSession(session.id);
+        out.push({
+          kind: "agent",
+          session,
+          teamId: team.id,
+          awaiting: sessionAwaiting,
+          state: agentStateWord(session, { asksYou: sessionAwaiting > 0 }),
+        });
+      }
     }
     for (const group of workspace.groups) {
       const aw = awaiting.filter(
-        (a) => a.target.kind === "group" && a.target.groupId === group.id,
+        (a) => a.target.kind === "group" && a.target.groupId === group.id && !a.sessionId,
       ).length;
-      const un = forYou.filter(
-        (a) => a.unread && a.target.kind === "group" && a.target.groupId === group.id,
-      ).length;
+      const un = buildTeamPage({
+        threads,
+        channel: group.boardChannel,
+        readState,
+        sessions: [],
+        humanHandles,
+      }).newTotal;
       out.push({ kind: "group", group, awaiting: aw, unread: un });
     }
     const solos = snapshot.sessions.filter((s) => !s.teamId && s.kind !== "assistant");
@@ -997,25 +1209,21 @@ export function WorkspaceApp({
       const aw = awaiting.filter(
         (a) => a.sessionId === session.id || (a.target.kind === "standalone" && a.target.sessionId === session.id),
       ).length;
-      out.push({ kind: "standalone", session, awaiting: aw });
+      out.push({
+        kind: "standalone",
+        session,
+        awaiting: aw,
+        state: agentStateWord(session, { asksYou: aw > 0 }),
+      });
     }
     out.push({ kind: "settings", label: "Settings" });
     return out;
-  }, [snapshot.teams, snapshot.sessions, workspace.groups, awaiting, forYou, forYouUnread]);
+  }, [snapshot.teams, snapshot.sessions, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
 
-  const activeSidebarIndex = useMemo(() => {
-    const matchTarget = target.kind === "session" ? target.returnTo : target;
-    return sidebarItems.findIndex((item) => {
-      if (matchTarget.kind === "activity") return item.kind === "activity";
-      if (matchTarget.kind === "assistant") return item.kind === "assistant";
-      if (matchTarget.kind === "team") return item.kind === "team" && item.team.id === matchTarget.teamId;
-      if (matchTarget.kind === "group") return item.kind === "group" && item.group.id === matchTarget.groupId;
-      if (matchTarget.kind === "standalone") {
-        return item.kind === "standalone" && item.session.id === matchTarget.sessionId;
-      }
-      return false;
-    });
-  }, [sidebarItems, target]);
+  const activeSidebarIndex = useMemo(
+    () => sidebarItems.findIndex((item) => sidebarItemMatchesTarget(item, target)),
+    [sidebarItems, target],
+  );
 
   // Keep sidebar cursor synced to the active conversation on startup, Ctrl+K jumps,
   // and whenever entering the sidebar from another region (fable 756 #2).
@@ -1322,6 +1530,107 @@ export function WorkspaceApp({
 
     return items;
   }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies]);
+
+  // ---- The team (or group) page: agents waiting for the human, then threads, then the folded agent messages ----
+  const activePageChannel = activeTeam?.boardChannel ?? activeGroup?.boardChannel ?? null;
+  const settledIdSet = useMemo(
+    () => new Set(effectiveWorkspace.settledDecisionIds ?? []),
+    [effectiveWorkspace.settledDecisionIds],
+  );
+  const teamPageData = useMemo(() => {
+    if (!activePageChannel) return null;
+    const chan = normalizeChannel(activePageChannel);
+    const boardIds = new Set<string>();
+    const pageThreads: BoardThreadSummary[] = [];
+    for (const th of threads) {
+      if (normalizeChannel(th.channel) !== chan) continue;
+      boardIds.add(th.id);
+      pageThreads.push(th);
+    }
+    // Posts that are not on the Board listing: local conversations and messages still being sent.
+    const allLocal =
+      localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? [];
+    const requests: TeamRequestRow[] = [];
+    const sendingIds = new Set<string>();
+    for (const post of activePosts) {
+      if (post.pendingInteraction && post.sessionId) {
+        const pending = post.pendingInteraction;
+        requests.push({
+          kind: "request",
+          id: post.id,
+          sessionId: post.sessionId,
+          agentName: post.authorName,
+          requestKind: pending.kind === "question" ? "question" : "permission",
+          text:
+            pending.kind === "question"
+              ? pending.questions?.[0]?.question || pending.detail || pending.title
+              : `wants to run: ${pending.detail || pending.title}`,
+          requestedAt: pending.requestedAt,
+        });
+        continue;
+      }
+      if (post.pending) sendingIds.add(post.id);
+      if (boardIds.has(post.id)) continue;
+      const replies = allLocal.filter((m) => m.threadId === post.id);
+      const latest = replies.at(-1);
+      const profile = post.message.by?.profile;
+      pageThreads.push({
+        id: post.id,
+        channel: chan,
+        title: (post.message.text.split(/\r?\n/).find((l) => l.trim()) ?? "").trim().slice(0, 96),
+        rootText: post.message.text,
+        preview: (latest?.text ?? post.message.text).replace(/\s+/g, " ").trim().slice(0, 140),
+        authorLabel: profile ? `@${profile}` : (post.message.by?.name ?? "human"),
+        isHuman: !profile && post.authorName === "you",
+        labels: post.message.labels ?? {},
+        replyCount: Math.max(post.replyCount, replies.length),
+        createdAt: post.message.createdAt,
+        updatedAt: latest?.createdAt ?? post.message.createdAt,
+      });
+    }
+    const page = buildTeamPage({
+      threads: pageThreads,
+      channel: chan,
+      readState,
+      sessions: snapshot.sessions,
+      humanHandles,
+      settledIds: settledIdSet,
+      foldExpanded: Boolean(foldExpandedByConv[activeConvId]),
+    });
+    const items: TeamPageItem[] = [...requests, ...page.rows];
+    return { page, items, sendingIds, pageThreads };
+  }, [
+    activePageChannel,
+    threads,
+    activePosts,
+    localMessagesByConv,
+    workspace.localConversations,
+    activeConvId,
+    readState,
+    snapshot.sessions,
+    humanHandles,
+    settledIdSet,
+    foldExpandedByConv,
+  ]);
+  const teamItems = teamPageData?.items ?? EMPTY_TEAM_ITEMS;
+  // Local conversations are not in the Board listing; record their unchanged threads as seen too.
+  const pageThreadsForSeed = teamPageData?.pageThreads;
+  useEffect(() => {
+    if (pageThreadsForSeed && pageThreadsForSeed.length > 0) {
+      updateReadState((prev) => seedReadMarks(prev, pageThreadsForSeed));
+    }
+  }, [pageThreadsForSeed, updateReadState]);
+  const teamSelIdx = useMemo(() => {
+    const id = teamSelByConv[activeConvId];
+    const idx = id ? teamItems.findIndex((item) => item.id === id) : -1;
+    return idx >= 0 ? idx : 0;
+  }, [teamSelByConv, activeConvId, teamItems]);
+  const teamItemsRef = useRef(teamItems);
+  teamItemsRef.current = teamItems;
+  const teamSelIdxRef = useRef(teamSelIdx);
+  teamSelIdxRef.current = teamSelIdx;
+  /** True when the right side is a team's or group's list of threads (no thread open, no agent view). */
+  const onTeamPage = Boolean(activePageChannel) && sidePanel?.kind !== "thread";
 
   // Draft destination keys (kept in refs so async send completion/failure ALWAYS targets
   // the original destination and NEVER overwrites a different channel/thread composer!)
@@ -1655,9 +1964,14 @@ export function WorkspaceApp({
           return true;
         }
 
-        // 3. Honor the last deliberately selected pending request by stable post ID within this conversation (review 660)
-        if (selectedPendingKey && selectedPendingKey.convId === activeConvId) {
-          const explicitPost = pendingPosts.find((p) => p.id === selectedPendingKey.postId);
+        // 3. Honor the last deliberately selected pending request by stable post ID within this conversation (review 660).
+        //    On a team's page that is the row the human moved the highlight to (its default position does not count).
+        const explicitPendingId =
+          selectedPendingKey && selectedPendingKey.convId === activeConvId
+            ? selectedPendingKey.postId
+            : teamSelByConv[activeConvId];
+        if (explicitPendingId) {
+          const explicitPost = pendingPosts.find((p) => p.id === explicitPendingId);
           if (explicitPost && openPendingPost(explicitPost)) {
             return true;
           }
@@ -1747,6 +2061,7 @@ export function WorkspaceApp({
       activePosts,
       activeConvId,
       selectedPendingKey,
+      teamSelByConv,
       snapshot.sessions,
       handleTakeControlRequest,
       pushToast,
@@ -1950,7 +2265,8 @@ export function WorkspaceApp({
               },
             },
           ]);
-          scrollPaneTo("stream", "bottom");
+          // A team's page lists the newest thread first: the thread just started is at the top.
+          scrollPaneTo("stream", "top");
           const created = await backend.postBoardMessage(channel, text);
           if (created && typeof created === "object" && "id" in created && created.id) {
             confirmOptPost(tempId, created);
@@ -1994,7 +2310,7 @@ export function WorkspaceApp({
               },
             },
           ]);
-          scrollPaneTo("stream", "bottom");
+          scrollPaneTo("stream", currentTeam || currentGroup ? "top" : "bottom");
           await backend.sendLocalConversationPost({
             conversationId: currentConvId,
             text,
@@ -2245,6 +2561,13 @@ export function WorkspaceApp({
           if (created && typeof created === "object" && "id" in created && created.id) {
             confirmOptReply(tempId, created);
             replyTempId = null;
+            // The human wrote here: the thread is theirs to follow from now on, whatever its first post looks like.
+            updateReadState((prev) =>
+              markThreadSeen(prev, tid, prev.threads[tid]?.seen ?? 0, new Date().toISOString(), { joined: true }),
+            );
+            // A reply in a thread that asks the human for a decision is the answer. Record it as settled, so it
+            // leaves Activity and loses its "asks you" mark wherever the reply was written.
+            if (openRequestIdsRef.current.has(tid)) settleAnsweredThread(tid);
             const refreshedThread = await backend.readBoardThread?.(tid).catch(() => null);
             if (refreshedThread) {
               const merged: BoardThread = refreshedThread.replies.some((r) => r.id === created.id)
@@ -2465,10 +2788,8 @@ export function WorkspaceApp({
         section: "Teams",
         detail: `${snapshot.sessions.filter((s) => s.teamId === team.id && s.kind !== "assistant").length} agents`,
         run: () => {
-          setSidePanel(null);
           setSidebarRevealed(false);
-          setTarget({ kind: "team", teamId: team.id });
-          setFocusRegion("composer");
+          openConversationPage({ kind: "team", teamId: team.id }, team.boardChannel);
         },
       });
     }
@@ -2479,10 +2800,8 @@ export function WorkspaceApp({
         section: "Teams",
         detail: "group",
         run: () => {
-          setSidePanel(null);
           setSidebarRevealed(false);
-          setTarget({ kind: "group", groupId: group.id });
-          setFocusRegion("composer");
+          openConversationPage({ kind: "group", groupId: group.id }, group.boardChannel);
         },
       });
     }
@@ -2499,7 +2818,7 @@ export function WorkspaceApp({
           if (!s.teamId) {
             setTarget({ kind: "standalone", sessionId: s.id });
           } else {
-            setTarget({ kind: "session", sessionId: s.id, returnTo: target });
+            setTarget({ kind: "session", sessionId: s.id, returnTo: { kind: "team", teamId: s.teamId } });
           }
           setFocusRegion("composer");
         },
@@ -2534,30 +2853,274 @@ export function WorkspaceApp({
     handleOpenArtifactBrowser,
   ]);
 
-  const selectSidebarItem = useCallback((item: SidebarItem, idx: number) => {
-    setSidebarIdx(idx);
-    setSidebarRevealed(false);
-    setSidePanel(null);
-    setAnsweringRequest(null);
-    if (item.kind === "activity") {
-      setTarget({ kind: "activity" });
-      setFocusRegion("main");
-    } else if (item.kind === "assistant") {
-      setTarget({ kind: "assistant" });
-      setFocusRegion("composer");
-    } else if (item.kind === "team") {
-      setTarget({ kind: "team", teamId: item.team.id });
-      setFocusRegion("composer");
-    } else if (item.kind === "group") {
-      setTarget({ kind: "group", groupId: item.group.id });
-      setFocusRegion("composer");
-    } else if (item.kind === "standalone") {
-      setTarget({ kind: "standalone", sessionId: item.session.id });
-      setFocusRegion("composer");
-    } else if (item.kind === "settings") {
-      setLegacyModal({ kind: "settings", section: "appearance" });
+  // Threads that ask the human for a decision and have not been answered.
+  const openRequestIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const th of threads) {
+      const labels = th.labels ?? {};
+      if (labels.status !== "open") continue;
+      const isRequest =
+        labels.request === "decision" ||
+        labels.request === "question" ||
+        normalizeChannel(th.channel) === "decisions";
+      if (isRequest && !settledIdSet.has(th.id)) ids.add(th.id);
     }
+    return ids;
+  }, [threads, settledIdSet]);
+  const openRequestIdsRef = useRef(openRequestIds);
+  openRequestIdsRef.current = openRequestIds;
+  const settleAnsweredThread = useCallback(
+    (threadId: string) => {
+      setLocalSettledDecisions((prev) => {
+        if (prev.has(threadId)) return prev;
+        const next = new Set(prev);
+        next.add(threadId);
+        return next;
+      });
+      const persist = backend.markDecisionSettled?.bind(backend);
+      if (!persist) return;
+      void persist(threadId)
+        .catch(() => persist(threadId))
+        .catch(() => {
+          setLocalSettledDecisions((prev) => {
+            if (!prev.has(threadId)) return prev;
+            const next = new Set(prev);
+            next.delete(threadId);
+            return next;
+          });
+          pushToast(
+            "warn",
+            "Your answer was sent, but hq2 could not record the request as answered. It stays listed for now.",
+          );
+        });
+    },
+    [backend, pushToast],
+  );
+
+  // Text typed while a message box was still opening goes into it as soon as it is on screen.
+  useEffect(() => {
+    const held = pendingTypedRef.current;
+    if (!held || held.region !== focusRegionRef.current) return;
+    const node = held.region === "panel-composer" ? panelComposerRef.current : mainComposerRef.current;
+    if (!node || node.isDestroyed) return;
+    pendingTypedRef.current = null;
+    node.insertText(held.text);
+  });
+
+  // ---- Opening and leaving a thread ----
+  const sidePanelRef = useRef(sidePanel);
+  sidePanelRef.current = sidePanel;
+  const activeThreadObjRef = useRef<BoardThread | null>(null);
+  /** Conversation whose page was just opened without a remembered thread, until its posts are known. */
+  const pendingLandingConvRef = useRef<string | null>(null);
+  /** True from the moment a thread opens until its "new since you left" line has been brought into view. */
+  const threadLandingPendingRef = useRef(false);
+
+  /** Records how far the human has read in the open thread: everything, when the newest reply is in view. */
+  const commitThreadSeen = useCallback(
+    (threadId: string) => {
+      if (threadLandingPendingRef.current) return;
+      const th = activeThreadObjRef.current;
+      if (!th || th.root.id !== threadId) return;
+      if (isScrollBoxScrolledUp(threadScrollRef.current)) return;
+      const total = th.replies.filter((r) => !r.id.startsWith(OPTIMISTIC_ID_PREFIX)).length;
+      updateReadState((prev) => markThreadSeen(prev, threadId, total, new Date().toISOString()));
+    },
+    [isScrollBoxScrolledUp, updateReadState],
+  );
+
+  const openThread = useCallback(
+    (threadId: string, convId?: string) => {
+      if (threadId.startsWith(OPTIMISTIC_ID_PREFIX)) {
+        pushToast("info", "That message is still being sent. It opens in a moment.");
+        return;
+      }
+      const conv = convId ?? activeConvIdRef.current;
+      const prevPanel = sidePanelRef.current;
+      if (prevPanel?.kind === "thread" && prevPanel.threadId !== threadId) commitThreadSeen(prevPanel.threadId);
+      const rs = readStateRef.current;
+      const mark = rs.threads[threadId];
+      // A thread that appeared after tracking began and was never opened is unread from its first reply.
+      const summary = mark ? undefined : threadsRef.current.find((t) => t.id === threadId);
+      const unreadFromStart =
+        summary !== undefined && Date.parse(summary.createdAt) > Date.parse(rs.baselineAt);
+      threadLandingPendingRef.current = true;
+      setThreadOpenMark({ threadId, seen: mark ? mark.seen : unreadFromStart ? 0 : null });
+      updateReadState((prev) => rememberThreadForConversation(prev, conv, threadId));
+      setTeamSelByConv((prev) => (prev[conv] === threadId ? prev : { ...prev, [conv]: threadId }));
+      setAnsweringRequest(null);
+      setSidePanel({ kind: "thread", threadId });
+      setFocusRegion("panel-composer");
+    },
+    [commitThreadSeen, pushToast, setFocusRegion, updateReadState],
+  );
+
+  /** One step back from a thread: the team's threads, with the thread just left still lit. */
+  const closeThread = useCallback(() => {
+    const conv = activeConvIdRef.current;
+    const panel = sidePanelRef.current;
+    if (panel?.kind === "thread") {
+      commitThreadSeen(panel.threadId);
+      const leftId = panel.threadId;
+      setTeamSelByConv((prev) => (prev[conv] === leftId ? prev : { ...prev, [conv]: leftId }));
+    }
+    updateReadState((prev) => rememberThreadForConversation(prev, conv, null));
+    threadLandingPendingRef.current = false;
+    setThreadOpenMark(null);
+    setSidePanel(null);
+    setReaderZoom((z) => (z === "panel" ? null : z));
+    // Going back keeps the mode: from reading the thread to the list of threads with the keyboard on the list,
+    // from the thread's message box to the page's message box.
+    const wasReading = focusRegionRef.current === "panel";
+    setFocusRegion(targetRef.current.kind === "activity" || wasReading ? "main" : "composer");
+  }, [commitThreadSeen, setFocusRegion, updateReadState]);
+
+  /** Where focus rests when a screen is opened: the message box, or the list on Activity (it has no box). */
+  const focusContent = useCallback(() => {
+    const cur = targetRef.current;
+    if (cur.kind === "activity") setFocusRegion("main");
+    else if (sidePanelRef.current?.kind === "thread") setFocusRegion("panel-composer");
+    else setFocusRegion("composer");
+  }, [setFocusRegion]);
+
+  /** Opens a team or group: the thread last read there, else its only thread, else its list of threads. */
+  const openConversationPage = useCallback(
+    (next: Extract<WorkspaceNavTarget, { kind: "team" | "group" }>, channel: string | undefined) => {
+      const conv = navTargetToConversationId(next) ?? "";
+      setAnsweringRequest(null);
+      setTarget(next);
+      const landing = readStateRef.current.lastThreadByConv[conv] ?? null;
+      if (landing) {
+        pendingLandingConvRef.current = null;
+        openThread(landing, conv);
+      } else {
+        // No thread remembered here. Show the page; if it turns out to hold exactly one thread, that thread is
+        // opened as soon as the page's posts are known (see the effect below).
+        pendingLandingConvRef.current = channel ? conv : null;
+        setSidePanel(null);
+        setThreadOpenMark(null);
+        setFocusRegion("composer");
+      }
+    },
+    [openThread, setFocusRegion],
+  );
+
+  // A team with a single thread opens straight into it.
+  const landingBoardReady =
+    !snapshot.boardConfigured ||
+    !backend.listBoardThreads ||
+    (activePageChannel ? normalizeChannel(activePageChannel) in channelThreads : true);
+  const landingLocalReady = !backend.getLocalMessages || localMessagesByConv[activeConvId] !== undefined;
+  useEffect(() => {
+    const conv = pendingLandingConvRef.current;
+    if (!conv || conv !== activeConvId || !teamPageData) return;
+    if (sidePanelRef.current) {
+      pendingLandingConvRef.current = null;
+      return;
+    }
+    if (!landingBoardReady || !landingLocalReady) return;
+    pendingLandingConvRef.current = null;
+    if ((draftsRef.current[`conv:${conv}`] ?? "").length > 0) return;
+    const landing = resolveLandingThread(teamPageData.page, undefined);
+    if (landing) openThread(landing, conv);
+  }, [activeConvId, teamPageData, landingBoardReady, landingLocalReady, openThread]);
+
+  const selectSidebarItem = useCallback(
+    (item: SidebarItem, idx: number) => {
+      setSidebarIdx(idx);
+      setSidebarRevealed(false);
+      if (item.kind === "settings") {
+        setLegacyModal({ kind: "settings", section: "appearance" });
+        return;
+      }
+      // Enter on the row that is already showing takes you back to exactly where you were.
+      if (sidebarItemMatchesTarget(item, targetRef.current)) {
+        focusContent();
+        return;
+      }
+      const leaving = sidePanelRef.current;
+      if (leaving?.kind === "thread") commitThreadSeen(leaving.threadId);
+      pendingLandingConvRef.current = null;
+      setAnsweringRequest(null);
+      if (item.kind === "activity") {
+        setSidePanel(null);
+        setTarget({ kind: "activity" });
+        setFocusRegion("main");
+      } else if (item.kind === "assistant") {
+        setSidePanel(null);
+        setTarget({ kind: "assistant" });
+        setFocusRegion("composer");
+      } else if (item.kind === "team") {
+        openConversationPage({ kind: "team", teamId: item.team.id }, item.team.boardChannel);
+      } else if (item.kind === "group") {
+        openConversationPage({ kind: "group", groupId: item.group.id }, item.group.boardChannel);
+      } else if (item.kind === "agent") {
+        setSidePanel(null);
+        setTarget({
+          kind: "session",
+          sessionId: item.session.id,
+          returnTo: { kind: "team", teamId: item.teamId },
+        });
+        setFocusRegion("composer");
+      } else if (item.kind === "standalone") {
+        setSidePanel(null);
+        setTarget({ kind: "standalone", sessionId: item.session.id });
+        setFocusRegion("composer");
+      }
+    },
+    [commitThreadSeen, focusContent, openConversationPage, setFocusRegion],
+  );
+
+  /** Moves the lit row on the team page; it stops at the ends. Returns false when it could not move. */
+  const moveTeamSelection = useCallback((delta: number, absolute?: "first" | "last"): boolean => {
+    const items = teamItemsRef.current;
+    if (items.length === 0) return false;
+    const cur = teamSelIdxRef.current;
+    const next =
+      absolute === "first"
+        ? 0
+        : absolute === "last"
+          ? items.length - 1
+          : Math.max(0, Math.min(items.length - 1, cur + delta));
+    if (next === cur) return false;
+    teamSelIdxRef.current = next;
+    const conv = activeConvIdRef.current;
+    const id = items[next]!.id;
+    setTeamSelByConv((prev) => ({ ...prev, [conv]: id }));
+    return true;
   }, []);
+
+  /** Enter (or a click) on a row of the team page. */
+  const openTeamItem = useCallback(
+    (index: number) => {
+      const items = teamItemsRef.current;
+      const item = items[index];
+      if (!item) return;
+      const conv = activeConvIdRef.current;
+      teamSelIdxRef.current = index;
+      setTeamSelByConv((prev) => (prev[conv] === item.id ? prev : { ...prev, [conv]: item.id }));
+      if (item.kind === "request") {
+        const session = sessionsRef.current.find((x) => x.id === item.sessionId);
+        const pending = session?.pendingInteraction ?? transcriptsRef.current.get(item.sessionId)?.pendingInteraction;
+        if (!pending) return;
+        setDialog({
+          kind: "review",
+          request: {
+            sessionId: item.sessionId,
+            host: session?.host ?? "local",
+            agentName: session?.name ?? item.agentName,
+            cwd: session?.cwd ?? "",
+            interaction: pending,
+          },
+        });
+      } else if (item.kind === "fold") {
+        setFoldExpandedByConv((prev) => ({ ...prev, [conv]: !prev[conv] }));
+      } else {
+        openThread(item.id, conv);
+      }
+    },
+    [openThread],
+  );
 
   const activateActivityItem = useCallback(
     (item: ActivityItem) => {
@@ -2578,15 +3141,20 @@ export function WorkspaceApp({
         });
         return;
       }
+      const leaving = sidePanelRef.current;
+      if (leaving?.kind === "thread") commitThreadSeen(leaving.threadId);
       setTarget(item.target);
-      if (item.threadId) {
+      if (item.threadId && item.target.kind !== "activity") {
+        openThread(item.threadId, navTargetToConversationId(item.target));
+      } else if (item.threadId) {
         setSidePanel({ kind: "thread", threadId: item.threadId });
         setFocusRegion("panel-composer");
       } else {
-        setFocusRegion("composer");
+        setSidePanel(null);
+        setFocusRegion(item.target.kind === "activity" ? "main" : "composer");
       }
     },
-    [backend, snapshot.sessions],
+    [backend, snapshot.sessions, commitThreadSeen, openThread, setFocusRegion],
   );
 
   // Track unread-below count when scrolled up (checks native scrollbox state directly)
@@ -2644,6 +3212,12 @@ export function WorkspaceApp({
   activeConvIdRef.current = activeConvId;
   const sessionsRef = useRef(snapshot.sessions);
   sessionsRef.current = snapshot.sessions;
+  const transcriptsRef = useRef(transcripts);
+  transcriptsRef.current = transcripts;
+  const threadsRef = useRef(threads);
+  threadsRef.current = threads;
+  const humanHandlesRef = useRef(humanHandles);
+  humanHandlesRef.current = humanHandles;
 
   const handleOpenMenu = useCallback(() => {
     setSidebarRevealed(true);
@@ -2664,17 +3238,7 @@ export function WorkspaceApp({
     setTarget({ kind: "session", sessionId, returnTo: targetRef.current });
     setFocusRegion("composer");
   }, []);
-  const handleOpenThread = useCallback(
-    (threadId: string) => {
-      if (threadId.startsWith(OPTIMISTIC_ID_PREFIX)) {
-        pushToast("info", "Still sending that post — wait a moment before replying.");
-        return;
-      }
-      setSidePanel({ kind: "thread", threadId });
-      setFocusRegion("panel-composer");
-    },
-    [pushToast],
-  );
+  const handleOpenThread = useCallback((threadId: string) => openThread(threadId), [openThread]);
   const handleOpenArtifactBrowserCallback = useCallback(
     (ref: string, revision?: number, opts?: { view?: ArtifactCardAction["kind"]; target?: string }) => {
       void handleOpenArtifactBrowser(ref, revision, opts);
@@ -2744,9 +3308,13 @@ export function WorkspaceApp({
     [activateActivityItem],
   );
   const handleClosePanel = useCallback(() => {
+    if (sidePanelRef.current?.kind === "thread") {
+      closeThread();
+      return;
+    }
     setSidePanel(null);
     setFocusRegion("composer");
-  }, []);
+  }, [closeThread, setFocusRegion]);
 
   const isWorkspaceEmpty =
     target.kind === "assistant" &&
@@ -2836,6 +3404,80 @@ export function WorkspaceApp({
       return item;
     });
   }, [sidebarItems, boardTyping.typingChannels]);
+
+  activeThreadObjRef.current = activeThreadObj;
+  const serverReplyCount = useMemo(
+    () =>
+      activeThreadObj
+        ? activeThreadObj.replies.filter((r) => !r.id.startsWith(OPTIMISTIC_ID_PREFIX)).length
+        : 0,
+    [activeThreadObj],
+  );
+  // The "new since you left" line: drawn before the first reply the human had not seen when the thread opened.
+  const threadNewMarker = useMemo(() => {
+    if (!activeThreadObj || !threadOpenMark || threadOpenMark.threadId !== activeThreadObj.root.id) return null;
+    if (threadOpenMark.seen === null) return null;
+    const totalAtOpen = Math.min(threadOpenMark.total ?? serverReplyCount, serverReplyCount);
+    const afterCount = Math.max(0, Math.min(threadOpenMark.seen, totalAtOpen));
+    const count = totalAtOpen - afterCount;
+    return count > 0 ? { afterCount, count } : null;
+  }, [activeThreadObj, threadOpenMark, serverReplyCount]);
+  const serverReplyCountRef = useRef(serverReplyCount);
+  serverReplyCountRef.current = serverReplyCount;
+  const threadNewMarkerRef = useRef(threadNewMarker);
+  threadNewMarkerRef.current = threadNewMarker;
+
+  // Once the thread has loaded, land on that line (or stay at the newest reply when nothing is new).
+  const landedMarkRef = useRef<object | null>(null);
+  const loadedThreadRootId = activeThreadObj?.root.id ?? null;
+  useEffect(() => {
+    if (!loadedThreadRootId || !threadOpenMark || threadOpenMark.threadId !== loadedThreadRootId) return;
+    if (landedMarkRef.current === threadOpenMark) return;
+    if (threadOpenMark.total === undefined) {
+      // First load: fix what counted as new. The effect runs again with the completed mark.
+      setThreadOpenMark({ ...threadOpenMark, total: serverReplyCountRef.current });
+      return;
+    }
+    landedMarkRef.current = threadOpenMark;
+    const marker = threadNewMarkerRef.current;
+    const bridge = threadHistoryBridgeRef.current;
+    if (!marker || !bridge) {
+      threadLandingPendingRef.current = false;
+      return;
+    }
+    // Mount a little context above the line, then bring the line to the top of the view.
+    bridge.ensureIndexMounted(Math.max(0, marker.afterCount - 2), { scrollTop: false });
+    bridge.runAfterMount(
+      () => {
+        const sb = threadScrollRef.current;
+        if (sb && !sb.isDestroyed && sb.findDescendantById("tmsg-new-marker")) {
+          sb.scrollChildIntoView("tmsg-new-marker", { align: "start", inset: 1 });
+        }
+        threadLandingPendingRef.current = false;
+      },
+      { settled: true },
+    );
+  }, [loadedThreadRootId, threadOpenMark]);
+
+  // While a thread is open, keep recording how far the human has read.
+  useEffect(() => {
+    if (!activeThreadId) return;
+    const timer = setInterval(() => commitThreadSeen(activeThreadId), 1_000);
+    return () => clearInterval(timer);
+  }, [activeThreadId, commitThreadSeen]);
+
+  // At start, return to the thread that was open in the restored conversation.
+  const didInitialLandingRef = useRef(false);
+  useEffect(() => {
+    if (didInitialLandingRef.current) return;
+    didInitialLandingRef.current = true;
+    const cur = targetRef.current;
+    if (cur.kind !== "team" && cur.kind !== "group") return;
+    const conv = navTargetToConversationId(cur) ?? "";
+    const last = readStateRef.current.lastThreadByConv[conv];
+    if (last) openThread(last, conv);
+    else pendingLandingConvRef.current = conv;
+  }, [openThread]);
 
   const activeThreadGuests = useMemo<ThreadGuestEntry[]>(() => {
     if (sidePanel?.kind !== "thread" || !activeThreadObj) return [];
@@ -3771,6 +4413,8 @@ export function WorkspaceApp({
   // - Tab / Shift+Tab remain supported as an alternative cycle across all regions.
   useKeyboard((key) => {
     if (paletteOpen || legacyModal) return;
+    // Read at the moment of the key, not from the last render (see `focusRegionRef`).
+    const focusRegion = focusRegionRef.current;
     if (dialog && dialog.kind !== "take-control-guard" && dialog.kind !== "help") return;
 
     if (dialog?.kind === "help") {
@@ -4041,23 +4685,13 @@ export function WorkspaceApp({
       return;
     }
 
-    // Tab / Shift+Tab: cycle regions cleanly (and reveal folded sidebar when tabbing into it)
+    // Tab only completes: a name after @ or a command after /. It never moves focus and never types a tab.
     if (key.name === "tab") {
       key.preventDefault();
-      const regions: FocusRegion[] = ["sidebar", "main"];
-      if (target.kind !== "activity") regions.push("composer");
-      if (hasPanel) {
-        regions.push("panel");
-        if (sidePanel?.kind === "thread") regions.push("panel-composer");
+      if (focusRegion === "composer" || focusRegion === "panel-composer") {
+        const prompt = focusRegion === "panel-composer" ? panelPromptRef.current : mainPromptRef.current;
+        if (prompt?.hasCompletions()) prompt.acceptCompletion();
       }
-      const curIdx = Math.max(0, regions.indexOf(focusRegion));
-      const next = regions[(curIdx + (key.shift ? -1 : 1) + regions.length) % regions.length]!;
-      if (next === "sidebar" && !layout.showSidebar) {
-        setSidebarRevealed(true);
-      } else if (next !== "sidebar" && sidebarRevealed) {
-        setSidebarRevealed(false);
-      }
-      setFocusRegion(next);
       return;
     }
 
@@ -4081,6 +4715,7 @@ export function WorkspaceApp({
         setAnsweringRequest(null);
         return;
       }
+      // One step back each time: stop typing, then up one level, then the list. The list is where it ends.
       if (focusRegion === "panel-composer") {
         setFocusRegion("panel");
         return;
@@ -4089,25 +4724,16 @@ export function WorkspaceApp({
         setFocusRegion("main");
         return;
       }
-      if (focusRegion === "sidebar" && sidebarRevealed) {
-        setSidebarRevealed(false);
+      if (focusRegion === "sidebar") {
+        return;
+      }
+      if (focusRegion === "panel" && sidePanel?.kind === "thread") {
+        closeThread();
+        return;
+      }
+      if (sidePanel && sidePanel.kind !== "thread") {
+        setSidePanel(null);
         setFocusRegion(target.kind === "activity" ? "main" : "composer");
-        return;
-      }
-      if (focusRegion === "panel" && sidePanel) {
-        setSidePanel(null);
-        setReaderZoom((z) => (z === "panel" ? null : z));
-        setFocusRegion(target.kind === "activity" ? "main" : "main");
-        return;
-      }
-      if (sidePanel) {
-        setSidePanel(null);
-        return;
-      }
-      if (target.kind === "session") {
-        setReaderZoom(null);
-        setTarget(target.returnTo);
-        setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
         return;
       }
       if (focusRegion === "main") {
@@ -4323,13 +4949,7 @@ export function WorkspaceApp({
             return true;
           }
           if (which === "thread") {
-            setSidePanel(null);
-            setReaderZoom((z) => (z === "panel" ? null : z));
-            setFocusRegion("main");
-          } else if (target.kind === "session") {
-            setReaderZoom(null);
-            setTarget(target.returnTo);
-            setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+            closeThread();
           } else {
             if (readerZoom === "main") setReaderZoom(null);
             if (!layout.showSidebar) setSidebarRevealed(true);
@@ -4342,12 +4962,27 @@ export function WorkspaceApp({
       }
     };
 
-    // TYPING mode (main composer or thread drawer composer)
+    // TYPING mode (the message box of the page, or of the open thread)
     // Plain Enter is handled natively by OpenTUI `<textarea onSubmit>` (OpenCode pattern)!
     if (focusRegion === "composer" || focusRegion === "panel-composer") {
       const isPanel = focusRegion === "panel-composer";
       const activeRef = isPanel ? panelComposerRef.current : mainComposerRef.current;
       const activePrompt = isPanel ? panelPromptRef.current : mainPromptRef.current;
+      const plain = !key.ctrl && !key.meta && !key.shift;
+      // The box for this destination is not on screen yet (a thread that is still opening). Hold what is typed
+      // and put it into the box when it appears, so nothing typed right after Enter is lost or run as a command.
+      if (!activeRef || activeRef.isDestroyed) {
+        const seq = key.sequence ?? "";
+        if (!key.ctrl && !key.meta && seq.length >= 1 && !/[\x00-\x1f\x7f]/.test(seq)) {
+          key.preventDefault();
+          const held = pendingTypedRef.current;
+          pendingTypedRef.current = {
+            region: focusRegion,
+            text: `${held && held.region === focusRegion ? held.text : ""}${seq}`,
+          };
+        }
+        return;
+      }
       const liveText = readLiveDraft(isPanel);
       if (activePrompt?.hasCompletions()) {
         if (key.name === "up") {
@@ -4367,11 +5002,33 @@ export function WorkspaceApp({
         setFocusRegion("main");
         return;
       }
-      // Spatial left arrow from an empty composer steps left (sidebar from main composer; thread reader from panel composer)
-      if (key.name === "left" && !key.ctrl && !key.meta && !key.shift && liveText.length === 0) {
+      // On a team's page the lit thread is chosen and opened without leaving the box: ↑ ↓ choose, and Enter opens
+      // it while nothing has been typed. With text in the box, Enter sends and ↑ ↓ move in the text first.
+      if (!isPanel && onTeamPage && !answeringRequest) {
+        if (key.name === "up" && plain && !canMoveCursorUpInTextarea(activeRef)) {
+          key.preventDefault();
+          moveTeamSelection(-1);
+          return;
+        }
+        if (key.name === "down" && plain && !canMoveCursorDownInTextarea(activeRef)) {
+          key.preventDefault();
+          moveTeamSelection(1);
+          return;
+        }
+        const wantsOpen =
+          ((key.name === "return" || key.name === "kpenter") && plain && liveText.trim().length === 0) ||
+          (key.name === "right" && plain && liveText.length === 0);
+        if (wantsOpen && teamItemsRef.current.length > 0) {
+          key.preventDefault();
+          openTeamItem(teamSelIdxRef.current);
+          return;
+        }
+      }
+      // ← from an empty box is one step back: from a thread to the team's threads, from a page to the list.
+      if (key.name === "left" && plain && liveText.length === 0) {
         key.preventDefault();
-        if (isPanel) {
-          setFocusRegion("panel");
+        if (isPanel && sidePanel?.kind === "thread") {
+          closeThread();
         } else {
           if (!layout.showSidebar) setSidebarRevealed(true);
           setFocusRegion("sidebar");
@@ -4379,12 +5036,12 @@ export function WorkspaceApp({
         return;
       }
       // Edge ↑/↓ in composer: scroll the focused pane by 1 line only when cursor is already at top/bottom edge!
-      if (key.name === "up" && !key.ctrl && !key.meta && !key.shift && !canMoveCursorUpInTextarea(activeRef)) {
+      if (key.name === "up" && plain && !canMoveCursorUpInTextarea(activeRef)) {
         key.preventDefault();
         scrollPaneBy(activeScrollPane, -1);
         return;
       }
-      if (key.name === "down" && !key.ctrl && !key.meta && !key.shift && !canMoveCursorDownInTextarea(activeRef)) {
+      if (key.name === "down" && plain && !canMoveCursorDownInTextarea(activeRef)) {
         key.preventDefault();
         scrollPaneBy(activeScrollPane, 1);
         return;
@@ -4567,6 +5224,45 @@ export function WorkspaceApp({
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           runWelcomeAction(welcomeActionIdx);
+        }
+      } else if (onTeamPage) {
+        // A team's list of threads, with the keyboard on the list (reading mode).
+        const letter = !key.ctrl && !key.meta ? key.sequence : undefined;
+        if (key.name === "up" || letter === "k") {
+          key.preventDefault();
+          moveTeamSelection(-1);
+        } else if (key.name === "down" || letter === "j") {
+          key.preventDefault();
+          moveTeamSelection(1);
+        } else if (key.name === "home" || letter === "g") {
+          key.preventDefault();
+          moveTeamSelection(0, "first");
+        } else if (key.name === "end" || letter === "G") {
+          key.preventDefault();
+          moveTeamSelection(0, "last");
+        } else if (key.name === "pageup" || (key.ctrl && key.name === "u")) {
+          key.preventDefault();
+          scrollPaneBy("stream", key.name === "pageup" ? -pageStep : -halfPage);
+        } else if (key.name === "pagedown" || (key.ctrl && key.name === "d")) {
+          key.preventDefault();
+          scrollPaneBy("stream", key.name === "pagedown" ? pageStep : halfPage);
+        } else if (key.name === "return" || key.name === "kpenter" || key.name === "right" || letter === "l") {
+          key.preventDefault();
+          if (teamItemsRef.current.length > 0) openTeamItem(teamSelIdxRef.current);
+          else setFocusRegion("composer");
+        } else if (letter === "r" || letter === "i") {
+          key.preventDefault();
+          setFocusRegion("composer");
+        } else if (key.name === "left" || letter === "q") {
+          key.preventDefault();
+          if (!layout.showSidebar) setSidebarRevealed(true);
+          setFocusRegion("sidebar");
+        } else if (letter === "?" || letter === "h") {
+          key.preventDefault();
+          setDialog({ kind: "help" });
+        } else if (letter === ":") {
+          key.preventDefault();
+          setPaletteOpen(true);
         }
       } else {
         // Conversation stream READER mode
@@ -4815,8 +5511,7 @@ export function WorkspaceApp({
         }
         if (key.name === "left") {
           key.preventDefault();
-          if (readerZoom === "panel") setReaderZoom(null);
-          setFocusRegion("main");
+          closeThread();
         } else if (key.name === "right") {
           key.preventDefault();
           setFocusRegion("panel-composer");
@@ -4913,7 +5608,7 @@ export function WorkspaceApp({
               snapshot={snapshot}
               onSelect={selectSidebarItem}
             />
-            {layout.showMain ? (
+            {layout.showMain || layout.showPanel ? (
               <box width={1} height={bodyHeight} backgroundColor={T.paper}>
                 <text fg={T.border}>{"│\n".repeat(bodyHeight)}</text>
               </box>
@@ -5015,6 +5710,42 @@ export function WorkspaceApp({
               onInterrupt={() => void backend.interruptSession?.(activeTier2Session.id)}
               onTakeControl={() => handleTakeControlRequest(activeTier2Session)}
               onReviewPermission={handleReviewPermission}
+            />
+          ) : activePageChannel && teamPageData ? (
+            <TeamPage
+              width={layout.mainWidth}
+              height={bodyHeight}
+              title={convTitle}
+              subtitle={[
+                `${activeMembers.length} ${activeMembers.length === 1 ? "agent" : "agents"}`,
+                activePointPerson ? `${activePointPerson.name} answers first` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              items={teamItems}
+              selectedIndex={teamSelIdx}
+              listFocused={!overlayOpen && focusRegion === "main"}
+              boxFocused={!overlayOpen && !readerPrompt && focusRegion === "composer"}
+              narrowMode={layout.narrowMode}
+              previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
+              awaitingTotal={awaiting.length}
+              boardDisconnected={boardDisconnected}
+              typingNames={channelTypingNames}
+              typingThreadIds={boardTyping.typingThreadIds}
+              sendingIds={teamPageData.sendingIds}
+              reducedMotion={reducedMotion}
+              scrollboxRef={streamScrollRef}
+              draftKey={mainDraftKey}
+              draftsRef={draftsRef}
+              resolveAudience={resolveMainAudience}
+              computeCompletions={computeCompletions}
+              onSubmitDraft={submitMainDraft}
+              sending={sendingKeys.has(mainDraftKey)}
+              textareaRef={mainComposerRef}
+              promptControlRef={mainPromptRef}
+              onFocusComposer={() => setFocusRegion("composer")}
+              onOpenMenu={handleOpenMenu}
+              onOpenItem={openTeamItem}
             />
           ) : (
             <ConversationPane
@@ -5157,6 +5888,16 @@ export function WorkspaceApp({
                 width={layout.panelWidth}
                 height={bodyHeight}
                 channelTitle={convTitle}
+                threadTitle={
+                  activeThreadObj
+                    ? stripInlineMarkdown(
+                        activeThreadObj.root.text.split(/\r?\n/).find((l) => l.trim()) ?? "",
+                      ).slice(0, 160)
+                    : undefined
+                }
+                ground={T.paper}
+                previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
+                newMarker={threadNewMarker}
                 thread={activeThreadObj}
                 loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
                 sessions={snapshot.sessions}
@@ -5214,7 +5955,7 @@ export function WorkspaceApp({
                       layout.panelWidth +
                       (threadFilter ? threadFilter.matchedRows.length + 1 : 0)
                     }
-                    ground={T.pane}
+                    ground={T.paper}
                   />
                 }
                 draftKey={threadDraftKey}
@@ -5315,93 +6056,83 @@ export function WorkspaceApp({
       >
         {(() => {
           const isTypingMode = focusRegion === "composer" || focusRegion === "panel-composer";
+          const threadOpen = sidePanel?.kind === "thread";
           const isReaderMode =
-            (focusRegion === "main" && target.kind !== "activity" && !isWorkspaceEmpty) ||
-            (focusRegion === "panel" && sidePanel?.kind === "thread");
-          const modeLabel = isTypingMode ? "TYPING" : isReaderMode ? "READER" : "KEYS";
-          const modeTone: Tone = isTypingMode ? "focus" : isReaderMode ? "working" : "neutral";
-
-          const selectedPost =
-            focusRegion === "main" && target.kind !== "activity"
-              ? displayedPosts[Math.min(postIdx, Math.max(0, displayedPosts.length - 1))]
-              : undefined;
-          const selectedArt = selectedPost
-            ? (selectedPost.artifact ?? findArtifactForMessage(selectedPost.message, activeArtifacts))
-            : undefined;
-          const enterLabel = isTypingMode
-            ? "send"
-            : selectedArt && selectedPost?.replyCount === 0
-              ? "open artifact"
-              : selectedArt
-                ? "thread"
-                : "open";
+            (focusRegion === "main" && target.kind !== "activity" && !isWorkspaceEmpty && !onTeamPage) ||
+            (focusRegion === "panel" && threadOpen);
+          const modeLabel = isTypingMode ? "TYPING" : focusRegion === "sidebar" ? "LIST" : "READING";
+          const modeTone: Tone = isTypingMode ? "focus" : focusRegion === "sidebar" ? "neutral" : "working";
           const isNarrowFooter = columns < 100;
-          const hints =
-            isWorkspaceEmpty && focusRegion === "main"
-              ? [
-                  { key: "←/→", label: "choose" },
-                  { key: "↵", label: "open" },
-                  { key: "r/Tab", label: "message box" },
-                  { key: "^K", label: "commands" },
-                ]
-              : isWorkspaceEmpty && focusRegion === "composer"
-                ? [
-                    { key: "↵", label: enterLabel },
-                    { key: "Shift+Tab", label: "setup actions" },
-                    { key: "^K", label: "commands" },
-                  ]
-                : focusRegion === "sidebar"
-                  ? [
-                      { key: "↑/↓", label: "move" },
-                      { key: "→/↵", label: "open" },
-                      { key: "r", label: "type" },
-                      { key: "n", label: "new" },
-                      { key: "S", label: "settings" },
-                      { key: "?", label: "help" },
-                    ]
-                  : isReaderMode
-                    ? buildReaderFooterHints({
-                        narrow: isNarrowFooter,
-                        isThread: focusRegion === "panel" && sidePanel?.kind === "thread",
-                        isWatching: target.kind === "session",
-                        followMode:
-                          focusRegion === "panel" && sidePanel?.kind === "thread"
-                            ? threadFollowMode
-                            : streamFollowMode,
-                        zoomed:
-                          focusRegion === "panel" && sidePanel?.kind === "thread"
-                            ? readerZoom === "panel"
-                            : readerZoom === "main",
-                        enterLabel,
-                      })
-                    : focusRegion === "panel"
-                      ? [
-                          { key: "↑/↓", label: "move" },
-                          { key: "↵", label: "open" },
-                          { key: "←", label: "channel" },
-                          { key: "Esc", label: "close" },
-                        ]
-                      : isNarrowFooter
-                        ? [
-                            { key: "↵", label: enterLabel },
-                            { key: "Esc", label: "read/scroll" },
-                            { key: "PgUp/Dn", label: "scroll" },
-                            { key: "^K", label: "jump" },
-                          ]
-                        : [
-                            { key: "↵", label: enterLabel },
-                            { key: "Esc", label: "read / scroll" },
-                            { key: "PgUp/Dn", label: "scroll" },
-                            { key: "←", label: focusRegion === "panel-composer" ? "thread" : "sidebar" },
-                            { key: "^K", label: "jump" },
-                            ...(activeTeam || activeGroup
-                              ? [
-                                  { key: "/agents", label: "" },
-                                  { key: "/panes", label: "" },
-                                ]
-                              : []),
-                            { key: "/artifacts", label: "" },
-                          ];
+          // One step back from here, in words. Esc and ← (from an empty box) both lead there.
+          const backLabel = threadOpen ? `threads of ${convTitle}` : "the list";
+          const jumpHint = { key: "^K", label: "jump or help" };
+
+          let hints: Array<{ key: string; label: string }>;
+          if (isWorkspaceEmpty && focusRegion === "main") {
+            hints = [
+              { key: "←/→", label: "choose" },
+              { key: "↵", label: "open" },
+              { key: "↓", label: "message box" },
+              jumpHint,
+            ];
+          } else if (isWorkspaceEmpty && isTypingMode) {
+            hints = [{ key: "↵", label: "send" }, { key: "↑", label: "setup actions" }, jumpHint];
+          } else if (focusRegion === "sidebar") {
+            hints = [
+              { key: "↑↓", label: "move" },
+              { key: "↵", label: "open" },
+              { key: "n", label: "new team" },
+              jumpHint,
+              { key: "?", label: "all keys" },
+            ];
+          } else if (isTypingMode && onTeamPage && !answeringRequest) {
+            hints = [
+              { key: "↑↓", label: "choose a thread" },
+              { key: "↵", label: isNarrowFooter ? "open, or send text" : "open it, or send what you typed" },
+              { key: "Esc", label: "stop typing" },
+              jumpHint,
+            ];
+          } else if (isTypingMode) {
+            hints = [
+              { key: "↵", label: "send" },
+              { key: "PgUp/PgDn", label: "read back" },
+              { key: "Esc", label: "stop typing" },
+              jumpHint,
+            ];
+          } else if (focusRegion === "main" && target.kind === "activity") {
+            hints = [
+              { key: "↑↓", label: "move" },
+              { key: "↵", label: "open" },
+              { key: "Esc", label: "the list" },
+              jumpHint,
+            ];
+          } else if (focusRegion === "main" && onTeamPage) {
+            hints = [
+              { key: "↑↓", label: "choose a thread" },
+              { key: "↵", label: "open" },
+              { key: "r", label: "write" },
+              { key: "Esc", label: "the list" },
+              { key: "h", label: "all keys" },
+            ];
+          } else if (isReaderMode) {
+            const inThread = focusRegion === "panel" && threadOpen;
+            hints = buildReaderFooterHints({
+              narrow: isNarrowFooter,
+              isThread: inThread,
+              isWatching: target.kind === "session",
+              followMode: inThread ? threadFollowMode : streamFollowMode,
+              zoomed: inThread ? readerZoom === "panel" : readerZoom === "main",
+              backLabel,
+            });
+          } else {
+            // The agents or artifacts drawer.
+            hints = [
+              { key: "↑↓", label: "move" },
+              { key: "↵", label: "open" },
+              { key: "Esc", label: "close" },
+              jumpHint,
+            ];
+          }
           const pillW = modeLabel.length + 3;
           return (
             <>
@@ -5592,10 +6323,15 @@ export function WorkspaceApp({
         >
           <box flexDirection="column" gap={0}>
             <text fg={T.dim}>
-              TYPING mode sends letters to the composer. Press Esc anytime for READER / KEYS (drafts stay safe).
+              In the message box, what you type is text. Esc stops typing; then letters are reading keys. Your text
+              is kept.
             </text>
-            <text fg={T.ink}>{"Esc           TYPING → stop follow → clear count → READER → close / sidebar"}</text>
-            <text fg={T.ink}>{"Ctrl+K / :    Quick Switcher · Ctrl+] jump to waiting · Tab/S-Tab cycle regions"}</text>
+            <text fg={T.ink}>{"Enter         open what is lit · in the message box: send"}</text>
+            <text fg={T.ink}>{"Esc           one step back: stop typing → the team's threads → the list"}</text>
+            <text fg={T.ink}>{"↑ ↓           choose · in your text: move the cursor · ← back · → open"}</text>
+            <text fg={T.ink}>{"Tab           complete a name after @ or a command after /"}</text>
+            <text fg={T.ink}>{"Ctrl+K / :    jump to a team, agent or command · Ctrl+] next request for you"}</text>
+            <text fg={T.dim}>Reading keys:</text>
             {buildReaderHelpRows().map((row) => (
               <box key={row.keys} flexDirection="row">
                 <box width={18} flexShrink={0}>

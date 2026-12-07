@@ -5,7 +5,7 @@ import type { AgentSession, BoardMessage, BoardThread } from "../../shared/proto
 import type { ArtifactSummary } from "../../shared/artifacts.js";
 import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
 import { getActiveThemeName, statusGlyph, T } from "../tokens.js";
-import { truncateToWidth } from "../text-wrap.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import {
   formatHumanStatus,
   formatSpecTimestamp,
@@ -136,6 +136,14 @@ export interface ThreadDrawerProps {
   onRemoveGuest: (profile: string) => void;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
   onClose: () => void;
+  /** First line of the thread's first post, shown in the header next to the team's name. */
+  threadTitle?: string;
+  /** Background of the whole view. The thread is the page being read, so it sits on the main ground. */
+  ground?: string;
+  /** Shown in the header when the list (which carries the badge otherwise) is not on screen. */
+  previewBadge?: boolean;
+  /** Where to draw "new since you left": before the reply at index `afterCount`. */
+  newMarker?: { afterCount: number; count: number } | null;
 }
 
 const ThreadMessageRow = memo(function ThreadMessageRow(props: {
@@ -147,9 +155,10 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
   syntaxStyle: SyntaxStyle;
   renderBlock?: MarkdownOptions["renderBlock"];
   searchController?: NativeSearchController;
+  ground: string;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
 }) {
-  const { msg, isRoot, author, passage, isPassageSelected, syntaxStyle, renderBlock, searchController, onOpenArtifactPassage } = props;
+  const { msg, isRoot, author, passage, isPassageSelected, syntaxStyle, renderBlock, searchController, ground, onOpenArtifactPassage } = props;
   const inlineHook = useMemo(
     () => makeSearchInlineHook(searchController, msg.id),
     [searchController, msg.id],
@@ -164,7 +173,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
       paddingLeft={2}
       paddingRight={2}
       marginBottom={1}
-      backgroundColor={T.pane}
+      backgroundColor={ground}
     >
       <box height={1} flexDirection="row" justifyContent="space-between">
         <text wrapMode="none">
@@ -191,7 +200,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
         renderBlock={renderBlock}
         inlineHook={inlineHook}
         fg={isRoot ? T.ink : T.dim}
-        bg={T.pane}
+        bg={ground}
         conceal={true}
       />
     </box>
@@ -200,6 +209,8 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
 
 const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   width: number;
+  ground: string;
+  newMarker?: { afterCount: number; count: number } | null;
   thread: BoardThread | null;
   loadingError?: string | null;
   sessions?: readonly AgentSession[];
@@ -227,6 +238,8 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     filterView,
     rebuildingFilterView,
     onOpenArtifactPassage,
+    ground,
+    newMarker,
   } = props;
 
   const renderer = useRenderer();
@@ -287,10 +300,30 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         syntaxStyle={syntaxStyle}
         renderBlock={codeRenderer}
         searchController={searchController}
+        ground={ground}
         onOpenArtifactPassage={onOpenArtifactPassage}
       />
     );
   };
+
+  // "new since you left": one line before the first reply the human had not seen when the thread was opened.
+  const markerLabel = newMarker
+    ? newMarker.afterCount === 0
+      ? ` not read yet (${newMarker.count}) `
+      : ` new since you left (${newMarker.count}) `
+    : "";
+  const markerSide = Math.max(3, Math.floor((innerW - markerLabel.length) / 2));
+  const renderMarker = () => (
+    <box key="tmsg-new-marker" id="tmsg-new-marker" height={1} paddingLeft={2} marginBottom={1}>
+      <text wrapMode="none">
+        <span fg={T.focus}>{"─".repeat(markerSide)}</span>
+        <span fg={T.focus}>
+          <b>{markerLabel}</b>
+        </span>
+        <span fg={T.focus}>{"─".repeat(markerSide)}</span>
+      </text>
+    </box>
+  );
 
   return (
     <box
@@ -300,7 +333,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       flexShrink={1}
       flexBasis={0}
       width={width}
-      backgroundColor={T.pane}
+      backgroundColor={ground}
     >
     <scrollbox
       ref={setRef}
@@ -309,11 +342,11 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       flexShrink={1}
       flexBasis={0}
       width={width}
-      backgroundColor={T.pane}
+      backgroundColor={ground}
       stickyScroll={true}
       stickyStart="bottom"
       viewportCulling={true}
-      verticalScrollbarOptions={nativeScrollbarOptions(T.pane)}
+      verticalScrollbarOptions={nativeScrollbarOptions(ground)}
       paddingTop={1}
     >
       {loadingError ? (
@@ -325,7 +358,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
           <text fg={T.muted}>Loading thread…</text>
         </box>
       ) : filterView ? (
-        <FilteredLinesList filterView={filterView} itemPrefix="tmsg-" ground={T.pane} padX={2} />
+        <FilteredLinesList filterView={filterView} itemPrefix="tmsg-" ground={ground} padX={2} />
       ) : (
         <box flexDirection="column" paddingBottom={1}>
           {renderMsg(thread.root, true)}
@@ -342,7 +375,10 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
               </text>
             </box>
           ) : null}
-          {visibleReplies.map((r) => renderMsg(r, false))}
+          {visibleReplies.flatMap((r, i) => {
+            const row = renderMsg(r, false);
+            return newMarker && history.startIndex + i === newMarker.afterCount ? [renderMarker(), row] : [row];
+          })}
         </box>
       )}
     </scrollbox>
@@ -354,10 +390,10 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         width={width}
         height="100%"
         paddingTop={1}
-        backgroundColor={T.pane}
+        backgroundColor={ground}
         zIndex={10}
       >
-        <FilteredLinesList filterView={rebuildingFilterView} itemPrefix="tmsg-ov-" ground={T.pane} padX={2} />
+        <FilteredLinesList filterView={rebuildingFilterView} itemPrefix="tmsg-ov-" ground={ground} padX={2} />
       </box>
     ) : null}
     </box>
@@ -366,6 +402,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
 
 export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps) {
   const { width, height, channelTitle, thread, loadingError, sessions, guests, narrowMode, focusedRegion } = props;
+  const ground = props.ground ?? T.pane;
   const composerFocused = focusedRegion === "panel-composer" && Boolean(thread);
   const [localGuestsExpanded, setLocalGuestsExpanded] = useState(false);
   const rootId = thread?.root.id;
@@ -399,7 +436,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
   );
 
   return (
-    <box flexDirection="column" width={width} height={height} backgroundColor={T.pane}>
+    <box flexDirection="column" width={width} height={height} backgroundColor={ground}>
       <box
         height={1}
         flexShrink={0}
@@ -409,15 +446,28 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         flexDirection="row"
         justifyContent="space-between"
       >
-        <text onMouseDown={narrowMode ? props.onClose : undefined}>
-          {narrowMode ? <span fg={T.focus}>‹ {channelTitle}  ·  </span> : null}
+        <text wrapMode="none" onMouseDown={props.onClose}>
+          <span fg={T.focus}>{narrowMode ? "‹ " : ""}</span>
+          <span fg={T.dim}>{truncateToWidth(channelTitle, Math.max(8, Math.floor(width * 0.3)))}</span>
+          <span fg={T.muted}>{"  /  "}</span>
           <span fg={T.ink}>
-            <b>Thread</b>
+            <b>
+              {truncateToWidth(
+                props.threadTitle || "Thread",
+                Math.max(
+                  10,
+                  width -
+                    Math.min(displayWidth(channelTitle), Math.floor(width * 0.3)) -
+                    28 -
+                    (props.previewBadge ? 9 : 0),
+                ),
+              )}
+            </b>
           </span>
-          {!narrowMode ? <span fg={T.muted}>  ·  {channelTitle}</span> : null}
+          {props.previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
         </text>
-        <text fg={T.muted} onMouseDown={props.onClose}>
-          Esc {focusedRegion === "panel-composer" ? "scroll" : "close"}
+        <text wrapMode="none" fg={T.muted}>
+          {thread ? `${thread.replies.length} ${thread.replies.length === 1 ? "reply" : "replies"}` : ""}
         </text>
       </box>
       <box height={1} flexShrink={0} width={width}>
@@ -521,6 +571,8 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         filterView={props.filterView}
         rebuildingFilterView={props.rebuildingFilterView}
         onOpenArtifactPassage={props.onOpenArtifactPassage}
+        ground={ground}
+        newMarker={props.newMarker}
       />
 
       {props.readerStatusSlot ?? null}
@@ -529,7 +581,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         <TypingIndicatorBar
           names={props.typingNames}
           width={width}
-          ground={T.pane}
+          ground={ground}
           reducedMotion={props.reducedMotion}
         />
       ) : null}
@@ -544,11 +596,6 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         onSubmit={props.onSubmitDraft}
         sending={props.sending || !thread}
         maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
-        checkboxLine={{
-          label: `Also send to ${channelTitle}`,
-          checked: props.alsoSendToChannel,
-          onToggle: props.onToggleAlsoSend,
-        }}
         textareaRef={props.textareaRef}
         controlRef={props.promptControlRef}
         onFocusClick={props.onFocusComposer}

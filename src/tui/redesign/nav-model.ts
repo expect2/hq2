@@ -1,0 +1,438 @@
+import type { AgentSession, BoardThreadSummary } from "../../shared/protocol.js";
+import { normalizeChannel } from "../../daemon/board-router.js";
+import { resolveDisplayAuthorName, stripInlineMarkdown } from "./model.js";
+
+/**
+ * Navigation model for the "threads first" workspace (UX rework, steps 1 and 2).
+ *
+ * A Board channel holds three different things as top-level posts, and only one of them is something the human
+ * reads as a conversation:
+ *
+ * - a **thread**: a post from the human, or from an agent and addressed to the room (kickoffs, reports, decisions,
+ *   artifact cards). These are listed, newest activity first.
+ * - an **agent message**: the Board copy of `hq2 send` between agents. `sendMessageToSession` writes those as
+ *   `@hq2/<profile>: <text>` (or `@<name>: <text>`) under the sender's profile, with no label. On real channels they
+ *   outnumber threads 30 to 1, which buried the threads.
+ * - a **notice**: a bracketed status line posted by hq2 itself, e.g. `[quota warning] ...`.
+ *
+ * Agent messages and notices are folded into one line under the threads.
+ */
+export type PostClass = "thread" | "agent-message" | "notice";
+
+const AGENT_MESSAGE_PREFIX = /^@((?:hq2\/)?[A-Za-z0-9_.-]+):\s+/;
+const NOTICE_PREFIX = /^\[[a-z][a-z0-9 _-]{1,40}\]\s/i;
+
+export interface ClassifyOptions {
+  /** Handles that mean "the human" (`you`, the Board user). A post that starts by addressing one is a thread. */
+  humanHandles?: readonly string[];
+  /** Threads the human has written in from this client. They stay threads whatever their shape. */
+  joinedThreadIds?: ReadonlySet<string> | ReadonlyMap<string, unknown>;
+}
+
+function isHumanHandle(raw: string, humanHandles: readonly string[] | undefined): boolean {
+  const cleaned = raw.replace(/^hq2\//i, "").toLowerCase();
+  if (cleaned === "you" || cleaned === "human") return true;
+  return (humanHandles ?? []).some((h) => h.trim().replace(/^@/, "").toLowerCase() === cleaned);
+}
+
+/** Splits the Board copy of an agent-to-agent send into its recipient and its text. */
+export function parseAgentMessage(text: string): { to: string; body: string } | null {
+  const trimmed = text.trimStart();
+  const m = AGENT_MESSAGE_PREFIX.exec(trimmed);
+  if (!m) return null;
+  return { to: m[1]!, body: trimmed.slice(m[0].length) };
+}
+
+export function classifyPost(th: BoardThreadSummary, opts: ClassifyOptions = {}): PostClass {
+  if (th.isHuman) return "thread";
+  if (opts.joinedThreadIds?.has(th.id)) return "thread";
+  const labels = th.labels ?? {};
+  // Anything carrying a label was published on purpose: artifacts, decisions, review requests.
+  if (Object.keys(labels).length > 0) return "thread";
+  const rootText = th.rootText ?? th.title;
+  const parsed = parseAgentMessage(rootText);
+  if (parsed) {
+    return isHumanHandle(parsed.to, opts.humanHandles) ? "thread" : "agent-message";
+  }
+  if (th.replyCount === 0 && NOTICE_PREFIX.test(rootText.trimStart())) return "notice";
+  return "thread";
+}
+
+/**
+ * One list out of the board-wide listing and the per-channel listings. The board-wide listing holds only the
+ * newest posts of the whole board, so a busy channel pushes other channels' threads out of it; the per-channel
+ * listings bring them back. When both know a thread, the fresher entry wins.
+ */
+export function mergeThreadLists(
+  global: readonly BoardThreadSummary[],
+  perChannel: Readonly<Record<string, readonly BoardThreadSummary[]>>,
+): BoardThreadSummary[] {
+  const lists = Object.values(perChannel);
+  if (lists.length === 0) return global as BoardThreadSummary[];
+  const byId = new Map<string, BoardThreadSummary>();
+  const take = (th: BoardThreadSummary) => {
+    const prev = byId.get(th.id);
+    if (
+      !prev ||
+      th.updatedAt.localeCompare(prev.updatedAt) > 0 ||
+      (th.updatedAt === prev.updatedAt && th.replyCount > prev.replyCount)
+    ) {
+      byId.set(th.id, th);
+    }
+  };
+  for (const th of global) take(th);
+  for (const list of lists) for (const th of list) take(th);
+  return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Read state: what the human has seen, kept on this machine only.
+// ---------------------------------------------------------------------------------------------------------------
+
+export interface ThreadReadMark {
+  /** Number of replies the human had seen when they last looked. */
+  seen: number;
+  /** When they last looked. */
+  at: string;
+  /** Reply that was at the top of the view when they left while scrolled up. */
+  anchorId?: string;
+  /** True when the human has sent a message in this thread from this client. */
+  joined?: boolean;
+}
+
+export interface ReadState {
+  version: 1;
+  /** Posts created before this moment and never opened count as already seen. */
+  baselineAt: string;
+  threads: Record<string, ThreadReadMark>;
+  /** The thread last open in each conversation, so opening a team returns to it. */
+  lastThreadByConv: Record<string, string>;
+}
+
+export function emptyReadState(nowIso: string): ReadState {
+  return { version: 1, baselineAt: nowIso, threads: {}, lastThreadByConv: {} };
+}
+
+export function parseReadState(raw: unknown, nowIso: string): ReadState {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return emptyReadState(nowIso);
+  const obj = raw as Record<string, unknown>;
+  const out = emptyReadState(typeof obj.baselineAt === "string" && obj.baselineAt ? obj.baselineAt : nowIso);
+  if (obj.threads && typeof obj.threads === "object" && !Array.isArray(obj.threads)) {
+    for (const [id, value] of Object.entries(obj.threads as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue;
+      const v = value as Record<string, unknown>;
+      if (typeof v.seen !== "number" || !Number.isFinite(v.seen)) continue;
+      out.threads[id] = {
+        seen: Math.max(0, Math.floor(v.seen)),
+        at: typeof v.at === "string" ? v.at : out.baselineAt,
+        ...(typeof v.anchorId === "string" && v.anchorId ? { anchorId: v.anchorId } : {}),
+        ...(v.joined === true ? { joined: true } : {}),
+      };
+    }
+  }
+  if (obj.lastThreadByConv && typeof obj.lastThreadByConv === "object" && !Array.isArray(obj.lastThreadByConv)) {
+    for (const [conv, id] of Object.entries(obj.lastThreadByConv as Record<string, unknown>)) {
+      if (typeof id === "string" && id) out.lastThreadByConv[conv] = id;
+    }
+  }
+  return out;
+}
+
+/**
+ * Replies (and, for a thread the human never saw, the first post) that arrived since the human last looked.
+ * A thread that existed before this client started keeping track counts as seen until something is added to it.
+ */
+export function newCountForThread(th: BoardThreadSummary, rs: ReadState): number {
+  const mark = rs.threads[th.id];
+  if (mark) return Math.max(0, th.replyCount - mark.seen);
+  const baseline = Date.parse(rs.baselineAt);
+  const created = Date.parse(th.createdAt);
+  if (Number.isFinite(created) && Number.isFinite(baseline) && created > baseline) {
+    return th.isHuman ? th.replyCount : th.replyCount + 1;
+  }
+  const updated = Date.parse(th.updatedAt);
+  // Older than the baseline and never opened: we cannot count what was added, only say that something was.
+  return Number.isFinite(updated) && Number.isFinite(baseline) && updated > baseline ? 1 : 0;
+}
+
+/** True when `newCountForThread` is a real count, false when it only knows that something was added. */
+export function isNewCountExact(th: BoardThreadSummary, rs: ReadState): boolean {
+  if (rs.threads[th.id]) return true;
+  const baseline = Date.parse(rs.baselineAt);
+  const created = Date.parse(th.createdAt);
+  return Number.isFinite(created) && Number.isFinite(baseline) && created > baseline;
+}
+
+/**
+ * Records every listed thread that has not changed since tracking started as seen at its current size, so that
+ * later counts are exact. Returns the same object when there is nothing to record.
+ */
+export function seedReadMarks(
+  rs: ReadState,
+  threads: readonly BoardThreadSummary[],
+  opts: ClassifyOptions = {},
+): ReadState {
+  const baseline = Date.parse(rs.baselineAt);
+  if (!Number.isFinite(baseline)) return rs;
+  let next: Record<string, ThreadReadMark> | null = null;
+  for (const th of threads) {
+    if (rs.threads[th.id]) continue;
+    // Agent messages and notices are never counted as new, so they need no mark (there are hundreds of them).
+    if (classifyPost(th, opts) !== "thread") continue;
+    const updated = Date.parse(th.updatedAt);
+    if (!Number.isFinite(updated) || updated > baseline) continue;
+    next ??= { ...rs.threads };
+    next[th.id] = { seen: th.replyCount, at: rs.baselineAt };
+  }
+  return next ? { ...rs, threads: next } : rs;
+}
+
+export function markThreadSeen(
+  rs: ReadState,
+  threadId: string,
+  seen: number,
+  nowIso: string,
+  extra: { anchorId?: string | null; joined?: boolean } = {},
+): ReadState {
+  const prev = rs.threads[threadId];
+  const next: ThreadReadMark = {
+    seen: Math.max(0, Math.floor(seen)),
+    at: nowIso,
+    ...(extra.anchorId ? { anchorId: extra.anchorId } : {}),
+    ...(extra.joined || prev?.joined ? { joined: true } : {}),
+  };
+  if (
+    prev &&
+    prev.seen === next.seen &&
+    (prev.anchorId ?? null) === (next.anchorId ?? null) &&
+    Boolean(prev.joined) === Boolean(next.joined)
+  ) {
+    return rs;
+  }
+  return { ...rs, threads: { ...rs.threads, [threadId]: next } };
+}
+
+export function rememberThreadForConversation(rs: ReadState, convId: string, threadId: string | null): ReadState {
+  if ((rs.lastThreadByConv[convId] ?? null) === threadId) return rs;
+  const lastThreadByConv = { ...rs.lastThreadByConv };
+  if (threadId) lastThreadByConv[convId] = threadId;
+  else delete lastThreadByConv[convId];
+  return { ...rs, lastThreadByConv };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The team page.
+// ---------------------------------------------------------------------------------------------------------------
+
+export interface TeamThreadRow {
+  kind: "thread";
+  id: string;
+  title: string;
+  replyCount: number;
+  newCount: number;
+  /** False when `newCount` only means "something was added" (an old thread this client never opened). */
+  newExact: boolean;
+  /** Author of the first post, as shown. */
+  startedBy: string;
+  /** Latest text in the thread, one line. */
+  latestText: string;
+  updatedAt: string;
+  /** Set when the thread is an open decision or question for the human. */
+  asksYou: boolean;
+  artifactRef?: string;
+}
+
+export interface TeamAgentMessageRow {
+  kind: "agent-message";
+  id: string;
+  from: string;
+  to: string;
+  text: string;
+  replyCount: number;
+  createdAt: string;
+  isNotice: boolean;
+}
+
+export interface TeamFoldRow {
+  kind: "fold";
+  id: "fold";
+  agentMessages: number;
+  notices: number;
+  expanded: boolean;
+}
+
+/** An agent of this team waiting for the human's permission or answer. Listed above the threads. */
+export interface TeamRequestRow {
+  kind: "request";
+  id: string;
+  sessionId: string;
+  agentName: string;
+  requestKind: "permission" | "question";
+  text: string;
+  requestedAt: string;
+}
+
+export type TeamPageRow = TeamThreadRow | TeamFoldRow | TeamAgentMessageRow;
+/** Everything the highlight can rest on, top to bottom. */
+export type TeamPageItem = TeamRequestRow | TeamPageRow;
+
+export interface TeamPage {
+  rows: TeamPageRow[];
+  threadCount: number;
+  /** New replies across the threads (agent messages and notices never count). */
+  newTotal: number;
+}
+
+function oneLine(text: string, max = 400): string {
+  return stripInlineMarkdown(text).slice(0, max);
+}
+
+export function buildTeamPage(options: {
+  threads: readonly BoardThreadSummary[];
+  channel: string;
+  readState: ReadState;
+  sessions: readonly AgentSession[];
+  humanHandles?: readonly string[];
+  settledIds?: ReadonlySet<string>;
+  foldExpanded?: boolean;
+}): TeamPage {
+  const chan = normalizeChannel(options.channel);
+  const joined = new Set(
+    Object.entries(options.readState.threads)
+      .filter(([, mark]) => mark.joined)
+      .map(([id]) => id),
+  );
+  const classify: ClassifyOptions = { humanHandles: options.humanHandles, joinedThreadIds: joined };
+
+  const threadRows: TeamThreadRow[] = [];
+  const otherRows: TeamAgentMessageRow[] = [];
+  for (const th of options.threads) {
+    if (normalizeChannel(th.channel) !== chan) continue;
+    const cls = classifyPost(th, classify);
+    if (cls === "thread") {
+      const labels = th.labels ?? {};
+      const asksYou =
+        labels.status === "open" &&
+        (labels.request === "decision" || labels.request === "question") &&
+        !options.settledIds?.has(th.id);
+      threadRows.push({
+        kind: "thread",
+        id: th.id,
+        title: oneLine(th.title, 200) || "(no text)",
+        replyCount: th.replyCount,
+        newCount: newCountForThread(th, options.readState),
+        newExact: isNewCountExact(th, options.readState),
+        startedBy: resolveDisplayAuthorName(th.isHuman ? undefined : th.authorLabel, options.sessions),
+        latestText: th.replyCount > 0 ? oneLine(th.preview) : "",
+        updatedAt: th.updatedAt,
+        asksYou,
+        ...(labels.artifact ? { artifactRef: labels.artifact } : {}),
+      });
+    } else {
+      const rootText = th.rootText ?? th.title;
+      const parsed = parseAgentMessage(rootText);
+      otherRows.push({
+        kind: "agent-message",
+        id: th.id,
+        from: resolveDisplayAuthorName(th.authorLabel, options.sessions),
+        to: parsed ? resolveDisplayAuthorName(parsed.to, options.sessions) : "",
+        text: oneLine(parsed ? parsed.body : rootText),
+        replyCount: th.replyCount,
+        createdAt: th.updatedAt,
+        isNotice: cls === "notice",
+      });
+    }
+  }
+
+  threadRows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  otherRows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const rows: TeamPageRow[] = [...threadRows];
+  if (otherRows.length > 0) {
+    const notices = otherRows.filter((r) => r.isNotice).length;
+    rows.push({
+      kind: "fold",
+      id: "fold",
+      agentMessages: otherRows.length - notices,
+      notices,
+      expanded: Boolean(options.foldExpanded),
+    });
+    if (options.foldExpanded) rows.push(...otherRows);
+  }
+  return {
+    rows,
+    threadCount: threadRows.length,
+    newTotal: threadRows.reduce((acc, r) => acc + r.newCount, 0),
+  };
+}
+
+/** New replies in a channel's threads, for the count next to a team in the list. */
+export function channelNewCount(
+  threads: readonly BoardThreadSummary[],
+  channel: string,
+  readState: ReadState,
+  humanHandles?: readonly string[],
+): number {
+  return buildTeamPage({ threads, channel, readState, sessions: [], humanHandles }).newTotal;
+}
+
+/** The wording of the folded line, e.g. "113 messages between agents, not addressed to you". */
+export function foldLabel(row: TeamFoldRow): string {
+  const parts: string[] = [];
+  if (row.agentMessages > 0) {
+    parts.push(`${row.agentMessages} ${row.agentMessages === 1 ? "message" : "messages"} between agents`);
+  }
+  if (row.notices > 0) {
+    parts.push(`${row.notices} ${row.notices === 1 ? "notice" : "notices"} from hq2`);
+  }
+  return `${parts.join(" and ")}, not addressed to you`;
+}
+
+/**
+ * Which thread opening a conversation should land in: the one last read there if it still exists, else the only
+ * thread when there is exactly one, else none (the list of threads is shown).
+ */
+export function resolveLandingThread(page: TeamPage, lastThreadId: string | undefined): string | null {
+  const threads = page.rows.filter((r): r is TeamThreadRow => r.kind === "thread");
+  if (lastThreadId && threads.some((t) => t.id === lastThreadId)) return lastThreadId;
+  if (threads.length === 1) return threads[0]!.id;
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Agent states, in words.
+// ---------------------------------------------------------------------------------------------------------------
+
+export type AgentStateTone = "working" | "warn" | "danger" | "muted";
+
+export function agentStateWord(
+  session: Pick<AgentSession, "status" | "desiredState" | "pendingInteraction">,
+  opts: { typing?: boolean; asksYou?: boolean } = {},
+): { word: string; tone: AgentStateTone } {
+  const status: string = session.status;
+  if (opts.asksYou || session.pendingInteraction || status === "waiting_for_input" || status === "needs_permission") {
+    return { word: "asks you", tone: "warn" };
+  }
+  if (session.desiredState !== "running" || status === "stopped") return { word: "stopped", tone: "muted" };
+  if (status === "crashed" || status === "error") return { word: "crashed", tone: "danger" };
+  if (status === "quota_limited") return { word: "out of quota", tone: "warn" };
+  if (opts.typing) return { word: "typing…", tone: "working" };
+  if (status === "working") return { word: "working…", tone: "working" };
+  if (status === "starting") return { word: "starting…", tone: "working" };
+  return { word: "idle", tone: "muted" };
+}
+
+/** "8 hours ago", "3 days ago", "just now": relative times in words for the team page. */
+export function formatAgo(iso: string | undefined, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (sec < 60) return "just now";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} ${min === 1 ? "minute" : "minutes"} ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} ${hr === 1 ? "hour" : "hours"} ago`;
+  const days = Math.floor(hr / 24);
+  return `${days} ${days === 1 ? "day" : "days"} ago`;
+}

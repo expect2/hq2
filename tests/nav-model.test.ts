@@ -1,0 +1,266 @@
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import type { BoardThreadSummary } from "../src/shared/protocol.js";
+import {
+  agentStateWord,
+  buildTeamPage,
+  channelNewCount,
+  classifyPost,
+  emptyReadState,
+  foldLabel,
+  formatAgo,
+  markThreadSeen,
+  mergeThreadLists,
+  newCountForThread,
+  seedReadMarks,
+  parseAgentMessage,
+  parseReadState,
+  rememberThreadForConversation,
+  resolveLandingThread,
+  type TeamFoldRow,
+  type TeamThreadRow,
+} from "../src/tui/redesign/nav-model.js";
+import { createFileReadStateStore, createMemoryReadStateStore } from "../src/tui/redesign/read-state.js";
+
+const BASE = "2026-12-05T00:00:00.000Z";
+
+function post(over: Partial<BoardThreadSummary> & { id: string }): BoardThreadSummary {
+  return {
+    channel: "hq/web",
+    title: over.rootText?.split("\n")[0] ?? "title",
+    preview: "latest reply text",
+    authorLabel: "@web-monk",
+    isHuman: false,
+    labels: {},
+    replyCount: 0,
+    createdAt: "2026-12-04T10:00:00.000Z",
+    updatedAt: "2026-12-04T10:00:00.000Z",
+    ...over,
+  };
+}
+
+describe("classifyPost", () => {
+  it("files the Board copy of an agent-to-agent send as an agent message, with or without replies", () => {
+    expect(classifyPost(post({ id: "a", rootText: "@hq2/web-dizzy: please rerun the gate" }))).toBe("agent-message");
+    expect(classifyPost(post({ id: "b", rootText: "@dizzy: please rerun the gate", replyCount: 2 }))).toBe(
+      "agent-message",
+    );
+  });
+
+  it("keeps posts from the human, labelled posts and ordinary agent posts as threads", () => {
+    expect(classifyPost(post({ id: "h", isHuman: true, rootText: "@hq2/web-dizzy: do this" }))).toBe("thread");
+    expect(classifyPost(post({ id: "l", rootText: "@hq2/web-dizzy: A1", labels: { artifact: "A1" } }))).toBe("thread");
+    expect(classifyPost(post({ id: "k", rootText: "Kickoff — plan for the week" }))).toBe("thread");
+    expect(classifyPost(post({ id: "m", rootText: "@hq2/web-dizzy and @hq2/web-monk here is the report" }))).toBe(
+      "thread",
+    );
+  });
+
+  it("treats a post addressed to the human, or one the human wrote in, as a thread", () => {
+    expect(classifyPost(post({ id: "y", rootText: "@you: the run is done" }))).toBe("thread");
+    expect(classifyPost(post({ id: "v", rootText: "@Meir: the run is done" }), { humanHandles: ["meir"] })).toBe(
+      "thread",
+    );
+    expect(
+      classifyPost(post({ id: "j", rootText: "@hq2/web-dizzy: rerun" }), { joinedThreadIds: new Set(["j"]) }),
+    ).toBe("thread");
+  });
+
+  it("files a bracketed status line without replies as a notice", () => {
+    expect(classifyPost(post({ id: "n", authorLabel: "@hq2", rootText: "[quota warning] monk is at 75%" }))).toBe(
+      "notice",
+    );
+    expect(
+      classifyPost(post({ id: "n2", authorLabel: "@hq2", rootText: "[quota warning] monk is at 75%", replyCount: 1 })),
+    ).toBe("thread");
+  });
+
+  it("splits recipient and text", () => {
+    expect(parseAgentMessage("@hq2/web-dizzy: rerun the gate")).toEqual({ to: "hq2/web-dizzy", body: "rerun the gate" });
+    expect(parseAgentMessage("hello @hq2/web-dizzy: no")).toBeNull();
+  });
+});
+
+describe("read state", () => {
+  it("counts nothing as new for posts that existed before tracking started", () => {
+    const rs = emptyReadState(BASE);
+    expect(newCountForThread(post({ id: "old", replyCount: 388 }), rs)).toBe(0);
+  });
+
+  it("flags an untracked old thread that received something after the baseline, without inventing a count", () => {
+    const rs = emptyReadState(BASE);
+    expect(newCountForThread(post({ id: "old", replyCount: 400, updatedAt: "2026-12-06T00:00:00.000Z" }), rs)).toBe(1);
+  });
+
+  it("counts replies after the mark, and the first post of a thread created after the baseline", () => {
+    let rs = emptyReadState(BASE);
+    rs = markThreadSeen(rs, "t", 380, BASE);
+    expect(newCountForThread(post({ id: "t", replyCount: 392 }), rs)).toBe(12);
+    expect(newCountForThread(post({ id: "t", replyCount: 370 }), rs)).toBe(0);
+    const fresh = post({ id: "f", replyCount: 2, createdAt: "2026-12-06T00:00:00.000Z" });
+    expect(newCountForThread(fresh, rs)).toBe(3);
+    expect(newCountForThread({ ...fresh, isHuman: true }, rs)).toBe(2);
+  });
+
+  it("seeds marks for unchanged threads so later counts are exact, and leaves changed ones alone", () => {
+    const rs = emptyReadState(BASE);
+    const quiet = post({ id: "quiet", replyCount: 40 });
+    const busy = post({ id: "busy", replyCount: 9, updatedAt: "2026-12-06T00:00:00.000Z" });
+    const seeded = seedReadMarks(rs, [quiet, busy]);
+    expect(seeded.threads).toEqual({ quiet: { seen: 40, at: BASE } });
+    expect(seedReadMarks(seeded, [quiet, busy])).toBe(seeded);
+    expect(newCountForThread({ ...quiet, replyCount: 43, updatedAt: "2026-12-06T00:00:00.000Z" }, seeded)).toBe(3);
+  });
+
+  it("does not store a mark for agent messages and notices", () => {
+    const rs = emptyReadState(BASE);
+    const seeded = seedReadMarks(rs, [
+      post({ id: "m", rootText: "@hq2/web-dizzy: rerun" }),
+      post({ id: "n", authorLabel: "@hq2", rootText: "[quota warning] monk at 75%" }),
+    ]);
+    expect(seeded).toBe(rs);
+  });
+
+  it("keeps the joined flag once set and returns the same object when nothing changes", () => {
+    let rs = emptyReadState(BASE);
+    rs = markThreadSeen(rs, "t", 3, BASE, { joined: true });
+    const again = markThreadSeen(rs, "t", 3, "2026-12-06T00:00:00.000Z");
+    expect(again).toBe(rs);
+    const moved = markThreadSeen(rs, "t", 5, "2026-12-06T00:00:00.000Z", { anchorId: "r4" });
+    expect(moved.threads.t).toEqual({ seen: 5, at: "2026-12-06T00:00:00.000Z", anchorId: "r4", joined: true });
+  });
+
+  it("remembers and forgets the last thread per conversation", () => {
+    let rs = emptyReadState(BASE);
+    rs = rememberThreadForConversation(rs, "team:1", "t");
+    expect(rs.lastThreadByConv["team:1"]).toBe("t");
+    expect(rememberThreadForConversation(rs, "team:1", "t")).toBe(rs);
+    expect(rememberThreadForConversation(rs, "team:1", null).lastThreadByConv["team:1"]).toBeUndefined();
+  });
+
+  it("survives a damaged file and drops malformed marks", () => {
+    expect(parseReadState("nonsense", BASE).baselineAt).toBe(BASE);
+    const parsed = parseReadState(
+      { baselineAt: "2026-12-01T00:00:00.000Z", threads: { a: { seen: 4.9, at: "x" }, b: { seen: "no" } }, lastThreadByConv: { c: 5, d: "t" } },
+      BASE,
+    );
+    expect(parsed.baselineAt).toBe("2026-12-01T00:00:00.000Z");
+    expect(parsed.threads).toEqual({ a: { seen: 4, at: "x" } });
+    expect(parsed.lastThreadByConv).toEqual({ d: "t" });
+  });
+
+  it("stores on disk and reads back; a damaged file starts fresh", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-read-state-"));
+    const path = join(dir, "nested", "tui-read-state.json");
+    const store = createFileReadStateStore(path);
+    const first = store.load();
+    expect(first.threads).toEqual({});
+    store.save(markThreadSeen(first, "t", 7, BASE));
+    expect(JSON.parse(readFileSync(path, "utf8")).threads.t.seen).toBe(7);
+    expect(createFileReadStateStore(path).load().threads.t?.seen).toBe(7);
+    writeFileSync(path, "{broken");
+    expect(createFileReadStateStore(path).load().threads).toEqual({});
+  });
+
+  it("memory store keeps what was saved", () => {
+    const store = createMemoryReadStateStore(emptyReadState(BASE));
+    store.save(markThreadSeen(store.load(), "t", 2, BASE));
+    expect(store.load().threads.t?.seen).toBe(2);
+  });
+});
+
+describe("buildTeamPage", () => {
+  const threads: BoardThreadSummary[] = [
+    post({ id: "main", isHuman: true, authorLabel: "meir", rootText: "Good morning, what did you get done?", replyCount: 388, updatedAt: "2026-12-06T23:54:00.000Z", preview: "consensus recorded" }),
+    post({ id: "second", isHuman: true, authorLabel: "meir", rootText: "team, status?", replyCount: 6, updatedAt: "2026-12-06T10:07:00.000Z" }),
+    post({ id: "dec", rootText: "Which option?", labels: { status: "open", request: "decision" }, updatedAt: "2026-12-07T01:00:00.000Z" }),
+    post({ id: "m1", rootText: "@hq2/web-dizzy: rerun", createdAt: "2026-12-06T12:00:00.000Z", updatedAt: "2026-12-06T12:00:00.000Z" }),
+    post({ id: "m2", rootText: "@hq2/web-mingus: checked", replyCount: 1, updatedAt: "2026-12-07T02:00:00.000Z" }),
+    post({ id: "n1", authorLabel: "@hq2", rootText: "[quota warning] monk at 75%" }),
+    post({ id: "other", channel: "hq/elsewhere", isHuman: true, rootText: "not this team" }),
+  ];
+
+  it("lists threads by latest activity and folds agent messages and notices into one line", () => {
+    let rs = emptyReadState(BASE);
+    rs = markThreadSeen(rs, "main", 376, BASE);
+    const page = buildTeamPage({ threads, channel: "#hq/web", readState: rs, sessions: [] });
+    expect(page.rows.map((r) => r.id)).toEqual(["dec", "main", "second", "fold"]);
+    expect(page.threadCount).toBe(3);
+    const main = page.rows[1] as TeamThreadRow;
+    expect(main.newCount).toBe(12);
+    expect(main.latestText).toBe("consensus recorded");
+    expect((page.rows[0] as TeamThreadRow).asksYou).toBe(true);
+    const fold = page.rows[3] as TeamFoldRow;
+    expect(fold).toMatchObject({ agentMessages: 2, notices: 1, expanded: false });
+    expect(foldLabel(fold)).toBe("2 messages between agents and 1 notice from hq2, not addressed to you");
+    // "second" and "dec" predate tracking, were never opened and changed since: each is flagged, not counted
+    expect((page.rows[2] as TeamThreadRow)).toMatchObject({ newCount: 1, newExact: false });
+    expect(main.newExact).toBe(true);
+    expect(page.newTotal).toBe(14);
+    expect(channelNewCount(threads, "hq/web", rs)).toBe(14);
+  });
+
+  it("shows the folded posts newest first when unfolded, and never counts them as new", () => {
+    const rs = emptyReadState("2026-12-01T00:00:00.000Z");
+    const page = buildTeamPage({ threads, channel: "hq/web", readState: rs, sessions: [], foldExpanded: true });
+    expect(page.rows.map((r) => r.id)).toEqual(["dec", "main", "second", "fold", "m2", "m1", "n1"]);
+    const m2 = page.rows[4]!;
+    expect(m2).toMatchObject({ kind: "agent-message", to: "web-mingus", text: "checked", replyCount: 1 });
+    // every thread here was created after this baseline; the 3 folded posts add nothing
+    expect(page.newTotal).toBe(1 + 388 + 6);
+  });
+
+  it("a settled decision no longer asks, and a thread the human wrote in is never folded", () => {
+    let rs = emptyReadState(BASE);
+    rs = markThreadSeen(rs, "m1", 0, BASE, { joined: true });
+    const page = buildTeamPage({ threads, channel: "hq/web", readState: rs, sessions: [], settledIds: new Set(["dec"]) });
+    expect((page.rows.find((r) => r.id === "dec") as TeamThreadRow).asksYou).toBe(false);
+    expect(page.rows.find((r) => r.id === "m1")?.kind).toBe("thread");
+  });
+
+  it("lands in the last read thread, else the only thread, else the list", () => {
+    const rs = emptyReadState(BASE);
+    const page = buildTeamPage({ threads, channel: "hq/web", readState: rs, sessions: [] });
+    expect(resolveLandingThread(page, "second")).toBe("second");
+    expect(resolveLandingThread(page, "gone")).toBeNull();
+    const single = buildTeamPage({ threads: threads.slice(0, 1), channel: "hq/web", readState: rs, sessions: [] });
+    expect(resolveLandingThread(single, undefined)).toBe("main");
+  });
+});
+
+describe("mergeThreadLists", () => {
+  it("returns the board-wide list untouched when there are no per-channel lists", () => {
+    const global = [post({ id: "a" })];
+    expect(mergeThreadLists(global, {})).toBe(global);
+  });
+
+  it("brings back threads the board-wide list no longer holds and keeps the fresher copy of shared ones", () => {
+    const global = [post({ id: "a", replyCount: 3, updatedAt: "2026-12-06T00:00:00.000Z" })];
+    const merged = mergeThreadLists(global, {
+      "hq/red": [post({ id: "old", channel: "hq/red", updatedAt: "2026-11-20T00:00:00.000Z" })],
+      "hq/web": [post({ id: "a", replyCount: 5, updatedAt: "2026-12-07T00:00:00.000Z" })],
+    });
+    expect(merged.map((t) => `${t.id}:${t.replyCount}`)).toEqual(["a:5", "old:0"]);
+  });
+});
+
+describe("words", () => {
+  it("names an agent's state", () => {
+    const running = { desiredState: "running" as const, pendingInteraction: undefined };
+    expect(agentStateWord({ ...running, status: "completed" } as never).word).toBe("idle");
+    expect(agentStateWord({ ...running, status: "working" } as never).word).toBe("working…");
+    expect(agentStateWord({ ...running, status: "working" } as never, { typing: true }).word).toBe("typing…");
+    expect(agentStateWord({ ...running, status: "needs_permission" } as never)).toEqual({ word: "asks you", tone: "warn" });
+    expect(agentStateWord({ desiredState: "stopped", status: "idle" } as never).word).toBe("stopped");
+  });
+
+  it("writes relative times in words", () => {
+    const now = Date.parse("2026-12-07T12:00:00.000Z");
+    expect(formatAgo("2026-12-07T11:59:40.000Z", now)).toBe("just now");
+    expect(formatAgo("2026-12-07T11:56:00.000Z", now)).toBe("4 minutes ago");
+    expect(formatAgo("2026-12-07T04:00:00.000Z", now)).toBe("8 hours ago");
+    expect(formatAgo("2026-12-04T11:00:00.000Z", now)).toBe("3 days ago");
+  });
+});
