@@ -10,12 +10,9 @@ import {
   countRepliesForMe,
   emptyReadState,
   isByMe,
-  learnMyAccountId,
   markThreadSeen,
-  mergeReadStates,
   mineReadThrough,
   mineReplyIds,
-  parseReadState,
   repliesForMe,
   textNamesMe,
 } from "../src/tui/redesign/nav-model.js";
@@ -103,14 +100,15 @@ describe("the reviewer's cases (astra-addressed)", () => {
 describe("a. by me", () => {
   it("is a message of the signed-in account; another human account's message is not mine", () => {
     expect(isByMe(reply("1", "x", self), ME)).toBe(true);
-    expect(isByMe(reply("1", "x", { handle: "@Reader-One" }), ME)).toBe(true);
+    // Exact: the handle must equal the signed-in identity byte for byte.
+    expect(isByMe(reply("1", "x", { handle: "@Reader-One" }), ME)).toBe(false);
     expect(isByMe(reply("1", "x", colleague), ME)).toBe(false);
     expect(isByMe(reply("1", "x", a), ME)).toBe(false);
     // Written from this client (local and optimistic messages carry no handle) and the human's own profile.
     expect(isByMe(reply("1", "x", { name: "you" }), ME)).toBe(true);
     expect(isByMe(reply("1", "x", { profile: "hq2/you" }), ME)).toBe(true);
-    // Account not known: every human message counts (one human, as before).
-    expect(isByMe(reply("1", "x", colleague), boardMe([]))).toBe(true);
+    // Account not known: nothing is guessed, a human message with a handle is not mine.
+    expect(isByMe(reply("1", "x", colleague), boardMe([]))).toBe(false);
     expect(reasons({ root, replies: [reply("1", "hi", self), reply("2", "hi", colleague)] })).toEqual([
       ["1", "by-me"],
       ["2", null],
@@ -267,8 +265,8 @@ describe("only mine: reading the short view", () => {
   });
 });
 
-// What the Board really sends for a human: `by` is only an opaque 24-character account id. It is not the user
-// name the sign-in reports, so the id has to be learned from this client's own acknowledged sends.
+// What the Board really sends for a human: `by` is only an opaque 24-character account id. The sign-in reports the
+// same id (`boardAuth.vercelUserId`); that exact id, and nothing learned or guessed, decides what is mine.
 describe("the signed-in human as the Board really reports them", () => {
   const ID_MINE = "Qw3rTy7uIoPa5dFgHjKl9zXc";
   const ID_OTHER = "Zx8cVb2nMq1wEr4tYu6iOp0a";
@@ -282,34 +280,21 @@ describe("the signed-in human as the Board really reports them", () => {
     by: { handle },
   });
 
-  it("takes an unplaced account id as the signed-in human until this client has learned its own id", () => {
-    const me = boardMe(["samlopez"]);
-    expect(isByMe(reply("a", ID_MINE), me)).toBe(true);
-    expect(isByMe(reply("b", ID_OTHER), me)).toBe(true);
-  });
-
-  it("once its own id is learned from an acknowledged send, another account's id is not mine", () => {
-    let rs = emptyReadState("2026-12-01T00:00:00.000Z");
-    rs = learnMyAccountId(rs, { handle: ID_MINE });
-    expect(rs.myAccountIds).toEqual([ID_MINE]);
-    expect(learnMyAccountId(rs, { handle: ID_MINE })).toBe(rs);
-    // an agent's message or a readable handle teaches nothing
-    expect(learnMyAccountId(rs, { profile: "web-monk", handle: ID_OTHER })).toBe(rs);
-    expect(learnMyAccountId(rs, { handle: "someone" })).toBe(rs);
-    const me = boardMe(["samlopez", ...(rs.myAccountIds ?? [])]);
+  it("with the account id known, exactly that id is mine and another account's id is not", () => {
+    const me = boardMe(["samlopez", ID_MINE], ID_MINE);
     expect(isByMe(reply("a", ID_MINE), me)).toBe(true);
     expect(isByMe(reply("b", ID_OTHER), me)).toBe(false);
+    expect(isByMe(reply("c", ID_MINE.toLowerCase()), me)).toBe(false);
     // the id is never offered as a name someone could be addressed by
     expect(me.names).not.toContain(ID_MINE.toLowerCase());
+    expect(me.handles).not.toContain(ID_MINE.toLowerCase());
+    expect(textNamesMe(`${ID_MINE}, the run is done.`, me)).toBe(false);
   });
 
-  it("keeps learned ids through a parse and a merge of two screens' states", () => {
-    const a = learnMyAccountId(emptyReadState("2026-12-01T00:00:00.000Z"), { handle: ID_MINE });
-    const b = emptyReadState("2026-12-01T00:00:00.000Z");
-    expect(mergeReadStates(a, b).myAccountIds).toEqual([ID_MINE]);
-    expect(mergeReadStates(b, a).myAccountIds).toEqual([ID_MINE]);
-    expect(parseReadState(JSON.parse(JSON.stringify(a)), "2026-12-02T00:00:00.000Z").myAccountIds).toEqual([ID_MINE]);
-    expect(parseReadState({ myAccountIds: ["short", 5] }, "2026-12-02T00:00:00.000Z").myAccountIds).toBeUndefined();
+  it("with the account id unknown, no account id is taken as mine", () => {
+    const me = boardMe(["samlopez"]);
+    expect(isByMe(reply("a", ID_MINE), me)).toBe(false);
+    expect(isByMe(reply("b", ID_OTHER), me)).toBe(false);
   });
 
   it("a reply that opens with a short form of my user name is addressed to me; another name is not", () => {

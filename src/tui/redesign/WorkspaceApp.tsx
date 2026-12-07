@@ -126,7 +126,6 @@ import { Sidebar, sidebarItemMatchesTarget, type SidebarItem } from "./Sidebar.j
 import {
   agentStateWord,
   buildTeamPage,
-  learnMyAccountId,
   classifyPost,
   newCountForThread,
   formatAgo,
@@ -1155,16 +1154,15 @@ export function WorkspaceApp({
     [workspace, localSettledDecisions],
   );
 
-  // Handles that mean "the human" when deciding whether a post is addressed to them.
-  // The sign-in's user name, plus the account ids the Board gave this human's own acknowledged messages (a
-  // human's Board messages carry only that id, never the user name).
-  const myAccountIds = readState.myAccountIds;
+  // Who "the human" is: the sign-in's user name, plus the Board account id it reports (a human's Board messages
+  // carry only that id as handle). Written-by-me is an exact match (`isWrittenByMe`); the id is never a name.
+  const myAccountId = snapshot.boardAuth?.vercelUserId?.trim() || undefined;
   const humanHandles = useMemo(
     () => [
       ...(snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
-      ...(myAccountIds ?? []),
+      ...(myAccountId ? [myAccountId] : []),
     ],
-    [snapshot.boardAuth?.vercelUser, myAccountIds],
+    [snapshot.boardAuth?.vercelUser, myAccountId],
   );
 
   // NEW FOR YOU lists a thread only when unread replies in it are for the human, so those replies are read here:
@@ -1210,14 +1208,14 @@ export function WorkspaceApp({
     }
   }, [forMeCandidates, forMeReads, backend, readState]);
   const forMeByThread = useMemo(() => {
-    const me = boardMe(humanHandles);
+    const me = boardMe(humanHandles, myAccountId);
     const out = new Map<string, { forMe: number }>();
     for (const th of threads) {
       const read = forMeReads[th.id];
       if (read) out.set(th.id, countRepliesForMe(read.thread, th, readState, me));
     }
     return out;
-  }, [threads, forMeReads, readState, humanHandles]);
+  }, [threads, forMeReads, readState, humanHandles, myAccountId]);
 
   // Activity: what needs the human (stays until answered) and what is new for them (leaves once read).
   const { awaiting, forYou } = useMemo(
@@ -2354,7 +2352,6 @@ export function WorkspaceApp({
         setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== tempId));
       };
       const confirmOptPost = (tempId: string, created: BoardMessage) => {
-        updateReadState((prev) => learnMyAccountId(prev, created.by));
         const realId = created.threadId || created.id;
         knownReceiptIdsRef.current.add(realId);
         knownReceiptIdsRef.current.add(created.id);
@@ -2377,7 +2374,6 @@ export function WorkspaceApp({
         });
       };
       const confirmOptReply = (tid: string, tempId: string, created: BoardMessage) => {
-        updateReadState((prev) => learnMyAccountId(prev, created.by));
         knownReceiptIdsRef.current.add(created.id);
         setOptimisticReplies((prev) => {
           const list = prev[tid];
@@ -2731,7 +2727,6 @@ export function WorkspaceApp({
         });
       };
       const confirmOptReply = (tempId: string, created: BoardMessage) => {
-        updateReadState((prev) => learnMyAccountId(prev, created.by));
         knownReceiptIdsRef.current.add(created.id);
         setOptimisticReplies((prev) => {
           const list = prev[tid];
@@ -4095,8 +4090,8 @@ export function WorkspaceApp({
   }, [target.kind, activeWatchingItems, displayedPosts]);
 
   const threadMineIds = useMemo(
-    () => (threadMine.on && activeThreadObj ? mineReplyIds(activeThreadObj, boardMe(humanHandles)) : null),
-    [threadMine.on, activeThreadObj, humanHandles],
+    () => (threadMine.on && activeThreadObj ? mineReplyIds(activeThreadObj, boardMe(humanHandles, myAccountId)) : null),
+    [threadMine.on, activeThreadObj, humanHandles, myAccountId],
   );
   threadMineIdsRef.current = threadMineIds;
   const threadItemIds = useMemo<string[]>(

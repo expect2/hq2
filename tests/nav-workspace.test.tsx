@@ -338,7 +338,11 @@ describe("threads-first navigation", () => {
       updatedAt: "2026-12-06T07:00:00.000Z",
     });
     const list = [human, kickoff, ...agentPosts, notice];
-    const snap = webSnapshot();
+    // "started by you" needs the signed-in account: the human thread's handle is its user name (nav-identity).
+    const snap = {
+      ...webSnapshot(),
+      boardAuth: { state: "ready", vercelCliAvailable: true, vercelUser: "sam", availableTeams: [], checkedAt: LONG_AGO },
+    } as DaemonSnapshot;
     const backend = makeBackend(snap, { listBoardThreads: async () => list.slice() });
     // Everything here was posted after tracking began, so every reply in a thread is new and nothing was seen yet.
     const store = createMemoryReadStateStore(emptyReadState(LONG_AGO));

@@ -217,6 +217,8 @@ export interface BoardAuthStatus {
   state: BoardAuthState;
   vercelCliAvailable: boolean;
   vercelUser?: string;
+  /** The signed-in account's Board id: the `handle` its own Board messages carry, byte for byte. */
+  vercelUserId?: string;
   scope?: string;
   boardName?: string;
   boardUrl?: string;

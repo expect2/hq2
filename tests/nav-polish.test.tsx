@@ -480,11 +480,17 @@ describe("a dialog speaks for itself", () => {
 describe("the signed-in human's replies read 'you'", () => {
   const ID = "Rn4vC9wtbdzYJihW1OW7faWz";
 
-  async function openThread(by: BoardMessage["by"]) {
+  async function openThread(by: BoardMessage["by"], vercelUserId?: string) {
     const monk = makeAgent("s_monk", "monk", { teamId: WEB.id, boardProfile: "web-monk" });
     const ws = createEmptyWorkspaceState();
     ws.lastConversationId = "team:t_web";
-    const snap = makeSnapshot({ teams: [WEB], sessions: [monk], workspace: ws });
+    const base = makeSnapshot();
+    const snap = makeSnapshot({
+      teams: [WEB],
+      sessions: [monk],
+      workspace: ws,
+      ...(vercelUserId ? { boardAuth: { ...base.boardAuth!, vercelUserId } } : {}),
+    });
     const summ = summary({ id: "th_k", rootText: "Kickoff plan", replyCount: 3, updatedAt: "2026-12-06T12:00:00.000Z" });
     const thread: BoardThread = {
       root: { id: "th_k", channel: "hq/web", text: "Kickoff plan", createdAt: summ.createdAt, by: { profile: "web-monk" } },
@@ -520,10 +526,11 @@ describe("the signed-in human's replies read 'you'", () => {
   }
 
   it.each([
-    ["handle equal to the Board user", { handle: "sam" }],
-    ["an opaque account id and no name", { handle: ID }],
-  ])("a reply with %s reads 'you'; another person keeps their name; the id never shows", async (_label, by) => {
-    const tui = await openThread(by);
+    ["handle equal to the Board user", { handle: "sam" }, undefined],
+    // The sign-in reports the account id (`vercelUserId`); without it the id is not taken as mine (nav-identity).
+    ["the account id the sign-in reports and no name", { handle: ID }, ID],
+  ])("a reply with %s reads 'you'; another person keeps their name; the id never shows", async (_label, by, id) => {
+    const tui = await openThread(by, id);
     try {
       const frame = tui.lastFrame();
       expect(authorAbove(frame, "HUMAN_ONE")).toMatch(/^you\s/);
