@@ -3117,6 +3117,8 @@ export function WorkspaceApp({
   // ---- Opening and leaving a thread ----
   const sidePanelRef = useRef(sidePanel);
   sidePanelRef.current = sidePanel;
+  const threadOpenMarkRef = useRef(threadOpenMark);
+  threadOpenMarkRef.current = threadOpenMark;
   const activeThreadObjRef = useRef<BoardThread | null>(null);
   /** Conversation whose page was just opened without a remembered thread, until its posts are known. */
   const pendingLandingConvRef = useRef<string | null>(null);
@@ -3130,6 +3132,9 @@ export function WorkspaceApp({
   const commitThreadSeen = useCallback(
     (threadId: string) => {
       if (threadLandingPendingRef.current) return;
+      // A filtered view shows other rows than the thread's replies: its end is not the end of the thread, and
+      // "no lines match" has shown nothing. What is read stays as it was until the full thread is back.
+      if (threadFilterRef.current) return;
       const th = activeThreadObjRef.current;
       if (!th || th.root.id !== threadId) return;
       const sb = threadScrollRef.current;
@@ -3151,7 +3156,16 @@ export function WorkspaceApp({
       readThrough = Math.min(readThrough, total);
       updateReadState((prev) => {
         const cur = prev.threads[threadId];
-        return markThreadSeen(prev, threadId, cur ? Math.max(cur.seen, readThrough) : total, now, {
+        // No mark yet: a thread that is unread from its first reply (it appeared after tracking began) is read
+        // as far as it has been shown; only a thread that predates tracking counts as read in full.
+        const opened = threadOpenMarkRef.current;
+        const openedSeen = opened && opened.threadId === threadId ? opened.seen : null;
+        const seen = cur
+          ? Math.max(cur.seen, readThrough)
+          : openedSeen !== null
+            ? Math.max(openedSeen, readThrough)
+            : total;
+        return markThreadSeen(prev, threadId, seen, now, {
           anchorId: passage.id,
           anchorOffset: passage.offset,
         });
