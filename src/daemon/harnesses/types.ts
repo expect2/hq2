@@ -102,6 +102,6 @@ export interface HarnessAdapter {
   /** Optional Paseo-style structured stdio protocol command builder for reliable headless turns. */
   buildProtocolCommand?(ctx: HarnessProtocolContext): BuiltProtocolCommand;
   /** Optional disk-based inspection of a session's latest active model & last message timestamp. */
-  detectSessionMetadata?(session: AgentSession): { model?: string; lastMessageAt?: string } | null;
+  detectSessionMetadata?(session: AgentSession): { model?: string; modelExplicitlySelected?: boolean; lastMessageAt?: string } | null;
   discoverExternalSessions(options?: { host?: string; managedIds?: Set<string> }): Promise<ExternalSessionCandidate[]>;
 }
