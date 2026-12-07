@@ -113,7 +113,7 @@ import { resolveWorkspaceTypingIndicators } from "./TypingIndicatorBar.js";
 import {
   extractCreatedMessage,
   filterUnmatchedOptimisticEntries,
-  hasServerEchoForEntry,
+  findServerEchoForEntry,
   isHumanBoardMessage,
   nextOptimisticId,
   pruneConfirmedOptimisticPosts,
@@ -294,6 +294,7 @@ export function WorkspaceApp({
   const [threadLoadErrors, setThreadLoadErrors] = useState<Record<string, string>>({});
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
   const [optimisticReplies, setOptimisticReplies] = useState<Record<string, OptimisticReplyEntry[]>>({});
+  const knownReceiptIdsRef = useRef<Set<string>>(new Set());
   const [pendingChannelCopyRetry, setPendingChannelCopyRetry] = useState<PendingChannelCopyRetry | null>(null);
   const [unsettledDecisionRetries, setUnsettledDecisionRetries] = useState<Record<string, UnsettledDecisionRetry>>({});
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
@@ -1175,7 +1176,11 @@ export function WorkspaceApp({
       const scopedOptPosts = optimisticPosts.filter(
         (opt) => opt.convId === activeConvId || normalizeChannel(opt.channel) === chan,
       );
-      for (const opt of filterUnmatchedOptimisticEntries(scopedOptPosts, serverPostsLite)) {
+      for (const opt of filterUnmatchedOptimisticEntries(
+        scopedOptPosts,
+        serverPostsLite,
+        knownReceiptIdsRef.current,
+      )) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
@@ -1236,7 +1241,11 @@ export function WorkspaceApp({
         isHuman: isHumanBoardMessage(it.message),
       }));
       const scopedSoloOpt = optimisticPosts.filter((opt) => opt.convId === activeConvId);
-      for (const opt of filterUnmatchedOptimisticEntries(scopedSoloOpt, soloServerLite)) {
+      for (const opt of filterUnmatchedOptimisticEntries(
+        scopedSoloOpt,
+        soloServerLite,
+        knownReceiptIdsRef.current,
+      )) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
@@ -1822,6 +1831,8 @@ export function WorkspaceApp({
       };
       const confirmOptPost = (tempId: string, created: BoardMessage) => {
         const realId = created.threadId || created.id;
+        knownReceiptIdsRef.current.add(realId);
+        knownReceiptIdsRef.current.add(created.id);
         setOptimisticPosts((prev) =>
           prev.map((p) =>
             p.tempId === tempId ? { ...p, pending: false, confirmedId: realId, message: created } : p,
@@ -1841,6 +1852,7 @@ export function WorkspaceApp({
         });
       };
       const confirmOptReply = (tid: string, tempId: string, created: BoardMessage) => {
+        knownReceiptIdsRef.current.add(created.id);
         setOptimisticReplies((prev) => {
           const list = prev[tid];
           if (!list) return prev;
@@ -1977,8 +1989,11 @@ export function WorkspaceApp({
               .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
             removeOptPost(tempId);
             optPostTempId = null;
-            if (!hasServerEchoForEntry(optEntry, serverLite)) {
-              // Missing receipt AND absent from server -> keep draft recoverable with unconfirmed notice (astra 881 #3)
+            const echo = findServerEchoForEntry(optEntry, serverLite, knownReceiptIdsRef.current);
+            if (echo) {
+              knownReceiptIdsRef.current.add(echo.id);
+            } else {
+              // Missing receipt AND absent (or ambiguous) on server -> keep draft recoverable with unconfirmed notice (astra 881 #3, 893 #1)
               const newer = draftsRef.current[submittedKey] ?? "";
               const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
               draftsRef.current[submittedKey] = restored;
@@ -2185,6 +2200,7 @@ export function WorkspaceApp({
         });
       };
       const confirmOptReply = (tempId: string, created: BoardMessage) => {
+        knownReceiptIdsRef.current.add(created.id);
         setOptimisticReplies((prev) => {
           const list = prev[tid];
           if (!list) return prev;
@@ -2201,6 +2217,8 @@ export function WorkspaceApp({
       };
       const confirmOptPost = (tempId: string, created: BoardMessage) => {
         const realId = created.threadId || created.id;
+        knownReceiptIdsRef.current.add(realId);
+        knownReceiptIdsRef.current.add(created.id);
         setOptimisticPosts((prev) =>
           prev.map((p) =>
             p.tempId === tempId ? { ...p, pending: false, confirmedId: realId, message: created } : p,
@@ -2247,8 +2265,19 @@ export function WorkspaceApp({
           } else {
             const updated = await backend.listBoardThreads?.().catch(() => null);
             if (updated) setThreads(updated);
+            const serverLite: ServerMessageLite[] = (updated ?? [])
+              .filter((th) => normalizeChannel(th.channel) === normCh)
+              .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
+            const echo = findServerEchoForEntry(optPost, serverLite, knownReceiptIdsRef.current);
             removeOptPost(cTempId);
             channelTempId = null;
+            if (echo) {
+              knownReceiptIdsRef.current.add(echo.id);
+            } else {
+              setPendingChannelCopyRetry(channelCopyRetry);
+              pushToast("warn", "Channel copy delivery unconfirmed — press Enter to retry copy only.");
+              return;
+            }
           }
           pushToast("info", "Copied reply to channel.");
         } else if (isLocalThread && backend.sendLocalConversationPost) {
@@ -2383,8 +2412,13 @@ export function WorkspaceApp({
             );
             removeOptReply(tempId);
             replyTempId = null;
-            if (!hasServerEchoForEntry(optReplyEntry, serverRepliesLite)) {
-              // Missing receipt AND absent from server -> keep draft recoverable with unconfirmed notice (astra 881 #3)
+            const echo = findServerEchoForEntry(
+              optReplyEntry,
+              serverRepliesLite,
+              knownReceiptIdsRef.current,
+            );
+            if (!echo) {
+              // Missing receipt AND absent (or ambiguous) on server -> keep draft recoverable with unconfirmed notice (astra 881 #3, 893 #1)
               const newer = draftsRef.current[submittedKey] ?? "";
               const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
               draftsRef.current[submittedKey] = restored;
@@ -2398,6 +2432,7 @@ export function WorkspaceApp({
               }
               return;
             }
+            knownReceiptIdsRef.current.add(echo.id);
             replyAlreadySucceeded = true;
           }
 
@@ -2412,8 +2447,30 @@ export function WorkspaceApp({
             } else {
               const updated = await backend.listBoardThreads?.().catch(() => null);
               if (updated) setThreads(updated);
+              const normCh = normalizeChannel(channelForAlso);
+              const serverLite: ServerMessageLite[] = (updated ?? [])
+                .filter((th) => normalizeChannel(th.channel) === normCh)
+                .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
+              const echo = optChannelEntry
+                ? findServerEchoForEntry(optChannelEntry, serverLite, knownReceiptIdsRef.current)
+                : null;
               removeOptPost(cTempId);
               channelTempId = null;
+              if (echo) {
+                knownReceiptIdsRef.current.add(echo.id);
+              } else {
+                // Thread reply succeeded; channel copy returned null with no server copy -> offer channel-only retry (astra 893 #2)
+                setPendingChannelCopyRetry({
+                  threadId: tid,
+                  convId: currentConvId,
+                  channel: channelForAlso,
+                  text,
+                });
+                pushToast(
+                  "warn",
+                  "Thread reply posted; channel copy unconfirmed — press Enter to retry copy only.",
+                );
+              }
             }
           }
         }
@@ -2927,7 +2984,11 @@ export function WorkspaceApp({
       text: r.text,
       isHuman: isHumanBoardMessage(r),
     }));
-    const extra = filterUnmatchedOptimisticEntries(pendingList, serverRepliesLite);
+    const extra = filterUnmatchedOptimisticEntries(
+      pendingList,
+      serverRepliesLite,
+      knownReceiptIdsRef.current,
+    );
     if (extra.length === 0) return base;
     return {
       ...base,

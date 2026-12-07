@@ -74,16 +74,26 @@ export function filterUnmatchedOptimisticEntries<
     confirmedId?: string;
     baselineServerIds: ReadonlySet<string>;
   },
->(entries: readonly T[], serverMessages: readonly ServerMessageLite[]): T[] {
+>(
+  entries: readonly T[],
+  serverMessages: readonly ServerMessageLite[],
+  reservedServerIds?: ReadonlySet<string>,
+): T[] {
   if (entries.length === 0) return [];
   const serverIds = new Set(serverMessages.map((m) => m.id));
   const claimedServerIds = new Set<string>();
+  // Pre-claim any server IDs already belonging to confirmed entries in this batch so
+  // an earlier/later pending entry with identical text can never steal them (astra 893).
+  for (const entry of entries) {
+    if (entry.confirmedId && serverIds.has(entry.confirmedId)) {
+      claimedServerIds.add(entry.confirmedId);
+    }
+  }
   const kept: T[] = [];
 
   for (const entry of entries) {
     if (entry.confirmedId) {
       if (serverIds.has(entry.confirmedId)) {
-        claimedServerIds.add(entry.confirmedId);
         continue;
       }
       kept.push(entry);
@@ -95,6 +105,7 @@ export function filterUnmatchedOptimisticEntries<
       (m) =>
         m.isHuman &&
         !claimedServerIds.has(m.id) &&
+        !reservedServerIds?.has(m.id) &&
         !entry.baselineServerIds.has(m.id) &&
         m.text.trim() === wantText,
     );
@@ -109,20 +120,37 @@ export function filterUnmatchedOptimisticEntries<
 }
 
 /**
+ * Finds an unclaimed newly-appeared human server message matching `entry` after a
+ * missing (`null`) write receipt, excluding baseline IDs and any IDs already reserved
+ * by another confirmed send's receipt (astra 881 #3, astra 893 #1).
+ */
+export function findServerEchoForEntry(
+  entry: { message: BoardMessage; baselineServerIds: ReadonlySet<string> },
+  serverMessages: readonly ServerMessageLite[],
+  reservedServerIds?: ReadonlySet<string>,
+): ServerMessageLite | null {
+  const wantText = entry.message.text.trim();
+  return (
+    serverMessages.find(
+      (m) =>
+        m.isHuman &&
+        !reservedServerIds?.has(m.id) &&
+        !entry.baselineServerIds.has(m.id) &&
+        m.text.trim() === wantText,
+    ) ?? null
+  );
+}
+
+/**
  * Checks whether an independent server read after a missing (`null`) write receipt contains
- * a newly-appeared matching human message for `entry` (astra 881 #3).
+ * an unclaimed newly-appeared matching human message for `entry` (astra 881 #3, astra 893 #1).
  */
 export function hasServerEchoForEntry(
   entry: { message: BoardMessage; baselineServerIds: ReadonlySet<string> },
   serverMessages: readonly ServerMessageLite[],
+  reservedServerIds?: ReadonlySet<string>,
 ): boolean {
-  const wantText = entry.message.text.trim();
-  return serverMessages.some(
-    (m) =>
-      m.isHuman &&
-      !entry.baselineServerIds.has(m.id) &&
-      m.text.trim() === wantText,
-  );
+  return findServerEchoForEntry(entry, serverMessages, reservedServerIds) !== null;
 }
 
 /**
