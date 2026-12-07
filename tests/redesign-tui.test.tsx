@@ -3676,7 +3676,17 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       const firstTotal = Number(m1![2]);
       expect(firstKept).toBe(1);
 
-      // Verify off-screen table cells are also matched accurately on a fresh filter
+      // Verify off-screen table cells did NOT collide with the table header row on first use (fable 807/813, astra 808)
+      tui.stdin.write("&TBLROW1\r");
+      await tui.settle();
+      const tbl1Frame = threadPane();
+      expect(tbl1Frame).toMatch(/Filtered: &TBLROW1 \(10\/\d+ lines\)/);
+      const tbl1Lines = tbl1Frame.split("\n").filter((l) => l.includes("TBLROW1"));
+      expect(tbl1Lines.length).toBeGreaterThan(0);
+      for (const l of tbl1Lines) {
+        expect(l).not.toContain("Description");
+      }
+
       tui.stdin.write("&TBLROW2\r");
       await tui.settle();
       const mt = threadPane().match(/Filtered: &TBLROW2 \((\d+)\/(\d+) lines\)/);
@@ -3684,9 +3694,11 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(Number(mt![1])).toBe(10);
       expect(Number(mt![2])).toBe(firstTotal);
 
-      // Clear filter, scroll around, then apply `&PRISM9` a SECOND time -> total MUST match firstTotal!
+      // Clear filter, jump to top (`g`) so the early tables actually paint on screen, then re-filter -> total MUST match firstTotal!
       tui.stdin.write("&\r");
       await tui.settle();
+      await tui.settle();
+      await keys(tui, "g");
       await tui.settle();
       tui.stdin.write("&PRISM9\r");
       await tui.settle();
@@ -3725,6 +3737,119 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(threadPane()).toContain("PRISM9 second arrival");
     } finally {
       tui.unmount();
+    }
+  });
+
+  it("keeps the active ▸ search marker visible after widening the terminal (120 -> 123) inside a filtered view across Conversation, Thread, and Watching (astra 814)", async () => {
+    for (const surface of ["Conversation", "Thread", "Watching"] as const) {
+      const team = {
+        id: "t-resize-marker",
+        name: "atlas",
+        boardChannel: "hq/atlas",
+        createdAt: "2026-11-20T08:00:00Z",
+      };
+      const solo = makeAgent("solo-resize-marker", "larkin");
+      const watching = surface === "Watching";
+      const snap = makeSnapshot({
+        teams: watching ? [] : [team],
+        sessions: watching ? [solo] : [],
+      });
+      snap.workspace!.lastConversationId = watching ? "standalone:solo-resize-marker" : "team:t-resize-marker";
+
+      const codeLines = Array.from({ length: 120 }, (_, i) => `r${String(i).padStart(3, "0")} filler`);
+      codeLines[72] = "r072 PRISM SECOND_SENTINEL";
+      const codeBlock = `\`\`\`text\n${codeLines.join("\n")}\n\`\`\``;
+      const posts = Array.from({ length: 110 }, (_, i) => ({
+        id: `item${i}`,
+        channel: "hq/atlas",
+        by: { profile: "writer" },
+        createdAt: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
+        text: i === 8 ? codeBlock : `ordinary message ${1000 + i}`,
+      }));
+      const summaries = posts.map((p) => ({
+        id: p.id,
+        channel: p.channel,
+        authorLabel: "writer",
+        isHuman: false,
+        title: p.id,
+        preview: p.id,
+        rootText: p.text,
+        replyCount: 1,
+        labels: {},
+        createdAt: p.createdAt,
+        updatedAt: p.createdAt,
+      }));
+      const { backend } = makeBackend(snap, {
+        listBoardThreads: async () =>
+          surface === "Thread" ? [summaries[summaries.length - 1]!] : summaries.slice(),
+        readBoardThread: async (id) => ({
+          root: { ...posts[posts.length - 1]!, id, text: "Thread introduction" },
+          replies: posts.map((p) => ({ ...p, id: `reply-${p.id}`, threadId: id })),
+        }),
+        getTranscript: async (_sid, maxItems) => ({
+          sessionId: "solo-resize-marker",
+          items: posts
+            .slice(-(maxItems ?? 120))
+            .map((p) => ({ id: p.id, kind: "assistant" as const, text: p.text, timestamp: p.createdAt })),
+          queuedMessages: [],
+        }),
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 120, rows: 32 },
+      );
+      try {
+        await tui.settle();
+        if (surface === "Thread") {
+          await keys(tui, ESC, "\r", ESC);
+        } else if (surface === "Watching") {
+          tui.stdin.write("/watch\r");
+          await tui.settle();
+          await keys(tui, ESC);
+        } else {
+          await keys(tui, ESC);
+        }
+        await tui.settle();
+
+        const paneFrame = () =>
+          surface === "Thread"
+            ? tui
+                .lastFrame()
+                .split("\n")
+                .map((l) => l.split("│").at(-1) ?? l)
+                .join("\n")
+            : tui.lastFrame();
+
+        // Filter to numbered rows, search for r072, confirm ▸ is on r072
+        tui.stdin.write("&^r[0-9]{3}\\b\r");
+        await tui.settle();
+        await tui.settle();
+        tui.stdin.write("/r072\r");
+        await tui.settle();
+        expect(paneFrame()).toContain("match 1/1");
+        expect(
+          paneFrame()
+            .split("\n")
+            .some((l) => l.includes("▸") && l.includes("r072 PRISM SECOND_SENTINEL")),
+        ).toBe(true);
+
+        // Widen terminal 120 -> 123 (triggers filter rebuild with NO live arrival!)
+        tui.resize(123, 32);
+        await new Promise((r) => setTimeout(r, 150));
+        await tui.settle();
+        await tui.settle();
+
+        const afterResize = paneFrame();
+        expect(afterResize).toContain("match 1/1");
+        expect(
+          afterResize
+            .split("\n")
+            .some((l) => l.includes("▸") && l.includes("r072 PRISM SECOND_SENTINEL")),
+        ).toBe(true);
+      } finally {
+        tui.unmount();
+      }
     }
   });
 });

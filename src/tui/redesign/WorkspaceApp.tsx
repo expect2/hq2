@@ -3090,7 +3090,9 @@ export function WorkspaceApp({
       );
       setReaderLayoutRev((n) => n + 1);
       sb.afterLayout(() => {
-        if (!alive || sb.isDestroyed) return;
+        // Guard against scrollbox teardown or a newer filter change — NOT `!alive`, since
+        // `setStreamFilterRebuild(null)` above triggers this effect's cleanup before `afterLayout` fires (astra 814).
+        if (sb.isDestroyed || streamFilterRef.current !== nextFilter) return;
         invalidateNativeDisplayIndex(ctrl);
         if (streamFollowMode) {
           sb.scrollTo(Infinity);
@@ -3103,6 +3105,14 @@ export function WorkspaceApp({
             matchRows(fIdx.rows, curSearch.query)[0] ??
             null;
           stateRef.current = { ...curSearch, activeRow: nextRow };
+          if (nextRow !== null) {
+            const vpH = Math.max(1, Math.round(sb.viewport.height));
+            const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - vpH);
+            const curTop = Math.round(sb.scrollTop);
+            if (nextRow < curTop || nextRow >= curTop + vpH) {
+              sb.scrollTo(Math.max(0, Math.min(maxScroll, nextRow)));
+            }
+          }
           syncNativeSearchHighlights({
             controller: ctrl,
             scrollbox: sb,
@@ -3153,7 +3163,9 @@ export function WorkspaceApp({
       );
       setReaderLayoutRev((n) => n + 1);
       sb.afterLayout(() => {
-        if (!alive || sb.isDestroyed) return;
+        // Guard against scrollbox teardown or a newer filter change — NOT `!alive`, since
+        // `setThreadFilterRebuild(null)` above triggers this effect's cleanup before `afterLayout` fires (astra 814).
+        if (sb.isDestroyed || threadFilterRef.current !== nextFilter) return;
         invalidateNativeDisplayIndex(ctrl);
         if (threadFollowMode) {
           sb.scrollTo(Infinity);
@@ -3166,6 +3178,14 @@ export function WorkspaceApp({
             matchRows(fIdx.rows, curSearch.query)[0] ??
             null;
           stateRef.current = { ...curSearch, activeRow: nextRow };
+          if (nextRow !== null) {
+            const vpH = Math.max(1, Math.round(sb.viewport.height));
+            const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - vpH);
+            const curTop = Math.round(sb.scrollTop);
+            if (nextRow < curTop || nextRow >= curTop + vpH) {
+              sb.scrollTo(Math.max(0, Math.min(maxScroll, nextRow)));
+            }
+          }
           syncNativeSearchHighlights({
             controller: ctrl,
             scrollbox: sb,
