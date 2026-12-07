@@ -3465,4 +3465,136 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       }
     }
   });
+
+  it("lands 20G on the exact 20th matching filtered row (not padding) and clears a multi-page filter from top back to newest message (astra 805)", async () => {
+    for (const surface of ["Conversation", "Thread", "Watching"] as const) {
+      const team = {
+        id: "t-filt-pos",
+        name: "atlas",
+        boardChannel: "hq/atlas",
+        createdAt: "2026-11-20T08:00:00Z",
+      };
+      const solo = makeAgent("solo-filt-pos", "larkin");
+      const watching = surface === "Watching";
+      const snap = makeSnapshot({
+        teams: watching ? [] : [team],
+        sessions: watching ? [solo] : [],
+      });
+      snap.workspace!.lastConversationId = watching ? "standalone:solo-filt-pos" : "team:t-filt-pos";
+
+      const codeLines = Array.from({ length: 120 }, (_, i) => `r${String(i).padStart(3, "0")} filler`);
+      const codeBlock = `\`\`\`text\n${codeLines.join("\n")}\n\`\`\``;
+      const posts = Array.from({ length: 110 }, (_, i) => ({
+        id: `item${i}`,
+        channel: "hq/atlas",
+        by: { profile: "writer" },
+        createdAt: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
+        text: i === 8 ? codeBlock : `ordinary message ${1000 + i}`,
+      }));
+      const summaries = posts.map((p) => ({
+        id: p.id,
+        channel: p.channel,
+        authorLabel: "writer",
+        isHuman: false,
+        title: p.id,
+        preview: p.id,
+        rootText: p.text,
+        replyCount: 1,
+        labels: {},
+        createdAt: p.createdAt,
+        updatedAt: p.createdAt,
+      }));
+      const { backend } = makeBackend(snap, {
+        listBoardThreads: async () =>
+          surface === "Thread" ? [summaries[summaries.length - 1]!] : summaries.slice(),
+        readBoardThread: async (id) => ({
+          root: { ...posts[posts.length - 1]!, id, text: "Thread introduction" },
+          replies: posts.map((p) => ({ ...p, id: `reply-${p.id}`, threadId: id })),
+        }),
+        getTranscript: async (_sid, maxItems) => ({
+          sessionId: "solo-filt-pos",
+          items: posts
+            .slice(-(maxItems ?? 120))
+            .map((p) => ({ id: p.id, kind: "assistant" as const, text: p.text, timestamp: p.createdAt })),
+          queuedMessages: [],
+        }),
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 120, rows: 32 },
+      );
+      try {
+        await tui.settle();
+        if (surface === "Thread") {
+          await keys(tui, ESC, "\r", ESC);
+        } else if (surface === "Watching") {
+          tui.stdin.write("/watch\r");
+          await tui.settle();
+          await keys(tui, ESC);
+        } else {
+          await keys(tui, ESC);
+        }
+        await tui.settle();
+
+        const paneFrame = () =>
+          surface === "Thread"
+            ? tui
+                .lastFrame()
+                .split("\n")
+                .map((l) => l.split("│").at(-1) ?? l)
+                .join("\n")
+            : tui.lastFrame();
+
+        // Filter 120 multi-page rows r000..r119
+        tui.stdin.write("&^r[0-9]{3}\\b\r");
+        await tui.settle();
+        await tui.settle();
+
+        const visibleRowNums = () =>
+          paneFrame()
+            .split("\n")
+            .filter((l) => !l.includes("Filtered: &") && !l.includes(" · &"))
+            .flatMap((l) => [...l.matchAll(/\br(\d{3})\b/g)].map((m) => Number(m[1])));
+
+        await keys(tui, "g");
+        await tui.settle();
+        expect(visibleRowNums()[0]).toBe(0);
+        expect(paneFrame()).toContain("line 1/120");
+
+        // 20G must land on r019 (the 20th matching row) as the first visible body row AND show line 20/120!
+        await keys(tui, "2", "0", "G");
+        await tui.settle();
+        expect(visibleRowNums()[0]).toBe(19);
+        expect(paneFrame()).toContain("line 20/120");
+
+        // Go back to top of multi-page filtered result, then clear with empty `&` + Enter -> MUST return to newest message!
+        await keys(tui, "g");
+        await tui.settle();
+        expect(paneFrame()).toContain("r001 filler");
+        tui.stdin.write("&\r");
+        await tui.settle();
+        await tui.settle();
+        const clearedFrame = paneFrame();
+        expect(clearedFrame).toContain("Filter cleared");
+        expect(clearedFrame).toContain("ordinary message 1109");
+
+        // In Watching, clearing filter also resumes following new live output!
+        if (surface === "Watching") {
+          posts.push({
+            id: "item-follow-after-clear",
+            channel: "hq/atlas",
+            by: { profile: "writer" },
+            createdAt: new Date(Date.UTC(2026, 10, 20, 9, 0, 0)).toISOString(),
+            text: "FOLLOW_AFTER_FILTER_CLEAR_SENTINEL",
+          });
+          await new Promise((r) => setTimeout(r, 1300));
+          await tui.settle();
+          expect(paneFrame()).toContain("FOLLOW_AFTER_FILTER_CLEAR_SENTINEL");
+        }
+      } finally {
+        tui.unmount();
+      }
+    }
+  });
 });

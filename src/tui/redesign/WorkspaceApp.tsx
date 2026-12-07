@@ -57,6 +57,7 @@ import {
   matchReaderCommand,
   measureViewportPosition,
   ReaderStatusBar,
+  scrollboxContentOriginY,
   type NativeScrollLayout,
   type PaneFilterView,
   type ReaderPositionInfo,
@@ -2524,6 +2525,37 @@ export function WorkspaceApp({
         setReaderLayoutRev((n) => n + 1);
         return;
       }
+      // When `&pat` line filter is active, jump directly to the actual matching row node so scrollbox
+      // top padding is never counted as a filtered line (astra 805 #1).
+      const activeFilter = which === "thread" ? threadFilterRef.current : streamFilterRef.current;
+      if (activeFilter) {
+        if (activeFilter.matchedRows.length === 0) return;
+        const targetIdx = Math.max(0, Math.min(activeFilter.matchedRows.length - 1, zeroLine));
+        const itemPrefix =
+          which === "thread" ? "tmsg-" : targetRef.current.kind === "session" ? "titem-" : "post-";
+        const targetRow = activeFilter.matchedRows[targetIdx]!;
+        const resolveFilteredTop = (): number => {
+          const maxScroll = Math.max(
+            0,
+            Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)),
+          );
+          const node = sb.findDescendantById(`${itemPrefix}${targetRow.id}`);
+          const rawTop =
+            node && !node.isDestroyed
+              ? Math.max(0, Math.round(node.y - scrollboxContentOriginY(sb)))
+              : targetIdx;
+          return Math.max(0, Math.min(maxScroll, rawTop));
+        };
+        sb.scrollTo(resolveFilteredTop());
+        sb.afterLayout(() => {
+          if (!sb.isDestroyed) {
+            sb.scrollTo(resolveFilteredTop());
+            setReaderLayoutRev((n) => n + 1);
+          }
+        });
+        setReaderLayoutRev((n) => n + 1);
+        return;
+      }
       const applyExact = () => {
         if (sb.isDestroyed) return;
         const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)));
@@ -2890,6 +2922,27 @@ export function WorkspaceApp({
         setFilter(null);
         setRebuild(null);
         clearActiveHighlights();
+        // Clearing a filter returns to the newest message at the bottom (and resumes follow in Watching, matching legacy App.tsx:4196; astra 805 #2).
+        if (which === "stream" && targetRef.current.kind === "session") {
+          setFollow(true);
+        }
+        const scrollToNewest = () => {
+          if (!sb || sb.isDestroyed) return;
+          sb.scrollTo(Infinity);
+          sb.afterLayout(() => {
+            if (!sb.isDestroyed) {
+              sb.scrollTo(Infinity);
+              setReaderLayoutRev((n) => n + 1);
+            }
+          });
+          setReaderLayoutRev((n) => n + 1);
+        };
+        if (bridge) {
+          bridge.runAfterMount(scrollToNewest, { afterLayoutOnly: true });
+        } else if (sb && !sb.isDestroyed) {
+          sb.scrollTo(Infinity);
+          sb.afterLayout(scrollToNewest);
+        }
         setReaderStatusMsg("Filter cleared");
         setReaderLayoutRev((n) => n + 1);
         return;

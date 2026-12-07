@@ -765,7 +765,9 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
 
   const approxPrefix = pos && !pos.exact ? "~" : "";
   const filteredTotal = filterInfo ? filterInfo.matchedLines : 0;
-  const filteredCur = pos && filteredTotal > 0 ? Math.max(1, Math.min(filteredTotal, pos.currentLine)) : 1;
+  // Use `pos.itemIndex` (binary-searched against actual matching row rects) so top scrollbox padding
+  // never causes an off-by-one between the first visible filtered row and the indicator (astra 805 #1).
+  const filteredCur = pos && filteredTotal > 0 ? Math.max(1, Math.min(filteredTotal, pos.itemIndex)) : 1;
   const fullPosText = filterInfo
     ? filteredTotal > 0 && pos
       ? `line ${filteredCur}/${filteredTotal} (${pos.percent}%)`
