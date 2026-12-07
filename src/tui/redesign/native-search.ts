@@ -69,6 +69,14 @@ export interface HitRange {
   active: boolean;
 }
 
+export interface HitAnchor {
+  itemId: string;
+  key: string;
+  kind: LeafKind;
+  /** Character offset of the hit inside `leaf.text` (survives wrap/resize/zoom reflows). */
+  offset: number;
+}
+
 export interface OverlayPiece {
   leaf: LeafRef;
   line: number;
@@ -461,6 +469,51 @@ export function computeHighlights(
     }
   }
   return out;
+}
+
+/** Stable identity of the active match on `row` (survives terminal resize and `o` zoom reflows). */
+export function anchorForRow(rows: readonly DisplayRow[], row: number, query: string): HitAnchor | null {
+  const r = rows.find((x) => x.row === row);
+  if (!r || r.segments.length === 0) return null;
+  const hits = rowHitRanges(r, query);
+  const first = hits[0];
+  if (first) {
+    return {
+      itemId: first.seg.leaf.itemId,
+      key: first.seg.leaf.key,
+      kind: first.seg.leaf.kind,
+      offset: first.start,
+    };
+  }
+  const seg = r.segments[0]!;
+  return {
+    itemId: seg.leaf.itemId,
+    key: seg.leaf.key,
+    kind: seg.leaf.kind,
+    offset: seg.start,
+  };
+}
+
+/** Re-resolves a saved `HitAnchor` to its new displayed terminal row after resize / zoom reflow. */
+export function resolveAnchor(rows: readonly DisplayRow[], anchor: HitAnchor | null): number | null {
+  if (!anchor) return null;
+  let fallbackSameItem: number | null = null;
+  for (const row of rows) {
+    for (const seg of row.segments) {
+      if (seg.leaf.itemId !== anchor.itemId) continue;
+      if (fallbackSameItem === null && seg.leaf.kind === anchor.kind) {
+        fallbackSameItem = row.row;
+      }
+      if (seg.leaf.key !== anchor.key) continue;
+      if (
+        anchor.offset >= seg.start &&
+        (anchor.offset < seg.end || (anchor.offset === seg.end && seg.end === seg.leaf.text.length))
+      ) {
+        return row.row;
+      }
+    }
+  }
+  return fallbackSameItem;
 }
 
 export function splitRunsAtRanges<S extends { text: string }>(

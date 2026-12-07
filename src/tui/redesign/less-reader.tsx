@@ -1,7 +1,8 @@
-import type { KeyEvent, Renderable, ScrollBoxRenderable } from "@opentui/core";
+import type { InputRenderable, KeyEvent, Renderable, ScrollBoxRenderable } from "@opentui/core";
 import { memo, useEffect, useState, type MutableRefObject } from "react";
+import { SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
-import { truncateToWidth } from "../text-wrap.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 
 // =========================================================================
 // 1. Declarative READER command table (single source of truth for dispatch,
@@ -585,8 +586,14 @@ export interface ReaderPaneStatusProps {
   countPrefix: string;
   /** Active inline `/`, `?`, or `&` prompt mode inside this reader pane. */
   promptMode?: "none" | "search-fwd" | "search-bwd" | "filter";
-  /** Live text inside the inline reader prompt. */
+  /** Initial / synced text inside the native inline reader prompt. */
   promptText?: string;
+  /** Monotonic key that resets the native `<input>` when a new prompt opens. */
+  promptSyncKey?: number;
+  /** Ref to the mounted native `InputRenderable` (for live submit value, cursor editing & paste). */
+  promptInputRef?: MutableRefObject<InputRenderable | null>;
+  /** Called when the native `<input>` value changes. */
+  onPromptChange?: (next: string) => void;
   /** Transient status message (e.g. "FOLLOW · Esc / q / Ctrl+C to stop", "/pat · match 1/4"). */
   statusMessage: string | null;
   /** Scrollbox ref to subscribe to native `verticalScrollBar` changes. */
@@ -609,6 +616,9 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
     countPrefix,
     promptMode = "none",
     promptText = "",
+    promptSyncKey = 0,
+    promptInputRef,
+    onPromptChange,
     statusMessage,
     scrollboxRef,
     measurePosition,
@@ -659,15 +669,14 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
     const prefix = promptMode === "search-fwd" ? "/" : promptMode === "search-bwd" ? "?" : "&";
     const hint =
       promptMode === "filter"
-        ? innerW >= 54
+        ? innerW >= 58
           ? "↵ filter  !pat negates  empty clears  Esc cancel"
           : "↵ filter  Esc cancel"
-        : innerW >= 50
+        : innerW >= 54
           ? "↵ search  !pat negates  Esc cancel"
           : "↵ search  Esc cancel";
-    const textBudget = Math.max(4, innerW - hint.length - 5);
-    const shownInput =
-      promptText.length > textBudget ? `…${promptText.slice(-(textBudget - 1))}` : promptText;
+    const hintW = displayWidth(hint);
+    const showHint = innerW - hintW >= 18;
     return (
       <box
         height={1}
@@ -676,19 +685,33 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
         paddingLeft={2}
         paddingRight={2}
         flexDirection="row"
-        justifyContent="space-between"
         backgroundColor={T.elevated}
       >
-        <text wrapMode="none" flexShrink={0}>
+        <text wrapMode="none" flexShrink={0} width={2}>
           <span fg={T.focus}>
             <b>{prefix}</b>
           </span>
-          <span fg={T.ink}>{shownInput}</span>
-          <span fg={T.focus}>▏</span>
         </text>
-        <text wrapMode="none" flexShrink={0} fg={T.muted}>
-          {hint}
-        </text>
+        <box flexGrow={1} height={1}>
+          <SingleLineInput
+            value={promptText}
+            syncKey={promptSyncKey}
+            onChange={(next) => onPromptChange?.(next)}
+            focused={true}
+            accentColor={T.focus}
+            backgroundColor={T.elevated}
+            focusedBackgroundColor={T.elevated}
+            textColor={T.ink}
+            focusedTextColor={T.ink}
+            placeholder=""
+            inputRef={promptInputRef}
+          />
+        </box>
+        {showHint ? (
+          <text wrapMode="none" flexShrink={0} width={hintW + 2} fg={T.muted}>
+            {`  ${hint}`}
+          </text>
+        ) : null}
       </box>
     );
   }

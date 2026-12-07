@@ -2772,33 +2772,83 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       const hit2Line = extractLine(hit2Frame)!;
       expect(hit2Line - hit1Line).toBeGreaterThanOrEqual(60);
 
-      // Wrap forward (`n`) -> match 1/2 (wrapped), reverse (`N`) -> match 2/2 (wrapped), count (`2n`) -> stays 2/2
+      // Wrap forward (`n`) -> match 1/2 (wrapped), reverse (`N`) -> match 2/2 (wrapped) keeping original `/` direction (fable 792)
       await keys(tui, "n");
       await tui.settle();
       expect(tui.lastFrame()).toContain("match 1/2 (wrapped)");
       await keys(tui, "N");
       await tui.settle();
-      expect(tui.lastFrame()).toContain("match 2/2 (wrapped)");
+      const afterReverseN = tui.lastFrame();
+      expect(afterReverseN).toContain("match 2/2 (wrapped)");
+      expect(afterReverseN).toContain("/twop");
+      expect(afterReverseN).not.toContain("?twop");
       await keys(tui, "2", "n");
       await tui.settle();
       expect(tui.lastFrame()).toContain("match 2/2");
 
-      // 5. Alt+u toggles highlight off & back on while retaining pattern
+      // 5. Alt+u toggles highlight off & back on while retaining BOTH pattern AND `▸` active match marker (astra 791 #2)
       await keys(tui, "\x1bu");
       await tui.settle();
-      expect(tui.lastFrame()).toContain("Search highlight cleared");
+      const clearedHl = tui.lastFrame();
+      expect(clearedHl).toContain("Search highlight cleared");
+      expect(clearedHl.split("\n").some((l) => l.includes("▸ twopart_needle"))).toBe(false);
       await keys(tui, "\x1bu");
       await tui.settle();
-      expect(tui.lastFrame()).toContain("Search highlight restored");
-      expect(tui.lastFrame()).toContain("▸");
+      const restoredHl = tui.lastFrame();
+      expect(restoredHl).toContain("Search highlight restored");
+      expect(restoredHl).toContain("▸");
+      expect(restoredHl.split("\n").some((l) => l.includes("▸") && l.includes("twopart_needle"))).toBe(true);
 
-      // 6. Invalid regex falls back safely to literal match (`/[unclosed`)
+      // 6. Bracketed paste at `/` prompt via native `<SingleLineInput>` (astra 791 #1)
+      await keys(tui, "/");
+      tui.stdin.write("\x1b[200~codehit\x1b[201~");
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/1");
+      expect(tui.lastFrame()).toContain("codehit");
+
+      // 7. Same-burst `"/zoom here\r"` NEVER runs `o` (zoom) or `r` (TYPING), and same-burst `"10j"` moves 10 lines (fable 792)
+      tui.stdin.write("/zoom here\r");
+      await tui.settle();
+      const afterBurstSearch = tui.lastFrame();
+      expect(afterBurstSearch).toContain("Pattern not found: zoom here");
+      expect(afterBurstSearch).toContain("READER");
+      expect(afterBurstSearch).not.toContain("ZOOM");
+      await keys(tui, "g");
+      await tui.settle();
+      const lineBeforeBurstJ = extractLine(tui.lastFrame())!;
+      tui.stdin.write("10j");
+      await tui.settle();
+      expect(extractLine(tui.lastFrame())).toBe(lineBeforeBurstJ + 10);
+
+      // 8. Resize 120->85 preserves active match anchor (`▸` stays on hit #2, and `n` advances to hit #3, astra 791 #3)
+      await keys(tui, "g");
+      await tui.settle();
+      tui.stdin.write("/Routine reply\r");
+      await tui.settle();
+      await keys(tui, "n");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 2/219");
+      expect(tui.lastFrame().split("\n").some((l) => l.includes("▸") && l.includes("Routine reply 002"))).toBe(true);
+      await tui.resize(85, 34);
+      await tui.settle();
+      const afterResize = tui.lastFrame();
+      expect(afterResize.split("\n").some((l) => l.includes("▸") && l.includes("Routine reply 002"))).toBe(true);
+      await keys(tui, "n");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 3/219");
+      expect(tui.lastFrame().split("\n").some((l) => l.includes("▸") && l.includes("Routine reply 003"))).toBe(true);
+      await tui.resize(120, 34);
+      await tui.settle();
+
+      // 9. Invalid regex falls back safely to literal match (`/[unclosed`)
       await keys(tui, "/", "[", "u", "n", "c", "l", "o", "s", "e", "d", "\r");
       await tui.settle();
       expect(tui.lastFrame()).toContain("match 1/1");
       expect(tui.lastFrame()).toContain("[unclosed");
 
-      // 7. Backward search (`?`) from bottom finds latest matching reply first, then `n` goes backward!
+      // 10. Backward search (`?`) from bottom finds latest matching reply first, then `n` goes backward!
       await keys(tui, "G");
       await tui.settle();
       await keys(tui, "?", "R", "o", "u", "t", "i", "n", "e", " ", "r", "e", "p", "l", "y", "\r");
@@ -2811,7 +2861,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
       expect(tui.lastFrame()).toContain("218/219");
 
-      // 8. Return to TYPING (`r`): `/` and `?` type literally into draft!
+      // 11. Return to TYPING (`r`): `/` and `?` type literally into draft!
       await keys(tui, "r");
       tui.stdin.write("/slash ?question");
       await tui.settle();
