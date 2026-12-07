@@ -21,6 +21,13 @@ import {
   type WorkspaceState,
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
+import {
+  addressesHuman,
+  classifyPost,
+  isNewCountExact,
+  newCountForThread,
+  type ReadState,
+} from "./nav-model.js";
 
 export type WorkspaceNavTarget =
   | { kind: "activity" }
@@ -309,7 +316,9 @@ export type ActivityItemKind =
   | "assistant_request"
   | "notify_auth"
   | "review"
-  | "mention";
+  | "mention"
+  /** A thread of the human's with replies they have not read. */
+  | "new_replies";
 
 export interface ActivityItem {
   id: string;
@@ -317,6 +326,12 @@ export interface ActivityItem {
   kind: ActivityItemKind;
   title: string;
   detail: string;
+  /** For a request: the command or question itself, in full. */
+  requestText?: string;
+  /** For a thread with new replies: how many the human has not read. */
+  newCount?: number;
+  /** False when `newCount` only knows that something was added (see `isNewCountExact`). */
+  newExact?: boolean;
   authorLabel: string;
   placeLabel: string;
   createdAt: string;
@@ -390,8 +405,16 @@ export function buildActivityItems(options: {
   workspace?: WorkspaceState;
   threads: readonly BoardThreadSummary[];
   transcriptsBySession: ReadonlyMap<string, SessionTranscriptSnapshot>;
+  /**
+   * What the human has read. With it, "new for you" lists the human's own threads (started by them, written in by
+   * them, or addressed to them by handle) that have replies they have not read, plus unread review requests.
+   * Without it, only review requests and literal mentions are listed.
+   */
+  readState?: ReadState;
+  /** Handles that mean "the human" (the Board user). Defaults to the Board user of the snapshot. */
+  humanHandles?: readonly string[];
 }): { awaiting: ActivityItem[]; forYou: ActivityItem[] } {
-  const { snapshot, threads, transcriptsBySession } = options;
+  const { snapshot, threads, transcriptsBySession, readState } = options;
   const ws = options.workspace ?? createEmptyWorkspaceState();
   const readSet = new Set(ws.activityReadIds);
   const settledSet = new Set(ws.settledDecisionIds ?? []);
@@ -426,6 +449,10 @@ export function buildActivityItems(options: {
       kind: pending.kind === "question" ? "question" : "permission",
       title: pending.title,
       detail: pending.detail ?? pending.toolName ?? "",
+      requestText:
+        (pending.kind === "question" ? pending.questions?.[0]?.question : undefined) ||
+        pending.detail ||
+        pending.title,
       authorLabel: session.name,
       placeLabel: team ? `#${team.name}` : session.kind === "assistant" ? "hq2" : session.name,
       createdAt: pending.requestedAt,
@@ -446,6 +473,7 @@ export function buildActivityItems(options: {
       kind: "assistant_request",
       title: "Code edit request",
       detail: req.reason,
+      requestText: req.reason,
       authorLabel: "hq2",
       placeLabel: "hq2",
       createdAt: req.requestedAt,
@@ -461,6 +489,7 @@ export function buildActivityItems(options: {
       kind: "assistant_request",
       title: `Bug report: ${req.title}`,
       detail: req.repo,
+      requestText: `${req.title} (${req.repo})`,
       authorLabel: "hq2",
       placeLabel: "hq2",
       createdAt: req.requestedAt,
@@ -479,6 +508,7 @@ export function buildActivityItems(options: {
       kind: "notify_auth",
       title: "Notification permission",
       detail: req.message,
+      requestText: req.message,
       authorLabel: req.agentName,
       placeLabel: team ? `#${team.name}` : req.agentLabel,
       createdAt: req.requestedAt,
@@ -492,6 +522,12 @@ export function buildActivityItems(options: {
 
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
+  const humanHandles = options.humanHandles ?? (vercelUser ? [vercelUser] : []);
+  const joined = new Set(
+    Object.entries(readState?.threads ?? {})
+      .filter(([, mark]) => mark.joined)
+      .map(([id]) => id),
+  );
   for (const th of threads) {
     const chan = normalizeChannel(th.channel);
     if (removedChannels.has(chan)) continue;
@@ -516,10 +552,58 @@ export function buildActivityItems(options: {
         kind: "decision",
         title: stripInlineMarkdown(th.title),
         detail: stripInlineMarkdown(th.preview),
+        requestText: stripInlineMarkdown(th.rootText ?? th.title),
         authorLabel: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
         placeLabel,
         createdAt: th.updatedAt,
         unread: true,
+        target,
+        threadId: th.id,
+      });
+      continue;
+    }
+
+    if (readState) {
+      // Agent-to-agent posts and hq2 notices are never for the human.
+      if (classifyPost(th, { humanHandles, joinedThreadIds: joined }) !== "thread") continue;
+      const isReviewThread = th.labels?.request === "review" || th.labels?.kind === "review";
+      if (isReviewThread && settledSet.has(th.id)) continue;
+      if (!th.isHuman && (isReviewThread || th.labels?.for_user === "true")) {
+        const itemId = `board:${th.id}:${th.updatedAt}`;
+        if (!readSet.has(itemId)) {
+          forYou.push({
+            id: itemId,
+            group: "for_you",
+            kind: "review",
+            title: stripInlineMarkdown(th.title),
+            detail: stripInlineMarkdown(th.preview),
+            authorLabel: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
+            placeLabel,
+            createdAt: th.updatedAt,
+            unread: true,
+            target,
+            threadId: th.id,
+            artifactRef: th.labels?.artifact,
+          });
+          continue;
+        }
+      }
+      const mine = th.isHuman || joined.has(th.id) || addressesHuman(th, humanHandles);
+      if (!mine) continue;
+      const newCount = newCountForThread(th, readState);
+      if (newCount <= 0) continue;
+      forYou.push({
+        id: `new:${th.id}`,
+        group: "for_you",
+        kind: "new_replies",
+        title: stripInlineMarkdown(th.title) || "(no text)",
+        detail: stripInlineMarkdown(th.replyCount > 0 ? th.preview : (th.rootText ?? th.title)),
+        authorLabel: resolveDisplayAuthorName(th.isHuman ? undefined : th.authorLabel, snapshot.sessions),
+        placeLabel,
+        createdAt: th.updatedAt,
+        unread: true,
+        newCount,
+        newExact: isNewCountExact(th, readState),
         target,
         threadId: th.id,
       });

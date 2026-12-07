@@ -1104,7 +1104,13 @@ export function WorkspaceApp({
     [workspace, localSettledDecisions],
   );
 
-  // Activity items (awaiting vs forYou)
+  // Handles that mean "the human" when deciding whether a post is addressed to them.
+  const humanHandles = useMemo(
+    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
+    [snapshot.boardAuth?.vercelUser],
+  );
+
+  // Activity: what needs the human (stays until answered) and what is new for them (leaves once read).
   const { awaiting, forYou } = useMemo(
     () =>
       buildActivityItems({
@@ -1112,16 +1118,12 @@ export function WorkspaceApp({
         workspace: effectiveWorkspace,
         threads,
         transcriptsBySession: transcripts,
+        readState,
+        humanHandles,
       }),
-    [snapshot, effectiveWorkspace, threads, transcripts],
+    [snapshot, effectiveWorkspace, threads, transcripts, readState, humanHandles],
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
-
-  // Handles that mean "the human" when deciding whether a post is addressed to them.
-  const humanHandles = useMemo(
-    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
-    [snapshot.boardAuth?.vercelUser],
-  );
 
   // The list on the left, in fixed order: Activity, the assistant, each team with its agents under it, groups,
   // agents without a team, Settings.
@@ -2775,7 +2777,7 @@ export function WorkspaceApp({
         id: "jump-activity",
         title: "Activity",
         section: "Actions",
-        detail: awaiting.length > 0 ? `${awaiting.length} awaiting` : `${forYouUnread} unread`,
+        detail: awaiting.length > 0 ? `${awaiting.length} need you` : `${forYouUnread} new for you`,
         run: () => {
           setSidePanel(null);
           setTarget({ kind: "activity" });
