@@ -1,9 +1,11 @@
+import { homedir } from "node:os";
 import type {
   AgentSession,
   BoardMessage,
   BoardThreadSummary,
   DaemonSnapshot,
   PendingInteraction,
+  PendingWorkCleanupRequest,
   SessionTranscriptSnapshot,
   Team,
 } from "../../shared/protocol.js";
@@ -286,7 +288,7 @@ export function parseConversationIdToNavTarget(
   }
   if (convId.startsWith("standalone:")) {
     const id = convId.slice(11);
-    if (snapshot.sessions.some((s) => s.id === id && !s.teamId && s.kind !== "assistant")) {
+    if (snapshot.sessions.some((s) => s.id === id && !s.teamId && s.kind !== "assistant" && s.kind !== "work")) {
       return { kind: "standalone", sessionId: id };
     }
   }
@@ -306,7 +308,7 @@ export function resolveInitialNavTarget(
   if (restored) return restored;
   if (awaitingCount > 0) return { kind: "activity" };
   if (snapshot.teams.length > 0) return { kind: "team", teamId: snapshot.teams[0]!.id };
-  const firstSolo = snapshot.sessions.find((s) => !s.teamId && s.kind !== "assistant");
+  const firstSolo = snapshot.sessions.find((s) => !s.teamId && s.kind !== "assistant" && s.kind !== "work");
   if (firstSolo) return { kind: "standalone", sessionId: firstSolo.id };
   return { kind: "assistant" };
 }
@@ -317,6 +319,7 @@ export type ActivityItemKind =
   | "decision"
   | "assistant_request"
   | "notify_auth"
+  | "work_cleanup"
   | "review"
   | "mention"
   /** A thread with unread replies that are for the human. */
@@ -345,6 +348,7 @@ export interface ActivityItem {
   threadId?: string;
   sessionId?: string;
   interaction?: PendingInteraction;
+  workCleanupRequest?: PendingWorkCleanupRequest;
   artifactRef?: string;
 }
 
@@ -478,36 +482,95 @@ export function buildActivityItems(options: {
   const awaiting: ActivityItem[] = [];
   const forYou: ActivityItem[] = [];
 
-  // 1. Live harness permission & question interactions across ALL sessions
-  //    (reads from snapshot `session.pendingInteraction` first so 25+ agents never miss a wait; review 456 #4 & 459!)
+  const shortenHome = (p: string): string => {
+    const home = process.env.HOME?.trim() || homedir();
+    if (home && (p === home || p.startsWith(`${home}/`))) {
+      return `~${p.slice(home.length)}`;
+    }
+    return p;
+  };
+
+  // 1. Live harness permission & question interactions across ALL sessions (including ephemeral works)
+  //    Iterates every pending interaction keyed by ID so concurrent requests never overwrite each other.
   for (const session of snapshot.sessions) {
-    const pending =
-      session.pendingInteraction ?? transcriptsBySession.get(session.id)?.pendingInteraction;
-    if (!pending) continue;
+    const transcript = transcriptsBySession.get(session.id);
+    const pendingList: PendingInteraction[] =
+      session.pendingInteractions && session.pendingInteractions.length > 0
+        ? session.pendingInteractions
+        : session.pendingInteraction
+          ? [session.pendingInteraction]
+          : transcript?.pendingInteractions && transcript.pendingInteractions.length > 0
+            ? transcript.pendingInteractions
+            : transcript?.pendingInteraction
+              ? [transcript.pendingInteraction]
+              : [];
+    if (pendingList.length === 0) continue;
+
     const team = session.teamId ? teamsById.get(session.teamId) : undefined;
+    const isWork = session.kind === "work" && Boolean(session.work);
     const target: WorkspaceNavTarget =
       session.kind === "assistant"
         ? { kind: "assistant" }
         : team
           ? { kind: "team", teamId: team.id }
-          : { kind: "standalone", sessionId: session.id };
+          : isWork && session.work?.ownerSessionId
+            ? { kind: "standalone", sessionId: session.work.ownerSessionId }
+            : { kind: "standalone", sessionId: session.id };
+    const authorLabel =
+      isWork && session.work
+        ? `${session.work.ownerName} › work "${session.work.title}"`
+        : session.name;
+    const placeLabel =
+      isWork && session.work
+        ? shortenHome(session.work.worktreePath)
+        : team
+          ? `#${team.name}`
+          : session.kind === "assistant"
+            ? "hq2"
+            : session.name;
+
+    for (const pending of pendingList) {
+      awaiting.push({
+        id: `interaction:${session.id}:${pending.id}`,
+        group: "awaiting",
+        kind: pending.kind === "question" ? "question" : "permission",
+        title: pending.title,
+        detail: pending.detail ?? pending.toolName ?? "",
+        requestText:
+          (pending.kind === "question" ? pending.questions?.[0]?.question : undefined) ||
+          pending.detail ||
+          pending.title,
+        authorLabel,
+        placeLabel,
+        createdAt: pending.requestedAt,
+        unread: true,
+        target,
+        sessionId: session.id,
+        interaction: pending,
+      });
+    }
+  }
+
+  // 1b. Pending dirty/unmerged ephemeral worktree cleanup decisions
+  for (const req of snapshot.pendingWorkCleanups ?? []) {
+    const team = req.teamId ? teamsById.get(req.teamId) : undefined;
+    const shortPath = shortenHome(req.worktreePath);
     awaiting.push({
-      id: `interaction:${session.id}:${pending.id}`,
+      id: `work-cleanup:${req.id}`,
       group: "awaiting",
-      kind: pending.kind === "question" ? "question" : "permission",
-      title: pending.title,
-      detail: pending.detail ?? pending.toolName ?? "",
-      requestText:
-        (pending.kind === "question" ? pending.questions?.[0]?.question : undefined) ||
-        pending.detail ||
-        pending.title,
-      authorLabel: session.name,
-      placeLabel: team ? `#${team.name}` : session.kind === "assistant" ? "hq2" : session.name,
-      createdAt: pending.requestedAt,
+      kind: "work_cleanup",
+      title: `Worktree cleanup: ${req.workId}`,
+      detail: `${shortPath} · ${req.reason}`,
+      requestText: `Worktree kept at ${shortPath} (${req.reason}). Keep folder or remove anyway?`,
+      authorLabel: `${req.ownerName} › work "${req.workTitle}"`,
+      placeLabel: shortPath,
+      createdAt: req.requestedAt,
       unread: true,
-      target,
-      sessionId: session.id,
-      interaction: pending,
+      target: team
+        ? { kind: "team", teamId: team.id }
+        : { kind: "standalone", sessionId: req.ownerSessionId },
+      sessionId: req.workSessionId,
+      workCleanupRequest: req,
     });
   }
 
@@ -923,7 +986,7 @@ export function resolveComposerAudience(options: {
     convName = team ? `#${team.name}` : "#team";
     convId = teamConversationId(target.teamId);
     participants = snapshot.sessions.filter(
-      (s) => s.teamId === target.teamId && s.kind !== "assistant",
+      (s) => s.teamId === target.teamId && s.kind !== "assistant" && s.kind !== "work",
     );
     overrideId = workspace.pointPersonByConversation[convId];
   } else if (target.kind === "group") {

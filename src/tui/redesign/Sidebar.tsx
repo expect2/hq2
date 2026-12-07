@@ -19,9 +19,9 @@ export type SidebarItem =
   | { kind: "assistant"; label: string; awaiting: number }
   | { kind: "team"; team: Team; awaiting: number; unread: number; typing?: boolean }
   /** A member of the team listed just above it. */
-  | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; state: SidebarAgentState }
+  | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; activeWorks?: number; state: SidebarAgentState }
   | { kind: "group"; group: GroupChat; awaiting: number; unread: number; typing?: boolean }
-  | { kind: "standalone"; session: AgentSession; awaiting: number; state?: SidebarAgentState }
+  | { kind: "standalone"; session: AgentSession; awaiting: number; activeWorks?: number; state?: SidebarAgentState }
   | { kind: "settings"; label: string };
 
 export interface SidebarProps {
@@ -84,7 +84,7 @@ export const Sidebar = memo(function Sidebar({
   }, [focused, selectedIndex, items.length]);
 
   const liveAgents = snapshot.sessions.filter(
-    (s) => s.kind !== "assistant" && s.desiredState === "running" && s.status !== "stopped",
+    (s) => s.kind !== "assistant" && s.kind !== "work" && s.desiredState === "running" && s.status !== "stopped",
   ).length;
   const connectedHosts = snapshot.hosts.filter((h) => h.status === "connected").length;
   const hostCount = Math.max(1, connectedHosts);
@@ -144,13 +144,20 @@ export const Sidebar = memo(function Sidebar({
       indent = "  ";
       leftText = item.session.name;
       const state = item.state;
+      const worksCount = item.activeWorks ?? 0;
+      const worksSuffix = worksCount > 0 ? ` · ${worksCount} ${worksCount === 1 ? "work" : "works"}` : "";
       if (state) {
-        rightText = state.word;
-        rightColor = toneColor(state.tone);
+        const baseWord = worksSuffix ? state.word.replace(/…$/, "") : state.word;
+        rightText = `${baseWord}${worksSuffix}`;
+        rightColor =
+          state.tone === "muted" && worksCount > 0 ? T.working : toneColor(state.tone);
         if (state.tone === "warn") {
           leftColor = T.ink;
           leftBold = true;
         }
+      } else if (worksCount > 0) {
+        rightText = `${worksCount} ${worksCount === 1 ? "work" : "works"}`;
+        rightColor = T.working;
       }
     } else if (item.kind === "settings") {
       leftText = "Settings";

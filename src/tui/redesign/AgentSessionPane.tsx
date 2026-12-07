@@ -30,6 +30,8 @@ export interface AgentSessionPaneProps {
   width: number;
   height: number;
   session: AgentSession;
+  /** Ephemeral works owned by this persistent agent (active + any with pending cleanup). */
+  works?: readonly AgentSession[];
   returnLabel: string;
   previewBadge?: boolean;
   transcript: SessionTranscriptSnapshot | null;
@@ -289,12 +291,13 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
  * - Uncontrolled `PromptBox` sends strictly to session input (NEVER mirrored to Board).
  */
 export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessionPaneProps) {
-  const { width, height, session, returnLabel, previewBadge, transcript, focusedRegion } = props;
+  const { width, height, session, works, returnLabel, previewBadge, transcript, focusedRegion } = props;
   const innerW = Math.max(24, width - 4);
   const g = statusGlyph(session.status);
 
   const meta = `${session.model ?? session.harness} · ${session.host}`;
   const livePending = session.pendingInteraction ?? transcript?.pendingInteraction ?? null;
+  const visibleWorks = (works ?? []).filter((w) => w.kind === "work" && Boolean(w.work));
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -354,6 +357,61 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
               waitingCount: props.waitingCount,
             })}
           </text>
+        </box>
+      ) : null}
+
+      {/* Ephemeral works spawned by this agent */}
+      {visibleWorks.length > 0 ? (
+        <box
+          flexDirection="column"
+          flexShrink={0}
+          width={width}
+          paddingLeft={2}
+          paddingRight={2}
+          backgroundColor={T.pane}
+        >
+          <text fg={T.dim} wrapMode="none">
+            <b>Works ({visibleWorks.length})</b>
+          </text>
+          {visibleWorks.map((w) => {
+            const metaWork = w.work!;
+            const wPending = w.pendingInteraction ?? w.pendingInteractions?.[0] ?? null;
+            const stateWord = wPending ? "asks you" : metaWork.state;
+            const stateColor =
+              wPending || metaWork.state === "interrupted" || metaWork.cleanupBlockedReason
+                ? T.warn
+                : metaWork.state === "running"
+                  ? T.working
+                  : T.muted;
+            const glyph =
+              wPending || metaWork.state === "interrupted"
+                ? "●"
+                : metaWork.state === "running"
+                  ? "●"
+                  : metaWork.state === "review"
+                    ? "◐"
+                    : "✓";
+            const line = `${metaWork.workId}  "${metaWork.title}"  ·  ${stateWord}  ·  ${metaWork.branch}`;
+            return (
+              <box
+                key={w.id}
+                height={1}
+                flexDirection="row"
+                justifyContent="space-between"
+                onMouseDown={wPending ? () => props.onReviewPermission(w.id, wPending) : undefined}
+              >
+                <text wrapMode="none">
+                  <span fg={stateColor}>{glyph} </span>
+                  <span fg={wPending ? T.ink : T.dim}>
+                    {truncateToWidth(line, Math.max(16, innerW - 4))}
+                  </span>
+                </text>
+              </box>
+            );
+          })}
+          <box height={1} width={Math.max(1, width - 4)}>
+            <text fg={T.border}>{"─".repeat(Math.max(1, width - 4))}</text>
+          </box>
         </box>
       ) : null}
 

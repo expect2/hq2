@@ -192,6 +192,13 @@ export interface Hq2TuiBackend {
   createTeam(params: CreateTeamParams): Promise<{ team: Team; sessions: AgentSession[] }>;
   updateTeamContext?(target: string, context?: string): Promise<Team>;
   updateTeamTemplate?(target: string, templateName: string | null): Promise<Team>;
+  updateTeamSettings?(params: import("../shared/protocol.js").UpdateTeamSettingsParams): Promise<Team>;
+  respondWorkCleanup?(params: import("../shared/protocol.js").RespondWorkCleanupParams): Promise<{
+    ok: boolean;
+    removed: boolean;
+    workId?: string;
+    reason?: string;
+  }>;
   updateConfig?(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot>;
   sendAssistantMessage?(text: string): Promise<AgentSession>;
   resetAssistant?(): Promise<AssistantStateSnapshot>;

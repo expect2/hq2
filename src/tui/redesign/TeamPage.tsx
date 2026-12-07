@@ -216,6 +216,26 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
         {"    "}
         {truncateToWidth(second, innerW - 2)}
       </text>
+      {item.works && item.works.length > 0 ? (
+        <text
+          wrapMode="none"
+          fg={
+            item.works.some((w) => w.asksYou || w.state === "interrupted")
+              ? T.warn
+              : item.works.some((w) => w.state === "running")
+                ? T.working
+                : T.dim
+          }
+        >
+          {"    "}
+          {truncateToWidth(
+            item.works
+              .map((w) => `${w.ownerName} › work "${w.title}" (${w.asksYou ? "asks you" : w.state})`)
+              .join(" · "),
+            innerW - 2,
+          )}
+        </text>
+      ) : null}
       {item.latestText ? (
         <text wrapMode="none" fg={T.dim}>
           {"    "}

@@ -54,10 +54,10 @@ export function NewGroupModal({
       kind: "team" as const,
       id: `team:${t.id}`,
       label: `#${t.name}`,
-      detail: `team (${snapshot.sessions.filter((s) => s.teamId === t.id && s.kind !== "assistant").length} agents)`,
+      detail: `team (${snapshot.sessions.filter((s) => s.teamId === t.id && s.kind !== "assistant" && s.kind !== "work").length} agents)`,
     })),
     ...snapshot.sessions
-      .filter((s: AgentSession) => s.kind !== "assistant")
+      .filter((s: AgentSession) => s.kind !== "assistant" && s.kind !== "work")
       .map((s: AgentSession) => ({
         kind: "session" as const,
         id: `session:${s.id}`,

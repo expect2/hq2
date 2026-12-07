@@ -1,4 +1,4 @@
-import type { AgentSession, BoardMessage, BoardThread, BoardThreadSummary } from "../../shared/protocol.js";
+import type { AgentSession, BoardMessage, BoardThread, BoardThreadSummary, WorkStatus } from "../../shared/protocol.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
 import { resolveDisplayAuthorName, stripInlineMarkdown, threadStarterName } from "./model.js";
 
@@ -277,6 +277,14 @@ export function mergeReadStates(
 // The team page.
 // ---------------------------------------------------------------------------------------------------------------
 
+export interface TeamThreadWorkSummary {
+  workId: string;
+  ownerName: string;
+  title: string;
+  state: WorkStatus;
+  asksYou: boolean;
+}
+
 export interface TeamThreadRow {
   kind: "thread";
   id: string;
@@ -293,6 +301,8 @@ export interface TeamThreadRow {
   /** Set when the thread is an open decision or question for the human. */
   asksYou: boolean;
   artifactRef?: string;
+  /** Active ephemeral works bound to this thread. */
+  works?: TeamThreadWorkSummary[];
 }
 
 export interface TeamAgentMessageRow {
@@ -314,11 +324,12 @@ export interface TeamFoldRow {
   expanded: boolean;
 }
 
-/** An agent of this team waiting for the human's permission or answer. Listed above the threads. */
+/** An agent (or ephemeral work) of this team waiting for the human's permission or answer. Listed above the threads. */
 export interface TeamRequestRow {
   kind: "request";
   id: string;
   sessionId: string;
+  interactionId?: string;
   agentName: string;
   requestKind: "permission" | "question";
   text: string;
@@ -359,6 +370,20 @@ export function buildTeamPage(options: {
   );
   const classify: ClassifyOptions = { humanHandles: options.humanHandles, joinedThreadIds: joined };
 
+  const worksByThread = new Map<string, TeamThreadWorkSummary[]>();
+  for (const s of options.sessions) {
+    if (s.kind !== "work" || !s.work || s.work.state === "done" || !s.work.threadId) continue;
+    const list = worksByThread.get(s.work.threadId) ?? [];
+    list.push({
+      workId: s.work.workId,
+      ownerName: s.work.ownerName,
+      title: s.work.title,
+      state: s.work.state,
+      asksYou: Boolean(s.pendingInteraction || (s.pendingInteractions && s.pendingInteractions.length > 0) || s.status === "waiting_for_input"),
+    });
+    worksByThread.set(s.work.threadId, list);
+  }
+
   const threadRows: TeamThreadRow[] = [];
   const otherRows: TeamAgentMessageRow[] = [];
   for (const th of options.threads) {
@@ -370,6 +395,7 @@ export function buildTeamPage(options: {
         labels.status === "open" &&
         (labels.request === "decision" || labels.request === "question") &&
         !options.settledIds?.has(th.id);
+      const boundWorks = worksByThread.get(th.id);
       threadRows.push({
         kind: "thread",
         id: th.id,
@@ -382,6 +408,7 @@ export function buildTeamPage(options: {
         updatedAt: th.updatedAt,
         asksYou,
         ...(labels.artifact ? { artifactRef: labels.artifact } : {}),
+        ...(boundWorks && boundWorks.length > 0 ? { works: boundWorks } : {}),
       });
     } else {
       const rootText = th.rootText ?? th.title;

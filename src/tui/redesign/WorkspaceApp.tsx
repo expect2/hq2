@@ -8,6 +8,7 @@ import type {
   BoardThreadSummary,
   DaemonSnapshot,
   PendingInteraction,
+  PendingWorkCleanupRequest,
   PermissionDecision,
   SessionTranscriptSnapshot,
   Team,
@@ -36,6 +37,7 @@ import { loadTuiPrefs } from "../prefs.js";
 import type { Hq2TuiBackend } from "../App.js";
 import { CommandPalette, type CommandPaletteItem } from "../shell/CommandPalette.js";
 import { ModalHost } from "../shell/ModalHost.js";
+import { TeamSettingsModal } from "../modals/TeamSettingsModal.js";
 import type { ActiveModal } from "../shell/types.js";
 import { useApp, useTextPaste, useWindowSize } from "../session.js";
 import { sanitizePastedText } from "../clipboard.js";
@@ -279,6 +281,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-queue", label: "/queue", detail: "Queue a message for after the agent's current run", insertText: "/queue " },
   { id: "cmd-group", label: "/group", detail: "Create a new group conversation", insertText: "/group" },
   { id: "cmd-ranking", label: "/ranking", detail: "Configure point person model ranking", insertText: "/ranking" },
+  { id: "cmd-team-settings", label: "/team-settings", detail: "Team subagents & ephemeral agents settings", insertText: "/team-settings" },
   { id: "cmd-help", label: "/help", detail: "Show keyboard & slash shortcuts", insertText: "/help" },
   { id: "cmd-quit", label: "/quit", detail: "Close TUI (agents keep running)", insertText: "/quit" },
 ];
@@ -286,6 +289,8 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
 type ActiveDialog =
   | null
   | { kind: "review"; request: FrozenPermissionRequest }
+  | { kind: "work-cleanup"; request: PendingWorkCleanupRequest }
+  | { kind: "team-settings"; team: Team }
   | { kind: "new-group" }
   | { kind: "remove-group"; groupId: string; groupName: string }
   | { kind: "ranking" }
@@ -1258,6 +1263,15 @@ export function WorkspaceApp({
     ];
     const awaitingForSession = (sessionId: string) =>
       awaiting.filter((a) => a.sessionId === sessionId).length;
+    const activeWorksByOwner = new Map<string, number>();
+    for (const s of snapshot.sessions) {
+      if (s.kind === "work" && s.work && s.work.state !== "done") {
+        activeWorksByOwner.set(
+          s.work.ownerSessionId,
+          (activeWorksByOwner.get(s.work.ownerSessionId) ?? 0) + 1,
+        );
+      }
+    }
     for (const team of snapshot.teams) {
       // An agent waiting for the human is shown on the agent's own row; the team's row counts only requests made
       // in its threads, and otherwise what is new there.
@@ -1273,13 +1287,14 @@ export function WorkspaceApp({
       }).newTotal;
       out.push({ kind: "team", team, awaiting: aw, unread: un });
       for (const session of snapshot.sessions) {
-        if (session.teamId !== team.id || session.kind === "assistant") continue;
+        if (session.teamId !== team.id || session.kind === "assistant" || session.kind === "work") continue;
         const sessionAwaiting = awaitingForSession(session.id);
         out.push({
           kind: "agent",
           session,
           teamId: team.id,
           awaiting: sessionAwaiting,
+          activeWorks: activeWorksByOwner.get(session.id) ?? 0,
           state: agentStateWord(session, { asksYou: sessionAwaiting > 0 }),
         });
       }
@@ -1297,7 +1312,7 @@ export function WorkspaceApp({
       }).newTotal;
       out.push({ kind: "group", group, awaiting: aw, unread: un });
     }
-    const solos = snapshot.sessions.filter((s) => !s.teamId && s.kind !== "assistant");
+    const solos = snapshot.sessions.filter((s) => !s.teamId && s.kind !== "assistant" && s.kind !== "work");
     for (const session of solos) {
       const aw = awaiting.filter(
         (a) => a.sessionId === session.id || (a.target.kind === "standalone" && a.target.sessionId === session.id),
@@ -1306,6 +1321,7 @@ export function WorkspaceApp({
         kind: "standalone",
         session,
         awaiting: aw,
+        activeWorks: activeWorksByOwner.get(session.id) ?? 0,
         state: agentStateWord(session, { asksYou: aw > 0 }),
       });
     }
@@ -1404,7 +1420,7 @@ export function WorkspaceApp({
 
   const activeMembers = useMemo<AgentSession[]>(() => {
     if (activeTeam) {
-      return snapshot.sessions.filter((s) => s.teamId === activeTeam.id && s.kind !== "assistant");
+      return snapshot.sessions.filter((s) => s.teamId === activeTeam.id && s.kind !== "assistant" && s.kind !== "work");
     }
     if (activeGroup) {
       return resolveGroupMemberSessions(activeGroup, snapshot.sessions, snapshot.assistant?.session);
@@ -1765,6 +1781,7 @@ export function WorkspaceApp({
           kind: "request",
           id: post.id,
           sessionId: post.sessionId,
+          interactionId: pending.id,
           agentName: post.authorName,
           requestKind: pending.kind === "question" ? "question" : "permission",
           text:
@@ -1804,6 +1821,32 @@ export function WorkspaceApp({
       settledIds: settledIdSet,
       foldExpanded: Boolean(foldExpandedByConv[activeConvId]),
     });
+    if (activeTeam) {
+      for (const s of snapshot.sessions) {
+        if (s.kind !== "work" || !s.work || s.teamId !== activeTeam.id) continue;
+        const list =
+          s.pendingInteractions && s.pendingInteractions.length > 0
+            ? s.pendingInteractions
+            : s.pendingInteraction
+              ? [s.pendingInteraction]
+              : [];
+        for (const pending of list) {
+          requests.push({
+            kind: "request",
+            id: `work-req:${s.id}:${pending.id}`,
+            sessionId: s.id,
+            interactionId: pending.id,
+            agentName: `${s.work.ownerName} › work "${s.work.title}"`,
+            requestKind: pending.kind === "question" ? "question" : "permission",
+            text:
+              pending.kind === "question"
+                ? pending.questions?.[0]?.question || pending.detail || pending.title
+                : `wants to run: ${pending.detail || pending.title}`,
+            requestedAt: pending.requestedAt,
+          });
+        }
+      }
+    }
     const items: TeamPageItem[] = [...requests, ...page.rows];
     return { page, items, sendingIds, pageThreads };
   }, [
@@ -1938,7 +1981,7 @@ export function WorkspaceApp({
         out.push({ id: "m-all", label: "@all", detail: "everyone in this conversation", insertText: "@all " });
       }
       for (const s of snapshot.sessions) {
-        if (s.desiredState !== "running") continue;
+        if (s.desiredState !== "running" || s.kind === "work") continue;
         const handle = s.kind === "assistant" ? "hq2" : (s.boardProfile ?? s.name);
         if (!handle.toLowerCase().includes(q) && !s.name.toLowerCase().includes(q)) continue;
         const isMember = memberIds.has(s.id);
@@ -2298,6 +2341,19 @@ export function WorkspaceApp({
       }
       if (cmd === "/group" || cmd === "/new-group") {
         setDialog({ kind: "new-group" });
+        return true;
+      }
+      if (cmd === "/team-settings") {
+        const team =
+          activeTeam ??
+          (activeTier2Session?.teamId
+            ? snapshot.teams.find((t) => t.id === activeTier2Session.teamId)
+            : undefined);
+        if (!team) {
+          pushToast("info", "Open a team first to edit its subagents settings.");
+          return true;
+        }
+        setDialog({ kind: "team-settings", team });
         return true;
       }
       if (cmd === "/ranking") {
@@ -3085,6 +3141,14 @@ export function WorkspaceApp({
     if (activeTeam) {
       const team = activeTeam;
       cmds.push({
+        id: "team-settings",
+        title: `Team settings: #${team.name}`,
+        section: "Actions",
+        detail: `subagents: ${team.subagents ?? "on"} · ephemeral: ${team.ephemeralSubagents ?? "default"}`,
+        shortcut: "/team-settings",
+        run: () => setDialog({ kind: "team-settings", team }),
+      });
+      cmds.push({
         id: "add-agent",
         title: `Add an agent to #${team.name}`,
         section: "Actions",
@@ -3170,7 +3234,7 @@ export function WorkspaceApp({
         id: `team-${team.id}`,
         title: `#${team.name}`,
         section: "Teams",
-        detail: `${snapshot.sessions.filter((s) => s.teamId === team.id && s.kind !== "assistant").length} agents`,
+        detail: `${snapshot.sessions.filter((s) => s.teamId === team.id && s.kind !== "assistant" && s.kind !== "work").length} agents`,
         run: () => {
           setSidebarRevealed(false);
           openConversationPage({ kind: "team", teamId: team.id }, team.boardChannel);
@@ -3231,7 +3295,7 @@ export function WorkspaceApp({
     for (const th of threads) pushThread(th);
     for (const th of teamPageData?.pageThreads ?? []) pushThread(th);
     for (const s of snapshot.sessions) {
-      if (s.kind === "assistant") continue;
+      if (s.kind === "assistant" || s.kind === "work") continue;
       cmds.push({
         id: `agent-${s.id}`,
         title: s.name,
@@ -3576,14 +3640,21 @@ export function WorkspaceApp({
       setTeamSelByConv((prev) => (prev[conv] === item.id ? prev : { ...prev, [conv]: item.id }));
       if (item.kind === "request") {
         const session = sessionsRef.current.find((x) => x.id === item.sessionId);
-        const pending = session?.pendingInteraction ?? transcriptsRef.current.get(item.sessionId)?.pendingInteraction;
+        const list =
+          session?.pendingInteractions ??
+          transcriptsRef.current.get(item.sessionId)?.pendingInteractions ??
+          [];
+        const pending =
+          (item.interactionId ? list.find((i) => i.id === item.interactionId) : undefined) ??
+          session?.pendingInteraction ??
+          transcriptsRef.current.get(item.sessionId)?.pendingInteraction;
         if (!pending) return;
         setDialog({
           kind: "review",
           request: {
             sessionId: item.sessionId,
             host: session?.host ?? "local",
-            agentName: session?.name ?? item.agentName,
+            agentName: session?.kind === "work" ? item.agentName : (session?.name ?? item.agentName),
             cwd: session?.cwd ?? "",
             interaction: pending,
           },
@@ -3602,6 +3673,10 @@ export function WorkspaceApp({
       if (item.group === "for_you" && item.unread) {
         void backend.markActivityRead?.([item.id]).catch(() => {});
       }
+      if (item.workCleanupRequest) {
+        setDialog({ kind: "work-cleanup", request: item.workCleanupRequest });
+        return;
+      }
       if (item.interaction && item.sessionId) {
         const s = snapshot.sessions.find((x) => x.id === item.sessionId);
         setDialog({
@@ -3609,7 +3684,7 @@ export function WorkspaceApp({
           request: {
             sessionId: item.sessionId,
             host: s?.host ?? "local",
-            agentName: s?.name ?? item.authorLabel,
+            agentName: s?.kind === "work" ? item.authorLabel : (s?.name ?? item.authorLabel),
             cwd: s?.cwd ?? "",
             interaction: item.interaction,
           },
@@ -3800,7 +3875,7 @@ export function WorkspaceApp({
     target.kind === "assistant" &&
     snapshot.teams.length === 0 &&
     workspace.groups.length === 0 &&
-    snapshot.sessions.filter((s) => s.kind !== "assistant").length === 0 &&
+    snapshot.sessions.filter((s) => s.kind !== "assistant" && s.kind !== "work").length === 0 &&
     activePosts.length === 0;
 
   // Active thread object + thread guests — MUST stay above ANY early return so React hook count
@@ -6369,6 +6444,12 @@ export function WorkspaceApp({
               width={layout.mainWidth}
               height={bodyHeight}
               session={activeTier2Session}
+              works={snapshot.sessions.filter(
+                (s) =>
+                  s.kind === "work" &&
+                  s.work?.ownerSessionId === activeTier2Session.id &&
+                  (s.work.state !== "done" || Boolean(s.work.cleanupBlockedReason)),
+              )}
               returnLabel={
                 target.returnTo.kind === "team"
                   ? `#${snapshot.teams.find((t) => t.id === (target.returnTo as { teamId: string }).teamId)?.name ?? "team"}`
@@ -6952,13 +7033,20 @@ export function WorkspaceApp({
       {/* Modals */}
       {dialog?.kind === "review" ? (() => {
         const liveSession = snapshot.sessions.find((s) => s.id === dialog.request.sessionId);
+        const liveList =
+          liveSession?.pendingInteractions ??
+          transcripts.get(dialog.request.sessionId)?.pendingInteractions ??
+          [];
         const livePending =
           liveSession?.pendingInteraction ??
           transcripts.get(dialog.request.sessionId)?.pendingInteraction;
+        const stillPending =
+          liveList.some((i) => i.id === dialog.request.interaction.id) ||
+          livePending?.id === dialog.request.interaction.id;
         return (
           <RequestReviewDialog
             request={dialog.request}
-            stillPending={livePending?.id === dialog.request.interaction.id}
+            stillPending={stillPending}
             liveSession={liveSession}
             columns={columns}
             rows={rows}
@@ -7048,10 +7136,73 @@ export function WorkspaceApp({
         />
       ) : null}
 
+      {dialog?.kind === "team-settings" ? (
+        <TeamSettingsModal
+          team={snapshot.teams.find((t) => t.id === dialog.team.id) ?? dialog.team}
+          onSave={async (params) => {
+            if (!backend.updateTeamSettings) {
+              throw new Error("Updating team settings needs the updated hq2d daemon.");
+            }
+            const updated = await backend.updateTeamSettings(params);
+            pushToast(
+              "info",
+              `Updated #${updated.name} settings (ephemeral subagents: ${updated.ephemeralSubagents ?? "default"}).`,
+            );
+          }}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
+
+      {dialog?.kind === "work-cleanup" ? (() => {
+        const req = dialog.request;
+        const stillPending = (snapshot.pendingWorkCleanups ?? []).some((r) => r.id === req.id);
+        return (
+          <RequestReviewDialog
+            request={{
+              sessionId: req.workSessionId,
+              host: "local",
+              agentName: `${req.ownerName} › work "${req.workTitle}"`,
+              cwd: req.worktreePath,
+              interaction: {
+                id: req.id,
+                kind: "permission",
+                toolName: "Worktree cleanup",
+                title: `Remove worktree ${req.workId}?`,
+                detail: `${req.worktreePath} (${req.branch}) — ${req.reason}`,
+                options: [
+                  { id: "keep", label: "Keep folder", decision: "deny" },
+                  { id: "remove", label: "Remove anyway", decision: "allow" },
+                ],
+                requestedAt: req.requestedAt,
+              },
+            }}
+            stillPending={stillPending}
+            columns={columns}
+            rows={rows}
+            onRespond={async (choice) => {
+              const action = choice.optionId === "remove" || choice.decision === "allow" ? "remove" : "keep";
+              const res = await backend.respondWorkCleanup?.({ requestId: req.id, action });
+              setDialog(null);
+              if (!res?.ok) {
+                pushToast("warn", res?.reason ?? "Cleanup request already resolved.");
+                return;
+              }
+              pushToast(
+                "info",
+                action === "remove" && res.removed
+                  ? `Removed worktree for ${req.workId}.`
+                  : `Kept worktree at ${req.worktreePath}.`,
+              );
+            }}
+            onLeavePending={() => setDialog(null)}
+          />
+        );
+      })() : null}
+
       {dialog?.kind === "ranking" ? (
         <PointPersonRankingModal
           ranking={workspace.pointPersonRanking}
-          rosterPreviewSessions={activeMembers.length > 0 ? activeMembers : snapshot.sessions.filter((s) => s.kind !== "assistant")}
+          rosterPreviewSessions={activeMembers.length > 0 ? activeMembers : snapshot.sessions.filter((s) => s.kind !== "assistant" && s.kind !== "work")}
           columns={columns}
           rows={rows}
           onSave={async (next) => {

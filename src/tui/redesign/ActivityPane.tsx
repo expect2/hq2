@@ -33,6 +33,8 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
       return "decision";
     case "assistant_request":
       return "request";
+    case "work_cleanup":
+      return "cleanup";
     case "review":
       return "review asked";
     default:
