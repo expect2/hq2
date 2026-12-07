@@ -4011,6 +4011,8 @@ export class Hq2Daemon {
       } else if (this.protocolManager.getQueuedCount(session.id) > 0) {
         void this.protocolManager.drainQueue(session.id);
       }
+      // Deliver any completed helper results that finished while this owner was stopped
+      void this.flushUndeliveredWorkResultsForOwner(session);
       return session;
     }
 
@@ -4919,8 +4921,6 @@ export class Hq2Daemon {
     ) {
       return;
     }
-    work.lastDeliveredPassSeq = work.passSeq;
-    work.resultDelivered = true;
     work.state = info?.interrupted ? "interrupted" : "review";
     // Sleep through review/interrupted; `hq2 spawn send` re-arms `desiredState: "running"`.
     workSession.desiredState = "stopped";
@@ -4952,12 +4952,16 @@ export class Hq2Daemon {
 
     work.lastHead = inspection?.head;
     work.lastDiffStat = inspection?.diffStat;
-    this.saveState();
-    this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
-    this.broadcastSnapshot();
 
     const owner = this.state.sessions.find((s) => s.id === work.ownerSessionId);
-    if (!owner) return;
+    if (!owner) {
+      work.lastDeliveredPassSeq = work.passSeq;
+      work.resultDelivered = true;
+      this.saveState();
+      this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+      this.broadcastSnapshot();
+      return;
+    }
 
     const statusWord = info?.hitQuota
       ? "quota_limited"
@@ -4978,26 +4982,34 @@ export class Hq2Daemon {
       `\nSummary:\n${summary}`,
     ].join("\n");
 
-    await this.deliverMessageToWorkOwner(owner, message, work);
+    const deliveredNow = await this.deliverMessageToWorkOwner(owner, message, work);
+    if (deliveredNow) {
+      work.lastDeliveredPassSeq = work.passSeq;
+      work.resultDelivered = true;
+    }
+    this.saveState();
+    this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+    this.broadcastSnapshot();
   }
 
   /**
    * Delivers a work result or restart-interruption notice back to its owning persistent agent
    * strictly as peer traffic (`isHuman: false`, `steerIfBusy: false`) so it NEVER interrupts
-   * or mid-run steers an active turn of the owner. If the owner is stopped, queues the result
-   * durably so it is delivered when the owner starts again (never dropped).
+   * or mid-run steers an active turn of the owner. Returns `true` when accepted by a running
+   * owner; if the owner is stopped, queues in-memory (and returns `false` so `startSession`
+   * can also re-deliver after a daemon restart).
    */
   private async deliverMessageToWorkOwner(
     owner: AgentSession,
     message: string,
     work: NonNullable<AgentSession["work"]>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (owner.runtimeMode === "protocol") {
       if (owner.desiredState !== "running") {
         this.protocolManager.enqueueMessage(owner, message, {
           source: { kind: "peer", label: `work:${work.workId}`, channel: work.channel },
         });
-        return;
+        return false;
       }
       await this.protocolManager
         .sendMessage(owner, message, {
@@ -5010,7 +5022,7 @@ export class Hq2Daemon {
             `Failed to deliver work result ${work.workId} to ${owner.name}: ${err instanceof Error ? err.message : String(err)}`,
           );
         });
-      return;
+      return true;
     }
 
     // Interactive tmux fallback: hold cleanly in queuedWakeups with isHuman: false
@@ -5028,6 +5040,45 @@ export class Hq2Daemon {
     if (owner.desiredState === "running" && owner.status === "completed" && owner.attachedClients === 0) {
       this.scheduleWakeupFlush(owner.id);
     }
+    return owner.desiredState === "running";
+  }
+
+  private async flushUndeliveredWorkResultsForOwner(owner: AgentSession): Promise<void> {
+    if (owner.desiredState !== "running") return;
+    const pendingWorks = this.state.sessions.filter(
+      (s) =>
+        s.kind === "work" &&
+        s.work &&
+        s.work.ownerSessionId === owner.id &&
+        s.work.state === "review" &&
+        s.work.lastDeliveredPassSeq !== s.work.passSeq,
+    );
+    if (pendingWorks.length === 0) return;
+    // Skip any work already sitting in the owner's in-memory protocol queue
+    const alreadyQueued = this.protocolManager.getQueuedMessages(owner.id);
+    for (const ws of pendingWorks) {
+      const work = ws.work!;
+      if (alreadyQueued.some((m) => m.includes(`[Work result: ${work.workId}`))) {
+        work.lastDeliveredPassSeq = work.passSeq;
+        work.resultDelivered = true;
+        continue;
+      }
+      const threadTag = work.threadId ? ` · thread ${work.threadId}` : "";
+      const diffBlock = work.lastDiffStat?.trim() || "(no diff)";
+      const message = [
+        `[Work result: ${work.workId} — "${work.title}"${threadTag}]`,
+        `Status: completed · state: ${work.state} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+        `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
+        `Diff stat:\n${diffBlock}`,
+        `\nSummary:\n${work.lastResultSummary ?? "(no summary text produced)"}`,
+      ].join("\n");
+      const ok = await this.deliverMessageToWorkOwner(owner, message, work);
+      if (ok) {
+        work.lastDeliveredPassSeq = work.passSeq;
+        work.resultDelivered = true;
+      }
+    }
+    this.saveState();
   }
 
   private async flushPendingBootWorkNotices(): Promise<void> {
@@ -9325,14 +9376,13 @@ export class Hq2Daemon {
           continue;
         }
         if (
+          session.desiredState !== "running" ||
           !Array.isArray(items) ||
           !this.supportsProtocol(session.harness)
         ) {
           session.queuedMessagesCount = 0;
           continue;
         }
-        // Preserve queued messages (such as completed work results) even while a persistent
-        // session is stopped, but only auto-drain running sessions below.
         this.protocolManager.restoreQueue(session, items);
         restoredIds.push(sessionId);
       }
