@@ -1,5 +1,5 @@
 import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
-import { memo, useCallback, useMemo, useRef, type MutableRefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { AgentSession, BoardMessage, BoardThread } from "../../shared/protocol.js";
 import type { ArtifactSummary } from "../../shared/artifacts.js";
 import { statusGlyph, T } from "../tokens.js";
@@ -98,6 +98,8 @@ export interface ThreadDrawerProps {
   loadingError?: string | null;
   sessions?: readonly AgentSession[];
   guests: readonly ThreadGuestEntry[];
+  guestsExpanded?: boolean;
+  onToggleGuests?: () => void;
   narrowMode: boolean;
   focusedRegion: "panel" | "panel-composer" | "other";
   selectedPassageIndex?: number;
@@ -298,6 +300,13 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
 export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps) {
   const { width, height, channelTitle, thread, loadingError, sessions, guests, narrowMode, focusedRegion } = props;
   const composerFocused = focusedRegion === "panel-composer" && Boolean(thread);
+  const [localGuestsExpanded, setLocalGuestsExpanded] = useState(false);
+  const rootId = thread?.root.id;
+  useEffect(() => {
+    setLocalGuestsExpanded(false);
+  }, [rootId]);
+  const guestsExpanded = props.guestsExpanded ?? localGuestsExpanded;
+  const toggleGuests = props.onToggleGuests ?? (() => setLocalGuestsExpanded((v) => !v));
 
   const resolveEffectiveAudience = useCallback(
     (draftText: string): ComposerAudiencePreview => {
@@ -348,27 +357,68 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
 
-      {/* Active thread guests with one-click Remove (spec §3.3) */}
-      {guests.length > 0 ? (
+      {/* Active thread guests — single compact summary row by default (expandable via click or `p`, #756 #5) */}
+      {guests.length === 1 ? (
+        <box
+          height={1}
+          flexShrink={0}
+          paddingLeft={2}
+          paddingRight={2}
+          flexDirection="row"
+          justifyContent="space-between"
+          backgroundColor={T.elevated}
+        >
+          <text wrapMode="none">
+            <span fg={T.ink}>{truncateToWidth(guests[0]!.name, Math.max(8, width - 24))}</span>
+            <span fg={T.muted}> · guest ({guests[0]!.homeLabel})</span>
+          </text>
+          <text wrapMode="none" flexShrink={0} fg={T.danger} onMouseDown={() => props.onRemoveGuest(guests[0]!.profile)}>
+            Remove
+          </text>
+        </box>
+      ) : guests.length > 1 ? (
         <box
           flexDirection="column"
           flexShrink={0}
           paddingLeft={2}
           paddingRight={2}
-          paddingTop={1}
           backgroundColor={T.elevated}
         >
-          {guests.map((g) => (
-            <box key={g.profile} height={1} flexDirection="row" justifyContent="space-between">
-              <text>
-                <span fg={T.ink}>{g.name}</span>
-                <span fg={T.muted}> · guest ({g.homeLabel})</span>
-              </text>
-              <text fg={T.danger} onMouseDown={() => props.onRemoveGuest(g.profile)}>
-                Remove
-              </text>
-            </box>
-          ))}
+          <box
+            height={1}
+            flexDirection="row"
+            justifyContent="space-between"
+            onMouseDown={toggleGuests}
+          >
+            <text wrapMode="none">
+              <span fg={T.ink}>{guests.length} guests</span>
+              {!guestsExpanded ? (
+                <span fg={T.muted}>
+                  {": "}
+                  {truncateToWidth(
+                    guests.map((g) => g.name).join(", "),
+                    Math.max(8, width - 16 - String(guests.length).length - 9),
+                  )}
+                </span>
+              ) : null}
+            </text>
+            <text wrapMode="none" flexShrink={0} fg={T.muted} onMouseDown={toggleGuests}>
+              {guestsExpanded ? "▾ p hide" : "▸ p show"}
+            </text>
+          </box>
+          {guestsExpanded
+            ? guests.map((g) => (
+                <box key={g.profile} height={1} flexDirection="row" justifyContent="space-between">
+                  <text wrapMode="none">
+                    <span fg={T.ink}>{truncateToWidth(g.name, Math.max(8, width - 24))}</span>
+                    <span fg={T.muted}> · guest ({g.homeLabel})</span>
+                  </text>
+                  <text wrapMode="none" flexShrink={0} fg={T.danger} onMouseDown={() => props.onRemoveGuest(g.profile)}>
+                    Remove
+                  </text>
+                </box>
+              ))
+            : null}
         </box>
       ) : null}
 

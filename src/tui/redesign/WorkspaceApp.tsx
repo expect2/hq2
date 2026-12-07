@@ -275,6 +275,7 @@ export function WorkspaceApp({
   const [panelIdx, setPanelIdx] = useState(0);
   const [agentActionIdx, setAgentActionIdx] = useState(0);
   const [threadPassageIdx, setThreadPassageIdx] = useState(0);
+  const [threadGuestsExpanded, setThreadGuestsExpanded] = useState(false);
 
   // Per-destination lossless drafts (ref-backed so typing NEVER re-renders WorkspaceApp or panes!)
   const draftsRef = useRef<Record<string, string>>({});
@@ -717,7 +718,12 @@ export function WorkspaceApp({
 
   // Responsive layout (check full terminal dimensions so 80x24 fits without triggering tooSmall)
   const hasPanel = sidePanel !== null && target.kind !== "activity" && target.kind !== "session";
-  const layout = computeResponsiveLayout(columns, rows, hasPanel, sidebarRevealed);
+  const layout = computeResponsiveLayout(columns, rows, hasPanel, sidebarRevealed, sidePanel?.kind);
+
+  const activeThreadPanelId = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
+  useEffect(() => {
+    setThreadGuestsExpanded(false);
+  }, [activeThreadPanelId]);
 
   // Active conversation metadata & posts
   const activeConvId = navTargetToConversationId(target) ?? "activity";
@@ -2856,8 +2862,13 @@ export function WorkspaceApp({
           if (a) void handleOpenArtifactBrowser(a.ref);
         }
       } else if (sidePanel.kind === "thread") {
-        // ThreadDrawer READER mode: full `less` scroll keys + passage links + spatial ←/→/r
+        // ThreadDrawer READER mode: full `less` scroll keys + passage links + `p` guest list toggle + spatial ←/→/r
         if (handleLessScrollKey("thread")) return;
+        if (!key.ctrl && !key.meta && key.sequence === "p" && activeThreadGuests.length > 1) {
+          key.preventDefault();
+          setThreadGuestsExpanded((v) => !v);
+          return;
+        }
         const passages = activeThreadObj
           ? [activeThreadObj.root, ...activeThreadObj.replies]
               .map((m) => extractArtifactPassageRef(m))
@@ -3127,6 +3138,8 @@ export function WorkspaceApp({
                 loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
                 sessions={snapshot.sessions}
                 guests={activeThreadGuests}
+                guestsExpanded={threadGuestsExpanded}
+                onToggleGuests={() => setThreadGuestsExpanded((v) => !v)}
                 narrowMode={layout.narrowMode}
                 focusedRegion={
                   !overlayOpen && focusRegion === "panel-composer"

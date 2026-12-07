@@ -55,10 +55,12 @@ export interface ResponsiveLayout {
 }
 
 /**
- * Exact responsive width calculation per spec §3.14:
+ * Exact responsive width calculation per spec §3.14 (updated for wide-thread reading per #756/#757):
  * - < 80x24: clean resize notice (drafts & selection kept).
- * - 160+: Sidebar (24) + Main + optional single-column Panel (50).
- * - 120–159: Sidebar (22) + Main; when a Panel opens, Sidebar folds (unless explicitly revealed via Tab/Ctrl+K) -> Main (62) + Panel (rest).
+ * - 160+: Sidebar (24) + Main + optional Panel:
+ *     - ThreadDrawer (`panelKind === "thread"`): ~50% of remaining width after sidebar so long threads read comfortably.
+ *     - Agents / Artifacts drawers: compact 46–54 cols.
+ * - 120–159: Sidebar (22) + Main; when a Panel opens, Sidebar folds (unless explicitly revealed via Tab/Ctrl+K) -> Main + Panel (~50% for thread, compact 48–58 for drawers).
  * - 80–119: 1 column — Sidebar (when revealed), OR Panel (when open, with back link), OR Main.
  */
 export function computeResponsiveLayout(
@@ -66,6 +68,7 @@ export function computeResponsiveLayout(
   rows: number,
   hasPanel: boolean,
   sidebarRevealed: boolean,
+  panelKind?: "thread" | "agents" | "artifacts",
 ): ResponsiveLayout {
   if (columns < 80 || rows < 24) {
     return {
@@ -83,8 +86,12 @@ export function computeResponsiveLayout(
   if (columns >= 160) {
     const sidebarWidth = 24;
     if (hasPanel) {
-      const panelWidth = Math.min(54, Math.max(46, Math.floor(columns * 0.31)));
-      const mainWidth = Math.max(40, columns - sidebarWidth - panelWidth - 2);
+      const remaining = columns - sidebarWidth - 2;
+      const panelWidth =
+        panelKind === "thread"
+          ? Math.max(54, Math.floor(remaining * 0.5))
+          : Math.min(54, Math.max(46, Math.floor(columns * 0.31)));
+      const mainWidth = Math.max(40, remaining - panelWidth);
       return {
         tooSmall: false,
         showSidebar: true,
@@ -110,7 +117,10 @@ export function computeResponsiveLayout(
 
   if (columns >= 120) {
     if (hasPanel && !sidebarRevealed) {
-      const panelWidth = Math.min(58, Math.max(48, Math.floor(columns * 0.47)));
+      const panelWidth =
+        panelKind === "thread"
+          ? Math.max(48, Math.floor((columns - 1) * 0.5))
+          : Math.min(58, Math.max(48, Math.floor(columns * 0.47)));
       const mainWidth = Math.max(44, columns - panelWidth - 1);
       return {
         tooSmall: false,

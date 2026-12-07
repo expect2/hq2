@@ -154,6 +154,17 @@ describe("Redesign model: responsive layout, Activity split & live composer audi
     expect(wide.showMain).toBe(true);
     expect(wide.showPanel).toBe(true);
 
+    // Wide terminal (238x53): ThreadDrawer gets ~50% of space after sidebar while Agents/Artifacts stay compact (756 #3, 757)
+    const wideThread = computeResponsiveLayout(238, 53, true, false, "thread");
+    expect(wideThread.sidebarWidth).toBe(24);
+    expect(wideThread.panelWidth).toBe(106);
+    expect(wideThread.mainWidth).toBe(106);
+    const wideAgents = computeResponsiveLayout(238, 53, true, false, "agents");
+    expect(wideAgents.panelWidth).toBe(54);
+    expect(wideAgents.mainWidth).toBe(158);
+    const wideArtifacts = computeResponsiveLayout(238, 53, true, false, "artifacts");
+    expect(wideArtifacts.panelWidth).toBe(54);
+
     // At 120x32 with no panel: Sidebar + Main; with panel open: Sidebar folds cleanly (spec §3.14)
     const stdNoPanel = computeResponsiveLayout(120, 32, false, false);
     expect(stdNoPanel.showSidebar).toBe(true);
@@ -2335,6 +2346,92 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
       const switchedHeader = tui.lastFrame().split("\n")[0] ?? "";
       expect(switchedHeader).toContain("beta");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("collapses multi-guest thread banner to one summary line and toggles expand/collapse with p (fable 756 #5)", async () => {
+    const grp = {
+      id: "grp-guests",
+      name: "improve-copy",
+      boardChannel: "hq/improve-copy",
+      memberSessionIds: [],
+      memberTeamIds: [],
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const snap = makeSnapshot({});
+    snap.workspace!.groups = [grp];
+    snap.workspace!.lastConversationId = "group:grp-guests";
+
+    const rootPost: BoardMessage = {
+      id: "root-guests",
+      channel: "hq/improve-copy",
+      by: { name: "hq2-assistant", profile: "hq2-assistant" },
+      createdAt: "2026-12-04T10:00:00Z",
+      text: "Kickoff post",
+    };
+    const guestNames = ["guest1", "guest2", "guest3", "guest4", "guest5", "guest6", "guest7"];
+    const replies: BoardMessage[] = guestNames.map((g, idx) => ({
+      id: `rep-g-${idx}`,
+      channel: "hq/improve-copy",
+      by: { name: g, profile: g },
+      createdAt: new Date(1800000000000 + idx * 1000).toISOString(),
+      text: `Reply from ${g}`,
+    }));
+
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [
+        {
+          id: rootPost.id,
+          channel: "hq/improve-copy",
+          title: rootPost.text,
+          author: "hq2-assistant",
+          authorLabel: "hq2-assistant",
+          isHuman: false,
+          labels: {},
+          createdAt: rootPost.createdAt,
+          updatedAt: replies[replies.length - 1]!.createdAt,
+          preview: rootPost.text,
+          rootText: rootPost.text,
+          replyCount: replies.length,
+        },
+      ],
+      readBoardThread: async () => ({
+        root: rootPost,
+        replies,
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 80, rows: 24 },
+    );
+    try {
+      await tui.settle();
+      await keys(tui, ESC, "\r");
+      await tui.settle();
+      const collapsed = tui.lastFrame();
+      // Collapsed by default: single summary line, zero per-guest "· guest (" rows eating vertical space
+      expect(collapsed).toContain("guests:");
+      expect(collapsed).toContain("▸ p show");
+      expect(collapsed).not.toContain("· guest (");
+      expect(collapsed).toContain("Reply from guest7");
+
+      // Enter Thread READER and press 'p' to expand full guest list with Remove actions
+      await keys(tui, ESC, "p");
+      await tui.settle();
+      const expanded = tui.lastFrame();
+      expect(expanded).toContain("▾ p hide");
+      expect(expanded).toContain("· guest (");
+      expect(expanded).toContain("Remove");
+
+      // Press 'p' again to collapse back to 1 compact row
+      await keys(tui, "p");
+      await tui.settle();
+      const recollapsed = tui.lastFrame();
+      expect(recollapsed).toContain("▸ p show");
+      expect(recollapsed).not.toContain("· guest (");
     } finally {
       tui.unmount();
     }
