@@ -808,12 +808,39 @@ export class AcpProtocolDriver implements ProtocolDriver {
       (typeof toolCall.kind === "string" && toolCall.kind.trim()) ||
       "Tool";
     const toolKind = typeof toolCall.kind === "string" ? toolCall.kind.trim().toLowerCase() : "";
+    const rawInputForDeny = toolCall.rawInput;
+    const rawCmdForDeny =
+      typeof rawInputForDeny === "string"
+        ? rawInputForDeny
+        : rawInputForDeny && typeof rawInputForDeny === "object"
+          ? (() => {
+              const rec = rawInputForDeny as Record<string, unknown>;
+              if (typeof rec.command === "string") return rec.command;
+              if (typeof rec.CommandLine === "string") return rec.CommandLine;
+              return "";
+            })()
+          : "";
     const deniedTools = this.opts.acpConfig?.deniedTools;
     if (deniedTools && deniedTools.length > 0) {
       const lowerName = toolName.toLowerCase();
+      const lowerCmd = rawCmdForDeny.trim().toLowerCase();
       const matchedDenied = deniedTools.some((d) => {
         const dl = d.trim().toLowerCase();
-        return dl && (lowerName === dl || toolKind === dl || lowerName.includes(dl));
+        if (!dl) return false;
+        const cmdMatch = /^command\((.+)\)$/.exec(dl);
+        if (cmdMatch) {
+          const prefix = cmdMatch[1]!.trim();
+          return Boolean(
+            prefix &&
+              lowerCmd &&
+              (lowerCmd === prefix ||
+                lowerCmd.startsWith(`${prefix} `) ||
+                lowerCmd.includes(`&& ${prefix}`) ||
+                lowerCmd.includes(`; ${prefix}`) ||
+                lowerCmd.includes(`| ${prefix}`)),
+          );
+        }
+        return lowerName === dl || toolKind === dl;
       });
       if (matchedDenied) {
         const denyOpt = acpOptions.find((o) => mapAcpOptionKind(o.kind) === "deny");

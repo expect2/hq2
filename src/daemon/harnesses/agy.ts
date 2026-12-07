@@ -86,6 +86,17 @@ function buildAgyCommon(
       ];
   const deny: string[] = [];
 
+  if (options.isWorkSession) {
+    deny.push(
+      "command(hq2 spawn)",
+      "command(hq2 work)",
+      "command(hq2 board)",
+      "command(hq2 send)",
+      "command(hq2 broadcast)",
+      "command(hq2 decision)",
+      "command(vercel board)",
+    );
+  }
   if (options.isTeamSession && !options.isWorkSession) {
     allow.push("command(vercel board)", "command(hq2 board)");
   }

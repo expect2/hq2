@@ -276,7 +276,21 @@ function buildCommonClaudeFlags(
     env.CLAUDE_CODE_DISABLE_WORKFLOWS = "1";
   }
 
-  if (!options.isWorkSession) {
+  if (options.isWorkSession) {
+    // Disallow spawning further works or posting to Board/peers (enforced even in bypass mode).
+    const disallowedForWork = [
+      "Bash(hq2 spawn*)",
+      "Bash(hq2 work*)",
+      "Bash(hq2 board*)",
+      "Bash(hq2 send*)",
+      "Bash(hq2 broadcast*)",
+      "Bash(hq2 decision*)",
+      "Bash(vercel board*)",
+    ];
+    for (const rule of disallowedForWork) {
+      args.push("--disallowedTools", rule);
+    }
+  } else {
     const safeHq2Rules = [
       "Bash(hq2 whoami*)",
       "Bash(hq2 peers*)",

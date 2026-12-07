@@ -1352,7 +1352,15 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
 
   const [sub, ...rest] = args;
   const snap = await client.snapshot();
+  const hasAgentEnv = Boolean(
+    process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim(),
+  );
   const callerSessionId = resolveCallerSessionId(snap);
+  if (hasAgentEnv && !callerSessionId) {
+    throw new Error(
+      `Unable to resolve calling agent session from environment ($HQ2_SESSION_ID=${process.env.HQ2_SESSION_ID ?? ""}).`,
+    );
+  }
 
   if (sub === "list" || sub === "ls") {
     const flags = parseFlags(rest);
@@ -3018,12 +3026,12 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
       (g) => g.id === clean || g.name.toLowerCase() === lower,
     );
     if (group) return { conversationId: `group:${group.id}`, channel: group.boardChannel };
-    const solo = findSessionTarget(snap.sessions.filter(s => !s.teamId && s.kind !== "assistant"), snap.teams, clean);
+    const solo = findSessionTarget(snap.sessions.filter(s => !s.teamId && s.kind !== "assistant" && s.kind !== "work"), snap.teams, clean);
     if (solo) return { conversationId: `standalone:${solo.id}`, channel: `standalone:${solo.id}` };
     const validTeams = snap.teams.map((t) => `#${t.name}`);
     const validGroups = (snap.workspace?.groups ?? []).map((g) => g.name);
     const validSolos = snap.sessions
-      .filter((s) => !s.teamId && s.kind !== "assistant")
+      .filter((s) => !s.teamId && s.kind !== "assistant" && s.kind !== "work")
       .map((s) => s.name);
     const allValid = [...validTeams, ...validGroups, ...validSolos];
     throw new Error(

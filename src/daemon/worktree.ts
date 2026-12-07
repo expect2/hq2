@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { sanitizeSlug } from "../shared/callsigns.js";
 import { getHq2Paths } from "../shared/paths.js";
@@ -306,18 +306,50 @@ export interface WorktreeInspection {
   reason?: string;
 }
 
+async function resolveGitCommitSha(repoRoot: string, ref: string): Promise<string | null> {
+  try {
+    const sha = await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    return sha || null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveGitRef(repoRoot: string, candidates: Array<string | undefined>): Promise<string> {
   for (const cand of candidates) {
     const ref = cand?.trim();
     if (!ref) continue;
-    try {
-      await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    if (await resolveGitCommitSha(repoRoot, ref)) {
       return ref;
-    } catch {
-      // try next candidate
     }
   }
   return "HEAD";
+}
+
+function isPathInsideDir(targetPath: string, containerDir: string): boolean {
+  const resolveWithRealpath = (p: string): string => {
+    const abs = resolve(p);
+    if (existsSync(abs)) {
+      try {
+        return realpathSync(abs);
+      } catch {
+        return abs;
+      }
+    }
+    const parent = dirname(abs);
+    if (existsSync(parent)) {
+      try {
+        return join(realpathSync(parent), basename(abs));
+      } catch {
+        return abs;
+      }
+    }
+    return abs;
+  };
+  const realContainer = resolveWithRealpath(containerDir);
+  const realTarget = resolveWithRealpath(targetPath);
+  const rel = relative(realContainer, realTarget);
+  return Boolean(rel && rel !== "." && !rel.startsWith("..") && !rel.startsWith("/"));
 }
 
 /**
@@ -334,6 +366,9 @@ export async function createManagedWorktree(params: {
   const paths = getHq2Paths(params.hq2Home);
   mkdirSync(paths.worktreesDir, { recursive: true });
   const worktreePath = join(paths.worktreesDir, safeId);
+  if (!isPathInsideDir(worktreePath, paths.worktreesDir)) {
+    throw new Error(`Refused to create worktree outside managed directory: ${worktreePath}`);
+  }
   if (existsSync(worktreePath)) {
     throw new Error(`Worktree path already exists: ${worktreePath}`);
   }
@@ -348,7 +383,11 @@ export async function createManagedWorktree(params: {
 
 /**
  * Inspects a managed worktree for git HEAD, diff stat, cleanliness (`git status --porcelain`),
- * and whether its HEAD is merged into `main` (or the worktree's base ref if `main` does not exist).
+ * and whether its HEAD is merged into `main`.
+ * - Fails CLOSED on dirty check errors and includes all untracked files & submodules.
+ * - Resolves `main` (`refs/heads/main`, else `refs/remotes/origin/main`) to a concrete SHA in
+ *   `repoRoot`; never falls back to `HEAD` (which would vacuously pass `merge-base --is-ancestor`).
+ *   If no `main` ref exists in `repoRoot`, treats the worktree as unmerged.
  */
 export async function inspectWorktreeState(params: {
   repoRoot: string;
@@ -356,7 +395,18 @@ export async function inspectWorktreeState(params: {
   branch?: string;
   baseRef?: string;
 }): Promise<WorktreeInspection> {
-  const mergeTarget = await resolveGitRef(params.repoRoot, ["main", params.baseRef, "HEAD"]);
+  const mainRefCandidates = ["refs/heads/main", "refs/remotes/origin/main"];
+  let mergeTarget = "main";
+  let mergeTargetSha: string | null = null;
+  for (const ref of mainRefCandidates) {
+    const sha = await resolveGitCommitSha(params.repoRoot, ref);
+    if (sha) {
+      mergeTarget = ref === "refs/heads/main" ? "main" : "origin/main";
+      mergeTargetSha = sha;
+      break;
+    }
+  }
+
   if (!existsSync(params.worktreePath)) {
     return {
       exists: false,
@@ -368,24 +418,41 @@ export async function inspectWorktreeState(params: {
   }
 
   let head: string | undefined;
+  let headFull: string | undefined;
   try {
     head = await runGit(params.worktreePath, ["rev-parse", "--short", "HEAD"]);
+    headFull = await runGit(params.worktreePath, ["rev-parse", "HEAD"]);
   } catch {
     head = undefined;
+    headFull = undefined;
   }
 
   let porcelain = "";
+  let dirty = false;
+  let statusError: string | undefined;
   try {
-    porcelain = await runGit(params.worktreePath, ["status", "--porcelain"]);
-  } catch {
-    porcelain = "";
+    porcelain = await runGit(params.worktreePath, [
+      "status",
+      "--porcelain",
+      "--untracked-files=all",
+      "--ignore-submodules=none",
+    ]);
+    dirty = porcelain.length > 0;
+  } catch (err) {
+    // Fail CLOSED: an unreadable git status must NEVER be treated as clean!
+    dirty = true;
+    statusError = err instanceof Error ? err.message : String(err);
   }
-  const dirty = porcelain.length > 0;
 
   let diffStat: string | undefined;
   try {
-    const committed = await runGit(params.worktreePath, ["diff", "--stat", `${mergeTarget}...HEAD`]);
-    const working = dirty ? await runGit(params.worktreePath, ["diff", "--stat"]) : "";
+    const diffBase =
+      mergeTargetSha ??
+      (params.baseRef ? await resolveGitCommitSha(params.repoRoot, params.baseRef) : null);
+    const committed = diffBase
+      ? await runGit(params.worktreePath, ["diff", "--stat", `${diffBase}...HEAD`])
+      : "";
+    const working = dirty && !statusError ? await runGit(params.worktreePath, ["diff", "--stat"]) : "";
     const parts = [committed, working ? `Uncommitted:\n${working}` : ""].filter(Boolean);
     diffStat = parts.join("\n") || undefined;
   } catch {
@@ -393,22 +460,30 @@ export async function inspectWorktreeState(params: {
   }
 
   let merged = false;
-  try {
-    await execFileAsync("git", ["merge-base", "--is-ancestor", "HEAD", mergeTarget], {
-      cwd: params.worktreePath,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    merged = true;
-  } catch {
+  if (mergeTargetSha && headFull) {
+    try {
+      await execFileAsync("git", ["merge-base", "--is-ancestor", headFull, mergeTargetSha], {
+        cwd: params.repoRoot,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      merged = true;
+    } catch {
+      merged = false;
+    }
+  } else {
     merged = false;
   }
 
   const reasons: string[] = [];
-  if (dirty) {
+  if (statusError) {
+    reasons.push("could not verify git status");
+  } else if (dirty) {
     const fileCount = porcelain.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
     reasons.push(`${fileCount} uncommitted ${fileCount === 1 ? "change" : "changes"}`);
   }
-  if (!merged) {
+  if (!mergeTargetSha) {
+    reasons.push("no main branch found in repo to verify merge against");
+  } else if (!merged) {
     reasons.push(`branch ${params.branch ?? "work"} is not merged into ${mergeTarget}`);
   }
 
@@ -425,15 +500,24 @@ export async function inspectWorktreeState(params: {
 }
 
 /**
- * Removes a managed ephemeral worktree under `~/.hq2/worktrees/<id>`.
- * By default refuses unless `force: true` is passed by an explicit human confirmation.
+ * Removes a managed ephemeral worktree strictly inside `<hq2Home>/worktrees/`.
+ * Refuses any path outside the managed worktrees directory (verified via realpath).
  */
 export async function removeManagedWorktree(params: {
   repoRoot: string;
   worktreePath: string;
   branch?: string;
   force?: boolean;
+  hq2Home?: string;
 }): Promise<{ removed: boolean; reason?: string }> {
+  const paths = getHq2Paths(params.hq2Home);
+  if (!isPathInsideDir(params.worktreePath, paths.worktreesDir)) {
+    return {
+      removed: false,
+      reason: `Refused to remove path outside managed worktrees directory: ${params.worktreePath}`,
+    };
+  }
+
   if (!existsSync(params.worktreePath)) {
     if (params.branch) {
       await execFileAsync("git", ["branch", params.force ? "-D" : "-d", params.branch], {
