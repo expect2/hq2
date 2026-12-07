@@ -27,6 +27,7 @@ import {
 import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
+import { guestFromLabel, guestStripHint } from "./setup-model.js";
 
 // =========================================================================
 // 1. Thread Drawer (spec §§3.2, 3.3) — Native <scrollbox> + Native <markdown>
@@ -111,6 +112,10 @@ export interface ThreadDrawerProps {
   guests: readonly ThreadGuestEntry[];
   guestsExpanded?: boolean;
   onToggleGuests?: () => void;
+  /** Guest lit in the expanded strip (↑↓ choose it), or -1. */
+  selectedGuestIndex?: number;
+  /** Profile of the guest whose removal waits for a second `x`. */
+  pendingGuestRemoval?: string | null;
   narrowMode: boolean;
   focusedRegion: "panel" | "panel-composer" | "other";
   selectedPassageIndex?: number;
@@ -497,25 +502,37 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
 
-      {/* Active thread guests — single compact summary row by default (expandable via click or `p`, #756 #5) */}
+      {/* Guests of the thread (agents invited from elsewhere): one row; `p` lists them, ↑↓ choose, `x` twice removes. */}
       {guests.length === 1 ? (
-        <box
-          height={1}
-          flexShrink={0}
-          paddingLeft={2}
-          paddingRight={2}
-          flexDirection="row"
-          justifyContent="space-between"
-          backgroundColor={T.elevated}
-        >
-          <text wrapMode="none">
-            <span fg={T.ink}>{truncateToWidth(guests[0]!.name, Math.max(8, width - 24))}</span>
-            <span fg={T.muted}> · guest ({guests[0]!.homeLabel})</span>
-          </text>
-          <text wrapMode="none" flexShrink={0} fg={T.danger} onMouseDown={() => props.onRemoveGuest(guests[0]!.profile)}>
-            Remove
-          </text>
-        </box>
+        (() => {
+          const g = guests[0]!;
+          const pendingName = props.pendingGuestRemoval === g.profile ? g.name : null;
+          const hint = guestStripHint({ count: 1, expanded: false, reading: focusedRegion === "panel", pendingRemovalName: pendingName });
+          return (
+            <box
+              height={1}
+              flexShrink={0}
+              paddingLeft={2}
+              paddingRight={2}
+              flexDirection="row"
+              justifyContent="space-between"
+              backgroundColor={T.elevated}
+            >
+              <text wrapMode="none">
+                <span fg={T.ink}>{truncateToWidth(g.name, Math.max(8, width - 24 - hint.length))}</span>
+                <span fg={T.muted}> · {guestFromLabel(g.homeLabel)}</span>
+              </text>
+              <text
+                wrapMode="none"
+                flexShrink={0}
+                fg={pendingName ? T.danger : T.muted}
+                onMouseDown={() => props.onRemoveGuest(g.profile)}
+              >
+                {hint}
+              </text>
+            </box>
+          );
+        })()
       ) : guests.length > 1 ? (
         <box
           flexDirection="column"
@@ -531,14 +548,13 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
             onMouseDown={toggleGuests}
           >
             {(() => {
-              const toggleHint =
-                focusedRegion === "panel"
-                  ? guestsExpanded
-                    ? "▾ p hide"
-                    : "▸ p show"
-                  : guestsExpanded
-                    ? "▾ Esc p hide"
-                    : "▸ Esc p show";
+              const pending = guests.find((g) => g.profile === props.pendingGuestRemoval);
+              const toggleHint = guestStripHint({
+                count: guests.length,
+                expanded: guestsExpanded,
+                reading: focusedRegion === "panel",
+                pendingRemovalName: pending?.name ?? null,
+              });
               return (
                 <>
                   <text wrapMode="none">
@@ -556,7 +572,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
                       </span>
                     ) : null}
                   </text>
-                  <text wrapMode="none" flexShrink={0} fg={T.muted} onMouseDown={toggleGuests}>
+                  <text wrapMode="none" flexShrink={0} fg={pending ? T.danger : T.muted} onMouseDown={toggleGuests}>
                     {toggleHint}
                   </text>
                 </>
@@ -564,17 +580,27 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
             })()}
           </box>
           {guestsExpanded
-            ? guests.map((g) => (
-                <box key={g.profile} height={1} flexDirection="row" justifyContent="space-between">
-                  <text wrapMode="none">
-                    <span fg={T.ink}>{truncateToWidth(g.name, Math.max(8, width - 24))}</span>
-                    <span fg={T.muted}> · guest ({g.homeLabel})</span>
-                  </text>
-                  <text wrapMode="none" flexShrink={0} fg={T.danger} onMouseDown={() => props.onRemoveGuest(g.profile)}>
-                    Remove
-                  </text>
-                </box>
-              ))
+            ? guests.map((g, i) => {
+                const lit = i === (props.selectedGuestIndex ?? -1);
+                return (
+                  <box
+                    key={g.profile}
+                    height={1}
+                    flexDirection="row"
+                    justifyContent="space-between"
+                    backgroundColor={lit ? T.selection : undefined}
+                  >
+                    <text wrapMode="none">
+                      <span fg={T.focus}>{lit ? "▸ " : "  "}</span>
+                      <span fg={T.ink}>{truncateToWidth(g.name, Math.max(8, width - 26))}</span>
+                      <span fg={T.muted}> · {guestFromLabel(g.homeLabel)}</span>
+                    </text>
+                    <text wrapMode="none" flexShrink={0} fg={T.danger} onMouseDown={() => props.onRemoveGuest(g.profile)}>
+                      Remove
+                    </text>
+                  </box>
+                );
+              })
             : null}
         </box>
       ) : null}
