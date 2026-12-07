@@ -20,7 +20,7 @@ export interface ResolvedTuiPrefs {
 
 export const DEFAULT_TUI_PREFS: Readonly<ResolvedTuiPrefs> = {
   theme: "obsidian",
-  mouse: false,
+  mouse: true,
   reducedMotion: false,
 };
 
@@ -55,8 +55,8 @@ function envFlag(value: string | undefined): boolean | undefined {
 }
 
 /**
- * Loads TUI prefs: defaults ← `tui.json` ← env overrides (`HQ2_THEME`, `HQ2_MOUSE=1`,
- * `HQ2_REDUCED_MOTION=1`). Pure and synchronous; never throws.
+ * Loads TUI prefs: defaults ← `tui.json` ← env overrides (`HQ2_THEME`, `HQ2_MOUSE=1|0`,
+ * `HQ2_REDUCED_MOTION=1|0`). Pure and synchronous; never throws.
  */
 export function loadTuiPrefs(env: NodeJS.ProcessEnv = process.env): ResolvedTuiPrefs {
   const file = readTuiPrefsFile();

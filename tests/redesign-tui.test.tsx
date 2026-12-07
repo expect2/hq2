@@ -32,6 +32,7 @@ import {
 } from "../src/tui/redesign/WorkspaceApp.js";
 import { ThreadDrawer } from "../src/tui/redesign/SidePanels.js";
 import { afterSettledLayout } from "../src/tui/redesign/native-list.js";
+import { loadTuiPrefs } from "../src/tui/prefs.js";
 import { T } from "../src/tui/tokens.js";
 import { renderTui, type RenderedTui } from "./helpers/tui.js";
 
@@ -4544,6 +4545,118 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       const composerText = rightLines.slice(composerRuleIdx).join("\n");
       expect(streamText).not.toContain("WILL_FAIL_REPLY");
       expect(composerText).toContain("WILL_FAIL_REPLY");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("enables mouse wheel scrolling by default across Conversation, Thread, Sidebar, and cancels F follow on wheel-up (meir 846)", async () => {
+    // 1. Default pref is mouse: true, and HQ2_MOUSE=0 cleanly opts out
+    const savedMouse = process.env.HQ2_MOUSE;
+    try {
+      delete process.env.HQ2_MOUSE;
+      expect(loadTuiPrefs().mouse).toBe(true);
+      process.env.HQ2_MOUSE = "0";
+      expect(loadTuiPrefs().mouse).toBe(false);
+    } finally {
+      if (savedMouse === undefined) delete process.env.HQ2_MOUSE;
+      else process.env.HQ2_MOUSE = savedMouse;
+    }
+
+    // 2. Render 140x32 with 30 teams (overflowing Sidebar), 25 channel posts, and 35 thread replies
+    const teams = Array.from({ length: 30 }, (_, i) => ({
+      id: `t-wheel-${i}`,
+      name: `team-${String(i).padStart(2, "0")}`,
+      boardChannel: `hq/team-${String(i).padStart(2, "0")}`,
+      createdAt: "2026-11-20T08:00:00Z",
+    }));
+    const snap = makeSnapshot({ teams });
+    snap.workspace!.lastConversationId = "team:t-wheel-0";
+
+    const summaries: BoardThreadSummary[] = Array.from({ length: 35 }, (_, i) => ({
+      id: `ch_post_${i}`,
+      channel: "hq/team-00",
+      authorLabel: i % 2 === 0 ? "alice" : "bob",
+      isHuman: false,
+      title: `CHAN_MSG_${String(i).padStart(2, "0")}`,
+      preview: `CHAN_MSG_${String(i).padStart(2, "0")}`,
+      rootText: `CHAN_MSG_${String(i).padStart(2, "0")} body line`,
+      replyCount: i === 34 ? 35 : 0,
+      labels: {},
+      createdAt: new Date(Date.UTC(2026, 10, 20, 8, i, 0)).toISOString(),
+      updatedAt: new Date(Date.UTC(2026, 10, 20, 8, i, 0)).toISOString(),
+    }));
+    const replies: BoardMessage[] = Array.from({ length: 35 }, (_, i) => ({
+      id: `th_rep_${i}`,
+      threadId: "ch_post_34",
+      channel: "hq/team-00",
+      by: { profile: "writer" },
+      createdAt: new Date(Date.UTC(2026, 10, 20, 9, i, 0)).toISOString(),
+      text: `THREAD_REP_${String(i).padStart(2, "0")} content`,
+    }));
+
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => summaries,
+      readBoardThread: async (tid) => ({
+        root: {
+          id: tid,
+          channel: "hq/team-00",
+          by: { profile: "alice" },
+          createdAt: "2026-11-20T08:34:00Z",
+          text: "CHAN_MSG_34 body line",
+        },
+        replies,
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 160, rows: 32 },
+    );
+    try {
+      await tui.settle();
+
+      // Open the newest post's thread (post 34) via G + Enter
+      await keys(tui, ESC, "G", "\r");
+      await tui.settle();
+
+      // Enable F follow mode in ThreadDrawer (Esc to READER, then F)
+      await keys(tui, ESC, "F");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("FOLLOW");
+      expect(tui.lastFrame()).toContain("THREAD_REP_34");
+
+      // Wheel UP over ThreadDrawer (col 125, row 10) -> scrolls up AND cancels F follow mode!
+      for (let i = 0; i < 20; i++) {
+        tui.stdin.write("\x1b[<64;125;10M");
+      }
+      await tui.settle();
+      const afterThreadWheel = tui.lastFrame();
+      expect(afterThreadWheel).toContain("Follow mode stopped");
+      expect(afterThreadWheel).not.toContain("THREAD_REP_34");
+      expect(afterThreadWheel).toContain("THREAD_REP_22");
+
+      // Close ThreadDrawer to ConversationPane READER and wheel UP over ConversationPane (col 60, row 10)
+      await keys(tui, ESC);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("CHAN_MSG_34 body line");
+      expect(tui.lastFrame()).not.toContain("CHAN_MSG_18 body line");
+      for (let i = 0; i < 35; i++) {
+        tui.stdin.write("\x1b[<64;60;10M");
+      }
+      await tui.settle();
+      expect(tui.lastFrame()).not.toContain("CHAN_MSG_34 body line");
+      expect(tui.lastFrame()).toContain("CHAN_MSG_18 body line");
+
+      // Move to Sidebar and wheel DOWN (col 10, row 10) -> reveals #team-29 at bottom of 30-team list!
+      await keys(tui, ESC);
+      await tui.settle();
+      expect(tui.lastFrame()).not.toContain("#team-29");
+      for (let i = 0; i < 25; i++) {
+        tui.stdin.write("\x1b[<65;10;10M");
+      }
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("#team-29");
     } finally {
       tui.unmount();
     }

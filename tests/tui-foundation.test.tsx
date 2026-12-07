@@ -181,30 +181,30 @@ describe("tui prefs", () => {
   });
 
   it("defaults when the file is missing or malformed", () => {
-    expect(loadTuiPrefs()).toEqual({ theme: "obsidian", mouse: false, reducedMotion: false });
+    expect(loadTuiPrefs()).toEqual({ theme: "obsidian", mouse: true, reducedMotion: false });
     writeFileSync(join(home, "tui.json"), "{ not json");
-    expect(loadTuiPrefs()).toEqual({ theme: "obsidian", mouse: false, reducedMotion: false });
+    expect(loadTuiPrefs()).toEqual({ theme: "obsidian", mouse: true, reducedMotion: false });
     writeFileSync(join(home, "tui.json"), JSON.stringify({ theme: 3, mouse: "yes" }));
-    expect(loadTuiPrefs()).toEqual({ theme: "obsidian", mouse: false, reducedMotion: false });
+    expect(loadTuiPrefs()).toEqual({ theme: "obsidian", mouse: true, reducedMotion: false });
   });
 
   it("saves partial prefs under the hq2 home and merges", () => {
     saveTuiPrefs({ theme: "soft" });
-    saveTuiPrefs({ mouse: true });
-    expect(JSON.parse(readFileSync(join(home, "tui.json"), "utf8"))).toEqual({ theme: "soft", mouse: true });
-    expect(loadTuiPrefs()).toEqual({ theme: "soft", mouse: true, reducedMotion: false });
+    saveTuiPrefs({ mouse: false });
+    expect(JSON.parse(readFileSync(join(home, "tui.json"), "utf8"))).toEqual({ theme: "soft", mouse: false });
+    expect(loadTuiPrefs()).toEqual({ theme: "soft", mouse: false, reducedMotion: false });
   });
 
   it("applies env overrides without persisting them", () => {
-    saveTuiPrefs({ theme: "soft", mouse: false });
+    saveTuiPrefs({ theme: "soft", mouse: true });
     process.env.HQ2_THEME = "high-contrast";
-    process.env.HQ2_MOUSE = "1";
+    process.env.HQ2_MOUSE = "0";
     process.env.HQ2_REDUCED_MOTION = "1";
-    expect(loadTuiPrefs()).toEqual({ theme: "high-contrast", mouse: true, reducedMotion: true });
+    expect(loadTuiPrefs()).toEqual({ theme: "high-contrast", mouse: false, reducedMotion: true });
     saveTuiPrefs({ reducedMotion: false });
     expect(JSON.parse(readFileSync(join(home, "tui.json"), "utf8"))).toEqual({
       theme: "soft",
-      mouse: false,
+      mouse: true,
       reducedMotion: false,
     });
   });

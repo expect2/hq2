@@ -760,7 +760,7 @@ export function SettingsModal(props: SettingsModalProps) {
               <FieldRow focused={contentFocused && appearanceField === 1} label="Mouse support" labelWidth={labelW}>
                 <ToggleValue
                   on={mouseOn}
-                  note={envPins.mouse ? `pinned by ${envPins.mouse}` : "opt-in · applies on next launch"}
+                  note={envPins.mouse ? `pinned by ${envPins.mouse}` : "scroll wheel & click · applies on next launch"}
                   width={valueW}
                 />
               </FieldRow>

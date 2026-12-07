@@ -22,7 +22,7 @@ export type AppSession = {
   interrupted(): boolean;
   copyText(text: string): boolean;
   pasteText(): string | null;
-  /** Mouse tracking is enabled (client-local `mouse` pref, default off) — wire wheel handlers only then. */
+  /** Mouse tracking is enabled (client-local `mouse` pref, default on; disable via Settings or `HQ2_MOUSE=0`). */
   readonly mouse: boolean;
 };
 

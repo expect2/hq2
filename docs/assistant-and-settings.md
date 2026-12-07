@@ -47,7 +47,7 @@ Press **`S`** (or jump directly with a shortcut) to manage everything from one 2
 | Section | Direct Key | Manages |
 | --- | --- | --- |
 | **Assistant** | `S` | Assistant harness, model, effort, `hq2` code-edit policy, source repo path, bug-report repo, default harness |
-| **Appearance** | — | Theme (`obsidian` · `high-contrast` · `soft`) with a live preview, opt-in mouse support, reduced motion |
+| **Appearance** | — | Theme (`obsidian` · `high-contrast` · `soft`) with a live preview, mouse support (on by default), reduced motion |
 | **Board** | `B` | Vercel CLI auth (`L` to login), team `--scope`, board name/URL, auto-create (`Ctrl+N`), global vs. repo config |
 | **Templates** | `T` | Preview, edit (`e` user / `E` repo), create (`n`), or reset (`r`) cooperation models and system prompts |
 | **Plugins** | `P` | Install (`i`), enable/disable (`Space`), and remove (`x`) GitHub or local plugins |

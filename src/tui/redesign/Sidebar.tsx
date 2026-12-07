@@ -5,6 +5,7 @@ import { statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge } from "../wordmark.js";
 import type { WorkspaceNavTarget } from "./model.js";
+import { nativeScrollbarOptions } from "./native-list.js";
 
 export type SidebarItem =
   | { kind: "activity"; label: string; awaiting: number; unread: number }
@@ -179,52 +180,64 @@ export const Sidebar = memo(function Sidebar({
       backgroundColor={T.pane}
       justifyContent="space-between"
     >
-      <box flexDirection="column" flexGrow={1}>
-        {/* Retrofuture hq2 compact badge (`hq` + inverted `2` + 4-colour trail) + optional PREVIEW */}
-        <box
-          height={2}
-          paddingLeft={2}
-          paddingTop={1}
-          flexDirection="row"
-          backgroundColor={T.pane}
-        >
-          <Hq2CompactBadge ground={T.pane} />
-          {snapshot.previewMode ? <text fg={T.warn}>  PREVIEW</text> : null}
-        </box>
-
-        {activityItem ? renderRow(activityItem) : null}
-        {assistantItem ? renderRow(assistantItem) : null}
-
-        {teams.length > 0 ? (
-          <>
-            <box height={1} marginTop={1} paddingLeft={2}>
-              <text fg={T.muted}>TEAMS</text>
-            </box>
-            {teams.map((t) => renderRow(t))}
-          </>
-        ) : null}
-
-        {groups.length > 0 ? (
-          <>
-            <box height={1} marginTop={1} paddingLeft={2}>
-              <text fg={T.muted}>GROUPS</text>
-            </box>
-            {groups.map((g) => renderRow(g))}
-          </>
-        ) : null}
-
-        {standalone.length > 0 ? (
-          <>
-            <box height={1} marginTop={1} paddingLeft={2}>
-              <text fg={T.muted}>STANDALONE</text>
-            </box>
-            {standalone.map((s) => renderRow(s))}
-          </>
-        ) : null}
+      {/* Retrofuture hq2 compact badge (`hq` + inverted `2` + 4-colour trail) + optional PREVIEW */}
+      <box
+        height={2}
+        flexShrink={0}
+        paddingLeft={2}
+        paddingTop={1}
+        flexDirection="row"
+        backgroundColor={T.pane}
+      >
+        <Hq2CompactBadge ground={T.pane} />
+        {snapshot.previewMode ? <text fg={T.warn}>  PREVIEW</text> : null}
       </box>
 
+      <scrollbox
+        focused={focused}
+        flexGrow={1}
+        flexShrink={1}
+        flexBasis={0}
+        width={width}
+        backgroundColor={T.pane}
+        viewportCulling={true}
+        verticalScrollbarOptions={nativeScrollbarOptions(T.pane)}
+      >
+        <box flexDirection="column">
+          {activityItem ? renderRow(activityItem) : null}
+          {assistantItem ? renderRow(assistantItem) : null}
+
+          {teams.length > 0 ? (
+            <>
+              <box height={1} marginTop={1} paddingLeft={2}>
+                <text fg={T.muted}>TEAMS</text>
+              </box>
+              {teams.map((t) => renderRow(t))}
+            </>
+          ) : null}
+
+          {groups.length > 0 ? (
+            <>
+              <box height={1} marginTop={1} paddingLeft={2}>
+                <text fg={T.muted}>GROUPS</text>
+              </box>
+              {groups.map((g) => renderRow(g))}
+            </>
+          ) : null}
+
+          {standalone.length > 0 ? (
+            <>
+              <box height={1} marginTop={1} paddingLeft={2}>
+                <text fg={T.muted}>STANDALONE</text>
+              </box>
+              {standalone.map((s) => renderRow(s))}
+            </>
+          ) : null}
+        </box>
+      </scrollbox>
+
       {/* Quiet bottom utility block */}
-      <box flexDirection="column" backgroundColor={T.pane}>
+      <box flexDirection="column" flexShrink={0} backgroundColor={T.pane}>
         {settingsItem ? renderRow(settingsItem) : null}
         <box height={1} paddingLeft={2} paddingRight={1}>
           <text>

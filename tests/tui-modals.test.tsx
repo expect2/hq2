@@ -470,21 +470,21 @@ describe("Settings → Appearance", () => {
     expect(JSON.parse(readFileSync(join(home, "tui.json"), "utf8"))).toEqual({ theme: "high-contrast" });
     expect(tui.lastFrame()).toContain("high-contrast");
 
-    // Mouse support: ↓ then Space toggles on (persisted; applies on next launch).
+    // Mouse support: defaults on, ↓ then Space toggles off (persisted; applies on next launch).
     tui.stdin.write("\x1b[B");
     tui.stdin.write(" ");
     await tui.settle();
-    expect(onAppearanceChange).toHaveBeenLastCalledWith({ theme: "high-contrast", mouse: true });
+    expect(onAppearanceChange).toHaveBeenLastCalledWith({ theme: "high-contrast", mouse: false });
 
     // Reduced motion: ↓ then Space toggles on and calls setReducedMotion.
     tui.stdin.write("\x1b[B");
     tui.stdin.write(" ");
     await tui.settle();
     expect(isReducedMotion()).toBe(true);
-    expect(onAppearanceChange).toHaveBeenLastCalledWith({ theme: "high-contrast", mouse: true, reducedMotion: true });
+    expect(onAppearanceChange).toHaveBeenLastCalledWith({ theme: "high-contrast", mouse: false, reducedMotion: true });
     expect(JSON.parse(readFileSync(join(home, "tui.json"), "utf8"))).toEqual({
       theme: "high-contrast",
-      mouse: true,
+      mouse: false,
       reducedMotion: true,
     });
     await tui.unmount();
