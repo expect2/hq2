@@ -69,7 +69,7 @@ describe("classifyPost", () => {
 
   it("treats a post addressed to the human, or one the human wrote in, as a thread", () => {
     expect(classifyPost(post({ id: "y", rootText: "@you: the run is done" }))).toBe("thread");
-    expect(classifyPost(post({ id: "v", rootText: "@Meir: the run is done" }), { humanHandles: ["meir"] })).toBe(
+    expect(classifyPost(post({ id: "v", rootText: "@Sam: the run is done" }), { humanHandles: ["sam"] })).toBe(
       "thread",
     );
     expect(
@@ -306,8 +306,8 @@ describe("read state", () => {
 
 describe("buildTeamPage", () => {
   const threads: BoardThreadSummary[] = [
-    post({ id: "main", isHuman: true, authorLabel: "meir", rootText: "Good morning, what did you get done?", replyCount: 388, updatedAt: "2026-12-06T23:54:00.000Z", preview: "consensus recorded" }),
-    post({ id: "second", isHuman: true, authorLabel: "meir", rootText: "team, status?", replyCount: 6, updatedAt: "2026-12-06T10:07:00.000Z" }),
+    post({ id: "main", isHuman: true, authorLabel: "sam", rootText: "Good morning, what did you get done?", replyCount: 388, updatedAt: "2026-12-06T23:54:00.000Z", preview: "consensus recorded" }),
+    post({ id: "second", isHuman: true, authorLabel: "sam", rootText: "team, status?", replyCount: 6, updatedAt: "2026-12-06T10:07:00.000Z" }),
     post({ id: "dec", rootText: "Which option?", labels: { status: "open", request: "decision" }, updatedAt: "2026-12-07T01:00:00.000Z" }),
     post({ id: "m1", rootText: "@hq2/web-dizzy: rerun", createdAt: "2026-12-06T12:00:00.000Z", updatedAt: "2026-12-06T12:00:00.000Z" }),
     post({ id: "m2", rootText: "@hq2/web-mingus: checked", replyCount: 1, updatedAt: "2026-12-07T02:00:00.000Z" }),
@@ -399,7 +399,7 @@ describe("words", () => {
 });
 
 describe("only mine: replies by the human or to him", () => {
-  const NAMES = boardMe(["meir-amsellem"]);
+  const NAMES = boardMe(["sam-lopez"]);
   let n = 0;
   const agent = (text: string, profile = "web-monk"): BoardMessage => ({
     id: `r${++n}`,
@@ -413,14 +413,14 @@ describe("only mine: replies by the human or to him", () => {
     channel: "hq/web",
     text,
     createdAt: "2026-12-06T10:00:00.000Z",
-    by: { handle: "meir-amsellem" },
+    by: { handle: "sam-lopez" },
   });
   const thread = (replies: BoardMessage[]): BoardThread => ({ root: agent("kickoff"), replies });
 
   it("takes the handle and the part of it before a digit or separator as names", () => {
-    expect(humanNamesFromHandles(["meir-amsellem"])).toEqual(["meir-amsellem", "meir"]);
-    expect(humanNamesFromHandles(["@Meir2"])).toEqual(["meir2", "meir"]);
-    expect(humanNamesFromHandles(["meir"])).toEqual(["meir"]);
+    expect(humanNamesFromHandles(["sam-lopez"])).toEqual(["sam-lopez", "sam"]);
+    expect(humanNamesFromHandles(["@Sam2"])).toEqual(["sam2", "sam"]);
+    expect(humanNamesFromHandles(["sam"])).toEqual(["sam"]);
     expect(humanNamesFromHandles([])).toEqual([]);
   });
 
@@ -435,35 +435,35 @@ describe("only mine: replies by the human or to him", () => {
   });
 
   it("selects a reply that mentions exactly his handle with an at-sign, case-insensitive, not a shorter or longer name", () => {
-    // Package H: only the exact handle counts ("@meir" and "@you" could be another human on a shared Board).
-    expect(textNamesMe("ping @meir about the deploy", NAMES)).toBe(false);
-    expect(textNamesMe("ping @Meir-Amsellem", NAMES)).toBe(true);
-    expect(textNamesMe("cc @hq2/meir-amsellem", NAMES)).toBe(true);
-    expect(textNamesMe("cc @hq2/meir", NAMES)).toBe(false);
+    // Package H: only the exact handle counts ("@sam" and "@you" could be another human on a shared Board).
+    expect(textNamesMe("ping @sam about the deploy", NAMES)).toBe(false);
+    expect(textNamesMe("ping @Sam-Lopez", NAMES)).toBe(true);
+    expect(textNamesMe("cc @hq2/sam-lopez", NAMES)).toBe(true);
+    expect(textNamesMe("cc @hq2/sam", NAMES)).toBe(false);
     expect(textNamesMe("@you: the build is red", NAMES)).toBe(false);
-    expect(textNamesMe("(@MEIR-AMSELLEM) see above", NAMES)).toBe(true);
-    expect(textNamesMe("@meirbot ran it", NAMES)).toBe(false);
+    expect(textNamesMe("(@SAM-LOPEZ) see above", NAMES)).toBe(true);
+    expect(textNamesMe("@sambot ran it", NAMES)).toBe(false);
     expect(textNamesMe("@monk please rebase", NAMES)).toBe(false);
-    expect(textNamesMe("mail meir@example.com", NAMES)).toBe(false);
+    expect(textNamesMe("mail sam@example.com", NAMES)).toBe(false);
     expect(textNamesMe("@youssef said so", NAMES)).toBe(false);
   });
 
   it("selects a reply that starts by addressing him by name with a comma or colon, only at the start", () => {
-    expect(textNamesMe("Meir, the canary is green", NAMES)).toBe(true);
-    expect(textNamesMe("  meir: one question", NAMES)).toBe(true);
-    expect(textNamesMe("Meir-Amsellem, done", NAMES)).toBe(true);
-    expect(textNamesMe("Meir said we should wait", NAMES)).toBe(false);
-    expect(textNamesMe("I asked meir, he agreed", NAMES)).toBe(false);
+    expect(textNamesMe("Sam, the canary is green", NAMES)).toBe(true);
+    expect(textNamesMe("  sam: one question", NAMES)).toBe(true);
+    expect(textNamesMe("Sam-Lopez, done", NAMES)).toBe(true);
+    expect(textNamesMe("Sam said we should wait", NAMES)).toBe(false);
+    expect(textNamesMe("I asked sam, he agreed", NAMES)).toBe(false);
   });
 
   it("does not count a mention inside inline code or a fenced code block", () => {
-    expect(textNamesMe("run `notify @meir-amsellem` later", NAMES)).toBe(false);
-    expect(textNamesMe("see:\n```\n@meir-amsellem hello\n```\ndone", NAMES)).toBe(false);
-    expect(textNamesMe("~~~sh\nmeir, ok\n~~~", NAMES)).toBe(false);
-    expect(textNamesMe("```\nunclosed @meir-amsellem", NAMES)).toBe(false);
+    expect(textNamesMe("run `notify @sam-lopez` later", NAMES)).toBe(false);
+    expect(textNamesMe("see:\n```\n@sam-lopez hello\n```\ndone", NAMES)).toBe(false);
+    expect(textNamesMe("~~~sh\nsam, ok\n~~~", NAMES)).toBe(false);
+    expect(textNamesMe("```\nunclosed @sam-lopez", NAMES)).toBe(false);
     // outside the code it still counts
-    expect(textNamesMe("`x` then @meir-amsellem", NAMES)).toBe(true);
-    expect(textNamesMe("```\ncode\n```\n@meir-amsellem look", NAMES)).toBe(true);
+    expect(textNamesMe("`x` then @sam-lopez", NAMES)).toBe(true);
+    expect(textNamesMe("```\ncode\n```\n@sam-lopez look", NAMES)).toBe(true);
   });
 
   it("selects the first reply after each of his as the answer to him, and nothing else from agents", () => {
@@ -478,7 +478,7 @@ describe("only mine: replies by the human or to him", () => {
   });
 
   it("builds the short view with the counts of replies left out before, between and after", () => {
-    const rs = [agent("a"), agent("b"), human("c"), agent("d"), agent("e"), agent("f"), agent("@meir-amsellem g"), agent("h")];
+    const rs = [agent("a"), agent("b"), human("c"), agent("d"), agent("e"), agent("f"), agent("@sam-lopez g"), agent("h")];
     const sel = mineReplyIds(thread(rs), NAMES);
     const view = buildMineThreadView(rs, sel);
     expect(view.total).toBe(8);
@@ -486,7 +486,7 @@ describe("only mine: replies by the human or to him", () => {
     expect(view.shown.map((s) => [s.reply.text, s.index, s.hiddenAfter])).toEqual([
       ["c", 2, 0],
       ["d", 3, 2],
-      ["@meir-amsellem g", 6, 1],
+      ["@sam-lopez g", 6, 1],
     ]);
     expect(hiddenRepliesLabel(2)).toBe("… 2 replies not for you, not shown");
     expect(hiddenRepliesLabel(1)).toBe("… 1 reply not for you, not shown");

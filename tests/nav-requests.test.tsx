@@ -394,7 +394,7 @@ describe("requests are cards that say what is asked, in full and in plain words"
       threadId: tid,
       text,
       createdAt: "2026-12-06T10:05:00Z",
-      by: { handle: "meir" },
+      by: { handle: "sam" },
     }));
     const markDecisionSettled = vi.fn(async () => {});
     const backend = makeBackend(snap, {

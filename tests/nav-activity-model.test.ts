@@ -56,7 +56,7 @@ describe("Activity: new for you", () => {
   it("lists the human's own threads with unread replies, newest first, with exact counts", () => {
     const mine = th({ id: "a", isHuman: true, rootText: "My question", replyCount: 7, preview: "latest", updatedAt: "2026-12-06T10:00:00.000Z" });
     const joined = th({ id: "b", rootText: "Agent kickoff", replyCount: 4, updatedAt: "2026-12-06T11:00:00.000Z" });
-    const addressed = th({ id: "c", rootText: "@hq2/meir: are we good to ship?", replyCount: 2, updatedAt: "2026-12-06T09:00:00.000Z" });
+    const addressed = th({ id: "c", rootText: "@hq2/sam: are we good to ship?", replyCount: 2, updatedAt: "2026-12-06T09:00:00.000Z" });
     let rs = emptyReadState(LONG_AGO);
     rs = markThreadSeen(rs, "a", 2, "2026-12-06T08:00:00.000Z");
     rs = markThreadSeen(rs, "b", 1, "2026-12-06T08:00:00.000Z", { joined: true });
@@ -68,7 +68,7 @@ describe("Activity: new for you", () => {
       threads: [mine, joined, addressed],
       transcriptsBySession: new Map(),
       readState: rs,
-      humanHandles: ["meir"],
+      humanHandles: ["sam"],
       forMeByThread: new Map([
         ["a", { forMe: 2 }],
         ["b", { forMe: 0 }],

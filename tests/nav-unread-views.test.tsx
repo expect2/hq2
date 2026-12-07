@@ -175,7 +175,7 @@ function twoThreads() {
   const main = summary({
     id: "th_main",
     isHuman: true,
-    authorLabel: "meir",
+    authorLabel: "sam",
     rootText: "Main thread",
     replyCount: 3,
     preview: "th_main reply 003",
@@ -184,7 +184,7 @@ function twoThreads() {
   const second = summary({
     id: "th_second",
     isHuman: true,
-    authorLabel: "meir",
+    authorLabel: "sam",
     rootText: "Second thread",
     replyCount: 1,
     preview: "th_second reply 001",

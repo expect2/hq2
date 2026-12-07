@@ -69,7 +69,7 @@ function makeSnapshot(overrides: Partial<DaemonSnapshot> = {}): DaemonSnapshot {
     boardAuth: {
       state: "ready",
       vercelCliAvailable: true,
-      vercelUser: "meir",
+      vercelUser: "sam",
       availableTeams: [],
       checkedAt: "2026-12-06T10:00:00Z",
     },
@@ -248,7 +248,7 @@ describe("the team row in the list gives its name priority", () => {
       id: "th_human",
       channel: E2E.boardChannel,
       isHuman: true,
-      authorLabel: "meir",
+      authorLabel: "sam",
       rootText: "Good morning, what did you get done?",
       replyCount: 12,
       createdAt: "2026-12-06T06:00:00.000Z",
@@ -520,7 +520,7 @@ describe("the signed-in human's replies read 'you'", () => {
   }
 
   it.each([
-    ["handle equal to the Board user", { handle: "meir" }],
+    ["handle equal to the Board user", { handle: "sam" }],
     ["an opaque account id and no name", { handle: ID }],
   ])("a reply with %s reads 'you'; another person keeps their name; the id never shows", async (_label, by) => {
     const tui = await openThread(by);
@@ -530,7 +530,7 @@ describe("the signed-in human's replies read 'you'", () => {
       expect(authorAbove(frame, "AGENT_TWO")).toMatch(/^monk\s/);
       expect(authorAbove(frame, "OTHER_THREE")).toMatch(/^Dana\s/);
       expect(frame).not.toContain(ID);
-      expect(frame).not.toMatch(/^\s*meir\s/m);
+      expect(frame).not.toMatch(/^\s*sam\s/m);
     } finally {
       tui.unmount();
     }

@@ -425,7 +425,7 @@ export function isSignedInHumanAuthor(
 ): boolean {
   if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
   const clean = (s: string | undefined) => (s ?? "").trim().replace(/^@?(?:hq2\/)?/i, "").toLowerCase();
-  // The Board user's handles and the names they give ("meir-amsellem" also gives "meir"), as "only mine" reads them.
+  // The Board user's handles and the names they give ("sam-lopez" also gives "sam"), as "only mine" reads them.
   const handles = new Set(humanNamesFromHandles(humanHandles));
   const handle = clean(by?.handle);
   const name = clean(by?.name);
@@ -433,7 +433,11 @@ export function isSignedInHumanAuthor(
   if (handles.size === 0) return true;
   if ((handle && handles.has(handle)) || (name && handles.has(name))) return true;
   const readableHandle = handle && !looksLikeAccountId(by?.handle) ? handle : "";
-  return !readableHandle && !name;
+  if (readableHandle || name) return false;
+  // Only an opaque account id (or nothing at all): mine, unless this client has learned its own id (it is then
+  // among the handles) and this is a different one.
+  if (handle && humanHandles.some((h) => looksLikeAccountId(h))) return false;
+  return true;
 }
 
 /**

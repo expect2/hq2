@@ -104,7 +104,7 @@ function summary(over: Partial<BoardThreadSummary> & { id: string }): BoardThrea
     title: text.split("\n")[0]!,
     rootText: text,
     preview: text,
-    authorLabel: "meir",
+    authorLabel: "sam",
     isHuman: true,
     labels: {},
     replyCount: 0,
@@ -119,10 +119,10 @@ function summary(over: Partial<BoardThreadSummary> & { id: string }): BoardThrea
 // (Package H: his handle is the signed-in account, mentions use it exactly, and the answers address no one else.)
 const HUMAN_AT = new Set([10, 20, 30, 40, 50, 58]);
 const NAMING: Record<number, string> = {
-  5: "@meir-amsellem can you look at the deploy",
-  25: "Meir, the canary is green",
-  35: "@hq2/meir-amsellem the build is red",
-  45: "meir: one question about the cache",
+  5: "@sam-lopez can you look at the deploy",
+  25: "Sam, the canary is green",
+  35: "@hq2/sam-lopez the build is red",
+  45: "sam: one question about the cache",
 };
 const SELECTED = new Set<number>([...HUMAN_AT, ...[...HUMAN_AT].map((n) => n + 1), 5, 25, 35, 45]);
 
@@ -136,7 +136,7 @@ function mainThread(s: BoardThreadSummary): BoardThread {
       : NAMING[n]
         ? `${NAMING[n]} (${tag})`
         : n === 15
-          ? `${tag} run \`notify @meir-amsellem\` when done`
+          ? `${tag} run \`notify @sam-lopez\` when done`
           : HUMAN_AT.has(n - 1)
             ? `${tag} here is the answer`
             : `${tag} @hq2/web-dizzy agent talk`;
@@ -146,11 +146,11 @@ function mainThread(s: BoardThreadSummary): BoardThread {
       threadId: s.id,
       text,
       createdAt: new Date(Date.parse(s.createdAt) + n * 60_000).toISOString(),
-      by: human ? { handle: "meir-amsellem" } : { profile: n % 2 ? "web-monk" : "web-dizzy" },
+      by: human ? { handle: "sam-lopez" } : { profile: n % 2 ? "web-monk" : "web-dizzy" },
     });
   }
   return {
-    root: { id: s.id, channel: s.channel, text: s.rootText ?? s.title, createdAt: s.createdAt, by: { handle: "meir-amsellem" } },
+    root: { id: s.id, channel: s.channel, text: s.rootText ?? s.title, createdAt: s.createdAt, by: { handle: "sam-lopez" } },
     replies,
   };
 }
@@ -173,7 +173,7 @@ async function openApp(): Promise<RenderedTui> {
       updatedAt: "2026-12-05T12:00:00.000Z",
     });
     const secondThread: BoardThread = {
-      root: { id: "th_second", channel: "hq/web", text: "Second thread", createdAt: second.createdAt, by: { handle: "meir" } },
+      root: { id: "th_second", channel: "hq/web", text: "Second thread", createdAt: second.createdAt, by: { handle: "sam" } },
       replies: [
         { id: "th_second_r1", channel: "hq/web", threadId: "th_second", text: "second agent talk", createdAt: second.updatedAt, by: { profile: "web-monk" } },
       ],
@@ -195,7 +195,7 @@ async function openApp(): Promise<RenderedTui> {
       boardAuth: {
         state: "ready",
         vercelCliAvailable: true,
-        vercelUser: "meir-amsellem",
+        vercelUser: "sam-lopez",
         availableTeams: [],
         checkedAt: "2026-12-06T10:00:00Z",
       },

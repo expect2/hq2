@@ -173,14 +173,14 @@ const ME_AUTH = {
   boardAuth: {
     state: "ready" as const,
     vercelCliAvailable: true,
-    vercelUser: "meir-amsellem",
+    vercelUser: "sam-lopez",
     availableTeams: [],
     checkedAt: "2026-12-06T10:00:00Z",
   },
 };
 function addressedThreadOf(s: BoardThreadSummary): BoardThread {
   const th = threadOf(s);
-  return { ...th, replies: th.replies.map((r) => ({ ...r, text: `@meir-amsellem ${r.text}` })) };
+  return { ...th, replies: th.replies.map((r) => ({ ...r, text: `@sam-lopez ${r.text}` })) };
 }
 
 /** The list part of each line (left of the first divider). */
@@ -276,7 +276,7 @@ describe("Activity: needs you, new for you", () => {
     const mine = summary({
       id: "th_mine",
       isHuman: true,
-      authorLabel: "meir",
+      authorLabel: "sam",
       rootText: "Where are we on the login bug?",
       replyCount: 7,
       preview: "th_mine reply 007",

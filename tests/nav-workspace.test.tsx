@@ -173,7 +173,7 @@ function twoThreads() {
   const main = summary({
     id: "th_main",
     isHuman: true,
-    authorLabel: "meir",
+    authorLabel: "sam",
     rootText: "Main thread",
     replyCount: 3,
     preview: "th_main reply 003",
@@ -182,7 +182,7 @@ function twoThreads() {
   const second = summary({
     id: "th_second",
     isHuman: true,
-    authorLabel: "meir",
+    authorLabel: "sam",
     rootText: "Second thread",
     replyCount: 1,
     preview: "th_second reply 001",
@@ -304,7 +304,7 @@ describe("threads-first navigation", () => {
     const human = summary({
       id: "th_human",
       isHuman: true,
-      authorLabel: "meir",
+      authorLabel: "sam",
       rootText: "Good morning, what did you get done?",
       replyCount: 5,
       preview: "latest answer to the morning question",
@@ -575,7 +575,7 @@ describe("threads-first navigation", () => {
     const main = summary({
       id: "th_main",
       isHuman: true,
-      authorLabel: "meir",
+      authorLabel: "sam",
       rootText: "Main thread",
       replyCount: 392,
       preview: "th_main reply 392",
@@ -776,7 +776,7 @@ describe("threads-first navigation", () => {
         threadId,
         text,
         createdAt: "2026-12-06T13:05:00.000Z",
-        by: { handle: "meir" },
+        by: { handle: "sam" },
       };
       replies.push(posted);
       return posted;

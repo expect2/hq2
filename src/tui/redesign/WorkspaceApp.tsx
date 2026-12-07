@@ -124,6 +124,7 @@ import { Sidebar, sidebarItemMatchesTarget, type SidebarItem } from "./Sidebar.j
 import {
   agentStateWord,
   buildTeamPage,
+  learnMyAccountId,
   classifyPost,
   newCountForThread,
   formatAgo,
@@ -1144,9 +1145,15 @@ export function WorkspaceApp({
   );
 
   // Handles that mean "the human" when deciding whether a post is addressed to them.
+  // The sign-in's user name, plus the account ids the Board gave this human's own acknowledged messages (a
+  // human's Board messages carry only that id, never the user name).
+  const myAccountIds = readState.myAccountIds;
   const humanHandles = useMemo(
-    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
-    [snapshot.boardAuth?.vercelUser],
+    () => [
+      ...(snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
+      ...(myAccountIds ?? []),
+    ],
+    [snapshot.boardAuth?.vercelUser, myAccountIds],
   );
 
   // NEW FOR YOU lists a thread only when unread replies in it are for the human, so those replies are read here:
@@ -2332,6 +2339,7 @@ export function WorkspaceApp({
         setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== tempId));
       };
       const confirmOptPost = (tempId: string, created: BoardMessage) => {
+        updateReadState((prev) => learnMyAccountId(prev, created.by));
         const realId = created.threadId || created.id;
         knownReceiptIdsRef.current.add(realId);
         knownReceiptIdsRef.current.add(created.id);
@@ -2354,6 +2362,7 @@ export function WorkspaceApp({
         });
       };
       const confirmOptReply = (tid: string, tempId: string, created: BoardMessage) => {
+        updateReadState((prev) => learnMyAccountId(prev, created.by));
         knownReceiptIdsRef.current.add(created.id);
         setOptimisticReplies((prev) => {
           const list = prev[tid];
@@ -2696,6 +2705,7 @@ export function WorkspaceApp({
         });
       };
       const confirmOptReply = (tempId: string, created: BoardMessage) => {
+        updateReadState((prev) => learnMyAccountId(prev, created.by));
         knownReceiptIdsRef.current.add(created.id);
         setOptimisticReplies((prev) => {
           const list = prev[tid];
@@ -3730,7 +3740,7 @@ export function WorkspaceApp({
     optimisticReplies,
   ]);
 
-  // Live "who is typing…" indicators scoped to active channel, open thread, and sidebar (meir 843)
+  // Live "who is typing…" indicators scoped to active channel, open thread, and sidebar (sam 843)
   const activeBoardChannelKey = activeTeam
     ? normalizeChannel(activeTeam.boardChannel)
     : activeGroup

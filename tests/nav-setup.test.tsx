@@ -248,7 +248,7 @@ describe("setting things up from what is on screen", () => {
       title: text,
       rootText: text,
       preview: text,
-      authorLabel: "meir",
+      authorLabel: "sam",
       isHuman: true,
       labels: {},
       replyCount: 0,

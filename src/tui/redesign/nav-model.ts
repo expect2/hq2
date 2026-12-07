@@ -110,6 +110,8 @@ export interface ThreadReadMark {
 
 export interface ReadState {
   version: 1;
+  /** Account ids the Board gave this human's own acknowledged messages: how his replies are recognised as his. */
+  myAccountIds?: string[];
   /** Posts created before this moment and never opened count as already seen. */
   baselineAt: string;
   threads: Record<string, ThreadReadMark>;
@@ -140,6 +142,10 @@ export function parseReadState(raw: unknown, nowIso: string): ReadState {
         ...(v.joined === true ? { joined: true } : {}),
       };
     }
+  }
+  if (Array.isArray(obj.myAccountIds)) {
+    const ids = obj.myAccountIds.filter((x): x is string => typeof x === "string" && isOpaqueAccountId(x));
+    if (ids.length > 0) out.myAccountIds = [...new Set(ids)];
   }
   if (obj.lastThreadByConv && typeof obj.lastThreadByConv === "object" && !Array.isArray(obj.lastThreadByConv)) {
     for (const [conv, id] of Object.entries(obj.lastThreadByConv as Record<string, unknown>)) {
@@ -229,6 +235,14 @@ export function markThreadSeen(
 }
 
 /** `null` records that the human left the conversation on its list of threads (stored as ""). */
+/** Records the account id of a message this human sent and the Board acknowledged. Same object when known. */
+export function learnMyAccountId(rs: ReadState, by: BoardMessage["by"]): ReadState {
+  const handle = by?.handle?.trim();
+  if (!handle || by?.profile || !isOpaqueAccountId(handle)) return rs;
+  if (rs.myAccountIds?.includes(handle)) return rs;
+  return { ...rs, myAccountIds: [...(rs.myAccountIds ?? []), handle] };
+}
+
 export function rememberThreadForConversation(rs: ReadState, convId: string, threadId: string | null): ReadState {
   const value = threadId ?? "";
   if (rs.lastThreadByConv[convId] === value) return rs;
@@ -256,8 +270,10 @@ export function mergeReadStates(
       threads[id] = { ...other, joined: true };
     }
   }
+  const accountIds = [...new Set([...(onDisk.myAccountIds ?? []), ...(mine.myAccountIds ?? [])])];
   return {
     version: 1,
+    ...(accountIds.length > 0 ? { myAccountIds: accountIds } : {}),
     baselineAt: onDisk.baselineAt.localeCompare(mine.baselineAt) <= 0 ? onDisk.baselineAt : mine.baselineAt,
     threads,
     lastThreadByConv: myNavChanges
@@ -494,13 +510,18 @@ export function formatAgo(iso: string | undefined, nowMs = Date.now()): string {
 
 /**
  * Names that mean the human, from the Board user's handles: each handle itself and the part before its first
- * digit or separator ("meir-amsellem" and "meir2" also give "meir"). Lower case, without "@" or "hq2/".
+ * digit or separator ("sam-lopez" and "sam2" also give "sam"). Lower case, without "@" or "hq2/".
  */
+/** The Board gives a human's messages an opaque account id as handle (24 letters and digits), not a user name. */
+export function isOpaqueAccountId(value: string | undefined): boolean {
+  return /^[A-Za-z0-9]{20,}$/.test((value ?? "").trim());
+}
+
 export function humanNamesFromHandles(handles: readonly string[]): string[] {
   const out = new Set<string>();
   for (const raw of handles) {
     const h = raw.trim().replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase();
-    if (!h) continue;
+    if (!h || isOpaqueAccountId(h)) continue; // an account id is not a name anyone writes
     out.add(h);
     const head = /^[a-z]+/.exec(h)?.[0];
     if (head && head.length >= 2) out.add(head);
@@ -535,7 +556,7 @@ function ownWords(text: string): string {
 
 /**
  * The signed-in Board account ("me"): its handles (lower case, without "@" or "hq2/") and the names it can be
- * addressed by at the start of a reply ("Meir," for "meir-amsellem"). No handles: the account is not known, and
+ * addressed by at the start of a reply ("Sam," for "sam-lopez"). No handles: the account is not known, and
  * every message without an agent profile counts as mine (one human on the Board, as before).
  */
 export interface BoardMe {
@@ -560,7 +581,12 @@ export function isByMe(msg: BoardMessage, me: BoardMe): boolean {
   if (me.handles.length === 0) return true;
   const handle = msg.by?.handle?.trim().replace(/^@/, "").toLowerCase();
   if (!handle) return true;
-  return me.handles.includes(handle);
+  if (me.handles.includes(handle)) return true;
+  // Real Board messages from a human carry only an opaque account id, which is not the user name the sign-in
+  // reports. This client learns its own id from its acknowledged sends (it is then among `me.handles`). Until it
+  // has, an id it cannot place is taken as the signed-in human's: one human per Board is the normal case.
+  if (isOpaqueAccountId(handle)) return !me.handles.some((h) => isOpaqueAccountId(h));
+  return false;
 }
 
 const MENTION = /(^|[^A-Za-z0-9_.\-/@])@((?:hq2\/)?[A-Za-z0-9_.-]*[A-Za-z0-9_])/g;
@@ -573,16 +599,18 @@ function mentionsIn(text: string): string[] {
 }
 
 /**
- * True when the text names me: an at-sign mention of exactly one of my handles ("@meir-amsellem", "@hq2/meir-amsellem";
- * not "@meir", not "@you"), or opening by addressing me by name followed by a comma or colon ("Meir, ..."). Code
+ * True when the text names me: an at-sign mention of exactly one of my handles ("@sam-lopez", "@hq2/sam-lopez";
+ * not "@sam", not "@you"), or opening by addressing me by name followed by a comma or colon ("Sam, ..."). Code
  * (inline, fenced with backticks or tildes) and `>` quote lines do not count.
  */
 export function textNamesMe(text: string, me: BoardMe): boolean {
   if (me.handles.length === 0) return false;
   if (mentionsIn(text).some((m) => me.handles.includes(m))) return true;
-  const named = me.names.map(escapeRegExp);
-  if (named.length === 0) return false;
-  return new RegExp(`^\\s*(?:${named.join("|")})\\s*[,:]`, "i").test(ownWords(text));
+  // Opening by name: "Sam, ..." or "Sam: ...". People are addressed by a short form of their user name
+  // ("Sam" for "samlopez"), so the opening word counts when it is one of my names or begins one (3+ letters).
+  const opening = /^\s*([A-Za-z][A-Za-z'’-]{2,})\s*[,:]/.exec(ownWords(text))?.[1]?.toLowerCase();
+  if (!opening) return false;
+  return me.names.some((name) => name === opening || name.startsWith(opening));
 }
 
 /** True when the text addresses someone else: it mentions a handle that is not mine and does not name me. */
