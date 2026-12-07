@@ -116,6 +116,7 @@ export interface ThreadDrawerProps {
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
   filterView?: PaneFilterView | null;
+  rebuildingFilterView?: PaneFilterView | null;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -203,6 +204,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
   filterView?: PaneFilterView | null;
+  rebuildingFilterView?: PaneFilterView | null;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
 }) {
   const {
@@ -217,6 +219,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     historyBridgeRef,
     searchController,
     filterView,
+    rebuildingFilterView,
     onOpenArtifactPassage,
   } = props;
 
@@ -284,6 +287,15 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   };
 
   return (
+    <box
+      position="relative"
+      flexDirection="column"
+      flexGrow={1}
+      flexShrink={1}
+      flexBasis={0}
+      width={width}
+      backgroundColor={T.pane}
+    >
     <scrollbox
       ref={setRef}
       focused={panelFocused}
@@ -328,6 +340,21 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         </box>
       )}
     </scrollbox>
+    {rebuildingFilterView ? (
+      <box
+        position="absolute"
+        top={0}
+        left={0}
+        width={width}
+        height="100%"
+        paddingTop={1}
+        backgroundColor={T.pane}
+        zIndex={10}
+      >
+        <FilteredLinesList filterView={rebuildingFilterView} itemPrefix="tmsg-ov-" ground={T.pane} padX={2} />
+      </box>
+    ) : null}
+    </box>
   );
 });
 
@@ -486,6 +513,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         historyBridgeRef={props.historyBridgeRef}
         searchController={props.searchController}
         filterView={props.filterView}
+        rebuildingFilterView={props.rebuildingFilterView}
         onOpenArtifactPassage={props.onOpenArtifactPassage}
       />
 

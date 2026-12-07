@@ -38,6 +38,7 @@ export interface AgentSessionPaneProps {
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
   filterView?: PaneFilterView | null;
+  rebuildingFilterView?: PaneFilterView | null;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -172,8 +173,9 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
   filterView?: PaneFilterView | null;
+  rebuildingFilterView?: PaneFilterView | null;
 }) {
-  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef, historyBridgeRef, searchController, filterView } = props;
+  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef, historyBridgeRef, searchController, filterView, rebuildingFilterView } = props;
   const renderer = useRenderer();
   const themeName = getActiveThemeName();
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
@@ -204,6 +206,15 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   };
 
   return (
+    <box
+      position="relative"
+      flexDirection="column"
+      flexGrow={1}
+      flexShrink={1}
+      flexBasis={0}
+      width={width}
+      backgroundColor={T.paper}
+    >
     <scrollbox
       ref={setRef}
       focused={focused}
@@ -248,6 +259,23 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
         </box>
       )}
     </scrollbox>
+    {rebuildingFilterView ? (
+      <box
+        position="absolute"
+        top={0}
+        left={0}
+        width={width}
+        height="100%"
+        paddingTop={1}
+        paddingLeft={2}
+        paddingRight={1}
+        backgroundColor={T.paper}
+        zIndex={10}
+      >
+        <FilteredLinesList filterView={rebuildingFilterView} itemPrefix="titem-ov-" ground={T.paper} padX={0} />
+      </box>
+    ) : null}
+    </box>
   );
 });
 
@@ -344,6 +372,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         historyBridgeRef={props.historyBridgeRef}
         searchController={props.searchController}
         filterView={props.filterView}
+        rebuildingFilterView={props.rebuildingFilterView}
       />
 
       {props.readerStatusSlot ?? null}

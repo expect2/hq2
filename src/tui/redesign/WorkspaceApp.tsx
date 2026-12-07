@@ -350,8 +350,16 @@ export function WorkspaceApp({
   streamFilterRef.current = streamFilter;
   const threadFilterRef = useRef<ActivePaneFilter | null>(null);
   threadFilterRef.current = threadFilter;
-  const [streamFilterRebuild, setStreamFilterRebuild] = useState<{ pattern: string; targetSig: string } | null>(null);
-  const [threadFilterRebuild, setThreadFilterRebuild] = useState<{ pattern: string; targetSig: string } | null>(null);
+  const [streamFilterRebuild, setStreamFilterRebuild] = useState<{
+    pattern: string;
+    targetSig: string;
+    scrollRow: number;
+  } | null>(null);
+  const [threadFilterRebuild, setThreadFilterRebuild] = useState<{
+    pattern: string;
+    targetSig: string;
+    scrollRow: number;
+  } | null>(null);
   const streamFilterRebuildRef = useRef(streamFilterRebuild);
   streamFilterRebuildRef.current = streamFilterRebuild;
   const threadFilterRebuildRef = useRef(threadFilterRebuild);
@@ -363,6 +371,22 @@ export function WorkspaceApp({
   );
   const threadFilterView = useMemo<PaneFilterView | null>(
     () => (threadFilter && !threadFilterRebuild ? { pattern: threadFilter.pattern, rows: threadFilter.matchedRows } : null),
+    [threadFilter, threadFilterRebuild],
+  );
+  // Keep previous filtered rows painted in an opaque viewport overlay during 1-frame live-update/resize
+  // rebuilds so excluded messages never flash on screen (astra 806).
+  const streamRebuildingFilterView = useMemo<PaneFilterView | null>(
+    () =>
+      streamFilter && streamFilterRebuild
+        ? { pattern: streamFilter.pattern, rows: streamFilter.matchedRows, scrollRow: streamFilterRebuild.scrollRow }
+        : null,
+    [streamFilter, streamFilterRebuild],
+  );
+  const threadRebuildingFilterView = useMemo<PaneFilterView | null>(
+    () =>
+      threadFilter && threadFilterRebuild
+        ? { pattern: threadFilter.pattern, rows: threadFilter.matchedRows, scrollRow: threadFilterRebuild.scrollRow }
+        : null,
     [threadFilter, threadFilterRebuild],
   );
   const [readerPrompt, setReaderPrompt] = useState<{
@@ -2982,7 +3006,8 @@ export function WorkspaceApp({
       // If already filtered but content or width changed, trigger 1-frame native `<markdown>` re-extract
       if (prevFilter) {
         clearActiveHighlights();
-        setRebuild({ pattern, targetSig: captureSig });
+        const scrollRow = sb && !sb.isDestroyed ? Math.max(0, Math.round(sb.scrollTop) - 1) : 0;
+        setRebuild({ pattern, targetSig: captureSig, scrollRow });
         return;
       }
 
@@ -3024,13 +3049,17 @@ export function WorkspaceApp({
   // Trigger 1-frame native `<markdown>` re-extract when content, resize, or `o` zoom changes while `&pat` is active
   useEffect(() => {
     if (streamFilter && !streamFilterRebuild && streamFilter.captureSig !== streamCaptureSig) {
-      setStreamFilterRebuild({ pattern: streamFilter.pattern, targetSig: streamCaptureSig });
+      const sb = streamScrollRef.current;
+      const scrollRow = sb && !sb.isDestroyed ? Math.max(0, Math.round(sb.scrollTop) - 1) : 0;
+      setStreamFilterRebuild({ pattern: streamFilter.pattern, targetSig: streamCaptureSig, scrollRow });
     }
   }, [streamFilter, streamFilterRebuild, streamCaptureSig]);
 
   useEffect(() => {
     if (threadFilter && !threadFilterRebuild && threadFilter.captureSig !== threadCaptureSig) {
-      setThreadFilterRebuild({ pattern: threadFilter.pattern, targetSig: threadCaptureSig });
+      const sb = threadScrollRef.current;
+      const scrollRow = sb && !sb.isDestroyed ? Math.max(0, Math.round(sb.scrollTop) - 1) : 0;
+      setThreadFilterRebuild({ pattern: threadFilter.pattern, targetSig: threadCaptureSig, scrollRow });
     }
   }, [threadFilter, threadFilterRebuild, threadCaptureSig]);
 
@@ -4408,6 +4437,7 @@ export function WorkspaceApp({
               historyBridgeRef={streamHistoryBridgeRef}
               searchController={streamSearchCtrl}
               filterView={streamFilterView}
+              rebuildingFilterView={streamRebuildingFilterView}
               readerStatusSlot={
                 <ReaderStatusBar
                   width={layout.mainWidth}
@@ -4502,6 +4532,7 @@ export function WorkspaceApp({
               historyBridgeRef={streamHistoryBridgeRef}
               searchController={streamSearchCtrl}
               filterView={streamFilterView}
+              rebuildingFilterView={streamRebuildingFilterView}
               readerStatusSlot={
                 !isWorkspaceEmpty ? (
                   <ReaderStatusBar
@@ -4620,6 +4651,7 @@ export function WorkspaceApp({
                 historyBridgeRef={threadHistoryBridgeRef}
                 searchController={threadSearchCtrl}
                 filterView={threadFilterView}
+                rebuildingFilterView={threadRebuildingFilterView}
                 readerStatusSlot={
                   <ReaderStatusBar
                     width={layout.panelWidth}

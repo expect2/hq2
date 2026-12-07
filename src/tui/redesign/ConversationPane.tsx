@@ -82,6 +82,7 @@ export interface ConversationPaneProps {
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
   filterView?: PaneFilterView | null;
+  rebuildingFilterView?: PaneFilterView | null;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -413,6 +414,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
   filterView?: PaneFilterView | null;
+  rebuildingFilterView?: PaneFilterView | null;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenArtifactBrowser: (
@@ -444,6 +446,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     historyBridgeRef,
     searchController,
     filterView,
+    rebuildingFilterView,
   } = props;
 
   const renderer = useRenderer();
@@ -504,6 +507,15 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   };
 
   return (
+    <box
+      position="relative"
+      flexDirection="column"
+      flexGrow={1}
+      flexShrink={1}
+      flexBasis={0}
+      width={width}
+      backgroundColor={T.paper}
+    >
     <scrollbox
       ref={setRef}
       focused={streamFocused}
@@ -601,6 +613,21 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
         </box>
       )}
     </scrollbox>
+    {rebuildingFilterView ? (
+      <box
+        position="absolute"
+        top={0}
+        left={0}
+        width={width}
+        height="100%"
+        paddingTop={1}
+        backgroundColor={T.paper}
+        zIndex={10}
+      >
+        <FilteredLinesList filterView={rebuildingFilterView} itemPrefix="post-ov-" ground={T.paper} padX={2} />
+      </box>
+    ) : null}
+    </box>
   );
 });
 
@@ -839,6 +866,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         historyBridgeRef={props.historyBridgeRef}
         searchController={props.searchController}
         filterView={props.filterView}
+        rebuildingFilterView={props.rebuildingFilterView}
         onOpenSession={props.onOpenSession}
         onOpenThread={props.onOpenThread}
         onOpenArtifactBrowser={props.onOpenArtifactBrowser}

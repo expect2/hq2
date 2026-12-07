@@ -853,6 +853,8 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
 export interface PaneFilterView {
   pattern: string;
   rows: readonly FilteredDisplayRow[];
+  /** Optional first visible row offset when rendered as a 1-frame rebuild overlay (astra 806). */
+  scrollRow?: number;
 }
 
 /**
@@ -877,11 +879,13 @@ export const FilteredLinesList = memo(function FilteredLinesList(props: {
       </box>
     );
   }
+  const sliceStart = Math.max(0, Math.min(filterView.scrollRow ?? 0, Math.max(0, filterView.rows.length - 1)));
+  const rowsToRender = sliceStart > 0 ? filterView.rows.slice(sliceStart) : filterView.rows;
   return (
     <box flexDirection="column" paddingBottom={1} backgroundColor={ground}>
-      {filterView.rows.map((row, idx) => (
+      {rowsToRender.map((row, idx) => (
         <box
-          key={`${row.id}-${idx}`}
+          key={`${row.id}-${sliceStart + idx}`}
           id={`${itemPrefix}${row.id}`}
           height={1}
           paddingLeft={padX}

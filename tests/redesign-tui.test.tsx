@@ -3597,4 +3597,134 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       }
     }
   });
+
+  it("reports identical total line counts on first and second & filter with unmounted Markdown tables (fable 807) and never flashes excluded rows during live updates (astra 806)", async () => {
+    const team = {
+      id: "t-tables",
+      name: "atlas",
+      boardChannel: "hq/atlas",
+      createdAt: "2026-11-20T08:00:00Z",
+    };
+    const snap = makeSnapshot({ teams: [team] });
+    snap.workspace!.lastConversationId = "team:t-tables";
+
+    const richTable = [
+      "| Key | Description | Notes |",
+      "|---|---|---|",
+      "| alpha | A long wrapped cell value spanning multiple display lines inside an offscreen table | TBLROW1 |",
+      "| beta | Another long wrapped cell value spanning multiple display lines inside an offscreen table | TBLROW2 |",
+      "| gamma | Third wrapped cell value ensuring rowOffsets and cell lineInfo are ready on first scan | TBLROW3 |",
+    ].join("\n");
+
+    const posts = Array.from({ length: 110 }, (_, i) => ({
+      id: `item${i}`,
+      channel: "hq/atlas",
+      by: { profile: "writer" },
+      createdAt: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
+      text:
+        i >= 5 && i <= 14
+          ? `Table section ${i}\n\n${richTable}`
+          : i === 90
+            ? "PRISM9 initial"
+            : `ordinary message ${1000 + i}`,
+    }));
+    const summaries = posts.map((p) => ({
+      id: p.id,
+      channel: p.channel,
+      authorLabel: "writer",
+      isHuman: false,
+      title: p.id,
+      preview: p.id,
+      rootText: p.text,
+      replyCount: 1,
+      labels: {},
+      createdAt: p.createdAt,
+      updatedAt: p.createdAt,
+    }));
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [summaries[summaries.length - 1]!],
+      readBoardThread: async (id) => ({
+        root: { ...posts[posts.length - 1]!, id, text: "Thread introduction" },
+        replies: posts.map((p) => ({ ...p, id: `reply-${p.id}`, threadId: id })),
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Open ThreadDrawer (replies 0..69 including all 10 tables are initially unmounted!)
+      await keys(tui, ESC, "\r", ESC);
+      await tui.settle();
+
+      const threadPane = () =>
+        tui
+          .lastFrame()
+          .split("\n")
+          .map((l) => l.split("│").at(-1) ?? l)
+          .join("\n");
+
+      // First `&` filter immediately after opening
+      tui.stdin.write("&PRISM9\r");
+      await tui.settle();
+      await tui.settle();
+      const m1 = threadPane().match(/Filtered: &PRISM9 \((\d+)\/(\d+) lines\)/);
+      expect(m1).toBeTruthy();
+      const firstKept = Number(m1![1]);
+      const firstTotal = Number(m1![2]);
+      expect(firstKept).toBe(1);
+
+      // Verify off-screen table cells are also matched accurately on a fresh filter
+      tui.stdin.write("&TBLROW2\r");
+      await tui.settle();
+      const mt = threadPane().match(/Filtered: &TBLROW2 \((\d+)\/(\d+) lines\)/);
+      expect(mt).toBeTruthy();
+      expect(Number(mt![1])).toBe(10);
+      expect(Number(mt![2])).toBe(firstTotal);
+
+      // Clear filter, scroll around, then apply `&PRISM9` a SECOND time -> total MUST match firstTotal!
+      tui.stdin.write("&\r");
+      await tui.settle();
+      await tui.settle();
+      tui.stdin.write("&PRISM9\r");
+      await tui.settle();
+      await tui.settle();
+      const m2 = threadPane().match(/Filtered: &PRISM9 \((\d+)\/(\d+) lines\)/);
+      expect(m2).toBeTruthy();
+      expect(Number(m2![1])).toBe(firstKept);
+      expect(Number(m2![2])).toBe(firstTotal);
+
+      // Live arrival while `&PRISM9` is active: never flash excluded messages in ANY painted frame during rebuild!
+      const frameIdxBefore = tui.frames.length;
+      posts.push({
+        id: "arrival-live-prism",
+        channel: "hq/atlas",
+        by: { profile: "writer" },
+        createdAt: new Date(Date.UTC(2026, 10, 20, 9, 0, 0)).toISOString(),
+        text: "PRISM9 second arrival",
+      });
+      backend.emit({
+        type: "board.activity",
+        channel: "hq/atlas",
+        threadId: summaries[summaries.length - 1]!.id,
+      });
+      await tui.settle();
+      await tui.settle();
+      const paintedFrames = [...tui.frames.slice(frameIdxBefore), tui.lastFrame()].map((raw) =>
+        raw
+          .split("\n")
+          .map((l) => l.split("│").at(-1) ?? l)
+          .join("\n"),
+      );
+      // None of the painted frames during live-update rebuild should flash excluded `ordinary message` rows!
+      for (const f of paintedFrames) {
+        expect(f).not.toContain("ordinary message 1109");
+      }
+      expect(threadPane()).toContain("PRISM9 second arrival");
+    } finally {
+      tui.unmount();
+    }
+  });
 });
