@@ -68,7 +68,11 @@ import {
   type PaneFilterView,
   type ReaderPositionInfo,
 } from "./less-reader.js";
-import { afterSettledLayout, type WindowedHistoryBridge } from "./native-list.js";
+import {
+  afterSettledLayout,
+  type WindowedHistoryBridge,
+  nativeScrollbarOptions,
+} from "./native-list.js";
 import {
   anchorForRow,
   applyLessLineFilter,
@@ -6841,40 +6845,71 @@ export function WorkspaceApp({
         </ModalOverlay>
       ) : null}
 
-      {dialog?.kind === "help" ? (
-        <ModalOverlay
-          title="hq2 shortcuts"
-          width={Math.min(78, Math.max(56, columns - 6))}
-        >
-          <box flexDirection="column" gap={0}>
-            <text fg={T.dim}>
-              In the message box, what you type is text. Esc stops typing; then letters are reading keys. Your text
-              is kept.
-            </text>
-            <text fg={T.ink}>{"Enter         open what is lit · in the message box: send"}</text>
-            <text fg={T.ink}>{"Esc           one step back: stop typing → the team's threads → the list"}</text>
-            <text fg={T.ink}>{"↑ ↓           choose · in your text: move the cursor · ← back · → open"}</text>
-            <text fg={T.ink}>{"Tab           complete a name after @ or a command after /"}</text>
-            <text fg={T.ink}>{"Ctrl+K / :    jump to a team, agent or command · Ctrl+] next request for you"}</text>
-            <text fg={T.dim}>Reading keys:</text>
-            {buildReaderHelpRows().map((row) => (
-              <box key={row.keys} flexDirection="row">
-                <box width={18} flexShrink={0}>
-                  <text fg={T.ink} wrapMode="none">
-                    {row.keys}
-                  </text>
-                </box>
-                <text fg={T.dim} flexGrow={1}>
-                  {row.description}
-                </text>
-              </box>
-            ))}
-            <box marginTop={1}>
-              <KeyHints width={56} hints={[{ key: "Esc / Enter / q / h", label: "close" }]} />
+      {dialog?.kind === "help" ? (() => {
+        // The reading keys are many. On a wide screen they go in two columns; when they still do not fit the
+        // height they scroll, so no key is ever silently cut off.
+        const helpW = Math.min(150, Math.max(56, columns - 6));
+        const innerHelpW = helpW - 4;
+        const twoCols = innerHelpW >= 116;
+        const colW = twoCols ? Math.floor((innerHelpW - 2) / 2) : innerHelpW;
+        const readerRows = buildReaderHelpRows();
+        const perCol = twoCols ? Math.ceil(readerRows.length / 2) : readerRows.length;
+        const cols = twoCols ? [readerRows.slice(0, perCol), readerRows.slice(perCol)] : [readerRows];
+        const listH = Math.max(3, Math.min(perCol, rows - 16));
+        const scrolls = perCol > listH;
+        const helpRow = (row: { keys: string; description: string }) => (
+          <box key={row.keys} height={1} width={colW} flexDirection="row">
+            <box width={16} flexShrink={0}>
+              <text fg={T.ink} wrapMode="none">
+                {truncateToWidth(row.keys, 15)}
+              </text>
             </box>
+            <text fg={T.dim} wrapMode="none">
+              {truncateToWidth(row.description, Math.max(10, colW - 17))}
+            </text>
           </box>
-        </ModalOverlay>
-      ) : null}
+        );
+        return (
+          <ModalOverlay title="hq2 shortcuts" width={helpW}>
+            <box flexDirection="column" gap={0}>
+              <text fg={T.dim}>
+                In the message box, what you type is text. Esc stops typing; then letters are reading keys. Your text
+                is kept.
+              </text>
+              <text fg={T.ink}>{"Enter         open what is lit · in the message box: send"}</text>
+              <text fg={T.ink}>{"Esc           one step back: stop typing → the team's threads → the list"}</text>
+              <text fg={T.ink}>{"↑ ↓           choose · in your text: move the cursor · ← back · → open"}</text>
+              <text fg={T.ink}>{"Tab           complete a name after @ or a command after /"}</text>
+              <text fg={T.ink}>{"Ctrl+K / :    jump to a team, agent or command · Ctrl+] next request for you"}</text>
+              <text fg={T.dim}>Reading keys:</text>
+              <scrollbox
+                focused={true}
+                height={listH}
+                width={innerHelpW}
+                backgroundColor={T.elevated}
+                verticalScrollbarOptions={nativeScrollbarOptions(T.elevated)}
+              >
+                <box flexDirection="row" gap={2}>
+                  {cols.map((col, i) => (
+                    <box key={i} flexDirection="column" width={colW}>
+                      {col.map(helpRow)}
+                    </box>
+                  ))}
+                </box>
+              </scrollbox>
+              <box marginTop={1}>
+                <KeyHints
+                  width={56}
+                  hints={[
+                    ...(scrolls ? [{ key: "↑ ↓", label: "more keys" }] : []),
+                    { key: "Esc / Enter / q / h", label: "close" },
+                  ]}
+                />
+              </box>
+            </box>
+          </ModalOverlay>
+        );
+      })() : null}
       {/* Reusable existing modals (New Team/Agent, Settings, Board Setup, Import) */}
       {legacyModal ? (
         <ModalHost
