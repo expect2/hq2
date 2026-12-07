@@ -10,28 +10,8 @@ import {
 } from "react";
 import { ComposerTextarea, syncTextareaValue } from "../TextInputBox.js";
 import { T } from "../tokens.js";
-import { truncateToWidth, wrapStyledSpans } from "../text-wrap.js";
+import { truncateToWidth } from "../text-wrap.js";
 import type { ComposerAudiencePreview } from "./model.js";
-
-/**
- * Counts how many visual display lines `text` occupies when word-wrapped to `editorWidth` columns
- * (CJK/Hebrew/emoji display-width aware), so single-paragraph long drafts grow the composer box
- * instead of staying locked at 1 line (meir 843).
- */
-export function measureComposerVisualLines(text: string, editorWidth: number): number {
-  if (!text) return 1;
-  const safeW = Math.max(8, Math.floor(editorWidth));
-  const rawLines = text.replace(/\r\n/g, "\n").split("\n");
-  let total = 0;
-  for (const line of rawLines) {
-    if (!line) {
-      total += 1;
-      continue;
-    }
-    total += Math.max(1, wrapStyledSpans([{ text: line }], safeW, "word").length);
-  }
-  return Math.max(1, total);
-}
 
 export interface PromptCompletionItem {
   id: string;
@@ -213,10 +193,16 @@ export const PromptBox = memo(function PromptBox({
           ? T.ink
           : T.dim;
 
-  const totalVisualLines = useMemo(
-    () => measureComposerVisualLines(derivedText, editorWidth),
-    [derivedText, editorWidth],
-  );
+  const [totalVisualLines, setTotalVisualLines] = useState(1);
+  useEffect(() => {
+    const node = effectiveTextareaRef.current;
+    if (!node || node.isDestroyed) return;
+    const measured =
+      node.editorView.measureForDimensions(editorWidth, clampedMaxLines)?.lineCount ??
+      node.virtualLineCount;
+    const next = Math.max(1, measured || 1);
+    setTotalVisualLines((prev) => (prev === next ? prev : next));
+  }, [derivedText, editorWidth, clampedMaxLines, draftKey, effectiveTextareaRef]);
   const lineCount = Math.min(clampedMaxLines, totalVisualLines);
   const overflowBadge = !sending && totalVisualLines > clampedMaxLines ? `↑↓ ${totalVisualLines}L` : null;
   const edgeRail = Array.from({ length: lineCount }, () => "▎ ").join("\n");

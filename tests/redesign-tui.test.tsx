@@ -4171,10 +4171,24 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(replyBoardThread).toHaveBeenCalledTimes(1);
       expect((replyBoardThread.mock.calls[0] as unknown[] | undefined)?.[1]).toBe(medium + extra);
 
-      // 4. Compact 80x24 terminal caps composer at 4 lines so thread reply above stays visible
-      tui.resize(80, 24);
+      // 4. Saved draft restores full wrapped height across resize (120x32 -> 80x24) and thread close/reopen without typing (astra)
+      tui.paste(medium);
       await tui.settle();
-      tui.stdin.write(medium + extra);
+      expect(tui.lastFrame()).toContain("START_OF_LONG_THREAD_REPLY");
+      expect(tui.lastFrame()).toContain("END_OF_MEDIUM_REPLY");
+      await tui.resize(80, 24);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("START_OF_LONG_THREAD_REPLY");
+      expect(tui.lastFrame()).toContain("END_OF_MEDIUM_REPLY");
+      await keys(tui, ESC, ESC);
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("START_OF_LONG_THREAD_REPLY");
+      expect(tui.lastFrame()).toContain("END_OF_MEDIUM_REPLY");
+
+      // 5. Compact 80x24 terminal caps overflow composer at 4 lines so thread reply above stays visible
+      tui.stdin.write(extra);
       await tui.settle();
       expect(tui.lastFrame()).toContain("VISIBLE_THREAD_REPLY_ABOVE_COMPOSER");
     } finally {
