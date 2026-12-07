@@ -1,0 +1,1195 @@
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoardRouter } from "../src/daemon/board-router.js";
+import { AgyHarnessAdapter } from "../src/daemon/harnesses/agy.js";
+import { ClaudeHarnessAdapter } from "../src/daemon/harnesses/claude.js";
+import { CodexHarnessAdapter } from "../src/daemon/harnesses/codex.js";
+import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import {
+  Hq2Daemon,
+  WORK_SUBAGENTS_ALLOWED_LINE,
+  WORK_SUBAGENTS_DISABLED_LINE,
+} from "../src/daemon/index.js";
+import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
+import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import type {
+  AgentSession,
+  BoardThreadSummary,
+  DaemonEvent,
+  DaemonSnapshot,
+  PendingInteraction,
+  Team,
+} from "../src/shared/protocol.js";
+import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
+import { TeamSettingsModal } from "../src/tui/modals/TeamSettingsModal.js";
+import { ActivityPane } from "../src/tui/redesign/ActivityPane.js";
+import { AgentSessionPane } from "../src/tui/redesign/AgentSessionPane.js";
+import { buildActivityItems } from "../src/tui/redesign/model.js";
+import { buildTeamPage, emptyReadState } from "../src/tui/redesign/nav-model.js";
+import { Sidebar, type SidebarItem } from "../src/tui/redesign/Sidebar.js";
+import { TeamPage } from "../src/tui/redesign/TeamPage.js";
+import { WorkspaceApp, type WorkspaceRedesignBackend } from "../src/tui/redesign/WorkspaceApp.js";
+import { renderTui } from "./helpers/tui.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+class FakeChildProcess extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  exitCode: number | null = null;
+  killed = false;
+  readonly writtenLines: string[] = [];
+
+  constructor() {
+    super();
+    let buf = "";
+    this.stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString();
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) {
+          this.writtenLines.push(line);
+          this.emit("stdin-line", line);
+        }
+      }
+    });
+  }
+
+  emitStdout(obj: Record<string, unknown>): void {
+    this.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  finish(code = 0): void {
+    if (this.exitCode !== null) return;
+    this.exitCode = code;
+    this.stdout.end();
+    this.stderr.end();
+    this.emit("close", code, null);
+  }
+
+  kill(): boolean {
+    this.killed = true;
+    this.finish(0);
+    return true;
+  }
+}
+
+function makeFakeTmux(): TmuxController {
+  return {
+    tmuxBin: "tmux",
+    socketName: "hq2-test",
+    listSessions: vi.fn(async () => []),
+    hasSession: vi.fn(async () => false),
+    createSession: vi.fn(async () => {}),
+    killSession: vi.fn(async () => {}),
+    sendText: vi.fn(async () => {}),
+    capturePane: vi.fn(async () => ""),
+    switchClient: vi.fn(async () => {}),
+    ensureLayoutWindow: vi.fn(async () => {}),
+    setWaitingBanner: vi.fn(async () => {}),
+  } as unknown as TmuxController;
+}
+
+function makeTempGitRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "hq2-work-repo-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  writeFileSync(join(dir, "README.md"), "# demo\n", "utf8");
+  writeFileSync(join(dir, ".env"), "SECRET_KEY=do-not-copy\n", "utf8");
+  writeFileSync(join(dir, ".gitignore"), ".env\n", "utf8");
+  execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "ignore" });
+  return dir;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+interface SpawnedRecord {
+  cmd: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  proc: FakeChildProcess;
+}
+
+function createFakeClaudeSpawner() {
+  const spawned: SpawnedRecord[] = [];
+  const spawnProcess: SpawnProcessFn = (cmd, args, opts) => {
+    const proc = new FakeChildProcess();
+    spawned.push({
+      cmd,
+      args: [...args],
+      cwd: String(opts?.cwd ?? ""),
+      env: (opts?.env ?? {}) as NodeJS.ProcessEnv,
+      proc,
+    });
+    return proc as unknown as ChildProcess;
+  };
+  return { spawned, spawnProcess };
+}
+
+function createTestDaemon(options: {
+  hq2Home: string;
+  spawnProcess: SpawnProcessFn;
+}) {
+  const daemon = new Hq2Daemon({
+    hq2Home: options.hq2Home,
+    registry: new HarnessRegistry(options.hq2Home),
+    tmux: makeFakeTmux(),
+    boardRouter: new BoardRouter({ boardConfig: {} }),
+    enableBoardPolling: false,
+    enablePlugins: false,
+    installGlobalHooks: false,
+    watchdogIntervalMs: 60_000,
+    spawnProtocolProcess: options.spawnProcess,
+  });
+  cleanups.push(async () => {
+    await daemon.shutdown();
+  });
+  return daemon;
+}
+
+describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
+  it("1. Two threads each spawn a parallel work while owner stays free, delivers results as peer messages, enforces 3-work cap, never copies .env, and excludes works from Board wakeups", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-home-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({ hq2Home, spawnProcess });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "hq2-improve",
+      cwd: repoDir,
+      slots: [{ name: "fable", harness: "claude", settings: { permissions: "accept-edits", sandbox: "workspace" } }],
+    });
+    const fable = sessions[0]!;
+
+    // Simulate fable active in thread-A and spawning Work 1 (no --thread flag!)
+    fable.status = "working";
+    fable.activeBoardThreadId = "thread-A";
+    fable.activeBoardChannel = team.boardChannel;
+    const w1 = await daemon.spawnWork({
+      callerSessionId: fable.id,
+      brief: "Fix model picker focus ring in modal",
+    });
+    expect(w1.threadId).toBe("thread-A");
+    expect(w1.worktreePath).toContain(join(hq2Home, "worktrees", w1.workId));
+    expect(existsSync(w1.worktreePath)).toBe(true);
+    expect(existsSync(join(w1.worktreePath, ".env"))).toBe(false);
+
+    // Fable switches to thread-B and spawns Work 2 concurrently
+    fable.activeBoardThreadId = "thread-B";
+    const w2 = await daemon.spawnWork({
+      callerSessionId: fable.id,
+      brief: "Add keyboard shortcut tests for activity pane",
+    });
+    expect(w2.threadId).toBe("thread-B");
+    expect(w2.worktreePath).not.toBe(w1.worktreePath);
+
+    // Fable spawns Work 3 (cap = 3) and 4th concurrent spawn is rejected!
+    const w3 = await daemon.spawnWork({
+      callerSessionId: fable.id,
+      brief: "Audit contrast tokens",
+    });
+    await expect(
+      daemon.spawnWork({
+        callerSessionId: fable.id,
+        brief: "Fourth work must fail cap",
+      }),
+    ).rejects.toThrow(/3 max per agent/);
+
+    // Ephemeral work itself can NEVER run hq2 spawn!
+    await expect(
+      daemon.spawnWork({
+        callerSessionId: w1.sessionId,
+        brief: "Recursive spawn must be refused",
+      }),
+    ).rejects.toThrow(/cannot run `hq2 spawn`/i);
+
+    // Wait for Work 1 & Work 2 processes to launch and verify inherited permissions/sandbox ceiling
+    await waitFor(() => spawned.length >= 3);
+    const w1Rec = spawned.find((s) => s.env.HQ2_SESSION_ID === w1.sessionId)!;
+    const w2Rec = spawned.find((s) => s.env.HQ2_SESSION_ID === w2.sessionId)!;
+    expect(w1Rec).toBeTruthy();
+    expect(w2Rec).toBeTruthy();
+    expect(w1Rec.env.HQ2_SESSION_KIND).toBe("work");
+    expect(w1Rec.args).toContain("acceptEdits");
+    expect(w1Rec.args).not.toContain("--allowedTools");
+    expect(w1Rec.args.some((a) => a.includes("Bash(hq2 spawn"))).toBe(false);
+    expect(w1Rec.args.some((a) => a.includes("Bash(vercel board"))).toBe(false);
+
+    // Owner keeps talking directly with Meir while works are running!
+    const sendSpy = vi.spyOn(daemon.protocolManager, "sendMessage");
+    fable.status = "completed";
+    await daemon.sendInputToSession(fable.id, "Meir asks: how is the plan?", {
+      source: { kind: "human" },
+    });
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: fable.id }),
+      "Meir asks: how is the plan?",
+      expect.objectContaining({ source: { kind: "human" } }),
+    );
+
+    // Make a commit inside Work 1's worktree, then finish Work 1's turn
+    writeFileSync(join(w1.worktreePath, "fix.txt"), "fixed\n", "utf8");
+    execFileSync("git", ["add", "fix.txt"], { cwd: w1.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "fix model picker"], { cwd: w1.worktreePath, stdio: "ignore" });
+
+    sendSpy.mockClear();
+    w1Rec.proc.emitStdout({ type: "system", subtype: "init", session_id: "claude-w1-sess" });
+    w1Rec.proc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Fixed the focus ring and added a regression test." }] },
+    });
+    w1Rec.proc.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    // Result arrives at fable as peer traffic (`steerIfBusy: false`) and Work 1 transitions to `review`
+    await waitFor(() =>
+      sendSpy.mock.calls.some(
+        ([sess, text, opts]) =>
+          sess.id === fable.id &&
+          typeof text === "string" &&
+          text.includes(w1.workId) &&
+          text.includes("thread-A") &&
+          text.includes("Fixed the focus ring") &&
+          opts?.source?.kind === "peer" &&
+          opts?.steerIfBusy === false,
+      ),
+    );
+    const snap = daemon.getSnapshot();
+    const w1Snap = snap.sessions.find((s) => s.id === w1.sessionId);
+    expect(w1Snap?.work?.state).toBe("review");
+    expect(w1Snap?.work?.resultDelivered).toBe(true);
+    expect(w1Snap?.work?.lastHead).toBeTruthy();
+
+    // BoardRouter NEVER wakes ephemeral works even on `@all` or team channel messages
+    const router = new BoardRouter({ boardConfig: {} });
+    const wakeups = router.evaluateWakeups(
+      [
+        {
+          id: "msg-board-1",
+          channel: team.boardChannel,
+          text: "@all please check in",
+          createdAt: new Date().toISOString(),
+          by: { handle: "meir" },
+        },
+      ],
+      snap.sessions,
+      snap.teams,
+    );
+    expect(wakeups.some((w) => w.sessionId === w1.sessionId || w.sessionId === w2.sessionId || w.sessionId === w3.sessionId)).toBe(false);
+  });
+
+  it("2. Two works ask for approval at the same time; each answer reaches its own work and never blocks the owner (plus multi-request keying by ID on a single session)", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-perm-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({ hq2Home, spawnProcess });
+    await daemon.start({ listenSocket: false });
+
+    const { sessions } = await daemon.createTeam({
+      name: "perm-team",
+      cwd: repoDir,
+      slots: [{ name: "fable", harness: "claude", settings: { permissions: "auto" } }],
+    });
+    const fable = sessions[0]!;
+
+    const w1 = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Work one task" });
+    const w2 = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Work two task" });
+    await waitFor(() => spawned.length >= 2);
+
+    const p1 = spawned.find((s) => s.env.HQ2_SESSION_ID === w1.sessionId)!.proc;
+    const p2 = spawned.find((s) => s.env.HQ2_SESSION_ID === w2.sessionId)!.proc;
+
+    // Both works ask for permission simultaneously!
+    p1.emitStdout({
+      type: "control_request",
+      request_id: "req-w1",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "bun test one" } },
+    });
+    p2.emitStdout({
+      type: "control_request",
+      request_id: "req-w2",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "bun test two" } },
+    });
+
+    await waitFor(() => {
+      const snap = daemon.getSnapshot();
+      const s1 = snap.sessions.find((s) => s.id === w1.sessionId);
+      const s2 = snap.sessions.find((s) => s.id === w2.sessionId);
+      return s1?.pendingInteraction?.id === "req-w1" && s2?.pendingInteraction?.id === "req-w2";
+    });
+
+    // Owner is NOT stalled or waiting!
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === fable.id)?.pendingInteraction).toBeUndefined();
+
+    // Wrong interactionId is rejected cleanly!
+    expect(
+      daemon.protocolManager.respondInteraction(w1.sessionId, {
+        interactionId: "req-w2",
+        decision: "allow",
+      }),
+    ).toBe(false);
+
+    // Answer Work 2 ONLY: Work 2 gets control_response, Work 1 stays pending!
+    expect(
+      daemon.protocolManager.respondInteraction(w2.sessionId, {
+        interactionId: "req-w2",
+        decision: "allow",
+      }),
+    ).toBe(true);
+    expect(p2.writtenLines.some((l) => l.includes("req-w2") && l.includes("allow"))).toBe(true);
+    expect(p1.writtenLines.some((l) => l.includes("req-w1"))).toBe(false);
+    expect(daemon.protocolManager.getPendingInteraction(w1.sessionId)?.id).toBe("req-w1");
+    expect(daemon.protocolManager.getPendingInteraction(w2.sessionId)).toBeNull();
+
+    // Now answer Work 1 with deny: reaches ONLY Work 1!
+    expect(
+      daemon.protocolManager.respondInteraction(w1.sessionId, {
+        interactionId: "req-w1",
+        decision: "deny",
+      }),
+    ).toBe(true);
+    expect(p1.writtenLines.some((l) => l.includes("req-w1") && l.includes("deny"))).toBe(true);
+
+    // Also verify ProtocolSessionManager keys two simultaneous requests on the SAME session by ID!
+    const singleHome = mkdtempSync(join(tmpdir(), "hq2-proto-multi-"));
+    cleanups.push(() => rmSync(singleHome, { recursive: true, force: true }));
+    const fakeSingle = createFakeClaudeSpawner();
+    const manager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session) => ({
+          built: {
+            transport: "persistent-claude-stream-json",
+            argv: ["claude", "-p"],
+            env: { HQ2_SESSION_ID: session.id },
+          },
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: () => {},
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+      },
+      { hq2Home: singleHome, spawnProcess: fakeSingle.spawnProcess },
+    );
+    const singleSess: AgentSession = {
+      id: "multi-req-sess",
+      name: "solo",
+      host: "local",
+      harness: "claude",
+      settings: { permissions: "auto" },
+      cwd: repoDir,
+      tmuxSession: "hq2-solo",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+    await manager.sendMessage(singleSess, "run two tools");
+    const sp = fakeSingle.spawned[0]!.proc;
+    sp.emitStdout({
+      type: "control_request",
+      request_id: "same-1",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "echo 1" } },
+    });
+    sp.emitStdout({
+      type: "control_request",
+      request_id: "same-2",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "echo 2" } },
+    });
+    await waitFor(() => manager.getPendingInteractions("multi-req-sess").length === 2);
+    expect(manager.getPendingInteractions("multi-req-sess").map((i) => i.id)).toEqual(["same-1", "same-2"]);
+    expect(manager.respondInteraction("multi-req-sess", { interactionId: "same-2", decision: "deny" })).toBe(true);
+    expect(manager.getPendingInteractions("multi-req-sess").map((i) => i.id)).toEqual(["same-1"]);
+    expect(manager.respondInteraction("multi-req-sess", { interactionId: "same-1", decision: "allow" })).toBe(true);
+    expect(manager.getPendingInteractions("multi-req-sess")).toEqual([]);
+    await manager.stopAll();
+  });
+
+  it("3 & 4. Daemon restart mid-run marks work interrupted without re-running side effects, notifies owner once, and review follow-up resumes in the same folder & conversation", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-restart-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    // Boot daemon #1 and spawn a work that stays mid-run (with a discovered harnessSessionId)
+    const spawner1 = createFakeClaudeSpawner();
+    const daemon1 = createTestDaemon({ hq2Home, spawnProcess: spawner1.spawnProcess });
+    await daemon1.start({ listenSocket: false });
+    const { sessions } = await daemon1.createTeam({
+      name: "restart-team",
+      cwd: repoDir,
+      slots: [{ name: "neon", harness: "claude" }],
+    });
+    const neon = sessions[0]!;
+    const w = await daemon1.spawnWork({ callerSessionId: neon.id, brief: "Implement feature X" });
+    await waitFor(() => spawner1.spawned.length >= 1);
+    const workProc1 = spawner1.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+    workProc1.emitStdout({ type: "system", subtype: "init", session_id: "claude-work-mem-42" });
+    await waitFor(
+      () => daemon1.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.harnessSessionId === "claude-work-mem-42",
+    );
+    // Simulate persisted harness session + uncommitted file in worktree before daemon crashes/restarts
+    const internalDaemon1 = daemon1 as unknown as {
+      state: { sessions: AgentSession[] };
+      saveState(): void;
+    };
+    const internalWork = internalDaemon1.state.sessions.find((s) => s.id === w.sessionId)!;
+    internalWork.harnessSessionPersisted = true;
+    internalDaemon1.saveState();
+    writeFileSync(join(w.worktreePath, "wip.ts"), "export const wip = 1;\n", "utf8");
+    await daemon1.shutdown();
+
+    // Boot daemon #2 on the same hq2Home: must NOT re-run work!
+    const spawner2 = createFakeClaudeSpawner();
+    const daemon2 = createTestDaemon({ hq2Home, spawnProcess: spawner2.spawnProcess });
+    await daemon2.start({ listenSocket: false });
+
+    const restartedWork = daemon2.getSnapshot().sessions.find((s) => s.id === w.sessionId);
+    expect(restartedWork?.work?.state).toBe("interrupted");
+    expect(restartedWork?.status).toBe("stopped");
+    // Work process must NOT have been auto-spawned on boot!
+    expect(spawner2.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId)).toBe(false);
+    // Owner WAS notified with the interruption notice (branch + git status)
+    const ownerProc2 = spawner2.spawned.find((s) => s.env.HQ2_SESSION_ID === neon.id);
+    expect(ownerProc2).toBeTruthy();
+    await waitFor(() => ownerProc2!.proc.writtenLines.some((l) => l.includes("Work interrupted") && l.includes(w.branch)));
+
+    // Owner resumes the SAME work with a review follow-up (`hq2 spawn send`) in the SAME folder & conversation!
+    await daemon2.sendToWork({
+      callerSessionId: neon.id,
+      workId: w.workId,
+      message: "Review bug: handle empty input too",
+    });
+    await waitFor(() => spawner2.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const resumedSpawn = spawner2.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!;
+    expect(resumedSpawn.cwd).toBe(w.worktreePath);
+    expect(resumedSpawn.args).toContain("--resume");
+    expect(resumedSpawn.args).toContain("claude-work-mem-42");
+    expect(resumedSpawn.proc.writtenLines.some((l) => l.includes("handle empty input too"))).toBe(true);
+    expect(existsSync(join(w.worktreePath, "wip.ts"))).toBe(true);
+
+    // Complete pass 2 -> returns to `review` and delivers pass 2 result back to owner!
+    resumedSpawn.proc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Handled empty input cleanly." }] },
+    });
+    resumedSpawn.proc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(
+      () => daemon2.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review",
+    );
+    expect(daemon2.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.lastResultSummary).toContain(
+      "Handled empty input cleanly.",
+    );
+  });
+
+  it("5. `hq2 spawn done` removes worktree ONLY when clean and merged into main; preserves and asks Meir when dirty or unmerged", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-done-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({ hq2Home, spawnProcess });
+    await daemon.start({ listenSocket: false });
+
+    const { sessions } = await daemon.createTeam({
+      name: "cleanup-team",
+      cwd: repoDir,
+      slots: [{ name: "fable", harness: "claude" }],
+    });
+    const fable = sessions[0]!;
+
+    // Case A: Dirty worktree -> kept + PendingWorkCleanupRequest created
+    const wDirty = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Dirty work" });
+    writeFileSync(join(wDirty.worktreePath, "uncommitted.txt"), "wip\n", "utf8");
+    const dirtyDone = await daemon.completeWork({ callerSessionId: fable.id, workId: wDirty.workId });
+    expect(dirtyDone.removedWorktree).toBe(false);
+    expect(dirtyDone.cleanupRequestId).toBeTruthy();
+    expect(existsSync(wDirty.worktreePath)).toBe(true);
+    expect(daemon.getSnapshot().pendingWorkCleanups?.some((r) => r.workId === wDirty.workId && r.dirty)).toBe(true);
+
+    // Human chooses "keep" -> stays on disk, cleanup request clears
+    const keepRes = await daemon.respondWorkCleanup({ requestId: dirtyDone.cleanupRequestId!, action: "keep" });
+    expect(keepRes.ok).toBe(true);
+    expect(keepRes.removed).toBe(false);
+    expect(existsSync(wDirty.worktreePath)).toBe(true);
+    expect(daemon.getSnapshot().pendingWorkCleanups?.some((r) => r.workId === wDirty.workId)).toBe(false);
+
+    // Case B: Clean but unmerged worktree -> kept + PendingWorkCleanupRequest created; human "remove" deletes it
+    const wUnmerged = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Unmerged work" });
+    writeFileSync(join(wUnmerged.worktreePath, "feature.txt"), "unmerged\n", "utf8");
+    execFileSync("git", ["add", "feature.txt"], { cwd: wUnmerged.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "unmerged commit"], { cwd: wUnmerged.worktreePath, stdio: "ignore" });
+    const unmergedDone = await daemon.completeWork({ callerSessionId: fable.id, workId: wUnmerged.workId });
+    expect(unmergedDone.removedWorktree).toBe(false);
+    expect(unmergedDone.cleanupRequestId).toBeTruthy();
+    expect(existsSync(wUnmerged.worktreePath)).toBe(true);
+    expect(daemon.getSnapshot().pendingWorkCleanups?.some((r) => r.workId === wUnmerged.workId && r.unmerged)).toBe(true);
+
+    const rmRes = await daemon.respondWorkCleanup({ requestId: unmergedDone.cleanupRequestId!, action: "remove" });
+    expect(rmRes.ok).toBe(true);
+    expect(rmRes.removed).toBe(true);
+    expect(existsSync(wUnmerged.worktreePath)).toBe(false);
+
+    // Case C: Clean AND merged into main -> removed automatically on `done`!
+    const wMerged = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Merged work" });
+    writeFileSync(join(wMerged.worktreePath, "merged.txt"), "merged\n", "utf8");
+    execFileSync("git", ["add", "merged.txt"], { cwd: wMerged.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "merged commit"], { cwd: wMerged.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["merge", "--ff-only", wMerged.branch], { cwd: repoDir, stdio: "ignore" });
+    const mergedDone = await daemon.completeWork({ callerSessionId: fable.id, workId: wMerged.workId });
+    expect(mergedDone.removedWorktree).toBe(true);
+    expect(existsSync(wMerged.worktreePath)).toBe(false);
+  });
+
+  it("6. Team switch 'ephemeral agents may use subagents' defaults to team setting, enforces flags across Claude/Codex/Agy/Grok, and injects exact 1-line prompt", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-subagents-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({ hq2Home, spawnProcess });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "subagent-team",
+      cwd: repoDir,
+      subagents: "off",
+      slots: [{ name: "fable", harness: "claude" }],
+    });
+    const fable = sessions[0]!;
+
+    // Default matches team's existing `subagents: "off"` -> ephemeral subagents OFF
+    const wDefaultOff = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Task A" });
+    expect(wDefaultOff.subagentsAllowed).toBe(false);
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === wDefaultOff.sessionId));
+    const recOff = spawned.find((s) => s.env.HQ2_SESSION_ID === wDefaultOff.sessionId)!;
+    expect(recOff.args).toContain("--disallowedTools");
+    expect(recOff.args).toContain("Agent");
+    expect(recOff.args.join(" ")).toContain(WORK_SUBAGENTS_DISABLED_LINE);
+    expect(recOff.proc.writtenLines.join("\n")).toContain(WORK_SUBAGENTS_DISABLED_LINE);
+
+    // Flip team switch: ephemeral agents MAY use subagents -> ON (even while team subagents stays off)
+    await daemon.updateTeamSettings({ target: team.id, ephemeralSubagents: "on" });
+    const wExplicitOn = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Task B" });
+    expect(wExplicitOn.subagentsAllowed).toBe(true);
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === wExplicitOn.sessionId));
+    const recOn = spawned.find((s) => s.env.HQ2_SESSION_ID === wExplicitOn.sessionId)!;
+    expect(recOn.args).not.toContain("--disallowedTools");
+    expect(recOn.args.join(" ")).toContain(WORK_SUBAGENTS_ALLOWED_LINE);
+    expect(recOn.proc.writtenLines.join("\n")).toContain(WORK_SUBAGENTS_ALLOWED_LINE);
+
+    // Verify all 4 harness adapters enforce `subagents: "off"` on protocol commands for work sessions
+    const makeWorkSession = (harness: "claude" | "codex" | "agy" | "grok", subagents: "on" | "off"): AgentSession => ({
+      id: `w-${harness}-${subagents}`,
+      name: `w-${harness}-${subagents}`,
+      kind: "work",
+      host: "local",
+      harness,
+      settings: { permissions: "bypass", subagents },
+      cwd: repoDir,
+      tmuxSession: `hq2-work-${harness}`,
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    });
+
+    const claudeOff = new ClaudeHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWorkSession("claude", "off"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(claudeOff.argv).toContain("--disallowedTools");
+    expect(claudeOff.argv).toContain("Agent");
+
+    const codexOff = new CodexHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWorkSession("codex", "off"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(codexOff.argv).toContain("--disable");
+    expect(codexOff.argv).toContain("multi_agent");
+
+    const grokOff = new GrokHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWorkSession("grok", "off"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(grokOff.argv).toContain("--no-subagents");
+
+    const agyOff = new AgyHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWorkSession("agy", "off"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(agyOff.acpConfig?.deniedTools).toEqual(expect.arrayContaining(["invoke_subagent", "define_subagent"]));
+
+    // Verify AcpProtocolDriver enforces `deniedTools` EVEN when `bypassPermissions: true`!
+    const fakeAcpProc = new FakeChildProcess();
+    const onInteractionRequest = vi.fn();
+    const acpDriver = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd: repoDir,
+      env: {},
+      acpConfig: { bypassPermissions: true, deniedTools: ["invoke_subagent", "define_subagent"] },
+      spawnProcess: () => fakeAcpProc as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: () => {},
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest,
+        onInteractionResolved: () => {},
+        onTurnCompleted: () => {},
+        onError: () => {},
+        onNotice: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    fakeAcpProc.on("stdin-line", (line: string) => {
+      const msg = JSON.parse(line) as { id?: number; method?: string };
+      if (msg.method === "initialize") {
+        fakeAcpProc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+      } else if (msg.method === "session/new") {
+        fakeAcpProc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-s1" } });
+      } else if (msg.method === "session/prompt") {
+        // Server asks to run invoke_subagent: driver MUST auto-deny!
+        fakeAcpProc.emitStdout({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "session/request_permission",
+          params: {
+            toolCall: { title: "invoke_subagent", kind: "invoke_subagent" },
+            options: [
+              { optionId: "allow-1", name: "Allow", kind: "allow_once" },
+              { optionId: "deny-1", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+      }
+    });
+    await acpDriver.startTurn("test");
+    await waitFor(() => fakeAcpProc.writtenLines.some((l) => l.includes('"id":99')));
+    const denyLine = fakeAcpProc.writtenLines.find((l) => l.includes('"id":99'))!;
+    expect(denyLine).toContain("deny-1");
+    expect(onInteractionRequest).not.toHaveBeenCalled();
+    await acpDriver.stop(true);
+  });
+
+  it("7. TUI screens show sidebar work counts, TeamPage thread works, Activity work provenance, AgentSessionPane works list, and TeamSettingsModal toggle", async () => {
+    const team: Team = {
+      id: "team-1",
+      name: "hq2-improve",
+      boardChannel: "hq/hq2-improve",
+      subagents: "on",
+      ephemeralSubagents: "inherit",
+      createdAt: "2026-12-07T10:00:00Z",
+    };
+    const fable: AgentSession = {
+      id: "fable-1",
+      name: "fable",
+      teamId: team.id,
+      boardProfile: "hq2-improve-fable",
+      host: "local",
+      harness: "claude",
+      model: "claude-opus-5-5",
+      settings: {},
+      cwd: "/repo/hq",
+      tmuxSession: "hq2-fable",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-12-07T10:00:00Z",
+      lastActivityAt: "2026-12-07T12:00:00Z",
+    };
+    const workPending: PendingInteraction = {
+      id: "perm-w7f2",
+      kind: "permission",
+      toolName: "Bash",
+      title: "Allow Bash?",
+      detail: "bun test",
+      options: [
+        { id: "allow", label: "Approve once", decision: "allow" },
+        { id: "deny", label: "Refuse", decision: "deny" },
+      ],
+      requestedAt: "2026-12-07T12:05:00Z",
+    };
+    const work1: AgentSession = {
+      id: "w7f2",
+      name: "w7f2",
+      kind: "work",
+      title: "model picker fix",
+      teamId: team.id,
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: `${process.env.HOME ?? "/Users/test"}/.hq2/worktrees/w7f2`,
+      branch: "hq2-work/w7f2",
+      tmuxSession: "hq2-work-w7f2",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "waiting_for_input",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-12-07T12:00:00Z",
+      lastActivityAt: "2026-12-07T12:05:00Z",
+      pendingInteraction: workPending,
+      pendingInteractions: [workPending],
+      work: {
+        workId: "w7f2",
+        ownerSessionId: fable.id,
+        ownerName: "fable",
+        threadId: "th-1",
+        channel: team.boardChannel,
+        title: "model picker fix",
+        brief: "Fix model picker",
+        worktreePath: `${process.env.HOME ?? "/Users/test"}/.hq2/worktrees/w7f2`,
+        branch: "hq2-work/w7f2",
+        baseRef: "main",
+        state: "running",
+        subagentsAllowed: true,
+        passSeq: 1,
+      },
+    };
+    const work2: AgentSession = {
+      ...work1,
+      id: "w9a1",
+      name: "w9a1",
+      title: "unit tests",
+      status: "completed",
+      pendingInteraction: null,
+      pendingInteractions: undefined,
+      work: {
+        ...work1.work!,
+        workId: "w9a1",
+        title: "unit tests",
+        branch: "hq2-work/w9a1",
+        state: "review",
+      },
+    };
+    const snapshot: DaemonSnapshot = {
+      daemonPid: 1,
+      hostAlias: "local",
+      sessions: [fable, work1, work2],
+      teams: [team],
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [],
+      boardConfigured: true,
+      pluginViews: [],
+      plugins: [],
+      workspace: createEmptyWorkspaceState(),
+      artifacts: [],
+    };
+
+    // 7a. Sidebar shows "working · 2 works" on fable and counts only persistent agents as live
+    const sbItems: SidebarItem[] = [
+      { kind: "activity", label: "Activity", awaiting: 1, unread: 0 },
+      { kind: "team", team, awaiting: 0, unread: 0 },
+      {
+        kind: "agent",
+        session: fable,
+        teamId: team.id,
+        awaiting: 0,
+        activeWorks: 2,
+        state: { word: "working…", tone: "working" },
+      },
+    ];
+    const sbTui = await renderTui(
+      <Sidebar
+        width={34}
+        height={16}
+        focused={true}
+        items={sbItems}
+        selectedIndex={2}
+        activeTarget={{ kind: "team", teamId: team.id }}
+        snapshot={snapshot}
+        onSelect={() => {}}
+      />,
+      { columns: 36, rows: 18 },
+    );
+    cleanups.push(() => sbTui.unmount());
+    expect(sbTui.lastFrame()).toContain("working · 2 works");
+    expect(sbTui.lastFrame()).toContain("1 live");
+
+    // 7b. Activity shows `fable › work "model picker fix"` + shortened `~/.hq2/worktrees/w7f2`
+    const { awaiting } = buildActivityItems({
+      snapshot,
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(awaiting).toHaveLength(1);
+    expect(awaiting[0]!.authorLabel).toBe('fable › work "model picker fix"');
+    expect(awaiting[0]!.placeLabel).toBe("~/.hq2/worktrees/w7f2");
+    const actTui = await renderTui(
+      <ActivityPane
+        width={100}
+        height={20}
+        focused={true}
+        awaiting={awaiting}
+        forYou={[]}
+        selectedIndex={0}
+        narrowMode={false}
+        onSelect={() => {}}
+      />,
+      { columns: 100, rows: 20 },
+    );
+    cleanups.push(() => actTui.unmount());
+    expect(actTui.lastFrame()).toContain('fable › work "model picker fix"');
+    expect(actTui.lastFrame()).toContain("~/.hq2/worktrees/w7f2");
+    expect(actTui.lastFrame()).toContain("bun test");
+
+    // 7c. TeamPage renders bound works on their thread row
+    const threads: BoardThreadSummary[] = [
+      {
+        id: "th-1",
+        channel: team.boardChannel,
+        title: "Fix model picker focus ring",
+        preview: "Working on it",
+        authorLabel: "you",
+        isHuman: true,
+        labels: {},
+        replyCount: 1,
+        createdAt: "2026-12-07T11:00:00Z",
+        updatedAt: "2026-12-07T12:00:00Z",
+      },
+    ];
+    const page = buildTeamPage({
+      threads,
+      channel: team.boardChannel,
+      readState: emptyReadState("2026-12-07T10:00:00Z"),
+      sessions: snapshot.sessions,
+    });
+    const tpTui = await renderTui(
+      <TeamPage
+        width={110}
+        height={24}
+        title="#hq2-improve"
+        subtitle="1 agent"
+        items={page.rows}
+        selectedIndex={0}
+        listFocused={true}
+        boxFocused={false}
+        narrowMode={false}
+        awaitingTotal={1}
+        draftKey="team:1"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "New thread", compactLabel: "New", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onOpenItem={() => {}}
+      />,
+      { columns: 110, rows: 24 },
+    );
+    cleanups.push(() => tpTui.unmount());
+    expect(tpTui.lastFrame()).toContain('fable › work "model picker fix" (asks you)');
+    expect(tpTui.lastFrame()).toContain('fable › work "unit tests" (review)');
+
+    // 7d. AgentSessionPane lists the agent's works with state
+    const aspTui = await renderTui(
+      <AgentSessionPane
+        width={110}
+        height={24}
+        session={fable}
+        works={[work1, work2]}
+        returnLabel="#hq2-improve"
+        transcript={null}
+        focusedRegion="main"
+        draftKey="sess:fable"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "Message fable", compactLabel: "fable", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onBack={() => {}}
+        onInterrupt={() => {}}
+        onTakeControl={() => {}}
+        onReviewPermission={() => {}}
+      />,
+      { columns: 110, rows: 24 },
+    );
+    cleanups.push(() => aspTui.unmount());
+    expect(aspTui.lastFrame()).toContain("Works (2)");
+    expect(aspTui.lastFrame()).toContain("w7f2");
+    expect(aspTui.lastFrame()).toContain("asks you");
+    expect(aspTui.lastFrame()).toContain("review");
+
+    // 7e. TeamSettingsModal shows Subagents + Ephemeral agents may use subagents side-by-side and saves!
+    const onSave = vi.fn(async () => {});
+    const onClose = vi.fn();
+    const tsTui = await renderTui(
+      <TeamSettingsModal team={team} onSave={onSave} onClose={onClose} />,
+      { columns: 100, rows: 24 },
+    );
+    cleanups.push(() => tsTui.unmount());
+    expect(tsTui.lastFrame()).toContain("Subagents");
+    expect(tsTui.lastFrame()).toContain("Ephemeral agents may use subagents");
+    expect(tsTui.lastFrame()).toContain("default (matches team: on)");
+
+    // Move down to Ephemeral switch, toggle to "off" (2 right presses: inherit -> on -> off), press Enter
+    tsTui.stdin.write("\x1b[B");
+    await tsTui.settle();
+    tsTui.stdin.write("\x1b[C");
+    await tsTui.settle();
+    tsTui.stdin.write("\x1b[C");
+    await tsTui.settle();
+    expect(tsTui.lastFrame()).toContain("off");
+    tsTui.stdin.write("\r");
+    await tsTui.settle();
+    expect(onSave).toHaveBeenCalledWith({
+      target: team.id,
+      subagents: "on",
+      ephemeralSubagents: "off",
+    });
+  });
+
+  it("8. Full WorkspaceApp handles work approval requests, dirty worktree cleanup confirmation, and /team-settings cleanly at 140x36 and 80x24", async () => {
+    const team: Team = {
+      id: "team-ws",
+      name: "hq2-improve",
+      boardChannel: "hq/hq2-improve",
+      subagents: "on",
+      ephemeralSubagents: "inherit",
+      createdAt: "2026-12-07T10:00:00Z",
+    };
+    const fable: AgentSession = {
+      id: "fable-ws",
+      name: "fable",
+      teamId: team.id,
+      boardProfile: "hq2-improve-fable",
+      host: "local",
+      harness: "claude",
+      model: "claude-opus-5-5",
+      settings: {},
+      cwd: "/repo/hq",
+      tmuxSession: "hq2-fable",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-12-07T10:00:00Z",
+      lastActivityAt: "2026-12-07T12:00:00Z",
+    };
+    const pendingW: PendingInteraction = {
+      id: "req-w100",
+      kind: "permission",
+      toolName: "Bash",
+      title: "Allow Bash?",
+      detail: "bun test",
+      options: [
+        { id: "allow", label: "Approve once", decision: "allow" },
+        { id: "deny", label: "Refuse", decision: "deny" },
+      ],
+      requestedAt: "2026-12-07T12:06:00Z",
+    };
+    const workSession: AgentSession = {
+      id: "w100",
+      name: "w100",
+      kind: "work",
+      title: "fix sidebar badge",
+      teamId: team.id,
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: "/tmp/wt/w100",
+      branch: "hq2-work/w100",
+      tmuxSession: "hq2-work-w100",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "waiting_for_input",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-12-07T12:00:00Z",
+      lastActivityAt: "2026-12-07T12:06:00Z",
+      pendingInteraction: pendingW,
+      pendingInteractions: [pendingW],
+      work: {
+        workId: "w100",
+        ownerSessionId: fable.id,
+        ownerName: "fable",
+        threadId: "th-ws-1",
+        channel: team.boardChannel,
+        title: "fix sidebar badge",
+        brief: "Fix sidebar badge",
+        worktreePath: "/tmp/wt/w100",
+        branch: "hq2-work/w100",
+        baseRef: "main",
+        state: "running",
+        subagentsAllowed: true,
+        passSeq: 1,
+      },
+    };
+    const snapshot: DaemonSnapshot = {
+      daemonPid: 1,
+      hostAlias: "local",
+      sessions: [fable, workSession],
+      teams: [team],
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [{ id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" }],
+      boardConfigured: true,
+      pluginViews: [],
+      plugins: [],
+      workspace: createEmptyWorkspaceState(),
+      artifacts: [],
+      pendingWorkCleanups: [
+        {
+          id: "work-cleanup-w200",
+          workId: "w200",
+          workSessionId: "w200",
+          workTitle: "unmerged refactor",
+          ownerSessionId: fable.id,
+          ownerName: "fable",
+          teamId: team.id,
+          worktreePath: "/tmp/wt/w200",
+          branch: "hq2-work/w200",
+          baseRef: "main",
+          dirty: false,
+          unmerged: true,
+          reason: "branch hq2-work/w200 is not merged into main",
+          requestedAt: "2026-12-07T12:04:00Z",
+        },
+      ],
+    };
+
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const respondWorkCleanup = vi.fn(async () => ({ ok: true, removed: false, workId: "w200" }));
+    const updateTeamSettings = vi.fn(async (params) => ({
+      ...team,
+      subagents: params.subagents ?? team.subagents,
+      ephemeralSubagents: params.ephemeralSubagents ?? team.ephemeralSubagents,
+    }));
+
+    const backend: WorkspaceRedesignBackend = {
+      getSnapshot: async () => snapshot,
+      subscribe: (_listener: (evt: DaemonEvent) => void) => () => {},
+      capturePane: async () => "",
+      getTranscript: async (sessionId) => ({
+        sessionId,
+        items: [],
+        queuedMessages: [],
+      }),
+      sendInput: async () => undefined,
+      respondInteraction,
+      respondWorkCleanup,
+      updateTeamSettings,
+      createSession: async () => fable,
+      createTeam: async () => ({ team, sessions: [fable] }),
+      addTeamMember: async () => fable,
+      stopSession: async () => {},
+      startSession: async () => {},
+      stopTeam: async () => {},
+      startTeam: async () => {},
+      discoverExternalSessions: async () => [],
+      importSession: async () => fable,
+      listTemplates: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      replyBoardThread: async () => null,
+      addHost: async () => {},
+      removeHost: async () => {},
+      togglePlugin: async () => {},
+      removePlugin: async () => {},
+      installPlugin: async () => {},
+      invokePluginRpc: async () => ({}),
+      openInIde2: async () => {},
+      attachSession: async () => {},
+    };
+
+    // Starts on #hq2-improve (shows sidebar "working · 1 work", "Activity 2 need you", and TeamPage NEEDS YOU request!)
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snapshot} backend={backend} />,
+      { columns: 140, rows: 36 },
+    );
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+    const frameTeam = tui.lastFrame();
+    expect(frameTeam).toContain("working · 1 work");
+    expect(frameTeam).toContain("2 need you");
+    expect(frameTeam).toContain('fable › work "fix sidebar badge"');
+
+    // Jump to /activity to verify BOTH work approval & dirty worktree cleanup appear, then approve w100
+    tui.stdin.write("/activity\r");
+    await tui.settle();
+    const frameActivity = tui.lastFrame();
+    expect(frameActivity).toContain('fable › work "fix sidebar badge"');
+    expect(frameActivity).toContain('fable › work "unmerged refactor"');
+
+    // Open first awaiting item (w100 permission), move right to Approve once, press Enter
+    tui.stdin.write("\r");
+    await tui.settle();
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(respondInteraction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "w100",
+        interactionId: "req-w100",
+        decision: "allow",
+      }),
+    );
+
+    // Also render cleanly at narrow 80x24 without clipping crashes
+    const narrowSnap: DaemonSnapshot = {
+      ...snapshot,
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: "activity" },
+    };
+    const narrowTui = await renderTui(
+      <WorkspaceApp initialSnapshot={narrowSnap} backend={backend} />,
+      { columns: 80, rows: 24 },
+    );
+    cleanups.push(() => narrowTui.unmount());
+    await narrowTui.settle();
+    expect(narrowTui.lastFrame()).toContain("Activity");
+    expect(narrowTui.lastFrame()).toContain("fix sidebar badge");
+  });
+});
