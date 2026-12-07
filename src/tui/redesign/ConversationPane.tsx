@@ -604,9 +604,10 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
 
   const titleMaxW = Math.max(10, Math.floor(innerW * (narrowMode ? 0.3 : 0.45)));
   const shownTitle = !(narrowMode && title === "hq2") ? truncateToWidth(title, titleMaxW) : "";
+  // Hq2CompactBadge ("hq2▌▌▌▌") is 7 display cells wide (astra 761)
   const leftUsedW =
     (narrowMode
-      ? 2 + 3 + (title !== "hq2" ? 3 : 0) + (awaitingTotal > 0 ? ` ▲${awaitingTotal} `.length : 0)
+      ? 2 + 7 + (title !== "hq2" ? 3 : 0) + (awaitingTotal > 0 ? ` ▲${awaitingTotal} `.length : 0)
       : 0) +
     displayWidth(shownTitle) +
     (previewBadge ? 9 : 0) +

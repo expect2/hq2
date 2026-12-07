@@ -21,6 +21,7 @@ import {
   groupConversationId,
   resolveConversationPointPerson,
   resolveGroupMemberSessions,
+  resolveHumanMessageRecipients,
   standaloneConversationId,
   teamConversationId,
   type PointPersonRankingConfig,
@@ -2067,27 +2068,46 @@ export function WorkspaceApp({
 
   const activeThreadGuests = useMemo<ThreadGuestEntry[]>(() => {
     if (sidePanel?.kind !== "thread" || !activeThreadObj) return [];
-    const memberProfiles = new Set(
-      activeMembers.map((m) => m.boardProfile?.toLowerCase()).filter(Boolean),
-    );
+    if (target.kind !== "team" && target.kind !== "group") return [];
+    const memberIds = new Set(activeMembers.map((m) => m.id));
     const removedSet = new Set(
       (workspace.removedThreadGuests[sidePanel.threadId] ?? []).map((p) => p.toLowerCase()),
     );
     const seen = new Set<string>();
     const out: ThreadGuestEntry[] = [];
     for (const m of [activeThreadObj.root, ...activeThreadObj.replies]) {
-      const prof = m.by?.profile?.toLowerCase();
-      if (!prof || memberProfiles.has(prof) || removedSet.has(prof) || seen.has(prof)) continue;
-      seen.add(prof);
-      const sess = snapshot.sessions.find((s) => s.boardProfile?.toLowerCase() === prof);
-      out.push({
-        profile: prof,
-        name: sess?.name ?? prof,
-        homeLabel: sess ? sess.host : "external",
+      if (!m.text.includes("@")) continue;
+      const routed = resolveHumanMessageRecipients({
+        text: m.text,
+        conversationKind: target.kind,
+        conversationId: activeConvId,
+        allSessions: snapshot.sessions,
+        teams: snapshot.teams,
+        participants: activeMembers,
       });
+      for (const inv of routed.guestInvites) {
+        if (memberIds.has(inv.session.id)) continue;
+        const prof = (inv.session.boardProfile ?? inv.session.name).toLowerCase();
+        if (removedSet.has(prof) || seen.has(prof)) continue;
+        seen.add(prof);
+        out.push({
+          profile: prof,
+          name: inv.session.name,
+          homeLabel: inv.homeLabel,
+        });
+      }
     }
     return out;
-  }, [sidePanel, activeThreadObj, activeMembers, workspace.removedThreadGuests, snapshot.sessions]);
+  }, [
+    sidePanel,
+    activeThreadObj,
+    target.kind,
+    activeConvId,
+    activeMembers,
+    workspace.removedThreadGuests,
+    snapshot.sessions,
+    snapshot.teams,
+  ]);
 
   // Global keyboard handler:
   // - TYPING mode (composer / panel-composer): letters always type natively; Esc drops to READER

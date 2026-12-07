@@ -2351,7 +2351,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
-  it("collapses multi-guest thread banner to one summary line and toggles expand/collapse with p (fable 756 #5)", async () => {
+  it("derives thread guests from invitations (not uninvited posters), shows accurate Esc p/p hints, and keeps 80-col preview header unclipped (fable 756 #5, astra 761/762)", async () => {
     const grp = {
       id: "grp-guests",
       name: "improve-copy",
@@ -2360,25 +2360,32 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       memberTeamIds: [],
       createdAt: "2026-12-06T10:00:00Z",
     };
-    const snap = makeSnapshot({});
+    const invitedSessions = ["guest1", "guest2", "guest3", "guest4", "guest5", "guest6", "guest7"].map(
+      (name, i) => makeAgent(`sg-${i}`, name, { boardProfile: name }),
+    );
+    const uninvited = makeAgent("sg-uninv", "uninvited-outsider", {
+      boardProfile: "uninvited-outsider",
+    });
+    const snap = makeSnapshot({ sessions: [...invitedSessions, uninvited], previewMode: true });
     snap.workspace!.groups = [grp];
     snap.workspace!.lastConversationId = "group:grp-guests";
 
     const rootPost: BoardMessage = {
       id: "root-guests",
       channel: "hq/improve-copy",
-      by: { name: "hq2-assistant", profile: "hq2-assistant" },
+      by: { name: "Human" },
       createdAt: "2026-12-04T10:00:00Z",
-      text: "Kickoff post",
+      text: "@hq2/guest1 @hq2/guest2 @hq2/guest3 @hq2/guest4 @hq2/guest5 @hq2/guest6 @hq2/guest7 please review",
     };
-    const guestNames = ["guest1", "guest2", "guest3", "guest4", "guest5", "guest6", "guest7"];
-    const replies: BoardMessage[] = guestNames.map((g, idx) => ({
-      id: `rep-g-${idx}`,
-      channel: "hq/improve-copy",
-      by: { name: g, profile: g },
-      createdAt: new Date(1800000000000 + idx * 1000).toISOString(),
-      text: `Reply from ${g}`,
-    }));
+    const replies: BoardMessage[] = [
+      {
+        id: "rep-uninv",
+        channel: "hq/improve-copy",
+        by: { name: "uninvited-outsider", profile: "uninvited-outsider" },
+        createdAt: "2026-12-04T10:01:00Z",
+        text: "Prior outside post without invitation",
+      },
+    ];
 
     const { backend } = makeBackend(snap, {
       listBoardThreads: async () => [
@@ -2386,12 +2393,12 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
           id: rootPost.id,
           channel: "hq/improve-copy",
           title: rootPost.text,
-          author: "hq2-assistant",
-          authorLabel: "hq2-assistant",
-          isHuman: false,
+          author: "Human",
+          authorLabel: "Human",
+          isHuman: true,
           labels: {},
           createdAt: rootPost.createdAt,
-          updatedAt: replies[replies.length - 1]!.createdAt,
+          updatedAt: replies[0]!.createdAt,
           preview: rootPost.text,
           rootText: rootPost.text,
           replyCount: replies.length,
@@ -2409,22 +2416,32 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     );
     try {
       await tui.settle();
+      // 80-col preview header: never collides "PREVIEW/agents" or clips "^K Remove" into "^K Remov" (astra 761)
+      const narrowHeader = tui.lastFrame().split("\n")[0] ?? "";
+      expect(narrowHeader).toContain("PREVIEW");
+      expect(narrowHeader).not.toContain("PREVIEW/");
+      expect(narrowHeader).not.toContain("Remov");
+
+      // Open thread -> lands in TYPING mode; invited guests appear before their first reply,
+      // uninvited poster is excluded, and hint says "▸ Esc p show" (not bare "▸ p show"!)
       await keys(tui, ESC, "\r");
       await tui.settle();
-      const collapsed = tui.lastFrame();
-      // Collapsed by default: single summary line, zero per-guest "· guest (" rows eating vertical space
-      expect(collapsed).toContain("guests:");
-      expect(collapsed).toContain("▸ p show");
-      expect(collapsed).not.toContain("· guest (");
-      expect(collapsed).toContain("Reply from guest7");
+      const collapsedTyping = tui.lastFrame();
+      expect(collapsedTyping).toContain("7 guests:");
+      expect(collapsedTyping).toContain("▸ Esc p show");
+      expect(collapsedTyping).not.toContain("· guest (");
 
-      // Enter Thread READER and press 'p' to expand full guest list with Remove actions
-      await keys(tui, ESC, "p");
+      // Drop to Thread READER -> hint switches to "▸ p show"; pressing 'p' expands invited guests (excluding uninvited)
+      await keys(tui, ESC);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("▸ p show");
+      await keys(tui, "p");
       await tui.settle();
       const expanded = tui.lastFrame();
       expect(expanded).toContain("▾ p hide");
-      expect(expanded).toContain("· guest (");
+      expect(expanded).toContain("guest1 · guest (");
       expect(expanded).toContain("Remove");
+      expect(expanded).not.toContain("uninvited-outsider · guest");
 
       // Press 'p' again to collapse back to 1 compact row
       await keys(tui, "p");

@@ -390,21 +390,38 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
             justifyContent="space-between"
             onMouseDown={toggleGuests}
           >
-            <text wrapMode="none">
-              <span fg={T.ink}>{guests.length} guests</span>
-              {!guestsExpanded ? (
-                <span fg={T.muted}>
-                  {": "}
-                  {truncateToWidth(
-                    guests.map((g) => g.name).join(", "),
-                    Math.max(8, width - 16 - String(guests.length).length - 9),
-                  )}
-                </span>
-              ) : null}
-            </text>
-            <text wrapMode="none" flexShrink={0} fg={T.muted} onMouseDown={toggleGuests}>
-              {guestsExpanded ? "▾ p hide" : "▸ p show"}
-            </text>
+            {(() => {
+              const toggleHint =
+                focusedRegion === "panel"
+                  ? guestsExpanded
+                    ? "▾ p hide"
+                    : "▸ p show"
+                  : guestsExpanded
+                    ? "▾ Esc p hide"
+                    : "▸ Esc p show";
+              return (
+                <>
+                  <text wrapMode="none">
+                    <span fg={T.ink}>{guests.length} guests</span>
+                    {!guestsExpanded ? (
+                      <span fg={T.muted}>
+                        {": "}
+                        {truncateToWidth(
+                          guests.map((g) => g.name).join(", "),
+                          Math.max(
+                            8,
+                            width - 6 - String(guests.length).length - 9 - toggleHint.length,
+                          ),
+                        )}
+                      </span>
+                    ) : null}
+                  </text>
+                  <text wrapMode="none" flexShrink={0} fg={T.muted} onMouseDown={toggleGuests}>
+                    {toggleHint}
+                  </text>
+                </>
+              );
+            })()}
           </box>
           {guestsExpanded
             ? guests.map((g) => (
