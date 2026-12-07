@@ -3,7 +3,7 @@ import type { BoardThreadSummary, DaemonSnapshot } from "../src/shared/protocol.
 import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
 import { buildActivityItems } from "../src/tui/redesign/model.js";
 import { emptyReadState, markThreadSeen } from "../src/tui/redesign/nav-model.js";
-import { newForYouWord, requestKindWord } from "../src/tui/redesign/ActivityPane.js";
+import { newForYouOf, newForYouWord, requestKindWord } from "../src/tui/redesign/ActivityPane.js";
 
 const WEB = { id: "t_web", name: "web", boardChannel: "hq/web", createdAt: "2026-12-01T10:00:00Z" };
 const LONG_AGO = "2026-01-01T00:00:00.000Z";
@@ -61,13 +61,26 @@ describe("Activity: new for you", () => {
     rs = markThreadSeen(rs, "a", 2, "2026-12-06T08:00:00.000Z");
     rs = markThreadSeen(rs, "b", 1, "2026-12-06T08:00:00.000Z", { joined: true });
     rs = markThreadSeen(rs, "c", 0, "2026-12-06T08:00:00.000Z");
-    const { forYou } = build([mine, joined, addressed], rs, ["meir"]);
-    expect(forYou.map((i) => [i.threadId, i.newCount, i.kind])).toEqual([
-      ["b", 3, "new_replies"],
-      ["a", 5, "new_replies"],
-      ["c", 2, "new_replies"],
+    // Package H: a thread is listed only when its unread replies include some for the human (counted from the
+    // read replies, `forMeByThread`); starting or joining it is not enough.
+    const { forYou } = buildActivityItems({
+      snapshot: snap(),
+      threads: [mine, joined, addressed],
+      transcriptsBySession: new Map(),
+      readState: rs,
+      humanHandles: ["meir"],
+      forMeByThread: new Map([
+        ["a", { forMe: 2 }],
+        ["b", { forMe: 0 }],
+        ["c", { forMe: 1 }],
+      ]),
+    });
+    expect(forYou.map((i) => [i.threadId, i.forMeCount, i.newCount, i.kind])).toEqual([
+      ["a", 2, 5, "new_replies"],
+      ["c", 1, 2, "new_replies"],
     ]);
-    expect(newForYouWord(forYou[1]!)).toBe("5 new");
+    expect(newForYouWord(forYou[0]!)).toBe("2 for you");
+    expect(newForYouOf(forYou[0]!)).toBe("of 5 new");
   });
 
   it("leaves out read threads, threads that are not the human's, agent-to-agent posts and notices", () => {
@@ -84,10 +97,18 @@ describe("Activity: new for you", () => {
 
   it("says 'new replies' when it only knows that something was added", () => {
     const old = th({ id: "old", isHuman: true, replyCount: 9, createdAt: "2025-12-01T00:00:00.000Z", updatedAt: "2026-12-06T08:00:00.000Z" });
-    const { forYou } = build([old]);
+    const { forYou } = buildActivityItems({
+      snapshot: snap(),
+      threads: [old],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+      forMeByThread: new Map([["old", { forMe: 1 }]]),
+    });
     expect(forYou).toHaveLength(1);
     expect(forYou[0]!.newExact).toBe(false);
-    expect(newForYouWord(forYou[0]!)).toBe("new replies");
+    // Package H: the row says how many are for the human; the unknown total is not shown.
+    expect(newForYouWord(forYou[0]!)).toBe("1 for you");
+    expect(newForYouOf(forYou[0]!)).toBe("");
   });
 
   it("keeps review requests, worded 'review asked', until they are read", () => {

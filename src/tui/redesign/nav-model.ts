@@ -525,39 +525,163 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** True when the text names the human: "@meir", "@hq2/meir", "@you", or opens with "Meir," / "Meir:". */
-export function textNamesHuman(text: string, humanNames: readonly string[]): boolean {
-  const names = [...new Set(["you", ...humanNames.map((n) => n.trim().replace(/^@/, "").toLowerCase())])].filter(
-    Boolean,
-  );
-  const plain = withoutCode(text);
-  const alt = names.map(escapeRegExp).join("|");
-  const mention = new RegExp(`(^|[^A-Za-z0-9_.\\-/@])@(?:hq2/)?(?:${alt})(?![A-Za-z0-9_\\-/])`, "i");
-  if (mention.test(plain)) return true;
-  const named = humanNames.map((n) => escapeRegExp(n.trim().replace(/^@/, ""))).filter(Boolean);
-  if (named.length === 0) return false;
-  const address = new RegExp(`^\\s*(?:${named.join("|")})\\s*[,:]`, "i");
-  return address.test(plain);
+/** The text without code (see `withoutCode`) and without `>` quote lines: what the writer says in their own words. */
+function ownWords(text: string): string {
+  return withoutCode(text)
+    .split("\n")
+    .filter((line) => !/^\s*>/.test(line))
+    .join("\n");
 }
 
 /**
- * Ids of the replies that are "mine": written by the human, naming him (an at-sign mention, or opening by
- * addressing him by name), or the first reply after one of his (taken as the answer to him).
+ * The signed-in Board account ("me"): its handles (lower case, without "@" or "hq2/") and the names it can be
+ * addressed by at the start of a reply ("Meir," for "meir-amsellem"). No handles: the account is not known, and
+ * every message without an agent profile counts as mine (one human on the Board, as before).
  */
-export function selectRepliesForHuman(thread: BoardThread, humanNames: readonly string[]): Set<string> {
-  const out = new Set<string>();
-  const replies = thread.replies;
+export interface BoardMe {
+  handles: string[];
+  names: string[];
+}
+
+export function boardMe(handles: readonly string[]): BoardMe {
+  const clean = [
+    ...new Set(handles.map((h) => h.trim().replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase()).filter(Boolean)),
+  ];
+  return { handles: clean, names: humanNamesFromHandles(clean) };
+}
+
+/**
+ * Written by the signed-in account: no agent profile (or a profile that stands for the human) and, when both are
+ * known, the account's handle. A message from another human account is not mine. A message without a handle was
+ * written from this client (local and optimistic messages) and is mine.
+ */
+export function isByMe(msg: BoardMessage, me: BoardMe): boolean {
+  if (!isReplyByHuman(msg)) return false;
+  if (me.handles.length === 0) return true;
+  const handle = msg.by?.handle?.trim().replace(/^@/, "").toLowerCase();
+  if (!handle) return true;
+  return me.handles.includes(handle);
+}
+
+const MENTION = /(^|[^A-Za-z0-9_.\-/@])@((?:hq2\/)?[A-Za-z0-9_.-]*[A-Za-z0-9_])/g;
+
+/** The at-sign mentions in the writer's own words, lower case, without "hq2/". */
+function mentionsIn(text: string): string[] {
+  const out: string[] = [];
+  for (const m of ownWords(text).matchAll(MENTION)) out.push(m[2]!.replace(/^hq2\//i, "").toLowerCase());
+  return out;
+}
+
+/**
+ * True when the text names me: an at-sign mention of exactly one of my handles ("@meir-amsellem", "@hq2/meir-amsellem";
+ * not "@meir", not "@you"), or opening by addressing me by name followed by a comma or colon ("Meir, ..."). Code
+ * (inline, fenced with backticks or tildes) and `>` quote lines do not count.
+ */
+export function textNamesMe(text: string, me: BoardMe): boolean {
+  if (me.handles.length === 0) return false;
+  if (mentionsIn(text).some((m) => me.handles.includes(m))) return true;
+  const named = me.names.map(escapeRegExp);
+  if (named.length === 0) return false;
+  return new RegExp(`^\\s*(?:${named.join("|")})\\s*[,:]`, "i").test(ownWords(text));
+}
+
+/** True when the text addresses someone else: it mentions a handle that is not mine and does not name me. */
+function addressesSomeoneElse(text: string, me: BoardMe): boolean {
+  if (textNamesMe(text, me)) return false;
+  return mentionsIn(text).some((m) => !me.handles.includes(m));
+}
+
+/**
+ * Why a reply is "mine":
+ * - `by-me`: written by the signed-in account.
+ * - `names-me`: names me (see `textNamesMe`).
+ * - `answers-me`: its parent is a reply of mine. The Board's flat threads give every reply the thread's first post
+ *   as parent (`re` / `board reply <thread>`), so a parent equal to the first post carries no information and is
+ *   not a parent link; only a parent that is another reply is.
+ * - `after-mine`: the fallback for a reply with no parent link: it comes right after a message of mine (a reply,
+ *   or the first post when I wrote it), is written by an agent, and does not address someone else (it mentions no
+ *   handle, or mentions mine). This is how "a direct answer to my first post" is counted: only the reply right
+ *   after it, never every reply of a thread I started.
+ */
+export type MineReason = "by-me" | "names-me" | "answers-me" | "after-mine";
+
+/** For each reply in order: whether it is mine, and why (null: not mine). */
+export function repliesForMe(
+  thread: BoardThread,
+  me: BoardMe,
+): Array<{ id: string; reason: MineReason | null }> {
+  const { root, replies } = thread;
+  const byId = new Map<string, BoardMessage>(replies.map((r) => [r.id, r]));
+  const out: Array<{ id: string; reason: MineReason | null }> = [];
   for (let i = 0; i < replies.length; i++) {
     const r = replies[i]!;
-    if (isReplyByHuman(r)) {
-      out.add(r.id);
-      const next = replies[i + 1];
-      if (next) out.add(next.id);
-    } else if (textNamesHuman(r.text, humanNames)) {
-      out.add(r.id);
+    let reason: MineReason | null = null;
+    const parent =
+      r.parentId && r.parentId !== root.id && r.parentId !== r.threadId && r.parentId !== r.id
+        ? r.parentId
+        : undefined;
+    if (isByMe(r, me)) reason = "by-me";
+    else if (textNamesMe(r.text, me)) reason = "names-me";
+    else if (parent) {
+      const p = byId.get(parent);
+      if (p && isByMe(p, me)) reason = "answers-me";
+    } else if (!isReplyByHuman(r)) {
+      const prev = i === 0 ? root : replies[i - 1]!;
+      if (isByMe(prev, me) && !addressesSomeoneElse(r.text, me)) reason = "after-mine";
     }
+    out.push({ id: r.id, reason });
   }
   return out;
+}
+
+/** Ids of the replies that are mine (see `repliesForMe`). */
+export function mineReplyIds(thread: BoardThread, me: BoardMe): Set<string> {
+  return new Set(repliesForMe(thread, me).filter((x) => x.reason !== null).map((x) => x.id));
+}
+
+/**
+ * How many of a thread's unread replies are for me (mine, and not written by me), for NEW FOR YOU. `thread` may
+ * hold only the newest replies (`truncated`, `totalReplies`); indexes are counted from the end. Unread: from the
+ * read mark on; with no mark, a thread that appeared after tracking began is unread from its first reply (and its
+ * first post counts too when an agent wrote it to me), an older one from the replies written after tracking began.
+ */
+export function countRepliesForMe(
+  thread: BoardThread,
+  summary: BoardThreadSummary,
+  rs: ReadState,
+  me: BoardMe,
+): { forMe: number } {
+  const total = Math.max(thread.totalReplies ?? thread.replies.length, thread.replies.length);
+  const offset = total - thread.replies.length;
+  const mark = rs.threads[summary.id];
+  const baseline = Date.parse(rs.baselineAt);
+  const created = Date.parse(summary.createdAt);
+  const appearedLater = Number.isFinite(created) && Number.isFinite(baseline) && created > baseline;
+  const isUnread = (index: number, reply: BoardMessage): boolean => {
+    if (mark) return index >= mark.seen;
+    if (appearedLater) return true;
+    const at = Date.parse(reply.createdAt);
+    return Number.isFinite(at) && Number.isFinite(baseline) && at > baseline;
+  };
+  let forMe = 0;
+  if (!mark && appearedLater && !summary.isHuman && textNamesMe(thread.root.text, me)) forMe += 1;
+  repliesForMe(thread, me).forEach((x, i) => {
+    if (!x.reason || x.reason === "by-me") return;
+    if (isUnread(offset + i, thread.replies[i]!)) forMe += 1;
+  });
+  return { forMe };
+}
+
+/**
+ * How far the short view ("only mine") has been read when its end is on screen: up to and including the last reply
+ * drawn in it (the read mark counts the first N replies). Hidden replies after it stay unread.
+ */
+export function mineReadThrough(replies: readonly BoardMessage[], shown: ReadonlySet<string>): number {
+  let n = 0;
+  replies.forEach((r, i) => {
+    if (shown.has(r.id)) n = i + 1;
+  });
+  return n;
 }
 
 export interface MineThreadView {
@@ -583,9 +707,9 @@ export function buildMineThreadView(replies: readonly BoardMessage[], selected: 
   return { hiddenBefore, shown, total: replies.length };
 }
 
-/** "… 3 replies between agents not shown" */
+/** "… 3 replies not for you, not shown" */
 export function hiddenRepliesLabel(n: number): string {
-  return `… ${n} ${n === 1 ? "reply" : "replies"} between agents not shown`;
+  return `… ${n} ${n === 1 ? "reply" : "replies"} not for you, not shown`;
 }
 
 /**

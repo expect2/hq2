@@ -116,11 +116,12 @@ function summary(over: Partial<BoardThreadSummary> & { id: string }): BoardThrea
 
 // 60 replies: 6 by the human (10, 20, 30, 40, 50, 58), each answered by the next one, 4 naming him
 // (5, 25, 35, 45), one naming him only inside code (15). Everything else is agents talking to each other.
+// (Package H: his handle is the signed-in account, mentions use it exactly, and the answers address no one else.)
 const HUMAN_AT = new Set([10, 20, 30, 40, 50, 58]);
 const NAMING: Record<number, string> = {
-  5: "@meir can you look at the deploy",
+  5: "@meir-amsellem can you look at the deploy",
   25: "Meir, the canary is green",
-  35: "@you the build is red",
+  35: "@hq2/meir-amsellem the build is red",
   45: "meir: one question about the cache",
 };
 const SELECTED = new Set<number>([...HUMAN_AT, ...[...HUMAN_AT].map((n) => n + 1), 5, 25, 35, 45]);
@@ -135,19 +136,21 @@ function mainThread(s: BoardThreadSummary): BoardThread {
       : NAMING[n]
         ? `${NAMING[n]} (${tag})`
         : n === 15
-          ? `${tag} run \`notify @meir\` when done`
-          : `${tag} @hq2/web-dizzy agent talk`;
+          ? `${tag} run \`notify @meir-amsellem\` when done`
+          : HUMAN_AT.has(n - 1)
+            ? `${tag} here is the answer`
+            : `${tag} @hq2/web-dizzy agent talk`;
     replies.push({
       id: `${s.id}_r${n}`,
       channel: s.channel,
       threadId: s.id,
       text,
       createdAt: new Date(Date.parse(s.createdAt) + n * 60_000).toISOString(),
-      by: human ? { handle: "meir" } : { profile: n % 2 ? "web-monk" : "web-dizzy" },
+      by: human ? { handle: "meir-amsellem" } : { profile: n % 2 ? "web-monk" : "web-dizzy" },
     });
   }
   return {
-    root: { id: s.id, channel: s.channel, text: s.rootText ?? s.title, createdAt: s.createdAt, by: { handle: "meir" } },
+    root: { id: s.id, channel: s.channel, text: s.rootText ?? s.title, createdAt: s.createdAt, by: { handle: "meir-amsellem" } },
     replies,
   };
 }
@@ -239,8 +242,8 @@ describe("only mine in a thread", () => {
       expect(shown.filter((n) => !SELECTED.has(n))).toEqual([]);
       // At the end: 58 (his), 59 (the answer), then reply 60 left out
       expect(shown).toContain(59);
-      expect(frame).toContain("… 1 reply between agents not shown");
-      expect(frame).toContain("… 6 replies between agents not shown"); // 52..57
+      expect(frame).toContain("… 1 reply not for you, not shown");
+      expect(frame).toContain("… 6 replies not for you, not shown"); // 52..57
       // The footer gains nothing
       expect(frame).not.toContain("m only mine");
 
@@ -249,9 +252,9 @@ describe("only mine in a thread", () => {
       await tui.settle();
       frame = tui.lastFrame();
       expect(frame).toContain("Main thread");
-      expect(frame).toContain("… 4 replies between agents not shown");
+      expect(frame).toContain("… 4 replies not for you, not shown");
       expect(tagsOnScreen(frame)[0]).toBe(5);
-      expect(frame).toContain("… 8 replies between agents not shown"); // 12..19 (15 names him only in code)
+      expect(frame).toContain("… 8 replies not for you, not shown"); // 12..19 (15 names him only in code)
       expect(tagsOnScreen(frame).filter((n) => !SELECTED.has(n))).toEqual([]);
 
       // Move down so that a reply in the middle is at the top, then back to the whole thread: the same reply on top

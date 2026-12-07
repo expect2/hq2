@@ -236,7 +236,8 @@ export interface Hq2TuiBackend {
     channel?: string,
     opts?: { fresh?: boolean; throwOnError?: boolean },
   ): Promise<BoardThreadSummary[]>;
-  readBoardThread(threadId: string): Promise<BoardThread | null>;
+  /** `tail`: only the newest N replies (the thread says `truncated` and `totalReplies`). */
+  readBoardThread(threadId: string, opts?: { tail?: number }): Promise<BoardThread | null>;
   replyBoardThread(threadId: string, text: string): Promise<BoardMessage | null | void>;
   postBoardMessage?(channel: string, text: string): Promise<BoardMessage | null | void>;
   checkBoardStatus?(includeTeams?: boolean): Promise<BoardAuthStatus>;

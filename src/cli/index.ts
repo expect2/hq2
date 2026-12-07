@@ -901,7 +901,11 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         ...(opts?.fresh ? { fresh: true } : {}),
         ...(opts?.throwOnError ? { throwOnError: true } : {}),
       }),
-    readBoardThread: (threadId) => client.call<BoardThread | null>("board.readThread", { threadId }),
+    readBoardThread: (threadId, opts) =>
+      client.call<BoardThread | null>("board.readThread", {
+        threadId,
+        ...(opts?.tail ? { tail: opts.tail } : {}),
+      }),
     replyBoardThread: async (threadId, text) => {
       return await client.call<BoardMessage | null>("board.reply", { threadId, text });
     },

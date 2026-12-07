@@ -125,14 +125,17 @@ import {
   agentStateWord,
   buildTeamPage,
   classifyPost,
+  newCountForThread,
   formatAgo,
-  humanNamesFromHandles,
   markThreadSeen,
   mergeThreadLists,
   rememberThreadForConversation,
   resolveLandingThread,
   seedReadMarks,
-  selectRepliesForHuman,
+  mineReadThrough,
+  mineReplyIds,
+  boardMe,
+  countRepliesForMe,
   type ReadState,
   type TeamPageItem,
   type TeamRequestRow,
@@ -1146,6 +1149,58 @@ export function WorkspaceApp({
     [snapshot.boardAuth?.vercelUser],
   );
 
+  // NEW FOR YOU lists a thread only when unread replies in it are for the human, so those replies are read here:
+  // real threads with unread replies, at most 8, most recently active first, read again only when their reply
+  // count changed (only the tail: the unread replies and some before them, for "answers me" and "right after mine").
+  const [forMeReads, setForMeReads] = useState<Record<string, { replyCount: number; thread: BoardThread }>>({});
+  const forMeInFlightRef = useRef(new Map<string, number>());
+  const forMeCandidates = useMemo(() => {
+    const joinedIds = new Set(
+      Object.entries(readState.threads)
+        .filter(([, mark]) => mark.joined)
+        .map(([id]) => id),
+    );
+    return threads
+      .filter(
+        (th) =>
+          th.replyCount > 0 &&
+          !th.id.startsWith("local_") &&
+          !th.id.startsWith(OPTIMISTIC_ID_PREFIX) &&
+          classifyPost(th, { humanHandles, joinedThreadIds: joinedIds }) === "thread" &&
+          newCountForThread(th, readState) > 0,
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 8);
+  }, [threads, readState, humanHandles]);
+  useEffect(() => {
+    if (!backend.readBoardThread) return;
+    for (const th of forMeCandidates) {
+      if (forMeReads[th.id]?.replyCount === th.replyCount) continue;
+      if (forMeInFlightRef.current.get(th.id) === th.replyCount) continue;
+      forMeInFlightRef.current.set(th.id, th.replyCount);
+      const tail = Math.min(th.replyCount, newCountForThread(th, readState) + 40);
+      void backend
+        .readBoardThread(th.id, { tail })
+        .then((thread) => {
+          if (!thread) return;
+          setForMeReads((prev) => ({ ...prev, [th.id]: { replyCount: th.replyCount, thread } }));
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (forMeInFlightRef.current.get(th.id) === th.replyCount) forMeInFlightRef.current.delete(th.id);
+        });
+    }
+  }, [forMeCandidates, forMeReads, backend, readState]);
+  const forMeByThread = useMemo(() => {
+    const me = boardMe(humanHandles);
+    const out = new Map<string, { forMe: number }>();
+    for (const th of threads) {
+      const read = forMeReads[th.id];
+      if (read) out.set(th.id, countRepliesForMe(read.thread, th, readState, me));
+    }
+    return out;
+  }, [threads, forMeReads, readState, humanHandles]);
+
   // Activity: what needs the human (stays until answered) and what is new for them (leaves once read).
   const { awaiting, forYou } = useMemo(
     () =>
@@ -1156,8 +1211,9 @@ export function WorkspaceApp({
         transcriptsBySession: transcripts,
         readState,
         humanHandles,
+        forMeByThread,
       }),
-    [snapshot, effectiveWorkspace, threads, transcripts, readState, humanHandles],
+    [snapshot, effectiveWorkspace, threads, transcripts, readState, humanHandles, forMeByThread],
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
 
@@ -3148,6 +3204,8 @@ export function WorkspaceApp({
   const threadOpenMarkRef = useRef(threadOpenMark);
   threadOpenMarkRef.current = threadOpenMark;
   const activeThreadObjRef = useRef<BoardThread | null>(null);
+  /** The replies drawn while "only mine" is on (null: the whole thread is drawn). */
+  const threadMineIdsRef = useRef<ReadonlySet<string> | null>(null);
   /** Conversation whose page was just opened without a remembered thread, until its posts are known. */
   const pendingLandingConvRef = useRef<string | null>(null);
   /** True from the moment a thread opens until its "new since you left" line has been brought into view. */
@@ -3169,7 +3227,13 @@ export function WorkspaceApp({
       const total = th.replies.filter((r) => !r.id.startsWith(OPTIMISTIC_ID_PREFIX)).length;
       const now = new Date().toISOString();
       if (!isScrollBoxScrolledUp(sb)) {
-        updateReadState((prev) => markThreadSeen(prev, threadId, total, now));
+        // "Only mine": the end of the short view is read only up to the last reply drawn in it; the hidden ones
+        // after it stay unread, and the mark never goes back.
+        const mineIds = threadMineIdsRef.current;
+        const end = mineIds ? Math.min(total, mineReadThrough(th.replies, mineIds)) : total;
+        updateReadState((prev) =>
+          markThreadSeen(prev, threadId, mineIds ? Math.max(prev.threads[threadId]?.seen ?? 0, end) : end, now),
+        );
         return;
       }
       const passage = sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
@@ -3192,7 +3256,9 @@ export function WorkspaceApp({
           ? Math.max(cur.seen, readThrough)
           : openedSeen !== null
             ? Math.max(openedSeen, readThrough)
-            : total;
+            : threadMineIdsRef.current
+              ? readThrough
+              : total;
         return markThreadSeen(prev, threadId, seen, now, {
           anchorId: passage.id,
           anchorOffset: passage.offset,
@@ -3951,12 +4017,10 @@ export function WorkspaceApp({
   }, [target.kind, activeWatchingItems, displayedPosts]);
 
   const threadMineIds = useMemo(
-    () =>
-      threadMine.on && activeThreadObj
-        ? selectRepliesForHuman(activeThreadObj, humanNamesFromHandles(humanHandles))
-        : null,
+    () => (threadMine.on && activeThreadObj ? mineReplyIds(activeThreadObj, boardMe(humanHandles)) : null),
     [threadMine.on, activeThreadObj, humanHandles],
   );
+  threadMineIdsRef.current = threadMineIds;
   const threadItemIds = useMemo<string[]>(
     () =>
       (activeThreadObj?.replies ?? []).filter((r) => !threadMineIds || threadMineIds.has(r.id)).map((r) => r.id),

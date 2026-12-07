@@ -168,6 +168,21 @@ function threadOf(s: BoardThreadSummary, replyCount = s.replyCount, by: BoardMes
   };
 }
 
+/** Package H: the signed-in Board account, and a thread whose agent replies each name it (so they are for him). */
+const ME_AUTH = {
+  boardAuth: {
+    state: "ready" as const,
+    vercelCliAvailable: true,
+    vercelUser: "meir-amsellem",
+    availableTeams: [],
+    checkedAt: "2026-12-06T10:00:00Z",
+  },
+};
+function addressedThreadOf(s: BoardThreadSummary): BoardThread {
+  const th = threadOf(s);
+  return { ...th, replies: th.replies.map((r) => ({ ...r, text: `@meir-amsellem ${r.text}` })) };
+}
+
 /** The list part of each line (left of the first divider). */
 function sideOf(frame: string): string {
   return frame
@@ -196,13 +211,14 @@ async function mount(
   threads: BoardThreadSummary[],
   rs: ReadState,
   size = { columns: 140, rows: 36 },
+  build: (s: BoardThreadSummary) => BoardThread = threadOf,
 ) {
   const store = createMemoryReadStateStore(rs);
   const backend = makeBackend(snap, {
     listBoardThreads: async () => threads,
     readBoardThread: async (id: string) => {
       const s = threads.find((t) => t.id === id);
-      return s ? threadOf(s) : null;
+      return s ? build(s) : null;
     },
   });
   const tui = await renderTui(
@@ -268,7 +284,7 @@ describe("Activity: needs you, new for you", () => {
     });
     let rs = emptyReadState(LONG_AGO);
     rs = markThreadSeen(rs, "th_mine", 2, "2026-12-05T12:00:00.000Z");
-    const { tui, store } = await mount(activitySnapshot(), [mine], rs);
+    const { tui, store } = await mount(activitySnapshot(ME_AUTH), [mine], rs, undefined, addressedThreadOf);
     try {
       const frame = tui.lastFrame();
       const main = mainOf(frame);
@@ -276,7 +292,7 @@ describe("Activity: needs you, new for you", () => {
       expect(main).toContain("stays here until it is answered");
       expect(main).toContain("NEW FOR YOU (1)");
       expect(main).toContain("leaves when you have read it");
-      expect(main).toMatch(/#web \/ Where are we on the login bug\?\s+5 new/);
+      expect(main).toMatch(/#web \/ Where are we on the login bug\?\s+5 for you of 5 new/);
       expect(main).toMatch(/th_mine reply 007 · newest \d+ \w+ ago/);
       expect(sideOf(frame)).toMatch(/Activity\s+1 new for you/);
       expect(activityWordsColor(tui, "1 new for you")).toBe(tokenName(T.ink));
@@ -341,11 +357,14 @@ describe("Activity: needs you, new for you", () => {
     rs = markThreadSeen(rs, "th_theirs", 0, "2026-12-05T12:00:00.000Z");
     rs = markThreadSeen(rs, "th_a2a", 0, "2026-12-05T12:00:00.000Z");
     rs = markThreadSeen(rs, "th_to_me", 0, "2026-12-05T12:00:00.000Z");
-    const { tui } = await mount(activitySnapshot(), [theirs, a2a, toMe], rs);
+    // Package H: listed because its unread replies name the human; the agent plan's replies do not.
+    const { tui } = await mount(activitySnapshot(ME_AUTH), [theirs, a2a, toMe], rs, undefined, (s) =>
+      s.id === "th_to_me" ? addressedThreadOf(s) : threadOf(s),
+    );
     try {
       const main = mainOf(tui.lastFrame());
       expect(main).toContain("NEW FOR YOU (1)");
-      expect(main).toMatch(/#web \/ @you: can I merge the retry change\?\s+2 new/);
+      expect(main).toMatch(/#web \/ @you: can I merge the retry change\?\s+2 for you of 2 new/);
       expect(main).not.toContain("Agent plan for the cache layer");
       expect(main).not.toContain("AGENT_TO_AGENT");
       expect(sideOf(tui.lastFrame())).toMatch(/Activity\s+1 new for you/);
@@ -433,7 +452,7 @@ describe("Activity: needs you, new for you", () => {
     );
     let rs = emptyReadState(LONG_AGO);
     for (const t of mineThreads) rs = markThreadSeen(rs, t.id, 1, "2026-12-05T12:00:00.000Z");
-    const { tui } = await mount(snap, mineThreads, rs);
+    const { tui } = await mount({ ...snap, ...ME_AUTH }, mineThreads, rs, undefined, addressedThreadOf);
     try {
       const frame = tui.lastFrame();
       expect(sideOf(frame)).toMatch(/Activity\s+2 need you/);
@@ -447,7 +466,7 @@ describe("Activity: needs you, new for you", () => {
       expect(main).toMatch(/wayne · #web · .+ago\s+permission/);
       expect(main.indexOf("My thread 3")).toBeLessThan(main.indexOf("My thread 2"));
       expect(main.indexOf("My thread 2")).toBeLessThan(main.indexOf("My thread 1"));
-      expect(main).toMatch(/#web \/ My thread 3\s+1 new/);
+      expect(main).toMatch(/#web \/ My thread 3\s+1 for you of 1 new/);
 
       await tui.resize(80, 30);
       await tui.settle();
