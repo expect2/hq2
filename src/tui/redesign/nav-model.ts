@@ -1,6 +1,6 @@
 import type { AgentSession, BoardMessage, BoardThread, BoardThreadSummary } from "../../shared/protocol.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
-import { resolveDisplayAuthorName, stripInlineMarkdown } from "./model.js";
+import { resolveDisplayAuthorName, stripInlineMarkdown, threadStarterName } from "./model.js";
 
 /**
  * Navigation model for the "threads first" workspace (UX rework, steps 1 and 2).
@@ -110,8 +110,6 @@ export interface ThreadReadMark {
 
 export interface ReadState {
   version: 1;
-  /** Account ids the Board gave this human's own acknowledged messages: how his replies are recognised as his. */
-  myAccountIds?: string[];
   /** Posts created before this moment and never opened count as already seen. */
   baselineAt: string;
   threads: Record<string, ThreadReadMark>;
@@ -143,10 +141,8 @@ export function parseReadState(raw: unknown, nowIso: string): ReadState {
       };
     }
   }
-  if (Array.isArray(obj.myAccountIds)) {
-    const ids = obj.myAccountIds.filter((x): x is string => typeof x === "string" && isOpaqueAccountId(x));
-    if (ids.length > 0) out.myAccountIds = [...new Set(ids)];
-  }
+  // Older files may hold "myAccountIds" (ids this client once learned). They are ignored and not written back:
+  // who wrote a message is decided by the sign-in's account id only.
   if (obj.lastThreadByConv && typeof obj.lastThreadByConv === "object" && !Array.isArray(obj.lastThreadByConv)) {
     for (const [conv, id] of Object.entries(obj.lastThreadByConv as Record<string, unknown>)) {
       // "" is kept: it records that the human left this conversation on its list of threads.
@@ -235,14 +231,6 @@ export function markThreadSeen(
 }
 
 /** `null` records that the human left the conversation on its list of threads (stored as ""). */
-/** Records the account id of a message this human sent and the Board acknowledged. Same object when known. */
-export function learnMyAccountId(rs: ReadState, by: BoardMessage["by"]): ReadState {
-  const handle = by?.handle?.trim();
-  if (!handle || by?.profile || !isOpaqueAccountId(handle)) return rs;
-  if (rs.myAccountIds?.includes(handle)) return rs;
-  return { ...rs, myAccountIds: [...(rs.myAccountIds ?? []), handle] };
-}
-
 export function rememberThreadForConversation(rs: ReadState, convId: string, threadId: string | null): ReadState {
   const value = threadId ?? "";
   if (rs.lastThreadByConv[convId] === value) return rs;
@@ -270,10 +258,8 @@ export function mergeReadStates(
       threads[id] = { ...other, joined: true };
     }
   }
-  const accountIds = [...new Set([...(onDisk.myAccountIds ?? []), ...(mine.myAccountIds ?? [])])];
   return {
     version: 1,
-    ...(accountIds.length > 0 ? { myAccountIds: accountIds } : {}),
     baselineAt: onDisk.baselineAt.localeCompare(mine.baselineAt) <= 0 ? onDisk.baselineAt : mine.baselineAt,
     threads,
     lastThreadByConv: myNavChanges
@@ -389,7 +375,7 @@ export function buildTeamPage(options: {
         replyCount: th.replyCount,
         newCount: newCountForThread(th, options.readState),
         newExact: isNewCountExact(th, options.readState),
-        startedBy: resolveDisplayAuthorName(th.isHuman ? undefined : th.authorLabel, options.sessions),
+        startedBy: threadStarterName(th, options.sessions, options.humanHandles),
         latestText: th.replyCount > 0 ? oneLine(th.preview) : "",
         updatedAt: th.updatedAt,
         asksYou,
@@ -512,16 +498,11 @@ export function formatAgo(iso: string | undefined, nowMs = Date.now()): string {
  * Names that mean the human, from the Board user's handles: each handle itself and the part before its first
  * digit or separator ("sam-lopez" and "sam2" also give "sam"). Lower case, without "@" or "hq2/".
  */
-/** The Board gives a human's messages an opaque account id as handle (24 letters and digits), not a user name. */
-export function isOpaqueAccountId(value: string | undefined): boolean {
-  return /^[A-Za-z0-9]{20,}$/.test((value ?? "").trim());
-}
-
 export function humanNamesFromHandles(handles: readonly string[]): string[] {
   const out = new Set<string>();
   for (const raw of handles) {
     const h = raw.trim().replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase();
-    if (!h || isOpaqueAccountId(h)) continue; // an account id is not a name anyone writes
+    if (!h) continue;
     out.add(h);
     const head = /^[a-z]+/.exec(h)?.[0];
     if (head && head.length >= 2) out.add(head);
@@ -555,38 +536,45 @@ function ownWords(text: string): string {
 }
 
 /**
- * The signed-in Board account ("me"): its handles (lower case, without "@" or "hq2/") and the names it can be
- * addressed by at the start of a reply ("Sam," for "sam-lopez"). No handles: the account is not known, and
- * every message without an agent profile counts as mine (one human on the Board, as before).
+ * The signed-in Board account ("me"):
+ * - `handles`: the user names it can be mentioned by (lower case, without "@" or "hq2/");
+ * - `names`: the names it can be addressed by at the start of a reply ("Sam," for "sam-lopez");
+ * - `ids`: the exact strings a message's `handle` must equal to be written by me (`isWrittenByMe`).
+ * The Board account id (`boardAuth.vercelUserId`) is only among `ids`: it is never a name anyone is addressed by.
  */
 export interface BoardMe {
   handles: string[];
   names: string[];
+  ids: string[];
 }
 
-export function boardMe(handles: readonly string[]): BoardMe {
-  const clean = [
-    ...new Set(handles.map((h) => h.trim().replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase()).filter(Boolean)),
-  ];
-  return { handles: clean, names: humanNamesFromHandles(clean) };
+/** `handles`: the sign-in's user names (`humanHandles`, which may also hold the account id); `accountId`: the id. */
+export function boardMe(handles: readonly string[], accountId?: string): BoardMe {
+  const id = accountId?.trim() || undefined;
+  const userNames = handles.map((h) => h.trim()).filter((h) => h && h !== id);
+  const clean = [...new Set(userNames.map((h) => h.replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase()).filter(Boolean))];
+  return { handles: clean, names: humanNamesFromHandles(clean), ids: [...new Set([...userNames, ...(id ? [id] : [])])] };
 }
 
 /**
- * Written by the signed-in account: no agent profile (or a profile that stands for the human) and, when both are
- * known, the account's handle. A message from another human account is not mine. A message without a handle was
- * written from this client (local and optimistic messages) and is mine.
+ * The one rule for "written by the signed-in human", used by every screen (author labels, "only mine", NEW FOR YOU):
+ * - an agent's message (it has a profile) is not mine, unless the profile stands for the human ("you");
+ * - a message with no handle at all was created by this client (local conversations, messages still being sent)
+ *   and is mine;
+ * - otherwise the handle must equal one of `myIds` exactly: the Board account id the sign-in reports
+ *   (`boardAuth.vercelUserId`; the Board gives a human's messages that id as handle) or the user name. Nothing is
+ *   guessed: while the account id is unknown, a human message carrying an id is not mine.
  */
-export function isByMe(msg: BoardMessage, me: BoardMe): boolean {
-  if (!isReplyByHuman(msg)) return false;
-  if (me.handles.length === 0) return true;
-  const handle = msg.by?.handle?.trim().replace(/^@/, "").toLowerCase();
+export function isWrittenByMe(by: BoardMessage["by"], myIds: readonly string[]): boolean {
+  if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
+  const handle = by?.handle?.trim();
   if (!handle) return true;
-  if (me.handles.includes(handle)) return true;
-  // Real Board messages from a human carry only an opaque account id, which is not the user name the sign-in
-  // reports. This client learns its own id from its acknowledged sends (it is then among `me.handles`). Until it
-  // has, an id it cannot place is taken as the signed-in human's: one human per Board is the normal case.
-  if (isOpaqueAccountId(handle)) return !me.handles.some((h) => isOpaqueAccountId(h));
-  return false;
+  return myIds.some((id) => id.trim() === handle);
+}
+
+/** Written by the signed-in account (`isWrittenByMe`). */
+export function isByMe(msg: BoardMessage, me: BoardMe): boolean {
+  return isWrittenByMe(msg.by, me.ids);
 }
 
 const MENTION = /(^|[^A-Za-z0-9_.\-/@])@((?:hq2\/)?[A-Za-z0-9_.-]*[A-Za-z0-9_])/g;

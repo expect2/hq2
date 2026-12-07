@@ -24,8 +24,8 @@ import { normalizeChannel } from "../../daemon/board-router.js";
 import {
   boardMe,
   classifyPost,
-  humanNamesFromHandles,
   isNewCountExact,
+  isWrittenByMe,
   newCountForThread,
   textNamesMe,
   type ReadState,
@@ -404,45 +404,13 @@ export function resolveDisplayAuthorName(
   return match?.name ?? cleaned;
 }
 
-/**
- * An opaque Board account id (e.g. "Rn4vC9wtbdzYJihW1OW7faWz"): one long word of letters and digits with at least
- * one digit. The Board gives it as a human's handle when it has no user name; it is never shown as a name.
- */
-export function looksLikeAccountId(value: string | undefined): boolean {
-  const v = value?.trim() ?? "";
-  return v.length >= 20 && /^[A-Za-z0-9_-]+$/.test(v) && /\d/.test(v);
-}
+/** Shown over a human's message when it is not the signed-in human's and carries no display name. */
+export const UNKNOWN_HUMAN_LABEL = "someone";
 
 /**
- * True when a message was written by the signed-in human. The same test the send code uses: a message without an
- * agent profile is the human's (`isHumanBoardMessage`). With the Board user's handles known, a profile-less message
- * whose handle or name is another readable name was written by a different person; one that carries no readable
- * name (no name, an opaque account id or no handle) is the signed-in human's.
- */
-export function isSignedInHumanAuthor(
-  by: BoardMessage["by"],
-  humanHandles: readonly string[] = [],
-): boolean {
-  if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
-  const clean = (s: string | undefined) => (s ?? "").trim().replace(/^@?(?:hq2\/)?/i, "").toLowerCase();
-  // The Board user's handles and the names they give ("sam-lopez" also gives "sam"), as "only mine" reads them.
-  const handles = new Set(humanNamesFromHandles(humanHandles));
-  const handle = clean(by?.handle);
-  const name = clean(by?.name);
-  if (name === "you" || name === "human" || handle === "you") return true;
-  if (handles.size === 0) return true;
-  if ((handle && handles.has(handle)) || (name && handles.has(name))) return true;
-  const readableHandle = handle && !looksLikeAccountId(by?.handle) ? handle : "";
-  if (readableHandle || name) return false;
-  // Only an opaque account id (or nothing at all): mine, unless this client has learned its own id (it is then
-  // among the handles) and this is a different one.
-  if (handle && humanHandles.some((h) => looksLikeAccountId(h))) return false;
-  return true;
-}
-
-/**
- * The name shown over a message in the new UI: the agent's name for an agent, "you" for the signed-in human, and the
- * display name (never an opaque account id) for another person.
+ * The name shown over a message in the new UI: the agent's name for an agent, "you" when the signed-in human wrote
+ * it (`isWrittenByMe`, against `humanHandles`: the sign-in's user name and Board account id), else the other
+ * person's display name, or "someone" when it has none. A handle is never shown: the Board's is an opaque id.
  */
 export function messageAuthorName(
   by: BoardMessage["by"],
@@ -450,26 +418,26 @@ export function messageAuthorName(
   humanHandles: readonly string[] = [],
 ): string {
   if (by?.profile) return resolveDisplayAuthorName(by.profile, sessions);
-  if (isSignedInHumanAuthor(by, humanHandles)) return "you";
+  if (isWrittenByMe(by, humanHandles)) return "you";
   const name = by?.name?.trim();
-  if (name) return resolveDisplayAuthorName(name, sessions);
-  const handle = by?.handle?.trim();
-  return handle && !looksLikeAccountId(handle) ? resolveDisplayAuthorName(handle, sessions) : "you";
+  const shown = name ? resolveDisplayAuthorName(name, sessions) : "";
+  return shown && shown !== "you" ? shown : UNKNOWN_HUMAN_LABEL;
 }
 
-/** `messageAuthorName` for a thread summary's starter (`authorLabel`, `isHuman`). */
+/**
+ * `messageAuthorName` for a thread summary's starter (`authorLabel`, `isHuman`). A human root's label is its handle
+ * (`buildThreadSummaries`), or "human" when it had none (created by this client).
+ */
 export function threadStarterName(
   th: Pick<BoardThreadSummary, "authorLabel" | "isHuman">,
   sessions: readonly AgentSession[],
   humanHandles: readonly string[] = [],
 ): string {
   if (!th.isHuman) return resolveDisplayAuthorName(th.authorLabel, sessions);
-  const label = th.authorLabel;
-  return messageAuthorName(
-    looksLikeAccountId(label) ? { handle: label } : { name: label },
-    sessions,
-    humanHandles,
-  );
+  const label = th.authorLabel?.trim() ?? "";
+  const lower = label.toLowerCase();
+  if (!label || lower === "human" || lower === "you") return "you";
+  return messageAuthorName({ handle: label }, sessions, humanHandles);
 }
 
 export function buildActivityItems(options: {
@@ -599,8 +567,10 @@ export function buildActivityItems(options: {
 
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
-  const humanHandles = options.humanHandles ?? (vercelUser ? [vercelUser] : []);
-  const me = boardMe(humanHandles);
+  const vercelUserId = snapshot.boardAuth?.vercelUserId;
+  const humanHandles =
+    options.humanHandles ?? [...(vercelUser ? [vercelUser] : []), ...(vercelUserId ? [vercelUserId] : [])];
+  const me = boardMe(humanHandles, vercelUserId);
   const joined = new Set(
     Object.entries(readState?.threads ?? {})
       .filter(([, mark]) => mark.joined)
@@ -683,7 +653,7 @@ export function buildActivityItems(options: {
         kind: "new_replies",
         title: stripInlineMarkdown(th.title) || "(no text)",
         detail: stripInlineMarkdown(th.replyCount > 0 ? th.preview : (th.rootText ?? th.title)),
-        authorLabel: resolveDisplayAuthorName(th.isHuman ? undefined : th.authorLabel, snapshot.sessions),
+        authorLabel: threadStarterName(th, snapshot.sessions, humanHandles),
         placeLabel,
         createdAt: th.updatedAt,
         unread: true,
