@@ -678,6 +678,62 @@ export function makeSearchInlineHook(
   };
 }
 
+export interface ViewportAnchor {
+  nodeId: string;
+  offsetWithinNode: number;
+}
+
+/** Captures the topmost visible item node and row offset before expanding older history (`astra 797 #1`). */
+export function captureViewportAnchor(
+  scrollbox: ScrollBoxRenderable,
+  itemPrefix: string,
+): ViewportAnchor | null {
+  if (scrollbox.isDestroyed) return null;
+  const curTop = Math.max(0, Math.round(scrollbox.scrollTop));
+  const contentY = scrollbox.content.y;
+  let bestNodeId: string | null = null;
+  let bestOffset = 0;
+  let bestTop = Infinity;
+  const walk = (node: Renderable) => {
+    if (node.isDestroyed || !node.visible) return;
+    if (typeof node.id === "string" && node.id.startsWith(itemPrefix)) {
+      const top = Math.round(node.y - contentY);
+      const bottom = top + Math.max(1, Math.round(node.height));
+      if (bottom > curTop && top < bestTop) {
+        bestNodeId = node.id;
+        bestOffset = curTop - top;
+        bestTop = top;
+      }
+      return;
+    }
+    for (const child of node.getChildren()) walk(child);
+  };
+  for (const child of scrollbox.content.getChildren()) walk(child);
+  return bestNodeId !== null ? { nodeId: bestNodeId, offsetWithinNode: bestOffset } : null;
+}
+
+/** Resolves a captured `ViewportAnchor` after older items mount above it, returning the preserved `scrollTop`. */
+export function resolveViewportAnchor(
+  scrollbox: ScrollBoxRenderable,
+  anchor: ViewportAnchor | null,
+): number | null {
+  if (!anchor || scrollbox.isDestroyed) return null;
+  const node = scrollbox.findDescendantById(anchor.nodeId);
+  if (!node || node.isDestroyed) return null;
+  const newTop = Math.round(node.y - scrollbox.content.y);
+  const maxScroll = Math.max(
+    0,
+    Math.round(scrollbox.scrollHeight) - Math.max(1, Math.round(scrollbox.viewport.height)),
+  );
+  return Math.max(0, Math.min(maxScroll, newTop + anchor.offsetWithinNode));
+}
+
+/** Clears the cached display index so newly streamed/edited text on existing lines is always re-indexed (`astra 797 #2`). */
+export function invalidateNativeDisplayIndex(controller: NativeSearchController): void {
+  controller.cachedIndex = null;
+  controller.cachedIndexSig = "";
+}
+
 /** Gets or rebuilds the cached native display index for `scrollbox`. */
 export function getNativeDisplayIndex(
   controller: NativeSearchController,

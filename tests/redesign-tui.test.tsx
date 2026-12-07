@@ -2964,4 +2964,168 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it("preserves viewport passage on first whole-history search (forward, backward, miss) across Conversation, Thread, and Watching (astra 797 #1)", async () => {
+    for (const surface of ["Conversation", "Thread", "Watching"] as const) {
+      for (const query of ["/neveroccurs", "/orbit", "?orbit"] as const) {
+        const team = {
+          id: "t-origin",
+          name: "atlas",
+          boardChannel: "hq/atlas",
+          createdAt: "2026-11-20T08:00:00Z",
+        };
+        const solo = makeAgent("solo-origin", "larkin");
+        const watching = surface === "Watching";
+        const snap = makeSnapshot({
+          teams: watching ? [] : [team],
+          sessions: watching ? [solo] : [],
+        });
+        snap.workspace!.lastConversationId = watching ? "standalone:solo-origin" : "team:t-origin";
+
+        const posts = Array.from({ length: 110 }, (_, i) => ({
+          id: `item${i}`,
+          channel: "hq/atlas",
+          by: { profile: "writer" },
+          createdAt: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
+          text: [5, 80, 106].includes(i)
+            ? `ordinary message ${1000 + i} unique orbit`
+            : `ordinary message ${1000 + i}`,
+        }));
+        const summaries = posts.map((p) => ({
+          id: p.id,
+          channel: p.channel,
+          authorLabel: "writer",
+          isHuman: false,
+          title: p.id,
+          preview: p.id,
+          rootText: p.text,
+          replyCount: 1,
+          labels: {},
+          createdAt: p.createdAt,
+          updatedAt: p.createdAt,
+        }));
+        const { backend } = makeBackend(snap, {
+          listBoardThreads: async () => (surface === "Thread" ? [summaries[summaries.length - 1]!] : summaries),
+          readBoardThread: async (id) => ({
+            root: { ...posts[posts.length - 1]!, id, text: "Thread introduction" },
+            replies: posts.map((p) => ({ ...p, id: `reply-${p.id}`, threadId: id })),
+          }),
+          getTranscript: async (_sid, maxItems) => ({
+            sessionId: "solo-origin",
+            items: posts
+              .slice(-(maxItems ?? 120))
+              .map((p) => ({ id: p.id, kind: "assistant" as const, text: p.text, timestamp: p.createdAt })),
+            queuedMessages: [],
+          }),
+        });
+
+        const tui = await renderTui(
+          <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+          { columns: 120, rows: 32 },
+        );
+        try {
+          await tui.settle();
+          if (surface === "Thread") {
+            await keys(tui, ESC, "\r", ESC);
+          } else if (surface === "Watching") {
+            tui.stdin.write("/watch\r");
+            await tui.settle();
+            await keys(tui, ESC);
+          } else {
+            await keys(tui, ESC);
+          }
+          await tui.settle();
+
+          // Scroll up into 95..102 while history is still windowed (items 0..69 unmounted)
+          await keys(tui, "2", "5", "k");
+          await tui.settle();
+          const extractVisible = () =>
+            tui
+              .lastFrame()
+              .split("\n")
+              .map((l) => (surface === "Thread" ? (l.split("│").at(-1) ?? "") : l))
+              .flatMap((l) => [...l.matchAll(/ordinary message (\d+)/g)].map((m) => Number(m[1]) - 1000));
+          const before = extractVisible();
+          expect(before.length).toBeGreaterThan(1);
+
+          tui.stdin.write(`${query}\r`);
+          await tui.settle();
+          await tui.settle();
+          const after = extractVisible();
+
+          if (query === "/neveroccurs") {
+            expect(tui.lastFrame()).toContain("Pattern not found: neveroccurs");
+            expect(after).toEqual(before);
+          } else {
+            const matches = [5, 80, 106];
+            const expected = query.startsWith("/")
+              ? (matches.find((i) => i >= before[0]!) ?? 5)
+              : ([...matches].reverse().find((i) => i <= before[before.length - 1]!) ?? 106);
+            expect(
+              tui
+                .lastFrame()
+                .split("\n")
+                .some(
+                  (l) =>
+                    l.includes("▸") && l.includes(`ordinary message ${1000 + expected} unique orbit`),
+                ),
+            ).toBe(true);
+          }
+        } finally {
+          tui.unmount();
+        }
+      }
+    }
+  });
+
+  it("re-indexes newly streamed text appended onto an existing displayed line in Watching (astra 797 #2)", async () => {
+    const solo = makeAgent("solo-stream", "larkin");
+    const snap = makeSnapshot({ sessions: [solo] });
+    snap.workspace!.lastConversationId = "standalone:solo-stream";
+
+    const items = Array.from({ length: 30 }, (_, i) => ({
+      id: `item${i}`,
+      kind: "assistant" as const,
+      text: `ordinary message ${1000 + i}`,
+      timestamp: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
+    }));
+    const { backend } = makeBackend(snap, {
+      getTranscript: async () => ({
+        sessionId: "solo-stream",
+        items: items.map((it) => ({ ...it })),
+        queuedMessages: [],
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      tui.stdin.write("/watch\r");
+      await tui.settle();
+      await keys(tui, ESC);
+      await tui.settle();
+
+      // Search once to populate display index cache
+      tui.stdin.write("/ordinary message 1029\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/1");
+
+      // Stream freshneedle onto the existing line (same scrollHeight, width, and child count!)
+      items[items.length - 1]!.text = "ordinary message 1029 now contains freshneedle";
+      await new Promise((r) => setTimeout(r, 1320));
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("now contains freshneedle");
+
+      // Searching for freshneedle MUST find it instead of using stale cached index
+      tui.stdin.write("/freshneedle\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("/freshneedle · match 1/1");
+      expect(tui.lastFrame()).toContain("▸");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

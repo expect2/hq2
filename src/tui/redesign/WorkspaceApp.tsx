@@ -63,13 +63,17 @@ import {
 import type { WindowedHistoryBridge } from "./native-list.js";
 import {
   anchorForRow,
+  captureViewportAnchor,
   createNativeSearchController,
   getNativeDisplayIndex,
+  invalidateNativeDisplayIndex,
   matchRows,
   paintNativeSearchOverlay,
   resolveAnchor,
+  resolveViewportAnchor,
   syncNativeSearchHighlights,
   type HitAnchor,
+  type ViewportAnchor,
 } from "./native-search.js";
 import {
   buildActivityItems,
@@ -2605,13 +2609,14 @@ export function WorkspaceApp({
       const count = opts.kind === "repeat" ? Math.max(1, opts.count) : 1;
       const inclusive = opts.kind === "fresh";
 
-      const runNow = (forceIndex: boolean) => {
+      const runNow = (forceIndex: boolean, savedAnchor: ViewportAnchor | null) => {
         if (sb.isDestroyed) return;
         const index = getNativeDisplayIndex(ctrl, sb, itemPrefix, forceIndex);
         const matches = matchRows(index.rows, query);
         const viewportH = Math.max(1, Math.round(sb.viewport.height));
         const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - viewportH);
-        const curScroll = Math.max(0, Math.round(sb.scrollTop));
+        const restoredTop = resolveViewportAnchor(sb, savedAnchor);
+        const curScroll = restoredTop ?? Math.max(0, Math.round(sb.scrollTop));
 
         // Re-resolve activeAnchor first so repeat `n`/`N` after resize or zoom starts from the true reflowed row (astra 791 #3)
         const resolvedAnchorRow =
@@ -2637,6 +2642,15 @@ export function WorkspaceApp({
         });
 
         if (!hit) {
+          if (restoredTop !== null) {
+            sb.scrollTo(restoredTop);
+            sb.afterLayout(() => {
+              if (sb.isDestroyed) return;
+              const settledTop = resolveViewportAnchor(sb, savedAnchor) ?? restoredTop;
+              sb.scrollTo(settledTop);
+              sb.requestRender();
+            });
+          }
           stateRef.current = {
             query,
             direction: storedDirection,
@@ -2700,20 +2714,23 @@ export function WorkspaceApp({
         !expandedTranscriptSessionsRef.current.has(targetRef.current.sessionId)
       ) {
         const sid = targetRef.current.sessionId;
+        const savedAnchor = captureViewportAnchor(sb, itemPrefix);
         void ensureFullWatchingTranscript(sid).then(() => {
           if (targetRef.current.kind !== "session" || targetRef.current.sessionId !== sid) return;
           bridge?.ensureIndexMounted(0, { scrollTop: false });
-          bridge?.runAfterMount(() => runNow(true), { afterLayoutOnly: true });
+          bridge?.runAfterMount(() => runNow(true, savedAnchor), { afterLayoutOnly: true });
         });
         return;
       }
 
       // Ensure full native history is mounted and laid out before indexing (283 ms once on 751 replies)
       if (bridge && bridge.getStartIndex() > 0) {
+        const savedAnchor = captureViewportAnchor(sb, itemPrefix);
         bridge.ensureIndexMounted(0, { scrollTop: false });
-        bridge.runAfterMount(() => runNow(true), { afterLayoutOnly: true });
+        bridge.runAfterMount(() => runNow(true, savedAnchor), { afterLayoutOnly: true });
       } else {
-        runNow(false);
+        // Always rebuild index on a fresh `/` or `?` so text streamed onto an existing line is never missed (astra 797 #2)
+        runNow(opts.kind === "fresh", null);
       }
     },
     [getPaneSearchParts, ensureFullWatchingTranscript],
@@ -2753,6 +2770,15 @@ export function WorkspaceApp({
     },
     [getPaneSearchParts],
   );
+
+  // Invalidate cached native display indices whenever underlying message/transcript content updates (astra 797 #2)
+  useEffect(() => {
+    invalidateNativeDisplayIndex(streamSearchCtrl);
+  }, [transcripts, threads, localMessagesByConv, streamSearchCtrl]);
+
+  useEffect(() => {
+    invalidateNativeDisplayIndex(threadSearchCtrl);
+  }, [threadCache, threadSearchCtrl]);
 
   // Re-resolve active match anchor & re-sync highlights cleanly after terminal resize or `o` zoom reflows (astra 791 #3)
   useEffect(() => {
