@@ -1,6 +1,10 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ScrollBoxRenderable } from "@opentui/core";
 import { createRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
 import type {
   AgentSession,
   BoardMessage,
@@ -2868,6 +2872,96 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).toContain("/slash ?question");
     } finally {
       tui.unmount();
+    }
+  });
+
+  it("fetches older retained ProtocolSessionManager transcript turns on demand for Watching search & g, and keeps them across live refreshes (astra 793)", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "hq2-watching-proto-"));
+    try {
+      const streamsDir = join(tmpHome, "streams");
+      mkdirSync(streamsDir, { recursive: true });
+      const sessionId = "sess_proto_150";
+      const rows = Array.from({ length: 150 }, (_, idx) => {
+        const turnNum = idx + 1;
+        return JSON.stringify({
+          id: `t_${turnNum}`,
+          kind: "assistant",
+          text:
+            turnNum === 9
+              ? "UNIQUE_TURN_009_NEEDLE found in older protocol history"
+              : `Protocol turn ${String(turnNum).padStart(3, "0")} standard output`,
+          timestamp: new Date(1800000000000 + idx * 1000).toISOString(),
+        });
+      });
+      writeFileSync(join(streamsDir, `${sessionId}.items.jsonl`), `${rows.join("\n")}\n`, "utf8");
+
+      const manager = new ProtocolSessionManager(
+        {
+          buildCommand: async () => {
+            throw new Error("not used in read-only transcript test");
+          },
+          onSessionIdDiscovered: () => {},
+          onSessionPersisted: () => {},
+          onStatusChange: () => {},
+          onQueueChanged: () => {},
+          onTurnCompleted: () => {},
+        },
+        { hq2Home: tmpHome },
+      );
+
+      const session = makeAgent(sessionId, "ProtoAgent", { runtimeMode: "protocol" });
+      const snap = makeSnapshot({ sessions: [session] });
+      snap.workspace!.lastConversationId = `standalone:${sessionId}`;
+
+      const requestedLimits: number[] = [];
+      const { backend } = makeBackend(snap, {
+        getTranscript: async (_sid, maxItems) => {
+          requestedLimits.push(maxItems ?? 120);
+          return manager.getTranscript(session, maxItems);
+        },
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 120, rows: 32 },
+      );
+      try {
+        await tui.settle();
+        // Open Watching view via /watch
+        tui.stdin.write("/watch\r");
+        await tui.settle();
+        await keys(tui, ESC);
+        await tui.settle();
+
+        // Initial background fetch stays lean (80 items)
+        expect(requestedLimits.some((n) => n === 80)).toBe(true);
+        expect(tui.lastFrame()).toContain("/80");
+
+        // Search for turn 9 (older than the 80-turn tail!) -> fetches 240 from real ProtocolSessionManager and lands on turn 9!
+        tui.stdin.write("/UNIQUE_TURN_009_NEEDLE\r");
+        await tui.settle();
+        await tui.settle();
+        const foundFrame = tui.lastFrame();
+        expect(requestedLimits.some((n) => n >= 240)).toBe(true);
+        expect(foundFrame).toContain("match 1/1");
+        expect(foundFrame).toContain("UNIQUE_TURN_009_NEEDLE");
+        expect(foundFrame).toContain("/150");
+        expect(foundFrame).toContain("▸");
+
+        // Append a new live item (151st) and let a subsequent live refresh fire -> MUST request 240 (NOT drop back to 80!)
+        manager.appendNotice(sessionId, "Live notice 151 arrived");
+        const countBeforeRefresh = requestedLimits.length;
+        // Wait for the 1.2s background transcript refresh tick
+        await new Promise((r) => setTimeout(r, 1350));
+        await tui.settle();
+        expect(requestedLimits.length).toBeGreaterThan(countBeforeRefresh);
+        expect(requestedLimits[requestedLimits.length - 1]).toBe(240);
+        expect(tui.lastFrame()).toContain("/151");
+      } finally {
+        tui.unmount();
+      }
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });

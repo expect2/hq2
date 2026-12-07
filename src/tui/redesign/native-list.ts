@@ -58,7 +58,7 @@ export function useHq2MarkdownStyle(): SyntaxStyle {
 }
 
 export interface WindowedHistoryBridge {
-  ensureIndexMounted: (index: number) => void;
+  ensureIndexMounted: (index: number, opts?: { scrollTop?: boolean }) => void;
   getStartIndex: () => number;
   /** Runs `cb` once after React commits the current/pending expansion and OpenTUI lays out. */
   runAfterMount: (cb: () => void, opts?: { afterLayoutOnly?: boolean }) => void;
@@ -175,10 +175,17 @@ export function useWindowedHistory(params: {
     return true;
   }, [scrollRef, anchorNodeIdPrefix]);
 
-  const ensureIndexMounted = useCallback((index: number) => {
+  const ensureIndexMounted = useCallback((index: number, opts?: { scrollTop?: boolean }) => {
     const target = Math.max(0, Math.min(index, Math.max(0, totalCountRef.current - 1)));
+    const wantScrollTop = opts?.scrollTop ?? true;
     if (target === 0) {
-      pendingScrollTopRef.current = true;
+      if (wantScrollTop) {
+        pendingScrollTopRef.current = true;
+      }
+      pinnedStartRef.current = 0;
+      startIndexRef.current = 0;
+      setLimit(Number.MAX_SAFE_INTEGER);
+      return;
     }
     if (target < startIndexRef.current) {
       pinnedStartRef.current = target;

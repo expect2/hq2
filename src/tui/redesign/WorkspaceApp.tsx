@@ -410,6 +410,8 @@ export function WorkspaceApp({
   const threadHistoryBridgeRef = useRef<WindowedHistoryBridge | null>(null);
   const targetRef = useRef<WorkspaceNavTarget>(target);
   targetRef.current = target;
+  const expandedTranscriptSessionsRef = useRef<Set<string>>(new Set());
+  const inFlightFullTranscriptRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const activityIdxRef = useRef(activityIdx);
   activityIdxRef.current = activityIdx;
 
@@ -436,6 +438,37 @@ export function WorkspaceApp({
     [isScrollBoxScrolledUp],
   );
 
+  const ensureFullWatchingTranscript = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      if (!backend.getTranscript) return false;
+      if (expandedTranscriptSessionsRef.current.has(sessionId)) return false;
+      const existing = inFlightFullTranscriptRef.current.get(sessionId);
+      if (existing) return existing;
+      const task = (async () => {
+        try {
+          expandedTranscriptSessionsRef.current.add(sessionId);
+          const tr = await backend.getTranscript!(sessionId, 240);
+          const nextSig = transcriptSignature(tr);
+          setTranscripts((prev) => {
+            if (transcriptSignature(prev.get(sessionId)) === nextSig) return prev;
+            const next = new Map(prev);
+            next.set(sessionId, tr);
+            return next;
+          });
+          return true;
+        } catch {
+          expandedTranscriptSessionsRef.current.delete(sessionId);
+          return false;
+        } finally {
+          inFlightFullTranscriptRef.current.delete(sessionId);
+        }
+      })();
+      inFlightFullTranscriptRef.current.set(sessionId, task);
+      return task;
+    },
+    [backend],
+  );
+
   const scrollPaneTo = useCallback((which: "stream" | "thread" | "activity", pos: "top" | "bottom") => {
     const sb =
       which === "thread"
@@ -445,14 +478,37 @@ export function WorkspaceApp({
           : streamScrollRef.current;
     const expandRef =
       which === "thread" ? threadExpandRef : which === "stream" ? streamExpandRef : null;
+    const bridge =
+      which === "thread" ? threadHistoryBridgeRef.current : which === "stream" ? streamHistoryBridgeRef.current : null;
     if (pos === "top") {
-      expandRef?.current?.(0);
-      if (sb && !sb.isDestroyed) {
-        sb.scrollTo(0);
-        sb.afterLayout(() => {
-          if (!sb.isDestroyed) sb.scrollTo(0);
+      const scrollTopNow = () => {
+        expandRef?.current?.(0);
+        if (sb && !sb.isDestroyed) {
+          sb.scrollTo(0);
+          sb.afterLayout(() => {
+            if (!sb.isDestroyed) sb.scrollTo(0);
+          });
+        }
+      };
+      if (
+        which === "stream" &&
+        targetRef.current.kind === "session" &&
+        !expandedTranscriptSessionsRef.current.has(targetRef.current.sessionId)
+      ) {
+        const sid = targetRef.current.sessionId;
+        scrollTopNow();
+        void ensureFullWatchingTranscript(sid).then((fetched) => {
+          if (!fetched) return;
+          if (targetRef.current.kind !== "session" || targetRef.current.sessionId !== sid) return;
+          bridge?.ensureIndexMounted(0, { scrollTop: true });
+          bridge?.runAfterMount(() => {
+            if (sb && !sb.isDestroyed) sb.scrollTo(0);
+            setReaderLayoutRev((n) => n + 1);
+          }, { afterLayoutOnly: true });
         });
+        return;
       }
+      scrollTopNow();
     } else {
       if (sb && !sb.isDestroyed) {
         sb.scrollTo(Infinity);
@@ -462,7 +518,7 @@ export function WorkspaceApp({
       }
       if (which === "stream") setUnreadBelowCount(0);
     }
-  }, []);
+  }, [ensureFullWatchingTranscript]);
 
   const scrollActivityIntoView = useCallback((itemId?: string) => {
     const sb = activityScrollRef.current;
@@ -625,7 +681,8 @@ export function WorkspaceApp({
       const targets = snapshot.sessions.filter((s) => activeIds.has(s.id));
       for (const s of targets) {
         try {
-          const tr = await backend.getTranscript(s.id, 80);
+          const limit = expandedTranscriptSessionsRef.current.has(s.id) ? 240 : 80;
+          const tr = await backend.getTranscript(s.id, limit);
           if (!alive) return;
           const nextSig = transcriptSignature(tr);
           setTranscripts((prev) => {
@@ -664,8 +721,9 @@ export function WorkspaceApp({
   useEffect(() => {
     if (!focusedTranscriptSessionId || !backend.getTranscript) return;
     let alive = true;
+    const limit = expandedTranscriptSessionsRef.current.has(focusedTranscriptSessionId) ? 240 : 80;
     void backend
-      .getTranscript(focusedTranscriptSessionId, 80)
+      .getTranscript(focusedTranscriptSessionId, limit)
       .then((tr) => {
         if (!alive) return;
         const nextSig = transcriptSignature(tr);
@@ -2414,14 +2472,30 @@ export function WorkspaceApp({
         });
         setReaderLayoutRev((n) => n + 1);
       };
-      if (bridge && bridge.getStartIndex() > 0) {
-        bridge.ensureIndexMounted(0);
-        bridge.runAfterMount(applyExact);
-      } else {
-        applyExact();
+      const runWithMountedHistory = () => {
+        if (bridge && bridge.getStartIndex() > 0) {
+          bridge.ensureIndexMounted(0, { scrollTop: false });
+          bridge.runAfterMount(applyExact);
+        } else {
+          applyExact();
+        }
+      };
+      if (
+        which === "stream" &&
+        targetRef.current.kind === "session" &&
+        !expandedTranscriptSessionsRef.current.has(targetRef.current.sessionId)
+      ) {
+        const sid = targetRef.current.sessionId;
+        void ensureFullWatchingTranscript(sid).then(() => {
+          if (targetRef.current.kind !== "session" || targetRef.current.sessionId !== sid) return;
+          bridge?.ensureIndexMounted(0, { scrollTop: false });
+          bridge?.runAfterMount(applyExact, { afterLayoutOnly: true });
+        });
+        return;
       }
+      runWithMountedHistory();
     },
-    [scrollPaneTo],
+    [scrollPaneTo, ensureFullWatchingTranscript],
   );
 
   const jumpPaneToPercent = useCallback(
@@ -2456,14 +2530,27 @@ export function WorkspaceApp({
         });
         setReaderLayoutRev((n) => n + 1);
       };
+      if (
+        which === "stream" &&
+        targetRef.current.kind === "session" &&
+        !expandedTranscriptSessionsRef.current.has(targetRef.current.sessionId)
+      ) {
+        const sid = targetRef.current.sessionId;
+        void ensureFullWatchingTranscript(sid).then(() => {
+          if (targetRef.current.kind !== "session" || targetRef.current.sessionId !== sid) return;
+          bridge?.ensureIndexMounted(0, { scrollTop: false });
+          bridge?.runAfterMount(applyExact, { afterLayoutOnly: true });
+        });
+        return;
+      }
       if (bridge && bridge.getStartIndex() > 0) {
-        bridge.ensureIndexMounted(0);
+        bridge.ensureIndexMounted(0, { scrollTop: false });
         bridge.runAfterMount(applyExact);
       } else {
         applyExact();
       }
     },
-    [scrollPaneTo],
+    [scrollPaneTo, ensureFullWatchingTranscript],
   );
 
   // Commit (b): Native whole-history search (`/pat`, `?pat`, `n`/`N`, `Alt+u`) over real laid-out leaves
@@ -2605,15 +2692,31 @@ export function WorkspaceApp({
         setReaderLayoutRev((n) => n + 1);
       };
 
+      // In Watching, fetch older retained transcript turns on demand from ProtocolSessionManager (up to 240)
+      // before running whole-history search so turns older than the 80-turn live tail are found (astra 793)!
+      if (
+        which === "stream" &&
+        targetRef.current.kind === "session" &&
+        !expandedTranscriptSessionsRef.current.has(targetRef.current.sessionId)
+      ) {
+        const sid = targetRef.current.sessionId;
+        void ensureFullWatchingTranscript(sid).then(() => {
+          if (targetRef.current.kind !== "session" || targetRef.current.sessionId !== sid) return;
+          bridge?.ensureIndexMounted(0, { scrollTop: false });
+          bridge?.runAfterMount(() => runNow(true), { afterLayoutOnly: true });
+        });
+        return;
+      }
+
       // Ensure full native history is mounted and laid out before indexing (283 ms once on 751 replies)
       if (bridge && bridge.getStartIndex() > 0) {
-        bridge.ensureIndexMounted(0);
+        bridge.ensureIndexMounted(0, { scrollTop: false });
         bridge.runAfterMount(() => runNow(true), { afterLayoutOnly: true });
       } else {
         runNow(false);
       }
     },
-    [getPaneSearchParts],
+    [getPaneSearchParts, ensureFullWatchingTranscript],
   );
 
   const togglePaneSearchHighlight = useCallback(
