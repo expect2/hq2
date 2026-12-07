@@ -42,7 +42,31 @@ export interface NewTeamModalProps {
   onCreateSession(params: CreateSessionParams): Promise<void>;
   onEditTemplate?(name: string): Promise<void>;
   onEditContextInEditor?(initialText: string, teamNameHint: string): Promise<string | null>;
+  /**
+   * Shows "Agents" and "Agent kind" right under the team name so a new team starts with its agents (default two).
+   * Without it the team is created empty, as before.
+   */
+  withAgents?: boolean;
   onClose(): void;
+}
+
+/** Most agents a team can be created with in one go. */
+const MAX_NEW_TEAM_AGENTS = 8;
+/** How many agents a new team gets unless the human changes it (or the chosen template suggests roles). */
+export const DEFAULT_NEW_TEAM_AGENTS = 2;
+
+/** The agents a new team starts with: `count` agents of one kind, or of every kind in turn ("mixed"). */
+export function buildNewTeamSlots(
+  count: number,
+  kind: HarnessId | "mixed",
+  harnesses: readonly HarnessId[],
+  roles: readonly string[] = [],
+): CreateTeamParams["slots"] {
+  return Array.from({ length: Math.max(0, count) }, (_, i) => {
+    const harness = kind === "mixed" ? (harnesses[i % Math.max(1, harnesses.length)] ?? "claude") : kind;
+    const role = roles[i];
+    return role ? { harness, role } : { harness };
+  });
 }
 
 type TeamStartChoice =
@@ -81,6 +105,9 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const [harnessIdx, setHarnessIdx] = useState(0);
   const [hostIdx, setHostIdx] = useState(0);
   const [permIdx, setPermIdx] = useState(0);
+  const [agentCount, setAgentCount] = useState(DEFAULT_NEW_TEAM_AGENTS);
+  const [agentCountTouched, setAgentCountTouched] = useState(false);
+  const [agentKindIdx, setAgentKindIdx] = useState(0);
   const [focusedField, setFocusedField] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -113,8 +140,18 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const selectedPerm = PERM_CYCLE[permIdx % PERM_CYCLE.length] ?? "auto";
 
   const hasTemplate = selectedTemplate !== null;
-  const contextFieldIdx = hasTemplate ? 4 : 3;
-  const fieldCount = mode === "team" ? (hasTemplate ? 5 : 4) : 5;
+  // Team fields: name, [agents, agent kind], cooperation, directory, [task], context.
+  const withAgents = Boolean(props.withAgents);
+  const agentKinds: Array<HarnessId | "mixed"> = harnesses.length > 1 ? [...harnesses, "mixed"] : [...harnesses];
+  const selectedAgentKind = agentKinds[agentKindIdx % agentKinds.length] ?? "claude";
+  const fieldShift = withAgents ? 2 : 0;
+  const agentsFieldIdx = withAgents ? 1 : -1;
+  const agentKindFieldIdx = withAgents ? 2 : -1;
+  const coopFieldIdx = 1 + fieldShift;
+  const dirFieldIdx = 2 + fieldShift;
+  const taskFieldIdx = hasTemplate ? 3 + fieldShift : -1;
+  const contextFieldIdx = (hasTemplate ? 4 : 3) + fieldShift;
+  const fieldCount = mode === "team" ? contextFieldIdx + 1 : 5;
 
   const selectSourceIdx = (nextIdx: number) => {
     const normalized = ((nextIdx % startChoices.length) + startChoices.length) % startChoices.length;
@@ -126,6 +163,12 @@ export function NewTeamModal(props: NewTeamModalProps) {
       } else {
         setContextText("");
       }
+    }
+    // A template that names roles suggests one agent per role, unless the human already chose a number.
+    if (withAgents && !agentCountTouched) {
+      const nextChoice = startChoices[normalized];
+      const roles = nextChoice?.kind === "template" ? nextChoice.template.suggestedRoles : [];
+      setAgentCount(roles.length > 0 ? Math.min(MAX_NEW_TEAM_AGENTS, roles.length) : DEFAULT_NEW_TEAM_AGENTS);
     }
   };
 
@@ -158,7 +201,9 @@ export function NewTeamModal(props: NewTeamModalProps) {
           task: hasTemplate ? liveTask.trim() || undefined : undefined,
           context: finalContext,
           cwd: effectiveCwd,
-          slots: [],
+          slots: withAgents
+            ? buildNewTeamSlots(agentCount, selectedAgentKind, harnesses, selectedTemplate?.suggestedRoles ?? [])
+            : [],
         });
         props.onClose();
       } catch (err) {
@@ -192,12 +237,12 @@ export function NewTeamModal(props: NewTeamModalProps) {
         if (clean && !insertTextAtCursor(teamNameInputRef.current, clean)) {
           setTeamName((s) => `${s}${clean}`);
         }
-      } else if (focusedField === 2) {
+      } else if (focusedField === dirFieldIdx) {
         const clean = sanitizePastedText(raw, { singleLine: true });
         if (clean && !insertTextAtCursor(dirInputRef.current, clean)) {
           setDirText((s) => `${s}${clean}`);
         }
-      } else if (hasTemplate && focusedField === 3) {
+      } else if (hasTemplate && focusedField === taskFieldIdx) {
         const clean = sanitizePastedText(raw, { singleLine: true });
         if (clean && !insertTextAtCursor(taskInputRef.current, clean)) {
           setTaskText((s) => `${s}${clean}`);
@@ -279,14 +324,28 @@ export function NewTeamModal(props: NewTeamModalProps) {
     if (mode === "team") {
       // Without template: 0: teamName, 1: startFrom, 2: directory, 3: context
       // With template:    0: teamName, 1: startFrom, 2: directory, 3: task, 4: context
-      if (focusedField === 0) {
+      // With `withAgents`, "agents" and "agent kind" come right after the name and shift the rest by two.
+      if (focusedField === agentsFieldIdx) {
+        if (key.name === "left" || key.name === "right" || key.name === "space") {
+          setAgentCountTouched(true);
+          setAgentCount((n) =>
+            key.name === "left" ? Math.max(0, n - 1) : Math.min(MAX_NEW_TEAM_AGENTS, n + 1),
+          );
+        } else if (key.sequence && /^[0-9]$/.test(key.sequence)) {
+          setAgentCountTouched(true);
+          setAgentCount(Math.min(MAX_NEW_TEAM_AGENTS, Number(key.sequence)));
+        }
+      } else if (focusedField === agentKindFieldIdx) {
+        if (key.name === "left") setAgentKindIdx((i) => (i - 1 + agentKinds.length) % agentKinds.length);
+        if (key.name === "right" || key.name === "space") setAgentKindIdx((i) => (i + 1) % agentKinds.length);
+      } else if (focusedField === 0) {
         if (!teamNameInputRef.current?.focused) {
           if (key.name === "backspace") setTeamName((s) => s.slice(0, -1));
           else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
             setTeamName((s) => `${s}${key.sequence}`);
           }
         }
-      } else if (focusedField === 1) {
+      } else if (focusedField === coopFieldIdx) {
         if (key.name === "left") {
           selectSourceIdx(sourceIdx - 1);
         }
@@ -298,14 +357,14 @@ export function NewTeamModal(props: NewTeamModalProps) {
             setError(err instanceof Error ? err.message : String(err));
           });
         }
-      } else if (focusedField === 2) {
+      } else if (focusedField === dirFieldIdx) {
         if (!dirInputRef.current?.focused) {
           if (key.name === "backspace") setDirText((s) => s.slice(0, -1));
           else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
             setDirText((s) => `${s}${key.sequence}`);
           }
         }
-      } else if (hasTemplate && focusedField === 3) {
+      } else if (hasTemplate && focusedField === taskFieldIdx) {
         if (!taskInputRef.current?.focused) {
           if (key.name === "backspace") setTaskText((s) => s.slice(0, -1));
           else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
@@ -402,7 +461,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
     { key: "↑↓", label: "move", priority: 3 },
     { key: "←→", label: "cycle", priority: 1 },
   ];
-  if (mode === "team" && focusedField === 1 && selectedTemplate && props.onEditTemplate) {
+  if (mode === "team" && focusedField === coopFieldIdx && selectedTemplate && props.onEditTemplate) {
     hints.push({ key: "e", label: "edit template", priority: 4 });
   }
   if (mode === "team" && focusedField === contextFieldIdx && props.onEditContextInEditor) {
@@ -441,8 +500,27 @@ export function NewTeamModal(props: NewTeamModalProps) {
             placeholder="(type team name...)"
             inputRef={teamNameInputRef}
           />
-          <FieldRow focused={focusedField === 1} label="Cooperation" labelWidth={labelW}>
-            <CycleValue value={sourceValue} note={sourceNote} focused={focusedField === 1} width={valueW} />
+          {withAgents ? (
+            <>
+              <FieldRow focused={focusedField === agentsFieldIdx} label="Agents" labelWidth={labelW}>
+                <CycleValue
+                  value={`${agentCount} ${agentCount === 1 ? "agent" : "agents"}`}
+                  note={agentCount === 0 ? "(an empty team: add agents later)" : "(started with the team)"}
+                  focused={focusedField === agentsFieldIdx}
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={focusedField === agentKindFieldIdx} label="Agent kind" labelWidth={labelW}>
+                <CycleValue
+                  value={selectedAgentKind === "mixed" ? `mixed (${harnesses.join(", ")})` : selectedAgentKind}
+                  focused={focusedField === agentKindFieldIdx}
+                  width={valueW}
+                />
+              </FieldRow>
+            </>
+          ) : null}
+          <FieldRow focused={focusedField === coopFieldIdx} label="Cooperation" labelWidth={labelW}>
+            <CycleValue value={sourceValue} note={sourceNote} focused={focusedField === coopFieldIdx} width={valueW} />
           </FieldRow>
           {selectedTemplate?.description ? (
             <box flexDirection="row" height={1}>
@@ -455,7 +533,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
             </box>
           ) : null}
           <InputFieldRow
-            focused={focusedField === 2}
+            focused={focusedField === dirFieldIdx}
             label="Directory"
             labelWidth={labelW}
             value={dirText}
@@ -465,7 +543,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
           />
           {hasTemplate ? (
             <InputFieldRow
-              focused={focusedField === 3}
+              focused={focusedField === taskFieldIdx}
               label="Focus / Task"
               labelWidth={labelW}
               value={taskText}
@@ -503,7 +581,11 @@ export function NewTeamModal(props: NewTeamModalProps) {
           <box marginTop={1} flexShrink={0}>
             <Note
               width={innerW}
-              text="Later: c switches the cooperation model and e edits domain context on the team row."
+              text={
+                withAgents
+                  ? "Later: a on the team in the list adds an agent."
+                  : "Later: c switches the cooperation model and e edits domain context on the team row."
+              }
             />
           </box>
         </box>

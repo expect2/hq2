@@ -10,6 +10,7 @@ import type {
   PendingInteraction,
   PermissionDecision,
   SessionTranscriptSnapshot,
+  Team,
 } from "../../shared/protocol.js";
 import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
 import {
@@ -129,6 +130,7 @@ import {
 } from "./nav-model.js";
 import { createMemoryReadStateStore, type ReadStateStore } from "./read-state.js";
 import { TeamPage } from "./TeamPage.js";
+import { mergeAddedSession, mergeCreatedTeam } from "./setup-model.js";
 import { resolveWorkspaceTypingIndicators } from "./TypingIndicatorBar.js";
 import {
   extractCreatedMessage,
@@ -463,6 +465,9 @@ export function WorkspaceApp({
   const [agentActionIdx, setAgentActionIdx] = useState(0);
   const [threadPassageIdx, setThreadPassageIdx] = useState(0);
   const [threadGuestsExpanded, setThreadGuestsExpanded] = useState(false);
+  /** In the thread's guest strip: the lit guest, and the guest whose removal waits for a second `x`. */
+  const [threadGuestIdx, setThreadGuestIdx] = useState(0);
+  const [pendingGuestRemoval, setPendingGuestRemoval] = useState<string | null>(null);
 
   // Full `less` READER state (Commit (a): counts, explicit F follow, o zoom, status & position indicator)
   const [readerCountPrefix, setReaderCountPrefix] = useState("");
@@ -1239,6 +1244,8 @@ export function WorkspaceApp({
   const activeThreadPanelId = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
   useEffect(() => {
     setThreadGuestsExpanded(false);
+    setThreadGuestIdx(0);
+    setPendingGuestRemoval(null);
     setThreadFollowMode(false);
     updateReaderCountPrefix("");
     setReaderStatusMsg(null);
@@ -1315,6 +1322,22 @@ export function WorkspaceApp({
       ranking: workspace.pointPersonRanking,
     });
   }, [activeTeam, activeGroup, activeConvId, activeMembers, workspace]);
+
+  /** The team a row of the list belongs to: the team's own row or one of its agents. */
+  const sidebarItemTeam = useCallback(
+    (item: SidebarItem | undefined): Team | undefined => {
+      if (item?.kind === "team") return item.team;
+      if (item?.kind === "agent") return snapshot.teams.find((t) => t.id === item.teamId);
+      return undefined;
+    },
+    [snapshot.teams],
+  );
+
+  /** Opens "Add Teammate" for a team (the same dialog the older screen opens with `+`). */
+  const openAddAgent = useCallback((team: Team) => {
+    setPaletteOpen(false);
+    setLegacyModal({ kind: "add-member", team });
+  }, []);
 
   const activeArtifacts = useMemo(
     () => artifacts.filter((a) => a.conversationId === activeConvId),
@@ -2858,6 +2881,38 @@ export function WorkspaceApp({
         run: () => setDialog({ kind: "help" }),
       },
     ];
+    if (activeTeam) {
+      const team = activeTeam;
+      cmds.push({
+        id: "add-agent",
+        title: `Add an agent to #${team.name}`,
+        section: "Actions",
+        run: () => openAddAgent(team),
+      });
+    }
+    if (activeTeam || activeGroup) {
+      // The point person answers when the human mentions no one. One action per member; the current one is marked.
+      const where = activeTeam ? `#${activeTeam.name}` : (activeGroup?.name ?? "");
+      for (const m of activeMembers) {
+        const isCurrent = m.id === activePointPerson?.id;
+        cmds.push({
+          id: `point-${m.id}`,
+          title: `Point person for ${where}: ${m.name}`,
+          section: "Actions",
+          detail: isCurrent ? "current" : "answers when you mention no one",
+          run: () => {
+            if (!backend.setPointPerson) {
+              pushToast("warn", "Choosing the point person needs the updated hq2d daemon.");
+              return;
+            }
+            // The page's top line ("<name> answers first") shows the change; a toast would cover that line.
+            void backend.setPointPerson(activeConvId, m.id).catch((err: unknown) => {
+              pushToast("error", `Could not make ${m.name} the point person: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          },
+        });
+      }
+    }
     if (activeTeam || activeGroup) {
       cmds.push({
         id: "open-panes",
@@ -3023,6 +3078,11 @@ export function WorkspaceApp({
     threads,
     teamPageData,
     humanHandles,
+    activeMembers,
+    activePointPerson,
+    activeConvId,
+    openAddAgent,
+    pushToast,
   ]);
 
   // A paste that arrives before the message box exists (right after opening a thread) is held like typed text.
@@ -3178,6 +3238,19 @@ export function WorkspaceApp({
       }
     },
     [openThread, setFocusRegion],
+  );
+
+  /** After New Team: the team and its agents are in the list at once, and its page is open. */
+  const handleTeamCreated = useCallback(
+    (created: { team: Team; sessions: AgentSession[] }) => {
+      setSnapshot((prev) => mergeCreatedTeam(prev, created));
+      setSidebarRevealed(false);
+      setSidePanel(null);
+      // No toast: the page's top line ("2 agents · … answers first") and the list show the result, and a toast
+      // would cover that line.
+      openConversationPage({ kind: "team", teamId: created.team.id }, created.team.boardChannel);
+    },
+    [openConversationPage],
   );
 
   // A team with a single thread opens straight into it.
@@ -5001,6 +5074,15 @@ export function WorkspaceApp({
         return;
       }
       if (focusRegion === "panel" && sidePanel?.kind === "thread") {
+        // The guest strip closes first: a removal waiting for its second `x` is dropped, then the list folds.
+        if (pendingGuestRemoval) {
+          setPendingGuestRemoval(null);
+          return;
+        }
+        if (threadGuestsExpanded && activeThreadGuests.length > 1) {
+          setThreadGuestsExpanded(false);
+          return;
+        }
         closeThread();
         return;
       }
@@ -5362,6 +5444,12 @@ export function WorkspaceApp({
       } else if (!key.ctrl && !key.meta && key.sequence === "n") {
         key.preventDefault();
         setLegacyModal({ kind: "new", initialMode: "team" });
+      } else if (!key.ctrl && !key.meta && key.sequence === "a") {
+        const team = sidebarItemTeam(sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)]);
+        if (team) {
+          key.preventDefault();
+          openAddAgent(team);
+        }
       } else if (!key.ctrl && !key.meta && key.sequence === "m") {
         key.preventDefault();
         setLegacyModal({ kind: "import" });
@@ -5784,6 +5872,36 @@ export function WorkspaceApp({
         // passages replies point to.
         const cardActions = threadCardActions;
         const openables = cardActions.length + passages.length;
+        // The guest strip: with it open ↑↓ choose a guest; `x` twice removes the lit guest (the only one when there
+        // is a single guest). Any other key drops a removal waiting for its second `x`.
+        const guests = activeThreadGuests;
+        const plainKey = !key.ctrl && !key.meta;
+        const stripOpen = threadGuestsExpanded && guests.length > 1;
+        const isX = plainKey && key.sequence === "x";
+        if (pendingGuestRemoval && !isX) setPendingGuestRemoval(null);
+        if (stripOpen && (key.name === "up" || key.name === "down")) {
+          key.preventDefault();
+          setThreadGuestIdx((i) => {
+            const cur = Math.min(Math.max(0, i), guests.length - 1);
+            return key.name === "up" ? Math.max(0, cur - 1) : Math.min(guests.length - 1, cur + 1);
+          });
+          return;
+        }
+        if (isX && (stripOpen || guests.length === 1)) {
+          key.preventDefault();
+          const g = guests.length === 1 ? guests[0]! : guests[Math.min(Math.max(0, threadGuestIdx), guests.length - 1)]!;
+          if (pendingGuestRemoval === g.profile) {
+            setPendingGuestRemoval(null);
+            setThreadGuestIdx((i) => Math.max(0, Math.min(i, guests.length - 2)));
+            const threadId = sidePanel.threadId;
+            void backend.removeThreadGuest?.(threadId, g.profile).then(() => {
+              pushToast("info", `Removed ${g.name} from this thread.`);
+            });
+          } else {
+            setPendingGuestRemoval(g.profile);
+          }
+          return;
+        }
         if (
           handleLessScrollKey("thread", {
             arrowsSelectItems: openables > 0,
@@ -5795,6 +5913,7 @@ export function WorkspaceApp({
         if (!key.ctrl && !key.meta && key.sequence === "p" && activeThreadGuests.length > 1) {
           key.preventDefault();
           setThreadGuestsExpanded((v) => !v);
+          setPendingGuestRemoval(null);
           return;
         }
         if (key.name === "left") {
@@ -6225,6 +6344,12 @@ export function WorkspaceApp({
                 guests={activeThreadGuests}
                 guestsExpanded={threadGuestsExpanded}
                 onToggleGuests={() => setThreadGuestsExpanded((v) => !v)}
+                selectedGuestIndex={
+                  threadGuestsExpanded && focusRegion === "panel"
+                    ? Math.min(threadGuestIdx, Math.max(0, activeThreadGuests.length - 1))
+                    : -1
+                }
+                pendingGuestRemoval={pendingGuestRemoval}
                 narrowMode={layout.narrowMode}
                 focusedRegion={
                   !overlayOpen && !readerPrompt && focusRegion === "panel-composer"
@@ -6397,12 +6522,14 @@ export function WorkspaceApp({
           } else if (isWorkspaceEmpty && isTypingMode) {
             hints = [{ key: "↵", label: "send" }, { key: "↑", label: "setup actions" }, jumpHint];
           } else if (focusRegion === "sidebar") {
+            // On a team or one of its agents, `a` adds an agent to that team (in place of "? all keys").
+            const litTeam = sidebarItemTeam(sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)]);
             hints = [
               { key: "↑↓", label: "move" },
               { key: "↵", label: "open" },
               { key: "n", label: "new team" },
               jumpHint,
-              { key: "?", label: "all keys" },
+              litTeam ? { key: "a", label: "add agent" } : { key: "?", label: "all keys" },
             ];
           } else if (isTypingMode && onTeamPage && !answeringRequest) {
             hints = [
@@ -6689,6 +6816,9 @@ export function WorkspaceApp({
           setBoardThreads={setThreads}
           refreshTemplates={refreshTemplates}
           onAppearanceChange={() => setAppearanceTick((v) => v + 1)}
+          newTeamWithAgents
+          onTeamCreated={handleTeamCreated}
+          onMemberAdded={(session) => setSnapshot((prev) => mergeAddedSession(prev, session))}
         />
       ) : null}
     </box>
