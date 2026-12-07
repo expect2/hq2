@@ -1197,5 +1197,26 @@ describe("Vercel Board resolution, wakeup triggers & anti-loop circuit breaker",
     expect(thread).toBeTruthy();
     expect(thread!.replies.map((r) => r.by?.handle)).toEqual([accountId, otherId]);
     expect(thread!.replies.map((r) => r.by?.name)).toEqual(["former-reader", "current-reader"]);
+
+    // Also prefers principal.userId when mixed payloads include readable author.handle or by.handle (astra 958)
+    for (const source of ["principal", "author", "by"] as const) {
+      const mixed = {
+        id: rootId,
+        text: "Ready for review",
+        createdBy: { principal: { userId: accountId, username: "reader-one" } },
+        ...(source === "principal" ? {} : { [source]: { handle: "reader-one", name: "Reader One" } }),
+      };
+      const mixedClient = new DirectBoardHttpClient({
+        fetchImpl: (async () => Response.json({ messages: [mixed] })) as unknown as typeof fetch,
+      });
+      const mixedThread = await mixedClient.readThread(
+        "https://example.test/v1/messageboard/boards/brd_fixture",
+        "fixture",
+        rootId,
+        { cachedChannel: "hq/core" },
+      );
+      expect(mixedThread?.root.by?.handle).toBe(accountId);
+      expect(mixedThread?.root.by?.name).toBe(source === "principal" ? "reader-one" : "Reader One");
+    }
   });
 });

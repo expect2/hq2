@@ -205,21 +205,30 @@ function normalizeHttpMessage(
     typeof principalObj?.username === "string" && principalObj.username.trim()
       ? principalObj.username.trim()
       : undefined;
-
-  const handle =
-    (typeof authorObj?.handle === "string" && authorObj.handle.trim()
+  const authorHandle =
+    typeof authorObj?.handle === "string" && authorObj.handle.trim()
       ? authorObj.handle.trim()
-      : undefined) ??
-    (typeof byObj?.handle === "string" && byObj.handle.trim() ? byObj.handle.trim() : undefined) ??
-    principalUserId ??
-    principalUsername;
+      : undefined;
+  const byHandle =
+    typeof byObj?.handle === "string" && byObj.handle.trim() ? byObj.handle.trim() : undefined;
+
+  // For human authors, always prefer the immutable `principal.userId` over readable handle aliases
+  // so authorship & receipt confirmation stay anchored to the exact account ID (astra 953, 958).
+  const handle = principalUserId ?? authorHandle ?? byHandle ?? principalUsername;
+
+  const fallbackReadableHandle =
+    principalUserId
+      ? (authorHandle && authorHandle !== principalUserId ? authorHandle : undefined) ??
+        (byHandle && byHandle !== principalUserId ? byHandle : undefined)
+      : undefined;
 
   const name =
     (typeof authorObj?.name === "string" && authorObj.name.trim()
       ? authorObj.name.trim()
       : undefined) ??
     (typeof byObj?.name === "string" && byObj.name.trim() ? byObj.name.trim() : undefined) ??
-    principalUsername;
+    principalUsername ??
+    fallbackReadableHandle;
 
   const labels: Record<string, string> = {};
   if (m.labels && typeof m.labels === "object" && !Array.isArray(m.labels)) {
