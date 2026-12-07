@@ -785,7 +785,7 @@ export function readsLaterNote(session: AgentSession): string {
   const waitsForYou =
     Boolean(session.pendingInteraction) || status === "waiting_for_input" || status === "needs_permission";
   return waitsForYou
-    ? `${session.name} waits for your answer first and reads it after that`
+    ? `${session.name} is waiting for you and reads this after you answer`
     : busyReadsLaterNote([session.name]);
 }
 

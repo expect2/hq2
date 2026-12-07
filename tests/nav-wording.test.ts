@@ -11,7 +11,7 @@ describe("why an agent reads a message later", () => {
   });
 
   it("says it waits for the human when it is waiting for a permission or an answer, not that it is busy", () => {
-    const waiting = "mingus waits for your answer first and reads it after that";
+    const waiting = "mingus is waiting for you and reads this after you answer";
     expect(readsLaterNote(agent({ status: "waiting_for_input" }))).toBe(waiting);
     expect(
       readsLaterNote(agent({ status: "working", pendingInteraction: { id: "p1" } as AgentSession["pendingInteraction"] })),
