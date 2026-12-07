@@ -4357,6 +4357,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
             ...s,
             status: "completed" as const,
             activeBoardThreadId: undefined,
+            activeBoardChannel: undefined,
           })),
         },
       });
@@ -4364,8 +4365,87 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).not.toContain("is typing…");
       expect(tui.lastFrame()).not.toContain("are typing…");
       expect(tui.lastFrame()).not.toContain("● typing…");
+
+      // 5. Private unscoped turn (status working, NO activeBoardThreadId/activeBoardChannel) MUST NOT show typing in team thread (astra 872/875)
+      backend.emit({
+        type: "session.updated",
+        session: {
+          ...ella,
+          status: "working",
+          activeBoardThreadId: undefined,
+          activeBoardChannel: undefined,
+        },
+      });
+      await tui.settle();
+      expect(splitRight()).not.toContain("is typing…");
+      expect(tui.lastFrame()).not.toContain("ella is typing…");
     } finally {
       tui.unmount();
+    }
+
+    // 6. Group assistant (hq2) carried on snapshot.assistant.session shows "hq2 is typing…" when targeting group thread & clears on session.updated (astra 872/875)
+    const group = {
+      id: "g-launch",
+      name: "Launch Group",
+      boardChannel: "hq/launch-group",
+      memberSessionIds: [ella.id],
+      memberTeamIds: [],
+      includesAssistant: true,
+      pointPersonId: "assistant",
+      createdAt: "2026-11-20T08:00:00Z",
+    };
+    const asst = makeAgent("assistant", "hq2", {
+      kind: "assistant",
+      boardProfile: "hq2",
+      status: "working",
+      activeBoardThreadId: "th_launch",
+      activeBoardChannel: group.boardChannel,
+    });
+    const gSnap = makeSnapshot({
+      teams: [team],
+      sessions: [{ ...ella, status: "completed", activeBoardThreadId: undefined, activeBoardChannel: undefined }],
+      workspace: {
+        ...createEmptyWorkspaceState(),
+        groups: [group],
+        pointPersonByConversation: { "group:g-launch": "assistant" },
+        lastConversationId: "group:g-launch",
+      },
+      assistant: { config: { enabled: true } as never, session: asst, bugReportRepo: "fixture" },
+    });
+    const launchRoot: BoardMessage = {
+      id: "th_launch",
+      channel: group.boardChannel,
+      by: { profile: "atlas-ella" },
+      createdAt: "2026-11-20T08:00:00Z",
+      text: "Launch plan thread",
+    };
+    const { backend: gBackend } = makeBackend(gSnap, {
+      listBoardThreads: async () => buildThreadSummaries([launchRoot]),
+      readBoardThread: async () => ({ root: launchRoot, replies: [] }),
+    });
+    const gTui = await renderTui(
+      <WorkspaceApp backend={gBackend} initialSnapshot={gSnap} cwd="/repo" />,
+      { columns: 80, rows: 24 },
+    );
+    try {
+      await gTui.settle();
+      expect(gTui.lastFrame()).toContain("hq2 is typing…");
+      await keys(gTui, ESC, "\r");
+      await gTui.settle();
+      expect(gTui.lastFrame()).toContain("hq2 is typing…");
+      gBackend.emit({
+        type: "session.updated",
+        session: {
+          ...asst,
+          status: "completed",
+          activeBoardThreadId: undefined,
+          activeBoardChannel: undefined,
+        },
+      });
+      await gTui.settle();
+      expect(gTui.lastFrame()).not.toContain("hq2 is typing…");
+    } finally {
+      await gTui.unmount();
     }
   });
 

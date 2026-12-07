@@ -29,7 +29,7 @@ import {
   type WorkspaceState,
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
-import { OPTIMISTIC_ID_PREFIX, resolveTypingAgentsForBoard } from "../BoardView.js";
+import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
 import { findNextMatch, type SearchDirection } from "../less-pager.js";
 import { loadTuiPrefs } from "../prefs.js";
 import type { Hq2TuiBackend } from "../App.js";
@@ -109,6 +109,7 @@ import {
   type ThreadGuestEntry,
 } from "./SidePanels.js";
 import { Sidebar, type SidebarItem } from "./Sidebar.js";
+import { resolveWorkspaceTypingIndicators } from "./TypingIndicatorBar.js";
 
 /**
  * Extended backend methods for the redesigned workspace (all optional so the TUI degrades
@@ -756,11 +757,20 @@ export function WorkspaceApp({
         setSnapshot(evt.snapshot);
       } else if (evt.type === "session.updated") {
         setSnapshot((prev) => {
+          const isAsst =
+            prev.assistant?.session?.id === evt.session.id || evt.session.kind === "assistant";
+          const nextAssistant =
+            isAsst && prev.assistant
+              ? { ...prev.assistant, session: evt.session }
+              : prev.assistant;
           const idx = prev.sessions.findIndex((s) => s.id === evt.session.id);
-          if (idx < 0) return { ...prev, sessions: [...prev.sessions, evt.session] };
+          if (idx < 0) {
+            if (isAsst) return { ...prev, assistant: nextAssistant };
+            return { ...prev, sessions: [...prev.sessions, evt.session] };
+          }
           const next = [...prev.sessions];
           next[idx] = evt.session;
-          return { ...prev, sessions: next };
+          return { ...prev, sessions: next, assistant: nextAssistant };
         });
       } else if (evt.type === "board.activity") {
         setBoardActivityTick((n) => n + 1);
@@ -2822,15 +2832,17 @@ export function WorkspaceApp({
   }, [threads, activeBoardChannelKey]);
   const boardTyping = useMemo(
     () =>
-      resolveTypingAgentsForBoard({
+      resolveWorkspaceTypingIndicators({
         sessions: snapshot.sessions,
+        assistantSession: snapshot.assistant?.session,
         teams: snapshot.teams,
-        selectedChannelKey: activeBoardChannelKey || "__none__",
+        activeChannelKey: activeBoardChannelKey,
         visibleThreads: visibleChannelThreads,
         activeThread: sidePanel?.kind === "thread" ? activeThreadObj : null,
       }),
     [
       snapshot.sessions,
+      snapshot.assistant?.session,
       snapshot.teams,
       activeBoardChannelKey,
       visibleChannelThreads,
