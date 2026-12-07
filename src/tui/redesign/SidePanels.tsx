@@ -22,6 +22,7 @@ import {
   makeSearchInlineHook,
   type NativeSearchController,
 } from "./native-search.js";
+import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 
 // =========================================================================
@@ -114,6 +115,7 @@ export interface ThreadDrawerProps {
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
+  filterView?: PaneFilterView | null;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -200,6 +202,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
+  filterView?: PaneFilterView | null;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
 }) {
   const {
@@ -213,6 +216,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     expandHistoryRef,
     historyBridgeRef,
     searchController,
+    filterView,
     onOpenArtifactPassage,
   } = props;
 
@@ -302,6 +306,8 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         <box paddingLeft={2}>
           <text fg={T.muted}>Loading thread…</text>
         </box>
+      ) : filterView ? (
+        <FilteredLinesList filterView={filterView} itemPrefix="tmsg-" ground={T.pane} padX={2} />
       ) : (
         <box flexDirection="column" paddingBottom={1}>
           {renderMsg(thread.root, true)}
@@ -479,6 +485,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         expandHistoryRef={props.expandHistoryRef}
         historyBridgeRef={props.historyBridgeRef}
         searchController={props.searchController}
+        filterView={props.filterView}
         onOpenArtifactPassage={props.onOpenArtifactPassage}
       />
 

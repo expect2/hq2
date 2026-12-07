@@ -58,13 +58,17 @@ import {
   measureViewportPosition,
   ReaderStatusBar,
   type NativeScrollLayout,
+  type PaneFilterView,
   type ReaderPositionInfo,
 } from "./less-reader.js";
 import type { WindowedHistoryBridge } from "./native-list.js";
 import {
   anchorForRow,
+  applyLessLineFilter,
+  buildNativeDisplayIndex,
   captureViewportAnchor,
   createNativeSearchController,
+  extractFilteredSourceRows,
   getNativeDisplayIndex,
   invalidateNativeDisplayIndex,
   matchRows,
@@ -72,6 +76,7 @@ import {
   resolveAnchor,
   resolveViewportAnchor,
   syncNativeSearchHighlights,
+  type ActivePaneFilter,
   type HitAnchor,
   type ViewportAnchor,
 } from "./native-search.js";
@@ -240,7 +245,7 @@ function transcriptSignature(tr: SessionTranscriptSnapshot | undefined): string 
   if (!tr) return "";
   const last = tr.items[tr.items.length - 1];
   const lastSig = last
-    ? `${last.id}|${last.kind}|${"text" in last && typeof last.text === "string" ? last.text.length : 0}|${"active" in last ? String(last.active) : ""}`
+    ? `${last.id}|${last.kind}|${"text" in last && typeof last.text === "string" ? `${last.text.length}:${last.text.slice(-24)}` : 0}|${"active" in last ? String(last.active) : ""}`
     : "";
   return `${tr.items.length}|${lastSig}|${tr.queuedMessages.length}|${tr.pendingInteraction?.id ?? ""}`;
 }
@@ -336,6 +341,29 @@ export function WorkspaceApp({
     activeRow: number | null;
     activeAnchor: HitAnchor | null;
   }>({ query: null, direction: "forward", highlightOn: true, activeRow: null, activeAnchor: null });
+
+  // Commit (c): Native `&pat` line filter state (single rendered-text basis; null = 100% native <markdown>)
+  const [streamFilter, setStreamFilter] = useState<ActivePaneFilter | null>(null);
+  const [threadFilter, setThreadFilter] = useState<ActivePaneFilter | null>(null);
+  const streamFilterRef = useRef<ActivePaneFilter | null>(null);
+  streamFilterRef.current = streamFilter;
+  const threadFilterRef = useRef<ActivePaneFilter | null>(null);
+  threadFilterRef.current = threadFilter;
+  const [streamFilterRebuild, setStreamFilterRebuild] = useState<{ pattern: string; targetSig: string } | null>(null);
+  const [threadFilterRebuild, setThreadFilterRebuild] = useState<{ pattern: string; targetSig: string } | null>(null);
+  const streamFilterRebuildRef = useRef(streamFilterRebuild);
+  streamFilterRebuildRef.current = streamFilterRebuild;
+  const threadFilterRebuildRef = useRef(threadFilterRebuild);
+  threadFilterRebuildRef.current = threadFilterRebuild;
+
+  const streamFilterView = useMemo<PaneFilterView | null>(
+    () => (streamFilter && !streamFilterRebuild ? { pattern: streamFilter.pattern, rows: streamFilter.matchedRows } : null),
+    [streamFilter, streamFilterRebuild],
+  );
+  const threadFilterView = useMemo<PaneFilterView | null>(
+    () => (threadFilter && !threadFilterRebuild ? { pattern: threadFilter.pattern, rows: threadFilter.matchedRows } : null),
+    [threadFilter, threadFilterRebuild],
+  );
   const [readerPrompt, setReaderPrompt] = useState<{
     pane: "stream" | "thread";
     mode: "search-fwd" | "search-bwd" | "filter";
@@ -919,6 +947,9 @@ export function WorkspaceApp({
       activeRow: null,
       activeAnchor: null,
     };
+    threadFilterRef.current = null;
+    setThreadFilter(null);
+    setThreadFilterRebuild(null);
     syncNativeSearchHighlights({
       controller: threadSearchCtrl,
       scrollbox: threadScrollRef.current,
@@ -2332,6 +2363,9 @@ export function WorkspaceApp({
       activeRow: null,
       activeAnchor: null,
     };
+    streamFilterRef.current = null;
+    setStreamFilter(null);
+    setStreamFilterRebuild(null);
     syncNativeSearchHighlights({
       controller: streamSearchCtrl,
       scrollbox: streamScrollRef.current,
@@ -2357,6 +2391,25 @@ export function WorkspaceApp({
     () => (activeThreadObj?.replies ?? []).map((r) => r.id),
     [activeThreadObj],
   );
+
+  // Content + width capture signatures for auto-refreshing an active `&pat` filter on resize, zoom, or arrivals
+  const streamCaptureSig = useMemo(() => {
+    if (target.kind === "session" && activeTier2Session) {
+      return `session|${activeTier2Session.id}|${transcriptSignature(transcripts.get(activeTier2Session.id))}|${layout.mainWidth}`;
+    }
+    const lastPost = displayedPosts[displayedPosts.length - 1];
+    const lastSig = lastPost ? `${lastPost.id}|${lastPost.message.text.length}|${lastPost.replyCount}` : "";
+    return `conv|${activeConvId}|${displayedPosts.length}|${lastSig}|${layout.mainWidth}`;
+  }, [target.kind, activeTier2Session, transcripts, displayedPosts, activeConvId, layout.mainWidth]);
+  const streamCaptureSigRef = useRef(streamCaptureSig);
+  streamCaptureSigRef.current = streamCaptureSig;
+
+  const threadCaptureSig = useMemo(
+    () => `thread|${activeThreadPanelId ?? ""}|${boardThreadSignature(activeThreadObj ?? undefined)}|${layout.panelWidth}`,
+    [activeThreadPanelId, activeThreadObj, layout.panelWidth],
+  );
+  const threadCaptureSigRef = useRef(threadCaptureSig);
+  threadCaptureSigRef.current = threadCaptureSig;
 
   // Cancel explicit `F` follow mode immediately if the user scrolls UP via mouse wheel / scrollbar (astra 782)
   useEffect(() => {
@@ -2425,10 +2478,15 @@ export function WorkspaceApp({
   const measurePaneLayout = useCallback(
     (which: "stream" | "thread"): NativeScrollLayout => {
       const isThread = which === "thread";
-      const itemIds = isThread ? threadItemIds : streamItemIds;
+      const activeFilterView = isThread ? threadFilterView : streamFilterView;
+      const itemIds = activeFilterView
+        ? activeFilterView.rows.map((r) => r.id)
+        : isThread
+          ? threadItemIds
+          : streamItemIds;
       const sb = isThread ? threadScrollRef.current : streamScrollRef.current;
       const bridge = isThread ? threadHistoryBridgeRef.current : streamHistoryBridgeRef.current;
-      const startIndex = bridge ? bridge.getStartIndex() : Math.max(0, itemIds.length - 40);
+      const startIndex = activeFilterView ? 0 : bridge ? bridge.getStartIndex() : Math.max(0, itemIds.length - 40);
       const nodeIdPrefix = isThread ? "tmsg-" : target.kind === "session" ? "titem-" : "post-";
       const paneW = isThread ? layout.panelWidth : layout.mainWidth;
       return buildNativeScrollLayout({
@@ -2440,7 +2498,7 @@ export function WorkspaceApp({
         fallbackViewportHeight: Math.max(8, rows - 8),
       });
     },
-    [threadItemIds, streamItemIds, target.kind, layout.panelWidth, layout.mainWidth, rows],
+    [threadFilterView, streamFilterView, threadItemIds, streamItemIds, target.kind, layout.panelWidth, layout.mainWidth, rows],
   );
 
   const measureStreamPosition = useCallback((): ReaderPositionInfo | null => {
@@ -2602,8 +2660,29 @@ export function WorkspaceApp({
         return;
       }
 
+      const activeFilter = which === "thread" ? threadFilterRef.current : streamFilterRef.current;
       const storedDirection: SearchDirection =
         opts.kind === "fresh" ? opts.direction : prevState.direction;
+      if (activeFilter && activeFilter.matchedRows.length === 0) {
+        stateRef.current = {
+          query,
+          direction: storedDirection,
+          highlightOn: true,
+          activeRow: null,
+          activeAnchor: null,
+        };
+        syncNativeSearchHighlights({
+          controller: ctrl,
+          scrollbox: sb,
+          index: null,
+          query,
+          highlightOn: false,
+          activeRow: null,
+        });
+        setReaderStatusMsg(`Pattern not found: ${query}`);
+        setReaderLayoutRev((n) => n + 1);
+        return;
+      }
       const effectiveDir: SearchDirection =
         opts.kind === "fresh"
           ? opts.direction
@@ -2715,6 +2794,7 @@ export function WorkspaceApp({
       // In Watching, fetch older retained transcript turns on demand from ProtocolSessionManager (up to 240)
       // before running whole-history search so turns older than the 80-turn live tail are found (astra 793)!
       if (
+        !activeFilter &&
         which === "stream" &&
         targetRef.current.kind === "session" &&
         !expandedTranscriptSessionsRef.current.has(targetRef.current.sessionId)
@@ -2730,7 +2810,7 @@ export function WorkspaceApp({
       }
 
       // Ensure full native history is mounted and laid out before indexing (283 ms once on 751 replies)
-      if (bridge && bridge.getStartIndex() > 0) {
+      if (!activeFilter && bridge && bridge.getStartIndex() > 0) {
         const savedAnchor = captureViewportAnchor(sb, itemPrefix);
         bridge.ensureIndexMounted(0, { scrollTop: false });
         bridge.runAfterMount(() => runNow(true, savedAnchor), { afterLayoutOnly: true });
@@ -2777,6 +2857,256 @@ export function WorkspaceApp({
     [getPaneSearchParts],
   );
 
+  // Commit (c): Native `&pat` line filter (`&pat`, `&!pat`, empty `&` clears) over the exact same laid-out display rows
+  const executePaneFilter = useCallback(
+    (which: "stream" | "thread", rawInput: string) => {
+      const { sb, bridge, ctrl, stateRef, itemPrefix, setFollow } = getPaneSearchParts(which);
+      const isThread = which === "thread";
+      const filterRef = isThread ? threadFilterRef : streamFilterRef;
+      const setFilter = isThread ? setThreadFilter : setStreamFilter;
+      const setRebuild = isThread ? setThreadFilterRebuild : setStreamFilterRebuild;
+      const captureSig = isThread ? threadCaptureSigRef.current : streamCaptureSigRef.current;
+
+      const clearActiveHighlights = () => {
+        stateRef.current = {
+          ...stateRef.current,
+          activeRow: null,
+          activeAnchor: null,
+        };
+        invalidateNativeDisplayIndex(ctrl);
+        syncNativeSearchHighlights({
+          controller: ctrl,
+          scrollbox: sb,
+          index: null,
+          query: null,
+          highlightOn: false,
+          activeRow: null,
+        });
+      };
+
+      const pattern = rawInput.trim();
+      if (!pattern) {
+        filterRef.current = null;
+        setFilter(null);
+        setRebuild(null);
+        clearActiveHighlights();
+        setReaderStatusMsg("Filter cleared");
+        setReaderLayoutRev((n) => n + 1);
+        return;
+      }
+
+      const applyFilteredRows = (nextFilter: ActivePaneFilter) => {
+        setFollow(false);
+        clearActiveHighlights();
+        filterRef.current = nextFilter;
+        setFilter(nextFilter);
+        setRebuild(null);
+        if (sb && !sb.isDestroyed) {
+          sb.scrollTo(0);
+          sb.afterLayout(() => {
+            if (!sb.isDestroyed) {
+              sb.scrollTo(0);
+              invalidateNativeDisplayIndex(ctrl);
+              sb.requestRender();
+            }
+          });
+        }
+        setReaderStatusMsg(
+          nextFilter.matchedRows.length === 0
+            ? `No lines match filter &${pattern}`
+            : `Filtered: &${pattern} (${nextFilter.matchedRows.length}/${nextFilter.totalNonBlankLines} lines)`,
+        );
+        setReaderLayoutRev((n) => n + 1);
+      };
+
+      // If already filtered at the same content+width signature, re-filter the full unfiltered row snapshot in <1 ms
+      const prevFilter = filterRef.current;
+      if (prevFilter && prevFilter.captureSig === captureSig) {
+        applyFilteredRows(applyLessLineFilter(prevFilter.allRows, pattern, captureSig));
+        return;
+      }
+
+      // If already filtered but content or width changed, trigger 1-frame native `<markdown>` re-extract
+      if (prevFilter) {
+        clearActiveHighlights();
+        setRebuild({ pattern, targetSig: captureSig });
+        return;
+      }
+
+      if (!sb || sb.isDestroyed) return;
+
+      const captureAndApply = () => {
+        if (sb.isDestroyed) return;
+        const latestSig = isThread ? threadCaptureSigRef.current : streamCaptureSigRef.current;
+        const index = buildNativeDisplayIndex(sb, itemPrefix);
+        const allRows = extractFilteredSourceRows(index);
+        applyFilteredRows(applyLessLineFilter(allRows, pattern, latestSig));
+      };
+
+      // In Watching, fetch older retained ProtocolSessionManager turns on demand (up to 240) before filtering!
+      if (
+        which === "stream" &&
+        targetRef.current.kind === "session" &&
+        !expandedTranscriptSessionsRef.current.has(targetRef.current.sessionId)
+      ) {
+        const sid = targetRef.current.sessionId;
+        void ensureFullWatchingTranscript(sid).then(() => {
+          if (targetRef.current.kind !== "session" || targetRef.current.sessionId !== sid) return;
+          bridge?.ensureIndexMounted(0, { scrollTop: false });
+          bridge?.runAfterMount(captureAndApply, { afterLayoutOnly: true });
+        });
+        return;
+      }
+
+      if (bridge && bridge.getStartIndex() > 0) {
+        bridge.ensureIndexMounted(0, { scrollTop: false });
+        bridge.runAfterMount(captureAndApply, { afterLayoutOnly: true });
+      } else {
+        captureAndApply();
+      }
+    },
+    [getPaneSearchParts, ensureFullWatchingTranscript],
+  );
+
+  // Trigger 1-frame native `<markdown>` re-extract when content, resize, or `o` zoom changes while `&pat` is active
+  useEffect(() => {
+    if (streamFilter && !streamFilterRebuild && streamFilter.captureSig !== streamCaptureSig) {
+      setStreamFilterRebuild({ pattern: streamFilter.pattern, targetSig: streamCaptureSig });
+    }
+  }, [streamFilter, streamFilterRebuild, streamCaptureSig]);
+
+  useEffect(() => {
+    if (threadFilter && !threadFilterRebuild && threadFilter.captureSig !== threadCaptureSig) {
+      setThreadFilterRebuild({ pattern: threadFilter.pattern, targetSig: threadCaptureSig });
+    }
+  }, [threadFilter, threadFilterRebuild, threadCaptureSig]);
+
+  useEffect(() => {
+    if (!streamFilterRebuild) return;
+    const { sb, bridge, ctrl, stateRef, itemPrefix } = getPaneSearchParts("stream");
+    if (!sb || sb.isDestroyed) {
+      setStreamFilterRebuild(null);
+      return;
+    }
+    let alive = true;
+    const complete = () => {
+      if (!alive || sb.isDestroyed) return;
+      const latestSig = streamCaptureSigRef.current;
+      const index = buildNativeDisplayIndex(sb, itemPrefix);
+      const allRows = extractFilteredSourceRows(index);
+      const nextFilter = applyLessLineFilter(allRows, streamFilterRebuild.pattern, latestSig);
+      streamFilterRef.current = nextFilter;
+      setStreamFilter(nextFilter);
+      setStreamFilterRebuild(null);
+      invalidateNativeDisplayIndex(ctrl);
+      setReaderStatusMsg((prev) =>
+        prev && (prev.startsWith("Filtered: &") || prev.startsWith("No lines match filter &"))
+          ? nextFilter.matchedRows.length === 0
+            ? `No lines match filter &${nextFilter.pattern}`
+            : `Filtered: &${nextFilter.pattern} (${nextFilter.matchedRows.length}/${nextFilter.totalNonBlankLines} lines)`
+          : prev,
+      );
+      setReaderLayoutRev((n) => n + 1);
+      sb.afterLayout(() => {
+        if (!alive || sb.isDestroyed) return;
+        invalidateNativeDisplayIndex(ctrl);
+        if (streamFollowMode) {
+          sb.scrollTo(Infinity);
+        }
+        const curSearch = stateRef.current;
+        if (curSearch.query && curSearch.highlightOn && nextFilter.matchedRows.length > 0) {
+          const fIdx = getNativeDisplayIndex(ctrl, sb, itemPrefix, true);
+          const nextRow =
+            (curSearch.activeAnchor ? resolveAnchor(fIdx.rows, curSearch.activeAnchor) : null) ??
+            matchRows(fIdx.rows, curSearch.query)[0] ??
+            null;
+          stateRef.current = { ...curSearch, activeRow: nextRow };
+          syncNativeSearchHighlights({
+            controller: ctrl,
+            scrollbox: sb,
+            index: fIdx,
+            query: curSearch.query,
+            highlightOn: true,
+            activeRow: nextRow,
+          });
+        }
+        sb.requestRender();
+      });
+    };
+    if (bridge && bridge.getStartIndex() > 0) {
+      bridge.ensureIndexMounted(0, { scrollTop: false });
+      bridge.runAfterMount(complete, { afterLayoutOnly: true });
+    } else {
+      sb.afterLayout(complete);
+    }
+    return () => {
+      alive = false;
+    };
+  }, [streamFilterRebuild, getPaneSearchParts, streamFollowMode]);
+
+  useEffect(() => {
+    if (!threadFilterRebuild) return;
+    const { sb, bridge, ctrl, stateRef, itemPrefix } = getPaneSearchParts("thread");
+    if (!sb || sb.isDestroyed) {
+      setThreadFilterRebuild(null);
+      return;
+    }
+    let alive = true;
+    const complete = () => {
+      if (!alive || sb.isDestroyed) return;
+      const latestSig = threadCaptureSigRef.current;
+      const index = buildNativeDisplayIndex(sb, itemPrefix);
+      const allRows = extractFilteredSourceRows(index);
+      const nextFilter = applyLessLineFilter(allRows, threadFilterRebuild.pattern, latestSig);
+      threadFilterRef.current = nextFilter;
+      setThreadFilter(nextFilter);
+      setThreadFilterRebuild(null);
+      invalidateNativeDisplayIndex(ctrl);
+      setReaderStatusMsg((prev) =>
+        prev && (prev.startsWith("Filtered: &") || prev.startsWith("No lines match filter &"))
+          ? nextFilter.matchedRows.length === 0
+            ? `No lines match filter &${nextFilter.pattern}`
+            : `Filtered: &${nextFilter.pattern} (${nextFilter.matchedRows.length}/${nextFilter.totalNonBlankLines} lines)`
+          : prev,
+      );
+      setReaderLayoutRev((n) => n + 1);
+      sb.afterLayout(() => {
+        if (!alive || sb.isDestroyed) return;
+        invalidateNativeDisplayIndex(ctrl);
+        if (threadFollowMode) {
+          sb.scrollTo(Infinity);
+        }
+        const curSearch = stateRef.current;
+        if (curSearch.query && curSearch.highlightOn && nextFilter.matchedRows.length > 0) {
+          const fIdx = getNativeDisplayIndex(ctrl, sb, itemPrefix, true);
+          const nextRow =
+            (curSearch.activeAnchor ? resolveAnchor(fIdx.rows, curSearch.activeAnchor) : null) ??
+            matchRows(fIdx.rows, curSearch.query)[0] ??
+            null;
+          stateRef.current = { ...curSearch, activeRow: nextRow };
+          syncNativeSearchHighlights({
+            controller: ctrl,
+            scrollbox: sb,
+            index: fIdx,
+            query: curSearch.query,
+            highlightOn: true,
+            activeRow: nextRow,
+          });
+        }
+        sb.requestRender();
+      });
+    };
+    if (bridge && bridge.getStartIndex() > 0) {
+      bridge.ensureIndexMounted(0, { scrollTop: false });
+      bridge.runAfterMount(complete, { afterLayoutOnly: true });
+    } else {
+      sb.afterLayout(complete);
+    }
+    return () => {
+      alive = false;
+    };
+  }, [threadFilterRebuild, getPaneSearchParts, threadFollowMode]);
+
   // Invalidate cached native display indices whenever underlying message/transcript content updates (astra 797 #2)
   useEffect(() => {
     invalidateNativeDisplayIndex(streamSearchCtrl);
@@ -2789,6 +3119,7 @@ export function WorkspaceApp({
   // Re-resolve active match anchor & re-sync highlights cleanly after terminal resize or `o` zoom reflows (astra 791 #3)
   useEffect(() => {
     for (const which of ["stream", "thread"] as const) {
+      if (which === "stream" ? streamFilterRebuildRef.current : threadFilterRebuildRef.current) continue;
       const { sb, ctrl, stateRef, itemPrefix } = getPaneSearchParts(which);
       const cur = stateRef.current;
       if (!cur.query || !sb || sb.isDestroyed) continue;
@@ -2899,6 +3230,8 @@ export function WorkspaceApp({
             rawInput: liveVal,
             direction: submitted.mode === "search-fwd" ? "forward" : "backward",
           });
+        } else if (submitted.mode === "filter") {
+          executePaneFilter(submitted.pane, liveVal);
         }
         return;
       }
@@ -3319,6 +3652,12 @@ export function WorkspaceApp({
           key.preventDefault();
           consumeCount();
           openReaderPrompt(which, "search-bwd");
+          return true;
+        }
+        case "reader.filter": {
+          key.preventDefault();
+          consumeCount();
+          openReaderPrompt(which, "filter");
           return true;
         }
         case "reader.search-next": {
@@ -4015,6 +4354,7 @@ export function WorkspaceApp({
               expandHistoryRef={streamExpandRef}
               historyBridgeRef={streamHistoryBridgeRef}
               searchController={streamSearchCtrl}
+              filterView={streamFilterView}
               readerStatusSlot={
                 <ReaderStatusBar
                   width={layout.mainWidth}
@@ -4033,10 +4373,24 @@ export function WorkspaceApp({
                       readerPromptRef.current = { ...cur, text: val };
                     }
                   }}
+                  filterInfo={
+                    streamFilter
+                      ? {
+                          pattern: streamFilter.pattern,
+                          matchedLines: streamFilter.matchedRows.length,
+                          totalLines: streamFilter.totalNonBlankLines,
+                        }
+                      : null
+                  }
                   statusMessage={focusRegion === "main" || streamFollowMode ? readerStatusMsg : null}
                   scrollboxRef={streamScrollRef}
                   measurePosition={measureStreamPosition}
-                  layoutRevision={readerLayoutRev + activeWatchingItems.length + layout.mainWidth}
+                  layoutRevision={
+                    readerLayoutRev +
+                    activeWatchingItems.length +
+                    layout.mainWidth +
+                    (streamFilter ? streamFilter.matchedRows.length + 1 : 0)
+                  }
                   ground={T.paper}
                 />
               }
@@ -4094,6 +4448,7 @@ export function WorkspaceApp({
               expandHistoryRef={streamExpandRef}
               historyBridgeRef={streamHistoryBridgeRef}
               searchController={streamSearchCtrl}
+              filterView={streamFilterView}
               readerStatusSlot={
                 !isWorkspaceEmpty ? (
                   <ReaderStatusBar
@@ -4113,10 +4468,24 @@ export function WorkspaceApp({
                         readerPromptRef.current = { ...cur, text: val };
                       }
                     }}
+                    filterInfo={
+                      streamFilter
+                        ? {
+                            pattern: streamFilter.pattern,
+                            matchedLines: streamFilter.matchedRows.length,
+                            totalLines: streamFilter.totalNonBlankLines,
+                          }
+                        : null
+                    }
                     statusMessage={focusRegion === "main" || streamFollowMode ? readerStatusMsg : null}
                     scrollboxRef={streamScrollRef}
                     measurePosition={measureStreamPosition}
-                    layoutRevision={readerLayoutRev + displayedPosts.length + layout.mainWidth}
+                    layoutRevision={
+                      readerLayoutRev +
+                      displayedPosts.length +
+                      layout.mainWidth +
+                      (streamFilter ? streamFilter.matchedRows.length + 1 : 0)
+                    }
                     ground={T.paper}
                   />
                 ) : null
@@ -4197,6 +4566,7 @@ export function WorkspaceApp({
                 expandHistoryRef={threadExpandRef}
                 historyBridgeRef={threadHistoryBridgeRef}
                 searchController={threadSearchCtrl}
+                filterView={threadFilterView}
                 readerStatusSlot={
                   <ReaderStatusBar
                     width={layout.panelWidth}
@@ -4215,11 +4585,23 @@ export function WorkspaceApp({
                         readerPromptRef.current = { ...cur, text: val };
                       }
                     }}
+                    filterInfo={
+                      threadFilter
+                        ? {
+                            pattern: threadFilter.pattern,
+                            matchedLines: threadFilter.matchedRows.length,
+                            totalLines: threadFilter.totalNonBlankLines,
+                          }
+                        : null
+                    }
                     statusMessage={focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null}
                     scrollboxRef={threadScrollRef}
                     measurePosition={measureThreadPosition}
                     layoutRevision={
-                      readerLayoutRev + (activeThreadObj?.replies.length ?? 0) + layout.panelWidth
+                      readerLayoutRev +
+                      (activeThreadObj?.replies.length ?? 0) +
+                      layout.panelWidth +
+                      (threadFilter ? threadFilter.matchedRows.length + 1 : 0)
                     }
                     ground={T.pane}
                   />

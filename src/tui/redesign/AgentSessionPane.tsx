@@ -22,6 +22,7 @@ import {
   makeSearchInlineHook,
   type NativeSearchController,
 } from "./native-search.js";
+import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle } from "./PromptBox.js";
 
 export interface AgentSessionPaneProps {
@@ -36,6 +37,7 @@ export interface AgentSessionPaneProps {
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
+  filterView?: PaneFilterView | null;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -169,8 +171,9 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
+  filterView?: PaneFilterView | null;
 }) {
-  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef, historyBridgeRef, searchController } = props;
+  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef, historyBridgeRef, searchController, filterView } = props;
   const renderer = useRenderer();
   const themeName = getActiveThemeName();
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
@@ -217,7 +220,9 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
       paddingLeft={2}
       paddingRight={1}
     >
-      {visibleItems.length === 0 ? (
+      {filterView ? (
+        <FilteredLinesList filterView={filterView} itemPrefix="titem-" ground={T.paper} padX={0} />
+      ) : visibleItems.length === 0 ? (
         <text fg={T.muted}>
           Watching {sessionName}. Send a direct private instruction below, or press Take control for the native CLI.
         </text>
@@ -338,6 +343,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         expandHistoryRef={props.expandHistoryRef}
         historyBridgeRef={props.historyBridgeRef}
         searchController={props.searchController}
+        filterView={props.filterView}
       />
 
       {props.readerStatusSlot ?? null}

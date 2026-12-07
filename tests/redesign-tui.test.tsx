@@ -3231,4 +3231,238 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it("supports Commit (c) whole-history &pat / &!pat line filter, search on top of filtered rows, live updates, resize, burst/paste, and empty-& restore across Conversation, Thread, and Watching (fable 767/773, astra 768/770/772)", async () => {
+    for (const surface of ["Conversation", "Thread", "Watching"] as const) {
+      const team = {
+        id: "t-filt",
+        name: "atlas",
+        boardChannel: "hq/atlas",
+        createdAt: "2026-11-20T08:00:00Z",
+      };
+      const solo = makeAgent("solo-filt", "larkin");
+      const watching = surface === "Watching";
+      const snap = makeSnapshot({
+        teams: watching ? [] : [team],
+        sessions: watching ? [solo] : [],
+      });
+      snap.workspace!.lastConversationId = watching ? "standalone:solo-filt" : "team:t-filt";
+
+      const codeLines = Array.from({ length: 80 }, (_, i) => `r${String(i).padStart(3, "0")} filler`);
+      codeLines[10] = "r010 Prism FIRST_SENTINEL";
+      codeLines[55] = "r055 PRISM SECOND_SENTINEL";
+      const codeBlock = `\`\`\`text\n${codeLines.join("\n")}\n\`\`\``;
+      const posts = Array.from({ length: 110 }, (_, i) => ({
+        id: `item${i}`,
+        channel: "hq/atlas",
+        by: { profile: "writer" },
+        createdAt: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
+        text:
+          i === 6
+            ? codeBlock
+            : i === 85
+              ? "PRISM THIRD_SENTINEL"
+              : i === 104
+                ? "A *quiet* **signal** returns with `invalid[`."
+                : `ordinary message ${1000 + i}`,
+      }));
+      const summaries = posts.map((p) => ({
+        id: p.id,
+        channel: p.channel,
+        authorLabel: "writer",
+        isHuman: false,
+        title: p.id,
+        preview: p.id,
+        rootText: p.text,
+        replyCount: 1,
+        labels: {},
+        createdAt: p.createdAt,
+        updatedAt: p.createdAt,
+      }));
+      const { backend } = makeBackend(snap, {
+        listBoardThreads: async () =>
+          surface === "Thread" ? [summaries[summaries.length - 1]!] : summaries.slice(),
+        readBoardThread: async (id) => ({
+          root: { ...posts[posts.length - 1]!, id, text: "Thread introduction" },
+          replies: posts.map((p) => ({ ...p, id: `reply-${p.id}`, threadId: id })),
+        }),
+        getTranscript: async (_sid, maxItems) => ({
+          sessionId: "solo-filt",
+          items: posts
+            .slice(-(maxItems ?? 120))
+            .map((p) => ({ id: p.id, kind: "assistant" as const, text: p.text, timestamp: p.createdAt })),
+          queuedMessages: [],
+        }),
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 120, rows: 32 },
+      );
+      try {
+        await tui.settle();
+        if (surface === "Thread") {
+          await keys(tui, ESC, "\r", ESC);
+        } else if (surface === "Watching") {
+          tui.stdin.write("/watch\r");
+          await tui.settle();
+          await keys(tui, ESC);
+        } else {
+          await keys(tui, ESC);
+        }
+        await tui.settle();
+
+        // Helper scoping assertions to the active pane (right half when Thread split is open)
+        const paneFrame = () =>
+          surface === "Thread"
+            ? tui
+                .lastFrame()
+                .split("\n")
+                .map((l) => l.split("│").at(-1) ?? l)
+                .join("\n")
+            : tui.lastFrame();
+
+        // 1. Same-burst whole-history smart-case `&PRISM\r` (case-sensitive because uppercase!)
+        tui.stdin.write("&PRISM\r");
+        await tui.settle();
+        await tui.settle();
+        const upperFrame = paneFrame();
+        expect(upperFrame).toContain("r055 PRISM SECOND_SENTINEL");
+        expect(upperFrame).toContain("PRISM THIRD_SENTINEL");
+        expect(upperFrame).not.toContain("r010 Prism FIRST_SENTINEL");
+        expect(upperFrame).not.toContain("ordinary message 1109");
+        expect(upperFrame).toContain("Filtered: &PRISM (2/");
+        expect(upperFrame).toContain("line 1/2 (100%)");
+
+        // 2. Search `/` on top of filtered rows ONLY matches remaining filtered lines!
+        tui.stdin.write("/ordinary\r");
+        await tui.settle();
+        expect(paneFrame()).toContain("Pattern not found: ordinary");
+
+        tui.stdin.write("/THIRD_SENTINEL\r");
+        await tui.settle();
+        const searchFiltered = paneFrame();
+        expect(searchFiltered).toContain("/THIRD_SENTINEL · match 1/1");
+        expect(
+          searchFiltered
+            .split("\n")
+            .some((l) => l.includes("▸") && l.includes("PRISM THIRD_SENTINEL")),
+        ).toBe(true);
+
+        // 2b. Alt+u twice while filtered hides and restores `▸` cleanly
+        await keys(tui, "\x1bu");
+        await tui.settle();
+        expect(paneFrame()).not.toContain("▸");
+        await keys(tui, "\x1bu");
+        await tui.settle();
+        expect(
+          paneFrame()
+            .split("\n")
+            .some((l) => l.includes("▸") && l.includes("PRISM THIRD_SENTINEL")),
+        ).toBe(true);
+
+        // 3. Bracketed paste at `&` prompt refilters full history (lowercase `prism` -> all 3 matches!)
+        await keys(tui, "&");
+        await tui.settle();
+        tui.stdin.write("\x1b[200~prism\x1b[201~");
+        await tui.settle();
+        await keys(tui, "\r");
+        await tui.settle();
+        const lowerFrame = paneFrame();
+        expect(lowerFrame).toContain("r010 Prism FIRST_SENTINEL");
+        expect(lowerFrame).toContain("r055 PRISM SECOND_SENTINEL");
+        expect(lowerFrame).toContain("PRISM THIRD_SENTINEL");
+        expect(lowerFrame).toContain("Filtered: &prism (3/");
+
+        // 3b. Terminal resize 120 -> 85 while filtered preserves active `&prism` filter!
+        tui.resize(85, 32);
+        await tui.settle();
+        await tui.settle();
+        const resizedFrame = paneFrame();
+        expect(resizedFrame).toContain("r010 Prism FIRST_SENTINEL");
+        expect(resizedFrame).toContain("PRISM THIRD_SENTINEL");
+        tui.resize(120, 32);
+        await tui.settle();
+        await tui.settle();
+
+        // 4. Rendered-text basis (`quiet signal` matches concealed Markdown; `**signal**` yields 0-match empty state)
+        tui.stdin.write("&quiet signal\r");
+        await tui.settle();
+        expect(paneFrame()).toContain("A quiet signal returns with invalid[.");
+
+        // 5. Invalid-regex literal fallback `&invalid[` works cleanly
+        tui.stdin.write("&invalid[\r");
+        await tui.settle();
+        expect(paneFrame()).toContain("A quiet signal returns with invalid[.");
+
+        // 6. Zero-match filter shows calm empty state AND `/` never matches the empty-state chrome text!
+        tui.stdin.write("&**signal**\r");
+        await tui.settle();
+        expect(paneFrame()).toContain("No lines match filter &**signal**");
+        tui.stdin.write("/No lines match\r");
+        await tui.settle();
+        expect(paneFrame()).toContain("Pattern not found: No lines match");
+
+        // 7. Negated filter `&!ordinary` keeps non-ordinary lines and hides ordinary messages
+        tui.stdin.write("&!ordinary\r");
+        await tui.settle();
+        const negFrame = paneFrame();
+        expect(negFrame).not.toContain("ordinary message 1109");
+        expect(negFrame).toContain("r000 filler");
+
+        // 8. Live arrival updates active `&PRISM` filter automatically!
+        tui.stdin.write("&PRISM\r");
+        await tui.settle();
+        const arrival = {
+          id: "arrival-prism",
+          channel: "hq/atlas",
+          by: { profile: "writer" },
+          createdAt: new Date(Date.UTC(2026, 10, 20, 9, 0, 0)).toISOString(),
+          text: "PRISM FOURTH_LIVE_ARRIVAL",
+        };
+        posts.push(arrival);
+        if (surface === "Conversation") {
+          summaries.push({
+            ...summaries[summaries.length - 1]!,
+            id: arrival.id,
+            title: arrival.id,
+            preview: arrival.id,
+            rootText: arrival.text,
+            createdAt: arrival.createdAt,
+            updatedAt: arrival.createdAt,
+          });
+        }
+        backend.emit({
+          type: "board.activity",
+          channel: "hq/atlas",
+          threadId: summaries[summaries.length - 1]!.id,
+        });
+        if (surface === "Watching") {
+          await new Promise((r) => setTimeout(r, 1300));
+        }
+        await tui.settle();
+        await tui.settle();
+        expect(paneFrame()).toContain("PRISM FOURTH_LIVE_ARRIVAL");
+
+        // 9. Empty `&` + Enter clears filter and restores full native `<markdown>` view!
+        tui.stdin.write("&\r");
+        await tui.settle();
+        await tui.settle();
+        const restoredFrame = paneFrame();
+        expect(restoredFrame).toContain("Filter cleared");
+        expect(restoredFrame).toContain("ordinary message");
+        expect(restoredFrame).not.toContain("No lines match filter");
+
+        // 10. Typing `&` in TYPING mode inserts literal `&` into draft (never opens filter prompt!)
+        await keys(tui, "r");
+        await tui.settle();
+        tui.stdin.write("a & b");
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("a & b");
+        expect(tui.lastFrame()).toContain("TYPING");
+      } finally {
+        tui.unmount();
+      }
+    }
+  });
 });

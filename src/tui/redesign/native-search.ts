@@ -959,3 +959,77 @@ export function paintNativeSearchOverlay(
     }
   }
 }
+
+// =========================================================================
+// Commit (c): Native `&pat` line filter over the exact same displayed-row basis
+// =========================================================================
+
+export interface FilteredDisplayRow {
+  /** Stable row ID for native geometry & search indexing inside the filtered scrollbox. */
+  id: string;
+  /** Original itemId from the laid-out native leaf. */
+  itemId: string;
+  /** Original 0-based displayed row index in the full unfiltered history. */
+  sourceRow: number;
+  /** Exact displayed terminal text of this row (concealed Markdown, visible links, joined table cells, code lines). */
+  text: string;
+  /** Leaf kind for subtle neutral text tone. */
+  kind: LeafKind;
+}
+
+export interface ActivePaneFilter {
+  pattern: string;
+  /** Full snapshot of unfiltered non-blank native displayed rows (so `&pat2` refilters immediately). */
+  allRows: readonly FilteredDisplayRow[];
+  /** Rows from `allRows` matching `compileLessPattern(pattern)`. */
+  matchedRows: readonly FilteredDisplayRow[];
+  /** Total non-blank lines in `allRows`. */
+  totalNonBlankLines: number;
+  /** Signature (`contentSig|paneWidth`) used to auto-refresh on resize, zoom, or new arrivals. */
+  captureSig: string;
+}
+
+/**
+ * Extracts non-blank displayed terminal rows from OpenTUI's native layout (`buildNativeDisplayIndex`)
+ * so `&pat` line filtering shares the exact same rendered-text basis as `/` and `?` search.
+ */
+export function extractFilteredSourceRows(index: NativeDisplayIndex): FilteredDisplayRow[] {
+  const out: FilteredDisplayRow[] = [];
+  const seqByItem = new Map<string, number>();
+  for (let i = 0; i < index.rows.length; i++) {
+    const row = index.rows[i]!;
+    if (isBlankRow(row)) continue;
+    const firstLeaf = row.segments[0]?.leaf;
+    const itemId = firstLeaf?.itemId ?? "__root__";
+    const seq = seqByItem.get(itemId) ?? 0;
+    seqByItem.set(itemId, seq + 1);
+    out.push({
+      id: `filt-${itemId}-${seq}`,
+      itemId,
+      sourceRow: row.row,
+      text: row.text,
+      kind: firstLeaf?.kind ?? "prose",
+    });
+  }
+  return out;
+}
+
+/**
+ * Filters extracted native displayed rows using `compileLessPattern` (smart-case regex,
+ * `!pat` negation, invalid-regex literal fallback — identical to `less` `&pat`).
+ */
+export function applyLessLineFilter(
+  allRows: readonly FilteredDisplayRow[],
+  pattern: string,
+  captureSig: string,
+): ActivePaneFilter {
+  const compiled = compileLessPattern(pattern);
+  const matchedRows = allRows.filter((row) => compiled.match(row.text));
+  return {
+    pattern,
+    allRows,
+    matchedRows,
+    totalNonBlankLines: allRows.length,
+    captureSig,
+  };
+}

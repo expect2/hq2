@@ -32,6 +32,7 @@ import {
   makeSearchInlineHook,
   type NativeSearchController,
 } from "./native-search.js";
+import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 
 export interface StreamPostItem {
@@ -80,6 +81,7 @@ export interface ConversationPaneProps {
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
+  filterView?: PaneFilterView | null;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -410,6 +412,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   searchController?: NativeSearchController;
+  filterView?: PaneFilterView | null;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenArtifactBrowser: (
@@ -440,6 +443,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     expandHistoryRef,
     historyBridgeRef,
     searchController,
+    filterView,
   } = props;
 
   const renderer = useRenderer();
@@ -554,6 +558,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
               : "Shift+Tab or ↑ setup actions  ·  /team  /agent  /board  ·  Ctrl+K commands"}
           </text>
         </box>
+      ) : filterView ? (
+        <FilteredLinesList filterView={filterView} itemPrefix="post-" ground={T.paper} padX={2} />
       ) : posts.length === 0 ? (
         <box paddingLeft={2} paddingTop={1}>
           <text fg={T.muted}>
@@ -832,6 +838,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         expandHistoryRef={props.expandHistoryRef}
         historyBridgeRef={props.historyBridgeRef}
         searchController={props.searchController}
+        filterView={props.filterView}
         onOpenSession={props.onOpenSession}
         onOpenThread={props.onOpenThread}
         onOpenArtifactBrowser={props.onOpenArtifactBrowser}

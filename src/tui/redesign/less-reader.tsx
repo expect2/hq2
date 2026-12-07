@@ -3,6 +3,7 @@ import { memo, useEffect, useState, type MutableRefObject } from "react";
 import { SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
+import type { FilteredDisplayRow } from "./native-search.js";
 
 // =========================================================================
 // 1. Declarative READER command table (single source of truth for dispatch,
@@ -314,6 +315,7 @@ export function buildReaderFooterHints(opts: {
     pick("reader.half-down"),
     pick("reader.top-or-line"),
     pick("reader.search-fwd"),
+    pick("reader.filter"),
     pick("reader.follow"),
     pick("reader.zoom", opts.zoomed ? "unzoom" : "zoom"),
     ...(!opts.isWatching && opts.enterLabel ? [{ key: "↵", label: opts.enterLabel }] : []),
@@ -621,6 +623,8 @@ export interface ReaderPaneStatusProps {
   promptInputRef?: MutableRefObject<InputRenderable | null>;
   /** Called when the native `<input>` value changes. */
   onPromptChange?: (next: string) => void;
+  /** Active `&pat` line filter summary, when filtering is enabled on this pane. */
+  filterInfo?: { pattern: string; matchedLines: number; totalLines: number } | null;
   /** Transient status message (e.g. "FOLLOW · Esc / q / Ctrl+C to stop", "/pat · match 1/4"). */
   statusMessage: string | null;
   /** Scrollbox ref to subscribe to native `verticalScrollBar` changes. */
@@ -646,6 +650,7 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
     promptSyncKey = 0,
     promptInputRef,
     onPromptChange,
+    filterInfo,
     statusMessage,
     scrollboxRef,
     measurePosition,
@@ -655,7 +660,13 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
 
   const prompting = promptMode !== "none";
   const visible =
-    prompting || readerActive || followMode || Boolean(countPrefix) || Boolean(statusMessage) || zoomed;
+    prompting ||
+    readerActive ||
+    followMode ||
+    Boolean(countPrefix) ||
+    Boolean(statusMessage) ||
+    Boolean(filterInfo) ||
+    zoomed;
   const [pos, setPos] = useState<ReaderPositionInfo | null>(() => (visible ? measurePosition() : null));
 
   useEffect(() => {
@@ -743,21 +754,34 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
     );
   }
 
+  const filterBadge = filterInfo
+    ? `&${filterInfo.pattern} (${filterInfo.matchedLines}/${filterInfo.totalLines})`
+    : null;
   const leftText = countPrefix
     ? `${countPrefix}_`
     : followMode
-      ? statusMessage ?? "FOLLOW · Esc / q / ^C to stop"
-      : statusMessage ?? (zoomed ? "ZOOM · o restore" : "READER");
+      ? statusMessage ?? (filterBadge ? `FOLLOW · ${filterBadge}` : "FOLLOW · Esc / q / ^C to stop")
+      : statusMessage ?? (filterBadge ?? (zoomed ? "ZOOM · o restore" : "READER"));
 
   const approxPrefix = pos && !pos.exact ? "~" : "";
-  const fullPosText = pos
-    ? `${itemNoun} ${pos.itemIndex}/${pos.totalItems} · ${approxPrefix}line ${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
-    : "";
-  const compactPosText = pos
-    ? `${pos.itemIndex}/${pos.totalItems} · ${approxPrefix}L${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
-    : "";
+  const filteredTotal = filterInfo ? filterInfo.matchedLines : 0;
+  const filteredCur = pos && filteredTotal > 0 ? Math.max(1, Math.min(filteredTotal, pos.currentLine)) : 1;
+  const fullPosText = filterInfo
+    ? filteredTotal > 0 && pos
+      ? `line ${filteredCur}/${filteredTotal} (${pos.percent}%)`
+      : "0 lines"
+    : pos
+      ? `${itemNoun} ${pos.itemIndex}/${pos.totalItems} · ${approxPrefix}line ${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
+      : "";
+  const compactPosText = filterInfo
+    ? filteredTotal > 0 && pos
+      ? `L${filteredCur}/${filteredTotal} (${pos.percent}%)`
+      : "0 lines"
+    : pos
+      ? `${pos.itemIndex}/${pos.totalItems} · ${approxPrefix}L${pos.currentLine}/${pos.totalLines} (${pos.percent}%)`
+      : "";
   const posText =
-    pos && innerW >= 54 && innerW - fullPosText.length - 2 >= Math.min(leftText.length, 24)
+    (pos || filterInfo) && innerW >= 54 && innerW - fullPosText.length - 2 >= Math.min(leftText.length, 24)
       ? fullPosText
       : compactPosText;
 
@@ -799,9 +823,14 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
           </span>
         ) : zoomed && !statusMessage ? (
           <span fg={T.focus}>{renderedLeft}</span>
+        ) : filterInfo && !statusMessage ? (
+          <span fg={T.focus}>{renderedLeft}</span>
         ) : (
           <span fg={T.muted}>{renderedLeft}</span>
         )}
+        {filterInfo && statusMessage && !statusMessage.includes(`&${filterInfo.pattern}`) && leftBudget > renderedLeft.length + filterInfo.pattern.length + 5 ? (
+          <span fg={T.focus}>{` · &${filterInfo.pattern}`}</span>
+        ) : null}
         {zoomed && (followMode || Boolean(statusMessage) || Boolean(countPrefix)) && leftBudget > renderedLeft.length + 7 ? (
           <span fg={T.focus}>{" · ZOOM"}</span>
         ) : null}
@@ -811,6 +840,57 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
           {posText}
         </text>
       ) : null}
+    </box>
+  );
+});
+
+// =========================================================================
+// 5. Filtered-lines native list (Commit (c): `&pat` inside same `<scrollbox>`)
+// =========================================================================
+
+export interface PaneFilterView {
+  pattern: string;
+  rows: readonly FilteredDisplayRow[];
+}
+
+/**
+ * Renders `&pat`-matched displayed rows inside the pane's existing native `<scrollbox>`.
+ * Because every row is a native `<text>` leaf with `${itemPrefix}${row.id}`, `/` and `?` search,
+ * `n`/`N`, `Alt+u`, `T.focus` + `T.selection` highlights + `▸` marker, `j`/`k`/`d`/`u`/`f`/`b`/`g`/`G`/`N%`,
+ * and mouse/scrollbar scrolling all work natively on top of the filtered view.
+ */
+export const FilteredLinesList = memo(function FilteredLinesList(props: {
+  filterView: PaneFilterView;
+  itemPrefix: string;
+  ground?: string;
+  padX?: number;
+}) {
+  const { filterView, itemPrefix, ground = T.paper, padX = 2 } = props;
+  if (filterView.rows.length === 0) {
+    return (
+      <box flexDirection="column" paddingLeft={padX} paddingRight={padX} paddingTop={1} backgroundColor={ground}>
+        <text fg={T.dim} wrapMode="none" height={1}>
+          No lines match filter <span fg={T.focus}>&amp;{filterView.pattern}</span>
+        </text>
+      </box>
+    );
+  }
+  return (
+    <box flexDirection="column" paddingBottom={1} backgroundColor={ground}>
+      {filterView.rows.map((row, idx) => (
+        <box
+          key={`${row.id}-${idx}`}
+          id={`${itemPrefix}${row.id}`}
+          height={1}
+          paddingLeft={padX}
+          paddingRight={padX}
+          backgroundColor={ground}
+        >
+          <text wrapMode="none" fg={row.kind === "code" ? T.ink : T.dim}>
+            {row.text}
+          </text>
+        </box>
+      ))}
     </box>
   );
 });
