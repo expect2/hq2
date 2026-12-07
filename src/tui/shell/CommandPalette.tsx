@@ -8,7 +8,7 @@ import { Backdrop } from "../ui/ModalOverlay.js";
 import { fuzzyFilter } from "./fuzzy.js";
 
 /** Palette sections, rendered in this order. */
-export type CommandPaletteSection = "Actions" | "Agents" | "Teams" | "Board";
+export type CommandPaletteSection = "Actions" | "Agents" | "Teams" | "Threads" | "Board";
 
 /** One palette entry. Built declaratively in `App` so it stays in sync with the real shortcuts. */
 export interface CommandPaletteItem {
@@ -33,7 +33,9 @@ export interface CommandPaletteProps {
   onRun: (command: CommandPaletteItem) => void;
 }
 
-const SECTION_ORDER: readonly CommandPaletteSection[] = ["Actions", "Agents", "Teams", "Board"];
+// Teams and agents first: Ctrl+K is mostly used to go somewhere. Threads can be many, so they come after the
+// actions until something is typed (then the best hit decides).
+const SECTION_ORDER: readonly CommandPaletteSection[] = ["Teams", "Agents", "Actions", "Threads", "Board"];
 
 /** Pure: filter + order palette commands for `query` (sections grouped; fuzzy rank inside each). */
 export function filterPaletteCommands(

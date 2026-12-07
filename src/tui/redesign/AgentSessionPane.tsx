@@ -235,7 +235,7 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
         <FilteredLinesList filterView={filterView} itemPrefix="titem-" ground={T.paper} padX={0} />
       ) : visibleItems.length === 0 ? (
         <text fg={T.muted}>
-          Watching {sessionName}. Send a direct private instruction below, or press Take control for the native CLI.
+          What {sessionName} does appears here. Write below to tell it something privately; /control opens its own terminal.
         </text>
       ) : (
         <box flexDirection="column" paddingBottom={1}>
@@ -290,7 +290,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
   const innerW = Math.max(24, width - 4);
   const g = statusGlyph(session.status);
 
-  const meta = `${formatHumanStatus(session.status)} · ${session.model ?? session.harness} · ${session.host}`;
+  const meta = `${session.model ?? session.harness} · ${session.host}`;
   const livePending = session.pendingInteraction ?? transcript?.pendingInteraction ?? null;
 
   return (
@@ -306,13 +306,13 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         justifyContent="space-between"
       >
         <text onMouseDown={props.onBack}>
-          <span fg={T.muted}>Esc ‹ {returnLabel}  ·  </span>
-          <span fg={g.color}>{g.glyph} </span>
           <span fg={T.ink}>
             <b>{session.name}</b>
           </span>
           {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
-          <span fg={T.muted}>  {truncateToWidth(meta, Math.max(12, Math.floor(innerW * 0.42)))}</span>
+          {returnLabel.startsWith("#") ? <span fg={T.muted}>  ·  in {returnLabel}</span> : null}
+          <span fg={g.color}>  ·  {formatHumanStatus(session.status)}</span>
+          <span fg={T.muted}>  ·  {truncateToWidth(meta, Math.max(12, Math.floor(innerW * 0.36)))}</span>
         </text>
         <box flexDirection="row" gap={2}>
           {session.status === "working" ? (
@@ -321,7 +321,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
             </text>
           ) : null}
           <text fg={T.dim} onMouseDown={props.onTakeControl}>
-            <span fg={T.muted}>/control</span> Take control
+            <span fg={T.muted}>/control</span> its terminal
           </text>
         </box>
       </box>

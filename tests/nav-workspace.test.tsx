@@ -286,7 +286,7 @@ describe("threads-first navigation", () => {
         .join("\n");
       expect(agentSide).toMatch(/▎ {3}monk\s+idle/);
       expect(agentSide).not.toMatch(/▎ #web/);
-      expect(agentFrame).toContain("Message monk (session only)");
+      expect(agentFrame).toContain("Message monk privately · only monk sees this");
       expect(agentFrame).toContain("TYPING");
       // Esc, Esc ends in the list with the cursor on monk's row; Enter returns to monk's box
       await keys(tui, ESC, ESC);
@@ -294,7 +294,7 @@ describe("threads-first navigation", () => {
       expect(tui.lastFrame()).toMatch(/▸ {3}monk\s+idle/);
       await keys(tui, ENTER);
       expect(tui.lastFrame()).toContain("TYPING");
-      expect(tui.lastFrame()).toContain("Message monk (session only)");
+      expect(tui.lastFrame()).toContain("Message monk privately · only monk sees this");
     } finally {
       tui.unmount();
     }
@@ -359,7 +359,7 @@ describe("threads-first navigation", () => {
       expect(page).toContain("started by you");
       expect(page).toContain("started by monk");
       // One folded line under them, with the right counts, and none of the folded posts on screen
-      const iFold = page.indexOf("30 messages between agents and 1 notice from hq2, not addressed to you");
+      const iFold = page.indexOf("30 single posts between agents and 1 notice from hq2");
       expect(iFold).toBeGreaterThan(iKick);
       expect(page).toContain("Enter to read them");
       expect(page).not.toContain("AGENT_NOTE_");
@@ -372,7 +372,7 @@ describe("threads-first navigation", () => {
 
       // Down, Down from the box reaches the folded line; Enter unfolds it, newest first, saying who wrote to whom
       await keys(tui, DOWN, DOWN);
-      expect(tui.lastFrame()).toContain("▸ 30 messages between agents");
+      expect(tui.lastFrame()).toContain("▸ 30 single posts between agents");
       await keys(tui, ENTER);
       const open = tui.lastFrame();
       expect(open).toContain("Enter to fold them");
@@ -399,7 +399,7 @@ describe("threads-first navigation", () => {
       backend.emit({ type: "board.activity", channel: "hq/web", threadId: "th_agent_late" });
       await tui.settle();
       await tui.settle();
-      expect(tui.lastFrame()).toContain("31 messages between agents and 1 notice from hq2");
+      expect(tui.lastFrame()).toContain("31 single posts between agents and 1 notice from hq2");
       expect(tui.lastFrame()).toMatch(/#web\s+8 new/);
     } finally {
       tui.unmount();
@@ -668,6 +668,37 @@ describe("threads-first navigation", () => {
       expect(tui.lastFrame()).toContain("▸ Main thread");
       expect(tui.lastFrame()).toContain("Second thread");
       expect(tui.lastFrame()).not.toContain("No threads yet");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("Ctrl+K finds a thread by words of its first line, lists it as '#team / title', and Enter opens that thread", async () => {
+    const { main, second } = twoThreads();
+    const agentPost = summary({ id: "th_agent", rootText: "@hq2/web-dizzy: Second opinion wanted", authorLabel: "@web-monk" });
+    const snap = webSnapshot();
+    const backend = makeBackend(snap, {
+      listBoardThreads: async () => [main, second, agentPost],
+      readBoardThread: async (id: string) => threadOf(id === "th_second" ? second : main),
+    });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 140, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("▸ Main thread");
+      await keys(tui, "\x0b", ..."second");
+      const palette = tui.lastFrame();
+      expect(palette).toContain("#web / Second thread");
+      expect(palette).toContain("1 reply");
+      // a single post between agents is not a thread and is not offered as one
+      expect(palette).not.toContain("Second opinion wanted");
+      await keys(tui, ENTER);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("#web  /  Second thread");
+      expect(tui.lastFrame()).toContain("Reply in this thread · #web");
     } finally {
       tui.unmount();
     }

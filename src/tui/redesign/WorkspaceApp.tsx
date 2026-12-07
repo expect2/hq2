@@ -112,6 +112,8 @@ import { Sidebar, sidebarItemMatchesTarget, type SidebarItem } from "./Sidebar.j
 import {
   agentStateWord,
   buildTeamPage,
+  classifyPost,
+  formatAgo,
   markThreadSeen,
   mergeThreadLists,
   rememberThreadForConversation,
@@ -1698,21 +1700,8 @@ export function WorkspaceApp({
           tone: "warn" as const,
         };
       }
-      const rawTopic =
-        threadCache[sidePanel.threadId]?.root.text ??
-        threads.find((t) => t.id === sidePanel.threadId)?.title ??
-        (localMessagesByConv[activeConvId] ?? []).find((m) => m.id === sidePanel.threadId)?.text;
-      const cleanTopic = rawTopic
-        ? stripInlineMarkdown(rawTopic.split(/\r?\n/)[0] ?? rawTopic).slice(0, 32)
-        : "";
-      if (!cleanTopic) return base;
-      // Keep recipient visible even in narrow/120-col thread drawer by shortening the topic first (review 483 #1)
-      const shortTopic = cleanTopic.length > 14 ? `${cleanTopic.slice(0, 13)}…` : cleanTopic;
-      return {
-        ...base,
-        label: base.label.replace(/^Reply in thread/, `Reply (${shortTopic})`),
-        compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply (${shortTopic})`),
-      };
+      // The thread's title is in the header of the view, so the label only says what sending does and who answers.
+      return base;
     },
     [target, snapshot, workspace, sidePanel, pendingChannelCopyRetry, activeTeam, activeGroup, threadCache, threads, localMessagesByConv, activeConvId],
   );
@@ -2210,7 +2199,7 @@ export function WorkspaceApp({
           });
           const s = snapshot.sessions.find((x) => x.id === currentTarget.sessionId);
           if (s?.status === "working") {
-            pushToast("info", `Queued for ${s.name} (session only).`);
+            pushToast("info", `Queued for ${s.name}. Only ${s.name} sees it.`);
           }
         } else if (currentTarget.kind === "assistant") {
           await backend.sendAssistantMessage?.(text);
@@ -3061,6 +3050,47 @@ export function WorkspaceApp({
         },
       });
     }
+    // Threads, so one can be found by a few words of its first line: "#team / title".
+    const pageByChannel = new Map<string, { label: string; open: (threadId: string) => void }>();
+    for (const team of snapshot.teams) {
+      pageByChannel.set(normalizeChannel(team.boardChannel), {
+        label: `#${team.name}`,
+        open: (threadId) => {
+          const next = { kind: "team" as const, teamId: team.id };
+          setTarget(next);
+          openThread(threadId, navTargetToConversationId(next));
+        },
+      });
+    }
+    for (const group of workspace.groups) {
+      pageByChannel.set(normalizeChannel(group.boardChannel), {
+        label: group.name,
+        open: (threadId) => {
+          const next = { kind: "group" as const, groupId: group.id };
+          setTarget(next);
+          openThread(threadId, navTargetToConversationId(next));
+        },
+      });
+    }
+    const listedThreadIds = new Set<string>();
+    const pushThread = (th: BoardThreadSummary) => {
+      const page = pageByChannel.get(normalizeChannel(th.channel));
+      if (!page || listedThreadIds.has(th.id) || th.id.startsWith(OPTIMISTIC_ID_PREFIX)) return;
+      if (classifyPost(th, { humanHandles }) !== "thread") return;
+      listedThreadIds.add(th.id);
+      cmds.push({
+        id: `thread-${th.id}`,
+        title: `${page.label} / ${stripInlineMarkdown(th.title).slice(0, 80) || "(no text)"}`,
+        section: "Threads",
+        detail: `${th.replyCount} ${th.replyCount === 1 ? "reply" : "replies"} · ${formatAgo(th.updatedAt)}`,
+        run: () => {
+          setSidebarRevealed(false);
+          page.open(th.id);
+        },
+      });
+    };
+    for (const th of threads) pushThread(th);
+    for (const th of teamPageData?.pageThreads ?? []) pushThread(th);
     for (const s of snapshot.sessions) {
       if (s.kind === "assistant") continue;
       cmds.push({
@@ -3107,6 +3137,9 @@ export function WorkspaceApp({
     target,
     artifacts,
     handleOpenArtifactBrowser,
+    threads,
+    teamPageData,
+    humanHandles,
   ]);
 
   // Threads that ask the human for a decision and have not been answered.

@@ -194,7 +194,7 @@ describe("buildTeamPage", () => {
     expect((page.rows[0] as TeamThreadRow).asksYou).toBe(true);
     const fold = page.rows[3] as TeamFoldRow;
     expect(fold).toMatchObject({ agentMessages: 2, notices: 1, expanded: false });
-    expect(foldLabel(fold)).toBe("2 messages between agents and 1 notice from hq2, not addressed to you");
+    expect(foldLabel(fold)).toBe("2 single posts between agents and 1 notice from hq2");
     // "second" and "dec" predate tracking, were never opened and changed since: each is flagged, not counted
     expect((page.rows[2] as TeamThreadRow)).toMatchObject({ newCount: 1, newExact: false });
     expect(main.newExact).toBe(true);

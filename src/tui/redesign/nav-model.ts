@@ -376,16 +376,16 @@ export function channelNewCount(
   return buildTeamPage({ threads, channel, readState, sessions: [], humanHandles }).newTotal;
 }
 
-/** The wording of the folded line, e.g. "113 messages between agents, not addressed to you". */
+/** The wording of the folded line, e.g. "113 single posts between agents and 1 notice from hq2". */
 export function foldLabel(row: TeamFoldRow): string {
   const parts: string[] = [];
   if (row.agentMessages > 0) {
-    parts.push(`${row.agentMessages} ${row.agentMessages === 1 ? "message" : "messages"} between agents`);
+    parts.push(`${row.agentMessages} single ${row.agentMessages === 1 ? "post" : "posts"} between agents`);
   }
   if (row.notices > 0) {
     parts.push(`${row.notices} ${row.notices === 1 ? "notice" : "notices"} from hq2`);
   }
-  return `${parts.join(" and ")}, not addressed to you`;
+  return parts.join(" and ");
 }
 
 /**

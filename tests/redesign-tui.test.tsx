@@ -619,8 +619,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await keys(tui, "\r");
       await tui.settle();
 
-      expect(tui.lastFrame()).toContain("Watching");
-      expect(tui.lastFrame()).toContain("session only");
+      expect(tui.lastFrame()).toContain("What ella does appears here");
+      expect(tui.lastFrame()).toContain("privately · only ella sees this");
 
       for (const ch of "check logs") await keys(tui, ch);
       await keys(tui, "\r");
@@ -1771,7 +1771,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await keys(tuiSolo, "/", "w", "a", "t", "c", "h", "\r");
       await tuiSolo.settle();
       expect(attachSpy).not.toHaveBeenCalled();
-      expect(tuiSolo.lastFrame()).toContain("Take control");
+      expect(tuiSolo.lastFrame()).toContain("/control its terminal");
 
       // Ctrl+K -> "interrupt" matches and triggers interruptSession
       await keys(tuiSolo, "\x0b", "i", "n", "t", "e", "r", "r", "u", "p", "t", "\r");

@@ -748,7 +748,7 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
     ? `${countPrefix}_`
     : followMode
       ? statusMessage ?? (filterBadge ? `FOLLOW · ${filterBadge}` : "FOLLOW · Esc / q / ^C to stop")
-      : statusMessage ?? (filterBadge ?? (zoomed ? "ZOOM · o restore" : "READER"));
+      : statusMessage ?? (filterBadge ?? (zoomed ? "ZOOM · o restore" : "READING"));
 
   const approxPrefix = pos && !pos.exact ? "~" : "";
   const filteredTotal = filterInfo ? filterInfo.matchedLines : 0;

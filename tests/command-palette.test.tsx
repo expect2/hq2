@@ -83,14 +83,14 @@ describe("fuzzy", () => {
     expect(fuzzyFilter(items, "", (s) => s)).toEqual(items);
   });
 
-  it("filterPaletteCommands groups by section (Actions first) and puts the best hit first", () => {
+  it("filterPaletteCommands groups by section (teams and agents before actions) and puts the best hit first", () => {
     const run = () => {};
     const cmds: CommandPaletteItem[] = [
       { id: "1", section: "Agents", title: "team/atlas", run },
       { id: "2", section: "Actions", title: "Go to Agents", run },
       { id: "3", section: "Board", title: "#general", run },
     ];
-    expect(filterPaletteCommands(cmds, "").map((c) => c.id)).toEqual(["2", "1", "3"]);
+    expect(filterPaletteCommands(cmds, "").map((c) => c.id)).toEqual(["1", "2", "3"]);
     expect(filterPaletteCommands(cmds, "atlas")[0]!.id).toBe("1");
   });
 });

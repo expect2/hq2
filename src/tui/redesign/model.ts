@@ -611,8 +611,8 @@ export function resolveComposerAudience(options: {
     const name = s?.name ?? target.sessionId;
     const busy = s ? isSessionBusyOrHeld(s) : false;
     const label = busy
-      ? `Message ${name} (queues until turn ends · session only)`
-      : `Message ${name} (session only)`;
+      ? `Message ${name} privately · only ${name} sees this · it reads it when its current step ends`
+      : `Message ${name} privately · only ${name} sees this`;
     return {
       label,
       compactLabel: busy ? `Queue → ${name}` : `Message ${name}`,
