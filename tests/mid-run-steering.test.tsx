@@ -14,7 +14,7 @@ import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
 import { ClaudeStreamDriver } from "../src/daemon/protocol/claude-stream-driver.js";
 import { CodexAppServerDriver } from "../src/daemon/protocol/codex-app-server-driver.js";
 import type { ProtocolDriverCallbacks, SpawnProcessFn } from "../src/daemon/protocol/types.js";
-import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
+import { ProtocolSessionManager, STEERED_NOTICE } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
   AgentSession,
@@ -527,7 +527,7 @@ describe("Mid-run steering drivers (Claude, Codex, Antigravity ACP)", () => {
     expect(mgr.isBusy(session.id)).toBe(true);
     expect(mgr.getQueuedMessages(session.id)).toEqual(["use staging"]);
     expect(
-      mgr.getTranscript(session).items.some((i) => i.kind === "notice" && i.text === "Sent to active run"),
+      mgr.getTranscript(session).items.some((i) => i.kind === "notice" && i.text === STEERED_NOTICE),
     ).toBe(false);
 
     // Delayed rejection after steerTurn returned true still re-queues and warns instead of dropping
@@ -931,7 +931,7 @@ describe("Mid-run steering drivers (Claude, Codex, Antigravity ACP)", () => {
     expect({
       successReceipt: receipt.steered,
       rejected: receipt.rejected,
-      successNotice: items.some((i) => i.kind === "notice" && i.text === "Sent to active run"),
+      successNotice: items.some((i) => i.kind === "notice" && i.text === STEERED_NOTICE),
       requestError: items.filter((i) => i.kind === "error" && i.text.includes(rejection)).length,
       queued: mgr.getQueuedCount(session.id),
       requests: requestCount,
@@ -1669,17 +1669,74 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
     expect(nonSteering.label).toContain("grok is busy and reads it after it finishes");
 
     expect(formatDeliveryStatusToast({ steeredSessionIds: ["s1"], queuedSessionIds: [] }, [busyOnA, busyNoSteer])).toBe(
-      "Sent to active run (fable)",
+      "fable is busy · reads this after this step",
     );
     expect(formatDeliveryStatusToast({ steeredSessionIds: [], queuedSessionIds: ["s2"] }, [busyOnA, busyNoSteer])).toBe(
-      "Queued for after this run (grok)",
+      "grok is busy · reads this when done",
     );
     expect(formatDeliveryStatusToast({ steeredSessionIds: ["s1"], queuedSessionIds: ["s2"] }, [busyOnA, busyNoSteer])).toBe(
-      "Sent to active run (fable) · queued for after this run (grok)",
+      "fable is busy · reads this after this step · grok is busy · reads this when done",
     );
   });
 
-  it("shows actual post-send delivery status ('Sent to active run' vs 'Queued for after this run') in WorkspaceApp", async () => {
+  it("tells the human when the hq2 assistant is busy instead of staying silent", async () => {
+    for (const outcome of ["steered", "queued"] as const) {
+      const assistant = makeAgent("asst", "hq2-assistant", { kind: "assistant", status: "working" });
+      const ws = createEmptyWorkspaceState();
+      ws.lastConversationId = "assistant";
+      const snap: DaemonSnapshot = {
+        daemonPid: 1,
+        hostAlias: "local",
+        sessions: [assistant],
+        teams: [],
+        boardConfigured: false,
+        hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+        harnesses: [],
+        pluginViews: [],
+        plugins: [],
+        workspace: ws,
+        artifacts: [],
+      };
+      const sendAssistantMessage = vi.fn(async () => ({
+        ...assistant,
+        send: { delivered: outcome === "steered", steered: outcome === "steered", queued: outcome === "queued" },
+      }));
+      const backend = {
+        subscribe: () => () => {},
+        getSnapshot: async () => snap,
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+        sendAssistantMessage,
+        listBoardThreads: async () => [],
+        listTemplates: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        setLastConversation: async () => {},
+        markActivityRead: async () => {},
+      } as unknown as WorkspaceRedesignBackend;
+
+      const tui = await renderTui(
+        createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: "/repo" }),
+        { columns: 140, rows: 36 },
+      );
+      try {
+        await tui.settle();
+        tui.stdin.write("hi, are you here?\r");
+        await tui.settle();
+        await tui.settle();
+        expect(sendAssistantMessage).toHaveBeenCalledWith("hi, are you here?");
+        const frame = tui.lastFrame();
+        expect(frame).toContain(
+          outcome === "steered"
+            ? "hq2 assistant is busy · reads this after this step"
+            : "hq2 assistant is busy · reads this when done",
+        );
+      } finally {
+        await tui.unmount();
+      }
+    }
+  });
+
+  it("shows actual post-send delivery status (read after this step vs when done) in WorkspaceApp", async () => {
     const busy = makeAgent("s1", "fable", {
       teamId: TEAM.id,
       boardProfile: "core-fable",
@@ -1776,9 +1833,9 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
         await tui.settle();
         const frame = tui.lastFrame();
         if (outcome === "steered") {
-          expect(frame).toContain("Sent to active run (fable)");
+          expect(frame).toContain("fable is busy · reads this after this step");
         } else {
-          expect(frame).toContain("Queued for after this run (fable)");
+          expect(frame).toContain("fable is busy · reads this when done");
         }
       } finally {
         await tui.unmount();

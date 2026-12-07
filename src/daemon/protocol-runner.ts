@@ -42,6 +42,9 @@ import {
   truncateSingleLine,
 } from "./transcript-reader.js";
 
+/** Shown in the transcript when a message reached a busy agent and was handed to it mid-task. */
+export const STEERED_NOTICE = "Arrived while busy · read after this step";
+
 export type { InteractionResponsePayload, ProtocolDriver, SpawnProcessFn } from "./protocol/types.js";
 
 export interface ProtocolRunnerHooks {
@@ -633,7 +636,7 @@ export class ProtocolSessionManager {
         source: options?.source,
         timestamp: new Date().toISOString(),
       });
-      this.appendNotice(entry.sessionId, "Sent to active run");
+      this.appendNotice(entry.sessionId, STEERED_NOTICE);
       return { status: "steered" };
     };
 
@@ -1456,7 +1459,7 @@ export class ProtocolSessionManager {
         store.push({
           id: store.nextId("n"),
           kind: "notice",
-          text: `Active run rejected steering (${reason}); queued for after this run`,
+          text: `Couldn't take this mid-task (${reason}) · read when done`,
           timestamp: new Date().toISOString(),
         });
       },

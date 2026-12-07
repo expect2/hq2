@@ -200,7 +200,7 @@ export interface Hq2TuiBackend {
     reason?: string;
   }>;
   updateConfig?(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot>;
-  sendAssistantMessage?(text: string): Promise<AgentSession>;
+  sendAssistantMessage?(text: string): Promise<import("../shared/protocol.js").AssistantSendResult>;
   resetAssistant?(): Promise<AssistantStateSnapshot>;
   getAssistantTranscript?(maxItems?: number): Promise<SessionTranscriptSnapshot>;
   respondAssistantCodeEdit?(

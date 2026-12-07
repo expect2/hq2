@@ -587,6 +587,9 @@ export interface SendInputResult {
   error?: string;
 }
 
+/** What `assistant.send` returns: the assistant's session plus what happened to the message. */
+export type AssistantSendResult = AgentSession & { send?: SendInputResult };
+
 export interface BoardMessage {
   id: string;
   channel: string;
