@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ScrollBoxRenderable } from "@opentui/core";
+import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
 import { createRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
@@ -31,7 +31,9 @@ import {
   type WorkspaceRedesignBackend,
 } from "../src/tui/redesign/WorkspaceApp.js";
 import { ThreadDrawer } from "../src/tui/redesign/SidePanels.js";
+import { PromptBox, type PromptBoxHandle } from "../src/tui/redesign/PromptBox.js";
 import { afterSettledLayout } from "../src/tui/redesign/native-list.js";
+import { filterUnmatchedOptimisticEntries } from "../src/tui/redesign/optimistic-send.js";
 import { loadTuiPrefs } from "../src/tui/prefs.js";
 import { T } from "../src/tui/tokens.js";
 import { renderTui, type RenderedTui } from "./helpers/tui.js";
@@ -1369,7 +1371,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
   // 1. Missing in `submitThreadDraft` (src/tui/redesign/WorkspaceApp.tsx, the branch where `replyBoardThread`
   //    returns no id): the typed text is dropped instead of being put back in the thread's box with a notice
   //    (also astra 881 #3).
-  it.fails("TODO review 486 on the thread path: an unacknowledged answer is put back in the box", async () => {
+  it("review 486 on the thread path: an unacknowledged answer is put back in the box", async () => {
     const { mountDecision } = decision486();
     const tui = await mountDecision({
       replyBoardThread: vi.fn(async () => null),
@@ -1929,7 +1931,13 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       sessions: teamSessions,
       workspace: { ...createEmptyWorkspaceState(), lastConversationId: "team:t1" },
     });
-    const postBoardMessage = vi.fn(async () => null);
+    const postBoardMessage = vi.fn(async (channel: string, text: string) => ({
+      id: "th_sent_main",
+      channel,
+      text,
+      by: { name: "you" },
+      createdAt: "2026-12-06T12:00:00Z",
+    }));
     const replyBoardThread = vi.fn(async () => ({
       id: "rep_new",
       channel: "hq/alpha",
@@ -2277,9 +2285,15 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     const alphaPending = new Promise<null>((_resolve, reject) => {
       rejectAlpha = reject;
     });
-    const postBoardMessage = vi.fn(async (channel: string, _text: string) => {
+    const postBoardMessage = vi.fn(async (channel: string, text: string) => {
       if (channel === "hq/alpha") return alphaPending;
-      return null;
+      return {
+        id: "beta-ack-1",
+        channel,
+        text,
+        createdAt: "2026-12-06T10:05:00Z",
+        by: { name: "you" },
+      };
     });
     const { backend } = makeBackend(snap, { postBoardMessage });
 
@@ -4460,14 +4474,82 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(replyBoardThread).toHaveBeenCalledTimes(1);
       expect((replyBoardThread.mock.calls[0] as unknown[] | undefined)?.[1]).toBe(medium + extra);
 
-      // 4. Compact 80x24 terminal caps composer at 4 lines so thread reply above stays visible
-      tui.resize(80, 24);
+      // 4. Saved draft restores full wrapped height across resize (120x32 -> 80x24) and thread close/reopen without typing (astra)
+      tui.paste(medium);
       await tui.settle();
-      tui.stdin.write(medium + extra);
+      expect(tui.lastFrame()).toContain("START_OF_LONG_THREAD_REPLY");
+      expect(tui.lastFrame()).toContain("END_OF_MEDIUM_REPLY");
+      await tui.resize(80, 24);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("START_OF_LONG_THREAD_REPLY");
+      expect(tui.lastFrame()).toContain("END_OF_MEDIUM_REPLY");
+      await keys(tui, ESC, ESC);
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("START_OF_LONG_THREAD_REPLY");
+      expect(tui.lastFrame()).toContain("END_OF_MEDIUM_REPLY");
+
+      // 5. Compact 80x24 terminal caps overflow composer at 4 lines so thread reply above stays visible
+      tui.stdin.write(extra);
       await tui.settle();
       expect(tui.lastFrame()).toContain("VISIBLE_THREAD_REPLY_ABOVE_COMPOSER");
     } finally {
       tui.unmount();
+    }
+  });
+
+  it("aligns textarea flex width to PromptBox measurement budget across wrap and maxLines boundaries (astra 895)", async () => {
+    const editor = { current: null as TextareaRenderable | null };
+    const handle = { current: null as PromptBoxHandle | null };
+    const drafts = { current: {} as Record<string, string> };
+    const ui = await renderTui(
+      <PromptBox
+        width={52}
+        maxLines={6}
+        draftKey="wrap-check"
+        focused
+        draftsRef={drafts}
+        resolveAudience={() => ({
+          label: "Reply",
+          compactLabel: "Reply",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmit={() => {}}
+        textareaRef={editor}
+        controlRef={handle}
+      />,
+      { columns: 80, rows: 24 },
+    );
+    try {
+      await ui.settle();
+      const node = editor.current!;
+      expect(node.width).toBe(47);
+
+      // 47 chars fit on 1 row; 48 chars wrap to 2 rows (drawn cells agree with allocated height)
+      handle.current!.setText("x".repeat(47));
+      await ui.settle();
+      expect(node.height).toBe(1);
+      expect(ui.lastFrame()).not.toMatch(/↑↓ \d+L/);
+
+      handle.current!.setText("x".repeat(48));
+      await ui.settle();
+      expect(node.height).toBe(2);
+      expect(ui.lastFrame()).not.toMatch(/↑↓ \d+L/);
+
+      // 6 * 47 = 282 chars fit in 6 rows with NO overflow badge; 283 chars show ↑↓ 7L
+      handle.current!.setText("x".repeat(282));
+      await ui.settle();
+      expect(node.height).toBe(6);
+      expect(ui.lastFrame()).not.toMatch(/↑↓ \d+L/);
+
+      handle.current!.setText("x".repeat(283));
+      await ui.settle();
+      expect(node.height).toBe(6);
+      expect(ui.lastFrame()).toContain("↑↓ 7L");
+    } finally {
+      await ui.unmount();
     }
   });
 
@@ -4663,12 +4745,28 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
             ...s,
             status: "completed" as const,
             activeBoardThreadId: undefined,
+            activeBoardChannel: undefined,
           })),
         },
       });
       await tui.settle();
       expect(tui.lastFrame()).not.toContain("is typing…");
       expect(tui.lastFrame()).not.toContain("are typing…");
+      expect(tui.lastFrame()).not.toContain("● typing…");
+
+      // 5. Private unscoped turn (status working, NO activeBoardThreadId/activeBoardChannel) MUST NOT show typing in team thread (astra 872/875)
+      backend.emit({
+        type: "session.updated",
+        session: {
+          ...ella,
+          status: "working",
+          activeBoardThreadId: undefined,
+          activeBoardChannel: undefined,
+        },
+      });
+      await tui.settle();
+      expect(splitRight()).not.toContain("is typing…");
+      expect(tui.lastFrame()).not.toContain("ella is typing…");
       // nor on the thread rows of the team's page, nor on the team's row in the list
       await keys(tui, "\x1b[D");
       await tui.settle();
@@ -4676,6 +4774,71 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).not.toContain("typing…");
     } finally {
       tui.unmount();
+    }
+
+    // 6. Group assistant (hq2) carried on snapshot.assistant.session shows "hq2 is typing…" when targeting group thread & clears on session.updated (astra 872/875)
+    const group = {
+      id: "g-launch",
+      name: "Launch Group",
+      boardChannel: "hq/launch-group",
+      memberSessionIds: [ella.id],
+      memberTeamIds: [],
+      includesAssistant: true,
+      pointPersonId: "assistant",
+      createdAt: "2026-11-20T08:00:00Z",
+    };
+    const asst = makeAgent("assistant", "hq2", {
+      kind: "assistant",
+      boardProfile: "hq2",
+      status: "working",
+      activeBoardThreadId: "th_launch",
+      activeBoardChannel: group.boardChannel,
+    });
+    const gSnap = makeSnapshot({
+      teams: [team],
+      sessions: [{ ...ella, status: "completed", activeBoardThreadId: undefined, activeBoardChannel: undefined }],
+      workspace: {
+        ...createEmptyWorkspaceState(),
+        groups: [group],
+        pointPersonByConversation: { "group:g-launch": "assistant" },
+        lastConversationId: "group:g-launch",
+      },
+      assistant: { config: { enabled: true } as never, session: asst, bugReportRepo: "fixture" },
+    });
+    const launchRoot: BoardMessage = {
+      id: "th_launch",
+      channel: group.boardChannel,
+      by: { profile: "atlas-ella" },
+      createdAt: "2026-11-20T08:00:00Z",
+      text: "Launch plan thread",
+    };
+    const { backend: gBackend } = makeBackend(gSnap, {
+      listBoardThreads: async () => buildThreadSummaries([launchRoot]),
+      readBoardThread: async () => ({ root: launchRoot, replies: [] }),
+    });
+    const gTui = await renderTui(
+      <WorkspaceApp backend={gBackend} initialSnapshot={gSnap} cwd="/repo" />,
+      { columns: 80, rows: 24 },
+    );
+    try {
+      await gTui.settle();
+      expect(gTui.lastFrame()).toContain("hq2 is typing…");
+      await keys(gTui, ESC, "\r");
+      await gTui.settle();
+      expect(gTui.lastFrame()).toContain("hq2 is typing…");
+      gBackend.emit({
+        type: "session.updated",
+        session: {
+          ...asst,
+          status: "completed",
+          activeBoardThreadId: undefined,
+          activeBoardChannel: undefined,
+        },
+      });
+      await gTui.settle();
+      expect(gTui.lastFrame()).not.toContain("hq2 is typing…");
+    } finally {
+      await gTui.unmount();
     }
   });
 
@@ -4998,6 +5161,374 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).toContain("#team-29");
     } finally {
       tui.unmount();
+    }
+  });
+
+  it("focuses the composer synchronously on r, i, and Right so same-burst typing and bracketed paste never trigger READER commands (fable 867, astra 869)", async () => {
+    const team = {
+      id: "t-burst",
+      name: "alpha",
+      boardChannel: "hq/alpha",
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const ella = makeAgent("s-ella", "ella", { teamId: team.id, boardProfile: "alpha-ella" });
+    const snap = makeSnapshot({ teams: [team], sessions: [ella] });
+    snap.workspace!.lastConversationId = "team:t-burst";
+    const root: BoardMessage = {
+      id: "th_burst",
+      channel: team.boardChannel,
+      text: "Release thread",
+      by: { profile: "alpha-ella" },
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const reply: BoardMessage = {
+      id: "r_burst",
+      threadId: root.id,
+      channel: root.channel,
+      text: "Context reply",
+      by: { profile: "alpha-ella" },
+      createdAt: "2026-12-06T10:01:00Z",
+    };
+    const summaries = buildThreadSummaries([root, reply]);
+
+    for (const place of ["channel", "thread"] as const) {
+      for (const trigger of ["r", "i", "\x1b[C"] as const) {
+        for (const mode of ["typed", "paste", "pasteThenWait", "settled"] as const) {
+          const sent = vi.fn(async () => null);
+          const { backend } = makeBackend(snap, {
+            listBoardThreads: async () => summaries,
+            readBoardThread: async () => ({ root, replies: [reply] }),
+            postBoardMessage: sent,
+            replyBoardThread: sent,
+          });
+          const tui = await renderTui(
+            <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+            { columns: 120, rows: 32 },
+          );
+          const body = mode.startsWith("paste") ? "hello עולם /? 20G" : "hello world";
+          try {
+            await tui.settle();
+            await tui.settle();
+            // The team has one thread, so it opens straight into it. Esc stops typing (reading the thread);
+            // a second Esc steps back to the team's threads with the keyboard on that list.
+            expect(tui.lastFrame()).toContain("#alpha  /  Release thread");
+            await keys(tui, ESC);
+            if (place === "channel") await keys(tui, ESC);
+            expect(tui.lastFrame().split("\n").at(-1)).toContain("READING");
+            if (place === "channel") expect(tui.lastFrame()).toContain("▸ Release thread");
+            if (mode === "settled") {
+              await keys(tui, trigger);
+              tui.stdin.write(`${body}\r`);
+            } else if (mode === "typed") {
+              tui.stdin.write(`${trigger}${body}\r`);
+            } else {
+              tui.stdin.write(trigger);
+              tui.paste(body);
+              if (mode === "pasteThenWait") await tui.settle();
+              tui.stdin.write("\r");
+            }
+            await tui.settle();
+            // On the team's page r and i put the keyboard in the page's box (a new thread), while → opens the lit
+            // thread: text typed in the same burst is held and lands in that thread's box.
+            const expectedTarget =
+              place === "thread" || trigger === "\x1b[C" ? root.id : team.boardChannel;
+            expect(sent.mock.calls, `${place} ${JSON.stringify(trigger)} ${mode}`).toEqual([
+              [expectedTarget, body],
+            ]);
+            expect(tui.lastFrame()).not.toContain("hq2 shortcuts");
+          } finally {
+            await tui.unmount();
+          }
+        }
+      }
+    }
+  });
+
+  it("hardens optimistic send across stale/early refreshes, intentional duplicates, null receipts, local failures, pending decision answers, and channel-scoped settlement retries (astra 881, 882, 883)", async () => {
+    // 0. Unit check: 1-to-1 correlation keeps two intentional identical sends as 2 rows
+    const baseIds = new Set(["root"]);
+    const dupEntries = [
+      {
+        message: { id: "optimistic:1", channel: "hq/a", text: "MINTPEAR", createdAt: "2026-12-07T11:00:00Z", by: { name: "you" } },
+        pending: true,
+        baselineServerIds: baseIds,
+      },
+      {
+        message: { id: "optimistic:2", channel: "hq/a", text: "MINTPEAR", createdAt: "2026-12-07T11:00:01Z", by: { name: "you" } },
+        pending: true,
+        baselineServerIds: baseIds,
+      },
+    ];
+    expect(
+      filterUnmatchedOptimisticEntries(dupEntries, [
+        { id: "root", text: "root", isHuman: false },
+        { id: "real-1", text: "MINTPEAR", isHuman: true },
+      ]),
+    ).toHaveLength(1);
+    expect(
+      filterUnmatchedOptimisticEntries(dupEntries, [
+        { id: "root", text: "root", isHuman: false },
+        { id: "real-1", text: "MINTPEAR", isHuman: true },
+        { id: "real-2", text: "MINTPEAR", isHuman: true },
+      ]),
+    ).toHaveLength(0);
+
+    const when = "2026-11-20T08:01:00Z";
+    const teamA = { id: "t-hard-a", name: "atlas", boardChannel: "hq/atlas", createdAt: when };
+    const teamB = { id: "t-hard-b", name: "zeta", boardChannel: "hq/zeta", createdAt: when };
+    const hostMsg: BoardMessage = {
+      id: "root_hard",
+      text: "Initial root",
+      channel: teamA.boardChannel,
+      by: { profile: "atlas-ella" },
+      createdAt: when,
+    };
+    const mkSummary = (m: BoardMessage): BoardThreadSummary => ({
+      id: m.id,
+      title: m.text,
+      rootText: m.text,
+      preview: m.text,
+      channel: m.channel,
+      authorLabel: m.by?.name ?? m.by?.profile ?? "ella",
+      isHuman: !m.by?.profile,
+      createdAt: m.createdAt,
+      updatedAt: m.createdAt,
+      labels: m.labels ?? {},
+      replyCount: 0,
+    });
+
+    // 1. Receipt -> stale refresh -> fresh refresh (1 -> 1 -> 1) AND early publish -> receipt (1 -> 1 -> 1) in both channel & thread
+    for (const where of ["channel", "thread"] as const) {
+      for (const order of ["stale-after-receipt", "early-before-receipt"] as const) {
+        const snap = makeSnapshot({
+          teams: [teamA],
+          sessions: [makeAgent("s1", "ella", { teamId: teamA.id, boardProfile: "atlas-ella" })],
+        });
+        snap.workspace!.lastConversationId = `team:${teamA.id}`;
+        const roots: BoardMessage[] = [hostMsg];
+        const replies: BoardMessage[] = [];
+        let resolveWrite!: (m: BoardMessage | null) => void;
+        const confirmed: BoardMessage = {
+          id: `real-${where}-${order}`,
+          threadId: where === "thread" ? hostMsg.id : undefined,
+          channel: teamA.boardChannel,
+          text: "MINTPEAR",
+          by: { name: "you" },
+          createdAt: "2026-12-07T11:31:00Z",
+        };
+        const writeFn = vi.fn(
+          () =>
+            new Promise<BoardMessage | null>((res) => {
+              resolveWrite = res;
+            }),
+        );
+        const { backend } = makeBackend(snap, {
+          listBoardThreads: async () => roots.map(mkSummary),
+          readBoardThread: async () => ({ root: hostMsg, replies: [...replies] }),
+          postBoardMessage: writeFn,
+          replyBoardThread: writeFn,
+        });
+        const tui = await renderTui(
+          <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+          { columns: 156, rows: 38 },
+        );
+        try {
+          await tui.settle();
+          if (where === "thread") await keys(tui, ESC, "\r");
+          const count = () => tui.lastFrame().split("MINTPEAR").length - 1;
+          const refresh = async () => {
+            backend.emit({ type: "board.activity", channel: teamA.boardChannel, threadId: hostMsg.id });
+            await tui.settle();
+            await tui.settle();
+          };
+          const expose = () => {
+            (where === "thread" ? replies : roots).push(confirmed);
+          };
+
+          await keys(tui, "MINTPEAR\r");
+          expect(count(), `${where} ${order} initial`).toBe(1);
+          if (order === "stale-after-receipt") {
+            resolveWrite(confirmed);
+            await tui.settle();
+            expect(count(), `${where} after receipt`).toBe(1);
+            await refresh();
+            expect(count(), `${where} after stale refresh`).toBe(1);
+            expose();
+            await refresh();
+            expect(count(), `${where} after fresh refresh`).toBe(1);
+          } else {
+            expose();
+            await refresh();
+            expect(count(), `${where} early server echo`).toBe(1);
+            resolveWrite(confirmed);
+            await tui.settle();
+            expect(count(), `${where} after late receipt`).toBe(1);
+          }
+        } finally {
+          await tui.unmount();
+        }
+      }
+    }
+
+    // 2. Missing (null) receipt with absent stored message restores draft & shows unconfirmed warning (astra 881 #3)
+    for (const where of ["channel", "thread"] as const) {
+      const snap = makeSnapshot({
+        teams: [teamA],
+        sessions: [makeAgent("s1", "ella", { teamId: teamA.id, boardProfile: "atlas-ella" })],
+      });
+      snap.workspace!.lastConversationId = `team:${teamA.id}`;
+      const { backend } = makeBackend(snap, {
+        listBoardThreads: async () => [mkSummary(hostMsg)],
+        readBoardThread: async () => ({ root: hostMsg, replies: [] }),
+        postBoardMessage: vi.fn(async () => null),
+        replyBoardThread: vi.fn(async () => null),
+      });
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 156, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        if (where === "thread") await keys(tui, ESC, "\r");
+        await keys(tui, "MINTPEAR\r");
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("MINTPEAR");
+        expect(tui.lastFrame()).toContain("Delivery unconfirmed");
+      } finally {
+        await tui.unmount();
+      }
+    }
+
+    // 3. Local write receipt ({ message }) survives a failed follow-up getLocalMessages read (astra 882)
+    for (const where of ["channel", "thread"] as const) {
+      const localRoot: BoardMessage = { ...hostMsg, id: "local_123", channel: `team:${teamA.id}` };
+      const localAck: BoardMessage = {
+        id: "local_ack",
+        threadId: where === "thread" ? localRoot.id : undefined,
+        channel: `team:${teamA.id}`,
+        text: "MINTPEAR",
+        by: { name: "you" },
+        createdAt: "2026-12-07T11:31:00Z",
+      };
+      const snap = makeSnapshot({
+        teams: [teamA],
+        sessions: [makeAgent("s1", "ella", { teamId: teamA.id })],
+        boardConfigured: false,
+      });
+      snap.workspace!.lastConversationId = `team:${teamA.id}`;
+      let failReads = false;
+      const { backend } = makeBackend(snap, {
+        getLocalMessages: vi.fn(async () => {
+          if (failReads) throw new Error("read not available");
+          return [localRoot];
+        }),
+        sendLocalConversationPost: vi.fn(async () => {
+          failReads = true;
+          return { message: localAck };
+        }),
+      });
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 156, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        if (where === "thread") await keys(tui, ESC, "\r");
+        await keys(tui, "MINTPEAR\r");
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("MINTPEAR");
+      } finally {
+        await tui.unmount();
+      }
+    }
+
+    // 4. Pending decision answer shows beneath the question while saving AND failed settlement never hijacks #zeta (astra 882, 883)
+    const decisionSummary: BoardThreadSummary = {
+      ...mkSummary(hostMsg),
+      authorLabel: "atlas-ella",
+      isHuman: false,
+      labels: { status: "open", request: "decision" },
+    };
+    const decSnap = makeSnapshot({
+      teams: [teamA, teamB],
+      sessions: [
+        makeAgent("s1", "ella", { teamId: teamA.id, boardProfile: "atlas-ella" }),
+        makeAgent("s2", "wayne", { teamId: teamB.id, boardProfile: "zeta-wayne" }),
+      ],
+    });
+    decSnap.workspace!.lastConversationId = `team:${teamA.id}`;
+    let resolveAnswer!: (m: BoardMessage) => void;
+    let rejectSettle!: (e: Error) => void;
+    const replyBoardThread = vi.fn(
+      () =>
+        new Promise<BoardMessage>((res) => {
+          resolveAnswer = res;
+        }),
+    );
+    const markDecisionSettled = vi.fn(
+      () =>
+        new Promise<void>((_res, rej) => {
+          rejectSettle = rej;
+        }),
+    );
+    const postBoardMessage = vi.fn(async (ch: string, text: string) => ({
+      id: "zeta_msg",
+      channel: ch,
+      text,
+      by: { name: "you" },
+      createdAt: "2026-12-07T11:32:00Z",
+    }));
+    const { backend: decBackend } = makeBackend(decSnap, {
+      listBoardThreads: async () => [decisionSummary],
+      readBoardThread: async () => ({ root: hostMsg, replies: [] }),
+      replyBoardThread,
+      markDecisionSettled,
+      postBoardMessage,
+    });
+    const decTui = await renderTui(
+      <WorkspaceApp backend={decBackend} initialSnapshot={decSnap} cwd="/repo" />,
+      { columns: 156, rows: 38 },
+    );
+    try {
+      await decTui.settle();
+      await decTui.settle();
+      // #atlas has one thread, the decision: it opens straight into it and the reply there is the answer.
+      expect(decTui.lastFrame()).toContain("Reply in this thread · #atlas");
+      await keys(decTui, "MINTPEAR\r");
+      // Pending answer text is visible directly beneath the question while saving (astra 882)
+      expect(decTui.lastFrame()).toContain("MINTPEAR");
+      expect(decTui.lastFrame()).toContain("sending…");
+
+      // Switch to #zeta and type a draft there BEFORE settlement fails (astra 883)
+      // ← from the empty box: the team's threads; ← again: the list; ↓ past ella to #zeta; → opens it.
+      await keys(decTui, "\x1b[D", "\x1b[D", DOWN, DOWN, "\x1b[C", "LATERDRAFT");
+      expect(decTui.lastFrame()).toContain("New thread in #zeta");
+      expect(decTui.lastFrame()).toContain("LATERDRAFT");
+
+      // Resolve reply, then fail BOTH settlement attempts -> #zeta MUST stay focused with LATERDRAFT intact!
+      resolveAnswer({
+        id: "dec_reply_real",
+        threadId: hostMsg.id,
+        channel: teamA.boardChannel,
+        text: "MINTPEAR",
+        by: { name: "you" },
+        createdAt: "2026-12-07T11:31:00Z",
+      });
+      await decTui.settle();
+      rejectSettle(new Error("settlement unavailable"));
+      await decTui.settle();
+      rejectSettle(new Error("settlement unavailable"));
+      await decTui.settle();
+      expect(decTui.lastFrame()).toContain("New thread in #zeta");
+      expect(decTui.lastFrame()).toContain("LATERDRAFT");
+      expect(decTui.lastFrame()).not.toContain("Answer posted — press Enter to retry settling decision");
+
+      // Pressing Enter in #zeta delivers LATERDRAFT to #zeta (never hijacked by #atlas settlement!)
+      await keys(decTui, "\r");
+      await decTui.settle();
+      expect(postBoardMessage).toHaveBeenCalledWith(teamB.boardChannel, "LATERDRAFT");
+    } finally {
+      await decTui.unmount();
     }
   });
 });
