@@ -1,4 +1,4 @@
-import type { TextareaRenderable } from "@opentui/core";
+import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -36,7 +36,6 @@ import { useApp, useWindowSize } from "../session.js";
 import {
   canMoveCursorDownInTextarea,
   canMoveCursorUpInTextarea,
-  syncTextareaValue,
 } from "../TextInputBox.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { T } from "../tokens.js";
@@ -45,12 +44,8 @@ import { KeyHints } from "../ui/KeyHints.js";
 import { ModePill, type Tone } from "../ui/ModePill.js";
 import { ModalOverlay } from "../ui/ModalOverlay.js";
 import { ActivityPane } from "./ActivityPane.js";
-import { AgentSessionPane, type AgentSessionScrollMetrics } from "./AgentSessionPane.js";
-import {
-  ConversationPane,
-  type ConversationScrollMetrics,
-  type StreamPostItem,
-} from "./ConversationPane.js";
+import { AgentSessionPane } from "./AgentSessionPane.js";
+import { ConversationPane, type StreamPostItem } from "./ConversationPane.js";
 import { NewGroupModal, PointPersonRankingModal, RemoveGroupConfirm } from "./GroupModals.js";
 import {
   buildActivityItems,
@@ -67,7 +62,7 @@ import {
   type SidePanelState,
   type WorkspaceNavTarget,
 } from "./model.js";
-import type { PromptCompletionItem } from "./PromptBox.js";
+import type { PromptBoxHandle, PromptCompletionItem } from "./PromptBox.js";
 import { HQ2_BUILD_ID } from "../../shared/build-info.js";
 import { RequestReviewDialog, type FrozenPermissionRequest } from "./RequestReviewDialog.js";
 import {
@@ -76,7 +71,6 @@ import {
   extractArtifactPassageRef,
   ThreadDrawer,
   type ThreadGuestEntry,
-  type ThreadScrollMetrics,
 } from "./SidePanels.js";
 import { Sidebar, type SidebarItem } from "./Sidebar.js";
 
@@ -256,15 +250,6 @@ export function WorkspaceApp({
   const [allTemplates, setAllTemplates] = useState<AllTemplatesResult>({ team: [], system: [] });
   const [legacyModal, setLegacyModal] = useState<ActiveModal>(null);
   const [, setAppearanceTick] = useState(0);
-  const [streamScroll, setStreamScroll] = useState<{ offset: number; follow: boolean }>({
-    offset: 0,
-    follow: true,
-  });
-  const [threadScroll, setThreadScroll] = useState<{ offset: number; follow: boolean }>({
-    offset: 0,
-    follow: true,
-  });
-  const scrolledUp = !streamScroll.follow;
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
   const [searchQuery, setSearchQuery] = useState<string | undefined>(undefined);
   const lastPostCountRef = useRef<number>(0);
@@ -291,16 +276,16 @@ export function WorkspaceApp({
   const [agentActionIdx, setAgentActionIdx] = useState(0);
   const [threadPassageIdx, setThreadPassageIdx] = useState(0);
 
-  // Per-destination lossless drafts (spec §4 Rule 5)
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // Per-destination lossless drafts (ref-backed so typing NEVER re-renders WorkspaceApp or panes!)
+  const draftsRef = useRef<Record<string, string>>({});
+  const inFlightSendKeysRef = useRef<Set<string>>(new Set());
+  const [sendingKeys, setSendingKeys] = useState<Set<string>>(() => new Set());
   const [alsoSendToChannel, setAlsoSendToChannel] = useState(false);
   const [answeringRequest, setAnsweringRequest] = useState<{
     threadId: string;
     label: string;
     postedAlready?: boolean;
   } | null>(null);
-  const [sending, setSending] = useState(false);
-  const [completionIdx, setCompletionIdx] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [dialog, setDialog] = useState<ActiveDialog>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -308,93 +293,66 @@ export function WorkspaceApp({
 
   const mainComposerRef = useRef<TextareaRenderable | null>(null);
   const panelComposerRef = useRef<TextareaRenderable | null>(null);
-  const streamMetricsRef = useRef<ConversationScrollMetrics>({
-    totalRows: 0,
-    viewportRows: 20,
-    postRowRanges: [],
-  });
-  const sessionMetricsRef = useRef<AgentSessionScrollMetrics>({
-    totalRows: 0,
-    viewportRows: 20,
-  });
-  const threadMetricsRef = useRef<ThreadScrollMetrics>({
-    totalRows: 0,
-    viewportRows: 20,
-  });
+  const mainPromptRef = useRef<PromptBoxHandle | null>(null);
+  const panelPromptRef = useRef<PromptBoxHandle | null>(null);
+  const streamScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const threadScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const streamExpandRef = useRef<((targetIndex: number) => void) | null>(null);
+  const threadExpandRef = useRef<((targetIndex: number) => void) | null>(null);
   const targetRef = useRef<WorkspaceNavTarget>(target);
   targetRef.current = target;
-  const targetKindRef = useRef<WorkspaceNavTarget["kind"]>(target.kind);
-  targetKindRef.current = target.kind;
 
-  const scrollPaneBy = useCallback((which: "stream" | "thread", delta: number) => {
-    const metrics =
-      which === "thread"
-        ? threadMetricsRef.current
-        : targetKindRef.current === "session"
-          ? sessionMetricsRef.current
-          : streamMetricsRef.current;
-    const maxScroll = Math.max(0, metrics.totalRows - metrics.viewportRows);
-    const setter = which === "thread" ? setThreadScroll : setStreamScroll;
-    let reachedBottom = false;
-    setter((prev) => {
-      const base = prev.follow ? maxScroll : Math.max(0, Math.min(prev.offset, maxScroll));
-      const nextOffset = Math.max(0, Math.min(maxScroll, base + delta));
-      const nextFollow = delta > 0 && nextOffset >= maxScroll;
-      reachedBottom = nextFollow;
-      if (prev.offset === nextOffset && prev.follow === nextFollow) return prev;
-      return { offset: nextOffset, follow: nextFollow };
-    });
-    if (which === "stream" && (reachedBottom || metrics.totalRows <= metrics.viewportRows)) {
-      setUnreadBelowCount(0);
-    }
+  const isScrollBoxScrolledUp = useCallback((sb: ScrollBoxRenderable | null): boolean => {
+    if (!sb || sb.isDestroyed) return false;
+    const max = Math.max(0, sb.scrollHeight - sb.viewport.height);
+    return max > 0 && sb.scrollTop < max - 1;
   }, []);
 
+  const scrollPaneBy = useCallback(
+    (which: "stream" | "thread", delta: number) => {
+      const sb = which === "thread" ? threadScrollRef.current : streamScrollRef.current;
+      if (!sb || sb.isDestroyed) return;
+      sb.scrollBy(delta);
+      if (which === "stream" && delta > 0 && !isScrollBoxScrolledUp(sb)) {
+        setUnreadBelowCount(0);
+      }
+    },
+    [isScrollBoxScrolledUp],
+  );
+
   const scrollPaneTo = useCallback((which: "stream" | "thread", pos: "top" | "bottom") => {
-    const metrics =
-      which === "thread"
-        ? threadMetricsRef.current
-        : targetKindRef.current === "session"
-          ? sessionMetricsRef.current
-          : streamMetricsRef.current;
-    const maxScroll = Math.max(0, metrics.totalRows - metrics.viewportRows);
-    const setter = which === "thread" ? setThreadScroll : setStreamScroll;
+    const sb = which === "thread" ? threadScrollRef.current : streamScrollRef.current;
+    const expandRef = which === "thread" ? threadExpandRef : streamExpandRef;
     if (pos === "top") {
-      setter((prev) => (prev.offset === 0 && !prev.follow ? prev : { offset: 0, follow: false }));
+      expandRef.current?.(0);
+      if (sb && !sb.isDestroyed) {
+        sb.scrollTo(0);
+        sb.afterLayout(() => {
+          if (!sb.isDestroyed) sb.scrollTo(0);
+        });
+      }
     } else {
-      setter((prev) =>
-        prev.offset === maxScroll && prev.follow ? prev : { offset: maxScroll, follow: true },
-      );
+      if (sb && !sb.isDestroyed) {
+        sb.scrollTo(Infinity);
+        sb.afterLayout(() => {
+          if (!sb.isDestroyed) sb.scrollTo(Infinity);
+        });
+      }
       if (which === "stream") setUnreadBelowCount(0);
     }
   }, []);
 
-  const scrollPostIntoView = useCallback((nextPostIdx: number) => {
-    const { totalRows, viewportRows, postRowRanges } = streamMetricsRef.current;
-    const range = postRowRanges[nextPostIdx];
-    if (!range || viewportRows <= 0) return;
-    const maxScroll = Math.max(0, totalRows - viewportRows);
-    setStreamScroll((prev) => {
-      const curTop = prev.follow ? maxScroll : Math.max(0, Math.min(prev.offset, maxScroll));
-      let nextOffset = curTop;
-      if (range.startRow < curTop) {
-        nextOffset = range.startRow;
-      } else if (range.endRow > curTop + viewportRows) {
-        nextOffset = Math.min(maxScroll, Math.max(0, range.endRow - viewportRows));
-      }
-      const nextFollow = nextOffset >= maxScroll && range.endRow >= totalRows - 1;
-      if (prev.offset === nextOffset && prev.follow === nextFollow) return prev;
-      return { offset: nextOffset, follow: nextFollow };
+  const scrollPostIntoView = useCallback((nextPostIdx: number, postId?: string) => {
+    streamExpandRef.current?.(nextPostIdx);
+    const sb = streamScrollRef.current;
+    if (!sb || sb.isDestroyed || !postId) return;
+    const nodeId = `post-${postId}`;
+    sb.scrollChildIntoView(nodeId, { align: "nearest" });
+    sb.afterLayout(() => {
+      if (!sb.isDestroyed) sb.scrollChildIntoView(nodeId, { align: "nearest" });
     });
   }, []);
 
-  const handleStreamScrollDelta = useCallback(
-    (delta: number) => scrollPaneBy("stream", delta),
-    [scrollPaneBy],
-  );
-  const handleThreadScrollDelta = useCallback(
-    (delta: number) => scrollPaneBy("thread", delta),
-    [scrollPaneBy],
-  );
   const handleJumpBottom = useCallback(() => scrollPaneTo("stream", "bottom"), [scrollPaneTo]);
 
   const refreshTemplates = useCallback(
@@ -876,61 +834,64 @@ export function WorkspaceApp({
     return items;
   }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session]);
 
-  // Draft key & active draft
+  // Draft destination keys (kept in refs so async send completion/failure ALWAYS targets
+  // the original destination and NEVER overwrites a different channel/thread composer!)
   const mainDraftKey = answeringRequest
     ? `answer:${answeringRequest.threadId}`
     : target.kind === "session"
       ? `session:${target.sessionId}`
       : `conv:${activeConvId}`;
-  const mainDraft = drafts[mainDraftKey] ?? "";
   const threadDraftKey =
     sidePanel?.kind === "thread" ? `thread:${activeConvId}:${sidePanel.threadId}` : "";
-  const threadDraft = threadDraftKey ? (drafts[threadDraftKey] ?? "") : "";
+  const activeMainDraftKeyRef = useRef(mainDraftKey);
+  activeMainDraftKeyRef.current = mainDraftKey;
+  const activeThreadDraftKeyRef = useRef(threadDraftKey);
+  activeThreadDraftKeyRef.current = threadDraftKey;
 
-  const setDraftForKey = useCallback((key: string, value: string) => {
-    setDrafts((prev) => ({ ...prev, [key]: value }));
-  }, []);
-
-  // Live composer audience preview (spec §3.5)
-  const mainAudience = useMemo(
-    () =>
+  // Live composer audience resolvers (invoked locally inside PromptBox so typing never re-renders root)
+  const resolveMainAudience = useCallback(
+    (draftText: string) =>
       resolveComposerAudience({
         target,
-        draft: mainDraft,
+        draft: draftText,
         isThread: false,
         snapshot,
         workspace,
         answeringLabel: answeringRequest?.label,
       }),
-    [target, mainDraft, snapshot, workspace, answeringRequest],
+    [target, snapshot, workspace, answeringRequest],
   );
-  const threadAudience = useMemo(() => {
-    const base = resolveComposerAudience({
-      target,
-      draft: threadDraft,
-      isThread: true,
-      snapshot,
-      workspace,
-    });
-    if (sidePanel?.kind !== "thread") return base;
-    const rawTopic =
-      threadCache[sidePanel.threadId]?.root.text ??
-      threads.find((t) => t.id === sidePanel.threadId)?.title ??
-      (localMessagesByConv[activeConvId] ?? []).find((m) => m.id === sidePanel.threadId)?.text;
-    const cleanTopic = rawTopic
-      ? stripInlineMarkdown(rawTopic.split(/\r?\n/)[0] ?? rawTopic).slice(0, 32)
-      : "";
-    if (!cleanTopic) return base;
-    // Keep recipient visible even in narrow/120-col thread drawer by shortening the topic first (review 483 #1)
-    const shortTopic = cleanTopic.length > 14 ? `${cleanTopic.slice(0, 13)}…` : cleanTopic;
-    return {
-      ...base,
-      label: base.label.replace(/^Reply in thread/, `Reply (${shortTopic})`),
-      compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply (${shortTopic})`),
-    };
-  }, [target, threadDraft, snapshot, workspace, sidePanel, threadCache, threads, localMessagesByConv, activeConvId]);
 
-  // Inline `@` mention & `/` slash-command completions
+  const resolveThreadAudience = useCallback(
+    (draftText: string) => {
+      const base = resolveComposerAudience({
+        target,
+        draft: draftText,
+        isThread: true,
+        snapshot,
+        workspace,
+      });
+      if (sidePanel?.kind !== "thread") return base;
+      const rawTopic =
+        threadCache[sidePanel.threadId]?.root.text ??
+        threads.find((t) => t.id === sidePanel.threadId)?.title ??
+        (localMessagesByConv[activeConvId] ?? []).find((m) => m.id === sidePanel.threadId)?.text;
+      const cleanTopic = rawTopic
+        ? stripInlineMarkdown(rawTopic.split(/\r?\n/)[0] ?? rawTopic).slice(0, 32)
+        : "";
+      if (!cleanTopic) return base;
+      // Keep recipient visible even in narrow/120-col thread drawer by shortening the topic first (review 483 #1)
+      const shortTopic = cleanTopic.length > 14 ? `${cleanTopic.slice(0, 13)}…` : cleanTopic;
+      return {
+        ...base,
+        label: base.label.replace(/^Reply in thread/, `Reply (${shortTopic})`),
+        compactLabel: base.compactLabel.replace(/^Reply in thread/, `Reply (${shortTopic})`),
+      };
+    },
+    [target, snapshot, workspace, sidePanel, threadCache, threads, localMessagesByConv, activeConvId],
+  );
+
+  // Inline `@` mention & `/` slash-command completions (run locally inside PromptBox)
   const computeCompletions = useCallback(
     (text: string): PromptCompletionItem[] => {
       if (text.startsWith("/") && !text.includes(" ")) {
@@ -971,32 +932,12 @@ export function WorkspaceApp({
     [activeMembers, snapshot.sessions, snapshot.teams],
   );
 
-  const mainCompletions = useMemo(() => computeCompletions(mainDraft), [computeCompletions, mainDraft]);
-  const threadCompletions = useMemo(() => computeCompletions(threadDraft), [computeCompletions, threadDraft]);
-
-  const readLiveDraft = useCallback(
-    (isPanel: boolean): string => {
-      const ref = isPanel ? panelComposerRef.current : mainComposerRef.current;
-      if (ref && !ref.isDestroyed) return ref.plainText;
-      return isPanel ? threadDraft : mainDraft;
-    },
-    [mainDraft, threadDraft],
-  );
-
-  const applyCompletion = (key: string, currentText: string, item: PromptCompletionItem, isPanel: boolean) => {
-    const live = readLiveDraft(isPanel) || currentText;
-    let next = live;
-    if (item.insertText.startsWith("/")) {
-      next = item.insertText;
-    } else {
-      next = live.replace(/(?:^|\s)@[a-zA-Z0-9_/-]*$/, (full) =>
-        full.startsWith(" ") ? ` ${item.insertText}` : item.insertText,
-      );
-    }
-    setDraftForKey(key, next);
-    syncTextareaValue(isPanel ? panelComposerRef.current : mainComposerRef.current, next);
-    setCompletionIdx(0);
-  };
+  const readLiveDraft = useCallback((isPanel: boolean): string => {
+    const handle = isPanel ? panelPromptRef.current : mainPromptRef.current;
+    if (handle) return handle.getText();
+    const key = isPanel ? activeThreadDraftKeyRef.current : activeMainDraftKeyRef.current;
+    return key ? (draftsRef.current[key] ?? "") : "";
+  }, []);
 
   // Actions: open focused view for artifact, open tmux Panes, Take control
   const handleOpenArtifactBrowser = useCallback(
@@ -1322,209 +1263,253 @@ export function WorkspaceApp({
     ],
   );
 
-  // Send handler for main composer — ALWAYS reads the live native editor buffer first so
-  // fast bursts ending in Enter never drop trailing keystrokes waiting for React commit!
-  const submitMainDraft = useCallback(async () => {
-    const submittedRaw = readLiveDraft(false);
-    const text = submittedRaw.trim();
-    const isRetrySettleOnly = Boolean(answeringRequest?.postedAlready);
-    if ((!text && !isRetrySettleOnly) || sending) return;
-    const submittedKey = mainDraftKey;
+  // Native submit handler for main composer (OpenCode pattern):
+  // - Reads `plainText` straight from native `<textarea onSubmit>` at submit time.
+  // - Captures destination & clears submitted draft synchronously BEFORE the first await.
+  // - On failure, restores ONLY to `submittedKey` in `draftsRef` and updates the live editor
+  //   ONLY if the operator is still on `submittedKey` (NEVER clobbers another channel's draft!).
+  const submitMainDraft = useCallback(
+    async (livePlainText: string) => {
+      const submittedRaw = livePlainText;
+      const text = submittedRaw.trim();
+      const isRetrySettleOnly = Boolean(answeringRequest?.postedAlready);
+      const submittedKey = activeMainDraftKeyRef.current;
+      if ((!text && !isRetrySettleOnly) || inFlightSendKeysRef.current.has(submittedKey)) return;
 
-    if (text.startsWith("/") && !isRetrySettleOnly) {
-      setDraftForKey(submittedKey, "");
-      syncTextareaValue(mainComposerRef.current, "");
-      const handled = await runSlashCommand(text);
-      if (!handled) {
-        pushToast("warn", `Unknown command "${text.split(/\s+/)[0]}". Type /help for commands.`);
-      }
-      return;
-    }
-
-    // Clear the submitted draft synchronously BEFORE awaiting the RPC so anything the user
-    // types while the send is in flight is NEVER erased by the send acknowledgement (review 468 #1)!
-    const answeringTarget = answeringRequest;
-    const currentTarget = target;
-    const currentConvId = activeConvId;
-    const currentTeam = activeTeam;
-    const currentGroup = activeGroup;
-    const currentSolo = activeSolo;
-    setDraftForKey(submittedKey, "");
-    syncTextareaValue(mainComposerRef.current, "");
-    if (answeringTarget) setAnsweringRequest(null);
-
-    setSending(true);
-    let answerPostedNow = Boolean(answeringTarget?.postedAlready);
-    try {
-      if (currentTarget.kind === "session") {
-        // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
-        await backend.sendInput(currentTarget.sessionId, text, {
-          literal: true,
-          enter: true,
-          textOnly: true,
-          source: { kind: "human", label: "session" },
-        });
-        const s = snapshot.sessions.find((x) => x.id === currentTarget.sessionId);
-        if (s?.status === "working") {
-          pushToast("info", `Queued for ${s.name} (session only).`);
+      if (text.startsWith("/") && !isRetrySettleOnly) {
+        draftsRef.current[submittedKey] = "";
+        mainPromptRef.current?.setText("");
+        const handled = await runSlashCommand(text);
+        if (!handled) {
+          pushToast("warn", `Unknown command "${text.split(/\s+/)[0]}". Type /help for commands.`);
         }
-      } else if (currentTarget.kind === "assistant") {
-        await backend.sendAssistantMessage?.(text);
-      } else if (answeringTarget && backend.replyBoardThread) {
-        // 1. Require a real acknowledged Board reply before settling (review 486)!
-        if (!answeringTarget.postedAlready) {
-          const posted = await backend.replyBoardThread(answeringTarget.threadId, text);
-          if (!posted || typeof posted !== "object" || !("id" in posted) || !posted.id) {
-            throw new Error("Reply was not acknowledged by Board — decision remains open.");
+        return;
+      }
+
+      // Capture destination & clear draft synchronously BEFORE the first await
+      const answeringTarget = answeringRequest;
+      const currentTarget = target;
+      const currentConvId = activeConvId;
+      const currentTeam = activeTeam;
+      const currentGroup = activeGroup;
+      const currentSolo = activeSolo;
+      const destinationLabel = currentTeam
+        ? `#${currentTeam.name}`
+        : currentGroup
+          ? currentGroup.name
+          : currentSolo
+            ? currentSolo.name
+            : "conversation";
+
+      draftsRef.current[submittedKey] = "";
+      mainPromptRef.current?.setText("");
+      if (answeringTarget) setAnsweringRequest(null);
+
+      inFlightSendKeysRef.current.add(submittedKey);
+      setSendingKeys((prev) => {
+        const next = new Set(prev);
+        next.add(submittedKey);
+        return next;
+      });
+      let answerPostedNow = Boolean(answeringTarget?.postedAlready);
+      try {
+        if (currentTarget.kind === "session") {
+          // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
+          await backend.sendInput(currentTarget.sessionId, text, {
+            literal: true,
+            enter: true,
+            textOnly: true,
+            source: { kind: "human", label: "session" },
+          });
+          const s = snapshot.sessions.find((x) => x.id === currentTarget.sessionId);
+          if (s?.status === "working") {
+            pushToast("info", `Queued for ${s.name} (session only).`);
           }
-          answerPostedNow = true;
-        }
-        // 2. Persist settlement (retry once automatically; if still failing, keep retry-settle-only state without reposting!)
-        if (backend.markDecisionSettled) {
-          try {
-            await backend.markDecisionSettled(answeringTarget.threadId);
-          } catch {
-            await backend.markDecisionSettled(answeringTarget.threadId);
+        } else if (currentTarget.kind === "assistant") {
+          await backend.sendAssistantMessage?.(text);
+        } else if (answeringTarget && backend.replyBoardThread) {
+          // 1. Require a real acknowledged Board reply before settling (review 486)!
+          if (!answeringTarget.postedAlready) {
+            const posted = await backend.replyBoardThread(answeringTarget.threadId, text);
+            if (!posted || typeof posted !== "object" || !("id" in posted) || !posted.id) {
+              throw new Error("Reply was not acknowledged by Board — decision remains open.");
+            }
+            answerPostedNow = true;
           }
-        }
-        setLocalSettledDecisions((prev) => {
-          const next = new Set(prev);
-          next.add(answeringTarget.threadId);
-          return next;
-        });
-        pushToast("info", "Answer sent and decision settled.");
-      } else if ((currentTeam || currentGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
-        const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
-        await backend.postBoardMessage(channel, text);
-      } else if (backend.sendLocalConversationPost) {
-        await backend.sendLocalConversationPost({
-          conversationId: currentConvId,
-          text,
-        });
-      } else if (currentSolo) {
-        await backend.sendInput(currentSolo.id, text, {
-          literal: true,
-          enter: true,
-          textOnly: true,
-          source: { kind: "human", label: "conversation" },
-        });
-      }
-    } catch (err) {
-      if (answeringTarget && answerPostedNow) {
-        // Reply IS posted, settlement write failed -> keep retry-settle-only so operator NEVER double-posts!
-        setAnsweringRequest({
-          threadId: answeringTarget.threadId,
-          label: "Answer posted — press Enter to retry settling decision",
-          postedAlready: true,
-        });
-        pushToast(
-          "warn",
-          `Answer posted, but settling failed (${err instanceof Error ? err.message : String(err)}). Press Enter to retry settling without reposting.`,
-        );
-      } else {
-        // Failure restores the failed text WITHOUT clobbering any newer text typed mid-flight (spec §4 Rule 6, review 468 #1)
-        setDrafts((prev) => {
-          const newer = prev[submittedKey] ?? "";
-          const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
-          syncTextareaValue(mainComposerRef.current, restored);
-          return { ...prev, [submittedKey]: restored };
-        });
-        if (answeringTarget) setAnsweringRequest(answeringTarget);
-        pushToast("error", err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      setSending(false);
-    }
-  }, [
-    readLiveDraft,
-    sending,
-    mainDraftKey,
-    setDraftForKey,
-    runSlashCommand,
-    pushToast,
-    target,
-    backend,
-    snapshot.sessions,
-    snapshot.boardConfigured,
-    answeringRequest,
-    activeTeam,
-    activeGroup,
-    activeSolo,
-    activeConvId,
-  ]);
-
-  // Send handler for ThreadDrawer composer — ALWAYS reads the live native editor buffer first!
-  const submitThreadDraft = useCallback(async () => {
-    if (sidePanel?.kind !== "thread" || !threadDraftKey) return;
-    const tid = sidePanel.threadId;
-    const isLocalThread = tid.startsWith("local_");
-    const hasLoadedThread = isLocalThread
-      ? (localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? []).some(
-          (m) => m.id === tid,
-        )
-      : Boolean(threadCache[tid]);
-    // Block sending while thread is still loading or failed to load (review 469 #9)
-    if (!hasLoadedThread || threadLoadErrors[tid]) {
-      pushToast("warn", threadLoadErrors[tid] ? "Cannot reply: thread failed to load." : "Wait for thread to finish loading.");
-      return;
-    }
-    const submittedRaw = readLiveDraft(true);
-    const text = submittedRaw.trim();
-    if (!text || sending) return;
-    const submittedKey = threadDraftKey;
-    const currentConvId = activeConvId;
-    const currentTeam = activeTeam;
-    const currentGroup = activeGroup;
-    const sendToChannel = alsoSendToChannel;
-
-    // Clear BEFORE awaiting RPC so typing while in flight is NEVER erased (review 468 #1)
-    setDraftForKey(submittedKey, "");
-    syncTextareaValue(panelComposerRef.current, "");
-    setAlsoSendToChannel(false);
-
-    setSending(true);
-    try {
-      if (isLocalThread && backend.sendLocalConversationPost) {
-        await backend.sendLocalConversationPost({
-          conversationId: currentConvId,
-          threadId: tid,
-          text,
-        });
-      } else if (backend.replyBoardThread) {
-        await backend.replyBoardThread(tid, text);
-        if (sendToChannel && (currentTeam || currentGroup) && backend.postBoardMessage) {
+          // 2. Persist settlement (retry once automatically; if still failing, keep retry-settle-only state without reposting!)
+          if (backend.markDecisionSettled) {
+            try {
+              await backend.markDecisionSettled(answeringTarget.threadId);
+            } catch {
+              await backend.markDecisionSettled(answeringTarget.threadId);
+            }
+          }
+          setLocalSettledDecisions((prev) => {
+            const next = new Set(prev);
+            next.add(answeringTarget.threadId);
+            return next;
+          });
+          pushToast("info", "Answer sent and decision settled.");
+        } else if ((currentTeam || currentGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
           const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
           await backend.postBoardMessage(channel, text);
+        } else if (backend.sendLocalConversationPost) {
+          await backend.sendLocalConversationPost({
+            conversationId: currentConvId,
+            text,
+          });
+        } else if (currentSolo) {
+          await backend.sendInput(currentSolo.id, text, {
+            literal: true,
+            enter: true,
+            textOnly: true,
+            source: { kind: "human", label: "conversation" },
+          });
         }
+      } catch (err) {
+        if (answeringTarget && answerPostedNow) {
+          // Reply IS posted, settlement write failed -> keep retry-settle-only so operator NEVER double-posts!
+          setAnsweringRequest({
+            threadId: answeringTarget.threadId,
+            label: "Answer posted — press Enter to retry settling decision",
+            postedAlready: true,
+          });
+          pushToast(
+            "warn",
+            `Answer posted, but settling failed (${err instanceof Error ? err.message : String(err)}). Press Enter to retry settling without reposting.`,
+          );
+        } else {
+          // Failure restores the failed text STRICTLY to its original destination (`submittedKey`).
+          // Only write into the mounted editor if the operator is still viewing `submittedKey`!
+          const newer = draftsRef.current[submittedKey] ?? "";
+          const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+          draftsRef.current[submittedKey] = restored;
+          const stillOnSubmitted = activeMainDraftKeyRef.current === submittedKey;
+          if (stillOnSubmitted) {
+            mainPromptRef.current?.setText(restored);
+            if (answeringTarget) setAnsweringRequest(answeringTarget);
+          }
+          const errMsg = err instanceof Error ? err.message : String(err);
+          pushToast(
+            "error",
+            stillOnSubmitted
+              ? errMsg
+              : `Send to ${destinationLabel} failed (${errMsg}) — draft kept in ${destinationLabel}.`,
+          );
+        }
+      } finally {
+        inFlightSendKeysRef.current.delete(submittedKey);
+        setSendingKeys((prev) => {
+          if (!prev.has(submittedKey)) return prev;
+          const next = new Set(prev);
+          next.delete(submittedKey);
+          return next;
+        });
       }
-    } catch (err) {
-      setDrafts((prev) => {
-        const newer = prev[submittedKey] ?? "";
-        const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
-        syncTextareaValue(panelComposerRef.current, restored);
-        return { ...prev, [submittedKey]: restored };
+    },
+    [
+      runSlashCommand,
+      pushToast,
+      target,
+      backend,
+      snapshot.sessions,
+      snapshot.boardConfigured,
+      answeringRequest,
+      activeTeam,
+      activeGroup,
+      activeSolo,
+      activeConvId,
+    ],
+  );
+
+  // Native submit handler for ThreadDrawer composer (destination-isolated, reads native `plainText`)
+  const submitThreadDraft = useCallback(
+    async (livePlainText: string) => {
+      if (sidePanel?.kind !== "thread" || !activeThreadDraftKeyRef.current) return;
+      const tid = sidePanel.threadId;
+      const isLocalThread = tid.startsWith("local_");
+      const hasLoadedThread = isLocalThread
+        ? (localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? []).some(
+            (m) => m.id === tid,
+          )
+        : Boolean(threadCache[tid]);
+      // Block sending while thread is still loading or failed to load (review 469 #9)
+      if (!hasLoadedThread || threadLoadErrors[tid]) {
+        pushToast("warn", threadLoadErrors[tid] ? "Cannot reply: thread failed to load." : "Wait for thread to finish loading.");
+        return;
+      }
+      const submittedRaw = livePlainText;
+      const text = submittedRaw.trim();
+      const submittedKey = activeThreadDraftKeyRef.current;
+      if (!text || inFlightSendKeysRef.current.has(submittedKey)) return;
+
+      const currentConvId = activeConvId;
+      const currentTeam = activeTeam;
+      const currentGroup = activeGroup;
+      const sendToChannel = alsoSendToChannel;
+
+      // Clear synchronously BEFORE awaiting RPC so typing while in flight is NEVER erased
+      draftsRef.current[submittedKey] = "";
+      panelPromptRef.current?.setText("");
+      setAlsoSendToChannel(false);
+
+      inFlightSendKeysRef.current.add(submittedKey);
+      setSendingKeys((prev) => {
+        const next = new Set(prev);
+        next.add(submittedKey);
+        return next;
       });
-      pushToast("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSending(false);
-    }
-  }, [
-    sidePanel,
-    threadDraftKey,
-    readLiveDraft,
-    sending,
-    backend,
-    activeConvId,
-    alsoSendToChannel,
-    activeTeam,
-    activeGroup,
-    setDraftForKey,
-    pushToast,
-    threadCache,
-    threadLoadErrors,
-    localMessagesByConv,
-    workspace.localConversations,
-  ]);
+      try {
+        if (isLocalThread && backend.sendLocalConversationPost) {
+          await backend.sendLocalConversationPost({
+            conversationId: currentConvId,
+            threadId: tid,
+            text,
+          });
+        } else if (backend.replyBoardThread) {
+          await backend.replyBoardThread(tid, text);
+          if (sendToChannel && (currentTeam || currentGroup) && backend.postBoardMessage) {
+            const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
+            await backend.postBoardMessage(channel, text);
+          }
+        }
+      } catch (err) {
+        const newer = draftsRef.current[submittedKey] ?? "";
+        const restored = newer.trim() ? `${submittedRaw}\n${newer}` : submittedRaw;
+        draftsRef.current[submittedKey] = restored;
+        const stillOnSubmitted = activeThreadDraftKeyRef.current === submittedKey;
+        if (stillOnSubmitted) {
+          panelPromptRef.current?.setText(restored);
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        pushToast(
+          "error",
+          stillOnSubmitted ? errMsg : `Thread reply failed (${errMsg}) — draft kept in that thread.`,
+        );
+      } finally {
+        inFlightSendKeysRef.current.delete(submittedKey);
+        setSendingKeys((prev) => {
+          if (!prev.has(submittedKey)) return prev;
+          const next = new Set(prev);
+          next.delete(submittedKey);
+          return next;
+        });
+      }
+    },
+    [
+      sidePanel,
+      backend,
+      activeConvId,
+      alsoSendToChannel,
+      activeTeam,
+      activeGroup,
+      pushToast,
+      threadCache,
+      threadLoadErrors,
+      localMessagesByConv,
+      workspace.localConversations,
+    ],
+  );
 
   // Quick Switcher commands (Ctrl+K / Ctrl+O)
   const paletteCommands = useMemo<CommandPaletteItem[]>(() => {
@@ -1781,33 +1766,40 @@ export function WorkspaceApp({
     [backend, snapshot.sessions],
   );
 
-  // Track unread-below count when scrolled up
+  // Track unread-below count when scrolled up (checks native scrollbox state directly)
   useEffect(() => {
     const count = activePosts.length;
+    const scrolledUp = isScrollBoxScrolledUp(streamScrollRef.current);
     if (scrolledUp && count > lastPostCountRef.current) {
       setUnreadBelowCount((prev) => prev + (count - lastPostCountRef.current));
     } else if (!scrolledUp) {
       setUnreadBelowCount(0);
     }
     lastPostCountRef.current = count;
-  }, [activePosts.length, scrolledUp]);
+  }, [activePosts.length, isScrollBoxScrolledUp]);
 
-  // Reset stream scroll state and explicit post selection when switching conversations or session view
+  // Reset stream scroll and explicit post selection when switching conversations or session view
   useEffect(() => {
-    setStreamScroll({ offset: 0, follow: true });
     setUnreadBelowCount(0);
     setSearchQuery(undefined);
     setSelectedPendingKey(null);
     setPostIdx(0);
     setCardActionIdx(0);
     lastPostCountRef.current = 0;
+    const sb = streamScrollRef.current;
+    if (sb && !sb.isDestroyed) {
+      sb.scrollTo(Infinity);
+    }
   }, [activeConvId, target.kind]);
 
   // Reset thread drawer scroll when opening a different thread
   const activeThreadId = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
   useEffect(() => {
-    setThreadScroll({ offset: 0, follow: true });
     setThreadPassageIdx(0);
+    const sb = threadScrollRef.current;
+    if (sb && !sb.isDestroyed) {
+      sb.scrollTo(Infinity);
+    }
   }, [activeThreadId]);
 
   const displayedPosts = useMemo(() => {
@@ -2052,14 +2044,14 @@ export function WorkspaceApp({
       sidePanel?.kind === "thread" && (focusRegion === "panel" || focusRegion === "panel-composer")
         ? "thread"
         : "stream";
-    const activeMetrics =
-      activeScrollPane === "thread"
-        ? threadMetricsRef.current
-        : target.kind === "session"
-          ? sessionMetricsRef.current
-          : streamMetricsRef.current;
-    const pageStep = Math.max(4, Math.floor((activeMetrics.viewportRows || rows - 8) * 0.8));
-    const halfPage = Math.max(2, Math.floor((activeMetrics.viewportRows || rows - 8) * 0.5));
+    const activeScrollBox =
+      activeScrollPane === "thread" ? threadScrollRef.current : streamScrollRef.current;
+    const activeViewportH =
+      activeScrollBox && !activeScrollBox.isDestroyed && activeScrollBox.viewport.height > 0
+        ? activeScrollBox.viewport.height
+        : Math.max(8, rows - 8);
+    const pageStep = Math.max(4, Math.floor(activeViewportH * 0.85));
+    const halfPage = Math.max(2, Math.floor(activeViewportH * 0.5));
 
     // PgUp / PgDn / Home / End: ALWAYS route to the focused pane (ThreadDrawer when Thread has focus!)
     if (
@@ -2265,29 +2257,22 @@ export function WorkspaceApp({
     };
 
     // TYPING mode (main composer or thread drawer composer)
+    // Plain Enter is handled natively by OpenTUI `<textarea onSubmit>` (OpenCode pattern)!
     if (focusRegion === "composer" || focusRegion === "panel-composer") {
       const isPanel = focusRegion === "panel-composer";
       const activeRef = isPanel ? panelComposerRef.current : mainComposerRef.current;
+      const activePrompt = isPanel ? panelPromptRef.current : mainPromptRef.current;
       const liveText = readLiveDraft(isPanel);
-      const comps = isPanel ? threadCompletions : mainCompletions;
-      if (comps.length > 0) {
+      if (activePrompt?.hasCompletions()) {
         if (key.name === "up") {
           key.preventDefault();
-          setCompletionIdx((i) => (i - 1 + comps.length) % comps.length);
+          activePrompt.moveCompletion(-1);
           return;
         }
         if (key.name === "down") {
           key.preventDefault();
-          setCompletionIdx((i) => (i + 1) % comps.length);
+          activePrompt.moveCompletion(1);
           return;
-        }
-        if ((key.name === "return" || key.name === "kpenter") && !key.shift && !key.meta) {
-          key.preventDefault();
-          const chosen = comps[Math.min(completionIdx, comps.length - 1)];
-          if (chosen) {
-            applyCompletion(isPanel ? threadDraftKey : mainDraftKey, liveText, chosen, isPanel);
-            return;
-          }
         }
       }
       // On the empty welcome screen, Up arrow from an empty message box jumps straight to the setup actions (reviews 654, 655)
@@ -2323,11 +2308,6 @@ export function WorkspaceApp({
         key.preventDefault();
         scrollPaneBy(activeScrollPane, key.name === "u" ? -halfPage : halfPage);
         return;
-      }
-      if ((key.name === "return" || key.name === "kpenter") && !key.shift && !key.meta) {
-        key.preventDefault();
-        if (isPanel) void submitThreadDraft();
-        else void submitMainDraft();
       }
       return;
     }
@@ -2376,7 +2356,7 @@ export function WorkspaceApp({
         setPaletteOpen(true);
       } else if (!key.ctrl && !key.meta && key.sequence === "q") {
         key.preventDefault();
-        const hasDrafts = Object.values(drafts).some((v) => v.trim().length > 0);
+        const hasDrafts = Object.values(draftsRef.current).some((v) => v.trim().length > 0);
         if (hasDrafts) {
           pushToast("info", "Unsaved drafts kept. Type /quit to exit hq2.");
         } else {
@@ -2501,7 +2481,7 @@ export function WorkspaceApp({
             setCardActionIdx(0);
             const nextPost = displayedPosts[nextIdx];
             if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
-            scrollPostIntoView(nextIdx);
+            scrollPostIntoView(nextIdx, nextPost?.id);
           } else {
             scrollPaneBy("stream", -1);
           }
@@ -2516,7 +2496,7 @@ export function WorkspaceApp({
             setCardActionIdx(0);
             const nextPost = displayedPosts[nextIdx];
             if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
-            scrollPostIntoView(nextIdx);
+            scrollPostIntoView(nextIdx, nextPost?.id);
           } else {
             scrollPaneBy("stream", 1);
           }
@@ -2869,16 +2849,15 @@ export function WorkspaceApp({
                     ? "main"
                     : "other"
               }
-              scrollOffset={streamScroll.offset}
-              followMode={streamScroll.follow}
-              scrollMetricsRef={sessionMetricsRef}
-              onScrollDelta={handleStreamScrollDelta}
-              draft={mainDraft}
-              draftSyncKey={mainDraftKey}
-              audience={mainAudience}
-              sending={sending}
+              scrollboxRef={streamScrollRef}
+              expandHistoryRef={streamExpandRef}
+              draftKey={mainDraftKey}
+              draftsRef={draftsRef}
+              resolveAudience={resolveMainAudience}
+              onSubmitDraft={submitMainDraft}
+              sending={sendingKeys.has(mainDraftKey)}
               textareaRef={mainComposerRef}
-              onDraftChange={(v) => setDraftForKey(mainDraftKey, v)}
+              promptControlRef={mainPromptRef}
               onFocusComposer={() => setFocusRegion("composer")}
               onBack={() => {
                 setTarget(target.returnTo);
@@ -2893,6 +2872,7 @@ export function WorkspaceApp({
               width={layout.mainWidth}
               height={bodyHeight}
               target={target}
+              conversationId={activeConvId}
               title={convTitle}
               localBadge={target.kind === "standalone" && !snapshot.boardConfigured}
               previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
@@ -2921,17 +2901,15 @@ export function WorkspaceApp({
               welcomeActionIndex={welcomeActionIdx}
               unreadBelowCount={unreadBelowCount}
               searchQuery={searchQuery}
-              scrollOffset={streamScroll.offset}
-              followMode={streamScroll.follow}
-              scrollMetricsRef={streamMetricsRef}
-              onScrollDelta={handleStreamScrollDelta}
+              scrollboxRef={streamScrollRef}
+              expandHistoryRef={streamExpandRef}
               onJumpBottom={handleJumpBottom}
-              draft={mainDraft}
-              draftSyncKey={mainDraftKey}
-              audience={mainAudience}
-              completions={mainCompletions}
-              completionIndex={completionIdx}
-              sending={sending}
+              draftKey={mainDraftKey}
+              draftsRef={draftsRef}
+              resolveAudience={resolveMainAudience}
+              computeCompletions={computeCompletions}
+              onSubmitDraft={submitMainDraft}
+              sending={sendingKeys.has(mainDraftKey)}
               standalonePendingStatus={
                 activeSolo?.status === "working"
                   ? activeSolo.statusDetail || "Working…"
@@ -2940,11 +2918,7 @@ export function WorkspaceApp({
               emptyWorkspace={isWorkspaceEmpty}
               boardDisconnected={boardDisconnected}
               textareaRef={mainComposerRef}
-              onDraftChange={(v) => {
-                setDraftForKey(mainDraftKey, v);
-                setCompletionIdx(0);
-              }}
-              onPickCompletion={(c) => applyCompletion(mainDraftKey, mainDraft, c, false)}
+              promptControlRef={mainPromptRef}
               onFocusComposer={() => setFocusRegion("composer")}
               onOpenMenu={handleOpenMenu}
               onOpenAgents={handleOpenAgents}
@@ -2999,24 +2973,18 @@ export function WorkspaceApp({
                       : "other"
                 }
                 selectedPassageIndex={threadPassageIdx}
-                scrollOffset={threadScroll.offset}
-                followMode={threadScroll.follow}
-                scrollMetricsRef={threadMetricsRef}
-                onScrollDelta={handleThreadScrollDelta}
-                draft={threadDraft}
-                draftSyncKey={threadDraftKey}
-                audience={threadAudience}
+                scrollboxRef={threadScrollRef}
+                expandHistoryRef={threadExpandRef}
+                draftKey={threadDraftKey}
+                draftsRef={draftsRef}
+                resolveAudience={resolveThreadAudience}
+                computeCompletions={computeCompletions}
+                onSubmitDraft={submitThreadDraft}
                 alsoSendToChannel={alsoSendToChannel}
-                completions={threadCompletions}
-                completionIndex={completionIdx}
-                sending={sending}
+                sending={sendingKeys.has(threadDraftKey)}
                 textareaRef={panelComposerRef}
-                onDraftChange={(v) => {
-                  setDraftForKey(threadDraftKey, v);
-                  setCompletionIdx(0);
-                }}
+                promptControlRef={panelPromptRef}
                 onToggleAlsoSend={() => setAlsoSendToChannel((v) => !v)}
-                onPickCompletion={(c) => applyCompletion(threadDraftKey, threadDraft, c, true)}
                 onFocusComposer={() => setFocusRegion("panel-composer")}
                 onRemoveGuest={(profile) => {
                   void backend.removeThreadGuest?.(sidePanel.threadId, profile).then(() => {
@@ -3109,9 +3077,6 @@ export function WorkspaceApp({
           const modeLabel = isTypingMode ? "TYPING" : isReaderMode ? "READER" : "KEYS";
           const modeTone: Tone = isTypingMode ? "focus" : isReaderMode ? "working" : "neutral";
 
-          const activeCompletions =
-            (focusRegion === "composer" && mainCompletions.length > 0) ||
-            (focusRegion === "panel-composer" && threadCompletions.length > 0);
           const selectedPost =
             focusRegion === "main" && target.kind !== "activity"
               ? displayedPosts[Math.min(postIdx, Math.max(0, displayedPosts.length - 1))]
@@ -3119,15 +3084,13 @@ export function WorkspaceApp({
           const selectedArt = selectedPost
             ? (selectedPost.artifact ?? findArtifactForMessage(selectedPost.message, activeArtifacts))
             : undefined;
-          const enterLabel = activeCompletions
-            ? "insert"
-            : isTypingMode
-              ? "send"
-              : selectedArt && selectedPost?.replyCount === 0
-                ? "open artifact"
-                : selectedArt
-                  ? "thread"
-                  : "open";
+          const enterLabel = isTypingMode
+            ? "send"
+            : selectedArt && selectedPost?.replyCount === 0
+              ? "open artifact"
+              : selectedArt
+                ? "thread"
+                : "open";
           const isNarrowFooter = columns < 100;
           const hints =
             isWorkspaceEmpty && focusRegion === "main"

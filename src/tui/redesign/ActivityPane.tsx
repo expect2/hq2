@@ -3,6 +3,7 @@ import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge } from "../wordmark.js";
 import { formatSpecTimestamp, type ActivityItem } from "./model.js";
+import { nativeScrollbarOptions } from "./native-list.js";
 
 export interface ActivityPaneProps {
   width: number;
@@ -143,7 +144,17 @@ export const ActivityPane = memo(function ActivityPane({
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
 
-      <scrollbox flexGrow={1} width={width} backgroundColor={T.paper} paddingTop={1}>
+      <scrollbox
+        focused={focused}
+        flexGrow={1}
+        flexShrink={1}
+        flexBasis={0}
+        width={width}
+        backgroundColor={T.paper}
+        viewportCulling={true}
+        verticalScrollbarOptions={nativeScrollbarOptions(T.paper)}
+        paddingTop={1}
+      >
         {allItems.length === 0 ? (
           <box paddingLeft={2} paddingTop={1}>
             <text fg={T.muted}>All clear. Nothing is waiting for you.</text>

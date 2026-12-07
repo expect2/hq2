@@ -1982,4 +1982,71 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("isolates failed-send draft recovery strictly to its original team (never overwrites #beta after switching away from #alpha)", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const neon = makeAgent("s_neon", "neon", { teamId: "t2", boardProfile: "beta-neon" });
+    const snap = makeSnapshot({
+      teams: [
+        { id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" },
+        { id: "t2", name: "beta", boardChannel: "hq/beta", createdAt: "2026-12-06T10:01:00Z" },
+      ],
+      sessions: [ella, neon],
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: "team:t1" },
+    });
+
+    let rejectAlpha!: (err: Error) => void;
+    const alphaPending = new Promise<null>((_resolve, reject) => {
+      rejectAlpha = reject;
+    });
+    const postBoardMessage = vi.fn(async (channel: string, _text: string) => {
+      if (channel === "hq/alpha") return alphaPending;
+      return null;
+    });
+    const { backend } = makeBackend(snap, { postBoardMessage });
+
+    const LEFT = "\x1b[D";
+    const RIGHT = "\x1b[C";
+    const UP = "\x1b[A";
+
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // 1. Send "alpha draft" in #alpha (held in flight)
+      tui.stdin.write("alpha draft\r");
+      await tui.settle();
+      expect(postBoardMessage).toHaveBeenCalledWith("hq/alpha", "alpha draft");
+
+      // 2. Switch to #beta while #alpha's send is still in flight, and type "beta draft"
+      await keys(tui, LEFT, DOWN, DOWN, DOWN, RIGHT);
+      expect(tui.lastFrame()).toContain("Message #beta");
+      tui.stdin.write("beta draft");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("beta draft");
+
+      // 3. Let #alpha's send FAIL -> #beta's composer MUST stay "beta draft", NOT "alpha draft"!
+      rejectAlpha(new Error("alpha network timeout"));
+      await tui.settle();
+      const betaFrame = tui.lastFrame();
+      expect(betaFrame).toContain("Message #beta");
+      expect(betaFrame).toContain("beta draft");
+      expect(betaFrame).not.toContain("alpha draft");
+
+      // 4. Pressing Enter in #beta MUST deliver "beta draft" to hq/beta (never "alpha draft"!)
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(postBoardMessage).toHaveBeenLastCalledWith("hq/beta", "beta draft");
+
+      // 5. Switching back to #alpha MUST recover "alpha draft" cleanly in #alpha's composer!
+      await keys(tui, LEFT, UP, RIGHT);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Message #alpha");
+      expect(tui.lastFrame()).toContain("alpha draft");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

@@ -1,5 +1,5 @@
-import type { TextareaRenderable } from "@opentui/core";
-import { memo, useMemo, type MutableRefObject } from "react";
+import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import { memo, useMemo, useRef, type MutableRefObject } from "react";
 import type {
   AgentSession,
   BoardMessage,
@@ -10,10 +10,8 @@ import {
   type ArtifactCardAction,
   type ArtifactSummary,
 } from "../../shared/artifacts.js";
-import { renderMarkdownLines, type ConversationRenderLine } from "../markdown.js";
 import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
-import { Scrollbar } from "../ui/index.js";
 import { Hq2CompactBadge, Hq2Wordmark } from "../wordmark.js";
 import {
   findArtifactForMessage,
@@ -22,19 +20,12 @@ import {
   type ComposerAudiencePreview,
   type WorkspaceNavTarget,
 } from "./model.js";
-import { computePromptBoxHeight, PromptBox, type PromptCompletionItem } from "./PromptBox.js";
-
-export interface StreamPostRowRange {
-  postIdx: number;
-  startRow: number;
-  endRow: number;
-}
-
-export interface ConversationScrollMetrics {
-  totalRows: number;
-  viewportRows: number;
-  postRowRanges: readonly StreamPostRowRange[];
-}
+import {
+  nativeScrollbarOptions,
+  useHq2MarkdownStyle,
+  useWindowedHistory,
+} from "./native-list.js";
+import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 
 export interface StreamPostItem {
   id: string;
@@ -55,6 +46,7 @@ export interface ConversationPaneProps {
   width: number;
   height: number;
   target: WorkspaceNavTarget;
+  conversationId: string;
   title: string;
   subtitle?: string;
   localBadge?: boolean;
@@ -77,24 +69,21 @@ export interface ConversationPaneProps {
   selectedCardActionIndex?: number;
   welcomeActionIndex?: number;
   unreadBelowCount: number;
-  scrollOffset: number;
-  followMode: boolean;
-  scrollMetricsRef?: MutableRefObject<ConversationScrollMetrics>;
-  onScrollDelta?: (delta: number) => void;
-  draft: string;
-  draftSyncKey?: string;
-  audience: ComposerAudiencePreview;
-  completions?: readonly PromptCompletionItem[];
-  completionIndex?: number;
+  scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
+  expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  draftKey: string;
+  draftsRef: MutableRefObject<Record<string, string>>;
+  resolveAudience: (draftText: string) => ComposerAudiencePreview;
+  computeCompletions?: (draftText: string) => PromptCompletionItem[];
+  onSubmitDraft: (plainText: string) => void;
   sending?: boolean;
   standalonePendingStatus?: string | null;
   emptyWorkspace?: boolean;
   boardDisconnected?: boolean;
   searchQuery?: string;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
+  promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
   onJumpBottom?: () => void;
-  onDraftChange: (next: string) => void;
-  onPickCompletion?: (item: PromptCompletionItem) => void;
   onFocusComposer: () => void;
   onOpenMenu?: () => void;
   onOpenAgents?: () => void;
@@ -116,61 +105,279 @@ export interface ConversationPaneProps {
   onSelectPost?: (index: number) => void;
 }
 
-interface PreparedPost {
+const ConversationPostRow = memo(function ConversationPostRow(props: {
   post: StreamPostItem;
   postIdx: number;
   groupedWithPrev: boolean;
-  timeStr: string;
-  mdLines: readonly ConversationRenderLine[];
   artifact?: ArtifactSummary;
   artifactAuthor: string;
-  cardActions: readonly ArtifactCardAction[];
-  isRequest: boolean;
-}
+  isSelected: boolean;
+  selectedCardActionIndex: number;
+  width: number;
+  innerW: number;
+  syntaxStyle: SyntaxStyle;
+  onSelectPost?: (index: number) => void;
+  onOpenSession?: (sessionId: string) => void;
+  onOpenThread: (threadId: string) => void;
+  onOpenArtifactBrowser: (
+    ref: string,
+    revision?: number,
+    opts?: { view?: ArtifactCardAction["kind"]; target?: string },
+  ) => void;
+  onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
+  onAnswerRequest: (post: StreamPostItem) => void;
+}) {
+  const {
+    post,
+    postIdx,
+    groupedWithPrev,
+    artifact,
+    artifactAuthor,
+    isSelected,
+    selectedCardActionIndex,
+    width,
+    innerW,
+    syntaxStyle,
+  } = props;
 
-type StreamVirtualRow =
-  | { kind: "spacer"; key: string; postIdx?: number }
-  | { kind: "author"; key: string; postIdx: number; post: StreamPostItem; timeStr: string }
-  | { kind: "md"; key: string; postIdx: number; line: ConversationRenderLine }
-  | {
-      kind: "artifact-head";
-      key: string;
-      postIdx: number;
-      artifact: ArtifactSummary;
-      artifactAuthor: string;
-    }
-  | { kind: "artifact-summary"; key: string; postIdx: number; artifact: ArtifactSummary }
-  | { kind: "artifact-parts"; key: string; postIdx: number; artifact: ArtifactSummary }
-  | {
-      kind: "artifact-actions";
-      key: string;
-      postIdx: number;
-      post: StreamPostItem;
-      artifact: ArtifactSummary;
-      cardActions: readonly ArtifactCardAction[];
-    }
-  | {
-      kind: "artifact-hint";
-      key: string;
-      postIdx: number;
-      post: StreamPostItem;
-      cardActions: readonly ArtifactCardAction[];
-    }
-  | { kind: "artifact-unavailable"; key: string; postIdx: number; refLabel: string }
-  | {
-      kind: "pending-interaction";
-      key: string;
-      postIdx: number;
-      sessionId: string;
-      interaction: PendingInteraction;
-    }
-  | { kind: "open-request"; key: string; postIdx: number; post: StreamPostItem; timeStr: string }
-  | { kind: "thread-link"; key: string; postIdx: number; post: StreamPostItem };
+  const rowBg = isSelected ? T.selection : T.paper;
+  const timeStr = formatSpecTimestamp(post.message.createdAt);
+  const isRequest = Boolean(post.isOpenRequest || post.pendingInteraction);
+  const suppressProse =
+    Boolean(artifact) &&
+    /^\s*(?:\*\*)?(?:Published|Revised|Updated)\s+A\d+(?:@\d+)?\b/i.test(post.message.text);
+  const cardActions = useMemo(
+    () => (artifact ? deriveArtifactCardActions(artifact) : []),
+    [artifact],
+  );
+  const compactActions = innerW < 92;
+
+  return (
+    <box
+      id={`post-${post.id}`}
+      flexDirection="column"
+      width={Math.max(20, width - 1)}
+      marginTop={groupedWithPrev ? 0 : postIdx === 0 ? 0 : 1}
+      paddingLeft={2}
+      paddingRight={2}
+      backgroundColor={rowBg}
+      onMouseDown={() => props.onSelectPost?.(postIdx)}
+    >
+      {/* Author header (omitted when grouped within 2 minutes; always shown for requests/artifacts) */}
+      {!groupedWithPrev ? (
+        <box height={1} flexDirection="row" justifyContent="space-between">
+          <text
+            wrapMode="none"
+            onMouseDown={() => {
+              if (post.authorSession) {
+                props.onOpenSession?.(post.authorSession.id);
+              } else {
+                props.onSelectPost?.(postIdx);
+              }
+            }}
+          >
+            {isSelected ? <span fg={T.focus}>▎</span> : null}
+            <span fg={T.ink}>
+              <b>{post.authorName}</b>
+            </span>
+            {post.authorRole ? <span fg={T.muted}>  {post.authorRole}</span> : null}
+            <span fg={T.muted}>  {timeStr}</span>
+            {post.pending ? <span fg={T.muted}>  sending…</span> : null}
+          </text>
+        </box>
+      ) : null}
+
+      {/* Native OpenTUI Markdown prose */}
+      {!suppressProse ? (
+        <markdown
+          content={post.message.text}
+          syntaxStyle={syntaxStyle}
+          fg={T.dim}
+          bg={rowBg}
+          conceal={true}
+        />
+      ) : null}
+
+      {/* Artifact Card (raised T.elevated surface, direct independent actions) */}
+      {artifact ? (() => {
+        const totalActions = cardActions.length + (post.replyCount > 0 ? 1 : 0);
+        const activeActionIdx =
+          isSelected && totalActions > 0
+            ? Math.max(0, Math.min(selectedCardActionIndex, totalActions - 1))
+            : -1;
+        const selectedAction =
+          activeActionIdx >= 0 && activeActionIdx < cardActions.length
+            ? cardActions[activeActionIdx]
+            : undefined;
+        return (
+          <box
+            flexDirection="column"
+            width={Math.max(20, innerW - 2)}
+            marginTop={1}
+            paddingLeft={1}
+            paddingRight={1}
+            backgroundColor={T.elevated}
+          >
+            <box height={1} flexDirection="row" justifyContent="space-between">
+              <text wrapMode="none">
+                <span fg={T.focus}>▎ </span>
+                <span fg={T.focus}>
+                  <b>{artifact.latestRevisionRef}</b>
+                </span>
+                <span fg={T.ink}>
+                  <b>  {truncateToWidth(artifact.title, Math.max(12, innerW - 30))}</b>
+                </span>
+              </text>
+              <text fg={T.muted} wrapMode="none">
+                {artifactAuthor} · {formatSpecTimestamp(artifact.updatedAt)}
+              </text>
+            </box>
+            <box paddingLeft={2}>
+              <text fg={T.dim}>{truncateToWidth(artifact.summary, Math.max(16, innerW - 6))}</text>
+            </box>
+            <box height={1} paddingLeft={2} flexDirection="row" justifyContent="space-between">
+              <text fg={T.muted} wrapMode="none">
+                {truncateToWidth(
+                  artifact.parts.map((p) => p.name).join(" · "),
+                  Math.max(12, innerW - 24),
+                )}
+              </text>
+              <text fg={T.muted} wrapMode="none">
+                {artifact.annotationCount}{" "}
+                {artifact.annotationCount === 1 ? "annotation" : "annotations"}
+              </text>
+            </box>
+            <box height={1} paddingLeft={2} flexDirection="row" gap={compactActions ? 1 : 2}>
+              {cardActions.map((act, aIdx) => {
+                const focused = activeActionIdx === aIdx;
+                const labelText =
+                  !compactActions && act.detail ? `${act.label} · ${act.detail}` : act.label;
+                return (
+                  <text
+                    key={act.id}
+                    wrapMode="none"
+                    fg={focused ? T.paper : T.focus}
+                    bg={focused ? T.focus : T.elevated}
+                    onMouseDown={() =>
+                      props.onOpenArtifactBrowser(
+                        artifact.ref,
+                        artifact.latestRevisionNumber,
+                        {
+                          view: act.kind,
+                          target: act.partName ?? act.url,
+                        },
+                      )
+                    }
+                  >
+                    <b>{focused ? ` ${labelText} ` : labelText}</b>
+                  </text>
+                );
+              })}
+              {post.replyCount > 0 ? (
+                <text
+                  wrapMode="none"
+                  fg={activeActionIdx === cardActions.length ? T.paper : T.dim}
+                  bg={activeActionIdx === cardActions.length ? T.focus : T.elevated}
+                  onMouseDown={() => props.onOpenThread(post.id)}
+                >
+                  <b>
+                    {activeActionIdx === cardActions.length
+                      ? ` Thread (${post.replyCount}) `
+                      : `Thread (${post.replyCount})`}
+                  </b>
+                </text>
+              ) : null}
+            </box>
+            {isSelected && totalActions > 0 ? (
+              <box height={1} paddingLeft={2}>
+                <text fg={T.muted} wrapMode="none">
+                  {truncateToWidth(
+                    `${compactActions && selectedAction?.detail ? `${selectedAction.label}: ${selectedAction.detail}  ` : ""}${totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}`,
+                    Math.max(16, innerW - 6),
+                  )}
+                </text>
+              </box>
+            ) : null}
+          </box>
+        );
+      })() : post.message.labels?.artifact ? (
+        <box
+          height={1}
+          width={Math.max(20, innerW - 2)}
+          marginTop={1}
+          paddingLeft={1}
+          backgroundColor={T.elevated}
+        >
+          <text fg={T.muted} wrapMode="none">
+            ▎ Artifact {post.message.labels.artifact} unavailable (publishing host offline or removed)
+          </text>
+        </box>
+      ) : null}
+
+      {/* Request block (Review or Answer only — never inline Approve!) */}
+      {post.pendingInteraction && post.sessionId ? (
+        <box
+          flexDirection="column"
+          width={Math.max(20, innerW - 2)}
+          marginTop={1}
+          paddingLeft={1}
+          paddingRight={1}
+          backgroundColor={T.elevated}
+          onMouseDown={() =>
+            props.onReviewPermission(post.sessionId!, post.pendingInteraction!)
+          }
+        >
+          <text wrapMode="none">
+            <span fg={T.warn}>
+              {post.pendingInteraction.kind === "question"
+                ? `▎ ▲ awaiting your answer · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`
+                : `▎ ▲ awaiting your permission · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`}
+            </span>
+            <span fg={isSelected ? T.focus : T.dim}>
+              <b>
+                {post.pendingInteraction.kind === "question"
+                  ? isSelected
+                    ? "    ↵ Answer"
+                    : "    /review · Answer"
+                  : isSelected
+                    ? "    ↵ Review"
+                    : "    /review · Review"}
+              </b>
+            </span>
+          </text>
+        </box>
+      ) : post.isOpenRequest ? (
+        <box height={1} marginTop={1} flexDirection="row" justifyContent="space-between">
+          <text wrapMode="none" onMouseDown={() => props.onAnswerRequest(post)}>
+            <span fg={T.warn}>▲ awaiting your answer · {timeStr}</span>
+            <span fg={isSelected ? T.focus : T.dim}>
+              <b>{isSelected ? "    ↵ Answer" : "    Esc → ↵ Answer"}</b>
+            </span>
+          </text>
+        </box>
+      ) : null}
+
+      {/* Thread link */}
+      {post.replyCount > 0 ? (
+        <box height={1} marginTop={artifact || isRequest ? 0 : 0}>
+          <text
+            wrapMode="none"
+            fg={isSelected ? T.focus : T.dim}
+            onMouseDown={() => props.onOpenThread(post.id)}
+          >
+            {isSelected ? "↵ " : ""}
+            {post.replyCount} {post.replyCount === 1 ? "reply" : "replies"} ▸
+          </text>
+        </box>
+      ) : null}
+    </box>
+  );
+});
 
 const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   width: number;
-  viewportRows: number;
   totalHeight: number;
+  conversationId: string;
   posts: readonly StreamPostItem[];
   artifacts: readonly ArtifactSummary[];
   sessions?: readonly AgentSession[];
@@ -179,10 +386,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   selectedCardActionIndex: number;
   welcomeActionIndex: number;
   emptyWorkspace?: boolean;
-  scrollOffset: number;
-  followMode: boolean;
-  scrollMetricsRef?: MutableRefObject<ConversationScrollMetrics>;
-  onScrollDelta?: (delta: number) => void;
+  scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
+  expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenArtifactBrowser: (
@@ -199,8 +404,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
 }) {
   const {
     width,
-    viewportRows,
     totalHeight,
+    conversationId,
     posts,
     artifacts,
     sessions,
@@ -209,19 +414,34 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     selectedCardActionIndex,
     welcomeActionIndex,
     emptyWorkspace,
-    scrollOffset,
-    followMode,
-    scrollMetricsRef,
-    onScrollDelta,
+    scrollboxRef,
+    expandHistoryRef,
   } = props;
 
+  const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const effectiveScrollRef = scrollboxRef ?? localScrollRef;
+  const syntaxStyle = useHq2MarkdownStyle();
   const innerW = Math.max(24, width - 5);
-  const compactActions = innerW < 92;
 
-  // Expensive Markdown parsing is memoized strictly on data + width (never on typing or selection!)
-  const preparedPosts = useMemo<PreparedPost[]>(() => {
-    const mdWidth = Math.max(20, innerW - 2);
-    return posts.map((post, idx) => {
+  const history = useWindowedHistory({
+    totalCount: posts.length,
+    resetKey: conversationId,
+    scrollRef: effectiveScrollRef,
+    anchorNodeIdPrefix: "post-",
+    firstMountedItemId: posts[Math.max(0, posts.length - 40)]?.id,
+    onExpandRef: expandHistoryRef,
+  });
+
+  const visibleSlice = useMemo(() => {
+    const out: Array<{
+      post: StreamPostItem;
+      postIdx: number;
+      groupedWithPrev: boolean;
+      artifact?: ArtifactSummary;
+      artifactAuthor: string;
+    }> = [];
+    for (let idx = history.startIndex; idx < posts.length; idx++) {
+      const post = posts[idx]!;
       const prev = idx > 0 ? posts[idx - 1] : undefined;
       const artifact = post.artifact ?? findArtifactForMessage(post.message, artifacts);
       const isRequest = Boolean(post.isOpenRequest || post.pendingInteraction);
@@ -238,591 +458,127 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
         Number.isFinite(curMs) &&
         curMs - prevMs >= 0 &&
         curMs - prevMs <= 2 * 60_000;
-      const timeStr = formatSpecTimestamp(post.message.createdAt);
-      const suppressProse =
-        Boolean(artifact) &&
-        /^\s*(?:\*\*)?(?:Published|Revised|Updated)\s+A\d+(?:@\d+)?\b/i.test(
-          post.message.text,
-        );
-      const mdLines = suppressProse
-        ? []
-        : renderMarkdownLines(post.message.text, mdWidth, {
-            keyPrefix: post.id,
-            baseFg: T.dim,
-          });
       const artifactAuthor = artifact
         ? resolveDisplayAuthorName(artifact.author, sessions ?? [])
         : "";
-      const cardActions = artifact ? deriveArtifactCardActions(artifact) : [];
-      return {
-        post,
-        postIdx: idx,
-        groupedWithPrev,
-        timeStr,
-        mdLines,
-        artifact,
-        artifactAuthor,
-        cardActions,
-        isRequest,
-      };
-    });
-  }, [posts, artifacts, sessions, innerW]);
-
-  // Flat 1-row virtual list + exact per-post row ranges (cheap O(posts), zero Markdown work)
-  const { rows, postRowRanges } = useMemo(() => {
-    const out: StreamVirtualRow[] = [];
-    const ranges: StreamPostRowRange[] = [];
-
-    for (const item of preparedPosts) {
-      const { post, postIdx, groupedWithPrev, timeStr, mdLines, artifact, artifactAuthor, cardActions } = item;
-      if (!groupedWithPrev && postIdx > 0) {
-        out.push({ kind: "spacer", key: `sp:pre:${post.id}` });
-      }
-      const startRow = out.length;
-
-      if (!groupedWithPrev) {
-        out.push({ kind: "author", key: `au:${post.id}`, postIdx, post, timeStr });
-      }
-
-      for (const line of mdLines) {
-        out.push({ kind: "md", key: line.key, postIdx, line });
-      }
-
-      if (artifact) {
-        out.push({ kind: "spacer", key: `sp:art:${post.id}`, postIdx });
-        out.push({
-          kind: "artifact-head",
-          key: `art-h:${post.id}`,
-          postIdx,
-          artifact,
-          artifactAuthor,
-        });
-        out.push({ kind: "artifact-summary", key: `art-s:${post.id}`, postIdx, artifact });
-        out.push({ kind: "artifact-parts", key: `art-p:${post.id}`, postIdx, artifact });
-        out.push({
-          kind: "artifact-actions",
-          key: `art-a:${post.id}`,
-          postIdx,
-          post,
-          artifact,
-          cardActions,
-        });
-        const totalActions = cardActions.length + (post.replyCount > 0 ? 1 : 0);
-        if (streamFocused && postIdx === selectedPostIndex && totalActions > 0) {
-          out.push({
-            kind: "artifact-hint",
-            key: `art-hint:${post.id}`,
-            postIdx,
-            post,
-            cardActions,
-          });
-        }
-      } else if (post.message.labels?.artifact) {
-        out.push({ kind: "spacer", key: `sp:artu:${post.id}`, postIdx });
-        out.push({
-          kind: "artifact-unavailable",
-          key: `art-u:${post.id}`,
-          postIdx,
-          refLabel: post.message.labels.artifact,
-        });
-      }
-
-      if (post.pendingInteraction && post.sessionId) {
-        out.push({ kind: "spacer", key: `sp:pi:${post.id}`, postIdx });
-        out.push({
-          kind: "pending-interaction",
-          key: `pi:${post.id}`,
-          postIdx,
-          sessionId: post.sessionId,
-          interaction: post.pendingInteraction,
-        });
-      } else if (post.isOpenRequest) {
-        out.push({ kind: "spacer", key: `sp:req:${post.id}`, postIdx });
-        out.push({
-          kind: "open-request",
-          key: `req:${post.id}`,
-          postIdx,
-          post,
-          timeStr,
-        });
-      }
-
-      if (post.replyCount > 0) {
-        out.push({ kind: "thread-link", key: `th:${post.id}`, postIdx, post });
-      }
-
-      ranges.push({ postIdx, startRow, endRow: Math.max(startRow + 1, out.length) });
+      out.push({ post, postIdx: idx, groupedWithPrev, artifact, artifactAuthor });
     }
+    return out;
+  }, [posts, history.startIndex, artifacts, sessions]);
 
-    if (out.length > 0) {
-      out.push({ kind: "spacer", key: "sp:tail" });
-    }
-    return { rows: out, postRowRanges: ranges };
-  }, [preparedPosts, streamFocused, selectedPostIndex]);
-
-  if (scrollMetricsRef) {
-    scrollMetricsRef.current = {
-      totalRows: rows.length,
-      viewportRows,
-      postRowRanges,
-    };
-  }
-
-  if (emptyWorkspace) {
-    return (
-      <box flexDirection="column" height={viewportRows} width={width} backgroundColor={T.paper} paddingLeft={2} paddingRight={2} paddingTop={1} gap={1}>
-        {totalHeight >= 18 && width >= 44 ? (
-          <Hq2Wordmark ground={T.paper} />
-        ) : (
-          <Hq2CompactBadge ground={T.paper} />
-        )}
-        <text fg={T.ink}>
-          <b>Welcome to hq2.</b>
-        </text>
-        <text fg={T.dim}>
-          Start a team or standalone agent, or connect Vercel Board for shared team conversations.
-        </text>
-        <box flexDirection="row" gap={2} marginTop={1}>
-          {[
-            { label: "New team", onRun: props.onCreateTeam },
-            { label: "New agent", onRun: props.onCreateAgent },
-            { label: "Connect Board", onRun: props.onConnectBoard },
-          ].map((act, idx) => {
-            const active = streamFocused && welcomeActionIndex === idx;
-            return (
-              <text
-                key={act.label}
-                fg={T.ink}
-                bg={active ? T.selection : T.elevated}
-                onMouseDown={act.onRun}
-              >
-                {active ? <span fg={T.focus}>▸ </span> : "  "}
-                <b>{act.label}</b>
-                {"  "}
-              </text>
-            );
-          })}
-        </box>
-        <text fg={T.muted}>
-          {streamFocused
-            ? "←/→ choose  ↵ open  Tab message box"
-            : "Shift+Tab or ↑ setup actions  ·  /team  /agent  /board  ·  Ctrl+K commands"}
-        </text>
-      </box>
-    );
-  }
-
-  if (posts.length === 0) {
-    return (
-      <box flexDirection="column" height={viewportRows} width={width} backgroundColor={T.paper} paddingLeft={2} paddingTop={1}>
-        <text fg={T.muted}>
-          No messages yet. Type below to start the conversation.
-        </text>
-      </box>
-    );
-  }
-
-  const maxScroll = Math.max(0, rows.length - viewportRows);
-  const clamped = followMode ? maxScroll : Math.max(0, Math.min(scrollOffset, maxScroll));
-  const visible = rows.slice(clamped, clamped + viewportRows);
-  const hasScrollbar = rows.length > viewportRows && viewportRows > 0;
-  const rowWidth = Math.max(20, width - (hasScrollbar ? 1 : 0));
-  const cardWidth = Math.max(20, rowWidth - 4);
+  const setRef = (el: ScrollBoxRenderable | null) => {
+    localScrollRef.current = el;
+    if (scrollboxRef) scrollboxRef.current = el;
+  };
 
   return (
-    <box
-      flexDirection="row"
-      height={viewportRows}
+    <scrollbox
+      ref={setRef}
+      focused={streamFocused}
+      flexGrow={1}
+      flexShrink={1}
+      flexBasis={0}
       width={width}
       backgroundColor={T.paper}
-      onMouseScroll={(e) => {
-        if (!e.scroll) return;
-        const dir = e.scroll.direction === "up" ? -3 : e.scroll.direction === "down" ? 3 : 0;
-        if (dir !== 0) onScrollDelta?.(dir);
-      }}
+      stickyScroll={true}
+      stickyStart="bottom"
+      viewportCulling={true}
+      verticalScrollbarOptions={nativeScrollbarOptions(T.paper)}
+      paddingTop={1}
     >
-      <box flexDirection="column" width={rowWidth} height={viewportRows} backgroundColor={T.paper}>
-        {visible.map((row) => {
-          const isSelected =
-            row.postIdx !== undefined && streamFocused && row.postIdx === selectedPostIndex;
-          const rowBg = isSelected ? T.selection : T.paper;
-
-          if (row.kind === "spacer") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                backgroundColor={row.postIdx !== undefined ? rowBg : T.paper}
-                onMouseDown={row.postIdx !== undefined ? () => props.onSelectPost?.(row.postIdx!) : undefined}
-              />
-            );
-          }
-
-          if (row.kind === "author") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                flexDirection="row"
-                justifyContent="space-between"
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onSelectPost?.(row.postIdx)}
-              >
+      {emptyWorkspace ? (
+        <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} gap={1}>
+          {totalHeight >= 18 && width >= 44 ? (
+            <Hq2Wordmark ground={T.paper} />
+          ) : (
+            <Hq2CompactBadge ground={T.paper} />
+          )}
+          <text fg={T.ink}>
+            <b>Welcome to hq2.</b>
+          </text>
+          <text fg={T.dim}>
+            Start a team or standalone agent, or connect Vercel Board for shared team conversations.
+          </text>
+          <box flexDirection="row" gap={2} marginTop={1}>
+            {[
+              { label: "New team", onRun: props.onCreateTeam },
+              { label: "New agent", onRun: props.onCreateAgent },
+              { label: "Connect Board", onRun: props.onConnectBoard },
+            ].map((act, idx) => {
+              const active = streamFocused && welcomeActionIndex === idx;
+              return (
                 <text
-                  wrapMode="none"
-                  height={1}
-                  onMouseDown={() => {
-                    if (row.post.authorSession) {
-                      props.onOpenSession?.(row.post.authorSession.id);
-                    } else {
-                      props.onSelectPost?.(row.postIdx);
-                    }
-                  }}
+                  key={act.label}
+                  fg={T.ink}
+                  bg={active ? T.selection : T.elevated}
+                  onMouseDown={act.onRun}
                 >
-                  {isSelected ? <span fg={T.focus}>▎</span> : null}
-                  <span fg={T.ink}>
-                    <b>{row.post.authorName}</b>
-                  </span>
-                  {row.post.authorRole ? <span fg={T.muted}>  {row.post.authorRole}</span> : null}
-                  <span fg={T.muted}>  {row.timeStr}</span>
-                  {row.post.pending ? <span fg={T.muted}>  sending…</span> : null}
+                  {active ? <span fg={T.focus}>▸ </span> : "  "}
+                  <b>{act.label}</b>
+                  {"  "}
                 </text>
-              </box>
-            );
-          }
-
-          if (row.kind === "md") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={row.line.bg ?? rowBg}
-                onMouseDown={() => props.onSelectPost?.(row.postIdx)}
-              >
-                <text wrapMode="none" height={1} bg={row.line.bg ?? rowBg}>
-                  {row.line.spans.map((sp, sIdx) => (
-                    <span key={sIdx} fg={sp.fg ?? T.dim} bg={sp.bg}>
-                      {sp.bold ? <b>{sp.text}</b> : sp.text}
-                    </span>
-                  ))}
-                </text>
-              </box>
-            );
-          }
-
-          if (row.kind === "artifact-head") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onSelectPost?.(row.postIdx)}
-              >
-                <box
-                  height={1}
-                  width={cardWidth}
-                  paddingLeft={1}
-                  paddingRight={1}
-                  flexDirection="row"
-                  justifyContent="space-between"
-                  backgroundColor={T.elevated}
-                >
-                  <text wrapMode="none" height={1}>
-                    <span fg={T.focus}>▎ </span>
-                    <span fg={T.focus}>
-                      <b>{row.artifact.latestRevisionRef}</b>
-                    </span>
-                    <span fg={T.ink}>
-                      <b>  {truncateToWidth(row.artifact.title, Math.max(12, cardWidth - 30))}</b>
-                    </span>
-                  </text>
-                  <text fg={T.muted} wrapMode="none" height={1}>
-                    {row.artifactAuthor} · {formatSpecTimestamp(row.artifact.updatedAt)}
-                  </text>
-                </box>
-              </box>
-            );
-          }
-
-          if (row.kind === "artifact-summary") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onSelectPost?.(row.postIdx)}
-              >
-                <box height={1} width={cardWidth} paddingLeft={3} paddingRight={1} backgroundColor={T.elevated}>
-                  <text fg={T.dim} wrapMode="none" height={1}>
-                    {truncateToWidth(row.artifact.summary, Math.max(16, cardWidth - 4))}
-                  </text>
-                </box>
-              </box>
-            );
-          }
-
-          if (row.kind === "artifact-parts") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onSelectPost?.(row.postIdx)}
-              >
-                <box
-                  height={1}
-                  width={cardWidth}
-                  paddingLeft={3}
-                  paddingRight={1}
-                  flexDirection="row"
-                  justifyContent="space-between"
-                  backgroundColor={T.elevated}
-                >
-                  <text fg={T.muted} wrapMode="none" height={1}>
-                    {truncateToWidth(
-                      row.artifact.parts.map((p) => p.name).join(" · "),
-                      Math.max(12, cardWidth - 22),
-                    )}
-                  </text>
-                  <text fg={T.muted} wrapMode="none" height={1}>
-                    {row.artifact.annotationCount}{" "}
-                    {row.artifact.annotationCount === 1 ? "annotation" : "annotations"}
-                  </text>
-                </box>
-              </box>
-            );
-          }
-
-          if (row.kind === "artifact-actions") {
-            const totalActions = row.cardActions.length + (row.post.replyCount > 0 ? 1 : 0);
-            const activeActionIdx =
-              isSelected && totalActions > 0
-                ? Math.max(0, Math.min(selectedCardActionIndex, totalActions - 1))
-                : -1;
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onSelectPost?.(row.postIdx)}
-              >
-                <box
-                  height={1}
-                  width={cardWidth}
-                  paddingLeft={3}
-                  paddingRight={1}
-                  flexDirection="row"
-                  gap={compactActions ? 1 : 2}
-                  backgroundColor={T.elevated}
-                >
-                  {row.cardActions.map((act, aIdx) => {
-                    const focused = activeActionIdx === aIdx;
-                    const labelText =
-                      !compactActions && act.detail ? `${act.label} · ${act.detail}` : act.label;
-                    return (
-                      <text
-                        key={act.id}
-                        wrapMode="none"
-                        height={1}
-                        fg={focused ? T.paper : T.focus}
-                        bg={focused ? T.focus : T.elevated}
-                        onMouseDown={() =>
-                          props.onOpenArtifactBrowser(
-                            row.artifact.ref,
-                            row.artifact.latestRevisionNumber,
-                            {
-                              view: act.kind,
-                              target: act.partName ?? act.url,
-                            },
-                          )
-                        }
-                      >
-                        <b>{focused ? ` ${labelText} ` : labelText}</b>
-                      </text>
-                    );
-                  })}
-                  {row.post.replyCount > 0 ? (
-                    <text
-                      wrapMode="none"
-                      height={1}
-                      fg={activeActionIdx === row.cardActions.length ? T.paper : T.dim}
-                      bg={activeActionIdx === row.cardActions.length ? T.focus : T.elevated}
-                      onMouseDown={() => props.onOpenThread(row.post.id)}
-                    >
-                      <b>
-                        {activeActionIdx === row.cardActions.length
-                          ? ` Thread (${row.post.replyCount}) `
-                          : `Thread (${row.post.replyCount})`}
-                      </b>
-                    </text>
-                  ) : null}
-                </box>
-              </box>
-            );
-          }
-
-          if (row.kind === "artifact-hint") {
-            const totalActions = row.cardActions.length + (row.post.replyCount > 0 ? 1 : 0);
-            const activeActionIdx = Math.max(0, Math.min(selectedCardActionIndex, totalActions - 1));
-            const selectedAction =
-              activeActionIdx < row.cardActions.length ? row.cardActions[activeActionIdx] : undefined;
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-              >
-                <box height={1} width={cardWidth} paddingLeft={3} paddingRight={1} backgroundColor={T.elevated}>
-                  <text fg={T.muted} wrapMode="none" height={1}>
-                    {truncateToWidth(
-                      `${compactActions && selectedAction?.detail ? `${selectedAction.label}: ${selectedAction.detail}  ` : ""}${totalActions > 1 ? "←/→ choose  ↵ open" : "↵ open"}`,
-                      Math.max(16, cardWidth - 4),
-                    )}
-                  </text>
-                </box>
-              </box>
-            );
-          }
-
-          if (row.kind === "artifact-unavailable") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onSelectPost?.(row.postIdx)}
-              >
-                <box height={1} width={cardWidth} paddingLeft={1} backgroundColor={T.elevated}>
-                  <text fg={T.muted} wrapMode="none" height={1}>
-                    ▎ Artifact {row.refLabel} unavailable (publishing host offline or removed)
-                  </text>
-                </box>
-              </box>
-            );
-          }
-
-          if (row.kind === "pending-interaction") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onReviewPermission(row.sessionId, row.interaction)}
-              >
-                <box height={1} width={cardWidth} paddingLeft={1} paddingRight={1} backgroundColor={T.elevated}>
-                  <text wrapMode="none" height={1}>
-                    <span fg={T.warn}>
-                      {row.interaction.kind === "question"
-                        ? `▎ ▲ awaiting your answer · ${formatSpecTimestamp(row.interaction.requestedAt)}`
-                        : `▎ ▲ awaiting your permission · ${formatSpecTimestamp(row.interaction.requestedAt)}`}
-                    </span>
-                    <span fg={isSelected ? T.focus : T.dim}>
-                      <b>
-                        {row.interaction.kind === "question"
-                          ? isSelected
-                            ? "    ↵ Answer"
-                            : "    /review · Answer"
-                          : isSelected
-                            ? "    ↵ Review"
-                            : "    /review · Review"}
-                      </b>
-                    </span>
-                  </text>
-                </box>
-              </box>
-            );
-          }
-
-          if (row.kind === "open-request") {
-            return (
-              <box
-                key={row.key}
-                height={1}
-                width={rowWidth}
-                paddingLeft={2}
-                paddingRight={1}
-                backgroundColor={rowBg}
-                onMouseDown={() => props.onAnswerRequest(row.post)}
-              >
-                <text wrapMode="none" height={1}>
-                  <span fg={T.warn}>▲ awaiting your answer · {row.timeStr}</span>
-                  <span fg={isSelected ? T.focus : T.dim}>
-                    <b>{isSelected ? "    ↵ Answer" : "    Esc → ↵ Answer"}</b>
-                  </span>
-                </text>
-              </box>
-            );
-          }
-
-          // thread-link
-          return (
-            <box
-              key={row.key}
-              height={1}
-              width={rowWidth}
-              paddingLeft={2}
-              paddingRight={1}
-              backgroundColor={rowBg}
-              onMouseDown={() => props.onOpenThread(row.post.id)}
-            >
-              <text fg={isSelected ? T.focus : T.dim} wrapMode="none" height={1}>
-                {isSelected ? "↵ " : ""}
-                {row.post.replyCount} {row.post.replyCount === 1 ? "reply" : "replies"} ▸
+              );
+            })}
+          </box>
+          <text fg={T.muted}>
+            {streamFocused
+              ? "←/→ choose  ↵ open  Tab message box"
+              : "Shift+Tab or ↑ setup actions  ·  /team  /agent  /board  ·  Ctrl+K commands"}
+          </text>
+        </box>
+      ) : posts.length === 0 ? (
+        <box paddingLeft={2} paddingTop={1}>
+          <text fg={T.muted}>
+            No messages yet. Type below to start the conversation.
+          </text>
+        </box>
+      ) : (
+        <box flexDirection="column" paddingBottom={1}>
+          {history.hiddenAboveCount > 0 ? (
+            <box height={1} paddingLeft={2} marginBottom={1}>
+              <text fg={T.muted}>
+                ↑ {history.hiddenAboveCount} earlier messages — scroll up or press g to load
               </text>
             </box>
-          );
-        })}
-      </box>
-      {hasScrollbar ? (
-        <Scrollbar
-          total={rows.length}
-          visible={viewportRows}
-          offset={clamped}
-          height={viewportRows}
-        />
-      ) : null}
-    </box>
+          ) : null}
+          {visibleSlice.map((entry) => (
+            <ConversationPostRow
+              key={entry.post.id}
+              post={entry.post}
+              postIdx={entry.postIdx}
+              groupedWithPrev={entry.groupedWithPrev}
+              artifact={entry.artifact}
+              artifactAuthor={entry.artifactAuthor}
+              isSelected={streamFocused && entry.postIdx === selectedPostIndex}
+              selectedCardActionIndex={selectedCardActionIndex}
+              width={width}
+              innerW={innerW}
+              syntaxStyle={syntaxStyle}
+              onSelectPost={props.onSelectPost}
+              onOpenSession={props.onOpenSession}
+              onOpenThread={props.onOpenThread}
+              onOpenArtifactBrowser={props.onOpenArtifactBrowser}
+              onReviewPermission={props.onReviewPermission}
+              onAnswerRequest={props.onAnswerRequest}
+            />
+          ))}
+        </box>
+      )}
+    </scrollbox>
   );
 });
 
 /**
  * Main Tier 1 Conversation screen (spec §§3.1, 5):
- * - 1-line header with clear doors (Agents (n) · Panes · Artifacts (n), or Open session · Artifacts).
- * - Virtualized, memoized stream body decoupled from composer draft (zero keystroke lag!).
- * - Always-visible destination-labeled PromptBox at the bottom.
+ * - Native OpenTUI `<scrollbox>` (sticky bottom, viewportCulling, native wheel/scrollbar) + native `<markdown>`.
+ * - OpenCode-style progressive history slice (newest 40, +60 on scroll up, anchor held).
+ * - Uncontrolled `PromptBox` isolates typing state from the stream and root completely.
  */
-export function ConversationPane(props: ConversationPaneProps) {
+export const ConversationPane = memo(function ConversationPane(props: ConversationPaneProps) {
   const {
     width,
     height,
+    conversationId,
     title,
     localBadge,
     previewBadge,
@@ -835,10 +591,6 @@ export function ConversationPane(props: ConversationPaneProps) {
     focusedRegion,
     selectedPostIndex,
     unreadBelowCount,
-    draft,
-    audience,
-    completions,
-    completionIndex,
     sending,
     standalonePendingStatus,
     emptyWorkspace,
@@ -849,18 +601,6 @@ export function ConversationPane(props: ConversationPaneProps) {
   const innerW = Math.max(24, width - 4);
   const streamFocused = focusedRegion === "main";
   const hasExtraTopBar = Boolean(standalonePendingStatus && props.target.kind === "standalone");
-  const promptRows = computePromptBoxHeight({
-    value: draft,
-    focused: focusedRegion === "composer",
-    completionsCount: completions?.length ?? 0,
-    hasExtraTopBar,
-  });
-  const fixedRows =
-    2 + // header + hairline
-    (boardDisconnected ? 1 : 0) +
-    (props.searchQuery !== undefined ? 1 : 0) +
-    (unreadBelowCount > 0 ? 1 : 0);
-  const viewportRows = Math.max(3, height - fixedRows - promptRows);
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -944,7 +684,7 @@ export function ConversationPane(props: ConversationPaneProps) {
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
 
-      {/* Optional Board disconnect banner (keeps drafts & confirmed content visible) */}
+      {/* Optional Board disconnect banner */}
       {boardDisconnected ? (
         <box height={1} flexShrink={0} width={width} paddingLeft={2} backgroundColor={T.elevated}>
           <text fg={T.warn}>
@@ -962,11 +702,11 @@ export function ConversationPane(props: ConversationPaneProps) {
         </box>
       ) : null}
 
-      {/* Virtualized, memoized chronological stream */}
+      {/* Native OpenTUI scrollbox + native Markdown chronological stream */}
       <ConversationStreamBody
         width={width}
-        viewportRows={viewportRows}
         totalHeight={height}
+        conversationId={conversationId}
         posts={posts}
         artifacts={artifacts}
         sessions={sessions}
@@ -975,10 +715,8 @@ export function ConversationPane(props: ConversationPaneProps) {
         selectedCardActionIndex={props.selectedCardActionIndex ?? 0}
         welcomeActionIndex={props.welcomeActionIndex ?? 0}
         emptyWorkspace={emptyWorkspace}
-        scrollOffset={props.scrollOffset}
-        followMode={props.followMode}
-        scrollMetricsRef={props.scrollMetricsRef}
-        onScrollDelta={props.onScrollDelta}
+        scrollboxRef={props.scrollboxRef}
+        expandHistoryRef={props.expandHistoryRef}
         onOpenSession={props.onOpenSession}
         onOpenThread={props.onOpenThread}
         onOpenArtifactBrowser={props.onOpenArtifactBrowser}
@@ -1006,17 +744,15 @@ export function ConversationPane(props: ConversationPaneProps) {
         </box>
       ) : null}
 
-      {/* Persistent destination-labeled composer */}
+      {/* Persistent uncontrolled destination-labeled composer */}
       <PromptBox
         width={width}
-        value={draft}
-        syncKey={props.draftSyncKey}
-        onChange={props.onDraftChange}
+        draftKey={props.draftKey}
+        draftsRef={props.draftsRef}
         focused={focusedRegion === "composer"}
-        audience={audience}
-        completions={completions}
-        completionIndex={completionIndex}
-        onPickCompletion={props.onPickCompletion}
+        resolveAudience={props.resolveAudience}
+        computeCompletions={props.computeCompletions}
+        onSubmit={props.onSubmitDraft}
         sending={sending}
         extraTopBar={
           hasExtraTopBar
@@ -1032,8 +768,9 @@ export function ConversationPane(props: ConversationPaneProps) {
             : null
         }
         textareaRef={textareaRef}
+        controlRef={props.promptControlRef}
         onFocusClick={props.onFocusComposer}
       />
     </box>
   );
-}
+});

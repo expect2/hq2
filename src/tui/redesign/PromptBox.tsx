@@ -1,6 +1,14 @@
 import type { TextareaRenderable } from "@opentui/core";
-import type { MutableRefObject } from "react";
-import { ComposerTextarea } from "../TextInputBox.js";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
+import { ComposerTextarea, syncTextareaValue } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import type { ComposerAudiencePreview } from "./model.js";
@@ -12,74 +20,165 @@ export interface PromptCompletionItem {
   insertText: string;
 }
 
+export interface PromptBoxHandle {
+  /** Authoritatively replaces the mounted textarea text and local derived state (only call for the active draftKey). */
+  setText: (next: string) => void;
+  /** Reads the live native editor text directly (never stale React state). */
+  getText: () => string;
+  hasCompletions: () => boolean;
+  moveCompletion: (delta: number) => void;
+}
+
 export interface PromptBoxProps {
   width: number;
-  value: string;
-  /** Destination / external sync identity forwarded to ComposerTextarea. */
-  syncKey?: string | number;
-  onChange: (next: string) => void;
+  /** Destination key (e.g. `conv:team:t1` or `thread:team:t1:th_1`). Changing it loads that destination's draft. */
+  draftKey: string;
+  /** Shared per-destination draft store owned by WorkspaceApp (mutated in-place without root re-renders). */
+  draftsRef: MutableRefObject<Record<string, string>>;
   focused: boolean;
-  audience: ComposerAudiencePreview;
-  completions?: readonly PromptCompletionItem[];
-  completionIndex?: number;
-  onPickCompletion?: (item: PromptCompletionItem) => void;
+  /** Computes destination & live recipient preview from the current draft text. */
+  resolveAudience: (draftText: string) => ComposerAudiencePreview;
+  /** Optional `@` mention / `/` slash-command completion builder. */
+  computeCompletions?: (draftText: string) => PromptCompletionItem[];
+  /** Native Enter submit handler receiving the live `plainText` straight from `<textarea>`. */
+  onSubmit: (plainText: string) => void;
   extraTopBar?: { label: string; actionLabel?: string; onAction?: () => void } | null;
   checkboxLine?: { label: string; checked: boolean; onToggle: () => void } | null;
   sending?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
+  controlRef?: MutableRefObject<PromptBoxHandle | null>;
   onFocusClick?: () => void;
 }
 
-/**
- * Computes the exact terminal row height occupied by `PromptBox` so parent panes
- * can size their virtualized scroll viewport to the exact remaining rows.
- */
-export function computePromptBoxHeight(params: {
-  value: string;
-  focused: boolean;
-  completionsCount?: number;
-  hasExtraTopBar?: boolean;
-  hasCheckboxLine?: boolean;
-}): number {
-  const lineCount = Math.min(4, Math.max(1, params.value.split("\n").length));
-  const compRows =
-    params.focused && params.completionsCount && params.completionsCount > 0
-      ? 1 + Math.min(6, params.completionsCount)
-      : 0;
-  return (
-    compRows +
-    (params.hasExtraTopBar ? 1 : 0) +
-    (params.hasCheckboxLine ? 1 : 0) +
-    1 + // hairline
-    (lineCount + 1) // label row + textarea rows
+function insertCompletionText(currentText: string, item: PromptCompletionItem): string {
+  if (item.insertText.startsWith("/")) {
+    return item.insertText;
+  }
+  return currentText.replace(/(?:^|\s)@[a-zA-Z0-9_/-]*$/, (full) =>
+    full.startsWith(" ") ? ` ${item.insertText}` : item.insertText,
   );
 }
 
 /**
- * Unified persistent message box (OpenCode `prompt` pattern, spec §§3.1, 4, 5):
- * - Raised `T.elevated` surface (no drawn ASCII frame inside the stream).
- * - Always names its destination & live recipient in readable text (never faint).
- * - Inline `@` mention & `/` slash-command completion list right above the input.
+ * Unified persistent message box (OpenCode `Prompt` pattern):
+ * - Native `<textarea>` owns its text buffer; derived state (`lineCount`, live `audience`,
+ *   inline `@`/`/` completions) lives locally inside `PromptBox` so typing NEVER re-renders
+ *   `WorkspaceApp`, `ConversationPane`, `ThreadDrawer`, `AgentSessionPane`, or `Sidebar`!
+ * - Native `onSubmit` reads `plainText` straight from the editor on Enter.
+ * - Switching `draftKey` loads that destination's saved draft from `draftsRef`.
  */
-export function PromptBox({
+export const PromptBox = memo(function PromptBox({
   width,
-  value,
-  syncKey,
-  onChange,
+  draftKey,
+  draftsRef,
   focused,
-  audience,
-  completions,
-  completionIndex = 0,
-  onPickCompletion,
+  resolveAudience,
+  computeCompletions,
+  onSubmit,
   extraTopBar,
   checkboxLine,
   sending,
   textareaRef,
+  controlRef,
   onFocusClick,
 }: PromptBoxProps) {
+  const localTextareaRef = useRef<TextareaRenderable | null>(null);
+  const effectiveTextareaRef = textareaRef ?? localTextareaRef;
+
+  const [derivedText, setDerivedText] = useState<string>(() => draftsRef.current[draftKey] ?? "");
+  const [completionIndex, setCompletionIndex] = useState(0);
+
+  // Sync local derived display state when switching destination (or remounting)
+  useEffect(() => {
+    const saved = draftsRef.current[draftKey] ?? "";
+    setDerivedText(saved);
+    setCompletionIndex(0);
+  }, [draftKey, draftsRef]);
+
+  const audience = useMemo(() => resolveAudience(derivedText), [resolveAudience, derivedText]);
+  const completions = useMemo(
+    () => (computeCompletions ? computeCompletions(derivedText) : []),
+    [computeCompletions, derivedText],
+  );
+
+  const completionsRef = useRef(completions);
+  completionsRef.current = completions;
+  const completionIndexRef = useRef(completionIndex);
+  completionIndexRef.current = completionIndex;
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+  const onSubmitRef = useRef(onSubmit);
+  onSubmitRef.current = onSubmit;
+
+  const applyProgrammaticText = useCallback(
+    (next: string) => {
+      draftsRef.current[draftKeyRef.current] = next;
+      syncTextareaValue(effectiveTextareaRef.current, next);
+      setDerivedText(next);
+      setCompletionIndex(0);
+    },
+    [draftsRef, effectiveTextareaRef],
+  );
+
+  const pickCompletion = useCallback(
+    (item: PromptCompletionItem) => {
+      const node = effectiveTextareaRef.current;
+      const live = node && !node.isDestroyed ? node.plainText : (draftsRef.current[draftKeyRef.current] ?? "");
+      const next = insertCompletionText(live, item);
+      applyProgrammaticText(next);
+    },
+    [effectiveTextareaRef, draftsRef, applyProgrammaticText],
+  );
+
+  // Expose imperative handle for WorkspaceApp (clear on submit, restore on active-key failure, completion ↑/↓)
+  useEffect(() => {
+    if (!controlRef) return;
+    controlRef.current = {
+      setText: applyProgrammaticText,
+      getText: () => {
+        const node = effectiveTextareaRef.current;
+        if (node && !node.isDestroyed) return node.plainText;
+        return draftsRef.current[draftKeyRef.current] ?? "";
+      },
+      hasCompletions: () => completionsRef.current.length > 0,
+      moveCompletion: (delta: number) => {
+        const len = completionsRef.current.length;
+        if (len === 0) return;
+        setCompletionIndex((i) => (i + delta + len) % len);
+      },
+    };
+    return () => {
+      controlRef.current = null;
+    };
+  }, [controlRef, applyProgrammaticText, effectiveTextareaRef, draftsRef]);
+
+  const handleContentChange = useCallback(
+    (next: string) => {
+      draftsRef.current[draftKeyRef.current] = next;
+      setDerivedText(next);
+      setCompletionIndex(0);
+    },
+    [draftsRef],
+  );
+
+  const handleNativeSubmit = useCallback(
+    (plainText: string) => {
+      const comps = completionsRef.current;
+      if (comps.length > 0) {
+        const chosen = comps[Math.min(completionIndexRef.current, comps.length - 1)];
+        if (chosen) {
+          const next = insertCompletionText(plainText, chosen);
+          applyProgrammaticText(next);
+          return;
+        }
+      }
+      onSubmitRef.current(plainText);
+    },
+    [applyProgrammaticText],
+  );
+
   const innerW = Math.max(20, width - 4);
-  const labelText =
-    innerW < 62 ? audience.compactLabel : audience.label;
+  const labelText = innerW < 62 ? audience.compactLabel : audience.label;
   const labelColor =
     audience.tone === "warn"
       ? T.warn
@@ -89,14 +188,14 @@ export function PromptBox({
           ? T.ink
           : T.dim;
 
-  const lineCount = Math.min(4, Math.max(1, value.split("\n").length));
+  const lineCount = Math.min(4, Math.max(1, derivedText.split("\n").length));
   const bg = focused ? T.elevated : T.pane;
   const edgeColor = focused ? T.focus : T.border;
 
   return (
     <box flexDirection="column" flexShrink={0} width={width} backgroundColor={T.paper}>
       {/* Inline autocomplete menu (@mentions or /commands) */}
-      {focused && completions && completions.length > 0 ? (
+      {focused && completions.length > 0 ? (
         <box
           flexDirection="column"
           flexShrink={0}
@@ -116,13 +215,17 @@ export function PromptBox({
                 backgroundColor={sel ? T.selection : T.elevated}
                 flexDirection="row"
                 justifyContent="space-between"
-                onMouseDown={() => onPickCompletion?.(c)}
+                onMouseDown={() => pickCompletion(c)}
               >
                 <text>
                   <span fg={sel ? T.focus : T.faint}>{sel ? "▸ " : "  "}</span>
                   <span fg={sel ? T.ink : T.dim}>{c.label}</span>
                 </text>
-                {c.detail ? <text fg={T.muted}>{truncateToWidth(c.detail, Math.max(10, Math.floor(innerW * 0.45)))}</text> : null}
+                {c.detail ? (
+                  <text fg={T.muted}>
+                    {truncateToWidth(c.detail, Math.max(10, Math.floor(innerW * 0.45)))}
+                  </text>
+                ) : null}
               </box>
             );
           })}
@@ -186,25 +289,28 @@ export function PromptBox({
         <box height={1} flexDirection="row" justifyContent="space-between">
           <text>
             <span fg={edgeColor}>▎ </span>
-            <span fg={labelColor}>{truncateToWidth(labelText, Math.max(16, innerW - (sending ? 12 : 0)))}</span>
+            <span fg={labelColor}>
+              {truncateToWidth(labelText, Math.max(16, innerW - (sending ? 12 : 0)))}
+            </span>
           </text>
           {sending ? <text fg={T.muted}>sending…</text> : null}
         </box>
         <box height={lineCount} flexDirection="row">
           <text fg={edgeColor}>▎ </text>
           <ComposerTextarea
-            value={value}
-            syncKey={syncKey}
-            onChange={onChange}
+            value={draftsRef.current[draftKey] ?? ""}
+            syncKey={draftKey}
+            onChange={handleContentChange}
+            onSubmit={handleNativeSubmit}
             focused={focused}
             height={lineCount}
             placeholder=""
             backgroundColor={bg}
             focusedBackgroundColor={bg}
-            textareaRef={textareaRef}
+            textareaRef={effectiveTextareaRef}
           />
         </box>
       </box>
     </box>
   );
-}
+});

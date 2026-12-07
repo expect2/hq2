@@ -1,20 +1,21 @@
-import type { TextareaRenderable } from "@opentui/core";
-import { memo, useMemo, type MutableRefObject } from "react";
+import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import { memo, useMemo, useRef, type MutableRefObject } from "react";
 import type {
   AgentSession,
   PendingInteraction,
   SessionTranscriptSnapshot,
 } from "../../shared/protocol.js";
-import { buildConversationRenderLines, ConversationViewport } from "../ConversationView.js";
+
+type TranscriptItem = SessionTranscriptSnapshot["items"][number];
 import { statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { formatHumanStatus, type ComposerAudiencePreview } from "./model.js";
-import { computePromptBoxHeight, PromptBox } from "./PromptBox.js";
-
-export interface AgentSessionScrollMetrics {
-  totalRows: number;
-  viewportRows: number;
-}
+import {
+  nativeScrollbarOptions,
+  useHq2MarkdownStyle,
+  useWindowedHistory,
+} from "./native-list.js";
+import { PromptBox, type PromptBoxHandle } from "./PromptBox.js";
 
 export interface AgentSessionPaneProps {
   width: number;
@@ -24,16 +25,15 @@ export interface AgentSessionPaneProps {
   previewBadge?: boolean;
   transcript: SessionTranscriptSnapshot | null;
   focusedRegion: "main" | "composer" | "other";
-  scrollOffset: number;
-  followMode: boolean;
-  scrollMetricsRef?: MutableRefObject<AgentSessionScrollMetrics>;
-  onScrollDelta?: (delta: number) => void;
-  draft: string;
-  draftSyncKey?: string;
-  audience: ComposerAudiencePreview;
+  scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
+  expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  draftKey: string;
+  draftsRef: MutableRefObject<Record<string, string>>;
+  resolveAudience: (draftText: string) => ComposerAudiencePreview;
+  onSubmitDraft: (plainText: string) => void;
   sending?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
-  onDraftChange: (next: string) => void;
+  promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
   onFocusComposer: () => void;
   onBack: () => void;
   onInterrupt: () => void;
@@ -41,77 +41,199 @@ export interface AgentSessionPaneProps {
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
 }
 
-const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
-  width: number;
-  viewportRows: number;
-  sessionName: string;
-  transcript: SessionTranscriptSnapshot | null;
-  scrollOffset: number;
-  followMode: boolean;
-  scrollMetricsRef?: MutableRefObject<AgentSessionScrollMetrics>;
-  onScrollDelta?: (delta: number) => void;
+const TranscriptItemRow = memo(function TranscriptItemRow(props: {
+  item: TranscriptItem;
+  syntaxStyle: SyntaxStyle;
+  innerW: number;
 }) {
-  const { width, viewportRows, sessionName, transcript, scrollOffset, followMode, scrollMetricsRef, onScrollDelta } = props;
-  const innerW = Math.max(20, width - 5);
+  const { item, syntaxStyle, innerW } = props;
 
-  const lines = useMemo(() => {
-    if (!transcript) return [];
-    return buildConversationRenderLines(transcript, innerW, { verbose: false });
-  }, [transcript, innerW]);
-
-  if (scrollMetricsRef) {
-    scrollMetricsRef.current = {
-      totalRows: lines.length,
-      viewportRows,
-    };
+  if (item.kind === "user") {
+    return (
+      <box
+        id={`titem-${item.id}`}
+        flexDirection="column"
+        marginTop={1}
+        marginBottom={1}
+        paddingLeft={1}
+        backgroundColor={T.userBg}
+      >
+        <text fg={item.queued ? T.dim : T.ink}>
+          <span fg={T.focus}>┃ </span>
+          {item.text}
+        </text>
+      </box>
+    );
   }
 
+  if (item.kind === "assistant") {
+    return (
+      <box id={`titem-${item.id}`} flexDirection="column" marginBottom={1} backgroundColor={T.paper}>
+        <markdown
+          content={item.text}
+          syntaxStyle={syntaxStyle}
+          fg={T.ink}
+          bg={T.paper}
+          conceal={true}
+        />
+      </box>
+    );
+  }
+
+  if (item.kind === "thinking") {
+    const snippet = item.text.replace(/\s+/g, " ").trim();
+    const label = item.active ? "✦ Thinking…" : "∴ Thought";
+    const budget = Math.max(0, innerW - label.length - 6);
+    const preview = snippet && budget >= 12 ? ` · ${truncateToWidth(snippet, budget)}` : "";
+    return (
+      <box id={`titem-${item.id}`} height={1} paddingLeft={2} backgroundColor={T.paper}>
+        <text fg={T.think} wrapMode="none">
+          {label}
+          {preview}
+        </text>
+      </box>
+    );
+  }
+
+  if (item.kind === "tool") {
+    const icon =
+      item.status === "error" ? "✗" : item.status === "running" ? "●" : "✓";
+    const color =
+      item.status === "error" ? T.danger : item.status === "running" ? T.working : T.dim;
+    const summary = item.target ? ` ${item.target}` : "";
+    return (
+      <box id={`titem-${item.id}`} height={1} paddingLeft={2} backgroundColor={T.paper}>
+        <text wrapMode="none">
+          <span fg={color}>{icon} </span>
+          <span fg={T.dim}>{truncateToWidth(`${item.name}${summary}`, Math.max(12, innerW - 6))}</span>
+        </text>
+      </box>
+    );
+  }
+
+  if (item.kind === "permission") {
+    const label = `${item.toolName}${item.summary ? ` · ${item.summary}` : ""} (${item.status})`;
+    return (
+      <box id={`titem-${item.id}`} height={1} paddingLeft={2} backgroundColor={T.paper}>
+        <text fg={item.status === "pending" ? T.warn : T.muted} wrapMode="none">
+          {truncateToWidth(label, Math.max(12, innerW - 4))}
+        </text>
+      </box>
+    );
+  }
+
+  if (item.kind === "error") {
+    return (
+      <box id={`titem-${item.id}`} paddingLeft={2} backgroundColor={T.paper}>
+        <text fg={T.danger}>✗ {item.text}</text>
+      </box>
+    );
+  }
+
+  // status / system
+  const text = "text" in item && typeof item.text === "string" ? item.text : "";
   return (
-    <box
-      flexDirection="column"
-      height={viewportRows}
+    <box id={`titem-${item.id}`} height={1} paddingLeft={2} backgroundColor={T.paper}>
+      <text fg={T.muted} wrapMode="none">
+        {truncateToWidth(text, Math.max(12, innerW - 4))}
+      </text>
+    </box>
+  );
+});
+
+const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
+  width: number;
+  sessionId: string;
+  sessionName: string;
+  transcript: SessionTranscriptSnapshot | null;
+  focused: boolean;
+  scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
+  expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+}) {
+  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef } = props;
+  const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const effectiveScrollRef = scrollboxRef ?? localScrollRef;
+  const syntaxStyle = useHq2MarkdownStyle();
+  const innerW = Math.max(20, width - 5);
+
+  const items = transcript?.items ?? [];
+  const firstCandidateId = items[Math.max(0, items.length - 40)]?.id;
+  const history = useWindowedHistory({
+    totalCount: items.length,
+    resetKey: sessionId,
+    scrollRef: effectiveScrollRef,
+    anchorNodeIdPrefix: "titem-",
+    firstMountedItemId: firstCandidateId,
+    onExpandRef: expandHistoryRef,
+  });
+
+  const visibleItems = useMemo(
+    () => items.slice(history.startIndex),
+    [items, history.startIndex],
+  );
+
+  const setRef = (el: ScrollBoxRenderable | null) => {
+    localScrollRef.current = el;
+    if (scrollboxRef) scrollboxRef.current = el;
+  };
+
+  return (
+    <scrollbox
+      ref={setRef}
+      focused={focused}
+      flexGrow={1}
+      flexShrink={1}
+      flexBasis={0}
       width={width}
       backgroundColor={T.paper}
+      stickyScroll={true}
+      stickyStart="bottom"
+      viewportCulling={true}
+      verticalScrollbarOptions={nativeScrollbarOptions(T.paper)}
+      paddingTop={1}
       paddingLeft={2}
       paddingRight={1}
-      onMouseScroll={(e) => {
-        if (!e.scroll) return;
-        const dir = e.scroll.direction === "up" ? -3 : e.scroll.direction === "down" ? 3 : 0;
-        if (dir !== 0) onScrollDelta?.(dir);
-      }}
     >
-      <ConversationViewport
-        lines={lines}
-        scrollOffset={scrollOffset}
-        maxVisibleLines={viewportRows}
-        followMode={followMode}
-        emptyText={`Watching ${sessionName}. Send a direct private instruction below, or press Take control for the native CLI.`}
-        showScrollbar={true}
-      />
-    </box>
+      {visibleItems.length === 0 ? (
+        <text fg={T.muted}>
+          Watching {sessionName}. Send a direct private instruction below, or press Take control for the native CLI.
+        </text>
+      ) : (
+        <box flexDirection="column" paddingBottom={1}>
+          {history.hiddenAboveCount > 0 ? (
+            <box height={1} marginBottom={1}>
+              <text fg={T.muted}>
+                ↑ {history.hiddenAboveCount} earlier items — scroll up or press g to load
+              </text>
+            </box>
+          ) : null}
+          {visibleItems.map((item) => (
+            <TranscriptItemRow
+              key={item.id}
+              item={item}
+              syntaxStyle={syntaxStyle}
+              innerW={innerW}
+            />
+          ))}
+        </box>
+      )}
+    </scrollbox>
   );
 });
 
 /**
  * Tier 2 Agent Session in `Watching` state (spec §3.10):
- * - Quiet tool one-liners + streaming output (reuses virtualized ConversationView + Scrollbar).
- * - Memoized stream body is decoupled from composer draft so typing never re-renders transcript lines.
- * - Message box sends strictly to session input (NEVER quoted or mirrored to Board).
- * - Explicit `Interrupt` and `Take control` actions in the 1-line header.
+ * - Native OpenTUI `<scrollbox>` (sticky bottom, viewportCulling, native wheel/scrollbar) + native `<markdown>`.
+ * - OpenCode-style progressive history slice (newest 40, +60 on scroll up, anchor held).
+ * - Uncontrolled `PromptBox` sends strictly to session input (NEVER mirrored to Board).
  */
-export function AgentSessionPane(props: AgentSessionPaneProps) {
+export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessionPaneProps) {
   const { width, height, session, returnLabel, previewBadge, transcript, focusedRegion } = props;
   const innerW = Math.max(24, width - 4);
   const g = statusGlyph(session.status);
 
   const meta = `${formatHumanStatus(session.status)} · ${session.model ?? session.harness} · ${session.host}`;
   const livePending = session.pendingInteraction ?? transcript?.pendingInteraction ?? null;
-  const promptRows = computePromptBoxHeight({
-    value: props.draft,
-    focused: focusedRegion === "composer",
-  });
-  const headerRows = 2 + (livePending ? 1 : 0);
-  const viewportRows = Math.max(3, height - headerRows - promptRows);
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -180,30 +302,30 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
         </box>
       ) : null}
 
-      {/* Virtualized, memoized streaming transcript body */}
+      {/* Native OpenTUI scrollbox + native Markdown transcript */}
       <AgentSessionStreamBody
         width={width}
-        viewportRows={viewportRows}
+        sessionId={session.id}
         sessionName={session.name}
         transcript={transcript}
-        scrollOffset={props.scrollOffset}
-        followMode={props.followMode}
-        scrollMetricsRef={props.scrollMetricsRef}
-        onScrollDelta={props.onScrollDelta}
+        focused={focusedRegion === "main"}
+        scrollboxRef={props.scrollboxRef}
+        expandHistoryRef={props.expandHistoryRef}
       />
 
-      {/* Direct private session composer */}
+      {/* Direct private session composer (uncontrolled native textarea) */}
       <PromptBox
         width={width}
-        value={props.draft}
-        syncKey={props.draftSyncKey}
-        onChange={props.onDraftChange}
+        draftKey={props.draftKey}
+        draftsRef={props.draftsRef}
         focused={focusedRegion === "composer"}
-        audience={props.audience}
+        resolveAudience={props.resolveAudience}
+        onSubmit={props.onSubmitDraft}
         sending={props.sending}
         textareaRef={props.textareaRef}
+        controlRef={props.promptControlRef}
         onFocusClick={props.onFocusComposer}
       />
     </box>
   );
-}
+});
