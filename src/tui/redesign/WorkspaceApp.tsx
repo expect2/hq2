@@ -95,6 +95,7 @@ import {
   buildActivityItems,
   computeResponsiveLayout,
   findArtifactForMessage,
+  formatDeliveryStatusToast,
   formatHumanStatus,
   navTargetToConversationId,
   resolveArtifactCardForMessage,
@@ -177,7 +178,12 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
     conversationId: string;
     text: string;
     threadId?: string;
-  }): Promise<{ message: BoardMessage }>;
+  }): Promise<{
+    message: BoardMessage;
+    deliveredSessionIds?: string[];
+    steeredSessionIds?: string[];
+    queuedSessionIds?: string[];
+  }>;
   getLocalMessages?(conversationId: string): Promise<BoardMessage[]>;
   createGroup?(params: {
     name: string;
@@ -270,6 +276,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
   { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
   { id: "cmd-walkthrough", label: "/walkthrough", detail: "Start live interactive walkthrough in browser", insertText: "/walkthrough " },
+  { id: "cmd-queue", label: "/queue", detail: "Queue a message for after the agent's current run", insertText: "/queue " },
   { id: "cmd-group", label: "/group", detail: "Create a new group conversation", insertText: "/group" },
   { id: "cmd-ranking", label: "/ranking", detail: "Configure point person model ranking", insertText: "/ranking" },
   { id: "cmd-help", label: "/help", detail: "Show keyboard & slash shortcuts", insertText: "/help" },
@@ -1891,6 +1898,7 @@ export function WorkspaceApp({
         target,
         draft: draftText,
         isThread: true,
+        activeThreadId: sidePanel?.kind === "thread" ? sidePanel.threadId : undefined,
         snapshot,
         workspace,
         decisionAuthorProfile,
@@ -2219,6 +2227,40 @@ export function WorkspaceApp({
         pushToast("info", "No pending permission or question in this view.");
         return true;
       }
+      if (cmd === "/queue") {
+        const queuedBody = raw.trim().slice(cmd.length).trim();
+        if (!queuedBody) {
+          pushToast("info", "Usage: /queue <message> (queues for after the current run)");
+          return true;
+        }
+        const directSession = activeTier2Session ?? activeSolo;
+        if (!directSession) {
+          pushToast("info", "Open an agent session to queue a direct message for after its run.");
+          return true;
+        }
+        void backend
+          .sendInput(directSession.id, queuedBody, {
+            literal: true,
+            enter: true,
+            textOnly: true,
+            delivery: "queue",
+            source: { kind: "human", label: activeTier2Session ? "session" : "conversation" },
+          })
+          .then((res) => {
+            if (res?.queued) {
+              pushToast(
+                "info",
+                activeTier2Session
+                  ? `Queued for after this run (${directSession.name}). Only ${directSession.name} sees it.`
+                  : `Queued for after this run (${directSession.name}).`,
+              );
+            }
+          })
+          .catch((err) => {
+            pushToast("warn", err instanceof Error ? err.message : String(err));
+          });
+        return true;
+      }
       if (cmd === "/control" || cmd === "/take-control") {
         if (activeTier2Session) {
           handleTakeControlRequest(activeTier2Session);
@@ -2396,15 +2438,19 @@ export function WorkspaceApp({
       try {
         if (currentTarget.kind === "session") {
           // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
-          await backend.sendInput(currentTarget.sessionId, text, {
+          const sendRes = await backend.sendInput(currentTarget.sessionId, text, {
             literal: true,
             enter: true,
             textOnly: true,
             source: { kind: "human", label: "session" },
           });
           const s = snapshot.sessions.find((x) => x.id === currentTarget.sessionId);
-          if (s?.status === "working") {
-            pushToast("info", `Queued for ${s.name}. Only ${s.name} sees it.`);
+          if (s) {
+            if (sendRes?.steered) {
+              pushToast("info", `Sent to active run (${s.name}). Only ${s.name} sees it.`);
+            } else if (sendRes?.queued || (!sendRes && s.status === "working")) {
+              pushToast("info", `Queued for after this run (${s.name}). Only ${s.name} sees it.`);
+            }
           }
         } else if (currentTarget.kind === "assistant") {
           await backend.sendAssistantMessage?.(text);
@@ -2508,6 +2554,8 @@ export function WorkspaceApp({
             // Confirm receipt WITHOUT self-populating `threads` so stale refreshes keep count 1->1->1 (astra 881 #1)
             confirmOptPost(tempId, created);
             optPostTempId = null;
+            const postToast = formatDeliveryStatusToast(created.hq2Delivery, snapshot.sessions);
+            if (postToast) pushToast("info", postToast);
             const updated = await backend.listBoardThreads?.().catch(() => null);
             if (updated) setThreads(updated);
           } else {
@@ -2583,6 +2631,11 @@ export function WorkspaceApp({
             confirmOptPost(tempId, createdLocal);
             optPostTempId = null;
           }
+          const localToast = formatDeliveryStatusToast(
+            createdLocal?.hq2Delivery ?? localRes,
+            snapshot.sessions,
+          );
+          if (localToast) pushToast("info", localToast);
           const refreshed = await backend.getLocalMessages?.(currentConvId).catch(() => null);
           if (refreshed) {
             setLocalMessagesByConv((prev) => ({ ...prev, [currentConvId]: refreshed }));
@@ -2592,12 +2645,17 @@ export function WorkspaceApp({
             optPostTempId = null;
           }
         } else if (currentSolo) {
-          await backend.sendInput(currentSolo.id, text, {
+          const sendRes = await backend.sendInput(currentSolo.id, text, {
             literal: true,
             enter: true,
             textOnly: true,
             source: { kind: "human", label: "conversation" },
           });
+          if (sendRes?.steered) {
+            pushToast("info", `Sent to active run (${currentSolo.name}).`);
+          } else if (sendRes?.queued) {
+            pushToast("info", `Queued for after this run (${currentSolo.name}).`);
+          }
         }
       } catch (err) {
         if (optPostTempId) removeOptPost(optPostTempId);
@@ -2797,6 +2855,11 @@ export function WorkspaceApp({
             confirmOptReply(tempId, createdLocal);
             replyTempId = null;
           }
+          const localReplyToast = formatDeliveryStatusToast(
+            createdLocal?.hq2Delivery ?? localRes,
+            snapshot.sessions,
+          );
+          if (localReplyToast) pushToast("info", localReplyToast);
           const refreshed = await backend.getLocalMessages?.(currentConvId).catch(() => null);
           if (refreshed) {
             setLocalMessagesByConv((prev) => ({ ...prev, [currentConvId]: refreshed }));
@@ -2835,6 +2898,8 @@ export function WorkspaceApp({
             // Confirm receipt WITHOUT self-populating threadCache so stale refreshes keep count 1->1->1 (astra 881 #1)
             confirmOptReply(tempId, created);
             replyTempId = null;
+            const replyToast = formatDeliveryStatusToast(created.hq2Delivery, snapshot.sessions);
+            if (replyToast) pushToast("info", replyToast);
             // The human wrote here: the thread is theirs to follow from now on, whatever its first post looks like.
             updateReadState((prev) =>
               markThreadSeen(prev, tid, prev.threads[tid]?.seen ?? 0, new Date().toISOString(), { joined: true }),

@@ -210,6 +210,7 @@ export class CodexAppServerDriver implements ProtocolDriver {
 
   async steerTurn(prompt: string): Promise<boolean> {
     if (!this.rpc || !this.threadId || !this.activeTurnId) return false;
+    if (this.pendingRequests.size > 0) return false;
     try {
       await this.rpc.request(
         "turn/steer",

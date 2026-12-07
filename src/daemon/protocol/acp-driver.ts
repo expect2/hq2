@@ -67,13 +67,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
   readonly transport = "persistent-acp" as const;
   readonly persistent = true;
   readonly supportsInterrupt = true;
-  readonly supportsSteer = false;
+  readonly supportsSteer = true;
 
   private child: ChildProcess | null = null;
   private rpc: JsonRpcStdioTransport | null = null;
   private acpSessionId: string | null = null;
   private initPromise: Promise<void> | null = null;
   private turnActive = false;
+  private activePromptCount = 0;
   private turnStartedMs = 0;
   private turnAssistantText = "";
   private turnToolCount = 0;
@@ -110,6 +111,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       onServerRequest: (msg) => this.handleServerRequest(msg),
       onExit: (code, signal, stderrLines) => {
         this.turnActive = false;
+        this.activePromptCount = 0;
         this.pendingPermissions.clear();
         this.acpSessionId = null;
         this.initPromise = null;
@@ -253,11 +255,48 @@ export class AcpProtocolDriver implements ProtocolDriver {
     this.startedTools.clear();
     this.opts.callbacks.onActiveAction("Thinking");
 
+    const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: prompt }],
+    });
+    // Return once `session/prompt` has been dispatched (matching Claude & Codex startTurn semantics)
+    // so callers don't block for the entire duration of the agent's run and can steer mid-run.
+    void this.trackPromptRequest(promptPromise);
+  }
+
+  /**
+   * Steers an active ACP run (`agy acp`) in place by sending an overlapping `session/prompt`
+   * on the same `sessionId`. Antigravity hands off turn ownership (resolving the earlier
+   * `session/prompt` immediately while keeping in-flight tool calls running) and resolves the
+   * latest prompt once the full run completes. `activePromptCount` ensures `onTurnCompleted`
+   * fires exactly once when the final overlapping prompt finishes.
+   */
+  async steerTurn(prompt: string): Promise<boolean> {
+    if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
+    if (this.pendingPermissions.size > 0) return false;
     try {
-      const res = (await this.rpc.request<Record<string, unknown>>("session/prompt", {
-        sessionId,
+      const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
+        sessionId: this.acpSessionId,
         prompt: [{ type: "text", text: prompt }],
-      })) ?? {};
+      });
+      void this.trackPromptRequest(promptPromise);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async trackPromptRequest(
+    promptPromise: Promise<Record<string, unknown>>,
+  ): Promise<void> {
+    this.activePromptCount += 1;
+    try {
+      const res = (await promptPromise) ?? {};
+      this.activePromptCount = Math.max(0, this.activePromptCount - 1);
+      if (this.activePromptCount > 0) {
+        // An overlapping steering `session/prompt` took over the run; wait for the last one.
+        return;
+      }
 
       this.turnActive = false;
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
@@ -290,6 +329,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
         interrupted: stopReason === "cancelled",
       });
     } catch (err) {
+      this.activePromptCount = Math.max(0, this.activePromptCount - 1);
+      if (this.activePromptCount > 0) {
+        return;
+      }
       this.turnActive = false;
       if (!this.stopping) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -379,6 +422,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     this.acpSessionId = null;
     this.initPromise = null;
     this.turnActive = false;
+    this.activePromptCount = 0;
     this.pendingPermissions.clear();
   }
 

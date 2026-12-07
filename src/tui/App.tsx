@@ -157,9 +157,10 @@ export interface Hq2TuiBackend {
       literal?: boolean;
       enter?: boolean;
       textOnly?: boolean;
+      delivery?: "steer" | "queue";
       source?: import("../shared/protocol.js").UserMessageSource;
     },
-  ): Promise<void>;
+  ): Promise<import("../shared/protocol.js").SendInputResult | void>;
   clearQuota?(params: {
     harness: import("../shared/protocol.js").HarnessId;
     host?: string;

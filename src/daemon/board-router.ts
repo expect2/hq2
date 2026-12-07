@@ -1213,6 +1213,7 @@ export class BoardRouter {
               text: inlineText,
             },
           ],
+          isHuman,
           receivedAt: new Date(nowMs).toISOString(),
         };
       };

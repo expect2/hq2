@@ -858,6 +858,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
 
     let proc!: FakeChildProcess;
     const rpcLog: Array<Record<string, unknown>> = [];
+    let turnCount = 0;
     let activePromptReqId: number | null = null;
 
     const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
@@ -1001,6 +1002,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
 
     let proc!: FakeChildProcess;
     const rpcLog: Array<Record<string, unknown>> = [];
+    let turnCount = 0;
 
     const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
       proc = new FakeChildProcess(opts.stdio[0] === "pipe");
@@ -1062,18 +1064,21 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
               },
             },
           });
-          proc.emitStdout({
-            jsonrpc: "2.0",
-            id: 501,
-            method: "item/commandExecution/requestApproval",
-            params: {
-              kind: "command",
-              threadId: "codex-thread-7",
-              turnId: "turn-1",
-              itemId: "cmd-1",
-              command: "bun test",
-            },
-          });
+          if (turnCount === 0) {
+            proc.emitStdout({
+              jsonrpc: "2.0",
+              id: 501,
+              method: "item/commandExecution/requestApproval",
+              params: {
+                kind: "command",
+                threadId: "codex-thread-7",
+                turnId: "turn-1",
+                itemId: "cmd-1",
+                command: "bun test",
+              },
+            });
+          }
+          turnCount += 1;
         } else if (msg.method === "turn/steer") {
           proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn-1" } });
         } else if (msg.method === "turn/interrupt") {
@@ -1130,10 +1135,11 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     expect(snap.supportsSteer).toBe(true);
     expect(snap.supportsInterrupt).toBe(true);
 
-    // Live mid-turn steer sends `turn/steer` over JSON-RPC!
-    const steerRes = await manager.steerTurn(session, "Focus on unit tests only");
-    expect(steerRes.steered).toBe(true);
-    expect(rpcLog.some((m) => m.method === "turn/steer")).toBe(true);
+    // While a permission approval is pending, steer must wait (never push into a pending permission)
+    const heldSteer = await manager.steerTurn(session, "Focus on unit tests only");
+    expect(heldSteer).toEqual({ steered: false, queued: true });
+    expect(rpcLog.some((m) => m.method === "turn/steer")).toBe(false);
+    expect(manager.clearQueuedMessages(session.id)).toBe(1);
 
     // Approve command execution -> finishes turn cleanly
     expect(manager.respondInteraction(session.id, { optionId: "acceptForSession", decision: "allow_session" })).toBe(true);
@@ -1142,6 +1148,13 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     const approvalResp = rpcLog.find((m) => m.id === 501);
     expect(approvalResp?.result).toEqual({ decision: "acceptForSession" });
     expect(manager.getStreamTail(session.id)).toContain("Patched billing retries.");
+
+    // On a second active turn with no pending permission, live mid-turn steer sends `turn/steer` over JSON-RPC!
+    await manager.sendMessage(session, "Add regression test");
+    await new Promise((r) => setTimeout(r, 20));
+    const liveSteer = await manager.steerTurn(session, "Use staging fixture");
+    expect(liveSteer.steered).toBe(true);
+    expect(rpcLog.some((m) => m.method === "turn/steer")).toBe(true);
 
     await manager.stopAll();
   });
@@ -1152,6 +1165,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
 
     let proc!: FakeChildProcess;
     const rpcLog: Array<Record<string, unknown>> = [];
+    let turnCount = 0;
     const autoApproveChanges: Array<{ sessionId: string; enabled: boolean }> = [];
     const statusChanges: string[] = [];
 

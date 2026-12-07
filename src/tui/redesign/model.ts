@@ -745,34 +745,102 @@ export function threadDecisionAuthorProfile(
   return isRequest ? authorProfile : undefined;
 }
 
-/** "fable is busy and reads it after its current step"; for several: "monk and dizzy are busy and read it …". */
-export function busyReadsLaterNote(names: readonly string[]): string {
-  if (names.length <= 1) return `${names[0] ?? "the agent"} is busy and reads it after its current step`;
-  const list = `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-  return `${list} are busy and read it after their current step`;
+/**
+ * Returns true iff a human message sent in `context` can steer this busy session at its next step
+ * (without interrupting): working in protocol mode, not waiting on a permission/question, native
+ * steering supported, and (for Board threads) actively working on that exact single thread.
+ */
+export function canSessionSteerNow(
+  session: AgentSession,
+  context: { kind: "direct" } | { kind: "thread"; threadId?: string },
+): boolean {
+  const status: string = session.status;
+  if (status !== "working") return false;
+  if (session.pendingInteraction) return false;
+  if (session.runtimeMode === "interactive") return false;
+  const supportsSteer =
+    session.supportsSteer ??
+    (session.runtimeMode === "protocol" &&
+      (session.harness === "claude" || session.harness === "codex" || session.harness === "agy"));
+  if (!supportsSteer) return false;
+  if (context.kind === "direct") return true;
+  const targetThread = context.threadId?.trim();
+  if (!targetThread) return false;
+  const activeThreads = (
+    session.activeBoardThreadIds && session.activeBoardThreadIds.length > 0
+      ? session.activeBoardThreadIds
+      : session.activeBoardThreadId
+        ? [session.activeBoardThreadId]
+        : []
+  )
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return activeThreads.length === 1 && activeThreads[0] === targetThread;
 }
 
-/** The same note for one agent, saying the true reason: it is working, or it is waiting for the human. */
-export function readsLaterNote(session: AgentSession): string {
+/**
+ * "fable is busy and reads it after its current step" (when mid-run steering applies) or
+ * "fable is busy and reads it after it finishes" (when the message waits for the run to end).
+ */
+export function busyReadsLaterNote(
+  names: readonly string[],
+  mode: "step" | "finish" = "step",
+): string {
+  const when = mode === "step" ? "after its current step" : "after it finishes";
+  const pluralWhen = mode === "step" ? "after their current step" : "after they finish";
+  if (names.length <= 1) return `${names[0] ?? "the agent"} is busy and reads it ${when}`;
+  const list = `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return `${list} are busy and read it ${pluralWhen}`;
+}
+
+/** The same note for one agent, saying the true reason: waiting for the human, mid-run steering, or waiting for run completion. */
+export function readsLaterNote(
+  session: AgentSession,
+  context: { kind: "direct" } | { kind: "thread"; threadId?: string } = { kind: "direct" },
+): string {
   const status: string = session.status;
   const waitsForYou =
     Boolean(session.pendingInteraction) || status === "waiting_for_input" || status === "needs_permission";
-  return waitsForYou
-    ? `${session.name} is waiting for you and reads this after you answer`
-    : busyReadsLaterNote([session.name]);
+  if (waitsForYou) {
+    return `${session.name} is waiting for you and reads this after you answer`;
+  }
+  return busyReadsLaterNote([session.name], canSessionSteerNow(session, context) ? "step" : "finish");
+}
+
+/** Formats an honest post-send toast reflecting actual steered vs queued delivery outcomes. */
+export function formatDeliveryStatusToast(
+  delivery: { steeredSessionIds?: readonly string[]; queuedSessionIds?: readonly string[] } | undefined,
+  sessions: readonly AgentSession[],
+): string | null {
+  if (!delivery) return null;
+  const nameFor = (id: string) => sessions.find((s) => s.id === id)?.name ?? id;
+  const steered = (delivery.steeredSessionIds ?? []).map(nameFor);
+  const queued = (delivery.queuedSessionIds ?? []).map(nameFor);
+  if (steered.length > 0 && queued.length > 0) {
+    return `Sent to active run (${steered.join(", ")}) · queued for after this run (${queued.join(", ")})`;
+  }
+  if (steered.length > 0) {
+    return `Sent to active run (${steered.join(", ")})`;
+  }
+  if (queued.length > 0) {
+    return `Queued for after this run (${queued.join(", ")})`;
+  }
+  return null;
 }
 
 export function resolveComposerAudience(options: {
   target: WorkspaceNavTarget;
   draft: string;
   isThread: boolean;
+  /** Active Board/local thread ID when `isThread` is true, so busy wording reflects thread-scoped steering accurately. */
+  activeThreadId?: string;
   snapshot: DaemonSnapshot;
   workspace: WorkspaceState;
   answeringLabel?: string;
   /** In a thread that asks the human for a decision: the asking agent's profile (`threadDecisionAuthorProfile`). */
   decisionAuthorProfile?: string;
 }): ComposerAudiencePreview {
-  const { target, draft, isThread, snapshot, workspace, answeringLabel, decisionAuthorProfile } = options;
+  const { target, draft, isThread, activeThreadId, snapshot, workspace, answeringLabel, decisionAuthorProfile } = options;
 
   if (answeringLabel) {
     return {
@@ -796,9 +864,18 @@ export function resolveComposerAudience(options: {
     const s = snapshot.sessions.find((x) => x.id === target.sessionId);
     const name = s?.name ?? target.sessionId;
     const busy = s ? isSessionBusyOrHeld(s) : false;
-    const label = busy
-      ? `Message ${name} privately · only ${name} sees this · it reads it when its current step ends`
-      : `Message ${name} privately · only ${name} sees this`;
+    let label = `Message ${name} privately · only ${name} sees this`;
+    if (s && busy) {
+      const waitsForYou =
+        Boolean(s.pendingInteraction) || s.status === "waiting_for_input" || (s.status as string) === "needs_permission";
+      if (waitsForYou) {
+        label = `Message ${name} privately · only ${name} sees this · waiting for your answer`;
+      } else if (canSessionSteerNow(s, { kind: "direct" })) {
+        label = `Message ${name} privately · only ${name} sees this · it reads it after its current step`;
+      } else {
+        label = `Message ${name} privately · only ${name} sees this · it reads it after it finishes`;
+      }
+    }
     return {
       label,
       compactLabel: busy ? `Message ${name} · busy` : `Message ${name}`,
@@ -817,8 +894,8 @@ export function resolveComposerAudience(options: {
     return {
       label: stopped
         ? `${prefix} · ${name} is stopped${localTag}`
-        : busy
-          ? `${prefix} · ${busyReadsLaterNote([name])}${localTag}`
+        : s && busy
+          ? `${prefix} · ${readsLaterNote(s, { kind: "direct" })}${localTag}`
           : `${prefix}${localTag}`,
       compactLabel: busy && !stopped ? `${prefix} (busy)${localTag}` : `${prefix}${localTag}`,
       guestInvites: [],
@@ -909,12 +986,23 @@ export function resolveComposerAudience(options: {
     };
   }
 
+  const threadContext: { kind: "thread"; threadId?: string } = {
+    kind: "thread",
+    threadId: isThread ? activeThreadId : undefined,
+  };
+
   if (resolved.mode === "mention" && resolved.recipients.length > 0) {
     const names = resolved.recipients.map((m) => m.name).join(", ");
-    const queuedSuffix =
-      resolved.queuedTargets.length > 0
-        ? ` · ${busyReadsLaterNote(resolved.queuedTargets.map((q) => q.name))}`
-        : "";
+    let queuedSuffix = "";
+    if (resolved.queuedTargets.length === 1) {
+      queuedSuffix = ` · ${readsLaterNote(resolved.queuedTargets[0]!, threadContext)}`;
+    } else if (resolved.queuedTargets.length > 1) {
+      const allSteer = resolved.queuedTargets.every((q) => canSessionSteerNow(q, threadContext));
+      queuedSuffix = ` · ${busyReadsLaterNote(
+        resolved.queuedTargets.map((q) => q.name),
+        allSteer ? "step" : "finish",
+      )}`;
+    }
     return {
       label: `${basePrefix} · → ${names}${queuedSuffix}`,
       mediumLabel: queuedSuffix ? `→ ${names}${queuedSuffix}` : undefined,
@@ -927,7 +1015,7 @@ export function resolveComposerAudience(options: {
   if (resolved.mode === "decision_author" && resolved.recipients[0]) {
     // The daemon delivers an unmentioned reply here to the agent who asked, not to the point person.
     const asker = resolved.recipients[0];
-    const busySuffix = isSessionBusyOrHeld(asker) ? ` · ${readsLaterNote(asker)}` : "";
+    const busySuffix = isSessionBusyOrHeld(asker) ? ` · ${readsLaterNote(asker, threadContext)}` : "";
     return {
       label: `${basePrefix} · your answer goes to ${asker.name}${busySuffix}`,
       mediumLabel: busySuffix ? `Reply in this thread · your answer goes to ${asker.name}${busySuffix}` : undefined,
@@ -939,7 +1027,7 @@ export function resolveComposerAudience(options: {
 
   if (resolved.mode === "point_person" && resolved.recipients[0]) {
     const pp = resolved.recipients[0];
-    const busySuffix = isSessionBusyOrHeld(pp) ? ` · ${readsLaterNote(pp)}` : "";
+    const busySuffix = isSessionBusyOrHeld(pp) ? ` · ${readsLaterNote(pp, threadContext)}` : "";
     return {
       label: `${basePrefix} · ${pp.name} answers unless you @mention someone${busySuffix}`,
       mediumLabel: busySuffix ? `${basePrefix} · ${pp.name} answers${busySuffix}` : undefined,

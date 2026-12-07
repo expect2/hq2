@@ -1137,6 +1137,7 @@ export class Hq2Daemon {
   }): Promise<{
     message: import("../shared/workspace.js").LocalConversationMessage;
     deliveredSessionIds: string[];
+    steeredSessionIds: string[];
     queuedSessionIds: string[];
     stoppedTargetNames: string[];
   }> {
@@ -1241,12 +1242,13 @@ export class Hq2Daemon {
         ? (this.workspaceStore.findLocalThread(params.threadId)?.thread.root ?? msg)
         : msg;
     const deliveredSessionIds: string[] = [];
+    const steeredSessionIds: string[] = [];
     const queuedSessionIds: string[] = [];
     const reason: WakeupEvent["reason"] =
       resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
 
     // 3. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
-    //    strictly from the ACTUAL `{ delivered, queued }` result (reviews 479 #1, 480 #1)!
+    //    strictly from the ACTUAL `{ delivered, steered, queued }` result (reviews 479 #1, 480 #1)!
     for (const target of resolved.recipients) {
       const event: WakeupEvent = {
         id: randomUUID(),
@@ -1256,6 +1258,7 @@ export class Hq2Daemon {
         summary: text.slice(0, 140),
         author: "you",
         messageId: msg.id,
+        isHuman: true,
         receivedAt: msg.createdAt,
         messages: [
           {
@@ -1272,7 +1275,10 @@ export class Hq2Daemon {
         rootMessage: rootMsg,
         messages: mirrorMessages,
       });
-      if (delivery?.delivered) {
+      if (delivery?.steered) {
+        steeredSessionIds.push(target.id);
+        deliveredSessionIds.push(target.id);
+      } else if (delivery?.delivered) {
         deliveredSessionIds.push(target.id);
       } else if (delivery?.queued) {
         queuedSessionIds.push(target.id);
@@ -1281,9 +1287,15 @@ export class Hq2Daemon {
 
     this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
     this.broadcastSnapshot();
-    return {
-      message: msg,
+    const hq2Delivery = {
       deliveredSessionIds,
+      steeredSessionIds,
+      queuedSessionIds,
+    };
+    return {
+      message: { ...msg, hq2Delivery },
+      deliveredSessionIds,
+      steeredSessionIds,
       queuedSessionIds,
       stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
     };
@@ -2616,7 +2628,11 @@ export class Hq2Daemon {
     const clean = text.trim();
     if (!clean) throw new Error("Message cannot be empty.");
     const session = await this.ensureAssistantSession();
-    await this.sendInputToSession(session.id, clean, { literal: true, enter: true });
+    await this.sendInputToSession(session.id, clean, {
+      literal: true,
+      enter: true,
+      source: { kind: "human", label: "assistant" },
+    });
     this.broadcastSnapshot();
     return session;
   }
@@ -4497,19 +4513,26 @@ export class Hq2Daemon {
       literal?: boolean;
       enter?: boolean;
       textOnly?: boolean;
+      delivery?: "steer" | "queue";
       source?: import("../shared/protocol.js").UserMessageSource;
     },
-  ): Promise<void> {
+  ): Promise<import("../shared/protocol.js").SendInputResult> {
     const resolved = this.findSession(sessionIdOrName);
     if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
     if (resolved.remoteHost) {
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
-      await proxy.call("session.sendInput", {
+      const remoteRes = await proxy.call<
+        Partial<import("../shared/protocol.js").SendInputResult> | undefined
+      >("session.sendInput", {
         target: resolved.session.id,
         input,
         options,
       });
-      return;
+      return {
+        delivered: remoteRes?.delivered ?? !remoteRes?.queued,
+        steered: Boolean(remoteRes?.steered),
+        queued: Boolean(remoteRes?.queued),
+      };
     }
 
     const session = resolved.session;
@@ -4525,15 +4548,15 @@ export class Hq2Daemon {
       const lowered = input.trim().toLowerCase();
       if (lowered === "1" || lowered === "y") {
         this.protocolManager.respondInteraction(session.id, { decision: "allow" });
-        return;
+        return { delivered: true, steered: false, queued: false };
       }
       if (lowered === "a") {
         this.protocolManager.respondInteraction(session.id, { decision: "allow_always" });
-        return;
+        return { delivered: true, steered: false, queued: false };
       }
       if (lowered === "n" || lowered === "escape") {
         this.protocolManager.respondInteraction(session.id, { decision: "deny" });
-        return;
+        return { delivered: true, steered: false, queued: false };
       }
     }
 
@@ -4549,9 +4572,21 @@ export class Hq2Daemon {
       session.attachedClients === 0 &&
       input.trim().length > 0
     ) {
+      // Direct human messages steer an active protocol run in place by default (unless explicitly queued);
+      // peer/automated messages and messages sent while waiting on a permission stay queued.
+      const steerIfBusy =
+        options?.delivery !== "queue" &&
+        (options?.delivery === "steer" || options?.source?.kind === "human");
       if (session.runtimeMode === "protocol") {
-        await this.protocolManager.sendMessage(session, input, { source: options?.source });
-        return;
+        const res = await this.protocolManager.sendMessage(session, input, {
+          source: options?.source,
+          steerIfBusy,
+        });
+        return {
+          delivered: !res?.queued,
+          steered: Boolean(res?.steered),
+          queued: Boolean(res?.queued),
+        };
       }
       // Seamlessly hand back an idle unattached interactive tmux TUI to protocol mode
       // so messages NEVER get stuck in a TUI textarea!
@@ -4562,8 +4597,15 @@ export class Hq2Daemon {
         session.runtimeMode = "protocol";
         this.saveState();
         this.broadcast({ type: "session.updated", session });
-        await this.protocolManager.sendMessage(session, input, { source: options?.source });
-        return;
+        const res = await this.protocolManager.sendMessage(session, input, {
+          source: options?.source,
+          steerIfBusy,
+        });
+        return {
+          delivered: !res?.queued,
+          steered: Boolean(res?.steered),
+          queued: Boolean(res?.queued),
+        };
       }
     }
 
@@ -4582,6 +4624,7 @@ export class Hq2Daemon {
       this.saveState();
       this.broadcast({ type: "session.updated", session });
     }
+    return { delivered: true, steered: false, queued: false };
   }
 
   async interruptSession(sessionIdOrName: string): Promise<{ interrupted: boolean }> {
@@ -4871,8 +4914,40 @@ export class Hq2Daemon {
   }
 
   /**
-   * Queues or immediately delivers a Board/plugin wakeup while strictly respecting
-   * `waiting_for_input`, `working`, and `attachedClients > 0` safety guards!
+   * Returns true iff a human Board/local wakeup is eligible to steer a busy protocol session in
+   * place without interrupting: human-authored, single unambiguous active thread matching
+   * `event.threadId`, not waiting on permission/input, not quota-paused, and driver supports native steer.
+   */
+  private canSteerSessionForWakeup(session: AgentSession, event: WakeupEvent): boolean {
+    if (event.isHuman !== true) return false;
+    if (session.runtimeMode !== "protocol") return false;
+    if (session.status !== "working") return false;
+    if (this.isSessionQuotaPaused(session.id)) return false;
+    if (
+      this.protocolManager.hasPendingPermission(session.id) ||
+      this.protocolManager.getPendingInteraction(session.id)
+    ) {
+      return false;
+    }
+    if (!this.protocolManager.supportsSteerForSession(session)) return false;
+    const targetThread = event.threadId?.trim();
+    if (!targetThread) return false;
+    const activeThreads = (
+      session.activeBoardThreadIds && session.activeBoardThreadIds.length > 0
+        ? session.activeBoardThreadIds
+        : session.activeBoardThreadId
+          ? [session.activeBoardThreadId]
+          : []
+    )
+      .map((id) => id.trim())
+      .filter(Boolean);
+    return activeThreads.length === 1 && activeThreads[0] === targetThread;
+  }
+
+  /**
+   * Queues, steers in-place (for eligible human messages on the active thread), or immediately
+   * delivers a Board/plugin wakeup while strictly respecting permission, thread-scope, and
+   * `attachedClients > 0` safety guards!
    */
   async sendWakeupToSession(
     sessionId: string,
@@ -4885,6 +4960,7 @@ export class Hq2Daemon {
     },
   ): Promise<{
     delivered: boolean;
+    steered?: boolean;
     queued: boolean;
     alreadyClaimed?: "delivering" | "delivered" | "queued";
   }> {
@@ -4982,6 +5058,22 @@ export class Hq2Daemon {
             (await this.tmux.hasSession(session.tmuxSession)));
 
       if (!canDeliverNow) {
+        if (this.canSteerSessionForWakeup(session, effectiveEvent)) {
+          const ch = effectiveEvent.channel.startsWith("#")
+            ? effectiveEvent.channel
+            : `#${effectiveEvent.channel}`;
+          const steerPrompt =
+            customPromptText ?? (await this.renderThreadNotes(session, [effectiveEvent]));
+          if (steerPrompt) {
+            const steered = await this.protocolManager.tryNativeSteer(session, steerPrompt, {
+              source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+            });
+            if (steered) {
+              this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+              return { delivered: true, steered: true, queued: false };
+            }
+          }
+        }
         coalesceWakeup(session.queuedWakeups, effectiveEvent);
         this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         this.saveState();
@@ -7509,11 +7601,11 @@ export class Hq2Daemon {
           : { name: "you" },
         sessionId: authorSession?.id,
       });
-      this.dispatchImmediateBoardWakeups(msg);
+      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: msg });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
       this.broadcastSnapshot();
-      return msg;
+      return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }
 
     if (!this.boardRouter.hasThreadParticipants(threadId)) {
@@ -7526,8 +7618,9 @@ export class Hq2Daemon {
       after: options?.after,
     });
     if (msg) {
-      this.dispatchImmediateBoardWakeups(msg);
+      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
+      return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     } else {
       this.broadcast({ type: "board.activity", channel: "", threadId });
     }
@@ -7563,10 +7656,10 @@ export class Hq2Daemon {
         by: { profile: cleanProfile, name: authorSession?.name ?? cleanProfile },
         sessionId: authorSession?.id,
       });
-      this.dispatchImmediateBoardWakeups(msg);
+      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       this.broadcast({ type: "board.activity", channel, threadId: msg.id });
       this.broadcastSnapshot();
-      return msg;
+      return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }
 
     const msg = await this.boardRouter.postMessage({
@@ -7576,14 +7669,36 @@ export class Hq2Daemon {
       asProfile: options?.asProfile,
     });
     if (msg) {
-      this.dispatchImmediateBoardWakeups(msg);
+      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId: msg.id });
+      return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }
     return msg;
   }
 
-  private dispatchImmediateBoardWakeups(msg: import("../shared/protocol.js").BoardMessage): void {
-    if (this.shuttingDown) return;
+  private async dispatchImmediateBoardWakeupsBounded(
+    msg: import("../shared/protocol.js").BoardMessage,
+  ): Promise<import("../shared/protocol.js").MessageDeliveryStatus | undefined> {
+    const promise = this.dispatchImmediateBoardWakeups(msg);
+    return Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        const timer = setTimeout(() => resolve(undefined), 1_500);
+        timer.unref?.();
+      }),
+    ]);
+  }
+
+  private dispatchImmediateBoardWakeups(
+    msg: import("../shared/protocol.js").BoardMessage,
+  ): Promise<import("../shared/protocol.js").MessageDeliveryStatus> {
+    if (this.shuttingDown) {
+      return Promise.resolve({
+        deliveredSessionIds: [],
+        steeredSessionIds: [],
+        queuedSessionIds: [],
+      });
+    }
     const seenIds = this.boardRouter.getSeenMessageIds(2000);
     if (seenIds.length > 0) {
       this.state.boardSeenMessageIds = seenIds;
@@ -7596,13 +7711,18 @@ export class Hq2Daemon {
       Date.now(),
       this.buildWorkspaceRoutingContext(),
     );
-    this.dispatchBoardWakeupBatch(wakeups);
+    return this.dispatchBoardWakeupBatch(wakeups);
   }
 
   private dispatchBoardWakeupBatch(
     wakeups: Array<{ sessionId: string; event: WakeupEvent }>,
-  ): void {
-    if (this.shuttingDown) return;
+  ): Promise<import("../shared/protocol.js").MessageDeliveryStatus> {
+    const empty = {
+      deliveredSessionIds: [] as string[],
+      steeredSessionIds: [] as string[],
+      queuedSessionIds: [] as string[],
+    };
+    if (this.shuttingDown) return Promise.resolve(empty);
     // Track which (teamId, threadId) already have at least one healthy teammate woken in this batch
     const healthyWokenByTeamThread = new Set<string>();
     for (const w of wakeups) {
@@ -7613,9 +7733,21 @@ export class Hq2Daemon {
       }
     }
 
-    for (const w of wakeups) {
+    const jobs = wakeups.map(async (w) => {
       const s = this.state.sessions.find((x) => x.id === w.sessionId);
-      void this.sendWakeupToSession(w.sessionId, w.event);
+      const res = await this.sendWakeupToSession(w.sessionId, w.event).catch(() => ({
+        delivered: false,
+        steered: false,
+        queued: false,
+      }));
+      if (res?.steered) {
+        empty.steeredSessionIds.push(w.sessionId);
+        empty.deliveredSessionIds.push(w.sessionId);
+      } else if (res?.delivered) {
+        empty.deliveredSessionIds.push(w.sessionId);
+      } else if (res?.queued) {
+        empty.queuedSessionIds.push(w.sessionId);
+      }
       if (
         s &&
         s.teamId &&
@@ -7627,7 +7759,8 @@ export class Hq2Daemon {
           taskSummary: w.event.summary,
         });
       }
-    }
+    });
+    return Promise.all(jobs).then(() => empty);
   }
 
   async refreshBoardAuthStatus(options?: { includeTeams?: boolean }): Promise<BoardAuthStatus> {
@@ -8850,19 +8983,22 @@ export class Hq2Daemon {
           String(p.target),
           typeof p.maxItems === "number" ? p.maxItems : 120,
         );
-      case "session.sendInput":
-        await this.sendInputToSession(
+      case "session.sendInput": {
+        const res = await this.sendInputToSession(
           String(p.target),
           String(p.input ?? ""),
           p.options as
             | {
                 literal?: boolean;
                 enter?: boolean;
+                textOnly?: boolean;
+                delivery?: "steer" | "queue";
                 source?: import("../shared/protocol.js").UserMessageSource;
               }
             | undefined,
         );
-        return { ok: true };
+        return { ok: true, ...res };
+      }
       case "session.interrupt":
         return this.interruptSession(String(p.target));
       case "session.steer":
@@ -9588,6 +9724,7 @@ export class Hq2Daemon {
     const merged: AgentSession[] = this.state.sessions
       .filter((s) => s.kind !== "assistant")
       .map((s) => {
+        s.supportsSteer = this.protocolManager.supportsSteerForSession(s);
         const pending = this.protocolManager.getPendingInteraction(s.id);
         return pending ? { ...s, pendingInteraction: pending } : s;
       });

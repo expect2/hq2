@@ -789,14 +789,25 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         { target: sessionId, maxItems },
       ),
     sendInput: async (sessionId, input, options) => {
-      await client.call("session.sendInput", {
-        target: sessionId,
-        input,
-        options: {
-          ...options,
-          source: options?.source ?? { kind: "human" },
+      const res = await client.call<Partial<import("../shared/protocol.js").SendInputResult> | undefined>(
+        "session.sendInput",
+        {
+          target: sessionId,
+          input,
+          options: {
+            ...options,
+            source: options?.source ?? { kind: "human" },
+          },
         },
-      });
+      );
+      if (res && typeof res.steered === "boolean" && typeof res.queued === "boolean") {
+        return {
+          delivered: res.delivered ?? !res.queued,
+          steered: res.steered,
+          queued: res.queued,
+        };
+      }
+      return undefined;
     },
     interruptSession: (sessionId) =>
       client.call<{ interrupted: boolean }>("session.interrupt", { target: sessionId }),

@@ -89,6 +89,8 @@ interface ProtocolRuntimeEntry {
   /** True while the next turn is being assembled (board notes are being collected). */
   draining: boolean;
   queue: QueuedPrompt[];
+  /** Serializes concurrent native steering writes so back-to-back corrections preserve strict send order. */
+  steerChain: Promise<unknown>;
   closingForAttach: boolean;
   closingForStop: boolean;
   pendingInteraction: PendingInteraction | null;
@@ -273,6 +275,7 @@ export class ProtocolSessionManager {
         busy: false,
         draining: false,
         queue: [],
+        steerChain: Promise.resolve(),
         closingForAttach: false,
         closingForStop: false,
         pendingInteraction: null,
@@ -473,17 +476,72 @@ export class ProtocolSessionManager {
     return count;
   }
 
+  supportsSteerForSession(session: AgentSession): boolean {
+    if (session.runtimeMode !== "protocol") return false;
+    const entry = this.entries.get(session.id);
+    if (entry?.driver) {
+      return Boolean(entry.driver.supportsSteer && entry.driver.steerTurn);
+    }
+    return session.harness === "claude" || session.harness === "codex" || session.harness === "agy";
+  }
+
   /**
-   * Enqueues and delivers a user/peer/board message reliably via the harness's structured protocol.
-   * Note: NEVER auto-denies a pending permission prompt when a follow-up message is queued!
+   * Attempts native in-place steering on an active run WITHOUT ever interrupting the turn or
+   * bypassing a pending permission/question interaction. Returns `true` iff the driver accepted
+   * the correction in-flight; returns `false` so the caller can cleanly queue instead.
+   */
+  async tryNativeSteer(
+    session: AgentSession,
+    prompt: string,
+    options?: { source?: UserMessageSource },
+  ): Promise<boolean> {
+    const trimmed = prompt.trim();
+    if (!trimmed) return false;
+    const entry = this.entries.get(session.id);
+    if (!entry) return false;
+
+    const run = async (): Promise<boolean> => {
+      if (
+        !entry.busy ||
+        entry.draining ||
+        entry.pendingInteraction ||
+        !entry.driver?.supportsSteer ||
+        !entry.driver.steerTurn
+      ) {
+        return false;
+      }
+      const ok = await entry.driver.steerTurn(trimmed);
+      if (!ok) return false;
+      const store = this.getStore(entry.sessionId);
+      store.push({
+        id: store.nextId("u"),
+        kind: "user",
+        text: trimmed,
+        source: options?.source,
+        timestamp: new Date().toISOString(),
+      });
+      this.appendNotice(entry.sessionId, "Sent to active run");
+      return true;
+    };
+
+    const next = entry.steerChain.then(run, run);
+    entry.steerChain = next.catch(() => {});
+    return next;
+  }
+
+  /**
+   * Enqueues or delivers a user/peer/board message reliably via the harness's structured protocol.
+   * When `options.steerIfBusy` is true and the agent is mid-run (with no pending permission/question)
+   * on a native-steering driver, delivers in-flight without interrupting; otherwise queues cleanly.
+   * Note: NEVER auto-denies a pending permission prompt and NEVER interrupts on ordinary sends!
    */
   async sendMessage(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; bypassQuotaPause?: boolean },
-  ): Promise<{ queued: boolean }> {
+    options?: { source?: UserMessageSource; bypassQuotaPause?: boolean; steerIfBusy?: boolean },
+  ): Promise<{ queued: boolean; steered: boolean }> {
     const trimmed = prompt.trim();
-    if (!trimmed) return { queued: false };
+    if (!trimmed) return { queued: false, steered: false };
 
     const entry = this.getOrCreateEntry(session);
     entry.closingForAttach = false;
@@ -493,6 +551,19 @@ export class ProtocolSessionManager {
     // Explicit human composer messages (`source.kind === "human"`) act as a live probe when quota-paused
     // (e.g. after upgrading a subscription), while automated/board/peer/programmatic prompts stay parked.
     const isDirectHumanMessage = options?.source?.kind === "human";
+    if (
+      entry.busy &&
+      !entry.draining &&
+      !entry.pendingInteraction &&
+      !isLocalModelSwitch &&
+      options?.steerIfBusy === true
+    ) {
+      const steered = await this.tryNativeSteer(session, trimmed, { source: options?.source });
+      if (steered) {
+        return { queued: false, steered: true };
+      }
+    }
+
     if (
       entry.busy ||
       entry.draining ||
@@ -507,11 +578,11 @@ export class ProtocolSessionManager {
         queuedAt: new Date().toISOString(),
       });
       this.hooks.onQueueChanged(session.id, entry.queue.length);
-      return { queued: true };
+      return { queued: true, steered: false };
     }
 
     await this.dispatchTurn(entry, trimmed, options?.source);
-    return { queued: false };
+    return { queued: false, steered: false };
   }
 
   /**
@@ -558,18 +629,18 @@ export class ProtocolSessionManager {
       return { steered: true, queued: false };
     }
 
+    if (entry.pendingInteraction) {
+      entry.queue.push({
+        text: trimmed,
+        source: options?.source,
+        queuedAt: new Date().toISOString(),
+      });
+      this.hooks.onQueueChanged(session.id, entry.queue.length);
+      return { steered: false, queued: true };
+    }
     if (entry.driver?.supportsSteer && entry.driver.steerTurn) {
-      const ok = await entry.driver.steerTurn(trimmed);
+      const ok = await this.tryNativeSteer(session, trimmed, { source: options?.source });
       if (ok) {
-        const store = this.getStore(entry.sessionId);
-        store.push({
-          id: store.nextId("u"),
-          kind: "user",
-          text: trimmed,
-          source: options?.source,
-          timestamp: new Date().toISOString(),
-        });
-        this.appendNotice(entry.sessionId, "Steered active turn");
         return { steered: true, queued: false };
       }
     }

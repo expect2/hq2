@@ -46,6 +46,8 @@ export interface WakeupEvent {
   /** Inline text of the triggering message(s), capped for prompt hygiene. */
   messages?: WakeupMessageSnippet[];
   /** Earliest arrival among the events coalesced into this entry. */
+  /** True when the originating Board/local message was authored by a human (no agent profile). */
+  isHuman?: boolean;
   receivedAt: string;
   /** How many events for this thread were coalesced into this entry (absent means 1). */
   count?: number;
@@ -104,6 +106,8 @@ export interface AgentSession {
   activeBoardChannel?: string;
   /** ISO timestamp when this session's harness quota is expected to reset (when `status === "quota_limited"`). */
   quotaLimitedUntil?: string;
+  /** True when this session runs over a protocol driver that natively supports non-interrupting mid-run steering. */
+  supportsSteer?: boolean;
   attachedClients: number;
   queuedWakeups: WakeupEvent[];
   restartCountWindow: number[];
@@ -498,6 +502,18 @@ export interface BoardActor {
   email?: string;
 }
 
+export interface MessageDeliveryStatus {
+  deliveredSessionIds: string[];
+  steeredSessionIds: string[];
+  queuedSessionIds: string[];
+}
+
+export interface SendInputResult {
+  delivered: boolean;
+  steered: boolean;
+  queued: boolean;
+}
+
 export interface BoardMessage {
   id: string;
   channel: string;
@@ -508,6 +524,8 @@ export interface BoardMessage {
   by?: BoardActor;
   labels?: Record<string, string>;
   replyCount?: number;
+  /** Optional actual delivery outcome attached by hq2d RPC responses for immediate TUI status feedback. */
+  hq2Delivery?: MessageDeliveryStatus;
 }
 
 export interface BoardThreadSummary {

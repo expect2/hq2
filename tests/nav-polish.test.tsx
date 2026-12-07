@@ -323,15 +323,30 @@ describe("the decision thread's box says who receives the answer", () => {
     }
   });
 
-  it("says in words when the asker is busy", async () => {
+  it("says in words when the asker is busy (after it finishes on another thread, after its current step on the active thread)", async () => {
     const tui = await openDecision({ status: "working" });
     try {
-      // The full sentence is wider than the box at 140 columns: the box shows the shorter one, never a cut one.
+      // Asker is busy elsewhere (not actively running this decision thread): waits until it finishes.
       expect(boxLabel(tui.lastFrame())).toBe(
-        "Reply in this thread · your answer goes to mingus · mingus is busy and reads it after its current step",
+        "Reply in this thread · your answer goes to mingus · mingus is busy and reads it after it finishes",
       );
     } finally {
       tui.unmount();
+    }
+    const tuiActive = await openDecision({
+      status: "working",
+      runtimeMode: "protocol",
+      harness: "claude",
+      activeBoardThreadId: "th_dec",
+      activeBoardThreadIds: ["th_dec"],
+    });
+    try {
+      // Asker is actively working on this exact thread in protocol mode: reads it after its current step.
+      expect(boxLabel(tuiActive.lastFrame())).toBe(
+        "Reply in this thread · your answer goes to mingus · mingus is busy and reads it after its current step",
+      );
+    } finally {
+      tuiActive.unmount();
     }
   });
 
@@ -364,9 +379,9 @@ describe("a busy agent is said in words", () => {
     });
     try {
       await tui.settle();
-      // At 140 columns the full sentence does not fit the box; the shorter one does and is shown whole.
+      // A new thread never redirects an agent's active run, so the box says "after it finishes".
       expect(boxLabel(tui.lastFrame())).toBe(
-        "New thread in #web · monk answers · monk is busy and reads it after its current step",
+        "New thread in #web · monk answers · monk is busy and reads it after it finishes",
       );
       const full = resolveComposerAudience({
         target: { kind: "team", teamId: WEB.id },
@@ -376,11 +391,11 @@ describe("a busy agent is said in words", () => {
         workspace: ws,
       });
       expect(full.label).toBe(
-        "New thread in #web · monk answers unless you @mention someone · monk is busy and reads it after its current step",
+        "New thread in #web · monk answers unless you @mention someone · monk is busy and reads it after it finishes",
       );
       for (const ch of "@monk @dizzy ") await keys(tui, ch);
       const several = boxLabel(tui.lastFrame());
-      expect(several).toContain("monk and dizzy are busy and read it after their current step");
+      expect(several).toContain("monk and dizzy are busy and read it after they finish");
       expect(tui.lastFrame()).not.toContain("Queued");
 
       // The compact label for narrow screens stays short and claims nothing untrue.
@@ -392,7 +407,7 @@ describe("a busy agent is said in words", () => {
         workspace: ws,
       }).compactLabel;
       expect(compact).toBe("New thread in #web · → monk (busy)");
-      const solo = makeAgent("s_solo", "fable", { status: "working" });
+      const solo = makeAgent("s_solo", "fable", { status: "working", runtimeMode: "protocol", harness: "claude" });
       const soloSnap = makeSnapshot({ sessions: [solo] });
       const soloAud = resolveComposerAudience({
         target: { kind: "standalone", sessionId: "s_solo" },

@@ -6,8 +6,19 @@ const agent = (over: Partial<AgentSession>): AgentSession =>
   ({ id: "s1", name: "mingus", status: "working", desiredState: "running", attachedClients: 0, ...over }) as AgentSession;
 
 describe("why an agent reads a message later", () => {
-  it("says it is busy when it is working", () => {
-    expect(readsLaterNote(agent({ status: "working" }))).toBe("mingus is busy and reads it after its current step");
+  it("says after its current step when a steering-capable protocol session is working, and after it finishes when it cannot steer", () => {
+    expect(readsLaterNote(agent({ status: "working", runtimeMode: "protocol", harness: "claude" }))).toBe(
+      "mingus is busy and reads it after its current step",
+    );
+    expect(readsLaterNote(agent({ status: "working", runtimeMode: "interactive", harness: "claude" }))).toBe(
+      "mingus is busy and reads it after it finishes",
+    );
+    expect(
+      readsLaterNote(
+        agent({ status: "working", runtimeMode: "protocol", harness: "claude", activeBoardThreadId: "th-A" }),
+        { kind: "thread", threadId: "th-B" },
+      ),
+    ).toBe("mingus is busy and reads it after it finishes");
   });
 
   it("says it waits for the human when it is waiting for a permission or an answer, not that it is busy", () => {

@@ -1,0 +1,825 @@
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { createElement } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoardRouter } from "../src/daemon/board-router.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
+import { ClaudeStreamDriver } from "../src/daemon/protocol/claude-stream-driver.js";
+import { CodexAppServerDriver } from "../src/daemon/protocol/codex-app-server-driver.js";
+import type { ProtocolDriverCallbacks, SpawnProcessFn } from "../src/daemon/protocol/types.js";
+import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import type {
+  AgentSession,
+  BoardMessage,
+  BoardThreadSummary,
+  DaemonSnapshot,
+} from "../src/shared/protocol.js";
+import { createEmptyWorkspaceState, teamConversationId } from "../src/shared/workspace.js";
+import {
+  canSessionSteerNow,
+  formatDeliveryStatusToast,
+  resolveComposerAudience,
+} from "../src/tui/redesign/model.js";
+import { WorkspaceApp, type WorkspaceRedesignBackend } from "../src/tui/redesign/WorkspaceApp.js";
+import { renderTui } from "./helpers/tui.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+class FakeProtocolChild extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly pid = 42424;
+  exitCode: number | null = null;
+  killed = false;
+  readonly stdinLines: string[] = [];
+
+  constructor(onLine?: (line: string, child: FakeProtocolChild) => void) {
+    super();
+    let buf = "";
+    this.stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        this.stdinLines.push(line);
+        onLine?.(line, this);
+      }
+    });
+  }
+
+  emitJson(obj: Record<string, unknown>): void {
+    this.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  kill(): boolean {
+    this.killed = true;
+    this.exitCode = 0;
+    this.emit("close", 0, null);
+    return true;
+  }
+}
+
+function makeCallbacks(overrides: Partial<ProtocolDriverCallbacks> = {}): ProtocolDriverCallbacks {
+  return {
+    onSessionId: () => {},
+    onModel: () => {},
+    onActiveAction: () => {},
+    onThinkingDelta: () => {},
+    onThinkingComplete: () => {},
+    onAssistantDelta: () => {},
+    onAssistantMessage: () => {},
+    onToolStart: () => {},
+    onToolOutputDelta: () => {},
+    onToolResult: () => {},
+    onPlanUpdate: () => {},
+    onContextUsage: () => {},
+    onCompaction: () => {},
+    onCommandsDiscovered: () => {},
+    onInteractionRequest: () => {},
+    onInteractionResolved: () => {},
+    onNotice: () => {},
+    onError: () => {},
+    onTurnCompleted: () => {},
+    onProcessExit: () => {},
+    ...overrides,
+  };
+}
+
+function makeFakeTmux(hq2Home: string): TmuxController {
+  return {
+    ensureConfig: () => join(hq2Home, "tmux.conf"),
+    listSessions: async () => [],
+    hasSession: async () => false,
+    createSession: async () => {},
+    killSession: async () => {},
+    capturePane: async () => "",
+    sendText: async () => {},
+    sendKey: async () => {},
+    setWaitingBanner: async () => {},
+    setSessionOption: async () => {},
+    setSessionEnv: async () => {},
+    getPaneCurrentPath: async () => null,
+    switchClient: async () => {},
+  } as unknown as TmuxController;
+}
+
+describe("Mid-run steering drivers (Claude, Codex, Antigravity ACP)", () => {
+  it("ClaudeStreamDriver steers mid-run without interrupting or clearing active tool tracking, and blocks during pending permission", async () => {
+    let child!: FakeProtocolChild;
+    const toolStarts: string[] = [];
+    const driver = new ClaudeStreamDriver({
+      argv: ["claude", "-p"],
+      cwd: tmpdir(),
+      env: {},
+      spawnProcess: () => {
+        child = new FakeProtocolChild();
+        return child as unknown as ChildProcess;
+      },
+      callbacks: makeCallbacks({
+        onToolStart: (t) => toolStarts.push(t.callId ?? ""),
+      }),
+    });
+
+    expect(driver.supportsSteer).toBe(true);
+    await driver.startTurn("Run tests");
+
+    // Simulate an in-flight tool call during the active turn
+    child.emitJson({
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: "bun test" } }],
+      },
+    });
+    expect(toolStarts).toEqual(["tool_1"]);
+
+    // Two back-to-back mid-run steering corrections arrive in order without interrupting
+    expect(await driver.steerTurn("use staging database")).toBe(true);
+    expect(await driver.steerTurn("also keep fixtures clean")).toBe(true);
+
+    // Re-emitting the same tool_use ID must still be deduplicated (renderedToolIds NOT cleared!)
+    child.emitJson({
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: "bun test" } }],
+      },
+    });
+    expect(toolStarts).toEqual(["tool_1"]);
+
+    const userFrames = child.stdinLines
+      .map((l) => JSON.parse(l) as { type: string; message?: { content?: string } })
+      .filter((f) => f.type === "user");
+    expect(userFrames.map((f) => f.message?.content)).toEqual([
+      "Run tests",
+      "use staging database",
+      "also keep fixtures clean",
+    ]);
+    // Zero control_request interrupt frames sent
+    expect(child.stdinLines.some((l) => l.includes('"subtype":"interrupt"'))).toBe(false);
+
+    // Pending permission blocks native steering until answered
+    child.emitJson({
+      type: "control_request",
+      request_id: "perm_1",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "rm -rf /tmp/x" } },
+    });
+    expect(await driver.steerTurn("should wait for permission")).toBe(false);
+    await driver.stop(true);
+  });
+
+  it("AcpProtocolDriver handles overlapping steering session/prompt handoffs and emits onTurnCompleted exactly once", async () => {
+    const promptResolvers = new Map<number, (stopReason?: string) => void>();
+    const sentPrompts: string[] = [];
+    const completions: number[] = [];
+    let child!: FakeProtocolChild;
+
+    const driver = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd: tmpdir(),
+      env: {},
+      spawnProcess: () => {
+        child = new FakeProtocolChild((line, c) => {
+          const msg = JSON.parse(line) as {
+            id?: number;
+            method?: string;
+            params?: { prompt?: Array<{ text?: string }> };
+          };
+          if (msg.method === "initialize") {
+            c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+          } else if (msg.method === "session/new") {
+            c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-s1" } });
+          } else if (msg.method === "session/prompt" && typeof msg.id === "number") {
+            const text = msg.params?.prompt?.[0]?.text ?? "";
+            sentPrompts.push(text);
+            // Mirror real `agy acp` 1.5.24 handoff: resolve any previous active prompt immediately!
+            for (const [prevId, resolvePrev] of [...promptResolvers.entries()]) {
+              promptResolvers.delete(prevId);
+              resolvePrev("end_turn");
+            }
+            promptResolvers.set(msg.id, (stopReason = "end_turn") => {
+              c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { stopReason } });
+            });
+          }
+        });
+        return child as unknown as ChildProcess;
+      },
+      callbacks: makeCallbacks({
+        onTurnCompleted: () => completions.push(Date.now()),
+      }),
+    });
+
+    expect(driver.supportsSteer).toBe(true);
+    await driver.startTurn("Run step 1");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sentPrompts).toEqual(["Run step 1"]);
+    expect(completions).toHaveLength(0);
+
+    // Send two back-to-back steering prompts; earlier prompts resolve immediately on handoff
+    expect(await driver.steerTurn("correction 1")).toBe(true);
+    expect(await driver.steerTurn("correction 2")).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(sentPrompts).toEqual(["Run step 1", "correction 1", "correction 2"]);
+    // Still active — earlier prompt handoffs must NOT fire onTurnCompleted!
+    expect(completions).toHaveLength(0);
+
+    // Final prompt finishes -> onTurnCompleted fires EXACTLY ONCE!
+    for (const [, finish] of [...promptResolvers.entries()]) {
+      finish("end_turn");
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(completions).toHaveLength(1);
+    await driver.stop(true);
+  });
+
+  it("CodexAppServerDriver steers in place via turn/steer and refuses while a permission request is pending", async () => {
+    const methods: Array<{ method: string; text?: string; expectedTurnId?: string }> = [];
+    let child!: FakeProtocolChild;
+    const driver = new CodexAppServerDriver({
+      argv: ["codex", "app-server"],
+      cwd: tmpdir(),
+      env: {},
+      spawnProcess: () => {
+        child = new FakeProtocolChild((line, c) => {
+          const msg = JSON.parse(line) as {
+            id?: number;
+            method?: string;
+            params?: { expectedTurnId?: string; input?: Array<{ text?: string }> };
+          };
+          if (msg.method) {
+            methods.push({
+              method: msg.method,
+              text: msg.params?.input?.[0]?.text,
+              expectedTurnId: msg.params?.expectedTurnId,
+            });
+          }
+          if (msg.method === "initialize") {
+            c.emitJson({ jsonrpc: "2.0", id: msg.id, result: {} });
+          } else if (msg.method === "thread/start") {
+            c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr-1" } } });
+          } else if (msg.method === "turn/start") {
+            c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn-1" } } });
+          } else if (msg.method === "turn/steer") {
+            c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+          }
+        });
+        return child as unknown as ChildProcess;
+      },
+      callbacks: makeCallbacks(),
+    });
+
+    await driver.startTurn("Initial task");
+    expect(await driver.steerTurn("use staging")).toBe(true);
+    expect(await driver.steerTurn("check logs")).toBe(true);
+    expect(methods.filter((m) => m.method === "turn/steer")).toEqual([
+      { method: "turn/steer", text: "use staging", expectedTurnId: "turn-1" },
+      { method: "turn/steer", text: "check logs", expectedTurnId: "turn-1" },
+    ]);
+    expect(methods.some((m) => m.method === "turn/interrupt")).toBe(false);
+
+    // Pending approval blocks steering
+    child.emitJson({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "item/commandExecution/requestApproval",
+      params: { itemId: "item-1", command: "rm -rf /tmp/z" },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(await driver.steerTurn("must queue while approval pending")).toBe(false);
+    await driver.stop(true);
+  });
+
+  it("ProtocolSessionManager falls back to queueing without interrupting when driver lacks native steer", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-steer-fallback-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    let child!: FakeProtocolChild;
+    const mgr = new ProtocolSessionManager(
+      {
+        buildCommand: async () => ({
+          built: { transport: "turn-codex-exec-json", argv: ["grok", "-p"], env: {} },
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: () => {},
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+      },
+      {
+        hq2Home,
+        spawnProcess: () => {
+          child = new FakeProtocolChild();
+          return child as unknown as ChildProcess;
+        },
+      },
+    );
+    const session: AgentSession = {
+      id: "s-grok",
+      name: "grok-1",
+      host: "local",
+      harness: "grok",
+      settings: {},
+      cwd: hq2Home,
+      tmuxSession: "hq2-solo-grok",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: "2026-12-07T15:00:00Z",
+      lastActivityAt: "2026-12-07T15:00:00Z",
+    };
+
+    const first = await mgr.sendMessage(session, "Run build", {
+      source: { kind: "human" },
+      steerIfBusy: true,
+    });
+    expect(first).toEqual({ queued: false, steered: false });
+
+    const second = await mgr.sendMessage(session, "use staging", {
+      source: { kind: "human" },
+      steerIfBusy: true,
+    });
+    // Must queue cleanly and NEVER kill/interrupt the running turn-cli process!
+    expect(second).toEqual({ queued: true, steered: false });
+    expect(child.killed).toBe(false);
+    expect(mgr.getQueuedMessages(session.id)).toEqual(["use staging"]);
+    await mgr.shutdownAll();
+  });
+});
+
+describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated/permission queueing", () => {
+  function createDaemonHarness() {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-steer-daemon-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const children = new Map<string, FakeProtocolChild>();
+    const spawnProtocolProcess: SpawnProcessFn = (_bin, _args, opts) => {
+      const sid = opts.env.HQ2_SESSION_ID ?? "unknown";
+      const child = new FakeProtocolChild();
+      children.set(sid, child);
+      return child as unknown as ChildProcess;
+    };
+    const boardRecords: Array<{ id: string; channel: string; threadId?: string; text: string; asProfile?: string }> = [];
+    let seq = 1;
+    const boardRouter = new BoardRouter({
+      boardConfig: { scope: "acme", name: "eng" },
+      runner: async (_cmd, args) => {
+        const sub = args[1];
+        if (sub === "post") {
+          const id = `msg_post_${seq++}`;
+          const channel = args[2]!;
+          const text = args[3]!;
+          const asIdx = args.indexOf("--as");
+          const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+          boardRecords.push({ id, channel, text, asProfile });
+          return {
+            stdout: JSON.stringify({
+              id,
+              channel,
+              text,
+              createdAt: new Date().toISOString(),
+              by: asProfile ? { profile: asProfile } : { handle: "Aa12Bb34Cc56Dd78Ee90Ff12" },
+            }),
+            stderr: "",
+          };
+        }
+        if (sub === "reply") {
+          const id = `msg_reply_${seq++}`;
+          const threadId = args[2]!;
+          const text = args[3]!;
+          const asIdx = args.indexOf("--as");
+          const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+          boardRecords.push({ id, channel: "hq/core", threadId, text, asProfile });
+          return {
+            stdout: JSON.stringify({
+              id,
+              channel: "hq/core",
+              threadId,
+              parentId: threadId,
+              text,
+              createdAt: new Date().toISOString(),
+              by: asProfile ? { profile: asProfile } : { handle: "Aa12Bb34Cc56Dd78Ee90Ff12" },
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: JSON.stringify({ messages: [], cursor: "c0" }), stderr: "" };
+      },
+    });
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(hq2Home),
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+    return { hq2Home, daemon, children, boardRouter, boardRecords };
+  }
+
+  it("steers on active-thread human reply and direct DM, while queueing unrelated thread, ambiguous multi-thread, peer message, explicit /queue, and pending permission", async () => {
+    const { hq2Home, daemon, children } = createDaemonHarness();
+    await daemon.start({ listenSocket: false });
+    const { team } = await daemon.createTeam({ name: "core", cwd: hq2Home, slots: [] });
+    const alice = await daemon.createSession({
+      name: "alice",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "core-alice",
+    });
+    const bob = await daemon.createSession({
+      name: "bob",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "core-bob",
+    });
+
+    // 1. Start Bob working on thread A (`th_A`)
+    const wakeA = await daemon.sendWakeupToSession(bob.id, {
+      id: "w-init",
+      threadId: "th_A",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "Run full build",
+      author: "meir",
+      messageId: "m-init",
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id: "m-init", author: "meir", text: "@hq2/core-bob Run full build", createdAt: new Date().toISOString() }],
+    });
+    expect(wakeA).toMatchObject({ delivered: true, queued: false });
+    const bobChild = children.get(bob.id)!;
+    expect(bobChild).toBeDefined();
+    expect(bobChild.stdinLines).toHaveLength(1);
+
+    // 2. Human reply in the SAME active thread `th_A` -> STEERS in place!
+    const steerSameThread = await daemon.sendWakeupToSession(bob.id, {
+      id: "w-steer-1",
+      threadId: "th_A",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "use staging database",
+      author: "meir",
+      messageId: "m-steer-1",
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id: "m-steer-1", author: "meir", text: "@hq2/core-bob use staging database", createdAt: new Date().toISOString() }],
+    });
+    expect(steerSameThread).toMatchObject({ delivered: true, steered: true, queued: false });
+    expect(bobChild.stdinLines).toHaveLength(2);
+    expect(bobChild.stdinLines[1]).toContain("use staging database");
+
+    // 3. Second human correction in `th_A` -> STEERS in order!
+    const steerSameThread2 = await daemon.sendWakeupToSession(bob.id, {
+      id: "w-steer-2",
+      threadId: "th_A",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "and capture stderr",
+      author: "meir",
+      messageId: "m-steer-2",
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id: "m-steer-2", author: "meir", text: "@hq2/core-bob and capture stderr", createdAt: new Date().toISOString() }],
+    });
+    expect(steerSameThread2).toMatchObject({ delivered: true, steered: true, queued: false });
+    expect(bobChild.stdinLines).toHaveLength(3);
+    expect(bobChild.stdinLines[2]).toContain("and capture stderr");
+
+    // 4. Human reply in an UNRELATED thread `th_B` -> QUEUES!
+    const unrelated = await daemon.sendWakeupToSession(bob.id, {
+      id: "w-other",
+      threadId: "th_B",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "unrelated project B task",
+      author: "meir",
+      messageId: "m-other",
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id: "m-other", author: "meir", text: "@hq2/core-bob unrelated project B task", createdAt: new Date().toISOString() }],
+    });
+    expect(unrelated).toMatchObject({ delivered: false, queued: true });
+    expect(unrelated.steered).toBeFalsy();
+    expect(bobChild.stdinLines).toHaveLength(3);
+
+    // 5. Peer agent message in the SAME active thread `th_A` -> QUEUES (`isHuman: false`)!
+    const peerMsg = await daemon.sendWakeupToSession(bob.id, {
+      id: "w-peer",
+      threadId: "th_A",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "peer status ping",
+      author: alice.boardProfile,
+      messageId: "m-peer",
+      isHuman: false,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id: "m-peer", author: alice.boardProfile!, text: "@hq2/core-bob peer status ping", createdAt: new Date().toISOString() }],
+    });
+    expect(peerMsg).toMatchObject({ delivered: false, queued: true });
+    expect(peerMsg.steered).toBeFalsy();
+    expect(bobChild.stdinLines).toHaveLength(3);
+
+    // 6. Direct human DM -> STEERS by default; explicit `delivery: "queue"` -> QUEUES!
+    const dmSteer = await daemon.sendInputToSession(bob.id, "also run lint", {
+      literal: true,
+      enter: true,
+      textOnly: true,
+      source: { kind: "human", label: "session" },
+    });
+    expect(dmSteer).toEqual({ delivered: true, steered: true, queued: false });
+    expect(bobChild.stdinLines).toHaveLength(4);
+    expect(bobChild.stdinLines[3]).toContain("also run lint");
+
+    const dmQueue = await daemon.sendInputToSession(bob.id, "separate follow-up task", {
+      literal: true,
+      enter: true,
+      textOnly: true,
+      delivery: "queue",
+      source: { kind: "human", label: "session" },
+    });
+    expect(dmQueue).toEqual({ delivered: false, steered: false, queued: true });
+    expect(bobChild.stdinLines).toHaveLength(4);
+
+    // 7. Ambiguous multi-thread active run -> human reply in `th_A` QUEUES!
+    const bobLive = (daemon as unknown as { state: { sessions: AgentSession[] } }).state.sessions.find(
+      (s) => s.id === bob.id,
+    )!;
+    bobLive.activeBoardThreadIds = ["th_A", "th_C"];
+    const ambiguous = await daemon.sendWakeupToSession(bob.id, {
+      id: "w-ambig",
+      threadId: "th_A",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "ambiguous check",
+      author: "meir",
+      messageId: "m-ambig",
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id: "m-ambig", author: "meir", text: "@hq2/core-bob ambiguous check", createdAt: new Date().toISOString() }],
+    });
+    expect(ambiguous).toMatchObject({ delivered: false, queued: true });
+    expect(ambiguous.steered).toBeFalsy();
+    expect(bobChild.stdinLines).toHaveLength(4);
+
+    // 8. Restore single active thread, trigger a pending permission -> BOTH Board reply AND direct DM MUST QUEUE!
+    bobLive.activeBoardThreadIds = ["th_A"];
+    bobChild.emitJson({
+      type: "control_request",
+      request_id: "perm_req_1",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "git push" } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const duringPermBoard = await daemon.sendWakeupToSession(bob.id, {
+      id: "w-perm",
+      threadId: "th_A",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "wait for my approval",
+      author: "meir",
+      messageId: "m-perm",
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id: "m-perm", author: "meir", text: "@hq2/core-bob wait for my approval", createdAt: new Date().toISOString() }],
+    });
+    expect(duringPermBoard).toMatchObject({ delivered: false, queued: true });
+    expect(duringPermBoard.steered).toBeFalsy();
+
+    const duringPermDm = await daemon.sendInputToSession(bob.id, "direct during permission", {
+      literal: true,
+      enter: true,
+      textOnly: true,
+      source: { kind: "human", label: "session" },
+    });
+    expect(duringPermDm).toEqual({ delivered: false, steered: false, queued: true });
+    expect(bobChild.stdinLines).toHaveLength(4);
+  });
+});
+
+describe("TUI pre-send wording & post-send delivery status honesty", () => {
+  const WHEN = "2026-12-07T15:00:00Z";
+  const TEAM = { id: "t1", name: "core", boardChannel: "hq/core", createdAt: WHEN };
+
+  function makeAgent(id: string, name: string, over: Partial<AgentSession> = {}): AgentSession {
+    return {
+      id,
+      name,
+      host: "local",
+      harness: "claude",
+      runtimeMode: "protocol",
+      supportsSteer: true,
+      settings: {},
+      cwd: "/repo",
+      tmuxSession: `hq2-${name}`,
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: WHEN,
+      lastActivityAt: WHEN,
+      ...over,
+    };
+  }
+
+  it("distinguishes steer-at-next-step vs wait-until-finished in pre-send composer wording and formats honest delivery toasts", () => {
+    const busyOnA = makeAgent("s1", "fable", {
+      teamId: TEAM.id,
+      boardProfile: "core-fable",
+      activeBoardThreadId: "th_A",
+      activeBoardThreadIds: ["th_A"],
+    });
+    const busyNoSteer = makeAgent("s2", "grok", {
+      teamId: TEAM.id,
+      boardProfile: "core-grok",
+      harness: "grok",
+      supportsSteer: false,
+      activeBoardThreadId: "th_A",
+      activeBoardThreadIds: ["th_A"],
+    });
+    const ws = createEmptyWorkspaceState();
+    const snap: DaemonSnapshot = {
+      daemonPid: 1,
+      hostAlias: "local",
+      sessions: [busyOnA, busyNoSteer],
+      teams: [TEAM],
+      boardConfigured: true,
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [],
+      pluginViews: [],
+      plugins: [],
+      workspace: ws,
+      artifacts: [],
+    };
+
+    expect(canSessionSteerNow(busyOnA, { kind: "thread", threadId: "th_A" })).toBe(true);
+    expect(canSessionSteerNow(busyOnA, { kind: "thread", threadId: "th_B" })).toBe(false);
+    expect(canSessionSteerNow(busyNoSteer, { kind: "thread", threadId: "th_A" })).toBe(false);
+
+    const sameThread = resolveComposerAudience({
+      target: { kind: "team", teamId: TEAM.id },
+      draft: "@fable use staging",
+      isThread: true,
+      activeThreadId: "th_A",
+      snapshot: snap,
+      workspace: ws,
+    });
+    expect(sameThread.label).toContain("fable is busy and reads it after its current step");
+
+    const diffThread = resolveComposerAudience({
+      target: { kind: "team", teamId: TEAM.id },
+      draft: "@fable unrelated",
+      isThread: true,
+      activeThreadId: "th_B",
+      snapshot: snap,
+      workspace: ws,
+    });
+    expect(diffThread.label).toContain("fable is busy and reads it after it finishes");
+
+    const nonSteering = resolveComposerAudience({
+      target: { kind: "team", teamId: TEAM.id },
+      draft: "@grok use staging",
+      isThread: true,
+      activeThreadId: "th_A",
+      snapshot: snap,
+      workspace: ws,
+    });
+    expect(nonSteering.label).toContain("grok is busy and reads it after it finishes");
+
+    expect(formatDeliveryStatusToast({ steeredSessionIds: ["s1"], queuedSessionIds: [] }, [busyOnA, busyNoSteer])).toBe(
+      "Sent to active run (fable)",
+    );
+    expect(formatDeliveryStatusToast({ steeredSessionIds: [], queuedSessionIds: ["s2"] }, [busyOnA, busyNoSteer])).toBe(
+      "Queued for after this run (grok)",
+    );
+    expect(formatDeliveryStatusToast({ steeredSessionIds: ["s1"], queuedSessionIds: ["s2"] }, [busyOnA, busyNoSteer])).toBe(
+      "Sent to active run (fable) · queued for after this run (grok)",
+    );
+  });
+
+  it("shows actual post-send delivery status ('Sent to active run' vs 'Queued for after this run') in WorkspaceApp", async () => {
+    const busy = makeAgent("s1", "fable", {
+      teamId: TEAM.id,
+      boardProfile: "core-fable",
+      activeBoardThreadId: "th_A",
+      activeBoardThreadIds: ["th_A"],
+    });
+    const root: BoardMessage = {
+      id: "th_A",
+      channel: TEAM.boardChannel,
+      text: "Working on tests",
+      createdAt: WHEN,
+      by: { profile: "core-fable" },
+    };
+    const summary: BoardThreadSummary = {
+      id: "th_A",
+      title: "Working on tests",
+      rootText: "Working on tests",
+      preview: "Working on tests",
+      channel: TEAM.boardChannel,
+      authorLabel: "@core-fable",
+      isHuman: false,
+      createdAt: WHEN,
+      updatedAt: WHEN,
+      labels: {},
+      replyCount: 0,
+    };
+
+    for (const outcome of ["steered", "queued"] as const) {
+      const ws = createEmptyWorkspaceState();
+      ws.lastConversationId = `team:${TEAM.id}`;
+      const snap: DaemonSnapshot = {
+        daemonPid: 1,
+        hostAlias: "local",
+        sessions: [busy],
+        teams: [TEAM],
+        boardConfigured: true,
+        boardAuth: {
+          state: "ready",
+          vercelCliAvailable: true,
+          vercelUser: "meir",
+          vercelUserId: "Aa12Bb34Cc56Dd78Ee90Ff12",
+          availableTeams: [],
+          checkedAt: WHEN,
+        },
+        hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+        harnesses: [],
+        pluginViews: [],
+        plugins: [],
+        workspace: ws,
+        artifacts: [],
+      };
+      const replies: BoardMessage[] = [];
+      const replyBoardThread = vi.fn(async (tid: string, text: string) => {
+        const msg: BoardMessage = {
+          id: `r-${outcome}`,
+          threadId: tid,
+          channel: TEAM.boardChannel,
+          text,
+          createdAt: WHEN,
+          by: { handle: "Aa12Bb34Cc56Dd78Ee90Ff12" },
+          hq2Delivery: {
+            deliveredSessionIds: outcome === "steered" ? [busy.id] : [],
+            steeredSessionIds: outcome === "steered" ? [busy.id] : [],
+            queuedSessionIds: outcome === "queued" ? [busy.id] : [],
+          },
+        };
+        replies.push(msg);
+        return msg;
+      });
+      const backend = {
+        subscribe: () => () => {},
+        getSnapshot: async () => snap,
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+        sendInput: async () => ({ delivered: outcome === "steered", steered: outcome === "steered", queued: outcome === "queued" }),
+        listBoardThreads: async () => [summary],
+        readBoardThread: async () => ({ root, replies: [...replies] }),
+        replyBoardThread,
+        listTemplates: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        setLastConversation: async () => {},
+        markActivityRead: async () => {},
+      } as unknown as WorkspaceRedesignBackend;
+
+      const tui = await renderTui(
+        createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: "/repo" }),
+        { columns: 140, rows: 36 },
+      );
+      try {
+        await tui.settle();
+        // Open thread th_A (single thread in #core auto-opens or press Enter)
+        tui.stdin.write("use staging\r");
+        await tui.settle();
+        await tui.settle();
+        const frame = tui.lastFrame();
+        if (outcome === "steered") {
+          expect(frame).toContain("Sent to active run (fable)");
+        } else {
+          expect(frame).toContain("Queued for after this run (fable)");
+        }
+      } finally {
+        await tui.unmount();
+      }
+    }
+  });
+});

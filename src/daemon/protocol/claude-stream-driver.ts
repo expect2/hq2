@@ -47,7 +47,7 @@ export class ClaudeStreamDriver implements ProtocolDriver {
   readonly transport = "persistent-claude-stream-json" as const;
   readonly persistent = true;
   readonly supportsInterrupt = true;
-  readonly supportsSteer = false;
+  readonly supportsSteer = true;
 
   private child: ChildProcess | null = null;
   private stdoutBuf = "";
@@ -149,6 +149,29 @@ export class ClaudeStreamDriver implements ProtocolDriver {
       },
     });
     this.child.stdin.write(`${frame}\n`);
+  }
+
+  /**
+   * Steers an active Claude Code run in place by writing a second `user` NDJSON frame to stdin
+   * without interrupting or resetting active tool tracking (`renderedToolIds`). Claude delivers
+   * the correction to the very next model call after any in-flight tool finishes.
+   */
+  async steerTurn(prompt: string): Promise<boolean> {
+    if (!this.isAlive() || !this.child?.stdin || this.child.stdin.destroyed) return false;
+    if (this.pendingControls.size > 0) return false;
+    const frame = JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: prompt,
+      },
+    });
+    try {
+      this.child.stdin.write(`${frame}\n`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async interruptTurn(): Promise<boolean> {
