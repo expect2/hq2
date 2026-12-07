@@ -24,6 +24,7 @@ import {
 } from "./native-search.js";
 import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
+import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
 
 // =========================================================================
 // 1. Thread Drawer (spec §§3.2, 3.3) — Native <scrollbox> + Native <markdown>
@@ -125,6 +126,8 @@ export interface ThreadDrawerProps {
   onSubmitDraft: (plainText: string) => void;
   alsoSendToChannel: boolean;
   sending?: boolean;
+  typingNames?: readonly string[];
+  reducedMotion?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
   onToggleAlsoSend: () => void;
@@ -518,6 +521,15 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
       />
 
       {props.readerStatusSlot ?? null}
+
+      {props.typingNames && props.typingNames.length > 0 ? (
+        <TypingIndicatorBar
+          names={props.typingNames}
+          width={width}
+          ground={T.pane}
+          reducedMotion={props.reducedMotion}
+        />
+      ) : null}
 
       <PromptBox
         width={width}

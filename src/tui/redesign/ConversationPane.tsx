@@ -34,6 +34,7 @@ import {
 } from "./native-search.js";
 import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
+import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
 
 export interface StreamPostItem {
   id: string;
@@ -91,6 +92,9 @@ export interface ConversationPaneProps {
   onSubmitDraft: (plainText: string) => void;
   sending?: boolean;
   standalonePendingStatus?: string | null;
+  typingNames?: readonly string[];
+  typingThreadIds?: ReadonlySet<string>;
+  reducedMotion?: boolean;
   emptyWorkspace?: boolean;
   boardDisconnected?: boolean;
   searchQuery?: string;
@@ -125,6 +129,7 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
   artifact?: ArtifactSummary;
   artifactAuthor: string;
   isSelected: boolean;
+  isThreadTyping?: boolean;
   selectedCardActionIndex: number;
   width: number;
   innerW: number;
@@ -149,6 +154,7 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
     artifact,
     artifactAuthor,
     isSelected,
+    isThreadTyping,
     selectedCardActionIndex,
     width,
     innerW,
@@ -380,16 +386,25 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
         </box>
       ) : null}
 
-      {/* Thread link */}
-      {post.replyCount > 0 ? (
+      {/* Thread link + live thread typing indicator */}
+      {post.replyCount > 0 || isThreadTyping ? (
         <box height={1} marginTop={artifact || isRequest ? 0 : 0}>
           <text
             wrapMode="none"
             fg={isSelected ? T.focus : T.dim}
             onMouseDown={() => props.onOpenThread(post.id)}
           >
-            {isSelected ? "↵ " : ""}
-            {post.replyCount} {post.replyCount === 1 ? "reply" : "replies"} ▸
+            {post.replyCount > 0 ? (
+              <>
+                {isSelected ? "↵ " : ""}
+                {post.replyCount} {post.replyCount === 1 ? "reply" : "replies"} ▸
+              </>
+            ) : null}
+            {isThreadTyping ? (
+              <span fg={T.working}>
+                {post.replyCount > 0 ? "  ● typing…" : "● typing…"}
+              </span>
+            ) : null}
           </text>
         </box>
       ) : null}
@@ -415,6 +430,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   searchController?: NativeSearchController;
   filterView?: PaneFilterView | null;
   rebuildingFilterView?: PaneFilterView | null;
+  typingThreadIds?: ReadonlySet<string>;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenArtifactBrowser: (
@@ -447,6 +463,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     searchController,
     filterView,
     rebuildingFilterView,
+    typingThreadIds,
   } = props;
 
   const renderer = useRenderer();
@@ -596,6 +613,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
               artifact={entry.artifact}
               artifactAuthor={entry.artifactAuthor}
               isSelected={streamFocused && entry.postIdx === selectedPostIndex}
+              isThreadTyping={Boolean(typingThreadIds?.has(entry.post.id))}
               selectedCardActionIndex={selectedCardActionIndex}
               width={width}
               innerW={innerW}
@@ -867,6 +885,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         searchController={props.searchController}
         filterView={props.filterView}
         rebuildingFilterView={props.rebuildingFilterView}
+        typingThreadIds={props.typingThreadIds}
         onOpenSession={props.onOpenSession}
         onOpenThread={props.onOpenThread}
         onOpenArtifactBrowser={props.onOpenArtifactBrowser}
@@ -895,6 +914,15 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
       ) : null}
 
       {props.readerStatusSlot ?? null}
+
+      {props.typingNames && props.typingNames.length > 0 ? (
+        <TypingIndicatorBar
+          names={props.typingNames}
+          width={width}
+          ground={T.paper}
+          reducedMotion={props.reducedMotion}
+        />
+      ) : null}
 
       {/* Persistent uncontrolled destination-labeled composer */}
       <PromptBox

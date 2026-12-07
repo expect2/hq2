@@ -29,7 +29,9 @@ import {
   type WorkspaceState,
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
+import { resolveTypingAgentsForBoard } from "../BoardView.js";
 import { findNextMatch, type SearchDirection } from "../less-pager.js";
+import { loadTuiPrefs } from "../prefs.js";
 import type { Hq2TuiBackend } from "../App.js";
 import { CommandPalette, type CommandPaletteItem } from "../shell/CommandPalette.js";
 import { ModalHost } from "../shell/ModalHost.js";
@@ -188,6 +190,8 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
   openLegacySetupModal?(kind: "new-team" | "new-agent" | "board-setup" | "settings" | "help"): void;
 }
 
+const EMPTY_TYPING_NAMES: readonly string[] = [];
+
 export interface WorkspaceAppProps {
   initialSnapshot: DaemonSnapshot;
   backend: WorkspaceRedesignBackend;
@@ -283,7 +287,8 @@ export function WorkspaceApp({
   const [templates, setTemplates] = useState<TeamTemplate[]>([]);
   const [allTemplates, setAllTemplates] = useState<AllTemplatesResult>({ team: [], system: [] });
   const [legacyModal, setLegacyModal] = useState<ActiveModal>(null);
-  const [, setAppearanceTick] = useState(0);
+  const [appearanceTick, setAppearanceTick] = useState(0);
+  const reducedMotion = useMemo(() => loadTuiPrefs().reducedMotion, [appearanceTick]);
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
   const [searchQuery, setSearchQuery] = useState<string | undefined>(undefined);
   const lastPostCountRef = useRef<number>(0);
@@ -2327,6 +2332,51 @@ export function WorkspaceApp({
     }
     return null;
   }, [sidePanel, localMessagesByConv, workspace.localConversations, activeConvId, threadCache]);
+
+  // Live "who is typing…" indicators scoped to active channel, open thread, and sidebar (meir 843)
+  const activeBoardChannelKey = activeTeam
+    ? normalizeChannel(activeTeam.boardChannel)
+    : activeGroup
+      ? normalizeChannel(activeGroup.boardChannel)
+      : "";
+  const visibleChannelThreads = useMemo(() => {
+    if (!activeBoardChannelKey) return [];
+    return threads.filter((th) => normalizeChannel(th.channel) === activeBoardChannelKey);
+  }, [threads, activeBoardChannelKey]);
+  const boardTyping = useMemo(
+    () =>
+      resolveTypingAgentsForBoard({
+        sessions: snapshot.sessions,
+        teams: snapshot.teams,
+        selectedChannelKey: activeBoardChannelKey || "__none__",
+        visibleThreads: visibleChannelThreads,
+        activeThread: sidePanel?.kind === "thread" ? activeThreadObj : null,
+      }),
+    [
+      snapshot.sessions,
+      snapshot.teams,
+      activeBoardChannelKey,
+      visibleChannelThreads,
+      sidePanel?.kind,
+      activeThreadObj,
+    ],
+  );
+  const channelTypingNames = activeBoardChannelKey ? boardTyping.channelTypers : EMPTY_TYPING_NAMES;
+  const threadTypingNames = sidePanel?.kind === "thread" ? boardTyping.threadTypers : EMPTY_TYPING_NAMES;
+  const displayedSidebarItems = useMemo<SidebarItem[]>(() => {
+    if (boardTyping.typingChannels.size === 0) return sidebarItems;
+    return sidebarItems.map((item) => {
+      if (item.kind === "team") {
+        const typing = boardTyping.typingChannels.has(normalizeChannel(item.team.boardChannel));
+        return typing ? { ...item, typing } : item;
+      }
+      if (item.kind === "group") {
+        const typing = boardTyping.typingChannels.has(normalizeChannel(item.group.boardChannel));
+        return typing ? { ...item, typing } : item;
+      }
+      return item;
+    });
+  }, [sidebarItems, boardTyping.typingChannels]);
 
   const activeThreadGuests = useMemo<ThreadGuestEntry[]>(() => {
     if (sidePanel?.kind !== "thread" || !activeThreadObj) return [];
@@ -4400,7 +4450,7 @@ export function WorkspaceApp({
               width={layout.sidebarWidth}
               height={bodyHeight}
               focused={!overlayOpen && focusRegion === "sidebar"}
-              items={sidebarItems}
+              items={displayedSidebarItems}
               selectedIndex={sidebarIdx}
               activeTarget={target}
               snapshot={snapshot}
@@ -4602,6 +4652,9 @@ export function WorkspaceApp({
                   ? activeSolo.statusDetail || "Working…"
                   : null
               }
+              typingNames={channelTypingNames}
+              typingThreadIds={boardTyping.typingThreadIds}
+              reducedMotion={reducedMotion}
               emptyWorkspace={isWorkspaceEmpty}
               boardDisconnected={boardDisconnected}
               textareaRef={mainComposerRef}
@@ -4714,6 +4767,8 @@ export function WorkspaceApp({
                 onSubmitDraft={submitThreadDraft}
                 alsoSendToChannel={alsoSendToChannel}
                 sending={sendingKeys.has(threadDraftKey)}
+                typingNames={threadTypingNames}
+                reducedMotion={reducedMotion}
                 textareaRef={panelComposerRef}
                 promptControlRef={panelPromptRef}
                 onToggleAlsoSend={() => setAlsoSendToChannel((v) => !v)}

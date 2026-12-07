@@ -4173,4 +4173,198 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("shows live thread-scoped and channel-scoped 'who is typing…' indicators and clears them when idle (meir 843, astra 854)", async () => {
+    const team = {
+      id: "t-typing",
+      name: "atlas",
+      boardChannel: "hq/atlas",
+      createdAt: "2026-11-20T08:00:00Z",
+    };
+    const ella = makeAgent("s-ella", "ella", {
+      teamId: team.id,
+      boardProfile: "atlas-ella",
+      status: "working",
+      activeBoardChannel: "hq/atlas",
+      activeBoardThreadId: "th_open",
+    });
+    const wayne = makeAgent("s-wayne", "wayne", {
+      teamId: team.id,
+      boardProfile: "atlas-wayne",
+      status: "working",
+      activeBoardChannel: "hq/atlas",
+      activeBoardThreadId: "th_other",
+    });
+    const miles = makeAgent("s-miles", "miles", {
+      teamId: team.id,
+      boardProfile: "atlas-miles",
+      status: "completed",
+      activeBoardChannel: "hq/atlas",
+    });
+    const coltrane = makeAgent("s-coltrane", "coltrane", {
+      teamId: team.id,
+      boardProfile: "atlas-coltrane",
+      status: "completed",
+      activeBoardChannel: "hq/atlas",
+    });
+
+    const snap = makeSnapshot({ teams: [team], sessions: [ella, wayne, miles, coltrane] });
+    snap.workspace!.lastConversationId = "team:t-typing";
+
+    const openRoot: BoardMessage = {
+      id: "th_open",
+      channel: "hq/atlas",
+      by: { profile: "atlas-ella" },
+      createdAt: "2026-11-20T08:00:00Z",
+      text: "Open thread for typing test",
+    };
+    const otherRoot: BoardMessage = {
+      id: "th_other",
+      channel: "hq/atlas",
+      by: { profile: "atlas-wayne" },
+      createdAt: "2026-11-20T07:55:00Z",
+      text: "Other thread where wayne is working",
+    };
+    const summaries: BoardThreadSummary[] = [
+      {
+        id: otherRoot.id,
+        channel: otherRoot.channel,
+        authorLabel: "atlas-wayne",
+        isHuman: false,
+        title: "Other thread",
+        preview: otherRoot.text,
+        rootText: otherRoot.text,
+        replyCount: 1,
+        labels: {},
+        createdAt: otherRoot.createdAt,
+        updatedAt: otherRoot.createdAt,
+      },
+      {
+        id: openRoot.id,
+        channel: openRoot.channel,
+        authorLabel: "atlas-ella",
+        isHuman: false,
+        title: "Open thread",
+        preview: openRoot.text,
+        rootText: openRoot.text,
+        replyCount: 1,
+        labels: {},
+        createdAt: openRoot.createdAt,
+        updatedAt: openRoot.createdAt,
+      },
+    ];
+
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => summaries,
+      readBoardThread: async (tid) => ({
+        root: tid === "th_open" ? openRoot : otherRoot,
+        replies: [
+          {
+            id: `r-${tid}`,
+            threadId: tid,
+            channel: "hq/atlas",
+            by: { profile: "atlas-ella" },
+            createdAt: "2026-11-20T08:01:00Z",
+            text: `Reply inside ${tid}`,
+          },
+        ],
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 140, rows: 32 },
+    );
+    try {
+      await tui.settle();
+
+      // 1. Channel view shows BOTH channel typers ("ella and wayne are typing…") and inline thread typing chip
+      const channelFrame = tui.lastFrame();
+      expect(channelFrame).toContain("ella and wayne are typing…");
+      expect(channelFrame).toContain("● typing…");
+
+      // 2. Open th_other (post 0) -> ThreadDrawer MUST attribute ONLY wayne (not ella, who is on th_open!)
+      await keys(tui, ESC, "\r");
+      await tui.settle();
+      const splitRight = () =>
+        tui
+          .lastFrame()
+          .split("\n")
+          .map((l) => l.split("│").at(-1) ?? l)
+          .join("\n");
+      expect(splitRight()).toContain("wayne is typing…");
+      expect(splitRight()).not.toContain("ella is typing…");
+
+      // 3. Close drawer and open th_open (post 1) -> ThreadDrawer MUST attribute ONLY ella (not wayne!)
+      await keys(tui, ESC, ESC, DOWN, "\r");
+      await tui.settle();
+      expect(splitRight()).toContain("ella is typing…");
+      expect(splitRight()).not.toContain("wayne is typing…");
+
+      // 4. Two, three, and four typers on th_open format cleanly
+      backend.emit({
+        type: "snapshot",
+        snapshot: {
+          ...snap,
+          sessions: [
+            ella,
+            { ...wayne, activeBoardThreadId: "th_open" },
+            miles,
+            coltrane,
+          ],
+        },
+      });
+      await tui.settle();
+      expect(splitRight()).toContain("ella and wayne are typing…");
+
+      backend.emit({
+        type: "snapshot",
+        snapshot: {
+          ...snap,
+          sessions: [
+            ella,
+            { ...wayne, activeBoardThreadId: "th_open" },
+            { ...miles, status: "working", activeBoardThreadId: "th_open" },
+            coltrane,
+          ],
+        },
+      });
+      await tui.settle();
+      expect(splitRight()).toContain("ella, miles, and wayne are typing…");
+
+      backend.emit({
+        type: "snapshot",
+        snapshot: {
+          ...snap,
+          sessions: [
+            ella,
+            { ...wayne, activeBoardThreadId: "th_open" },
+            { ...miles, status: "working", activeBoardThreadId: "th_open" },
+            { ...coltrane, status: "working", activeBoardThreadId: "th_open" },
+          ],
+        },
+      });
+      await tui.settle();
+      expect(splitRight()).toContain("coltrane, ella, and 2 others are typing…");
+
+      // 4. All agents return to completed -> typing indicators disappear completely
+      backend.emit({
+        type: "snapshot",
+        snapshot: {
+          ...snap,
+          sessions: [ella, wayne, miles, coltrane].map((s) => ({
+            ...s,
+            status: "completed" as const,
+            activeBoardThreadId: undefined,
+          })),
+        },
+      });
+      await tui.settle();
+      expect(tui.lastFrame()).not.toContain("is typing…");
+      expect(tui.lastFrame()).not.toContain("are typing…");
+      expect(tui.lastFrame()).not.toContain("● typing…");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

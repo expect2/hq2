@@ -9,8 +9,8 @@ import type { WorkspaceNavTarget } from "./model.js";
 export type SidebarItem =
   | { kind: "activity"; label: string; awaiting: number; unread: number }
   | { kind: "assistant"; label: string; awaiting: number }
-  | { kind: "team"; team: Team; awaiting: number; unread: number }
-  | { kind: "group"; group: GroupChat; awaiting: number; unread: number }
+  | { kind: "team"; team: Team; awaiting: number; unread: number; typing?: boolean }
+  | { kind: "group"; group: GroupChat; awaiting: number; unread: number; typing?: boolean }
   | { kind: "standalone"; session: AgentSession; awaiting: number }
   | { kind: "settings"; label: string };
 
@@ -111,6 +111,9 @@ export const Sidebar = memo(function Sidebar({
         rightColor = T.warn;
       } else if (item.unread > 0) {
         rightBadge = String(item.unread);
+      } else if (item.typing) {
+        rightBadge = "●";
+        rightColor = T.working;
       }
     } else if (item.kind === "group") {
       leftText = item.group.name;
@@ -123,6 +126,9 @@ export const Sidebar = memo(function Sidebar({
         rightColor = T.warn;
       } else if (item.unread > 0) {
         rightBadge = String(item.unread);
+      } else if (item.typing) {
+        rightBadge = "●";
+        rightColor = T.working;
       }
     } else if (item.kind === "standalone") {
       const g = statusGlyph(item.session.status);
