@@ -177,8 +177,8 @@ export interface ThreadDrawerProps {
   mineIds?: ReadonlySet<string> | null;
   /** Set on each switch of "only mine" (a new object each time): the reply that was at the top, null for the end. */
   mineSwitch?: { top: { id: string; offset: number } | null } | null;
-  /** Handles of the signed-in human (the Board user): their messages read "you". */
-  humanHandles?: readonly string[];
+  /** The signed-in human's Board account id (none while unknown): messages carrying it read "you". */
+  myAccountIds?: readonly string[];
   /** All artifacts in the active conversation so replies publishing/revising artifacts render inline `ArtifactCard`s. */
   artifacts?: readonly ArtifactSummary[];
   /** Lit action on an inline reply artifact card, if any. */
@@ -272,7 +272,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
   mineIds?: ReadonlySet<string> | null;
   mineSwitch?: { top: { id: string; offset: number } | null } | null;
-  humanHandles?: readonly string[];
+  myAccountIds?: readonly string[];
 }) {
   const {
     width,
@@ -292,7 +292,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     newMarker: fullNewMarker,
     mineIds,
     mineSwitch,
-    humanHandles,
+    myAccountIds,
   } = props;
 
   const renderer = useRenderer();
@@ -383,7 +383,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
 
   const renderMsg = (msg: BoardMessage, isRoot: boolean) => {
     // The signed-in human reads "you"; another person keeps their name; an account id is never shown.
-    const author = messageAuthorName(msg.by, sessions ?? [], humanHandles);
+    const author = messageAuthorName(msg.by, sessions ?? [], myAccountIds);
     const passage = extractArtifactPassageRef(msg);
     const isPassageSelected = Boolean(passage && msg.id === activePassageMsgId);
     return (
@@ -753,7 +753,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         onOpenArtifactAction={props.onOpenArtifactAction}
         mineIds={props.mineIds}
         mineSwitch={props.mineSwitch}
-        humanHandles={props.humanHandles}
+        myAccountIds={props.myAccountIds}
         artifacts={props.artifacts}
         selectedReplyCardAction={props.selectedReplyCardAction}
         onOpenReplyArtifactAction={props.onOpenReplyArtifactAction}

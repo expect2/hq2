@@ -409,16 +409,16 @@ export const UNKNOWN_HUMAN_LABEL = "someone";
 
 /**
  * The name shown over a message in the new UI: the agent's name for an agent, "you" when the signed-in human wrote
- * it (`isWrittenByMe`, against `humanHandles`: the sign-in's user name and Board account id), else the other
- * person's display name, or "someone" when it has none. A handle is never shown: the Board's is an opaque id.
+ * it (`isWrittenByMe`, against the Board account id the sign-in reports), else the other person's display name,
+ * or "someone" when it has none. A handle is never shown: the Board's is an opaque id.
  */
 export function messageAuthorName(
   by: BoardMessage["by"],
   sessions: readonly AgentSession[],
-  humanHandles: readonly string[] = [],
+  myAccountIds: readonly string[] = [],
 ): string {
   if (by?.profile) return resolveDisplayAuthorName(by.profile, sessions);
-  if (isWrittenByMe(by, humanHandles)) return "you";
+  if (isWrittenByMe(by, myAccountIds)) return "you";
   const name = by?.name?.trim();
   const shown = name ? resolveDisplayAuthorName(name, sessions) : "";
   return shown && shown !== "you" ? shown : UNKNOWN_HUMAN_LABEL;
@@ -426,18 +426,21 @@ export function messageAuthorName(
 
 /**
  * `messageAuthorName` for a thread summary's starter (`authorLabel`, `isHuman`). A human root's label is its handle
- * (`buildThreadSummaries`), or "human" when it had none (created by this client).
+ * (the account id), else its display name, else "human" (`buildThreadSummaries`); "you" marks a first post written
+ * in this client's own message box.
  */
 export function threadStarterName(
   th: Pick<BoardThreadSummary, "authorLabel" | "isHuman">,
   sessions: readonly AgentSession[],
-  humanHandles: readonly string[] = [],
+  myAccountIds: readonly string[] = [],
 ): string {
   if (!th.isHuman) return resolveDisplayAuthorName(th.authorLabel, sessions);
   const label = th.authorLabel?.trim() ?? "";
-  const lower = label.toLowerCase();
-  if (!label || lower === "human" || lower === "you") return "you";
-  return messageAuthorName({ handle: label }, sessions, humanHandles);
+  if (label.toLowerCase() === "you") return "you";
+  if (label && myAccountIds.some((id) => id === label)) return "you";
+  // Not mine: a display name is shown, an opaque account id or a missing author is not.
+  if (!label || label.toLowerCase() === "human" || /^[A-Za-z0-9]{20,}$/.test(label)) return UNKNOWN_HUMAN_LABEL;
+  return resolveDisplayAuthorName(label, sessions);
 }
 
 export function buildActivityItems(options: {
@@ -568,8 +571,8 @@ export function buildActivityItems(options: {
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
   const vercelUserId = snapshot.boardAuth?.vercelUserId;
-  const humanHandles =
-    options.humanHandles ?? [...(vercelUser ? [vercelUser] : []), ...(vercelUserId ? [vercelUserId] : [])];
+  const humanHandles = options.humanHandles ?? (vercelUser ? [vercelUser] : []);
+  const myAccountIds = vercelUserId ? [vercelUserId] : [];
   const me = boardMe(humanHandles, vercelUserId);
   const joined = new Set(
     Object.entries(readState?.threads ?? {})
@@ -653,7 +656,7 @@ export function buildActivityItems(options: {
         kind: "new_replies",
         title: stripInlineMarkdown(th.title) || "(no text)",
         detail: stripInlineMarkdown(th.replyCount > 0 ? th.preview : (th.rootText ?? th.title)),
-        authorLabel: threadStarterName(th, snapshot.sessions, humanHandles),
+        authorLabel: threadStarterName(th, snapshot.sessions, myAccountIds),
         placeLabel,
         createdAt: th.updatedAt,
         unread: true,
