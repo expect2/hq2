@@ -1,5 +1,6 @@
+import type { ScrollBoxRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { AgentSession, PendingInteraction, PermissionDecision } from "../../shared/protocol.js";
 import { SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
@@ -125,6 +126,26 @@ export function RequestReviewDialog({
   const [optionIdx, setOptionIdx] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Set synchronously at the moment of the first submit: two Enters in one input burst arrive before React
+  // re-renders, so `submitting` state alone would let the second one answer the same request again.
+  const submittingRef = useRef(false);
+  const promptScrollRef = useRef<ScrollBoxRenderable | null>(null);
+
+  /** Sends one response at most; a failure releases the guard so the human can try again. */
+  const sendOnce = async (choice: RequestReviewResponseChoice) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      await onRespond(choice);
+    } catch (err) {
+      submittingRef.current = false;
+      setSubmitting(false);
+      const why = err instanceof Error ? err.message : String(err);
+      setErrorMsg(`Your answer was not sent (${why}). Press Enter to try again.`);
+    }
+  };
 
   const activeQuestion = questions[Math.min(questionIdx, Math.max(0, questions.length - 1))];
   const activeQuestionId = activeQuestion?.id ?? request.interaction.id;
@@ -189,7 +210,7 @@ export function RequestReviewDialog({
   };
 
   const submitQuestionStep = async (value: string, optionId?: string) => {
-    if (submitting) return;
+    if (submittingRef.current) return;
     if (!stillPending) {
       onLeavePending();
       return;
@@ -227,37 +248,34 @@ export function RequestReviewDialog({
       .map((arr) => arr.join(", "))
       .join("; ");
 
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      await onRespond({
-        optionId: hasMultipleQuestions ? undefined : optionId,
-        decision: "allow",
-        comment: summaryComment,
-        answers,
-      });
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-      setSubmitting(false);
-    }
+    await sendOnce({
+      optionId: hasMultipleQuestions ? undefined : optionId,
+      decision: "allow",
+      comment: summaryComment,
+      answers,
+    });
   };
 
   const activate = async (idx: number) => {
-    if (submitting) return;
+    if (submittingRef.current) return;
     const ch = choices[idx];
     if (!ch) return;
     if (!stillPending) {
       onLeavePending();
       return;
     }
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      await onRespond({ optionId: ch.optionId, decision: ch.decision });
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-      setSubmitting(false);
-    }
+    await sendOnce({ optionId: ch.optionId, decision: ch.decision });
+  };
+
+  /** Scrolls the request text inside the card; the choices and hints below it stay where they are. */
+  const scrollPrompt = (how: "pageup" | "pagedown" | "home" | "end") => {
+    const sb = promptScrollRef.current;
+    if (!sb || sb.isDestroyed) return;
+    const page = Math.max(1, sb.viewport.height - 1);
+    if (how === "pageup") sb.scrollBy(-page);
+    else if (how === "pagedown") sb.scrollBy(page);
+    else if (how === "home") sb.scrollTo(0);
+    else sb.scrollTo(Infinity);
   };
 
   useKeyboard((key) => {
@@ -267,11 +285,35 @@ export function RequestReviewDialog({
       onLeavePending();
       return;
     }
+    if (key.name === "pageup" || key.name === "pagedown") {
+      key.preventDefault();
+      key.stopPropagation();
+      scrollPrompt(key.name);
+      return;
+    }
+    // Home/End read the request too, except while typing an answer (there they move the caret).
+    if (
+      (key.name === "home" || key.name === "end") &&
+      !(isQuestion && questionFocus === "input" && answerText.length > 0)
+    ) {
+      key.preventDefault();
+      key.stopPropagation();
+      scrollPrompt(key.name);
+      return;
+    }
     if (!stillPending) {
       if (key.name === "return" || key.name === "kpenter") {
         key.preventDefault();
         key.stopPropagation();
         onLeavePending();
+      }
+      return;
+    }
+    // While the answer is being sent, the card is settled: further keys (Enter above all) do nothing.
+    if (submittingRef.current) {
+      if (key.name === "return" || key.name === "kpenter" || key.name === "tab" || key.name === "up" || key.name === "down" || key.name === "left" || key.name === "right") {
+        key.preventDefault();
+        key.stopPropagation();
       }
       return;
     }
@@ -391,6 +433,31 @@ export function RequestReviewDialog({
 
   const isFinalQuestion = !hasMultipleQuestions || questionIdx === questions.length - 1;
 
+  // The request text gets the rows the rest of the card leaves free, so the choices and the hint row always stay
+  // on screen at the bottom of the card and the text scrolls above them.
+  const fixedRows =
+    2 /* frame borders */ +
+    2 /* status line (sending / error) and its gap */ +
+    1 /* gap below the request */ +
+    2 /* gap and hint row */ +
+    (stillPending ? 0 : 4) +
+    (isQuestion
+      ? (hasMultipleQuestions ? questions.length + 1 : 0) +
+        (questionOptions.length > 0 ? questionOptions.length + 1 : 0) +
+        6 /* label, input box, "goes to" line, gap */ +
+        2 /* "nothing chosen" line and its gap */ +
+        1 /* Send / Leave row */
+      : (runText ? 1 : 0) + 1 /* where */ + 3 /* choices, gap, status line */);
+  const promptRoom = Math.max(3, rows - 2 - fixedRows);
+  const promptHeight = Math.max(1, Math.min(promptRoom, promptLines.length));
+  const promptOverflows = promptLines.length > promptHeight;
+  const readRestHint = promptOverflows ? [{ key: "PgUp/PgDn", label: "read the rest" }] : [];
+  const statusLine = submitting
+    ? { fg: T.working, text: "Sending your answer…" }
+    : errorMsg
+      ? { fg: T.danger, text: errorMsg }
+      : null;
+
   return (
     <ModalOverlay
       title={modalTitle}
@@ -434,7 +501,8 @@ export function RequestReviewDialog({
         <box flexDirection="column">
           {!isQuestion && runText ? <text fg={T.muted}>Run:</text> : null}
           <scrollbox
-            height={Math.min(Math.max(3, rows - 16), Math.max(1, promptLines.length))}
+            ref={promptScrollRef}
+            height={promptHeight}
             width={innerW}
             backgroundColor={isQuestion ? T.paper : T.codeBg}
             paddingLeft={1}
@@ -451,7 +519,7 @@ export function RequestReviewDialog({
           {!isQuestion ? <text fg={T.dim}>{whereLine}</text> : null}
         </box>
 
-        {errorMsg ? <text fg={T.danger}>{errorMsg}</text> : null}
+        {statusLine ? <text fg={statusLine.fg}>{statusLine.text}</text> : null}
 
         {isQuestion ? (
           <box flexDirection="column" gap={1}>
@@ -494,7 +562,7 @@ export function RequestReviewDialog({
                 <SingleLineInput
                   value={answerText}
                   onChange={setAnswerText}
-                  focused={stillPending && questionFocus === "input"}
+                  focused={stillPending && !submitting && questionFocus === "input"}
                   placeholder={
                     isFinalQuestion
                       ? "Type your answer and press Enter…"
@@ -505,7 +573,7 @@ export function RequestReviewDialog({
               <text fg={T.muted}>{`Your answer goes to ${request.agentName} only.`}</text>
             </box>
 
-            {stillPending && questionOptions.length > 0 && questionFocus === "input" && !answerText.trim() ? (
+            {stillPending && !submitting && questionOptions.length > 0 && questionFocus === "input" && !answerText.trim() ? (
               <text fg={T.warn}>Nothing is chosen yet. Choose with ↑ ↓ or type an answer, then press Enter.</text>
             ) : null}
 
@@ -556,7 +624,7 @@ export function RequestReviewDialog({
                 </box>
               ) : null}
             </box>
-            {stillPending ? (
+            {stillPending && !submitting ? (
               <text fg={focusedIdx < 0 ? T.warn : T.muted}>
                 {focusedIdx < 0
                   ? NOTHING_CHOSEN_LINE
@@ -570,17 +638,30 @@ export function RequestReviewDialog({
           hints={
             !stillPending
               ? [{ key: "Esc", label: "close" }]
-              : isQuestion
-                ? [
-                    ...(questionOptions.length > 0 ? [{ key: "↑ ↓", label: "choose" }] : []),
-                    { key: "Enter", label: isFinalQuestion ? "send your answer" : "next question" },
-                    { key: "Esc", label: "leave it waiting" },
-                  ]
-                : [
-                    { key: "← →", label: "choose" },
-                    { key: "Enter", label: "confirm your choice" },
-                    { key: "Esc", label: "leave it waiting" },
-                  ]
+              : submitting
+                ? [...readRestHint, { key: "Esc", label: "close" }]
+                : isQuestion
+                  ? [
+                      ...(questionOptions.length > 0 ? [{ key: "↑ ↓", label: "choose" }] : []),
+                      {
+                        key: "Enter",
+                        label: promptOverflows
+                          ? isFinalQuestion
+                            ? "send"
+                            : "next"
+                          : isFinalQuestion
+                            ? "send your answer"
+                            : "next question",
+                      },
+                      ...readRestHint,
+                      { key: "Esc", label: promptOverflows ? "leave waiting" : "leave it waiting" },
+                    ]
+                  : [
+                      { key: "← →", label: "choose" },
+                      { key: "Enter", label: promptOverflows ? "confirm" : "confirm your choice" },
+                      ...readRestHint,
+                      { key: "Esc", label: promptOverflows ? "leave waiting" : "leave it waiting" },
+                    ]
           }
           width={innerW}
         />
