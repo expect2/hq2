@@ -1,4 +1,4 @@
-import type { AgentSession, BoardThreadSummary } from "../../shared/protocol.js";
+import type { AgentSession, BoardMessage, BoardThread, BoardThreadSummary } from "../../shared/protocol.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
 import { resolveDisplayAuthorName, stripInlineMarkdown } from "./model.js";
 
@@ -480,4 +480,125 @@ export function formatAgo(iso: string | undefined, nowMs = Date.now()): string {
   if (hr < 24) return `${hr} ${hr === 1 ? "hour" : "hours"} ago`;
   const days = Math.floor(hr / 24);
   return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// "Only mine" in a thread: the replies by the human or addressed to him.
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * Names that mean the human, from the Board user's handles: each handle itself and the part before its first
+ * digit or separator ("meir-amsellem" and "meir2" also give "meir"). Lower case, without "@" or "hq2/".
+ */
+export function humanNamesFromHandles(handles: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of handles) {
+    const h = raw.trim().replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase();
+    if (!h) continue;
+    out.add(h);
+    const head = /^[a-z]+/.exec(h)?.[0];
+    if (head && head.length >= 2) out.add(head);
+  }
+  return [...out];
+}
+
+/** A reply written by the human: no agent profile, or a profile that stands for the human. */
+export function isReplyByHuman(msg: BoardMessage): boolean {
+  if (!msg.by?.profile) return true;
+  return resolveDisplayAuthorName(msg.by.profile, []) === "you";
+}
+
+/** The text without fenced code blocks and inline code spans, where names are not addressed to anyone. */
+function withoutCode(text: string): string {
+  return text
+    .replace(/^ {0,3}(```|~~~)[^\n]*\n[\s\S]*?(?:^ {0,3}\1[^\n]*$|(?![\s\S]))/gm, " ")
+    .replace(/(`+)[\s\S]*?\1/g, " ");
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** True when the text names the human: "@meir", "@hq2/meir", "@you", or opens with "Meir," / "Meir:". */
+export function textNamesHuman(text: string, humanNames: readonly string[]): boolean {
+  const names = [...new Set(["you", ...humanNames.map((n) => n.trim().replace(/^@/, "").toLowerCase())])].filter(
+    Boolean,
+  );
+  const plain = withoutCode(text);
+  const alt = names.map(escapeRegExp).join("|");
+  const mention = new RegExp(`(^|[^A-Za-z0-9_.\\-/@])@(?:hq2/)?(?:${alt})(?![A-Za-z0-9_\\-/])`, "i");
+  if (mention.test(plain)) return true;
+  const named = humanNames.map((n) => escapeRegExp(n.trim().replace(/^@/, ""))).filter(Boolean);
+  if (named.length === 0) return false;
+  const address = new RegExp(`^\\s*(?:${named.join("|")})\\s*[,:]`, "i");
+  return address.test(plain);
+}
+
+/**
+ * Ids of the replies that are "mine": written by the human, naming him (an at-sign mention, or opening by
+ * addressing him by name), or the first reply after one of his (taken as the answer to him).
+ */
+export function selectRepliesForHuman(thread: BoardThread, humanNames: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  const replies = thread.replies;
+  for (let i = 0; i < replies.length; i++) {
+    const r = replies[i]!;
+    if (isReplyByHuman(r)) {
+      out.add(r.id);
+      const next = replies[i + 1];
+      if (next) out.add(next.id);
+    } else if (textNamesHuman(r.text, humanNames)) {
+      out.add(r.id);
+    }
+  }
+  return out;
+}
+
+export interface MineThreadView {
+  /** Replies left out between the first post and the first shown reply. */
+  hiddenBefore: number;
+  /** The shown replies in order, each with its index in the whole thread and the replies left out after it. */
+  shown: Array<{ reply: BoardMessage; index: number; hiddenAfter: number }>;
+  total: number;
+}
+
+export function buildMineThreadView(replies: readonly BoardMessage[], selected: ReadonlySet<string>): MineThreadView {
+  const shown: MineThreadView["shown"] = [];
+  let hiddenBefore = 0;
+  replies.forEach((reply, index) => {
+    if (selected.has(reply.id)) {
+      shown.push({ reply, index, hiddenAfter: 0 });
+    } else if (shown.length === 0) {
+      hiddenBefore += 1;
+    } else {
+      shown[shown.length - 1]!.hiddenAfter += 1;
+    }
+  });
+  return { hiddenBefore, shown, total: replies.length };
+}
+
+/** "… 3 replies between agents not shown" */
+export function hiddenRepliesLabel(n: number): string {
+  return `… ${n} ${n === 1 ? "reply" : "replies"} between agents not shown`;
+}
+
+/**
+ * Which reply to put at the top after switching views. Switching to "only mine": the reply itself when shown,
+ * else the nearest shown one after it (null: none after it, go to the end). Switching back: the same reply.
+ */
+export function mineToggleAnchor(
+  replies: readonly BoardMessage[],
+  selected: ReadonlySet<string>,
+  top: { id: string; offset: number } | null,
+  turningOn: boolean,
+): { id: string; offset: number } | "end" | null {
+  if (!top) return null;
+  if (!turningOn) return top;
+  const idx = replies.findIndex((r) => r.id === top.id);
+  if (idx < 0) return top; // the first post, always shown
+  if (selected.has(top.id)) return top;
+  for (let i = idx + 1; i < replies.length; i++) {
+    if (selected.has(replies[i]!.id)) return { id: replies[i]!.id, offset: 0 };
+  }
+  return "end";
 }

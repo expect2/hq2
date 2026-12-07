@@ -24,7 +24,8 @@ import {
   makeSearchInlineHook,
   type NativeSearchController,
 } from "./native-search.js";
-import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
+import { FilteredLinesList, restoreTopPassage, type PaneFilterView } from "./less-reader.js";
+import { buildMineThreadView, hiddenRepliesLabel, mineToggleAnchor } from "./nav-model.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
 
@@ -149,6 +150,10 @@ export interface ThreadDrawerProps {
   /** Lit action of that card, or -1. */
   selectedCardActionIndex?: number;
   onOpenArtifactAction?: (action: ArtifactCardAction) => void;
+  /** "Only mine": the ids of the replies to show (by the human or to him); null shows every reply. */
+  mineIds?: ReadonlySet<string> | null;
+  /** Set on each switch of "only mine" (a new object each time): the reply that was at the top, null for the end. */
+  mineSwitch?: { top: { id: string; offset: number } | null } | null;
 }
 
 const ThreadMessageRow = memo(function ThreadMessageRow(props: {
@@ -232,6 +237,8 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   filterView?: PaneFilterView | null;
   rebuildingFilterView?: PaneFilterView | null;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
+  mineIds?: ReadonlySet<string> | null;
+  mineSwitch?: { top: { id: string; offset: number } | null } | null;
 }) {
   const {
     width,
@@ -248,7 +255,9 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     rebuildingFilterView,
     onOpenArtifactPassage,
     ground,
-    newMarker,
+    newMarker: fullNewMarker,
+    mineIds,
+    mineSwitch,
   } = props;
 
   const renderer = useRenderer();
@@ -259,7 +268,21 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   const codeRenderer = useMemo(() => makeCodeSurfaceRenderer(renderer), [renderer, themeName]);
   const innerW = Math.max(18, width - 5);
 
-  const replies = thread?.replies ?? [];
+  const allReplies = thread?.replies;
+  const mine = useMemo(
+    () => (thread && mineIds ? buildMineThreadView(thread.replies, mineIds) : null),
+    [thread, mineIds],
+  );
+  const replies = useMemo(() => (mine ? mine.shown.map((s) => s.reply) : (allReplies ?? [])), [mine, allReplies]);
+  // "new since you left" counts, in the short view, only the shown replies that are new.
+  const newMarker = useMemo(() => {
+    if (!fullNewMarker || !mine) return fullNewMarker;
+    const end = fullNewMarker.afterCount + fullNewMarker.count;
+    const at = mine.shown.findIndex((s) => s.index >= fullNewMarker.afterCount);
+    if (at < 0) return null;
+    const count = mine.shown.filter((s) => s.index >= fullNewMarker.afterCount && s.index < end).length;
+    return count > 0 ? { afterCount: at, count } : null;
+  }, [fullNewMarker, mine]);
   const resetKey = thread?.root.id ?? "loading";
   const history = useWindowedHistory({
     totalCount: replies.length,
@@ -270,6 +293,35 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     onExpandRef: expandHistoryRef,
     historyBridgeRef,
   });
+
+  // After "only mine" is switched on or off: the same reply back at the top of the view.
+  const repliesRef = useRef(replies);
+  repliesRef.current = replies;
+  useEffect(() => {
+    if (!mineSwitch || !thread) return;
+    const sb = effectiveScrollRef.current;
+    const bridge = historyBridgeRef?.current;
+    if (!sb || sb.isDestroyed) return;
+    const target = mineToggleAnchor(thread.replies, mineIds ?? new Set(), mineSwitch.top, Boolean(mineIds));
+    if (target === "end" || target === null) {
+      sb.scrollTo(Infinity);
+      sb.afterLayout(() => {
+        if (!sb.isDestroyed) sb.scrollTo(Infinity);
+      });
+      return;
+    }
+    const idx = repliesRef.current.findIndex((r) => r.id === target.id);
+    const restore = () => {
+      if (!sb.isDestroyed) restoreTopPassage(sb, "tmsg-", target);
+    };
+    if (bridge) {
+      if (idx >= 0) bridge.ensureIndexMounted(idx, { scrollTop: false });
+      bridge.runAfterMount(restore, { settled: true });
+    } else {
+      sb.afterLayout(restore);
+    }
+    // Runs once per switch: `mineSwitch` is a new object each time.
+  }, [mineSwitch]);
 
   const visibleReplies = useMemo(
     () => replies.slice(history.startIndex),
@@ -323,6 +375,13 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       : ` new since you left (${newMarker.count}) `
     : "";
   const markerSide = Math.max(3, Math.floor((innerW - markerLabel.length) / 2));
+  const renderHidden = (key: string, n: number) => (
+    <box key={key} id={key} height={1} paddingLeft={2} marginBottom={1}>
+      <text wrapMode="none" fg={T.muted}>
+        {truncateToWidth(hiddenRepliesLabel(n), innerW)}
+      </text>
+    </box>
+  );
   const renderMarker = () => (
     <box key="tmsg-new-marker" id="tmsg-new-marker" height={1} paddingLeft={2} marginBottom={1}>
       <text wrapMode="none">
@@ -398,9 +457,15 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
               </text>
             </box>
           ) : null}
+          {mine && mine.hiddenBefore > 0 && history.startIndex === 0
+            ? renderHidden("tgap-first", mine.hiddenBefore)
+            : null}
           {visibleReplies.flatMap((r, i) => {
             const row = renderMsg(r, false);
-            return newMarker && history.startIndex + i === newMarker.afterCount ? [renderMarker(), row] : [row];
+            const out = newMarker && history.startIndex + i === newMarker.afterCount ? [renderMarker(), row] : [row];
+            const hiddenAfter = mine?.shown[history.startIndex + i]?.hiddenAfter ?? 0;
+            if (hiddenAfter > 0) out.push(renderHidden(`tgap-${r.id}`, hiddenAfter));
+            return out;
           })}
         </box>
       )}
@@ -600,6 +665,8 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         rootArtifactAuthor={props.rootArtifactAuthor}
         selectedCardActionIndex={props.selectedCardActionIndex}
         onOpenArtifactAction={props.onOpenArtifactAction}
+        mineIds={props.mineIds}
+        mineSwitch={props.mineSwitch}
       />
 
       {props.readerStatusSlot ?? null}

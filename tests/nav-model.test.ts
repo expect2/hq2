@@ -2,15 +2,18 @@ import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { BoardThreadSummary } from "../src/shared/protocol.js";
+import type { BoardMessage, BoardThread, BoardThreadSummary } from "../src/shared/protocol.js";
 import {
   agentStateWord,
+  buildMineThreadView,
   buildTeamPage,
   channelNewCount,
   classifyPost,
   emptyReadState,
   foldLabel,
   formatAgo,
+  hiddenRepliesLabel,
+  humanNamesFromHandles,
   markThreadSeen,
   mergeReadStates,
   mergeThreadLists,
@@ -20,6 +23,9 @@ import {
   parseReadState,
   rememberThreadForConversation,
   resolveLandingThread,
+  mineToggleAnchor,
+  selectRepliesForHuman,
+  textNamesHuman,
   type TeamFoldRow,
   type TeamThreadRow,
 } from "../src/tui/redesign/nav-model.js";
@@ -327,5 +333,109 @@ describe("words", () => {
     expect(formatAgo("2026-12-07T11:56:00.000Z", now)).toBe("4 minutes ago");
     expect(formatAgo("2026-12-07T04:00:00.000Z", now)).toBe("8 hours ago");
     expect(formatAgo("2026-12-04T11:00:00.000Z", now)).toBe("3 days ago");
+  });
+});
+
+describe("only mine: replies by the human or to him", () => {
+  const NAMES = humanNamesFromHandles(["meir-amsellem"]);
+  let n = 0;
+  const agent = (text: string, profile = "web-monk"): BoardMessage => ({
+    id: `r${++n}`,
+    channel: "hq/web",
+    text,
+    createdAt: "2026-12-06T10:00:00.000Z",
+    by: { profile },
+  });
+  const human = (text: string): BoardMessage => ({
+    id: `r${++n}`,
+    channel: "hq/web",
+    text,
+    createdAt: "2026-12-06T10:00:00.000Z",
+    by: { handle: "meir-amsellem" },
+  });
+  const thread = (replies: BoardMessage[]): BoardThread => ({ root: agent("kickoff"), replies });
+
+  it("takes the handle and the part of it before a digit or separator as names", () => {
+    expect(humanNamesFromHandles(["meir-amsellem"])).toEqual(["meir-amsellem", "meir"]);
+    expect(humanNamesFromHandles(["@Meir2"])).toEqual(["meir2", "meir"]);
+    expect(humanNamesFromHandles(["meir"])).toEqual(["meir"]);
+    expect(humanNamesFromHandles([])).toEqual([]);
+  });
+
+  it("selects the human's own replies, with no agent profile or with a profile that stands for him", () => {
+    const mine = human("ship it");
+    const asYou = agent("from the cockpit", "hq2/you");
+    const other = agent("done with the tests");
+    const ids = selectRepliesForHuman(thread([other, mine, asYou]), NAMES);
+    expect(ids.has(mine.id)).toBe(true);
+    expect(ids.has(asYou.id)).toBe(true);
+    expect(ids.has(other.id)).toBe(false);
+  });
+
+  it("selects a reply that mentions him with an at-sign (his names or @you), case-insensitive, not a longer name", () => {
+    expect(textNamesHuman("ping @meir about the deploy", NAMES)).toBe(true);
+    expect(textNamesHuman("ping @Meir-Amsellem", NAMES)).toBe(true);
+    expect(textNamesHuman("cc @hq2/meir", NAMES)).toBe(true);
+    expect(textNamesHuman("@you: the build is red", NAMES)).toBe(true);
+    expect(textNamesHuman("(@MEIR) see above", NAMES)).toBe(true);
+    expect(textNamesHuman("@meirbot ran it", NAMES)).toBe(false);
+    expect(textNamesHuman("@monk please rebase", NAMES)).toBe(false);
+    expect(textNamesHuman("mail meir@example.com", NAMES)).toBe(false);
+    expect(textNamesHuman("@youssef said so", NAMES)).toBe(false);
+  });
+
+  it("selects a reply that starts by addressing him by name with a comma or colon, only at the start", () => {
+    expect(textNamesHuman("Meir, the canary is green", NAMES)).toBe(true);
+    expect(textNamesHuman("  meir: one question", NAMES)).toBe(true);
+    expect(textNamesHuman("Meir-Amsellem, done", NAMES)).toBe(true);
+    expect(textNamesHuman("Meir said we should wait", NAMES)).toBe(false);
+    expect(textNamesHuman("I asked meir, he agreed", NAMES)).toBe(false);
+  });
+
+  it("does not count a mention inside inline code or a fenced code block", () => {
+    expect(textNamesHuman("run `notify @meir` later", NAMES)).toBe(false);
+    expect(textNamesHuman("see:\n```\n@meir hello\n```\ndone", NAMES)).toBe(false);
+    expect(textNamesHuman("~~~sh\nmeir, ok\n~~~", NAMES)).toBe(false);
+    expect(textNamesHuman("```\nunclosed @meir", NAMES)).toBe(false);
+    // outside the code it still counts
+    expect(textNamesHuman("`x` then @meir", NAMES)).toBe(true);
+    expect(textNamesHuman("```\ncode\n```\n@meir look", NAMES)).toBe(true);
+  });
+
+  it("selects the first reply after each of his as the answer to him, and nothing else from agents", () => {
+    const a1 = agent("agent chatter");
+    const h1 = human("why is it slow?");
+    const answer = agent("because of the cache", "web-dizzy");
+    const after = agent("I agree with dizzy");
+    const h2 = human("ok");
+    const answer2 = agent("noted");
+    const ids = selectRepliesForHuman(thread([a1, h1, answer, after, h2, answer2]), NAMES);
+    expect([...ids]).toEqual([h1.id, answer.id, h2.id, answer2.id]);
+  });
+
+  it("builds the short view with the counts of replies left out before, between and after", () => {
+    const rs = [agent("a"), agent("b"), human("c"), agent("d"), agent("e"), agent("f"), agent("@meir g"), agent("h")];
+    const sel = selectRepliesForHuman(thread(rs), NAMES);
+    const view = buildMineThreadView(rs, sel);
+    expect(view.total).toBe(8);
+    expect(view.hiddenBefore).toBe(2);
+    expect(view.shown.map((s) => [s.reply.text, s.index, s.hiddenAfter])).toEqual([
+      ["c", 2, 0],
+      ["d", 3, 2],
+      ["@meir g", 6, 1],
+    ]);
+    expect(hiddenRepliesLabel(2)).toBe("… 2 replies between agents not shown");
+    expect(hiddenRepliesLabel(1)).toBe("… 1 reply between agents not shown");
+  });
+
+  it("keeps the reply at the top across the switch: the same one, else the nearest shown one after it, else the end", () => {
+    const rs = [agent("a"), human("b"), agent("c"), agent("d"), agent("e")];
+    const sel = selectRepliesForHuman(thread(rs), NAMES); // b and c
+    expect(mineToggleAnchor(rs, sel, { id: rs[0]!.id, offset: 2 }, true)).toEqual({ id: rs[1]!.id, offset: 0 });
+    expect(mineToggleAnchor(rs, sel, { id: rs[2]!.id, offset: 1 }, true)).toEqual({ id: rs[2]!.id, offset: 1 });
+    expect(mineToggleAnchor(rs, sel, { id: rs[3]!.id, offset: 0 }, true)).toBe("end");
+    expect(mineToggleAnchor(rs, sel, { id: "root", offset: 3 }, true)).toEqual({ id: "root", offset: 3 });
+    expect(mineToggleAnchor(rs, sel, { id: rs[2]!.id, offset: 1 }, false)).toEqual({ id: rs[2]!.id, offset: 1 });
+    expect(mineToggleAnchor(rs, sel, null, true)).toBeNull();
   });
 });
