@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildThreadSummaries } from "../src/daemon/board-router.js";
+import { DirectBoardHttpClient } from "../src/daemon/board-http.js";
+import { buildThreadSummaries, parseBoardMessagesJson } from "../src/daemon/board-router.js";
 import type { BoardActor, BoardMessage, BoardThread, DaemonSnapshot } from "../src/shared/protocol.js";
 import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
 import { buildActivityItems, messageAuthorName, threadStarterName } from "../src/tui/redesign/model.js";
@@ -41,10 +42,14 @@ const colleagueThread: BoardThread = { root, replies: [question, answer] };
 const colleagueSummary = buildThreadSummaries([root, ...colleagueThread.replies])[0]!;
 const fresh = emptyReadState("2026-12-06T10:00:00Z");
 
-/** "me" as WorkspaceApp builds it: the user name plus the account id when the sign-in reports one. */
+/**
+ * "me" as WorkspaceApp builds it: `handles` is the user name (mentions, being addressed by name); `ids` is the
+ * account id the sign-in reports (none while unknown), which alone decides who wrote a message.
+ */
 function meFor(userName: string, accountId?: string) {
-  const handles = [userName, ...(accountId ? [accountId] : [])];
-  return { handles, me: boardMe(handles, accountId) };
+  const handles = [userName];
+  const ids = accountId ? [accountId] : [];
+  return { handles, ids, me: boardMe(handles, accountId) };
 }
 
 describe("the reviewer's cases (astra-board-account), ported", () => {
@@ -55,10 +60,10 @@ describe("the reviewer's cases (astra-board-account), ported", () => {
   });
 
   it("gives a colleague a different author label once the current account id is known", () => {
-    const { handles } = meFor("reader-a", ID_A);
-    expect(messageAuthorName(readerA, [], handles)).toBe("you");
-    expect(messageAuthorName(readerB, [], handles)).not.toBe("you");
-    expect(messageAuthorName(readerB, [], handles)).toBe("someone");
+    const { ids } = meFor("reader-a", ID_A);
+    expect(messageAuthorName(readerA, [], ids)).toBe("you");
+    expect(messageAuthorName(readerB, [], ids)).not.toBe("you");
+    expect(messageAuthorName(readerB, [], ids)).toBe("someone");
   });
 
   it("switching accounts with the same read-state file keeps authors distinct", () => {
@@ -87,33 +92,44 @@ describe("written by me is exact", () => {
     expect(isWrittenByMe({ profile: "web-monk", handle: ID_A }, [ID_A])).toBe(false);
   });
 
-  it("keeps messages created by this client (no handle at all) mine, with or without a known id", () => {
+  it("keeps messages created by this client's own message box (no handle, name 'you') mine, with or without a known id", () => {
     for (const ids of [[], [ID_A]]) {
-      expect(isWrittenByMe(undefined, ids)).toBe(true);
       expect(isWrittenByMe({ name: "you" }, ids)).toBe(true);
       expect(isWrittenByMe({ profile: "hq2/you" }, ids)).toBe(true);
+      // A hosted message without a handle is not mine: no author data, or only someone's display name.
+      expect(isWrittenByMe(undefined, ids)).toBe(false);
+      expect(isWrittenByMe({}, ids)).toBe(false);
+      expect(isWrittenByMe({ name: "Dana" }, ids)).toBe(false);
+      expect(messageAuthorName(undefined, [], ids)).toBe("someone");
+      expect(messageAuthorName({ name: "Dana" }, [], ids)).toBe("Dana");
     }
+  });
+
+  it("never takes the user name as a handle for mine: the Board does not put it there", () => {
+    expect(isWrittenByMe({ handle: "samlopez" }, [ID_A])).toBe(false);
+    expect(isByMe({ ...question, by: { handle: "samlopez" } }, boardMe(["samlopez"], ID_A))).toBe(false);
+    expect(messageAuthorName({ handle: "samlopez" }, [], [ID_A])).not.toBe("you");
   });
 
   it("is the same rule for author labels and for 'only mine' (one implementation)", () => {
     const cases: BoardActor[] = [readerA, readerB, { name: "you" }, agent, { handle: "samlopez" }];
     for (const accountId of [undefined, ID_A]) {
-      const { handles, me } = meFor("samlopez", accountId);
+      const { ids, me } = meFor("samlopez", accountId);
       for (const by of cases) {
         const msg: BoardMessage = { ...question, by };
-        expect(messageAuthorName(by, [], handles) === "you").toBe(isByMe(msg, me));
+        expect(messageAuthorName(by, [], ids) === "you").toBe(isByMe(msg, me));
       }
     }
   });
 });
 
 describe("while the account id is unknown", () => {
-  const { handles, me } = meFor("samlopez");
+  const { ids, me } = meFor("samlopez");
 
   it("shows a human message it cannot place under a neutral label, never as 'you' and never the id", () => {
-    expect(messageAuthorName({ handle: ID_A }, [], handles)).toBe("someone");
-    expect(messageAuthorName({ handle: ID_A, name: "Dana" }, [], handles)).toBe("Dana");
-    expect(threadStarterName({ authorLabel: ID_A, isHuman: true }, [], handles)).toBe("someone");
+    expect(messageAuthorName({ handle: ID_A }, [], ids)).toBe("someone");
+    expect(messageAuthorName({ handle: ID_A, name: "Dana" }, [], ids)).toBe("Dana");
+    expect(threadStarterName({ authorLabel: ID_A, isHuman: true }, [], ids)).toBe("someone");
   });
 
   it("does not select it as mine in 'only mine'", () => {
@@ -209,10 +225,10 @@ describe("with the account id known and two human accounts on the Board", () => 
   });
 
   it("shows the other account under their display name or 'someone', never 'you', on the team page too", () => {
-    const { handles } = meFor("reader-a", ID_A);
-    expect(messageAuthorName(readerB, [], handles)).toBe("someone");
-    expect(messageAuthorName({ ...readerB, name: "Dana" }, [], handles)).toBe("Dana");
-    const page = buildTeamPage({ threads, channel: "hq/review", readState: fresh, sessions: [], humanHandles: handles });
+    const { handles, ids } = meFor("reader-a", ID_A);
+    expect(messageAuthorName(readerB, [], ids)).toBe("someone");
+    expect(messageAuthorName({ ...readerB, name: "Dana" }, [], ids)).toBe("Dana");
+    const page = buildTeamPage({ threads, channel: "hq/review", readState: fresh, sessions: [], humanHandles: handles, myAccountIds: ids });
     const startedBy = Object.fromEntries(
       page.rows.flatMap((r) => (r.kind === "thread" ? [[r.id, r.startedBy]] : [])),
     );
@@ -223,7 +239,7 @@ describe("with the account id known and two human accounts on the Board", () => 
     const { me } = meFor("reader-a", ID_A);
     expect(me.handles).toEqual(["reader-a"]);
     expect(me.names).toEqual(["reader-a", "reader"]);
-    expect(me.ids).toEqual(["reader-a", ID_A]);
+    expect(me.ids).toEqual([ID_A]);
     expect(textNamesMe(`@${ID_A} done`, me)).toBe(false);
     expect(textNamesMe(`${ID_A}: done`, me)).toBe(false);
   });
@@ -251,5 +267,40 @@ describe("read state no longer keeps learned account ids", () => {
     const onDisk = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
     expect("myAccountIds" in onDisk).toBe(false);
     expect(Object.keys(onDisk.threads as object).sort()).toEqual(["ta", "tb"]);
+  });
+});
+
+describe("the reviewer's wire-shape cases (astra-account-wire), ported", () => {
+  const userName = "current-reader";
+  const wireRoot = "msg_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_1";
+
+  // Turns green when the HTTP reader keeps the principal's id (not the user name) as a human's handle; the daemon
+  // side is being changed separately.
+  it.fails("uses the stable principal id for history that still carries the author's previous user name", async () => {
+    const author = (userId: string, username: string) => ({ principal: { userId, username } });
+    const raw = [
+      { id: wireRoot, sequence: 1, text: "Review" },
+      { id: "r1", sequence: 2, text: "Original author", createdBy: author(ID_A, "former-reader") },
+      { id: "r2", sequence: 3, text: "Another author", createdBy: author(ID_B, userName) },
+    ];
+    const client = new DirectBoardHttpClient({ fetchImpl: (async () => Response.json({ messages: raw })) as unknown as typeof fetch });
+    const thread = await client.readThread("https://example.test/v1/messageboard/boards/brd_fixture", "fixture", wireRoot, {
+      cachedChannel: "hq/demo",
+    });
+    expect(thread).toBeTruthy();
+    expect(thread!.replies.map((m) => messageAuthorName(m.by, [], [ID_A]))).toEqual(["you", "someone"]);
+    expect([...mineReplyIds(thread!, boardMe([userName], ID_A))]).toEqual(["r1"]);
+  });
+
+  it("keeps hosted human authors without a handle apart from this client's own messages", () => {
+    const [first, ...replies] = parseBoardMessagesJson(
+      JSON.stringify([
+        { id: wireRoot, text: "Topic", by: { profile: "team-agent" } },
+        { id: "r1", threadId: wireRoot, text: "Message from a colleague", by: { name: "Dana" } },
+        { id: "r2", threadId: wireRoot, text: "Message with missing author metadata" },
+      ]),
+    );
+    expect(replies.map((m) => messageAuthorName(m.by, [], [ID_A]))).toEqual(["Dana", "someone"]);
+    expect([...mineReplyIds({ root: first!, replies }, boardMe([userName], ID_A))]).toEqual([]);
   });
 });

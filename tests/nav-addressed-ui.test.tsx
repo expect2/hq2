@@ -22,8 +22,11 @@ import { renderTui, type RenderedTui } from "./helpers/tui.js";
 const ESC = "\x1b";
 const ENTER = "\r";
 const LONG_AGO = "2026-01-01T00:00:00.000Z";
-const ME: BoardActor = { handle: "reader-one" };
-const COLLEAGUE: BoardActor = { handle: "reader-two" };
+// As the Board sends them: a human's message carries only the opaque account id; the sign-in reports mine.
+const ME_ID = "Rd1aOn2eXx3yYy4zZz5wWw6v";
+const COLLEAGUE_ID = "Rd2bTw3oQq4rRr5sSs6tTt7u";
+const ME: BoardActor = { handle: ME_ID };
+const COLLEAGUE: BoardActor = { handle: COLLEAGUE_ID };
 const MONK: BoardActor = { profile: "web-monk" };
 const DIZZY: BoardActor = { profile: "web-dizzy" };
 
@@ -119,6 +122,7 @@ function snapshotWith(lastConversationId: string): DaemonSnapshot {
       state: "ready",
       vercelCliAvailable: true,
       vercelUser: "reader-one",
+      vercelUserId: ME_ID,
       availableTeams: [],
       checkedAt: "2026-12-06T10:00:00Z",
     },

@@ -104,7 +104,7 @@ function summary(over: Partial<BoardThreadSummary> & { id: string }): BoardThrea
     title: text.split("\n")[0]!,
     rootText: text,
     preview: text,
-    authorLabel: "sam",
+    authorLabel: SAM_ID,
     isHuman: true,
     labels: {},
     replyCount: 0,
@@ -117,6 +117,8 @@ function summary(over: Partial<BoardThreadSummary> & { id: string }): BoardThrea
 // 60 replies: 6 by the human (10, 20, 30, 40, 50, 58), each answered by the next one, 4 naming him
 // (5, 25, 35, 45), one naming him only inside code (15). Everything else is agents talking to each other.
 // (Package H: his handle is the signed-in account, mentions use it exactly, and the answers address no one else.)
+// As the Board sends it, his messages carry only his opaque account id, which the sign-in reports (`vercelUserId`).
+const SAM_ID = "Sm1aLo2pEz3xYy4zZz5wWw6v";
 const HUMAN_AT = new Set([10, 20, 30, 40, 50, 58]);
 const NAMING: Record<number, string> = {
   5: "@sam-lopez can you look at the deploy",
@@ -146,11 +148,11 @@ function mainThread(s: BoardThreadSummary): BoardThread {
       threadId: s.id,
       text,
       createdAt: new Date(Date.parse(s.createdAt) + n * 60_000).toISOString(),
-      by: human ? { handle: "sam-lopez" } : { profile: n % 2 ? "web-monk" : "web-dizzy" },
+      by: human ? { handle: SAM_ID } : { profile: n % 2 ? "web-monk" : "web-dizzy" },
     });
   }
   return {
-    root: { id: s.id, channel: s.channel, text: s.rootText ?? s.title, createdAt: s.createdAt, by: { handle: "sam-lopez" } },
+    root: { id: s.id, channel: s.channel, text: s.rootText ?? s.title, createdAt: s.createdAt, by: { handle: SAM_ID } },
     replies,
   };
 }
@@ -173,7 +175,7 @@ async function openApp(): Promise<RenderedTui> {
       updatedAt: "2026-12-05T12:00:00.000Z",
     });
     const secondThread: BoardThread = {
-      root: { id: "th_second", channel: "hq/web", text: "Second thread", createdAt: second.createdAt, by: { handle: "sam" } },
+      root: { id: "th_second", channel: "hq/web", text: "Second thread", createdAt: second.createdAt, by: { handle: SAM_ID } },
       replies: [
         { id: "th_second_r1", channel: "hq/web", threadId: "th_second", text: "second agent talk", createdAt: second.updatedAt, by: { profile: "web-monk" } },
       ],
@@ -196,6 +198,7 @@ async function openApp(): Promise<RenderedTui> {
         state: "ready",
         vercelCliAvailable: true,
         vercelUser: "sam-lopez",
+        vercelUserId: SAM_ID,
         availableTeams: [],
         checkedAt: "2026-12-06T10:00:00Z",
       },
