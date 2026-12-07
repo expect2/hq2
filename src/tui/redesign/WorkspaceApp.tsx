@@ -108,6 +108,7 @@ import {
   AgentsDrawer,
   ArtifactsDrawer,
   extractArtifactPassageRef,
+  THREAD_ARTIFACT_CARD_ID,
   ThreadDrawer,
   type ThreadGuestEntry,
 } from "./SidePanels.js";
@@ -224,6 +225,9 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
 }
 
 const EMPTY_TYPING_NAMES: readonly string[] = [];
+/** A deferred read-mark save is retried this long after, at most this many times in a row. */
+const READ_SAVE_RETRY_MS = 1_000;
+const READ_SAVE_MAX_RETRIES = 5;
 
 export interface WorkspaceAppProps {
   initialSnapshot: DaemonSnapshot;
@@ -328,6 +332,19 @@ export function WorkspaceApp({
   const [readState, setReadState] = useState<ReadState>(() => readStore.load());
   const readStateRef = useRef(readState);
   const readSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const readSaveRetriesRef = useRef(0);
+  /** Saves now; a deferred save (another screen holds the lock, or the file cannot be written) is retried about a
+   * second later, at most a few times in a row so an unwritable directory does not spin. */
+  const flushReadState = useCallback(() => {
+    readSaveTimerRef.current = null;
+    if (readStore.save(readStateRef.current)) {
+      readSaveRetriesRef.current = 0;
+      return;
+    }
+    if (readSaveRetriesRef.current >= READ_SAVE_MAX_RETRIES) return;
+    readSaveRetriesRef.current += 1;
+    readSaveTimerRef.current = setTimeout(() => flushReadState(), READ_SAVE_RETRY_MS);
+  }, [readStore]);
   const updateReadState = useCallback(
     (fn: (prev: ReadState) => ReadState) => {
       const next = fn(readStateRef.current);
@@ -335,21 +352,19 @@ export function WorkspaceApp({
       readStateRef.current = next;
       setReadState(next);
       if (readSaveTimerRef.current) clearTimeout(readSaveTimerRef.current);
-      readSaveTimerRef.current = setTimeout(() => {
-        readSaveTimerRef.current = null;
-        readStore.save(readStateRef.current);
-      }, 300);
+      readSaveRetriesRef.current = 0;
+      readSaveTimerRef.current = setTimeout(flushReadState, 300);
     },
-    [readStore],
+    [flushReadState],
   );
   useEffect(
     () => () => {
       if (readSaveTimerRef.current) {
         clearTimeout(readSaveTimerRef.current);
-        readStore.save(readStateRef.current);
+        flushReadState();
       }
     },
-    [readStore],
+    [flushReadState],
   );
   // Threads that have not changed since tracking began are recorded as seen, so later counts are exact.
   useEffect(() => {
@@ -3589,6 +3604,60 @@ export function WorkspaceApp({
     () => (threadRootArtifact ? deriveArtifactCardActions(threadRootArtifact) : []),
     [threadRootArtifact],
   );
+  /** Where a thread's openable sits: `scrollId` is brought into view, `rowId` is the row that must show for Enter. */
+  const threadOpenableTarget = useCallback(
+    (idx: number): { scrollId: string; rowId: string; replyIdx: number } | null => {
+      const t = activeThreadObjRef.current;
+      if (!t) return null;
+      if (idx < threadCardActions.length) {
+        return { scrollId: THREAD_ARTIFACT_CARD_ID, rowId: `${THREAD_ARTIFACT_CARD_ID}-actions`, replyIdx: 0 };
+      }
+      const msgs = [t.root, ...t.replies].filter((m) => Boolean(extractArtifactPassageRef(m)));
+      const msg = msgs[Math.min(idx - threadCardActions.length, msgs.length - 1)];
+      if (!msg) return null;
+      const replyIdx = Math.max(0, t.replies.findIndex((r) => r.id === msg.id));
+      return { scrollId: `tmsg-${msg.id}`, rowId: `tmsg-${msg.id}`, replyIdx };
+    },
+    [threadCardActions],
+  );
+  /** Brings the lit openable's row into view, mounting older replies first when it sits above the loaded window
+   * (the card is under the first post, so everything between must be mounted for the scroll to stay put). */
+  const revealThreadOpenable = useCallback(
+    (idx: number) => {
+      const target = threadOpenableTarget(idx);
+      if (!target) return;
+      const scroll = () => {
+        const sb = threadScrollRef.current;
+        if (sb && !sb.isDestroyed && sb.findDescendantById(target.scrollId)) {
+          sb.scrollChildIntoView(target.scrollId, { align: "nearest" });
+        }
+      };
+      const bridge = threadHistoryBridgeRef.current;
+      if (!bridge) {
+        scroll();
+        return;
+      }
+      bridge.ensureIndexMounted(target.replyIdx, { scrollTop: false });
+      bridge.runAfterMount(scroll, { settled: true });
+    },
+    [threadOpenableTarget],
+  );
+  /** Whether the lit openable's row is at least partly on screen: only then does Enter open it. */
+  const isThreadOpenableInView = useCallback(
+    (idx: number): boolean => {
+      const target = threadOpenableTarget(idx);
+      const sb = threadScrollRef.current;
+      if (!target || !sb || sb.isDestroyed) return false;
+      const node = sb.findDescendantById(target.rowId);
+      if (!node || node.isDestroyed) return false;
+      const top = node.y - sb.content.y;
+      const bottom = top + Math.max(1, node.height);
+      const viewTop = sb.scrollTop;
+      const viewBottom = viewTop + Math.max(1, sb.viewport.height);
+      return bottom > viewTop && top < viewBottom;
+    },
+    [threadOpenableTarget],
+  );
   const serverReplyCount = useMemo(
     () =>
       activeThreadObj
@@ -5733,16 +5802,21 @@ export function WorkspaceApp({
           key.preventDefault();
           key.stopPropagation();
           setFocusRegionSync("panel-composer");
-        } else if (key.name === "up" && openables > 0) {
+        } else if ((key.name === "up" || key.name === "down") && openables > 0) {
           key.preventDefault();
-          setThreadPassageIdx((i) => (i - 1 + openables) % openables);
-        } else if (key.name === "down" && openables > 0) {
-          key.preventDefault();
-          setThreadPassageIdx((i) => (i + 1) % openables);
+          const cur = Math.max(0, Math.min(threadPassageIdx, openables - 1));
+          const next = (cur + (key.name === "up" ? openables - 1 : 1)) % openables;
+          setThreadPassageIdx(next);
+          revealThreadOpenable(next);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           const litIdx = Math.max(0, Math.min(threadPassageIdx, openables - 1));
-          if (openables > 0 && litIdx < cardActions.length && threadRootArtifact) {
+          // A lit openable scrolled out of view is not opened blind: Enter then does what it does with nothing to open.
+          const litShown = openables > 0 && isThreadOpenableInView(litIdx);
+          if (!litShown) {
+            key.stopPropagation();
+            setFocusRegionSync("panel-composer");
+          } else if (litIdx < cardActions.length && threadRootArtifact) {
             const act = cardActions[litIdx]!;
             void handleOpenArtifactBrowser(threadRootArtifact.ref, threadRootArtifact.latestRevisionNumber, {
               view: act.kind,

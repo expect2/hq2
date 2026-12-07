@@ -54,6 +54,10 @@ export interface ArtifactPassageLink {
  * on local messages or the clean `Annotated **A1@2** (part · ...)` header on Board replies)
  * so hq2 can always open the passage dynamically on the active daemon/ide2 port across restarts.
  */
+/** Node id of the artifact card under a thread's first post (its actions row is `${id}-actions`). Deliberately not
+ * `tmsg-`-prefixed: that prefix names reply rows for the windowed history and reading-position code. */
+export const THREAD_ARTIFACT_CARD_ID = "thread-artifact-card";
+
 export function extractArtifactPassageRef(msg: BoardMessage): ArtifactPassageLink | null {
   const labels = msg.labels;
   if (labels?.artifact) {
@@ -375,6 +379,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
           {props.rootArtifact ? (
             <box paddingLeft={2} marginBottom={1}>
               <ArtifactCard
+                id={THREAD_ARTIFACT_CARD_ID}
                 artifact={props.rootArtifact}
                 author={props.rootArtifactAuthor ?? ""}
                 innerW={innerW}
