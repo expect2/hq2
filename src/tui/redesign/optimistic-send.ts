@@ -32,6 +32,8 @@ export interface PendingChannelCopyRetry {
   convId: string;
   channel: string;
   text: string;
+  /** Server IDs already present in `channel` before the original channel-copy attempt started (astra 900). */
+  baselineServerIds: ReadonlySet<string>;
 }
 
 export interface UnsettledDecisionRetry {
@@ -151,6 +153,39 @@ export function hasServerEchoForEntry(
   reservedServerIds?: ReadonlySet<string>,
 ): boolean {
   return findServerEchoForEntry(entry, serverMessages, reservedServerIds) !== null;
+}
+
+/**
+ * Checks whether an independent channel listing already contains the delayed channel copy
+ * for a pending retry, using the original send's baseline IDs and reserved receipt IDs (astra 900).
+ */
+export function findChannelCopyEcho(
+  retry: PendingChannelCopyRetry,
+  threads: readonly BoardThreadSummary[],
+  normalizeChannelFn: (ch: string) => string,
+  reservedServerIds?: ReadonlySet<string>,
+): ServerMessageLite | null {
+  const normCh = normalizeChannelFn(retry.channel);
+  const serverLite: ServerMessageLite[] = threads
+    .filter((th) => normalizeChannelFn(th.channel) === normCh)
+    .map((th) => ({
+      id: th.id,
+      text: th.rootText ?? th.title,
+      isHuman: th.isHuman,
+    }));
+  return findServerEchoForEntry(
+    {
+      message: {
+        id: "",
+        channel: retry.channel,
+        text: retry.text,
+        createdAt: "",
+      },
+      baselineServerIds: retry.baselineServerIds,
+    },
+    serverLite,
+    reservedServerIds,
+  );
 }
 
 /**

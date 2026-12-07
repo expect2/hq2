@@ -107,7 +107,7 @@ function mkSummary(m: BoardMessage): BoardThreadSummary {
 function makeBackend(
   snap: DaemonSnapshot,
   overrides: Partial<WorkspaceRedesignBackend> = {},
-): WorkspaceRedesignBackend {
+): WorkspaceRedesignBackend & { emit: (event: DaemonEvent) => void } {
   const listeners = new Set<(event: DaemonEvent) => void>();
   return {
     subscribe: (listener) => {
@@ -115,6 +115,9 @@ function makeBackend(
       return () => {
         listeners.delete(listener);
       };
+    },
+    emit: (event: DaemonEvent) => {
+      for (const l of listeners) l(event);
     },
     getSnapshot: async () => snap,
     capturePane: async () => "",
@@ -150,7 +153,7 @@ function makeBackend(
     listTemplates: async () => [],
     listAllTemplates: async () => ({ team: [], system: [] }),
     ...overrides,
-  } as WorkspaceRedesignBackend;
+  } as WorkspaceRedesignBackend & { emit: (event: DaemonEvent) => void };
 }
 
 function deferred<T>() {
@@ -359,6 +362,92 @@ describe("optimistic send receipt reservation & unconfirmed recovery (astra 893)
       expect(tui.lastFrame()).toContain("Copied reply to channel.");
     } finally {
       await tui.unmount();
+    }
+  });
+
+  it("retires offered channel-copy retry when a refresh shows the delayed copy and rechecks before writing (astra 900)", async () => {
+    for (const withRefresh of [true, false] as const) {
+      const sent = "MINTPEAR";
+      const snap = makeSnapshot({
+        teams: [TEAM],
+        sessions: [makeAgent("s1", "ella", { teamId: TEAM.id })],
+      });
+      snap.workspace!.lastConversationId = `team:${TEAM.id}`;
+      const roots: BoardMessage[] = [HOST];
+      const replies: BoardMessage[] = [];
+      const threadAck: BoardMessage = {
+        id: "reply-ack",
+        threadId: HOST.id,
+        channel: TEAM.boardChannel,
+        text: sent,
+        by: { name: "you" },
+        createdAt: "2026-12-07T11:31:00Z",
+      };
+      const delayedCopy: BoardMessage = {
+        id: "channel-copy-A",
+        channel: TEAM.boardChannel,
+        text: sent,
+        by: { name: "you" },
+        createdAt: "2026-12-07T11:31:01Z",
+      };
+      const replyBoardThread = vi.fn(async () => {
+        replies.push(threadAck);
+        return threadAck;
+      });
+      const postBoardMessage = vi
+        .fn<NonNullable<WorkspaceRedesignBackend["postBoardMessage"]>>()
+        .mockResolvedValueOnce(null)
+        .mockImplementationOnce(async () => {
+          const dup: BoardMessage = { ...delayedCopy, id: "channel-copy-B" };
+          roots.push(dup);
+          return dup;
+        });
+      const listBoardThreads = vi.fn(async () => roots.map(mkSummary));
+      const backend = makeBackend(snap, {
+        listBoardThreads,
+        readBoardThread: async () => ({ root: HOST, replies: [...replies] }),
+        replyBoardThread,
+        postBoardMessage,
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 156, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        await keys(tui, ESC, "\r");
+        toggleChannelCopy?.();
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("☑");
+
+        await keys(tui, `${sent}\r`);
+        await tui.settle();
+        expect(tui.lastFrame()).toContain("unconfirmed");
+
+        // Delayed copy becomes stored on Board
+        roots.push(delayedCopy);
+        if (withRefresh) {
+          backend.emit({
+            type: "board.activity",
+            channel: TEAM.boardChannel,
+            threadId: delayedCopy.id,
+          });
+          await tui.settle();
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("Channel copy confirmed.");
+          expect(tui.lastFrame()).not.toContain("retry copy");
+        }
+
+        // Pressing Enter MUST NOT create a duplicate second channel post
+        await keys(tui, "\r");
+        await tui.settle();
+        expect(replyBoardThread).toHaveBeenCalledTimes(1);
+        expect(postBoardMessage).toHaveBeenCalledTimes(1);
+        expect(roots.filter((m) => m.text === sent).map((m) => m.id)).toEqual(["channel-copy-A"]);
+      } finally {
+        await tui.unmount();
+      }
     }
   });
 });

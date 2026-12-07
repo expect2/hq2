@@ -113,6 +113,7 @@ import { resolveWorkspaceTypingIndicators } from "./TypingIndicatorBar.js";
 import {
   extractCreatedMessage,
   filterUnmatchedOptimisticEntries,
+  findChannelCopyEcho,
   findServerEchoForEntry,
   isHumanBoardMessage,
   nextOptimisticId,
@@ -900,6 +901,22 @@ export function WorkspaceApp({
   useEffect(() => {
     setOptimisticReplies((prev) => pruneConfirmedOptimisticReplies(prev, threadCache, localMessagesByConv));
   }, [threadCache, localMessagesByConv]);
+
+  // Retire a pending channel-copy retry as soon as an independent channel read reflects the delayed copy (astra 900)
+  useEffect(() => {
+    if (!pendingChannelCopyRetry) return;
+    const echo = findChannelCopyEcho(
+      pendingChannelCopyRetry,
+      threads,
+      normalizeChannel,
+      knownReceiptIdsRef.current,
+    );
+    if (echo) {
+      knownReceiptIdsRef.current.add(echo.id);
+      setPendingChannelCopyRetry(null);
+      pushToast("info", "Channel copy confirmed.");
+    }
+  }, [pendingChannelCopyRetry, threads, pushToast]);
 
   // Surface any corrupt workspace.json load warning once on boot (review 453)
   useEffect(() => {
@@ -2184,8 +2201,16 @@ export function WorkspaceApp({
       let replyTempId: string | null = null;
       let channelTempId: string | null = null;
       let replyAlreadySucceeded = Boolean(channelCopyRetry);
-      let channelCopyTarget: { channel: string; text: string } | null = channelCopyRetry
-        ? { channel: channelCopyRetry.channel, text: channelCopyRetry.text }
+      let channelCopyTarget: {
+        channel: string;
+        text: string;
+        baselineServerIds: ReadonlySet<string>;
+      } | null = channelCopyRetry
+        ? {
+            channel: channelCopyRetry.channel,
+            text: channelCopyRetry.text,
+            baselineServerIds: channelCopyRetry.baselineServerIds,
+          }
         : null;
       const removeOptReply = (tempId: string) => {
         setOptimisticReplies((prev) => {
@@ -2232,11 +2257,35 @@ export function WorkspaceApp({
 
       try {
         if (channelCopyRetry && backend.postBoardMessage) {
+          // Recheck current & fresh channel reads BEFORE writing so a delayed copy is never double-posted (astra 900)
+          const existingEcho = findChannelCopyEcho(
+            channelCopyRetry,
+            threads,
+            normalizeChannel,
+            knownReceiptIdsRef.current,
+          );
+          if (existingEcho) {
+            knownReceiptIdsRef.current.add(existingEcho.id);
+            pushToast("info", "Channel copy confirmed.");
+            return;
+          }
+          const preCheckThreads = await backend.listBoardThreads?.().catch(() => null);
+          if (preCheckThreads) {
+            setThreads(preCheckThreads);
+            const delayedEcho = findChannelCopyEcho(
+              channelCopyRetry,
+              preCheckThreads,
+              normalizeChannel,
+              knownReceiptIdsRef.current,
+            );
+            if (delayedEcho) {
+              knownReceiptIdsRef.current.add(delayedEcho.id);
+              pushToast("info", "Channel copy confirmed.");
+              return;
+            }
+          }
           // Retry ONLY the failed channel copy without reposting the succeeded thread reply (astra 881 #2)
           const normCh = normalizeChannel(channelCopyRetry.channel);
-          const baselinePostIds = new Set(
-            threads.filter((th) => normalizeChannel(th.channel) === normCh).map((th) => th.id),
-          );
           const cTempId = nextOptimisticId();
           channelTempId = cTempId;
           const optPost: OptimisticPostEntry = {
@@ -2244,7 +2293,7 @@ export function WorkspaceApp({
             convId: channelCopyRetry.convId,
             channel: channelCopyRetry.channel,
             pending: true,
-            baselineServerIds: baselinePostIds,
+            baselineServerIds: channelCopyRetry.baselineServerIds,
             message: {
               id: cTempId,
               channel: channelCopyRetry.channel,
@@ -2371,7 +2420,11 @@ export function WorkspaceApp({
             );
             const cTempId = nextOptimisticId();
             channelTempId = cTempId;
-            channelCopyTarget = { channel: channelForAlso, text };
+            channelCopyTarget = {
+              channel: channelForAlso,
+              text,
+              baselineServerIds: baselinePostIds,
+            };
             optChannelEntry = {
               tempId: cTempId,
               convId: currentConvId,
@@ -2459,12 +2512,13 @@ export function WorkspaceApp({
               if (echo) {
                 knownReceiptIdsRef.current.add(echo.id);
               } else {
-                // Thread reply succeeded; channel copy returned null with no server copy -> offer channel-only retry (astra 893 #2)
+                // Thread reply succeeded; channel copy returned null with no server copy -> offer channel-only retry (astra 893 #2, 900)
                 setPendingChannelCopyRetry({
                   threadId: tid,
                   convId: currentConvId,
                   channel: channelForAlso,
                   text,
+                  baselineServerIds: optChannelEntry?.baselineServerIds ?? new Set<string>(),
                 });
                 pushToast(
                   "warn",
@@ -2486,6 +2540,7 @@ export function WorkspaceApp({
             convId: currentConvId,
             channel: channelCopyTarget.channel,
             text: channelCopyTarget.text,
+            baselineServerIds: channelCopyTarget.baselineServerIds,
           });
           pushToast(
             "warn",
