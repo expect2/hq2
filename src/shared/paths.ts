@@ -39,6 +39,7 @@ export function getHq2Paths(home = getHq2Home()) {
     logPath: join(home, "hq2d.log"),
     tmuxConfPath: join(home, "tmux.conf"),
     reposDir: join(home, "repos"),
+    worktreesDir: join(home, "worktrees"),
     templatesDir: join(home, "templates"),
     systemTemplatesDir: join(home, "templates", "system"),
     presetsDir: join(home, "presets"),

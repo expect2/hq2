@@ -79,12 +79,24 @@ import type {
   NotificationStatusSnapshot,
   PermissionMode,
   ResolveIde2TargetsParams,
+  RespondWorkCleanupParams,
   SandboxMode,
+  SpawnWorkParams,
+  SpawnWorkResult,
   Team,
   TeamAddMemberParams,
+  TriStateToggle,
   UpdateHq2ConfigParams,
   UpdateTeamContextParams,
+  UpdateTeamSettingsParams,
   UpdateTeamTemplateParams,
+  WorkDoneParams,
+  WorkDoneResult,
+  WorkListItem,
+  WorkListParams,
+  WorkSendParams,
+  WorkSendResult,
+  WorkStopParams,
 } from "../shared/protocol.js";
 import {
   isSystemPromptMarkdown,
@@ -740,7 +752,18 @@ export async function runCli(argv: string[]): Promise<void> {
         break;
       }
 
+      case "spawn":
+      case "work": {
+        await handleSpawnWork(client, rest);
+        break;
+      }
+
       case "board": {
+        if (process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work") {
+          throw new Error(
+            "Refused to run `hq2 board` from inside an ephemeral work session. Only persistent agents speak on the Board; report your result in your final response to your owning agent.",
+          );
+        }
         await handleBoard(client, rest);
         break;
       }
@@ -834,6 +857,13 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         target,
         templateName,
       } satisfies UpdateTeamTemplateParams),
+    updateTeamSettings: (params) =>
+      client.call<Team>("team.updateSettings", params),
+    respondWorkCleanup: (params) =>
+      client.call<{ ok: boolean; removed: boolean; workId?: string; reason?: string }>(
+        "work.respondCleanup",
+        params,
+      ),
     updateConfig: (params) => client.call<DaemonSnapshot>("config.update", params),
     sendAssistantMessage: (text) => client.call<AgentSession>("assistant.send", { text }),
     resetAssistant: () => client.call<AssistantStateSnapshot>("assistant.reset", {}),
@@ -1208,6 +1238,46 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
     return;
   }
 
+  if (sub === "settings") {
+    const flags = parseFlags(rest);
+    const teamTarget = flags.positionals[0];
+    if (!teamTarget) {
+      throw new Error(
+        "Usage: hq2 team settings <team> [--subagents on|off|inherit] [--ephemeral-subagents on|off|inherit]",
+      );
+    }
+    const subagentsRaw = flags.get("subagents")?.trim().toLowerCase();
+    const ephemeralRaw = flags.get("ephemeral-subagents")?.trim().toLowerCase();
+    const parseToggle = (val: string | undefined, flagName: string): TriStateToggle | undefined => {
+      if (val === undefined) return undefined;
+      if (val === "on" || val === "off" || val === "inherit") return val;
+      if (val === "default") return "inherit";
+      throw new Error(`Invalid --${flagName} value "${val}". Expected on, off, or inherit.`);
+    };
+    const subagents = parseToggle(subagentsRaw, "subagents");
+    const ephemeralSubagents = parseToggle(ephemeralRaw, "ephemeral-subagents");
+    if (subagents === undefined && ephemeralSubagents === undefined) {
+      const snap = await client.snapshot();
+      const team = snap.teams.find((t) => t.id === teamTarget || t.name === teamTarget);
+      if (!team) throw new Error(`Team "${teamTarget}" not found.`);
+      const teamSub = team.subagents ?? "inherit";
+      const ephSub = team.ephemeralSubagents ?? "inherit";
+      console.log(`Team "${team.name}" settings:`);
+      console.log(`  subagents: ${teamSub}`);
+      console.log(`  ephemeral agents may use subagents: ${ephSub === "inherit" ? `default (${teamSub === "off" ? "off" : "on"})` : ephSub}`);
+      return;
+    }
+    const updated = await client.call<Team>("team.updateSettings", {
+      target: teamTarget,
+      ...(subagents !== undefined ? { subagents } : {}),
+      ...(ephemeralSubagents !== undefined ? { ephemeralSubagents } : {}),
+    } satisfies UpdateTeamSettingsParams);
+    console.log(
+      `Updated team "${updated.name}" settings: subagents=${updated.subagents ?? "inherit"}, ephemeralSubagents=${updated.ephemeralSubagents ?? "inherit"}`,
+    );
+    return;
+  }
+
   if (sub === "context") {
     const flags = parseFlags(rest);
     const teamTarget = flags.positionals[0];
@@ -1270,8 +1340,119 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
   }
 
   throw new Error(
-    "Usage: hq2 team create|start <name> ... | hq2 team add <team> ... | hq2 team mode <team> <model|none> | hq2 team context <team> ...",
+    "Usage: hq2 team create|start <name> ... | hq2 team add <team> ... | hq2 team mode <team> <model|none> | hq2 team settings <team> ... | hq2 team context <team> ...",
   );
+}
+
+async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void> {
+  if (process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work") {
+    throw new Error("Ephemeral work sessions cannot run `hq2 spawn`.");
+  }
+
+  const [sub, ...rest] = args;
+  const snap = await client.snapshot();
+  const callerSessionId = resolveCallerSessionId(snap);
+
+  if (sub === "list" || sub === "ls") {
+    const flags = parseFlags(rest);
+    const items = await client.call<WorkListItem[]>("work.list", {
+      ...(callerSessionId ? { callerSessionId } : {}),
+      includeDone: flags.has("all"),
+    } satisfies WorkListParams);
+    if (flags.has("json")) {
+      console.log(JSON.stringify(items, null, 2));
+      return;
+    }
+    if (items.length === 0) {
+      console.log("No active ephemeral works.");
+      return;
+    }
+    for (const item of items) {
+      const threadTag = item.threadId ? ` · thread ${item.threadId}` : "";
+      const blocked = item.cleanupBlockedReason ? ` · held: ${item.cleanupBlockedReason}` : "";
+      console.log(
+        `${item.workId}  [${item.state}]  "${item.title}"  (${item.ownerName} · ${item.branch} · ${item.worktreePath}${threadTag}${blocked})`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "send") {
+    const flags = parseFlags(rest);
+    const workId = flags.positionals[0];
+    const message = flags.positionals.slice(1).join(" ").trim();
+    if (!workId || !message) {
+      throw new Error('Usage: hq2 spawn send <id> "<more>"');
+    }
+    const res = await client.call<WorkSendResult>("work.send", {
+      ...(callerSessionId ? { callerSessionId } : {}),
+      workId,
+      message,
+    } satisfies WorkSendParams);
+    console.log(
+      `Sent follow-up to work ${res.workId} [${res.queued ? "queued" : res.state}] (${res.branch} · ${res.worktreePath})`,
+    );
+    return;
+  }
+
+  if (sub === "done") {
+    const flags = parseFlags(rest);
+    const workId = flags.positionals[0];
+    if (!workId) {
+      throw new Error("Usage: hq2 spawn done <id>");
+    }
+    const res = await client.call<WorkDoneResult>("work.done", {
+      ...(callerSessionId ? { callerSessionId } : {}),
+      workId,
+    } satisfies WorkDoneParams);
+    if (res.removedWorktree) {
+      console.log(`Closed work ${res.workId} and removed clean, merged worktree ${res.worktreePath}.`);
+    } else {
+      console.log(
+        `Closed work ${res.workId}; kept worktree ${res.worktreePath} (${res.reason ?? "needs review"}) and asked the user in Activity.`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "stop") {
+    const flags = parseFlags(rest);
+    const workId = flags.positionals[0];
+    if (!workId) {
+      throw new Error("Usage: hq2 spawn stop <id>");
+    }
+    const res = await client.call<WorkListItem>("work.stop", {
+      ...(callerSessionId ? { callerSessionId } : {}),
+      workId,
+    } satisfies WorkStopParams);
+    console.log(`Stopped work ${res.workId} [${res.state}] (${res.worktreePath}).`);
+    return;
+  }
+
+  // Default: `hq2 spawn "<brief>" [--title "..."]`
+  const flags = parseFlags(args);
+  const brief = flags.positionals.join(" ").trim();
+  if (!brief) {
+    throw new Error(
+      'Usage: hq2 spawn "<brief>" | hq2 spawn send <id> "<more>" | hq2 spawn done <id> | hq2 spawn list | hq2 spawn stop <id>',
+    );
+  }
+  const title = flags.get("title")?.trim() || undefined;
+  const res = await client.call<SpawnWorkResult>("work.start", {
+    callerSessionId,
+    brief,
+    ...(title ? { title } : {}),
+  } satisfies SpawnWorkParams);
+  if (flags.has("json")) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  const threadNote = res.threadId ? ` · thread ${res.threadId}` : "";
+  const subNote = res.subagentsAllowed ? "subagents: on" : "subagents: off";
+  console.log(
+    `Spawned work ${res.workId} ("${res.title}") · branch ${res.branch} · ${res.worktreePath} (${subNote}${threadNote})`,
+  );
+  console.log("Result will be delivered back to you when this pass finishes.");
 }
 
 async function handleHost(client: Hq2Client, args: string[]): Promise<void> {
@@ -2240,7 +2421,7 @@ export function formatOrgChart(
   const selfTeam = self?.teamId ? snap.teams.find((t) => t.id === self.teamId) : undefined;
 
   const teamsData = snap.teams.map((team) => {
-    const members = snap.sessions.filter((s) => s.teamId === team.id);
+    const members = snap.sessions.filter((s) => s.teamId === team.id && s.kind !== "work");
     return {
       id: team.id,
       name: team.name,
@@ -2267,7 +2448,7 @@ export function formatOrgChart(
   });
 
   const standaloneSessions = snap.sessions
-    .filter((s) => !s.teamId)
+    .filter((s) => !s.teamId && s.kind !== "work")
     .map((s) => ({
       id: s.id,
       name: s.name,

@@ -288,3 +288,179 @@ export function sortIde2RepoCandidates(candidates: Ide2RepoCandidate[]): Ide2Rep
     return a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
   });
 }
+
+export interface ManagedWorktreeResult {
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+}
+
+export interface WorktreeInspection {
+  exists: boolean;
+  head?: string;
+  diffStat?: string;
+  porcelain: string;
+  dirty: boolean;
+  merged: boolean;
+  mergeTarget: string;
+  reason?: string;
+}
+
+async function resolveGitRef(repoRoot: string, candidates: Array<string | undefined>): Promise<string> {
+  for (const cand of candidates) {
+    const ref = cand?.trim();
+    if (!ref) continue;
+    try {
+      await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+      return ref;
+    } catch {
+      // try next candidate
+    }
+  }
+  return "HEAD";
+}
+
+/**
+ * Creates a managed Git worktree under `~/.hq2/worktrees/<workId>` on branch `hq2-work/<workId>`
+ * for an ephemeral `hq2 spawn` work session. Never copies local `.env` or untracked files.
+ */
+export async function createManagedWorktree(params: {
+  repoRoot: string;
+  workId: string;
+  baseRef?: string;
+  hq2Home?: string;
+}): Promise<ManagedWorktreeResult> {
+  const safeId = sanitizeSlug(params.workId) || "work";
+  const paths = getHq2Paths(params.hq2Home);
+  mkdirSync(paths.worktreesDir, { recursive: true });
+  const worktreePath = join(paths.worktreesDir, safeId);
+  if (existsSync(worktreePath)) {
+    throw new Error(`Worktree path already exists: ${worktreePath}`);
+  }
+  const branch = `hq2-work/${safeId}`;
+  const resolvedBase = await resolveGitRef(params.repoRoot, [params.baseRef, "HEAD"]);
+  await execFileAsync("git", ["worktree", "add", "-b", branch, worktreePath, resolvedBase], {
+    cwd: params.repoRoot,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return { worktreePath, branch, baseRef: resolvedBase };
+}
+
+/**
+ * Inspects a managed worktree for git HEAD, diff stat, cleanliness (`git status --porcelain`),
+ * and whether its HEAD is merged into `main` (or the worktree's base ref if `main` does not exist).
+ */
+export async function inspectWorktreeState(params: {
+  repoRoot: string;
+  worktreePath: string;
+  branch?: string;
+  baseRef?: string;
+}): Promise<WorktreeInspection> {
+  const mergeTarget = await resolveGitRef(params.repoRoot, ["main", params.baseRef, "HEAD"]);
+  if (!existsSync(params.worktreePath)) {
+    return {
+      exists: false,
+      porcelain: "",
+      dirty: false,
+      merged: true,
+      mergeTarget,
+    };
+  }
+
+  let head: string | undefined;
+  try {
+    head = await runGit(params.worktreePath, ["rev-parse", "--short", "HEAD"]);
+  } catch {
+    head = undefined;
+  }
+
+  let porcelain = "";
+  try {
+    porcelain = await runGit(params.worktreePath, ["status", "--porcelain"]);
+  } catch {
+    porcelain = "";
+  }
+  const dirty = porcelain.length > 0;
+
+  let diffStat: string | undefined;
+  try {
+    const committed = await runGit(params.worktreePath, ["diff", "--stat", `${mergeTarget}...HEAD`]);
+    const working = dirty ? await runGit(params.worktreePath, ["diff", "--stat"]) : "";
+    const parts = [committed, working ? `Uncommitted:\n${working}` : ""].filter(Boolean);
+    diffStat = parts.join("\n") || undefined;
+  } catch {
+    diffStat = undefined;
+  }
+
+  let merged = false;
+  try {
+    await execFileAsync("git", ["merge-base", "--is-ancestor", "HEAD", mergeTarget], {
+      cwd: params.worktreePath,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    merged = true;
+  } catch {
+    merged = false;
+  }
+
+  const reasons: string[] = [];
+  if (dirty) {
+    const fileCount = porcelain.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+    reasons.push(`${fileCount} uncommitted ${fileCount === 1 ? "change" : "changes"}`);
+  }
+  if (!merged) {
+    reasons.push(`branch ${params.branch ?? "work"} is not merged into ${mergeTarget}`);
+  }
+
+  return {
+    exists: true,
+    head,
+    diffStat,
+    porcelain,
+    dirty,
+    merged,
+    mergeTarget,
+    ...(reasons.length > 0 ? { reason: reasons.join(" and ") } : {}),
+  };
+}
+
+/**
+ * Removes a managed ephemeral worktree under `~/.hq2/worktrees/<id>`.
+ * By default refuses unless `force: true` is passed by an explicit human confirmation.
+ */
+export async function removeManagedWorktree(params: {
+  repoRoot: string;
+  worktreePath: string;
+  branch?: string;
+  force?: boolean;
+}): Promise<{ removed: boolean; reason?: string }> {
+  if (!existsSync(params.worktreePath)) {
+    if (params.branch) {
+      await execFileAsync("git", ["branch", params.force ? "-D" : "-d", params.branch], {
+        cwd: params.repoRoot,
+      }).catch(() => {});
+    }
+    return { removed: true };
+  }
+
+  const removeArgs = params.force
+    ? ["worktree", "remove", "--force", params.worktreePath]
+    : ["worktree", "remove", params.worktreePath];
+
+  try {
+    await execFileAsync("git", removeArgs, {
+      cwd: params.repoRoot,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { removed: false, reason: msg };
+  }
+
+  if (params.branch) {
+    await execFileAsync("git", ["branch", params.force ? "-D" : "-d", params.branch], {
+      cwd: params.repoRoot,
+    }).catch(() => {});
+  }
+  return { removed: true };
+}

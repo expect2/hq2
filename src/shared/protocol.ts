@@ -63,11 +63,75 @@ export interface ImportedSessionProvenance {
 
 export type SessionRuntimeMode = "protocol" | "interactive";
 
+export type WorkStatus = "running" | "review" | "interrupted" | "done";
+
+export interface WorkMetadata {
+  /** Short work identifier (also used for `~/.hq2/worktrees/<workId>` and `hq2 spawn send <id>`). */
+  workId: string;
+  /** Session ID of the persistent agent that spawned this ephemeral work. */
+  ownerSessionId: string;
+  /** Display name of the owning persistent agent at spawn time. */
+  ownerName: string;
+  /** Board or local thread ID the owner was working in when spawning (for screen binding & result label). */
+  threadId?: string;
+  /** Board channel (without leading `#`) of the bound thread, if any. */
+  channel?: string;
+  /** Concise single-line title derived from the brief. */
+  title: string;
+  /** Full brief passed to `hq2 spawn "<brief>"`. */
+  brief: string;
+  /** Managed worktree folder under `~/.hq2/worktrees/<workId>`. */
+  worktreePath: string;
+  /** Dedicated Git branch created for this work (`hq2-work/<workId>`). */
+  branch: string;
+  /** Base ref from which this worktree was branched (e.g. `main`). */
+  baseRef: string;
+  /** Ephemeral work lifecycle state. */
+  state: WorkStatus;
+  /** Effective subagent permission resolved from the team setting at spawn time. */
+  subagentsAllowed: boolean;
+  /** Monotonic pass counter incremented on spawn and each `hq2 spawn send`. */
+  passSeq: number;
+  /** Pass number whose completion/interruption notice was already delivered to the owner. */
+  lastDeliveredPassSeq?: number;
+  /** True once the current pass's result has been delivered to the owner. */
+  resultDelivered?: boolean;
+  /** Latest summary sent back to the owning agent. */
+  lastResultSummary?: string;
+  /** Latest HEAD SHA observed in the worktree. */
+  lastHead?: string;
+  /** Latest `git diff --stat` observed in the worktree. */
+  lastDiffStat?: string;
+  /** Reason worktree removal was held on `done` (e.g. dirty or unmerged), if any. */
+  cleanupBlockedReason?: string;
+  /** ISO timestamp when closed via `hq2 spawn done`. */
+  doneAt?: string;
+}
+
+export interface PendingWorkCleanupRequest {
+  id: string;
+  workId: string;
+  workSessionId: string;
+  workTitle: string;
+  ownerSessionId: string;
+  ownerName: string;
+  teamId?: string;
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+  dirty: boolean;
+  unmerged: boolean;
+  reason: string;
+  requestedAt: string;
+}
+
 export interface AgentSession {
   id: string;
   name: string;
-  /** `"assistant"` marks the dedicated hq2 control-plane assistant session (excluded from work fleet & peers). */
-  kind?: "agent" | "assistant";
+  /** `"assistant"` marks the hq2 assistant; `"work"` marks an ephemeral agent spawned by a persistent agent. */
+  kind?: "agent" | "assistant" | "work";
+  /** Ephemeral work metadata (present strictly when `kind === "work"`). */
+  work?: WorkMetadata;
   /** Optional cooperation-model role decoupled from callsign (e.g. `driver`, `breaker`, `reviewer`). */
   role?: string;
   title?: string;
@@ -119,6 +183,8 @@ export interface AgentSession {
   lastMessageAt?: string;
   /** Transient live pending interaction (populated in snapshots only, never persisted to state.json). */
   pendingInteraction?: PendingInteraction | null;
+  /** All currently live pending interactions keyed by ID (populated in snapshots only, never persisted). */
+  pendingInteractions?: PendingInteraction[];
 }
 
 export interface Team {
@@ -128,6 +194,10 @@ export interface Team {
   task?: string;
   /** One-off shared context/instructions injected into every teammate's persistent rules. */
   context?: string;
+  /** Team-level subagents switch (defaults to template setting when created). */
+  subagents?: TriStateToggle;
+  /** Whether ephemeral agents spawned via `hq2 spawn` may use their harness's subagents (defaults to `subagents`). */
+  ephemeralSubagents?: TriStateToggle;
   boardChannel: string;
   cwd?: string;
   repoRoot?: string;
@@ -570,6 +640,8 @@ export interface Hq2DaemonState {
   harnessQuotas?: Record<string, HarnessQuotaState>;
   /** Per-session interrupted/deferred context preserved while quota_limited. */
   deferredQuotaContext?: Record<string, DeferredQuotaContext>;
+  /** Pending human decisions for dirty or unmerged ephemeral worktree cleanups. */
+  pendingWorkCleanups?: PendingWorkCleanupRequest[];
 }
 
 export interface PersistedQueuedPrompt {
@@ -596,6 +668,8 @@ export interface DaemonSnapshot {
   boardStatus?: string;
   boardAuth?: BoardAuthStatus;
   pendingNotificationAuthRequests?: PendingNotificationAuthRequest[];
+  /** Pending human decisions for dirty or unmerged ephemeral worktree cleanups. */
+  pendingWorkCleanups?: PendingWorkCleanupRequest[];
   pluginViews: PluginViewRegistration[];
   plugins: InstalledPluginStatus[];
   /** Additive redesign workspace state (groups, point person, layouts; bulk local messages fetched via RPC). */
@@ -708,6 +782,10 @@ export interface CreateTeamParams {
   context?: string;
   /** Optional team ID or name to copy shared context from. */
   copyContextFromTeam?: string;
+  /** Optional team-level subagents switch. */
+  subagents?: TriStateToggle;
+  /** Optional switch for whether ephemeral agents may use harness subagents (defaults to `subagents`). */
+  ephemeralSubagents?: TriStateToggle;
   cwd: string;
   baseRef?: string;
   slots: CreateTeamSlotInput[];
@@ -722,6 +800,90 @@ export interface UpdateTeamTemplateParams {
   target: string;
   /** Cooperation model template name, or null/empty/"none" to clear. */
   templateName?: string | null;
+}
+
+export interface UpdateTeamSettingsParams {
+  target: string;
+  subagents?: TriStateToggle;
+  ephemeralSubagents?: TriStateToggle;
+}
+
+export interface SpawnWorkParams {
+  callerSessionId?: string;
+  brief: string;
+  title?: string;
+}
+
+export interface SpawnWorkResult {
+  workId: string;
+  sessionId: string;
+  title: string;
+  branch: string;
+  worktreePath: string;
+  threadId?: string;
+  subagentsAllowed: boolean;
+}
+
+export interface WorkSendParams {
+  callerSessionId?: string;
+  workId: string;
+  message: string;
+}
+
+export interface WorkSendResult {
+  workId: string;
+  sessionId: string;
+  state: WorkStatus;
+  queued: boolean;
+  branch: string;
+  worktreePath: string;
+}
+
+export interface WorkDoneParams {
+  callerSessionId?: string;
+  workId: string;
+}
+
+export interface WorkDoneResult {
+  workId: string;
+  sessionId: string;
+  removedWorktree: boolean;
+  worktreePath: string;
+  branch: string;
+  reason?: string;
+  cleanupRequestId?: string;
+}
+
+export interface WorkStopParams {
+  callerSessionId?: string;
+  workId: string;
+}
+
+export interface WorkListParams {
+  callerSessionId?: string;
+  includeDone?: boolean;
+}
+
+export interface WorkListItem {
+  workId: string;
+  sessionId: string;
+  title: string;
+  state: WorkStatus;
+  status: SessionRuntimeStatus;
+  branch: string;
+  worktreePath: string;
+  threadId?: string;
+  ownerSessionId: string;
+  ownerName: string;
+  subagentsAllowed: boolean;
+  createdAt: string;
+  lastActivityAt: string;
+  cleanupBlockedReason?: string;
+}
+
+export interface RespondWorkCleanupParams {
+  requestId: string;
+  action: "remove" | "keep";
 }
 
 export interface ImportSessionParams {
@@ -989,6 +1151,7 @@ export interface SessionTranscriptSnapshot {
   queuedMessages: string[];
   model?: string;
   pendingInteraction?: PendingInteraction | null;
+  pendingInteractions?: PendingInteraction[];
   plan?: SessionPlanState | null;
   contextUsage?: ContextUsage | null;
   availableCommands?: SlashCommandInfo[];

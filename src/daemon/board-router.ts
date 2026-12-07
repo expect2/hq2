@@ -1238,15 +1238,16 @@ export class BoardRouter {
 
       const channelTeam = teamsByChannel.get(channel);
       const channelGroup = groupsByChannel.get(channel);
+      const boardEligibleSessions = sessions.filter((s) => s.kind !== "work");
       const channelMembers: AgentSession[] = channelGroup
-        ? resolveGroupMemberSessions(channelGroup, sessions, workspace?.assistantSession)
+        ? resolveGroupMemberSessions(channelGroup, boardEligibleSessions, workspace?.assistantSession)
         : channelTeam
-          ? sessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
+          ? boardEligibleSessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
           : [];
       const allPool: AgentSession[] =
-        workspace?.assistantSession && !sessions.some((s) => s.id === workspace.assistantSession!.id)
-          ? [...sessions, workspace.assistantSession]
-          : sessions;
+        workspace?.assistantSession && !boardEligibleSessions.some((s) => s.id === workspace.assistantSession!.id)
+          ? [...boardEligibleSessions, workspace.assistantSession]
+          : boardEligibleSessions;
       // Redesigned unified single-decision human routing (spec §§3.3–3.5)
       if (workspace && isHuman) {
         const convId = channelGroup
@@ -1308,7 +1309,7 @@ export class BoardRouter {
         workspace?.onAmbiguousMention?.(ambiguity);
         continue;
       }
-      for (const session of sessions) {
+      for (const session of boardEligibleSessions) {
         if (session.desiredState !== "running") continue;
         if (!session.boardProfile) continue;
 

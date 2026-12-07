@@ -55,6 +55,8 @@ export interface AcpProtocolConfig {
   mode?: string;
   model?: string;
   bypassPermissions?: boolean;
+  /** Tool names unconditionally denied (e.g. `invoke_subagent`, `define_subagent` when subagents are off). */
+  deniedTools?: string[];
 }
 
 export interface CodexAppServerProtocolConfig {

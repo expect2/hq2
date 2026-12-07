@@ -22,6 +22,7 @@ function buildGrokCommonFlags(
   settings: HarnessSettings,
   options: {
     isTeamSession: boolean;
+    isWorkSession?: boolean;
     persistentRules?: string;
   },
 ): { args: string[]; env: Record<string, string> } {
@@ -64,20 +65,24 @@ function buildGrokCommonFlags(
     env.GROK_GOAL = "0";
   }
 
-  const safeHq2Rules = [
-    "Bash(hq2 whoami*)",
-    "Bash(hq2 peers*)",
-    "Bash(hq2 send*)",
-    "Bash(hq2 broadcast*)",
-    "Bash(hq2 peek*)",
-    "Bash(hq2 decision*)",
-    "Bash(hq2 x *)",
-  ];
-  for (const rule of safeHq2Rules) {
-    args.push("--allow", rule);
-  }
-  if (options.isTeamSession) {
-    args.push("--allow", "Bash(vercel board *)");
+  if (!options.isWorkSession) {
+    const safeHq2Rules = [
+      "Bash(hq2 whoami*)",
+      "Bash(hq2 peers*)",
+      "Bash(hq2 send*)",
+      "Bash(hq2 broadcast*)",
+      "Bash(hq2 peek*)",
+      "Bash(hq2 decision*)",
+      "Bash(hq2 spawn*)",
+      "Bash(hq2 work*)",
+      "Bash(hq2 x *)",
+    ];
+    for (const rule of safeHq2Rules) {
+      args.push("--allow", rule);
+    }
+    if (options.isTeamSession) {
+      args.push("--allow", "Bash(vercel board *)");
+    }
   }
 
   if (options.persistentRules) {
@@ -176,7 +181,8 @@ export class GrokHarnessAdapter implements HarnessAdapter {
   buildProtocolCommand(ctx: HarnessProtocolContext): BuiltProtocolCommand {
     const session = ctx.session;
     const { args, env } = buildGrokCommonFlags(session.settings, {
-      isTeamSession: Boolean(session.teamId),
+      isTeamSession: Boolean(session.teamId) && session.kind !== "work",
+      isWorkSession: session.kind === "work",
       persistentRules: ctx.persistentRules ?? session.persistentRules,
     });
 

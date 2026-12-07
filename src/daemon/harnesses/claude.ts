@@ -236,6 +236,7 @@ function buildCommonClaudeFlags(
   settings: HarnessSettings,
   options: {
     isTeamSession: boolean;
+    isWorkSession?: boolean;
     persistentRules?: string;
     hq2Bin: string;
     includeHooks?: boolean;
@@ -275,21 +276,25 @@ function buildCommonClaudeFlags(
     env.CLAUDE_CODE_DISABLE_WORKFLOWS = "1";
   }
 
-  const safeHq2Rules = [
-    "Bash(hq2 whoami*)",
-    "Bash(hq2 peers*)",
-    "Bash(hq2 send*)",
-    "Bash(hq2 broadcast*)",
-    "Bash(hq2 peek*)",
-    "Bash(hq2 decision*)",
-    "Bash(hq2 board *)",
-    "Bash(hq2 x *)",
-  ];
-  for (const rule of safeHq2Rules) {
-    args.push("--allowedTools", rule);
-  }
-  if (options.isTeamSession) {
-    args.push("--allowedTools", "Bash(vercel board *)");
+  if (!options.isWorkSession) {
+    const safeHq2Rules = [
+      "Bash(hq2 whoami*)",
+      "Bash(hq2 peers*)",
+      "Bash(hq2 send*)",
+      "Bash(hq2 broadcast*)",
+      "Bash(hq2 peek*)",
+      "Bash(hq2 decision*)",
+      "Bash(hq2 board *)",
+      "Bash(hq2 spawn*)",
+      "Bash(hq2 work*)",
+      "Bash(hq2 x *)",
+    ];
+    for (const rule of safeHq2Rules) {
+      args.push("--allowedTools", rule);
+    }
+    if (options.isTeamSession) {
+      args.push("--allowedTools", "Bash(vercel board *)");
+    }
   }
 
   if (options.persistentRules) {
@@ -477,7 +482,8 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
     const session = ctx.session;
     const hq2Bin = ctx.hq2Bin ?? "hq2";
     const { args, env } = buildCommonClaudeFlags(session.settings, {
-      isTeamSession: Boolean(session.teamId),
+      isTeamSession: Boolean(session.teamId) && session.kind !== "work",
+      isWorkSession: session.kind === "work",
       persistentRules: ctx.persistentRules ?? session.persistentRules,
       hq2Bin,
       includeHooks: false,

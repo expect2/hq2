@@ -803,6 +803,30 @@ export class AcpProtocolDriver implements ProtocolDriver {
         kind: typeof o.kind === "string" ? o.kind : "allow_once",
       }));
 
+    const toolName =
+      (typeof toolCall.title === "string" && toolCall.title.trim()) ||
+      (typeof toolCall.kind === "string" && toolCall.kind.trim()) ||
+      "Tool";
+    const toolKind = typeof toolCall.kind === "string" ? toolCall.kind.trim().toLowerCase() : "";
+    const deniedTools = this.opts.acpConfig?.deniedTools;
+    if (deniedTools && deniedTools.length > 0) {
+      const lowerName = toolName.toLowerCase();
+      const matchedDenied = deniedTools.some((d) => {
+        const dl = d.trim().toLowerCase();
+        return dl && (lowerName === dl || toolKind === dl || lowerName.includes(dl));
+      });
+      if (matchedDenied) {
+        const denyOpt = acpOptions.find((o) => mapAcpOptionKind(o.kind) === "deny");
+        this.rpc?.respondResult(
+          req.id,
+          denyOpt
+            ? { outcome: { outcome: "selected", optionId: denyOpt.optionId } }
+            : { outcome: { outcome: "cancelled" } },
+        );
+        return;
+      }
+    }
+
     // Auto-approve only when explicitly configured with bypass permissions
     if (this.opts.acpConfig?.bypassPermissions) {
       const allowOpt =
@@ -822,11 +846,6 @@ export class AcpProtocolDriver implements ProtocolDriver {
       rpcId: req.id,
       options: acpOptions,
     });
-
-    const toolName =
-      (typeof toolCall.title === "string" && toolCall.title.trim()) ||
-      (typeof toolCall.kind === "string" && toolCall.kind.trim()) ||
-      "Tool";
     const rawInput = toolCall.rawInput;
     const detail =
       typeof rawInput === "string"

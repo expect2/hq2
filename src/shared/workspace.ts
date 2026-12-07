@@ -322,7 +322,7 @@ export function resolveGroupMemberSessions(
   const result: AgentSession[] = [];
 
   for (const s of allSessions) {
-    if (s.kind === "assistant") continue;
+    if (s.kind === "assistant" || s.kind === "work") continue;
     if (sessionIdSet.has(s.id) || (s.teamId && teamIdSet.has(s.teamId))) {
       if (!seen.has(s.id)) {
         seen.add(s.id);
@@ -644,6 +644,7 @@ export function resolveHumanMessageRecipients(
   // Match explicit mentions against ALL sessions (running + stopped) so stopped targets are never redirected!
   let matchedExplicitIntent = hasAll;
   for (const s of input.allSessions) {
+    if (s.kind === "work") continue;
     const profileLower = s.boardProfile?.toLowerCase();
     const nameLower = s.name.toLowerCase();
     const team = s.teamId ? teamsById.get(s.teamId) : undefined;

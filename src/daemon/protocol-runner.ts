@@ -97,8 +97,9 @@ interface ProtocolRuntimeEntry {
   steerChain: Promise<unknown>;
   closingForAttach: boolean;
   closingForStop: boolean;
-  pendingInteraction: PendingInteraction | null;
-  pendingPermissionItemId: string | null;
+  /** Active pending interactions strictly keyed by `interaction.id` (never overwritten by concurrent requests). */
+  pendingInteractions: Map<string, PendingInteraction>;
+  pendingPermissionItemIds: Map<string, string>;
   autoApprovePermissions: boolean;
   allowedTools: Set<string>;
   plan: SessionPlanState | null;
@@ -284,8 +285,8 @@ export class ProtocolSessionManager {
         steerChain: Promise.resolve(),
         closingForAttach: false,
         closingForStop: false,
-        pendingInteraction: null,
-        pendingPermissionItemId: null,
+        pendingInteractions: new Map(),
+        pendingPermissionItemIds: new Map(),
         autoApprovePermissions: Boolean(session.autoApprovePermissions),
         allowedTools: new Set(),
         plan: null,
@@ -379,6 +380,7 @@ export class ProtocolSessionManager {
     const items = store.getItems(maxItems);
     const queuedMessages = entry?.queue.map((q) => q.text) ?? [];
     const activeAction = entry?.busy ? (entry.activeAction ?? "Working") : undefined;
+    const pendingList = entry ? [...entry.pendingInteractions.values()] : [];
 
     return {
       sessionId: session.id,
@@ -387,7 +389,8 @@ export class ProtocolSessionManager {
       turnStartedAt: entry?.busy ? entry.turnStartedAt : undefined,
       queuedMessages,
       model: session.model ?? session.settings.model,
-      pendingInteraction: entry?.pendingInteraction ?? null,
+      pendingInteraction: pendingList[0] ?? null,
+      ...(pendingList.length > 0 ? { pendingInteractions: pendingList } : {}),
       plan: entry?.plan ?? null,
       contextUsage: entry?.contextUsage ?? null,
       availableCommands: entry?.availableCommands.length ? [...entry.availableCommands] : undefined,
@@ -441,11 +444,19 @@ export class ProtocolSessionManager {
   }
 
   hasPendingPermission(sessionId: string): boolean {
-    return Boolean(this.entries.get(sessionId)?.pendingInteraction);
+    return (this.entries.get(sessionId)?.pendingInteractions.size ?? 0) > 0;
   }
 
   getPendingInteraction(sessionId: string): PendingInteraction | null {
-    return this.entries.get(sessionId)?.pendingInteraction ?? null;
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.pendingInteractions.size === 0) return null;
+    return entry.pendingInteractions.values().next().value ?? null;
+  }
+
+  getPendingInteractions(sessionId: string): PendingInteraction[] {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.pendingInteractions.size === 0) return [];
+    return [...entry.pendingInteractions.values()];
   }
 
   getQueuedCount(sessionId: string): number {
@@ -603,7 +614,7 @@ export class ProtocolSessionManager {
         entry.runSeq !== expectedRunSeq ||
         !entry.busy ||
         entry.draining ||
-        entry.pendingInteraction ||
+        entry.pendingInteractions.size > 0 ||
         !entry.driver?.supportsSteer ||
         !entry.driver.steerTurn
       ) {
@@ -657,7 +668,7 @@ export class ProtocolSessionManager {
     if (
       entry.busy &&
       !entry.draining &&
-      !entry.pendingInteraction &&
+      entry.pendingInteractions.size === 0 &&
       !isLocalModelSwitch &&
       options?.steerIfBusy === true
     ) {
@@ -748,7 +759,7 @@ export class ProtocolSessionManager {
       return { steered: true, queued: false };
     }
 
-    if (entry.pendingInteraction) {
+    if (entry.pendingInteractions.size > 0) {
       entry.queue.push({
         text: trimmed,
         source: options?.source,
@@ -786,9 +797,11 @@ export class ProtocolSessionManager {
     response: InteractionResponsePayload & { interactionId?: string },
   ): boolean {
     const entry = this.entries.get(sessionId);
-    if (!entry || !entry.pendingInteraction || !entry.driver) return false;
-    const interaction = entry.pendingInteraction;
-    if (response.interactionId && response.interactionId !== interaction.id) {
+    if (!entry || entry.pendingInteractions.size === 0 || !entry.driver) return false;
+    const interaction = response.interactionId
+      ? entry.pendingInteractions.get(response.interactionId)
+      : entry.pendingInteractions.values().next().value;
+    if (!interaction) {
       return false;
     }
 
@@ -796,7 +809,7 @@ export class ProtocolSessionManager {
       ? interaction.options.find((o) => o.id === response.optionId)
       : undefined;
     const effectiveDecision = response.decision ?? matchedOption?.decision;
-    const permItemId = entry.pendingPermissionItemId;
+    const permItemId = entry.pendingPermissionItemIds.get(interaction.id) ?? null;
 
     const isDeny =
       effectiveDecision === "deny" ||
@@ -838,7 +851,8 @@ export class ProtocolSessionManager {
       this.hooks.onAutoApproveChanged?.(sessionId, true);
     }
 
-    entry.pendingInteraction = null;
+    entry.pendingInteractions.delete(interaction.id);
+    entry.pendingPermissionItemIds.delete(interaction.id);
 
     const store = this.getStore(sessionId);
     if (permItemId) {
@@ -852,7 +866,22 @@ export class ProtocolSessionManager {
         }
         store.persist();
       }
-      entry.pendingPermissionItemId = null;
+    }
+
+    const nextPending = entry.pendingInteractions.values().next().value as PendingInteraction | undefined;
+    if (nextPending) {
+      entry.activeAction =
+        nextPending.kind === "question"
+          ? `Question: ${truncateSingleLine(nextPending.title, 48)}`
+          : `Permission required: ${nextPending.toolName ?? "Tool"}`;
+      this.hooks.onStatusChange(
+        sessionId,
+        "waiting_for_input",
+        nextPending.detail
+          ? `${nextPending.toolName ?? nextPending.title}: ${truncateSingleLine(nextPending.detail, 80)}`
+          : nextPending.title,
+      );
+      return true;
     }
 
     entry.activeAction = isDeny
@@ -866,7 +895,7 @@ export class ProtocolSessionManager {
 
   /**
    * Enables or disables automatic permission approval for a session.
-   * When enabled while a permission prompt is already pending, immediately approves it.
+   * When enabled while permission prompts are already pending, immediately approves them.
    */
   setAutoApprovePermissions(sessionId: string, enabled: boolean): boolean {
     const entry = this.entries.get(sessionId);
@@ -874,12 +903,19 @@ export class ProtocolSessionManager {
       entry.autoApprovePermissions = enabled;
       if (!enabled) {
         entry.allowedTools.clear();
-      } else if (entry.pendingInteraction?.kind === "permission" && entry.driver) {
-        this.respondInteraction(sessionId, {
-          interactionId: entry.pendingInteraction.id,
-          decision: "allow_always",
-        });
-        return true;
+      } else if (entry.driver) {
+        const pendingPerms = [...entry.pendingInteractions.values()].filter(
+          (i) => i.kind === "permission",
+        );
+        if (pendingPerms.length > 0) {
+          for (const perm of pendingPerms) {
+            this.respondInteraction(sessionId, {
+              interactionId: perm.id,
+              decision: "allow_always",
+            });
+          }
+          return true;
+        }
       }
     }
     this.hooks.onAutoApproveChanged?.(sessionId, enabled);
@@ -909,8 +945,8 @@ export class ProtocolSessionManager {
       entry.queue.length = 0;
       this.hooks.onQueueChanged(sessionId, 0);
     }
-    entry.pendingInteraction = null;
-    entry.pendingPermissionItemId = null;
+    entry.pendingInteractions.clear();
+    entry.pendingPermissionItemIds.clear();
     entry.activeAction = undefined;
     entry.turnStartedAt = undefined;
     entry.busy = false;
@@ -1249,7 +1285,7 @@ export class ProtocolSessionManager {
           entry.driver.respondInteraction(interaction.id, { decision: "allow_always" });
           return;
         }
-        entry.pendingInteraction = interaction;
+        entry.pendingInteractions.set(interaction.id, interaction);
         const permItem = store.push({
           id: store.nextId("perm"),
           kind: "permission",
@@ -1260,7 +1296,7 @@ export class ProtocolSessionManager {
           status: "pending",
           timestamp: interaction.requestedAt,
         });
-        entry.pendingPermissionItemId = permItem.id;
+        entry.pendingPermissionItemIds.set(interaction.id, permItem.id);
         entry.activeAction =
           interaction.kind === "question"
             ? `Question: ${truncateSingleLine(interaction.title, 48)}`
@@ -1274,17 +1310,21 @@ export class ProtocolSessionManager {
         );
       },
 
-      onInteractionResolved: (_id, status, comment) => {
-        if (entry.pendingPermissionItemId) {
-          const permItem = store.findById(entry.pendingPermissionItemId);
-          if (permItem?.kind === "permission") {
-            permItem.status = status;
-            if (comment?.trim()) permItem.comment = comment.trim();
-            store.persist();
+      onInteractionResolved: (id, status, comment) => {
+        const resolvedId = id || entry.pendingInteractions.keys().next().value;
+        if (resolvedId) {
+          const permItemId = entry.pendingPermissionItemIds.get(resolvedId);
+          if (permItemId) {
+            const permItem = store.findById(permItemId);
+            if (permItem?.kind === "permission") {
+              permItem.status = status;
+              if (comment?.trim()) permItem.comment = comment.trim();
+              store.persist();
+            }
           }
-          entry.pendingPermissionItemId = null;
+          entry.pendingPermissionItemIds.delete(resolvedId);
+          entry.pendingInteractions.delete(resolvedId);
         }
-        entry.pendingInteraction = null;
       },
 
       onTurnCompleted: (meta) => {
@@ -1329,8 +1369,8 @@ export class ProtocolSessionManager {
         const hadApiActivity = hasTokens || (!promptWasSlash && entry.turnHadModelActivity);
         const succeeded = !quotaSig && !hadError && !meta?.interrupted;
         entry.busy = false;
-        entry.pendingInteraction = null;
-        entry.pendingPermissionItemId = null;
+        entry.pendingInteractions.clear();
+        entry.pendingPermissionItemIds.clear();
         entry.activeAction = undefined;
         entry.turnStartedAt = undefined;
         entry.activeTurnPrompt = undefined;
@@ -1447,8 +1487,8 @@ export class ProtocolSessionManager {
 
         this.finishActiveThinking(entry);
         this.finishActiveAssistant(entry);
-        entry.pendingInteraction = null;
-        entry.pendingPermissionItemId = null;
+        entry.pendingInteractions.clear();
+        entry.pendingPermissionItemIds.clear();
         entry.activeAction = undefined;
         entry.turnStartedAt = undefined;
 

@@ -60,15 +60,27 @@ import type {
   NotificationPriority,
   NotificationStatusSnapshot,
   PendingNotificationAuthRequest,
+  PendingWorkCleanupRequest,
   QuotaSignal,
   ResolveIde2TargetsParams,
+  RespondWorkCleanupParams,
+  SpawnWorkParams,
+  SpawnWorkResult,
   Team,
   TeamAddMemberParams,
   UpdateHq2ConfigParams,
   UpdateTeamContextParams,
+  UpdateTeamSettingsParams,
   UpdateTeamTemplateParams,
   UserMessageSource,
   WakeupEvent,
+  WorkDoneParams,
+  WorkDoneResult,
+  WorkListItem,
+  WorkListParams,
+  WorkSendParams,
+  WorkSendResult,
+  WorkStopParams,
 } from "../shared/protocol.js";
 import { NdjsonRpcPeer } from "../shared/rpc-stdio.js";
 import {
@@ -183,11 +195,14 @@ import {
 } from "./ssh-host.js";
 import { formatShellCommand, TmuxController } from "./tmux.js";
 import {
+  createManagedWorktree,
   discoverIde2Repos,
   ensureGitInfoExclude,
   ensureRemoteRepoClone,
   findWorkspaceRoot,
   inspectGitRepo,
+  inspectWorktreeState,
+  removeManagedWorktree,
   sortIde2RepoCandidates,
 } from "./worktree.js";
 
@@ -195,6 +210,10 @@ export const HQ2_VERSION = "0.1.0";
 export const CRASH_LOOP_THRESHOLD = 4;
 export const CRASH_LOOP_WINDOW_MS = 120_000;
 export const WAKEUP_FLUSH_DELAY_MS = 1_500;
+export const MAX_ACTIVE_WORKS_PER_AGENT = 3;
+
+export const WORK_SUBAGENTS_ALLOWED_LINE = "You may split this work across subagents.";
+export const WORK_SUBAGENTS_DISABLED_LINE = "Do this work yourself; subagents are not available.";
 
 export interface Hq2DaemonOptions {
   hq2Home?: string;
@@ -251,6 +270,8 @@ export class Hq2Daemon {
   private readonly previewMode: boolean;
   private readonly requirePreviewGreeting: boolean;
   private readonly greetedPreviewPeers = new WeakSet<NdjsonRpcPeer>();
+  /** Atomic in-flight reservation counter per owning persistent agent so concurrent `hq2 spawn` calls never exceed 3. */
+  private readonly reservedWorkSlotsByOwner = new Map<string, number>();
   private readonly spawnRemoteTransport?: RemoteHostConnectionOptions["spawnTransport"];
   private readonly execGh?: ExecGhFn;
   private readonly openBrowser?: (url: string) => boolean;
@@ -376,7 +397,7 @@ export class Hq2Daemon {
       getFleetAgents: () => {
         const teamById = new Map(this.getMergedTeams().map((t) => [t.id, t.name]));
         return this.getMergedSessions()
-          .filter((s) => s.status !== "stopped" && s.kind !== "assistant")
+          .filter((s) => s.status !== "stopped" && s.kind !== "assistant" && s.kind !== "work")
           .map((s) => ({
             id: s.id,
             name: s.name,
@@ -500,7 +521,7 @@ export class Hq2Daemon {
           }
           const effectivePersistentRules = await this.buildEffectivePersistentRules(session);
           const codexTeamRule =
-            session.harness === "codex" && session.teamId
+            session.harness === "codex" && session.teamId && session.kind !== "work"
               ? await this.renderSystemPrompt(
                   "codex-team-rules",
                   {
@@ -526,13 +547,18 @@ export class Hq2Daemon {
           await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
           const boardTarget = this.boardRouter.getResolvedTarget();
           const env: Record<string, string> = {
-            ...boardTarget.env,
-            ...(session.boardProfile
+            ...(session.kind === "work" ? {} : boardTarget.env),
+            ...(session.kind === "work"
               ? {
-                  BOARD_PROFILE: session.boardProfile,
-                  HQ2_BOARD_PROFILE: session.boardProfile,
+                  HQ2_SESSION_KIND: "work",
+                  HQ2_WORK_ID: session.work?.workId ?? session.id,
                 }
-              : {}),
+              : session.boardProfile
+                ? {
+                    BOARD_PROFILE: session.boardProfile,
+                    HQ2_BOARD_PROFILE: session.boardProfile,
+                  }
+                : {}),
             ...built.env,
           };
           return { built, env };
@@ -592,8 +618,8 @@ export class Hq2Daemon {
           }
           this.saveState();
           this.updateWaitingBanner();
-          this.broadcast({ type: "session.updated", session: s });
-          if (s.kind === "assistant") {
+          this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(s) });
+          if (s.kind === "assistant" || s.kind === "work") {
             this.broadcastSnapshot();
           }
         },
@@ -615,6 +641,10 @@ export class Hq2Daemon {
           this.handlePostResetProbeTurnCompleted(s);
           if (info?.succeeded && info?.hadApiActivity) {
             void this.handleHealthyTurnQuotaRecovery(s);
+          }
+          if (s.kind === "work" && s.work) {
+            void this.handleWorkTurnCompleted(s, info);
+            return;
           }
           // Protocol-mode sessions get their held wakeups from the runner's drain step
           // (`takePendingThreadNotes`), merged with any queued agent messages.
@@ -987,6 +1017,7 @@ export class Hq2Daemon {
         : undefined,
       boardAuth: this.cachedBoardAuth,
       pendingNotificationAuthRequests: [...this.pendingNotificationAuth.values()],
+      pendingWorkCleanups: [...(this.state.pendingWorkCleanups ?? [])],
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.quotaManager.getAllStates(),
@@ -1191,7 +1222,7 @@ export class Hq2Daemon {
         throw new Error(`Team "${tid}" not found.`);
       }
       conversationKind = "team";
-      participants = allSessions.filter((s) => s.teamId === team.id && s.kind !== "assistant");
+      participants = allSessions.filter((s) => s.teamId === team.id && s.kind !== "assistant" && s.kind !== "work");
       channel = team.boardChannel;
       pointPersonOverrideId = this.workspaceStore.getState().pointPersonByConversation[convId];
     } else {
@@ -1324,7 +1355,7 @@ export class Hq2Daemon {
       const team = this.getMergedTeams().find((t) => t.id === tid || t.name === tid);
       if (!team) throw new Error(`Team "${tid}" not found.`);
       title = `#${team.name}`;
-      members = allSessions.filter((s) => s.teamId === team.id && s.kind !== "assistant");
+      members = allSessions.filter((s) => s.teamId === team.id && s.kind !== "assistant" && s.kind !== "work");
     } else if (convId.startsWith("group:")) {
       const gid = convId.slice(6);
       const group = this.workspaceStore.getState().groups.find((g) => g.id === gid);
@@ -3426,6 +3457,10 @@ export class Hq2Daemon {
       ...(template ? { templateName: template.name } : {}),
       task: params.task?.trim() || undefined,
       context: resolvedContext,
+      ...(params.subagents ?? template?.defaults.subagents
+        ? { subagents: params.subagents ?? template?.defaults.subagents }
+        : {}),
+      ...(params.ephemeralSubagents ? { ephemeralSubagents: params.ephemeralSubagents } : {}),
       boardChannel: `hq/${teamSlug}`,
       cwd: absCwd,
       repoRoot: repoInfo?.repoRoot,
@@ -3454,12 +3489,13 @@ export class Hq2Daemon {
       const mergedSettings: HarnessSettings = template
         ? {
             permissions: template.defaults.permissions,
-            subagents: template.defaults.subagents,
+            subagents: team.subagents ?? template.defaults.subagents,
             swarmsAndWorkflows: template.defaults.swarmsAndWorkflows,
             ...(planned.slot.settings ?? {}),
           }
         : {
             permissions: "auto",
+            ...(team.subagents ? { subagents: team.subagents } : {}),
             ...(planned.slot.settings ?? {}),
           };
 
@@ -4282,7 +4318,9 @@ export class Hq2Daemon {
 
     team.templateName = nextTemplate?.name;
     const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
-    const members = this.state.sessions.filter((s) => s.teamId === team.id);
+    const members = this.state.sessions.filter(
+      (s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant",
+    );
 
     for (const s of members) {
       const profile = s.boardProfile ?? `${team.name}-${sanitizeSlug(s.name)}`;
@@ -4346,6 +4384,620 @@ export class Hq2Daemon {
     }
 
     return team;
+  }
+
+  async updateTeamSettings(params: UpdateTeamSettingsParams): Promise<Team> {
+    const team = this.state.teams.find(
+      (t) => t.id === params.target || t.name === params.target,
+    );
+    if (!team) {
+      throw new Error(`Team "${params.target}" not found.`);
+    }
+    if (params.subagents !== undefined) {
+      team.subagents = params.subagents;
+      // Keep persistent team members' subagents setting aligned when explicitly toggled
+      for (const s of this.state.sessions) {
+        if (s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant") {
+          s.settings = { ...s.settings, subagents: params.subagents };
+          if (s.runtimeMode === "protocol" && !this.protocolManager.isBusy(s.id)) {
+            await this.protocolManager.stopSession(s.id, { forAttach: true });
+          }
+          this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(s) });
+        }
+      }
+    }
+    if (params.ephemeralSubagents !== undefined) {
+      team.ephemeralSubagents = params.ephemeralSubagents;
+    }
+    this.saveState();
+    this.broadcast({ type: "team.updated", team });
+    this.broadcastSnapshot();
+    return team;
+  }
+
+  /**
+   * Resolves whether an ephemeral work spawned by `owner` may use its harness's native subagents.
+   * Honors the team's `ephemeralSubagents` switch (`on`/`off`), defaulting to the team's existing
+   * `subagents` setting (and then the owner's own `settings.subagents`, defaulting to allowed).
+   */
+  resolveEphemeralSubagentsForSession(owner: AgentSession): boolean {
+    const team = owner.teamId
+      ? this.state.teams.find((t) => t.id === owner.teamId)
+      : undefined;
+    const explicit = team?.ephemeralSubagents;
+    if (explicit === "on") return true;
+    if (explicit === "off") return false;
+    const teamDefault = team?.subagents;
+    if (teamDefault === "on") return true;
+    if (teamDefault === "off") return false;
+    if (owner.settings.subagents === "off") return false;
+    return true;
+  }
+
+  private deriveWorkTitle(brief: string, explicitTitle?: string): string {
+    const candidate = (explicitTitle?.trim() || brief.trim().split(/\r?\n/)[0] || "work")
+      .replace(/^#+\s+/, "")
+      .replace(/[*_`]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!candidate) return "work";
+    return candidate.length <= 56 ? candidate : `${candidate.slice(0, 55).trimEnd()}…`;
+  }
+
+  private allocateWorkId(): string {
+    const existing = new Set(
+      this.state.sessions.flatMap((s) => [s.id, s.work?.workId].filter((x): x is string => Boolean(x))),
+    );
+    const worktreesDir = getHq2Paths(this.hq2Home).worktreesDir;
+    for (let i = 0; i < 32; i++) {
+      const id = `w${randomUUID().replace(/-/g, "").slice(0, 6)}`;
+      if (!existing.has(id) && !existsSync(join(worktreesDir, id))) {
+        return id;
+      }
+    }
+    return `w${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+  }
+
+  private findWorkSession(workIdOrSessionId: string): AgentSession | undefined {
+    const target = workIdOrSessionId.trim();
+    if (!target) return undefined;
+    return this.state.sessions.find(
+      (s) => s.kind === "work" && (s.id === target || s.work?.workId === target || s.name === target),
+    );
+  }
+
+  async spawnWork(params: SpawnWorkParams): Promise<SpawnWorkResult> {
+    const brief = params.brief?.trim();
+    if (!brief) {
+      throw new Error("`hq2 spawn` requires a brief.");
+    }
+    const callerId = params.callerSessionId?.trim();
+    if (!callerId) {
+      throw new Error("`hq2 spawn` must be invoked from a persistent agent session ($HQ2_SESSION_ID).");
+    }
+    const caller = this.state.sessions.find((s) => s.id === callerId);
+    if (!caller) {
+      throw new Error(`Owning agent session "${callerId}" not found.`);
+    }
+    if (caller.kind === "work") {
+      throw new Error("Ephemeral work sessions cannot run `hq2 spawn`.");
+    }
+    if (caller.kind === "assistant") {
+      throw new Error("The hq2 Assistant cannot spawn ephemeral work sessions.");
+    }
+    if (!this.supportsProtocol(caller.harness)) {
+      throw new Error(`Harness "${caller.harness}" does not support headless ephemeral work sessions.`);
+    }
+
+    // Reserve a slot synchronously BEFORE any `await` so concurrent `hq2 spawn` calls never exceed 3!
+    const existingActive = this.state.sessions.filter(
+      (s) =>
+        s.kind === "work" &&
+        s.work?.ownerSessionId === caller.id &&
+        s.work.state !== "done",
+    ).length;
+    const inFlight = this.reservedWorkSlotsByOwner.get(caller.id) ?? 0;
+    if (existingActive + inFlight >= MAX_ACTIVE_WORKS_PER_AGENT) {
+      throw new Error(
+        `Active work limit reached (${MAX_ACTIVE_WORKS_PER_AGENT} max per agent). Finish or stop an existing work with \`hq2 spawn done <id>\` or \`hq2 spawn stop <id>\`.`,
+      );
+    }
+    this.reservedWorkSlotsByOwner.set(caller.id, inFlight + 1);
+
+    try {
+      const repoInfo = await inspectGitRepo(caller.repoRoot ?? caller.cwd);
+      if (!repoInfo) {
+        throw new Error(
+          `Cannot create an ephemeral worktree: "${caller.cwd}" is not inside a Git repository.`,
+        );
+      }
+      const team = caller.teamId
+        ? this.state.teams.find((t) => t.id === caller.teamId)
+        : undefined;
+      const workId = this.allocateWorkId();
+      const title = this.deriveWorkTitle(brief, params.title);
+      const createdWt = await createManagedWorktree({
+        repoRoot: repoInfo.repoRoot,
+        workId,
+        baseRef: team?.baseRef ?? repoInfo.defaultBaseRef,
+        hq2Home: this.hq2Home,
+      });
+
+      const subagentsAllowed = this.resolveEphemeralSubagentsForSession(caller);
+      const boundThreadId = caller.activeBoardThreadId ?? caller.activeBoardThreadIds?.[0];
+      const boundChannel = caller.activeBoardChannel ?? team?.boardChannel;
+      const now = new Date().toISOString();
+
+      // Same powers as its owner, never more: inherit permissions, sandbox, model, effort.
+      const workSettings: HarnessSettings = {
+        ...(caller.settings.model ? { model: caller.settings.model } : {}),
+        ...(caller.settings.effort ? { effort: caller.settings.effort } : {}),
+        ...(caller.settings.permissions ? { permissions: caller.settings.permissions } : {}),
+        ...(caller.settings.sandbox ? { sandbox: caller.settings.sandbox } : {}),
+        subagents: subagentsAllowed ? "on" : "off",
+        swarmsAndWorkflows: "off",
+        ...(caller.settings.extraArgs ? { extraArgs: [...caller.settings.extraArgs] } : {}),
+      };
+
+      const workSession: AgentSession = {
+        id: workId,
+        name: workId,
+        kind: "work",
+        title,
+        teamId: caller.teamId,
+        host: "local",
+        harness: caller.harness,
+        settings: workSettings,
+        model: caller.model ?? caller.settings.model,
+        repoRoot: repoInfo.repoRoot,
+        repoOriginUrl: repoInfo.originUrl,
+        cwd: createdWt.worktreePath,
+        branch: createdWt.branch,
+        tmuxSession: `hq2-work-${workId}`,
+        runtimeMode: "protocol",
+        ...(caller.autoApprovePermissions ? { autoApprovePermissions: true } : {}),
+        desiredState: "running",
+        status: "working",
+        statusDetail: `Working on "${title}"`,
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        initialPrompt: brief,
+        createdAt: now,
+        lastActivityAt: now,
+        lastMessageAt: now,
+        work: {
+          workId,
+          ownerSessionId: caller.id,
+          ownerName: caller.name,
+          ...(boundThreadId ? { threadId: boundThreadId } : {}),
+          ...(boundChannel ? { channel: boundChannel } : {}),
+          title,
+          brief,
+          worktreePath: createdWt.worktreePath,
+          branch: createdWt.branch,
+          baseRef: createdWt.baseRef,
+          state: "running",
+          subagentsAllowed,
+          passSeq: 1,
+          resultDelivered: false,
+        },
+      };
+
+      this.state.sessions.push(workSession);
+      this.saveState();
+      this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+      this.broadcastSnapshot();
+
+      const subagentLine = subagentsAllowed
+        ? WORK_SUBAGENTS_ALLOWED_LINE
+        : WORK_SUBAGENTS_DISABLED_LINE;
+      const initialPrompt = `${subagentLine}\n\n${brief}`;
+      void this.protocolManager
+        .sendMessage(workSession, initialPrompt, {
+          source: { kind: "system", label: caller.name },
+          bypassQuotaPause: true,
+        })
+        .catch((err) => {
+          this.log(
+            "warn",
+            `Failed to start ephemeral work ${workId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+
+      return {
+        workId,
+        sessionId: workSession.id,
+        title,
+        branch: createdWt.branch,
+        worktreePath: createdWt.worktreePath,
+        ...(boundThreadId ? { threadId: boundThreadId } : {}),
+        subagentsAllowed,
+      };
+    } finally {
+      const next = (this.reservedWorkSlotsByOwner.get(caller.id) ?? 1) - 1;
+      if (next <= 0) this.reservedWorkSlotsByOwner.delete(caller.id);
+      else this.reservedWorkSlotsByOwner.set(caller.id, next);
+    }
+  }
+
+  async sendToWork(params: WorkSendParams): Promise<WorkSendResult> {
+    const message = params.message?.trim();
+    if (!message) {
+      throw new Error("`hq2 spawn send` requires a message.");
+    }
+    const workSession = this.findWorkSession(params.workId);
+    if (!workSession || !workSession.work) {
+      throw new Error(`Work "${params.workId}" not found.`);
+    }
+    const callerId = params.callerSessionId?.trim();
+    if (callerId && callerId !== workSession.work.ownerSessionId) {
+      throw new Error(
+        `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}; only its owner can send follow-up instructions.`,
+      );
+    }
+    if (workSession.work.state === "done") {
+      throw new Error(`Work "${workSession.work.workId}" is already done.`);
+    }
+    if (!existsSync(workSession.work.worktreePath)) {
+      throw new Error(`Worktree folder no longer exists: ${workSession.work.worktreePath}`);
+    }
+
+    workSession.work.passSeq += 1;
+    workSession.work.resultDelivered = false;
+    workSession.work.state = "running";
+    workSession.desiredState = "running";
+    workSession.status = "working";
+    workSession.statusDetail = `Follow-up on "${workSession.work.title}"`;
+    workSession.lastActivityAt = new Date().toISOString();
+    workSession.lastMessageAt = workSession.lastActivityAt;
+    this.saveState();
+    this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+    this.broadcastSnapshot();
+
+    const res = await this.protocolManager.sendMessage(workSession, message, {
+      source: { kind: "peer", label: workSession.work.ownerName },
+      bypassQuotaPause: true,
+    });
+
+    return {
+      workId: workSession.work.workId,
+      sessionId: workSession.id,
+      state: workSession.work.state,
+      queued: res.queued,
+      branch: workSession.work.branch,
+      worktreePath: workSession.work.worktreePath,
+    };
+  }
+
+  async stopWork(params: WorkStopParams): Promise<WorkListItem> {
+    const workSession = this.findWorkSession(params.workId);
+    if (!workSession || !workSession.work) {
+      throw new Error(`Work "${params.workId}" not found.`);
+    }
+    const callerId = params.callerSessionId?.trim();
+    if (callerId && callerId !== workSession.work.ownerSessionId) {
+      throw new Error(
+        `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}.`,
+      );
+    }
+    await this.protocolManager.stopSession(workSession.id, { clearQueue: true });
+    if (workSession.work.state === "running") {
+      workSession.work.state = "interrupted";
+    }
+    workSession.desiredState = "stopped";
+    workSession.status = "stopped";
+    workSession.statusDetail = "Stopped by owner";
+    workSession.lastActivityAt = new Date().toISOString();
+    this.saveState();
+    this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+    this.broadcastSnapshot();
+    return this.toWorkListItem(workSession);
+  }
+
+  async completeWork(params: WorkDoneParams): Promise<WorkDoneResult> {
+    const workSession = this.findWorkSession(params.workId);
+    if (!workSession || !workSession.work) {
+      throw new Error(`Work "${params.workId}" not found.`);
+    }
+    const callerId = params.callerSessionId?.trim();
+    if (callerId && callerId !== workSession.work.ownerSessionId) {
+      throw new Error(
+        `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}.`,
+      );
+    }
+
+    await this.protocolManager.stopSession(workSession.id, { clearQueue: true });
+    const now = new Date().toISOString();
+    workSession.work.state = "done";
+    workSession.work.doneAt = now;
+    workSession.desiredState = "stopped";
+    workSession.status = "stopped";
+    workSession.statusDetail = undefined;
+    workSession.lastActivityAt = now;
+
+    const repoRoot = workSession.repoRoot ?? dirname(workSession.work.worktreePath);
+    const inspection = await inspectWorktreeState({
+      repoRoot,
+      worktreePath: workSession.work.worktreePath,
+      branch: workSession.work.branch,
+      baseRef: workSession.work.baseRef,
+    });
+
+    if (!inspection.exists || (!inspection.dirty && inspection.merged)) {
+      const removed = await removeManagedWorktree({
+        repoRoot,
+        worktreePath: workSession.work.worktreePath,
+        branch: workSession.work.branch,
+        force: false,
+      });
+      if (removed.removed) {
+        workSession.work.cleanupBlockedReason = undefined;
+        this.removePendingWorkCleanupByWorkId(workSession.work.workId);
+        this.saveState();
+        this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+        this.broadcastSnapshot();
+        return {
+          workId: workSession.work.workId,
+          sessionId: workSession.id,
+          removedWorktree: true,
+          worktreePath: workSession.work.worktreePath,
+          branch: workSession.work.branch,
+        };
+      }
+      inspection.reason = removed.reason ?? "git worktree remove failed";
+    }
+
+    // Dirty or unmerged: keep the worktree intact and surface a Request for Meir!
+    const reason = inspection.reason ?? "uncommitted changes or unmerged commits";
+    workSession.work.cleanupBlockedReason = reason;
+    const reqId = `work-cleanup-${workSession.work.workId}`;
+    const pendingList = (this.state.pendingWorkCleanups ?? []).filter(
+      (r) => r.workId !== workSession.work!.workId,
+    );
+    const cleanupReq: PendingWorkCleanupRequest = {
+      id: reqId,
+      workId: workSession.work.workId,
+      workSessionId: workSession.id,
+      workTitle: workSession.work.title,
+      ownerSessionId: workSession.work.ownerSessionId,
+      ownerName: workSession.work.ownerName,
+      teamId: workSession.teamId,
+      worktreePath: workSession.work.worktreePath,
+      branch: workSession.work.branch,
+      baseRef: workSession.work.baseRef,
+      dirty: inspection.dirty,
+      unmerged: !inspection.merged,
+      reason,
+      requestedAt: now,
+    };
+    pendingList.push(cleanupReq);
+    this.state.pendingWorkCleanups = pendingList;
+    this.saveState();
+    this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+    this.broadcastSnapshot();
+
+    return {
+      workId: workSession.work.workId,
+      sessionId: workSession.id,
+      removedWorktree: false,
+      worktreePath: workSession.work.worktreePath,
+      branch: workSession.work.branch,
+      reason,
+      cleanupRequestId: reqId,
+    };
+  }
+
+  async respondWorkCleanup(
+    params: RespondWorkCleanupParams,
+  ): Promise<{ ok: boolean; removed: boolean; workId?: string; reason?: string }> {
+    const list = this.state.pendingWorkCleanups ?? [];
+    const req = list.find((r) => r.id === params.requestId || r.workId === params.requestId);
+    if (!req) {
+      return { ok: false, removed: false, reason: "Cleanup request not found." };
+    }
+    const workSession = this.findWorkSession(req.workId);
+    let removed = false;
+    let reason: string | undefined;
+    if (params.action === "remove") {
+      const repoRoot = workSession?.repoRoot ?? dirname(req.worktreePath);
+      const res = await removeManagedWorktree({
+        repoRoot,
+        worktreePath: req.worktreePath,
+        branch: req.branch,
+        force: true,
+      });
+      removed = res.removed;
+      reason = res.reason;
+      if (workSession?.work) {
+        workSession.work.cleanupBlockedReason = removed ? undefined : reason;
+      }
+    } else if (workSession?.work) {
+      workSession.work.cleanupBlockedReason = "Kept by operator";
+    }
+
+    const next = list.filter((r) => r.id !== req.id);
+    this.state.pendingWorkCleanups = next.length > 0 ? next : undefined;
+    this.saveState();
+    if (workSession) {
+      this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+    }
+    this.broadcastSnapshot();
+    return { ok: true, removed, workId: req.workId, ...(reason ? { reason } : {}) };
+  }
+
+  listWorks(params: WorkListParams = {}): WorkListItem[] {
+    const callerId = params.callerSessionId?.trim();
+    const includeDone = Boolean(params.includeDone);
+    return this.state.sessions
+      .filter((s) => {
+        if (s.kind !== "work" || !s.work) return false;
+        if (callerId && s.work.ownerSessionId !== callerId) return false;
+        if (!includeDone && s.work.state === "done") return false;
+        return true;
+      })
+      .map((s) => this.toWorkListItem(s))
+      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+  }
+
+  private toWorkListItem(s: AgentSession): WorkListItem {
+    const w = s.work!;
+    return {
+      workId: w.workId,
+      sessionId: s.id,
+      title: w.title,
+      state: w.state,
+      status: s.status,
+      branch: w.branch,
+      worktreePath: w.worktreePath,
+      ...(w.threadId ? { threadId: w.threadId } : {}),
+      ownerSessionId: w.ownerSessionId,
+      ownerName: w.ownerName,
+      subagentsAllowed: w.subagentsAllowed,
+      createdAt: s.createdAt,
+      lastActivityAt: s.lastActivityAt,
+      ...(w.cleanupBlockedReason ? { cleanupBlockedReason: w.cleanupBlockedReason } : {}),
+    };
+  }
+
+  private removePendingWorkCleanupByWorkId(workId: string): void {
+    if (!this.state.pendingWorkCleanups?.length) return;
+    const next = this.state.pendingWorkCleanups.filter((r) => r.workId !== workId);
+    this.state.pendingWorkCleanups = next.length > 0 ? next : undefined;
+  }
+
+  private async handleWorkTurnCompleted(
+    workSession: AgentSession,
+    info?: {
+      succeeded?: boolean;
+      hitQuota?: boolean;
+      hadError?: boolean;
+      interrupted?: boolean;
+    },
+  ): Promise<void> {
+    const work = workSession.work;
+    if (!work) return;
+    // Strict once-per-pass deduplication and never deliver for already-done/interrupted works
+    if (
+      work.state === "done" ||
+      work.state === "interrupted" ||
+      work.lastDeliveredPassSeq === work.passSeq
+    ) {
+      return;
+    }
+    work.lastDeliveredPassSeq = work.passSeq;
+    work.resultDelivered = true;
+    work.state = info?.interrupted ? "interrupted" : "review";
+
+    const transcript = this.protocolManager.getTranscript(workSession, 60);
+    let summary = "";
+    for (let i = transcript.items.length - 1; i >= 0; i--) {
+      const it = transcript.items[i]!;
+      if (it.kind === "assistant" && it.text.trim()) {
+        summary = it.text.trim();
+        break;
+      }
+    }
+    if (!summary) {
+      summary = workSession.statusDetail?.trim() || "(no summary text produced)";
+    }
+    if (summary.length > 3500) {
+      summary = `${summary.slice(0, 3500)}…`;
+    }
+    work.lastResultSummary = summary;
+
+    const repoRoot = workSession.repoRoot ?? dirname(work.worktreePath);
+    const inspection = await inspectWorktreeState({
+      repoRoot,
+      worktreePath: work.worktreePath,
+      branch: work.branch,
+      baseRef: work.baseRef,
+    }).catch(() => null);
+
+    work.lastHead = inspection?.head;
+    work.lastDiffStat = inspection?.diffStat;
+    this.saveState();
+    this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
+    this.broadcastSnapshot();
+
+    const owner = this.state.sessions.find((s) => s.id === work.ownerSessionId);
+    if (!owner) return;
+
+    const statusWord = info?.hitQuota
+      ? "quota_limited"
+      : info?.hadError
+        ? "failed"
+        : info?.interrupted
+          ? "interrupted"
+          : "completed";
+    const threadTag = work.threadId ? ` · thread ${work.threadId}` : "";
+    const diffBlock = inspection?.diffStat?.trim()
+      ? inspection.diffStat.trim()
+      : "(no diff)";
+    const message = [
+      `[Work result: ${work.workId} — "${work.title}"${threadTag}]`,
+      `Status: ${statusWord} · state: ${work.state} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+      `Branch: ${work.branch} · HEAD: ${inspection?.head ?? "unknown"} · Folder: ${work.worktreePath}`,
+      `Diff stat:\n${diffBlock}`,
+      `\nSummary:\n${summary}`,
+    ].join("\n");
+
+    await this.deliverMessageToWorkOwner(owner, message, work);
+  }
+
+  /**
+   * Delivers a work result or restart-interruption notice back to its owning persistent agent
+   * strictly as peer traffic (`isHuman: false`, `steerIfBusy: false`) so it NEVER interrupts
+   * or mid-run steers an active turn of the owner.
+   */
+  private async deliverMessageToWorkOwner(
+    owner: AgentSession,
+    message: string,
+    work: NonNullable<AgentSession["work"]>,
+  ): Promise<void> {
+    if (owner.desiredState !== "running") return;
+    if (owner.runtimeMode === "protocol") {
+      await this.protocolManager
+        .sendMessage(owner, message, {
+          source: { kind: "peer", label: `work:${work.workId}`, channel: work.channel },
+          steerIfBusy: false,
+        })
+        .catch((err) => {
+          this.log(
+            "warn",
+            `Failed to deliver work result ${work.workId} to ${owner.name}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      return;
+    }
+
+    // Interactive tmux fallback: hold cleanly in queuedWakeups with isHuman: false
+    owner.queuedWakeups.push({
+      id: `work-${work.workId}-${work.passSeq}`,
+      threadId: work.threadId ?? `work:${work.workId}`,
+      channel: work.channel ?? "work",
+      reason: "manual",
+      summary: message,
+      author: `work:${work.workId}`,
+      isHuman: false,
+      receivedAt: new Date().toISOString(),
+    });
+    this.saveState();
+    if (owner.status === "completed" && owner.attachedClients === 0) {
+      this.scheduleWakeupFlush(owner.id);
+    }
+  }
+
+  private enrichSessionWithPending(s: AgentSession): AgentSession {
+    s.supportsSteer = this.protocolManager.supportsSteerForSession(s);
+    const pendingList = this.protocolManager.getPendingInteractions(s.id);
+    const pending = pendingList[0] ?? null;
+    if (!pending) return s;
+    return {
+      ...s,
+      pendingInteraction: pending,
+      pendingInteractions: pendingList,
+    };
   }
 
   async stopTeam(teamIdOrName: string): Promise<void> {
@@ -7282,7 +7934,7 @@ export class Hq2Daemon {
     let targets: AgentSession[];
     if (matchedTeam) {
       targets = this.state.sessions.filter(
-        (s) => s.teamId === matchedTeam.id && s.kind !== "assistant",
+        (s) => s.teamId === matchedTeam.id && s.kind !== "assistant" && s.kind !== "work",
       );
       if (targets.length === 0) {
         throw new Error(`Team "${matchedTeam.name}" has no sessions.`);
@@ -7936,6 +8588,60 @@ export class Hq2Daemon {
       if (this.attachingSessions.has(session.id)) {
         continue;
       }
+
+      // Ephemeral `hq2 spawn` work sessions: on daemon boot, never auto-rerun side effects!
+      // Any work that was `running` when hq2d stopped becomes `interrupted`, and its owner is
+      // told the branch and git status once so the owner can decide whether to resume.
+      if (session.kind === "work" && session.work) {
+        if (options.isBoot && session.work.state === "running") {
+          session.work.state = "interrupted";
+          session.status = "stopped";
+          session.statusDetail = "Interrupted by daemon restart";
+          session.lastActivityAt = new Date(nowMs).toISOString();
+          anyChanged = true;
+          if (session.work.lastDeliveredPassSeq !== session.work.passSeq) {
+            session.work.lastDeliveredPassSeq = session.work.passSeq;
+            session.work.resultDelivered = true;
+            const workRef = session.work;
+            const repoRoot = session.repoRoot ?? dirname(workRef.worktreePath);
+            const owner = this.state.sessions.find((x) => x.id === workRef.ownerSessionId);
+            if (owner) {
+              const inspection = await inspectWorktreeState({
+                repoRoot,
+                worktreePath: workRef.worktreePath,
+                branch: workRef.branch,
+                baseRef: workRef.baseRef,
+              }).catch(() => null);
+              workRef.lastHead = inspection?.head;
+              const gitSummary = inspection?.exists
+                ? inspection.dirty
+                  ? `dirty:\n${inspection.porcelain}`
+                  : "clean"
+                : "worktree missing";
+              const notice = [
+                `[Work interrupted: ${workRef.workId} — "${workRef.title}"]`,
+                `hq2d restarted while this work was running. Nothing was re-run automatically.`,
+                `Branch: ${workRef.branch} · HEAD: ${inspection?.head ?? "unknown"} · Folder: ${workRef.worktreePath}`,
+                `Git status: ${gitSummary}`,
+                `Resume with \`hq2 spawn send ${workRef.workId} "<instructions>"\` or close with \`hq2 spawn done ${workRef.workId}\`.`,
+              ].join("\n");
+              await this.deliverMessageToWorkOwner(owner, notice, workRef);
+            }
+          }
+        } else if (!options.isBoot) {
+          const protoPendingPerm = this.protocolManager.hasPendingPermission(session.id);
+          const protoBusy = this.protocolManager.isBusy(session.id);
+          if (protoPendingPerm && session.status !== "waiting_for_input") {
+            session.status = "waiting_for_input";
+            anyChanged = true;
+          } else if (!protoPendingPerm && protoBusy && session.status !== "working") {
+            session.status = "working";
+            anyChanged = true;
+          }
+        }
+        continue;
+      }
+
       const live = liveByName.get(session.tmuxSession);
 
       // Protocol-mode sessions do not require a live tmux pane — reconcile strictly against
@@ -8522,6 +9228,11 @@ export class Hq2Daemon {
       for (const [sessionId, items] of Object.entries(persisted)) {
         const session = this.state.sessions.find((s) => s.id === sessionId);
         if (!session) continue;
+        // Never replay queued prompts for ephemeral work sessions on boot (restart safety).
+        if (session.kind === "work") {
+          session.queuedMessagesCount = 0;
+          continue;
+        }
         if (
           session.desiredState !== "running" ||
           !Array.isArray(items) ||
@@ -8830,6 +9541,20 @@ export class Hq2Daemon {
   }
 
   private async buildEffectivePersistentRules(session: AgentSession): Promise<string | undefined> {
+    if (session.kind === "work" && session.work) {
+      const w = session.work;
+      const subagentLine = w.subagentsAllowed
+        ? WORK_SUBAGENTS_ALLOWED_LINE
+        : WORK_SUBAGENTS_DISABLED_LINE;
+      return [
+        `Ephemeral Work Session (${w.workId}): You were spawned by persistent agent \`${w.ownerName}\` to complete a focused task in worktree \`${w.worktreePath}\` on branch \`${w.branch}\`.`,
+        subagentLine,
+        `- Only persistent agents speak on the Board: NEVER run \`hq2 board\`, \`vercel board\`, \`hq2 send\`, \`hq2 broadcast\`, or \`hq2 decision\`.`,
+        `- You cannot run \`hq2 spawn\`.`,
+        `- Do all edits and verification inside \`${w.worktreePath}\` (do not touch other checkouts). When finished, write a concise summary of what changed, tests/checks run, and any remaining caveats — your final response is delivered back to \`${w.ownerName}\` automatically.`,
+      ].join("\n");
+    }
+
     if (session.kind === "assistant") {
       const paths = getHq2Paths(this.hq2Home);
       const sourceRepo = this.getResolvedAssistantSourceRepo();
@@ -8884,6 +9609,7 @@ export class Hq2Daemon {
         `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}).${this.previewMode ? ` PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH) — e.g. \`${cli} board reply <id> "..."\`, \`${cli} artifact publish ...\`, \`${cli} peers\`.` : ""} Load the \`hq2\` skill (\`${cli} peers\`, \`${cli} send\`, \`${cli} broadcast\`, \`${cli} peek\`, \`${cli} decision\`, \`${cli} notify\`, \`${cli} artifact\`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run \`${cli} notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`${cli} notify "<msg>"\` when the event occurs.`,
         `- Threads & channel communication: Discuss all work on the channel as replies inside the originating thread (\`${cli} board reply <threadId> "..."\` or \`${cli} send <peer> --thread <threadId> "..."\`); start a new top-level thread only for a genuinely new subject. Never rely on hidden DMs for work. On Board posts/replies, always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning) — only explicitly \`@hq2/<profile>\`-mentioned agents are woken (unaddressed updates stay quiet for others to read later).`,
         `- Artifacts for human review: When asking the human to review a finished unit of work (plan, design, diff, walkthrough, report), publish an artifact into the work thread (\`${cli} artifact publish --thread <threadId> ...\`), state what feedback you need, and revise the same artifact in place (\`--revise\`) on subsequent passes. Progress updates alone need only a reply.`,
+        `- Parallel work (ephemeral agents): To hand off a scoped coding/research task in its own Git worktree while staying free on the Board, run \`${cli} spawn "<brief>"\` (it returns immediately and delivers the result back to you when done; follow up with \`${cli} spawn send <id> "<more>"\`, inspect with \`${cli} spawn list\`, stop with \`${cli} spawn stop <id>\`, and close with \`${cli} spawn done <id>\`).`,
       ].join("\n"),
     );
     if (team?.context?.trim()) {
@@ -9186,6 +9912,20 @@ export class Hq2Daemon {
         return this.updateTeamContext(params as UpdateTeamContextParams);
       case "team.updateTemplate":
         return this.updateTeamTemplate(params as UpdateTeamTemplateParams);
+      case "team.updateSettings":
+        return this.updateTeamSettings(params as UpdateTeamSettingsParams);
+      case "work.start":
+        return this.spawnWork(params as SpawnWorkParams);
+      case "work.send":
+        return this.sendToWork(params as WorkSendParams);
+      case "work.done":
+        return this.completeWork(params as WorkDoneParams);
+      case "work.stop":
+        return this.stopWork(params as WorkStopParams);
+      case "work.list":
+        return this.listWorks((params ?? {}) as WorkListParams);
+      case "work.respondCleanup":
+        return this.respondWorkCleanup(params as RespondWorkCleanupParams);
       case "config.update": {
         // Security invariant (reviews 681.1, 683, 688): viewer selection is operator-owned
         // launch configuration (launchd/systemd/flag/PATH), never mutable over the shared socket.
@@ -9866,11 +10606,7 @@ export class Hq2Daemon {
   private getMergedSessions(): AgentSession[] {
     const merged: AgentSession[] = this.state.sessions
       .filter((s) => s.kind !== "assistant")
-      .map((s) => {
-        s.supportsSteer = this.protocolManager.supportsSteerForSession(s);
-        const pending = this.protocolManager.getPendingInteraction(s.id);
-        return pending ? { ...s, pendingInteraction: pending } : s;
-      });
+      .map((s) => this.enrichSessionWithPending(s));
     for (const [alias, snap] of this.remoteSnapshots.entries()) {
       for (const s of snap.sessions) {
         if (s.kind !== "assistant") {

@@ -28,6 +28,7 @@ function buildAgyCommon(
   options: {
     isTeamSession: boolean;
     isAssistantSession?: boolean;
+    isWorkSession?: boolean;
     persistentRules?: string;
     hq2Bin: string;
   },
@@ -35,6 +36,7 @@ function buildAgyCommon(
   args: string[];
   env: Record<string, string>;
   preLaunchFiles: Array<{ relativePath: string; content: string; gitExclude?: boolean }>;
+  deniedTools: string[];
 } {
   const args: string[] = [];
   const env: Record<string, string> = { ...(settings.env ?? {}) };
@@ -69,18 +71,22 @@ function buildAgyCommon(
     args.push("--sandbox");
   }
 
-  const allow: string[] = [
-    "command(hq2 whoami)",
-    "command(hq2 peers)",
-    "command(hq2 send)",
-    "command(hq2 broadcast)",
-    "command(hq2 peek)",
-    "command(hq2 decision)",
-    "command(hq2 x)",
-  ];
+  const allow: string[] = options.isWorkSession
+    ? []
+    : [
+        "command(hq2 whoami)",
+        "command(hq2 peers)",
+        "command(hq2 send)",
+        "command(hq2 broadcast)",
+        "command(hq2 peek)",
+        "command(hq2 decision)",
+        "command(hq2 spawn)",
+        "command(hq2 work)",
+        "command(hq2 x)",
+      ];
   const deny: string[] = [];
 
-  if (options.isTeamSession) {
+  if (options.isTeamSession && !options.isWorkSession) {
     allow.push("command(vercel board)", "command(hq2 board)");
   }
   if (isAssistantSession) {
@@ -138,7 +144,7 @@ function buildAgyCommon(
     args.push(...settings.extraArgs);
   }
 
-  return { args, env, preLaunchFiles };
+  return { args, env, preLaunchFiles, deniedTools: deny };
 }
 
 export class AgyHarnessAdapter implements HarnessAdapter {
@@ -233,9 +239,10 @@ export class AgyHarnessAdapter implements HarnessAdapter {
     const session = ctx.session;
     const settings = session.settings;
     const hq2Bin = ctx.hq2Bin ?? "hq2";
-    const { env, preLaunchFiles } = buildAgyCommon(settings, {
-      isTeamSession: Boolean(session.teamId),
+    const { env, preLaunchFiles, deniedTools } = buildAgyCommon(settings, {
+      isTeamSession: Boolean(session.teamId) && session.kind !== "work",
       isAssistantSession: session.kind === "assistant",
+      isWorkSession: session.kind === "work",
       persistentRules: ctx.persistentRules ?? session.persistentRules,
       hq2Bin,
     });
@@ -272,6 +279,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
         mode,
         model: settings.model,
         bypassPermissions: settings.permissions === "bypass",
+        ...(deniedTools.length > 0 ? { deniedTools } : {}),
       },
     };
   }

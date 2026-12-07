@@ -249,10 +249,13 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       serverArgs.push("--disable", "multi_agent_v2", "--disable", "goals");
     }
 
-    const rulesParts: string[] = [
-      "You are permitted to run safe `hq2` coordination commands (`hq2 whoami`, `hq2 peers`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`, `hq2 x`).",
-    ];
-    if (session.teamId) {
+    const rulesParts: string[] =
+      session.kind === "work"
+        ? []
+        : [
+            "You are permitted to run safe `hq2` coordination commands (`hq2 whoami`, `hq2 peers`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`, `hq2 spawn`, `hq2 x`).",
+          ];
+    if (session.teamId && session.kind !== "work") {
       const teamRule =
         ctx.teamBoardRule !== undefined
           ? ctx.teamBoardRule.trim()
