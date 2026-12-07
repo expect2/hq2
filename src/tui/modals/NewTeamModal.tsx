@@ -110,6 +110,8 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const [agentKindIdx, setAgentKindIdx] = useState(0);
   const [focusedField, setFocusedField] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
+  // Set synchronously when creation starts: two Enters in one input burst must not create twice.
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const teamNameInputRef = useRef<InputRenderable | null>(null);
   const dirInputRef = useRef<InputRenderable | null>(null);
@@ -173,7 +175,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
   };
 
   const submit = async () => {
-    if (submitting) return;
+    if (submittingRef.current) return;
     setError(null);
     const liveDir = getLiveDirText();
     const liveTeamName = getLiveTeamName();
@@ -189,6 +191,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
         setError(`Template "${selectedTemplate.name}" requires a task prompt.`);
         return;
       }
+      submittingRef.current = true;
       setSubmitting(true);
       try {
         const finalContext =
@@ -209,9 +212,11 @@ export function NewTeamModal(props: NewTeamModalProps) {
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
+        submittingRef.current = false;
         setSubmitting(false);
       }
     } else {
+      submittingRef.current = true;
       setSubmitting(true);
       try {
         await props.onCreateSession({
@@ -225,6 +230,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
+        submittingRef.current = false;
         setSubmitting(false);
       }
     }
@@ -286,6 +292,11 @@ export function NewTeamModal(props: NewTeamModalProps) {
     if (key.name === "escape") {
       key.preventDefault();
       props.onClose();
+      return;
+    }
+    // While creating, the form is settled: Enter (and every other key) does nothing until the call returns.
+    if (submittingRef.current) {
+      key.preventDefault();
       return;
     }
     if (key.ctrl && key.name === "v") {
@@ -626,7 +637,7 @@ export function NewTeamModal(props: NewTeamModalProps) {
       <DialogFooter
         width={innerW}
         busy={submitting}
-        busyLabel={mode === "team" ? "Creating…" : "Launching…"}
+        busyLabel={mode === "team" ? "Creating the team…" : "Starting the agent…"}
         hints={hints}
       />
     </DialogFrame>

@@ -56,6 +56,8 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
   const [focused, setFocused] = useState(0);
   const focusedRef = useRef(0);
   const [submitting, setSubmitting] = useState(false);
+  // Set synchronously when adding starts: two Enters in one input burst must not add two teammates.
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   const updateFocused = (next: number) => {
@@ -125,8 +127,13 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
       updateFocused(focusedRef.current + 1);
       return;
     }
-    if (key.name === "return" && !submitting) {
+    if (submittingRef.current) {
       key.preventDefault();
+      return;
+    }
+    if (key.name === "return") {
+      key.preventDefault();
+      submittingRef.current = true;
       setSubmitting(true);
       setError(null);
       const chosenRole = hasRoles ? (roleChoices[roleIdxRef.current % roleChoices.length] ?? null) : null;
@@ -141,6 +148,7 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
         })
         .then(() => props.onClose())
         .catch((err) => {
+          submittingRef.current = false;
           setError(err instanceof Error ? err.message : String(err));
           setSubmitting(false);
         });
@@ -209,7 +217,7 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
       <DialogFooter
         width={innerW}
         busy={submitting}
-        busyLabel="Spawning…"
+        busyLabel="Adding the teammate…"
         hints={[
           { key: "↑↓", label: "move", priority: 2 },
           { key: "←→", label: "cycle", priority: 1 },
