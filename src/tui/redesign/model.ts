@@ -24,6 +24,7 @@ import { normalizeChannel } from "../../daemon/board-router.js";
 import {
   addressesHuman,
   classifyPost,
+  humanNamesFromHandles,
   isNewCountExact,
   newCountForThread,
   type ReadState,
@@ -400,6 +401,70 @@ export function resolveDisplayAuthorName(
   return match?.name ?? cleaned;
 }
 
+/**
+ * An opaque Board account id (e.g. "Rn4vC9wtbdzYJihW1OW7faWz"): one long word of letters and digits with at least
+ * one digit. The Board gives it as a human's handle when it has no user name; it is never shown as a name.
+ */
+export function looksLikeAccountId(value: string | undefined): boolean {
+  const v = value?.trim() ?? "";
+  return v.length >= 20 && /^[A-Za-z0-9_-]+$/.test(v) && /\d/.test(v);
+}
+
+/**
+ * True when a message was written by the signed-in human. The same test the send code uses: a message without an
+ * agent profile is the human's (`isHumanBoardMessage`). With the Board user's handles known, a profile-less message
+ * whose handle or name is another readable name was written by a different person; one that carries no readable
+ * name (no name, an opaque account id or no handle) is the signed-in human's.
+ */
+export function isSignedInHumanAuthor(
+  by: BoardMessage["by"],
+  humanHandles: readonly string[] = [],
+): boolean {
+  if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
+  const clean = (s: string | undefined) => (s ?? "").trim().replace(/^@?(?:hq2\/)?/i, "").toLowerCase();
+  // The Board user's handles and the names they give ("meir-amsellem" also gives "meir"), as "only mine" reads them.
+  const handles = new Set(humanNamesFromHandles(humanHandles));
+  const handle = clean(by?.handle);
+  const name = clean(by?.name);
+  if (name === "you" || name === "human" || handle === "you") return true;
+  if (handles.size === 0) return true;
+  if ((handle && handles.has(handle)) || (name && handles.has(name))) return true;
+  const readableHandle = handle && !looksLikeAccountId(by?.handle) ? handle : "";
+  return !readableHandle && !name;
+}
+
+/**
+ * The name shown over a message in the new UI: the agent's name for an agent, "you" for the signed-in human, and the
+ * display name (never an opaque account id) for another person.
+ */
+export function messageAuthorName(
+  by: BoardMessage["by"],
+  sessions: readonly AgentSession[],
+  humanHandles: readonly string[] = [],
+): string {
+  if (by?.profile) return resolveDisplayAuthorName(by.profile, sessions);
+  if (isSignedInHumanAuthor(by, humanHandles)) return "you";
+  const name = by?.name?.trim();
+  if (name) return resolveDisplayAuthorName(name, sessions);
+  const handle = by?.handle?.trim();
+  return handle && !looksLikeAccountId(handle) ? resolveDisplayAuthorName(handle, sessions) : "you";
+}
+
+/** `messageAuthorName` for a thread summary's starter (`authorLabel`, `isHuman`). */
+export function threadStarterName(
+  th: Pick<BoardThreadSummary, "authorLabel" | "isHuman">,
+  sessions: readonly AgentSession[],
+  humanHandles: readonly string[] = [],
+): string {
+  if (!th.isHuman) return resolveDisplayAuthorName(th.authorLabel, sessions);
+  const label = th.authorLabel;
+  return messageAuthorName(
+    looksLikeAccountId(label) ? { handle: label } : { name: label },
+    sessions,
+    humanHandles,
+  );
+}
+
 export function buildActivityItems(options: {
   snapshot: DaemonSnapshot;
   workspace?: WorkspaceState;
@@ -654,12 +719,43 @@ export interface ComposerAudiencePreview {
   ambiguity?: string;
   /** Destination label shown cleanly above/inside the composer (never faint). */
   label: string;
-  /** Compact version for narrow terminals (< 66 cols). */
+  /** Compact version for narrow terminals (< 66 cols), or when nothing longer fits. */
   compactLabel: string;
+  /** A shorter full sentence, used when `label` does not fit the box but this does. */
+  mediumLabel?: string;
   /** Outside agents that will be invited as thread guests if sent. */
   guestInvites: Array<{ session: AgentSession; homeLabel: string }>;
   /** Highlight colour token name. */
   tone: "default" | "focus" | "warn";
+}
+
+/**
+ * The agent who asked for a decision (or a question) in this thread, as the daemon's router decides it
+ * (`BoardRouter.evaluateWakeups`): the author recorded in `decisionThreadAuthors`, else the agent who wrote a root
+ * labelled as a decision or question (or posted in the "decisions" channel). The human's unmentioned reply in such a
+ * thread is delivered to that agent, not to the point person. Undefined when the thread is no such request.
+ */
+export function threadDecisionAuthorProfile(
+  threadId: string,
+  root: Pick<BoardMessage, "channel" | "by" | "labels"> | undefined,
+  workspace: Pick<WorkspaceState, "decisionThreadAuthors">,
+): string | undefined {
+  const persisted = workspace.decisionThreadAuthors?.[threadId];
+  if (persisted) return persisted;
+  const authorProfile = root?.by?.profile?.toLowerCase();
+  if (!root || !authorProfile) return undefined;
+  const isRequest =
+    root.labels?.request === "decision" ||
+    root.labels?.request === "question" ||
+    normalizeChannel(root.channel) === "decisions";
+  return isRequest ? authorProfile : undefined;
+}
+
+/** "fable is busy and reads it after its current step"; for several: "monk and dizzy are busy and read it …". */
+export function busyReadsLaterNote(names: readonly string[]): string {
+  if (names.length <= 1) return `${names[0] ?? "the agent"} is busy and reads it after its current step`;
+  const list = `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return `${list} are busy and read it after their current step`;
 }
 
 export function resolveComposerAudience(options: {
@@ -669,8 +765,10 @@ export function resolveComposerAudience(options: {
   snapshot: DaemonSnapshot;
   workspace: WorkspaceState;
   answeringLabel?: string;
+  /** In a thread that asks the human for a decision: the asking agent's profile (`threadDecisionAuthorProfile`). */
+  decisionAuthorProfile?: string;
 }): ComposerAudiencePreview {
-  const { target, draft, isThread, snapshot, workspace, answeringLabel } = options;
+  const { target, draft, isThread, snapshot, workspace, answeringLabel, decisionAuthorProfile } = options;
 
   if (answeringLabel) {
     return {
@@ -699,7 +797,7 @@ export function resolveComposerAudience(options: {
       : `Message ${name} privately · only ${name} sees this`;
     return {
       label,
-      compactLabel: busy ? `Queue → ${name}` : `Message ${name}`,
+      compactLabel: busy ? `Message ${name} · busy` : `Message ${name}`,
       guestInvites: [],
       tone: "default",
     };
@@ -716,9 +814,9 @@ export function resolveComposerAudience(options: {
       label: stopped
         ? `${prefix} · ${name} is stopped${localTag}`
         : busy
-          ? `${prefix} · Queued for ${name}${localTag}`
+          ? `${prefix} · ${busyReadsLaterNote([name])}${localTag}`
           : `${prefix}${localTag}`,
-      compactLabel: `${prefix}${localTag}`,
+      compactLabel: busy && !stopped ? `${prefix} (busy)${localTag}` : `${prefix}${localTag}`,
       guestInvites: [],
       tone: stopped ? "warn" : "default",
     };
@@ -768,6 +866,7 @@ export function resolveComposerAudience(options: {
     participants,
     pointPersonOverrideId: overrideId,
     pointPersonRanking: workspace.pointPersonRanking,
+    decisionAuthorProfile: isThread ? decisionAuthorProfile : undefined,
   });
 
   if (resolved.ambiguity) {
@@ -810,22 +909,37 @@ export function resolveComposerAudience(options: {
     const names = resolved.recipients.map((m) => m.name).join(", ");
     const queuedSuffix =
       resolved.queuedTargets.length > 0
-        ? ` · Queued for ${resolved.queuedTargets.map((q) => q.name).join(", ")}`
+        ? ` · ${busyReadsLaterNote(resolved.queuedTargets.map((q) => q.name))}`
         : "";
     return {
       label: `${basePrefix} · → ${names}${queuedSuffix}`,
-      compactLabel: `${basePrefix} · → ${names}`,
+      mediumLabel: queuedSuffix ? `→ ${names}${queuedSuffix}` : undefined,
+      compactLabel: `${basePrefix} · → ${names}${queuedSuffix ? " (busy)" : ""}`,
       guestInvites: [],
       tone: "focus",
     };
   }
 
+  if (resolved.mode === "decision_author" && resolved.recipients[0]) {
+    // The daemon delivers an unmentioned reply here to the agent who asked, not to the point person.
+    const asker = resolved.recipients[0];
+    const busySuffix = isSessionBusyOrHeld(asker) ? ` · ${busyReadsLaterNote([asker.name])}` : "";
+    return {
+      label: `${basePrefix} · your answer goes to ${asker.name}${busySuffix}`,
+      mediumLabel: busySuffix ? `Reply in this thread · your answer goes to ${asker.name}${busySuffix}` : undefined,
+      compactLabel: `${basePrefix} · → ${asker.name}${busySuffix ? " (busy)" : ""}`,
+      guestInvites: [],
+      tone: "default",
+    };
+  }
+
   if (resolved.mode === "point_person" && resolved.recipients[0]) {
     const pp = resolved.recipients[0];
-    const busySuffix = isSessionBusyOrHeld(pp) ? ` · Queued for ${pp.name}` : "";
+    const busySuffix = isSessionBusyOrHeld(pp) ? ` · ${busyReadsLaterNote([pp.name])}` : "";
     return {
       label: `${basePrefix} · ${pp.name} answers unless you @mention someone${busySuffix}`,
-      compactLabel: `${basePrefix} · → ${pp.name}`,
+      mediumLabel: busySuffix ? `${basePrefix} · ${pp.name} answers${busySuffix}` : undefined,
+      compactLabel: `${basePrefix} · → ${pp.name}${busySuffix ? " (busy)" : ""}`,
       guestInvites: [],
       tone: "default",
     };

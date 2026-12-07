@@ -10,6 +10,7 @@ import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import {
   formatHumanStatus,
   formatSpecTimestamp,
+  messageAuthorName,
   resolveDisplayAuthorName,
   type ComposerAudiencePreview,
 } from "./model.js";
@@ -166,6 +167,8 @@ export interface ThreadDrawerProps {
   mineIds?: ReadonlySet<string> | null;
   /** Set on each switch of "only mine" (a new object each time): the reply that was at the top, null for the end. */
   mineSwitch?: { top: { id: string; offset: number } | null } | null;
+  /** Handles of the signed-in human (the Board user): their messages read "you". */
+  humanHandles?: readonly string[];
 }
 
 const ThreadMessageRow = memo(function ThreadMessageRow(props: {
@@ -251,6 +254,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
   mineIds?: ReadonlySet<string> | null;
   mineSwitch?: { top: { id: string; offset: number } | null } | null;
+  humanHandles?: readonly string[];
 }) {
   const {
     width,
@@ -270,6 +274,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     newMarker: fullNewMarker,
     mineIds,
     mineSwitch,
+    humanHandles,
   } = props;
 
   const renderer = useRenderer();
@@ -359,8 +364,8 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   };
 
   const renderMsg = (msg: BoardMessage, isRoot: boolean) => {
-    const rawAuthor = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "you";
-    const author = resolveDisplayAuthorName(rawAuthor, sessions ?? []);
+    // The signed-in human reads "you"; another person keeps their name; an account id is never shown.
+    const author = messageAuthorName(msg.by, sessions ?? [], humanHandles);
     const passage = extractArtifactPassageRef(msg);
     const isPassageSelected = Boolean(passage && msg.id === activePassageMsgId);
     return (
@@ -701,6 +706,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         onOpenArtifactAction={props.onOpenArtifactAction}
         mineIds={props.mineIds}
         mineSwitch={props.mineSwitch}
+        humanHandles={props.humanHandles}
       />
 
       {props.readerStatusSlot ?? null}

@@ -100,6 +100,9 @@ import {
   resolveComposerAudience,
   resolveDisplayAuthorName,
   resolveInitialNavTarget,
+  messageAuthorName,
+  threadDecisionAuthorProfile,
+  threadStarterName,
   stripInlineMarkdown,
   type ActivityItem,
   type FocusRegion,
@@ -1399,7 +1402,7 @@ export function WorkspaceApp({
             labels: th.labels,
             replyCount: th.replyCount,
           },
-          authorName: resolveDisplayAuthorName(th.authorLabel, snapshot.sessions),
+          authorName: threadStarterName(th, snapshot.sessions, humanHandles),
           authorRole: authorSession?.role,
           authorSession,
           replyCount: th.replyCount + pendingRepliesForThread.length,
@@ -1419,7 +1422,7 @@ export function WorkspaceApp({
         items.push({
           id: m.id,
           message: m,
-          authorName: resolveDisplayAuthorName(m.by?.name ?? m.by?.profile ?? "you", snapshot.sessions),
+          authorName: messageAuthorName(m.by, snapshot.sessions, humanHandles),
           replyCount: replies.length,
         });
       }
@@ -1441,10 +1444,7 @@ export function WorkspaceApp({
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
-          authorName: resolveDisplayAuthorName(
-            opt.message.by?.name ?? opt.message.by?.profile ?? "you",
-            snapshot.sessions,
-          ),
+          authorName: messageAuthorName(opt.message.by, snapshot.sessions, humanHandles),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -1488,7 +1488,7 @@ export function WorkspaceApp({
         items.push({
           id: m.id,
           message: m,
-          authorName: resolveDisplayAuthorName(m.by?.name ?? m.by?.profile ?? "you", snapshot.sessions),
+          authorName: messageAuthorName(m.by, snapshot.sessions, humanHandles),
           replyCount: replies.length,
         });
       }
@@ -1506,10 +1506,7 @@ export function WorkspaceApp({
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
-          authorName: resolveDisplayAuthorName(
-            opt.message.by?.name ?? opt.message.by?.profile ?? "you",
-            snapshot.sessions,
-          ),
+          authorName: messageAuthorName(opt.message.by, snapshot.sessions, humanHandles),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -1576,7 +1573,7 @@ export function WorkspaceApp({
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, humanHandles]);
 
   // ---- The team (or group) page: agents waiting for the human, then threads, then the folded agent messages ----
   const activePageChannel = activeTeam?.boardChannel ?? activeGroup?.boardChannel ?? null;
@@ -1792,12 +1789,29 @@ export function WorkspaceApp({
 
   const resolveThreadAudience = useCallback(
     (draftText: string) => {
+      // A thread that asks the human for a decision: the daemon delivers the unmentioned reply to the asker.
+      let decisionAuthorProfile: string | undefined;
+      if (sidePanel?.kind === "thread") {
+        const tid = sidePanel.threadId;
+        const summ = threads.find((th) => th.id === tid);
+        const root =
+          threadCache[tid]?.root ??
+          (summ
+            ? {
+                channel: summ.channel,
+                labels: summ.labels,
+                by: summ.isHuman ? undefined : { profile: summ.authorLabel.replace(/^@?(?:hq2\/)?/, "") },
+              }
+            : undefined);
+        decisionAuthorProfile = threadDecisionAuthorProfile(tid, root, workspace);
+      }
       const base = resolveComposerAudience({
         target,
         draft: draftText,
         isThread: true,
         snapshot,
         workspace,
+        decisionAuthorProfile,
       });
       if (sidePanel?.kind !== "thread") return base;
       const pendingSettle = unsettledDecisionRetries[sidePanel.threadId];
@@ -6439,6 +6453,7 @@ export function WorkspaceApp({
                 rebuildingFilterView={threadRebuildingFilterView}
                 mineIds={threadMineIds}
                 mineSwitch={threadMine.switched}
+                humanHandles={humanHandles}
                 readerStatusSlot={
                   <ReaderStatusBar
                     width={layout.panelWidth}
@@ -6582,6 +6597,8 @@ export function WorkspaceApp({
         gap={1}
       >
         {(() => {
+          // A dialog, modal or the Ctrl+K list carries its own keys; the strip says nothing about the screen behind it.
+          if (overlayOpen) return null;
           const isTypingMode = focusRegion === "composer" || focusRegion === "panel-composer";
           const threadOpen = sidePanel?.kind === "thread";
           const isReaderMode =
