@@ -138,6 +138,7 @@ import {
   isHumanBoardMessage,
   nextOptimisticId,
   normalizeAuthorHandle,
+  normalizeVerifiedAuthorId,
   pruneConfirmedOptimisticPosts,
   pruneConfirmedOptimisticReplies,
   type OptimisticPostEntry,
@@ -380,14 +381,22 @@ export function WorkspaceApp({
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
   const [optimisticReplies, setOptimisticReplies] = useState<Record<string, OptimisticReplyEntry[]>>({});
   const knownReceiptIdsRef = useRef<Set<string>>(new Set());
-  const verifiedBoardAuthor = useMemo(
-    () =>
-      snapshot.boardAuth?.state !== "unauthenticated" &&
-      snapshot.boardAuth?.state !== "missing_cli"
-        ? normalizeAuthorHandle(snapshot.boardAuth?.vercelUser)
-        : null,
-    [snapshot.boardAuth?.state, snapshot.boardAuth?.vercelUser],
-  );
+  const verifiedBoardAuthor = useMemo(() => {
+    if (
+      snapshot.boardAuth?.state === "unauthenticated" ||
+      snapshot.boardAuth?.state === "missing_cli"
+    ) {
+      return null;
+    }
+    const userId = normalizeVerifiedAuthorId(snapshot.boardAuth?.vercelUserId);
+    const username = normalizeAuthorHandle(snapshot.boardAuth?.vercelUser);
+    if (!userId && !username) return null;
+    return { userId, username };
+  }, [
+    snapshot.boardAuth?.state,
+    snapshot.boardAuth?.vercelUserId,
+    snapshot.boardAuth?.vercelUser,
+  ]);
   const [unsettledDecisionRetries, setUnsettledDecisionRetries] = useState<Record<string, UnsettledDecisionRetry>>({});
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});

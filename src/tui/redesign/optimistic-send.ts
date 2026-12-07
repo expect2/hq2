@@ -44,6 +44,20 @@ export interface ServerMessageLite {
 const GENERIC_AUTHOR_LABELS = new Set(["human", "you", "unknown"]);
 
 /**
+ * Signed-in Board identity used to attribute null-receipt server echoes without guessing from ID shape.
+ * Supports either an exact `{ userId, username }` pair (where `userId` is compared byte-for-byte
+ * against `BoardAuthStatus.vercelUserId` and `username` case-insensitively against `vercelUser`),
+ * or a plain handle/list for backwards compatibility (astra 919, 946; fable 949).
+ */
+export type VerifiedBoardAuthor =
+  | string
+  | { userId?: string | null; username?: string | null }
+  | readonly (string | null | undefined)[]
+  | ReadonlySet<string>
+  | null
+  | undefined;
+
+/**
  * Normalizes a Board author handle (strips whitespace / leading `@`, lowercases) and rejects
  * empty or generic placeholder labels so unattributed messages cannot impersonate a signed-in user.
  */
@@ -52,6 +66,71 @@ export function normalizeAuthorHandle(raw: string | null | undefined): string | 
   const cleaned = raw.trim().replace(/^@+/, "").toLowerCase();
   if (!cleaned || GENERIC_AUTHOR_LABELS.has(cleaned)) return null;
   return cleaned;
+}
+
+/**
+ * Normalizes a case-sensitive Vercel account ID (strips whitespace / leading `@`) and rejects
+ * empty or generic placeholder labels.
+ */
+export function normalizeVerifiedAuthorId(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^@+/, "");
+  if (!cleaned || GENERIC_AUTHOR_LABELS.has(cleaned.toLowerCase())) return null;
+  return cleaned;
+}
+
+export function hasVerifiedBoardAuthor(verified: VerifiedBoardAuthor): boolean {
+  if (!verified) return false;
+  if (typeof verified === "string") return normalizeAuthorHandle(verified) !== null;
+  if (Array.isArray(verified)) return verified.some((v) => normalizeAuthorHandle(v) !== null);
+  if (verified instanceof Set) {
+    for (const v of verified) {
+      if (normalizeAuthorHandle(v) !== null) return true;
+    }
+    return false;
+  }
+  const obj = verified as { userId?: string | null; username?: string | null };
+  return (
+    normalizeVerifiedAuthorId(obj.userId) !== null ||
+    normalizeAuthorHandle(obj.username) !== null
+  );
+}
+
+export function matchesVerifiedBoardAuthor(
+  candidateRaw: string | null | undefined,
+  verified: VerifiedBoardAuthor,
+): boolean {
+  if (!verified || !candidateRaw) return false;
+  if (typeof verified === "string") {
+    const want = normalizeAuthorHandle(verified);
+    const cand = normalizeAuthorHandle(candidateRaw);
+    return want !== null && cand !== null && cand === want;
+  }
+  if (Array.isArray(verified)) {
+    const cand = normalizeAuthorHandle(candidateRaw);
+    if (!cand) return false;
+    return verified.some((v) => normalizeAuthorHandle(v) === cand);
+  }
+  if (verified instanceof Set) {
+    const cand = normalizeAuthorHandle(candidateRaw);
+    if (!cand) return false;
+    for (const v of verified) {
+      if (normalizeAuthorHandle(v) === cand) return true;
+    }
+    return false;
+  }
+  const obj = verified as { userId?: string | null; username?: string | null };
+  const wantId = normalizeVerifiedAuthorId(obj.userId);
+  if (wantId !== null) {
+    const candId = normalizeVerifiedAuthorId(candidateRaw);
+    if (candId !== null && candId === wantId) return true;
+  }
+  const wantUser = normalizeAuthorHandle(obj.username);
+  if (wantUser !== null) {
+    const candUser = normalizeAuthorHandle(candidateRaw);
+    if (candUser !== null && candUser === wantUser) return true;
+  }
+  return false;
 }
 
 let optimisticIdSeq = 0;
@@ -86,11 +165,11 @@ export function filterUnmatchedOptimisticEntries<
   entries: readonly T[],
   serverMessages: readonly ServerMessageLite[],
   reservedServerIds?: ReadonlySet<string>,
-  verifiedAuthorHandle?: string | null,
+  verifiedAuthorHandle?: VerifiedBoardAuthor,
 ): T[] {
   if (entries.length === 0) return [];
   const serverIds = new Set(serverMessages.map((m) => m.id));
-  const wantAuthor = normalizeAuthorHandle(verifiedAuthorHandle);
+  const checkAuthor = hasVerifiedBoardAuthor(verifiedAuthorHandle);
   const claimedServerIds = new Set<string>();
   // Pre-claim any server IDs already belonging to confirmed entries in this batch so
   // an earlier/later pending entry with identical text can never steal them (astra 893).
@@ -121,8 +200,8 @@ export function filterUnmatchedOptimisticEntries<
       ) {
         return false;
       }
-      if (wantAuthor !== null) {
-        return normalizeAuthorHandle(m.authorHandle) === wantAuthor;
+      if (checkAuthor) {
+        return matchesVerifiedBoardAuthor(m.authorHandle, verifiedAuthorHandle);
       }
       return true;
     });
@@ -139,7 +218,7 @@ export function filterUnmatchedOptimisticEntries<
 /**
  * Finds a single unambiguous newly-appeared human server message attributable to the verified
  * signed-in Board author after a missing (`null`) write receipt, excluding baseline IDs and any
- * IDs already reserved by another send's receipt (astra 881 #3, 893 #1, 919).
+ * IDs already reserved by another send's receipt (astra 881 #3, 893 #1, 919, 946).
  *
  * Returns `null` if the signed-in author is unknown, if the candidate's author is unknown or
  * different, or if more than one candidate matches (ambiguous).
@@ -148,10 +227,9 @@ export function findServerEchoForEntry(
   entry: { message: BoardMessage; baselineServerIds: ReadonlySet<string> },
   serverMessages: readonly ServerMessageLite[],
   reservedServerIds?: ReadonlySet<string>,
-  verifiedAuthorHandle?: string | null,
+  verifiedAuthorHandle?: VerifiedBoardAuthor,
 ): ServerMessageLite | null {
-  const wantAuthor = normalizeAuthorHandle(verifiedAuthorHandle);
-  if (!wantAuthor) return null;
+  if (!hasVerifiedBoardAuthor(verifiedAuthorHandle)) return null;
   const wantText = entry.message.text.trim();
   const matches = serverMessages.filter(
     (m) =>
@@ -159,20 +237,20 @@ export function findServerEchoForEntry(
       !reservedServerIds?.has(m.id) &&
       !entry.baselineServerIds.has(m.id) &&
       m.text.trim() === wantText &&
-      normalizeAuthorHandle(m.authorHandle) === wantAuthor,
+      matchesVerifiedBoardAuthor(m.authorHandle, verifiedAuthorHandle),
   );
   return matches.length === 1 ? matches[0]! : null;
 }
 
 /**
  * Checks whether an independent server read after a missing (`null`) write receipt contains
- * a single unambiguous matching message from the verified signed-in Board author (astra 881 #3, 893 #1, 919).
+ * a single unambiguous matching message from the verified signed-in Board author (astra 881 #3, 893 #1, 919, 946).
  */
 export function hasServerEchoForEntry(
   entry: { message: BoardMessage; baselineServerIds: ReadonlySet<string> },
   serverMessages: readonly ServerMessageLite[],
   reservedServerIds?: ReadonlySet<string>,
-  verifiedAuthorHandle?: string | null,
+  verifiedAuthorHandle?: VerifiedBoardAuthor,
 ): boolean {
   return findServerEchoForEntry(entry, serverMessages, reservedServerIds, verifiedAuthorHandle) !== null;
 }

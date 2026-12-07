@@ -217,6 +217,8 @@ export interface BoardAuthStatus {
   state: BoardAuthState;
   vercelCliAvailable: boolean;
   vercelUser?: string;
+  /** Exact signed-in Vercel account ID (`user.id` from `vercel api /v2/user`), matching Board `by.handle` (astra 946, fable 949). */
+  vercelUserId?: string;
   scope?: string;
   boardName?: string;
   boardUrl?: string;
