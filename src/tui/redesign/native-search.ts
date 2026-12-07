@@ -216,7 +216,6 @@ interface TableLike {
   screenX: number;
   screenY: number;
   visible: boolean;
-  ensureLayoutReady?: () => void;
   content?: Array<Array<Array<{ text: string }> | null | undefined>>;
   showBorders?: boolean;
   cellPaddingX?: number;
@@ -250,9 +249,6 @@ function addTableRows(
   contentY: number,
   add: (row: number, seg: Omit<RowSegment, "rowOffset">, joiner?: string) => void,
 ): void {
-  // Off-screen viewport-culled TableRenderables defer `ensureLayoutReady()` until `renderSelf()`,
-  // leaving `_layout.rowOffsets` empty and cell lineInfo unwrapped on the first whole-history scan (fable 807).
-  t.ensureLayoutReady?.();
   const content = t.content ?? [];
   const tableTop = Math.round(t.y - contentY);
   content.forEach((cells, ri) => {

@@ -61,7 +61,34 @@ export interface WindowedHistoryBridge {
   ensureIndexMounted: (index: number, opts?: { scrollTop?: boolean }) => void;
   getStartIndex: () => number;
   /** Runs `cb` once after React commits the current/pending expansion and OpenTUI lays out. */
-  runAfterMount: (cb: () => void, opts?: { afterLayoutOnly?: boolean }) => void;
+  runAfterMount: (cb: () => void, opts?: { afterLayoutOnly?: boolean; settled?: boolean }) => void;
+}
+
+/**
+ * Waits for OpenTUI's public `scrollbox.afterLayout` to settle across two consecutive passes with
+ * matching `scrollHeight` (capped at `maxPasses` so it can never spin), ensuring off-screen
+ * Markdown table cells finish wrapping before first-use search/filter capture without touching any
+ * private library internals (fable 810, astra 811).
+ */
+export function afterSettledLayout(
+  sb: ScrollBoxRenderable,
+  cb: () => void,
+  maxPasses = 4,
+): void {
+  let passes = 0;
+  let prevHeight: number | null = null;
+  const step = () => {
+    if (sb.isDestroyed) return;
+    passes += 1;
+    const h = Math.round(sb.scrollHeight);
+    if ((prevHeight !== null && h === prevHeight) || passes >= maxPasses) {
+      cb();
+      return;
+    }
+    prevHeight = h;
+    sb.afterLayout(step);
+  };
+  sb.afterLayout(step);
 }
 
 export interface WindowedHistoryHandle {
@@ -101,7 +128,7 @@ export function useWindowedHistory(params: {
   const lastStartIndexRef = useRef<number | null>(null);
   const loadingMoreRef = useRef(false);
   const pendingScrollTopRef = useRef(false);
-  const pendingMountCallbacksRef = useRef<Array<{ cb: () => void; afterLayoutOnly: boolean }>>([]);
+  const pendingMountCallbacksRef = useRef<Array<{ cb: () => void; afterLayoutOnly: boolean; settled: boolean }>>([]);
   const [mountSeq, setMountSeq] = useState(0);
 
   const resetChanged = resetKey !== lastResetKeyRef.current;
@@ -206,24 +233,42 @@ export function useWindowedHistory(params: {
     });
   }, [startIndex, totalCount, scrollRef]);
 
-  const runAfterMount = useCallback((cb: () => void, opts?: { afterLayoutOnly?: boolean }) => {
-    pendingMountCallbacksRef.current.push({ cb, afterLayoutOnly: Boolean(opts?.afterLayoutOnly) });
+  const runAfterMount = useCallback((cb: () => void, opts?: { afterLayoutOnly?: boolean; settled?: boolean }) => {
+    pendingMountCallbacksRef.current.push({
+      cb,
+      afterLayoutOnly: Boolean(opts?.afterLayoutOnly),
+      settled: Boolean(opts?.settled),
+    });
     setMountSeq((n) => n + 1);
   }, []);
 
-  // Flush self-correcting jump/search callbacks once React commits the expanded slice & OpenTUI finishes layout
+  // Flush self-correcting jump/search/filter callbacks once React commits the expanded slice & OpenTUI finishes layout
   useEffect(() => {
     if (pendingMountCallbacksRef.current.length === 0) return;
     const entries = pendingMountCallbacksRef.current.splice(0);
     const sb = scrollRef.current;
     if (sb && !sb.isDestroyed) {
+      const immediate: Array<() => void> = [];
+      const singlePass: Array<() => void> = [];
+      const settledPass: Array<() => void> = [];
       for (const e of entries) {
-        if (!e.afterLayoutOnly) e.cb();
+        if (!e.afterLayoutOnly) immediate.push(e.cb);
+        if (e.settled) settledPass.push(e.cb);
+        else singlePass.push(e.cb);
       }
-      sb.afterLayout(() => {
-        if (sb.isDestroyed) return;
-        for (const e of entries) e.cb();
-      });
+      for (const fn of immediate) fn();
+      if (singlePass.length > 0) {
+        sb.afterLayout(() => {
+          if (sb.isDestroyed) return;
+          for (const fn of singlePass) fn();
+        });
+      }
+      if (settledPass.length > 0) {
+        afterSettledLayout(sb, () => {
+          if (sb.isDestroyed) return;
+          for (const fn of settledPass) fn();
+        });
+      }
     } else {
       for (const e of entries) e.cb();
     }
