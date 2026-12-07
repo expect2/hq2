@@ -274,8 +274,6 @@ describe("the reviewer's wire-shape cases (astra-account-wire), ported", () => {
   const userName = "current-reader";
   const wireRoot = "msg_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_1";
 
-  // Turns green when the HTTP reader keeps the principal's id (not the user name) as a human's handle; the daemon
-  // side is being changed separately.
   it("uses the stable principal id for history that still carries the author's previous user name", async () => {
     const author = (userId: string, username: string) => ({ principal: { userId, username } });
     const raw = [
