@@ -1419,7 +1419,7 @@ export class ProtocolSessionManager {
         store.push({
           id: store.nextId("n"),
           kind: "notice",
-          text: `Active run rejected steering (${reason}); queued for after this run`,
+          text: `Couldn't take this mid-task (${reason}) · read when done`,
           timestamp: new Date().toISOString(),
         });
       },

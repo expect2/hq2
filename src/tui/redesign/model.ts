@@ -836,16 +836,13 @@ export function formatDeliveryStatusToast(
   const steered = (delivery.steeredSessionIds ?? []).map(nameFor);
   const queued = (delivery.queuedSessionIds ?? []).map(nameFor);
   const rejected = (delivery.rejectedSessionIds ?? []).map(nameFor);
+  // A rejection comes first: in a one-line toast the end is what gets cut off.
   const parts: string[] = [];
+  if (rejected.length > 0) parts.push(busyDeliveryText(rejected, "rejected"));
   if (steered.length > 0) parts.push(busyDeliveryText(steered, "steered"));
   if (queued.length > 0) parts.push(busyDeliveryText(queued, "queued"));
-  if (rejected.length > 0) parts.push(busyDeliveryText(rejected, "rejected"));
   if (parts.length === 0) return null;
-  if (parts.length === 1) return parts[0]!;
-  return `${parts[0]} · ${parts
-    .slice(1)
-    .map((p) => p.charAt(0).toLowerCase() + p.slice(1))
-    .join(" · ")}`;
+  return parts.join(" · ");
 }
 
 export function resolveComposerAudience(options: {
