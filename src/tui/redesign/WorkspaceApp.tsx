@@ -134,6 +134,7 @@ import {
   findServerEchoForEntry,
   isHumanBoardMessage,
   nextOptimisticId,
+  normalizeAuthorHandle,
   pruneConfirmedOptimisticPosts,
   pruneConfirmedOptimisticReplies,
   type OptimisticPostEntry,
@@ -376,6 +377,14 @@ export function WorkspaceApp({
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
   const [optimisticReplies, setOptimisticReplies] = useState<Record<string, OptimisticReplyEntry[]>>({});
   const knownReceiptIdsRef = useRef<Set<string>>(new Set());
+  const verifiedBoardAuthor = useMemo(
+    () =>
+      snapshot.boardAuth?.state !== "unauthenticated" &&
+      snapshot.boardAuth?.state !== "missing_cli"
+        ? normalizeAuthorHandle(snapshot.boardAuth?.vercelUser)
+        : null,
+    [snapshot.boardAuth?.state, snapshot.boardAuth?.vercelUser],
+  );
   const [unsettledDecisionRetries, setUnsettledDecisionRetries] = useState<Record<string, UnsettledDecisionRetry>>({});
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
@@ -1369,11 +1378,12 @@ export function WorkspaceApp({
         });
       }
 
-      // Append unmatched optimistic posts (1-to-1 correlated against independent server reads; astra 881 #1)
+      // Append unmatched optimistic posts (1-to-1 correlated against independent server reads; astra 881 #1, 919)
       const serverPostsLite: ServerMessageLite[] = items.map((it) => ({
         id: it.id,
         text: it.message.text,
         isHuman: isHumanBoardMessage(it.message),
+        authorHandle: it.message.by?.handle ?? it.message.by?.name,
       }));
       const scopedOptPosts = optimisticPosts.filter(
         (opt) => opt.convId === activeConvId || normalizeChannel(opt.channel) === chan,
@@ -1382,6 +1392,7 @@ export function WorkspaceApp({
         scopedOptPosts,
         serverPostsLite,
         knownReceiptIdsRef.current,
+        verifiedBoardAuthor,
       )) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
@@ -1441,12 +1452,14 @@ export function WorkspaceApp({
         id: it.id,
         text: it.message.text,
         isHuman: isHumanBoardMessage(it.message),
+        authorHandle: it.message.by?.handle ?? it.message.by?.name,
       }));
       const scopedSoloOpt = optimisticPosts.filter((opt) => opt.convId === activeConvId);
       for (const opt of filterUnmatchedOptimisticEntries(
         scopedSoloOpt,
         soloServerLite,
         knownReceiptIdsRef.current,
+        verifiedBoardAuthor,
       )) {
         items.push({
           id: opt.confirmedId ?? opt.tempId,
@@ -1521,7 +1534,7 @@ export function WorkspaceApp({
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, verifiedBoardAuthor]);
 
   // ---- The team (or group) page: agents waiting for the human, then threads, then the folded agent messages ----
   const activePageChannel = activeTeam?.boardChannel ?? activeGroup?.boardChannel ?? null;
@@ -2371,10 +2384,20 @@ export function WorkspaceApp({
             }
             const serverLite: ServerMessageLite[] = (updated ?? [])
               .filter((th) => normalizeChannel(th.channel) === normCh)
-              .map((th) => ({ id: th.id, text: th.rootText ?? th.title, isHuman: th.isHuman }));
+              .map((th) => ({
+                id: th.id,
+                text: th.rootText ?? th.title,
+                isHuman: th.isHuman,
+                authorHandle: th.authorLabel,
+              }));
             removeOptPost(tempId);
             optPostTempId = null;
-            const echo = findServerEchoForEntry(optEntry, serverLite, knownReceiptIdsRef.current);
+            const echo = findServerEchoForEntry(
+              optEntry,
+              serverLite,
+              knownReceiptIdsRef.current,
+              verifiedBoardAuthor,
+            );
             if (echo) {
               knownReceiptIdsRef.current.add(echo.id);
             } else {
@@ -2505,6 +2528,7 @@ export function WorkspaceApp({
       backend,
       snapshot.sessions,
       snapshot.boardConfigured,
+      verifiedBoardAuthor,
       answeringRequest,
       activeTeam,
       activeGroup,
@@ -2695,7 +2719,12 @@ export function WorkspaceApp({
               setThreadCache((prev) => ({ ...prev, [tid]: refreshedThread }));
             }
             const serverRepliesLite: ServerMessageLite[] = (refreshedThread?.replies ?? []).map(
-              (r) => ({ id: r.id, text: r.text, isHuman: isHumanBoardMessage(r) }),
+              (r) => ({
+                id: r.id,
+                text: r.text,
+                isHuman: isHumanBoardMessage(r),
+                authorHandle: r.by?.handle ?? r.by?.name,
+              }),
             );
             removeOptReply(tempId);
             replyTempId = null;
@@ -2703,6 +2732,7 @@ export function WorkspaceApp({
               optReplyEntry,
               serverRepliesLite,
               knownReceiptIdsRef.current,
+              verifiedBoardAuthor,
             );
             if (!echo) {
               // Missing receipt AND absent (or ambiguous) on server -> keep draft recoverable with unconfirmed notice (astra 881 #3, 893 #1)
@@ -2762,6 +2792,7 @@ export function WorkspaceApp({
       workspace.localConversations,
       unsettledDecisionRetries,
       settleAnsweredThread,
+      verifiedBoardAuthor,
       updateReadState,
       scrollPaneTo,
     ],
@@ -3503,11 +3534,13 @@ export function WorkspaceApp({
       id: r.id,
       text: r.text,
       isHuman: isHumanBoardMessage(r),
+      authorHandle: r.by?.handle ?? r.by?.name,
     }));
     const extra = filterUnmatchedOptimisticEntries(
       pendingList,
       serverRepliesLite,
       knownReceiptIdsRef.current,
+      verifiedBoardAuthor,
     );
     if (extra.length === 0) return base;
     return {
@@ -3521,6 +3554,7 @@ export function WorkspaceApp({
     activeConvId,
     threadCache,
     optimisticReplies,
+    verifiedBoardAuthor,
   ]);
 
   // Live "who is typing…" indicators scoped to active channel, open thread, and sidebar (meir 843)

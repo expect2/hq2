@@ -171,17 +171,43 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
     };
     const server = [
       { id: "root", text: "Initial root", isHuman: false },
-      { id: "msg-first", text: "MINTPEAR", isHuman: true },
+      { id: "msg-first", text: "MINTPEAR", isHuman: true, authorHandle: "reader-one" },
     ];
     const reserved = new Set(["msg-first"]);
 
-    expect(filterUnmatchedOptimisticEntries([entry], server, reserved)).toHaveLength(1);
-    expect(findServerEchoForEntry(entry, server, reserved)).toBeNull();
+    expect(filterUnmatchedOptimisticEntries([entry], server, reserved, "reader-one")).toHaveLength(1);
+    expect(findServerEchoForEntry(entry, server, reserved, "reader-one")).toBeNull();
 
-    // A genuinely new second server message (not reserved) still matches cleanly
-    const withSecond = [...server, { id: "msg-second", text: "MINTPEAR", isHuman: true }];
-    expect(filterUnmatchedOptimisticEntries([entry], withSecond, reserved)).toHaveLength(0);
-    expect(findServerEchoForEntry(entry, withSecond, reserved)?.id).toBe("msg-second");
+    // A genuinely new second server message from the verified author matches cleanly
+    const withSecond = [
+      ...server,
+      { id: "msg-second", text: "MINTPEAR", isHuman: true, authorHandle: "reader-one" },
+    ];
+    expect(filterUnmatchedOptimisticEntries([entry], withSecond, reserved, "reader-one")).toHaveLength(0);
+    expect(findServerEchoForEntry(entry, withSecond, reserved, "reader-one")?.id).toBe("msg-second");
+
+    // Unknown signed-in author, colleague author, generic author, or ambiguous 2+ matches MUST return null (astra 919)
+    expect(findServerEchoForEntry(entry, withSecond, reserved, null)).toBeNull();
+    expect(findServerEchoForEntry(entry, withSecond, reserved, "reader-two")).toBeNull();
+    expect(
+      findServerEchoForEntry(
+        entry,
+        [{ id: "msg-anon", text: "MINTPEAR", isHuman: true, authorHandle: "human" }],
+        reserved,
+        "reader-one",
+      ),
+    ).toBeNull();
+    expect(
+      findServerEchoForEntry(
+        entry,
+        [
+          ...withSecond,
+          { id: "msg-third", text: "MINTPEAR", isHuman: true, authorHandle: "reader-one" },
+        ],
+        reserved,
+        "reader-one",
+      ),
+    ).toBeNull();
   });
 
   it("pre-claims server IDs for confirmed entries regardless of order in entries", () => {
@@ -292,11 +318,18 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
     };
 
     // Case 1: 3s channel cache is warm; postBoardMessage stores thread and returns null ->
-    // fresh:true check sees the stored thread and does NOT falsely warn or restore the draft.
+    // fresh:true check sees the stored thread from the signed-in author and does NOT falsely warn or restore the draft.
     {
       const snap = makeSnapshot({
         teams: [TEAM],
         sessions: [makeAgent("s1", "ella", { teamId: TEAM.id })],
+        boardAuth: {
+          state: "ready",
+          vercelCliAvailable: true,
+          vercelUser: "reader-one",
+          availableTeams: [],
+          checkedAt: WHEN,
+        },
       });
       snap.workspace!.lastConversationId = `team:${TEAM.id}`;
       const roots: BoardMessage[] = [HOST, secondHost];
@@ -312,7 +345,7 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
               id: "stored-thread-1",
               channel: TEAM.boardChannel,
               text: sent,
-              by: { name: "you" },
+              by: { handle: "reader-one" },
               createdAt: "2026-12-07T11:31:00Z",
             });
             return { stdout: "{}", stderr: "" };
@@ -508,6 +541,122 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
       expect(tui.lastFrame()).not.toContain("needs you");
     } finally {
       await tui.unmount();
+    }
+  });
+
+  it("requires verified signed-in Board author attribution on null receipts for decision replies and new threads (astra 919)", async () => {
+    const decisionRoot: BoardMessage = {
+      ...HOST,
+      id: "dec_attr_1",
+      text: "Proceed with review?",
+      labels: { status: "open", request: "decision" },
+    };
+    const otherRoot: BoardMessage = {
+      ...HOST,
+      id: "ordinary_attr_1",
+      text: "Ordinary thread",
+      createdAt: "2026-11-20T08:02:00Z",
+    };
+
+    // 1. Decision reply: colleague's identical "Yes" must NOT confirm reader-one's null-receipt send or settle decision
+    for (const writer of ["reader-one", "reader-two"] as const) {
+      const snap = makeSnapshot({
+        teams: [TEAM],
+        sessions: [makeAgent("s1", "ella", { teamId: TEAM.id, boardProfile: "atlas-ella" })],
+        boardAuth: {
+          state: "ready",
+          vercelCliAvailable: true,
+          vercelUser: "reader-one",
+          availableTeams: [],
+          checkedAt: WHEN,
+        },
+      });
+      snap.workspace!.lastConversationId = `team:${TEAM.id}`;
+      const replies: BoardMessage[] = [];
+      const replyBoardThread = vi.fn(async (tid: string, text: string) => {
+        replies.push({
+          id: `persisted-${writer}`,
+          threadId: tid,
+          channel: TEAM.boardChannel,
+          text,
+          createdAt: "2026-12-07T13:00:00Z",
+          by: { handle: writer },
+        });
+        return null;
+      });
+      const markDecisionSettled = vi.fn(async () => {});
+      const backend = makeBackend(snap, {
+        listBoardThreads: async () => [mkSummary(decisionRoot)],
+        readBoardThread: async () => ({ root: decisionRoot, replies: [...replies] }),
+        replyBoardThread,
+        markDecisionSettled,
+      });
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 140, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        await keys(tui, "Yes\r");
+        await tui.settle();
+        if (writer === "reader-one") {
+          expect(markDecisionSettled).toHaveBeenCalledTimes(1);
+          expect(tui.lastFrame()).not.toContain("unconfirmed");
+        } else {
+          expect(markDecisionSettled).toHaveBeenCalledTimes(0);
+          expect(tui.lastFrame()).toContain("unconfirmed");
+          expect(tui.lastFrame()).toMatch(/needs you/);
+        }
+      } finally {
+        await tui.unmount();
+      }
+    }
+
+    // 2. New thread: colleague's identical "Daily update" must NOT clear reader-one's draft
+    for (const writer of ["reader-one", "reader-two"] as const) {
+      const snap = makeSnapshot({
+        teams: [TEAM],
+        sessions: [makeAgent("s1", "ella", { teamId: TEAM.id, boardProfile: "atlas-ella" })],
+        boardAuth: {
+          state: "ready",
+          vercelCliAvailable: true,
+          vercelUser: "reader-one",
+          availableTeams: [],
+          checkedAt: WHEN,
+        },
+      });
+      snap.workspace!.lastConversationId = `team:${TEAM.id}`;
+      const list: BoardThreadSummary[] = [mkSummary(decisionRoot), mkSummary(otherRoot)];
+      const postBoardMessage = vi.fn(async (_ch: string, text: string) => {
+        list.push({
+          ...mkSummary({
+            id: `new-${writer}`,
+            channel: TEAM.boardChannel,
+            text,
+            createdAt: new Date().toISOString(),
+            by: { handle: writer },
+          }),
+          authorLabel: writer,
+          isHuman: true,
+        });
+        return null;
+      });
+      const backend = makeBackend(snap, {
+        listBoardThreads: async () => list.slice(),
+        postBoardMessage,
+      });
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 140, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        await keys(tui, "Daily update\r");
+        await tui.settle();
+        expect(tui.lastFrame().includes("unconfirmed")).toBe(writer !== "reader-one");
+      } finally {
+        await tui.unmount();
+      }
     }
   });
 });

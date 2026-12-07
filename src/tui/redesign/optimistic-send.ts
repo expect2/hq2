@@ -37,6 +37,21 @@ export interface ServerMessageLite {
   id: string;
   text: string;
   isHuman: boolean;
+  /** Author handle/label from Board (e.g. `by.handle` or `authorLabel`) for attribution on null receipts (astra 919). */
+  authorHandle?: string;
+}
+
+const GENERIC_AUTHOR_LABELS = new Set(["human", "you", "unknown"]);
+
+/**
+ * Normalizes a Board author handle (strips whitespace / leading `@`, lowercases) and rejects
+ * empty or generic placeholder labels so unattributed messages cannot impersonate a signed-in user.
+ */
+export function normalizeAuthorHandle(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^@+/, "").toLowerCase();
+  if (!cleaned || GENERIC_AUTHOR_LABELS.has(cleaned)) return null;
+  return cleaned;
 }
 
 let optimisticIdSeq = 0;
@@ -71,9 +86,11 @@ export function filterUnmatchedOptimisticEntries<
   entries: readonly T[],
   serverMessages: readonly ServerMessageLite[],
   reservedServerIds?: ReadonlySet<string>,
+  verifiedAuthorHandle?: string | null,
 ): T[] {
   if (entries.length === 0) return [];
   const serverIds = new Set(serverMessages.map((m) => m.id));
+  const wantAuthor = normalizeAuthorHandle(verifiedAuthorHandle);
   const claimedServerIds = new Set<string>();
   // Pre-claim any server IDs already belonging to confirmed entries in this batch so
   // an earlier/later pending entry with identical text can never steal them (astra 893).
@@ -94,14 +111,21 @@ export function filterUnmatchedOptimisticEntries<
     }
 
     const wantText = entry.message.text.trim();
-    const echo = serverMessages.find(
-      (m) =>
-        m.isHuman &&
-        !claimedServerIds.has(m.id) &&
-        !reservedServerIds?.has(m.id) &&
-        !entry.baselineServerIds.has(m.id) &&
-        m.text.trim() === wantText,
-    );
+    const echo = serverMessages.find((m) => {
+      if (
+        !m.isHuman ||
+        claimedServerIds.has(m.id) ||
+        reservedServerIds?.has(m.id) ||
+        entry.baselineServerIds.has(m.id) ||
+        m.text.trim() !== wantText
+      ) {
+        return false;
+      }
+      if (wantAuthor !== null) {
+        return normalizeAuthorHandle(m.authorHandle) === wantAuthor;
+      }
+      return true;
+    });
     if (echo) {
       claimedServerIds.add(echo.id);
       continue;
@@ -113,37 +137,44 @@ export function filterUnmatchedOptimisticEntries<
 }
 
 /**
- * Finds an unclaimed newly-appeared human server message matching `entry` after a
- * missing (`null`) write receipt, excluding baseline IDs and any IDs already reserved
- * by another confirmed send's receipt (astra 881 #3, astra 893 #1).
+ * Finds a single unambiguous newly-appeared human server message attributable to the verified
+ * signed-in Board author after a missing (`null`) write receipt, excluding baseline IDs and any
+ * IDs already reserved by another send's receipt (astra 881 #3, 893 #1, 919).
+ *
+ * Returns `null` if the signed-in author is unknown, if the candidate's author is unknown or
+ * different, or if more than one candidate matches (ambiguous).
  */
 export function findServerEchoForEntry(
   entry: { message: BoardMessage; baselineServerIds: ReadonlySet<string> },
   serverMessages: readonly ServerMessageLite[],
   reservedServerIds?: ReadonlySet<string>,
+  verifiedAuthorHandle?: string | null,
 ): ServerMessageLite | null {
+  const wantAuthor = normalizeAuthorHandle(verifiedAuthorHandle);
+  if (!wantAuthor) return null;
   const wantText = entry.message.text.trim();
-  return (
-    serverMessages.find(
-      (m) =>
-        m.isHuman &&
-        !reservedServerIds?.has(m.id) &&
-        !entry.baselineServerIds.has(m.id) &&
-        m.text.trim() === wantText,
-    ) ?? null
+  const matches = serverMessages.filter(
+    (m) =>
+      m.isHuman &&
+      !reservedServerIds?.has(m.id) &&
+      !entry.baselineServerIds.has(m.id) &&
+      m.text.trim() === wantText &&
+      normalizeAuthorHandle(m.authorHandle) === wantAuthor,
   );
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 /**
  * Checks whether an independent server read after a missing (`null`) write receipt contains
- * an unclaimed newly-appeared matching human message for `entry` (astra 881 #3, astra 893 #1).
+ * a single unambiguous matching message from the verified signed-in Board author (astra 881 #3, 893 #1, 919).
  */
 export function hasServerEchoForEntry(
   entry: { message: BoardMessage; baselineServerIds: ReadonlySet<string> },
   serverMessages: readonly ServerMessageLite[],
   reservedServerIds?: ReadonlySet<string>,
+  verifiedAuthorHandle?: string | null,
 ): boolean {
-  return findServerEchoForEntry(entry, serverMessages, reservedServerIds) !== null;
+  return findServerEchoForEntry(entry, serverMessages, reservedServerIds, verifiedAuthorHandle) !== null;
 }
 
 /**
