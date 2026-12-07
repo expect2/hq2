@@ -2257,7 +2257,8 @@ export function WorkspaceApp({
 
       try {
         if (channelCopyRetry && backend.postBoardMessage) {
-          // Recheck current & fresh channel reads BEFORE writing so a delayed copy is never double-posted (astra 900)
+          // Recheck current & fresh uncached target-channel read BEFORE writing so a delayed copy is never double-posted (astra 900, 904)
+          const normCh = normalizeChannel(channelCopyRetry.channel);
           const existingEcho = findChannelCopyEcho(
             channelCopyRetry,
             threads,
@@ -2269,9 +2270,22 @@ export function WorkspaceApp({
             pushToast("info", "Channel copy confirmed.");
             return;
           }
-          const preCheckThreads = await backend.listBoardThreads?.().catch(() => null);
-          if (preCheckThreads) {
-            setThreads(preCheckThreads);
+          if (backend.listBoardThreads) {
+            let preCheckThreads: BoardThreadSummary[];
+            try {
+              preCheckThreads = await backend.listBoardThreads(channelCopyRetry.channel, {
+                fresh: true,
+                throwOnError: true,
+              });
+            } catch (checkErr) {
+              const checkMsg = checkErr instanceof Error ? checkErr.message : String(checkErr);
+              setPendingChannelCopyRetry(channelCopyRetry);
+              pushToast(
+                "warn",
+                `Could not verify channel copy (${checkMsg}) — retry kept pending; press Enter to try again.`,
+              );
+              return;
+            }
             const delayedEcho = findChannelCopyEcho(
               channelCopyRetry,
               preCheckThreads,
@@ -2280,12 +2294,15 @@ export function WorkspaceApp({
             );
             if (delayedEcho) {
               knownReceiptIdsRef.current.add(delayedEcho.id);
+              setThreads((prev) => [
+                ...prev.filter((th) => normalizeChannel(th.channel) !== normCh),
+                ...preCheckThreads,
+              ]);
               pushToast("info", "Channel copy confirmed.");
               return;
             }
           }
           // Retry ONLY the failed channel copy without reposting the succeeded thread reply (astra 881 #2)
-          const normCh = normalizeChannel(channelCopyRetry.channel);
           const cTempId = nextOptimisticId();
           channelTempId = cTempId;
           const optPost: OptimisticPostEntry = {

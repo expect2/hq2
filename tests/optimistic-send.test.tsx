@@ -450,4 +450,187 @@ describe("optimistic send receipt reservation & unconfirmed recovery (astra 893)
       }
     }
   });
+
+  it("bypasses BoardRouter 3s channel cache on immediate retry and keeps retry pending when pre-check fails (astra 904)", async () => {
+    const { BoardRouter } = await import("../src/daemon/board-router.js");
+    const sent = "MINTPEAR";
+    const snap = makeSnapshot({
+      teams: [TEAM],
+      sessions: [makeAgent("s1", "ella", { teamId: TEAM.id })],
+    });
+    snap.workspace!.lastConversationId = `team:${TEAM.id}`;
+
+    // Case 1: Target channel cache is ALREADY warm, first post stores copy-1 with null receipt ->
+    // immediate retry bypasses 3s cache via fresh:true and avoids duplicate copy-2.
+    {
+      const roots: BoardMessage[] = [HOST];
+      const replies: BoardMessage[] = [];
+      let writes = 0;
+      let reads = 0;
+      const router = new BoardRouter({
+        runner: async (_cmd, args) => {
+          if (args[1] === "read") {
+            reads += 1;
+            return { stdout: JSON.stringify(roots), stderr: "" };
+          }
+          if (args[1] === "post") {
+            writes += 1;
+            const msg: BoardMessage = {
+              id: `copy-${writes}`,
+              channel: TEAM.boardChannel,
+              text: sent,
+              by: { name: "you" },
+              createdAt: "2026-12-07T11:31:00Z",
+            };
+            roots.push(msg);
+            return { stdout: writes === 1 ? "{}" : JSON.stringify({ message: msg }), stderr: "" };
+          }
+          throw new Error(`unexpected Board op ${args[1]}`);
+        },
+      });
+      // Pre-warm BOTH global and channel-specific 3s cache entries
+      await router.listThreads({ channel: TEAM.boardChannel });
+      const cachedReads = reads;
+      await router.listThreads({ channel: TEAM.boardChannel });
+      expect(reads).toBe(cachedReads); // ordinary reads still use 3s cache
+
+      const replyBoardThread = vi.fn(async () => {
+        const reply: BoardMessage = {
+          id: "confirmed-reply",
+          threadId: HOST.id,
+          channel: TEAM.boardChannel,
+          text: sent,
+          by: { name: "you" },
+          createdAt: "2026-12-07T11:31:00Z",
+        };
+        replies.push(reply);
+        return reply;
+      });
+      const backend = makeBackend(snap, {
+        listBoardThreads: (channel, opts) =>
+          router.listThreads({
+            channel,
+            fresh: opts?.fresh,
+            throwOnError: opts?.throwOnError,
+          }),
+        readBoardThread: async () => ({ root: HOST, replies: [...replies] }),
+        replyBoardThread,
+        postBoardMessage: (channel, text) => router.postMessage({ channel, text }),
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 156, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        await keys(tui, ESC, "\r");
+        toggleChannelCopy?.();
+        await tui.settle();
+        await keys(tui, `${sent}\r`);
+        expect(tui.lastFrame()).toContain("unconfirmed");
+        expect(roots.filter((r) => r.text === sent)).toHaveLength(1);
+
+        const readsBeforeRetry = reads;
+        await keys(tui, "\r");
+        await tui.settle();
+        expect(reads).toBeGreaterThan(readsBeforeRetry);
+        expect(writes).toBe(1);
+        expect(replyBoardThread).toHaveBeenCalledTimes(1);
+        expect(roots.filter((r) => r.text === sent).map((r) => r.id)).toEqual(["copy-1"]);
+      } finally {
+        await tui.unmount();
+      }
+    }
+
+    // Case 2: Pre-check read fails -> distinguishes failed read from empty channel, keeps retry
+    // pending without posting; once read recovers and confirms absence, next Enter retries once.
+    {
+      const roots: BoardMessage[] = [HOST];
+      const replies: BoardMessage[] = [];
+      let failChannelRead = false;
+      let writes = 0;
+      const router = new BoardRouter({
+        runner: async (_cmd, args) => {
+          if (args[1] === "read") {
+            if (failChannelRead && args[2] === TEAM.boardChannel) {
+              throw new Error("board offline");
+            }
+            return { stdout: JSON.stringify(roots), stderr: "" };
+          }
+          if (args[1] === "post") {
+            writes += 1;
+            if (writes === 1) {
+              return { stdout: "{}", stderr: "" };
+            }
+            const msg: BoardMessage = {
+              id: `copy-${writes}`,
+              channel: TEAM.boardChannel,
+              text: sent,
+              by: { name: "you" },
+              createdAt: "2026-12-07T11:31:05Z",
+            };
+            roots.push(msg);
+            return { stdout: JSON.stringify({ message: msg }), stderr: "" };
+          }
+          throw new Error(`unexpected Board op ${args[1]}`);
+        },
+      });
+      const replyBoardThread = vi.fn(async () => {
+        const reply: BoardMessage = {
+          id: "confirmed-reply-2",
+          threadId: HOST.id,
+          channel: TEAM.boardChannel,
+          text: sent,
+          by: { name: "you" },
+          createdAt: "2026-12-07T11:31:00Z",
+        };
+        replies.push(reply);
+        return reply;
+      });
+      const backend = makeBackend(snap, {
+        listBoardThreads: (channel, opts) =>
+          router.listThreads({
+            channel,
+            fresh: opts?.fresh,
+            throwOnError: opts?.throwOnError,
+          }),
+        readBoardThread: async () => ({ root: HOST, replies: [...replies] }),
+        replyBoardThread,
+        postBoardMessage: (channel, text) => router.postMessage({ channel, text }),
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 156, rows: 38 },
+      );
+      try {
+        await tui.settle();
+        await keys(tui, ESC, "\r");
+        toggleChannelCopy?.();
+        await tui.settle();
+        await keys(tui, `${sent}\r`);
+        expect(tui.lastFrame()).toContain("unconfirmed");
+        expect(writes).toBe(1);
+
+        // Pre-check read fails -> MUST keep retry pending and NOT write
+        failChannelRead = true;
+        await keys(tui, "\r");
+        await tui.settle();
+        expect(writes).toBe(1);
+        expect(tui.lastFrame()).toContain("Could not verify channel copy");
+        expect(tui.lastFrame()).toContain("retry copy to #atlas");
+
+        // Pre-check read recovers and confirms copy is absent -> Enter retries channel copy once
+        failChannelRead = false;
+        await keys(tui, "\r");
+        await tui.settle();
+        expect(writes).toBe(2);
+        expect(replyBoardThread).toHaveBeenCalledTimes(1);
+        expect(roots.filter((r) => r.text === sent).map((r) => r.id)).toEqual(["copy-2"]);
+      } finally {
+        await tui.unmount();
+      }
+    }
+  });
 });

@@ -232,7 +232,10 @@ export interface Hq2TuiBackend {
   openInEditor?(filePath: string): Promise<void>;
   editTextInEditor?(initialText: string, filenameHint: string): Promise<string | null>;
   listBoardChannels?(): Promise<string[]>;
-  listBoardThreads(channel?: string): Promise<BoardThreadSummary[]>;
+  listBoardThreads(
+    channel?: string,
+    opts?: { fresh?: boolean; throwOnError?: boolean },
+  ): Promise<BoardThreadSummary[]>;
   readBoardThread(threadId: string): Promise<BoardThread | null>;
   replyBoardThread(threadId: string, text: string): Promise<BoardMessage | null | void>;
   postBoardMessage?(channel: string, text: string): Promise<BoardMessage | null | void>;

@@ -894,8 +894,12 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
       return editTextInTempFile(initialText, filenameHint);
     },
     listBoardChannels: () => client.call<string[]>("board.listChannels"),
-    listBoardThreads: (channel) =>
-      client.call<BoardThreadSummary[]>("board.listThreads", { channel }),
+    listBoardThreads: (channel, opts) =>
+      client.call<BoardThreadSummary[]>("board.listThreads", {
+        channel,
+        ...(opts?.fresh ? { fresh: true } : {}),
+        ...(opts?.throwOnError ? { throwOnError: true } : {}),
+      }),
     readBoardThread: (threadId) => client.call<BoardThread | null>("board.readThread", { threadId }),
     replyBoardThread: async (threadId, text) => {
       return await client.call<BoardMessage | null>("board.reply", { threadId, text });
