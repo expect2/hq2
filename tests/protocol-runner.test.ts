@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -506,9 +506,10 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       return child as unknown as ChildProcess;
     };
 
+    const registry = new HarnessRegistry(hq2Home);
     const daemon = new Hq2Daemon({
       hq2Home,
-      registry: new HarnessRegistry(hq2Home),
+      registry,
       tmux: fakeTmux,
       enableBoardPolling: false,
       enablePlugins: false,
@@ -571,7 +572,20 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     }
     const sessionId = prepared.session.harnessSessionId!;
     const lines = records.map(row => JSON.stringify(row));
-    writeFileSync(join(project, sessionId + ".jsonl"), lines.join("\n") + "\n");
+    // Claude may append large request records and a synthetic quota reply after the picker closes.
+    lines.push(JSON.stringify({ type: "api-request", payload: "x".repeat(192 * 1024) }));
+    lines.push(JSON.stringify({ type: "assistant", message: { model: "<synthetic>" } }));
+    const file = join(project, sessionId + ".jsonl");
+    if (delivery === "immediate Board wakeup") {
+      // A watchdog poll may see only part of the local result before Claude finishes appending it.
+      const prefix = lines.slice(0, 2).join("\n") + "\n";
+      writeFileSync(file, prefix + lines[2]!.slice(0, 32));
+      const meta = registry.get("claude").detectSessionMetadata!(prepared.session);
+      expect(meta?.model).toBe("claude-fable-5-2");
+      appendFileSync(file, lines[2]!.slice(32) + "\n" + lines.slice(3).join("\n") + "\n");
+    } else {
+      writeFileSync(file, lines.join("\n") + "\n");
+    }
     const wakeup = {
       id: "w1",
       threadId: "th-77",
