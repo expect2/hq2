@@ -1,8 +1,9 @@
-import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import { useRenderer } from "@opentui/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { AgentSession, BoardMessage, BoardThread } from "../../shared/protocol.js";
 import type { ArtifactSummary } from "../../shared/artifacts.js";
-import { statusGlyph, T } from "../tokens.js";
+import { getActiveThemeName, statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import {
   formatHumanStatus,
@@ -16,6 +17,11 @@ import {
   useWindowedHistory,
   type WindowedHistoryBridge,
 } from "./native-list.js";
+import {
+  makeCodeSurfaceRenderer,
+  makeSearchInlineHook,
+  type NativeSearchController,
+} from "./native-search.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 
 // =========================================================================
@@ -107,6 +113,7 @@ export interface ThreadDrawerProps {
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  searchController?: NativeSearchController;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -131,9 +138,15 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
   passage: ArtifactPassageLink | null;
   isPassageSelected: boolean;
   syntaxStyle: SyntaxStyle;
+  renderBlock?: MarkdownOptions["renderBlock"];
+  searchController?: NativeSearchController;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
 }) {
-  const { msg, isRoot, author, passage, isPassageSelected, syntaxStyle, onOpenArtifactPassage } = props;
+  const { msg, isRoot, author, passage, isPassageSelected, syntaxStyle, renderBlock, searchController, onOpenArtifactPassage } = props;
+  const inlineHook = useMemo(
+    () => makeSearchInlineHook(searchController, msg.id),
+    [searchController, msg.id],
+  );
   const time = formatSpecTimestamp(msg.createdAt);
 
   return (
@@ -166,6 +179,8 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
       <markdown
         content={msg.text}
         syntaxStyle={syntaxStyle}
+        renderBlock={renderBlock}
+        inlineHook={inlineHook}
         fg={isRoot ? T.ink : T.dim}
         bg={T.pane}
         conceal={true}
@@ -184,6 +199,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  searchController?: NativeSearchController;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
 }) {
   const {
@@ -196,12 +212,16 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     scrollboxRef,
     expandHistoryRef,
     historyBridgeRef,
+    searchController,
     onOpenArtifactPassage,
   } = props;
 
+  const renderer = useRenderer();
+  const themeName = getActiveThemeName();
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const effectiveScrollRef = scrollboxRef ?? localScrollRef;
   const syntaxStyle = useHq2MarkdownStyle();
+  const codeRenderer = useMemo(() => makeCodeSurfaceRenderer(renderer), [renderer, themeName]);
   const innerW = Math.max(18, width - 5);
 
   const replies = thread?.replies ?? [];
@@ -252,6 +272,8 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         passage={passage}
         isPassageSelected={isPassageSelected}
         syntaxStyle={syntaxStyle}
+        renderBlock={codeRenderer}
+        searchController={searchController}
         onOpenArtifactPassage={onOpenArtifactPassage}
       />
     );
@@ -456,6 +478,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         scrollboxRef={props.scrollboxRef}
         expandHistoryRef={props.expandHistoryRef}
         historyBridgeRef={props.historyBridgeRef}
+        searchController={props.searchController}
         onOpenArtifactPassage={props.onOpenArtifactPassage}
       />
 

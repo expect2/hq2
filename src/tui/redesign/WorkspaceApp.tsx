@@ -1,5 +1,5 @@
-import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
-import { useKeyboard } from "@opentui/react";
+import type { OptimizedBuffer, ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
+import { useKeyboard, useRenderer } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentSession,
@@ -29,6 +29,7 @@ import {
   type WorkspaceState,
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
+import { findNextMatch, type SearchDirection } from "../less-pager.js";
 import type { Hq2TuiBackend } from "../App.js";
 import { CommandPalette, type CommandPaletteItem } from "../shell/CommandPalette.js";
 import { ModalHost } from "../shell/ModalHost.js";
@@ -59,6 +60,13 @@ import {
   type ReaderPositionInfo,
 } from "./less-reader.js";
 import type { WindowedHistoryBridge } from "./native-list.js";
+import {
+  createNativeSearchController,
+  getNativeDisplayIndex,
+  matchRows,
+  paintNativeSearchOverlay,
+  syncNativeSearchHighlights,
+} from "./native-search.js";
 import {
   buildActivityItems,
   computeResponsiveLayout,
@@ -301,6 +309,40 @@ export function WorkspaceApp({
   const [readerStatusMsg, setReaderStatusMsg] = useState<string | null>(null);
   const [readerZoom, setReaderZoom] = useState<"main" | "panel" | null>(null);
   const [readerLayoutRev, setReaderLayoutRev] = useState(0);
+
+  // Commit (b): Native whole-history search & highlighting controllers (zero re-renders during typing!)
+  const renderer = useRenderer();
+  const streamSearchCtrl = useMemo(() => createNativeSearchController(), []);
+  const threadSearchCtrl = useMemo(() => createNativeSearchController(), []);
+  const streamSearchRef = useRef<{
+    query: string | null;
+    direction: SearchDirection;
+    highlightOn: boolean;
+    activeRow: number | null;
+  }>({ query: null, direction: "forward", highlightOn: true, activeRow: null });
+  const threadSearchRef = useRef<{
+    query: string | null;
+    direction: SearchDirection;
+    highlightOn: boolean;
+    activeRow: number | null;
+  }>({ query: null, direction: "forward", highlightOn: true, activeRow: null });
+  const [readerPrompt, setReaderPrompt] = useState<{
+    pane: "stream" | "thread";
+    mode: "search-fwd" | "search-bwd" | "filter";
+    text: string;
+  } | null>(null);
+  const readerPromptRef = useRef(readerPrompt);
+  readerPromptRef.current = readerPrompt;
+
+  useEffect(() => {
+    const paint = (buf: OptimizedBuffer) => {
+      paintNativeSearchOverlay(buf, [streamSearchCtrl, threadSearchCtrl]);
+    };
+    renderer.addPostProcessFn(paint);
+    return () => {
+      renderer.removePostProcessFn(paint);
+    };
+  }, [renderer, streamSearchCtrl, threadSearchCtrl]);
 
   // Per-destination lossless drafts (ref-backed so typing NEVER re-renders WorkspaceApp or panes!)
   const draftsRef = useRef<Record<string, string>>({});
@@ -760,10 +802,20 @@ export function WorkspaceApp({
     setThreadFollowMode(false);
     updateReaderCountPrefix("");
     setReaderStatusMsg(null);
+    setReaderPrompt((p) => (p?.pane === "thread" ? null : p));
+    threadSearchRef.current = { query: null, direction: "forward", highlightOn: true, activeRow: null };
+    syncNativeSearchHighlights({
+      controller: threadSearchCtrl,
+      scrollbox: threadScrollRef.current,
+      index: null,
+      query: null,
+      highlightOn: false,
+      activeRow: null,
+    });
     if (!activeThreadPanelId) {
       setReaderZoom((z) => (z === "panel" ? null : z));
     }
-  }, [activeThreadPanelId, updateReaderCountPrefix]);
+  }, [activeThreadPanelId, updateReaderCountPrefix, threadSearchCtrl]);
 
   // Active conversation metadata & posts
   const activeConvId = navTargetToConversationId(target) ?? "activity";
@@ -2148,13 +2200,23 @@ export function WorkspaceApp({
     snapshot.teams,
   ]);
 
-  // Reset conversation-scoped follow/zoom/count state on conversation switch
+  // Reset conversation-scoped follow/zoom/count/search state on conversation switch
   useEffect(() => {
     setStreamFollowMode(false);
     setReaderZoom(null);
     updateReaderCountPrefix("");
     setReaderStatusMsg(null);
-  }, [activeConvId, target.kind, updateReaderCountPrefix]);
+    setReaderPrompt((p) => (p?.pane === "stream" ? null : p));
+    streamSearchRef.current = { query: null, direction: "forward", highlightOn: true, activeRow: null };
+    syncNativeSearchHighlights({
+      controller: streamSearchCtrl,
+      scrollbox: streamScrollRef.current,
+      index: null,
+      query: null,
+      highlightOn: false,
+      activeRow: null,
+    });
+  }, [activeConvId, target.kind, updateReaderCountPrefix, streamSearchCtrl]);
 
   // Memoized whole-history item ID arrays for single-pass native geometry lookup (0.1–0.2 ms, #778)
   const activeWatchingItems = useMemo(
@@ -2348,6 +2410,198 @@ export function WorkspaceApp({
     [scrollPaneTo],
   );
 
+  // Commit (b): Native whole-history search (`/pat`, `?pat`, `n`/`N`, `Alt+u`) over real laid-out leaves
+  const getPaneSearchParts = useCallback(
+    (which: "stream" | "thread") => {
+      const isThread = which === "thread";
+      return {
+        sb: isThread ? threadScrollRef.current : streamScrollRef.current,
+        bridge: isThread ? threadHistoryBridgeRef.current : streamHistoryBridgeRef.current,
+        ctrl: isThread ? threadSearchCtrl : streamSearchCtrl,
+        stateRef: isThread ? threadSearchRef : streamSearchRef,
+        itemPrefix: isThread ? "tmsg-" : target.kind === "session" ? "titem-" : "post-",
+        setFollow: (v: boolean) => (isThread ? setThreadFollowMode(v) : setStreamFollowMode(v)),
+      };
+    },
+    [threadSearchCtrl, streamSearchCtrl, target.kind],
+  );
+
+  const executePaneSearch = useCallback(
+    (
+      which: "stream" | "thread",
+      opts:
+        | { kind: "fresh"; rawInput: string; direction: SearchDirection }
+        | { kind: "repeat"; reverse: boolean; count: number },
+    ) => {
+      const parts = getPaneSearchParts(which);
+      const { sb, bridge, ctrl, stateRef, itemPrefix, setFollow } = parts;
+      if (!sb || sb.isDestroyed) return;
+
+      const prevState = stateRef.current;
+      const query =
+        opts.kind === "fresh" ? (opts.rawInput || prevState.query || "") : (prevState.query || "");
+      if (!query) {
+        setReaderStatusMsg(
+          opts.kind === "fresh"
+            ? "No previous search pattern"
+            : "No previous search pattern (press / or ?)",
+        );
+        return;
+      }
+
+      const storedDirection: SearchDirection =
+        opts.kind === "fresh" ? opts.direction : prevState.direction;
+      const effectiveDir: SearchDirection =
+        opts.kind === "fresh"
+          ? opts.direction
+          : opts.reverse
+            ? prevState.direction === "forward"
+              ? "backward"
+              : "forward"
+            : prevState.direction;
+      const count = opts.kind === "repeat" ? Math.max(1, opts.count) : 1;
+      const inclusive = opts.kind === "fresh";
+
+      const runNow = (forceIndex: boolean) => {
+        if (sb.isDestroyed) return;
+        const index = getNativeDisplayIndex(ctrl, sb, itemPrefix, forceIndex);
+        const matches = matchRows(index.rows, query);
+        const viewportH = Math.max(1, Math.round(sb.viewport.height));
+        const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - viewportH);
+        const curScroll = Math.max(0, Math.round(sb.scrollTop));
+
+        const fromLine =
+          opts.kind === "fresh"
+            ? effectiveDir === "forward"
+              ? curScroll
+              : Math.min(
+                  index.rows.length > 0 ? index.rows[index.rows.length - 1]!.row : curScroll + viewportH - 1,
+                  curScroll + viewportH - 1,
+                )
+            : (stateRef.current.activeRow ?? curScroll);
+
+        const hit = findNextMatch({
+          matchIndices: matches,
+          fromLine,
+          direction: effectiveDir,
+          count,
+          inclusive,
+        });
+
+        if (!hit) {
+          stateRef.current = {
+            query,
+            direction: storedDirection,
+            highlightOn: true,
+            activeRow: null,
+          };
+          syncNativeSearchHighlights({
+            controller: ctrl,
+            scrollbox: sb,
+            index,
+            query,
+            highlightOn: true,
+            activeRow: null,
+          });
+          setReaderStatusMsg(`Pattern not found: ${query}`);
+          setReaderLayoutRev((n) => n + 1);
+          return;
+        }
+
+        setFollow(false);
+        stateRef.current = {
+          query,
+          direction: storedDirection,
+          highlightOn: true,
+          activeRow: hit.lineIndex,
+        };
+        const targetScroll = Math.max(0, Math.min(maxScroll, hit.lineIndex));
+        sb.scrollTo(targetScroll);
+        syncNativeSearchHighlights({
+          controller: ctrl,
+          scrollbox: sb,
+          index,
+          query,
+          highlightOn: true,
+          activeRow: hit.lineIndex,
+        });
+        sb.afterLayout(() => {
+          if (sb.isDestroyed) return;
+          const afterMax = Math.max(
+            0,
+            Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)),
+          );
+          sb.scrollTo(Math.max(0, Math.min(afterMax, hit.lineIndex)));
+          sb.requestRender();
+        });
+        setReaderStatusMsg(
+          `${effectiveDir === "forward" ? "/" : "?"}${query} · match ${hit.matchPos + 1}/${matches.length}${hit.wrapped ? " (wrapped)" : ""}`,
+        );
+        setReaderLayoutRev((n) => n + 1);
+      };
+
+      // Ensure full native history is mounted and laid out before indexing (283 ms once on 751 replies)
+      if (bridge && bridge.getStartIndex() > 0) {
+        bridge.ensureIndexMounted(0);
+        bridge.runAfterMount(() => runNow(true), { afterLayoutOnly: true });
+      } else {
+        runNow(false);
+      }
+    },
+    [getPaneSearchParts],
+  );
+
+  const togglePaneSearchHighlight = useCallback(
+    (which: "stream" | "thread", forceOff = false): boolean => {
+      const { sb, ctrl, stateRef, itemPrefix } = getPaneSearchParts(which);
+      const cur = stateRef.current;
+      if (!cur.query) return false;
+      if (forceOff && !cur.highlightOn) return false;
+      const nextOn = forceOff ? false : !cur.highlightOn;
+      stateRef.current = {
+        ...cur,
+        highlightOn: nextOn,
+        activeRow: nextOn ? cur.activeRow : null,
+      };
+      const index =
+        nextOn && sb && !sb.isDestroyed ? getNativeDisplayIndex(ctrl, sb, itemPrefix, false) : null;
+      syncNativeSearchHighlights({
+        controller: ctrl,
+        scrollbox: sb,
+        index,
+        query: cur.query,
+        highlightOn: nextOn,
+        activeRow: stateRef.current.activeRow,
+      });
+      setReaderStatusMsg(nextOn ? "Search highlight restored" : "Search highlight cleared");
+      return true;
+    },
+    [getPaneSearchParts],
+  );
+
+  // Re-sync native highlights cleanly after terminal resize or `o` zoom changes wrap widths
+  useEffect(() => {
+    for (const which of ["stream", "thread"] as const) {
+      const { sb, ctrl, stateRef, itemPrefix } = getPaneSearchParts(which);
+      const cur = stateRef.current;
+      if (!cur.query || !cur.highlightOn || !sb || sb.isDestroyed) continue;
+      sb.afterLayout(() => {
+        if (sb.isDestroyed) return;
+        const latest = stateRef.current;
+        if (!latest.query || !latest.highlightOn) return;
+        const idx = getNativeDisplayIndex(ctrl, sb, itemPrefix, true);
+        syncNativeSearchHighlights({
+          controller: ctrl,
+          scrollbox: sb,
+          index: idx,
+          query: latest.query,
+          highlightOn: true,
+          activeRow: latest.activeRow,
+        });
+      });
+    }
+  }, [columns, rows, readerZoom, getPaneSearchParts]);
+
   // Global keyboard handler:
   // - TYPING mode (composer / panel-composer): letters always type natively; Esc drops to READER
   //   (keeping draft); PgUp/PgDn scroll the focused pane; ← on empty box jumps left; ↑/↓ at
@@ -2398,6 +2652,49 @@ export function WorkspaceApp({
         } else {
           setFocusRegion("composer");
         }
+      }
+      return;
+    }
+
+    // Inline `/pat` and `?pat` READER search prompt input capture (never touches composer!)
+    const activePrompt = readerPromptRef.current;
+    if (activePrompt) {
+      if (key.name === "escape") {
+        key.preventDefault();
+        setReaderPrompt(null);
+        return;
+      }
+      if (key.name === "return" || key.name === "kpenter") {
+        key.preventDefault();
+        const submitted = activePrompt;
+        setReaderPrompt(null);
+        if (submitted.mode === "search-fwd" || submitted.mode === "search-bwd") {
+          executePaneSearch(submitted.pane, {
+            kind: "fresh",
+            rawInput: submitted.text,
+            direction: submitted.mode === "search-fwd" ? "forward" : "backward",
+          });
+        }
+        return;
+      }
+      if (key.ctrl && key.name === "u") {
+        key.preventDefault();
+        setReaderPrompt((p) => (p ? { ...p, text: "" } : null));
+        return;
+      }
+      if (key.name === "backspace") {
+        key.preventDefault();
+        if (activePrompt.text.length === 0) {
+          setReaderPrompt(null);
+        } else {
+          setReaderPrompt((p) => (p ? { ...p, text: p.text.slice(0, -1) } : null));
+        }
+        return;
+      }
+      if (!key.ctrl && !key.meta && key.sequence && key.sequence.length >= 1 && key.sequence >= " ") {
+        key.preventDefault();
+        setReaderPrompt((p) => (p ? { ...p, text: `${p.text}${key.sequence}` } : null));
+        return;
       }
       return;
     }
@@ -2576,7 +2873,7 @@ export function WorkspaceApp({
       return;
     }
 
-    // Esc: stop follow -> clear count -> step out cleanly without EVER discarding a draft!
+    // Esc: stop follow -> clear count -> clear search highlight -> step out cleanly without EVER discarding a draft!
     if (key.name === "escape") {
       key.preventDefault();
       if (isReaderFocused && activeFollowMode) {
@@ -2587,6 +2884,9 @@ export function WorkspaceApp({
       }
       if (isReaderFocused && readerCountPrefixRef.current) {
         updateReaderCountPrefix("");
+        return;
+      }
+      if (isReaderFocused && togglePaneSearchHighlight(activeReaderPane, true)) {
         return;
       }
       if (answeringRequest) {
@@ -2759,6 +3059,36 @@ export function WorkspaceApp({
           setFollow(false);
           setReaderStatusMsg(null);
           jumpPaneToPercent(which, pct);
+          return true;
+        }
+        case "reader.search-fwd": {
+          key.preventDefault();
+          consumeCount();
+          setReaderPrompt({ pane: which, mode: "search-fwd", text: "" });
+          return true;
+        }
+        case "reader.search-bwd": {
+          key.preventDefault();
+          consumeCount();
+          setReaderPrompt({ pane: which, mode: "search-bwd", text: "" });
+          return true;
+        }
+        case "reader.search-next": {
+          key.preventDefault();
+          const count = consumeCount() ?? 1;
+          executePaneSearch(which, { kind: "repeat", reverse: false, count });
+          return true;
+        }
+        case "reader.search-prev": {
+          key.preventDefault();
+          const count = consumeCount() ?? 1;
+          executePaneSearch(which, { kind: "repeat", reverse: true, count });
+          return true;
+        }
+        case "reader.search-toggle-hl": {
+          key.preventDefault();
+          consumeCount();
+          togglePaneSearchHighlight(which, false);
           return true;
         }
         case "reader.follow": {
@@ -3436,6 +3766,7 @@ export function WorkspaceApp({
               scrollboxRef={streamScrollRef}
               expandHistoryRef={streamExpandRef}
               historyBridgeRef={streamHistoryBridgeRef}
+              searchController={streamSearchCtrl}
               readerStatusSlot={
                 <ReaderStatusBar
                   width={layout.mainWidth}
@@ -3444,6 +3775,8 @@ export function WorkspaceApp({
                   followMode={streamFollowMode}
                   zoomed={readerZoom === "main"}
                   countPrefix={focusRegion === "main" ? readerCountPrefix : ""}
+                  promptMode={readerPrompt?.pane === "stream" ? readerPrompt.mode : "none"}
+                  promptText={readerPrompt?.pane === "stream" ? readerPrompt.text : ""}
                   statusMessage={focusRegion === "main" || streamFollowMode ? readerStatusMsg : null}
                   scrollboxRef={streamScrollRef}
                   measurePosition={measureStreamPosition}
@@ -3504,6 +3837,7 @@ export function WorkspaceApp({
               scrollboxRef={streamScrollRef}
               expandHistoryRef={streamExpandRef}
               historyBridgeRef={streamHistoryBridgeRef}
+              searchController={streamSearchCtrl}
               readerStatusSlot={
                 !isWorkspaceEmpty ? (
                   <ReaderStatusBar
@@ -3513,6 +3847,8 @@ export function WorkspaceApp({
                     followMode={streamFollowMode}
                     zoomed={readerZoom === "main"}
                     countPrefix={focusRegion === "main" ? readerCountPrefix : ""}
+                    promptMode={readerPrompt?.pane === "stream" ? readerPrompt.mode : "none"}
+                    promptText={readerPrompt?.pane === "stream" ? readerPrompt.text : ""}
                     statusMessage={focusRegion === "main" || streamFollowMode ? readerStatusMsg : null}
                     scrollboxRef={streamScrollRef}
                     measurePosition={measureStreamPosition}
@@ -3596,6 +3932,7 @@ export function WorkspaceApp({
                 scrollboxRef={threadScrollRef}
                 expandHistoryRef={threadExpandRef}
                 historyBridgeRef={threadHistoryBridgeRef}
+                searchController={threadSearchCtrl}
                 readerStatusSlot={
                   <ReaderStatusBar
                     width={layout.panelWidth}
@@ -3604,6 +3941,8 @@ export function WorkspaceApp({
                     followMode={threadFollowMode}
                     zoomed={readerZoom === "panel"}
                     countPrefix={focusRegion === "panel" ? readerCountPrefix : ""}
+                    promptMode={readerPrompt?.pane === "thread" ? readerPrompt.mode : "none"}
+                    promptText={readerPrompt?.pane === "thread" ? readerPrompt.text : ""}
                     statusMessage={focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null}
                     scrollboxRef={threadScrollRef}
                     measurePosition={measureThreadPosition}

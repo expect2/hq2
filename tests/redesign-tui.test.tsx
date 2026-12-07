@@ -2633,4 +2633,191 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("supports Commit (b) whole-history native /pat, ?pat, n/N with counts & wrap, Alt+u highlight toggle, rich Markdown/code/table matches, and two hits 60 lines apart (fable 773/785, astra 768/770/772)", async () => {
+    const team = {
+      id: "team-search",
+      name: "search-team",
+      mode: "jam",
+      boardChannel: "hq/search-team",
+      cwd: "/repo/search-team",
+      memberIds: ["s-srch"],
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const agent = makeAgent("s-srch", "Astra", { teamId: team.id, boardProfile: "search-astra" });
+    const snap = makeSnapshot({ teams: [team], sessions: [agent] });
+    snap.workspace!.lastConversationId = "team:team-search";
+
+    const fillerLines = Array.from({ length: 62 }, (_, idx) => `filler line ${idx + 1}`).join("\n");
+    const richOldReply = [
+      "First **alpha** bravo across bold boundary.",
+      "See [targetlink](https://hidden-url.example/secret) and `inline_token`.",
+      "",
+      "| Col | Val |",
+      "|---|---|",
+      "| **tablehit** | row1 |",
+      "",
+      "```ts",
+      "const codehit = 42;",
+      "```",
+      "",
+      "twopart_needle top occurrence",
+      fillerLines,
+      "twopart_needle bottom occurrence sixty lines later",
+      "Literal [unclosed bracket test",
+    ].join("\n");
+
+    const rootPost: BoardMessage = {
+      id: "root-srch",
+      channel: team.boardChannel,
+      by: { name: "Human" },
+      createdAt: "2026-12-04T10:00:00Z",
+      text: "Kickoff search thread",
+    };
+    const replies: BoardMessage[] = Array.from({ length: 220 }, (_, i) => ({
+      id: `rs-${i + 1}`,
+      channel: team.boardChannel,
+      by: { name: "Astra", profile: "search-astra" },
+      createdAt: new Date(1800000000000 + i * 1000).toISOString(),
+      text: i === 4 ? richOldReply : `Routine reply ${String(i + 1).padStart(3, "0")} without special tokens.`,
+    }));
+
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [
+        {
+          id: rootPost.id,
+          channel: team.boardChannel,
+          title: rootPost.text,
+          author: "Human",
+          authorLabel: "Human",
+          isHuman: true,
+          labels: {},
+          createdAt: rootPost.createdAt,
+          updatedAt: replies[replies.length - 1]!.createdAt,
+          preview: rootPost.text,
+          rootText: rootPost.text,
+          replyCount: replies.length,
+        },
+      ],
+      readBoardThread: async () => ({
+        root: rootPost,
+        replies,
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 120, rows: 34 },
+    );
+    try {
+      await tui.settle();
+      // Open thread and drop into ThreadDrawer READER (initially only last 40 of 220 replies are mounted!)
+      await keys(tui, ESC, "\r", ESC);
+      await tui.settle();
+
+      const extractLine = (frame: string): number | null => {
+        const m = frame.match(/(?:~?line |~?L)(\d+)\/(\d+)\s+\((\d+)%\)/);
+        return m ? Number(m[1]) : null;
+      };
+
+      // 1. Search across bold/normal boundary in an INITIALLY UNMOUNTED old reply (#5)
+      await keys(tui, "/", "a", "l", "p", "h", "a", " ", "b", "r", "a", "v", "o", "\r");
+      await tui.settle();
+      const boldHit = tui.lastFrame();
+      expect(boldHit).toContain("match 1/1");
+      expect(boldHit).toContain("alpha bravo");
+      expect(boldHit).toContain("▸");
+
+      // 2. Concealed Markdown syntax (`**alpha**` asterisks) is NOT matched (single native rendered-text basis!),
+      // while the rendered link text (`targetlink`) IS matched
+      await keys(tui, "/", "\\", "*", "\\", "*", "a", "l", "p", "h", "a", "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Pattern not found");
+
+      await keys(tui, "/", "t", "a", "r", "g", "e", "t", "l", "i", "n", "k", "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/1");
+      expect(tui.lastFrame()).toContain("targetlink");
+
+      // 3. Inline code, bold table cell, and fenced code block all match natively
+      await keys(tui, "/", "i", "n", "l", "i", "n", "e", "_", "t", "o", "k", "e", "n", "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/1");
+
+      await keys(tui, "/", "t", "a", "b", "l", "e", "h", "i", "t", "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/1");
+      expect(tui.lastFrame()).toContain("tablehit");
+
+      await keys(tui, "/", "c", "o", "d", "e", "h", "i", "t", "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/1");
+      expect(tui.lastFrame()).toContain("codehit");
+
+      // 4. Two hits 60+ lines apart inside ONE old reply: /twopart_needle -> hit 1 -> n -> hit 2 (60+ lines down!) -> n wraps -> N reverses
+      await keys(tui, "g"); // start from top
+      await tui.settle();
+      await keys(tui, "/", "t", "w", "o", "p", "a", "r", "t", "_", "n", "e", "e", "d", "l", "e", "\r");
+      await tui.settle();
+      const hit1Frame = tui.lastFrame();
+      expect(hit1Frame).toContain("match 1/2");
+      expect(hit1Frame).toContain("top occurrence");
+      const hit1Line = extractLine(hit1Frame)!;
+
+      await keys(tui, "n");
+      await tui.settle();
+      const hit2Frame = tui.lastFrame();
+      expect(hit2Frame).toContain("match 2/2");
+      expect(hit2Frame).toContain("sixty lines later");
+      const hit2Line = extractLine(hit2Frame)!;
+      expect(hit2Line - hit1Line).toBeGreaterThanOrEqual(60);
+
+      // Wrap forward (`n`) -> match 1/2 (wrapped), reverse (`N`) -> match 2/2 (wrapped), count (`2n`) -> stays 2/2
+      await keys(tui, "n");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/2 (wrapped)");
+      await keys(tui, "N");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 2/2 (wrapped)");
+      await keys(tui, "2", "n");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 2/2");
+
+      // 5. Alt+u toggles highlight off & back on while retaining pattern
+      await keys(tui, "\x1bu");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Search highlight cleared");
+      await keys(tui, "\x1bu");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Search highlight restored");
+      expect(tui.lastFrame()).toContain("▸");
+
+      // 6. Invalid regex falls back safely to literal match (`/[unclosed`)
+      await keys(tui, "/", "[", "u", "n", "c", "l", "o", "s", "e", "d", "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("match 1/1");
+      expect(tui.lastFrame()).toContain("[unclosed");
+
+      // 7. Backward search (`?`) from bottom finds latest matching reply first, then `n` goes backward!
+      await keys(tui, "G");
+      await tui.settle();
+      await keys(tui, "?", "R", "o", "u", "t", "i", "n", "e", " ", "r", "e", "p", "l", "y", "\r");
+      await tui.settle();
+      const bwdFrame = tui.lastFrame();
+      expect(bwdFrame).toContain("?Routine");
+      expect(bwdFrame).toContain("match 219/219");
+      expect(bwdFrame).toContain("▸");
+      await keys(tui, "n");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("218/219");
+
+      // 8. Return to TYPING (`r`): `/` and `?` type literally into draft!
+      await keys(tui, "r");
+      tui.stdin.write("/slash ?question");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("/slash ?question");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

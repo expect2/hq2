@@ -1,4 +1,5 @@
-import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import { useRenderer } from "@opentui/react";
 import { memo, useMemo, useRef, type MutableRefObject, type ReactNode } from "react";
 import type {
   AgentSession,
@@ -7,7 +8,7 @@ import type {
 } from "../../shared/protocol.js";
 
 type TranscriptItem = SessionTranscriptSnapshot["items"][number];
-import { statusGlyph, T } from "../tokens.js";
+import { getActiveThemeName, statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { formatHumanStatus, type ComposerAudiencePreview } from "./model.js";
 import {
@@ -16,6 +17,11 @@ import {
   useWindowedHistory,
   type WindowedHistoryBridge,
 } from "./native-list.js";
+import {
+  makeCodeSurfaceRenderer,
+  makeSearchInlineHook,
+  type NativeSearchController,
+} from "./native-search.js";
 import { PromptBox, type PromptBoxHandle } from "./PromptBox.js";
 
 export interface AgentSessionPaneProps {
@@ -29,6 +35,7 @@ export interface AgentSessionPaneProps {
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  searchController?: NativeSearchController;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -47,9 +54,15 @@ export interface AgentSessionPaneProps {
 const TranscriptItemRow = memo(function TranscriptItemRow(props: {
   item: TranscriptItem;
   syntaxStyle: SyntaxStyle;
+  renderBlock?: MarkdownOptions["renderBlock"];
+  searchController?: NativeSearchController;
   innerW: number;
 }) {
-  const { item, syntaxStyle, innerW } = props;
+  const { item, syntaxStyle, renderBlock, searchController, innerW } = props;
+  const inlineHook = useMemo(
+    () => makeSearchInlineHook(searchController, item.id),
+    [searchController, item.id],
+  );
 
   if (item.kind === "user") {
     return (
@@ -75,6 +88,8 @@ const TranscriptItemRow = memo(function TranscriptItemRow(props: {
         <markdown
           content={item.text}
           syntaxStyle={syntaxStyle}
+          renderBlock={renderBlock}
+          inlineHook={inlineHook}
           fg={T.ink}
           bg={T.paper}
           conceal={true}
@@ -153,11 +168,15 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  searchController?: NativeSearchController;
 }) {
-  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef, historyBridgeRef } = props;
+  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef, historyBridgeRef, searchController } = props;
+  const renderer = useRenderer();
+  const themeName = getActiveThemeName();
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const effectiveScrollRef = scrollboxRef ?? localScrollRef;
   const syntaxStyle = useHq2MarkdownStyle();
+  const codeRenderer = useMemo(() => makeCodeSurfaceRenderer(renderer), [renderer, themeName]);
   const innerW = Math.max(20, width - 5);
 
   const items = transcript?.items ?? [];
@@ -216,6 +235,8 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
               key={item.id}
               item={item}
               syntaxStyle={syntaxStyle}
+              renderBlock={codeRenderer}
+              searchController={searchController}
               innerW={innerW}
             />
           ))}
@@ -316,6 +337,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         scrollboxRef={props.scrollboxRef}
         expandHistoryRef={props.expandHistoryRef}
         historyBridgeRef={props.historyBridgeRef}
+        searchController={props.searchController}
       />
 
       {props.readerStatusSlot ?? null}

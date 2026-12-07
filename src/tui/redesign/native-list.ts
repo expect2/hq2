@@ -61,7 +61,7 @@ export interface WindowedHistoryBridge {
   ensureIndexMounted: (index: number) => void;
   getStartIndex: () => number;
   /** Runs `cb` once after React commits the current/pending expansion and OpenTUI lays out. */
-  runAfterMount: (cb: () => void) => void;
+  runAfterMount: (cb: () => void, opts?: { afterLayoutOnly?: boolean }) => void;
 }
 
 export interface WindowedHistoryHandle {
@@ -101,7 +101,7 @@ export function useWindowedHistory(params: {
   const lastStartIndexRef = useRef<number | null>(null);
   const loadingMoreRef = useRef(false);
   const pendingScrollTopRef = useRef(false);
-  const pendingMountCallbacksRef = useRef<Array<() => void>>([]);
+  const pendingMountCallbacksRef = useRef<Array<{ cb: () => void; afterLayoutOnly: boolean }>>([]);
   const [mountSeq, setMountSeq] = useState(0);
 
   const resetChanged = resetKey !== lastResetKeyRef.current;
@@ -199,24 +199,26 @@ export function useWindowedHistory(params: {
     });
   }, [startIndex, totalCount, scrollRef]);
 
-  const runAfterMount = useCallback((cb: () => void) => {
-    pendingMountCallbacksRef.current.push(cb);
+  const runAfterMount = useCallback((cb: () => void, opts?: { afterLayoutOnly?: boolean }) => {
+    pendingMountCallbacksRef.current.push({ cb, afterLayoutOnly: Boolean(opts?.afterLayoutOnly) });
     setMountSeq((n) => n + 1);
   }, []);
 
-  // Flush self-correcting jump callbacks once React commits the expanded slice & OpenTUI finishes layout
+  // Flush self-correcting jump/search callbacks once React commits the expanded slice & OpenTUI finishes layout
   useEffect(() => {
     if (pendingMountCallbacksRef.current.length === 0) return;
-    const cbs = pendingMountCallbacksRef.current.splice(0);
+    const entries = pendingMountCallbacksRef.current.splice(0);
     const sb = scrollRef.current;
-    const runAll = () => {
-      for (const cb of cbs) cb();
-    };
     if (sb && !sb.isDestroyed) {
-      runAll();
-      sb.afterLayout(runAll);
+      for (const e of entries) {
+        if (!e.afterLayoutOnly) e.cb();
+      }
+      sb.afterLayout(() => {
+        if (sb.isDestroyed) return;
+        for (const e of entries) e.cb();
+      });
     } else {
-      runAll();
+      for (const e of entries) e.cb();
     }
   }, [startIndex, totalCount, mountSeq, scrollRef]);
 

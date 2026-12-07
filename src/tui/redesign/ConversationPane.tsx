@@ -1,4 +1,5 @@
-import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
+import { useRenderer } from "@opentui/react";
 import { memo, useMemo, useRef, type MutableRefObject, type ReactNode } from "react";
 import type {
   AgentSession,
@@ -10,7 +11,7 @@ import {
   type ArtifactCardAction,
   type ArtifactSummary,
 } from "../../shared/artifacts.js";
-import { T } from "../tokens.js";
+import { getActiveThemeName, T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge, Hq2Wordmark } from "../wordmark.js";
 import {
@@ -26,6 +27,11 @@ import {
   useWindowedHistory,
   type WindowedHistoryBridge,
 } from "./native-list.js";
+import {
+  makeCodeSurfaceRenderer,
+  makeSearchInlineHook,
+  type NativeSearchController,
+} from "./native-search.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 
 export interface StreamPostItem {
@@ -73,6 +79,7 @@ export interface ConversationPaneProps {
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  searchController?: NativeSearchController;
   readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -119,6 +126,8 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
   width: number;
   innerW: number;
   syntaxStyle: SyntaxStyle;
+  renderBlock?: MarkdownOptions["renderBlock"];
+  searchController?: NativeSearchController;
   onSelectPost?: (index: number) => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
@@ -141,7 +150,13 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
     width,
     innerW,
     syntaxStyle,
+    renderBlock,
+    searchController,
   } = props;
+  const inlineHook = useMemo(
+    () => makeSearchInlineHook(searchController, post.id),
+    [searchController, post.id],
+  );
 
   const rowBg = isSelected ? T.selection : T.paper;
   const timeStr = formatSpecTimestamp(post.message.createdAt);
@@ -195,6 +210,8 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
         <markdown
           content={post.message.text}
           syntaxStyle={syntaxStyle}
+          renderBlock={renderBlock}
+          inlineHook={inlineHook}
           fg={T.dim}
           bg={rowBg}
           conceal={true}
@@ -392,6 +409,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  searchController?: NativeSearchController;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenArtifactBrowser: (
@@ -421,11 +439,15 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     scrollboxRef,
     expandHistoryRef,
     historyBridgeRef,
+    searchController,
   } = props;
 
+  const renderer = useRenderer();
+  const themeName = getActiveThemeName();
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const effectiveScrollRef = scrollboxRef ?? localScrollRef;
   const syntaxStyle = useHq2MarkdownStyle();
+  const codeRenderer = useMemo(() => makeCodeSurfaceRenderer(renderer), [renderer, themeName]);
   const innerW = Math.max(24, width - 5);
 
   const history = useWindowedHistory({
@@ -560,6 +582,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
               width={width}
               innerW={innerW}
               syntaxStyle={syntaxStyle}
+              renderBlock={codeRenderer}
+              searchController={searchController}
               onSelectPost={props.onSelectPost}
               onOpenSession={props.onOpenSession}
               onOpenThread={props.onOpenThread}
@@ -807,6 +831,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         scrollboxRef={props.scrollboxRef}
         expandHistoryRef={props.expandHistoryRef}
         historyBridgeRef={props.historyBridgeRef}
+        searchController={props.searchController}
         onOpenSession={props.onOpenSession}
         onOpenThread={props.onOpenThread}
         onOpenArtifactBrowser={props.onOpenArtifactBrowser}

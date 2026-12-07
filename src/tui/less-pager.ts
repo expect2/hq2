@@ -52,6 +52,45 @@ export function compileLessPattern(rawPattern: string): CompiledLessPattern {
   };
 }
 
+/**
+ * Character ranges `[start, end)` of every hit of a `less` pattern in `text`, with the SAME
+ * smart-case / regex / literal-fallback rules as `compileLessPattern`. A negated pattern (`!x`)
+ * has no hit ranges (a negated match is a whole row); an empty pattern has none either.
+ */
+export function findLessPatternRanges(rawPattern: string, text: string): Array<[number, number]> {
+  const pattern = rawPattern.startsWith("!") ? "" : rawPattern;
+  if (!pattern || !text) return [];
+  const caseSensitive = /[A-Z]/.test(pattern);
+  const out: Array<[number, number]> = [];
+  let re: RegExp | null = null;
+  try {
+    re = new RegExp(pattern, caseSensitive ? "g" : "gi");
+  } catch {
+    re = null;
+  }
+  if (re) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length === 0) {
+        re.lastIndex++;
+        continue;
+      }
+      out.push([m.index, m.index + m[0].length]);
+    }
+    return out;
+  }
+  const hay = caseSensitive ? text : text.toLowerCase();
+  const needle = caseSensitive ? pattern : pattern.toLowerCase();
+  let from = 0;
+  for (;;) {
+    const at = hay.indexOf(needle, from);
+    if (at < 0) break;
+    out.push([at, at + needle.length]);
+    from = at + needle.length;
+  }
+  return out;
+}
+
 export function getThreadLineSearchText(line: ThreadRenderLine): string {
   switch (line.kind) {
     case "header":

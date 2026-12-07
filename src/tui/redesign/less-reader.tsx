@@ -312,6 +312,7 @@ export function buildReaderFooterHints(opts: {
     pick("reader.line-down"),
     pick("reader.half-down"),
     pick("reader.top-or-line"),
+    pick("reader.search-fwd"),
     pick("reader.follow"),
     pick("reader.zoom", opts.zoomed ? "unzoom" : "zoom"),
     ...(!opts.isWatching && opts.enterLabel ? [{ key: "↵", label: opts.enterLabel }] : []),
@@ -582,7 +583,11 @@ export interface ReaderPaneStatusProps {
   zoomed: boolean;
   /** Pending numeric count prefix (e.g. "20", "50"). */
   countPrefix: string;
-  /** Transient status message (e.g. "FOLLOW · Esc / q / Ctrl+C to stop", "Follow mode stopped"). */
+  /** Active inline `/`, `?`, or `&` prompt mode inside this reader pane. */
+  promptMode?: "none" | "search-fwd" | "search-bwd" | "filter";
+  /** Live text inside the inline reader prompt. */
+  promptText?: string;
+  /** Transient status message (e.g. "FOLLOW · Esc / q / Ctrl+C to stop", "/pat · match 1/4"). */
   statusMessage: string | null;
   /** Scrollbox ref to subscribe to native `verticalScrollBar` changes. */
   scrollboxRef: MutableRefObject<ScrollBoxRenderable | null>;
@@ -602,6 +607,8 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
     followMode,
     zoomed,
     countPrefix,
+    promptMode = "none",
+    promptText = "",
     statusMessage,
     scrollboxRef,
     measurePosition,
@@ -609,7 +616,9 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
     ground = T.paper,
   } = props;
 
-  const visible = readerActive || followMode || Boolean(countPrefix) || Boolean(statusMessage) || zoomed;
+  const prompting = promptMode !== "none";
+  const visible =
+    prompting || readerActive || followMode || Boolean(countPrefix) || Boolean(statusMessage) || zoomed;
   const [pos, setPos] = useState<ReaderPositionInfo | null>(() => (visible ? measurePosition() : null));
 
   useEffect(() => {
@@ -646,6 +655,44 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
   if (!visible) return null;
 
   const innerW = Math.max(16, width - 4);
+  if (prompting) {
+    const prefix = promptMode === "search-fwd" ? "/" : promptMode === "search-bwd" ? "?" : "&";
+    const hint =
+      promptMode === "filter"
+        ? innerW >= 54
+          ? "↵ filter  !pat negates  empty clears  Esc cancel"
+          : "↵ filter  Esc cancel"
+        : innerW >= 50
+          ? "↵ search  !pat negates  Esc cancel"
+          : "↵ search  Esc cancel";
+    const textBudget = Math.max(4, innerW - hint.length - 5);
+    const shownInput =
+      promptText.length > textBudget ? `…${promptText.slice(-(textBudget - 1))}` : promptText;
+    return (
+      <box
+        height={1}
+        flexShrink={0}
+        width={width}
+        paddingLeft={2}
+        paddingRight={2}
+        flexDirection="row"
+        justifyContent="space-between"
+        backgroundColor={T.elevated}
+      >
+        <text wrapMode="none" flexShrink={0}>
+          <span fg={T.focus}>
+            <b>{prefix}</b>
+          </span>
+          <span fg={T.ink}>{shownInput}</span>
+          <span fg={T.focus}>▏</span>
+        </text>
+        <text wrapMode="none" flexShrink={0} fg={T.muted}>
+          {hint}
+        </text>
+      </box>
+    );
+  }
+
   const leftText = countPrefix
     ? `${countPrefix}_`
     : followMode
@@ -665,6 +712,20 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
       : compactPosText;
 
   const leftBudget = Math.max(0, innerW - posText.length - 2);
+  // Preserve ` · match i/N (wrapped)` suffix when status message is wider than `leftBudget`
+  const formatStatusLeft = (raw: string, budget: number): string => {
+    if (raw.length <= budget) return raw;
+    const matchIdx = raw.indexOf(" · match ");
+    if (matchIdx > 0) {
+      const suffix = raw.slice(matchIdx);
+      if (suffix.length + 3 <= budget) {
+        return `${truncateToWidth(raw.slice(0, matchIdx), budget - suffix.length)}${suffix}`;
+      }
+      return truncateToWidth(suffix.trimStart(), budget);
+    }
+    return truncateToWidth(raw, budget);
+  };
+  const renderedLeft = formatStatusLeft(leftText, leftBudget);
 
   return (
     <box
@@ -680,18 +741,18 @@ export const ReaderStatusBar = memo(function ReaderStatusBar(props: ReaderPaneSt
       <text wrapMode="none" flexShrink={0}>
         {countPrefix ? (
           <span fg={T.ink}>
-            <b>{truncateToWidth(leftText, leftBudget)}</b>
+            <b>{renderedLeft}</b>
           </span>
         ) : followMode ? (
           <span fg={T.working}>
-            <b>{truncateToWidth(leftText, leftBudget)}</b>
+            <b>{renderedLeft}</b>
           </span>
         ) : zoomed && !statusMessage ? (
-          <span fg={T.focus}>{truncateToWidth(leftText, leftBudget)}</span>
+          <span fg={T.focus}>{renderedLeft}</span>
         ) : (
-          <span fg={T.muted}>{truncateToWidth(leftText, leftBudget)}</span>
+          <span fg={T.muted}>{renderedLeft}</span>
         )}
-        {zoomed && (followMode || Boolean(statusMessage) || Boolean(countPrefix)) && leftBudget > leftText.length + 7 ? (
+        {zoomed && (followMode || Boolean(statusMessage) || Boolean(countPrefix)) && leftBudget > renderedLeft.length + 7 ? (
           <span fg={T.focus}>{" · ZOOM"}</span>
         ) : null}
       </text>
