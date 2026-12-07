@@ -625,12 +625,21 @@ describe("threads-first navigation", () => {
       const firstNew = lines.findIndex((l) => l.includes("th_main reply 381"));
       expect(firstNew).toBeGreaterThan(marker);
       expect(lines.findIndex((l) => l.includes("th_main reply 380"))).toBeLessThan(marker);
-      // Not at the end yet, so nothing is recorded as read
-      expect(tui.lastFrame()).not.toContain("th_main reply 392");
+      // Not at the end yet. The replies whose end is on screen are read, the ones below the view are not: the
+      // count in the list goes down by exactly what has been shown.
+      const beforeEnd = tui.lastFrame();
+      expect(beforeEnd).not.toContain("th_main reply 392");
+      let lastShown = 380;
+      for (let n = 381; n <= 392; n++) if (beforeEnd.includes(`th_main reply ${n}`)) lastShown = n;
+      expect(lastShown).toBeGreaterThan(380);
+      expect(lastShown).toBeLessThan(392);
       await new Promise((r) => setTimeout(r, 1300));
       await tui.settle();
-      expect(store.load().threads.th_main?.seen).toBe(380);
-      expect(tui.lastFrame()).toMatch(/#web\s+12 new/);
+      const seenSoFar = store.load().threads.th_main?.seen ?? -1;
+      // the reply cut by the bottom edge may or may not count, never one that is not on screen at all
+      expect(seenSoFar).toBeGreaterThanOrEqual(lastShown - 1);
+      expect(seenSoFar).toBeLessThanOrEqual(lastShown);
+      expect(tui.lastFrame()).toMatch(new RegExp(`#web\\s+${392 - seenSoFar} new`));
 
       // Read on to the end (PgDn, without leaving the box) and stay there for over a second
       await keys(tui, PGDN, PGDN, PGDN);

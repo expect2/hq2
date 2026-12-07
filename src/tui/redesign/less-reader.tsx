@@ -396,6 +396,17 @@ export function captureTopPassage(
   return best;
 }
 
+/** Ids of the items whose last row is inside the view (or above its bottom edge): what has been on screen. */
+export function captureShownThrough(sb: ScrollBoxRenderable, nodeIdPrefix: string): Set<string> {
+  const shown = new Set<string>();
+  if (sb.isDestroyed) return shown;
+  const bottom = Math.round(sb.scrollTop) + Math.max(1, Math.round(sb.viewport.height));
+  for (const [id, rect] of collectMountedItemRects(sb, nodeIdPrefix)) {
+    if (rect.localTop + rect.height <= bottom) shown.add(id);
+  }
+  return shown;
+}
+
 /** Puts that item back at the top of the view, the same rows above it. False when it is not mounted. */
 export function restoreTopPassage(
   sb: ScrollBoxRenderable,

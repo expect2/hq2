@@ -56,6 +56,7 @@ import {
   buildNativeScrollLayout,
   buildReaderFooterHints,
   buildReaderHelpRows,
+  captureShownThrough,
   captureTopPassage,
   matchReaderCommand,
   restoreTopPassage,
@@ -3062,10 +3063,18 @@ export function WorkspaceApp({
         return;
       }
       const passage = sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
-      if (!passage) return;
+      if (!passage || !sb) return;
+      // Reading on from the "new since you left" line: every reply whose end has been on screen is read, so the
+      // count goes down as the human reads and not only when they reach the newest reply.
+      const shown = captureShownThrough(sb, "tmsg-");
+      let readThrough = 0;
+      th.replies.forEach((r, i) => {
+        if (shown.has(r.id)) readThrough = i + 1;
+      });
+      readThrough = Math.min(readThrough, total);
       updateReadState((prev) => {
         const cur = prev.threads[threadId];
-        return markThreadSeen(prev, threadId, cur ? cur.seen : total, now, {
+        return markThreadSeen(prev, threadId, cur ? Math.max(cur.seen, readThrough) : total, now, {
           anchorId: passage.id,
           anchorOffset: passage.offset,
         });
