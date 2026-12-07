@@ -69,6 +69,7 @@ export function computeResponsiveLayout(
   hasPanel: boolean,
   sidebarRevealed: boolean,
   panelKind?: "thread" | "agents" | "artifacts",
+  zoomedPane?: "main" | "panel" | null,
 ): ResponsiveLayout {
   if (columns < 80 || rows < 24) {
     return {
@@ -80,6 +81,32 @@ export function computeResponsiveLayout(
       showPanel: false,
       panelWidth: 0,
       narrowMode: true,
+    };
+  }
+
+  // `o` zoom in READER mode: give the active reading pane the full terminal width (767)
+  if (zoomedPane === "panel" && hasPanel) {
+    return {
+      tooSmall: false,
+      showSidebar: false,
+      sidebarWidth: 0,
+      showMain: false,
+      mainWidth: 0,
+      showPanel: true,
+      panelWidth: columns,
+      narrowMode: false,
+    };
+  }
+  if (zoomedPane === "main") {
+    return {
+      tooSmall: false,
+      showSidebar: false,
+      sidebarWidth: 0,
+      showMain: true,
+      mainWidth: columns,
+      showPanel: false,
+      panelWidth: 0,
+      narrowMode: false,
     };
   }
 

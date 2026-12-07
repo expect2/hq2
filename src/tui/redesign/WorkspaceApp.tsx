@@ -49,6 +49,20 @@ import { AgentSessionPane } from "./AgentSessionPane.js";
 import { ConversationPane, type StreamPostItem } from "./ConversationPane.js";
 import { NewGroupModal, PointPersonRankingModal, RemoveGroupConfirm } from "./GroupModals.js";
 import {
+  buildHybridLineLayout,
+  buildReaderFooterHints,
+  buildReaderHelpRows,
+  matchReaderCommand,
+  measureViewportPosition,
+  ReaderStatusBar,
+  resolveGlobalLineTarget,
+  resolvePercentTarget,
+  type HybridLineLayout,
+  type ReaderHistoryItem,
+  type ReaderPositionInfo,
+} from "./less-reader.js";
+import type { WindowedHistoryBridge } from "./native-list.js";
+import {
   buildActivityItems,
   computeResponsiveLayout,
   findArtifactForMessage,
@@ -278,6 +292,19 @@ export function WorkspaceApp({
   const [threadPassageIdx, setThreadPassageIdx] = useState(0);
   const [threadGuestsExpanded, setThreadGuestsExpanded] = useState(false);
 
+  // Full `less` READER state (Commit (a): counts, explicit F follow, o zoom, status & position indicator)
+  const [readerCountPrefix, setReaderCountPrefix] = useState("");
+  const readerCountPrefixRef = useRef("");
+  const updateReaderCountPrefix = useCallback((next: string) => {
+    readerCountPrefixRef.current = next;
+    setReaderCountPrefix(next);
+  }, []);
+  const [streamFollowMode, setStreamFollowMode] = useState(false);
+  const [threadFollowMode, setThreadFollowMode] = useState(false);
+  const [readerStatusMsg, setReaderStatusMsg] = useState<string | null>(null);
+  const [readerZoom, setReaderZoom] = useState<"main" | "panel" | null>(null);
+  const [readerLayoutRev, setReaderLayoutRev] = useState(0);
+
   // Per-destination lossless drafts (ref-backed so typing NEVER re-renders WorkspaceApp or panes!)
   const draftsRef = useRef<Record<string, string>>({});
   const inFlightSendKeysRef = useRef<Set<string>>(new Set());
@@ -302,6 +329,8 @@ export function WorkspaceApp({
   const activityScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const streamExpandRef = useRef<((targetIndex: number) => void) | null>(null);
   const threadExpandRef = useRef<((targetIndex: number) => void) | null>(null);
+  const streamHistoryBridgeRef = useRef<WindowedHistoryBridge | null>(null);
+  const threadHistoryBridgeRef = useRef<WindowedHistoryBridge | null>(null);
   const targetRef = useRef<WorkspaceNavTarget>(target);
   targetRef.current = target;
   const activityIdxRef = useRef(activityIdx);
@@ -719,12 +748,25 @@ export function WorkspaceApp({
 
   // Responsive layout (check full terminal dimensions so 80x24 fits without triggering tooSmall)
   const hasPanel = sidePanel !== null && target.kind !== "activity" && target.kind !== "session";
-  const layout = computeResponsiveLayout(columns, rows, hasPanel, sidebarRevealed, sidePanel?.kind);
+  const layout = computeResponsiveLayout(
+    columns,
+    rows,
+    hasPanel,
+    sidebarRevealed,
+    sidePanel?.kind,
+    readerZoom,
+  );
 
   const activeThreadPanelId = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
   useEffect(() => {
     setThreadGuestsExpanded(false);
-  }, [activeThreadPanelId]);
+    setThreadFollowMode(false);
+    updateReaderCountPrefix("");
+    setReaderStatusMsg(null);
+    if (!activeThreadPanelId) {
+      setReaderZoom((z) => (z === "panel" ? null : z));
+    }
+  }, [activeThreadPanelId, updateReaderCountPrefix]);
 
   // Active conversation metadata & posts
   const activeConvId = navTargetToConversationId(target) ?? "activity";
@@ -2109,6 +2151,235 @@ export function WorkspaceApp({
     snapshot.teams,
   ]);
 
+  // Reset conversation-scoped follow/zoom/count state on conversation switch
+  useEffect(() => {
+    setStreamFollowMode(false);
+    setReaderZoom(null);
+    updateReaderCountPrefix("");
+    setReaderStatusMsg(null);
+  }, [activeConvId, target.kind, updateReaderCountPrefix]);
+
+  // Memoized whole-history item descriptors for hybrid display-row measurement (Commit (a))
+  const activeWatchingItems = useMemo(
+    () => (target.kind === "session" && activeTier2Session ? (transcripts.get(activeTier2Session.id)?.items ?? []) : []),
+    [target.kind, activeTier2Session, transcripts],
+  );
+
+  const streamReaderItems = useMemo<ReaderHistoryItem[]>(() => {
+    if (target.kind === "session") {
+      return activeWatchingItems.map((item) => {
+        if (item.kind === "user") {
+          return { id: item.id, bodyText: item.text, isMarkdown: false, extraChromeRows: 2 };
+        }
+        if (item.kind === "assistant") {
+          return { id: item.id, bodyText: item.text, isMarkdown: true, extraChromeRows: 1 };
+        }
+        if (item.kind === "tool") {
+          return {
+            id: item.id,
+            bodyText: `${item.name}${item.target ? ` ${item.target}` : ""}`,
+            isMarkdown: false,
+            extraChromeRows: 0,
+          };
+        }
+        if (item.kind === "permission") {
+          return {
+            id: item.id,
+            bodyText: `${item.toolName}${item.summary ? ` · ${item.summary}` : ""} (${item.status})`,
+            isMarkdown: false,
+            extraChromeRows: 0,
+          };
+        }
+        const text = "text" in item && typeof item.text === "string" ? item.text : "";
+        return { id: item.id, bodyText: text, isMarkdown: false, extraChromeRows: 0 };
+      });
+    }
+    return displayedPosts.map((post, idx) => {
+      const prev = idx > 0 ? displayedPosts[idx - 1] : undefined;
+      const grouped =
+        Boolean(prev) &&
+        prev!.authorName === post.authorName &&
+        !post.isOpenRequest &&
+        !post.pendingInteraction &&
+        !post.artifact &&
+        Math.abs(Date.parse(post.message.createdAt) - Date.parse(prev!.message.createdAt)) < 120_000;
+      const extra =
+        (grouped ? 0 : idx === 0 ? 0 : 1) +
+        (post.replyCount > 0 ? 1 : 0) +
+        (post.artifact ? 4 : 0) +
+        (post.isOpenRequest || post.pendingInteraction ? 2 : 0);
+      return {
+        id: post.id,
+        headerText: grouped ? undefined : `${post.authorName}${post.authorRole ? `  ${post.authorRole}` : ""}`,
+        bodyText: post.message.text,
+        isMarkdown: true,
+        extraChromeRows: extra,
+      };
+    });
+  }, [target.kind, activeWatchingItems, displayedPosts]);
+
+  const threadReaderItems = useMemo<ReaderHistoryItem[]>(() => {
+    const replies = activeThreadObj?.replies ?? [];
+    return replies.map((r) => ({
+      id: r.id,
+      headerText: r.by?.name ?? r.by?.profile ?? "you",
+      bodyText: r.text,
+      isMarkdown: true,
+      extraChromeRows: 1,
+    }));
+  }, [activeThreadObj]);
+
+  // Keep explicit `F` follow mode locked to the bottom as new posts/replies/transcript turns arrive
+  useEffect(() => {
+    if (!streamFollowMode) return;
+    const sb = streamScrollRef.current;
+    if (sb && !sb.isDestroyed) {
+      sb.scrollTo(Infinity);
+      sb.afterLayout(() => {
+        if (!sb.isDestroyed) sb.scrollTo(Infinity);
+      });
+    }
+  }, [streamFollowMode, displayedPosts.length, activeWatchingItems.length]);
+
+  useEffect(() => {
+    if (!threadFollowMode) return;
+    const sb = threadScrollRef.current;
+    if (sb && !sb.isDestroyed) {
+      sb.scrollTo(Infinity);
+      sb.afterLayout(() => {
+        if (!sb.isDestroyed) sb.scrollTo(Infinity);
+      });
+    }
+  }, [threadFollowMode, activeThreadObj?.replies.length]);
+
+  const measurePaneLayout = useCallback(
+    (which: "stream" | "thread"): HybridLineLayout => {
+      const isThread = which === "thread";
+      const items = isThread ? threadReaderItems : streamReaderItems;
+      const sb = isThread ? threadScrollRef.current : streamScrollRef.current;
+      const bridge = isThread ? threadHistoryBridgeRef.current : streamHistoryBridgeRef.current;
+      const startIndex = bridge ? bridge.getStartIndex() : Math.max(0, items.length - 40);
+      const nodeIdPrefix = isThread ? "tmsg-" : target.kind === "session" ? "titem-" : "post-";
+      const paneW = isThread ? layout.panelWidth : layout.mainWidth;
+      const innerW = Math.max(18, paneW - 5);
+      return buildHybridLineLayout({
+        items,
+        startIndex,
+        scrollBox: sb,
+        nodeIdPrefix,
+        innerW,
+        fallbackViewportHeight: Math.max(8, rows - 8),
+      });
+    },
+    [threadReaderItems, streamReaderItems, target.kind, layout.panelWidth, layout.mainWidth, rows],
+  );
+
+  const measureStreamPosition = useCallback((): ReaderPositionInfo | null => {
+    const hl = measurePaneLayout("stream");
+    return measureViewportPosition(hl, streamScrollRef.current);
+  }, [measurePaneLayout]);
+
+  const measureThreadPosition = useCallback((): ReaderPositionInfo | null => {
+    const hl = measurePaneLayout("thread");
+    return measureViewportPosition(hl, threadScrollRef.current);
+  }, [measurePaneLayout]);
+
+  const jumpPaneToGlobalLine = useCallback(
+    (which: "stream" | "thread", oneBasedLine: number) => {
+      const zeroLine = Math.max(0, Math.round(oneBasedLine) - 1);
+      const sb = which === "thread" ? threadScrollRef.current : streamScrollRef.current;
+      const bridge = which === "thread" ? threadHistoryBridgeRef.current : streamHistoryBridgeRef.current;
+      if (!sb || sb.isDestroyed) return;
+      if (zeroLine === 0) {
+        scrollPaneTo(which, "top");
+        setReaderLayoutRev((n) => n + 1);
+        return;
+      }
+      const initial = measurePaneLayout(which);
+      const targetJump = resolveGlobalLineTarget(initial, zeroLine);
+      const land = (allowExpandAll: boolean) => {
+        if (sb.isDestroyed) return;
+        const measured = measurePaneLayout(which);
+        if (allowExpandAll && zeroLine < measured.unmountedLinesAbove && measured.startIndex > 0 && bridge) {
+          bridge.ensureIndexMounted(0);
+          bridge.runAfterMount(() => land(false));
+          return;
+        }
+        const maxLocal = Math.max(0, sb.scrollHeight - sb.viewport.height);
+        const localY = Math.max(0, Math.min(maxLocal, zeroLine - measured.unmountedLinesAbove));
+        sb.scrollTo(localY);
+        sb.afterLayout(() => {
+          if (!sb.isDestroyed) {
+            const after = measurePaneLayout(which);
+            const maxAfter = Math.max(0, sb.scrollHeight - sb.viewport.height);
+            sb.scrollTo(Math.max(0, Math.min(maxAfter, zeroLine - after.unmountedLinesAbove)));
+            setReaderLayoutRev((n) => n + 1);
+          }
+        });
+        setReaderLayoutRev((n) => n + 1);
+      };
+      if (bridge && targetJump.mountFromIndex < initial.startIndex) {
+        bridge.ensureIndexMounted(targetJump.mountFromIndex);
+        bridge.runAfterMount(() => land(true));
+      } else {
+        land(true);
+      }
+    },
+    [measurePaneLayout, scrollPaneTo],
+  );
+
+  const jumpPaneToPercent = useCallback(
+    (which: "stream" | "thread", pct: number) => {
+      const clampedPct = Math.max(0, Math.min(100, pct));
+      const sb = which === "thread" ? threadScrollRef.current : streamScrollRef.current;
+      const bridge = which === "thread" ? threadHistoryBridgeRef.current : streamHistoryBridgeRef.current;
+      if (!sb || sb.isDestroyed) return;
+      if (clampedPct === 0) {
+        scrollPaneTo(which, "top");
+        setReaderLayoutRev((n) => n + 1);
+        return;
+      }
+      if (clampedPct >= 100) {
+        scrollPaneTo(which, "bottom");
+        setReaderLayoutRev((n) => n + 1);
+        return;
+      }
+      const initial = measurePaneLayout(which);
+      const targetJump = resolvePercentTarget(initial, clampedPct);
+      const land = (retriesLeft: number) => {
+        if (sb.isDestroyed) return;
+        const measured = measurePaneLayout(which);
+        const desiredGlobal = Math.round((clampedPct / 100) * measured.maxGlobalScroll);
+        if (retriesLeft > 0 && desiredGlobal < measured.unmountedLinesAbove && measured.startIndex > 0 && bridge) {
+          const stepBack = Math.max(24, Math.ceil((measured.unmountedLinesAbove - desiredGlobal) / 3));
+          bridge.ensureIndexMounted(Math.max(0, measured.startIndex - stepBack));
+          bridge.runAfterMount(() => land(retriesLeft - 1));
+          return;
+        }
+        const maxLocal = Math.max(0, sb.scrollHeight - sb.viewport.height);
+        const localY = Math.max(0, Math.min(maxLocal, desiredGlobal - measured.unmountedLinesAbove));
+        sb.scrollTo(localY);
+        sb.afterLayout(() => {
+          if (!sb.isDestroyed) {
+            const after = measurePaneLayout(which);
+            const desiredAfter = Math.round((clampedPct / 100) * after.maxGlobalScroll);
+            const maxAfter = Math.max(0, sb.scrollHeight - sb.viewport.height);
+            sb.scrollTo(Math.max(0, Math.min(maxAfter, desiredAfter - after.unmountedLinesAbove)));
+            setReaderLayoutRev((n) => n + 1);
+          }
+        });
+        setReaderLayoutRev((n) => n + 1);
+      };
+      if (bridge && targetJump.mountFromIndex < initial.startIndex) {
+        bridge.ensureIndexMounted(targetJump.mountFromIndex);
+        bridge.runAfterMount(() => land(2));
+      } else {
+        land(2);
+      }
+    },
+    [measurePaneLayout, scrollPaneTo],
+  );
+
   // Global keyboard handler:
   // - TYPING mode (composer / panel-composer): letters always type natively; Esc drops to READER
   //   (keeping draft); PgUp/PgDn scroll the focused pane; ← on empty box jumps left; ↑/↓ at
@@ -2123,7 +2394,13 @@ export function WorkspaceApp({
     if (dialog && dialog.kind !== "take-control-guard" && dialog.kind !== "help") return;
 
     if (dialog?.kind === "help") {
-      if (key.name === "escape" || key.name === "return" || key.sequence === "q" || key.sequence === "?") {
+      if (
+        key.name === "escape" ||
+        key.name === "return" ||
+        key.sequence === "q" ||
+        key.sequence === "?" ||
+        key.sequence === "h"
+      ) {
         key.preventDefault();
         setDialog(null);
       }
@@ -2199,17 +2476,31 @@ export function WorkspaceApp({
       activeScrollBox && !activeScrollBox.isDestroyed && activeScrollBox.viewport.height > 0
         ? activeScrollBox.viewport.height
         : Math.max(8, rows - 8);
-    const pageStep = Math.max(4, Math.floor(activeViewportH * 0.85));
-    const halfPage = Math.max(2, Math.floor(activeViewportH * 0.5));
+    // Exact `less` distances (App.tsx:3785, #770): full page overlaps by 1 line; half page is floor(h/2)
+    const fullPage = Math.max(1, activeViewportH - 1);
+    const halfPage = Math.max(1, Math.floor(activeViewportH / 2));
+    const pageStep = fullPage;
 
-    // PgUp / PgDn / Home / End: ALWAYS route to the focused pane (Activity, ThreadDrawer, or Stream!)
+    const isReaderFocused =
+      (focusRegion === "main" && target.kind !== "activity" && !isWorkspaceEmpty) ||
+      (focusRegion === "panel" && sidePanel?.kind === "thread");
+    const activeReaderPane: "stream" | "thread" =
+      focusRegion === "panel" && sidePanel?.kind === "thread" ? "thread" : "stream";
+    const activeFollowMode = activeReaderPane === "thread" ? threadFollowMode : streamFollowMode;
+    const setActiveFollowMode = (next: boolean) => {
+      if (activeReaderPane === "thread") setThreadFollowMode(next);
+      else setStreamFollowMode(next);
+    };
+
+    // PgUp / PgDn / Home / End when NOT in READER (composer, Activity, sidebar): route directly to focused pane
     if (
-      key.name === "pageup" ||
-      key.name === "pagedown" ||
-      ((key.name === "home" || key.name === "end") &&
-        focusRegion !== "composer" &&
-        focusRegion !== "panel-composer" &&
-        focusRegion !== "sidebar")
+      !isReaderFocused &&
+      (key.name === "pageup" ||
+        key.name === "pagedown" ||
+        ((key.name === "home" || key.name === "end") &&
+          focusRegion !== "composer" &&
+          focusRegion !== "panel-composer" &&
+          focusRegion !== "sidebar"))
     ) {
       key.preventDefault();
       if (key.name === "pageup") {
@@ -2245,8 +2536,14 @@ export function WorkspaceApp({
       return;
     }
 
-    // Ctrl+F: search inside current conversation posts
-    if (key.ctrl && key.name === "f" && target.kind !== "activity" && target.kind !== "session") {
+    // Ctrl+F outside READER: filter conversation posts (inside READER, Ctrl+F is `less` page-down per #770)
+    if (
+      !isReaderFocused &&
+      key.ctrl &&
+      key.name === "f" &&
+      target.kind !== "activity" &&
+      target.kind !== "session"
+    ) {
       key.preventDefault();
       setSearchQuery((prev) => (prev === undefined ? "" : undefined));
       setFocusRegion("main");
@@ -2272,9 +2569,16 @@ export function WorkspaceApp({
       }
     }
 
-    // Ctrl+C: quit only on empty composer; never discard a draft!
+    // Ctrl+C: in READER Follow mode, stop follow while keeping READER open (less F);
+    // otherwise quit only on empty composer and never discard a draft!
     if (key.ctrl && key.name === "c") {
       key.preventDefault();
+      if (isReaderFocused && activeFollowMode) {
+        setActiveFollowMode(false);
+        updateReaderCountPrefix("");
+        setReaderStatusMsg("Follow mode stopped");
+        return;
+      }
       const activeText = readLiveDraft(focusRegion === "panel-composer");
       if (activeText.trim().length > 0) {
         pushToast("info", "Draft kept. Clear text or type /quit to exit hq2.");
@@ -2304,11 +2608,19 @@ export function WorkspaceApp({
       return;
     }
 
-    // Esc: step out cleanly without EVER discarding a draft!
-    // panel-composer -> panel (READER) -> close panel (main READER)
-    // composer -> main (READER) -> sidebar (KEYS) / back from Watching
+    // Esc: stop follow -> clear count -> step out cleanly without EVER discarding a draft!
     if (key.name === "escape") {
       key.preventDefault();
+      if (isReaderFocused && activeFollowMode) {
+        setActiveFollowMode(false);
+        updateReaderCountPrefix("");
+        setReaderStatusMsg("Follow mode stopped");
+        return;
+      }
+      if (isReaderFocused && readerCountPrefixRef.current) {
+        updateReaderCountPrefix("");
+        return;
+      }
       if (answeringRequest) {
         setAnsweringRequest(null);
         return;
@@ -2328,6 +2640,7 @@ export function WorkspaceApp({
       }
       if (focusRegion === "panel" && sidePanel) {
         setSidePanel(null);
+        setReaderZoom((z) => (z === "panel" ? null : z));
         setFocusRegion(target.kind === "activity" ? "main" : "main");
         return;
       }
@@ -2336,83 +2649,205 @@ export function WorkspaceApp({
         return;
       }
       if (target.kind === "session") {
+        setReaderZoom(null);
         setTarget(target.returnTo);
         setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
         return;
       }
       if (focusRegion === "main") {
+        if (readerZoom === "main") {
+          setReaderZoom(null);
+          return;
+        }
         if (!layout.showSidebar) setSidebarRevealed(true);
         setFocusRegion("sidebar");
       }
       return;
     }
 
-    // Helper for `less`-style reading keys shared by ConversationPane, AgentSessionPane, and ThreadDrawer
-    const handleLessScrollKey = (which: "stream" | "thread"): boolean => {
-      if (key.ctrl && key.name === "u") {
+    // Declarative `less` READER dispatcher shared by ConversationPane, AgentSessionPane, and ThreadDrawer (#767/#770/#773)
+    const handleLessScrollKey = (
+      which: "stream" | "thread",
+      ctx: { arrowsSelectItems?: boolean; enterOpensItem?: boolean } = {},
+    ): boolean => {
+      // Accumulate numeric count prefix (1-9 then 0-9, up to 5 digits) strictly inside READER
+      if (
+        !key.ctrl &&
+        !key.meta &&
+        key.sequence &&
+        /^[0-9]$/.test(key.sequence) &&
+        (readerCountPrefixRef.current.length > 0 || key.sequence !== "0")
+      ) {
         key.preventDefault();
-        scrollPaneBy(which, -halfPage);
-        return true;
-      }
-      if (key.ctrl && key.name === "d") {
-        key.preventDefault();
-        scrollPaneBy(which, halfPage);
-        return true;
-      }
-      if (key.ctrl || key.meta) return false;
-      const ch = key.sequence;
-      if (ch === "j" || ch === "e") {
-        key.preventDefault();
-        scrollPaneBy(which, 1);
-        return true;
-      }
-      if (ch === "k" || ch === "y") {
-        key.preventDefault();
-        scrollPaneBy(which, -1);
-        return true;
-      }
-      if (ch === "d") {
-        key.preventDefault();
-        scrollPaneBy(which, halfPage);
-        return true;
-      }
-      if (ch === "u") {
-        key.preventDefault();
-        scrollPaneBy(which, -halfPage);
-        return true;
-      }
-      if (ch === "f" || ch === " " || key.name === "space") {
-        key.preventDefault();
-        scrollPaneBy(which, pageStep);
-        return true;
-      }
-      if (ch === "b" || ch === "w") {
-        key.preventDefault();
-        scrollPaneBy(which, -pageStep);
-        return true;
-      }
-      if (ch === "g" || ch === "<") {
-        key.preventDefault();
-        scrollPaneTo(which, "top");
-        if (which === "stream" && displayedPosts.length > 0) {
-          postIdxRef.current = 0;
-          setPostIdx(0);
-          setCardActionIdx(0);
+        if (readerCountPrefixRef.current.length < 5) {
+          updateReaderCountPrefix(`${readerCountPrefixRef.current}${key.sequence}`);
         }
         return true;
       }
-      if (ch === "G" || ch === ">" || ch === "F") {
-        key.preventDefault();
-        scrollPaneTo(which, "bottom");
-        if (which === "stream" && displayedPosts.length > 0) {
-          const last = displayedPosts.length - 1;
-          postIdxRef.current = last;
-          setPostIdx(last);
-          setCardActionIdx(0);
+
+      const cmd = matchReaderCommand(key, ctx);
+      if (!cmd) return false;
+
+      const consumeCount = (): number | undefined => {
+        const raw = readerCountPrefixRef.current;
+        if (!raw) return undefined;
+        updateReaderCountPrefix("");
+        const n = Number.parseInt(raw, 10);
+        return Number.isFinite(n) && n > 0 ? n : undefined;
+      };
+      const setFollow = (v: boolean) => {
+        if (which === "thread") setThreadFollowMode(v);
+        else setStreamFollowMode(v);
+      };
+      const isFollowing = which === "thread" ? threadFollowMode : streamFollowMode;
+
+      switch (cmd.id) {
+        case "reader.line-down": {
+          key.preventDefault();
+          const step = consumeCount() ?? 1;
+          setReaderStatusMsg(null);
+          scrollPaneBy(which, step);
+          return true;
         }
-        return true;
+        case "reader.line-up": {
+          key.preventDefault();
+          const step = consumeCount() ?? 1;
+          setFollow(false);
+          setReaderStatusMsg(null);
+          scrollPaneBy(which, -step);
+          return true;
+        }
+        case "reader.half-down": {
+          key.preventDefault();
+          const step = consumeCount() ?? halfPage;
+          setReaderStatusMsg(null);
+          scrollPaneBy(which, step);
+          return true;
+        }
+        case "reader.half-up": {
+          key.preventDefault();
+          const step = consumeCount() ?? halfPage;
+          setFollow(false);
+          setReaderStatusMsg(null);
+          scrollPaneBy(which, -step);
+          return true;
+        }
+        case "reader.page-down": {
+          key.preventDefault();
+          // Counts on page keys count lines (e.g. `3f` moves 3 lines; bare `f` moves 1 full page with 1-line overlap)
+          const step = consumeCount() ?? fullPage;
+          setReaderStatusMsg(null);
+          scrollPaneBy(which, step);
+          return true;
+        }
+        case "reader.page-up": {
+          key.preventDefault();
+          const step = consumeCount() ?? fullPage;
+          setFollow(false);
+          setReaderStatusMsg(null);
+          scrollPaneBy(which, -step);
+          return true;
+        }
+        case "reader.top-or-line": {
+          key.preventDefault();
+          const lineNum = consumeCount();
+          setFollow(false);
+          setReaderStatusMsg(null);
+          if (lineNum) {
+            jumpPaneToGlobalLine(which, lineNum);
+          } else {
+            scrollPaneTo(which, "top");
+            if (which === "stream" && displayedPosts.length > 0) {
+              postIdxRef.current = 0;
+              setPostIdx(0);
+              setCardActionIdx(0);
+            }
+            setReaderLayoutRev((n) => n + 1);
+          }
+          return true;
+        }
+        case "reader.bottom-or-line": {
+          key.preventDefault();
+          const lineNum = consumeCount();
+          setReaderStatusMsg(null);
+          if (lineNum) {
+            setFollow(false);
+            jumpPaneToGlobalLine(which, lineNum);
+          } else {
+            scrollPaneTo(which, "bottom");
+            if (which === "stream" && displayedPosts.length > 0) {
+              const last = displayedPosts.length - 1;
+              postIdxRef.current = last;
+              setPostIdx(last);
+              setCardActionIdx(0);
+            }
+            setReaderLayoutRev((n) => n + 1);
+          }
+          return true;
+        }
+        case "reader.percent": {
+          key.preventDefault();
+          const pct = consumeCount() ?? 0; // bare `%` jumps to top (0%) per #768
+          setFollow(false);
+          setReaderStatusMsg(null);
+          jumpPaneToPercent(which, pct);
+          return true;
+        }
+        case "reader.follow": {
+          key.preventDefault();
+          consumeCount();
+          setFollow(true);
+          scrollPaneTo(which, "bottom");
+          setReaderStatusMsg("FOLLOW · Esc / q / ^C to stop");
+          setReaderLayoutRev((n) => n + 1);
+          return true;
+        }
+        case "reader.zoom": {
+          key.preventDefault();
+          consumeCount();
+          const targetZoom = which === "thread" ? "panel" : "main";
+          setReaderZoom((cur) => (cur === targetZoom ? null : targetZoom));
+          setReaderLayoutRev((n) => n + 1);
+          return true;
+        }
+        case "reader.help": {
+          key.preventDefault();
+          consumeCount();
+          setDialog({ kind: "help" });
+          return true;
+        }
+        case "reader.type": {
+          key.preventDefault();
+          consumeCount();
+          setFocusRegion(which === "thread" ? "panel-composer" : "composer");
+          return true;
+        }
+        case "reader.leave": {
+          key.preventDefault();
+          consumeCount();
+          if (isFollowing) {
+            setFollow(false);
+            setReaderStatusMsg("Follow mode stopped");
+            return true;
+          }
+          if (which === "thread") {
+            setSidePanel(null);
+            setReaderZoom((z) => (z === "panel" ? null : z));
+            setFocusRegion("main");
+          } else if (target.kind === "session") {
+            setReaderZoom(null);
+            setTarget(target.returnTo);
+            setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+          } else {
+            if (readerZoom === "main") setReaderZoom(null);
+            if (!layout.showSidebar) setSidebarRevealed(true);
+            setFocusRegion("sidebar");
+          }
+          return true;
+        }
+        default:
+          return false;
       }
-      return false;
     };
 
     // TYPING mode (main composer or thread drawer composer)
@@ -2586,34 +3021,22 @@ export function WorkspaceApp({
           if (chosen) activateActivityItem(chosen);
         }
       } else if (target.kind === "session" && activeTier2Session) {
-        if (handleLessScrollKey("stream")) return;
-        if (key.name === "up") {
-          key.preventDefault();
-          scrollPaneBy("stream", -1);
-        } else if (key.name === "down") {
-          key.preventDefault();
-          scrollPaneBy("stream", 1);
-        } else if (key.name === "right" || (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i"))) {
+        const livePending =
+          activeTier2Session.pendingInteraction ??
+          transcripts.get(activeTier2Session.id)?.pendingInteraction;
+        if (handleLessScrollKey("stream", { arrowsSelectItems: false, enterOpensItem: Boolean(livePending) })) return;
+        if (key.name === "right") {
           key.preventDefault();
           setFocusRegion("composer");
         } else if (key.name === "left") {
           key.preventDefault();
+          if (readerZoom === "main") setReaderZoom(null);
           if (!layout.showSidebar) setSidebarRevealed(true);
           setFocusRegion("sidebar");
-        } else if (!key.ctrl && !key.meta && key.sequence === "q") {
-          key.preventDefault();
-          setTarget(target.returnTo);
-          setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
-        } else if (!key.ctrl && !key.meta && (key.sequence === "?" || key.sequence === "h")) {
-          key.preventDefault();
-          setDialog({ kind: "help" });
         } else if (!key.ctrl && !key.meta && key.sequence === ":") {
           key.preventDefault();
           setPaletteOpen(true);
         } else if (key.name === "return" || key.name === "kpenter") {
-          const livePending =
-            activeTier2Session.pendingInteraction ??
-            transcripts.get(activeTier2Session.id)?.pendingInteraction;
           if (livePending) {
             key.preventDefault();
             setDialog({
@@ -2626,9 +3049,6 @@ export function WorkspaceApp({
                 interaction: livePending,
               },
             });
-          } else {
-            key.preventDefault();
-            setFocusRegion("composer");
           }
         }
       } else if (isWorkspaceEmpty) {
@@ -2658,7 +3078,7 @@ export function WorkspaceApp({
         }
       } else {
         // Conversation stream READER mode
-        if (handleLessScrollKey("stream")) return;
+        if (handleLessScrollKey("stream", { arrowsSelectItems: true, enterOpensItem: true })) return;
         if (key.name === "up") {
           key.preventDefault();
           const curIdx = postIdxRef.current;
@@ -2779,20 +3199,22 @@ export function WorkspaceApp({
 
     // Side panel navigation (Agents KEYS, Artifacts KEYS, or ThreadDrawer READER)
     if (focusRegion === "panel" && sidePanel) {
-      if (!key.ctrl && !key.meta && key.sequence === "?") {
-        key.preventDefault();
-        setDialog({ kind: "help" });
-        return;
+      if (sidePanel.kind !== "thread") {
+        if (!key.ctrl && !key.meta && key.sequence === "?") {
+          key.preventDefault();
+          setDialog({ kind: "help" });
+          return;
+        }
+        if (!key.ctrl && !key.meta && key.sequence === "q") {
+          key.preventDefault();
+          setSidePanel(null);
+          setFocusRegion("main");
+          return;
+        }
       }
       if (!key.ctrl && !key.meta && key.sequence === ":") {
         key.preventDefault();
         setPaletteOpen(true);
-        return;
-      }
-      if (!key.ctrl && !key.meta && key.sequence === "q") {
-        key.preventDefault();
-        setSidePanel(null);
-        setFocusRegion("main");
         return;
       }
 
@@ -2882,38 +3304,38 @@ export function WorkspaceApp({
           if (a) void handleOpenArtifactBrowser(a.ref);
         }
       } else if (sidePanel.kind === "thread") {
-        // ThreadDrawer READER mode: full `less` scroll keys + passage links + `p` guest list toggle + spatial ←/→/r
-        if (handleLessScrollKey("thread")) return;
-        if (!key.ctrl && !key.meta && key.sequence === "p" && activeThreadGuests.length > 1) {
-          key.preventDefault();
-          setThreadGuestsExpanded((v) => !v);
-          return;
-        }
+        // ThreadDrawer READER mode: full `less` command table + passage links + `p` guest list toggle + spatial ←/→/r
         const passages = activeThreadObj
           ? [activeThreadObj.root, ...activeThreadObj.replies]
               .map((m) => extractArtifactPassageRef(m))
               .filter((p): p is NonNullable<typeof p> => Boolean(p))
           : [];
+        if (
+          handleLessScrollKey("thread", {
+            arrowsSelectItems: passages.length > 0,
+            enterOpensItem: true,
+          })
+        ) {
+          return;
+        }
+        if (!key.ctrl && !key.meta && key.sequence === "p" && activeThreadGuests.length > 1) {
+          key.preventDefault();
+          setThreadGuestsExpanded((v) => !v);
+          return;
+        }
         if (key.name === "left") {
           key.preventDefault();
+          if (readerZoom === "panel") setReaderZoom(null);
           setFocusRegion("main");
-        } else if (key.name === "right" || (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i"))) {
+        } else if (key.name === "right") {
           key.preventDefault();
           setFocusRegion("panel-composer");
-        } else if (key.name === "up") {
+        } else if (key.name === "up" && passages.length > 0) {
           key.preventDefault();
-          if (passages.length > 0) {
-            setThreadPassageIdx((i) => (i - 1 + passages.length) % passages.length);
-          } else {
-            scrollPaneBy("thread", -1);
-          }
-        } else if (key.name === "down") {
+          setThreadPassageIdx((i) => (i - 1 + passages.length) % passages.length);
+        } else if (key.name === "down" && passages.length > 0) {
           key.preventDefault();
-          if (passages.length > 0) {
-            setThreadPassageIdx((i) => (i + 1) % passages.length);
-          } else {
-            scrollPaneBy("thread", 1);
-          }
+          setThreadPassageIdx((i) => (i + 1) % passages.length);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           if (passages.length > 0) {
@@ -3045,6 +3467,22 @@ export function WorkspaceApp({
               }
               scrollboxRef={streamScrollRef}
               expandHistoryRef={streamExpandRef}
+              historyBridgeRef={streamHistoryBridgeRef}
+              readerStatusSlot={
+                <ReaderStatusBar
+                  width={layout.mainWidth}
+                  itemNoun="turn"
+                  readerActive={!overlayOpen && focusRegion === "main"}
+                  followMode={streamFollowMode}
+                  zoomed={readerZoom === "main"}
+                  countPrefix={focusRegion === "main" ? readerCountPrefix : ""}
+                  statusMessage={focusRegion === "main" || streamFollowMode ? readerStatusMsg : null}
+                  scrollboxRef={streamScrollRef}
+                  measurePosition={measureStreamPosition}
+                  layoutRevision={readerLayoutRev + activeWatchingItems.length + layout.mainWidth}
+                  ground={T.paper}
+                />
+              }
               draftKey={mainDraftKey}
               draftsRef={draftsRef}
               resolveAudience={resolveMainAudience}
@@ -3097,6 +3535,24 @@ export function WorkspaceApp({
               searchQuery={searchQuery}
               scrollboxRef={streamScrollRef}
               expandHistoryRef={streamExpandRef}
+              historyBridgeRef={streamHistoryBridgeRef}
+              readerStatusSlot={
+                !isWorkspaceEmpty ? (
+                  <ReaderStatusBar
+                    width={layout.mainWidth}
+                    itemNoun="post"
+                    readerActive={!overlayOpen && focusRegion === "main"}
+                    followMode={streamFollowMode}
+                    zoomed={readerZoom === "main"}
+                    countPrefix={focusRegion === "main" ? readerCountPrefix : ""}
+                    statusMessage={focusRegion === "main" || streamFollowMode ? readerStatusMsg : null}
+                    scrollboxRef={streamScrollRef}
+                    measurePosition={measureStreamPosition}
+                    layoutRevision={readerLayoutRev + displayedPosts.length + layout.mainWidth}
+                    ground={T.paper}
+                  />
+                ) : null
+              }
               onJumpBottom={handleJumpBottom}
               draftKey={mainDraftKey}
               draftsRef={draftsRef}
@@ -3171,6 +3627,24 @@ export function WorkspaceApp({
                 selectedPassageIndex={threadPassageIdx}
                 scrollboxRef={threadScrollRef}
                 expandHistoryRef={threadExpandRef}
+                historyBridgeRef={threadHistoryBridgeRef}
+                readerStatusSlot={
+                  <ReaderStatusBar
+                    width={layout.panelWidth}
+                    itemNoun="reply"
+                    readerActive={!overlayOpen && focusRegion === "panel"}
+                    followMode={threadFollowMode}
+                    zoomed={readerZoom === "panel"}
+                    countPrefix={focusRegion === "panel" ? readerCountPrefix : ""}
+                    statusMessage={focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null}
+                    scrollboxRef={threadScrollRef}
+                    measurePosition={measureThreadPosition}
+                    layoutRevision={
+                      readerLayoutRev + (activeThreadObj?.replies.length ?? 0) + layout.panelWidth
+                    }
+                    ground={T.pane}
+                  />
+                }
                 draftKey={threadDraftKey}
                 draftsRef={draftsRef}
                 resolveAudience={resolveThreadAudience}
@@ -3312,23 +3786,20 @@ export function WorkspaceApp({
                       { key: "?", label: "help" },
                     ]
                   : isReaderMode
-                    ? isNarrowFooter
-                      ? [
-                          { key: "j/k/u/d", label: "scroll" },
-                          { key: "r", label: "type" },
-                          { key: "←", label: "back" },
-                          { key: "↵", label: enterLabel },
-                          { key: "Esc", label: "out" },
-                        ]
-                      : [
-                          { key: "j/k/u/d/G", label: "scroll" },
-                          { key: "↑/↓", label: "select" },
-                          { key: "←", label: focusRegion === "panel" ? "channel" : "sidebar" },
-                          { key: "r/→", label: "type" },
-                          { key: "↵", label: enterLabel },
-                          { key: "?", label: "help" },
-                          { key: "Esc", label: focusRegion === "panel" ? "close" : "sidebar" },
-                        ]
+                    ? buildReaderFooterHints({
+                        narrow: isNarrowFooter,
+                        isThread: focusRegion === "panel" && sidePanel?.kind === "thread",
+                        isWatching: target.kind === "session",
+                        followMode:
+                          focusRegion === "panel" && sidePanel?.kind === "thread"
+                            ? threadFollowMode
+                            : streamFollowMode,
+                        zoomed:
+                          focusRegion === "panel" && sidePanel?.kind === "thread"
+                            ? readerZoom === "panel"
+                            : readerZoom === "main",
+                        enterLabel,
+                      })
                     : focusRegion === "panel"
                       ? [
                           { key: "↑/↓", label: "move" },
@@ -3543,21 +4014,22 @@ export function WorkspaceApp({
       {dialog?.kind === "help" ? (
         <ModalOverlay
           title="hq2 shortcuts"
-          width={Math.min(76, Math.max(54, columns - 6))}
+          width={Math.min(78, Math.max(56, columns - 6))}
         >
-          <box flexDirection="column" gap={1}>
+          <box flexDirection="column" gap={0}>
             <text fg={T.dim}>
               TYPING mode sends letters to the composer. Press Esc anytime for READER / KEYS (drafts stay safe).
             </text>
-            <text fg={T.ink}>Esc           TYPING → READER → close panel / sidebar (never discards drafts)</text>
-            <text fg={T.ink}>← / →         Move spatially across sidebar ↔ stream ↔ thread (or cycle card actions)</text>
-            <text fg={T.ink}>j / k / u / d Scroll line or half-page in READER (f/Space/b page, g/G top/bottom)</text>
-            <text fg={T.ink}>PgUp / PgDn   Scroll the focused pane (channel or thread) even while TYPING</text>
-            <text fg={T.ink}>r / i         Jump straight back into TYPING</text>
-            <text fg={T.ink}>Enter / S-↵   Send message (or open selected post/card); Shift+Enter / Ctrl+J newline</text>
-            <text fg={T.ink}>Ctrl+K / :    Quick Switcher · Ctrl+] jump to waiting · Tab/S-Tab cycle regions</text>
-            <text fg={T.ink}>/…            /agents  /panes  /artifacts  /watch  /control  /review  /quit</text>
-            <KeyHints width={56} hints={[{ key: "Esc / Enter / q", label: "close" }]} />
+            <text fg={T.ink}>{"Esc           TYPING → stop follow → clear count → READER → close / sidebar"}</text>
+            <text fg={T.ink}>{"Ctrl+K / :    Quick Switcher · Ctrl+] jump to waiting · Tab/S-Tab cycle regions"}</text>
+            {buildReaderHelpRows().map((row) => (
+              <text key={row.keys} fg={T.ink} wrapMode="none">
+                {`${row.keys.padEnd(16)} ${truncateToWidth(row.description, Math.max(24, Math.min(78, Math.max(56, columns - 6)) - 22))}`}
+              </text>
+            ))}
+            <box marginTop={1}>
+              <KeyHints width={56} hints={[{ key: "Esc / Enter / q / h", label: "close" }]} />
+            </box>
           </box>
         </ModalOverlay>
       ) : null}

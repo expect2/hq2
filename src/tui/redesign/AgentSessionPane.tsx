@@ -1,5 +1,5 @@
 import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
-import { memo, useMemo, useRef, type MutableRefObject } from "react";
+import { memo, useMemo, useRef, type MutableRefObject, type ReactNode } from "react";
 import type {
   AgentSession,
   PendingInteraction,
@@ -14,6 +14,7 @@ import {
   nativeScrollbarOptions,
   useHq2MarkdownStyle,
   useWindowedHistory,
+  type WindowedHistoryBridge,
 } from "./native-list.js";
 import { PromptBox, type PromptBoxHandle } from "./PromptBox.js";
 
@@ -27,6 +28,8 @@ export interface AgentSessionPaneProps {
   focusedRegion: "main" | "composer" | "other";
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
   resolveAudience: (draftText: string) => ComposerAudiencePreview;
@@ -149,8 +152,9 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   focused: boolean;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
 }) {
-  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef } = props;
+  const { width, sessionId, sessionName, transcript, focused, scrollboxRef, expandHistoryRef, historyBridgeRef } = props;
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const effectiveScrollRef = scrollboxRef ?? localScrollRef;
   const syntaxStyle = useHq2MarkdownStyle();
@@ -164,6 +168,7 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
     anchorNodeIdPrefix: "titem-",
     getItemId: (idx) => items[idx]?.id,
     onExpandRef: expandHistoryRef,
+    historyBridgeRef,
   });
 
   const visibleItems = useMemo(
@@ -310,7 +315,10 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         focused={focusedRegion === "main"}
         scrollboxRef={props.scrollboxRef}
         expandHistoryRef={props.expandHistoryRef}
+        historyBridgeRef={props.historyBridgeRef}
       />
+
+      {props.readerStatusSlot ?? null}
 
       {/* Direct private session composer (uncontrolled native textarea) */}
       <PromptBox

@@ -57,6 +57,13 @@ export function useHq2MarkdownStyle(): SyntaxStyle {
   return style;
 }
 
+export interface WindowedHistoryBridge {
+  ensureIndexMounted: (index: number) => void;
+  getStartIndex: () => number;
+  /** Runs `cb` once after React commits the current/pending expansion and OpenTUI lays out. */
+  runAfterMount: (cb: () => void) => void;
+}
+
 export interface WindowedHistoryHandle {
   /** Number of newest items currently mounted (starts at 40, grows by +60 when scrolling up). */
   visibleCount: number;
@@ -85,14 +92,17 @@ export function useWindowedHistory(params: {
   anchorNodeIdPrefix: string;
   getItemId: (index: number) => string | undefined;
   onExpandRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
 }): WindowedHistoryHandle {
-  const { totalCount, resetKey, scrollRef, anchorNodeIdPrefix, getItemId, onExpandRef } = params;
+  const { totalCount, resetKey, scrollRef, anchorNodeIdPrefix, getItemId, onExpandRef, historyBridgeRef } = params;
   const [limit, setLimit] = useState(INITIAL_HISTORY_WINDOW);
   const lastResetKeyRef = useRef(resetKey);
   const pinnedStartRef = useRef<number | null>(null);
   const lastStartIndexRef = useRef<number | null>(null);
   const loadingMoreRef = useRef(false);
   const pendingScrollTopRef = useRef(false);
+  const pendingMountCallbacksRef = useRef<Array<() => void>>([]);
+  const [mountSeq, setMountSeq] = useState(0);
 
   const resetChanged = resetKey !== lastResetKeyRef.current;
   if (resetChanged) {
@@ -101,6 +111,7 @@ export function useWindowedHistory(params: {
     lastStartIndexRef.current = null;
     loadingMoreRef.current = false;
     pendingScrollTopRef.current = false;
+    pendingMountCallbacksRef.current = [];
   }
 
   useEffect(() => {
@@ -188,14 +199,44 @@ export function useWindowedHistory(params: {
     });
   }, [startIndex, totalCount, scrollRef]);
 
-  // Expose synchronous expand callback for g / Home / ↑ navigation in WorkspaceApp
+  const runAfterMount = useCallback((cb: () => void) => {
+    pendingMountCallbacksRef.current.push(cb);
+    setMountSeq((n) => n + 1);
+  }, []);
+
+  // Flush self-correcting jump callbacks once React commits the expanded slice & OpenTUI finishes layout
   useEffect(() => {
-    if (!onExpandRef) return;
-    onExpandRef.current = ensureIndexMounted;
-    return () => {
-      onExpandRef.current = null;
+    if (pendingMountCallbacksRef.current.length === 0) return;
+    const cbs = pendingMountCallbacksRef.current.splice(0);
+    const sb = scrollRef.current;
+    const runAll = () => {
+      for (const cb of cbs) cb();
     };
-  }, [onExpandRef, ensureIndexMounted]);
+    if (sb && !sb.isDestroyed) {
+      runAll();
+      sb.afterLayout(runAll);
+    } else {
+      runAll();
+    }
+  }, [startIndex, totalCount, mountSeq, scrollRef]);
+
+  // Expose synchronous expand callback + bridge for g / Home / N% / 20G / search navigation in WorkspaceApp
+  useEffect(() => {
+    if (onExpandRef) {
+      onExpandRef.current = ensureIndexMounted;
+    }
+    if (historyBridgeRef) {
+      historyBridgeRef.current = {
+        ensureIndexMounted,
+        getStartIndex: () => startIndexRef.current,
+        runAfterMount,
+      };
+    }
+    return () => {
+      if (onExpandRef) onExpandRef.current = null;
+      if (historyBridgeRef) historyBridgeRef.current = null;
+    };
+  }, [onExpandRef, historyBridgeRef, ensureIndexMounted, runAfterMount]);
 
   // Track bottom/scrolled-up transitions and auto-load +60 earlier items near top
   useEffect(() => {

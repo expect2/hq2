@@ -1,5 +1,5 @@
 import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
-import { memo, useMemo, useRef, type MutableRefObject } from "react";
+import { memo, useMemo, useRef, type MutableRefObject, type ReactNode } from "react";
 import type {
   AgentSession,
   BoardMessage,
@@ -24,6 +24,7 @@ import {
   nativeScrollbarOptions,
   useHq2MarkdownStyle,
   useWindowedHistory,
+  type WindowedHistoryBridge,
 } from "./native-list.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 
@@ -71,6 +72,8 @@ export interface ConversationPaneProps {
   unreadBelowCount: number;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
   resolveAudience: (draftText: string) => ComposerAudiencePreview;
@@ -388,6 +391,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   emptyWorkspace?: boolean;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   onOpenSession?: (sessionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenArtifactBrowser: (
@@ -416,6 +420,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     emptyWorkspace,
     scrollboxRef,
     expandHistoryRef,
+    historyBridgeRef,
   } = props;
 
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
@@ -430,6 +435,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     anchorNodeIdPrefix: "post-",
     getItemId: (idx) => posts[idx]?.id,
     onExpandRef: expandHistoryRef,
+    historyBridgeRef,
   });
 
   const visibleSlice = useMemo(() => {
@@ -800,6 +806,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         emptyWorkspace={emptyWorkspace}
         scrollboxRef={props.scrollboxRef}
         expandHistoryRef={props.expandHistoryRef}
+        historyBridgeRef={props.historyBridgeRef}
         onOpenSession={props.onOpenSession}
         onOpenThread={props.onOpenThread}
         onOpenArtifactBrowser={props.onOpenArtifactBrowser}
@@ -826,6 +833,8 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
           </text>
         </box>
       ) : null}
+
+      {props.readerStatusSlot ?? null}
 
       {/* Persistent uncontrolled destination-labeled composer */}
       <PromptBox

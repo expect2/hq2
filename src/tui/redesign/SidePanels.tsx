@@ -1,5 +1,5 @@
 import type { ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { AgentSession, BoardMessage, BoardThread } from "../../shared/protocol.js";
 import type { ArtifactSummary } from "../../shared/artifacts.js";
 import { statusGlyph, T } from "../tokens.js";
@@ -14,6 +14,7 @@ import {
   nativeScrollbarOptions,
   useHq2MarkdownStyle,
   useWindowedHistory,
+  type WindowedHistoryBridge,
 } from "./native-list.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 
@@ -105,6 +106,8 @@ export interface ThreadDrawerProps {
   selectedPassageIndex?: number;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
+  readerStatusSlot?: ReactNode;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
   resolveAudience: (draftText: string) => ComposerAudiencePreview;
@@ -180,6 +183,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   selectedPassageIndex: number;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
+  historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
 }) {
   const {
@@ -191,6 +195,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     selectedPassageIndex,
     scrollboxRef,
     expandHistoryRef,
+    historyBridgeRef,
     onOpenArtifactPassage,
   } = props;
 
@@ -208,6 +213,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     anchorNodeIdPrefix: "tmsg-",
     getItemId: (idx) => replies[idx]?.id,
     onExpandRef: expandHistoryRef,
+    historyBridgeRef,
   });
 
   const visibleReplies = useMemo(
@@ -449,8 +455,11 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         selectedPassageIndex={props.selectedPassageIndex ?? 0}
         scrollboxRef={props.scrollboxRef}
         expandHistoryRef={props.expandHistoryRef}
+        historyBridgeRef={props.historyBridgeRef}
         onOpenArtifactPassage={props.onOpenArtifactPassage}
       />
+
+      {props.readerStatusSlot ?? null}
 
       <PromptBox
         width={width}

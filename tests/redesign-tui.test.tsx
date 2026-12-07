@@ -2453,4 +2453,159 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("supports Commit (a) full less READER counts, 50%, 20G, 3f, bare %, F follow, o zoom, generated help, and position indicator across 751 replies (fable 767/773, astra 768/770/772)", async () => {
+    const team = {
+      id: "team-less",
+      name: "less-team",
+      mode: "jam",
+      boardChannel: "hq/less-team",
+      cwd: "/repo/less-team",
+      memberIds: ["s-less"],
+      createdAt: "2026-12-06T10:00:00Z",
+    };
+    const agent = makeAgent("s-less", "Fable", { teamId: team.id, boardProfile: "less-fable" });
+    const snap = makeSnapshot({ teams: [team], sessions: [agent] });
+    snap.workspace!.lastConversationId = "team:team-less";
+
+    const rootPost: BoardMessage = {
+      id: "root-751",
+      channel: team.boardChannel,
+      by: { name: "Human" },
+      createdAt: "2026-12-04T10:00:00Z",
+      text: "Kickoff 751-reply thread",
+    };
+    const replies: BoardMessage[] = Array.from({ length: 751 }, (_, i) => ({
+      id: `r751-${i + 1}`,
+      channel: team.boardChannel,
+      by: { name: "Fable", profile: "less-fable" },
+      createdAt: new Date(1800000000000 + i * 1000).toISOString(),
+      text: `Reply ${String(i + 1).padStart(3, "0")}: **bold detail** for testing wrapped lines and counts.`,
+    }));
+
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [
+        {
+          id: rootPost.id,
+          channel: team.boardChannel,
+          title: rootPost.text,
+          author: "Human",
+          authorLabel: "Human",
+          isHuman: true,
+          labels: {},
+          createdAt: rootPost.createdAt,
+          updatedAt: replies[replies.length - 1]!.createdAt,
+          preview: rootPost.text,
+          rootText: rootPost.text,
+          replyCount: replies.length,
+        },
+      ],
+      readBoardThread: async () => ({
+        root: rootPost,
+        replies,
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 120, rows: 38 },
+    );
+    try {
+      await tui.settle();
+      // Open the 751-reply thread and enter ThreadDrawer READER
+      await keys(tui, ESC, "\r", ESC);
+      await tui.settle();
+
+      const extractLine = (frame: string): number | null => {
+        const m = frame.match(/(?:line |L)(\d+)\/(\d+)\s+\((\d+)%\)/);
+        return m ? Number(m[1]) : null;
+      };
+      const extractPct = (frame: string): number | null => {
+        const m = frame.match(/(?:line |L)(\d+)\/(\d+)\s+\((\d+)%\)/);
+        return m ? Number(m[3]) : null;
+      };
+
+      const readerStart = tui.lastFrame();
+      expect(readerStart).toContain("READER");
+      expect(readerStart).toContain("/751");
+      expect(extractPct(readerStart)).toBe(100);
+
+      // 50% jumps into the unmounted middle of the 751-reply thread and self-corrects to 50% ± 1%
+      await keys(tui, "5", "0", "%");
+      await tui.settle();
+      const at50 = tui.lastFrame();
+      const pct50 = extractPct(at50);
+      expect(pct50).not.toBeNull();
+      expect(Math.abs(pct50! - 50)).toBeLessThanOrEqual(1);
+
+      // 20G lands on exact displayed line 20
+      await keys(tui, "2", "0", "G");
+      await tui.settle();
+      const at20 = tui.lastFrame();
+      expect(extractLine(at20)).toBe(20);
+
+      // 3f moves 3 lines (20 -> 23), 10j moves 10 lines (23 -> 33), 5k moves 5 lines up (33 -> 28)
+      await keys(tui, "3", "f");
+      await tui.settle();
+      expect(extractLine(tui.lastFrame())).toBe(23);
+      await keys(tui, "1", "0", "j");
+      await tui.settle();
+      expect(extractLine(tui.lastFrame())).toBe(33);
+      await keys(tui, "5", "k");
+      await tui.settle();
+      expect(extractLine(tui.lastFrame())).toBe(28);
+
+      // Bare % jumps to top (line 1, 0%)
+      await keys(tui, "%");
+      await tui.settle();
+      expect(extractLine(tui.lastFrame())).toBe(1);
+      expect(extractPct(tui.lastFrame())).toBe(0);
+
+      // Explicit F follow locks to bottom (100%); Esc stops follow while keeping READER open!
+      await keys(tui, "F");
+      await tui.settle();
+      const followingFrame = tui.lastFrame();
+      expect(followingFrame).toContain("FOLLOW");
+      expect(extractPct(followingFrame)).toBe(100);
+      await keys(tui, ESC);
+      await tui.settle();
+      const stoppedFollow = tui.lastFrame();
+      expect(stoppedFollow).toContain("Follow mode stopped");
+      expect(stoppedFollow).toContain("Thread");
+      expect(stoppedFollow).toContain("READER");
+
+      // Re-enter F follow and stop via q -> still keeps ThreadDrawer READER open!
+      await keys(tui, "F", "q");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Follow mode stopped");
+      expect(tui.lastFrame()).toContain("Thread");
+
+      // `o` zooms ThreadDrawer to full width (hides conversation header), `o` restores split
+      await keys(tui, "o");
+      await tui.settle();
+      const zoomed = tui.lastFrame();
+      expect(zoomed).toContain("ZOOM");
+      expect(zoomed.split("\n")[0]).not.toContain("/artifacts");
+      await keys(tui, "o");
+      await tui.settle();
+      expect(tui.lastFrame().split("\n")[0]).toContain("/artifacts");
+
+      // `h` opens Help modal generated from READER_COMMANDS, and `h` closes it
+      await keys(tui, "h");
+      await tui.settle();
+      const helpFrame = tui.lastFrame();
+      expect(helpFrame).toContain("hq2 shortcuts");
+      expect(helpFrame).toContain("N% / %");
+      await keys(tui, "h");
+      await tui.settle();
+
+      // Returning to TYPING (`r`): digits and `/` type normally into the draft (zero hijack!)
+      await keys(tui, "r");
+      tui.stdin.write("10j 50% /test");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("10j 50% /test");
+    } finally {
+      tui.unmount();
+    }
+  });
 });
