@@ -98,6 +98,45 @@ export function extractClaudeModelFromCommandText(text: string): string | undefi
   return undefined;
 }
 
+/** The model reported by a Claude transcript row. Local /model output can be stored
+ * as a user message paired with a command, even before another assistant response. */
+export function readClaudeTranscriptModel(
+  row: Record<string, unknown>,
+  previousRow?: Record<string, unknown>,
+): { model: string; modelExplicitlySelected?: boolean } | undefined {
+  if (row.isSidechain === true) return;
+  if (row.type === "query_model_change" && typeof row.toModel === "string") {
+    const model = normalizeClaudeModelName(row.toModel);
+    if (model) return { model, modelExplicitlySelected: true };
+  }
+  const message = row.message as { content?: unknown; model?: unknown } | undefined;
+  let output: string | undefined;
+  if (row.type === "system" && row.subtype === "local_command" && typeof row.content === "string") {
+    output = row.content;
+  } else if (
+    row.type === "user" && (row.rowSource === "local" || row.rowSource === undefined) &&
+    typeof message?.content === "string" && message.content.startsWith("<local-command-stdout>")
+  ) {
+    const command = (previousRow?.message as { content?: unknown } | undefined)?.content;
+    if (
+      previousRow?.type === "user" && typeof command === "string" &&
+      command.startsWith("<command-name>/model</command-name>") &&
+      (!row.parentUuid || row.parentUuid === previousRow.uuid)
+    ) {
+      output = message.content;
+    }
+  }
+  if (output) {
+    const model = extractClaudeModelFromCommandText(output);
+    if (model) {
+      const modelExplicitlySelected = /^(?:<local-command-stdout>\s*)?(?:set model to|switched to)\s/i.test(output.trim());
+      return { model, modelExplicitlySelected };
+    }
+  }
+  const model = message?.model ?? row.model;
+  if (typeof model === "string" && model.trim() && model !== "<synthetic>") return { model: model.trim() };
+}
+
 function buildClaudeHooksObject(hq2Bin: string): Record<string, unknown[]> {
   const events = [
     "SessionStart",
@@ -274,7 +313,7 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
     return this.findTranscriptFile(sessionId, cwd) !== null;
   }
 
-  detectSessionMetadata(session: AgentSession): { model?: string; lastMessageAt?: string } | null {
+  detectSessionMetadata(session: AgentSession): { model?: string; modelExplicitlySelected?: boolean; lastMessageAt?: string } | null {
     if (!session.harnessSessionId) return null;
     const filePath = this.findTranscriptFile(session.harnessSessionId, session.cwd);
     if (!filePath) return null;
@@ -291,48 +330,25 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
       } finally {
         closeSync(fd);
       }
+      let previousRow: Record<string, unknown> | undefined;
       let model: string | undefined;
-      const lines = tailText.split("\n").reverse();
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) continue;
+      let selectedModel: string | undefined;
+      for (const line of tailText.split("\n")) {
+        if (!line.trim()) continue;
         try {
-          const parsed = JSON.parse(trimmed) as {
-            type?: string;
-            subtype?: string;
-            content?: string;
-            toModel?: string;
-            message?: { model?: string };
-            model?: string;
-          };
-          if (parsed.type === "query_model_change" && typeof parsed.toModel === "string") {
-            const norm = normalizeClaudeModelName(parsed.toModel);
-            if (norm) {
-              model = norm;
-              break;
-            }
-          }
-          if (
-            parsed.type === "system" &&
-            parsed.subtype === "local_command" &&
-            typeof parsed.content === "string"
-          ) {
-            const fromCmd = extractClaudeModelFromCommandText(parsed.content);
-            if (fromCmd) {
-              model = fromCmd;
-              break;
-            }
-          }
-          const found = parsed.message?.model ?? parsed.model;
-          if (typeof found === "string" && found.trim() && found !== "<synthetic>") {
-            model = found.trim();
-            break;
+          const row = JSON.parse(line);
+          const info = readClaudeTranscriptModel(row, previousRow);
+          previousRow = row;
+          if (info) {
+            model = info.model;
+            if (info.modelExplicitlySelected) selectedModel = model;
           }
         } catch {
-          // skip truncated line
+          // The first line of the tail or the last line being written may be incomplete.
+          previousRow = undefined;
         }
       }
-      return { model, lastMessageAt };
+      return { model, modelExplicitlySelected: !!model && model === selectedModel, lastMessageAt };
     } catch {
       return null;
     }

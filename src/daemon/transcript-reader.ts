@@ -10,6 +10,8 @@ import type {
   ToolDiffPreview,
 } from "../shared/protocol.js";
 
+import { readClaudeTranscriptModel } from "./harnesses/claude.js";
+
 const MAX_TAIL_BYTES = 512 * 1024;
 const MAX_OUTPUT_PREVIEW_LINES = 24;
 const MAX_DIFF_PREVIEW_LINES = 24;
@@ -453,6 +455,7 @@ export function parseClaudeDiskTranscript(
   let seq = 0;
   const nextId = (prefix: string) => `${prefix}-${++seq}`;
 
+  let previousRow: Record<string, unknown> | undefined;
   for (const raw of lines) {
     const trimmed = raw.trim();
     if (!trimmed || !trimmed.startsWith("{")) continue;
@@ -463,6 +466,8 @@ export function parseClaudeDiskTranscript(
       continue;
     }
 
+    model = readClaudeTranscriptModel(obj, previousRow)?.model ?? model;
+    previousRow = obj;
     const type = typeof obj.type === "string" ? obj.type : "";
     const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : undefined;
 
@@ -519,9 +524,6 @@ export function parseClaudeDiskTranscript(
           cache_creation_input_tokens?: number;
         };
       } | undefined;
-      if (typeof msg?.model === "string" && msg.model.trim() && msg.model !== "<synthetic>") {
-        model = msg.model.trim();
-      }
       const blocks = Array.isArray(msg?.content) ? msg.content : [];
       for (const b of blocks) {
         if (!b || typeof b !== "object") continue;

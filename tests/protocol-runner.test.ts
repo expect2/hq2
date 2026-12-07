@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgyHarnessAdapter } from "../src/daemon/harnesses/agy.js";
 import { ClaudeHarnessAdapter } from "../src/daemon/harnesses/claude.js";
 import { CodexHarnessAdapter } from "../src/daemon/harnesses/codex.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
@@ -456,7 +457,11 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     expect(manager.getStreamTail("s-grok")).toContain("Grok reply");
   });
 
-  it("integrates protocol-first messaging, on-demand tmux step-in, and automatic handback in Hq2Daemon", async () => {
+  it.each([
+    { delivery: "immediate Board wakeup", initialModel: "claude-fable-5-2" },
+    { delivery: "queued Board wakeup", initialModel: "fable" },
+    { delivery: "direct message", initialModel: undefined },
+  ])("keeps the Claude model selected in /control on handback via $delivery", async ({ delivery, initialModel }) => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-daemon-proto-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
 
@@ -503,6 +508,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
 
     const daemon = new Hq2Daemon({
       hq2Home,
+      registry: new HarnessRegistry(hq2Home),
       tmux: fakeTmux,
       enableBoardPolling: false,
       enablePlugins: false,
@@ -519,6 +525,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       harness: "claude",
       cwd: hq2Home,
       prompt: "Start task",
+      settings: { model: initialModel },
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(created.runtimeMode).toBe("protocol");
@@ -540,22 +547,58 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     expect(transcript.items.some((i) => i.kind === "user" && i.text === "Start task")).toBe(true);
     expect(transcript.items.some((i) => i.kind === "assistant" && i.text === "Ack from protocol")).toBe(true);
 
-    // 3. After user detaches (attachedClients === 0), a Board wakeup arrives ->
-    //    daemon cleanly closes idle tmux TUI and delivers via protocol (ZERO tmux send-keys!)
-    const wakeRes = await daemon.sendWakeupToSession(created.id, {
+    // Claude records /model as two linked local rows. Detaching can happen before the next assistant turn.
+    const project = join(hq2Home, ".claude", "projects", hq2Home.replace(/[^a-zA-Z0-9-]/g, "-"));
+    mkdirSync(project, { recursive: true });
+    const records = [
+      { type: "assistant", message: { model: "claude-fable-5-2" } },
+      {
+        type: "user", rowSource: "local", uuid: "command-id",
+        message: { content: "<command-name>/model</command-name>" },
+      },
+      {
+        type: "user", rowSource: "local", parentUuid: "command-id",
+        message: { content: "<local-command-stdout>Set model to `Opus 5.5` and saved as your default for new sessions</local-command-stdout>" },
+      },
+      { type: "assistant", message: { model: "<synthetic>" } },
+      {
+        type: "user", rowSource: "local", parentUuid: "unrelated",
+        message: { content: "<local-command-stdout>Set model to `Haiku 4.5` for this session only</local-command-stdout>" },
+      },
+    ];
+    if (delivery === "queued Board wakeup") {
+      records.push({ type: "assistant", message: { model: "claude-opus-5-5" } });
+    }
+    const sessionId = prepared.session.harnessSessionId!;
+    const lines = records.map(row => JSON.stringify(row));
+    writeFileSync(join(project, sessionId + ".jsonl"), lines.join("\n") + "\n");
+    const wakeup = {
       id: "w1",
       threadId: "th-77",
       channel: "hq/demo",
-      reason: "mention",
+      reason: "mention" as const,
       summary: "please check",
       receivedAt: new Date().toISOString(),
-    });
+    };
+    if (delivery === "direct message") {
+      await daemon.sendInputToSession(created.id, "Please check");
+    } else if (delivery === "queued Board wakeup") {
+      prepared.session.queuedWakeups.push(wakeup);
+      expect(await daemon.flushQueuedWakeups(created.id)).toBe(true);
+    } else {
+      expect((await daemon.sendWakeupToSession(created.id, wakeup)).delivered).toBe(true);
+    }
     await new Promise((r) => setTimeout(r, 30));
-    expect(wakeRes.delivered).toBe(true);
     expect(sendTextCalls).toHaveLength(0); // NEVER used fragile tmux send-keys!
     expect(tmuxSessions.has(created.tmuxSession)).toBe(false);
     expect(daemon.getSnapshot().sessions[0]!.runtimeMode).toBe("protocol");
     expect(protocolSpawns).toHaveLength(2);
+    const argv = protocolSpawns[1]!;
+    expect(argv[argv.indexOf("--resume") + 1]).toBe(sessionId);
+    expect(argv[argv.indexOf("--model") + 1]).toBe("claude-opus-5-5");
+    expect(daemon.getSnapshot().sessions[0]!.settings.model).toBe("claude-opus-5-5");
+    expect(daemon.getSnapshot().sessions[0]!.model).toBe("claude-opus-5-5");
+    expect(parseClaudeDiskTranscript(lines).model).toBe("claude-opus-5-5");
   });
 
   it("parses structured disk transcripts for Claude, Codex, and Antigravity (thinking, tools, results, diffs, tokens)", () => {
