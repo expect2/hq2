@@ -346,6 +346,8 @@ export function buildTeamPage(options: {
   readState: ReadState;
   sessions: readonly AgentSession[];
   humanHandles?: readonly string[];
+  /** The signed-in human's Board account id (none while unknown): who "started by you" is. */
+  myAccountIds?: readonly string[];
   settledIds?: ReadonlySet<string>;
   foldExpanded?: boolean;
 }): TeamPage {
@@ -375,7 +377,7 @@ export function buildTeamPage(options: {
         replyCount: th.replyCount,
         newCount: newCountForThread(th, options.readState),
         newExact: isNewCountExact(th, options.readState),
-        startedBy: threadStarterName(th, options.sessions, options.humanHandles),
+        startedBy: threadStarterName(th, options.sessions, options.myAccountIds),
         latestText: th.replyCount > 0 ? oneLine(th.preview) : "",
         updatedAt: th.updatedAt,
         asksYou,
@@ -553,23 +555,24 @@ export function boardMe(handles: readonly string[], accountId?: string): BoardMe
   const id = accountId?.trim() || undefined;
   const userNames = handles.map((h) => h.trim()).filter((h) => h && h !== id);
   const clean = [...new Set(userNames.map((h) => h.replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase()).filter(Boolean))];
-  return { handles: clean, names: humanNamesFromHandles(clean), ids: [...new Set([...userNames, ...(id ? [id] : [])])] };
+  return { handles: clean, names: humanNamesFromHandles(clean), ids: id ? [id] : [] };
 }
 
 /**
  * The one rule for "written by the signed-in human", used by every screen (author labels, "only mine", NEW FOR YOU):
  * - an agent's message (it has a profile) is not mine, unless the profile stands for the human ("you");
- * - a message with no handle at all was created by this client (local conversations, messages still being sent)
- *   and is mine;
- * - otherwise the handle must equal one of `myIds` exactly: the Board account id the sign-in reports
- *   (`boardAuth.vercelUserId`; the Board gives a human's messages that id as handle) or the user name. Nothing is
- *   guessed: while the account id is unknown, a human message carrying an id is not mine.
+ * - a message with no handle is mine only when it is known to come from this client's own message box: those are
+ *   created with the author name "you" (local conversations, messages still being sent). A hosted message that
+ *   merely lacks author data, or carries only someone's display name, is not mine;
+ * - otherwise the handle must equal the Board account id the sign-in reports (`boardAuth.vercelUserId`), exactly
+ *   and case-sensitively. The user name is never compared: it can change, and it is not what messages carry.
+ *   Nothing is guessed: while the account id is unknown, no hosted human message is mine.
  */
-export function isWrittenByMe(by: BoardMessage["by"], myIds: readonly string[]): boolean {
+export function isWrittenByMe(by: BoardMessage["by"], myAccountIds: readonly string[]): boolean {
   if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
   const handle = by?.handle?.trim();
-  if (!handle) return true;
-  return myIds.some((id) => id.trim() === handle);
+  if (!handle) return (by?.name ?? "").trim().toLowerCase() === "you";
+  return myAccountIds.some((id) => id === handle);
 }
 
 /** Written by the signed-in account (`isWrittenByMe`). */

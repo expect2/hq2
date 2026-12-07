@@ -1166,13 +1166,13 @@ export function WorkspaceApp({
   // Who "the human" is: the sign-in's user name, plus the Board account id it reports (a human's Board messages
   // carry only that id as handle). Written-by-me is an exact match (`isWrittenByMe`); the id is never a name.
   const myAccountId = snapshot.boardAuth?.vercelUserId?.trim() || undefined;
+  // `humanHandles`: the user name, for mentions and for being addressed by name. `myAccountIds`: the exact id that
+  // decides who wrote a message.
   const humanHandles = useMemo(
-    () => [
-      ...(snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
-      ...(myAccountId ? [myAccountId] : []),
-    ],
-    [snapshot.boardAuth?.vercelUser, myAccountId],
+    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
+    [snapshot.boardAuth?.vercelUser],
   );
+  const myAccountIds = useMemo(() => (myAccountId ? [myAccountId] : []), [myAccountId]);
 
   // NEW FOR YOU lists a thread only when unread replies in it are for the human, so those replies are read here:
   // real threads with unread replies, at most 8, most recently active first, read again only when their reply
@@ -1483,7 +1483,7 @@ export function WorkspaceApp({
             labels: th.labels,
             replyCount: th.replyCount,
           },
-          authorName: threadStarterName(th, snapshot.sessions, humanHandles),
+          authorName: threadStarterName(th, snapshot.sessions, myAccountIds),
           authorRole: authorSession?.role,
           authorSession,
           replyCount: th.replyCount + pendingRepliesForThread.length,
@@ -1503,7 +1503,7 @@ export function WorkspaceApp({
         items.push({
           id: m.id,
           message: m,
-          authorName: messageAuthorName(m.by, snapshot.sessions, humanHandles),
+          authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -1527,7 +1527,7 @@ export function WorkspaceApp({
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
-          authorName: messageAuthorName(opt.message.by, snapshot.sessions, humanHandles),
+          authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -1571,7 +1571,7 @@ export function WorkspaceApp({
         items.push({
           id: m.id,
           message: m,
-          authorName: messageAuthorName(m.by, snapshot.sessions, humanHandles),
+          authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -1591,7 +1591,7 @@ export function WorkspaceApp({
         items.push({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
-          authorName: messageAuthorName(opt.message.by, snapshot.sessions, humanHandles),
+          authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -1797,6 +1797,7 @@ export function WorkspaceApp({
       readState,
       sessions: snapshot.sessions,
       humanHandles,
+      myAccountIds,
       settledIds: settledIdSet,
       foldExpanded: Boolean(foldExpandedByConv[activeConvId]),
     });
@@ -6624,7 +6625,7 @@ export function WorkspaceApp({
                 rebuildingFilterView={threadRebuildingFilterView}
                 mineIds={threadMineIds}
                 mineSwitch={threadMine.switched}
-                humanHandles={humanHandles}
+                myAccountIds={myAccountIds}
                 readerStatusSlot={
                   <ReaderStatusBar
                     width={layout.panelWidth}

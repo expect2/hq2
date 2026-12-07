@@ -17,12 +17,15 @@ import {
   textNamesMe,
 } from "../src/tui/redesign/nav-model.js";
 
-// A shared Board with TWO human accounts: me (reader-one) and a colleague (reader-two).
-const self: BoardActor = { handle: "reader-one" };
-const colleague: BoardActor = { handle: "reader-two" };
+// A shared Board with TWO human accounts: me (user name reader-one) and a colleague (reader-two). As the Board sends
+// them, a human's message carries only the opaque account id as handle; the sign-in reports mine (`vercelUserId`).
+const SELF_ID = "Rd1aOn2eXx3yYy4zZz5wWw6v";
+const COLLEAGUE_ID = "Rd2bTw3oQq4rRr5sSs6tTt7u";
+const self: BoardActor = { handle: SELF_ID };
+const colleague: BoardActor = { handle: COLLEAGUE_ID };
 const a: BoardActor = { profile: "alpha-a" };
 const b: BoardActor = { profile: "alpha-b" };
-const ME = boardMe(["reader-one"]);
+const ME = boardMe(["reader-one"], SELF_ID);
 const when = "2026-12-07T12:00:00.000Z";
 const root: BoardMessage = { id: "topic", channel: "hq/alpha", text: "Team coordination", by: a, createdAt: when };
 
@@ -67,6 +70,7 @@ describe("the reviewer's cases (astra-addressed)", () => {
     workspace: createEmptyWorkspaceState(),
     artifacts: [],
     boardConfigured: true,
+    boardAuth: { state: "ready", vercelCliAvailable: true, vercelUser: "reader-one", vercelUserId: SELF_ID, availableTeams: [], checkedAt: when },
   } as unknown as DaemonSnapshot;
   it.each(["mention", "chatter", "colleague"] as const)("counts actually addressed replies in Activity, %s", (kind) => {
     const topic = { ...root, by: kind === "colleague" ? colleague : a };
@@ -100,12 +104,16 @@ describe("the reviewer's cases (astra-addressed)", () => {
 describe("a. by me", () => {
   it("is a message of the signed-in account; another human account's message is not mine", () => {
     expect(isByMe(reply("1", "x", self), ME)).toBe(true);
-    // Exact: the handle must equal the signed-in identity byte for byte.
-    expect(isByMe(reply("1", "x", { handle: "@Reader-One" }), ME)).toBe(false);
+    // Exact: the handle must equal the signed-in account id byte for byte; the user name is never a handle for mine.
+    expect(isByMe(reply("1", "x", { handle: SELF_ID.toLowerCase() }), ME)).toBe(false);
+    expect(isByMe(reply("1", "x", { handle: "reader-one" }), ME)).toBe(false);
     expect(isByMe(reply("1", "x", colleague), ME)).toBe(false);
     expect(isByMe(reply("1", "x", a), ME)).toBe(false);
-    // Written from this client (local and optimistic messages carry no handle) and the human's own profile.
+    // Written from this client's own message box (no handle, author name "you") and the human's own profile.
     expect(isByMe(reply("1", "x", { name: "you" }), ME)).toBe(true);
+    // A hosted message without a handle is not mine: only a display name, or no author data.
+    expect(isByMe(reply("1", "x", { name: "Dana" }), ME)).toBe(false);
+    expect(isByMe({ ...reply("1", "x", a), by: undefined }, ME)).toBe(false);
     expect(isByMe(reply("1", "x", { profile: "hq2/you" }), ME)).toBe(true);
     // Account not known: nothing is guessed, a human message with a handle is not mine.
     expect(isByMe(reply("1", "x", colleague), boardMe([]))).toBe(false);

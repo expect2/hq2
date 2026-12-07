@@ -33,6 +33,7 @@ const ENTER = "\r";
 
 /** Posts older than this are "already seen" for a store created with it as baseline. */
 const LONG_AGO = "2026-01-01T00:00:00.000Z";
+const SAM_ID = "Sm1aLo2pEz3xYy4zZz5wWw6v";
 
 async function keys(tui: RenderedTui, ...seq: string[]) {
   for (const s of seq) {
@@ -304,7 +305,8 @@ describe("threads-first navigation", () => {
     const human = summary({
       id: "th_human",
       isHuman: true,
-      authorLabel: "sam",
+      // As the Board lists it: a human's thread is labelled with the opaque account id, never a name.
+      authorLabel: SAM_ID,
       rootText: "Good morning, what did you get done?",
       replyCount: 5,
       preview: "latest answer to the morning question",
@@ -338,10 +340,11 @@ describe("threads-first navigation", () => {
       updatedAt: "2026-12-06T07:00:00.000Z",
     });
     const list = [human, kickoff, ...agentPosts, notice];
-    // "started by you" needs the signed-in account: the human thread's handle is its user name (nav-identity).
+    // "started by you" needs the signed-in account: the human thread's handle is the account id the sign-in
+    // reports (`vercelUserId`), compared exactly (nav-identity).
     const snap = {
       ...webSnapshot(),
-      boardAuth: { state: "ready", vercelCliAvailable: true, vercelUser: "sam", availableTeams: [], checkedAt: LONG_AGO },
+      boardAuth: { state: "ready", vercelCliAvailable: true, vercelUser: "sam", vercelUserId: SAM_ID, availableTeams: [], checkedAt: LONG_AGO },
     } as DaemonSnapshot;
     const backend = makeBackend(snap, { listBoardThreads: async () => list.slice() });
     // Everything here was posted after tracking began, so every reply in a thread is new and nothing was seen yet.

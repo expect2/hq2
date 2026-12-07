@@ -399,7 +399,9 @@ describe("words", () => {
 });
 
 describe("only mine: replies by the human or to him", () => {
-  const NAMES = boardMe(["sam-lopez"]);
+  // The Board gives the human's messages his opaque account id as handle; the sign-in reports it (`vercelUserId`).
+  const SAM_ID = "Sm1aLo2pEz3xYy4zZz5wWw6v";
+  const NAMES = boardMe(["sam-lopez"], SAM_ID);
   let n = 0;
   const agent = (text: string, profile = "web-monk"): BoardMessage => ({
     id: `r${++n}`,
@@ -413,7 +415,7 @@ describe("only mine: replies by the human or to him", () => {
     channel: "hq/web",
     text,
     createdAt: "2026-12-06T10:00:00.000Z",
-    by: { handle: "sam-lopez" },
+    by: { handle: SAM_ID },
   });
   const thread = (replies: BoardMessage[]): BoardThread => ({ root: agent("kickoff"), replies });
 

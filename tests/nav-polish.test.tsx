@@ -479,6 +479,7 @@ describe("a dialog speaks for itself", () => {
 
 describe("the signed-in human's replies read 'you'", () => {
   const ID = "Rn4vC9wtbdzYJihW1OW7faWz";
+  const OTHER_ID = "Dn5aWq8ePlMk3JhG7fDs2aQz";
 
   async function openThread(by: BoardMessage["by"], vercelUserId?: string) {
     const monk = makeAgent("s_monk", "monk", { teamId: WEB.id, boardProfile: "web-monk" });
@@ -497,7 +498,7 @@ describe("the signed-in human's replies read 'you'", () => {
       replies: [
         { id: "r1", channel: "hq/web", threadId: "th_k", text: "HUMAN_ONE ship it", createdAt: "2026-12-06T11:00:00Z", by },
         { id: "r2", channel: "hq/web", threadId: "th_k", text: "AGENT_TWO understood", createdAt: "2026-12-06T11:10:00Z", by: { profile: "web-monk" } },
-        { id: "r3", channel: "hq/web", threadId: "th_k", text: "OTHER_THREE looks fine to me", createdAt: "2026-12-06T11:20:00Z", by: { handle: "dana", name: "Dana" } },
+        { id: "r3", channel: "hq/web", threadId: "th_k", text: "OTHER_THREE looks fine to me", createdAt: "2026-12-06T11:20:00Z", by: { handle: OTHER_ID, name: "Dana" } },
       ],
     };
     const tui = await renderTui(
@@ -526,7 +527,8 @@ describe("the signed-in human's replies read 'you'", () => {
   }
 
   it.each([
-    ["handle equal to the Board user", { handle: "sam" }, undefined],
+    // Written in this client's own message box: no handle, author name "you" (local or still being sent).
+    ["no handle and the author name 'you'", { name: "you" }, ID],
     // The sign-in reports the account id (`vercelUserId`); without it the id is not taken as mine (nav-identity).
     ["the account id the sign-in reports and no name", { handle: ID }, ID],
   ])("a reply with %s reads 'you'; another person keeps their name; the id never shows", async (_label, by, id) => {
@@ -537,7 +539,19 @@ describe("the signed-in human's replies read 'you'", () => {
       expect(authorAbove(frame, "AGENT_TWO")).toMatch(/^monk\s/);
       expect(authorAbove(frame, "OTHER_THREE")).toMatch(/^Dana\s/);
       expect(frame).not.toContain(ID);
+      expect(frame).not.toContain(OTHER_ID);
       expect(frame).not.toMatch(/^\s*sam\s/m);
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("a reply whose handle is the user name does not read 'you' (the Board never puts the user name there)", async () => {
+    const tui = await openThread({ handle: "sam" }, ID);
+    try {
+      const frame = tui.lastFrame();
+      expect(authorAbove(frame, "HUMAN_ONE")).toMatch(/^someone\s/);
+      expect(authorAbove(frame, "OTHER_THREE")).toMatch(/^Dana\s/);
     } finally {
       tui.unmount();
     }
