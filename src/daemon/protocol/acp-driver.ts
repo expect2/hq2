@@ -4,6 +4,7 @@ import type {
   PendingInteraction,
   PlanStep,
   SlashCommandInfo,
+  UserMessageSource,
 } from "../../shared/protocol.js";
 import type { AcpProtocolConfig } from "../harnesses/types.js";
 import {
@@ -59,6 +60,21 @@ function extractAcpContentText(content: unknown): string {
   return "";
 }
 
+function isExplicitAcpBusyRejection(err: unknown): boolean {
+  const code =
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "number"
+      ? (err as { code: number }).code
+      : undefined;
+  if (code === -32602) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\b(busy|already\s+(?:running|active|in\s+progress)|concurrent\s+prompt|overlapping\s+prompt|cannot\s+accept\s+this\s+prompt|prompt\s+already\s+in\s+progress)\b/i.test(
+    msg,
+  );
+}
+
 /**
  * Persistent Agent Client Protocol (ACP v1) stdio JSON-RPC 2.0 driver.
  * Powers `agy acp --stdio` and any future ACP-compliant CLI harness.
@@ -75,6 +91,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private initPromise: Promise<void> | null = null;
   private turnActive = false;
   private activePromptCount = 0;
+  private hadPriorResolvedInTurn = false;
+  private lastPriorResolvedResult: Record<string, unknown> | null = null;
   private turnStartedMs = 0;
   private turnAssistantText = "";
   private turnToolCount = 0;
@@ -113,6 +131,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
       onExit: (code, signal, stderrLines) => {
         this.turnActive = false;
         this.activePromptCount = 0;
+        this.hadPriorResolvedInTurn = false;
+        this.lastPriorResolvedResult = null;
         this.handoffWaiters.clear();
         this.pendingPermissions.clear();
         this.acpSessionId = null;
@@ -251,6 +271,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
     if (!this.rpc) throw new Error("ACP transport closed");
 
     this.turnActive = true;
+    this.hadPriorResolvedInTurn = false;
+    this.lastPriorResolvedResult = null;
     this.turnStartedMs = Date.now();
     this.turnAssistantText = "";
     this.turnToolCount = 0;
@@ -273,7 +295,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
    * latest prompt once the full run completes. `activePromptCount` ensures `onTurnCompleted`
    * fires exactly once when the final overlapping prompt finishes.
    */
-  async steerTurn(prompt: string): Promise<boolean> {
+  async steerTurn(prompt: string, source?: UserMessageSource): Promise<boolean> {
     if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
     if (this.pendingPermissions.size > 0) return false;
     try {
@@ -312,6 +334,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       );
       void this.trackPromptRequest(guarded, {
         steerPrompt: prompt,
+        steerSource: source,
         wasRejectedBeforeReturn: () => settled === false,
       });
 
@@ -337,10 +360,43 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
   }
 
+  private emitPromptCompletion(res: Record<string, unknown>): void {
+    const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
+    if (this.turnToolCount === 0 && this.turnAssistantText.trim()) {
+      const quotaSignal = detectQuotaSignalFromText("agy", this.turnAssistantText, {
+        fromAssistantText: true,
+      });
+      if (quotaSignal) {
+        this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+      }
+    }
+    const usage = res.usage as Record<string, unknown> | undefined;
+    const inputTokens =
+      typeof usage?.inputTokens === "number"
+        ? usage.inputTokens
+        : typeof usage?.input_tokens === "number"
+          ? usage.input_tokens
+          : undefined;
+    const outputTokens =
+      typeof usage?.outputTokens === "number"
+        ? usage.outputTokens
+        : typeof usage?.output_tokens === "number"
+          ? usage.output_tokens
+          : undefined;
+
+    this.opts.callbacks.onTurnCompleted({
+      durationMs: Math.max(0, Date.now() - this.turnStartedMs),
+      inputTokens,
+      outputTokens,
+      interrupted: stopReason === "cancelled",
+    });
+  }
+
   private async trackPromptRequest(
     promptPromise: Promise<Record<string, unknown>>,
     options?: {
       steerPrompt?: string;
+      steerSource?: UserMessageSource;
       wasRejectedBeforeReturn?: () => boolean;
     },
   ): Promise<void> {
@@ -349,7 +405,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
       const res = (await promptPromise) ?? {};
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
       if (this.activePromptCount > 0) {
-        // An overlapping steering `session/prompt` took over the run; unblock handoff waiters and wait for the last one.
+        // An overlapping steering `session/prompt` is still pending; remember that the earlier
+        // prompt resolved cleanly in case the overlapping prompt subsequently rejects as busy.
+        this.hadPriorResolvedInTurn = true;
+        this.lastPriorResolvedResult = res;
         for (const notify of [...this.handoffWaiters]) {
           notify();
         }
@@ -357,51 +416,39 @@ export class AcpProtocolDriver implements ProtocolDriver {
       }
 
       this.turnActive = false;
-      const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
-      if (this.turnToolCount === 0 && this.turnAssistantText.trim()) {
-        const quotaSignal = detectQuotaSignalFromText("agy", this.turnAssistantText, {
-          fromAssistantText: true,
-        });
-        if (quotaSignal) {
-          this.opts.callbacks.onQuotaSignal?.(quotaSignal);
-        }
-      }
-      const usage = res.usage as Record<string, unknown> | undefined;
-      const inputTokens =
-        typeof usage?.inputTokens === "number"
-          ? usage.inputTokens
-          : typeof usage?.input_tokens === "number"
-            ? usage.input_tokens
-            : undefined;
-      const outputTokens =
-        typeof usage?.outputTokens === "number"
-          ? usage.outputTokens
-          : typeof usage?.output_tokens === "number"
-            ? usage.output_tokens
-            : undefined;
-
-      this.opts.callbacks.onTurnCompleted({
-        durationMs: Math.max(0, Date.now() - this.turnStartedMs),
-        inputTokens,
-        outputTokens,
-        interrupted: stopReason === "cancelled",
-      });
+      this.hadPriorResolvedInTurn = false;
+      this.lastPriorResolvedResult = null;
+      this.emitPromptCompletion(res);
     } catch (err) {
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
+      const errMsg = err instanceof Error ? err.message : String(err);
       if (this.activePromptCount > 0) {
-        // An overlapping steering prompt was rejected while the original run is still active.
+        // An overlapping steering prompt was rejected while another prompt in this run is still active.
         // If steerTurn() already returned `true`, notify the manager so it re-queues the prompt
-        // and warns without losing the correction; if steerTurn() caught it before returning,
-        // steerTurn() returns `false` so the caller queues cleanly right away.
+        // with its original source; if steerTurn() caught it before returning, steerTurn() returns
+        // `false` so the caller queues cleanly right away.
         if (options?.steerPrompt && !options.wasRejectedBeforeReturn?.()) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          this.opts.callbacks.onSteerRejected?.(options.steerPrompt, errMsg);
+          this.opts.callbacks.onSteerRejected?.(options.steerPrompt, errMsg, options.steerSource);
         }
         return;
       }
+      const hadPriorResolved = this.hadPriorResolvedInTurn;
+      const priorRes = this.lastPriorResolvedResult ?? {};
       this.turnActive = false;
+      this.hadPriorResolvedInTurn = false;
+      this.lastPriorResolvedResult = null;
       if (!this.stopping) {
-        const errMsg = err instanceof Error ? err.message : String(err);
+        // If the original prompt already resolved cleanly and this overlapping steer prompt then
+        // explicitly rejected as busy, recover the correction into the queue and finish the
+        // original turn cleanly so the queue immediately retries the correction once — while
+        // preserving genuine run errors (non-busy failures) on the normal error path!
+        if (options?.steerPrompt && hadPriorResolved && isExplicitAcpBusyRejection(err)) {
+          if (!options.wasRejectedBeforeReturn?.()) {
+            this.opts.callbacks.onSteerRejected?.(options.steerPrompt, errMsg, options.steerSource);
+          }
+          this.emitPromptCompletion(priorRes);
+          return;
+        }
         const quotaSignal = detectQuotaSignalFromText("agy", errMsg);
         if (quotaSignal) {
           this.opts.callbacks.onQuotaSignal?.(quotaSignal);

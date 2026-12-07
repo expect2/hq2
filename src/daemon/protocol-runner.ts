@@ -93,8 +93,6 @@ interface ProtocolRuntimeEntry {
   queue: QueuedPrompt[];
   /** Serializes concurrent native steering writes so back-to-back corrections preserve strict send order. */
   steerChain: Promise<unknown>;
-  /** Source metadata of the most recent native steer attempt (used if the driver rejects it asynchronously). */
-  lastSteerSource?: UserMessageSource;
   closingForAttach: boolean;
   closingForStop: boolean;
   pendingInteraction: PendingInteraction | null;
@@ -566,8 +564,7 @@ export class ProtocolSessionManager {
       ) {
         return false;
       }
-      entry.lastSteerSource = options?.source;
-      const ok = await entry.driver.steerTurn(trimmed);
+      const ok = await entry.driver.steerTurn(trimmed, options?.source);
       if (!ok) return false;
       const store = this.getStore(entry.sessionId);
       store.push({
@@ -1343,12 +1340,12 @@ export class ProtocolSessionManager {
         });
       },
 
-      onSteerRejected: (prompt, reason) => {
+      onSteerRejected: (prompt, reason, source) => {
         const trimmed = prompt.trim();
         if (trimmed) {
           entry.queue.push({
             text: trimmed,
-            source: entry.lastSteerSource,
+            source,
             queuedAt: new Date().toISOString(),
           });
           this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
@@ -1560,7 +1557,10 @@ export class ProtocolSessionManager {
   /** Starts the next queued turn for an idle session (no-op while a turn is running). */
   async drainQueue(sessionId: string): Promise<void> {
     const entry = this.entries.get(sessionId);
-    if (entry) await this.drainNextQueued(entry);
+    if (!entry) return;
+    entry.closingForAttach = false;
+    entry.closingForStop = false;
+    await this.drainNextQueued(entry);
   }
 
   /**

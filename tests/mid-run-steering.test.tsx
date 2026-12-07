@@ -546,6 +546,170 @@ describe("Mid-run steering drivers (Claude, Codex, Antigravity ACP)", () => {
     ).toBe(true);
     await mgr.shutdownAll();
   });
+
+  it.each(["rejection first", "original finishes first"] as const)(
+    "retries a late-rejected ACP correction exactly once in either response order (%s) while preserving genuine run errors",
+    async (ordering) => {
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-steer-acp-order-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const session = makeSession({ id: `s-acp-order-${ordering}`, harness: "agy", cwd: hq2Home });
+      const adapter = new AgyHarnessAdapter(hq2Home);
+      const wire: Array<Record<string, unknown>> = [];
+      let proc!: FakeProtocolChild;
+
+      const mgr = new ProtocolSessionManager(
+        {
+          buildCommand: async (s, prompt) => ({
+            built: adapter.buildProtocolCommand({
+              session: s,
+              prompt,
+              socketPath: join(hq2Home, "unused.sock"),
+            }),
+            env: {},
+          }),
+          onSessionIdDiscovered() {},
+          onSessionPersisted() {},
+          onStatusChange() {},
+          onQueueChanged() {},
+          onTurnCompleted() {},
+        },
+        {
+          hq2Home,
+          spawnProcess: () => {
+            proc = new FakeProtocolChild((line, c) => {
+              const msg = JSON.parse(line) as { id?: number; method?: string };
+              wire.push(msg);
+              if (msg.method === "initialize") {
+                c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+              } else if (msg.method === "session/new") {
+                c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-order-1" } });
+              }
+            });
+            return proc as unknown as ChildProcess;
+          },
+        },
+      );
+
+      const prompts = () => wire.filter((r) => r.method === "session/prompt") as Array<{
+        id: number;
+        params: { prompt: Array<{ text: string }> };
+      }>;
+      const finish = (id: number) =>
+        proc.emitJson({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+
+      await mgr.sendMessage(session, "original task");
+      const receipt = await mgr.sendMessage(session, "use staging", {
+        steerIfBusy: true,
+        source: { kind: "human", label: "direct" },
+      });
+      expect(receipt.steered).toBe(true);
+      const [original, correction] = prompts();
+
+      if (ordering === "original finishes first") {
+        finish(original!.id);
+      }
+      proc.emitJson({
+        jsonrpc: "2.0",
+        id: correction!.id,
+        error: { code: -32602, message: "busy when request arrived" },
+      });
+      if (ordering === "rejection first") {
+        await vi.waitFor(() => expect(mgr.getQueuedCount(session.id)).toBe(1));
+        finish(original!.id);
+      }
+      await vi.waitFor(() => expect(prompts().length).toBe(3));
+      expect(prompts()[2]!.params.prompt[0]!.text).toBe("use staging");
+      finish(prompts()[2]!.id);
+      await vi.waitFor(() => expect(mgr.isBusy(session.id)).toBe(false));
+      expect(prompts().length).toBe(3);
+      expect(mgr.getQueuedCount(session.id)).toBe(0);
+
+      // Genuine run failure (non-busy error) after original handoff must surface as an error and NOT retry
+      if (ordering === "original finishes first") {
+        await mgr.sendMessage(session, "second task");
+        await mgr.sendMessage(session, "real steer", {
+          steerIfBusy: true,
+          source: { kind: "human", label: "direct" },
+        });
+        const allPrompts = prompts();
+        finish(allPrompts[3]!.id);
+        proc.emitJson({
+          jsonrpc: "2.0",
+          id: allPrompts[4]!.id,
+          error: { code: -32000, message: "Upstream model provider 500" },
+        });
+        await vi.waitFor(() => expect(mgr.isBusy(session.id)).toBe(false));
+        expect(prompts().length).toBe(5);
+        expect(mgr.getQueuedCount(session.id)).toBe(0);
+        expect(
+          mgr
+            .getTranscript(session)
+            .items.some((i) => i.kind === "error" && i.text.includes("Upstream model provider 500")),
+        ).toBe(true);
+      }
+      await mgr.shutdownAll();
+    },
+  );
+
+  it("preserves each ACP correction's original source when an earlier correction rejects after a second steer", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-steer-acp-source-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const session = makeSession({ id: "s-acp-source", harness: "agy", cwd: hq2Home });
+    const adapter = new AgyHarnessAdapter(hq2Home);
+    const wire: Array<Record<string, unknown>> = [];
+    let proc!: FakeProtocolChild;
+
+    const mgr = new ProtocolSessionManager(
+      {
+        buildCommand: async (s, prompt) => ({
+          built: adapter.buildProtocolCommand({
+            session: s,
+            prompt,
+            socketPath: join(hq2Home, "unused.sock"),
+          }),
+          env: {},
+        }),
+        onSessionIdDiscovered() {},
+        onSessionPersisted() {},
+        onStatusChange() {},
+        onQueueChanged() {},
+        onTurnCompleted() {},
+      },
+      {
+        hq2Home,
+        spawnProcess: () => {
+          proc = new FakeProtocolChild((line, c) => {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            wire.push(msg);
+            if (msg.method === "initialize") {
+              c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+            } else if (msg.method === "session/new") {
+              c.emitJson({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-source-1" } });
+            }
+          });
+          return proc as unknown as ChildProcess;
+        },
+      },
+    );
+
+    await mgr.sendMessage(session, "original task");
+    const boardSource = { kind: "board" as const, channel: "hq/core", label: "work thread" };
+    await mgr.sendMessage(session, "first correction", { steerIfBusy: true, source: boardSource });
+    await mgr.sendMessage(session, "second correction", {
+      steerIfBusy: true,
+      source: { kind: "human", label: "direct" },
+    });
+    const firstSteer = wire.filter((r) => r.method === "session/prompt")[1] as { id: number };
+    proc.emitJson({
+      jsonrpc: "2.0",
+      id: firstSteer.id,
+      error: { code: -32602, message: "previously busy" },
+    });
+    await vi.waitFor(() => expect(mgr.getQueuedCount(session.id)).toBe(1));
+    const [queued] = mgr.takeQueuedPrompts(session.id);
+    expect(queued).toMatchObject({ text: "first correction", source: boardSource });
+    await mgr.shutdownAll();
+  });
 });
 
 describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated/permission queueing", () => {
@@ -905,6 +1069,53 @@ describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated
       expect(children.get(session.id)?.stdinLines.some((l) => l.includes("use staging"))).toBe(true);
     },
   );
+
+  it("drains multiple queued interactive DMs after handing back a previously used protocol session (clears closingForAttach)", async () => {
+    const { hq2Home, daemon, children } = createDaemonHarness();
+    await daemon.start({ listenSocket: false });
+    const session = await daemon.createSession({ name: "ella", harness: "claude", cwd: hq2Home });
+    const ordinary = {
+      literal: true,
+      enter: true,
+      textOnly: true,
+      source: { kind: "human" as const, label: "direct" },
+    };
+
+    // Complete one protocol turn first so the entry exists and prepareAttachSession sets closingForAttach
+    await daemon.sendInputToSession(session.id, "initial task", ordinary);
+    const beforeAttach = children.get(session.id)!;
+    beforeAttach.emitJson({ type: "system", subtype: "init", session_id: "fixture-claude-session" });
+    beforeAttach.emitJson({ type: "result", subtype: "success", result: "finished initial task" });
+    await vi.waitFor(() => expect(daemon.protocolManager.isBusy(session.id)).toBe(false));
+
+    const live = (await daemon.prepareAttachSession(session.id, { allowInterrupt: false })).session;
+    live.status = "working";
+    live.attachedClients = 1;
+    const tmux = (daemon as unknown as { tmux: TmuxController }).tmux;
+    vi.spyOn(tmux, "hasSession").mockResolvedValue(true);
+    const write = vi.spyOn(tmux, "sendText");
+
+    for (const text of ["use staging", "check logs"]) {
+      expect((await daemon.sendInputToSession(live.id, text, ordinary)).queued).toBe(true);
+    }
+    expect(await daemon.flushQueuedWakeups(live.id)).toBe(false);
+
+    live.status = "completed";
+    live.attachedClients = 0;
+    expect(await daemon.flushQueuedWakeups(live.id)).toBe(true);
+    const resumed = children.get(live.id)!;
+    expect(resumed.stdinLines.some((l) => l.includes("use staging"))).toBe(true);
+    expect(daemon.protocolManager.getQueuedMessages(live.id)).toEqual(["check logs"]);
+
+    resumed.emitJson({ type: "result", subtype: "success", result: "done 1" });
+    await vi.waitFor(() => expect(resumed.stdinLines.some((l) => l.includes("check logs"))).toBe(true));
+    resumed.emitJson({ type: "result", subtype: "success", result: "done 2" });
+    await vi.waitFor(() => expect(daemon.protocolManager.isBusy(live.id)).toBe(false));
+    expect(
+      resumed.stdinLines.filter((l) => l.includes("use staging") || l.includes("check logs")),
+    ).toHaveLength(2);
+    expect(write).not.toHaveBeenCalled();
+  });
 });
 
 describe("TUI pre-send wording & post-send delivery status honesty", () => {

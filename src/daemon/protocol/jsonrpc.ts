@@ -141,11 +141,13 @@ export class JsonRpcStdioTransport {
       if (pending.timer) clearTimeout(pending.timer);
       const errObj = parsed.error as { code?: number; message?: string } | undefined;
       if (errObj) {
-        pending.reject(
-          new Error(
-            errObj.message || `JSON-RPC error (${errObj.code ?? "unknown"}) on ${pending.method}`,
-          ),
-        );
+        const rpcErr = new Error(
+          errObj.message || `JSON-RPC error (${errObj.code ?? "unknown"}) on ${pending.method}`,
+        ) as Error & { code?: number };
+        if (typeof errObj.code === "number") {
+          rpcErr.code = errObj.code;
+        }
+        pending.reject(rpcErr);
       } else {
         pending.resolve(parsed.result);
       }
