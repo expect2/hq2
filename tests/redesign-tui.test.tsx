@@ -3128,4 +3128,107 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("discards stale in-flight 80-item poll after Watching 240-item search and reports exact turn 9/150 position label (astra 799)", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "hq2-watching-race-"));
+    try {
+      const streamsDir = join(tmpHome, "streams");
+      mkdirSync(streamsDir, { recursive: true });
+      const sessionId = "sess_race_150";
+      const lines = Array.from({ length: 120 }, (_, i) => `r${String(i).padStart(3, "0")} filler`);
+      lines[12] = "r012 Prism FIRST_SENTINEL";
+      const codeBlock = `\`\`\`text\n${lines.join("\n")}\n\`\`\``;
+      const cjkParagraph = Array.from({ length: 2900 }, (_, i) => `wrap${String(i).padStart(4, "0")}界`).join(" ");
+      const rows = Array.from({ length: 150 }, (_, idx) =>
+        JSON.stringify({
+          id: `item${idx}`,
+          kind: "assistant",
+          text: idx === 3 ? cjkParagraph : idx === 8 ? codeBlock : `ordinary message ${1000 + idx}`,
+          timestamp: new Date(1800000000000 + idx * 1000).toISOString(),
+        }),
+      );
+      writeFileSync(join(streamsDir, `${sessionId}.items.jsonl`), `${rows.join("\n")}\n`, "utf8");
+
+      const manager = new ProtocolSessionManager(
+        {
+          buildCommand: async () => {
+            throw new Error("not used");
+          },
+          onSessionIdDiscovered: () => {},
+          onSessionPersisted: () => {},
+          onStatusChange: () => {},
+          onQueueChanged: () => {},
+          onTurnCompleted: () => {},
+        },
+        { hq2Home: tmpHome },
+      );
+
+      const session = makeAgent(sessionId, "RaceAgent", { runtimeMode: "protocol" });
+      const snap = makeSnapshot({ sessions: [session] });
+      snap.workspace!.lastConversationId = `standalone:${sessionId}`;
+
+      let holdNextShort = false;
+      let markStarted: (() => void) | undefined;
+      const shortStarted = new Promise<void>((res) => {
+        markStarted = res;
+      });
+      let releaseShort: () => void = () => {};
+      const shortGate = new Promise<void>((res) => {
+        releaseShort = res;
+      });
+
+      const { backend } = makeBackend(snap, {
+        getTranscript: async (_sid, maxItems) => {
+          const result = manager.getTranscript(session, maxItems);
+          if (holdNextShort && maxItems === 80) {
+            holdNextShort = false;
+            markStarted?.();
+            await shortGate;
+          }
+          return result;
+        },
+      });
+
+      const tui = await renderTui(
+        <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+        { columns: 120, rows: 32 },
+      );
+      try {
+        await tui.settle();
+        tui.stdin.write("/watch\r");
+        await tui.settle();
+        await keys(tui, ESC);
+        await tui.settle();
+
+        // Hold an ordinary 80-item background poll in flight
+        holdNextShort = true;
+        await shortStarted;
+
+        // While the 80-item poll is in flight, search for turn 9 (triggers 240-item fetch)
+        tui.stdin.write("/FIRST_SENTINEL\r");
+        await tui.settle();
+        await tui.settle();
+        const foundFrame = tui.lastFrame();
+        expect(foundFrame).toContain("r012 Prism FIRST_SENTINEL");
+        expect(foundFrame).toContain("match 1/1");
+        expect(foundFrame).toContain("▸");
+        // Footer position label MUST read turn 9/150 (never stale turn 150/150!)
+        expect(foundFrame).toContain("turn 9/150");
+
+        // Now let the stale 80-item poll finish -> MUST be discarded!
+        releaseShort();
+        await tui.settle();
+        await tui.settle();
+        const afterRaceFrame = tui.lastFrame();
+        expect(afterRaceFrame).toContain("r012 Prism FIRST_SENTINEL");
+        expect(afterRaceFrame).toContain("turn 9/150");
+        expect(afterRaceFrame).not.toContain("/80");
+      } finally {
+        releaseShort();
+        tui.unmount();
+      }
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

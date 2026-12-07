@@ -17,6 +17,7 @@ import {
 import { compileLessPattern, findLessPatternRanges } from "../less-pager.js";
 import { displayWidth } from "../text-wrap.js";
 import { T } from "../tokens.js";
+import { scrollboxContentOriginY } from "./less-reader.js";
 
 // =========================================================================
 // Native Display-Row Index & Search Highlighting Engine
@@ -289,7 +290,7 @@ export function buildNativeDisplayIndex(
   scrollbox: ScrollBoxRenderable,
   itemPrefix: string,
 ): NativeDisplayIndex {
-  const contentY = scrollbox.content.y;
+  const contentY = scrollboxContentOriginY(scrollbox);
   const byRow = new Map<number, DisplayRow>();
   const markdowns = new Map<string, MarkdownRenderable[]>();
 
@@ -690,7 +691,7 @@ export function captureViewportAnchor(
 ): ViewportAnchor | null {
   if (scrollbox.isDestroyed) return null;
   const curTop = Math.max(0, Math.round(scrollbox.scrollTop));
-  const contentY = scrollbox.content.y;
+  const contentY = scrollboxContentOriginY(scrollbox);
   let bestNodeId: string | null = null;
   let bestOffset = 0;
   let bestTop = Infinity;
@@ -720,7 +721,7 @@ export function resolveViewportAnchor(
   if (!anchor || scrollbox.isDestroyed) return null;
   const node = scrollbox.findDescendantById(anchor.nodeId);
   if (!node || node.isDestroyed) return null;
-  const newTop = Math.round(node.y - scrollbox.content.y);
+  const newTop = Math.round(node.y - scrollboxContentOriginY(scrollbox));
   const maxScroll = Math.max(
     0,
     Math.round(scrollbox.scrollHeight) - Math.max(1, Math.round(scrollbox.viewport.height)),

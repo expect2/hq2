@@ -369,6 +369,26 @@ interface CachedGeometryEntry {
 const GEOMETRY_CACHE = new WeakMap<ScrollBoxRenderable, CachedGeometryEntry>();
 
 /**
+ * Scroll-lag-invariant content origin Y for a native `<scrollbox>`.
+ *
+ * `sb.content.y` updates synchronously inside `sb.scrollTo()` (via `_scrollState().offset[1]`)
+ * BEFORE the next native scene layout pass updates children's `screenY` (`node.y`). Using the
+ * first content child's `y` (same scene layout pass as every descendant) minus any `content.paddingTop`
+ * keeps `node.y - originY` exact even inside synchronous `verticalScrollBar.on("change")` callbacks (`astra 799`).
+ */
+export function scrollboxContentOriginY(sb: ScrollBoxRenderable): number {
+  const first = sb.content.getChildren()[0];
+  if (first && !first.isDestroyed) {
+    const padTop =
+      typeof (sb.content as unknown as { paddingTop?: unknown }).paddingTop === "number"
+        ? (sb.content as unknown as { paddingTop: number }).paddingTop
+        : 0;
+    return first.y - padTop;
+  }
+  return sb.content.y;
+}
+
+/**
  * Walks the scrollbox's laid-out child tree ONCE in O(N) (~0.1–0.2 ms for 751 items; avoids O(N²)
  * `findDescendantById` loops) to collect exact native `(localTop, height)` for every rendered item row.
  */
@@ -377,7 +397,7 @@ function collectMountedItemRects(
   nodeIdPrefix: string,
 ): Map<string, { localTop: number; height: number }> {
   const rects = new Map<string, { localTop: number; height: number }>();
-  const contentY = sb.content.y;
+  const contentY = scrollboxContentOriginY(sb);
   const stack: Renderable[] = [...sb.content.getChildren()];
   while (stack.length > 0) {
     const node = stack.pop()!;
@@ -496,7 +516,14 @@ export function buildNativeScrollLayout(params: {
       maxGlobalScroll,
       exact: clampedStart === 0,
     };
-    GEOMETRY_CACHE.set(sb, { cacheKey, layout });
+    const expectedMounted = Math.max(0, totalCount - clampedStart);
+    // Only cache when every expected mounted item has been laid out by OpenTUI and rects match scrollHeight (astra 799)
+    if (
+      mountedCount === expectedMounted &&
+      (scrollHeight <= 2 || maxLocalBottom + 4 >= scrollHeight)
+    ) {
+      GEOMETRY_CACHE.set(sb, { cacheKey, layout });
+    }
     return layout;
   }
 

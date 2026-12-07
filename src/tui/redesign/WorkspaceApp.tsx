@@ -688,8 +688,11 @@ export function WorkspaceApp({
           const limit = expandedTranscriptSessionsRef.current.has(s.id) ? 240 : 80;
           const tr = await backend.getTranscript(s.id, limit);
           if (!alive) return;
+          // Discard stale short (80-item) responses if a full (240-item) history fetch started/completed while in flight (astra 799)
+          if (limit < 240 && expandedTranscriptSessionsRef.current.has(s.id)) continue;
           const nextSig = transcriptSignature(tr);
           setTranscripts((prev) => {
+            if (limit < 240 && expandedTranscriptSessionsRef.current.has(s.id)) return prev;
             if (transcriptSignature(prev.get(s.id)) === nextSig) return prev;
             const next = new Map(prev);
             next.set(s.id, tr);
@@ -730,8 +733,11 @@ export function WorkspaceApp({
       .getTranscript(focusedTranscriptSessionId, limit)
       .then((tr) => {
         if (!alive) return;
+        // Discard stale short (80-item) focus-fetch responses once full history is active (astra 799)
+        if (limit < 240 && expandedTranscriptSessionsRef.current.has(focusedTranscriptSessionId)) return;
         const nextSig = transcriptSignature(tr);
         setTranscripts((prev) => {
+          if (limit < 240 && expandedTranscriptSessionsRef.current.has(focusedTranscriptSessionId)) return prev;
           if (transcriptSignature(prev.get(focusedTranscriptSessionId)) === nextSig) return prev;
           const next = new Map(prev);
           next.set(focusedTranscriptSessionId, tr);
