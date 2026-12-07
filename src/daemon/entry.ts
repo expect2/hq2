@@ -32,11 +32,24 @@ export async function runDaemonCli(args: string[]): Promise<void> {
     return;
   }
 
-  const handleSignal = () => {
-    void daemon.shutdown({ stopSessions: false }).finally(() => process.exit(0));
+  let signalHandled = false;
+  const handleSignal = (signal: NodeJS.Signals) => {
+    if (signalHandled) return;
+    signalHandled = true;
+    const failsafe = setTimeout(() => {
+      process.stderr.write(`[hq2d] Forced exit after 10s shutdown timeout on ${signal}\n`);
+      process.exit(0);
+    }, 10_000);
+    failsafe.unref?.();
+    void daemon
+      .shutdown({ stopSessions: false, reason: signal })
+      .finally(() => {
+        clearTimeout(failsafe);
+        process.exit(0);
+      });
   };
-  process.on("SIGINT", handleSignal);
-  process.on("SIGTERM", handleSignal);
+  process.on("SIGINT", () => handleSignal("SIGINT"));
+  process.on("SIGTERM", () => handleSignal("SIGTERM"));
 }
 
 if (import.meta.main) {

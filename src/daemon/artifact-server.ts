@@ -249,7 +249,21 @@ export class ArtifactBrowserServer {
     const srv = this.server;
     this.server = null;
     this.port = 0;
-    await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+    // Force-close keep-alive browser connections so daemon shutdown never stalls waiting on open tabs.
+    try {
+      srv.closeIdleConnections?.();
+      srv.closeAllConnections?.();
+    } catch {
+      // ignore
+    }
+    await new Promise<void>((resolveClose) => {
+      const timer = setTimeout(resolveClose, 2_000);
+      timer.unref?.();
+      srv.close(() => {
+        clearTimeout(timer);
+        resolveClose();
+      });
+    });
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

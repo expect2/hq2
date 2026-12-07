@@ -811,9 +811,31 @@ export class Hq2Daemon {
     return peer;
   }
 
-  async shutdown(options?: { stopSessions?: boolean }): Promise<void> {
+  async shutdown(options?: { stopSessions?: boolean; reason?: string }): Promise<void> {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    const startedAt = Date.now();
+    const reasonSuffix = options?.reason ? `, reason=${options.reason}` : "";
+    this.log(
+      "info",
+      `hq2d shutting down (pid=${process.pid}${reasonSuffix}, stopSessions=${Boolean(options?.stopSessions)}, clients=${this.clientSockets.size})`,
+    );
+
+    const runStep = async (phase: string, fn: () => Promise<void>): Promise<void> => {
+      const phaseStart = Date.now();
+      const slowTimer = setTimeout(() => {
+        this.log(
+          "warn",
+          `hq2d shutdown waiting on ${phase} (${Date.now() - phaseStart}ms elapsed)`,
+        );
+      }, 1_500);
+      slowTimer.unref?.();
+      try {
+        await fn();
+      } finally {
+        clearTimeout(slowTimer);
+      }
+    };
 
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
@@ -831,21 +853,43 @@ export class Hq2Daemon {
     this.pendingNotificationAuth.clear();
     this.boardRouter.stopPolling();
 
-    if (options?.stopSessions) {
-      await this.protocolManager.shutdownAll();
-      for (const session of this.state.sessions) {
-        session.desiredState = "stopped";
-        session.status = "stopped";
-        await this.tmux.killSession(session.tmuxSession);
+    // Snapshot client peers & sockets BEFORE disposing peers: `peer.onClose` removes the socket
+    // from `this.clientSockets`, so disposing first without snapshotting left client sockets open
+    // and hung `srv.close()` until every TUI disconnected (fable 983)!
+    const peersToClose = [...this.clientPeers];
+    const socketsToDestroy = [...this.clientSockets];
+    this.clientPeers.clear();
+    this.clientSockets.clear();
+    for (const peer of peersToClose) {
+      peer.dispose(new Error("hq2d shutting down"));
+    }
+    for (const sock of socketsToDestroy) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
       }
+    }
+
+    if (options?.stopSessions) {
+      await runStep("protocolManager.shutdownAll", () => this.protocolManager.shutdownAll());
+      await runStep("tmux.killSessions", async () => {
+        for (const session of this.state.sessions) {
+          session.desiredState = "stopped";
+          session.status = "stopped";
+          await this.tmux.killSession(session.tmuxSession);
+        }
+      });
       this.saveState();
     } else {
       // Graceful daemon reload: stop protocol child runners without marking sessions crashed
-      await Promise.all(
-        this.state.sessions.map((s) =>
-          this.protocolManager.stopSession(s.id, { forAttach: true }),
-        ),
-      );
+      await runStep("protocolManager.stopSessions", async () => {
+        await Promise.all(
+          this.state.sessions.map((s) =>
+            this.protocolManager.stopSession(s.id, { forAttach: true }),
+          ),
+        );
+      });
     }
 
     for (const proxy of this.remoteProxies.values()) {
@@ -853,27 +897,42 @@ export class Hq2Daemon {
     }
     this.remoteProxies.clear();
 
-    await this.pluginHost.shutdown();
-    await this.ide2Bridge.shutdown();
-    await this.artifactServer.close();
+    await runStep("pluginHost.shutdown", () => this.pluginHost.shutdown());
+    await runStep("ide2Bridge.shutdown", () => this.ide2Bridge.shutdown());
+    await runStep("artifactServer.close", () => this.artifactServer.close());
 
-    for (const peer of [...this.clientPeers]) {
+    // Destroy any client socket that connected while async steps above were finishing.
+    const latePeers = [...this.clientPeers];
+    const lateSockets = [...this.clientSockets];
+    this.clientPeers.clear();
+    this.clientSockets.clear();
+    for (const peer of latePeers) {
       peer.dispose(new Error("hq2d shutting down"));
     }
-    this.clientPeers.clear();
-    for (const sock of [...this.clientSockets]) {
+    for (const sock of lateSockets) {
       try {
         sock.destroy();
       } catch {
         // ignore
       }
     }
-    this.clientSockets.clear();
 
     if (this.server) {
       const srv = this.server;
       this.server = null;
-      await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+      await runStep("unixSocketServer.close", () =>
+        new Promise<void>((resolveClose) => {
+          const timer = setTimeout(() => {
+            this.log("warn", "hq2d unixSocketServer.close() timed out after 2000ms; continuing exit");
+            resolveClose();
+          }, 2_000);
+          timer.unref?.();
+          srv.close(() => {
+            clearTimeout(timer);
+            resolveClose();
+          });
+        }),
+      );
     }
 
     const paths = getHq2Paths(this.hq2Home);
@@ -896,6 +955,7 @@ export class Hq2Daemon {
       }
     }
     this.ownsPidFile = false;
+    this.log("info", `hq2d shutdown complete (pid=${process.pid}, ${Date.now() - startedAt}ms)`);
   }
 
   // --- Public RPC / Control Operations ---
@@ -4828,6 +4888,9 @@ export class Hq2Daemon {
     queued: boolean;
     alreadyClaimed?: "delivering" | "delivered" | "queued";
   }> {
+    if (this.shuttingDown) {
+      return { delivered: false, queued: false };
+    }
     if (mirrorLocalRoot) {
       // Never mirror messages for a tombstoned/removed group (review 484 #2)
       const isRemoved =
@@ -7520,6 +7583,7 @@ export class Hq2Daemon {
   }
 
   private dispatchImmediateBoardWakeups(msg: import("../shared/protocol.js").BoardMessage): void {
+    if (this.shuttingDown) return;
     const seenIds = this.boardRouter.getSeenMessageIds(2000);
     if (seenIds.length > 0) {
       this.state.boardSeenMessageIds = seenIds;
@@ -7538,6 +7602,7 @@ export class Hq2Daemon {
   private dispatchBoardWakeupBatch(
     wakeups: Array<{ sessionId: string; event: WakeupEvent }>,
   ): void {
+    if (this.shuttingDown) return;
     // Track which (teamId, threadId) already have at least one healthy teammate woken in this batch
     const healthyWokenByTeamThread = new Set<string>();
     for (const w of wakeups) {
@@ -8673,9 +8738,20 @@ export class Hq2Daemon {
     }
 
     const server = createServer((socket: Socket) => {
+      if (this.shuttingDown) {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       const peer = new NdjsonRpcPeer(socket, socket, {
         role: "server",
         onRequest: (method, params) => {
+          if (this.shuttingDown) {
+            throw new Error("hq2d shutting down");
+          }
           if (method === "client.hello") {
             this.greetedPreviewPeers.add(peer);
             return {

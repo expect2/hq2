@@ -60,6 +60,10 @@ export class NdjsonRpcPeer {
     reject: (err: Error) => void;
   }> = [];
   private handshakeMeta: Hq2HandshakePayload | null = null;
+  private readonly onReadableData: (chunk: string) => void;
+  private readonly onReadableEnd: () => void;
+  private readonly onReadableError: (err: unknown) => void;
+  private readonly onWritableError: (err: unknown) => void;
 
   constructor(
     private readonly readable: Readable,
@@ -75,15 +79,18 @@ export class NdjsonRpcPeer {
       this.handshakeReceived = true;
     }
 
+    this.onReadableData = (chunk: string) => this.onData(chunk);
+    this.onReadableEnd = () => this.dispose(new Error("RPC stream ended"));
+    this.onReadableError = (err: unknown) =>
+      this.dispose(err instanceof Error ? err : new Error(String(err)));
+    this.onWritableError = (err: unknown) =>
+      this.dispose(err instanceof Error ? err : new Error(String(err)));
+
     this.readable.setEncoding("utf8");
-    this.readable.on("data", (chunk: string) => this.onData(chunk));
-    this.readable.on("end", () => this.dispose(new Error("RPC stream ended")));
-    this.readable.on("error", (err) =>
-      this.dispose(err instanceof Error ? err : new Error(String(err))),
-    );
-    this.writable.on("error", (err) =>
-      this.dispose(err instanceof Error ? err : new Error(String(err))),
-    );
+    this.readable.on("data", this.onReadableData);
+    this.readable.on("end", this.onReadableEnd);
+    this.readable.on("error", this.onReadableError);
+    this.writable.on("error", this.onWritableError);
   }
 
   get isClosed(): boolean {
@@ -167,6 +174,10 @@ export class NdjsonRpcPeer {
   dispose(reason?: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.readable.off("data", this.onReadableData);
+    this.readable.off("end", this.onReadableEnd);
+    this.readable.off("error", this.onReadableError);
+    this.writable.off("error", this.onWritableError);
     const err = reason ?? new Error("RPC transport disposed");
 
     for (const waiter of this.handshakeWaiters) {
@@ -190,9 +201,10 @@ export class NdjsonRpcPeer {
   }
 
   private onData(chunk: string): void {
+    if (this.closed) return;
     this.buffer += chunk;
     let newlineIdx = this.buffer.indexOf("\n");
-    while (newlineIdx !== -1) {
+    while (newlineIdx !== -1 && !this.closed) {
       const rawLine = this.buffer.slice(0, newlineIdx).replace(/\r$/, "");
       this.buffer = this.buffer.slice(newlineIdx + 1);
       this.handleLine(rawLine);
@@ -262,6 +274,7 @@ export class NdjsonRpcPeer {
   }
 
   private async handleIncomingRequest(id: string, method: string, params: unknown): Promise<void> {
+    if (this.closed) return;
     if (method === "__ping") {
       this.writeFrame({ kind: "res", id, ok: true, result: { pong: Date.now() } });
       return;

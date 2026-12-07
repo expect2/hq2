@@ -1,13 +1,18 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { ArtifactBrowserServer } from "../src/daemon/artifact-server.js";
+import { ArtifactStore } from "../src/daemon/artifacts.js";
 import { Hq2Client } from "../src/daemon/client.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import type { HarnessAdapter } from "../src/daemon/harnesses/types.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { TmuxController } from "../src/daemon/tmux.js";
 import type { DaemonEvent, WakeupEvent } from "../src/shared/protocol.js";
+import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -333,5 +338,116 @@ describe("Held board wakeups are kept as one pending note per thread", () => {
       .queuedWakeups;
     expect(held).toHaveLength(1);
     expect(held[0]).toMatchObject({ threadId: "th-9", count: 5, authors: ["keith", "donna"] });
+  });
+});
+
+describe("Daemon shutdown with connected clients & keep-alive HTTP (fable 983)", () => {
+  it("destroys open Unix socket clients, finishes shutdown promptly, and logs shutdown progress", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hq2-shutdown-client-"));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const daemon = new Hq2Daemon({
+      hq2Home: tmp,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    await daemon.start({ listenSocket: true });
+
+    const sockPath = join(tmp, "hq2d.sock");
+    let clientClosed = false;
+    const rawClient = createConnection(sockPath);
+    rawClient.on("error", () => {});
+    rawClient.on("close", () => {
+      clientClosed = true;
+    });
+    cleanups.push(() => {
+      try {
+        rawClient.destroy();
+      } catch {
+        // ignore
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      rawClient.once("connect", () => resolve());
+      rawClient.once("error", reject);
+    });
+    // Wait for daemon handshake frame so peer & socket are registered
+    await new Promise((r) => setTimeout(r, 40));
+
+    const startedAt = Date.now();
+    await Promise.race([
+      daemon.shutdown({ stopSessions: false, reason: "SIGTERM" }),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("daemon.shutdown hung with open client socket")), 1_500),
+      ),
+    ]);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(1_500);
+    await waitFor(() => clientClosed, 500);
+    expect(clientClosed).toBe(true);
+    expect(existsSync(sockPath)).toBe(false);
+
+    const logText = readFileSync(join(tmp, "hq2d.log"), "utf8");
+    expect(logText).toContain("hq2d shutting down");
+    expect(logText).toContain("reason=SIGTERM");
+    expect(logText).toContain("clients=1");
+    expect(logText).toContain("hq2d shutdown complete");
+  });
+
+  it("stops executing inbound RPC requests once NdjsonRpcPeer is disposed", async () => {
+    const incoming = new PassThrough();
+    const outgoing = new PassThrough();
+    let handled = 0;
+    const peer = new NdjsonRpcPeer(incoming, outgoing, {
+      role: "server",
+      onRequest: () => {
+        handled += 1;
+        return { ok: true };
+      },
+    });
+    peer.dispose(new Error("hq2d shutting down"));
+    incoming.write(`${JSON.stringify({ kind: "req", id: "r1", method: "board.reply", params: {} })}\n`);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(handled).toBe(0);
+  });
+
+  it("closes ArtifactServer promptly even when an HTTP keep-alive socket is open", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hq2-artifact-close-"));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const store = new ArtifactStore(tmp);
+    const server = new ArtifactBrowserServer(store, {
+      onAnnotate: async () => ({ ok: false, error: "noop" }),
+    });
+    const { port } = await server.ensureStarted();
+
+    // Open a raw HTTP/1.1 keep-alive connection and leave it open
+    const keepAliveSock = createConnection({ host: "127.0.0.1", port });
+    keepAliveSock.on("error", () => {});
+    cleanups.push(() => {
+      try {
+        keepAliveSock.destroy();
+      } catch {
+        // ignore
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      keepAliveSock.once("connect", () => resolve());
+      keepAliveSock.once("error", reject);
+    });
+    keepAliveSock.write(
+      `GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    const startedAt = Date.now();
+    await Promise.race([
+      server.close(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("ArtifactServer.close hung on keep-alive socket")), 1_500),
+      ),
+    ]);
+    expect(Date.now() - startedAt).toBeLessThan(1_500);
   });
 });
