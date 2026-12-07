@@ -157,13 +157,12 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   const innerW = Math.max(20, width - 5);
 
   const items = transcript?.items ?? [];
-  const firstCandidateId = items[Math.max(0, items.length - 40)]?.id;
   const history = useWindowedHistory({
     totalCount: items.length,
     resetKey: sessionId,
     scrollRef: effectiveScrollRef,
     anchorNodeIdPrefix: "titem-",
-    firstMountedItemId: firstCandidateId,
+    getItemId: (idx) => items[idx]?.id,
     onExpandRef: expandHistoryRef,
   });
 

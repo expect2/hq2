@@ -204,7 +204,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     resetKey,
     scrollRef: effectiveScrollRef,
     anchorNodeIdPrefix: "tmsg-",
-    firstMountedItemId: replies[Math.max(0, replies.length - 40)]?.id,
+    getItemId: (idx) => replies[idx]?.id,
     onExpandRef: expandHistoryRef,
   });
 

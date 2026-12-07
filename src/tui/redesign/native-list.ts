@@ -6,6 +6,12 @@ import { getActiveThemeName, T } from "../tokens.js";
 export const INITIAL_HISTORY_WINDOW = 40;
 export const HISTORY_LOAD_STEP = 60;
 
+function isScrollBoxScrolledUp(sb: ScrollBoxRenderable | null): boolean {
+  if (!sb || sb.isDestroyed) return false;
+  const max = Math.max(0, sb.scrollHeight - sb.viewport.height);
+  return max > 0 && sb.scrollTop < max - 1;
+}
+
 /**
  * Shared OpenTUI native `SyntaxStyle` bound to the active renderer and pure-black
  * obsidian theme tokens (`T.*`). Used by native `<markdown>` renderables across
@@ -54,7 +60,7 @@ export function useHq2MarkdownStyle(): SyntaxStyle {
 export interface WindowedHistoryHandle {
   /** Number of newest items currently mounted (starts at 40, grows by +60 when scrolling up). */
   visibleCount: number;
-  /** Index of the first mounted item in the full list (`Math.max(0, totalCount - visibleCount)`). */
+  /** Index of the first mounted item in the full list. Pinned while scrolled up so arrivals never shift view! */
   startIndex: number;
   /** Number of earlier items not yet mounted. */
   hiddenAboveCount: number;
@@ -65,54 +71,85 @@ export interface WindowedHistoryHandle {
 }
 
 /**
- * OpenCode-style progressive history slice for native `<scrollbox>`:
+ * OpenCode-style progressive history slice for native `<scrollbox>` (`session/index.tsx:425–486`):
  * - Mounts the newest 40 items first so opening a 700-reply thread is instant.
- * - Loads +60 older items when the user scrolls near the top, holding scroll position
- *   via OpenTUI's native `ScrollBoxRenderable.anchor()` + `afterLayout()`.
+ * - Pins `startIndex` whenever the reader leaves the bottom so new arrivals append at the
+ *   bottom WITHOUT evicting older rows or shifting the reader's visible passage!
+ * - Loads +60 older items when scrolling near the top, holding scroll position via OpenTUI's
+ *   native `ScrollBoxRenderable.anchor()` + `afterLayout()`.
  */
 export function useWindowedHistory(params: {
   totalCount: number;
   resetKey: string;
   scrollRef: MutableRefObject<ScrollBoxRenderable | null>;
   anchorNodeIdPrefix: string;
-  firstMountedItemId?: string;
+  getItemId: (index: number) => string | undefined;
   onExpandRef?: MutableRefObject<((targetIndex: number) => void) | null>;
 }): WindowedHistoryHandle {
-  const { totalCount, resetKey, scrollRef, anchorNodeIdPrefix, firstMountedItemId, onExpandRef } = params;
+  const { totalCount, resetKey, scrollRef, anchorNodeIdPrefix, getItemId, onExpandRef } = params;
   const [limit, setLimit] = useState(INITIAL_HISTORY_WINDOW);
   const lastResetKeyRef = useRef(resetKey);
+  const pinnedStartRef = useRef<number | null>(null);
+  const lastStartIndexRef = useRef<number | null>(null);
   const loadingMoreRef = useRef(false);
 
+  const resetChanged = resetKey !== lastResetKeyRef.current;
+  if (resetChanged) {
+    lastResetKeyRef.current = resetKey;
+    pinnedStartRef.current = null;
+    lastStartIndexRef.current = null;
+    loadingMoreRef.current = false;
+  }
+
   useEffect(() => {
-    if (resetKey !== lastResetKeyRef.current) {
-      lastResetKeyRef.current = resetKey;
-      setLimit(INITIAL_HISTORY_WINDOW);
-    }
+    setLimit(INITIAL_HISTORY_WINDOW);
   }, [resetKey]);
 
-  const effectiveLimit = Math.min(totalCount, Math.max(INITIAL_HISTORY_WINDOW, limit));
-  const startIndex = Math.max(0, totalCount - effectiveLimit);
-  const hiddenAboveCount = startIndex;
+  const scrolledUpNow = !resetChanged && isScrollBoxScrolledUp(scrollRef.current);
+  if (scrolledUpNow) {
+    if (pinnedStartRef.current === null && lastStartIndexRef.current !== null) {
+      pinnedStartRef.current = lastStartIndexRef.current;
+    }
+  } else if (!resetChanged) {
+    pinnedStartRef.current = null;
+  }
 
-  const firstIdRef = useRef(firstMountedItemId);
-  firstIdRef.current = firstMountedItemId;
+  const effectiveBaseLimit = resetChanged
+    ? INITIAL_HISTORY_WINDOW
+    : Math.max(INITIAL_HISTORY_WINDOW, limit);
+  const defaultStart = Math.max(0, totalCount - Math.min(totalCount, effectiveBaseLimit));
+  const startIndex =
+    pinnedStartRef.current !== null
+      ? Math.max(0, Math.min(pinnedStartRef.current, Math.max(0, totalCount - 1)))
+      : defaultStart;
+  lastStartIndexRef.current = startIndex;
+
+  const hiddenAboveCount = startIndex;
+  const visibleCount = Math.max(0, totalCount - startIndex);
+
+  const getItemIdRef = useRef(getItemId);
+  getItemIdRef.current = getItemId;
   const totalCountRef = useRef(totalCount);
   totalCountRef.current = totalCount;
-  const hiddenRef = useRef(hiddenAboveCount);
-  hiddenRef.current = hiddenAboveCount;
+  const startIndexRef = useRef(startIndex);
+  startIndexRef.current = startIndex;
 
   const loadMore = useCallback((): boolean => {
-    if (hiddenRef.current <= 0 || loadingMoreRef.current) return false;
+    const curStart = startIndexRef.current;
+    if (curStart <= 0 || loadingMoreRef.current) return false;
     loadingMoreRef.current = true;
     const sb = scrollRef.current;
+    const anchorId = getItemIdRef.current(curStart);
     let releaseAnchor: (() => void) | undefined;
-    if (sb && !sb.isDestroyed && firstIdRef.current) {
-      const anchorNode = sb.findDescendantById(`${anchorNodeIdPrefix}${firstIdRef.current}`);
+    if (sb && !sb.isDestroyed && anchorId) {
+      const anchorNode = sb.findDescendantById(`${anchorNodeIdPrefix}${anchorId}`);
       if (anchorNode) {
         releaseAnchor = sb.anchor(anchorNode);
       }
     }
-    setLimit((prev) => Math.min(totalCountRef.current, prev + HISTORY_LOAD_STEP));
+    const nextStart = Math.max(0, curStart - HISTORY_LOAD_STEP);
+    pinnedStartRef.current = nextStart;
+    setLimit((prev) => Math.max(prev + HISTORY_LOAD_STEP, totalCountRef.current - nextStart));
     if (sb && !sb.isDestroyed) {
       sb.afterLayout(() => {
         releaseAnchor?.();
@@ -126,9 +163,10 @@ export function useWindowedHistory(params: {
   }, [scrollRef, anchorNodeIdPrefix]);
 
   const ensureIndexMounted = useCallback((index: number) => {
-    const needed = totalCountRef.current - Math.max(0, index);
-    if (needed > 0) {
-      setLimit((prev) => (needed > prev ? Math.min(totalCountRef.current, needed) : prev));
+    const target = Math.max(0, Math.min(index, Math.max(0, totalCountRef.current - 1)));
+    if (target < startIndexRef.current) {
+      pinnedStartRef.current = target;
+      setLimit((prev) => Math.max(prev, totalCountRef.current - target));
     }
   }, []);
 
@@ -141,15 +179,21 @@ export function useWindowedHistory(params: {
     };
   }, [onExpandRef, ensureIndexMounted]);
 
-  // Auto-load +60 earlier items whenever native scrollbox approaches the top (wheel, PgUp, k, u, b)
+  // Track bottom/scrolled-up transitions and auto-load +60 earlier items near top
   useEffect(() => {
     const sb = scrollRef.current;
     if (!sb || sb.isDestroyed) return;
     const bar = sb.verticalScrollBar;
     const onScrollChange = () => {
-      if (hiddenRef.current <= 0) return;
-      if (sb.scrollTop <= 4) {
-        loadMore();
+      if (isScrollBoxScrolledUp(sb)) {
+        if (pinnedStartRef.current === null && lastStartIndexRef.current !== null) {
+          pinnedStartRef.current = lastStartIndexRef.current;
+        }
+        if (startIndexRef.current > 0 && sb.scrollTop <= 4) {
+          loadMore();
+        }
+      } else {
+        pinnedStartRef.current = null;
       }
     };
     bar.on("change", onScrollChange);
@@ -159,7 +203,7 @@ export function useWindowedHistory(params: {
   }, [scrollRef, loadMore, resetKey]);
 
   return {
-    visibleCount: effectiveLimit,
+    visibleCount,
     startIndex,
     hiddenAboveCount,
     loadMore,

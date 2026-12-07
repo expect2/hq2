@@ -428,7 +428,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     resetKey: conversationId,
     scrollRef: effectiveScrollRef,
     anchorNodeIdPrefix: "post-",
-    firstMountedItemId: posts[Math.max(0, posts.length - 40)]?.id,
+    getItemId: (idx) => posts[idx]?.id,
     onExpandRef: expandHistoryRef,
   });
 

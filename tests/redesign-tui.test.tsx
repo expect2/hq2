@@ -1,6 +1,9 @@
+import type { ScrollBoxRenderable } from "@opentui/core";
+import { createRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type {
   AgentSession,
+  BoardMessage,
   BoardThreadSummary,
   DaemonEvent,
   DaemonSnapshot,
@@ -23,6 +26,7 @@ import {
   WorkspaceApp,
   type WorkspaceRedesignBackend,
 } from "../src/tui/redesign/WorkspaceApp.js";
+import { ThreadDrawer } from "../src/tui/redesign/SidePanels.js";
 import { T } from "../src/tui/tokens.js";
 import { renderTui, type RenderedTui } from "./helpers/tui.js";
 
@@ -2117,6 +2121,89 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).toContain("Review permission");
       expect(tui.lastFrame()).toContain("actagent08");
       expect(tui.lastFrame()).toContain("run step 08");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("pins the mounted history start while reading scrolled-up history so arriving replies never shift the viewport (astra 748)", async () => {
+    const scroll = createRef<ScrollBoxRenderable | null>();
+    const makeReply = (i: number): BoardMessage => ({
+      id: `row-${i}`,
+      channel: "hq/test",
+      by: { name: "Test" },
+      createdAt: new Date(1800000000000 + i * 1000).toISOString(),
+      text: `REFERENCE ${String(i).padStart(4, "0")} — read me`,
+    });
+    let addReplies = (_n: number) => {};
+    function Fixture() {
+      const [count, setCount] = useState(120);
+      addReplies = (n) => setCount((c) => c + n);
+      return (
+        <ThreadDrawer
+          width={80}
+          height={24}
+          channelTitle="Topic"
+          thread={{
+            root: makeReply(0),
+            replies: Array.from({ length: count }, (_, i) => makeReply(i + 1)),
+          }}
+          guests={[]}
+          narrowMode
+          focusedRegion="panel"
+          scrollboxRef={scroll}
+          draftKey="thread-anchor"
+          draftsRef={{ current: {} }}
+          resolveAudience={() => ({
+            label: "thread",
+            compactLabel: "thread",
+            guestInvites: [],
+            tone: "default",
+          })}
+          onSubmitDraft={() => {}}
+          alsoSendToChannel={false}
+          onToggleAlsoSend={() => {}}
+          onFocusComposer={() => {}}
+          onRemoveGuest={() => {}}
+          onClose={() => {}}
+        />
+      );
+    }
+
+    const tui = await renderTui(<Fixture />, { columns: 80, rows: 24 });
+    const visibleRefs = () =>
+      tui
+        .lastFrame()
+        .split("\n")
+        .filter((row) => row.includes("REFERENCE"))
+        .map((row) => row.replace(/[█▀▄▌▐┃│\s]+$/, "").trim());
+    try {
+      const sb = scroll.current!;
+      // Scroll up to mid-history and record the exact visible passage and scrollTop
+      sb.scrollTo({ x: 0, y: Math.floor(sb.scrollHeight / 2) });
+      await tui.settle();
+      const before = visibleRefs();
+      const topBefore = sb.scrollTop;
+      expect(before.length).toBeGreaterThan(0);
+
+      // +1 arriving reply: visible passage & scrollTop stay identical
+      addReplies(1);
+      await tui.settle();
+      expect(visibleRefs()).toEqual(before);
+      expect(sb.scrollTop).toBe(topBefore);
+
+      // +10 more arriving replies: visible passage & scrollTop STILL identical!
+      addReplies(10);
+      await tui.settle();
+      expect(visibleRefs()).toEqual(before);
+      expect(sb.scrollTop).toBe(topBefore);
+
+      // Return to bottom: sticky follow resumes and shows new arrivals cleanly
+      sb.scrollTo(Infinity);
+      await tui.settle();
+      addReplies(1);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("REFERENCE 0132");
     } finally {
       tui.unmount();
     }
