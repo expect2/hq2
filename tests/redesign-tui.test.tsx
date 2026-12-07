@@ -4070,4 +4070,107 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       }
     }
   });
+
+  it("grows the thread composer vertically for long single-paragraph wrapped text and lets Up scroll back to the beginning when overflowing maxLines (meir 843)", async () => {
+    const team = {
+      id: "t-wrap-box",
+      name: "atlas",
+      boardChannel: "hq/atlas",
+      createdAt: "2026-11-20T08:00:00Z",
+    };
+    const snap = makeSnapshot({ teams: [team] });
+    snap.workspace!.lastConversationId = "team:t-wrap-box";
+    const rootMsg: BoardMessage = {
+      id: "th_wrap",
+      channel: "hq/atlas",
+      by: { profile: "writer" },
+      createdAt: "2026-11-20T08:00:00Z",
+      text: "Thread root message for long composer test",
+    };
+    const summary: BoardThreadSummary = {
+      id: rootMsg.id,
+      channel: rootMsg.channel,
+      authorLabel: "writer",
+      isHuman: false,
+      title: "Thread root message",
+      preview: rootMsg.text,
+      rootText: rootMsg.text,
+      replyCount: 1,
+      labels: {},
+      createdAt: rootMsg.createdAt,
+      updatedAt: rootMsg.createdAt,
+    };
+    const { backend, replyBoardThread } = makeBackend(snap, {
+      listBoardThreads: async () => [summary],
+      readBoardThread: async () => ({
+        root: rootMsg,
+        replies: [
+          {
+            id: "r1",
+            threadId: rootMsg.id,
+            channel: rootMsg.channel,
+            by: { profile: "writer" },
+            createdAt: "2026-11-20T08:01:00Z",
+            text: "VISIBLE_THREAD_REPLY_ABOVE_COMPOSER",
+          },
+        ],
+      }),
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Open ThreadDrawer (starts in TYPING inside panel-composer)
+      await keys(tui, ESC, "\r");
+      await tui.settle();
+
+      // 1. Medium-long single paragraph (~220 chars, NO newlines) -> grows vertically so BOTH start & end are visible!
+      const medium =
+        "START_OF_LONG_THREAD_REPLY " +
+        Array.from({ length: 18 }, (_, i) => `word${i}`).join(" ") +
+        " END_OF_MEDIUM_REPLY";
+      tui.stdin.write(medium);
+      await tui.settle();
+      const midFrame = tui.lastFrame();
+      expect(midFrame).toContain("START_OF_LONG_THREAD_REPLY");
+      expect(midFrame).toContain("END_OF_MEDIUM_REPLY");
+
+      // 2. Very long single paragraph (~550 chars, exceeding maxLines=6) -> shows ↑↓ overflow badge,
+      //    and pressing Up scrolls back to START_OF_LONG_THREAD_REPLY inside the textarea!
+      const extra =
+        " " +
+        Array.from({ length: 50 }, (_, i) => `overflow${i}`).join(" ") +
+        " TAIL_OF_VERY_LONG_REPLY";
+      tui.stdin.write(extra);
+      await tui.settle();
+      const overflowFrame = tui.lastFrame();
+      expect(overflowFrame).toContain("TAIL_OF_VERY_LONG_REPLY");
+      expect(overflowFrame).toMatch(/↑↓ \d+L/);
+
+      // Press Up enough times to reach visual row 0 inside the composer
+      for (let i = 0; i < 16; i++) {
+        tui.stdin.write("\x1b[A");
+        await tui.settle();
+      }
+      expect(tui.lastFrame()).toContain("START_OF_LONG_THREAD_REPLY");
+
+      // 3. Submit with Enter sends the complete unmodified long paragraph
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(replyBoardThread).toHaveBeenCalledTimes(1);
+      expect((replyBoardThread.mock.calls[0] as unknown[] | undefined)?.[1]).toBe(medium + extra);
+
+      // 4. Compact 80x24 terminal caps composer at 4 lines so thread reply above stays visible
+      tui.resize(80, 24);
+      await tui.settle();
+      tui.stdin.write(medium + extra);
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("VISIBLE_THREAD_REPLY_ABOVE_COMPOSER");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

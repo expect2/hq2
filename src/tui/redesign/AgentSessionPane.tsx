@@ -386,6 +386,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         resolveAudience={props.resolveAudience}
         onSubmit={props.onSubmitDraft}
         sending={props.sending}
+        maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
         textareaRef={props.textareaRef}
         controlRef={props.promptControlRef}
         onFocusClick={props.onFocusComposer}

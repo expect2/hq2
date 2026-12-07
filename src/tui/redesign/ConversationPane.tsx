@@ -906,6 +906,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         computeCompletions={props.computeCompletions}
         onSubmit={props.onSubmitDraft}
         sending={sending}
+        maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
         extraTopBar={
           hasExtraTopBar
             ? {

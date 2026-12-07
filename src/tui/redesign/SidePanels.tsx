@@ -528,6 +528,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         computeCompletions={thread ? props.computeCompletions : undefined}
         onSubmit={props.onSubmitDraft}
         sending={props.sending || !thread}
+        maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
         checkboxLine={{
           label: `Also send to ${channelTitle}`,
           checked: props.alsoSendToChannel,

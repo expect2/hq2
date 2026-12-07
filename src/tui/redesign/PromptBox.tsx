@@ -10,8 +10,28 @@ import {
 } from "react";
 import { ComposerTextarea, syncTextareaValue } from "../TextInputBox.js";
 import { T } from "../tokens.js";
-import { truncateToWidth } from "../text-wrap.js";
+import { truncateToWidth, wrapStyledSpans } from "../text-wrap.js";
 import type { ComposerAudiencePreview } from "./model.js";
+
+/**
+ * Counts how many visual display lines `text` occupies when word-wrapped to `editorWidth` columns
+ * (CJK/Hebrew/emoji display-width aware), so single-paragraph long drafts grow the composer box
+ * instead of staying locked at 1 line (meir 843).
+ */
+export function measureComposerVisualLines(text: string, editorWidth: number): number {
+  if (!text) return 1;
+  const safeW = Math.max(8, Math.floor(editorWidth));
+  const rawLines = text.replace(/\r\n/g, "\n").split("\n");
+  let total = 0;
+  for (const line of rawLines) {
+    if (!line) {
+      total += 1;
+      continue;
+    }
+    total += Math.max(1, wrapStyledSpans([{ text: line }], safeW, "word").length);
+  }
+  return Math.max(1, total);
+}
 
 export interface PromptCompletionItem {
   id: string;
@@ -45,6 +65,8 @@ export interface PromptBoxProps {
   extraTopBar?: { label: string; actionLabel?: string; onAction?: () => void } | null;
   checkboxLine?: { label: string; checked: boolean; onToggle: () => void } | null;
   sending?: boolean;
+  /** Maximum visible wrapped lines before internal scrolling kicks in (default 6; 4 on 24-row terminals, 8 on tall terminals). */
+  maxLines?: number;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   controlRef?: MutableRefObject<PromptBoxHandle | null>;
   onFocusClick?: () => void;
@@ -78,6 +100,7 @@ export const PromptBox = memo(function PromptBox({
   extraTopBar,
   checkboxLine,
   sending,
+  maxLines = 6,
   textareaRef,
   controlRef,
   onFocusClick,
@@ -178,6 +201,8 @@ export const PromptBox = memo(function PromptBox({
   );
 
   const innerW = Math.max(20, width - 4);
+  const editorWidth = Math.max(12, width - 5);
+  const clampedMaxLines = Math.max(3, Math.min(8, maxLines));
   const labelText = innerW < 62 ? audience.compactLabel : audience.label;
   const labelColor =
     audience.tone === "warn"
@@ -188,7 +213,13 @@ export const PromptBox = memo(function PromptBox({
           ? T.ink
           : T.dim;
 
-  const lineCount = Math.min(4, Math.max(1, derivedText.split("\n").length));
+  const totalVisualLines = useMemo(
+    () => measureComposerVisualLines(derivedText, editorWidth),
+    [derivedText, editorWidth],
+  );
+  const lineCount = Math.min(clampedMaxLines, totalVisualLines);
+  const overflowBadge = !sending && totalVisualLines > clampedMaxLines ? `↑↓ ${totalVisualLines}L` : null;
+  const edgeRail = Array.from({ length: lineCount }, () => "▎ ").join("\n");
   const bg = focused ? T.elevated : T.pane;
   const edgeColor = focused ? T.focus : T.border;
 
@@ -290,13 +321,22 @@ export const PromptBox = memo(function PromptBox({
           <text>
             <span fg={edgeColor}>▎ </span>
             <span fg={labelColor}>
-              {truncateToWidth(labelText, Math.max(16, innerW - (sending ? 12 : 0)))}
+              {truncateToWidth(
+                labelText,
+                Math.max(16, innerW - (sending ? 12 : overflowBadge ? overflowBadge.length + 3 : 0)),
+              )}
             </span>
           </text>
-          {sending ? <text fg={T.muted}>sending…</text> : null}
+          {sending ? (
+            <text fg={T.muted}>sending…</text>
+          ) : overflowBadge ? (
+            <text fg={T.muted}>{overflowBadge}</text>
+          ) : null}
         </box>
         <box height={lineCount} flexDirection="row">
-          <text fg={edgeColor}>▎ </text>
+          <text fg={edgeColor} width={2} flexShrink={0}>
+            {edgeRail}
+          </text>
           <ComposerTextarea
             value={draftsRef.current[draftKey] ?? ""}
             syncKey={draftKey}
