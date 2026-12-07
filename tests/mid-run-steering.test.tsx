@@ -1022,13 +1022,13 @@ describe("Mid-run steering drivers (Claude, Codex, Antigravity ACP)", () => {
 });
 
 describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated/permission queueing", () => {
-  function createDaemonHarness() {
+  function createDaemonHarness(onLine?: (line: string, child: FakeProtocolChild) => void) {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-steer-daemon-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
     const children = new Map<string, FakeProtocolChild>();
     const spawnProtocolProcess: SpawnProcessFn = (_bin, _args, opts) => {
       const sid = opts.env.HQ2_SESSION_ID ?? "unknown";
-      const child = new FakeProtocolChild();
+      const child = new FakeProtocolChild(onLine);
       children.set(sid, child);
       return child as unknown as ChildProcess;
     };
@@ -1424,6 +1424,157 @@ describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated
       resumed.stdinLines.filter((l) => l.includes("use staging") || l.includes("check logs")),
     ).toHaveLength(2);
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("keeps an immediately rejected ACP Board correction out of queuedWakeups and out of the next run", async () => {
+    const requests: Array<{ id: number; text: string }> = [];
+    const { daemon, hq2Home, children } = createDaemonHarness((line, child) => {
+      const msg = JSON.parse(line) as {
+        id?: number;
+        method?: string;
+        params?: { prompt?: Array<{ text: string }> };
+      };
+      const result = (value: object) => child.emitJson({ jsonrpc: "2.0", id: msg.id, result: value });
+      if (msg.method === "initialize") result({ protocolVersion: 1 });
+      else if (msg.method === "session/new") result({ sessionId: "review-acp" });
+      else if (msg.method === "session/load") result({});
+      else if (msg.method === "session/prompt") {
+        requests.push({ id: msg.id!, text: msg.params!.prompt![0]!.text });
+        if (requests.length === 2) {
+          child.emitJson({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32602, message: "Invalid params: unsupported content block" },
+          });
+        }
+      } else if (msg.id !== undefined) result({});
+    });
+    await daemon.start({ listenSocket: false });
+    const session = await daemon.createSession({ name: "ella", harness: "agy", cwd: hq2Home });
+    const makeWake = (id: string) => ({
+      id,
+      messageId: id,
+      threadId: "thread-A",
+      channel: "hq/core",
+      reason: "mention" as const,
+      isHuman: true,
+      author: "operator",
+      summary: id,
+      receivedAt: new Date().toISOString(),
+      messages: [{ id, author: "operator", text: id, createdAt: new Date().toISOString() }],
+    });
+
+    await daemon.sendWakeupToSession(session.id, makeWake("original"), "original task");
+    expect(requests).toHaveLength(1);
+
+    const receipt = await daemon.sendWakeupToSession(
+      session.id,
+      makeWake("same-thread-correction"),
+      "use staging",
+    );
+    const initiallyQueued =
+      daemon.getSnapshot().sessions.find((s) => s.id === session.id)!.queuedWakeups.length;
+    children
+      .get(session.id)!
+      .emitJson({ jsonrpc: "2.0", id: requests[0]!.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() =>
+      expect(requests.length > 2 || !daemon.protocolManager.isBusy(session.id)).toBe(true),
+    );
+    await daemon.flushQueuedWakeups(session.id);
+
+    expect({
+      delivered: receipt.delivered,
+      queued: receipt.queued,
+      rejected: receipt.rejected,
+      initiallyQueued,
+      calls: requests.length,
+    }).toEqual({
+      delivered: false,
+      queued: false,
+      rejected: true,
+      initiallyQueued: 0,
+      calls: 2,
+    });
+  });
+
+  it("restores a rejected private correction into the WorkspaceApp composer so the operator can edit and retry", async () => {
+    const requests: Array<{ id: number; text: string }> = [];
+    const { daemon, hq2Home } = createDaemonHarness((line, child) => {
+      const msg = JSON.parse(line) as {
+        id?: number;
+        method?: string;
+        params?: { prompt?: Array<{ text: string }> };
+      };
+      const result = (value: object) => child.emitJson({ jsonrpc: "2.0", id: msg.id, result: value });
+      if (msg.method === "initialize") result({ protocolVersion: 1 });
+      else if (msg.method === "session/new") result({ sessionId: "review-acp-ui" });
+      else if (msg.method === "session/load") result({});
+      else if (msg.method === "session/prompt") {
+        requests.push({ id: msg.id!, text: msg.params!.prompt![0]!.text });
+        if (requests.length === 2) {
+          child.emitJson({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32602, message: "Invalid params: unsupported content block" },
+          });
+        }
+      } else if (msg.id !== undefined) result({});
+    });
+    await daemon.start({ listenSocket: false });
+    const session = await daemon.createSession({ name: "ella", harness: "agy", cwd: hq2Home });
+    await daemon.sendWakeupToSession(
+      session.id,
+      {
+        id: "orig",
+        messageId: "orig",
+        threadId: "thread-A",
+        channel: "hq/core",
+        reason: "mention",
+        isHuman: true,
+        author: "operator",
+        summary: "orig",
+        receivedAt: new Date().toISOString(),
+        messages: [{ id: "orig", author: "operator", text: "orig", createdAt: new Date().toISOString() }],
+      },
+      "original task",
+    );
+
+    const snap = daemon.getSnapshot();
+    snap.workspace!.lastConversationId = `standalone:${session.id}`;
+    const sendInput = vi.fn(daemon.sendInputToSession.bind(daemon));
+    const backend = {
+      getSnapshot: async () => snap,
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      getTranscript: daemon.getSessionTranscript.bind(daemon),
+      sendInput,
+      listBoardThreads: async () => [],
+      listTemplates: async () => [],
+      getLocalMessages: async () => [],
+      listAllTemplates: async () => ({ team: [], system: [] }),
+      setLastConversation: async () => {},
+      markActivityRead: async () => {},
+    } as unknown as WorkspaceRedesignBackend;
+
+    const tui = await renderTui(
+      createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: session.cwd }),
+      { columns: 140, rows: 36 },
+    );
+    try {
+      await tui.settle();
+      tui.stdin.write("use staging\r");
+      await tui.settle();
+      expect(sendInput).toHaveBeenCalledTimes(1);
+      tui.stdin.write(" please\r");
+      await tui.settle();
+      expect(sendInput).toHaveBeenCalledTimes(2);
+      expect(sendInput.mock.calls.map((call) => call[1])).toEqual([
+        "use staging",
+        "use staging please",
+      ]);
+    } finally {
+      await tui.unmount();
+    }
   });
 });
 

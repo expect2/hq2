@@ -573,27 +573,32 @@ export class ProtocolSessionManager {
     options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number },
   ): Promise<boolean> {
     const outcome = await this.tryNativeSteerOutcome(session, prompt, options);
-    return outcome === "steered";
+    return outcome.status === "steered";
   }
 
-  private async tryNativeSteerOutcome(
+  /**
+   * Like `tryNativeSteer()`, but distinguishes `"queue"` (busy / overlap refusal / run changed —
+   * caller should queue) from `"rejected"` (harness already rejected the correction with a
+   * non-overlap error — caller must NOT queue or replay).
+   */
+  async tryNativeSteerOutcome(
     session: AgentSession,
     prompt: string,
     options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number },
-  ): Promise<"steered" | "queue" | "rejected"> {
+  ): Promise<{ status: "steered" | "queue" | "rejected"; error?: string }> {
     const trimmed = prompt.trim();
-    if (!trimmed) return "queue";
+    if (!trimmed) return { status: "queue" };
     const entry = this.entries.get(session.id);
-    if (!entry) return "queue";
+    if (!entry) return { status: "queue" };
 
     // Bind to the active run and original send order synchronously BEFORE queueing on `steerChain`
     // so a delayed ack can never spill into a later run and late refusals drain in send order.
     const expectedRunSeq =
       options?.expectedRunSeq ?? (entry.busy && !entry.draining ? entry.runSeq : null);
-    if (expectedRunSeq === null) return "queue";
+    if (expectedRunSeq === null) return { status: "queue" };
     const steerSeq = options?.steerSeq ?? ++entry.nextSteerSeq;
 
-    const run = async (): Promise<"steered" | "queue" | "rejected"> => {
+    const run = async (): Promise<{ status: "steered" | "queue" | "rejected"; error?: string }> => {
       if (
         entry.runSeq !== expectedRunSeq ||
         !entry.busy ||
@@ -602,11 +607,13 @@ export class ProtocolSessionManager {
         !entry.driver?.supportsSteer ||
         !entry.driver.steerTurn
       ) {
-        return "queue";
+        return { status: "queue" };
       }
       const res = await entry.driver.steerTurn(trimmed, options?.source, steerSeq);
-      if (res === "rejected") return "rejected";
-      if (!res) return "queue";
+      if (typeof res === "object" && res !== null && res.rejected) {
+        return { status: "rejected", error: res.error };
+      }
+      if (!res) return { status: "queue" };
       const store = this.getStore(entry.sessionId);
       store.push({
         id: store.nextId("u"),
@@ -616,7 +623,7 @@ export class ProtocolSessionManager {
         timestamp: new Date().toISOString(),
       });
       this.appendNotice(entry.sessionId, "Sent to active run");
-      return "steered";
+      return { status: "steered" };
     };
 
     const next = entry.steerChain.then(run, run);
@@ -634,7 +641,7 @@ export class ProtocolSessionManager {
     session: AgentSession,
     prompt: string,
     options?: { source?: UserMessageSource; bypassQuotaPause?: boolean; steerIfBusy?: boolean },
-  ): Promise<{ queued: boolean; steered: boolean; rejected?: boolean }> {
+  ): Promise<{ queued: boolean; steered: boolean; rejected?: boolean; error?: string }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { queued: false, steered: false };
 
@@ -661,13 +668,18 @@ export class ProtocolSessionManager {
         expectedRunSeq,
         steerSeq: attemptedSteerSeq,
       });
-      if (outcome === "steered") {
+      if (outcome.status === "steered") {
         return { queued: false, steered: true };
       }
-      if (outcome === "rejected") {
+      if (outcome.status === "rejected") {
         // Correction was explicitly rejected with a non-overlap error (already surfaced in transcript):
         // do NOT emit a success receipt and do NOT queue it for replay.
-        return { queued: false, steered: false, rejected: true };
+        return {
+          queued: false,
+          steered: false,
+          rejected: true,
+          ...(outcome.error ? { error: outcome.error } : {}),
+        };
       }
     }
 

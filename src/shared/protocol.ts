@@ -506,12 +506,15 @@ export interface MessageDeliveryStatus {
   deliveredSessionIds: string[];
   steeredSessionIds: string[];
   queuedSessionIds: string[];
+  rejectedSessionIds?: string[];
 }
 
 export interface SendInputResult {
   delivered: boolean;
   steered: boolean;
   queued: boolean;
+  rejected?: boolean;
+  error?: string;
 }
 
 export interface BoardMessage {

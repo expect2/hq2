@@ -807,25 +807,32 @@ export function readsLaterNote(
   return busyReadsLaterNote([session.name], canSessionSteerNow(session, context) ? "step" : "finish");
 }
 
-/** Formats an honest post-send toast reflecting actual steered vs queued delivery outcomes. */
+/** Formats an honest post-send toast reflecting actual steered vs queued vs rejected delivery outcomes. */
 export function formatDeliveryStatusToast(
-  delivery: { steeredSessionIds?: readonly string[]; queuedSessionIds?: readonly string[] } | undefined,
+  delivery:
+    | {
+        steeredSessionIds?: readonly string[];
+        queuedSessionIds?: readonly string[];
+        rejectedSessionIds?: readonly string[];
+      }
+    | undefined,
   sessions: readonly AgentSession[],
 ): string | null {
   if (!delivery) return null;
   const nameFor = (id: string) => sessions.find((s) => s.id === id)?.name ?? id;
   const steered = (delivery.steeredSessionIds ?? []).map(nameFor);
   const queued = (delivery.queuedSessionIds ?? []).map(nameFor);
-  if (steered.length > 0 && queued.length > 0) {
-    return `Sent to active run (${steered.join(", ")}) · queued for after this run (${queued.join(", ")})`;
-  }
-  if (steered.length > 0) {
-    return `Sent to active run (${steered.join(", ")})`;
-  }
-  if (queued.length > 0) {
-    return `Queued for after this run (${queued.join(", ")})`;
-  }
-  return null;
+  const rejected = (delivery.rejectedSessionIds ?? []).map(nameFor);
+  const parts: string[] = [];
+  if (steered.length > 0) parts.push(`Sent to active run (${steered.join(", ")})`);
+  if (queued.length > 0) parts.push(`Queued for after this run (${queued.join(", ")})`);
+  if (rejected.length > 0) parts.push(`Rejected by active run (${rejected.join(", ")})`);
+  if (parts.length === 0) return null;
+  if (parts.length === 1) return parts[0]!;
+  return `${parts[0]} · ${parts
+    .slice(1)
+    .map((p) => p.charAt(0).toLowerCase() + p.slice(1))
+    .join(" · ")}`;
 }
 
 export function resolveComposerAudience(options: {

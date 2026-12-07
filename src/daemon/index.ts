@@ -1246,11 +1246,12 @@ export class Hq2Daemon {
     const deliveredSessionIds: string[] = [];
     const steeredSessionIds: string[] = [];
     const queuedSessionIds: string[] = [];
+    const rejectedSessionIds: string[] = [];
     const reason: WakeupEvent["reason"] =
       resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
 
     // 3. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
-    //    strictly from the ACTUAL `{ delivered, steered, queued }` result (reviews 479 #1, 480 #1)!
+    //    strictly from the ACTUAL `{ delivered, steered, queued, rejected }` result (reviews 479 #1, 480 #1)!
     for (const target of resolved.recipients) {
       const event: WakeupEvent = {
         id: randomUUID(),
@@ -1284,6 +1285,8 @@ export class Hq2Daemon {
         deliveredSessionIds.push(target.id);
       } else if (delivery?.queued) {
         queuedSessionIds.push(target.id);
+      } else if (delivery?.rejected) {
+        rejectedSessionIds.push(target.id);
       }
     }
 
@@ -1293,12 +1296,14 @@ export class Hq2Daemon {
       deliveredSessionIds,
       steeredSessionIds,
       queuedSessionIds,
+      ...(rejectedSessionIds.length > 0 ? { rejectedSessionIds } : {}),
     };
     return {
       message: { ...msg, hq2Delivery },
       deliveredSessionIds,
       steeredSessionIds,
       queuedSessionIds,
+      ...(rejectedSessionIds.length > 0 ? { rejectedSessionIds } : {}),
       stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
     };
   }
@@ -4531,9 +4536,11 @@ export class Hq2Daemon {
         options,
       });
       return {
-        delivered: remoteRes?.delivered ?? !remoteRes?.queued,
+        delivered: remoteRes?.delivered ?? (!remoteRes?.queued && !remoteRes?.rejected),
         steered: Boolean(remoteRes?.steered),
         queued: Boolean(remoteRes?.queued),
+        ...(remoteRes?.rejected ? { rejected: true } : {}),
+        ...(remoteRes?.error ? { error: remoteRes.error } : {}),
       };
     }
 
@@ -4586,6 +4593,8 @@ export class Hq2Daemon {
           delivered: !res?.queued && !res?.rejected,
           steered: Boolean(res?.steered),
           queued: Boolean(res?.queued),
+          ...(res?.rejected ? { rejected: true } : {}),
+          ...(res?.error ? { error: res.error } : {}),
         };
       }
       if (session.runtimeMode === "interactive") {
@@ -4991,6 +5000,8 @@ export class Hq2Daemon {
     delivered: boolean;
     steered?: boolean;
     queued: boolean;
+    rejected?: boolean;
+    error?: string;
     alreadyClaimed?: "delivering" | "delivered" | "queued";
   }> {
     if (this.shuttingDown) {
@@ -5049,16 +5060,19 @@ export class Hq2Daemon {
         return { delivered: false, queued: false };
       }
       try {
-        const remoteRes = await proxy.call<{ delivered: boolean; queued: boolean }>(
-          "session.wakeup",
-          {
-            sessionId: resolved.session.id,
-            event: effectiveEvent,
-            customPromptText,
-            mirrorLocalRoot,
-          },
-        );
-        if (remoteRes.delivered) {
+        const remoteRes = await proxy.call<{
+          delivered: boolean;
+          steered?: boolean;
+          queued: boolean;
+          rejected?: boolean;
+          error?: string;
+        }>("session.wakeup", {
+          sessionId: resolved.session.id,
+          event: effectiveEvent,
+          customPromptText,
+          mirrorLocalRoot,
+        });
+        if (remoteRes.delivered || remoteRes.rejected) {
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
         } else if (remoteRes.queued) {
           this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
@@ -5118,13 +5132,29 @@ export class Hq2Daemon {
               expectedRunSeq !== null &&
               this.canSteerSessionForWakeup(session, effectiveEvent)
             ) {
-              const steered = await this.protocolManager.tryNativeSteer(session, steerPrompt, {
-                source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-                expectedRunSeq,
-              });
-              if (steered) {
+              const steerOutcome = await this.protocolManager.tryNativeSteerOutcome(
+                session,
+                steerPrompt,
+                {
+                  source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+                  expectedRunSeq,
+                },
+              );
+              if (steerOutcome.status === "steered") {
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
                 return { delivered: true, steered: true, queued: false };
+              }
+              if (steerOutcome.status === "rejected") {
+                // The Board post already exists and the harness rejected this correction with a
+                // non-overlap error (already surfaced in the agent's transcript): do NOT queue it
+                // for replay and mark claimed so Board polling does not re-dispatch the same post!
+                this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+                return {
+                  delivered: false,
+                  queued: false,
+                  rejected: true,
+                  ...(steerOutcome.error ? { error: steerOutcome.error } : {}),
+                };
               }
             }
             coalesceWakeup(session.queuedWakeups, effectiveEvent);
@@ -7791,11 +7821,12 @@ export class Hq2Daemon {
   private dispatchBoardWakeupBatch(
     wakeups: Array<{ sessionId: string; event: WakeupEvent }>,
   ): Promise<import("../shared/protocol.js").MessageDeliveryStatus> {
-    const empty = {
-      deliveredSessionIds: [] as string[],
-      steeredSessionIds: [] as string[],
-      queuedSessionIds: [] as string[],
+    const empty: import("../shared/protocol.js").MessageDeliveryStatus = {
+      deliveredSessionIds: [],
+      steeredSessionIds: [],
+      queuedSessionIds: [],
     };
+    const rejectedSessionIds: string[] = [];
     if (this.shuttingDown) return Promise.resolve(empty);
     // Track which (teamId, threadId) already have at least one healthy teammate woken in this batch
     const healthyWokenByTeamThread = new Set<string>();
@@ -7813,6 +7844,7 @@ export class Hq2Daemon {
         delivered: false,
         steered: false,
         queued: false,
+        rejected: false,
       }));
       if (res?.steered) {
         empty.steeredSessionIds.push(w.sessionId);
@@ -7821,6 +7853,8 @@ export class Hq2Daemon {
         empty.deliveredSessionIds.push(w.sessionId);
       } else if (res?.queued) {
         empty.queuedSessionIds.push(w.sessionId);
+      } else if (res?.rejected) {
+        rejectedSessionIds.push(w.sessionId);
       }
       if (
         s &&
@@ -7834,7 +7868,9 @@ export class Hq2Daemon {
         });
       }
     });
-    return Promise.all(jobs).then(() => empty);
+    return Promise.all(jobs).then(() =>
+      rejectedSessionIds.length > 0 ? { ...empty, rejectedSessionIds } : empty,
+    );
   }
 
   async refreshBoardAuthStatus(options?: { includeTeams?: boolean }): Promise<BoardAuthStatus> {

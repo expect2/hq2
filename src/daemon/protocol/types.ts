@@ -101,14 +101,14 @@ export interface ProtocolDriver {
   /**
    * Attempts native in-place steering.
    * Returns `true` if accepted, `false` if unavailable/busy (caller should queue),
-   * or `"rejected"` if the driver already rejected the correction with a non-overlap error
-   * (caller must NOT queue and must NOT emit a success notice).
+   * or `{ rejected: true, error? }` if the driver already rejected the correction with a
+   * non-overlap error (caller must NOT queue and must NOT emit a success notice).
    */
   steerTurn?(
     prompt: string,
     source?: UserMessageSource,
     steerSeq?: number,
-  ): Promise<boolean | "rejected">;
+  ): Promise<boolean | { rejected: true; error?: string }>;
   interruptTurn?(): Promise<boolean>;
   respondInteraction(
     interactionId: string,

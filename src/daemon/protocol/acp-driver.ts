@@ -322,13 +322,13 @@ export class AcpProtocolDriver implements ProtocolDriver {
     prompt: string,
     source?: UserMessageSource,
     steerSeq?: number,
-  ): Promise<boolean | "rejected"> {
+  ): Promise<boolean | { rejected: true; error?: string }> {
     if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
     if (this.pendingPermissions.size > 0) return false;
     try {
-      let settled: boolean | "rejected" | null = null;
-      let resolveOutcome!: (outcome: boolean | "rejected") => void;
-      const outcome = new Promise<boolean | "rejected">((resolve) => {
+      let settled: boolean | { rejected: true; error?: string } | null = null;
+      let resolveOutcome!: (outcome: boolean | { rejected: true; error?: string }) => void;
+      const outcome = new Promise<boolean | { rejected: true; error?: string }>((resolve) => {
         resolveOutcome = resolve;
       });
       const onHandoff = () => {
@@ -354,11 +354,11 @@ export class AcpProtocolDriver implements ProtocolDriver {
         (err) => {
           if (settled === null) {
             // Explicit session-overlap refusal -> return `false` so sendMessage queues & replays once.
-            // Genuine input/provider error -> return `"rejected"` so sendMessage neither queues nor
-            // emits a success receipt, while trackPromptRequest records the correction's own error.
-            const nextOutcome: boolean | "rejected" = isExplicitAcpOverlapRefusal(err)
-              ? false
-              : "rejected";
+            // Genuine input/provider error -> return `{ rejected: true, error }` so callers neither
+            // queue nor emit a success receipt, while trackPromptRequest records the error once.
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const nextOutcome: boolean | { rejected: true; error?: string } =
+              isExplicitAcpOverlapRefusal(err) ? false : { rejected: true, error: errMsg };
             settled = nextOutcome;
             resolveOutcome(nextOutcome);
           }
@@ -377,7 +377,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const accepted = await Promise.race([
         outcome,
-        new Promise<boolean | "rejected">((resolve) => {
+        new Promise<boolean | { rejected: true; error?: string }>((resolve) => {
           timer = setTimeout(() => {
             if (settled === null) {
               settled = true;

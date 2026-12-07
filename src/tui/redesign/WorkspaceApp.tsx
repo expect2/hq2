@@ -2445,6 +2445,11 @@ export function WorkspaceApp({
             source: { kind: "human", label: "session" },
           });
           const s = snapshot.sessions.find((x) => x.id === currentTarget.sessionId);
+          if (sendRes && !sendRes.delivered && !sendRes.queued && !sendRes.steered) {
+            throw new Error(
+              sendRes.error || `Message rejected by ${s?.name ?? "agent"}.`,
+            );
+          }
           if (s) {
             if (sendRes?.steered) {
               pushToast("info", `Sent to active run (${s.name}). Only ${s.name} sees it.`);
@@ -2651,6 +2656,9 @@ export function WorkspaceApp({
             textOnly: true,
             source: { kind: "human", label: "conversation" },
           });
+          if (sendRes && !sendRes.delivered && !sendRes.queued && !sendRes.steered) {
+            throw new Error(sendRes.error || `Message rejected by ${currentSolo.name}.`);
+          }
           if (sendRes?.steered) {
             pushToast("info", `Sent to active run (${currentSolo.name}).`);
           } else if (sendRes?.queued) {
