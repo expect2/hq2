@@ -1640,4 +1640,346 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tuiTwoWait.unmount();
     }
   });
+
+  it("handles rapid typing and same-burst Enter without losing keys even with 700 thread replies and 80 channel posts", async () => {
+    const teamSessions = Array.from({ length: 25 }, (_, i) =>
+      makeAgent(`s_${i}`, `agent${i}`, {
+        teamId: "t1",
+        boardProfile: `alpha-agent${i}`,
+      }),
+    );
+    const channelThreads: BoardThreadSummary[] = Array.from({ length: 80 }, (_, i) => {
+      const num = String(i + 1).padStart(2, "0");
+      return {
+        id: `th_ch_${num}`,
+        channel: "hq/alpha",
+        title: `Channel post ${num}`,
+        rootText: `Channel post ${num} body text`,
+        preview: `Channel post ${num}`,
+        authorLabel: `agent${i % 25}`,
+        isHuman: false,
+        labels: {},
+        replyCount: i === 79 ? 700 : 0,
+        createdAt: new Date(Date.UTC(2026, 11, 6, 10, 0, i * 10)).toISOString(),
+        updatedAt: new Date(Date.UTC(2026, 11, 6, 10, 0, i * 10)).toISOString(),
+      };
+    });
+    const replies700 = Array.from({ length: 700 }, (_, i) => {
+      const num = String(i + 1).padStart(3, "0");
+      return {
+        id: `rep_${num}`,
+        channel: "hq/alpha",
+        threadId: "th_ch_80",
+        text: i % 10 === 0
+          ? `**Reply ${num}** with \`inline_code\`\n- bullet A for ${num}\n- bullet B for ${num}`
+          : `Reply ${num} concise status update on branch`,
+        createdAt: new Date(Date.UTC(2026, 11, 6, 11, 0, i)).toISOString(),
+        by: { profile: `alpha-agent${i % 25}` },
+      };
+    });
+    const bigThread = {
+      root: {
+        id: "th_ch_80",
+        channel: "hq/alpha",
+        text: "Thread root 80 — long discussion",
+        createdAt: new Date(Date.UTC(2026, 11, 6, 10, 15, 0)).toISOString(),
+        by: { profile: "alpha-agent0" },
+      },
+      replies: replies700,
+    };
+
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: teamSessions,
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: "team:t1" },
+    });
+    const postBoardMessage = vi.fn(async () => null);
+    const replyBoardThread = vi.fn(async () => ({
+      id: "rep_new",
+      channel: "hq/alpha",
+      threadId: "th_ch_80",
+      text: "ok",
+      createdAt: "2026-12-06T12:00:00Z",
+      by: { handle: "meir" },
+    }));
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => channelThreads,
+      readBoardThread: async (tid) => (tid === "th_ch_80" ? bigThread : null),
+      postBoardMessage,
+      replyBoardThread,
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // (a) Main channel composer: same-burst trailing text + Enter delivers every character
+      await keys(tui, "m", "a", "i", "n", "0", "-");
+      expect(tui.lastFrame()).toContain("main0-");
+      tui.stdin.write("quick green train\r");
+      await tui.settle();
+      expect(postBoardMessage).toHaveBeenCalledWith("hq/alpha", "main0-quick green train");
+
+      // Open ThreadDrawer on post #80 (Esc -> READER, G to bottom, select last post with repeated Down or directly via last post)
+      await keys(tui, ESC, "G");
+      // Select post #80 (index 79) by opening thread via Enter after moving to bottom post
+      for (let i = 0; i < 79; i++) {
+        tui.stdin.write(DOWN);
+      }
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Reply 700 concise status update");
+
+      // (b) Rapid typing inside 700-reply ThreadDrawer: zero lost keys, fast render!
+      const phrase = "code-review-exact-2026";
+      const t0 = performance.now();
+      for (const ch of phrase) {
+        tui.stdin.write(ch);
+      }
+      await tui.settle();
+      const elapsedMs = performance.now() - t0;
+      expect(tui.lastFrame()).toContain(phrase);
+      // Virtualized + memoized body should keep the entire 22-char burst far below 147ms/key (~3200ms)
+      expect(elapsedMs).toBeLessThan(1200);
+
+      // Submit the complete visible draft and verify exact payload
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(replyBoardThread).toHaveBeenCalledWith("th_ch_80", phrase);
+
+      // (c) ThreadDrawer same-burst trailing text + Enter (Astra 713 repro)
+      await keys(tui, "l", "i", "n", "e", "0", "-");
+      expect(tui.lastFrame()).toContain("line0-");
+      tui.stdin.write("quick green train\r");
+      await tui.settle();
+      expect(replyBoardThread).toHaveBeenLastCalledWith("th_ch_80", "line0-quick green train");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("routes PgUp/PgDn and less-style READER scrolling independently to Channel, ThreadDrawer, and Watching without snap-back", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const channelThreads: BoardThreadSummary[] = Array.from({ length: 60 }, (_, i) => {
+      const num = String(i + 1).padStart(2, "0");
+      return {
+        id: `th_sc_${num}`,
+        channel: "hq/alpha",
+        title: `StreamMsg-${num}`,
+        rootText: `StreamMsg-${num} content line`,
+        preview: `StreamMsg-${num}`,
+        authorLabel: "ella",
+        isHuman: false,
+        labels: {},
+        replyCount: i === 59 ? 100 : 0,
+        createdAt: new Date(Date.UTC(2026, 11, 6, 10, i, 0)).toISOString(),
+        updatedAt: new Date(Date.UTC(2026, 11, 6, 10, i, 0)).toISOString(),
+      };
+    });
+    const thread100 = {
+      root: {
+        id: "th_sc_60",
+        channel: "hq/alpha",
+        text: "ThreadRoot-60 opening message",
+        createdAt: new Date(Date.UTC(2026, 11, 6, 10, 59, 0)).toISOString(),
+        by: { profile: "alpha-ella" },
+      },
+      replies: Array.from({ length: 100 }, (_, i) => {
+        const num = String(i + 1).padStart(3, "0");
+        return {
+          id: `th_rep_${num}`,
+          channel: "hq/alpha",
+          threadId: "th_sc_60",
+          text: `ThreadReply-${num} detail`,
+          createdAt: new Date(Date.UTC(2026, 11, 6, 11, 0, i)).toISOString(),
+          by: { profile: "alpha-ella" },
+        };
+      }),
+    };
+    const transcript60: SessionTranscriptSnapshot = {
+      sessionId: "s_ella",
+      queuedMessages: [],
+      items: Array.from({ length: 60 }, (_, i) => ({
+        id: `tr_${i + 1}`,
+        kind: "assistant" as const,
+        text: `WatchTurn-${String(i + 1).padStart(2, "0")} output`,
+        timestamp: new Date(Date.UTC(2026, 11, 6, 12, i, 0)).toISOString(),
+      })),
+    };
+
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: "team:t1" },
+    });
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => channelThreads,
+      readBoardThread: async (tid) => (tid === "th_sc_60" ? thread100 : null),
+      getTranscript: async () => transcript60,
+    });
+
+    const PGUP = "\x1b[5~";
+    const PGDN = "\x1b[6~";
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Initially follows bottom: StreamMsg-60 visible, StreamMsg-01 not visible
+      expect(tui.lastFrame()).toContain("StreamMsg-60");
+      expect(tui.lastFrame()).not.toContain("StreamMsg-01");
+
+      // (a) PgUp while TYPING scrolls channel up and DOES NOT snap back!
+      await keys(tui, PGUP, PGUP);
+      await tui.settle();
+      expect(tui.lastFrame()).not.toContain("StreamMsg-60");
+
+      // Esc enters READER mode (`READER` pill); `g` jumps to top, `G` jumps to bottom
+      await keys(tui, ESC);
+      expect(tui.lastFrame()).toContain("READER");
+      await keys(tui, "g");
+      expect(tui.lastFrame()).toContain("StreamMsg-01");
+      expect(tui.lastFrame()).not.toContain("StreamMsg-60");
+      await keys(tui, "G");
+      expect(tui.lastFrame()).toContain("StreamMsg-60");
+
+      // (b) Open ThreadDrawer on StreamMsg-60; PgUp / Esc -> g MUST scroll ThreadDrawer, NOT channel!
+      for (let i = 0; i < 59; i++) {
+        tui.stdin.write(DOWN);
+      }
+      await tui.settle();
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("ThreadReply-100");
+      expect(tui.lastFrame()).toContain("StreamMsg-60");
+
+      await keys(tui, PGUP, PGUP);
+      await tui.settle();
+      // Thread scrolled up (Reply-100 left viewport) while Channel stayed pinned on StreamMsg-60!
+      expect(tui.lastFrame()).not.toContain("ThreadReply-100");
+      expect(tui.lastFrame()).toContain("StreamMsg-60");
+
+      // Esc drops ThreadDrawer composer -> ThreadDrawer READER; `g` shows root + Reply-001; `G` returns to Reply-100
+      await keys(tui, ESC);
+      expect(tui.lastFrame()).toContain("READER");
+      await keys(tui, "g");
+      expect(tui.lastFrame()).toContain("ThreadRoot-60");
+      expect(tui.lastFrame()).toContain("ThreadReply-001");
+      expect(tui.lastFrame()).toContain("StreamMsg-60");
+      await keys(tui, "G");
+      expect(tui.lastFrame()).toContain("ThreadReply-100");
+
+      // Second Esc closes ThreadDrawer back to main READER; `r` returns to TYPING
+      await keys(tui, ESC, "r");
+      expect(tui.lastFrame()).toContain("TYPING");
+      expect(tui.lastFrame()).not.toContain("ThreadReply-100");
+
+      // (c) Watching mode (`AgentSessionPane`) scrolling via Esc -> READER -> g / G
+      await keys(tui, "/", "a", "g", "e", "n", "t", "s", "\r");
+      await tui.settle();
+      await keys(tui, DOWN, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("WatchTurn-60");
+      expect(tui.lastFrame()).not.toContain("WatchTurn-01");
+      await keys(tui, ESC, "g");
+      expect(tui.lastFrame()).toContain("WatchTurn-01");
+      expect(tui.lastFrame()).not.toContain("WatchTurn-60");
+      await keys(tui, "G");
+      expect(tui.lastFrame()).toContain("WatchTurn-60");
+      await keys(tui, PGDN);
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("supports current-hq2 ModePill (TYPING/READER/KEYS) and spatial Esc/←/→/r navigation without breaking multiline drafts", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const neon = makeAgent("s_neon", "neon", { teamId: "t2", boardProfile: "beta-neon" });
+    const snap = makeSnapshot({
+      teams: [
+        { id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" },
+        { id: "t2", name: "beta", boardChannel: "hq/beta", createdAt: "2026-12-06T10:01:00Z" },
+      ],
+      sessions: [ella, neon],
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: "team:t1" },
+    });
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [
+        {
+          id: "th_a1",
+          channel: "hq/alpha",
+          title: "Alpha hello",
+          rootText: "Alpha hello",
+          preview: "Alpha hello",
+          authorLabel: "ella",
+          isHuman: false,
+          labels: {},
+          replyCount: 0,
+          createdAt: "2026-12-06T10:05:00Z",
+          updatedAt: "2026-12-06T10:05:00Z",
+        },
+        {
+          id: "th_b1",
+          channel: "hq/beta",
+          title: "Beta hello",
+          rootText: "Beta hello",
+          preview: "Beta hello",
+          authorLabel: "neon",
+          isHuman: false,
+          labels: {},
+          replyCount: 0,
+          createdAt: "2026-12-06T10:06:00Z",
+          updatedAt: "2026-12-06T10:06:00Z",
+        },
+      ],
+    });
+
+    const LEFT = "\x1b[D";
+    const RIGHT = "\x1b[C";
+    const UP = "\x1b[A";
+    const CTRL_J = "\x0a";
+
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Starts in TYPING mode on #alpha
+      expect(tui.lastFrame()).toContain("TYPING");
+      expect(tui.lastFrame()).toContain("Alpha hello");
+
+      // Multiline draft: Ctrl+J inserts newline; Up arrow moves cursor inside draft (stays TYPING!)
+      await keys(tui, "l", "1", CTRL_J, "l", "2", UP);
+      expect(tui.lastFrame()).toContain("TYPING");
+      expect(tui.lastFrame()).toContain("l1");
+      expect(tui.lastFrame()).toContain("l2");
+
+      // Esc drops to READER while preserving the multiline draft!
+      await keys(tui, ESC);
+      expect(tui.lastFrame()).toContain("READER");
+      expect(tui.lastFrame()).toContain("l1");
+      expect(tui.lastFrame()).toContain("l2");
+
+      // Spatial ← from READER jumps to sidebar (KEYS mode); navigate down to #beta and press →
+      await keys(tui, LEFT);
+      expect(tui.lastFrame()).toContain("KEYS");
+      // Sidebar order: Activity(0), hq2(1), #alpha(2), #beta(3), Settings(4)
+      await keys(tui, DOWN, DOWN, DOWN, RIGHT);
+      expect(tui.lastFrame()).toContain("TYPING");
+      expect(tui.lastFrame()).toContain("Beta hello");
+
+      // Spatial ← on empty composer jumps directly to sidebar (KEYS); `r` jumps right back to TYPING!
+      await keys(tui, LEFT);
+      expect(tui.lastFrame()).toContain("KEYS");
+      await keys(tui, "r");
+      expect(tui.lastFrame()).toContain("TYPING");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

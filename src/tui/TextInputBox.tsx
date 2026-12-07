@@ -89,6 +89,23 @@ export function insertTextAtCursor(
 }
 
 /**
+ * Per-renderable FIFO queue of values already emitted by native edits or
+ * synchronous `syncTextareaValue()` calls. Prevents lagging React renders from
+ * overwriting newer keystrokes with stale `props.value` echoes.
+ */
+const textareaEmittedQueues = new WeakMap<TextareaRenderable, string[]>();
+const EMITTED_QUEUE_MAX = 512;
+
+function pushEmittedValue(queue: string[], value: string): void {
+  if (queue[queue.length - 1] !== value) {
+    queue.push(value);
+    if (queue.length > EMITTED_QUEUE_MAX) {
+      queue.splice(0, queue.length - EMITTED_QUEUE_MAX);
+    }
+  }
+}
+
+/**
  * Synchronously updates a TextareaRenderable's buffer if it differs from `value`
  * and moves the cursor to the end. Useful for programmatic resets/completions
  * (e.g. clearing after Enter) before the next keystroke arrives.
@@ -98,6 +115,8 @@ export function syncTextareaValue(
   value: string,
 ): void {
   if (!ref || ref.isDestroyed) return;
+  const q = textareaEmittedQueues.get(ref);
+  if (q) pushEmittedValue(q, value);
   if (ref.plainText !== value) {
     ref.setText(value);
     ref.gotoBufferEnd();
@@ -122,6 +141,8 @@ export interface ComposerTextareaProps {
   onChange: (next: string) => void;
   focused: boolean;
   height: number;
+  /** Explicit external identity (e.g. draft destination key). Changing it forces an authoritative buffer sync. */
+  syncKey?: string | number;
   placeholder?: string;
   accentColor?: string;
   backgroundColor?: string;
@@ -133,16 +154,22 @@ export interface ComposerTextareaProps {
  * Multi-line terminal composer backed by OpenTUI's native `<textarea>`
  * (`TextareaRenderable`). Provides full cursor navigation, word jumping,
  * word/line kill, undo/redo, selection, and native bracketed paste while
- * staying synchronized with React draft state across tab/agent switches.
+ * staying synchronized with React draft state across tab/agent switches
+ * without ever letting stale React renders overwrite faster native typing.
  */
 export function ComposerTextarea(props: ComposerTextareaProps) {
   const internalRef = useRef<TextareaRenderable | null>(null);
   const syncingRef = useRef(false);
   const onChangeRef = useRef(props.onChange);
   onChangeRef.current = props.onChange;
+  const lastSyncKeyRef = useRef<string | number | undefined>(props.syncKey);
+  const emittedQueueRef = useRef<string[]>([props.value]);
 
   const setRef = (node: TextareaRenderable | null) => {
     internalRef.current = node;
+    if (node) {
+      textareaEmittedQueues.set(node, emittedQueueRef.current);
+    }
     if (props.textareaRef) {
       props.textareaRef.current = node;
     }
@@ -150,20 +177,57 @@ export function ComposerTextarea(props: ComposerTextareaProps) {
 
   // Sync external state changes (draft switch, clear after send, autocomplete
   // completion, queue pop, $EDITOR return) into the native edit buffer without
-  // disturbing cursor position during normal typing.
+  // disturbing cursor position or clobbering newer native keystrokes during fast typing.
   useEffect(() => {
     const node = internalRef.current;
     if (!node || node.isDestroyed) return;
-    if (node.plainText !== props.value) {
-      syncingRef.current = true;
-      try {
-        node.setText(props.value);
-        node.gotoBufferEnd();
-      } finally {
-        syncingRef.current = false;
+
+    const syncKeyChanged = props.syncKey !== lastSyncKeyRef.current;
+    lastSyncKeyRef.current = props.syncKey;
+    const q = emittedQueueRef.current;
+
+    if (syncKeyChanged) {
+      q.length = 0;
+      q.push(props.value);
+      if (node.plainText !== props.value) {
+        syncingRef.current = true;
+        try {
+          node.setText(props.value);
+          node.gotoBufferEnd();
+        } finally {
+          syncingRef.current = false;
+        }
       }
+      return;
     }
-  }, [props.value]);
+
+    if (node.plainText === props.value) {
+      const lastIdx = q.lastIndexOf(props.value);
+      if (lastIdx >= 0) {
+        q.splice(0, lastIdx + 1);
+      }
+      return;
+    }
+
+    // If props.value is an older echo of text we already emitted from native edits
+    // (or synchronous clear/sync), consume up to that echo and NEVER overwrite newer text!
+    const echoIdx = q.indexOf(props.value);
+    if (echoIdx >= 0) {
+      q.splice(0, echoIdx + 1);
+      return;
+    }
+
+    // Genuine external update without syncKey change
+    q.length = 0;
+    q.push(props.value);
+    syncingRef.current = true;
+    try {
+      node.setText(props.value);
+      node.gotoBufferEnd();
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [props.value, props.syncKey]);
 
   const unfocusedBg = props.backgroundColor ?? T.pane;
   const focusedBg = props.focusedBackgroundColor ?? T.elevated;
@@ -192,7 +256,9 @@ export function ComposerTextarea(props: ComposerTextareaProps) {
         if (syncingRef.current) return;
         const node = internalRef.current;
         if (!node || node.isDestroyed) return;
-        onChangeRef.current(node.plainText);
+        const next = node.plainText;
+        pushEmittedValue(emittedQueueRef.current, next);
+        onChangeRef.current(next);
       }}
     />
   );
@@ -226,6 +292,7 @@ export function SingleLineInput(props: SingleLineInputProps) {
   onChangeRef.current = props.onChange;
   const sanitizeRef = useRef(props.sanitize);
   sanitizeRef.current = props.sanitize;
+  const emittedQueueRef = useRef<string[]>([props.value]);
 
   const setRef = (node: InputRenderable | null) => {
     internalRef.current = node;
@@ -235,13 +302,24 @@ export function SingleLineInput(props: SingleLineInputProps) {
   };
 
   // Keep native InputRenderable value synchronized on external updates
-  // (e.g. reset on Escape, programmatic fill, sanitized channel names).
+  // without letting lagging React echoes overwrite faster native typing.
   useEffect(() => {
     const node = internalRef.current;
     if (!node || node.isDestroyed) return;
-    if (node.value !== props.value) {
-      node.value = props.value;
+    const q = emittedQueueRef.current;
+    if (node.value === props.value) {
+      const lastIdx = q.lastIndexOf(props.value);
+      if (lastIdx >= 0) q.splice(0, lastIdx + 1);
+      return;
     }
+    const echoIdx = q.indexOf(props.value);
+    if (echoIdx >= 0) {
+      q.splice(0, echoIdx + 1);
+      return;
+    }
+    q.length = 0;
+    q.push(props.value);
+    node.value = props.value;
   }, [props.value]);
 
   const unfocusedBg = props.backgroundColor ?? T.elevated;
@@ -280,6 +358,7 @@ export function SingleLineInput(props: SingleLineInputProps) {
         if (next !== raw && internalRef.current && !internalRef.current.isDestroyed) {
           internalRef.current.value = next;
         }
+        pushEmittedValue(emittedQueueRef.current, next);
         onChangeRef.current(next);
       }}
     />

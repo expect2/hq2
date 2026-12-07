@@ -15,6 +15,8 @@ export interface PromptCompletionItem {
 export interface PromptBoxProps {
   width: number;
   value: string;
+  /** Destination / external sync identity forwarded to ComposerTextarea. */
+  syncKey?: string | number;
   onChange: (next: string) => void;
   focused: boolean;
   audience: ComposerAudiencePreview;
@@ -29,6 +31,31 @@ export interface PromptBoxProps {
 }
 
 /**
+ * Computes the exact terminal row height occupied by `PromptBox` so parent panes
+ * can size their virtualized scroll viewport to the exact remaining rows.
+ */
+export function computePromptBoxHeight(params: {
+  value: string;
+  focused: boolean;
+  completionsCount?: number;
+  hasExtraTopBar?: boolean;
+  hasCheckboxLine?: boolean;
+}): number {
+  const lineCount = Math.min(4, Math.max(1, params.value.split("\n").length));
+  const compRows =
+    params.focused && params.completionsCount && params.completionsCount > 0
+      ? 1 + Math.min(6, params.completionsCount)
+      : 0;
+  return (
+    compRows +
+    (params.hasExtraTopBar ? 1 : 0) +
+    (params.hasCheckboxLine ? 1 : 0) +
+    1 + // hairline
+    (lineCount + 1) // label row + textarea rows
+  );
+}
+
+/**
  * Unified persistent message box (OpenCode `prompt` pattern, spec §§3.1, 4, 5):
  * - Raised `T.elevated` surface (no drawn ASCII frame inside the stream).
  * - Always names its destination & live recipient in readable text (never faint).
@@ -37,6 +64,7 @@ export interface PromptBoxProps {
 export function PromptBox({
   width,
   value,
+  syncKey,
   onChange,
   focused,
   audience,
@@ -166,6 +194,7 @@ export function PromptBox({
           <text fg={edgeColor}>▎ </text>
           <ComposerTextarea
             value={value}
+            syncKey={syncKey}
             onChange={onChange}
             focused={focused}
             height={lineCount}

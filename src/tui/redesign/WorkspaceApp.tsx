@@ -1,4 +1,4 @@
-import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
+import type { TextareaRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -33,15 +33,24 @@ import { CommandPalette, type CommandPaletteItem } from "../shell/CommandPalette
 import { ModalHost } from "../shell/ModalHost.js";
 import type { ActiveModal } from "../shell/types.js";
 import { useApp, useWindowSize } from "../session.js";
-import { syncTextareaValue } from "../TextInputBox.js";
+import {
+  canMoveCursorDownInTextarea,
+  canMoveCursorUpInTextarea,
+  syncTextareaValue,
+} from "../TextInputBox.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { T } from "../tokens.js";
 import { ToastStack, type Toast } from "../ui/Feedback.js";
 import { KeyHints } from "../ui/KeyHints.js";
+import { ModePill, type Tone } from "../ui/ModePill.js";
 import { ModalOverlay } from "../ui/ModalOverlay.js";
 import { ActivityPane } from "./ActivityPane.js";
-import { AgentSessionPane } from "./AgentSessionPane.js";
-import { ConversationPane, type StreamPostItem } from "./ConversationPane.js";
+import { AgentSessionPane, type AgentSessionScrollMetrics } from "./AgentSessionPane.js";
+import {
+  ConversationPane,
+  type ConversationScrollMetrics,
+  type StreamPostItem,
+} from "./ConversationPane.js";
 import { NewGroupModal, PointPersonRankingModal, RemoveGroupConfirm } from "./GroupModals.js";
 import {
   buildActivityItems,
@@ -67,6 +76,7 @@ import {
   extractArtifactPassageRef,
   ThreadDrawer,
   type ThreadGuestEntry,
+  type ThreadScrollMetrics,
 } from "./SidePanels.js";
 import { Sidebar, type SidebarItem } from "./Sidebar.js";
 
@@ -194,6 +204,31 @@ type ActiveDialog =
  * - Tier 2 `Watching` + native CLI `Take control` + tmux `Panes`.
  * - Artifacts open in the local browser viewer (served by `hq2d`).
  */
+function threadsSignature(list: readonly BoardThreadSummary[]): string {
+  if (list.length === 0) return "";
+  return list
+    .map(
+      (t) =>
+        `${t.id}|${t.updatedAt}|${t.replyCount}|${t.rootText?.length ?? 0}|${t.labels?.status ?? ""}|${t.labels?.artifact ?? ""}`,
+    )
+    .join("\n");
+}
+
+function transcriptSignature(tr: SessionTranscriptSnapshot | undefined): string {
+  if (!tr) return "";
+  const last = tr.items[tr.items.length - 1];
+  const lastSig = last
+    ? `${last.id}|${last.kind}|${"text" in last && typeof last.text === "string" ? last.text.length : 0}|${"active" in last ? String(last.active) : ""}`
+    : "";
+  return `${tr.items.length}|${lastSig}|${tr.queuedMessages.length}|${tr.pendingInteraction?.id ?? ""}`;
+}
+
+function boardThreadSignature(th: BoardThread | undefined): string {
+  if (!th) return "";
+  const last = th.replies[th.replies.length - 1];
+  return `${th.root.id}|${th.root.text.length}|${th.replies.length}|${last?.id ?? ""}|${last?.text.length ?? 0}`;
+}
+
 export function WorkspaceApp({
   initialSnapshot,
   backend,
@@ -221,14 +256,22 @@ export function WorkspaceApp({
   const [allTemplates, setAllTemplates] = useState<AllTemplatesResult>({ team: [], system: [] });
   const [legacyModal, setLegacyModal] = useState<ActiveModal>(null);
   const [, setAppearanceTick] = useState(0);
-  const [scrolledUp, setScrolledUp] = useState(false);
+  const [streamScroll, setStreamScroll] = useState<{ offset: number; follow: boolean }>({
+    offset: 0,
+    follow: true,
+  });
+  const [threadScroll, setThreadScroll] = useState<{ offset: number; follow: boolean }>({
+    offset: 0,
+    follow: true,
+  });
+  const scrolledUp = !streamScroll.follow;
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
   const [searchQuery, setSearchQuery] = useState<string | undefined>(undefined);
   const lastPostCountRef = useRef<number>(0);
 
   // Navigation & panel state — always start in the message box (`"composer"`) so typing,
   // bracketed paste, and multi-code-unit Unicode/emoji all work natively from launch (reviews 654, 655).
-  // On the empty screen, Shift+Tab or Up arrow (on empty box) jumps cleanly to the 3 setup actions.
+  // Esc drops cleanly into READER mode (less-style scroll + spatial ←/→ arrows) without discarding drafts.
   const [target, setTarget] = useState<WorkspaceNavTarget>(() =>
     resolveInitialNavTarget(initialSnapshot, initialSnapshot.workspace ?? createEmptyWorkspaceState(), 0),
   );
@@ -265,7 +308,94 @@ export function WorkspaceApp({
 
   const mainComposerRef = useRef<TextareaRenderable | null>(null);
   const panelComposerRef = useRef<TextareaRenderable | null>(null);
-  const streamScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const streamMetricsRef = useRef<ConversationScrollMetrics>({
+    totalRows: 0,
+    viewportRows: 20,
+    postRowRanges: [],
+  });
+  const sessionMetricsRef = useRef<AgentSessionScrollMetrics>({
+    totalRows: 0,
+    viewportRows: 20,
+  });
+  const threadMetricsRef = useRef<ThreadScrollMetrics>({
+    totalRows: 0,
+    viewportRows: 20,
+  });
+  const targetRef = useRef<WorkspaceNavTarget>(target);
+  targetRef.current = target;
+  const targetKindRef = useRef<WorkspaceNavTarget["kind"]>(target.kind);
+  targetKindRef.current = target.kind;
+
+  const scrollPaneBy = useCallback((which: "stream" | "thread", delta: number) => {
+    const metrics =
+      which === "thread"
+        ? threadMetricsRef.current
+        : targetKindRef.current === "session"
+          ? sessionMetricsRef.current
+          : streamMetricsRef.current;
+    const maxScroll = Math.max(0, metrics.totalRows - metrics.viewportRows);
+    const setter = which === "thread" ? setThreadScroll : setStreamScroll;
+    let reachedBottom = false;
+    setter((prev) => {
+      const base = prev.follow ? maxScroll : Math.max(0, Math.min(prev.offset, maxScroll));
+      const nextOffset = Math.max(0, Math.min(maxScroll, base + delta));
+      const nextFollow = delta > 0 && nextOffset >= maxScroll;
+      reachedBottom = nextFollow;
+      if (prev.offset === nextOffset && prev.follow === nextFollow) return prev;
+      return { offset: nextOffset, follow: nextFollow };
+    });
+    if (which === "stream" && (reachedBottom || metrics.totalRows <= metrics.viewportRows)) {
+      setUnreadBelowCount(0);
+    }
+  }, []);
+
+  const scrollPaneTo = useCallback((which: "stream" | "thread", pos: "top" | "bottom") => {
+    const metrics =
+      which === "thread"
+        ? threadMetricsRef.current
+        : targetKindRef.current === "session"
+          ? sessionMetricsRef.current
+          : streamMetricsRef.current;
+    const maxScroll = Math.max(0, metrics.totalRows - metrics.viewportRows);
+    const setter = which === "thread" ? setThreadScroll : setStreamScroll;
+    if (pos === "top") {
+      setter((prev) => (prev.offset === 0 && !prev.follow ? prev : { offset: 0, follow: false }));
+    } else {
+      setter((prev) =>
+        prev.offset === maxScroll && prev.follow ? prev : { offset: maxScroll, follow: true },
+      );
+      if (which === "stream") setUnreadBelowCount(0);
+    }
+  }, []);
+
+  const scrollPostIntoView = useCallback((nextPostIdx: number) => {
+    const { totalRows, viewportRows, postRowRanges } = streamMetricsRef.current;
+    const range = postRowRanges[nextPostIdx];
+    if (!range || viewportRows <= 0) return;
+    const maxScroll = Math.max(0, totalRows - viewportRows);
+    setStreamScroll((prev) => {
+      const curTop = prev.follow ? maxScroll : Math.max(0, Math.min(prev.offset, maxScroll));
+      let nextOffset = curTop;
+      if (range.startRow < curTop) {
+        nextOffset = range.startRow;
+      } else if (range.endRow > curTop + viewportRows) {
+        nextOffset = Math.min(maxScroll, Math.max(0, range.endRow - viewportRows));
+      }
+      const nextFollow = nextOffset >= maxScroll && range.endRow >= totalRows - 1;
+      if (prev.offset === nextOffset && prev.follow === nextFollow) return prev;
+      return { offset: nextOffset, follow: nextFollow };
+    });
+  }, []);
+
+  const handleStreamScrollDelta = useCallback(
+    (delta: number) => scrollPaneBy("stream", delta),
+    [scrollPaneBy],
+  );
+  const handleThreadScrollDelta = useCallback(
+    (delta: number) => scrollPaneBy("thread", delta),
+    [scrollPaneBy],
+  );
+  const handleJumpBottom = useCallback(() => scrollPaneTo("stream", "bottom"), [scrollPaneTo]);
 
   const refreshTemplates = useCallback(
     async (repoRootOverride?: string) => {
@@ -324,12 +454,13 @@ export function WorkspaceApp({
       try {
         const list = await backend.listBoardThreads();
         if (alive) {
-          setThreads(list);
-          setBoardDisconnected(false);
+          const nextSig = threadsSignature(list);
+          setThreads((prev) => (threadsSignature(prev) === nextSig ? prev : list));
+          setBoardDisconnected((prev) => (prev ? false : prev));
         }
       } catch {
         if (alive && snapshot.boardConfigured) {
-          setBoardDisconnected(true);
+          setBoardDisconnected((prev) => (prev ? prev : true));
         }
       }
     };
@@ -339,12 +470,13 @@ export function WorkspaceApp({
       // NEVER cap waiting_for_input sessions (fixes 25-agent roster blind spot; review 459)!
       const waiting = snapshot.sessions.filter((s) => s.status === "waiting_for_input");
       const activeIds = new Set(waiting.map((s) => s.id));
+      const curTarget = targetRef.current;
       const focusedSessionId =
-        target.kind === "session"
-          ? target.sessionId
-          : target.kind === "standalone"
-            ? target.sessionId
-            : target.kind === "assistant"
+        curTarget.kind === "session"
+          ? curTarget.sessionId
+          : curTarget.kind === "standalone"
+            ? curTarget.sessionId
+            : curTarget.kind === "assistant"
               ? snapshot.assistant?.session?.id
               : undefined;
       if (focusedSessionId) activeIds.add(focusedSessionId);
@@ -353,7 +485,9 @@ export function WorkspaceApp({
         try {
           const tr = await backend.getTranscript(s.id, 80);
           if (!alive) return;
+          const nextSig = transcriptSignature(tr);
           setTranscripts((prev) => {
+            if (transcriptSignature(prev.get(s.id)) === nextSig) return prev;
             const next = new Map(prev);
             next.set(s.id, tr);
             return next;
@@ -376,6 +510,36 @@ export function WorkspaceApp({
     };
   }, [backend, pushToast, snapshot.boardConfigured, snapshot.sessions.length]);
 
+  // Immediately fetch transcript whenever the focused session changes (e.g. opening Watching view)
+  const focusedTranscriptSessionId =
+    target.kind === "session"
+      ? target.sessionId
+      : target.kind === "standalone"
+        ? target.sessionId
+        : target.kind === "assistant"
+          ? snapshot.assistant?.session?.id
+          : undefined;
+  useEffect(() => {
+    if (!focusedTranscriptSessionId || !backend.getTranscript) return;
+    let alive = true;
+    void backend
+      .getTranscript(focusedTranscriptSessionId, 80)
+      .then((tr) => {
+        if (!alive) return;
+        const nextSig = transcriptSignature(tr);
+        setTranscripts((prev) => {
+          if (transcriptSignature(prev.get(focusedTranscriptSessionId)) === nextSig) return prev;
+          const next = new Map(prev);
+          next.set(focusedTranscriptSessionId, tr);
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [focusedTranscriptSessionId, backend]);
+
   // Fetch active thread whenever ThreadDrawer is open OR a new reply arrives (`boardActivityTick`; review 459!)
   useEffect(() => {
     if (sidePanel?.kind !== "thread" || !backend.readBoardThread) return;
@@ -393,7 +557,10 @@ export function WorkspaceApp({
       .then((th) => {
         if (!alive) return;
         if (th) {
-          setThreadCache((prev) => ({ ...prev, [tid]: th }));
+          const nextSig = boardThreadSignature(th);
+          setThreadCache((prev) =>
+            boardThreadSignature(prev[tid]) === nextSig ? prev : { ...prev, [tid]: th },
+          );
         } else {
           setThreadLoadErrors((prev) => ({ ...prev, [tid]: "Thread not found." }));
         }
@@ -807,12 +974,22 @@ export function WorkspaceApp({
   const mainCompletions = useMemo(() => computeCompletions(mainDraft), [computeCompletions, mainDraft]);
   const threadCompletions = useMemo(() => computeCompletions(threadDraft), [computeCompletions, threadDraft]);
 
+  const readLiveDraft = useCallback(
+    (isPanel: boolean): string => {
+      const ref = isPanel ? panelComposerRef.current : mainComposerRef.current;
+      if (ref && !ref.isDestroyed) return ref.plainText;
+      return isPanel ? threadDraft : mainDraft;
+    },
+    [mainDraft, threadDraft],
+  );
+
   const applyCompletion = (key: string, currentText: string, item: PromptCompletionItem, isPanel: boolean) => {
-    let next = currentText;
+    const live = readLiveDraft(isPanel) || currentText;
+    let next = live;
     if (item.insertText.startsWith("/")) {
       next = item.insertText;
     } else {
-      next = currentText.replace(/(?:^|\s)@[a-zA-Z0-9_/-]*$/, (full) =>
+      next = live.replace(/(?:^|\s)@[a-zA-Z0-9_/-]*$/, (full) =>
         full.startsWith(" ") ? ` ${item.insertText}` : item.insertText,
       );
     }
@@ -1145,9 +1322,10 @@ export function WorkspaceApp({
     ],
   );
 
-  // Send handler for main composer
+  // Send handler for main composer — ALWAYS reads the live native editor buffer first so
+  // fast bursts ending in Enter never drop trailing keystrokes waiting for React commit!
   const submitMainDraft = useCallback(async () => {
-    const submittedRaw = mainDraft;
+    const submittedRaw = readLiveDraft(false);
     const text = submittedRaw.trim();
     const isRetrySettleOnly = Boolean(answeringRequest?.postedAlready);
     if ((!text && !isRetrySettleOnly) || sending) return;
@@ -1258,7 +1436,7 @@ export function WorkspaceApp({
       setSending(false);
     }
   }, [
-    mainDraft,
+    readLiveDraft,
     sending,
     mainDraftKey,
     setDraftForKey,
@@ -1275,7 +1453,7 @@ export function WorkspaceApp({
     activeConvId,
   ]);
 
-  // Send handler for ThreadDrawer composer
+  // Send handler for ThreadDrawer composer — ALWAYS reads the live native editor buffer first!
   const submitThreadDraft = useCallback(async () => {
     if (sidePanel?.kind !== "thread" || !threadDraftKey) return;
     const tid = sidePanel.threadId;
@@ -1290,7 +1468,7 @@ export function WorkspaceApp({
       pushToast("warn", threadLoadErrors[tid] ? "Cannot reply: thread failed to load." : "Wait for thread to finish loading.");
       return;
     }
-    const submittedRaw = threadDraft;
+    const submittedRaw = readLiveDraft(true);
     const text = submittedRaw.trim();
     if (!text || sending) return;
     const submittedKey = threadDraftKey;
@@ -1333,7 +1511,7 @@ export function WorkspaceApp({
   }, [
     sidePanel,
     threadDraftKey,
-    threadDraft,
+    readLiveDraft,
     sending,
     backend,
     activeConvId,
@@ -1548,7 +1726,7 @@ export function WorkspaceApp({
     handleOpenArtifactBrowser,
   ]);
 
-  const selectSidebarItem = (item: SidebarItem, idx: number) => {
+  const selectSidebarItem = useCallback((item: SidebarItem, idx: number) => {
     setSidebarIdx(idx);
     setSidebarRevealed(false);
     setSidePanel(null);
@@ -1571,34 +1749,37 @@ export function WorkspaceApp({
     } else if (item.kind === "settings") {
       setLegacyModal({ kind: "settings", section: "appearance" });
     }
-  };
+  }, []);
 
-  const activateActivityItem = (item: ActivityItem) => {
-    if (item.group === "for_you" && item.unread) {
-      void backend.markActivityRead?.([item.id]).catch(() => {});
-    }
-    if (item.interaction && item.sessionId) {
-      const s = snapshot.sessions.find((x) => x.id === item.sessionId);
-      setDialog({
-        kind: "review",
-        request: {
-          sessionId: item.sessionId,
-          host: s?.host ?? "local",
-          agentName: s?.name ?? item.authorLabel,
-          cwd: s?.cwd ?? "",
-          interaction: item.interaction,
-        },
-      });
-      return;
-    }
-    setTarget(item.target);
-    if (item.threadId) {
-      setSidePanel({ kind: "thread", threadId: item.threadId });
-      setFocusRegion("panel-composer");
-    } else {
-      setFocusRegion("composer");
-    }
-  };
+  const activateActivityItem = useCallback(
+    (item: ActivityItem) => {
+      if (item.group === "for_you" && item.unread) {
+        void backend.markActivityRead?.([item.id]).catch(() => {});
+      }
+      if (item.interaction && item.sessionId) {
+        const s = snapshot.sessions.find((x) => x.id === item.sessionId);
+        setDialog({
+          kind: "review",
+          request: {
+            sessionId: item.sessionId,
+            host: s?.host ?? "local",
+            agentName: s?.name ?? item.authorLabel,
+            cwd: s?.cwd ?? "",
+            interaction: item.interaction,
+          },
+        });
+        return;
+      }
+      setTarget(item.target);
+      if (item.threadId) {
+        setSidePanel({ kind: "thread", threadId: item.threadId });
+        setFocusRegion("panel-composer");
+      } else {
+        setFocusRegion("composer");
+      }
+    },
+    [backend, snapshot.sessions],
+  );
 
   // Track unread-below count when scrolled up
   useEffect(() => {
@@ -1611,14 +1792,23 @@ export function WorkspaceApp({
     lastPostCountRef.current = count;
   }, [activePosts.length, scrolledUp]);
 
-  // Reset scroll state and explicit post selection when switching conversations
+  // Reset stream scroll state and explicit post selection when switching conversations or session view
   useEffect(() => {
-    setScrolledUp(false);
+    setStreamScroll({ offset: 0, follow: true });
     setUnreadBelowCount(0);
     setSearchQuery(undefined);
     setSelectedPendingKey(null);
+    setPostIdx(0);
+    setCardActionIdx(0);
     lastPostCountRef.current = 0;
-  }, [activeConvId]);
+  }, [activeConvId, target.kind]);
+
+  // Reset thread drawer scroll when opening a different thread
+  const activeThreadId = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
+  useEffect(() => {
+    setThreadScroll({ offset: 0, follow: true });
+    setThreadPassageIdx(0);
+  }, [activeThreadId]);
 
   const displayedPosts = useMemo(() => {
     if (!searchQuery || !searchQuery.trim()) return activePosts;
@@ -1629,6 +1819,112 @@ export function WorkspaceApp({
         p.authorName.toLowerCase().includes(q),
     );
   }, [activePosts, searchQuery]);
+
+  // Stable callbacks for memoized panes/drawers so typing in PromptBox never busts React.memo!
+  const activePostsRef = useRef(displayedPosts);
+  activePostsRef.current = displayedPosts;
+  const postIdxRef = useRef(postIdx);
+  postIdxRef.current = postIdx;
+  const activeConvIdRef = useRef(activeConvId);
+  activeConvIdRef.current = activeConvId;
+  const sessionsRef = useRef(snapshot.sessions);
+  sessionsRef.current = snapshot.sessions;
+
+  const handleOpenMenu = useCallback(() => {
+    setSidebarRevealed(true);
+    setFocusRegion("sidebar");
+  }, []);
+  const handleOpenAgents = useCallback(() => {
+    setSidePanel({ kind: "agents" });
+    setPanelIdx(0);
+    setFocusRegion("panel");
+  }, []);
+  const handleOpenArtifacts = useCallback(() => {
+    setSidePanel({ kind: "artifacts" });
+    setPanelIdx(0);
+    setFocusRegion("panel");
+  }, []);
+  const handleOpenSession = useCallback((sessionId: string) => {
+    setSidePanel(null);
+    setTarget({ kind: "session", sessionId, returnTo: targetRef.current });
+    setFocusRegion("composer");
+  }, []);
+  const handleOpenThread = useCallback((threadId: string) => {
+    setSidePanel({ kind: "thread", threadId });
+    setFocusRegion("panel-composer");
+  }, []);
+  const handleOpenArtifactBrowserCallback = useCallback(
+    (ref: string, revision?: number, opts?: { view?: ArtifactCardAction["kind"]; target?: string }) => {
+      void handleOpenArtifactBrowser(ref, revision, opts);
+    },
+    [handleOpenArtifactBrowser],
+  );
+  const handleOpenArtifactPassageCallback = useCallback(
+    (passage: {
+      ref: string;
+      revision?: number;
+      view?: "read" | "diff" | "walkthrough";
+      target?: string;
+      quote?: string;
+      occurrence?: number;
+      noteId?: string;
+      threadMessageId?: string;
+    }) => {
+      void handleOpenArtifactBrowser(passage.ref, passage.revision, {
+        view: passage.view,
+        target: passage.target,
+        quote: passage.quote,
+        occurrence: passage.occurrence,
+        noteId: passage.noteId,
+        threadMessageId: passage.threadMessageId,
+      });
+    },
+    [handleOpenArtifactBrowser],
+  );
+  const handleReviewPermission = useCallback(
+    (sessionId: string, interaction: PendingInteraction) => {
+      const s = sessionsRef.current.find((x) => x.id === sessionId);
+      setDialog({
+        kind: "review",
+        request: {
+          sessionId,
+          host: s?.host ?? "local",
+          agentName: s?.name ?? sessionId,
+          cwd: s?.cwd ?? "",
+          interaction,
+        },
+      });
+    },
+    [],
+  );
+  const handleAnswerRequest = useCallback((post: StreamPostItem) => {
+    setAnsweringRequest({
+      threadId: post.id,
+      label: `Answer ${post.authorName}'s question`,
+    });
+    setFocusRegion("composer");
+  }, []);
+  const handleCreateTeam = useCallback(() => setLegacyModal({ kind: "new", initialMode: "team" }), []);
+  const handleCreateAgent = useCallback(() => setLegacyModal({ kind: "new", initialMode: "solo" }), []);
+  const handleConnectBoard = useCallback(() => setLegacyModal({ kind: "settings", section: "board" }), []);
+  const handleSelectPost = useCallback((idx: number) => {
+    setPostIdx(idx);
+    setCardActionIdx(0);
+    const chosen = activePostsRef.current[idx];
+    if (chosen) setSelectedPendingKey({ convId: activeConvIdRef.current, postId: chosen.id });
+    setFocusRegion("main");
+  }, []);
+  const handleSelectActivity = useCallback(
+    (item: ActivityItem, idx: number) => {
+      setActivityIdx(idx);
+      activateActivityItem(item);
+    },
+    [activateActivityItem],
+  );
+  const handleClosePanel = useCallback(() => {
+    setSidePanel(null);
+    setFocusRegion("composer");
+  }, []);
 
   const isWorkspaceEmpty =
     target.kind === "assistant" &&
@@ -1678,13 +1974,21 @@ export function WorkspaceApp({
     return out;
   }, [sidePanel, activeThreadObj, activeMembers, workspace.removedThreadGuests, snapshot.sessions]);
 
-  // Global keyboard handler (Spec §4: NO plain-letter navigation shortcuts!)
+  // Global keyboard handler:
+  // - TYPING mode (composer / panel-composer): letters always type natively; Esc drops to READER
+  //   (keeping draft); PgUp/PgDn scroll the focused pane; ← on empty box jumps left; ↑/↓ at
+  //   textarea top/bottom edge scroll by 1 line without stealing multiline cursor motion.
+  // - READER mode (main stream/watching, or thread drawer): full `less` keys (j/k/d/u/f/Space/b/g/G/F),
+  //   spatial ←/→ (preserving Artifact card action cycling), ↑/↓ post selection with auto-scroll,
+  //   r/i return to TYPING, Esc steps back cleanly.
+  // - KEYS mode (sidebar / activity / drawers): intuitive arrows + j/k + →/Enter + r/Space to type.
+  // - Tab / Shift+Tab remain supported as an alternative cycle across all regions.
   useKeyboard((key) => {
     if (paletteOpen || legacyModal) return;
     if (dialog && dialog.kind !== "take-control-guard" && dialog.kind !== "help") return;
 
     if (dialog?.kind === "help") {
-      if (key.name === "escape" || key.name === "return") {
+      if (key.name === "escape" || key.name === "return" || key.sequence === "q" || key.sequence === "?") {
         key.preventDefault();
         setDialog(null);
       }
@@ -1726,27 +2030,68 @@ export function WorkspaceApp({
       return;
     }
 
-    // PgUp / PgDn / End: scroll posts even while composer holds focus (spec §4)
-    if (key.name === "pageup" || key.name === "pagedown" || (key.name === "end" && focusRegion !== "composer" && focusRegion !== "panel-composer")) {
-      const sb = streamScrollRef.current as unknown as {
-        scrollBy?: (delta: number) => void;
-        scrollTo?: (pos: number) => void;
-      } | null;
-      if (sb) {
-        key.preventDefault();
-        const pageStep = Math.max(4, Math.floor((rows - 8) * 0.7));
-        if (key.name === "pageup") {
-          sb.scrollBy?.(-pageStep);
-          setScrolledUp(true);
-        } else if (key.name === "pagedown") {
-          sb.scrollBy?.(pageStep);
-        } else if (key.name === "end") {
-          sb.scrollTo?.(999_999);
-          setScrolledUp(false);
-          setUnreadBelowCount(0);
+    // Ctrl+]: Jump straight to next waiting permission/decision/question (matches current hq2!)
+    if (key.ctrl && (key.name === "]" || key.sequence === "\x1d")) {
+      key.preventDefault();
+      if (awaiting.length > 0) {
+        if (awaiting.length === 1) {
+          activateActivityItem(awaiting[0]!);
+        } else {
+          setSidePanel(null);
+          setTarget({ kind: "activity" });
+          setActivityIdx(0);
+          setFocusRegion("main");
         }
-        return;
+      } else {
+        pushToast("info", "All clear — nothing waiting for your response.");
       }
+      return;
+    }
+
+    const activeScrollPane: "stream" | "thread" =
+      sidePanel?.kind === "thread" && (focusRegion === "panel" || focusRegion === "panel-composer")
+        ? "thread"
+        : "stream";
+    const activeMetrics =
+      activeScrollPane === "thread"
+        ? threadMetricsRef.current
+        : target.kind === "session"
+          ? sessionMetricsRef.current
+          : streamMetricsRef.current;
+    const pageStep = Math.max(4, Math.floor((activeMetrics.viewportRows || rows - 8) * 0.8));
+    const halfPage = Math.max(2, Math.floor((activeMetrics.viewportRows || rows - 8) * 0.5));
+
+    // PgUp / PgDn / Home / End: ALWAYS route to the focused pane (ThreadDrawer when Thread has focus!)
+    if (
+      key.name === "pageup" ||
+      key.name === "pagedown" ||
+      ((key.name === "home" || key.name === "end") &&
+        focusRegion !== "composer" &&
+        focusRegion !== "panel-composer" &&
+        focusRegion !== "sidebar")
+    ) {
+      key.preventDefault();
+      if (key.name === "pageup") {
+        scrollPaneBy(activeScrollPane, -pageStep);
+      } else if (key.name === "pagedown") {
+        scrollPaneBy(activeScrollPane, pageStep);
+      } else if (key.name === "home") {
+        scrollPaneTo(activeScrollPane, "top");
+        if (activeScrollPane === "stream" && displayedPosts.length > 0) {
+          postIdxRef.current = 0;
+          setPostIdx(0);
+          setCardActionIdx(0);
+        }
+      } else if (key.name === "end") {
+        scrollPaneTo(activeScrollPane, "bottom");
+        if (activeScrollPane === "stream" && displayedPosts.length > 0) {
+          const last = displayedPosts.length - 1;
+          postIdxRef.current = last;
+          setPostIdx(last);
+          setCardActionIdx(0);
+        }
+      }
+      return;
     }
 
     // Ctrl+F: search inside current conversation posts
@@ -1779,7 +2124,7 @@ export function WorkspaceApp({
     // Ctrl+C: quit only on empty composer; never discard a draft!
     if (key.ctrl && key.name === "c") {
       key.preventDefault();
-      const activeText = focusRegion === "panel-composer" ? threadDraft : mainDraft;
+      const activeText = readLiveDraft(focusRegion === "panel-composer");
       if (activeText.trim().length > 0) {
         pushToast("info", "Draft kept. Clear text or type /quit to exit hq2.");
       } else {
@@ -1808,33 +2153,122 @@ export function WorkspaceApp({
       return;
     }
 
-    // Esc: close panel / unreveal sidebar / go back (NEVER discards a draft!)
+    // Esc: step out cleanly without EVER discarding a draft!
+    // panel-composer -> panel (READER) -> close panel (main READER)
+    // composer -> main (READER) -> sidebar (KEYS) / back from Watching
     if (key.name === "escape") {
       key.preventDefault();
       if (answeringRequest) {
         setAnsweringRequest(null);
         return;
       }
-      if (sidebarRevealed) {
+      if (focusRegion === "panel-composer") {
+        setFocusRegion("panel");
+        return;
+      }
+      if (focusRegion === "composer") {
+        setFocusRegion("main");
+        return;
+      }
+      if (focusRegion === "sidebar" && sidebarRevealed) {
         setSidebarRevealed(false);
         setFocusRegion(target.kind === "activity" ? "main" : "composer");
         return;
       }
+      if (focusRegion === "panel" && sidePanel) {
+        setSidePanel(null);
+        setFocusRegion(target.kind === "activity" ? "main" : "main");
+        return;
+      }
       if (sidePanel) {
         setSidePanel(null);
-        setFocusRegion(target.kind === "activity" ? "main" : "composer");
         return;
       }
       if (target.kind === "session") {
         setTarget(target.returnTo);
         setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+        return;
+      }
+      if (focusRegion === "main") {
+        if (!layout.showSidebar) setSidebarRevealed(true);
+        setFocusRegion("sidebar");
       }
       return;
     }
 
-    // Composer Enter & completion navigation
+    // Helper for `less`-style reading keys shared by ConversationPane, AgentSessionPane, and ThreadDrawer
+    const handleLessScrollKey = (which: "stream" | "thread"): boolean => {
+      if (key.ctrl && key.name === "u") {
+        key.preventDefault();
+        scrollPaneBy(which, -halfPage);
+        return true;
+      }
+      if (key.ctrl && key.name === "d") {
+        key.preventDefault();
+        scrollPaneBy(which, halfPage);
+        return true;
+      }
+      if (key.ctrl || key.meta) return false;
+      const ch = key.sequence;
+      if (ch === "j" || ch === "e") {
+        key.preventDefault();
+        scrollPaneBy(which, 1);
+        return true;
+      }
+      if (ch === "k" || ch === "y") {
+        key.preventDefault();
+        scrollPaneBy(which, -1);
+        return true;
+      }
+      if (ch === "d") {
+        key.preventDefault();
+        scrollPaneBy(which, halfPage);
+        return true;
+      }
+      if (ch === "u") {
+        key.preventDefault();
+        scrollPaneBy(which, -halfPage);
+        return true;
+      }
+      if (ch === "f" || ch === " " || key.name === "space") {
+        key.preventDefault();
+        scrollPaneBy(which, pageStep);
+        return true;
+      }
+      if (ch === "b" || ch === "w") {
+        key.preventDefault();
+        scrollPaneBy(which, -pageStep);
+        return true;
+      }
+      if (ch === "g" || ch === "<") {
+        key.preventDefault();
+        scrollPaneTo(which, "top");
+        if (which === "stream" && displayedPosts.length > 0) {
+          postIdxRef.current = 0;
+          setPostIdx(0);
+          setCardActionIdx(0);
+        }
+        return true;
+      }
+      if (ch === "G" || ch === ">" || ch === "F") {
+        key.preventDefault();
+        scrollPaneTo(which, "bottom");
+        if (which === "stream" && displayedPosts.length > 0) {
+          const last = displayedPosts.length - 1;
+          postIdxRef.current = last;
+          setPostIdx(last);
+          setCardActionIdx(0);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    // TYPING mode (main composer or thread drawer composer)
     if (focusRegion === "composer" || focusRegion === "panel-composer") {
       const isPanel = focusRegion === "panel-composer";
+      const activeRef = isPanel ? panelComposerRef.current : mainComposerRef.current;
+      const liveText = readLiveDraft(isPanel);
       const comps = isPanel ? threadCompletions : mainCompletions;
       if (comps.length > 0) {
         if (key.name === "up") {
@@ -1851,15 +2285,43 @@ export function WorkspaceApp({
           key.preventDefault();
           const chosen = comps[Math.min(completionIdx, comps.length - 1)];
           if (chosen) {
-            applyCompletion(isPanel ? threadDraftKey : mainDraftKey, isPanel ? threadDraft : mainDraft, chosen, isPanel);
+            applyCompletion(isPanel ? threadDraftKey : mainDraftKey, liveText, chosen, isPanel);
             return;
           }
         }
       }
       // On the empty welcome screen, Up arrow from an empty message box jumps straight to the setup actions (reviews 654, 655)
-      if (isWorkspaceEmpty && !isPanel && mainDraft.length === 0 && key.name === "up") {
+      if (isWorkspaceEmpty && !isPanel && liveText.length === 0 && key.name === "up") {
         key.preventDefault();
         setFocusRegion("main");
+        return;
+      }
+      // Spatial left arrow from an empty composer steps left (sidebar from main composer; thread reader from panel composer)
+      if (key.name === "left" && !key.ctrl && !key.meta && !key.shift && liveText.length === 0) {
+        key.preventDefault();
+        if (isPanel) {
+          setFocusRegion("panel");
+        } else {
+          if (!layout.showSidebar) setSidebarRevealed(true);
+          setFocusRegion("sidebar");
+        }
+        return;
+      }
+      // Edge ↑/↓ in composer: scroll the focused pane by 1 line only when cursor is already at top/bottom edge!
+      if (key.name === "up" && !key.ctrl && !key.meta && !key.shift && !canMoveCursorUpInTextarea(activeRef)) {
+        key.preventDefault();
+        scrollPaneBy(activeScrollPane, -1);
+        return;
+      }
+      if (key.name === "down" && !key.ctrl && !key.meta && !key.shift && !canMoveCursorDownInTextarea(activeRef)) {
+        key.preventDefault();
+        scrollPaneBy(activeScrollPane, 1);
+        return;
+      }
+      // Ctrl+U / Ctrl+D when composer is empty: half-page scroll focused pane (otherwise Emacs editing wins)
+      if (key.ctrl && liveText.length === 0 && (key.name === "u" || key.name === "d")) {
+        key.preventDefault();
+        scrollPaneBy(activeScrollPane, key.name === "u" ? -halfPage : halfPage);
         return;
       }
       if ((key.name === "return" || key.name === "kpenter") && !key.shift && !key.meta) {
@@ -1870,39 +2332,117 @@ export function WorkspaceApp({
       return;
     }
 
-    // Sidebar navigation
+    // Sidebar navigation (KEYS mode — mirrors current hq2's Agent List ergonomics)
     if (focusRegion === "sidebar") {
-      if (key.name === "up") {
+      if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
         key.preventDefault();
         setSidebarIdx((i) => (sidebarItems.length ? (i - 1 + sidebarItems.length) % sidebarItems.length : 0));
-      } else if (key.name === "down") {
+      } else if (key.name === "down" || (!key.ctrl && !key.meta && key.sequence === "j")) {
         key.preventDefault();
         setSidebarIdx((i) => (sidebarItems.length ? (i + 1) % sidebarItems.length : 0));
-      } else if (key.name === "return" || key.name === "kpenter") {
+      } else if (!key.ctrl && !key.meta && (key.sequence === "g" || key.name === "home")) {
+        key.preventDefault();
+        setSidebarIdx(0);
+      } else if (!key.ctrl && !key.meta && (key.sequence === "G" || key.name === "end")) {
+        key.preventDefault();
+        setSidebarIdx(Math.max(0, sidebarItems.length - 1));
+      } else if (
+        key.name === "return" ||
+        key.name === "kpenter" ||
+        key.name === "right" ||
+        (!key.ctrl && !key.meta && key.sequence === "l")
+      ) {
         key.preventDefault();
         const item = sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)];
         if (item) selectSidebarItem(item, sidebarIdx);
+      } else if (!key.ctrl && !key.meta && (key.sequence === " " || key.name === "space" || key.sequence === "r" || key.sequence === "i")) {
+        key.preventDefault();
+        setSidebarRevealed(false);
+        setFocusRegion(target.kind === "activity" ? "main" : "composer");
+      } else if (!key.ctrl && !key.meta && key.sequence === "n") {
+        key.preventDefault();
+        setLegacyModal({ kind: "new", initialMode: "team" });
+      } else if (!key.ctrl && !key.meta && key.sequence === "m") {
+        key.preventDefault();
+        setLegacyModal({ kind: "import" });
+      } else if (!key.ctrl && !key.meta && key.sequence === "S") {
+        key.preventDefault();
+        setLegacyModal({ kind: "settings", section: "appearance" });
+      } else if (!key.ctrl && !key.meta && key.sequence === "?") {
+        key.preventDefault();
+        setDialog({ kind: "help" });
+      } else if (!key.ctrl && !key.meta && key.sequence === ":") {
+        key.preventDefault();
+        setPaletteOpen(true);
+      } else if (!key.ctrl && !key.meta && key.sequence === "q") {
+        key.preventDefault();
+        const hasDrafts = Object.values(drafts).some((v) => v.trim().length > 0);
+        if (hasDrafts) {
+          pushToast("info", "Unsaved drafts kept. Type /quit to exit hq2.");
+        } else {
+          app.exit();
+        }
       }
       return;
     }
 
-    // Main region (Activity list or Posts list)
+    // Main region (Activity list, Watching transcript READER, Welcome actions, or Channel stream READER)
     if (focusRegion === "main") {
       if (target.kind === "activity") {
         const allAct = [...awaiting, ...forYou];
-        if (key.name === "up") {
+        if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
           key.preventDefault();
           setActivityIdx((i) => (allAct.length ? (i - 1 + allAct.length) % allAct.length : 0));
-        } else if (key.name === "down") {
+        } else if (key.name === "down" || (!key.ctrl && !key.meta && key.sequence === "j")) {
           key.preventDefault();
           setActivityIdx((i) => (allAct.length ? (i + 1) % allAct.length : 0));
+        } else if (!key.ctrl && !key.meta && key.sequence === "g") {
+          key.preventDefault();
+          setActivityIdx(0);
+        } else if (!key.ctrl && !key.meta && key.sequence === "G") {
+          key.preventDefault();
+          setActivityIdx(Math.max(0, allAct.length - 1));
+        } else if (key.name === "left" || (!key.ctrl && !key.meta && (key.sequence === "h" || key.sequence === "q"))) {
+          key.preventDefault();
+          if (!layout.showSidebar) setSidebarRevealed(true);
+          setFocusRegion("sidebar");
+        } else if (!key.ctrl && !key.meta && key.sequence === "?") {
+          key.preventDefault();
+          setDialog({ kind: "help" });
+        } else if (!key.ctrl && !key.meta && key.sequence === ":") {
+          key.preventDefault();
+          setPaletteOpen(true);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           const chosen = allAct[Math.min(activityIdx, allAct.length - 1)];
           if (chosen) activateActivityItem(chosen);
         }
       } else if (target.kind === "session" && activeTier2Session) {
-        if (key.name === "return" || key.name === "kpenter") {
+        if (handleLessScrollKey("stream")) return;
+        if (key.name === "up") {
+          key.preventDefault();
+          scrollPaneBy("stream", -1);
+        } else if (key.name === "down") {
+          key.preventDefault();
+          scrollPaneBy("stream", 1);
+        } else if (key.name === "right" || (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i"))) {
+          key.preventDefault();
+          setFocusRegion("composer");
+        } else if (key.name === "left") {
+          key.preventDefault();
+          if (!layout.showSidebar) setSidebarRevealed(true);
+          setFocusRegion("sidebar");
+        } else if (!key.ctrl && !key.meta && key.sequence === "q") {
+          key.preventDefault();
+          setTarget(target.returnTo);
+          setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
+        } else if (!key.ctrl && !key.meta && (key.sequence === "?" || key.sequence === "h")) {
+          key.preventDefault();
+          setDialog({ kind: "help" });
+        } else if (!key.ctrl && !key.meta && key.sequence === ":") {
+          key.preventDefault();
+          setPaletteOpen(true);
+        } else if (key.name === "return" || key.name === "kpenter") {
           const livePending =
             activeTier2Session.pendingInteraction ??
             transcripts.get(activeTier2Session.id)?.pendingInteraction;
@@ -1918,6 +2458,9 @@ export function WorkspaceApp({
                 interaction: livePending,
               },
             });
+          } else {
+            key.preventDefault();
+            setFocusRegion("composer");
           }
         }
       } else if (isWorkspaceEmpty) {
@@ -1932,44 +2475,94 @@ export function WorkspaceApp({
         } else if (key.name === "right") {
           key.preventDefault();
           setWelcomeActionIdx((i) => (i + 1) % 3);
-        } else if (key.name === "down") {
+        } else if (key.name === "down" || (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i" || key.sequence === " "))) {
           key.preventDefault();
           setFocusRegion("composer");
+        } else if (!key.ctrl && !key.meta && key.sequence === "?") {
+          key.preventDefault();
+          setDialog({ kind: "help" });
+        } else if (!key.ctrl && !key.meta && key.sequence === ":") {
+          key.preventDefault();
+          setPaletteOpen(true);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           runWelcomeAction(welcomeActionIdx);
         }
       } else {
+        // Conversation stream READER mode
+        if (handleLessScrollKey("stream")) return;
         if (key.name === "up") {
           key.preventDefault();
-          const nextIdx = Math.max(0, postIdx - 1);
-          setPostIdx(nextIdx);
-          setCardActionIdx(0);
-          const nextPost = activePosts[nextIdx];
-          if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
+          const curIdx = postIdxRef.current;
+          if (curIdx > 0) {
+            const nextIdx = curIdx - 1;
+            postIdxRef.current = nextIdx;
+            setPostIdx(nextIdx);
+            setCardActionIdx(0);
+            const nextPost = displayedPosts[nextIdx];
+            if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
+            scrollPostIntoView(nextIdx);
+          } else {
+            scrollPaneBy("stream", -1);
+          }
         } else if (key.name === "down") {
           key.preventDefault();
-          const nextIdx = Math.min(Math.max(0, activePosts.length - 1), postIdx + 1);
-          setPostIdx(nextIdx);
-          setCardActionIdx(0);
-          const nextPost = activePosts[nextIdx];
-          if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
-        } else if (key.name === "left" || key.name === "right") {
-          const post = activePosts[Math.min(postIdx, activePosts.length - 1)];
-          const art = post ? (post.artifact ?? findArtifactForMessage(post.message, activeArtifacts)) : undefined;
-          if (post && art) {
-            const total = deriveArtifactCardActions(art).length + (post.replyCount > 0 ? 1 : 0);
-            if (total > 1) {
-              key.preventDefault();
-              setCardActionIdx((i) =>
-                key.name === "left" ? (i - 1 + total) % total : (i + 1) % total,
-              );
-            }
+          const lastIdx = Math.max(0, displayedPosts.length - 1);
+          const curIdx = postIdxRef.current;
+          if (curIdx < lastIdx) {
+            const nextIdx = curIdx + 1;
+            postIdxRef.current = nextIdx;
+            setPostIdx(nextIdx);
+            setCardActionIdx(0);
+            const nextPost = displayedPosts[nextIdx];
+            if (nextPost) setSelectedPendingKey({ convId: activeConvId, postId: nextPost.id });
+            scrollPostIntoView(nextIdx);
+          } else {
+            scrollPaneBy("stream", 1);
           }
+        } else if (key.name === "left") {
+          key.preventDefault();
+          const post = displayedPosts[Math.min(postIdx, Math.max(0, displayedPosts.length - 1))];
+          const art = post ? (post.artifact ?? findArtifactForMessage(post.message, activeArtifacts)) : undefined;
+          const total = post && art ? deriveArtifactCardActions(art).length + (post.replyCount > 0 ? 1 : 0) : 0;
+          if (total > 1 && cardActionIdx > 0) {
+            setCardActionIdx((i) => Math.max(0, i - 1));
+          } else {
+            if (!layout.showSidebar) setSidebarRevealed(true);
+            setFocusRegion("sidebar");
+          }
+        } else if (key.name === "right") {
+          key.preventDefault();
+          const post = displayedPosts[Math.min(postIdx, Math.max(0, displayedPosts.length - 1))];
+          const art = post ? (post.artifact ?? findArtifactForMessage(post.message, activeArtifacts)) : undefined;
+          const total = post && art ? deriveArtifactCardActions(art).length + (post.replyCount > 0 ? 1 : 0) : 0;
+          if (total > 1 && cardActionIdx < total - 1) {
+            setCardActionIdx((i) => Math.min(total - 1, i + 1));
+          } else if (hasPanel) {
+            setFocusRegion("panel");
+          } else {
+            setFocusRegion("composer");
+          }
+        } else if (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i")) {
+          key.preventDefault();
+          setFocusRegion("composer");
+        } else if (!key.ctrl && !key.meta && key.sequence === "q") {
+          key.preventDefault();
+          if (!layout.showSidebar) setSidebarRevealed(true);
+          setFocusRegion("sidebar");
+        } else if (!key.ctrl && !key.meta && (key.sequence === "?" || key.sequence === "h")) {
+          key.preventDefault();
+          setDialog({ kind: "help" });
+        } else if (!key.ctrl && !key.meta && key.sequence === ":") {
+          key.preventDefault();
+          setPaletteOpen(true);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
-          const post = activePosts[Math.min(postIdx, activePosts.length - 1)];
-          if (!post) return;
+          const post = displayedPosts[Math.min(postIdx, Math.max(0, displayedPosts.length - 1))];
+          if (!post) {
+            setFocusRegion("composer");
+            return;
+          }
           if (post.pendingInteraction && post.sessionId) {
             setSelectedPendingKey({ convId: activeConvId, postId: post.id });
             const s = snapshot.sessions.find((x) => x.id === post.sessionId);
@@ -2016,8 +2609,25 @@ export function WorkspaceApp({
       return;
     }
 
-    // Side panel list navigation (Agents, Artifacts, or Thread passages)
+    // Side panel navigation (Agents KEYS, Artifacts KEYS, or ThreadDrawer READER)
     if (focusRegion === "panel" && sidePanel) {
+      if (!key.ctrl && !key.meta && key.sequence === "?") {
+        key.preventDefault();
+        setDialog({ kind: "help" });
+        return;
+      }
+      if (!key.ctrl && !key.meta && key.sequence === ":") {
+        key.preventDefault();
+        setPaletteOpen(true);
+        return;
+      }
+      if (!key.ctrl && !key.meta && key.sequence === "q") {
+        key.preventDefault();
+        setSidePanel(null);
+        setFocusRegion("main");
+        return;
+      }
+
       if (sidePanel.kind === "agents") {
         const count = activeMembers.length + 1;
         const selectedMember = panelIdx > 0 ? activeMembers[panelIdx - 1] : undefined;
@@ -2028,21 +2638,24 @@ export function WorkspaceApp({
               ...(selectedMember.id !== activePointPerson?.id ? (["point"] as const) : []),
             ]
           : [];
-        if (key.name === "up") {
+        if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
           key.preventDefault();
           setPanelIdx((i) => (i - 1 + count) % count);
           setAgentActionIdx(0);
-        } else if (key.name === "down") {
+        } else if (key.name === "down" || (!key.ctrl && !key.meta && key.sequence === "j")) {
           key.preventDefault();
           setPanelIdx((i) => (i + 1) % count);
           setAgentActionIdx(0);
-        } else if ((key.name === "left" || key.name === "right") && memberActions.length > 1) {
+        } else if (key.name === "left") {
           key.preventDefault();
-          setAgentActionIdx((i) =>
-            key.name === "left"
-              ? (i - 1 + memberActions.length) % memberActions.length
-              : (i + 1) % memberActions.length,
-          );
+          if (memberActions.length > 1 && agentActionIdx > 0) {
+            setAgentActionIdx((i) => Math.max(0, i - 1));
+          } else {
+            setFocusRegion("main");
+          }
+        } else if (key.name === "right" && memberActions.length > 1) {
+          key.preventDefault();
+          setAgentActionIdx((i) => (i + 1) % memberActions.length);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           if (panelIdx === 0) {
@@ -2086,30 +2699,51 @@ export function WorkspaceApp({
           }
         }
       } else if (sidePanel.kind === "artifacts") {
-        if (key.name === "up") {
+        if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
           key.preventDefault();
           setPanelIdx((i) => (activeArtifacts.length ? (i - 1 + activeArtifacts.length) % activeArtifacts.length : 0));
-        } else if (key.name === "down") {
+        } else if (key.name === "down" || (!key.ctrl && !key.meta && key.sequence === "j")) {
           key.preventDefault();
           setPanelIdx((i) => (activeArtifacts.length ? (i + 1) % activeArtifacts.length : 0));
+        } else if (key.name === "left") {
+          key.preventDefault();
+          setFocusRegion("main");
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
           const a = activeArtifacts[Math.min(panelIdx, activeArtifacts.length - 1)];
           if (a) void handleOpenArtifactBrowser(a.ref);
         }
-      } else if (sidePanel.kind === "thread" && activeThreadObj) {
-        const passages = [activeThreadObj.root, ...activeThreadObj.replies]
-          .map((m) => extractArtifactPassageRef(m))
-          .filter((p): p is NonNullable<typeof p> => Boolean(p));
-        if (passages.length > 0) {
-          if (key.name === "up") {
-            key.preventDefault();
+      } else if (sidePanel.kind === "thread") {
+        // ThreadDrawer READER mode: full `less` scroll keys + passage links + spatial ←/→/r
+        if (handleLessScrollKey("thread")) return;
+        const passages = activeThreadObj
+          ? [activeThreadObj.root, ...activeThreadObj.replies]
+              .map((m) => extractArtifactPassageRef(m))
+              .filter((p): p is NonNullable<typeof p> => Boolean(p))
+          : [];
+        if (key.name === "left") {
+          key.preventDefault();
+          setFocusRegion("main");
+        } else if (key.name === "right" || (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i"))) {
+          key.preventDefault();
+          setFocusRegion("panel-composer");
+        } else if (key.name === "up") {
+          key.preventDefault();
+          if (passages.length > 0) {
             setThreadPassageIdx((i) => (i - 1 + passages.length) % passages.length);
-          } else if (key.name === "down") {
-            key.preventDefault();
+          } else {
+            scrollPaneBy("thread", -1);
+          }
+        } else if (key.name === "down") {
+          key.preventDefault();
+          if (passages.length > 0) {
             setThreadPassageIdx((i) => (i + 1) % passages.length);
-          } else if (key.name === "return" || key.name === "kpenter") {
-            key.preventDefault();
+          } else {
+            scrollPaneBy("thread", 1);
+          }
+        } else if (key.name === "return" || key.name === "kpenter") {
+          key.preventDefault();
+          if (passages.length > 0) {
             const chosen = passages[Math.max(0, Math.min(threadPassageIdx, passages.length - 1))];
             if (chosen) {
               void handleOpenArtifactBrowser(chosen.ref, chosen.revision, {
@@ -2121,6 +2755,8 @@ export function WorkspaceApp({
                 threadMessageId: chosen.threadMessageId,
               });
             }
+          } else {
+            setFocusRegion("panel-composer");
           }
         }
       }
@@ -2211,14 +2847,8 @@ export function WorkspaceApp({
               selectedIndex={activityIdx}
               narrowMode={layout.narrowMode}
               previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
-              onOpenMenu={() => {
-                setSidebarRevealed(true);
-                setFocusRegion("sidebar");
-              }}
-              onSelect={(item, idx) => {
-                setActivityIdx(idx);
-                activateActivityItem(item);
-              }}
+              onOpenMenu={handleOpenMenu}
+              onSelect={handleSelectActivity}
             />
           ) : target.kind === "session" && activeTier2Session ? (
             <AgentSessionPane
@@ -2239,7 +2869,12 @@ export function WorkspaceApp({
                     ? "main"
                     : "other"
               }
+              scrollOffset={streamScroll.offset}
+              followMode={streamScroll.follow}
+              scrollMetricsRef={sessionMetricsRef}
+              onScrollDelta={handleStreamScrollDelta}
               draft={mainDraft}
+              draftSyncKey={mainDraftKey}
               audience={mainAudience}
               sending={sending}
               textareaRef={mainComposerRef}
@@ -2251,18 +2886,7 @@ export function WorkspaceApp({
               }}
               onInterrupt={() => void backend.interruptSession?.(activeTier2Session.id)}
               onTakeControl={() => handleTakeControlRequest(activeTier2Session)}
-              onReviewPermission={(sessionId, interaction) =>
-                setDialog({
-                  kind: "review",
-                  request: {
-                    sessionId,
-                    host: activeTier2Session.host,
-                    agentName: activeTier2Session.name,
-                    cwd: activeTier2Session.cwd,
-                    interaction,
-                  },
-                })
-              }
+              onReviewPermission={handleReviewPermission}
             />
           ) : (
             <ConversationPane
@@ -2297,14 +2921,13 @@ export function WorkspaceApp({
               welcomeActionIndex={welcomeActionIdx}
               unreadBelowCount={unreadBelowCount}
               searchQuery={searchQuery}
-              scrollboxRef={streamScrollRef}
-              onJumpBottom={() => {
-                const sb = streamScrollRef.current as unknown as { scrollTo?: (pos: number) => void } | null;
-                sb?.scrollTo?.(999_999);
-                setScrolledUp(false);
-                setUnreadBelowCount(0);
-              }}
+              scrollOffset={streamScroll.offset}
+              followMode={streamScroll.follow}
+              scrollMetricsRef={streamMetricsRef}
+              onScrollDelta={handleStreamScrollDelta}
+              onJumpBottom={handleJumpBottom}
               draft={mainDraft}
+              draftSyncKey={mainDraftKey}
               audience={mainAudience}
               completions={mainCompletions}
               completionIndex={completionIdx}
@@ -2323,53 +2946,15 @@ export function WorkspaceApp({
               }}
               onPickCompletion={(c) => applyCompletion(mainDraftKey, mainDraft, c, false)}
               onFocusComposer={() => setFocusRegion("composer")}
-              onOpenMenu={() => {
-                setSidebarRevealed(true);
-                setFocusRegion("sidebar");
-              }}
-              onOpenAgents={() => {
-                setSidePanel({ kind: "agents" });
-                setPanelIdx(0);
-                setFocusRegion("panel");
-              }}
+              onOpenMenu={handleOpenMenu}
+              onOpenAgents={handleOpenAgents}
               onOpenPanes={() => void handleOpenPanes()}
-              onOpenArtifacts={() => {
-                setSidePanel({ kind: "artifacts" });
-                setPanelIdx(0);
-                setFocusRegion("panel");
-              }}
-              onOpenSession={(sessionId) => {
-                setSidePanel(null);
-                setTarget({ kind: "session", sessionId, returnTo: target });
-                setFocusRegion("composer");
-              }}
-              onOpenThread={(threadId) => {
-                setSidePanel({ kind: "thread", threadId });
-                setFocusRegion("panel-composer");
-              }}
-              onOpenArtifactBrowser={(ref, revision, opts) =>
-                void handleOpenArtifactBrowser(ref, revision, opts)
-              }
-              onReviewPermission={(sessionId, interaction) => {
-                const s = snapshot.sessions.find((x) => x.id === sessionId);
-                setDialog({
-                  kind: "review",
-                  request: {
-                    sessionId,
-                    host: s?.host ?? "local",
-                    agentName: s?.name ?? sessionId,
-                    cwd: s?.cwd ?? "",
-                    interaction,
-                  },
-                });
-              }}
-              onAnswerRequest={(post) => {
-                setAnsweringRequest({
-                  threadId: post.id,
-                  label: `Answer ${post.authorName}'s question`,
-                });
-                setFocusRegion("composer");
-              }}
+              onOpenArtifacts={handleOpenArtifacts}
+              onOpenSession={handleOpenSession}
+              onOpenThread={handleOpenThread}
+              onOpenArtifactBrowser={handleOpenArtifactBrowserCallback}
+              onReviewPermission={handleReviewPermission}
+              onAnswerRequest={handleAnswerRequest}
               onRemoveGroup={
                 activeGroup
                   ? () =>
@@ -2380,15 +2965,10 @@ export function WorkspaceApp({
                       })
                   : undefined
               }
-              onCreateTeam={() => setLegacyModal({ kind: "new", initialMode: "team" })}
-              onCreateAgent={() => setLegacyModal({ kind: "new", initialMode: "solo" })}
-              onConnectBoard={() => setLegacyModal({ kind: "settings", section: "board" })}
-              onSelectPost={(idx) => {
-                setPostIdx(idx);
-                const chosen = activePosts[idx];
-                if (chosen) setSelectedPendingKey({ convId: activeConvId, postId: chosen.id });
-                setFocusRegion("main");
-              }}
+              onCreateTeam={handleCreateTeam}
+              onCreateAgent={handleCreateAgent}
+              onConnectBoard={handleConnectBoard}
+              onSelectPost={handleSelectPost}
             />
           )
         ) : null}
@@ -2419,7 +2999,12 @@ export function WorkspaceApp({
                       : "other"
                 }
                 selectedPassageIndex={threadPassageIdx}
+                scrollOffset={threadScroll.offset}
+                followMode={threadScroll.follow}
+                scrollMetricsRef={threadMetricsRef}
+                onScrollDelta={handleThreadScrollDelta}
                 draft={threadDraft}
+                draftSyncKey={threadDraftKey}
                 audience={threadAudience}
                 alsoSendToChannel={alsoSendToChannel}
                 completions={threadCompletions}
@@ -2438,20 +3023,8 @@ export function WorkspaceApp({
                     pushToast("info", `Removed ${profile} from this thread.`);
                   });
                 }}
-                onOpenArtifactPassage={(passage) => {
-                  void handleOpenArtifactBrowser(passage.ref, passage.revision, {
-                    view: passage.view,
-                    target: passage.target,
-                    quote: passage.quote,
-                    occurrence: passage.occurrence,
-                    noteId: passage.noteId,
-                    threadMessageId: passage.threadMessageId,
-                  });
-                }}
-                onClose={() => {
-                  setSidePanel(null);
-                  setFocusRegion("composer");
-                }}
+                onOpenArtifactPassage={handleOpenArtifactPassageCallback}
+                onClose={handleClosePanel}
               />
             ) : sidePanel.kind === "agents" ? (
               <AgentsDrawer
@@ -2466,11 +3039,7 @@ export function WorkspaceApp({
                 focused={focusRegion === "panel"}
                 narrowMode={layout.narrowMode}
                 onOpenPanes={() => void handleOpenPanes()}
-                onOpenSession={(sessionId) => {
-                  setSidePanel(null);
-                  setTarget({ kind: "session", sessionId, returnTo: target });
-                  setFocusRegion("composer");
-                }}
+                onOpenSession={handleOpenSession}
                 onOpenWorkspace={(session) => {
                   if (!backend.openIde2Workspace) {
                     pushToast("warn", "Workspace browser view requires the updated hq2d daemon.");
@@ -2501,10 +3070,7 @@ export function WorkspaceApp({
                     pushToast("info", `${m?.name ?? "Agent"} is now the point person.`);
                   });
                 }}
-                onClose={() => {
-                  setSidePanel(null);
-                  setFocusRegion("composer");
-                }}
+                onClose={handleClosePanel}
               />
             ) : (
               <ArtifactsDrawer
@@ -2516,33 +3082,46 @@ export function WorkspaceApp({
                 selectedIndex={panelIdx}
                 focused={focusRegion === "panel"}
                 narrowMode={layout.narrowMode}
-                onOpenBrowser={(ref) => void handleOpenArtifactBrowser(ref)}
-                onClose={() => {
-                  setSidePanel(null);
-                  setFocusRegion("composer");
-                }}
+                onOpenBrowser={handleOpenArtifactBrowserCallback}
+                onClose={handleClosePanel}
               />
             )}
           </>
         ) : null}
       </box>
 
-      {/* Single global two-tone KeyHints footer (AGENTS.md invariant #1 & reviews 487, 495, 497) */}
-      <box height={1} flexShrink={0} width={columns} backgroundColor={T.pane} paddingLeft={1}>
+      {/* Single global ModePill + two-tone KeyHints footer (AGENTS.md invariant #1) */}
+      <box
+        height={1}
+        flexShrink={0}
+        width={columns}
+        backgroundColor={T.pane}
+        paddingLeft={1}
+        paddingRight={1}
+        flexDirection="row"
+        gap={1}
+      >
         {(() => {
+          const isTypingMode = focusRegion === "composer" || focusRegion === "panel-composer";
+          const isReaderMode =
+            (focusRegion === "main" && target.kind !== "activity" && !isWorkspaceEmpty) ||
+            (focusRegion === "panel" && sidePanel?.kind === "thread");
+          const modeLabel = isTypingMode ? "TYPING" : isReaderMode ? "READER" : "KEYS";
+          const modeTone: Tone = isTypingMode ? "focus" : isReaderMode ? "working" : "neutral";
+
           const activeCompletions =
             (focusRegion === "composer" && mainCompletions.length > 0) ||
             (focusRegion === "panel-composer" && threadCompletions.length > 0);
           const selectedPost =
             focusRegion === "main" && target.kind !== "activity"
-              ? activePosts[Math.min(postIdx, Math.max(0, activePosts.length - 1))]
+              ? displayedPosts[Math.min(postIdx, Math.max(0, displayedPosts.length - 1))]
               : undefined;
           const selectedArt = selectedPost
             ? (selectedPost.artifact ?? findArtifactForMessage(selectedPost.message, activeArtifacts))
             : undefined;
           const enterLabel = activeCompletions
             ? "insert"
-            : focusRegion === "composer" || focusRegion === "panel-composer"
+            : isTypingMode
               ? "send"
               : selectedArt && selectedPost?.replyCount === 0
                 ? "open artifact"
@@ -2550,46 +3129,82 @@ export function WorkspaceApp({
                   ? "thread"
                   : "open";
           const isNarrowFooter = columns < 100;
-          const hints = isWorkspaceEmpty && focusRegion === "main"
-            ? [
-                { key: "←/→", label: "choose" },
-                { key: "Enter", label: "open" },
-                { key: "Tab", label: "message box" },
-                { key: "Ctrl+K", label: "commands" },
-              ]
-            : isWorkspaceEmpty && focusRegion === "composer"
+          const hints =
+            isWorkspaceEmpty && focusRegion === "main"
               ? [
-                  { key: "Enter", label: enterLabel },
-                  { key: "Shift+Tab", label: "setup actions" },
-                  { key: "Ctrl+K", label: "commands" },
+                  { key: "←/→", label: "choose" },
+                  { key: "↵", label: "open" },
+                  { key: "r/Tab", label: "message box" },
+                  { key: "^K", label: "commands" },
                 ]
-            : isNarrowFooter
-              ? [
-                  { key: "Enter", label: enterLabel },
-                  { key: "Ctrl+K", label: "jump" },
-                  ...(activeTeam || activeGroup
-                    ? [
-                        { key: "/agents", label: "" },
-                        { key: "/panes", label: "" },
-                      ]
-                    : []),
-                  { key: "/artifacts", label: "" },
-                  { key: "Esc", label: "back" },
-                ]
-              : [
-                  { key: "Enter", label: enterLabel },
-                  { key: "Tab", label: "region" },
-                  { key: "Ctrl+K", label: "jump / agents" },
-                  ...(activeTeam || activeGroup
-                    ? [
-                        { key: "/agents", label: "agents" },
-                        { key: "/panes", label: "side by side" },
-                      ]
-                    : []),
-                  { key: "/artifacts", label: "artifacts" },
-                  { key: "Esc", label: "back" },
-                ];
-          return <KeyHints width={Math.max(20, columns - 2)} hints={hints} />;
+              : isWorkspaceEmpty && focusRegion === "composer"
+                ? [
+                    { key: "↵", label: enterLabel },
+                    { key: "Shift+Tab", label: "setup actions" },
+                    { key: "^K", label: "commands" },
+                  ]
+                : focusRegion === "sidebar"
+                  ? [
+                      { key: "↑/↓", label: "move" },
+                      { key: "→/↵", label: "open" },
+                      { key: "r", label: "type" },
+                      { key: "n", label: "new" },
+                      { key: "S", label: "settings" },
+                      { key: "?", label: "help" },
+                    ]
+                  : isReaderMode
+                    ? isNarrowFooter
+                      ? [
+                          { key: "j/k/u/d", label: "scroll" },
+                          { key: "r", label: "type" },
+                          { key: "←", label: "back" },
+                          { key: "↵", label: enterLabel },
+                          { key: "Esc", label: "out" },
+                        ]
+                      : [
+                          { key: "j/k/u/d/G", label: "scroll" },
+                          { key: "↑/↓", label: "select" },
+                          { key: "←", label: focusRegion === "panel" ? "channel" : "sidebar" },
+                          { key: "r/→", label: "type" },
+                          { key: "↵", label: enterLabel },
+                          { key: "?", label: "help" },
+                          { key: "Esc", label: focusRegion === "panel" ? "close" : "sidebar" },
+                        ]
+                    : focusRegion === "panel"
+                      ? [
+                          { key: "↑/↓", label: "move" },
+                          { key: "↵", label: "open" },
+                          { key: "←", label: "channel" },
+                          { key: "Esc", label: "close" },
+                        ]
+                      : isNarrowFooter
+                        ? [
+                            { key: "↵", label: enterLabel },
+                            { key: "Esc", label: "read/scroll" },
+                            { key: "PgUp/Dn", label: "scroll" },
+                            { key: "^K", label: "jump" },
+                          ]
+                        : [
+                            { key: "↵", label: enterLabel },
+                            { key: "Esc", label: "read / scroll" },
+                            { key: "PgUp/Dn", label: "scroll" },
+                            { key: "←", label: focusRegion === "panel-composer" ? "thread" : "sidebar" },
+                            { key: "^K", label: "jump" },
+                            ...(activeTeam || activeGroup
+                              ? [
+                                  { key: "/agents", label: "" },
+                                  { key: "/panes", label: "" },
+                                ]
+                              : []),
+                            { key: "/artifacts", label: "" },
+                          ];
+          const pillW = modeLabel.length + 3;
+          return (
+            <>
+              <ModePill label={modeLabel} tone={modeTone} />
+              <KeyHints width={Math.max(16, columns - pillW - 3)} hints={hints} />
+            </>
+          );
         })()}
       </box>
 
@@ -2769,21 +3384,21 @@ export function WorkspaceApp({
       {dialog?.kind === "help" ? (
         <ModalOverlay
           title="hq2 shortcuts"
-          width={Math.min(72, Math.max(52, columns - 6))}
+          width={Math.min(76, Math.max(54, columns - 6))}
         >
           <box flexDirection="column" gap={1}>
             <text fg={T.dim}>
-              No plain-letter shortcuts — letters always type into the active message box.
+              TYPING mode sends letters to the composer. Press Esc anytime for READER / KEYS (drafts stay safe).
             </text>
-            <text fg={T.ink}>Ctrl+K        Jump to any conversation, agent, artifact, or setting</text>
-            <text fg={T.ink}>Tab / S-Tab   Move focus between regions (reveals folded sidebar)</text>
-            <text fg={T.ink}>PgUp / PgDn   Scroll posts even while typing</text>
-            <text fg={T.ink}>Enter         Send message, or activate focused row/button</text>
-            <text fg={T.ink}>Shift+Enter   New line in message box (or Ctrl+J)</text>
-            <text fg={T.ink}>Esc           Close panel or go back (never discards drafts)</text>
-            <text fg={T.ink}>Ctrl+\        Leave native CLI or tmux Panes back to hq2</text>
-            <text fg={T.ink}>/…            /panes  /control  /activity  /artifacts  /group  /ranking  /quit</text>
-            <KeyHints width={56} hints={[{ key: "Esc / Enter", label: "close" }]} />
+            <text fg={T.ink}>Esc           TYPING → READER → close panel / sidebar (never discards drafts)</text>
+            <text fg={T.ink}>← / →         Move spatially across sidebar ↔ stream ↔ thread (or cycle card actions)</text>
+            <text fg={T.ink}>j / k / u / d Scroll line or half-page in READER (f/Space/b page, g/G top/bottom)</text>
+            <text fg={T.ink}>PgUp / PgDn   Scroll the focused pane (channel or thread) even while TYPING</text>
+            <text fg={T.ink}>r / i         Jump straight back into TYPING</text>
+            <text fg={T.ink}>Enter / S-↵   Send message (or open selected post/card); Shift+Enter / Ctrl+J newline</text>
+            <text fg={T.ink}>Ctrl+K / :    Quick Switcher · Ctrl+] jump to waiting · Tab/S-Tab cycle regions</text>
+            <text fg={T.ink}>/…            /agents  /panes  /artifacts  /watch  /control  /review  /quit</text>
+            <KeyHints width={56} hints={[{ key: "Esc / Enter / q", label: "close" }]} />
           </box>
         </ModalOverlay>
       ) : null}

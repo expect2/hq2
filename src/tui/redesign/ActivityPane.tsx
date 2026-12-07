@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge } from "../wordmark.js";
@@ -40,7 +41,7 @@ function kindLabel(kind: ActivityItem["kind"]): string {
  * - Group 1: AWAITING YOUR RESPONSE (no dismiss; leaves only when answered/allowed/denied/withdrawn).
  * - Group 2: FOR YOU (mentions & review invitations; opening marks read).
  */
-export function ActivityPane({
+export const ActivityPane = memo(function ActivityPane({
   width,
   height,
   focused,
@@ -185,4 +186,4 @@ export function ActivityPane({
       </scrollbox>
     </box>
   );
-}
+});

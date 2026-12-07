@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { AgentSession, DaemonSnapshot, Team } from "../../shared/protocol.js";
 import type { GroupChat } from "../../shared/workspace.js";
 import { statusGlyph, T } from "../tokens.js";
@@ -41,7 +42,7 @@ function isTargetMatch(item: SidebarItem, target: WorkspaceNavTarget): boolean {
  * Activity -> hq2 -> TEAMS -> GROUPS (only when present) -> STANDALONE -> Settings + machine status.
  * Never reorders under the user; zero blue/tinted backgrounds.
  */
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   width,
   height,
   focused,
@@ -228,4 +229,4 @@ export function Sidebar({
       </box>
     </box>
   );
-}
+});

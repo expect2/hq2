@@ -1,17 +1,23 @@
 import type { TextareaRenderable } from "@opentui/core";
-import type { MutableRefObject } from "react";
+import { memo, useMemo, type MutableRefObject } from "react";
 import type { AgentSession, BoardMessage, BoardThread } from "../../shared/protocol.js";
 import type { ArtifactSummary } from "../../shared/artifacts.js";
-import { renderMarkdownLines } from "../markdown.js";
+import { renderMarkdownLines, type ConversationRenderLine } from "../markdown.js";
 import { statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
+import { Scrollbar } from "../ui/index.js";
 import {
   formatHumanStatus,
   formatSpecTimestamp,
   resolveDisplayAuthorName,
   type ComposerAudiencePreview,
 } from "./model.js";
-import { PromptBox, type PromptCompletionItem } from "./PromptBox.js";
+import { computePromptBoxHeight, PromptBox, type PromptCompletionItem } from "./PromptBox.js";
+
+export interface ThreadScrollMetrics {
+  totalRows: number;
+  viewportRows: number;
+}
 
 // =========================================================================
 // 1. Thread Drawer (spec §§3.2, 3.3)
@@ -97,7 +103,12 @@ export interface ThreadDrawerProps {
   narrowMode: boolean;
   focusedRegion: "panel" | "panel-composer" | "other";
   selectedPassageIndex?: number;
+  scrollOffset: number;
+  followMode: boolean;
+  scrollMetricsRef?: MutableRefObject<ThreadScrollMetrics>;
+  onScrollDelta?: (delta: number) => void;
   draft: string;
+  draftSyncKey?: string;
   audience: ComposerAudiencePreview;
   alsoSendToChannel: boolean;
   completions?: readonly PromptCompletionItem[];
@@ -113,70 +124,234 @@ export interface ThreadDrawerProps {
   onClose: () => void;
 }
 
-export function ThreadDrawer(props: ThreadDrawerProps) {
-  const { width, height, channelTitle, thread, loadingError, sessions, guests, narrowMode, focusedRegion } = props;
-  const innerW = Math.max(20, width - 4);
+type ThreadVirtualRow =
+  | { kind: "spacer"; key: string }
+  | { kind: "divider"; key: string; replyCount: number }
+  | {
+      kind: "header";
+      key: string;
+      msgId: string;
+      author: string;
+      time: string;
+      passage: ArtifactPassageLink | null;
+    }
+  | { kind: "line"; key: string; line: ConversationRenderLine };
 
-  const passageMsgIds = thread
-    ? [thread.root, ...thread.replies]
-        .filter((m) => Boolean(extractArtifactPassageRef(m)))
-        .map((m) => m.id)
-    : [];
-  const activePassageMsgId =
-    focusedRegion === "panel" && passageMsgIds.length > 0
-      ? passageMsgIds[
-          Math.max(0, Math.min(props.selectedPassageIndex ?? 0, passageMsgIds.length - 1))
-        ]
-      : undefined;
+const ThreadStreamBody = memo(function ThreadStreamBody(props: {
+  width: number;
+  viewportRows: number;
+  thread: BoardThread | null;
+  loadingError?: string | null;
+  sessions?: readonly AgentSession[];
+  panelFocused: boolean;
+  selectedPassageIndex: number;
+  scrollOffset: number;
+  followMode: boolean;
+  scrollMetricsRef?: MutableRefObject<ThreadScrollMetrics>;
+  onScrollDelta?: (delta: number) => void;
+  onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
+}) {
+  const {
+    width,
+    viewportRows,
+    thread,
+    loadingError,
+    sessions,
+    panelFocused,
+    selectedPassageIndex,
+    scrollOffset,
+    followMode,
+    scrollMetricsRef,
+    onScrollDelta,
+    onOpenArtifactPassage,
+  } = props;
 
-  const renderMsg = (msg: BoardMessage, isRoot: boolean) => {
-    const rawAuthor = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "you";
-    const author = resolveDisplayAuthorName(rawAuthor, sessions ?? []);
-    const time = formatSpecTimestamp(msg.createdAt);
-    const passage = extractArtifactPassageRef(msg);
-    const isPassageSelected = Boolean(passage && msg.id === activePassageMsgId);
-    const lines = renderMarkdownLines(msg.text, Math.max(16, innerW), {
-      keyPrefix: msg.id,
-      baseFg: isRoot ? T.ink : T.dim,
-    });
+  // Reserve 1 column for right scrollbar + 2 left + 1 right padding
+  const contentW = Math.max(16, width - 5);
+
+  const { rows, passageMsgIds } = useMemo(() => {
+    if (!thread) {
+      return { rows: [] as ThreadVirtualRow[], passageMsgIds: [] as string[] };
+    }
+    const out: ThreadVirtualRow[] = [];
+    const passages: string[] = [];
+
+    const appendMsg = (msg: BoardMessage, isRoot: boolean) => {
+      const rawAuthor = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "you";
+      const author = resolveDisplayAuthorName(rawAuthor, sessions ?? []);
+      const time = formatSpecTimestamp(msg.createdAt);
+      const passage = extractArtifactPassageRef(msg);
+      if (passage) passages.push(msg.id);
+
+      out.push({
+        kind: "header",
+        key: `th-h:${msg.id}`,
+        msgId: msg.id,
+        author,
+        time,
+        passage,
+      });
+
+      const lines = renderMarkdownLines(msg.text, contentW, {
+        keyPrefix: msg.id,
+        baseFg: isRoot ? T.ink : T.dim,
+      });
+      for (const l of lines) {
+        out.push({ kind: "line", key: l.key, line: l });
+      }
+      out.push({ kind: "spacer", key: `th-sp:${msg.id}` });
+    };
+
+    appendMsg(thread.root, true);
+    out.push({ kind: "divider", key: `th-div:${thread.root.id}`, replyCount: thread.replies.length });
+    out.push({ kind: "spacer", key: `th-div-sp:${thread.root.id}` });
+    for (const r of thread.replies) {
+      appendMsg(r, false);
+    }
+    return { rows: out, passageMsgIds: passages };
+  }, [thread, contentW, sessions]);
+
+  if (scrollMetricsRef) {
+    scrollMetricsRef.current = {
+      totalRows: rows.length,
+      viewportRows,
+    };
+  }
+
+  if (loadingError) {
     return (
-      <box
-        key={msg.id}
-        flexDirection="column"
-        paddingLeft={2}
-        paddingRight={2}
-        marginBottom={1}
-        backgroundColor={T.pane}
-      >
-        <box flexDirection="row" justifyContent="space-between">
-          <text>
-            <span fg={T.ink}>
-              <b>{author}</b>
-            </span>
-            <span fg={T.muted}>  {time}</span>
-          </text>
-          {passage && props.onOpenArtifactPassage ? (
-            <text
-              fg={isPassageSelected ? T.paper : T.dim}
-              bg={isPassageSelected ? T.focus : undefined}
-              onMouseDown={() => props.onOpenArtifactPassage?.(passage)}
-            >
-              {isPassageSelected ? " ↵ Open passage ↗ " : "Tab → ↵ passage"}
-            </text>
-          ) : null}
-        </box>
-        {lines.map((l) => (
-          <text key={l.key} bg={l.bg ?? T.pane}>
-            {l.spans.map((sp, i) => (
-              <span key={i} fg={sp.fg ?? T.dim} bg={sp.bg}>
-                {sp.bold ? <b>{sp.text}</b> : sp.text}
-              </span>
-            ))}
-          </text>
-        ))}
+      <box flexDirection="column" height={viewportRows} width={width} backgroundColor={T.pane} paddingTop={1} paddingLeft={2} paddingRight={2}>
+        <text fg={T.danger}>Failed to load thread: {loadingError}</text>
       </box>
     );
-  };
+  }
+
+  if (!thread) {
+    return (
+      <box flexDirection="column" height={viewportRows} width={width} backgroundColor={T.pane} paddingTop={1} paddingLeft={2}>
+        <text fg={T.muted}>Loading thread…</text>
+      </box>
+    );
+  }
+
+  const activePassageMsgId =
+    panelFocused && passageMsgIds.length > 0
+      ? passageMsgIds[Math.max(0, Math.min(selectedPassageIndex, passageMsgIds.length - 1))]
+      : undefined;
+
+  const maxScroll = Math.max(0, rows.length - viewportRows);
+  const clamped = followMode ? maxScroll : Math.max(0, Math.min(scrollOffset, maxScroll));
+  const visible = rows.slice(clamped, clamped + viewportRows);
+  const hasScrollbar = rows.length > viewportRows && viewportRows > 0;
+  const rowWidth = Math.max(18, width - (hasScrollbar ? 1 : 0));
+
+  return (
+    <box
+      flexDirection="row"
+      height={viewportRows}
+      width={width}
+      backgroundColor={T.pane}
+      onMouseScroll={(e) => {
+        if (!e.scroll) return;
+        const dir = e.scroll.direction === "up" ? -3 : e.scroll.direction === "down" ? 3 : 0;
+        if (dir !== 0) onScrollDelta?.(dir);
+      }}
+    >
+      <box flexDirection="column" width={rowWidth} height={viewportRows} backgroundColor={T.pane}>
+        {visible.map((row) => {
+          if (row.kind === "spacer") {
+            return <box key={row.key} height={1} width={rowWidth} backgroundColor={T.pane} />;
+          }
+          if (row.kind === "divider") {
+            const label = `${row.replyCount} ${row.replyCount === 1 ? "reply" : "replies"} `;
+            const ruleLen = Math.max(4, contentW - label.length);
+            return (
+              <box key={row.key} height={1} width={rowWidth} paddingLeft={2} paddingRight={1} backgroundColor={T.pane}>
+                <text fg={T.border} wrapMode="none" height={1}>
+                  {label}
+                  {"─".repeat(ruleLen)}
+                </text>
+              </box>
+            );
+          }
+          if (row.kind === "header") {
+            const isPassageSelected = Boolean(row.passage && row.msgId === activePassageMsgId);
+            return (
+              <box
+                key={row.key}
+                height={1}
+                width={rowWidth}
+                paddingLeft={2}
+                paddingRight={1}
+                flexDirection="row"
+                justifyContent="space-between"
+                backgroundColor={T.pane}
+              >
+                <text wrapMode="none" height={1}>
+                  <span fg={T.ink}>
+                    <b>{row.author}</b>
+                  </span>
+                  <span fg={T.muted}>  {row.time}</span>
+                </text>
+                {row.passage && onOpenArtifactPassage ? (
+                  <text
+                    wrapMode="none"
+                    height={1}
+                    fg={isPassageSelected ? T.paper : T.dim}
+                    bg={isPassageSelected ? T.focus : undefined}
+                    onMouseDown={() => onOpenArtifactPassage(row.passage!)}
+                  >
+                    {isPassageSelected ? " ↵ Open passage ↗ " : "Esc → ↵ passage"}
+                  </text>
+                ) : null}
+              </box>
+            );
+          }
+          return (
+            <box
+              key={row.key}
+              height={1}
+              width={rowWidth}
+              paddingLeft={2}
+              paddingRight={1}
+              backgroundColor={row.line.bg ?? T.pane}
+            >
+              <text wrapMode="none" height={1} bg={row.line.bg ?? T.pane}>
+                {row.line.spans.map((sp, i) => (
+                  <span key={i} fg={sp.fg ?? T.dim} bg={sp.bg}>
+                    {sp.bold ? <b>{sp.text}</b> : sp.text}
+                  </span>
+                ))}
+              </text>
+            </box>
+          );
+        })}
+      </box>
+      {hasScrollbar ? (
+        <Scrollbar
+          total={rows.length}
+          visible={viewportRows}
+          offset={clamped}
+          height={viewportRows}
+        />
+      ) : null}
+    </box>
+  );
+});
+
+export function ThreadDrawer(props: ThreadDrawerProps) {
+  const { width, height, channelTitle, thread, loadingError, sessions, guests, narrowMode, focusedRegion } = props;
+
+  const composerFocused = focusedRegion === "panel-composer" && Boolean(thread);
+  const promptRows = computePromptBoxHeight({
+    value: props.draft,
+    focused: composerFocused,
+    completionsCount: thread ? props.completions?.length : 0,
+    hasCheckboxLine: true,
+  });
+  const guestRows = guests.length > 0 ? guests.length + 1 : 0;
+  const headerRows = 2 + guestRows;
+  const viewportRows = Math.max(3, height - headerRows - promptRows);
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.pane}>
@@ -197,7 +372,7 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
           {!narrowMode ? <span fg={T.muted}>  ·  {channelTitle}</span> : null}
         </text>
         <text fg={T.muted} onMouseDown={props.onClose}>
-          Esc close
+          Esc {focusedRegion === "panel-composer" ? "scroll" : "close"}
         </text>
       </box>
       <box height={1} flexShrink={0} width={width}>
@@ -228,34 +403,28 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
         </box>
       ) : null}
 
-      <scrollbox flexGrow={1} flexShrink={1} flexBasis={0} width={width} backgroundColor={T.pane} paddingTop={1}>
-        {loadingError ? (
-          <box paddingLeft={2} paddingRight={2}>
-            <text fg={T.danger}>Failed to load thread: {loadingError}</text>
-          </box>
-        ) : !thread ? (
-          <box paddingLeft={2}>
-            <text fg={T.muted}>Loading thread…</text>
-          </box>
-        ) : (
-          <box flexDirection="column">
-            {renderMsg(thread.root, true)}
-            <box height={1} paddingLeft={2} marginBottom={1}>
-              <text fg={T.border}>
-                {`${thread.replies.length} ${thread.replies.length === 1 ? "reply" : "replies"} `}
-                {"─".repeat(Math.max(4, innerW - 12))}
-              </text>
-            </box>
-            {thread.replies.map((r) => renderMsg(r, false))}
-          </box>
-        )}
-      </scrollbox>
+      {/* Virtualized, memoized thread message body (decoupled from draft typing!) */}
+      <ThreadStreamBody
+        width={width}
+        viewportRows={viewportRows}
+        thread={thread}
+        loadingError={loadingError}
+        sessions={sessions}
+        panelFocused={focusedRegion === "panel"}
+        selectedPassageIndex={props.selectedPassageIndex ?? 0}
+        scrollOffset={props.scrollOffset}
+        followMode={props.followMode}
+        scrollMetricsRef={props.scrollMetricsRef}
+        onScrollDelta={props.onScrollDelta}
+        onOpenArtifactPassage={props.onOpenArtifactPassage}
+      />
 
       <PromptBox
         width={width}
         value={props.draft}
+        syncKey={props.draftSyncKey}
         onChange={props.onDraftChange}
-        focused={focusedRegion === "panel-composer" && Boolean(thread)}
+        focused={composerFocused}
         audience={
           loadingError
             ? {
@@ -311,7 +480,7 @@ export interface AgentsDrawerProps {
   onClose: () => void;
 }
 
-export function AgentsDrawer(props: AgentsDrawerProps) {
+export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps) {
   const { width, height, title, channelTitle, members, pointPersonId, selectedIndex, focused, narrowMode } = props;
   const innerW = Math.max(20, width - 4);
 
@@ -458,7 +627,7 @@ export function AgentsDrawer(props: AgentsDrawerProps) {
       </scrollbox>
     </box>
   );
-}
+});
 
 // =========================================================================
 // 3. Artifacts Drawer (spec §7.3 `list` view -> opens in browser)
@@ -477,7 +646,7 @@ export interface ArtifactsDrawerProps {
   onClose: () => void;
 }
 
-export function ArtifactsDrawer(props: ArtifactsDrawerProps) {
+export const ArtifactsDrawer = memo(function ArtifactsDrawer(props: ArtifactsDrawerProps) {
   const { width, height, channelTitle, artifacts, sessions, selectedIndex, focused, narrowMode } = props;
   const innerW = Math.max(20, width - 4);
 
@@ -554,4 +723,4 @@ export function ArtifactsDrawer(props: ArtifactsDrawerProps) {
       </scrollbox>
     </box>
   );
-}
+});

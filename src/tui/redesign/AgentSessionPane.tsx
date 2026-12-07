@@ -1,15 +1,20 @@
 import type { TextareaRenderable } from "@opentui/core";
-import { useMemo, type MutableRefObject } from "react";
+import { memo, useMemo, type MutableRefObject } from "react";
 import type {
   AgentSession,
   PendingInteraction,
   SessionTranscriptSnapshot,
 } from "../../shared/protocol.js";
-import { buildConversationRenderLines } from "../ConversationView.js";
+import { buildConversationRenderLines, ConversationViewport } from "../ConversationView.js";
 import { statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { formatHumanStatus, type ComposerAudiencePreview } from "./model.js";
-import { PromptBox } from "./PromptBox.js";
+import { computePromptBoxHeight, PromptBox } from "./PromptBox.js";
+
+export interface AgentSessionScrollMetrics {
+  totalRows: number;
+  viewportRows: number;
+}
 
 export interface AgentSessionPaneProps {
   width: number;
@@ -19,7 +24,12 @@ export interface AgentSessionPaneProps {
   previewBadge?: boolean;
   transcript: SessionTranscriptSnapshot | null;
   focusedRegion: "main" | "composer" | "other";
+  scrollOffset: number;
+  followMode: boolean;
+  scrollMetricsRef?: MutableRefObject<AgentSessionScrollMetrics>;
+  onScrollDelta?: (delta: number) => void;
   draft: string;
+  draftSyncKey?: string;
   audience: ComposerAudiencePreview;
   sending?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
@@ -31,9 +41,61 @@ export interface AgentSessionPaneProps {
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
 }
 
+const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
+  width: number;
+  viewportRows: number;
+  sessionName: string;
+  transcript: SessionTranscriptSnapshot | null;
+  scrollOffset: number;
+  followMode: boolean;
+  scrollMetricsRef?: MutableRefObject<AgentSessionScrollMetrics>;
+  onScrollDelta?: (delta: number) => void;
+}) {
+  const { width, viewportRows, sessionName, transcript, scrollOffset, followMode, scrollMetricsRef, onScrollDelta } = props;
+  const innerW = Math.max(20, width - 5);
+
+  const lines = useMemo(() => {
+    if (!transcript) return [];
+    return buildConversationRenderLines(transcript, innerW, { verbose: false });
+  }, [transcript, innerW]);
+
+  if (scrollMetricsRef) {
+    scrollMetricsRef.current = {
+      totalRows: lines.length,
+      viewportRows,
+    };
+  }
+
+  return (
+    <box
+      flexDirection="column"
+      height={viewportRows}
+      width={width}
+      backgroundColor={T.paper}
+      paddingLeft={2}
+      paddingRight={1}
+      onMouseScroll={(e) => {
+        if (!e.scroll) return;
+        const dir = e.scroll.direction === "up" ? -3 : e.scroll.direction === "down" ? 3 : 0;
+        if (dir !== 0) onScrollDelta?.(dir);
+      }}
+    >
+      <ConversationViewport
+        lines={lines}
+        scrollOffset={scrollOffset}
+        maxVisibleLines={viewportRows}
+        followMode={followMode}
+        emptyText={`Watching ${sessionName}. Send a direct private instruction below, or press Take control for the native CLI.`}
+        showScrollbar={true}
+      />
+    </box>
+  );
+});
+
 /**
  * Tier 2 Agent Session in `Watching` state (spec §3.10):
- * - Quiet tool one-liners + streaming output (reuses ConversationView line builder).
+ * - Quiet tool one-liners + streaming output (reuses virtualized ConversationView + Scrollbar).
+ * - Memoized stream body is decoupled from composer draft so typing never re-renders transcript lines.
  * - Message box sends strictly to session input (NEVER quoted or mirrored to Board).
  * - Explicit `Interrupt` and `Take control` actions in the 1-line header.
  */
@@ -42,13 +104,14 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
   const innerW = Math.max(24, width - 4);
   const g = statusGlyph(session.status);
 
-  const lines = useMemo(() => {
-    if (!transcript) return [];
-    return buildConversationRenderLines(transcript, Math.max(20, innerW), { verbose: false });
-  }, [transcript, innerW]);
-
   const meta = `${formatHumanStatus(session.status)} · ${session.model ?? session.harness} · ${session.host}`;
   const livePending = session.pendingInteraction ?? transcript?.pendingInteraction ?? null;
+  const promptRows = computePromptBoxHeight({
+    value: props.draft,
+    focused: focusedRegion === "composer",
+  });
+  const headerRows = 2 + (livePending ? 1 : 0);
+  const viewportRows = Math.max(3, height - headerRows - promptRows);
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -108,40 +171,32 @@ export function AgentSessionPane(props: AgentSessionPaneProps) {
               {livePending.kind === "question"
                 ? props.focusedRegion === "main"
                   ? "↵ Answer"
-                  : "/review · Shift+Tab → ↵ Answer"
+                  : "/review · Esc → ↵ Answer"
                 : props.focusedRegion === "main"
                   ? "↵ Review"
-                  : "/review · Shift+Tab → ↵ Review"}
+                  : "/review · Esc → ↵ Review"}
             </b>
           </text>
         </box>
       ) : null}
 
-      {/* Streaming transcript body */}
-      <scrollbox flexGrow={1} flexShrink={1} flexBasis={0} width={width} backgroundColor={T.paper} paddingTop={1} paddingLeft={2} paddingRight={2}>
-        {lines.length === 0 ? (
-          <text fg={T.muted}>
-            Watching {session.name}. Send a direct private instruction below, or press Take control for the native CLI.
-          </text>
-        ) : (
-          <box flexDirection="column" paddingBottom={1}>
-            {lines.map((line) => (
-              <text key={line.key} bg={line.bg ?? T.paper}>
-                {line.spans.map((sp, sIdx) => (
-                  <span key={sIdx} fg={sp.fg ?? T.dim} bg={sp.bg}>
-                    {sp.bold ? <b>{sp.text}</b> : sp.text}
-                  </span>
-                ))}
-              </text>
-            ))}
-          </box>
-        )}
-      </scrollbox>
+      {/* Virtualized, memoized streaming transcript body */}
+      <AgentSessionStreamBody
+        width={width}
+        viewportRows={viewportRows}
+        sessionName={session.name}
+        transcript={transcript}
+        scrollOffset={props.scrollOffset}
+        followMode={props.followMode}
+        scrollMetricsRef={props.scrollMetricsRef}
+        onScrollDelta={props.onScrollDelta}
+      />
 
       {/* Direct private session composer */}
       <PromptBox
         width={width}
         value={props.draft}
+        syncKey={props.draftSyncKey}
         onChange={props.onDraftChange}
         focused={focusedRegion === "composer"}
         audience={props.audience}
