@@ -98,6 +98,113 @@ export function extractClaudeModelFromCommandText(text: string): string | undefi
   return undefined;
 }
 
+type ClaudeModelMetadata = { model?: string; modelExplicitlySelected?: boolean };
+
+type CachedClaudeModel = {
+  inode: number;
+  size: number;
+  mtimeMs: number;
+  metadata: ClaudeModelMetadata;
+};
+
+/** The model reported by a Claude transcript row. Local /model output can be stored
+ * as a user message paired with a command, even before another assistant response. */
+export function readClaudeTranscriptModel(
+  row: Record<string, unknown>,
+  previousRow?: Record<string, unknown>,
+): { model: string; modelExplicitlySelected?: boolean } | undefined {
+  if (row.isSidechain === true) return;
+  if (row.type === "query_model_change" && typeof row.toModel === "string") {
+    const model = normalizeClaudeModelName(row.toModel);
+    if (model) return { model, modelExplicitlySelected: true };
+  }
+  const message = row.message as { content?: unknown; model?: unknown } | undefined;
+  let output: string | undefined;
+  if (row.type === "system" && row.subtype === "local_command" && typeof row.content === "string") {
+    output = row.content;
+  } else if (
+    row.type === "user" && (row.rowSource === "local" || row.rowSource === undefined) &&
+    typeof message?.content === "string" && message.content.startsWith("<local-command-stdout>")
+  ) {
+    const command = (previousRow?.message as { content?: unknown } | undefined)?.content;
+    if (
+      previousRow?.type === "user" && typeof command === "string" &&
+      command.startsWith("<command-name>/model</command-name>") &&
+      (!row.parentUuid || row.parentUuid === previousRow.uuid)
+    ) {
+      output = message.content;
+    }
+  }
+  if (output) {
+    const model = extractClaudeModelFromCommandText(output);
+    if (model) {
+      const modelExplicitlySelected = /^(?:<local-command-stdout>\s*)?(?:set model to|switched to)\s/i.test(output.trim());
+      return { model, modelExplicitlySelected };
+    }
+  }
+  const model = message?.model ?? row.model;
+  if (typeof model === "string" && model.trim() && model !== "<synthetic>") return { model: model.trim() };
+}
+
+/** Read newest first without loading a whole session. Keep split UTF-8 records intact. */
+function* reverseTranscriptLines(fd: number, end: number): Generator<{ offset: number; text: string }> {
+  let fragments: Buffer[] = [];
+  while (end > 0) {
+    const offset = Math.max(0, end - 64 * 1024);
+    const block = Buffer.allocUnsafe(end - offset);
+    const bytes = readSync(fd, block, 0, block.length, offset);
+    if (bytes !== block.length) return; // File was truncated during the read.
+    let right = bytes;
+    while (right > 0) {
+      const newline = block.lastIndexOf(10, right - 1);
+      const part = block.subarray(newline + 1, right);
+      if (part.length) fragments.push(part);
+      if (newline < 0) break;
+      if (fragments.length) {
+        const line = fragments.length === 1 ? fragments[0]! : Buffer.concat(fragments.reverse());
+        yield { offset: offset + newline + 1, text: line.toString("utf8") };
+        fragments = [];
+      }
+      right = newline;
+    }
+    end = offset;
+  }
+  if (fragments.length) yield { offset: 0, text: Buffer.concat(fragments.reverse()).toString("utf8") };
+}
+
+function findLatestClaudeModel(
+  fd: number, size: number, configuredModel?: string, beforeAppend?: CachedClaudeModel,
+): ClaudeModelMetadata {
+  let newerRow: Record<string, unknown> | undefined;
+  let observedModel: string | undefined;
+  // A later assistant reply can corroborate an explicit selection before control returns.
+  function inspect(modelInfo: ReturnType<typeof readClaudeTranscriptModel>): ClaudeModelMetadata | undefined {
+    if (!modelInfo) return;
+    observedModel ??= modelInfo.model;
+    if (modelInfo.model !== observedModel) return { model: observedModel };
+    if (modelInfo.modelExplicitlySelected || observedModel === configuredModel) return modelInfo;
+  }
+  for (const line of reverseTranscriptLines(fd, size)) {
+    let row: Record<string, unknown> | undefined;
+    try {
+      row = JSON.parse(line.text);
+    } catch {
+      // Claude may still be writing the newest row.
+    }
+    const result = newerRow && inspect(readClaudeTranscriptModel(newerRow, row));
+    if (result) return result;
+    // Reuse the already-scanned prefix of this append-only file. A record crossing
+    // the old EOF is reconsidered even if it was only partially written last time.
+    if (beforeAppend && line.offset + Buffer.byteLength(line.text) < beforeAppend.size) {
+      const prior = beforeAppend.metadata;
+      if (!observedModel || observedModel === prior.model) return prior;
+      return { model: observedModel };
+    }
+    newerRow = row;
+  }
+  return (newerRow && inspect(readClaudeTranscriptModel(newerRow))) ?? { model: observedModel };
+}
+
 function buildClaudeHooksObject(hq2Bin: string): Record<string, unknown[]> {
   const events = [
     "SessionStart",
@@ -215,6 +322,8 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
   readonly binary = "claude";
   readonly source = "builtin" as const;
 
+  private readonly modelCache = new Map<string, CachedClaudeModel>();
+
   constructor(private readonly homeDir = homedir()) {}
 
   probe(): Promise<HarnessProbeResult> {
@@ -274,65 +383,26 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
     return this.findTranscriptFile(sessionId, cwd) !== null;
   }
 
-  detectSessionMetadata(session: AgentSession): { model?: string; lastMessageAt?: string } | null {
+  detectSessionMetadata(session: AgentSession): { model?: string; modelExplicitlySelected?: boolean; lastMessageAt?: string } | null {
     if (!session.harnessSessionId) return null;
     const filePath = this.findTranscriptFile(session.harnessSessionId, session.cwd);
     if (!filePath) return null;
     try {
       const st = statSync(filePath);
       const lastMessageAt = st.mtime.toISOString();
-      const tailBytes = Math.min(st.size, 64 * 1024);
+      const cached = this.modelCache.get(filePath);
+      if (cached?.inode === st.ino && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+        return { ...cached.metadata, lastMessageAt };
+      }
+      const beforeAppend = cached?.inode === st.ino && cached.size < st.size ? cached : undefined;
       const fd = openSync(filePath, "r");
-      let tailText = "";
       try {
-        const buf = Buffer.alloc(tailBytes);
-        readSync(fd, buf, 0, tailBytes, Math.max(0, st.size - tailBytes));
-        tailText = buf.toString("utf8");
+        const metadata = findLatestClaudeModel(fd, st.size, session.settings.model, beforeAppend);
+        this.modelCache.set(filePath, { inode: st.ino, size: st.size, mtimeMs: st.mtimeMs, metadata });
+        return { ...metadata, lastMessageAt };
       } finally {
         closeSync(fd);
       }
-      let model: string | undefined;
-      const lines = tailText.split("\n").reverse();
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) continue;
-        try {
-          const parsed = JSON.parse(trimmed) as {
-            type?: string;
-            subtype?: string;
-            content?: string;
-            toModel?: string;
-            message?: { model?: string };
-            model?: string;
-          };
-          if (parsed.type === "query_model_change" && typeof parsed.toModel === "string") {
-            const norm = normalizeClaudeModelName(parsed.toModel);
-            if (norm) {
-              model = norm;
-              break;
-            }
-          }
-          if (
-            parsed.type === "system" &&
-            parsed.subtype === "local_command" &&
-            typeof parsed.content === "string"
-          ) {
-            const fromCmd = extractClaudeModelFromCommandText(parsed.content);
-            if (fromCmd) {
-              model = fromCmd;
-              break;
-            }
-          }
-          const found = parsed.message?.model ?? parsed.model;
-          if (typeof found === "string" && found.trim() && found !== "<synthetic>") {
-            model = found.trim();
-            break;
-          }
-        } catch {
-          // skip truncated line
-        }
-      }
-      return { model, lastMessageAt };
     } catch {
       return null;
     }

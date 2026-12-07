@@ -4557,6 +4557,7 @@ export class Hq2Daemon {
       // so messages NEVER get stuck in a TUI textarea!
       if (session.harnessSessionId) {
         // Sync any turns that happened in interactive tmux from disk before switching to protocol mode
+        this.syncClaudeControlModel(session);
         this.protocolManager.syncFromDisk(session, 160);
         await this.tmux.killSession(session.tmuxSession);
         session.runtimeMode = "protocol";
@@ -4970,6 +4971,7 @@ export class Hq2Daemon {
     const session = resolved.session;
     try {
       const inProtocol = session.runtimeMode === "protocol";
+      this.syncClaudeControlModel(session);
       const quotaPaused = this.isSessionQuotaPaused(session.id);
       const canDeliverNow =
         !quotaPaused &&
@@ -7808,6 +7810,7 @@ export class Hq2Daemon {
           anyChanged = true;
           if (prevAttached > 0 && live.attachedClients === 0) {
             justDetached = true;
+            this.syncClaudeControlModel(session);
             if (session.status === "completed" && session.queuedWakeups.length > 0) {
               this.scheduleWakeupFlush(session.id);
             }
@@ -7869,15 +7872,8 @@ export class Hq2Daemon {
                 lines: 24,
                 ansi: false,
               });
-              const diskChanged = this.refreshSessionMetadataFromDisk(session);
-              if (diskChanged) {
-                anyChanged = true;
-              }
               const paneModel = inferModelFromPane(pane, session.harness);
-              if (paneModel && paneModel !== session.model && !diskChanged) {
-                session.model = paneModel;
-                anyChanged = true;
-              }
+              if (this.refreshSessionMetadataFromDisk(session, paneModel)) anyChanged = true;
               const inferred = inferSessionStateFromPane(pane);
               if (inferred.status === "waiting_for_input") {
                 if (
@@ -7930,7 +7926,9 @@ export class Hq2Daemon {
         ansi: false,
       });
       const paneModel = inferModelFromPane(pane, session.harness);
-      if (paneModel && paneModel !== session.model) {
+      if (session.harness === "claude") {
+        if (this.refreshSessionMetadataFromDisk(session, paneModel)) anyChanged = true;
+      } else if (paneModel && paneModel !== session.model) {
         session.model = paneModel;
         anyChanged = true;
       }
@@ -8373,6 +8371,7 @@ export class Hq2Daemon {
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session) return false;
     if (session.queuedWakeups.length === 0) return false;
+    this.syncClaudeControlModel(session);
     if (this.isSessionQuotaPaused(session.id)) return false;
     const inProtocol = session.runtimeMode === "protocol";
     if (inProtocol) {
@@ -9648,18 +9647,36 @@ export class Hq2Daemon {
     return { session, remoteHost: this.remoteSnapshots.has(session.host) ? session.host : undefined };
   }
 
-  private refreshSessionMetadataFromDisk(session: AgentSession): boolean {
+  private syncClaudeControlModel(session: AgentSession): void {
+    if (session.harness === "claude" && session.runtimeMode === "interactive" &&
+        this.refreshSessionMetadataFromDisk(session)) {
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+    }
+  }
+
+  private refreshSessionMetadataFromDisk(session: AgentSession, paneModel?: string): boolean {
     let changed = false;
     if (this.registry.has(session.harness)) {
       const adapter = this.registry.get(session.harness);
       const meta = adapter.detectSessionMetadata?.(session);
-      if (meta?.model && meta.model !== session.model) {
-        const prevModel = session.model;
-        session.model = meta.model;
-        if (prevModel && session.settings.model && session.settings.model === prevModel) {
+      if (meta?.model) {
+        const previousModel = session.model;
+        if (
+          meta.model !== session.settings.model &&
+          (meta.modelExplicitlySelected || (previousModel && session.settings.model === previousModel))
+        ) {
           session.settings.model = meta.model;
+          changed = true;
         }
-        this.reconcileSessionQuotaAfterModelChange(session);
+        if (meta.model !== previousModel) {
+          session.model = meta.model;
+          this.reconcileSessionQuotaAfterModelChange(session);
+          changed = true;
+        }
+      }
+      if (!meta?.model && paneModel && paneModel !== session.model) {
+        session.model = paneModel;
         changed = true;
       }
       if (meta?.lastMessageAt) {
