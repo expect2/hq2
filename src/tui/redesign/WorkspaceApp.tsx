@@ -5859,6 +5859,7 @@ export function WorkspaceApp({
             />
           ) : target.kind === "session" && activeTier2Session ? (
             <AgentSessionPane
+              waitingCount={awaiting.length}
               width={layout.mainWidth}
               height={bodyHeight}
               session={activeTier2Session}
@@ -5975,6 +5976,7 @@ export function WorkspaceApp({
             />
           ) : (
             <ConversationPane
+              waitingCount={awaiting.length}
               width={layout.mainWidth}
               height={bodyHeight}
               target={target}
@@ -6111,6 +6113,11 @@ export function WorkspaceApp({
             ) : null}
             {sidePanel.kind === "thread" ? (
               <ThreadDrawer
+                asksYou={
+                  activeThreadObj && openRequestIds.has(sidePanel.threadId)
+                    ? { author: resolveDisplayAuthorName(activeThreadObj.root.by?.name ?? activeThreadObj.root.by?.profile, snapshot.sessions) }
+                    : null
+                }
                 width={layout.panelWidth}
                 height={bodyHeight}
                 channelTitle={convTitle}

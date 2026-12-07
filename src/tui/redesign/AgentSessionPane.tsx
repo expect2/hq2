@@ -24,6 +24,7 @@ import {
 } from "./native-search.js";
 import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle } from "./PromptBox.js";
+import { requestAnnouncement, requestOpenHint } from "./request-wording.js";
 
 export interface AgentSessionPaneProps {
   width: number;
@@ -52,6 +53,8 @@ export interface AgentSessionPaneProps {
   onInterrupt: () => void;
   onTakeControl: () => void;
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
+  /** How many requests wait for the human in all (decides what Ctrl+] does, so the hint stays true). */
+  waitingCount?: number;
 }
 
 const TranscriptItemRow = memo(function TranscriptItemRow(props: {
@@ -342,20 +345,14 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
           justifyContent="space-between"
           onMouseDown={() => props.onReviewPermission(session.id, livePending)}
         >
-          <text fg={T.warn}>
-            {livePending.kind === "question" ? "▲ awaiting your answer: " : "▲ awaiting permission: "}
-            {truncateToWidth(livePending.title, Math.max(16, innerW - 28))}
+          <text fg={T.warn} wrapMode="none">
+            {truncateToWidth(requestAnnouncement(session.name, livePending.kind), Math.max(16, innerW - 26))}
           </text>
-          <text fg={props.focusedRegion === "main" ? T.focus : T.dim}>
-            <b>
-              {livePending.kind === "question"
-                ? props.focusedRegion === "main"
-                  ? "↵ Answer"
-                  : "/review · Esc → ↵ Answer"
-                : props.focusedRegion === "main"
-                  ? "↵ Review"
-                  : "/review · Esc → ↵ Review"}
-            </b>
+          <text fg={props.focusedRegion === "main" ? T.focus : T.muted} wrapMode="none">
+            {requestOpenHint({
+              enterOpens: props.focusedRegion === "main",
+              waitingCount: props.waitingCount,
+            })}
           </text>
         </box>
       ) : null}

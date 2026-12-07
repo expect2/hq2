@@ -26,6 +26,7 @@ import {
 } from "./native-search.js";
 import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
+import { decisionAsksYouLine } from "./request-wording.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
 
 // =========================================================================
@@ -149,6 +150,8 @@ export interface ThreadDrawerProps {
   /** Lit action of that card, or -1. */
   selectedCardActionIndex?: number;
   onOpenArtifactAction?: (action: ArtifactCardAction) => void;
+  /** Set while this thread asks the human for a decision that is not answered yet. */
+  asksYou?: { author: string } | null;
 }
 
 const ThreadMessageRow = memo(function ThreadMessageRow(props: {
@@ -611,6 +614,12 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
           ground={ground}
           reducedMotion={props.reducedMotion}
         />
+      ) : null}
+
+      {props.asksYou && thread ? (
+        <box flexShrink={0} width={width} paddingLeft={2} paddingRight={2} backgroundColor={ground}>
+          <text fg={T.warn}>{decisionAsksYouLine(props.asksYou.author)}</text>
+        </box>
       ) : null}
 
       <PromptBox

@@ -36,6 +36,7 @@ import { FilteredLinesList, type PaneFilterView } from "./less-reader.js";
 import { ArtifactCard } from "./ArtifactCard.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
+import { requestAnnouncement, requestOpenHint } from "./request-wording.js";
 
 export interface StreamPostItem {
   id: string;
@@ -117,6 +118,8 @@ export interface ConversationPaneProps {
     opts?: { view?: ArtifactCardAction["kind"]; target?: string },
   ) => void;
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
+  /** How many requests wait for the human in all (decides what Ctrl+] does, so the hint stays true). */
+  waitingCount?: number;
   onAnswerRequest: (post: StreamPostItem) => void;
   onRemoveGroup?: () => void;
   onCreateTeam?: () => void;
@@ -148,6 +151,8 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
     opts?: { view?: ArtifactCardAction["kind"]; target?: string },
   ) => void;
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
+  /** How many requests wait for the human in all (decides what Ctrl+] does, so the hint stays true). */
+  waitingCount?: number;
   onAnswerRequest: (post: StreamPostItem) => void;
 }) {
   const {
@@ -275,20 +280,10 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
         >
           <text wrapMode="none">
             <span fg={T.warn}>
-              {post.pendingInteraction.kind === "question"
-                ? `▎ ▲ awaiting your answer · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`
-                : `▎ ▲ awaiting your permission · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`}
+              {`▎ ${requestAnnouncement(post.authorName, post.pendingInteraction.kind)} · ${formatSpecTimestamp(post.pendingInteraction.requestedAt)}`}
             </span>
-            <span fg={isSelected ? T.focus : T.dim}>
-              <b>
-                {post.pendingInteraction.kind === "question"
-                  ? isSelected
-                    ? "    ↵ Answer"
-                    : "    /review · Answer"
-                  : isSelected
-                    ? "    ↵ Review"
-                    : "    /review · Review"}
-              </b>
+            <span fg={isSelected ? T.focus : T.muted}>
+              {`    ${requestOpenHint({ enterOpens: isSelected, waitingCount: props.waitingCount })}`}
             </span>
           </text>
         </box>
@@ -298,19 +293,15 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
             <text wrapMode="none" onMouseDown={() => props.onAnswerRequest(post)}>
               <span fg={T.warn}>
                 {post.unsettledRetry
-                  ? `▲ answer posted — settling failed · ${timeStr}`
-                  : `▲ awaiting your answer · ${timeStr}`}
+                  ? `▲ your answer was posted but not recorded · ${timeStr}`
+                  : `${post.authorName} asks you for a decision · ${timeStr}`}
               </span>
-              <span fg={isSelected ? T.focus : T.dim}>
-                <b>
-                  {post.unsettledRetry
-                    ? isSelected
-                      ? "    ↵ Retry settle"
-                      : "    Esc → ↵ Retry settle"
-                    : isSelected
-                      ? "    ↵ Answer"
-                      : "    Esc → ↵ Answer"}
-                </b>
+              <span fg={isSelected ? T.focus : T.muted}>
+                {post.unsettledRetry
+                  ? isSelected
+                    ? "    Enter tries again"
+                    : "    open it and press Enter to try again"
+                  : `    ${requestOpenHint({ enterOpens: isSelected, waitingCount: props.waitingCount })}`}
               </span>
             </text>
           </box>
@@ -380,6 +371,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     opts?: { view?: ArtifactCardAction["kind"]; target?: string },
   ) => void;
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
+  /** How many requests wait for the human in all (decides what Ctrl+] does, so the hint stays true). */
+  waitingCount?: number;
   onAnswerRequest: (post: StreamPostItem) => void;
   onCreateTeam?: () => void;
   onCreateAgent?: () => void;
@@ -568,6 +561,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
               onOpenThread={props.onOpenThread}
               onOpenArtifactBrowser={props.onOpenArtifactBrowser}
               onReviewPermission={props.onReviewPermission}
+              waitingCount={props.waitingCount}
               onAnswerRequest={props.onAnswerRequest}
             />
           ))}
@@ -833,6 +827,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         onOpenThread={props.onOpenThread}
         onOpenArtifactBrowser={props.onOpenArtifactBrowser}
         onReviewPermission={props.onReviewPermission}
+        waitingCount={props.waitingCount}
         onAnswerRequest={props.onAnswerRequest}
         onCreateTeam={props.onCreateTeam}
         onCreateAgent={props.onCreateAgent}
