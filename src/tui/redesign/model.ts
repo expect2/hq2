@@ -511,6 +511,7 @@ export function buildActivityItems(options: {
 }
 
 export interface ComposerAudiencePreview {
+  ambiguity?: string;
   /** Destination label shown cleanly above/inside the composer (never faint). */
   label: string;
   /** Compact version for narrow terminals (< 66 cols). */
@@ -628,6 +629,9 @@ export function resolveComposerAudience(options: {
     pointPersonRanking: workspace.pointPersonRanking,
   });
 
+  if (resolved.ambiguity) {
+    return { label: resolved.ambiguity, compactLabel: resolved.ambiguity, ambiguity: resolved.ambiguity, guestInvites: [], tone: "warn" };
+  }
   if (resolved.recipients.length === 0 && resolved.stoppedTargets.length > 0) {
     const stoppedNames = resolved.stoppedTargets.map((s) => s.name).join(", ");
     return {

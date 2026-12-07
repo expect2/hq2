@@ -1,3 +1,4 @@
+import { describeSessionChoices } from "./session-target.js";
 import type { AgentSession, BoardMessage, EffortLevel, Team } from "./protocol.js";
 
 /** Known model family identifiers used for configurable point-person ranking. */
@@ -368,32 +369,49 @@ export function resolveConversationPointPerson(options: {
  * Extracts normalized mentions from text without polluting qualified `@hq2/<profile>`
  * mentions with a spurious bare `"hq2"` token.
  */
+export function parseAgentMentions(text: string) {
+  const bare = new Set<string>();
+  const profiles = new Set<string>();
+  const qualified = new Set<string>();
+  for (const match of text.matchAll(/@\[[^\]\s]+\+([a-zA-Z0-9][a-zA-Z0-9_-]*)\]/g)) {
+    profiles.add(match[1]!.toLowerCase());
+  }
+  // Parse each ordinary mention once. A qualified profile cannot also be a bare callsign.
+  for (const match of text.matchAll(/(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_-]*|[a-zA-Z0-9][a-zA-Z0-9_-]*)/g)) {
+    const value = match[1]!.toLowerCase();
+    const slash = value.indexOf("/");
+    if (slash < 0) {
+      bare.add(value);
+    } else {
+      qualified.add(value);
+      if (!value.startsWith("team/")) profiles.add(value.slice(slash + 1));
+    }
+  }
+  return { bare, profiles, qualified };
+}
+
 export function extractNormalizedMentions(text: string): Set<string> {
-  const mentions = new Set<string>();
+  const { bare, profiles, qualified } = parseAgentMentions(text);
+  return new Set([...bare, ...profiles, ...qualified]);
+}
 
-  // 1. Vercel Board canonical actor mentions: `@[vercel:user:<principal>+<profile>]`
-  const canonicalRe = /@\[[^\]\s]+\+([a-zA-Z0-9][a-zA-Z0-9_-]*)\]/g;
-  let match: RegExpExecArray | null;
-  while ((match = canonicalRe.exec(text)) !== null) {
-    mentions.add(match[1]!.toLowerCase());
+export function ambiguousAgentMention(
+  mentions: ReturnType<typeof parseAgentMentions>,
+  members: readonly AgentSession[],
+  sessions: readonly AgentSession[],
+): string | undefined {
+  for (const token of new Set([...mentions.profiles, ...mentions.bare])) {
+    let matches = sessions.filter(s => s.boardProfile?.toLowerCase() === token);
+    if (mentions.bare.has(token) && token !== "all") {
+      const namedMembers = members.filter(s => s.name.toLowerCase() === token);
+      matches = [...new Set([...namedMembers, ...matches])];
+      if (matches.length === 0) matches = sessions.filter(s => s.name.toLowerCase() === token);
+    }
+    if (new Set(matches.map(s => s.id)).size > 1) {
+      return "Ambiguous agent @" + token + ". Choose " + describeSessionChoices(matches) + ".";
+    }
   }
-
-  // 2. Qualified handle/profile mentions: `@hq2/red-team-keith`, `@alice/payments-wayne`
-  const qualifiedRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_.-]*)\/([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
-  while ((match = qualifiedRe.exec(text)) !== null) {
-    const handle = match[1]!.toLowerCase();
-    const profile = match[2]!.toLowerCase();
-    mentions.add(`${handle}/${profile}`);
-    mentions.add(profile);
-  }
-
-  // 3. Plain mentions NOT followed by `/`: `@red-team-keith`, `@keith`, `@all`, `@hq2`
-  const plainRe = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9_-]*)(?!\/)/g;
-  while ((match = plainRe.exec(text)) !== null) {
-    mentions.add(match[1]!.toLowerCase());
-  }
-
-  return mentions;
+  return undefined;
 }
 
 export interface HumanMessageRecipientInput {
@@ -422,6 +440,7 @@ export interface HumanMessageRecipientInput {
 }
 
 export interface HumanMessageRecipientResult {
+  ambiguity?: string;
   /** Routing mode that produced this exclusive recipient set. */
   mode: "all" | "mention" | "decision_author" | "point_person" | "thread_participants" | "none";
   /** Running sessions that WILL receive this message (deduplicated). */
@@ -459,7 +478,11 @@ export function isSessionBusyOrHeld(session: AgentSession): boolean {
 export function resolveHumanMessageRecipients(
   input: HumanMessageRecipientInput,
 ): HumanMessageRecipientResult {
-  const mentions = extractNormalizedMentions(input.text);
+  const mentions = parseAgentMentions(input.text);
+  const ambiguity = ambiguousAgentMention(mentions, input.participants, input.allSessions);
+  if (ambiguity) {
+    return { mode: "none", ambiguity, recipients: [], stoppedTargets: [], queuedTargets: [], guestInvites: [], reinvitedGuestProfiles: [] };
+  }
   const memberIds = new Set(input.participants.map((p) => p.id));
   const teamsById = new Map(input.teams.map((t) => [t.id, t]));
   const removed = input.removedGuestProfiles ?? new Set<string>();
@@ -471,7 +494,7 @@ export function resolveHumanMessageRecipients(
 
   const isRunning = (s: AgentSession) => s.desiredState === "running" && s.status !== "stopped";
 
-  const hasAll = mentions.has("all") && (input.conversationKind === "team" || input.conversationKind === "group");
+  const hasAll = mentions.bare.has("all") && (input.conversationKind === "team" || input.conversationKind === "group");
   if (hasAll) {
     for (const member of input.participants) {
       if (isRunning(member)) {
@@ -492,11 +515,11 @@ export function resolveHumanMessageRecipients(
     const teamMention = Boolean(
       teamNameLower &&
         s.kind !== "assistant" &&
-        (mentions.has(teamNameLower) || mentions.has(`team/${teamNameLower}`)),
+        (mentions.bare.has(teamNameLower) || mentions.qualified.has(`team/${teamNameLower}`)),
     );
-    const assistantMention = s.kind === "assistant" && mentions.has("hq2");
-    const profileMention = profileLower !== undefined && mentions.has(profileLower);
-    const memberBareMention = isMember && mentions.has(nameLower);
+    const assistantMention = s.kind === "assistant" && mentions.bare.has("hq2");
+    const profileMention = profileLower !== undefined && (mentions.profiles.has(profileLower) || mentions.bare.has(profileLower));
+    const memberBareMention = isMember && mentions.bare.has(nameLower);
 
     if (!profileMention && !teamMention && !assistantMention && !memberBareMention) continue;
     matchedExplicitIntent = true;

@@ -2049,4 +2049,76 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tui.unmount();
     }
   });
+
+  it("scrolls Activity at 80x24 via PgDn/End and keeps below-the-fold Down selection visible before Enter (astra 734)", async () => {
+    const waitingAgents = Array.from({ length: 20 }, (_, i) => {
+      const n = String(i + 1).padStart(2, "0");
+      return makeAgent(`s_act_${n}`, `actagent${n}`, {
+        teamId: "t1",
+        boardProfile: `alpha-actagent${n}`,
+        status: "waiting_for_input",
+        pendingInteraction: {
+          id: `perm_act_${n}`,
+          kind: "permission",
+          toolName: "Bash",
+          title: `Approve task ${n}`,
+          detail: `run step ${n}`,
+          options: [
+            { id: "allow", label: "Allow once", decision: "allow" },
+            { id: "deny", label: "Deny", decision: "deny" },
+          ],
+          requestedAt: new Date(Date.UTC(2026, 11, 6, 12, i, 0)).toISOString(),
+        },
+      });
+    });
+
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: waitingAgents,
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: "team:t1" },
+    });
+    const { backend } = makeBackend(snap);
+    const PGDN = "\x1b[6~";
+    const END = "\x1b[F";
+    const HOME = "\x1b[H";
+
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 80, rows: 24 },
+    );
+    try {
+      await tui.settle();
+      // Open Activity directly via /activity
+      tui.stdin.write("/activity\r");
+      await tui.settle();
+      const topFrame = tui.lastFrame();
+      // Newest first: actagent20 is at top, actagent01 is below the fold!
+      expect(topFrame).toContain("actagent20");
+      expect(topFrame).not.toContain("actagent01");
+
+      // PgDn moves the Activity viewport down (top item leaves view)
+      await keys(tui, PGDN);
+      expect(tui.lastFrame()).not.toContain("actagent20");
+
+      // End jumps to the bottom (actagent01 becomes visible), Home returns to top (actagent20)
+      await keys(tui, END);
+      expect(tui.lastFrame()).toContain("actagent01");
+      await keys(tui, HOME);
+      expect(tui.lastFrame()).toContain("actagent20");
+
+      // 12 Down presses bring the 13th item (actagent08) into view before Enter opens its dialog!
+      for (let i = 0; i < 12; i++) {
+        tui.stdin.write(DOWN);
+      }
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("actagent08");
+      await keys(tui, "\r");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Review permission");
+      expect(tui.lastFrame()).toContain("actagent08");
+      expect(tui.lastFrame()).toContain("run step 08");
+    } finally {
+      tui.unmount();
+    }
+  });
 });

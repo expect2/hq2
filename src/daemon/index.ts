@@ -1,3 +1,4 @@
+import { findSessionTarget } from "../shared/session-target.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -956,6 +957,7 @@ export class Hq2Daemon {
       removedThreadGuests: ws.removedThreadGuests,
       decisionThreadAuthors: ws.decisionThreadAuthors,
       assistantSession: this.getAssistantSession(),
+      onAmbiguousMention: (text) => this.broadcast({ type: "notice", level: "warn", text }),
       onGuestReinvited: (threadId, profile) => {
         this.workspaceStore.reinviteThreadGuest(threadId, profile);
       },
@@ -1135,6 +1137,7 @@ export class Hq2Daemon {
       removedGuestProfiles: removedGuests,
     });
 
+    if (resolved.ambiguity) throw new Error(resolved.ambiguity);
     if (resolved.recipients.length === 0 && resolved.stoppedTargets.length > 0) {
       const names = resolved.stoppedTargets.map((s) => s.name).join(", ");
       throw new Error(`Cannot deliver: ${names} ${resolved.stoppedTargets.length === 1 ? "is" : "are"} stopped.`);
@@ -1358,6 +1361,7 @@ export class Hq2Daemon {
 
     const res = this.artifactStore.publish({
       ...params,
+      authorSessionId: caller?.id,
       author,
       conversationId,
       channel,
@@ -1631,6 +1635,26 @@ export class Hq2Daemon {
     const mentionedSessions = new Map<string, ReturnType<Hq2Daemon["getMergedSessions"]>[number]>();
     let targetArtifact = this.artifactStore.get(cleanRef);
 
+    const revision = targetArtifact?.revisions.find(r => r.number === params.revisionNumber);
+    let authorSession: AgentSession | undefined;
+    if (targetArtifact && revision && params.notes.some(note => note.text.trim())) {
+      const sessions = this.state.sessions;
+      if (revision.authorSessionId) {
+        authorSession = sessions.find(s => s.id === revision.authorSessionId);
+      } else {
+        // Older revisions stored a Board profile or a short name. Never guess by suffix or roster order.
+        const author = revision.author || targetArtifact.author;
+        const scope = targetArtifact.conversationId;
+        const members = sessions.filter(s => (s.teamId && scope === teamConversationId(s.teamId)) || scope === standaloneConversationId(s.id));
+        try {
+          authorSession = findSessionTarget(sessions, [], "@hq2/" + author) ??
+            findSessionTarget(members, [], author) ?? findSessionTarget(sessions, [], author);
+        } catch (error) {
+          return { ok: false, annotations: [], error: error instanceof Error ? error.message : String(error) };
+        }
+      }
+    }
+
     for (const note of params.notes) {
       const text = note.text?.trim();
       if (!text) continue;
@@ -1809,15 +1833,7 @@ export class Hq2Daemon {
         }
       }
 
-      const rev = targetArtifact.revisions.find((r) => r.number === params.revisionNumber);
-      const authorName = (rev?.author ?? targetArtifact.author ?? "").trim().toLowerCase();
-      const authorSession = this.state.sessions.find((s) => {
-        if (s.status === "stopped") return false;
-        const p = (s.boardProfile ?? "").toLowerCase();
-        const n = s.name.toLowerCase();
-        return p === authorName || n === authorName || p.endsWith(`-${authorName}`);
-      });
-      if (authorSession) {
+      if (authorSession && authorSession.status !== "stopped") {
         mentionedSessions.set(authorSession.id, authorSession);
       }
 
@@ -2953,24 +2969,57 @@ export class Hq2Daemon {
     };
   }
 
+  // Include pending starts and stopped sessions that the user can resume.
+  private readonly reservedNames = new Set<string>();
+
+  private async withAgentNames<T>(
+    requests: readonly (string | undefined)[],
+    run: (names: string[]) => Promise<T>,
+  ): Promise<T> {
+    const used = new Set(this.getMergedSessions().map(s => s.name.toLowerCase()));
+    const assistant = this.getAssistantSession();
+    if (assistant) used.add(assistant.name.toLowerCase());
+    for (const name of this.reservedNames) used.add(name);
+    const names = requests.map(raw => {
+      if (!raw?.trim()) return "";
+      const name = sanitizeAgentName(raw);
+      if (!name) throw new Error("Agent name must include a letter, digit, underscore or hyphen.");
+      if (used.has(name)) throw new Error('Agent name "' + name + '" is already in use. Choose another name.');
+      used.add(name);
+      return name;
+    });
+    for (let i = 0; i < names.length; i++) {
+      if (!names[i]) {
+        names[i] = allocateCallsign(used, this.config.callsigns);
+        used.add(names[i]!);
+      }
+    }
+    for (const name of names) this.reservedNames.add(name);
+    try {
+      return await run(names);
+    } finally {
+      for (const name of names) this.reservedNames.delete(name);
+    }
+  }
+
   async createSession(params: CreateSessionParams): Promise<AgentSession> {
+    return this.withAgentNames([params.name], ([chosenName]) =>
+      this.createSessionWithName(params, chosenName!),
+    );
+  }
+
+  private async createSessionWithName(params: CreateSessionParams, chosenName: string): Promise<AgentSession> {
     const targetHost = params.host?.trim() || "local";
     if (targetHost !== "local" && targetHost !== this.hostAlias) {
       const proxy = this.requireRemoteProxy(targetHost);
       const remoteSession = await proxy.call<AgentSession>("session.create", {
         ...params,
+        name: chosenName,
         host: targetHost,
       });
       await this.refreshRemoteSnapshot(targetHost);
       return remoteSession;
     }
-
-    const activeNames = this.state.sessions
-      .filter((s) => s.desiredState === "running")
-      .map((s) => s.name);
-    const chosenName = params.name?.trim()
-      ? sanitizeAgentName(params.name)
-      : allocateCallsign(activeNames, this.config.callsigns);
 
     let effectiveCwd = resolve(params.cwd);
     let repoRoot = params.repoRoot ? resolve(params.repoRoot) : undefined;
@@ -3120,6 +3169,12 @@ export class Hq2Daemon {
   }
 
   async createTeam(params: CreateTeamParams): Promise<{ team: Team; sessions: AgentSession[] }> {
+    return this.withAgentNames(params.slots.map(slot => slot.name), slotNames =>
+      this.createTeamWithReservedNames(params, slotNames),
+    );
+  }
+
+  private async createTeamWithReservedNames(params: CreateTeamParams, slotNames: string[]): Promise<{ team: Team; sessions: AgentSession[] }> {
     const teamSlug = sanitizeSlug(params.name);
     if (!teamSlug) throw new Error("Team name is required.");
 
@@ -3175,21 +3230,8 @@ export class Hq2Daemon {
     this.state.teams.push(team);
     this.saveState();
 
-    // Assign callsigns for blank slot names deterministically across the roster first
-    const usedNames = new Set(
-      this.getMergedSessions()
-        .filter((s) => s.desiredState === "running")
-        .map((s) => s.name.toLowerCase()),
-    );
-
-    const plannedSlots = params.slots.map((slot) => {
-      let agentName: string;
-      if (slot.name?.trim()) {
-        agentName = sanitizeAgentName(slot.name);
-      } else {
-        agentName = allocateCallsign(usedNames, this.config.callsigns);
-      }
-      usedNames.add(agentName.toLowerCase());
+    const plannedSlots = params.slots.map((slot, index) => {
+      const agentName = slotNames[index]!;
       const host = slot.host?.trim() || "local";
       const branch = repoInfo?.currentBranch ?? team.baseRef ?? "HEAD";
       const profile = `${team.name}-${sanitizeSlug(agentName)}`;
@@ -3250,7 +3292,7 @@ export class Hq2Daemon {
           });
 
       if (planned.slot.importSession) {
-        const imported = await this.importExternalSession({
+        const imported = await this.importExternalSessionWithName({
           harness: planned.slot.harness,
           host: planned.host,
           sessionId: planned.slot.importSession.sessionId,
@@ -3261,10 +3303,10 @@ export class Hq2Daemon {
           intoTeamId: team.id,
           roleName: planned.role ?? planned.agentName,
           settings: mergedSettings,
-        });
+        }, planned.agentName);
         createdSessions.push(imported);
       } else {
-        const session = await this.createSession({
+        const session = await this.createSessionWithName({
           name: planned.agentName,
           role: planned.role,
           harness: planned.slot.harness,
@@ -3278,7 +3320,7 @@ export class Hq2Daemon {
           settings: mergedSettings,
           teamId: team.id,
           boardProfile: planned.profile,
-        });
+        }, planned.agentName);
         createdSessions.push(session);
       }
     }
@@ -3289,6 +3331,12 @@ export class Hq2Daemon {
   }
 
   async addTeamMember(params: TeamAddMemberParams): Promise<AgentSession> {
+    return this.withAgentNames([params.name], ([agentName]) =>
+      this.addTeamMemberWithName(params, agentName!),
+    );
+  }
+
+  private async addTeamMemberWithName(params: TeamAddMemberParams, agentName: string): Promise<AgentSession> {
     const team = this.state.teams.find((t) => t.id === params.teamId || t.name === params.teamId);
     if (!team) throw new Error(`Team "${params.teamId}" not found.`);
 
@@ -3299,13 +3347,6 @@ export class Hq2Daemon {
       ? templates.find((t) => t.name === team.templateName)
       : undefined;
     const teamSessions = this.getMergedSessions().filter((s) => s.teamId === team.id);
-    const activeNames = this.getMergedSessions()
-      .filter((s) => s.desiredState === "running")
-      .map((s) => s.name);
-
-    const agentName = params.name?.trim()
-      ? sanitizeAgentName(params.name)
-      : allocateCallsign(activeNames, this.config.callsigns);
     const role = params.role?.trim().toLowerCase() || undefined;
     const host = params.host?.trim() || "local";
     const profile = `${team.name}-${sanitizeSlug(agentName)}`;
@@ -3349,7 +3390,7 @@ export class Hq2Daemon {
 
     let session: AgentSession;
     if (params.importSession) {
-      session = await this.importExternalSession({
+      session = await this.importExternalSessionWithName({
         harness: params.harness,
         host,
         sessionId: params.importSession.sessionId,
@@ -3360,9 +3401,9 @@ export class Hq2Daemon {
         intoTeamId: team.id,
         roleName: role,
         settings: params.settings,
-      });
+      }, agentName);
     } else {
-      session = await this.createSession({
+      session = await this.createSessionWithName({
         name: agentName,
         role,
         harness: params.harness,
@@ -3376,7 +3417,7 @@ export class Hq2Daemon {
         settings: params.settings,
         teamId: team.id,
         boardProfile: profile,
-      });
+      }, agentName);
     }
 
     // Best-effort 1-line join notice on Vercel Board (`--as hq2`)
@@ -3446,11 +3487,18 @@ export class Hq2Daemon {
   }
 
   async importExternalSession(params: ImportSessionParams): Promise<AgentSession> {
+    return this.withAgentNames([params.name ?? params.roleName], ([chosenName]) =>
+      this.importExternalSessionWithName(params, chosenName!),
+    );
+  }
+
+  private async importExternalSessionWithName(params: ImportSessionParams, chosenName: string): Promise<AgentSession> {
     const targetHost = params.host?.trim() || "local";
     if (targetHost !== "local" && targetHost !== this.hostAlias) {
       const proxy = this.requireRemoteProxy(targetHost);
       const remoteSession = await proxy.call<AgentSession>("import.session", {
         ...params,
+        name: chosenName,
         host: targetHost,
       });
       await this.refreshRemoteSnapshot(targetHost);
@@ -3477,13 +3525,6 @@ export class Hq2Daemon {
         // ignore if already gone
       }
     }
-
-    const activeNames = this.state.sessions
-      .filter((s) => s.desiredState === "running")
-      .map((s) => s.name);
-    const chosenName = (params.roleName ?? params.name)?.trim()
-      ? sanitizeAgentName((params.roleName ?? params.name)!)
-      : allocateCallsign(activeNames, this.config.callsigns);
 
     const effectiveCwd = resolve(params.cwd || candidate?.cwd || process.cwd());
     const repoInfo = existsSync(effectiveCwd) ? await inspectGitRepo(effectiveCwd) : null;
@@ -5812,65 +5853,9 @@ export class Hq2Daemon {
     targetRaw: string,
     sender?: AgentSession,
   ): { session: AgentSession; remoteHost?: string } | null {
-    const clean = targetRaw.trim().replace(/^@/, "");
-    if (!clean) return null;
-    const lower = clean.toLowerCase();
-    const allSessions = this.getMergedSessions();
-    const allTeams = this.getMergedTeams();
-
-    const wrap = (session: AgentSession) => ({
-      session,
-      remoteHost:
-        session.host !== "local" && session.host !== this.hostAlias ? session.host : undefined,
-    });
-
-    // 1. If sender is in a team, prefer a teammate matching short `name` inside that same team
-    if (sender?.teamId && !clean.includes("/")) {
-      const sameTeam = allSessions.find(
-        (s) =>
-          s.id !== sender.id &&
-          s.teamId === sender.teamId &&
-          s.name.toLowerCase() === lower,
-      );
-      if (sameTeam) return wrap(sameTeam);
-    }
-
-    // 2. Qualified `team/name` or `@hq2/<profile>`
-    if (clean.includes("/")) {
-      const [teamPart, agentPart] = clean.split("/");
-      if ((teamPart ?? "").toLowerCase() === "hq2" && agentPart) {
-        const byHq2Prof = allSessions.find(
-          (s) => s.boardProfile?.toLowerCase() === agentPart.toLowerCase(),
-        );
-        if (byHq2Prof) return wrap(byHq2Prof);
-      }
-      const team = allTeams.find(
-        (t) => t.name.toLowerCase() === (teamPart ?? "").toLowerCase() || t.id === teamPart,
-      );
-      if (team && agentPart) {
-        const match = allSessions.find(
-          (s) => s.teamId === team.id && s.name.toLowerCase() === agentPart.toLowerCase(),
-        );
-        if (match) return wrap(match);
-      }
-    }
-
-    // 3. Exact `boardProfile`, `id`, `tmuxSession`, `name`, or `title` (case-insensitive)
-    const exactProfile = allSessions.find((s) => s.boardProfile?.toLowerCase() === lower);
-    if (exactProfile) return wrap(exactProfile);
-
-    const exactIdOrTmux = allSessions.find(
-      (s) => s.id === clean || s.tmuxSession === clean,
-    );
-    if (exactIdOrTmux) return wrap(exactIdOrTmux);
-
-    const exactTitle = allSessions.find((s) => s.title?.trim().toLowerCase() === lower);
-    if (exactTitle) return wrap(exactTitle);
-
-    const exactName = allSessions.find((s) => s.name.toLowerCase() === lower);
-    if (exactName) return wrap(exactName);
-
-    return null;
+    const session = findSessionTarget(this.getMergedSessions(), this.getMergedTeams(), targetRaw, { caller: sender, includeTitles: true });
+    if (!session) return null;
+    return { session, remoteHost: session.host !== "local" && session.host !== this.hostAlias ? session.host : undefined };
   }
 
   private formatSessionPeerLabel(session: AgentSession): string {
@@ -8875,16 +8860,14 @@ export class Hq2Daemon {
   private findSession(
     idOrName: string,
   ): { session: AgentSession; remoteHost?: string } | null {
-    // 1. Exact ID or name or team/name on local host
-    const localMatch = matchSessionInList(this.state.sessions, this.state.teams, idOrName);
-    if (localMatch) return { session: localMatch };
-
-    // 2. Check remote hosts
-    for (const [alias, snap] of this.remoteSnapshots.entries()) {
-      const remoteMatch = matchSessionInList(snap.sessions, [...this.state.teams, ...snap.teams], idOrName);
-      if (remoteMatch) return { session: { ...remoteMatch, host: alias }, remoteHost: alias };
+    // Include the assistant for lifecycle operations. Peers exclude it by design.
+    const sessions = [...this.state.sessions];
+    for (const [host, snap] of this.remoteSnapshots) {
+      sessions.push(...snap.sessions.map(session => ({ ...session, host })));
     }
-    return null;
+    const session = findSessionTarget(sessions, this.getMergedTeams(), idOrName);
+    if (!session) return null;
+    return { session, remoteHost: this.remoteSnapshots.has(session.host) ? session.host : undefined };
   }
 
   private refreshSessionMetadataFromDisk(session: AgentSession): boolean {
@@ -9051,27 +9034,6 @@ function normalizeLegacyStatus(raw: string): AgentSession["status"] {
     return raw;
   }
   return "completed";
-}
-
-function matchSessionInList(
-  sessions: AgentSession[],
-  teams: Team[],
-  target: string,
-): AgentSession | undefined {
-  const clean = target.trim();
-  const byId = sessions.find((s) => s.id === clean || s.tmuxSession === clean);
-  if (byId) return byId;
-
-  if (clean.includes("/")) {
-    const [teamName, agentName] = clean.split("/");
-    const team = teams.find((t) => t.name === teamName);
-    if (team) {
-      const exact = sessions.find((s) => s.teamId === team.id && s.name === agentName);
-      if (exact) return exact;
-    }
-  }
-
-  return sessions.find((s) => s.name === clean || s.boardProfile === clean);
 }
 
 function buildTmuxSessionName(scope: string, agentName: string, id: string): string {

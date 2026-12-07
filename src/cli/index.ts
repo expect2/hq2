@@ -1,3 +1,4 @@
+import { findSessionTarget } from "../shared/session-target.js";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -495,7 +496,7 @@ export async function runCli(argv: string[]): Promise<void> {
         const snap = await client.snapshot();
         const callerId = resolveCallerSessionId(snap);
         const caller = callerId ? snap.sessions.find((s) => s.id === callerId) : undefined;
-        const resolved = findPeerInSnapshot(snap, target, caller);
+        const resolved = findSessionTarget(snap.sessions, snap.teams, target, { caller, includeTitles: true });
         if (!resolved) {
           throw new Error(`Peer "${target}" not found. Run \`hq2 peers\` to see active sessions.`);
         }
@@ -609,7 +610,7 @@ export async function runCli(argv: string[]): Promise<void> {
         const target = flags.positionals[0];
         if (!target) throw new Error("Usage: hq2 attach <agent-or-team/agent> [--wait | --force]");
         let snap = await client.snapshot();
-        const session = findSessionInSnapshot(snap, target);
+        const session = findSessionTarget(snap.sessions, snap.teams, target);
         if (!session) throw new Error(`Session "${target}" not found.`);
 
         const isBusyStream =
@@ -2094,22 +2095,6 @@ async function runInteractiveAttach(snap: DaemonSnapshot, session: AgentSession)
   spawnSync("ssh", sshArgs, { stdio: "inherit" });
 }
 
-function findSessionInSnapshot(snap: DaemonSnapshot, target: string): AgentSession | undefined {
-  const clean = target.trim();
-  const direct = snap.sessions.find(
-    (s) => s.id === clean || s.tmuxSession === clean || s.name === clean || s.boardProfile === clean,
-  );
-  if (direct) return direct;
-  if (clean.includes("/")) {
-    const [teamName, agentName] = clean.split("/");
-    const team = snap.teams.find((t) => t.name === teamName);
-    if (team) {
-      return snap.sessions.find((s) => s.teamId === team.id && s.name === agentName);
-    }
-  }
-  return undefined;
-}
-
 const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "tui",
   "attach",
@@ -2215,49 +2200,6 @@ export function resolveCallerSessionId(snap: DaemonSnapshot, env = process.env):
   }
 
   return undefined;
-}
-
-function findPeerInSnapshot(
-  snap: DaemonSnapshot,
-  targetRaw: string,
-  caller?: AgentSession,
-): AgentSession | undefined {
-  const clean = targetRaw.trim().replace(/^@/, "");
-  if (!clean) return undefined;
-  const lower = clean.toLowerCase();
-
-  if (caller?.teamId && !clean.includes("/")) {
-    const sameTeam = snap.sessions.find(
-      (s) => s.id !== caller.id && s.teamId === caller.teamId && s.name.toLowerCase() === lower,
-    );
-    if (sameTeam) return sameTeam;
-  }
-
-  if (clean.includes("/")) {
-    const [teamName, agentName] = clean.split("/");
-    if ((teamName ?? "").toLowerCase() === "hq2" && agentName) {
-      const byHq2Prof = snap.sessions.find(
-        (s) => s.boardProfile?.toLowerCase() === agentName.toLowerCase(),
-      );
-      if (byHq2Prof) return byHq2Prof;
-    }
-    const team = snap.teams.find(
-      (t) => t.name.toLowerCase() === (teamName ?? "").toLowerCase() || t.id === teamName,
-    );
-    if (team && agentName) {
-      const m = snap.sessions.find(
-        (s) => s.teamId === team.id && s.name.toLowerCase() === agentName.toLowerCase(),
-      );
-      if (m) return m;
-    }
-  }
-
-  return (
-    snap.sessions.find((s) => s.boardProfile?.toLowerCase() === lower) ??
-    snap.sessions.find((s) => s.id === clean || s.tmuxSession === clean) ??
-    snap.sessions.find((s) => s.title?.trim().toLowerCase() === lower) ??
-    snap.sessions.find((s) => s.name.toLowerCase() === lower)
-  );
 }
 
 export function formatOrgChart(
@@ -2864,12 +2806,7 @@ async function handleArtifact(client: Hq2Client, args: string[]): Promise<void> 
       (g) => g.id === clean || g.name.toLowerCase() === lower,
     );
     if (group) return { conversationId: `group:${group.id}`, channel: group.boardChannel };
-    const solo = snap.sessions.find(
-      (s) =>
-        !s.teamId &&
-        s.kind !== "assistant" &&
-        (s.id === clean || s.name.toLowerCase() === lower || s.boardProfile?.toLowerCase() === lower),
-    );
+    const solo = findSessionTarget(snap.sessions.filter(s => !s.teamId && s.kind !== "assistant"), snap.teams, clean);
     if (solo) return { conversationId: `standalone:${solo.id}`, channel: `standalone:${solo.id}` };
     const validTeams = snap.teams.map((t) => `#${t.name}`);
     const validGroups = (snap.workspace?.groups ?? []).map((g) => g.name);

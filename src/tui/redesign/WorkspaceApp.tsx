@@ -297,10 +297,13 @@ export function WorkspaceApp({
   const panelPromptRef = useRef<PromptBoxHandle | null>(null);
   const streamScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const threadScrollRef = useRef<ScrollBoxRenderable | null>(null);
+  const activityScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const streamExpandRef = useRef<((targetIndex: number) => void) | null>(null);
   const threadExpandRef = useRef<((targetIndex: number) => void) | null>(null);
   const targetRef = useRef<WorkspaceNavTarget>(target);
   targetRef.current = target;
+  const activityIdxRef = useRef(activityIdx);
+  activityIdxRef.current = activityIdx;
 
   const isScrollBoxScrolledUp = useCallback((sb: ScrollBoxRenderable | null): boolean => {
     if (!sb || sb.isDestroyed) return false;
@@ -309,8 +312,13 @@ export function WorkspaceApp({
   }, []);
 
   const scrollPaneBy = useCallback(
-    (which: "stream" | "thread", delta: number) => {
-      const sb = which === "thread" ? threadScrollRef.current : streamScrollRef.current;
+    (which: "stream" | "thread" | "activity", delta: number) => {
+      const sb =
+        which === "thread"
+          ? threadScrollRef.current
+          : which === "activity"
+            ? activityScrollRef.current
+            : streamScrollRef.current;
       if (!sb || sb.isDestroyed) return;
       sb.scrollBy(delta);
       if (which === "stream" && delta > 0 && !isScrollBoxScrolledUp(sb)) {
@@ -320,11 +328,17 @@ export function WorkspaceApp({
     [isScrollBoxScrolledUp],
   );
 
-  const scrollPaneTo = useCallback((which: "stream" | "thread", pos: "top" | "bottom") => {
-    const sb = which === "thread" ? threadScrollRef.current : streamScrollRef.current;
-    const expandRef = which === "thread" ? threadExpandRef : streamExpandRef;
+  const scrollPaneTo = useCallback((which: "stream" | "thread" | "activity", pos: "top" | "bottom") => {
+    const sb =
+      which === "thread"
+        ? threadScrollRef.current
+        : which === "activity"
+          ? activityScrollRef.current
+          : streamScrollRef.current;
+    const expandRef =
+      which === "thread" ? threadExpandRef : which === "stream" ? streamExpandRef : null;
     if (pos === "top") {
-      expandRef.current?.(0);
+      expandRef?.current?.(0);
       if (sb && !sb.isDestroyed) {
         sb.scrollTo(0);
         sb.afterLayout(() => {
@@ -340,6 +354,16 @@ export function WorkspaceApp({
       }
       if (which === "stream") setUnreadBelowCount(0);
     }
+  }, []);
+
+  const scrollActivityIntoView = useCallback((itemId?: string) => {
+    const sb = activityScrollRef.current;
+    if (!sb || sb.isDestroyed || !itemId) return;
+    const nodeId = `act-${itemId}`;
+    sb.scrollChildIntoView(nodeId, { align: "nearest" });
+    sb.afterLayout(() => {
+      if (!sb.isDestroyed) sb.scrollChildIntoView(nodeId, { align: "nearest" });
+    });
   }, []);
 
   const scrollPostIntoView = useCallback((nextPostIdx: number, postId?: string) => {
@@ -1155,9 +1179,12 @@ export function WorkspaceApp({
 
         // 2. Named `/review <agent>` matches that specific waiting agent
         if (requestedAgent) {
-          const byName = pendingPosts.find(
-            (p) => p.authorName.toLowerCase() === requestedAgent,
-          );
+          const matches = pendingPosts.filter(p => p.authorName.toLowerCase() === requestedAgent);
+          if (matches.length > 1) {
+            pushToast("warn", "Several requests match " + requestedAgent + ". Select the request in Activity.");
+            return true;
+          }
+          const byName = matches[0];
           if (byName && openPendingPost(byName)) return true;
           pushToast("warn", `No waiting request from "${requestedAgent}" in this conversation.`);
           return true;
@@ -1268,6 +1295,13 @@ export function WorkspaceApp({
   // - Captures destination & clears submitted draft synchronously BEFORE the first await.
   // - On failure, restores ONLY to `submittedKey` in `draftsRef` and updates the live editor
   //   ONLY if the operator is still on `submittedKey` (NEVER clobbers another channel's draft!).
+  const hasAmbiguousRecipient = useCallback((draft: string, isThread: boolean) => {
+    if (!draft.includes("@")) return false;
+    const { ambiguity } = resolveComposerAudience({ draft, isThread, target, snapshot, workspace });
+    if (ambiguity) pushToast("warn", ambiguity);
+    return Boolean(ambiguity);
+  }, [target, snapshot, workspace, pushToast]);
+
   const submitMainDraft = useCallback(
     async (livePlainText: string) => {
       const submittedRaw = livePlainText;
@@ -1285,6 +1319,8 @@ export function WorkspaceApp({
         }
         return;
       }
+
+      if (hasAmbiguousRecipient(text, false)) return;
 
       // Capture destination & clear draft synchronously BEFORE the first await
       const answeringTarget = answeringRequest;
@@ -1410,6 +1446,7 @@ export function WorkspaceApp({
     [
       runSlashCommand,
       pushToast,
+      hasAmbiguousRecipient,
       target,
       backend,
       snapshot.sessions,
@@ -1442,6 +1479,7 @@ export function WorkspaceApp({
       const text = submittedRaw.trim();
       const submittedKey = activeThreadDraftKeyRef.current;
       if (!text || inFlightSendKeysRef.current.has(submittedKey)) return;
+      if (hasAmbiguousRecipient(text, true)) return;
 
       const currentConvId = activeConvId;
       const currentTeam = activeTeam;
@@ -1504,6 +1542,7 @@ export function WorkspaceApp({
       activeTeam,
       activeGroup,
       pushToast,
+      hasAmbiguousRecipient,
       threadCache,
       threadLoadErrors,
       localMessagesByConv,
@@ -2040,12 +2079,18 @@ export function WorkspaceApp({
       return;
     }
 
-    const activeScrollPane: "stream" | "thread" =
-      sidePanel?.kind === "thread" && (focusRegion === "panel" || focusRegion === "panel-composer")
-        ? "thread"
-        : "stream";
+    const activeScrollPane: "stream" | "thread" | "activity" =
+      target.kind === "activity"
+        ? "activity"
+        : sidePanel?.kind === "thread" && (focusRegion === "panel" || focusRegion === "panel-composer")
+          ? "thread"
+          : "stream";
     const activeScrollBox =
-      activeScrollPane === "thread" ? threadScrollRef.current : streamScrollRef.current;
+      activeScrollPane === "thread"
+        ? threadScrollRef.current
+        : activeScrollPane === "activity"
+          ? activityScrollRef.current
+          : streamScrollRef.current;
     const activeViewportH =
       activeScrollBox && !activeScrollBox.isDestroyed && activeScrollBox.viewport.height > 0
         ? activeScrollBox.viewport.height
@@ -2053,7 +2098,7 @@ export function WorkspaceApp({
     const pageStep = Math.max(4, Math.floor(activeViewportH * 0.85));
     const halfPage = Math.max(2, Math.floor(activeViewportH * 0.5));
 
-    // PgUp / PgDn / Home / End: ALWAYS route to the focused pane (ThreadDrawer when Thread has focus!)
+    // PgUp / PgDn / Home / End: ALWAYS route to the focused pane (Activity, ThreadDrawer, or Stream!)
     if (
       key.name === "pageup" ||
       key.name === "pagedown" ||
@@ -2073,6 +2118,9 @@ export function WorkspaceApp({
           postIdxRef.current = 0;
           setPostIdx(0);
           setCardActionIdx(0);
+        } else if (activeScrollPane === "activity") {
+          activityIdxRef.current = 0;
+          setActivityIdx(0);
         }
       } else if (key.name === "end") {
         scrollPaneTo(activeScrollPane, "bottom");
@@ -2081,6 +2129,11 @@ export function WorkspaceApp({
           postIdxRef.current = last;
           setPostIdx(last);
           setCardActionIdx(0);
+        } else if (activeScrollPane === "activity") {
+          const allLen = awaiting.length + forYou.length;
+          const last = Math.max(0, allLen - 1);
+          activityIdxRef.current = last;
+          setActivityIdx(last);
         }
       }
       return;
@@ -2372,16 +2425,45 @@ export function WorkspaceApp({
         const allAct = [...awaiting, ...forYou];
         if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
           key.preventDefault();
-          setActivityIdx((i) => (allAct.length ? (i - 1 + allAct.length) % allAct.length : 0));
+          const next = allAct.length ? (activityIdxRef.current - 1 + allAct.length) % allAct.length : 0;
+          activityIdxRef.current = next;
+          setActivityIdx(next);
+          scrollActivityIntoView(allAct[next]?.id);
         } else if (key.name === "down" || (!key.ctrl && !key.meta && key.sequence === "j")) {
           key.preventDefault();
-          setActivityIdx((i) => (allAct.length ? (i + 1) % allAct.length : 0));
+          const next = allAct.length ? (activityIdxRef.current + 1) % allAct.length : 0;
+          activityIdxRef.current = next;
+          setActivityIdx(next);
+          scrollActivityIntoView(allAct[next]?.id);
+        } else if (key.ctrl && key.name === "u") {
+          key.preventDefault();
+          scrollPaneBy("activity", -halfPage);
+        } else if (key.ctrl && key.name === "d") {
+          key.preventDefault();
+          scrollPaneBy("activity", halfPage);
+        } else if (!key.ctrl && !key.meta && key.sequence === "u") {
+          key.preventDefault();
+          scrollPaneBy("activity", -halfPage);
+        } else if (!key.ctrl && !key.meta && key.sequence === "d") {
+          key.preventDefault();
+          scrollPaneBy("activity", halfPage);
+        } else if (!key.ctrl && !key.meta && (key.sequence === "f" || key.sequence === " " || key.name === "space")) {
+          key.preventDefault();
+          scrollPaneBy("activity", pageStep);
+        } else if (!key.ctrl && !key.meta && (key.sequence === "b" || key.sequence === "w")) {
+          key.preventDefault();
+          scrollPaneBy("activity", -pageStep);
         } else if (!key.ctrl && !key.meta && key.sequence === "g") {
           key.preventDefault();
+          activityIdxRef.current = 0;
           setActivityIdx(0);
+          scrollPaneTo("activity", "top");
         } else if (!key.ctrl && !key.meta && key.sequence === "G") {
           key.preventDefault();
-          setActivityIdx(Math.max(0, allAct.length - 1));
+          const last = Math.max(0, allAct.length - 1);
+          activityIdxRef.current = last;
+          setActivityIdx(last);
+          scrollPaneTo("activity", "bottom");
         } else if (key.name === "left" || (!key.ctrl && !key.meta && (key.sequence === "h" || key.sequence === "q"))) {
           key.preventDefault();
           if (!layout.showSidebar) setSidebarRevealed(true);
@@ -2394,7 +2476,7 @@ export function WorkspaceApp({
           setPaletteOpen(true);
         } else if (key.name === "return" || key.name === "kpenter") {
           key.preventDefault();
-          const chosen = allAct[Math.min(activityIdx, allAct.length - 1)];
+          const chosen = allAct[Math.min(activityIdxRef.current, Math.max(0, allAct.length - 1))];
           if (chosen) activateActivityItem(chosen);
         }
       } else if (target.kind === "session" && activeTier2Session) {
@@ -2827,6 +2909,7 @@ export function WorkspaceApp({
               selectedIndex={activityIdx}
               narrowMode={layout.narrowMode}
               previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
+              scrollboxRef={activityScrollRef}
               onOpenMenu={handleOpenMenu}
               onSelect={handleSelectActivity}
             />

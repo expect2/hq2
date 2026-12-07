@@ -71,6 +71,8 @@ export interface ArtifactCardAction {
 }
 
 export interface ArtifactRevision {
+  /** Publishing session, stable even if its team or Board profile changes. */
+  authorSessionId?: string;
   number: number;
   /** Exact canonical reference, e.g. `A17@2`. */
   ref: string;

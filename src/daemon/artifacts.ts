@@ -38,6 +38,7 @@ export interface WalkthroughStopInput {
 }
 
 export interface PublishArtifactInput {
+  authorSessionId?: string;
   title?: string;
   summary: string;
   author: string;
@@ -488,6 +489,7 @@ export class ArtifactStore {
             )
           : undefined;
       const revision: ArtifactRevision = {
+        ...(input.authorSessionId ? { authorSessionId: input.authorSessionId } : {}),
         number: nextNum,
         ref: revRef,
         createdAt: now,
@@ -539,6 +541,7 @@ export class ArtifactStore {
           )
         : undefined;
     const revision: ArtifactRevision = {
+      ...(input.authorSessionId ? { authorSessionId: input.authorSessionId } : {}),
       number: 1,
       ref: revRef,
       createdAt: now,

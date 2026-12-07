@@ -19,7 +19,9 @@ import {
   type FetchLike,
 } from "./board-http.js";
 import {
+  ambiguousAgentMention,
   extractNormalizedMentions,
+  parseAgentMentions,
   groupConversationId,
   resolveGroupMemberSessions,
   resolveHumanMessageRecipients,
@@ -37,6 +39,7 @@ export interface WorkspaceRoutingContext {
   /** Persisted decision/question threadId -> asking agent profile (survives daemon restarts; review 476 #2). */
   decisionThreadAuthors?: Readonly<Record<string, string>>;
   assistantSession?: AgentSession;
+  onAmbiguousMention?: (message: string) => void;
   onGuestReinvited?: (threadId: string, profile: string) => void;
   onDecisionThreadRoot?: (threadId: string, authorProfile: string) => void;
 }
@@ -1126,7 +1129,6 @@ export class BoardRouter {
         participants.add(authorProfile);
       }
 
-      const mentions = extractMentions(msg.text);
       const removedGuestsInThread = new Set(
         (workspace?.removedThreadGuests[threadId] ?? []).map((p) => p.toLowerCase()),
       );
@@ -1176,19 +1178,19 @@ export class BoardRouter {
         }
       }
 
+      const channelTeam = teamsByChannel.get(channel);
+      const channelGroup = groupsByChannel.get(channel);
+      const channelMembers: AgentSession[] = channelGroup
+        ? resolveGroupMemberSessions(channelGroup, sessions, workspace?.assistantSession)
+        : channelTeam
+          ? sessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
+          : [];
+      const allPool: AgentSession[] =
+        workspace?.assistantSession && !sessions.some((s) => s.id === workspace.assistantSession!.id)
+          ? [...sessions, workspace.assistantSession]
+          : sessions;
       // Redesigned unified single-decision human routing (spec §§3.3–3.5)
       if (workspace && isHuman) {
-        const channelTeam = teamsByChannel.get(channel);
-        const channelGroup = groupsByChannel.get(channel);
-        const channelMembers: AgentSession[] = channelGroup
-          ? resolveGroupMemberSessions(channelGroup, sessions, workspace.assistantSession)
-          : channelTeam
-            ? sessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
-            : [];
-        const allPool: AgentSession[] =
-          workspace.assistantSession && !sessions.some((s) => s.id === workspace.assistantSession!.id)
-            ? [...sessions, workspace.assistantSession]
-            : sessions;
         const convId = channelGroup
           ? groupConversationId(channelGroup.id)
           : channelTeam
@@ -1225,6 +1227,7 @@ export class BoardRouter {
           decisionAuthorProfile,
         });
 
+        if (resolved.ambiguity) workspace.onAmbiguousMention?.(resolved.ambiguity);
         for (const prof of resolved.reinvitedGuestProfiles) {
           workspace.onGuestReinvited?.(threadId, prof);
         }
@@ -1241,6 +1244,12 @@ export class BoardRouter {
       }
 
       // Agent-to-agent messages (and legacy compatibility when `workspace` is omitted)
+      const mentions = parseAgentMentions(msg.text);
+      const ambiguity = ambiguousAgentMention(mentions, channelMembers, allPool);
+      if (ambiguity) {
+        workspace?.onAmbiguousMention?.(ambiguity);
+        continue;
+      }
       for (const session of sessions) {
         if (session.desiredState !== "running") continue;
         if (!session.boardProfile) continue;
@@ -1250,26 +1259,18 @@ export class BoardRouter {
         if (authorProfile && authorProfile === profileLower) continue;
 
         const team = session.teamId ? teamsById.get(session.teamId) : undefined;
-        const teamChannel = team ? normalizeChannel(team.boardChannel) : undefined;
-        const channelGroup = groupsByChannel.get(channel);
-        const inOwnGroupChannel = Boolean(
-          channelGroup &&
-            resolveGroupMemberSessions(channelGroup, sessions, workspace?.assistantSession).some(
-              (m) => m.id === session.id,
-            ),
-        );
-        const inOwnTeamChannel = teamChannel === channel || inOwnGroupChannel;
+        const inOwnTeamChannel = channelMembers.some(member => member.id === session.id);
         const teamNameLower = team?.name.toLowerCase();
 
         const teamMention = Boolean(
           teamNameLower &&
-            (mentions.has(teamNameLower) || mentions.has(`team/${teamNameLower}`)),
+            (mentions.bare.has(teamNameLower) || mentions.qualified.has(`team/${teamNameLower}`)),
         );
 
         const explicitMention =
-          mentions.has(profileLower) ||
+          (mentions.bare.has(profileLower) || mentions.profiles.has(profileLower)) ||
           teamMention ||
-          (inOwnTeamChannel && (mentions.has(session.name.toLowerCase()) || mentions.has("all")));
+          (inOwnTeamChannel && (mentions.bare.has(session.name.toLowerCase()) || mentions.bare.has("all")));
 
         const isRemovedGuest = removedGuestsInThread.has(profileLower);
         if (isRemovedGuest && !explicitMention) continue;

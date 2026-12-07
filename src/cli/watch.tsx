@@ -1,3 +1,4 @@
+import { findSessionTarget } from "../shared/session-target.js";
 import type { TextareaRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -44,15 +45,13 @@ export function WatchAgentView({ client, target, onTakeControl }: WatchAgentView
   const [guardIdx, setGuardIdx] = useState(0);
   const textareaRef = useRef<TextareaRenderable | null>(null);
 
-  const session = useMemo(() => {
-    const list = snapshot?.sessions ?? [];
-    const lower = target.toLowerCase();
-    return list.find(
-      (s) =>
-        s.id === target ||
-        s.name.toLowerCase() === lower ||
-        s.boardProfile?.toLowerCase() === lower,
-    );
+  const { session, targetError } = useMemo(() => {
+    if (!snapshot) return {};
+    try {
+      return { session: findSessionTarget(snapshot.sessions, snapshot.teams, target) };
+    } catch (error) {
+      return { targetError: error instanceof Error ? error.message : String(error) };
+    }
   }, [snapshot, target]);
 
   const fetchTranscript = useCallback(
@@ -343,7 +342,7 @@ export function WatchAgentView({ client, target, onTakeControl }: WatchAgentView
       >
         {visibleLines.length === 0 ? (
           <text fg={T.muted}>
-            {session ? "No transcript items yet. Send a direct message below." : `Waiting for ${target}…`}
+            {session ? "No transcript items yet. Send a direct message below." : targetError ?? `Waiting for ${target}…`}
           </text>
         ) : (
           visibleLines.map((line, idx) => (

@@ -1,4 +1,5 @@
-import { memo } from "react";
+import type { ScrollBoxRenderable } from "@opentui/core";
+import { memo, type MutableRefObject } from "react";
 import { T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge } from "../wordmark.js";
@@ -14,6 +15,7 @@ export interface ActivityPaneProps {
   selectedIndex: number;
   narrowMode: boolean;
   previewBadge?: boolean;
+  scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   onOpenMenu?: () => void;
   onSelect: (item: ActivityItem, index: number) => void;
 }
@@ -51,6 +53,7 @@ export const ActivityPane = memo(function ActivityPane({
   selectedIndex,
   narrowMode,
   previewBadge,
+  scrollboxRef,
   onOpenMenu,
   onSelect,
 }: ActivityPaneProps) {
@@ -79,6 +82,7 @@ export const ActivityPane = memo(function ActivityPane({
     return (
       <box
         key={item.id}
+        id={`act-${item.id}`}
         height={2}
         width={width - 2}
         marginLeft={1}
@@ -145,6 +149,9 @@ export const ActivityPane = memo(function ActivityPane({
       </box>
 
       <scrollbox
+        ref={(el: ScrollBoxRenderable | null) => {
+          if (scrollboxRef) scrollboxRef.current = el;
+        }}
         focused={focused}
         flexGrow={1}
         flexShrink={1}
