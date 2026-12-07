@@ -658,15 +658,23 @@ export class BoardRouter {
   /**
    * Lists threads across the board or for a specific channel.
    */
-  async listThreads(options?: { channel?: string; limit?: number }): Promise<BoardThreadSummary[]> {
+  async listThreads(options?: {
+    channel?: string;
+    limit?: number;
+    fresh?: boolean;
+    throwOnError?: boolean;
+  }): Promise<BoardThreadSummary[]> {
     // Every open TUI asks for this on each Board message, and on team boards one listing
     // costs a CLI process per channel. Callers asking for the same listing share one
-    // in-flight request and reuse its result for a few seconds.
+    // in-flight request and reuse its result for a few seconds unless `fresh: true` is passed
+    // (e.g. pre-retry deduplication checks, astra 904).
     const key = `${options?.channel ? normalizeChannel(options.channel) : ""}|${options?.limit ?? ""}`;
-    const cached = this.threadListCache.get(key);
-    if (cached && Date.now() - cached.at < this.threadListCacheMs) return cached.result;
-    const inFlight = this.threadListInFlight.get(key);
-    if (inFlight) return inFlight;
+    if (!options?.fresh) {
+      const cached = this.threadListCache.get(key);
+      if (cached && Date.now() - cached.at < this.threadListCacheMs) return cached.result;
+      const inFlight = this.threadListInFlight.get(key);
+      if (inFlight) return inFlight;
+    }
 
     const request = this.listThreadsUncached(options)
       .then((result) => {
@@ -674,15 +682,20 @@ export class BoardRouter {
         return result;
       })
       .finally(() => {
-        this.threadListInFlight.delete(key);
+        if (!options?.fresh) {
+          this.threadListInFlight.delete(key);
+        }
       });
-    this.threadListInFlight.set(key, request);
+    if (!options?.fresh) {
+      this.threadListInFlight.set(key, request);
+    }
     return request;
   }
 
   private async listThreadsUncached(options?: {
     channel?: string;
     limit?: number;
+    throwOnError?: boolean;
   }): Promise<BoardThreadSummary[]> {
     const target = this.getResolvedTarget();
     const args = ["board", "read"];
@@ -704,7 +717,10 @@ export class BoardRouter {
         this.mergeCachedMessages(messages);
       }
       return buildThreadSummaries(messages);
-    } catch {
+    } catch (err) {
+      if (options?.throwOnError) {
+        throw err instanceof Error ? err : new Error(extractCliError(err) || "Failed to read Board channel");
+      }
       // On team boards where channel-less `board read` is disallowed, fan out across known channels.
       if (!options?.channel) {
         try {

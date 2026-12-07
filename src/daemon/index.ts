@@ -6709,8 +6709,15 @@ export class Hq2Daemon {
     return this.boardRouter.listChannels();
   }
 
-  listBoardThreads(channel?: string): Promise<BoardThreadSummary[]> {
-    return this.boardRouter.listThreads({ channel });
+  listBoardThreads(
+    channel?: string,
+    options?: { fresh?: boolean; throwOnError?: boolean },
+  ): Promise<BoardThreadSummary[]> {
+    return this.boardRouter.listThreads({
+      channel,
+      fresh: options?.fresh,
+      throwOnError: options?.throwOnError,
+    });
   }
 
   readBoardThread(
@@ -8246,7 +8253,10 @@ export class Hq2Daemon {
       case "board.listChannels":
         return this.listBoardChannels();
       case "board.listThreads":
-        return this.listBoardThreads(typeof p.channel === "string" ? p.channel : undefined);
+        return this.listBoardThreads(typeof p.channel === "string" ? p.channel : undefined, {
+          fresh: p.fresh === true,
+          throwOnError: p.throwOnError === true,
+        });
       case "board.readThread":
         return this.readBoardThread(String(p.threadId), {
           tail: typeof p.tail === "number" ? p.tail : undefined,

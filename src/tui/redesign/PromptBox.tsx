@@ -46,7 +46,6 @@ export interface PromptBoxProps {
   /** Native Enter submit handler receiving the live `plainText` straight from `<textarea>`. */
   onSubmit: (plainText: string) => void;
   extraTopBar?: { label: string; actionLabel?: string; onAction?: () => void } | null;
-  checkboxLine?: { label: string; checked: boolean; onToggle: () => void } | null;
   sending?: boolean;
   /** Maximum visible wrapped lines before internal scrolling kicks in (default 6; 4 on 24-row terminals, 8 on tall terminals). */
   maxLines?: number;
@@ -95,7 +94,6 @@ export const PromptBox = memo(function PromptBox({
   computeCompletions,
   onSubmit,
   extraTopBar,
-  checkboxLine,
   sending,
   maxLines = 6,
   textareaRef,
@@ -310,24 +308,6 @@ export const PromptBox = memo(function PromptBox({
               {extraTopBar.actionLabel}
             </text>
           ) : null}
-        </box>
-      ) : null}
-
-      {/* Optional "Also send to #channel" toggle in threads */}
-      {checkboxLine ? (
-        <box
-          height={1}
-          width={width}
-          paddingLeft={2}
-          backgroundColor={T.paper}
-          onMouseDown={checkboxLine.onToggle}
-        >
-          <text>
-            <span fg={checkboxLine.checked ? T.focus : T.muted}>
-              {checkboxLine.checked ? "☑ " : "☐ "}
-            </span>
-            <span fg={checkboxLine.checked ? T.ink : T.muted}>{checkboxLine.label}</span>
-          </text>
         </box>
       ) : null}
 
