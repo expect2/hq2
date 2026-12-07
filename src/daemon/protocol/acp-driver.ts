@@ -80,6 +80,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private turnToolCount = 0;
   private readonly pendingPermissions = new Map<string, PendingAcpPermission>();
   private readonly startedTools = new Set<string>();
+  private readonly handoffWaiters = new Set<() => void>();
   private stopping = false;
 
   constructor(private readonly opts: AcpProtocolDriverOptions) {}
@@ -112,6 +113,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       onExit: (code, signal, stderrLines) => {
         this.turnActive = false;
         this.activePromptCount = 0;
+        this.handoffWaiters.clear();
         this.pendingPermissions.clear();
         this.acpSessionId = null;
         this.initPromise = null;
@@ -275,12 +277,61 @@ export class AcpProtocolDriver implements ProtocolDriver {
     if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
     if (this.pendingPermissions.size > 0) return false;
     try {
+      let settled: boolean | null = null;
+      let resolveOutcome!: (accepted: boolean) => void;
+      const outcome = new Promise<boolean>((resolve) => {
+        resolveOutcome = resolve;
+      });
+      const onHandoff = () => {
+        if (settled === null) {
+          settled = true;
+          resolveOutcome(true);
+        }
+      };
+      this.handoffWaiters.add(onHandoff);
+
       const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
         sessionId: this.acpSessionId,
         prompt: [{ type: "text", text: prompt }],
       });
-      void this.trackPromptRequest(promptPromise);
-      return true;
+      const guarded = promptPromise.then(
+        (res) => {
+          if (settled === null) {
+            settled = true;
+            resolveOutcome(true);
+          }
+          return res;
+        },
+        (err) => {
+          if (settled === null) {
+            settled = false;
+            resolveOutcome(false);
+          }
+          throw err;
+        },
+      );
+      void this.trackPromptRequest(guarded, {
+        steerPrompt: prompt,
+        wasRejectedBeforeReturn: () => settled === false,
+      });
+
+      // Give the ACP server a brief window to either hand off the earlier prompt (2–10ms in agy acp)
+      // or explicitly reject the overlapping `session/prompt` (e.g. JSON-RPC -32602 busy error).
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const accepted = await Promise.race([
+        outcome,
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => {
+            if (settled === null) {
+              settled = true;
+            }
+            resolve(true);
+          }, 35);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      this.handoffWaiters.delete(onHandoff);
+      return accepted;
     } catch {
       return false;
     }
@@ -288,13 +339,20 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
   private async trackPromptRequest(
     promptPromise: Promise<Record<string, unknown>>,
+    options?: {
+      steerPrompt?: string;
+      wasRejectedBeforeReturn?: () => boolean;
+    },
   ): Promise<void> {
     this.activePromptCount += 1;
     try {
       const res = (await promptPromise) ?? {};
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
       if (this.activePromptCount > 0) {
-        // An overlapping steering `session/prompt` took over the run; wait for the last one.
+        // An overlapping steering `session/prompt` took over the run; unblock handoff waiters and wait for the last one.
+        for (const notify of [...this.handoffWaiters]) {
+          notify();
+        }
         return;
       }
 
@@ -331,6 +389,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
     } catch (err) {
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
       if (this.activePromptCount > 0) {
+        // An overlapping steering prompt was rejected while the original run is still active.
+        // If steerTurn() already returned `true`, notify the manager so it re-queues the prompt
+        // and warns without losing the correction; if steerTurn() caught it before returning,
+        // steerTurn() returns `false` so the caller queues cleanly right away.
+        if (options?.steerPrompt && !options.wasRejectedBeforeReturn?.()) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          this.opts.callbacks.onSteerRejected?.(options.steerPrompt, errMsg);
+        }
         return;
       }
       this.turnActive = false;

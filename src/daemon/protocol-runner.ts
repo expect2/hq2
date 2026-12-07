@@ -86,11 +86,15 @@ interface ProtocolRuntimeEntry {
   session: AgentSession;
   driver: ProtocolDriver | null;
   busy: boolean;
+  /** Monotonic counter incremented on every dispatched turn so delayed steers never cross into a later run. */
+  runSeq: number;
   /** True while the next turn is being assembled (board notes are being collected). */
   draining: boolean;
   queue: QueuedPrompt[];
   /** Serializes concurrent native steering writes so back-to-back corrections preserve strict send order. */
   steerChain: Promise<unknown>;
+  /** Source metadata of the most recent native steer attempt (used if the driver rejects it asynchronously). */
+  lastSteerSource?: UserMessageSource;
   closingForAttach: boolean;
   closingForStop: boolean;
   pendingInteraction: PendingInteraction | null;
@@ -273,6 +277,7 @@ export class ProtocolSessionManager {
         session,
         driver: null,
         busy: false,
+        runSeq: 0,
         draining: false,
         queue: [],
         steerChain: Promise.resolve(),
@@ -416,6 +421,17 @@ export class ProtocolSessionManager {
   }
 
   /**
+   * Returns the monotonic run identity for the currently executing turn, or `null` if idle/draining.
+   * Callers preparing a steering prompt across an `await` capture this up front and pass it as
+   * `expectedRunSeq` to `tryNativeSteer()` so a late write can never bleed into a subsequent run.
+   */
+  getActiveRunSeq(sessionId: string): number | null {
+    const entry = this.entries.get(sessionId);
+    if (!entry || !entry.busy || entry.draining) return null;
+    return entry.runSeq;
+  }
+
+  /**
    * True while the next turn is being assembled. No turn is running yet, but anything
    * sent now must queue so it cannot start a competing turn.
    */
@@ -486,6 +502,39 @@ export class ProtocolSessionManager {
   }
 
   /**
+   * Queues a message without starting a turn (used e.g. when an interactive tmux session
+   * is busy, waiting for input, or attached and must not be interrupted or torn down).
+   */
+  enqueueMessage(
+    session: AgentSession,
+    prompt: string,
+    options?: { source?: UserMessageSource },
+  ): boolean {
+    const trimmed = prompt.trim();
+    if (!trimmed) return false;
+    const entry = this.getOrCreateEntry(session);
+    entry.queue.push({
+      text: trimmed,
+      source: options?.source,
+      queuedAt: new Date().toISOString(),
+    });
+    this.hooks.onQueueChanged(session.id, entry.queue.length);
+    return true;
+  }
+
+  /**
+   * Removes and returns all queued prompts for a session (used when flushing queued DMs
+   * to a non-protocol interactive tmux session once it becomes idle and detached).
+   */
+  takeQueuedPrompts(sessionId: string): QueuedPrompt[] {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.queue.length === 0) return [];
+    const items = entry.queue.splice(0, entry.queue.length);
+    this.hooks.onQueueChanged(sessionId, 0);
+    return items;
+  }
+
+  /**
    * Attempts native in-place steering on an active run WITHOUT ever interrupting the turn or
    * bypassing a pending permission/question interaction. Returns `true` iff the driver accepted
    * the correction in-flight; returns `false` so the caller can cleanly queue instead.
@@ -493,15 +542,22 @@ export class ProtocolSessionManager {
   async tryNativeSteer(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource },
+    options?: { source?: UserMessageSource; expectedRunSeq?: number },
   ): Promise<boolean> {
     const trimmed = prompt.trim();
     if (!trimmed) return false;
     const entry = this.entries.get(session.id);
     if (!entry) return false;
 
+    // Bind to the active run synchronously BEFORE queueing on `steerChain` so a delayed ack
+    // from an earlier steer can never let this correction spill into a later unrelated run.
+    const expectedRunSeq =
+      options?.expectedRunSeq ?? (entry.busy && !entry.draining ? entry.runSeq : null);
+    if (expectedRunSeq === null) return false;
+
     const run = async (): Promise<boolean> => {
       if (
+        entry.runSeq !== expectedRunSeq ||
         !entry.busy ||
         entry.draining ||
         entry.pendingInteraction ||
@@ -510,6 +566,7 @@ export class ProtocolSessionManager {
       ) {
         return false;
       }
+      entry.lastSteerSource = options?.source;
       const ok = await entry.driver.steerTurn(trimmed);
       if (!ok) return false;
       const store = this.getStore(entry.sessionId);
@@ -558,7 +615,11 @@ export class ProtocolSessionManager {
       !isLocalModelSwitch &&
       options?.steerIfBusy === true
     ) {
-      const steered = await this.tryNativeSteer(session, trimmed, { source: options?.source });
+      const expectedRunSeq = entry.runSeq;
+      const steered = await this.tryNativeSteer(session, trimmed, {
+        source: options?.source,
+        expectedRunSeq,
+      });
       if (steered) {
         return { queued: false, steered: true };
       }
@@ -827,6 +888,7 @@ export class ProtocolSessionManager {
     });
 
     entry.busy = true;
+    entry.runSeq += 1;
     entry.streamedAssistantInTurn = false;
     entry.turnHadModelActivity = false;
     entry.turnCompletedInRun = false;
@@ -1281,6 +1343,24 @@ export class ProtocolSessionManager {
         });
       },
 
+      onSteerRejected: (prompt, reason) => {
+        const trimmed = prompt.trim();
+        if (trimmed) {
+          entry.queue.push({
+            text: trimmed,
+            source: entry.lastSteerSource,
+            queuedAt: new Date().toISOString(),
+          });
+          this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+        }
+        store.push({
+          id: store.nextId("n"),
+          kind: "notice",
+          text: `Active run rejected steering (${reason}); queued for after this run`,
+          timestamp: new Date().toISOString(),
+        });
+      },
+
       onNotice: (message) => {
         store.push({
           id: store.nextId("n"),
@@ -1397,6 +1477,7 @@ export class ProtocolSessionManager {
   private ensureBusyForSpontaneousActivity(entry: ProtocolRuntimeEntry, action: string): void {
     if (entry.busy) return;
     entry.busy = true;
+    entry.runSeq += 1;
     entry.streamedAssistantInTurn = false;
     entry.turnHadModelActivity = false;
     entry.turnCompletedInRun = false;

@@ -263,6 +263,8 @@ export class Hq2Daemon {
   private readonly remoteProxies = new Map<string, RemoteHostProxy>();
   private readonly remoteSnapshots = new Map<string, DaemonSnapshot>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Reserves strict arrival order for concurrent Board wakeups attempting in-place steering. */
+  private readonly sessionWakeupSteerChain = new Map<string, Promise<unknown>>();
   private readonly quotaStaggerTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly postResetProbing = new Map<
     string,
@@ -4560,24 +4562,22 @@ export class Hq2Daemon {
       }
     }
 
-    // 2. Protocol-first delivery for programmatic text messages (Space composer, plugins, moves)
+    // 2. Protocol-first delivery & interactive queue protection for ordinary text messages
+    //    (Space composer, plugins, moves). Explicit terminal controls (`literal: false` or
+    //    short non-textOnly permission keys) bypass queueing and go straight to the terminal.
     const isPermissionKey =
       options?.literal === false ||
-      (session.status === "waiting_for_input" &&
+      (options?.textOnly !== true &&
+        session.status === "waiting_for_input" &&
         input.length <= 2 &&
         session.runtimeMode === "interactive");
-    if (
-      !isPermissionKey &&
-      this.supportsProtocol(session.harness) &&
-      session.attachedClients === 0 &&
-      input.trim().length > 0
-    ) {
+    if (!isPermissionKey && input.trim().length > 0) {
       // Direct human messages steer an active protocol run in place by default (unless explicitly queued);
       // peer/automated messages and messages sent while waiting on a permission stay queued.
       const steerIfBusy =
         options?.delivery !== "queue" &&
         (options?.delivery === "steer" || options?.source?.kind === "human");
-      if (session.runtimeMode === "protocol") {
+      if (session.runtimeMode === "protocol" && this.supportsProtocol(session.harness)) {
         const res = await this.protocolManager.sendMessage(session, input, {
           source: options?.source,
           steerIfBusy,
@@ -4588,25 +4588,47 @@ export class Hq2Daemon {
           queued: Boolean(res?.queued),
         };
       }
-      // Seamlessly hand back an idle unattached interactive tmux TUI to protocol mode
-      // so messages NEVER get stuck in a TUI textarea!
-      if (session.harnessSessionId) {
-        // Sync any turns that happened in interactive tmux from disk before switching to protocol mode
-        this.syncClaudeControlModel(session);
-        this.protocolManager.syncFromDisk(session, 160);
-        await this.tmux.killSession(session.tmuxSession);
-        session.runtimeMode = "protocol";
-        this.saveState();
-        this.broadcast({ type: "session.updated", session });
-        const res = await this.protocolManager.sendMessage(session, input, {
-          source: options?.source,
-          steerIfBusy,
-        });
-        return {
-          delivered: !res?.queued,
-          steered: Boolean(res?.steered),
-          queued: Boolean(res?.queued),
-        };
+      if (session.runtimeMode === "interactive") {
+        const interactiveReadyForHandback =
+          options?.delivery !== "queue" &&
+          session.attachedClients === 0 &&
+          session.status === "completed" &&
+          !this.isSessionQuotaPaused(session.id);
+        // Never kill an active/waiting interactive terminal or inject an ordinary composer DM
+        // straight into an attached/busy/waiting terminal — queue until idle and detached!
+        if (
+          !interactiveReadyForHandback &&
+          (options?.textOnly === true ||
+            options?.delivery === "queue" ||
+            this.supportsProtocol(session.harness))
+        ) {
+          this.protocolManager.enqueueMessage(session, input, { source: options?.source });
+          return { delivered: false, steered: false, queued: true };
+        }
+        // Seamlessly hand back an idle unattached interactive tmux TUI to protocol mode
+        // so messages NEVER get stuck in a TUI textarea!
+        if (
+          interactiveReadyForHandback &&
+          this.supportsProtocol(session.harness) &&
+          session.harnessSessionId
+        ) {
+          // Sync any turns that happened in interactive tmux from disk before switching to protocol mode
+          this.syncClaudeControlModel(session);
+          this.protocolManager.syncFromDisk(session, 160);
+          await this.tmux.killSession(session.tmuxSession);
+          session.runtimeMode = "protocol";
+          this.saveState();
+          this.broadcast({ type: "session.updated", session });
+          const res = await this.protocolManager.sendMessage(session, input, {
+            source: options?.source,
+            steerIfBusy,
+          });
+          return {
+            delivered: !res?.queued,
+            steered: Boolean(res?.steered),
+            queued: Boolean(res?.queued),
+          };
+        }
       }
     }
 
@@ -4810,7 +4832,13 @@ export class Hq2Daemon {
       this.updateWaitingBanner();
     }
 
-    if (res.shouldScheduleWakeupFlush) {
+    if (
+      res.shouldScheduleWakeupFlush ||
+      (session.runtimeMode === "interactive" &&
+        session.status === "completed" &&
+        session.attachedClients === 0 &&
+        this.protocolManager.getQueuedCount(session.id) > 0)
+    ) {
       this.scheduleWakeupFlush(session.id);
     }
     if (res.sessionEnded && session.desiredState === "running") {
@@ -5061,18 +5089,62 @@ export class Hq2Daemon {
 
       if (!canDeliverNow) {
         if (this.canSteerSessionForWakeup(session, effectiveEvent)) {
-          const ch = effectiveEvent.channel.startsWith("#")
-            ? effectiveEvent.channel
-            : `#${effectiveEvent.channel}`;
-          const steerPrompt =
-            customPromptText ?? (await this.renderThreadNotes(session, [effectiveEvent]));
-          if (steerPrompt) {
-            const steered = await this.protocolManager.tryNativeSteer(session, steerPrompt, {
-              source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-            });
-            if (steered) {
-              this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
-              return { delivered: true, steered: true, queued: false };
+          // Reserve both the target run identity AND strict arrival order synchronously
+          // BEFORE any `await` (e.g. Board context fetch / renderThreadNotes), so:
+          // 1. Consecutive Board corrections never invert when preparing the first takes longer.
+          // 2. A correction can never spill into a later unrelated run if the first run finishes.
+          const expectedRunSeq = this.protocolManager.getActiveRunSeq(session.id);
+          const prevChain = this.sessionWakeupSteerChain.get(session.id) ?? Promise.resolve();
+          let releaseTurn!: () => void;
+          const myTurn = new Promise<void>((r) => {
+            releaseTurn = r;
+          });
+          const tail = prevChain.then(
+            () => myTurn,
+            () => myTurn,
+          );
+          this.sessionWakeupSteerChain.set(session.id, tail);
+
+          try {
+            const ch = effectiveEvent.channel.startsWith("#")
+              ? effectiveEvent.channel
+              : `#${effectiveEvent.channel}`;
+            const steerPrompt =
+              customPromptText ?? (await this.renderThreadNotes(session, [effectiveEvent]));
+            await prevChain;
+            if (
+              !this.shuttingDown &&
+              steerPrompt &&
+              expectedRunSeq !== null &&
+              this.canSteerSessionForWakeup(session, effectiveEvent)
+            ) {
+              const steered = await this.protocolManager.tryNativeSteer(session, steerPrompt, {
+                source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+                expectedRunSeq,
+              });
+              if (steered) {
+                this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+                return { delivered: true, steered: true, queued: false };
+              }
+            }
+            coalesceWakeup(session.queuedWakeups, effectiveEvent);
+            this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
+            this.saveState();
+            this.broadcast({ type: "session.updated", session });
+            if (
+              session.status === "completed" &&
+              !this.protocolManager.isBusy(session.id) &&
+              !this.protocolManager.isDraining(session.id) &&
+              !this.isSessionQuotaPaused(session.id) &&
+              !this.flushTimers.has(session.id)
+            ) {
+              this.scheduleWakeupFlush(session.id);
+            }
+            return { delivered: false, queued: true };
+          } finally {
+            releaseTurn();
+            if (this.sessionWakeupSteerChain.get(session.id) === tail) {
+              this.sessionWakeupSteerChain.delete(session.id);
             }
           }
         }
@@ -7944,7 +8016,10 @@ export class Hq2Daemon {
           if (prevAttached > 0 && live.attachedClients === 0) {
             justDetached = true;
             this.syncClaudeControlModel(session);
-            if (session.status === "completed" && session.queuedWakeups.length > 0) {
+            if (
+              session.status === "completed" &&
+              (session.queuedWakeups.length > 0 || this.protocolManager.getQueuedCount(session.id) > 0)
+            ) {
               this.scheduleWakeupFlush(session.id);
             }
           }
@@ -8040,7 +8115,8 @@ export class Hq2Daemon {
               }
               if (
                 session.status === "completed" &&
-                session.queuedWakeups.length > 0 &&
+                (session.queuedWakeups.length > 0 ||
+                  this.protocolManager.getQueuedCount(session.id) > 0) &&
                 session.attachedClients === 0 &&
                 !this.flushTimers.has(session.id)
               ) {
@@ -8124,7 +8200,8 @@ export class Hq2Daemon {
           anyChanged = true;
         }
             if (
-              session.queuedWakeups.length > 0 &&
+              (session.queuedWakeups.length > 0 ||
+                this.protocolManager.getQueuedCount(session.id) > 0) &&
               session.attachedClients === 0 &&
               !this.flushTimers.has(session.id)
             ) {
@@ -8135,6 +8212,13 @@ export class Hq2Daemon {
             session.statusDetail = undefined;
             session.lastActivityAt = new Date(nowMs).toISOString();
             anyChanged = true;
+            if (
+              (session.queuedWakeups.length > 0 ||
+                this.protocolManager.getQueuedCount(session.id) > 0) &&
+              !this.flushTimers.has(session.id)
+            ) {
+              this.scheduleWakeupFlush(session.id);
+            }
           } else if (
             session.desiredState === "running" &&
             (session.status === "crashed" || session.status === "stopped")
@@ -8503,10 +8587,13 @@ export class Hq2Daemon {
   async flushQueuedWakeups(sessionId: string): Promise<boolean> {
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session) return false;
-    if (session.queuedWakeups.length === 0) return false;
+    const inProtocol = session.runtimeMode === "protocol";
+    const hasQueuedWakeups = session.queuedWakeups.length > 0;
+    const hasQueuedInteractiveDms =
+      !inProtocol && this.protocolManager.getQueuedCount(session.id) > 0;
+    if (!hasQueuedWakeups && !hasQueuedInteractiveDms) return false;
     this.syncClaudeControlModel(session);
     if (this.isSessionQuotaPaused(session.id)) return false;
-    const inProtocol = session.runtimeMode === "protocol";
     if (inProtocol) {
       if (
         session.status !== "completed" ||
@@ -8518,6 +8605,27 @@ export class Hq2Daemon {
     } else {
       if (session.status !== "completed" || session.attachedClients > 0) return false;
       if (!(await this.tmux.hasSession(session.tmuxSession))) return false;
+      if (hasQueuedInteractiveDms) {
+        if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+          this.protocolManager.syncFromDisk(session, 160);
+          await this.tmux.killSession(session.tmuxSession);
+          session.runtimeMode = "protocol";
+          this.saveState();
+          this.broadcast({ type: "session.updated", session });
+          await this.protocolManager.drainQueue(session.id);
+          return true;
+        }
+        const queuedPrompts = this.protocolManager.takeQueuedPrompts(session.id);
+        if (queuedPrompts.length > 0) {
+          const combined = queuedPrompts.map((q) => q.text).join("\n\n");
+          await this.tmux.sendText(session.tmuxSession, combined, true);
+          session.status = "working";
+          session.lastActivityAt = new Date().toISOString();
+          this.saveState();
+          this.broadcast({ type: "session.updated", session });
+          return true;
+        }
+      }
     }
 
     const batch = session.queuedWakeups.splice(0, session.queuedWakeups.length);

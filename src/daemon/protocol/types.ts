@@ -72,6 +72,8 @@ export interface ProtocolDriverCallbacks {
   }): void;
   onError(message: string, options?: { fatal?: boolean; headlessPermissionDenied?: string }): void;
   onQuotaSignal?(signal: QuotaSignal): void;
+  /** Called if an accepted overlapping steer request is asynchronously rejected while the original run continues. */
+  onSteerRejected?(prompt: string, reason: string): void;
   onNotice(message: string): void;
   onProcessExit(
     code: number | null,
