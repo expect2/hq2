@@ -28,6 +28,7 @@ export type ReaderCommandId =
   | "reader.filter"
   | "reader.follow"
   | "reader.zoom"
+  | "reader.mine"
   | "reader.help"
   | "reader.type"
   | "reader.leave";
@@ -234,6 +235,14 @@ export const READER_COMMANDS: readonly ReaderCommandDef[] = [
     description: "Toggle full-width zoom on the active reader pane",
     footerGroup: "tools",
     matches: (key) => !key.ctrl && !key.meta && key.sequence === "o",
+  },
+  {
+    id: "reader.mine",
+    keys: "m",
+    shortKey: "m",
+    shortLabel: "only mine",
+    description: "In a thread: show only the replies by you or to you",
+    matches: (key) => !key.ctrl && !key.meta && key.sequence === "m",
   },
   {
     id: "reader.type",

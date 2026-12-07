@@ -119,11 +119,13 @@ import {
   buildTeamPage,
   classifyPost,
   formatAgo,
+  humanNamesFromHandles,
   markThreadSeen,
   mergeThreadLists,
   rememberThreadForConversation,
   resolveLandingThread,
   seedReadMarks,
+  selectRepliesForHuman,
   type ReadState,
   type TeamPageItem,
   type TeamRequestRow,
@@ -478,6 +480,13 @@ export function WorkspaceApp({
   }, []);
   const [streamFollowMode, setStreamFollowMode] = useState(false);
   const [threadFollowMode, setThreadFollowMode] = useState(false);
+  // "Only mine" in the open thread; `top` is the reply that was at the top of the view at the last switch;
+  // `byFilter` when the line filter switched it off.
+  const [threadMine, setThreadMine] = useState<{
+    on: boolean;
+    switched: { top: { id: string; offset: number } | null } | null;
+    byFilter?: boolean;
+  }>({ on: false, switched: null });
   const [readerStatusMsg, setReaderStatusMsg] = useState<string | null>(null);
   const [readerZoom, setReaderZoom] = useState<"main" | "panel" | null>(null);
   const [readerLayoutRev, setReaderLayoutRev] = useState(0);
@@ -1247,6 +1256,7 @@ export function WorkspaceApp({
     setThreadGuestIdx(0);
     setPendingGuestRemoval(null);
     setThreadFollowMode(false);
+    setThreadMine({ on: false, switched: null });
     updateReaderCountPrefix("");
     setReaderStatusMsg(null);
     if (readerPromptRef.current?.pane === "thread") {
@@ -3922,9 +3932,17 @@ export function WorkspaceApp({
     return displayedPosts.map((p) => p.id);
   }, [target.kind, activeWatchingItems, displayedPosts]);
 
+  const threadMineIds = useMemo(
+    () =>
+      threadMine.on && activeThreadObj
+        ? selectRepliesForHuman(activeThreadObj, humanNamesFromHandles(humanHandles))
+        : null,
+    [threadMine.on, activeThreadObj, humanHandles],
+  );
   const threadItemIds = useMemo<string[]>(
-    () => (activeThreadObj?.replies ?? []).map((r) => r.id),
-    [activeThreadObj],
+    () =>
+      (activeThreadObj?.replies ?? []).filter((r) => !threadMineIds || threadMineIds.has(r.id)).map((r) => r.id),
+    [activeThreadObj, threadMineIds],
   );
 
   // Content + width capture signatures for auto-refreshing an active `&pat` filter on resize, zoom, or arrivals
@@ -5259,7 +5277,43 @@ export function WorkspaceApp({
         case "reader.filter": {
           key.preventDefault();
           consumeCount();
+          if (which === "thread" && threadMine.on) {
+            // The line filter reads the whole thread: "only mine" is switched off first, and the status says so.
+            const sb = threadScrollRef.current;
+            const top = sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
+            setThreadMine({ on: false, switched: { top }, byFilter: true });
+          }
           openReaderPrompt(which, "filter");
+          return true;
+        }
+        case "reader.mine": {
+          // Only in a thread; elsewhere `m` is not a reading key.
+          if (which !== "thread") return false;
+          key.preventDefault();
+          consumeCount();
+          const sb = threadScrollRef.current;
+          const turningOn = !threadMine.on;
+          const top = !threadFollowMode && sb && !sb.isDestroyed ? captureTopPassage(sb, "tmsg-") : null;
+          let note: string | null = null;
+          if (turningOn && threadFilterRef.current) {
+            threadFilterRef.current = null;
+            setThreadFilter(null);
+            setThreadFilterRebuild(null);
+            note = "line filter cleared";
+          }
+          // Search marks point at rows of the view being left; the pattern is kept for n / N.
+          threadSearchRef.current = { ...threadSearchRef.current, activeRow: null, activeAnchor: null };
+          syncNativeSearchHighlights({
+            controller: threadSearchCtrl,
+            scrollbox: sb,
+            index: null,
+            query: null,
+            highlightOn: false,
+            activeRow: null,
+          });
+          setThreadMine({ on: turningOn, switched: { top } });
+          setReaderStatusMsg(note);
+          setReaderLayoutRev((n) => n + 1);
           return true;
         }
         case "reader.search-next": {
@@ -6379,6 +6433,8 @@ export function WorkspaceApp({
                 searchController={threadSearchCtrl}
                 filterView={threadFilterView}
                 rebuildingFilterView={threadRebuildingFilterView}
+                mineIds={threadMineIds}
+                mineSwitch={threadMine.switched}
                 readerStatusSlot={
                   <ReaderStatusBar
                     width={layout.panelWidth}
@@ -6406,7 +6462,16 @@ export function WorkspaceApp({
                           }
                         : null
                     }
-                    statusMessage={focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null}
+                    statusMessage={(() => {
+                      const msg = focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null;
+                      if (threadMine.byFilter && threadFilter) {
+                        const note = "the filter reads the whole thread · m shows only yours";
+                        return msg ? `${msg} · ${note}` : note;
+                      }
+                      if (!threadMineIds || !activeThreadObj) return msg;
+                      const mineText = `showing ${threadMineIds.size} of ${activeThreadObj.replies.length} replies: by you or to you · m shows all`;
+                      return msg ? `${msg} · ${mineText}` : mineText;
+                    })()}
                     scrollboxRef={threadScrollRef}
                     measurePosition={measureThreadPosition}
                     layoutRevision={
