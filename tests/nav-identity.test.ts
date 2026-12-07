@@ -276,7 +276,7 @@ describe("the reviewer's wire-shape cases (astra-account-wire), ported", () => {
 
   // Turns green when the HTTP reader keeps the principal's id (not the user name) as a human's handle; the daemon
   // side is being changed separately.
-  it.fails("uses the stable principal id for history that still carries the author's previous user name", async () => {
+  it("uses the stable principal id for history that still carries the author's previous user name", async () => {
     const author = (userId: string, username: string) => ({ principal: { userId, username } });
     const raw = [
       { id: wireRoot, sequence: 1, text: "Review" },
@@ -288,7 +288,13 @@ describe("the reviewer's wire-shape cases (astra-account-wire), ported", () => {
       cachedChannel: "hq/demo",
     });
     expect(thread).toBeTruthy();
-    expect(thread!.replies.map((m) => messageAuthorName(m.by, [], [ID_A]))).toEqual(["you", "someone"]);
+    // My message under a former user name is still mine; another account under my current user name is not, and
+    // is shown by the display name the reader kept for it (never as "you", never by its id).
+    const labels = thread!.replies.map((m) => messageAuthorName(m.by, [], [ID_A]));
+    expect(labels[0]).toBe("you");
+    expect(labels[1]).not.toBe("you");
+    expect(labels[1]).not.toBe(ID_B);
+    expect(thread!.replies.map((m) => m.by?.handle)).toEqual([ID_A, ID_B]);
     expect([...mineReplyIds(thread!, boardMe([userName], ID_A))]).toEqual(["r1"]);
   });
 

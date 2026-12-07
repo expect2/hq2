@@ -327,6 +327,7 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
           state: "ready",
           vercelCliAvailable: true,
           vercelUser: "reader-one",
+          vercelUserId: "Aa12Bb34Cc56Dd78Ee90Ff12",
           availableTeams: [],
           checkedAt: WHEN,
         },
@@ -345,7 +346,7 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
               id: "stored-thread-1",
               channel: TEAM.boardChannel,
               text: sent,
-              by: { handle: "reader-one" },
+              by: { handle: "Aa12Bb34Cc56Dd78Ee90Ff12", name: "reader-one" },
               createdAt: "2026-12-07T11:31:00Z",
             });
             return { stdout: "{}", stderr: "" };
@@ -559,6 +560,8 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
     };
 
     // 1. Decision reply: colleague's identical "Yes" must NOT confirm reader-one's null-receipt send or settle decision
+    const legacyIdFor = (w: "reader-one" | "reader-two") =>
+      w === "reader-one" ? "Aa12Bb34Cc56Dd78Ee90Ff12" : "Gg12Hh34Ii56Jj78Kk90Ll12";
     for (const writer of ["reader-one", "reader-two"] as const) {
       const snap = makeSnapshot({
         teams: [TEAM],
@@ -567,6 +570,7 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
           state: "ready",
           vercelCliAvailable: true,
           vercelUser: "reader-one",
+          vercelUserId: legacyIdFor("reader-one"),
           availableTeams: [],
           checkedAt: WHEN,
         },
@@ -580,7 +584,7 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
           channel: TEAM.boardChannel,
           text,
           createdAt: "2026-12-07T13:00:00Z",
-          by: { handle: writer },
+          by: { handle: legacyIdFor(writer), name: writer },
         });
         return null;
       });
@@ -621,6 +625,7 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
           state: "ready",
           vercelCliAvailable: true,
           vercelUser: "reader-one",
+          vercelUserId: legacyIdFor("reader-one"),
           availableTeams: [],
           checkedAt: WHEN,
         },
@@ -634,9 +639,9 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
             channel: TEAM.boardChannel,
             text,
             createdAt: new Date().toISOString(),
-            by: { handle: writer },
+            by: { handle: legacyIdFor(writer), name: writer },
           }),
-          authorLabel: writer,
+          authorLabel: legacyIdFor(writer),
           isHuman: true,
         });
         return null;
@@ -718,9 +723,18 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
         { userId: null, username: "reader-one" },
       ),
     ).toBeNull();
+    // Username fallback is disabled when an exact account ID is present (astra 953)
+    expect(
+      findServerEchoForEntry(
+        pendingEntry,
+        [{ id: "s_username_only", text: "Yes", isHuman: true, authorHandle: "reader-one" }],
+        undefined,
+        { userId: idFor("reader-one"), username: "reader-one" },
+      ),
+    ).toBeNull();
 
-    // 1. Rendered decision reply with exact boardAuth.vercelUserId
-    for (const writer of ["reader-one", "reader-two"] as const) {
+    // 1. Rendered decision reply with exact boardAuth.vercelUserId (and username-only / different-id+same-username controls)
+    for (const writer of ["reader-one", "reader-two", "username-only", "other-id-same-username"] as const) {
       const snap = makeSnapshot({
         teams: [TEAM],
         sessions: [makeAgent("s1", "ella", { teamId: TEAM.id, boardProfile: "atlas-ella" })],
@@ -728,7 +742,7 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
           state: "ready",
           vercelCliAvailable: true,
           vercelUser: "reader-one",
-          vercelUserId: idFor("reader-one"),
+          ...(writer === "username-only" ? {} : { vercelUserId: idFor("reader-one") }),
           availableTeams: [],
           checkedAt: WHEN,
         },
@@ -742,7 +756,12 @@ describe("optimistic send receipt reservation, uncached echo check & thread deci
           channel: TEAM.boardChannel,
           text,
           createdAt: "2026-12-07T13:00:00Z",
-          by: { handle: idFor(writer) },
+          by:
+            writer === "username-only"
+              ? { handle: "reader-one", name: "reader-one" }
+              : writer === "other-id-same-username"
+                ? { handle: idFor("reader-two"), name: "reader-one" }
+                : { handle: idFor(writer) },
         });
         return null;
       });
