@@ -207,7 +207,10 @@ export function useWindowedHistory(params: {
     const wantScrollTop = opts?.scrollTop ?? true;
     if (target === 0) {
       if (wantScrollTop) {
-        pendingScrollTopRef.current = true;
+        // Only defer scroll-to-top until mount commit when earlier items still need to mount;
+        // otherwise `scrollPaneTo(..., "top")` already scrolled to 0 and leaving this armed would
+        // yank the reader back to row 1 on the next live arrival (astra 821).
+        pendingScrollTopRef.current = startIndexRef.current > 0;
       }
       pinnedStartRef.current = 0;
       startIndexRef.current = 0;

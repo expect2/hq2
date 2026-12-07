@@ -3599,7 +3599,11 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
-  it("reports identical total line counts on first and second & filter with unmounted Markdown tables (fable 807) and never flashes excluded rows during live updates (astra 806)", async () => {
+  // Note: headless TestRenderer settles TableRenderable eagerly on pass 1, so this test verifies
+  // wrapped-table filtering consistency + zero-flash live rebuilds (astra 806); the two-pass CliRenderer
+  // offscreen-table settle requirement (fable 807/810/820) is guarded directly by the `afterSettledLayout`
+  // unit test immediately below and verified end-to-end in a real terminal with `synthetic-table.py`.
+  it("filters wrapped Markdown table rows consistently and never flashes excluded rows during live updates (astra 806)", async () => {
     const team = {
       id: "t-tables",
       name: "atlas",
@@ -3916,6 +3920,153 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         ).toBe(true);
       } finally {
         tui.unmount();
+      }
+    }
+  });
+
+  it("holds the reader's chosen filtered row (80G) during live arrivals after prior g or prior search across Conversation, Thread, and Watching (astra 821)", async () => {
+    for (const surface of ["Conversation", "Thread", "Watching"] as const) {
+      for (const priorAction of ["g", "search"] as const) {
+        const team = {
+          id: `t-hold-${priorAction}`,
+          name: "atlas",
+          boardChannel: "hq/atlas",
+          createdAt: "2026-11-20T08:00:00Z",
+        };
+        const solo = makeAgent(`solo-hold-${priorAction}`, "larkin");
+        const watching = surface === "Watching";
+        const snap = makeSnapshot({
+          teams: watching ? [] : [team],
+          sessions: watching ? [solo] : [],
+        });
+        snap.workspace!.lastConversationId = watching
+          ? `standalone:solo-hold-${priorAction}`
+          : `team:t-hold-${priorAction}`;
+
+        const codeLines = Array.from({ length: 120 }, (_, i) => `r${String(i).padStart(3, "0")} filler`);
+        const codeBlock = `\`\`\`text\n${codeLines.join("\n")}\n\`\`\``;
+        const posts = Array.from({ length: 110 }, (_, i) => ({
+          id: `item${i}`,
+          channel: "hq/atlas",
+          by: { profile: "writer" },
+          createdAt: new Date(Date.UTC(2026, 10, 20, 8, 0, i)).toISOString(),
+          text: i === 8 ? codeBlock : `ordinary message ${1000 + i}`,
+        }));
+        const summaries = posts.map((p) => ({
+          id: p.id,
+          channel: p.channel,
+          authorLabel: "writer",
+          isHuman: false,
+          title: p.id,
+          preview: p.id,
+          rootText: p.text,
+          replyCount: 1,
+          labels: {},
+          createdAt: p.createdAt,
+          updatedAt: p.createdAt,
+        }));
+        const { backend } = makeBackend(snap, {
+          listBoardThreads: async () =>
+            surface === "Thread" ? [summaries[summaries.length - 1]!] : summaries.slice(),
+          readBoardThread: async (id) => ({
+            root: { ...posts[posts.length - 1]!, id, text: "Thread introduction" },
+            replies: posts.map((p) => ({ ...p, id: `reply-${p.id}`, threadId: id })),
+          }),
+          getTranscript: async (_sid, maxItems) => ({
+            sessionId: solo.id,
+            items: posts
+              .slice(-(maxItems ?? 120))
+              .map((p) => ({ id: p.id, kind: "assistant" as const, text: p.text, timestamp: p.createdAt })),
+            queuedMessages: [],
+          }),
+        });
+
+        const tui = await renderTui(
+          <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+          { columns: 120, rows: 32 },
+        );
+        try {
+          await tui.settle();
+          if (surface === "Thread") {
+            await keys(tui, ESC, "\r", ESC);
+          } else if (surface === "Watching") {
+            tui.stdin.write("/watch\r");
+            await tui.settle();
+            await keys(tui, ESC);
+          } else {
+            await keys(tui, ESC);
+          }
+          await tui.settle();
+
+          const paneFrame = () =>
+            surface === "Thread"
+              ? tui
+                  .lastFrame()
+                  .split("\n")
+                  .map((l) => l.split("│").at(-1) ?? l)
+                  .join("\n")
+              : tui.lastFrame();
+
+          const visibleRowNums = () =>
+            paneFrame()
+              .split("\n")
+              .filter((l) => !l.includes("Filtered: &") && !l.includes(" · &") && !l.includes("/r012"))
+              .flatMap((l) => [...l.matchAll(/\br(\d{3})\b/g)].map((m) => Number(m[1])));
+
+          tui.stdin.write("&^r[0-9]{3}\\b\r");
+          await tui.settle();
+          await tui.settle();
+
+          if (priorAction === "g") {
+            await keys(tui, "g");
+            await tui.settle();
+            expect(visibleRowNums()[0]).toBe(0);
+          } else {
+            tui.stdin.write("/r012\r");
+            await tui.settle();
+            expect(paneFrame()).toContain("match 1/1");
+          }
+
+          // Jump to row 80 (`r079`) and verify we are reading r079
+          await keys(tui, "8", "0", "G");
+          await tui.settle();
+          expect(visibleRowNums()[0]).toBe(79);
+
+          // Now deliver a new matching message (`r120`) while reading row 80 -> MUST stay on r079!
+          const arrival = {
+            id: `arrival-r120-${priorAction}`,
+            channel: "hq/atlas",
+            by: { profile: "writer" },
+            createdAt: new Date(Date.UTC(2026, 10, 20, 9, 0, 0)).toISOString(),
+            text: "r120 live arrival",
+          };
+          posts.push(arrival);
+          if (surface === "Conversation") {
+            summaries.push({
+              ...summaries[summaries.length - 1]!,
+              id: arrival.id,
+              title: arrival.id,
+              preview: arrival.id,
+              rootText: arrival.text,
+              createdAt: arrival.createdAt,
+              updatedAt: arrival.createdAt,
+            });
+          }
+          backend.emit({
+            type: "board.activity",
+            channel: "hq/atlas",
+            threadId: summaries[summaries.length - 1]!.id,
+          });
+          if (surface === "Watching") {
+            await new Promise((r) => setTimeout(r, 1320));
+          }
+          await tui.settle();
+          await tui.settle();
+
+          expect(visibleRowNums()[0]).toBe(79);
+        } finally {
+          tui.unmount();
+        }
       }
     }
   });

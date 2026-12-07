@@ -3094,9 +3094,15 @@ export function WorkspaceApp({
         // `setStreamFilterRebuild(null)` above triggers this effect's cleanup before `afterLayout` fires (astra 814).
         if (sb.isDestroyed || streamFilterRef.current !== nextFilter) return;
         invalidateNativeDisplayIndex(ctrl);
-        if (streamFollowMode) {
-          sb.scrollTo(Infinity);
-        }
+        // Hold the reader's chosen filtered row across live arrivals when follow is off (astra 821).
+        const savedRow = streamFilterRebuild.scrollRow;
+        const maxScroll = Math.max(
+          0,
+          Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)),
+        );
+        sb.scrollTo(
+          streamFollowMode ? Infinity : Math.max(0, Math.min(maxScroll, savedRow > 0 ? savedRow + 1 : 0)),
+        );
         const curSearch = stateRef.current;
         if (curSearch.query && curSearch.highlightOn && nextFilter.matchedRows.length > 0) {
           const fIdx = getNativeDisplayIndex(ctrl, sb, itemPrefix, true);
@@ -3105,14 +3111,6 @@ export function WorkspaceApp({
             matchRows(fIdx.rows, curSearch.query)[0] ??
             null;
           stateRef.current = { ...curSearch, activeRow: nextRow };
-          if (nextRow !== null) {
-            const vpH = Math.max(1, Math.round(sb.viewport.height));
-            const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - vpH);
-            const curTop = Math.round(sb.scrollTop);
-            if (nextRow < curTop || nextRow >= curTop + vpH) {
-              sb.scrollTo(Math.max(0, Math.min(maxScroll, nextRow)));
-            }
-          }
           syncNativeSearchHighlights({
             controller: ctrl,
             scrollbox: sb,
@@ -3167,9 +3165,15 @@ export function WorkspaceApp({
         // `setThreadFilterRebuild(null)` above triggers this effect's cleanup before `afterLayout` fires (astra 814).
         if (sb.isDestroyed || threadFilterRef.current !== nextFilter) return;
         invalidateNativeDisplayIndex(ctrl);
-        if (threadFollowMode) {
-          sb.scrollTo(Infinity);
-        }
+        // Hold the reader's chosen filtered row across live arrivals when follow is off (astra 821).
+        const savedRow = threadFilterRebuild.scrollRow;
+        const maxScroll = Math.max(
+          0,
+          Math.round(sb.scrollHeight) - Math.max(1, Math.round(sb.viewport.height)),
+        );
+        sb.scrollTo(
+          threadFollowMode ? Infinity : Math.max(0, Math.min(maxScroll, savedRow > 0 ? savedRow + 1 : 0)),
+        );
         const curSearch = stateRef.current;
         if (curSearch.query && curSearch.highlightOn && nextFilter.matchedRows.length > 0) {
           const fIdx = getNativeDisplayIndex(ctrl, sb, itemPrefix, true);
@@ -3178,14 +3182,6 @@ export function WorkspaceApp({
             matchRows(fIdx.rows, curSearch.query)[0] ??
             null;
           stateRef.current = { ...curSearch, activeRow: nextRow };
-          if (nextRow !== null) {
-            const vpH = Math.max(1, Math.round(sb.viewport.height));
-            const maxScroll = Math.max(0, Math.round(sb.scrollHeight) - vpH);
-            const curTop = Math.round(sb.scrollTop);
-            if (nextRow < curTop || nextRow >= curTop + vpH) {
-              sb.scrollTo(Math.max(0, Math.min(maxScroll, nextRow)));
-            }
-          }
           syncNativeSearchHighlights({
             controller: ctrl,
             scrollbox: sb,
