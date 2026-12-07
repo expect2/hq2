@@ -779,6 +779,16 @@ export function busyReadsLaterNote(names: readonly string[]): string {
   return `${list} are busy and read it after their current step`;
 }
 
+/** The same note for one agent, saying the true reason: it is working, or it is waiting for the human. */
+export function readsLaterNote(session: AgentSession): string {
+  const status: string = session.status;
+  const waitsForYou =
+    Boolean(session.pendingInteraction) || status === "waiting_for_input" || status === "needs_permission";
+  return waitsForYou
+    ? `${session.name} waits for your answer first and reads it after that`
+    : busyReadsLaterNote([session.name]);
+}
+
 export function resolveComposerAudience(options: {
   target: WorkspaceNavTarget;
   draft: string;
@@ -944,7 +954,7 @@ export function resolveComposerAudience(options: {
   if (resolved.mode === "decision_author" && resolved.recipients[0]) {
     // The daemon delivers an unmentioned reply here to the agent who asked, not to the point person.
     const asker = resolved.recipients[0];
-    const busySuffix = isSessionBusyOrHeld(asker) ? ` · ${busyReadsLaterNote([asker.name])}` : "";
+    const busySuffix = isSessionBusyOrHeld(asker) ? ` · ${readsLaterNote(asker)}` : "";
     return {
       label: `${basePrefix} · your answer goes to ${asker.name}${busySuffix}`,
       mediumLabel: busySuffix ? `Reply in this thread · your answer goes to ${asker.name}${busySuffix}` : undefined,
@@ -956,7 +966,7 @@ export function resolveComposerAudience(options: {
 
   if (resolved.mode === "point_person" && resolved.recipients[0]) {
     const pp = resolved.recipients[0];
-    const busySuffix = isSessionBusyOrHeld(pp) ? ` · ${busyReadsLaterNote([pp.name])}` : "";
+    const busySuffix = isSessionBusyOrHeld(pp) ? ` · ${readsLaterNote(pp)}` : "";
     return {
       label: `${basePrefix} · ${pp.name} answers unless you @mention someone${busySuffix}`,
       mediumLabel: busySuffix ? `${basePrefix} · ${pp.name} answers${busySuffix}` : undefined,
