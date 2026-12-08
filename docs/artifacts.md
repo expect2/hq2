@@ -95,7 +95,7 @@ In a conversation, select the post and use `←/→ choose  ↵ open`. On a thre
 
 **Read**, **Diff** and **Walkthrough** open focused review pages in ide2 (`ide2 serve --review-hq2`), not a full IDE. If an ide2 review tab is already open, it switches to the new artifact instead of opening another tab. The toast says `Opened A1@1 in ide2.` or `Switched ide2 review tab to A1@1.`
 
-**Preview** and links never go through ide2. Preview opens hq2's own sandboxed HTML page; links open directly.
+**Preview** and links never go through ide2. Preview opens hq2's built-in review page on that HTML part (see [Annotating inside an HTML part](#annotating-inside-an-html-part)); links open directly.
 
 In ide2, **Send** posts each of your notes once to the artifact's thread and wakes the author once. **Finish review** marks that revision as reviewed.
 
@@ -132,6 +132,22 @@ The choice applies to the next page you open. You don't need to restart anything
 - **Fallback:** if the build fails, the viewer keeps crashing, or you aren't on macOS, review pages open in the browser as before. Details go to `hq2 logs --tui`.
 
 `HQ2_VIEWER_SURFACE=viewer|browser` overrides the saved choice for one launch. `hq2 preview` ignores the saved choice and refuses to change it, like `ide2-bin`.
+
+### Annotating inside an HTML part
+
+1. Open the HTML part (the card's **Preview** action, or its tab in the built-in viewer).
+2. Click **Annotate in page**.
+3. Select text in the page, or hold Alt (⌥) and click an element. The note editor shows it as a proposed anchor, for example `Proposed anchor on A1@1 · "Plan price" (#2) in demo.html · #pricing > p:nth-of-type(3)`.
+4. Type the note and click **Post on A1@1** to save it. Nothing is saved until you click Post. **Clear selection** cancels.
+5. Click **Annotating · click to stop** to use the page normally again.
+
+Outside annotate mode, the page behaves exactly as published. In annotate mode, Alt-click is taken for annotating and does not reach the page.
+
+The note keeps the quote, its occurrence in the HTML source when the text appears there verbatim, and the element's path. Clicking a note in the list, or opening the artifact from its thread reply, highlights that element or passage in the page.
+
+A proposed anchor belongs to the page, part, revision and host on screen when you picked it. Switching part or revision, or the page navigating or reloading itself, clears it. To annotate again after the page navigates, click the part tab.
+
+The page stays in a sandboxed iframe (`allow-scripts` only) with no network access. It cannot read the review page or its write token, and it cannot save notes. hq2 adds a small script to it only on the review page; the plain `/raw/` file is served unchanged.
 
 ### Choosing the ide2 binary (`viewer.json`)
 

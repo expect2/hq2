@@ -219,14 +219,14 @@ describe("hq2 ↔ ide2 focused review integration (Design §7 Step 2 + overnight
     expect(openedWalkthrough.url).toContain("/auth?token=");
     expect(openedWalkthrough.url).toContain(encodeURIComponent("/review/walkthrough/A1/2"));
 
-    // Preview action bypasses ide2 and opens hq2's own isolated /raw/ preview directly
+    // Preview action bypasses ide2 and opens hq2's own review page focused on the HTML part
+    // (the part renders in a sandboxed frame there, so the reviewer can annotate inside it)
     const openedPreview = await daemon.openArtifactUrl("A1", 2, {
       view: "preview",
       target: "demo.html",
     });
     expect(openedPreview.usedIde2).toBe(false);
-    expect(openedPreview.url).toContain("/raw/A1/2/");
-    expect(openedPreview.url).toContain("demo.html");
+    expect(openedPreview.url).toContain("/a/A1/2?part=demo.html");
 
     // Exchange ide2 one-time bootstrap link for port-scoped cookie + CSRF token
     const ide2Url = new URL(openedWalkthrough.url);
