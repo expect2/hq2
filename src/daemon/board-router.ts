@@ -1,16 +1,17 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import type {
-  AgentSession,
-  BoardAuthStatus,
-  BoardConfig,
-  BoardMessage,
-  BoardThread,
-  BoardThreadSummary,
-  Team,
-  VercelTeamInfo,
-  WakeupEvent,
+import {
+  isExternalSyncActor,
+  type AgentSession,
+  type BoardAuthStatus,
+  type BoardConfig,
+  type BoardMessage,
+  type BoardThread,
+  type BoardThreadSummary,
+  type Team,
+  type VercelTeamInfo,
+  type WakeupEvent,
 } from "../shared/protocol.js";
 
 import {
@@ -44,6 +45,8 @@ export interface WorkspaceRoutingContext {
   authorizedHumanIds?: ReadonlySet<string>;
   /** True when paired human actor IDs/handles are explicitly configured in global config. */
   requireAuthorizedHuman?: boolean;
+  /** Optional normalized lower-case trusted external sync principals (e.g. hosted Board sync project IDs). */
+  trustedSyncPrincipals?: ReadonlySet<string>;
   assistantSession?: AgentSession;
   onAmbiguousMention?: (message: string) => void;
   onGuestReinvited?: (threadId: string, profile: string) => void;
@@ -1359,7 +1362,8 @@ export class BoardRouter {
       if (removedChannels.has(channel)) continue;
 
       const threadId = msg.threadId ?? msg.parentId ?? msg.id;
-      const authorProfile = msg.by?.profile?.toLowerCase();
+      const isExternalPerson = isExternalSyncedHumanMessage(msg);
+      const authorProfile = isExternalPerson ? undefined : msg.by?.profile?.trim().toLowerCase();
       const isHuman = !authorProfile;
 
       // Update thread participation map
@@ -1379,6 +1383,7 @@ export class BoardRouter {
         isHuman &&
         !isAuthorizedHumanMessage(msg, workspace?.authorizedHumanIds, {
           requirePairedMatch: workspace?.requireAuthorizedHuman,
+          trustedSyncPrincipals: workspace?.trustedSyncPrincipals,
         })
       ) {
         continue;
@@ -1765,25 +1770,29 @@ export function normalizeHumanIdentity(raw?: string): string {
   return (raw ?? "").trim().replace(/^@/, "").toLowerCase();
 }
 
-const EXTERNAL_SYNC_IDENTITY_RE = /^(slack|discord|github):/i;
-
 export function isExternalSyncedHumanMessage(msg: BoardMessage): boolean {
-  const id = normalizeHumanIdentity(msg.by?.id);
-  const handle = normalizeHumanIdentity(msg.by?.handle);
-  if (EXTERNAL_SYNC_IDENTITY_RE.test(id) || EXTERNAL_SYNC_IDENTITY_RE.test(handle)) {
-    return true;
-  }
+  if (isExternalSyncActor(msg.by)) return true;
   const source = msg.labels?.source?.trim().toLowerCase();
-  if (source === "slack" || source === "discord" || source === "github") {
+  if (
+    source === "slack" ||
+    source === "discord" ||
+    source === "github" ||
+    source === "linear" ||
+    source === "telegram"
+  ) {
     return true;
   }
   return false;
 }
 
 /**
- * Checks whether a human/external Board message (`!msg.by?.profile`) is authorized to wake or steer agents/helpers:
- * (a) Explicit external sync identity (`slack:`/`discord:`/`github:` or `labels.source === "slack"`/etc.) is authorized
- *     ONLY when its normalized `by.id` or `by.handle` is present in `authorizedHumanIds`.
+ * Checks whether a human/external Board message (`!msg.by?.profile` or external synced person) is authorized to wake
+ * or steer agents/helpers:
+ * (a) External synced person (`isExternalSyncActor(msg.by)` or external `labels.source`):
+ *     - If `trustedSyncPrincipals` is non-empty, normalized `msg.by?.principal` MUST be in `trustedSyncPrincipals`.
+ *     - At least one stable actor identity (`by.actor`, `by.id`, external `by.profile`, or prefixed `by.handle`
+ *       containing `:`) must match `authorizedHumanIds` (either exact or scoped `"<principal>::<actor>"`).
+ *       Never authorizes solely by mutable display name or bare unprefixed handle.
  * (b) Otherwise, when paired humans are explicitly configured (`requirePairedMatch: true`), `authorizedHumanIds`
  *     is non-empty, and `msg.by` carries an `id` or `handle`, require it to be in `authorizedHumanIds`.
  * (c) Otherwise (default local/unpaired Board owner messages), allow for full backwards compatibility.
@@ -1791,9 +1800,45 @@ export function isExternalSyncedHumanMessage(msg: BoardMessage): boolean {
 export function isAuthorizedHumanMessage(
   msg: BoardMessage,
   authorizedHumanIds?: ReadonlySet<string>,
-  options?: { requirePairedMatch?: boolean },
+  options?: { requirePairedMatch?: boolean; trustedSyncPrincipals?: ReadonlySet<string> },
 ): boolean {
-  if (msg.by?.profile?.trim()) return true;
+  const isExternal = isExternalSyncedHumanMessage(msg);
+  if (!isExternal && msg.by?.profile?.trim()) return true;
+
+  if (isExternal) {
+    if (!authorizedHumanIds || authorizedHumanIds.size === 0) return false;
+    const normPrincipal = normalizeHumanIdentity(msg.by?.principal);
+    if (options?.trustedSyncPrincipals && options.trustedSyncPrincipals.size > 0) {
+      if (!normPrincipal || !options.trustedSyncPrincipals.has(normPrincipal)) {
+        return false;
+      }
+    }
+
+    const stableCandidates: string[] = [];
+    const pushStable = (raw?: string) => {
+      const norm = normalizeHumanIdentity(raw);
+      if (norm && !stableCandidates.includes(norm)) stableCandidates.push(norm);
+    };
+    pushStable(msg.by?.actor);
+    pushStable(msg.by?.id);
+    if (isExternalSyncActor(msg.by)) {
+      pushStable(msg.by?.profile);
+    }
+    const rawHandle = normalizeHumanIdentity(msg.by?.handle);
+    if (rawHandle && rawHandle.includes(":")) {
+      pushStable(rawHandle);
+    }
+
+    if (stableCandidates.length === 0) return false;
+
+    for (const candidate of stableCandidates) {
+      if (authorizedHumanIds.has(candidate)) return true;
+      if (normPrincipal && authorizedHumanIds.has(`${normPrincipal}::${candidate}`)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   const normId = normalizeHumanIdentity(msg.by?.id);
   const normHandle = normalizeHumanIdentity(msg.by?.handle);
@@ -1803,10 +1848,6 @@ export function isAuthorizedHumanMessage(
       ((normId && authorizedHumanIds.has(normId)) ||
         (normHandle && authorizedHumanIds.has(normHandle))),
   );
-
-  if (isExternalSyncedHumanMessage(msg)) {
-    return matchesAuthorized;
-  }
 
   if (
     options?.requirePairedMatch &&
@@ -1913,12 +1954,31 @@ function normalizeRawMessage(
     typeof byObj?.profile === "string" && byObj.profile.trim()
       ? byObj.profile.trim()
       : undefined;
-  const actorId =
+  const rawActor =
+    typeof byObj?.actor === "string" && byObj.actor.trim()
+      ? byObj.actor.trim()
+      : typeof authorObj?.actor === "string" && authorObj.actor.trim()
+        ? authorObj.actor.trim()
+        : undefined;
+  const rawPrincipal =
+    typeof byObj?.principal === "string" && byObj.principal.trim()
+      ? byObj.principal.trim()
+      : typeof authorObj?.principal === "string" && authorObj.principal.trim()
+        ? authorObj.principal.trim()
+        : undefined;
+  const platform =
+    typeof authorObj?.platform === "string" && authorObj.platform.trim()
+      ? authorObj.platform.trim()
+      : typeof byObj?.platform === "string" && byObj.platform.trim()
+        ? byObj.platform.trim()
+        : undefined;
+  const rawId =
     typeof byObj?.id === "string" && byObj.id.trim()
       ? byObj.id.trim()
       : typeof authorObj?.id === "string" && authorObj.id.trim()
         ? authorObj.id.trim()
         : undefined;
+  const actorId = rawId ?? rawActor;
   const handle =
     typeof byObj?.handle === "string"
       ? byObj.handle
@@ -1932,6 +1992,11 @@ function normalizeRawMessage(
         ? authorObj.name
         : undefined;
   const email = typeof byObj?.email === "string" ? byObj.email : undefined;
+  const external =
+    authorObj?.kind === "external" ||
+    byObj?.external === true ||
+    Boolean(platform) ||
+    isExternalSyncActor({ id: actorId, actor: rawActor, handle, profile });
 
   const replyCount =
     options?.replyCountOverride !== undefined
@@ -1951,6 +2016,10 @@ function normalizeRawMessage(
       byObj || authorObj
         ? {
             ...(actorId ? { id: actorId } : {}),
+            ...(rawActor ? { actor: rawActor } : {}),
+            ...(rawPrincipal ? { principal: rawPrincipal } : {}),
+            ...(platform ? { platform } : {}),
+            ...(external ? { external: true } : {}),
             handle,
             name,
             profile,
@@ -2079,14 +2148,21 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
     );
     const latest = replies.at(-1) ?? root;
     const firstLine = root.text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? root.id;
-    const authorLabel = root.by?.profile
-      ? `@${root.by.profile}`
-      : root.by?.handle ?? root.by?.name ?? "human";
+    const rootExternal = isExternalSyncActor(root.by);
+    const authorLabel =
+      root.by?.profile && !rootExternal
+        ? `@${root.by.profile}`
+        : rootExternal
+          ? root.by?.actor ?? root.by?.id ?? root.by?.name ?? root.by?.handle ?? "human"
+          : root.by?.handle ?? root.by?.name ?? "human";
     const latestReply = replies.at(-1);
+    const latestExternal = isExternalSyncActor(latestReply?.by);
     const latestAuthorLabel = latestReply
-      ? latestReply.by?.profile
+      ? latestReply.by?.profile && !latestExternal
         ? `@${latestReply.by.profile}`
-        : latestReply.by?.handle ?? latestReply.by?.name ?? "human"
+        : latestExternal
+          ? latestReply.by?.actor ?? latestReply.by?.id ?? latestReply.by?.name ?? latestReply.by?.handle ?? "human"
+          : latestReply.by?.handle ?? latestReply.by?.name ?? "human"
       : undefined;
 
     summaries.push({
@@ -2098,7 +2174,7 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
       authorLabel,
       ...(latestAuthorLabel ? { latestAuthorLabel } : {}),
       ...(latestReply?.by ? { latestAuthorBy: latestReply.by } : {}),
-      isHuman: !root.by?.profile,
+      isHuman: !root.by?.profile || rootExternal,
       labels: root.labels ?? {},
       replyCount: Math.max(replies.length, root.replyCount ?? 0),
       createdAt: root.createdAt,

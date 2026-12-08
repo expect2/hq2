@@ -10,6 +10,7 @@ import { classifySingleActionApproval } from "../src/daemon/approval-scope.js";
 import {
   BoardRouter,
   isAuthorizedHumanMessage,
+  parseBoardMessagesJson,
   type CommandRunner,
   type WorkspaceRoutingContext,
 } from "../src/daemon/board-router.js";
@@ -19,15 +20,17 @@ import { Hq2Daemon } from "../src/daemon/index.js";
 import { installPlugin } from "../src/daemon/plugins/installer.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
-import type {
-  AgentSession,
-  BoardMessage,
-  DaemonEvent,
-  PendingInteraction,
-  Team,
+import {
+  isExternalSyncActor,
+  type AgentSession,
+  type BoardMessage,
+  type DaemonEvent,
+  type DaemonSnapshot,
+  type PendingInteraction,
+  type Team,
 } from "../src/shared/protocol.js";
 import { createEmptyWorkspaceState, DEFAULT_POINT_PERSON_RANKING } from "../src/shared/workspace.js";
-import { buildActivityItems, messageAuthorName } from "../src/tui/redesign/model.js";
+import { buildActivityItems, isAgentMessage, messageAuthorName } from "../src/tui/redesign/model.js";
 import { boardMe, isByMe, isWrittenByMe } from "../src/tui/redesign/nav-model.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -336,7 +339,7 @@ describe("Slack Core Foundation (Part 1)", () => {
   });
 
   describe("2. publishArtifact mobile-readable attachments & fail-open fallback", () => {
-    it("attaches up to 3 readable .md/.markdown/.txt files (<=4MB) and falls back cleanly if attachment upload fails", async () => {
+    it("attaches ZERO files when channel is not Slack-synced, attaches ONLY the 1 main document when Slack-synced, and falls back cleanly on upload error", async () => {
       const hq2Home = makeTempDir("hq2-artifact-attach-");
       const filesDir = makeTempDir("hq2-artifact-src-");
       const now = new Date().toISOString();
@@ -355,12 +358,10 @@ describe("Slack Core Foundation (Part 1)", () => {
       const md1 = join(filesDir, "plan.md");
       const md2 = join(filesDir, "design.markdown");
       const txt3 = join(filesDir, "summary.txt");
-      const md4 = join(filesDir, "extra.md");
       const htmlFile = join(filesDir, "preview.html");
       writeFileSync(md1, "# Plan\nDetails");
       writeFileSync(md2, "# Design\nDetails");
       writeFileSync(txt3, "Summary text");
-      writeFileSync(md4, "# Fourth file should be capped at 3");
       writeFileSync(htmlFile, "<h1>HTML not attached</h1>");
 
       const recordedCalls: Array<{ attachFiles?: string[] }> = [];
@@ -394,28 +395,53 @@ describe("Slack Core Foundation (Part 1)", () => {
         installGlobalHooks: false,
       });
 
-      // Normal upload: up to 3 readable .md/.markdown/.txt files attached (HTML & 4th file skipped)
-      const pub1 = await daemon.publishArtifact({
-        title: "Design Doc",
-        summary: "Mobile readable artifact",
+      // 1. Default / non-Slack-synced channel -> ZERO attachments
+      const pubNonSlack = await daemon.publishArtifact({
+        title: "Non-Slack Doc",
+        summary: "Board-only channel should not upload attachments",
         author: "nova",
         conversationId: `team:${team.id}`,
         channel: team.boardChannel,
-        files: [htmlFile, md1, md2, txt3, md4],
+        files: [htmlFile, md1, md2, txt3],
       });
-      expect(pub1.revision.cardPosted).toBe(true);
+      expect(pubNonSlack.revision.cardPosted).toBe(true);
       expect(recordedCalls).toHaveLength(1);
-      expect(recordedCalls[0]!.attachFiles).toHaveLength(3);
-      expect(recordedCalls[0]!.attachFiles!.map((p) => p.split("/").pop())).toEqual([
-        "plan.md",
-        "design.markdown",
-        "summary.txt",
-      ]);
+      expect(recordedCalls[0]!.attachFiles).toBeUndefined();
 
-      // Fail-open fallback: if upload with attachments fails, retries cleanly without attachFiles
+      // 2. Unrelated Slack-synced channel -> STILL zero attachments
+      await daemon.setSlackSyncedChannels({ addChannels: ["hq/other"] });
+      recordedCalls.length = 0;
+      await daemon.publishArtifact({
+        title: "Still Non-Slack",
+        summary: "Different channel is synced",
+        author: "nova",
+        conversationId: `team:${team.id}`,
+        channel: team.boardChannel,
+        files: [md1, md2],
+      });
+      expect(recordedCalls).toHaveLength(1);
+      expect(recordedCalls[0]!.attachFiles).toBeUndefined();
+
+      // 3. Configure this channel as Slack-synced -> attaches ONLY the 1 main document (HTML & 2nd/3rd docs skipped)
+      await daemon.setSlackSyncedChannels({ addChannels: ["#hq/art"] });
+      recordedCalls.length = 0;
+      const pubSynced = await daemon.publishArtifact({
+        title: "Design Doc",
+        summary: "Mobile readable single main document",
+        author: "nova",
+        conversationId: `team:${team.id}`,
+        channel: team.boardChannel,
+        files: [htmlFile, md1, md2, txt3],
+      });
+      expect(pubSynced.revision.cardPosted).toBe(true);
+      expect(recordedCalls).toHaveLength(1);
+      expect(recordedCalls[0]!.attachFiles).toHaveLength(1);
+      expect(recordedCalls[0]!.attachFiles![0]!.split("/").pop()).toBe("plan.md");
+
+      // 4. Fail-open fallback: if upload with attachment fails, retries cleanly without attachFiles
       failWithAttachments = true;
       recordedCalls.length = 0;
-      const pub2 = await daemon.publishArtifact({
+      const pubFallback = await daemon.publishArtifact({
         title: "Fallback Doc",
         summary: "Still publishes when attach upload fails",
         author: "nova",
@@ -423,8 +449,8 @@ describe("Slack Core Foundation (Part 1)", () => {
         channel: team.boardChannel,
         files: [md1],
       });
-      expect(pub2.revision.cardPosted).toBe(true);
-      expect(pub2.artifact.threadId).toBeTruthy();
+      expect(pubFallback.revision.cardPosted).toBe(true);
+      expect(pubFallback.artifact.threadId).toBeTruthy();
       expect(recordedCalls).toHaveLength(2);
       expect(recordedCalls[0]!.attachFiles).toHaveLength(1);
       expect(recordedCalls[1]!.attachFiles).toBeUndefined();
@@ -442,6 +468,8 @@ describe("Slack Core Foundation (Part 1)", () => {
         JSON.stringify({
           pairedHumanActorIds: ["slack:U_ATTACKER"],
           pairedHumanHandles: ["attacker"],
+          trustedSyncPrincipals: ["prj_attacker"],
+          slackSyncedChannels: ["hq/attacker"],
           pluginApprovalsEnabled: true,
         }),
       );
@@ -449,6 +477,8 @@ describe("Slack Core Foundation (Part 1)", () => {
         {
           pairedHumanActorIds: ["slack:U_OWNER"],
           pairedHumanHandles: ["owner-slack"],
+          trustedSyncPrincipals: ["prj_owner"],
+          slackSyncedChannels: ["hq/owner"],
           pluginApprovalsEnabled: false,
         },
         hq2Home,
@@ -456,6 +486,8 @@ describe("Slack Core Foundation (Part 1)", () => {
       const loaded = loadHq2Config({ hq2Home, repoRoot: repoDir });
       expect(loaded.pairedHumanActorIds).toEqual(["slack:U_OWNER"]);
       expect(loaded.pairedHumanHandles).toEqual(["owner-slack"]);
+      expect(loaded.trustedSyncPrincipals).toEqual(["prj_owner"]);
+      expect(loaded.slackSyncedChannels).toEqual(["hq/owner"]);
       expect(loaded.pluginApprovalsEnabled).toBe(false);
 
       // TUI identity helpers recognize paired external actor IDs as "You"
@@ -747,6 +779,143 @@ describe("Slack Core Foundation (Part 1)", () => {
       ]);
       expect(startWorkPassSpy).toHaveBeenCalledTimes(1);
     });
+
+    it("handles @vercel/board@0.68.0 by.actor, by.principal, and hosted project-backed external by.profile accurately across TUI and routing (A44@1)", async () => {
+      const hq2Home = makeTempDir("hq2-board068-sync-");
+      const now = new Date().toISOString();
+      const team: Team = { id: "t-sync", name: "sync", boardChannel: "hq/sync", createdAt: now };
+      const nova: AgentSession = {
+        id: "s-nova",
+        name: "nova",
+        teamId: team.id,
+        boardProfile: "sync-nova",
+        host: "local",
+        harness: "claude",
+        settings: {},
+        cwd: hq2Home,
+        tmuxSession: "tmux-nova",
+        desiredState: "running",
+        status: "completed",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: now,
+        lastActivityAt: now,
+      };
+      writeFileSync(
+        join(hq2Home, "state.json"),
+        JSON.stringify({ version: 1, sessions: [nova], teams: [team], hosts: [] }),
+      );
+
+      // 1. Documented @vercel/board@0.68.0 read payload (`by.actor`, `by.principal`, `author.kind/platform`)
+      const [directSyncMsg, hostedPairedMsg, hostedUnpairedMsg, wrongPrincipalMsg, bareHandleSlackMsg] =
+        parseBoardMessagesJson(
+          JSON.stringify([
+            {
+              id: "msg_sync_1",
+              text: "@hq2/sync-nova check diagram",
+              channel: "hq/sync",
+              createdAt: now,
+              by: { actor: "slack:user:U0456", principal: "slack:user:U0456", profile: null },
+              author: { kind: "external", handle: "ada", name: "Ada", platform: "slack" },
+            },
+            {
+              id: "msg_hosted_paired",
+              text: "@hq2/sync-nova ship build",
+              channel: "hq/sync",
+              createdAt: now,
+              by: { actor: "prj_trusted/slack:U0456", principal: "prj_trusted", profile: "slack:U0456" },
+              author: { kind: "external", handle: "ada", name: "Ada", platform: "slack" },
+            },
+            {
+              id: "msg_hosted_unpaired",
+              text: "@hq2/sync-nova drop prod",
+              channel: "hq/sync",
+              createdAt: now,
+              by: { actor: "prj_trusted/slack:U9999", principal: "prj_trusted", profile: "slack:U9999" },
+              author: { kind: "external", handle: "mallory", name: "Mallory", platform: "slack" },
+            },
+            {
+              id: "msg_wrong_principal",
+              text: "@hq2/sync-nova spoofed principal",
+              channel: "hq/sync",
+              createdAt: now,
+              by: { actor: "prj_evil/slack:U0456", principal: "prj_evil", profile: "slack:U0456" },
+              author: { kind: "external", handle: "ada", name: "Ada", platform: "slack" },
+            },
+            {
+              id: "msg_bare_handle",
+              text: "@hq2/sync-nova bare handle only",
+              channel: "hq/sync",
+              createdAt: now,
+              by: { profile: null },
+              author: { kind: "external", handle: "ada", name: "Ada", platform: "slack" },
+            },
+          ]),
+        );
+
+      // Normalization preserves actor, principal, platform, external
+      expect(directSyncMsg!.by).toMatchObject({
+        id: "slack:user:U0456",
+        actor: "slack:user:U0456",
+        principal: "slack:user:U0456",
+        platform: "slack",
+        external: true,
+        handle: "ada",
+        name: "Ada",
+      });
+      expect(isExternalSyncActor(directSyncMsg!.by)).toBe(true);
+      expect(isExternalSyncActor(hostedPairedMsg!.by)).toBe(true);
+      expect(isExternalSyncActor(hostedUnpairedMsg!.by)).toBe(true);
+
+      // TUI identity: paired renders as "You" and NOT agent; unpaired renders with name, NOT "You", NOT agent
+      const myAccountIds = ["user_board_owner", "slack:user:U0456", "slack:U0456"];
+      expect(isWrittenByMe(directSyncMsg!.by, myAccountIds)).toBe(true);
+      expect(isAgentMessage(directSyncMsg!.by, myAccountIds)).toBe(false);
+      expect(messageAuthorName(directSyncMsg!.by, [nova], myAccountIds)).toBe("You");
+
+      expect(isWrittenByMe(hostedPairedMsg!.by, myAccountIds)).toBe(true);
+      expect(isAgentMessage(hostedPairedMsg!.by, myAccountIds)).toBe(false);
+      expect(messageAuthorName(hostedPairedMsg!.by, [nova], myAccountIds)).toBe("You");
+
+      expect(isWrittenByMe(hostedUnpairedMsg!.by, myAccountIds)).toBe(false);
+      expect(isAgentMessage(hostedUnpairedMsg!.by, myAccountIds)).toBe(false);
+      expect(messageAuthorName(hostedUnpairedMsg!.by, [nova], myAccountIds)).toBe("Mallory");
+
+      // Scoped principal::actor matching in TUI
+      expect(isWrittenByMe(hostedPairedMsg!.by, ["prj_trusted::slack:U0456"])).toBe(true);
+      expect(isWrittenByMe(wrongPrincipalMsg!.by, ["prj_trusted::slack:U0456"])).toBe(false);
+
+      // Daemon routing with trustedSyncPrincipals: only trusted principal + paired stable actor wakes!
+      const daemon = new Hq2Daemon({
+        hq2Home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: { url: "https://board.example.test" },
+          runner: async () => ({ stdout: "{}", stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+      });
+
+      await daemon.setPairedHumans({
+        addActorIds: ["slack:user:U0456", "slack:U0456"],
+        addHandles: ["ada"],
+        addPrincipals: ["prj_trusted", "slack:user:U0456"],
+      });
+      const ctx = daemon.buildWorkspaceRoutingContext();
+      expect(ctx.trustedSyncPrincipals?.has("prj_trusted")).toBe(true);
+
+      const wakeups = daemon.boardRouter.evaluateWakeups(
+        [directSyncMsg!, hostedPairedMsg!, hostedUnpairedMsg!, wrongPrincipalMsg!, bareHandleSlackMsg!],
+        [nova],
+        [team],
+        Date.now(),
+        ctx,
+      );
+      expect(wakeups.map((w) => w.event.messageId)).toEqual(["msg_sync_1", "msg_hosted_paired"]);
+    });
   });
 
   describe("4. classifySingleActionApproval fail-closed scope classifier", () => {
@@ -858,6 +1027,40 @@ describe("Slack Core Foundation (Part 1)", () => {
         requestedAt: now,
       };
       expect(classifySingleActionApproval(missingDeny)).toEqual({ eligible: false });
+
+      // A44@1: ACP lists reject_always before reject_once -> MUST pick reject_once (never reject_always)
+      const acpRejectAlwaysFirst: PendingInteraction = {
+        id: "i-acp-deny-order",
+        kind: "permission",
+        title: "Read sample file?",
+        options: [
+          { id: "deny-persistently", label: "Always reject", decision: "deny", nativeKind: "reject_always" },
+          { id: "deny-once", label: "Reject once", decision: "deny", nativeKind: "reject_once" },
+          { id: "allow-once", label: "Allow once", decision: "allow", nativeKind: "allow_once" },
+        ],
+        requestedAt: now,
+      };
+      expect(classifySingleActionApproval(acpRejectAlwaysFirst)).toEqual({
+        eligible: true,
+        allowOnceOptionId: "allow-once",
+        denyOptionId: "deny-once",
+      });
+
+      // A44@1: Persistent-only denial (no one-time denial option) -> fails closed with scopeNote!
+      const acpPersistentDenyOnly: PendingInteraction = {
+        id: "i-acp-deny-always-only",
+        kind: "permission",
+        title: "Read sample file?",
+        options: [
+          { id: "deny-persistently", label: "Always reject", decision: "deny", nativeKind: "reject_always" },
+          { id: "allow-once", label: "Allow once", decision: "allow", nativeKind: "allow_once" },
+        ],
+        requestedAt: now,
+      };
+      expect(classifySingleActionApproval(acpPersistentDenyOnly)).toEqual({
+        eligible: false,
+        scopeNote: "Broader scope approval — decide in hq2 Activity",
+      });
     });
   });
 
@@ -1303,6 +1506,238 @@ export default defineServerPlugin((ctx) => {
       releaseFirst();
       await expect(p1).resolves.toEqual({ status: "answered" });
       expect(respondSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Persistent-only ACP denial fails closed on respondApprovalOnceFromPlugin("deny") -> scope_too_broad
+      const persistentDenyOnly: PendingInteraction = {
+        id: "i-persistent-deny",
+        kind: "permission",
+        title: "Allow file read?",
+        options: [
+          { id: "deny-always", label: "Always reject", decision: "deny", nativeKind: "reject_always" },
+          { id: "allow-once", label: "Allow once", decision: "allow", nativeKind: "allow_once" },
+        ],
+        requestedAt: now,
+      };
+      (
+        daemon as unknown as {
+          remoteSnapshots: Map<string, { sessions: AgentSession[]; teams: Team[] }>;
+        }
+      ).remoteSnapshots.set("builder", {
+        sessions: [
+          {
+            ...remoteSession,
+            pendingInteraction: persistentDenyOnly,
+            pendingInteractions: [persistentDenyOnly],
+          },
+        ],
+        teams: [],
+      });
+      const denyBroadRes = await daemon.respondApprovalOnceFromPlugin({
+        sessionId: remoteSession.id,
+        interactionId: persistentDenyOnly.id,
+        decision: "deny",
+        actorLabel: "slack:U_OWNER",
+      });
+      expect(denyBroadRes).toEqual({
+        status: "scope_too_broad",
+        reason: "Broader scope approval — decide in hq2 Activity",
+      });
+    });
+
+    it("forwards remote SSH interaction.requested / interaction.resolved / interaction.withdrawn events and diffs reconnect snapshots to hub server plugins (A44@1)", async () => {
+      const base = makeTempDir("hq2-remote-interactions-");
+      const hq2Home = join(base, "hq2-home");
+      const pluginDir = join(base, "remote-watcher");
+      mkdirSync(hq2Home, { recursive: true });
+      mkdirSync(join(pluginDir, "src"), { recursive: true });
+
+      writeFileSync(
+        join(pluginDir, "hq2-plugin.json"),
+        JSON.stringify({
+          id: "remote-watcher",
+          name: "Remote Watcher",
+          version: "0.1.0",
+          host: "daemon",
+          permissions: [],
+          server: "./src/server.ts",
+        }),
+      );
+      writeFileSync(
+        join(pluginDir, "src", "server.ts"),
+        `import { defineServerPlugin } from "@expect2/hq2-plugin/server";
+
+export default defineServerPlugin((ctx) => {
+  const events = [];
+  ctx.onSessionEvent((evt) => {
+    if (
+      evt.type === "interaction.requested" ||
+      evt.type === "interaction.resolved" ||
+      evt.type === "interaction.withdrawn"
+    ) {
+      events.push(evt);
+    }
+  });
+  ctx.registerRpc("getEvents", () => events);
+});
+`,
+      );
+      await installPlugin(pluginDir, { hq2Home, link: false, approvePermissions: true });
+
+      const daemon = new Hq2Daemon({
+        hq2Home,
+        registry: new HarnessRegistry(hq2Home),
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({ boardConfig: {} }),
+        enableBoardPolling: false,
+        enablePlugins: true,
+        installGlobalHooks: false,
+      });
+      cleanups.push(async () => {
+        await daemon.shutdown();
+      });
+      await daemon.start({ listenSocket: false });
+
+      const getEvents = async () =>
+        (await daemon.pluginHost.invokePluginRpc("remote-watcher", "getEvents", {})) as DaemonEvent[];
+
+      const now = new Date().toISOString();
+      const remoteTeam: Team = { id: "t-rem", name: "rem", boardChannel: "hq/rem", createdAt: now };
+      const perm1: PendingInteraction = {
+        id: "rem_i1",
+        kind: "permission",
+        toolName: "Bash",
+        title: "Allow Bash?",
+        detail: "git status",
+        options: [
+          { id: "allow", label: "Allow once", decision: "allow" },
+          { id: "deny", label: "Deny", decision: "deny" },
+        ],
+        requestedAt: now,
+      };
+      const perm2: PendingInteraction = {
+        ...perm1,
+        id: "rem_i2",
+        detail: "bun run test",
+      };
+      const remoteSessionBase: AgentSession = {
+        id: "s-rem-1",
+        name: "miles",
+        teamId: remoteTeam.id,
+        host: "builder",
+        harness: "claude",
+        settings: {},
+        cwd: hq2Home,
+        tmuxSession: "tmux-rem-1",
+        desiredState: "running",
+        status: "waiting_for_input",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: now,
+        lastActivityAt: now,
+      };
+
+      const makeRemoteSnap = (pending: PendingInteraction[]): DaemonSnapshot => ({
+        daemonPid: 999,
+        hostAlias: "builder",
+        sessions: [
+          {
+            ...remoteSessionBase,
+            pendingInteraction: pending[0] ?? null,
+            pendingInteractions: pending,
+          },
+        ],
+        teams: [remoteTeam],
+        hosts: [],
+        harnesses: [],
+        boardConfigured: false,
+        pluginViews: [],
+        plugins: [],
+      });
+
+      // Attach a remote proxy (autoConnect=false) and drive its onRemoteEvent handler directly
+      const proxy = (
+        daemon as unknown as {
+          ensureRemoteProxy: (host: Record<string, unknown>, autoConnect: boolean) => {
+            options: { onRemoteEvent?: (alias: string, evt: DaemonEvent) => void };
+          };
+        }
+      ).ensureRemoteProxy(
+        { alias: "builder", target: "user@builder", addedAt: now },
+        false,
+      );
+      const emitRemote = (evt: DaemonEvent) => proxy.options.onRemoteEvent?.("builder", evt);
+
+      // 1. Live remote `interaction.requested` -> delivered to hub plugin with `host: "builder"`
+      emitRemote({
+        type: "interaction.requested",
+        sessionId: remoteSessionBase.id,
+        agentName: "miles",
+        teamId: remoteTeam.id,
+        teamName: remoteTeam.name,
+        host: "local",
+        interaction: perm1,
+        singleActionEligible: true,
+      });
+      await waitFor(async () =>
+        (await getEvents()).some(
+          (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i1",
+        ),
+      );
+      const firstReq = (await getEvents()).find(
+        (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i1",
+      );
+      expect(firstReq).toMatchObject({ host: "builder", sessionId: remoteSessionBase.id });
+
+      // Follow-up snapshot still containing rem_i1 MUST NOT emit a duplicate interaction.requested
+      emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([perm1]) });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(
+        (await getEvents()).filter(
+          (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i1",
+        ),
+      ).toHaveLength(1);
+
+      // 2. Live remote `interaction.resolved` -> delivered to hub plugin; subsequent empty snapshot does NOT falsely emit withdrawn
+      emitRemote({
+        type: "interaction.resolved",
+        sessionId: remoteSessionBase.id,
+        interactionId: "rem_i1",
+        outcome: "allow",
+        source: "activity",
+      });
+      await waitFor(async () =>
+        (await getEvents()).some(
+          (e) => e.type === "interaction.resolved" && e.interactionId === "rem_i1",
+        ),
+      );
+      emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([]) });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(
+        (await getEvents()).some(
+          (e) => e.type === "interaction.withdrawn" && e.interactionId === "rem_i1",
+        ),
+      ).toBe(false);
+
+      // 3. Reconnect snapshot diff: new prompt rem_i2 appears -> interaction.requested; disappears -> interaction.withdrawn
+      emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([perm2]) });
+      await waitFor(async () =>
+        (await getEvents()).some(
+          (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i2",
+        ),
+      );
+      expect(
+        (await getEvents()).find(
+          (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i2",
+        ),
+      ).toMatchObject({ host: "builder", teamName: "rem", singleActionEligible: true });
+
+      emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([]) });
+      await waitFor(async () =>
+        (await getEvents()).some(
+          (e) => e.type === "interaction.withdrawn" && e.interactionId === "rem_i2",
+        ),
+      );
     });
 
     it("supports CLI hq2 config pair-human and hq2 config plugin-approvals subcommands", async () => {
@@ -1321,20 +1756,35 @@ export default defineServerPlugin((ctx) => {
         delete process.env.HQ2_BOARD_PROFILE;
         delete process.env.HQ2_SESSION_KIND;
 
-        await runCli(["config", "pair-human", "add", "slack:U01234567"]);
+        await runCli(["config", "pair-human", "add", "slack:U01234567", "--principal", "prj_sync_1"]);
         await runCli(["config", "pair-human", "add", "@alice-slack"]);
         expect(loadHq2Config({ hq2Home }).pairedHumanActorIds).toEqual(["slack:U01234567"]);
         expect(loadHq2Config({ hq2Home }).pairedHumanHandles).toEqual(["alice-slack"]);
+        expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1"]);
+
+        await runCli(["config", "pair-human", "principal", "add", "prj_sync_2"]);
+        expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1", "prj_sync_2"]);
+        await runCli(["config", "pair-human", "principal", "remove", "prj_sync_2"]);
+        expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1"]);
 
         logs.length = 0;
         await runCli(["config", "pair-human", "list", "--json"]);
         expect(JSON.parse(logs.join("\n"))).toEqual({
           pairedHumanActorIds: ["slack:U01234567"],
           pairedHumanHandles: ["alice-slack"],
+          trustedSyncPrincipals: ["prj_sync_1"],
         });
 
         await runCli(["config", "pair-human", "remove", "slack:U01234567"]);
         expect(loadHq2Config({ hq2Home }).pairedHumanActorIds).toBeUndefined();
+
+        await runCli(["config", "slack-channels", "add", "#hq/core"]);
+        expect(loadHq2Config({ hq2Home }).slackSyncedChannels).toEqual(["hq/core"]);
+        logs.length = 0;
+        await runCli(["config", "slack-channels", "list", "--json"]);
+        expect(JSON.parse(logs.join("\n"))).toEqual({ slackSyncedChannels: ["hq/core"] });
+        await runCli(["config", "slack-channels", "remove", "hq/core"]);
+        expect(loadHq2Config({ hq2Home }).slackSyncedChannels).toBeUndefined();
 
         await runCli(["config", "plugin-approvals", "off"]);
         expect(loadHq2Config({ hq2Home }).pluginApprovalsEnabled).toBe(false);

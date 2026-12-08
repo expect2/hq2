@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { PERSISTENT_ACP_HARNESSES } from "../../shared/protocol.js";
+import { isExternalSyncActor, PERSISTENT_ACP_HARNESSES } from "../../shared/protocol.js";
 import type {
   AgentSession,
   AssistantCodeEditRequest,
@@ -475,11 +475,15 @@ export function messageAuthorName(
   sessions: readonly AgentSession[],
   myAccountIds: readonly string[] = [],
 ): string {
-  if (by?.profile) {
+  const external = isExternalSyncActor(by);
+  if (by?.profile && !external) {
     const shown = resolveDisplayAuthorName(by.profile, sessions);
     return shown === "you" ? "You" : shown;
   }
   if (isWrittenByMe(by, myAccountIds)) return "You";
+  if (external) {
+    return by?.name?.trim() || by?.handle?.trim() || by?.actor?.trim() || "external";
+  }
   const name = by?.name?.trim();
   const shown = name ? resolveDisplayAuthorName(name, sessions) : "";
   return shown && shown !== "you" ? shown : UNKNOWN_HUMAN_LABEL;
@@ -488,6 +492,7 @@ export function messageAuthorName(
 /**
  * True iff a message was written by an agent:
  * - `isWrittenByMe(by, myAccountIds)` -> `false` (signed-in human `You`).
+ * - `isExternalSyncActor(by)` -> `false` (external synced person, even with hosted project-backed `by.profile`).
  * - `by?.profile` present -> `true` (agent profile).
  * - `!by?.profile && by?.handle` present -> `false` (human Board handle takes precedence over agent display names).
  * - `!by?.profile && !by?.handle` -> `true` only when an explicit `authorSession` is provided (e.g. local agent
@@ -499,6 +504,7 @@ export function isAgentMessage(
   authorSession?: Pick<AgentSession, "id"> | null,
 ): boolean {
   if (isWrittenByMe(by, myAccountIds)) return false;
+  if (isExternalSyncActor(by)) return false;
   if (by?.profile?.trim()) return true;
   if (by?.handle?.trim()) return false;
   return Boolean(authorSession);

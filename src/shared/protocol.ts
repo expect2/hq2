@@ -756,10 +756,14 @@ export interface Hq2Config {
   analytics?: AnalyticsConfig;
   /** Auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true; global config only). */
   agyAutoApproveHq2Tools?: boolean;
-  /** Paired external human actor IDs (e.g. `slack:U01234567`) recognized as "You" and authorized for Board wakeups (global config only). */
+  /** Paired external human actor IDs (e.g. `slack:user:U01234567`, `slack:U01234567`) recognized as "You" and authorized for Board wakeups (global config only). */
   pairedHumanActorIds?: string[];
   /** Paired external human handles (e.g. `alice`) recognized as human mentions/identity and authorized for Board wakeups (global config only). */
   pairedHumanHandles?: string[];
+  /** Trusted external sync principals (e.g. hosted Board sync project IDs `prj_...`) allowed to vouch for external sync actors (global config only). */
+  trustedSyncPrincipals?: string[];
+  /** Board channels explicitly mirrored to Slack (e.g. `hq/core`); only these channels receive single-document artifact attachments (global config only). */
+  slackSyncedChannels?: string[];
   /** Live off-switch for plugin single-action approvals (default: true; global config only). */
   pluginApprovalsEnabled?: boolean;
   /** Optional allowlist of team IDs permitted for plugin approvals (when set, empty array = none; global config only). */
@@ -775,10 +779,19 @@ export interface Hq2Config {
 export interface SetPairedHumansParams {
   actorIds?: string[];
   handles?: string[];
+  trustedPrincipals?: string[];
   addActorIds?: string[];
   removeActorIds?: string[];
   addHandles?: string[];
   removeHandles?: string[];
+  addPrincipals?: string[];
+  removePrincipals?: string[];
+}
+
+export interface SetSlackSyncedChannelsParams {
+  channels?: string[];
+  addChannels?: string[];
+  removeChannels?: string[];
 }
 
 export interface SetPluginApprovalsParams {
@@ -851,10 +864,38 @@ export interface RosterPreset {
 
 export interface BoardActor {
   id?: string;
+  /** Canonical Board actor identifier (e.g. `@vercel/board@0.68.0` `by.actor` such as `slack:user:U0456` or `prj_.../slack:U0456`). */
+  actor?: string;
+  /** Authenticating Board principal (e.g. `by.principal` such as `slack:user:U0456` or hosted sync project ID `prj_...`). */
+  principal?: string;
+  /** External platform name when synced from an external bridge (e.g. `"slack"`, `"discord"`). */
+  platform?: string;
+  /** True when the message originates from an external synced person (`author.kind === "external"` or external platform). */
+  external?: boolean;
   handle?: string;
   name?: string;
   profile?: string;
   email?: string;
+}
+
+const EXTERNAL_SYNC_ACTOR_PREFIX_RE = /^(?:slack|discord|github|linear|telegram):/i;
+const EXTERNAL_SYNC_ACTOR_SEGMENT_RE = /(?:^|\/)(?:slack|discord|github|linear|telegram):/i;
+
+/**
+ * Returns true when `by` represents an external synced person (e.g. Slack/Discord/GitHub bridge user),
+ * even when hosted sync sets a project-backed `by.profile` like `"slack:U0456"`.
+ */
+export function isExternalSyncActor(by?: BoardActor): boolean {
+  if (!by) return false;
+  if (by.external === true) return true;
+  if (typeof by.platform === "string" && by.platform.trim().length > 0) return true;
+  const actor = by.actor?.trim();
+  if (actor && EXTERNAL_SYNC_ACTOR_SEGMENT_RE.test(actor)) return true;
+  for (const candidate of [by.actor, by.id, by.handle, by.profile]) {
+    const clean = candidate?.trim();
+    if (clean && EXTERNAL_SYNC_ACTOR_PREFIX_RE.test(clean)) return true;
+  }
+  return false;
 }
 
 export interface MessageDeliveryStatus {
@@ -986,10 +1027,14 @@ export interface DaemonSnapshot {
   analyticsEnvPinned?: boolean;
   /** Global setting: auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true). */
   agyAutoApproveHq2Tools?: boolean;
-  /** Paired external human actor IDs (e.g. `slack:U01234567`). */
+  /** Paired external human actor IDs (e.g. `slack:user:U01234567`). */
   pairedHumanActorIds?: string[];
   /** Paired external human handles. */
   pairedHumanHandles?: string[];
+  /** Trusted external sync principals (e.g. hosted Board sync project IDs). */
+  trustedSyncPrincipals?: string[];
+  /** Board channels explicitly configured as Slack-synced. */
+  slackSyncedChannels?: string[];
   /** Live off-switch for plugin-driven single-action approvals (default: true). */
   pluginApprovalsEnabled?: boolean;
   /** Optional allowlist of team IDs permitted for plugin approvals. */
@@ -1386,7 +1431,11 @@ export interface InteractionOption {
   label: string;
   description?: string;
   decision?: PermissionDecision;
+  /** Native harness option kind when preserved by the driver (e.g. ACP `allow_once`, `allow_always`, `reject_once`, `reject_always`). */
+  nativeKind?: string;
 }
+
+export type PendingInteractionOption = InteractionOption;
 
 export interface InteractionQuestion {
   id: string;

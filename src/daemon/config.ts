@@ -76,6 +76,8 @@ export function loadHq2Config(options?: { hq2Home?: string; repoRoot?: string })
     agyAutoApproveHq2Tools: globalCfg.agyAutoApproveHq2Tools,
     pairedHumanActorIds: globalCfg.pairedHumanActorIds,
     pairedHumanHandles: globalCfg.pairedHumanHandles,
+    trustedSyncPrincipals: globalCfg.trustedSyncPrincipals,
+    slackSyncedChannels: globalCfg.slackSyncedChannels,
     pluginApprovalsEnabled: globalCfg.pluginApprovalsEnabled,
     pluginApprovalTeamIds: globalCfg.pluginApprovalTeamIds,
     chatterLimit: repoCfg.chatterLimit ?? globalCfg.chatterLimit,

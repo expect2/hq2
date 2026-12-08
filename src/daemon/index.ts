@@ -64,6 +64,7 @@ import type {
   PluginApprovalResponse,
   SetPairedHumansParams,
   SetPluginApprovalsParams,
+  SetSlackSyncedChannelsParams,
   HookEventPayload,
   HookEventResponse,
   HostConfig,
@@ -152,6 +153,7 @@ import {
   formatWakeupPrompt,
   helperChannelForTeam,
   isAuthorizedHumanMessage,
+  isExternalSyncedHumanMessage,
   normalizeChannel,
   normalizeHumanIdentity,
   stripQuotedAndCodeMentions,
@@ -365,6 +367,11 @@ export class Hq2Daemon {
   private readonly pendingInteractionAnswerSources = new Map<string, string>();
   /** Synchronous concurrency guard preventing double-taps from racing two `respondSessionInteraction` RPCs. */
   private readonly inFlightPluginApprovals = new Set<string>();
+  /** Tracks known live interactions per remote SSH host alias for snapshot diff reconciliation & dedupe. */
+  private readonly remoteKnownInteractions = new Map<
+    string,
+    Map<string, { sessionId: string; interactionId: string }>
+  >();
   private readonly remoteProxies = new Map<string, RemoteHostProxy>();
   private readonly remoteSnapshots = new Map<string, DaemonSnapshot>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1704,6 +1711,12 @@ export class Hq2Daemon {
       ...(this.config.pairedHumanHandles?.length
         ? { pairedHumanHandles: [...this.config.pairedHumanHandles] }
         : {}),
+      ...(this.config.trustedSyncPrincipals?.length
+        ? { trustedSyncPrincipals: [...this.config.trustedSyncPrincipals] }
+        : {}),
+      ...(this.config.slackSyncedChannels?.length
+        ? { slackSyncedChannels: [...this.config.slackSyncedChannels] }
+        : {}),
       pluginApprovalsEnabled: this.config.pluginApprovalsEnabled !== false,
       ...(this.config.pluginApprovalTeamIds !== undefined
         ? { pluginApprovalTeamIds: [...this.config.pluginApprovalTeamIds] }
@@ -1779,6 +1792,11 @@ export class Hq2Daemon {
       (this.config.pairedHumanActorIds && this.config.pairedHumanActorIds.length > 0) ||
         (this.config.pairedHumanHandles && this.config.pairedHumanHandles.length > 0),
     );
+    const trustedSyncPrincipals = new Set<string>();
+    for (const p of this.config.trustedSyncPrincipals ?? []) {
+      const norm = normalizeHumanIdentity(p);
+      if (norm) trustedSyncPrincipals.add(norm);
+    }
     return {
       groups: ws.groups,
       removedGroupChannels: ws.removedGroupChannels,
@@ -1788,6 +1806,7 @@ export class Hq2Daemon {
       decisionThreadAuthors: ws.decisionThreadAuthors,
       authorizedHumanIds,
       requireAuthorizedHuman,
+      ...(trustedSyncPrincipals.size > 0 ? { trustedSyncPrincipals } : {}),
       assistantSession: this.getAssistantSession(),
       onAmbiguousMention: (text) => this.broadcast({ type: "notice", level: "warn", text }),
       onGuestReinvited: (threadId, profile) => {
@@ -2216,11 +2235,20 @@ export class Hq2Daemon {
     return { savedLayout: captured.layout, panes: finalPanes };
   }
 
+  private isSlackSyncedChannel(channel: string): boolean {
+    const configured = this.config.slackSyncedChannels;
+    if (!configured || configured.length === 0) return false;
+    const norm = normalizeChannel(channel).toLowerCase();
+    if (!norm) return false;
+    return configured.some((c) => normalizeChannel(c).toLowerCase() === norm);
+  }
+
   private collectArtifactAttachmentFiles(
     artifactRef: string,
     revision: import("../shared/artifacts.js").ArtifactRevision,
   ): string[] {
-    const MAX_FILES = 3;
+    // Only attach the single main document (first readable .md/.markdown/.txt part <= 4 MB; A35@3 / A44@1).
+    const MAX_FILES = 1;
     const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
     const ALLOWED_EXTS = new Set([".md", ".markdown", ".txt"]);
     const selected: string[] = [];
@@ -2387,7 +2415,9 @@ export class Hq2Daemon {
       };
 
       if (boardReady) {
-        const attachFiles = this.collectArtifactAttachmentFiles(res.artifact.ref, res.revision);
+        const attachFiles = this.isSlackSyncedChannel(channel)
+          ? this.collectArtifactAttachmentFiles(res.artifact.ref, res.revision)
+          : [];
         const isBoardOfflineOrAuthError = (err: unknown): boolean => {
           const msg = err instanceof Error ? err.message : String(err);
           return /\b(?:offline|unreachable|timed?\s*out|econnrefused|econnreset|enotfound|enetunreach|etimedout|unauthorized|unauthenticated|401|403)\b/i.test(
@@ -6206,7 +6236,8 @@ export class Hq2Daemon {
     if (!workSession || !workSession.work) return;
     const work = workSession.work;
 
-    const authorProfile = msg.by?.profile?.trim().toLowerCase();
+    const isExternalPerson = isExternalSyncedHumanMessage(msg);
+    const authorProfile = isExternalPerson ? undefined : msg.by?.profile?.trim().toLowerCase();
     if (authorProfile === "hq2") return;
 
     // Strict idempotency across daemon restarts & re-polls
@@ -6270,6 +6301,7 @@ export class Hq2Daemon {
       if (
         !isAuthorizedHumanMessage(msg, routingCtx.authorizedHumanIds, {
           requirePairedMatch: routingCtx.requireAuthorizedHuman,
+          trustedSyncPrincipals: routingCtx.trustedSyncPrincipals,
         })
       ) {
         return;
@@ -8436,12 +8468,18 @@ export class Hq2Daemon {
     let handles = [...(existingGlobal.pairedHumanHandles ?? [])]
       .map(cleanHandle)
       .filter(Boolean);
+    let principals = [...(existingGlobal.trustedSyncPrincipals ?? [])]
+      .map((p) => p.trim())
+      .filter(Boolean);
 
     if (params.actorIds !== undefined) {
       actorIds = params.actorIds.map(cleanActorId).filter(Boolean);
     }
     if (params.handles !== undefined) {
       handles = params.handles.map(cleanHandle).filter(Boolean);
+    }
+    if (params.trustedPrincipals !== undefined) {
+      principals = params.trustedPrincipals.map((p) => p.trim()).filter(Boolean);
     }
     for (const id of params.addActorIds ?? []) {
       const clean = cleanActorId(id);
@@ -8453,6 +8491,12 @@ export class Hq2Daemon {
         handles.push(clean);
       }
     }
+    for (const p of params.addPrincipals ?? []) {
+      const clean = p.trim();
+      if (clean && !principals.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+        principals.push(clean);
+      }
+    }
     if (params.removeActorIds?.length) {
       const rem = new Set(params.removeActorIds.map((x) => cleanActorId(x).toLowerCase()).filter(Boolean));
       actorIds = actorIds.filter((x) => !rem.has(x.toLowerCase()));
@@ -8461,14 +8505,54 @@ export class Hq2Daemon {
       const rem = new Set(params.removeHandles.map((x) => cleanHandle(x).toLowerCase()).filter(Boolean));
       handles = handles.filter((x) => !rem.has(x.toLowerCase()));
     }
+    if (params.removePrincipals?.length) {
+      const rem = new Set(params.removePrincipals.map((x) => x.trim().toLowerCase()).filter(Boolean));
+      principals = principals.filter((x) => !rem.has(x.toLowerCase()));
+    }
 
     actorIds = [...new Set(actorIds)];
     handles = [...new Set(handles)];
+    principals = [...new Set(principals)];
 
     if (actorIds.length > 0) nextConfig.pairedHumanActorIds = actorIds;
     else delete nextConfig.pairedHumanActorIds;
     if (handles.length > 0) nextConfig.pairedHumanHandles = handles;
     else delete nextConfig.pairedHumanHandles;
+    if (principals.length > 0) nextConfig.trustedSyncPrincipals = principals;
+    else delete nextConfig.trustedSyncPrincipals;
+
+    saveGlobalHq2Config(nextConfig, this.hq2Home);
+    this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    this.broadcastSnapshot();
+    return this.getSnapshot();
+  }
+
+  async setSlackSyncedChannels(params: SetSlackSyncedChannelsParams): Promise<DaemonSnapshot> {
+    const existingGlobal = readGlobalConfigStrict(this.hq2Home);
+    const nextConfig: Hq2Config = { ...existingGlobal };
+    const cleanChan = (raw: string) => normalizeChannel(raw);
+
+    let channels = [...(existingGlobal.slackSyncedChannels ?? [])]
+      .map(cleanChan)
+      .filter(Boolean);
+
+    if (params.channels !== undefined) {
+      channels = params.channels.map(cleanChan).filter(Boolean);
+    }
+    for (const ch of params.addChannels ?? []) {
+      const clean = cleanChan(ch);
+      if (clean && !channels.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+        channels.push(clean);
+      }
+    }
+    if (params.removeChannels?.length) {
+      const rem = new Set(params.removeChannels.map((c) => cleanChan(c).toLowerCase()).filter(Boolean));
+      channels = channels.filter((x) => !rem.has(x.toLowerCase()));
+    }
+
+    channels = [...new Set(channels)];
+    if (channels.length > 0) nextConfig.slackSyncedChannels = channels;
+    else delete nextConfig.slackSyncedChannels;
 
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
@@ -10011,7 +10095,7 @@ export class Hq2Daemon {
     const proxy = this.ensureRemoteProxy(host, false);
     try {
       const snap = await proxy.connect();
-      this.remoteSnapshots.set(host.alias, snap);
+      this.applyRemoteSnapshot(host.alias, snap);
     } catch {
       // Proxy records error state & schedules exponential-backoff reconnect
     }
@@ -10026,6 +10110,7 @@ export class Hq2Daemon {
       this.remoteProxies.delete(alias);
     }
     this.remoteSnapshots.delete(alias);
+    this.remoteKnownInteractions.delete(alias);
     this.state.hosts = this.state.hosts.filter((h) => h.alias !== alias);
     this.saveState();
     this.broadcastSnapshot();
@@ -13829,6 +13914,8 @@ export class Hq2Daemon {
       }
       case "config.setPairedHumans":
         return this.setPairedHumans((params ?? {}) as SetPairedHumansParams);
+      case "config.setSlackSyncedChannels":
+        return this.setSlackSyncedChannels((params ?? {}) as SetSlackSyncedChannelsParams);
       case "config.setPluginApprovals":
         return this.setPluginApprovals({
           enabled: Boolean(p.enabled),
@@ -14375,6 +14462,59 @@ export class Hq2Daemon {
 
   // --- Helpers ---
 
+  /**
+   * Stores a remote host snapshot and diffs its live pending interactions against `remoteKnownInteractions`
+   * so newly appearing remote prompts emit `interaction.requested` and disappeared prompts emit
+   * `interaction.withdrawn` on reconnect or snapshot refresh.
+   */
+  private applyRemoteSnapshot(alias: string, snap: DaemonSnapshot): void {
+    this.remoteSnapshots.set(alias, snap);
+    const prev =
+      this.remoteKnownInteractions.get(alias) ??
+      new Map<string, { sessionId: string; interactionId: string }>();
+    const next = new Map<string, { sessionId: string; interactionId: string }>();
+    const teamsById = new Map((snap.teams ?? []).map((t) => [t.id, t]));
+
+    for (const session of snap.sessions ?? []) {
+      const pending =
+        session.pendingInteractions ?? (session.pendingInteraction ? [session.pendingInteraction] : []);
+      for (const interaction of pending) {
+        const key = `${session.id}:${interaction.id}`;
+        next.set(key, { sessionId: session.id, interactionId: interaction.id });
+        if (!prev.has(key)) {
+          const scope = classifySingleActionApproval(interaction);
+          const team = session.teamId
+            ? (teamsById.get(session.teamId) ?? this.state.teams.find((t) => t.id === session.teamId))
+            : undefined;
+          this.broadcast({
+            type: "interaction.requested",
+            sessionId: session.id,
+            agentName: session.name,
+            ...(session.teamId ? { teamId: session.teamId } : {}),
+            ...(team?.name ? { teamName: team.name } : {}),
+            host: alias,
+            interaction,
+            singleActionEligible: scope.eligible,
+            ...(scope.scopeNote ? { scopeNote: scope.scopeNote } : {}),
+          });
+        }
+      }
+    }
+
+    for (const [key, info] of prev.entries()) {
+      if (!next.has(key)) {
+        this.recordInteractionOutcome(info.sessionId, info.interactionId, "withdrawn");
+        this.broadcast({
+          type: "interaction.withdrawn",
+          sessionId: info.sessionId,
+          interactionId: info.interactionId,
+        });
+      }
+    }
+
+    this.remoteKnownInteractions.set(alias, next);
+  }
+
   private ensureRemoteProxy(host: HostConfig, autoConnect = true): RemoteHostProxy {
     const existing = this.remoteProxies.get(host.alias);
     if (existing) return existing;
@@ -14391,7 +14531,31 @@ export class Hq2Daemon {
       },
       onRemoteEvent: (alias, evt) => {
         if (evt.type === "snapshot") {
-          this.remoteSnapshots.set(alias, evt.snapshot);
+          this.applyRemoteSnapshot(alias, evt.snapshot);
+        } else if (evt.type === "interaction.requested") {
+          const key = `${evt.sessionId}:${evt.interaction.id}`;
+          let known = this.remoteKnownInteractions.get(alias);
+          if (!known) {
+            known = new Map();
+            this.remoteKnownInteractions.set(alias, known);
+          }
+          if (!known.has(key)) {
+            known.set(key, { sessionId: evt.sessionId, interactionId: evt.interaction.id });
+            this.broadcast({ ...evt, host: alias });
+          }
+        } else if (evt.type === "interaction.resolved") {
+          const key = `${evt.sessionId}:${evt.interactionId}`;
+          this.remoteKnownInteractions.get(alias)?.delete(key);
+          this.recordInteractionOutcome(evt.sessionId, evt.interactionId, "answered");
+          this.broadcast(evt);
+        } else if (evt.type === "interaction.withdrawn") {
+          const key = `${evt.sessionId}:${evt.interactionId}`;
+          const existed = this.remoteKnownInteractions.get(alias)?.delete(key) ?? false;
+          const alreadyWithdrawn = this.recentInteractionOutcomes.get(key) === "withdrawn";
+          this.recordInteractionOutcome(evt.sessionId, evt.interactionId, "withdrawn");
+          if (existed || !alreadyWithdrawn) {
+            this.broadcast(evt);
+          }
         } else if (evt.type === "local.reply") {
           // Enforce removed-group tombstone on inbound cross-host replies (review 484 #2)!
           const m = evt.message;
@@ -14430,7 +14594,7 @@ export class Hq2Daemon {
       void proxy
         .connect()
         .then((snap) => {
-          this.remoteSnapshots.set(host.alias, snap);
+          this.applyRemoteSnapshot(host.alias, snap);
           void this.reconcileRemoteHost(host.alias, proxy);
           this.broadcastSnapshot();
         })
@@ -14504,7 +14668,7 @@ export class Hq2Daemon {
     if (!proxy) return;
     try {
       const snap = await proxy.call<DaemonSnapshot>("snapshot");
-      this.remoteSnapshots.set(alias, snap);
+      this.applyRemoteSnapshot(alias, snap);
       this.broadcastSnapshot();
     } catch {
       // ignore

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { BoardMessage, BoardThread } from "../shared/protocol.js";
+import { isExternalSyncActor, type BoardMessage, type BoardThread } from "../shared/protocol.js";
 
 export type FetchLike = typeof fetch;
 
@@ -249,9 +249,35 @@ function normalizeHttpMessage(
 
   const rawChannel = typeof m.channel === "string" && m.channel.trim() ? m.channel : defaults.channel;
 
-  const actorId =
+  const rawActor =
+    (typeof byObj?.actor === "string" && byObj.actor.trim() ? byObj.actor.trim() : undefined) ??
+    (typeof authorObj?.actor === "string" && authorObj.actor.trim() ? authorObj.actor.trim() : undefined);
+  const rawPrincipal =
+    (typeof byObj?.principal === "string" && byObj.principal.trim() ? byObj.principal.trim() : undefined) ??
+    (typeof authorObj?.principal === "string" && authorObj.principal.trim()
+      ? authorObj.principal.trim()
+      : undefined) ??
+    (typeof principalObj?.id === "string" && principalObj.id.trim() ? principalObj.id.trim() : undefined) ??
+    (typeof principalObj?.projectId === "string" && principalObj.projectId.trim()
+      ? principalObj.projectId.trim()
+      : undefined) ??
+    (typeof principalObj?.userId === "string" && principalObj.userId.trim()
+      ? principalObj.userId.trim()
+      : undefined);
+  const platform =
+    (typeof authorObj?.platform === "string" && authorObj.platform.trim()
+      ? authorObj.platform.trim()
+      : undefined) ??
+    (typeof byObj?.platform === "string" && byObj.platform.trim() ? byObj.platform.trim() : undefined);
+  const rawId =
     (typeof byObj?.id === "string" && byObj.id.trim() ? byObj.id.trim() : undefined) ??
     (typeof authorObj?.id === "string" && authorObj.id.trim() ? authorObj.id.trim() : undefined);
+  const actorId = rawId ?? rawActor;
+  const external =
+    authorObj?.kind === "external" ||
+    byObj?.external === true ||
+    Boolean(platform) ||
+    isExternalSyncActor({ id: actorId, actor: rawActor, handle, profile });
 
   return {
     id,
@@ -260,7 +286,19 @@ function normalizeHttpMessage(
     parentId,
     text: String(m.text ?? ""),
     createdAt: normalizeIsoTimestamp(m.createdAt),
-    by: profile || actorId || handle || name ? { ...(actorId ? { id: actorId } : {}), profile, handle, name } : undefined,
+    by:
+      profile || actorId || rawActor || rawPrincipal || platform || handle || name
+        ? {
+            ...(actorId ? { id: actorId } : {}),
+            ...(rawActor ? { actor: rawActor } : {}),
+            ...(rawPrincipal ? { principal: rawPrincipal } : {}),
+            ...(platform ? { platform } : {}),
+            ...(external ? { external: true } : {}),
+            profile,
+            handle,
+            name,
+          }
+        : undefined,
     labels,
   };
 }

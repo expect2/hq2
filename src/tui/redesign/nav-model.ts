@@ -1,4 +1,11 @@
-import type { AgentSession, BoardMessage, BoardThread, BoardThreadSummary, WorkStatus } from "../../shared/protocol.js";
+import {
+  isExternalSyncActor,
+  type AgentSession,
+  type BoardMessage,
+  type BoardThread,
+  type BoardThreadSummary,
+  type WorkStatus,
+} from "../../shared/protocol.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
 import { latestReplyAuthorName, resolveDisplayAuthorName, stripInlineMarkdown, threadStarterName } from "./model.js";
 
@@ -616,6 +623,14 @@ export function speakerTurnKey(opts: {
   authorSession?: Pick<AgentSession, "id"> | null;
 }): string | null {
   if (opts.isMe) return "me";
+  if (isExternalSyncActor(opts.by)) {
+    const extKey =
+      opts.by?.actor?.trim() ||
+      opts.by?.id?.trim() ||
+      opts.by?.profile?.trim() ||
+      opts.by?.handle?.trim();
+    return extKey ? `external:${extKey.toLowerCase()}` : null;
+  }
   const profile = opts.by?.profile?.trim();
   if (profile) return `profile:${profile.toLowerCase()}`;
   const handle = opts.by?.handle?.trim();
@@ -667,8 +682,9 @@ export function humanNamesFromHandles(handles: readonly string[]): string[] {
   return [...out];
 }
 
-/** A reply written by the human: no agent profile, or a profile that stands for the human. */
+/** A reply written by the human: external synced person, no agent profile, or a profile that stands for the human. */
 export function isReplyByHuman(msg: BoardMessage): boolean {
+  if (isExternalSyncActor(msg.by)) return true;
   if (!msg.by?.profile) return true;
   return resolveDisplayAuthorName(msg.by.profile, []) === "you";
 }
@@ -731,12 +747,35 @@ export function boardMe(handles: readonly string[], accountId?: string | readonl
  *   Nothing is guessed: while no account ids are known, no hosted human message is mine.
  */
 export function isWrittenByMe(by: BoardMessage["by"], myAccountIds: readonly string[]): boolean {
-  if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
-  const id = by?.id?.trim();
-  const handle = by?.handle?.trim();
-  if (!id && !handle) return (by?.name ?? "").trim().toLowerCase() === "you";
-  if (id && myAccountIds.some((myId) => myId === id)) return true;
-  if (handle && myAccountIds.some((myId) => myId === handle)) return true;
+  const external = isExternalSyncActor(by);
+  if (by?.profile && !external) return resolveDisplayAuthorName(by.profile, []) === "you";
+  const candidates = [
+    by?.actor?.trim(),
+    by?.id?.trim(),
+    by?.handle?.trim(),
+    ...(external ? [by?.profile?.trim()] : []),
+  ].filter((v): v is string => Boolean(v));
+  if (candidates.length === 0) return (by?.name ?? "").trim().toLowerCase() === "you";
+  const principal = by?.principal?.trim();
+  for (const myId of myAccountIds) {
+    const trimmed = myId.trim();
+    if (!trimmed) continue;
+    const sepIdx = trimmed.indexOf("::");
+    if (sepIdx > 0) {
+      const expectedPrincipal = trimmed.slice(0, sepIdx);
+      const expectedActor = trimmed.slice(sepIdx + 2);
+      if (
+        principal &&
+        principal === expectedPrincipal &&
+        expectedActor &&
+        candidates.some((c) => c === expectedActor)
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (candidates.some((c) => c === trimmed)) return true;
+  }
   return false;
 }
 

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createElement } from "react";
-import { parseBoardMessagesJson } from "../daemon/board-router.js";
+import { normalizeChannel, parseBoardMessagesJson } from "../daemon/board-router.js";
 import { installBootPersistence } from "../daemon/boot.js";
 import { Hq2Client } from "../daemon/client.js";
 import { loadHq2Config, loadRosterPresets, readGlobalConfigStrict, saveGlobalHq2Config } from "../daemon/config.js";
@@ -2700,6 +2700,7 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "config ide2-bin",
   "config viewer-surface",
   "config pair-human",
+  "config slack-channels",
   "config plugin-approvals",
   "internal install-boot",
   "prompt edit",
@@ -3910,6 +3911,7 @@ async function handleConfig(args: string[]): Promise<void> {
       sub === "ide2-bin" ||
       sub === "viewer-surface" ||
       sub === "pair-human" ||
+      sub === "slack-channels" ||
       sub === "plugin-approvals"
       ? rest
       : args,
@@ -3919,13 +3921,17 @@ async function handleConfig(args: string[]): Promise<void> {
   if (flags.has("help") || args.includes("-h")) {
     console.log(
       [
-        "hq2 config — inspect settings, paired human identities, plugin approvals, or viewer preference",
+        "hq2 config — inspect settings, paired human identities, Slack channels, plugin approvals, or viewer preference",
         "",
         "Usage:",
-        "  hq2 config [show] [--json]                             Show config, paired humans, plugin approvals, and viewer settings",
-        "  hq2 config pair-human list [--json]                    List paired external human actor IDs and handles",
-        "  hq2 config pair-human add <id-or-handle>               Pair an external human actor ID (e.g. slack:U...) or handle",
+        "  hq2 config [show] [--json]                             Show config, paired humans, Slack channels, plugin approvals, and viewer settings",
+        "  hq2 config pair-human list [--json]                    List paired external human actor IDs, handles, and trusted sync principals",
+        "  hq2 config pair-human add <id-or-handle> [--principal <prj_...>]",
+        "                                                         Pair an external human actor ID (e.g. slack:user:U...) or handle",
         "  hq2 config pair-human remove <id-or-handle>            Unpair an external human actor ID or handle",
+        "  hq2 config pair-human principal <add|remove|list> [principal]",
+        "                                                         Manage trusted external sync principals (e.g. prj_...)",
+        "  hq2 config slack-channels <add|remove|list> [channel]  Manage Board channels mirrored to Slack (enables single-doc artifact attachments)",
         "  hq2 config plugin-approvals <on|off|status> [--teams <id1,id2> | --all-teams]",
         "                                                         Toggle single-action plugin approvals live (never answers pending prompts)",
         "  hq2 config ide2-bin                                    Show active ide2 viewer path (override or saved preference)",
@@ -4002,6 +4008,8 @@ async function handleConfig(args: string[]): Promise<void> {
       board: cfg.board ?? null,
       pairedHumanActorIds: cfg.pairedHumanActorIds ?? [],
       pairedHumanHandles: cfg.pairedHumanHandles ?? [],
+      trustedSyncPrincipals: cfg.trustedSyncPrincipals ?? [],
+      slackSyncedChannels: cfg.slackSyncedChannels ?? [],
       pluginApprovalsEnabled: cfg.pluginApprovalsEnabled !== false,
       pluginApprovalTeamIds: cfg.pluginApprovalTeamIds ?? null,
     };
@@ -4039,7 +4047,10 @@ async function handleConfig(args: string[]): Promise<void> {
     }
     console.log(`defaultHarness: ${summary.defaultHarness ?? "(auto)"}`);
     console.log(
-      `pairedHumans:   ids=[${summary.pairedHumanActorIds.join(", ")}] handles=[${summary.pairedHumanHandles.join(", ")}]`,
+      `pairedHumans:   ids=[${summary.pairedHumanActorIds.join(", ")}] handles=[${summary.pairedHumanHandles.join(", ")}] principals=[${summary.trustedSyncPrincipals.join(", ")}]`,
+    );
+    console.log(
+      `slackChannels:  ${summary.slackSyncedChannels.length > 0 ? summary.slackSyncedChannels.join(", ") : "(none)"}`,
     );
     console.log(
       `pluginApprovals:${summary.pluginApprovalsEnabled ? " on" : " off"}${
@@ -4053,23 +4064,102 @@ async function handleConfig(args: string[]): Promise<void> {
 
   if (sub === "pair-human") {
     const action = flags.positionals[0]?.trim().toLowerCase() || "list";
+
+    if (action === "principal") {
+      const pAction = flags.positionals[1]?.trim().toLowerCase() || "list";
+      const pValue = flags.positionals[2]?.trim();
+      if (pAction === "list") {
+        const cfg = loadHq2Config({ hq2Home: paths.home });
+        const principals = cfg.trustedSyncPrincipals ?? [];
+        if (flags.has("json")) {
+          console.log(JSON.stringify({ trustedSyncPrincipals: principals }, null, 2));
+          return;
+        }
+        console.log(`principals: ${principals.length > 0 ? principals.join(", ") : "(none)"}`);
+        return;
+      }
+      if (pAction !== "add" && pAction !== "remove") {
+        throw new Error("Usage: hq2 config pair-human principal <add|remove|list> [principal]");
+      }
+      if (!pValue) {
+        throw new Error(`Usage: hq2 config pair-human principal ${pAction} <principal>`);
+      }
+      assertNotBlockedInAgentSession("config pair-human");
+      const rpcParams =
+        pAction === "add" ? { addPrincipals: [pValue] } : { removePrincipals: [pValue] };
+      let updatedLive = false;
+      if (existsSync(paths.socketPath)) {
+        const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+        try {
+          await client.call("config.setPairedHumans", rpcParams);
+          updatedLive = true;
+        } catch {
+          // fall back to direct global config write
+        } finally {
+          client.close();
+        }
+      }
+      if (!updatedLive) {
+        const existingGlobal = readGlobalConfigStrict(paths.home);
+        let principals = [...(existingGlobal.trustedSyncPrincipals ?? [])];
+        if (pAction === "add") {
+          if (!principals.some((x) => x.toLowerCase() === pValue.toLowerCase())) {
+            principals.push(pValue);
+          }
+        } else {
+          principals = principals.filter((x) => x.toLowerCase() !== pValue.toLowerCase());
+        }
+        const nextCfg = { ...existingGlobal };
+        if (principals.length > 0) nextCfg.trustedSyncPrincipals = principals;
+        else delete nextCfg.trustedSyncPrincipals;
+        saveGlobalHq2Config(nextCfg, paths.home);
+      }
+      const updated = loadHq2Config({ hq2Home: paths.home });
+      if (flags.has("json")) {
+        console.log(
+          JSON.stringify({ trustedSyncPrincipals: updated.trustedSyncPrincipals ?? [] }, null, 2),
+        );
+        return;
+      }
+      console.log(
+        pAction === "add"
+          ? `Added trusted sync principal: ${pValue}`
+          : `Removed trusted sync principal: ${pValue}`,
+      );
+      return;
+    }
+
     const value = flags.positionals[1]?.trim();
 
     if (action === "list") {
       const cfg = loadHq2Config({ hq2Home: paths.home });
       const actorIds = cfg.pairedHumanActorIds ?? [];
       const handles = cfg.pairedHumanHandles ?? [];
+      const principals = cfg.trustedSyncPrincipals ?? [];
       if (flags.has("json")) {
-        console.log(JSON.stringify({ pairedHumanActorIds: actorIds, pairedHumanHandles: handles }, null, 2));
+        console.log(
+          JSON.stringify(
+            {
+              pairedHumanActorIds: actorIds,
+              pairedHumanHandles: handles,
+              ...(principals.length > 0 ? { trustedSyncPrincipals: principals } : {}),
+            },
+            null,
+            2,
+          ),
+        );
         return;
       }
-      console.log(`actorIds: ${actorIds.length > 0 ? actorIds.join(", ") : "(none)"}`);
-      console.log(`handles:  ${handles.length > 0 ? handles.join(", ") : "(none)"}`);
+      console.log(`actorIds:   ${actorIds.length > 0 ? actorIds.join(", ") : "(none)"}`);
+      console.log(`handles:    ${handles.length > 0 ? handles.join(", ") : "(none)"}`);
+      console.log(`principals: ${principals.length > 0 ? principals.join(", ") : "(none)"}`);
       return;
     }
 
     if (action !== "add" && action !== "remove") {
-      throw new Error("Usage: hq2 config pair-human <add|remove|list> [id-or-handle]");
+      throw new Error(
+        "Usage: hq2 config pair-human <add|remove|list|principal> [id-or-handle] [--principal <prj_...>]",
+      );
     }
     if (!value) {
       throw new Error(`Usage: hq2 config pair-human ${action} <id-or-handle>`);
@@ -4080,16 +4170,22 @@ async function handleConfig(args: string[]): Promise<void> {
     if (!cleaned) {
       throw new Error("Paired human ID or handle cannot be empty.");
     }
+    const principalFlag = flags.get("principal")?.trim();
     const isActorId =
       flags.has("id") ||
       (!flags.has("handle") && (cleaned.includes(":") || /^user_[A-Za-z0-9]+$/.test(cleaned)));
 
     const rpcParams =
       action === "add"
-        ? isActorId
-          ? { addActorIds: [cleaned] }
-          : { addHandles: [cleaned] }
-        : { removeActorIds: [cleaned], removeHandles: [cleaned] };
+        ? {
+            ...(isActorId ? { addActorIds: [cleaned] } : { addHandles: [cleaned] }),
+            ...(principalFlag ? { addPrincipals: [principalFlag] } : {}),
+          }
+        : {
+            removeActorIds: [cleaned],
+            removeHandles: [cleaned],
+            ...(principalFlag ? { removePrincipals: [principalFlag] } : {}),
+          };
 
     let updatedLive = false;
     if (existsSync(paths.socketPath)) {
@@ -4108,22 +4204,31 @@ async function handleConfig(args: string[]): Promise<void> {
       const existingGlobal = readGlobalConfigStrict(paths.home);
       let actorIds = [...(existingGlobal.pairedHumanActorIds ?? [])];
       let handles = [...(existingGlobal.pairedHumanHandles ?? [])];
+      let principals = [...(existingGlobal.trustedSyncPrincipals ?? [])];
       if (action === "add") {
         if (isActorId) {
           if (!actorIds.includes(cleaned)) actorIds.push(cleaned);
         } else if (!handles.some((h) => h.toLowerCase() === cleaned.toLowerCase())) {
           handles.push(cleaned);
         }
+        if (principalFlag && !principals.some((p) => p.toLowerCase() === principalFlag.toLowerCase())) {
+          principals.push(principalFlag);
+        }
       } else {
         const lower = cleaned.toLowerCase();
         actorIds = actorIds.filter((x) => x.toLowerCase() !== lower);
         handles = handles.filter((x) => x.toLowerCase() !== lower);
+        if (principalFlag) {
+          principals = principals.filter((x) => x.toLowerCase() !== principalFlag.toLowerCase());
+        }
       }
       const nextCfg = { ...existingGlobal };
       if (actorIds.length > 0) nextCfg.pairedHumanActorIds = actorIds;
       else delete nextCfg.pairedHumanActorIds;
       if (handles.length > 0) nextCfg.pairedHumanHandles = handles;
       else delete nextCfg.pairedHumanHandles;
+      if (principals.length > 0) nextCfg.trustedSyncPrincipals = principals;
+      else delete nextCfg.trustedSyncPrincipals;
       saveGlobalHq2Config(nextCfg, paths.home);
     }
 
@@ -4134,6 +4239,9 @@ async function handleConfig(args: string[]): Promise<void> {
           {
             pairedHumanActorIds: updated.pairedHumanActorIds ?? [],
             pairedHumanHandles: updated.pairedHumanHandles ?? [],
+            ...(updated.trustedSyncPrincipals?.length
+              ? { trustedSyncPrincipals: updated.trustedSyncPrincipals }
+              : {}),
           },
           null,
           2,
@@ -4143,8 +4251,81 @@ async function handleConfig(args: string[]): Promise<void> {
     }
     console.log(
       action === "add"
-        ? `Paired human ${isActorId ? "actor ID" : "handle"}: ${cleaned}`
+        ? `Paired human ${isActorId ? "actor ID" : "handle"}: ${cleaned}${
+            principalFlag ? ` (trusted principal: ${principalFlag})` : ""
+          }`
         : `Removed paired human identity: ${cleaned}`,
+    );
+    return;
+  }
+
+  if (sub === "slack-channels") {
+    const action = flags.positionals[0]?.trim().toLowerCase() || "list";
+    const value = flags.positionals[1]?.trim();
+
+    if (action === "list") {
+      const cfg = loadHq2Config({ hq2Home: paths.home });
+      const channels = cfg.slackSyncedChannels ?? [];
+      if (flags.has("json")) {
+        console.log(JSON.stringify({ slackSyncedChannels: channels }, null, 2));
+        return;
+      }
+      console.log(`slackChannels: ${channels.length > 0 ? channels.join(", ") : "(none)"}`);
+      return;
+    }
+
+    if (action !== "add" && action !== "remove") {
+      throw new Error("Usage: hq2 config slack-channels <add|remove|list> [channel]");
+    }
+    if (!value) {
+      throw new Error(`Usage: hq2 config slack-channels ${action} <channel>`);
+    }
+    assertNotBlockedInAgentSession("config slack-channels");
+
+    const cleaned = normalizeChannel(value);
+    if (!cleaned) {
+      throw new Error("Channel name cannot be empty.");
+    }
+    const rpcParams = action === "add" ? { addChannels: [cleaned] } : { removeChannels: [cleaned] };
+
+    let updatedLive = false;
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+      try {
+        await client.call("config.setSlackSyncedChannels", rpcParams);
+        updatedLive = true;
+      } catch {
+        // Daemon unreachable — fall back to direct global config update
+      } finally {
+        client.close();
+      }
+    }
+
+    if (!updatedLive) {
+      const existingGlobal = readGlobalConfigStrict(paths.home);
+      let channels = [...(existingGlobal.slackSyncedChannels ?? [])].map(normalizeChannel).filter(Boolean);
+      if (action === "add") {
+        if (!channels.some((c) => c.toLowerCase() === cleaned.toLowerCase())) {
+          channels.push(cleaned);
+        }
+      } else {
+        channels = channels.filter((c) => c.toLowerCase() !== cleaned.toLowerCase());
+      }
+      const nextCfg = { ...existingGlobal };
+      if (channels.length > 0) nextCfg.slackSyncedChannels = channels;
+      else delete nextCfg.slackSyncedChannels;
+      saveGlobalHq2Config(nextCfg, paths.home);
+    }
+
+    const updated = loadHq2Config({ hq2Home: paths.home });
+    if (flags.has("json")) {
+      console.log(JSON.stringify({ slackSyncedChannels: updated.slackSyncedChannels ?? [] }, null, 2));
+      return;
+    }
+    console.log(
+      action === "add"
+        ? `Added Slack-synced channel: ${cleaned}`
+        : `Removed Slack-synced channel: ${cleaned}`,
     );
     return;
   }
@@ -4322,7 +4503,7 @@ async function handleConfig(args: string[]): Promise<void> {
   }
 
   throw new Error(
-    "Usage: hq2 config [show [--json] | pair-human <add|remove|list> [id-or-handle] | plugin-approvals <on|off|status> [--teams <id1,id2>] | ide2-bin [<path> | --clear] | viewer-surface [viewer | browser | --clear]]",
+    "Usage: hq2 config [show [--json] | pair-human <add|remove|list|principal> [id-or-handle] | slack-channels <add|remove|list> [channel] | plugin-approvals <on|off|status> [--teams <id1,id2>] | ide2-bin [<path> | --clear] | viewer-surface [viewer | browser | --clear]]",
   );
 }
 

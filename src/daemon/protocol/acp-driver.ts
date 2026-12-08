@@ -1397,6 +1397,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       id: o.optionId,
       label: o.name,
       decision: mapAcpOptionKind(o.kind),
+      ...(typeof o.kind === "string" && o.kind.trim() ? { nativeKind: o.kind.trim() } : {}),
     }));
     let alwaysOptionId: string | undefined;
     if (options.some((o) => o.decision !== "deny")) {
