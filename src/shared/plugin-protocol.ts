@@ -1,4 +1,9 @@
-export type Hq2PluginPermission = "exec" | "network" | "session-control" | "board";
+export type Hq2PluginPermission =
+  | "exec"
+  | "network"
+  | "session-control"
+  | "board"
+  | "approval-control";
 export type Hq2PluginHostAffinity = "daemon" | "client";
 
 export interface PluginHarnessContribution {
@@ -71,6 +76,7 @@ const VALID_PERMISSIONS = new Set<Hq2PluginPermission>([
   "network",
   "session-control",
   "board",
+  "approval-control",
 ]);
 
 const VALID_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;

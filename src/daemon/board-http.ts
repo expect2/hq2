@@ -249,6 +249,10 @@ function normalizeHttpMessage(
 
   const rawChannel = typeof m.channel === "string" && m.channel.trim() ? m.channel : defaults.channel;
 
+  const actorId =
+    (typeof byObj?.id === "string" && byObj.id.trim() ? byObj.id.trim() : undefined) ??
+    (typeof authorObj?.id === "string" && authorObj.id.trim() ? authorObj.id.trim() : undefined);
+
   return {
     id,
     channel: normalizeChannelName(rawChannel || "general"),
@@ -256,7 +260,7 @@ function normalizeHttpMessage(
     parentId,
     text: String(m.text ?? ""),
     createdAt: normalizeIsoTimestamp(m.createdAt),
-    by: profile || handle || name ? { profile, handle, name } : undefined,
+    by: profile || actorId || handle || name ? { ...(actorId ? { id: actorId } : {}), profile, handle, name } : undefined,
     labels,
   };
 }

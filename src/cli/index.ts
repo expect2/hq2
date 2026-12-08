@@ -2699,6 +2699,8 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "analytics clear",
   "config ide2-bin",
   "config viewer-surface",
+  "config pair-human",
+  "config plugin-approvals",
   "internal install-boot",
   "prompt edit",
   "prompt reset",
@@ -3904,24 +3906,35 @@ Usage:
 async function handleConfig(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const flags = parseFlags(
-    sub === "show" || sub === "ide2-bin" || sub === "viewer-surface" ? rest : args,
+    sub === "show" ||
+      sub === "ide2-bin" ||
+      sub === "viewer-surface" ||
+      sub === "pair-human" ||
+      sub === "plugin-approvals"
+      ? rest
+      : args,
   );
   const paths = getHq2Paths();
 
   if (flags.has("help") || args.includes("-h")) {
     console.log(
       [
-        "hq2 config — inspect settings or manage operator-owned viewer preference (~/.config/hq2/viewer.json)",
+        "hq2 config — inspect settings, paired human identities, plugin approvals, or viewer preference",
         "",
         "Usage:",
-        "  hq2 config [show] [--json]           Show config, operator viewer preference, overrides, and live daemon viewer",
-        "  hq2 config ide2-bin                  Show active ide2 viewer path (override or saved preference)",
-        "  hq2 config ide2-bin <path>           Save ide2 path to operator preference file (outside ~/.hq2; restart hq2d to apply)",
-        "  hq2 config ide2-bin --clear          Clear saved ide2 path from operator preference file",
-        "  hq2 config viewer-surface            Show where review pages open (viewer or browser)",
-        "  hq2 config viewer-surface viewer     Open review pages in the hq2 viewer window beside the terminal (macOS)",
-        "  hq2 config viewer-surface browser    Open review pages in the default browser",
-        "  hq2 config viewer-surface --clear    Remove the saved choice (default: viewer on macOS, browser elsewhere)",
+        "  hq2 config [show] [--json]                             Show config, paired humans, plugin approvals, and viewer settings",
+        "  hq2 config pair-human list [--json]                    List paired external human actor IDs and handles",
+        "  hq2 config pair-human add <id-or-handle>               Pair an external human actor ID (e.g. slack:U...) or handle",
+        "  hq2 config pair-human remove <id-or-handle>            Unpair an external human actor ID or handle",
+        "  hq2 config plugin-approvals <on|off|status> [--teams <id1,id2> | --all-teams]",
+        "                                                         Toggle single-action plugin approvals live (never answers pending prompts)",
+        "  hq2 config ide2-bin                                    Show active ide2 viewer path (override or saved preference)",
+        "  hq2 config ide2-bin <path>                             Save ide2 path to operator preference file (outside ~/.hq2; restart hq2d to apply)",
+        "  hq2 config ide2-bin --clear                            Clear saved ide2 path from operator preference file",
+        "  hq2 config viewer-surface                              Show where review pages open (viewer or browser)",
+        "  hq2 config viewer-surface viewer                       Open review pages in the hq2 viewer window beside the terminal (macOS)",
+        "  hq2 config viewer-surface browser                      Open review pages in the default browser",
+        "  hq2 config viewer-surface --clear                      Remove the saved choice (default: viewer on macOS, browser elsewhere)",
       ].join("\n"),
     );
     return;
@@ -3987,6 +4000,10 @@ async function handleConfig(args: string[]): Promise<void> {
       viewerBinaryBuilt: process.platform === "darwin" ? existsSync(getViewerBinPath(paths.home)) : null,
       defaultHarness: cfg.defaultHarness ?? null,
       board: cfg.board ?? null,
+      pairedHumanActorIds: cfg.pairedHumanActorIds ?? [],
+      pairedHumanHandles: cfg.pairedHumanHandles ?? [],
+      pluginApprovalsEnabled: cfg.pluginApprovalsEnabled !== false,
+      pluginApprovalTeamIds: cfg.pluginApprovalTeamIds ?? null,
     };
     if (flags.has("json")) {
       console.log(JSON.stringify(summary, null, 2));
@@ -4021,6 +4038,206 @@ async function handleConfig(args: string[]): Promise<void> {
       );
     }
     console.log(`defaultHarness: ${summary.defaultHarness ?? "(auto)"}`);
+    console.log(
+      `pairedHumans:   ids=[${summary.pairedHumanActorIds.join(", ")}] handles=[${summary.pairedHumanHandles.join(", ")}]`,
+    );
+    console.log(
+      `pluginApprovals:${summary.pluginApprovalsEnabled ? " on" : " off"}${
+        summary.pluginApprovalTeamIds !== null
+          ? ` (teams: ${summary.pluginApprovalTeamIds.length > 0 ? summary.pluginApprovalTeamIds.join(", ") : "none"})`
+          : " (all teams)"
+      }`,
+    );
+    return;
+  }
+
+  if (sub === "pair-human") {
+    const action = flags.positionals[0]?.trim().toLowerCase() || "list";
+    const value = flags.positionals[1]?.trim();
+
+    if (action === "list") {
+      const cfg = loadHq2Config({ hq2Home: paths.home });
+      const actorIds = cfg.pairedHumanActorIds ?? [];
+      const handles = cfg.pairedHumanHandles ?? [];
+      if (flags.has("json")) {
+        console.log(JSON.stringify({ pairedHumanActorIds: actorIds, pairedHumanHandles: handles }, null, 2));
+        return;
+      }
+      console.log(`actorIds: ${actorIds.length > 0 ? actorIds.join(", ") : "(none)"}`);
+      console.log(`handles:  ${handles.length > 0 ? handles.join(", ") : "(none)"}`);
+      return;
+    }
+
+    if (action !== "add" && action !== "remove") {
+      throw new Error("Usage: hq2 config pair-human <add|remove|list> [id-or-handle]");
+    }
+    if (!value) {
+      throw new Error(`Usage: hq2 config pair-human ${action} <id-or-handle>`);
+    }
+    assertNotBlockedInAgentSession("config pair-human");
+
+    const cleaned = value.replace(/^@/, "").trim();
+    if (!cleaned) {
+      throw new Error("Paired human ID or handle cannot be empty.");
+    }
+    const isActorId =
+      flags.has("id") ||
+      (!flags.has("handle") && (cleaned.includes(":") || /^user_[A-Za-z0-9]+$/.test(cleaned)));
+
+    const rpcParams =
+      action === "add"
+        ? isActorId
+          ? { addActorIds: [cleaned] }
+          : { addHandles: [cleaned] }
+        : { removeActorIds: [cleaned], removeHandles: [cleaned] };
+
+    let updatedLive = false;
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+      try {
+        await client.call("config.setPairedHumans", rpcParams);
+        updatedLive = true;
+      } catch {
+        // Daemon unreachable — fall back to direct global config update
+      } finally {
+        client.close();
+      }
+    }
+
+    if (!updatedLive) {
+      const existingGlobal = readGlobalConfigStrict(paths.home);
+      let actorIds = [...(existingGlobal.pairedHumanActorIds ?? [])];
+      let handles = [...(existingGlobal.pairedHumanHandles ?? [])];
+      if (action === "add") {
+        if (isActorId) {
+          if (!actorIds.includes(cleaned)) actorIds.push(cleaned);
+        } else if (!handles.some((h) => h.toLowerCase() === cleaned.toLowerCase())) {
+          handles.push(cleaned);
+        }
+      } else {
+        const lower = cleaned.toLowerCase();
+        actorIds = actorIds.filter((x) => x.toLowerCase() !== lower);
+        handles = handles.filter((x) => x.toLowerCase() !== lower);
+      }
+      const nextCfg = { ...existingGlobal };
+      if (actorIds.length > 0) nextCfg.pairedHumanActorIds = actorIds;
+      else delete nextCfg.pairedHumanActorIds;
+      if (handles.length > 0) nextCfg.pairedHumanHandles = handles;
+      else delete nextCfg.pairedHumanHandles;
+      saveGlobalHq2Config(nextCfg, paths.home);
+    }
+
+    const updated = loadHq2Config({ hq2Home: paths.home });
+    if (flags.has("json")) {
+      console.log(
+        JSON.stringify(
+          {
+            pairedHumanActorIds: updated.pairedHumanActorIds ?? [],
+            pairedHumanHandles: updated.pairedHumanHandles ?? [],
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    console.log(
+      action === "add"
+        ? `Paired human ${isActorId ? "actor ID" : "handle"}: ${cleaned}`
+        : `Removed paired human identity: ${cleaned}`,
+    );
+    return;
+  }
+
+  if (sub === "plugin-approvals") {
+    const action = flags.positionals[0]?.trim().toLowerCase() || "status";
+    if (action === "status") {
+      const cfg = loadHq2Config({ hq2Home: paths.home });
+      const enabled = cfg.pluginApprovalsEnabled !== false;
+      const teamIds = cfg.pluginApprovalTeamIds;
+      if (flags.has("json")) {
+        console.log(
+          JSON.stringify({ enabled, ...(teamIds !== undefined ? { teamIds } : {}) }, null, 2),
+        );
+        return;
+      }
+      console.log(
+        `plugin-approvals: ${enabled ? "on" : "off"}${
+          teamIds !== undefined
+            ? ` (teams: ${teamIds.length > 0 ? teamIds.join(", ") : "none"})`
+            : " (all teams)"
+        }`,
+      );
+      return;
+    }
+
+    if (action !== "on" && action !== "off") {
+      throw new Error(
+        "Usage: hq2 config plugin-approvals <on|off|status> [--teams <id1,id2> | --all-teams]",
+      );
+    }
+    assertNotBlockedInAgentSession("config plugin-approvals");
+
+    const enabled = action === "on";
+    let teamIds: string[] | null | undefined = undefined;
+    if (flags.has("all-teams")) {
+      teamIds = null;
+    } else if (flags.has("teams")) {
+      const rawTeams = flags.get("teams") ?? "";
+      teamIds = [
+        ...new Set(
+          rawTeams
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean),
+        ),
+      ];
+    }
+
+    let updatedLive = false;
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+      try {
+        await client.call("config.setPluginApprovals", {
+          enabled,
+          ...(teamIds !== undefined ? { teamIds } : {}),
+        });
+        updatedLive = true;
+      } catch {
+        // Daemon unreachable — fall back to direct global config update
+      } finally {
+        client.close();
+      }
+    }
+
+    if (!updatedLive) {
+      const existingGlobal = readGlobalConfigStrict(paths.home);
+      const nextCfg = { ...existingGlobal, pluginApprovalsEnabled: enabled };
+      if (teamIds === null) delete nextCfg.pluginApprovalTeamIds;
+      else if (teamIds !== undefined) nextCfg.pluginApprovalTeamIds = teamIds;
+      saveGlobalHq2Config(nextCfg, paths.home);
+    }
+
+    const updated = loadHq2Config({ hq2Home: paths.home });
+    const finalEnabled = updated.pluginApprovalsEnabled !== false;
+    const finalTeamIds = updated.pluginApprovalTeamIds;
+    if (flags.has("json")) {
+      console.log(
+        JSON.stringify(
+          { enabled: finalEnabled, ...(finalTeamIds !== undefined ? { teamIds: finalTeamIds } : {}) },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    console.log(
+      `plugin-approvals: ${finalEnabled ? "on" : "off"}${
+        finalTeamIds !== undefined
+          ? ` (teams: ${finalTeamIds.length > 0 ? finalTeamIds.join(", ") : "none"})`
+          : " (all teams)"
+      }`,
+    );
     return;
   }
 
@@ -4105,7 +4322,7 @@ async function handleConfig(args: string[]): Promise<void> {
   }
 
   throw new Error(
-    "Usage: hq2 config [show [--json] | ide2-bin [<path> | --clear] | viewer-surface [viewer | browser | --clear]]",
+    "Usage: hq2 config [show [--json] | pair-human <add|remove|list> [id-or-handle] | plugin-approvals <on|off|status> [--teams <id1,id2>] | ide2-bin [<path> | --clear] | viewer-surface [viewer | browser | --clear]]",
   );
 }
 

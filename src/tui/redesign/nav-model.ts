@@ -705,29 +705,39 @@ export interface BoardMe {
   ids: string[];
 }
 
-/** `handles`: the sign-in's user names (`humanHandles`, which may also hold the account id); `accountId`: the id. */
-export function boardMe(handles: readonly string[], accountId?: string): BoardMe {
-  const id = accountId?.trim() || undefined;
-  const userNames = handles.map((h) => h.trim()).filter((h) => h && h !== id);
+/** `handles`: the sign-in's user names (`humanHandles`, which may also hold account ids); `accountId`: one id or a list of ids (e.g. Board id + paired external actor ids). */
+export function boardMe(handles: readonly string[], accountId?: string | readonly string[]): BoardMe {
+  const rawIds =
+    typeof accountId === "string"
+      ? [accountId]
+      : Array.isArray(accountId)
+        ? [...accountId]
+        : [];
+  const ids = [...new Set(rawIds.map((v) => v.trim()).filter(Boolean))];
+  const idSet = new Set(ids);
+  const userNames = handles.map((h) => h.trim()).filter((h) => h && !idSet.has(h));
   const clean = [...new Set(userNames.map((h) => h.replace(/^@/, "").replace(/^hq2\//i, "").toLowerCase()).filter(Boolean))];
-  return { handles: clean, names: humanNamesFromHandles(clean), ids: id ? [id] : [] };
+  return { handles: clean, names: humanNamesFromHandles(clean), ids };
 }
 
 /**
  * The one rule for "written by the signed-in human", used by every screen (author labels, "only mine", NEW FOR YOU):
  * - an agent's message (it has a profile) is not mine, unless the profile stands for the human ("you");
- * - a message with no handle is mine only when it is known to come from this client's own message box: those are
+ * - a message with no handle/id is mine only when it is known to come from this client's own message box: those are
  *   created with the author name "you" (local conversations, messages still being sent). A hosted message that
  *   merely lacks author data, or carries only someone's display name, is not mine;
- * - otherwise the handle must equal the Board account id the sign-in reports (`boardAuth.vercelUserId`), exactly
- *   and case-sensitively. The user name is never compared: it can change, and it is not what messages carry.
- *   Nothing is guessed: while the account id is unknown, no hosted human message is mine.
+ * - otherwise `by.id` or `by.handle` must equal one of `myAccountIds` (the Board account id the sign-in reports,
+ *   plus any operator-configured paired external actor IDs such as `slack:U...`), exactly and case-sensitively.
+ *   Nothing is guessed: while no account ids are known, no hosted human message is mine.
  */
 export function isWrittenByMe(by: BoardMessage["by"], myAccountIds: readonly string[]): boolean {
   if (by?.profile) return resolveDisplayAuthorName(by.profile, []) === "you";
+  const id = by?.id?.trim();
   const handle = by?.handle?.trim();
-  if (!handle) return (by?.name ?? "").trim().toLowerCase() === "you";
-  return myAccountIds.some((id) => id === handle);
+  if (!id && !handle) return (by?.name ?? "").trim().toLowerCase() === "you";
+  if (id && myAccountIds.some((myId) => myId === id)) return true;
+  if (handle && myAccountIds.some((myId) => myId === handle)) return true;
+  return false;
 }
 
 /** Written by the signed-in account (`isWrittenByMe`). */

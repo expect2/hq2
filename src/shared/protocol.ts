@@ -756,12 +756,70 @@ export interface Hq2Config {
   analytics?: AnalyticsConfig;
   /** Auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true; global config only). */
   agyAutoApproveHq2Tools?: boolean;
+  /** Paired external human actor IDs (e.g. `slack:U01234567`) recognized as "You" and authorized for Board wakeups (global config only). */
+  pairedHumanActorIds?: string[];
+  /** Paired external human handles (e.g. `alice`) recognized as human mentions/identity and authorized for Board wakeups (global config only). */
+  pairedHumanHandles?: string[];
+  /** Live off-switch for plugin single-action approvals (default: true; global config only). */
+  pluginApprovalsEnabled?: boolean;
+  /** Optional allowlist of team IDs permitted for plugin approvals (when set, empty array = none; global config only). */
+  pluginApprovalTeamIds?: string[];
   callsigns?: string[];
   hosts?: HostConfig[];
   chatterLimit?: {
     maxWakeups: number;
     windowMs: number;
   };
+}
+
+export interface SetPairedHumansParams {
+  actorIds?: string[];
+  handles?: string[];
+  addActorIds?: string[];
+  removeActorIds?: string[];
+  addHandles?: string[];
+  removeHandles?: string[];
+}
+
+export interface SetPluginApprovalsParams {
+  enabled: boolean;
+  /** Optional allowlist of team IDs (`null` clears the allowlist so all teams are permitted; `undefined` keeps current allowlist). */
+  teamIds?: string[] | null;
+}
+
+export interface PluginApprovalConfig {
+  enabled: boolean;
+  teamIds?: string[];
+}
+
+export interface PluginApprovalResponse {
+  status:
+    | "answered"
+    | "already_answered"
+    | "withdrawn"
+    | "off"
+    | "scope_too_broad"
+    | "not_allowed"
+    | "not_found";
+  reason?: string;
+}
+
+export interface SingleActionApprovalClassification {
+  eligible: boolean;
+  allowOnceOptionId?: string;
+  denyOptionId?: string;
+  scopeNote?: string;
+}
+
+export interface PendingInteractionSnapshotItem {
+  sessionId: string;
+  agentName: string;
+  teamId?: string;
+  teamName?: string;
+  host: string;
+  interaction: PendingInteraction;
+  singleActionEligible: boolean;
+  scopeNote?: string;
 }
 
 export interface UpdateHq2ConfigParams {
@@ -792,6 +850,7 @@ export interface RosterPreset {
 }
 
 export interface BoardActor {
+  id?: string;
   handle?: string;
   name?: string;
   profile?: string;
@@ -927,6 +986,14 @@ export interface DaemonSnapshot {
   analyticsEnvPinned?: boolean;
   /** Global setting: auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true). */
   agyAutoApproveHq2Tools?: boolean;
+  /** Paired external human actor IDs (e.g. `slack:U01234567`). */
+  pairedHumanActorIds?: string[];
+  /** Paired external human handles. */
+  pairedHumanHandles?: string[];
+  /** Live off-switch for plugin-driven single-action approvals (default: true). */
+  pluginApprovalsEnabled?: boolean;
+  /** Optional allowlist of team IDs permitted for plugin approvals. */
+  pluginApprovalTeamIds?: string[];
 }
 
 export interface PluginViewRegistration {
@@ -1506,4 +1573,33 @@ export type DaemonEvent =
   | { type: "host.updated"; host: HostRuntimeState }
   | { type: "board.activity"; channel: string; threadId: string }
   | { type: "local.reply"; conversationId: string; message: BoardMessage }
+  | {
+      type: "interaction.requested";
+      sessionId: string;
+      agentName: string;
+      teamId?: string;
+      teamName?: string;
+      host: string;
+      interaction: PendingInteraction;
+      singleActionEligible: boolean;
+      scopeNote?: string;
+    }
+  | {
+      type: "interaction.resolved";
+      sessionId: string;
+      interactionId: string;
+      outcome: string;
+      source?: string;
+    }
+  | {
+      type: "interaction.withdrawn";
+      sessionId: string;
+      interactionId: string;
+      reason?: string;
+    }
+  | {
+      type: "plugin.approvals_toggled";
+      enabled: boolean;
+      teamIds?: string[];
+    }
   | { type: "notice"; level: "info" | "warn" | "error"; text: string };

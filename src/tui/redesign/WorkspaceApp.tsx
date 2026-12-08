@@ -1566,15 +1566,29 @@ export function WorkspaceApp({
   );
 
   // Who "the human" is: the sign-in's user name, plus the Board account id it reports (a human's Board messages
-  // carry only that id as handle). Written-by-me is an exact match (`isWrittenByMe`); the id is never a name.
+  // carry only that id as handle), plus any operator-configured paired external human identities (e.g. Slack).
+  // Written-by-me is an exact match (`isWrittenByMe`); ids are never treated as display names.
   const myAccountId = snapshot.boardAuth?.vercelUserId?.trim() || undefined;
-  // `humanHandles`: the user name, for mentions and for being addressed by name. `myAccountIds`: the exact id that
-  // decides who wrote a message.
-  const humanHandles = useMemo(
-    () => (snapshot.boardAuth?.vercelUser ? [snapshot.boardAuth.vercelUser] : []),
-    [snapshot.boardAuth?.vercelUser],
-  );
-  const myAccountIds = useMemo(() => (myAccountId ? [myAccountId] : []), [myAccountId]);
+  // `humanHandles`: user names/handles, for mentions and being addressed by name. `myAccountIds`: exact ids that
+  // decide who wrote a message.
+  const humanHandles = useMemo(() => {
+    const out: string[] = [];
+    if (snapshot.boardAuth?.vercelUser) out.push(snapshot.boardAuth.vercelUser);
+    for (const h of snapshot.pairedHumanHandles ?? []) {
+      const clean = h.trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+    return out;
+  }, [snapshot.boardAuth?.vercelUser, snapshot.pairedHumanHandles]);
+  const myAccountIds = useMemo(() => {
+    const out: string[] = [];
+    if (myAccountId) out.push(myAccountId);
+    for (const id of snapshot.pairedHumanActorIds ?? []) {
+      const clean = id.trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+    return out;
+  }, [myAccountId, snapshot.pairedHumanActorIds]);
 
   // NEW FOR YOU lists a thread only when unread replies in it are for the human, so those replies are read here:
   // real threads with unread replies, at most 8, most recently active first, read again only when their reply
@@ -1619,14 +1633,14 @@ export function WorkspaceApp({
     }
   }, [forMeCandidates, forMeReads, backend, readState]);
   const forMeByThread = useMemo(() => {
-    const me = boardMe(humanHandles, myAccountId);
+    const me = boardMe(humanHandles, myAccountIds);
     const out = new Map<string, { forMe: number }>();
     for (const th of threads) {
       const read = forMeReads[th.id];
       if (read) out.set(th.id, countRepliesForMe(read.thread, th, readState, me));
     }
     return out;
-  }, [threads, forMeReads, readState, humanHandles, myAccountId]);
+  }, [threads, forMeReads, readState, humanHandles, myAccountIds]);
 
   // Activity: what needs the human (stays until answered) and what is new for them (leaves once read).
   const { awaiting, forYou } = useMemo(
@@ -2246,7 +2260,7 @@ export function WorkspaceApp({
     }
 
     return items;
-  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, humanHandles, verifiedBoardAuthor]);
+  }, [activeTeam, activeGroup, activeSolo, target.kind, threads, localMessagesByConv, workspace.localConversations, effectiveWorkspace.settledDecisionIds, activeConvId, activeMembers, transcripts, snapshot.sessions, snapshot.assistant?.session, optimisticPosts, optimisticReplies, unsettledDecisionRetries, humanHandles, myAccountIds, verifiedBoardAuthor]);
 
   // ---- The team (or group) page: agents waiting for the human, then threads, then the folded agent messages ----
   const activePageChannel = activeTeam?.boardChannel ?? activeGroup?.boardChannel ?? null;
@@ -5371,8 +5385,8 @@ export function WorkspaceApp({
   }, [target.kind, activeWatchingItems, displayedPosts]);
 
   const threadMineIds = useMemo(
-    () => (threadMine.on && activeThreadObj ? mineReplyIds(activeThreadObj, boardMe(humanHandles, myAccountId)) : null),
-    [threadMine.on, activeThreadObj, humanHandles, myAccountId],
+    () => (threadMine.on && activeThreadObj ? mineReplyIds(activeThreadObj, boardMe(humanHandles, myAccountIds)) : null),
+    [threadMine.on, activeThreadObj, humanHandles, myAccountIds],
   );
   threadMineIdsRef.current = threadMineIds;
   const threadItemIds = useMemo<string[]>(

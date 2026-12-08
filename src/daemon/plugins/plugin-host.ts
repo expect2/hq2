@@ -10,6 +10,9 @@ import type {
   DaemonEvent,
   ExternalSessionCandidate,
   InstalledPluginStatus,
+  PendingInteractionSnapshotItem,
+  PluginApprovalConfig,
+  PluginApprovalResponse,
   PluginViewRegistration,
   Team,
 } from "../../shared/protocol.js";
@@ -49,6 +52,14 @@ export interface PluginHostBridge {
   ): Promise<void>;
   spawnTeam(params: CreateTeamParams): Promise<Team>;
   postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;
+  respondApprovalOnce?: (params: {
+    sessionId: string;
+    interactionId: string;
+    decision: "allow_once" | "deny";
+    actorLabel: string;
+  }) => Promise<PluginApprovalResponse>;
+  getPluginApprovalConfig?: () => PluginApprovalConfig;
+  listPendingInteractions?: () => PendingInteractionSnapshotItem[];
   onPluginsChanged?: () => void;
 }
 
@@ -66,6 +77,8 @@ export const WORKER_CALL_PERMISSIONS: Readonly<Record<string, Hq2PluginPermissio
   Object.freeze({
     listSessions: null,
     listTeams: null,
+    getPluginApprovalConfig: null,
+    listPendingInteractions: null,
     "templates.list": null,
     "templates.renderSystemPrompt": null,
     "storage.get": null,
@@ -75,6 +88,7 @@ export const WORKER_CALL_PERMISSIONS: Readonly<Record<string, Hq2PluginPermissio
     sendKeys: "session-control",
     spawnTeam: "session-control",
     postBoard: "board",
+    respondApprovalOnce: "approval-control",
   });
 
 const STORAGE_FILE_MODE = 0o600;
@@ -710,6 +724,31 @@ export class PluginHost {
         const p = params as { channel: string; text: string; labels?: Record<string, string> };
         await this.bridge.postBoard(p.channel, p.text, p.labels);
         return { ok: true };
+      }
+      case "respondApprovalOnce": {
+        if (!this.bridge.respondApprovalOnce) {
+          return { status: "not_found", reason: "Approval hook unavailable on this host" } satisfies PluginApprovalResponse;
+        }
+        const p = params as {
+          sessionId: string;
+          interactionId: string;
+          decision: "allow_once" | "deny";
+          actorLabel: string;
+        };
+        return await this.bridge.respondApprovalOnce({
+          sessionId: String(p?.sessionId ?? ""),
+          interactionId: String(p?.interactionId ?? ""),
+          decision: p?.decision === "allow_once" ? "allow_once" : "deny",
+          actorLabel: String(p?.actorLabel ?? pluginId),
+        });
+      }
+      case "getPluginApprovalConfig": {
+        return this.bridge.getPluginApprovalConfig
+          ? this.bridge.getPluginApprovalConfig()
+          : { enabled: true };
+      }
+      case "listPendingInteractions": {
+        return this.bridge.listPendingInteractions ? this.bridge.listPendingInteractions() : [];
       }
       case "templates.list": {
         const p = (params ?? {}) as { repoRoot?: string };

@@ -755,10 +755,20 @@ export function buildActivityItems(options: {
 
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
-  const vercelUserId = snapshot.boardAuth?.vercelUserId;
-  const humanHandles = options.humanHandles ?? (vercelUser ? [vercelUser] : []);
-  const myAccountIds = vercelUserId ? [vercelUserId] : [];
-  const me = boardMe(humanHandles, vercelUserId);
+  const vercelUserId = snapshot.boardAuth?.vercelUserId?.trim();
+  const humanHandles = [
+    ...new Set([
+      ...(options.humanHandles ?? (vercelUser ? [vercelUser] : [])),
+      ...(snapshot.pairedHumanHandles ?? []).map((h) => h.trim()).filter(Boolean),
+    ]),
+  ];
+  const myAccountIds = [
+    ...new Set([
+      ...(vercelUserId ? [vercelUserId] : []),
+      ...(snapshot.pairedHumanActorIds ?? []).map((id) => id.trim()).filter(Boolean),
+    ]),
+  ];
+  const me = boardMe(humanHandles, myAccountIds);
   const joined = new Set(
     Object.entries(readState?.threads ?? {})
       .filter(([, mark]) => mark.joined)

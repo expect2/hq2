@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type {
   AgentSession,
   BoardAuthStatus,
@@ -39,6 +40,10 @@ export interface WorkspaceRoutingContext {
   removedThreadGuests: Readonly<Record<string, readonly string[]>>;
   /** Persisted decision/question threadId -> asking agent profile (survives daemon restarts; review 476 #2). */
   decisionThreadAuthors?: Readonly<Record<string, string>>;
+  /** Normalized lower-case human IDs/handles authorized to wake or steer agents (owner + paired humans). */
+  authorizedHumanIds?: ReadonlySet<string>;
+  /** True when paired human actor IDs/handles are explicitly configured in global config. */
+  requireAuthorizedHuman?: boolean;
   assistantSession?: AgentSession;
   onAmbiguousMention?: (message: string) => void;
   onGuestReinvited?: (threadId: string, profile: string) => void;
@@ -859,14 +864,22 @@ export class BoardRouter {
     text: string;
     asProfile?: string;
     labels?: Record<string, string>;
+    noSync?: boolean;
+    attachFiles?: string[];
   }): Promise<BoardMessage | null> {
     const channel = normalizeChannel(params.channel);
     const text = params.text.trim();
     if (!channel) throw new Error("Channel name is required.");
     if (!text) throw new Error("Message text cannot be empty.");
 
+    const existingAttachFiles = (params.attachFiles ?? [])
+      .map((f) => f.trim())
+      .filter((f) => Boolean(f) && existsSync(f));
+    const skipDirectHttp = Boolean(params.noSync) || existingAttachFiles.length > 0;
+
     // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
-    const http = await this.ensureDirectHttpReady();
+    // Skip direct HTTP when `--no-sync` or `--attach` is requested so Vercel CLI guarantees both flags.
+    const http = skipDirectHttp ? null : await this.ensureDirectHttpReady();
     if (http) {
       try {
         const direct = await this.directHttp.postMessage(http.boardUrl, http.token, {
@@ -889,6 +902,12 @@ export class BoardRouter {
     const args = ["board", "post", channel, text, "--json"];
     if (params.asProfile) {
       args.push("--as", params.asProfile);
+    }
+    if (params.noSync) {
+      args.push("--no-sync");
+    }
+    for (const file of existingAttachFiles) {
+      args.push("--attach", file);
     }
     if (params.labels) {
       for (const [k, v] of Object.entries(params.labels)) {
@@ -928,11 +947,18 @@ export class BoardRouter {
     after?: string;
     idempotencyKey?: string;
     labels?: Record<string, string>;
+    noSync?: boolean;
+    attachFiles?: string[];
   }): Promise<BoardMessage | null> {
     const threadId = params.threadId.trim();
     const text = params.text.trim();
     if (!threadId) throw new Error("Thread ID is required.");
     if (!text) throw new Error("Reply text cannot be empty.");
+
+    const existingAttachFiles = (params.attachFiles ?? [])
+      .map((f) => f.trim())
+      .filter((f) => Boolean(f) && existsSync(f));
+    const skipDirectHttp = Boolean(params.noSync) || existingAttachFiles.length > 0;
 
     const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
     const cachedChannel =
@@ -940,7 +966,8 @@ export class BoardRouter {
       this.cachedMessages.find((m) => m.threadId === threadId || m.parentId === threadId)?.channel;
 
     // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
-    const http = await this.ensureDirectHttpReady();
+    // Skip direct HTTP when `--no-sync` or `--attach` is requested so Vercel CLI guarantees both flags.
+    const http = skipDirectHttp ? null : await this.ensureDirectHttpReady();
     if (http) {
       try {
         const direct = await this.directHttp.replyToThread(http.boardUrl, http.token, {
@@ -994,6 +1021,12 @@ export class BoardRouter {
     if (params.asProfile) {
       args.push("--as", params.asProfile);
     }
+    if (params.noSync) {
+      args.push("--no-sync");
+    }
+    for (const file of existingAttachFiles) {
+      args.push("--attach", file);
+    }
     if (params.after) {
       args.push("--after", params.after);
     }
@@ -1038,6 +1071,41 @@ export class BoardRouter {
       this.mergeCachedMessages([msg]);
     }
     return msg;
+  }
+
+  /**
+   * Best-effort typing indicator (`vercel board typing <threadId> [status] [--as <profile>]`).
+   * Short timeout and non-fatal catch so it never throws or blocks turns.
+   */
+  async sendTyping(params: {
+    threadId: string;
+    status?: string;
+    asProfile?: string;
+  }): Promise<boolean> {
+    const threadId = params.threadId?.trim();
+    if (!threadId) return false;
+    const target = this.getResolvedTarget();
+    const args = ["board", "typing", threadId];
+    const status = params.status?.trim();
+    if (status) {
+      args.push(status);
+    }
+    const asProfile = params.asProfile?.trim();
+    if (asProfile) {
+      args.push("--as", asProfile);
+    }
+    args.push(...target.cliFlags);
+    try {
+      const { stdout } = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env: target.env,
+        timeoutMs: 3_000,
+      });
+      if (extractJsonErrorStatus(stdout)) return false;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1302,6 +1370,18 @@ export class BoardRouter {
       }
       if (authorProfile) {
         participants.add(authorProfile);
+      }
+
+      // Authorization gate for human / external synced messages:
+      // unauthorized external messages remain visible in thread (board.activity),
+      // but NEVER wake or steer persistent agents.
+      if (
+        isHuman &&
+        !isAuthorizedHumanMessage(msg, workspace?.authorizedHumanIds, {
+          requirePairedMatch: workspace?.requireAuthorizedHuman,
+        })
+      ) {
+        continue;
       }
 
       const removedGuestsInThread = new Set(
@@ -1681,6 +1761,65 @@ export function normalizeChannel(channel: string): string {
   return channel.trim().replace(/^#/, "");
 }
 
+export function normalizeHumanIdentity(raw?: string): string {
+  return (raw ?? "").trim().replace(/^@/, "").toLowerCase();
+}
+
+const EXTERNAL_SYNC_IDENTITY_RE = /^(slack|discord|github):/i;
+
+export function isExternalSyncedHumanMessage(msg: BoardMessage): boolean {
+  const id = normalizeHumanIdentity(msg.by?.id);
+  const handle = normalizeHumanIdentity(msg.by?.handle);
+  if (EXTERNAL_SYNC_IDENTITY_RE.test(id) || EXTERNAL_SYNC_IDENTITY_RE.test(handle)) {
+    return true;
+  }
+  const source = msg.labels?.source?.trim().toLowerCase();
+  if (source === "slack" || source === "discord" || source === "github") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a human/external Board message (`!msg.by?.profile`) is authorized to wake or steer agents/helpers:
+ * (a) Explicit external sync identity (`slack:`/`discord:`/`github:` or `labels.source === "slack"`/etc.) is authorized
+ *     ONLY when its normalized `by.id` or `by.handle` is present in `authorizedHumanIds`.
+ * (b) Otherwise, when paired humans are explicitly configured (`requirePairedMatch: true`), `authorizedHumanIds`
+ *     is non-empty, and `msg.by` carries an `id` or `handle`, require it to be in `authorizedHumanIds`.
+ * (c) Otherwise (default local/unpaired Board owner messages), allow for full backwards compatibility.
+ */
+export function isAuthorizedHumanMessage(
+  msg: BoardMessage,
+  authorizedHumanIds?: ReadonlySet<string>,
+  options?: { requirePairedMatch?: boolean },
+): boolean {
+  if (msg.by?.profile?.trim()) return true;
+
+  const normId = normalizeHumanIdentity(msg.by?.id);
+  const normHandle = normalizeHumanIdentity(msg.by?.handle);
+  const matchesAuthorized = Boolean(
+    authorizedHumanIds &&
+      authorizedHumanIds.size > 0 &&
+      ((normId && authorizedHumanIds.has(normId)) ||
+        (normHandle && authorizedHumanIds.has(normHandle))),
+  );
+
+  if (isExternalSyncedHumanMessage(msg)) {
+    return matchesAuthorized;
+  }
+
+  if (
+    options?.requirePairedMatch &&
+    authorizedHumanIds &&
+    authorizedHumanIds.size > 0 &&
+    (normId || normHandle)
+  ) {
+    return matchesAuthorized;
+  }
+
+  return true;
+}
+
 /**
  * Deterministic companion Board channel for a team's ephemeral helpers:
  * `<normalizeChannel(team.boardChannel)>-helpers` (e.g. `hq/hq2-improve-helpers`).
@@ -1774,6 +1913,12 @@ function normalizeRawMessage(
     typeof byObj?.profile === "string" && byObj.profile.trim()
       ? byObj.profile.trim()
       : undefined;
+  const actorId =
+    typeof byObj?.id === "string" && byObj.id.trim()
+      ? byObj.id.trim()
+      : typeof authorObj?.id === "string" && authorObj.id.trim()
+        ? authorObj.id.trim()
+        : undefined;
   const handle =
     typeof byObj?.handle === "string"
       ? byObj.handle
@@ -1805,6 +1950,7 @@ function normalizeRawMessage(
     by:
       byObj || authorObj
         ? {
+            ...(actorId ? { id: actorId } : {}),
             handle,
             name,
             profile,
