@@ -76,17 +76,43 @@ export type SessionRuntimeMode = "protocol" | "interactive";
 
 export type WorkStatus = "running" | "review" | "interrupted" | "done";
 
+export interface WorkPassRecord {
+  passSeq: number;
+  requesterSessionId?: string;
+  requesterName: string;
+  requesterKind: "agent" | "human";
+  issueThreadId?: string;
+  boardMessageId?: string;
+  acceptedAt: string;
+  deliveredAt?: string;
+  resultPostAttemptedAt?: string;
+  resultPostedAt?: string;
+  issueNoteAttemptedAt?: string;
+  issueNotePostedAt?: string;
+  /** Completed pass outcome & snapshot preserved for independent-leg retries even after a later pass starts. */
+  resultStatus?: "completed" | "failed" | "interrupted" | "quota_limited";
+  resultSummary?: string;
+  resultHead?: string;
+  resultDiffStat?: string;
+  resultMessage?: string;
+  issueNoteLine?: string;
+}
+
 export interface WorkMetadata {
   /** Short work identifier (also used for `~/.hq2/worktrees/<workId>` and `hq2 spawn send <id>`). */
   workId: string;
-  /** Session ID of the persistent agent that spawned this ephemeral work. */
+  /** Session ID of the persistent agent that spawned this ephemeral work (provenance: `started by`). */
   ownerSessionId: string;
-  /** Display name of the owning persistent agent at spawn time. */
+  /** Display name of the persistent agent that spawned this work (provenance: `started by`). */
   ownerName: string;
-  /** Board or local thread ID the owner was working in when spawning (for screen binding & result label). */
+  /** Board or local thread ID the spawner was working in (bound issue thread for result notes). */
   threadId?: string;
-  /** Board channel (without leading `#`) of the bound thread, if any. */
+  /** Board channel (without leading `#`) of the bound issue thread, if any. */
   channel?: string;
+  /** Companion Board channel (`<team.boardChannel>-helpers`) hosting this team helper's thread. */
+  helperChannel?: string;
+  /** Dedicated Board (or local fallback) thread ID for this helper inside `helperChannel`. */
+  helperThreadId?: string;
   /** Concise single-line title derived from the brief. */
   title: string;
   /** Full brief passed to `hq2 spawn "<brief>"`. */
@@ -101,13 +127,21 @@ export interface WorkMetadata {
   state: WorkStatus;
   /** Effective subagent permission resolved from the team setting at spawn time. */
   subagentsAllowed: boolean;
-  /** Monotonic pass counter incremented on spawn and each `hq2 spawn send`. */
+  /** Monotonic pass counter incremented on spawn and each `hq2 spawn send` / thread pass. */
   passSeq: number;
-  /** Pass number whose completion/interruption notice was already delivered to the owner. */
+  /** Active (most recent) pass record tracking requester, bound issue, and delivery timestamps. */
+  activePass?: WorkPassRecord;
+  /** Per-pass history keyed by `passSeq` so overlapping deliveries and restarts never cross or duplicate. */
+  passes?: Record<number, WorkPassRecord>;
+  /** Board message IDs already accepted for a pass on this helper (persisted dedupe across restarts). */
+  acceptedBoardMessageIds?: string[];
+  /** Board message IDs already refused while a pass was running (prevents duplicate refusal replies on re-poll). */
+  refusedBoardMessageIds?: string[];
+  /** Pass number whose completion/interruption notice was already delivered to the requester. */
   lastDeliveredPassSeq?: number;
-  /** True once the current pass's result has been delivered to the owner. */
+  /** True once the current pass's result has been delivered to its requester. */
   resultDelivered?: boolean;
-  /** Latest summary sent back to the owning agent. */
+  /** Latest summary produced by the helper. */
   lastResultSummary?: string;
   /** Latest HEAD SHA observed in the worktree. */
   lastHead?: string;
@@ -372,7 +406,9 @@ export interface Team {
   ephemeralEffort?: EphemeralEffortSetting;
   /** Optional per-harness default model for ephemeral helpers (unset/empty = owner's model). */
   ephemeralModels?: Partial<Record<HarnessId, string>>;
-  /** Max open helpers per agent in this team (1–20; unset = default 10). */
+  /** Max open helpers for this team pool (1–20; unset falls back to `ephemeralMaxPerAgent`, then default 10). */
+  ephemeralMaxPerTeam?: number;
+  /** Legacy max open helpers field (1–20; retained for backward compatibility with saved configs). */
   ephemeralMaxPerAgent?: number;
   /** Team-level override for Antigravity (`agy`) auto-approval of built-in hq2 coordination MCP tools. */
   agyAutoApproveHq2Tools?: TriStateToggle;
@@ -1001,7 +1037,9 @@ export interface CreateTeamParams {
   ephemeralEffort?: EphemeralEffortSetting;
   /** Optional per-harness default model for ephemeral helpers. */
   ephemeralModels?: Partial<Record<HarnessId, string>>;
-  /** Optional max open helpers per agent (1–20; default 10). */
+  /** Optional max open helpers for this team pool (1–20; default 10). */
+  ephemeralMaxPerTeam?: number;
+  /** Optional legacy max open helpers field (1–20; default 10). */
   ephemeralMaxPerAgent?: number;
   cwd: string;
   baseRef?: string;
@@ -1026,7 +1064,9 @@ export interface UpdateTeamSettingsParams {
   ephemeralEffort?: EphemeralEffortSetting;
   /** Per-harness helper model overrides; pass `null`, `""`, or `"inherit"` for a key to clear it. */
   ephemeralModels?: Partial<Record<HarnessId, string | null>>;
-  /** Max open helpers per agent (1–20); pass `null` to reset to default (10). */
+  /** Max open helpers for this team pool (1–20); pass `null` to reset to default (10). */
+  ephemeralMaxPerTeam?: number | null;
+  /** Legacy max open helpers field (1–20); pass `null` to reset to default (10). */
   ephemeralMaxPerAgent?: number | null;
   /** Team-level override for Antigravity (`agy`) auto-approval of built-in hq2 coordination MCP tools. */
   agyAutoApproveHq2Tools?: TriStateToggle;
@@ -1049,6 +1089,11 @@ export interface SpawnWorkResult {
   branch: string;
   worktreePath: string;
   threadId?: string;
+  teamId?: string;
+  helperChannel?: string;
+  helperThreadId?: string;
+  activeRequesterName?: string;
+  activePassSeq?: number;
   subagentsAllowed: boolean;
   harness?: HarnessId;
   model?: string;
@@ -1110,6 +1155,11 @@ export interface WorkListItem {
   branch: string;
   worktreePath: string;
   threadId?: string;
+  teamId?: string;
+  helperChannel?: string;
+  helperThreadId?: string;
+  activeRequesterName?: string;
+  activePassSeq?: number;
   ownerSessionId: string;
   ownerName: string;
   harness?: HarnessId;

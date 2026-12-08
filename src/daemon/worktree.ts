@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -9,6 +9,107 @@ import { getHq2Paths } from "../shared/paths.js";
 import type { Ide2RepoCandidate } from "../shared/protocol.js";
 
 const execFileAsync = promisify(execFile);
+
+const GIT_LOCK_ERROR_RE =
+  /\.lock|Unable to create .*lock|another git process|index\.lock|cannot lock ref/i;
+const GIT_LOCK_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+
+const repoWorktreeQueues = new Map<string, Promise<unknown>>();
+
+function canonicalRepoLockKey(repoRoot: string): string {
+  const abs = resolve(repoRoot);
+  let target = abs;
+  try {
+    const commonDir = execFileSync(
+      "git",
+      ["-C", abs, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim();
+    if (commonDir) {
+      target = resolve(abs, commonDir);
+    }
+  } catch {
+    try {
+      const commonDir = execFileSync("git", ["-C", abs, "rev-parse", "--git-common-dir"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (commonDir) {
+        target = resolve(abs, commonDir);
+      }
+    } catch {
+      // Not a Git repository or git unavailable: fall back to canonical directory path.
+    }
+  }
+  try {
+    return realpathSync(target);
+  } catch {
+    return target;
+  }
+}
+
+/**
+ * Serializes mutating Git worktree/branch operations per repository within this daemon process
+ * (keyed by Git's canonical common directory so linked worktrees share the same lock as their
+ * primary checkout) so concurrent `hq2 spawn` / `hq2 spawn done` calls never contend on
+ * `.git/worktrees` or locks.
+ */
+export async function withRepoWorktreeLock<T>(
+  repoRoot: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = canonicalRepoLockKey(repoRoot);
+  const prev = repoWorktreeQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => next);
+  repoWorktreeQueues.set(key, chained);
+
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoWorktreeQueues.get(key) === chained) {
+      repoWorktreeQueues.delete(key);
+    }
+  }
+}
+
+export function isGitLockError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
+  const combined = [e.stderr, e.stdout, e.message]
+    .filter((v): v is string => typeof v === "string" && v.length > 0)
+    .join("\n");
+  return GIT_LOCK_ERROR_RE.test(combined);
+}
+
+async function execGitWithLockRetry(
+  cwd: string,
+  args: string[],
+  options?: { maxBuffer?: number; retryDelaysMs?: readonly number[] },
+): Promise<{ stdout: string; stderr: string }> {
+  const delays = options?.retryDelaysMs ?? GIT_LOCK_RETRY_DELAYS_MS;
+  let attempt = 0;
+  while (true) {
+    try {
+      return await execFileAsync("git", args, {
+        cwd,
+        maxBuffer: options?.maxBuffer ?? 16 * 1024 * 1024,
+      });
+    } catch (err) {
+      if (!isGitLockError(err) || attempt >= delays.length) {
+        throw err;
+      }
+      const delayMs = delays[attempt]!;
+      attempt += 1;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
 
 export interface GitRepoInfo {
   repoRoot: string;
@@ -362,23 +463,26 @@ export async function createManagedWorktree(params: {
   baseRef?: string;
   hq2Home?: string;
 }): Promise<ManagedWorktreeResult> {
-  const safeId = sanitizeSlug(params.workId) || "work";
-  const paths = getHq2Paths(params.hq2Home);
-  mkdirSync(paths.worktreesDir, { recursive: true });
-  const worktreePath = join(paths.worktreesDir, safeId);
-  if (!isPathInsideDir(worktreePath, paths.worktreesDir)) {
-    throw new Error(`Refused to create worktree outside managed directory: ${worktreePath}`);
-  }
-  if (existsSync(worktreePath)) {
-    throw new Error(`Worktree path already exists: ${worktreePath}`);
-  }
-  const branch = `hq2-work/${safeId}`;
-  const resolvedBase = await resolveGitRef(params.repoRoot, [params.baseRef, "HEAD"]);
-  await execFileAsync("git", ["worktree", "add", "-b", branch, worktreePath, resolvedBase], {
-    cwd: params.repoRoot,
-    maxBuffer: 16 * 1024 * 1024,
+  return withRepoWorktreeLock(params.repoRoot, async () => {
+    const safeId = sanitizeSlug(params.workId) || "work";
+    const paths = getHq2Paths(params.hq2Home);
+    mkdirSync(paths.worktreesDir, { recursive: true });
+    const worktreePath = join(paths.worktreesDir, safeId);
+    if (!isPathInsideDir(worktreePath, paths.worktreesDir)) {
+      throw new Error(`Refused to create worktree outside managed directory: ${worktreePath}`);
+    }
+    if (existsSync(worktreePath)) {
+      throw new Error(`Worktree path already exists: ${worktreePath}`);
+    }
+    const branch = `hq2-work/${safeId}`;
+    const resolvedBase = await resolveGitRef(params.repoRoot, [params.baseRef, "HEAD"]);
+    await execGitWithLockRetry(
+      params.repoRoot,
+      ["worktree", "add", "-b", branch, worktreePath, resolvedBase],
+      { maxBuffer: 16 * 1024 * 1024 },
+    );
+    return { worktreePath, branch, baseRef: resolvedBase };
   });
-  return { worktreePath, branch, baseRef: resolvedBase };
 }
 
 /**
@@ -518,33 +622,38 @@ export async function removeManagedWorktree(params: {
     };
   }
 
-  if (!existsSync(params.worktreePath)) {
+  return withRepoWorktreeLock(params.repoRoot, async () => {
+    if (!existsSync(params.worktreePath)) {
+      if (params.branch) {
+        await execGitWithLockRetry(params.repoRoot, [
+          "branch",
+          params.force ? "-D" : "-d",
+          params.branch,
+        ]).catch(() => {});
+      }
+      return { removed: true };
+    }
+
+    const removeArgs = params.force
+      ? ["worktree", "remove", "--force", params.worktreePath]
+      : ["worktree", "remove", params.worktreePath];
+
+    try {
+      await execGitWithLockRetry(params.repoRoot, removeArgs, {
+        maxBuffer: 8 * 1024 * 1024,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { removed: false, reason: msg };
+    }
+
     if (params.branch) {
-      await execFileAsync("git", ["branch", params.force ? "-D" : "-d", params.branch], {
-        cwd: params.repoRoot,
-      }).catch(() => {});
+      await execGitWithLockRetry(params.repoRoot, [
+        "branch",
+        params.force ? "-D" : "-d",
+        params.branch,
+      ]).catch(() => {});
     }
     return { removed: true };
-  }
-
-  const removeArgs = params.force
-    ? ["worktree", "remove", "--force", params.worktreePath]
-    : ["worktree", "remove", params.worktreePath];
-
-  try {
-    await execFileAsync("git", removeArgs, {
-      cwd: params.repoRoot,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { removed: false, reason: msg };
-  }
-
-  if (params.branch) {
-    await execFileAsync("git", ["branch", params.force ? "-D" : "-d", params.branch], {
-      cwd: params.repoRoot,
-    }).catch(() => {});
-  }
-  return { removed: true };
+  });
 }

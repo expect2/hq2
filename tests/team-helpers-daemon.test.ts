@@ -1,0 +1,1873 @@
+import { execFile, execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { promisify } from "node:util";
+import type { ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoardRouter, helperChannelForTeam, type CommandRunner } from "../src/daemon/board-router.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import {
+  createManagedWorktree,
+  removeManagedWorktree,
+  withRepoWorktreeLock,
+} from "../src/daemon/worktree.js";
+import type { AgentSession, BoardMessage } from "../src/shared/protocol.js";
+
+const execFileAsync = promisify(execFile);
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+class FakeChildProcess extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  exitCode: number | null = null;
+  killed = false;
+  readonly writtenLines: string[] = [];
+
+  constructor() {
+    super();
+    let buf = "";
+    this.stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString();
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) {
+          this.writtenLines.push(line);
+          this.emit("stdin-line", line);
+        }
+      }
+    });
+  }
+
+  emitStdout(obj: Record<string, unknown>): void {
+    this.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  finish(code = 0): void {
+    if (this.exitCode !== null) return;
+    this.exitCode = code;
+    this.stdout.end();
+    this.stderr.end();
+    this.emit("close", code, null);
+  }
+
+  kill(): boolean {
+    this.killed = true;
+    this.finish(0);
+    return true;
+  }
+}
+
+function makeFakeTmux(): TmuxController {
+  return {
+    tmuxBin: "tmux",
+    socketName: "hq2-test",
+    listSessions: vi.fn(async () => []),
+    hasSession: vi.fn(async () => false),
+    createSession: vi.fn(async () => {}),
+    killSession: vi.fn(async () => {}),
+    sendText: vi.fn(async () => {}),
+    capturePane: vi.fn(async () => ""),
+    switchClient: vi.fn(async () => {}),
+    ensureLayoutWindow: vi.fn(async () => {}),
+    setWaitingBanner: vi.fn(async () => {}),
+  } as unknown as TmuxController;
+}
+
+function makeTempGitRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "hq2-team-helpers-repo-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  writeFileSync(join(dir, "README.md"), "# demo\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "ignore" });
+  return dir;
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+interface SpawnedRecord {
+  cmd: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  proc: FakeChildProcess;
+}
+
+function createFakeClaudeSpawner() {
+  const spawned: SpawnedRecord[] = [];
+  const spawnProcess: SpawnProcessFn = (cmd, args, opts) => {
+    const proc = new FakeChildProcess();
+    spawned.push({
+      cmd,
+      args: [...args],
+      cwd: String(opts?.cwd ?? ""),
+      env: (opts?.env ?? {}) as NodeJS.ProcessEnv,
+      proc,
+    });
+    return proc as unknown as ChildProcess;
+  };
+  return { spawned, spawnProcess };
+}
+
+/**
+ * In-memory Vercel Board server mock driven through `BoardRouter`'s CLI runner.
+ * Supports `post`, `reply`, `read` (all, by channel, by threadId, and `--after`),
+ * and optional artificial delay hooks for testing overlapping async races.
+ */
+class InMemoryBoard {
+  messages: BoardMessage[] = [];
+  private seq = 0;
+  onReplyDelayMs?: (threadId: string, text: string) => Promise<void> | void;
+  afterReplyCommit?: (msg: BoardMessage) => Promise<void> | void;
+  onReadError?: (target?: string) => void;
+
+  seed(msg: Omit<BoardMessage, "id" | "createdAt"> & { id?: string; createdAt?: string }): BoardMessage {
+    this.seq += 1;
+    const full: BoardMessage = {
+      id: msg.id ?? `msg_${this.seq}`,
+      channel: msg.channel,
+      threadId: msg.threadId,
+      parentId: msg.parentId,
+      text: msg.text,
+      createdAt: msg.createdAt ?? new Date(Date.now() + this.seq * 10).toISOString(),
+      by: msg.by,
+      labels: msg.labels ?? {},
+    };
+    this.messages.push(full);
+    return full;
+  }
+
+  getThreadReplies(threadId: string): BoardMessage[] {
+    return this.messages.filter((m) => m.id !== threadId && (m.threadId === threadId || m.parentId === threadId));
+  }
+
+  getChannelRoots(channel: string): BoardMessage[] {
+    return this.messages.filter((m) => m.channel === channel && !m.threadId && !m.parentId);
+  }
+
+  createRunner(): CommandRunner {
+    return async (_cmd, args) => {
+      if (args[0] !== "board") {
+        return { stdout: "{}", stderr: "" };
+      }
+      const sub = args[1];
+
+      if (sub === "post") {
+        const channel = args[2]!;
+        const text = args[3]!;
+        let asProfile: string | undefined;
+        const labels: Record<string, string> = {};
+        for (let i = 4; i < args.length; i++) {
+          if (args[i] === "--as" && args[i + 1]) {
+            asProfile = args[++i];
+          } else if (args[i] === "--label" && args[i + 1]) {
+            const pair = args[++i]!;
+            const eq = pair.indexOf("=");
+            if (eq > 0) labels[pair.slice(0, eq)] = pair.slice(eq + 1);
+          }
+        }
+        const created = this.seed({
+          channel,
+          text,
+          labels,
+          by: asProfile ? { profile: asProfile } : { handle: "meir" },
+        });
+        return { stdout: JSON.stringify({ message: created }), stderr: "" };
+      }
+
+      if (sub === "reply") {
+        const threadId = args[2]!;
+        const text = args[3]!;
+        let asProfile: string | undefined;
+        const labels: Record<string, string> = {};
+        for (let i = 4; i < args.length; i++) {
+          if (args[i] === "--as" && args[i + 1]) {
+            asProfile = args[++i];
+          } else if (args[i] === "--label" && args[i + 1]) {
+            const pair = args[++i]!;
+            const eq = pair.indexOf("=");
+            if (eq > 0) labels[pair.slice(0, eq)] = pair.slice(eq + 1);
+          }
+        }
+        if (this.onReplyDelayMs) {
+          await this.onReplyDelayMs(threadId, text);
+        }
+        const root = this.messages.find((m) => m.id === threadId);
+        const created = this.seed({
+          channel: root?.channel ?? "general",
+          threadId,
+          parentId: threadId,
+          text,
+          labels,
+          by: asProfile ? { profile: asProfile } : { handle: "meir" },
+        });
+        if (this.afterReplyCommit) {
+          await this.afterReplyCommit(created);
+        }
+        return { stdout: JSON.stringify({ message: created }), stderr: "" };
+      }
+
+      if (sub === "read") {
+        const target = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+        if (this.onReadError) {
+          this.onReadError(target);
+        }
+        const afterIdx = args.indexOf("--after");
+        const afterId = afterIdx >= 0 ? args[afterIdx + 1] : undefined;
+
+        let list = [...this.messages];
+        if (target) {
+          const isThread = this.messages.some((m) => m.id === target);
+          if (isThread) {
+            const root = this.messages.find((m) => m.id === target)!;
+            const replies = this.getThreadReplies(target);
+            return { stdout: JSON.stringify({ message: root, replies }), stderr: "" };
+          }
+          list = list.filter((m) => m.channel === target);
+        }
+        if (afterId) {
+          const idx = list.findIndex((m) => m.id === afterId);
+          if (idx >= 0) list = list.slice(idx + 1);
+        }
+        const cursor = this.messages.at(-1)?.id;
+        return { stdout: JSON.stringify({ messages: list, cursor }), stderr: "" };
+      }
+
+      return { stdout: "{}", stderr: "" };
+    };
+  }
+
+  createRouter(): BoardRouter {
+    return new BoardRouter({
+      boardConfig: { scope: "test-scope", name: "test-board" },
+      runner: this.createRunner(),
+      useDirectHttp: false,
+    });
+  }
+}
+
+function createTestDaemon(options: {
+  hq2Home: string;
+  spawnProcess: SpawnProcessFn;
+  boardRouter?: BoardRouter;
+}) {
+  const daemon = new Hq2Daemon({
+    hq2Home: options.hq2Home,
+    registry: new HarnessRegistry(options.hq2Home),
+    tmux: makeFakeTmux(),
+    boardRouter: options.boardRouter ?? new BoardRouter({ boardConfig: {} }),
+    enableBoardPolling: false,
+    enablePlugins: false,
+    installGlobalHooks: false,
+    watchdogIntervalMs: 60_000,
+    spawnProtocolProcess: options.spawnProcess,
+  });
+  cleanups.push(async () => {
+    await daemon.shutdown();
+  });
+  return daemon;
+}
+
+describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", () => {
+  it("AT1: Takeover + restart — Neon starts helper, pass 1 finishes, Neon stops, Astra sends pass 2, daemon restarts mid-pass, pass finishes with zero duplicates across re-polls", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at1-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const sp1 = createFakeClaudeSpawner();
+    const d1 = createTestDaemon({
+      hq2Home,
+      spawnProcess: sp1.spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await d1.start({ listenSocket: false });
+
+    const { team, sessions } = await d1.createTeam({
+      name: "hq2-improve",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const expectedHelperChannel = helperChannelForTeam(team);
+    expect(expectedHelperChannel).toBe("hq/hq2-improve-helpers");
+
+    // Seed an issue thread in team channel & seed Board poller cursor
+    const issueRoot = board.seed({
+      channel: team.boardChannel,
+      text: "Implement team helpers",
+      by: { handle: "meir" },
+    });
+    await d1.pollBoardOnce();
+
+    // Neon spawns helper while active in issueRoot
+    neon.status = "working";
+    neon.activeBoardThreadId = issueRoot.id;
+    neon.activeBoardThreadIds = [issueRoot.id];
+    neon.activeBoardChannel = team.boardChannel;
+    const w = await d1.spawnWork({ callerSessionId: neon.id, brief: "Implement Part 1 daemon changes" });
+    expect(w.teamId).toBe(team.id);
+    expect(w.helperChannel).toBe("hq/hq2-improve-helpers");
+    expect(w.helperThreadId).toBeTruthy();
+    expect(w.activeRequesterName).toBe("neon");
+    expect(w.activePassSeq).toBe(1);
+
+    // Helper root landed in companion `-helpers` channel, NOT in team.boardChannel
+    const helperRoots = board.getChannelRoots("hq/hq2-improve-helpers");
+    expect(helperRoots).toHaveLength(1);
+    expect(helperRoots[0]!.id).toBe(w.helperThreadId);
+    expect(helperRoots[0]!.labels).toMatchObject({
+      work: w.workId,
+      kind: "helper",
+      status: "active",
+      issue: issueRoot.id,
+    });
+    expect(board.getChannelRoots(team.boardChannel)).toHaveLength(1); // only issueRoot!
+
+    await waitFor(() => sp1.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc1 = sp1.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+    wProc1.emitStdout({ type: "system", subtype: "init", session_id: "claude-helper-at1" });
+    wProc1.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 1 completed cleanly." }] },
+    });
+    wProc1.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    // Pass 1 delivers to Neon, posts report in helperThreadId, and posts 1-line note in issueThreadId
+    await waitFor(() => d1.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+    await waitFor(() =>
+      sp1.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === neon.id &&
+          s.proc.writtenLines.some((l) => l.includes("Pass 1 completed cleanly.")),
+      ),
+    );
+    expect(
+      board.getThreadReplies(w.helperThreadId!).filter((m) => m.text.includes("Pass 1 completed cleanly.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(issueRoot.id)
+        .filter((m) => m.text.includes(`helper ${w.workId} finished pass 1`) && m.text.includes(w.helperThreadId!)),
+    ).toHaveLength(1);
+
+    // Neon goes offline/stopped
+    await d1.stopSession(neon.id);
+    expect(d1.getSnapshot().sessions.find((s) => s.id === neon.id)?.desiredState).toBe("stopped");
+
+    // Astra takes over and sends Pass 2!
+    const send2 = await d1.sendToWork({
+      callerSessionId: astra.id,
+      workId: w.workId,
+      message: "Add edge-case tests for restart dedupe",
+    });
+    expect(send2.state).toBe("running");
+
+    // Mark harnessSessionPersisted so restart resumes cleanly
+    const internalD1 = d1 as unknown as { state: { sessions: AgentSession[] }; saveState(): void };
+    const workState1 = internalD1.state.sessions.find((s) => s.id === w.sessionId)!;
+    workState1.harnessSessionPersisted = true;
+    internalD1.saveState();
+
+    // Simulate daemon restart mid-pass (reload persisted state.json into fresh Hq2Daemon!)
+    await d1.shutdown();
+
+    const sp2 = createFakeClaudeSpawner();
+    const d2 = createTestDaemon({
+      hq2Home,
+      spawnProcess: sp2.spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await d2.start({ listenSocket: false });
+
+    // On boot after mid-pass crash:
+    // - Still one helper, one worktree
+    const workSessionsAfterRestart = d2.getSnapshot().sessions.filter((s) => s.kind === "work");
+    expect(workSessionsAfterRestart).toHaveLength(1);
+    expect(workSessionsAfterRestart[0]!.work?.worktreePath).toBe(w.worktreePath);
+    expect(workSessionsAfterRestart[0]!.work?.state).toBe("interrupted");
+    // - Interruption notice went to Astra (pass 2's requester), NOT Neon!
+    await waitFor(() =>
+      sp2.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === astra.id &&
+          s.proc.writtenLines.some((l) => l.includes(`Work interrupted: ${w.workId}`)),
+      ),
+    );
+    expect(sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === neon.id)).toBe(false);
+
+    // Re-polling the Board after restart MUST NOT start a duplicate pass from pass 2's mirrored message!
+    const passSeqBeforeRepoll = workSessionsAfterRestart[0]!.work!.passSeq;
+    await d2.pollBoardOnce();
+    await d2.pollBoardOnce();
+    expect(d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(passSeqBeforeRepoll);
+    expect(sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId)).toBe(false);
+
+    // Astra resumes in the same helper & worktree via Board mention in helperThreadId!
+    const boardResumeMsg = board.seed({
+      channel: "hq/hq2-improve-helpers",
+      threadId: w.helperThreadId!,
+      parentId: w.helperThreadId!,
+      text: `@hq2/${w.workId} Continue and finish the edge-case tests`,
+      by: { profile: astra.boardProfile },
+    });
+    await d2.pollBoardOnce();
+
+    await waitFor(() => sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wRec2 = sp2.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!;
+    expect(wRec2.cwd).toBe(w.worktreePath);
+    const resumedPassSeq = d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!.passSeq;
+    expect(resumedPassSeq).toBe(3);
+
+    // Replaying the exact same Board message MUST NOT start another pass!
+    await d2.handleHelperThreadMessages([boardResumeMsg]);
+    expect(d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!.passSeq).toBe(3);
+
+    // Complete Astra's interrupted-notice turn so Astra is idle and ready to receive the pass result
+    const astraProc2 = sp2.spawned.find((s) => s.env.HQ2_SESSION_ID === astra.id)!.proc;
+    astraProc2.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    // Complete Astra's pass!
+    wRec2.proc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Astra pass finished with all edge-case tests green." }] },
+    });
+    wRec2.proc.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    await waitFor(() => d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+    await waitFor(() =>
+      astraProc2.writtenLines.some((l) => l.includes("Astra pass finished with all edge-case tests green.")),
+    );
+
+    // Assert: one helper, one worktree, exactly 1 result to Astra, 1 result in helperThreadId, 1 note in issueThreadId
+    expect(d2.getSnapshot().sessions.filter((s) => s.kind === "work")).toHaveLength(1);
+    expect(
+      astraProc2.writtenLines.filter((l) => l.includes("Astra pass finished with all edge-case tests green.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(w.helperThreadId!)
+        .filter((m) => m.text.includes("Astra pass finished with all edge-case tests green.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(issueRoot.id)
+        .filter((m) => m.text.includes(`helper ${w.workId} finished pass 3`)),
+    ).toHaveLength(1);
+
+    // Simulate another daemon restart & re-poll -> ZERO duplicate deliveries or Board posts!
+    await d2.shutdown();
+    const sp3 = createFakeClaudeSpawner();
+    const d3 = createTestDaemon({
+      hq2Home,
+      spawnProcess: sp3.spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await d3.start({ listenSocket: false });
+    await d3.handleHelperThreadMessages([boardResumeMsg]);
+    await d3.pollBoardOnce();
+    expect(
+      board
+        .getThreadReplies(w.helperThreadId!)
+        .filter((m) => m.text.includes("Astra pass finished with all edge-case tests green.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(issueRoot.id)
+        .filter((m) => m.text.includes(`helper ${w.workId} finished pass 3`)),
+    ).toHaveLength(1);
+    expect(
+      sp3.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === astra.id &&
+          s.proc.writtenLines.some((l) => l.includes("Astra pass finished with all edge-case tests green.")),
+      ),
+    ).toBe(false);
+  });
+
+  it("AT2: Back-to-back passes from different teammates deliver each result strictly to its own requester (even when pass 1 delivery overlaps pass 2 start)", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at2-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    // Create a controllable gate to delay pass 1's Board reply while pass 2 starts!
+    let releasePass1BoardPost!: () => void;
+    let pass1BoardPostEntered!: () => void;
+    const pass1BoardGate = new Promise<void>((r) => {
+      releasePass1BoardPost = r;
+    });
+    const pass1BoardStarted = new Promise<void>((r) => {
+      pass1BoardPostEntered = r;
+    });
+    let delayedOnce = false;
+    board.onReplyDelayMs = async (_threadId, text) => {
+      if (!delayedOnce && text.includes("Pass 1 summary for Neon")) {
+        delayedOnce = true;
+        pass1BoardPostEntered();
+        await pass1BoardGate;
+      }
+    };
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "overlap-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const issueRoot = board.seed({
+      channel: team.boardChannel,
+      text: "Back-to-back passes issue",
+      by: { handle: "meir" },
+    });
+
+    neon.status = "working";
+    neon.activeBoardThreadId = issueRoot.id;
+    neon.activeBoardThreadIds = [issueRoot.id];
+    const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "First pass work" });
+
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+
+    // Pass 1 completes -> enters delayed Board post while state is already `review`!
+    wProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 1 summary for Neon" }] },
+    });
+    wProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    await pass1BoardStarted;
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state).toBe("review");
+
+    // While pass 1 delivery is STILL IN FLIGHT, Astra starts pass 2!
+    const send2 = await daemon.sendToWork({
+      callerSessionId: astra.id,
+      workId: w.workId,
+      message: "Second pass work for Astra",
+    });
+    expect(send2.state).toBe("running");
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(2);
+
+    // Release pass 1 delivery now (pass 2 is already active with passSeq = 2!)
+    releasePass1BoardPost();
+
+    // Pass 1 result MUST still go to Neon (NOT Astra!), and helper must stay running pass 2!
+    await waitFor(() =>
+      spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === neon.id &&
+          s.proc.writtenLines.some((l) => l.includes("Pass 1 summary for Neon")),
+      ),
+    );
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state).toBe("running");
+
+    // Now finish pass 2 -> must go strictly to Astra (NOT Neon!)
+    wProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 2 summary for Astra" }] },
+    });
+    wProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    await waitFor(() =>
+      spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === astra.id &&
+          s.proc.writtenLines.some((l) => l.includes("Pass 2 summary for Astra")),
+      ),
+    );
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+
+    const neonLines = spawned
+      .filter((s) => s.env.HQ2_SESSION_ID === neon.id)
+      .flatMap((s) => s.proc.writtenLines);
+    const astraLines = spawned
+      .filter((s) => s.env.HQ2_SESSION_ID === astra.id)
+      .flatMap((s) => s.proc.writtenLines);
+
+    expect(neonLines.filter((l) => l.includes("Pass 1 summary for Neon"))).toHaveLength(1);
+    expect(neonLines.some((l) => l.includes("Pass 2 summary for Astra"))).toBe(false);
+    expect(astraLines.filter((l) => l.includes("Pass 2 summary for Astra"))).toHaveLength(1);
+    expect(astraLines.some((l) => l.includes("Pass 1 summary for Neon"))).toBe(false);
+
+    expect(board.getThreadReplies(issueRoot.id).filter((m) => m.text.includes("finished pass 1"))).toHaveLength(1);
+    expect(board.getThreadReplies(issueRoot.id).filter((m) => m.text.includes("finished pass 2"))).toHaveLength(1);
+  });
+
+  it("AT3: One pass at a time — running pass refuses work.send from teammate B AND Board reply posts exact refusal without starting a pass", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at3-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "guard-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const issueRoot = board.seed({
+      channel: team.boardChannel,
+      text: "Issue for guard test",
+      by: { handle: "meir" },
+    });
+
+    neon.status = "working";
+    neon.activeBoardThreadId = issueRoot.id;
+    neon.activeBoardThreadIds = [issueRoot.id];
+    const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Neon's long pass" });
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+    const writtenBefore = wProc.writtenLines.length;
+
+    // 1. Astra tries `work.send` while Neon's pass 1 is running -> REFUSED with clear error naming neon & issue!
+    await expect(
+      daemon.sendToWork({
+        callerSessionId: astra.id,
+        workId: w.workId,
+        message: "Do something else right now",
+      }),
+    ).rejects.toThrow(
+      new RegExp(`Helper ${w.workId} is currently running pass 1 for neon \\(thread ${issueRoot.id}\\)`, "i"),
+    );
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+    expect(wProc.writtenLines.length).toBe(writtenBefore);
+
+    // 2. Astra posts a reply in `helperThreadId` while Neon's pass 1 is running ->
+    //    posts `"Seen in thread · not started, neon's pass is running."`, starts NOTHING, passSeq stays 1!
+    const astraReply = await daemon.replyBoardThread(
+      w.helperThreadId!,
+      `@hq2/${w.workId} Can you also refactor foo.ts?`,
+      { asProfile: astra.boardProfile },
+    );
+    expect(astraReply).toBeTruthy();
+
+    const refusalReplies = board
+      .getThreadReplies(w.helperThreadId!)
+      .filter((m) => m.text.includes("Seen in thread · not started, neon's pass is running"));
+    expect(refusalReplies).toHaveLength(1);
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+    expect(wProc.writtenLines.length).toBe(writtenBefore);
+
+    // Replaying the same message ID MUST NOT spam a second refusal reply!
+    await daemon.handleHelperThreadMessages([astraReply!]);
+    expect(
+      board
+        .getThreadReplies(w.helperThreadId!)
+        .filter((m) => m.text.includes("Seen in thread · not started, neon's pass is running")),
+    ).toHaveLength(1);
+
+    // 3. Astra CAN stop the helper (`work.stop`) -> moves to `interrupted`, then Astra can start pass 2!
+    const stopped = await daemon.stopWork({ callerSessionId: astra.id, workId: w.workId });
+    expect(stopped.state).toBe("interrupted");
+    const send2 = await daemon.sendToWork({
+      callerSessionId: astra.id,
+      workId: w.workId,
+      message: "Take over after stop",
+    });
+    expect(send2.state).toBe("running");
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(2);
+    expect(
+      daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.activePass?.requesterSessionId,
+    ).toBe(astra.id);
+  });
+
+  it("AT4: Concurrent first use lands in one shared companion `-helpers` channel with distinct threads, and enforces atomic per-team cap of 10 across teammates", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at4-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "concurrent-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const expectedChannel = `${team.boardChannel}-helpers`;
+
+    // All 10 helpers spawned concurrently on the team's very first use while external git
+    // operations run concurrently in the same repo (serialized via per-repo worktree lock).
+    const concurrentGitNoise = (async () => {
+      for (let i = 0; i < 4; i++) {
+        await execFileAsync("git", ["status", "--porcelain"], { cwd: repoDir }).catch(() => {});
+        await execFileAsync("git", ["pack-refs", "--all"], { cwd: repoDir }).catch(() => {});
+      }
+    })();
+
+    const spawned10 = await Promise.all([
+      ...Array.from({ length: 10 }, (_, idx) =>
+        daemon.spawnWork({
+          callerSessionId: idx % 2 === 0 ? neon.id : astra.id,
+          brief: `Concurrent pool helper ${idx + 1}`,
+        }),
+      ),
+    ]);
+    await concurrentGitNoise;
+
+    expect(spawned10).toHaveLength(10);
+    for (const w of spawned10) {
+      expect(w.helperChannel).toBe(expectedChannel);
+      expect(w.helperThreadId).toBeTruthy();
+      expect(existsSync(w.worktreePath)).toBe(true);
+    }
+    expect(new Set(spawned10.map((w) => w.helperThreadId)).size).toBe(10);
+    expect(new Set(spawned10.map((w) => w.worktreePath)).size).toBe(10);
+
+    // Zero helper threads leaked into team.boardChannel; all 10 landed in expectedChannel
+    expect(board.getChannelRoots(team.boardChannel)).toHaveLength(0);
+    expect(board.getChannelRoots(expectedChannel)).toHaveLength(10);
+    expect(await daemon.listWorks({ callerSessionId: neon.id })).toHaveLength(10);
+    expect(await daemon.listWorks({ callerSessionId: astra.id })).toHaveLength(10);
+
+    // 11th spawn by EITHER teammate is rejected with team limit error!
+    await expect(
+      daemon.spawnWork({ callerSessionId: astra.id, brief: "11th helper must fail" }),
+    ).rejects.toThrow(/Team helper limit reached \(10 per team\)/);
+    await expect(
+      daemon.spawnWork({ callerSessionId: neon.id, brief: "11th helper by neon must fail" }),
+    ).rejects.toThrow(/Team helper limit reached \(10 per team\)/);
+
+    // Offline Board fallback: separate daemon with unconfigured Board creates a local helper thread cleanly
+    const offlineHome = mkdtempSync(join(tmpdir(), "hq2-a32-offline-"));
+    cleanups.push(() => rmSync(offlineHome, { recursive: true, force: true }));
+    const offlineDaemon = createTestDaemon({ hq2Home: offlineHome, spawnProcess });
+    await offlineDaemon.start({ listenSocket: false });
+    const offlineTeam = await offlineDaemon.createTeam({
+      name: "offline-team",
+      cwd: repoDir,
+      ephemeralMaxPerTeam: 2,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const offNeon = offlineTeam.sessions[0]!;
+    const offAstra = offlineTeam.sessions[1]!;
+    // 3 concurrent spawns with cap=2 -> exactly 2 succeed and 1 rejects atomically!
+    const settled = await Promise.allSettled([
+      offlineDaemon.spawnWork({ callerSessionId: offNeon.id, brief: "Offline 1" }),
+      offlineDaemon.spawnWork({ callerSessionId: offAstra.id, brief: "Offline 2" }),
+      offlineDaemon.spawnWork({ callerSessionId: offNeon.id, brief: "Offline 3" }),
+    ]);
+    const fulfilled = settled.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<Hq2Daemon["spawnWork"]>>> => r.status === "fulfilled");
+    const rejected = settled.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(2);
+    expect(rejected).toHaveLength(1);
+    expect(fulfilled[0]!.value.helperChannel).toBe("hq/offline-team-helpers");
+    expect(fulfilled[0]!.value.helperThreadId?.startsWith("local_")).toBe(true);
+    expect(fulfilled[1]!.value.helperThreadId?.startsWith("local_")).toBe(true);
+    expect(fulfilled[0]!.value.helperThreadId).not.toBe(fulfilled[1]!.value.helperThreadId);
+  });
+
+  it("AT5: Cross-teammate cleanup, peek, teammate removal survival, teleport survival, cross-team rejection, and @all exclusion", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at5-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const teamA = await daemon.createTeam({
+      name: "alpha",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const teamB = await daemon.createTeam({
+      name: "beta",
+      cwd: repoDir,
+      slots: [{ name: "fable", harness: "claude" }],
+    });
+    const solo = await daemon.createSession({
+      name: "solo",
+      harness: "claude",
+      cwd: repoDir,
+    });
+
+    const neon = teamA.sessions.find((s) => s.name === "neon")!;
+    const astra = teamA.sessions.find((s) => s.name === "astra")!;
+    const fable = teamB.sessions.find((s) => s.name === "fable")!;
+
+    // Neon spawns team helper w1
+    const w1 = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Alpha team helper" });
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w1.sessionId));
+    const w1Proc = spawned.find((s) => s.env.HQ2_SESSION_ID === w1.sessionId)!.proc;
+    w1Proc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Working on alpha helper output" }] },
+    });
+
+    // Visibility & auth checks: Astra sees w1; Fable (Team B) and Solo do NOT!
+    expect((await daemon.listWorks({ callerSessionId: astra.id })).map((x) => x.workId)).toEqual([w1.workId]);
+    expect(await daemon.listWorks({ callerSessionId: fable.id })).toEqual([]);
+    expect(await daemon.listWorks({ callerSessionId: solo.id })).toEqual([]);
+
+    // Same-team teammate Astra and human CLI can peek without interrupting; cross-team Fable is rejected!
+    await waitFor(async () => {
+      const out = await daemon.captureSessionPane(w1.workId, 40, astra.id);
+      return out.includes("Working on alpha helper output");
+    });
+    const humanPeek = await daemon.captureSessionPane(w1.workId, 40);
+    expect(humanPeek).toContain("Working on alpha helper output");
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId)?.work?.state).toBe("running");
+
+    await expect(daemon.captureSessionPane(w1.workId, 40, fable.id)).rejects.toThrow(/only persistent teammates/i);
+    await expect(
+      daemon.sendToWork({ callerSessionId: fable.id, workId: w1.workId, message: "intrude" }),
+    ).rejects.toThrow(/only persistent teammates/i);
+    await expect(daemon.stopWork({ callerSessionId: fable.id, workId: w1.workId })).rejects.toThrow(
+      /only persistent teammates/i,
+    );
+    await expect(daemon.completeWork({ callerSessionId: fable.id, workId: w1.workId })).rejects.toThrow(
+      /only persistent teammates/i,
+    );
+    await expect(daemon.completeWork({ callerSessionId: solo.id, workId: w1.workId })).rejects.toThrow(
+      /only persistent teammates/i,
+    );
+
+    // `@all` in main team channel AND in companion `-helpers` channel NEVER wakes `kind === "work"`!
+    const snapBefore = daemon.getSnapshot();
+    const wakeMain = daemon.boardRouter.evaluateWakeups(
+      [
+        {
+          id: "m-all-main",
+          channel: teamA.team.boardChannel,
+          text: "@all sync up",
+          createdAt: new Date().toISOString(),
+          by: { handle: "meir" },
+        },
+      ],
+      snapBefore.sessions,
+      snapBefore.teams,
+    );
+    expect(wakeMain.some((d) => d.sessionId === w1.sessionId)).toBe(false);
+    const wakeHelpers = daemon.boardRouter.evaluateWakeups(
+      [
+        {
+          id: "m-all-helpers",
+          channel: w1.helperChannel!,
+          text: "@all sync up",
+          createdAt: new Date().toISOString(),
+          by: { handle: "meir" },
+        },
+      ],
+      snapBefore.sessions,
+      snapBefore.teams,
+    );
+    expect(wakeHelpers.some((d) => d.sessionId === w1.sessionId)).toBe(false);
+
+    // Teleport independence: exporting a persistent teammate in Team A MUST NOT fail due to team helper w1!
+    // (Verify the active-helper guard does not trip for `neon` even though neon spawned team helper w1.)
+    await expect(
+      daemon.teleportCoordinator.handleTeleportExport({
+        sessionId: neon.id,
+        moveId: "move-team-test",
+        targetHost: "remote",
+        targetHome: "/tmp/remote-home",
+        targetCwd: repoDir,
+        fromGeneration: 0,
+        nextGeneration: 1,
+        gitMode: "none",
+        interruptIfBusy: true,
+        syncMemory: false,
+        allowContextHandoffFallback: true,
+        forceDetach: true,
+      }),
+    ).resolves.toMatchObject({ session: expect.objectContaining({ id: neon.id }) });
+    // Abort that test move fence so we can remove neon cleanly
+    await daemon.teleportCoordinator.handleTeleportFinalize({
+      sessionId: neon.id,
+      moveId: "move-team-test",
+      action: "abort",
+      expectedGeneration: 1,
+      reason: "test cleanup",
+    });
+
+    // Removing Neon from Team A MUST NOT kill/stop/orphan active team helper w1!
+    await daemon.removeSession(neon.id);
+    const w1AfterNeonRemoved = daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId);
+    expect(w1AfterNeonRemoved).toBeTruthy();
+    expect(w1AfterNeonRemoved?.teamId).toBe(teamA.team.id);
+    expect(w1AfterNeonRemoved?.work?.state).toBe("running");
+
+    // Helper finishes cleanly after its spawner Neon was removed -> persists result & posts in helperThreadId without crashing!
+    w1Proc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId)?.work?.state === "review");
+    await waitFor(() =>
+      board
+        .getThreadReplies(w1.helperThreadId!)
+        .some((m) => m.text.includes("Working on alpha helper output")),
+    );
+    expect(
+      daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId)?.work?.lastResultSummary,
+    ).toContain("Working on alpha helper output");
+
+    // Make a commit in w1's worktree and merge it into main; then Astra calls `work.done` -> succeeds & removes worktree!
+    writeFileSync(join(w1.worktreePath, "alpha-done.txt"), "done\n", "utf8");
+    execFileSync("git", ["add", "alpha-done.txt"], { cwd: w1.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "alpha done"], { cwd: w1.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["merge", "--ff-only", w1.branch], { cwd: repoDir, stdio: "ignore" });
+
+    const doneRes = await daemon.completeWork({ callerSessionId: astra.id, workId: w1.workId });
+    expect(doneRes.removedWorktree).toBe(true);
+    expect(existsSync(w1.worktreePath)).toBe(false);
+    expect(
+      board
+        .getThreadReplies(w1.helperThreadId!)
+        .some((m) => m.text.includes(`Helper ${w1.workId} closed by astra`) && m.text.includes("worktree removed")),
+    ).toBe(true);
+  });
+
+  it("AT6: Approvals isolation — human typing 'yes' or 'approve' in helperThreadId NEVER resolves a pending tool permission; only Activity respondInteraction approves it", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at6-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { sessions } = await daemon.createTeam({
+      name: "approval-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude", settings: { permissions: "auto" } },
+        { name: "astra", harness: "claude", settings: { permissions: "auto" } },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+
+    const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Run tests needing tool approval" });
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+
+    // Seed Astra as a prior participant in helperThreadId to prove human replies there NEVER wake Astra either!
+    daemon.boardRouter.seedThreadParticipation(w.helperThreadId!, astra.boardProfile!);
+
+    // Helper raises a pending tool permission (`can_use_tool`)
+    wProc.emitStdout({
+      type: "control_request",
+      request_id: "req-perm-at6",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "rm -rf /tmp/demo" } },
+    });
+    await waitFor(() => daemon.protocolManager.getPendingInteraction(w.sessionId)?.id === "req-perm-at6");
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)?.kind).toBe("permission");
+
+    // Human posts "yes", "approve", and "allow" in helperThreadId via replyBoardThread AND via Board poll!
+    await daemon.replyBoardThread(w.helperThreadId!, "yes");
+    await daemon.replyBoardThread(w.helperThreadId!, "approve");
+    const polledAllow = board.seed({
+      channel: w.helperChannel!,
+      threadId: w.helperThreadId!,
+      parentId: w.helperThreadId!,
+      text: "allow",
+      by: { handle: "meir" },
+    });
+    await daemon.handleHelperThreadMessages([polledAllow]);
+
+    // CRITICAL INVARIANT: Tool permission MUST stay pending and unapproved!
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)?.id).toBe("req-perm-at6");
+    expect(daemon.protocolManager.hasPendingPermission(w.sessionId)).toBe(true);
+    expect(wProc.writtenLines.some((l) => l.includes("req-perm-at6"))).toBe(false);
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+    // Persistent teammate Astra was NOT woken by human replies in helperThreadId
+    expect(spawned.some((s) => s.env.HQ2_SESSION_ID === astra.id)).toBe(false);
+
+    // ONLY resolving via Activity (`respondSessionInteraction`) approves the tool permission!
+    const approved = await daemon.respondSessionInteraction({
+      sessionId: w.sessionId,
+      interactionId: "req-perm-at6",
+      decision: "allow",
+    });
+    expect(approved.ok).toBe(true);
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)).toBeNull();
+    expect(wProc.writtenLines.some((l) => l.includes("req-perm-at6") && l.includes("allow"))).toBe(true);
+
+    // Sibling check: when the helper raises an ordinary `kind: "question"` (AskUserQuestion),
+    // a human reply in `helperThreadId` DOES resolve it cleanly and records its `boardMessageId`
+    // so re-polling / replay never re-submits it!
+    wProc.emitStdout({
+      type: "control_request",
+      request_id: "req-q-at6",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "AskUserQuestion",
+        input: {
+          questions: [
+            {
+              header: "Output format",
+              question: "Should the summary use JSON or Markdown?",
+              options: [
+                { label: "Markdown", description: "Human-readable markdown" },
+                { label: "JSON", description: "Machine-readable JSON" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    await waitFor(() => daemon.protocolManager.getPendingInteraction(w.sessionId)?.id === "req-q-at6");
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)?.kind).toBe("question");
+
+    const qReply = await daemon.replyBoardThread(w.helperThreadId!, "Markdown");
+    expect(qReply?.id).toBeTruthy();
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)).toBeNull();
+    const qResponses = wProc.writtenLines.filter((l) => l.includes("req-q-at6") && l.includes("Markdown"));
+    expect(qResponses).toHaveLength(1);
+    expect(
+      daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.acceptedBoardMessageIds,
+    ).toContain(qReply!.id);
+
+    // Replaying the exact same question-reply Board message MUST NOT re-submit or start a new pass!
+    const writtenCountAfterQ = wProc.writtenLines.length;
+    await daemon.handleHelperThreadMessages([qReply!]);
+    expect(wProc.writtenLines.length).toBe(writtenCountAfterQ);
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+
+    // Finish pass 1, then verify a human reply in helperThreadId starts pass 2 directly on the helper!
+    wProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 1 after approval done." }] },
+    });
+    wProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+
+    await daemon.replyBoardThread(w.helperThreadId!, "Please also add a README note.");
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq === 2);
+    const snapAfterHumanPass = daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId);
+    expect(snapAfterHumanPass?.work?.state).toBe("running");
+    expect(snapAfterHumanPass?.work?.activePass?.requesterKind).toBe("human");
+    expect(wProc.writtenLines.some((l) => l.includes("Please also add a README note."))).toBe(true);
+    // Persistent teammate Astra was STILL NOT woken by human reply in helperThreadId
+    expect(spawned.some((s) => s.env.HQ2_SESSION_ID === astra.id)).toBe(false);
+
+    // Verify persisted state.json contains team helper metadata cleanly
+    const persisted = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      sessions: AgentSession[];
+    };
+    const savedWork = persisted.sessions.find((s) => s.id === w.sessionId);
+    expect(savedWork?.work?.helperChannel).toBe("hq/approval-team-helpers");
+    expect(savedWork?.work?.helperThreadId).toBe(w.helperThreadId);
+    expect(savedWork?.work?.passes?.[1]?.requesterName).toBe("neon");
+    expect(savedWork?.work?.passes?.[2]?.requesterKind).toBe("human");
+  });
+
+  it("AT4b: Worktree per-repo queue serializes symlinked paths and retries transient external Git locks with backoff", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-wtlock-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    // 1. Transient external Git lock (.git/index.lock + ref lock) -> retries with backoff and succeeds!
+    const indexLockPath = join(repoDir, ".git", "index.lock");
+    const refLockDir = join(repoDir, ".git", "refs", "heads", "hq2-work");
+    const refLockPath = join(refLockDir, "wlockretry.lock");
+    mkdirSync(refLockDir, { recursive: true });
+    writeFileSync(indexLockPath, "external-lock\n", "utf8");
+    writeFileSync(refLockPath, "external-ref-lock\n", "utf8");
+
+    const releaseTimer = setTimeout(() => {
+      try {
+        unlinkSync(indexLockPath);
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(refLockPath);
+      } catch {
+        // ignore
+      }
+    }, 120);
+    cleanups.push(() => {
+      clearTimeout(releaseTimer);
+      for (const p of [indexLockPath, refLockPath]) {
+        if (existsSync(p)) {
+          try {
+            unlinkSync(p);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    });
+
+    const startedAt = Date.now();
+    const created = await createManagedWorktree({
+      repoRoot: repoDir,
+      workId: "wlockretry",
+      hq2Home,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(created.branch).toBe("hq2-work/wlockretry");
+    expect(existsSync(created.worktreePath)).toBe(true);
+    // Must have waited through at least one lock retry backoff instead of failing immediately
+    expect(elapsedMs).toBeGreaterThanOrEqual(90);
+
+    // 2. Non-lock Git errors fail promptly (never sleeping through 1.55s of lock retries)
+    const nonLockStart = Date.now();
+    await expect(
+      createManagedWorktree({
+        repoRoot: repoDir,
+        workId: "wlockretry",
+        hq2Home,
+      }),
+    ).rejects.toThrow(/already exists/i);
+    expect(Date.now() - nonLockStart).toBeLessThan(500);
+
+    // 3. Per-repo lock serializes across canonical & symlinked repo paths and recovers after errors
+    const symlinkRepo = join(hq2Home, "repo-symlink");
+    symlinkSync(repoDir, symlinkRepo, "dir");
+    const order: string[] = [];
+    const p1 = withRepoWorktreeLock(repoDir, async () => {
+      order.push("start-1");
+      await new Promise((r) => setTimeout(r, 60));
+      order.push("end-1");
+      throw new Error("intentional task 1 error");
+    });
+    const p2 = withRepoWorktreeLock(symlinkRepo, async () => {
+      order.push("start-2");
+      order.push("end-2");
+      return "ok-2";
+    });
+    await expect(p1).rejects.toThrow("intentional task 1 error");
+    expect(await p2).toBe("ok-2");
+    expect(order).toEqual(["start-1", "end-1", "start-2", "end-2"]);
+
+    // 4. Clean removal through per-repo queue + lock retry
+    const rmRes = await removeManagedWorktree({
+      repoRoot: repoDir,
+      worktreePath: created.worktreePath,
+      branch: created.branch,
+      force: true,
+      hq2Home,
+    });
+    expect(rmRes.removed).toBe(true);
+    expect(existsSync(created.worktreePath)).toBe(false);
+  });
+
+  describe("A36@1 Astra adversarial review regressions", () => {
+    async function createReviewFixture() {
+      const board = new InMemoryBoard();
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-review-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const { spawned, spawnProcess } = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+      const { team, sessions } = await daemon.createTeam({
+        name: "review",
+        cwd: repoDir,
+        slots: [{ name: "riley", harness: "claude" }],
+      });
+      const owner = sessions[0]!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue",
+        by: { handle: "operator" },
+      });
+      owner.activeBoardThreadIds = [issue.id];
+      owner.activeBoardThreadId = issue.id;
+      owner.status = "working";
+      const w = await daemon.spawnWork({ callerSessionId: owner.id, brief: "Review" });
+      await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work = () => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      const finish = async (summaryText = "Review complete") => {
+        child.emitStdout({
+          type: "assistant",
+          message: { content: [{ type: "text", text: summaryText }] },
+        });
+        child.emitStdout({ type: "result", subtype: "success", is_error: false });
+        await waitFor(() => Boolean(work().passes?.[1]?.deliveredAt));
+      };
+      return { daemon, board, owner, w, work, finish, issue, spawned, child };
+    }
+
+    it("1. confirmed stop during a slow Board post prevents that pass from reaching the harness, and a later pass can start cleanly", async () => {
+      const { daemon, owner, board, w, finish, spawned } = await createReviewFixture();
+      await finish();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let postStarted = false;
+      const brief = "Review the updated heading";
+      board.onReplyDelayMs = (id, text) => {
+        if (id === w.helperThreadId && text.includes(brief)) {
+          postStarted = true;
+          return held;
+        }
+      };
+
+      const followup = daemon
+        .sendToWork({ workId: w.workId, callerSessionId: owner.id, message: brief })
+        .catch(() => {});
+      await waitFor(() => postStarted);
+      try {
+        const stopped = await daemon.stopWork({ workId: w.workId, callerSessionId: owner.id });
+        expect(stopped.state).toBe("interrupted");
+      } finally {
+        release();
+      }
+      await followup;
+
+      const helperInputsAfterStop = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === w.sessionId)
+        .flatMap((s) => s.proc.writtenLines);
+      expect(helperInputsAfterStop.filter((input) => input.includes(brief))).toHaveLength(0);
+
+      // A later pass can still start with its own instruction
+      board.onReplyDelayMs = undefined;
+      const nextBrief = "Proceed with the replacement instruction";
+      const nextRes = await daemon.sendToWork({
+        workId: w.workId,
+        callerSessionId: owner.id,
+        message: nextBrief,
+      });
+      expect(nextRes.state).toBe("running");
+      const helperInputsAfterNext = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === w.sessionId)
+        .flatMap((s) => s.proc.writtenLines);
+      expect(helperInputsAfterNext.filter((input) => input.includes(nextBrief))).toHaveLength(1);
+      expect(helperInputsAfterNext.filter((input) => input.includes(brief))).toHaveLength(0);
+    });
+
+    it("2. keeps the requester's receipt pending when its first delivery fails, then retries cleanly on recovery", async () => {
+      const { daemon, owner, work, finish } = await createReviewFixture();
+      const manager = daemon.protocolManager as unknown as {
+        sendMessage: (session: AgentSession, message: string, ...rest: unknown[]) => Promise<unknown>;
+      };
+      const originalSend = manager.sendMessage.bind(manager);
+      let attempts = 0;
+      manager.sendMessage = (session: AgentSession, message: string, ...rest: unknown[]) => {
+        if (session.id === owner.id && message.includes("[Work result:")) {
+          attempts += 1;
+          if (attempts === 1) {
+            return Promise.reject(new Error("requester temporarily unavailable"));
+          }
+        }
+        return originalSend(session, message, ...rest);
+      };
+
+      const ended = finish().catch(() => {});
+      await waitFor(() => attempts === 1);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const markedBeforeRetry = Boolean(work().passes?.[1]?.deliveredAt);
+      const resultDeliveredBeforeRetry = work().resultDelivered;
+
+      await (daemon as unknown as { flushUndeliveredWorkResultsForOwner(s: AgentSession): Promise<void> })
+        .flushUndeliveredWorkResultsForOwner(owner);
+      await ended;
+
+      expect({
+        markedBeforeRetry,
+        resultDeliveredBeforeRetry,
+        attempts,
+        markedAfterRetry: Boolean(work().passes?.[1]?.deliveredAt),
+      }).toEqual({
+        markedBeforeRetry: false,
+        resultDeliveredBeforeRetry: false,
+        attempts: 2,
+        markedAfterRetry: true,
+      });
+    });
+
+    it("3. recovers a missing issue note independently after requester delivery (with zero duplicate requester sends) and preserves original pass snapshot after pass 2 starts", async () => {
+      const { daemon, board, owner, w, work, finish, issue, spawned } = await createReviewFixture();
+      board.onReplyDelayMs = (id) => {
+        if (id === issue.id) throw new Error("offline fixture");
+      };
+      await finish("Pass 1 original summary");
+      expect(work().passes?.[1]?.deliveredAt).toBeTruthy();
+      expect(work().passes?.[1]?.resultPostedAt).toBeTruthy();
+      expect(work().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+      expect(work().passes?.[1]?.resultSummary).toBe("Pass 1 original summary");
+      expect(work().passes?.[1]?.issueNoteLine).toContain("finished pass 1");
+
+      const ownerMessagesBeforeRecovery = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === owner.id)
+        .flatMap((s) => s.proc.writtenLines)
+        .filter((l) => l.includes("Pass 1 original summary")).length;
+      expect(ownerMessagesBeforeRecovery).toBe(1);
+
+      // Even if pass 2 starts while pass 1's issue note is still pending, recovery posts pass 1's own note once!
+      board.onReplyDelayMs = undefined;
+      await daemon.sendToWork({
+        workId: w.workId,
+        callerSessionId: owner.id,
+        message: "Start pass 2 while pass 1 issue note recovers",
+      });
+      await (daemon as unknown as { flushUndeliveredWorkResultsForOwner(s: AgentSession): Promise<void> })
+        .flushUndeliveredWorkResultsForOwner(owner);
+
+      expect(
+        board.getThreadReplies(issue.id).filter((m) => m.text.includes("finished pass 1")),
+      ).toHaveLength(1);
+      expect(work().passes?.[1]?.issueNotePostedAt).toBeTruthy();
+
+      // Zero duplicate requester deliveries and zero duplicate helper-thread posts for pass 1!
+      const ownerMessagesAfterRecovery = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === owner.id)
+        .flatMap((s) => s.proc.writtenLines)
+        .filter((l) => l.includes("Pass 1 original summary")).length;
+      expect(ownerMessagesAfterRecovery).toBe(1);
+      expect(
+        board
+          .getThreadReplies(w.helperThreadId!)
+          .filter((m) => m.text.includes("Pass 1 original summary")),
+      ).toHaveLength(1);
+    });
+
+    it("4. a human @all reply in the companion thread leaves an idle helper asleep while ordinary replies still start a pass", async () => {
+      const { board, w, daemon, finish, work } = await createReviewFixture();
+      await finish();
+      const broadcastMsg = board.seed({
+        channel: w.helperChannel!,
+        threadId: w.helperThreadId!,
+        text: "@all status update",
+        by: { handle: "operator" },
+      });
+      await (
+        daemon as unknown as {
+          processBoardPollResult(res: {
+            messages: BoardMessage[];
+            candidateMessages?: BoardMessage[];
+            wakeups: [];
+          }): Promise<void>;
+        }
+      ).processBoardPollResult({
+        messages: [broadcastMsg],
+        candidateMessages: [broadcastMsg],
+        wakeups: [],
+      });
+      expect(work().passSeq).toBe(1);
+      expect(work().state).toBe("review");
+
+      // Ordinary follow-up reply without `@all` still starts pass 2 cleanly
+      const followUpMsg = board.seed({
+        channel: w.helperChannel!,
+        threadId: w.helperThreadId!,
+        text: "Please also add unit test coverage",
+        by: { handle: "operator" },
+      });
+      await (
+        daemon as unknown as {
+          processBoardPollResult(res: {
+            messages: BoardMessage[];
+            candidateMessages?: BoardMessage[];
+            wakeups: [];
+          }): Promise<void>;
+        }
+      ).processBoardPollResult({
+        messages: [followUpMsg],
+        candidateMessages: [followUpMsg],
+        wakeups: [],
+      });
+      expect(work().passSeq).toBe(2);
+      expect(work().state).toBe("running");
+    });
+
+    it("5. A36@2: withRepoWorktreeLock serializes linked worktree checkouts with their primary checkout while allowing independent repos concurrently", async () => {
+      const scratch = mkdtempSync(join(tmpdir(), "hq2-a36-linked-checkout-"));
+      cleanups.push(() => rmSync(scratch, { recursive: true, force: true }));
+      const primary = join(scratch, "primary");
+      const linked = join(scratch, "linked");
+      const independent = join(scratch, "independent");
+      const git = (...args: string[]) =>
+        execFileSync("git", args, {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+      git("init", "-b", "main", primary);
+      git(
+        "-C",
+        primary,
+        "-c",
+        "user.name=Review",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "base",
+      );
+      git("-C", primary, "worktree", "add", "--detach", linked, "HEAD");
+      git("init", independent);
+
+      const commonDir = (dir: string) =>
+        realpathSync(git("-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"));
+      expect(commonDir(primary)).toBe(commonDir(linked));
+
+      let release!: () => void;
+      const latch = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const locked = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const order: string[] = [];
+      const jobs: Promise<void>[] = [];
+      try {
+        jobs.push(
+          withRepoWorktreeLock(primary, async () => {
+            entered();
+            await latch;
+            order.push("released");
+          }),
+        );
+        await locked;
+        jobs.push(
+          withRepoWorktreeLock(linked, async () => {
+            order.push("linked");
+          }),
+        );
+        await withRepoWorktreeLock(independent, async () => {
+          order.push("independent");
+        });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        release();
+        await Promise.all(jobs);
+        expect(order).toEqual(["independent", "released", "linked"]);
+      } finally {
+        release();
+        await Promise.allSettled(jobs);
+      }
+    });
+
+    it("6. A36@2: starting two teammates concurrently while missing issue-note recovery is in flight posts exactly one issue note", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-recovery-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const { spawned, spawnProcess } = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon.createTeam({
+        name: "recovery-team",
+        cwd: repoDir,
+        slots: [
+          { name: "neon", harness: "claude" },
+          { name: "astra", harness: "claude" },
+        ],
+      });
+      const neon = sessions.find((s) => s.name === "neon")!;
+      const astra = sessions.find((s) => s.name === "astra")!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue for concurrent recovery",
+        by: { handle: "operator" },
+      });
+
+      neon.activeBoardThreadIds = [issue.id];
+      neon.activeBoardThreadId = issue.id;
+      neon.status = "working";
+      const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Recover once" });
+      await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work = () => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+
+      // Fail issue-thread note during initial completion while helper thread + requester succeed
+      board.onReplyDelayMs = (id) => {
+        if (id === issue.id) throw new Error("Board issue endpoint temporarily down");
+      };
+      child.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Pass 1 done" }] },
+      });
+      child.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(() => Boolean(work().passes?.[1]?.deliveredAt));
+      expect(work().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+
+      // Stop both teammates, restore Board with a slow gate on the issue-thread recovery post,
+      // then start BOTH teammates while the first recovery post is still in flight!
+      await daemon.stopSession(neon.id);
+      await daemon.stopSession(astra.id);
+
+      let releaseRecovery!: () => void;
+      const heldRecovery = new Promise<void>((resolve) => {
+        releaseRecovery = resolve;
+      });
+      let issuePostCalls = 0;
+      board.onReplyDelayMs = async (id) => {
+        if (id === issue.id) {
+          issuePostCalls += 1;
+          await heldRecovery;
+        }
+      };
+
+      await daemon.startSession(neon.id);
+      await waitFor(() => issuePostCalls === 1);
+      await daemon.startSession(astra.id);
+      // Give any racing second recovery a chance to fire before releasing
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      releaseRecovery();
+
+      await waitFor(() => Boolean(work().passes?.[1]?.issueNotePostedAt));
+      expect(issuePostCalls).toBe(1);
+      expect(
+        board.getThreadReplies(issue.id).filter((m) => m.text.includes("finished pass 1")),
+      ).toHaveLength(1);
+    });
+
+    it("7. A36@3: committed Board replies with lost acks reconcile on daemon restart without duplicating", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-lost-ack-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const firstSpawn = createFakeClaudeSpawner();
+      const daemon1 = createTestDaemon({
+        hq2Home,
+        spawnProcess: firstSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon1.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon1.createTeam({
+        name: "lost-ack-team",
+        cwd: repoDir,
+        slots: [{ name: "neon", harness: "claude" }],
+      });
+      const neon = sessions.find((s) => s.name === "neon")!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue with dropped ack",
+        by: { handle: "operator" },
+      });
+
+      neon.activeBoardThreadIds = [issue.id];
+      neon.activeBoardThreadId = issue.id;
+      neon.status = "working";
+
+      const w = await daemon1.spawnWork({ callerSessionId: neon.id, brief: "Run pass with lost ack" });
+      await waitFor(() => firstSpawn.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = firstSpawn.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work1 = () => daemon1.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+
+      // Board stores both replies (helper thread report + issue thread note), then drops connection before ack!
+      board.afterReplyCommit = (msg) => {
+        if (msg.threadId === w.helperThreadId || msg.threadId === issue.id) {
+          throw new Error("connection reset after Board committed reply");
+        }
+      };
+
+      child.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Pass 1 completed despite lost ack." }] },
+      });
+      child.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(() => Boolean(work1().passes?.[1]?.deliveredAt));
+
+      expect(work1().passes?.[1]?.resultPostAttemptedAt).toBeTruthy();
+      expect(work1().passes?.[1]?.issueNoteAttemptedAt).toBeTruthy();
+      expect(work1().passes?.[1]?.resultPostedAt).toBeUndefined();
+      expect(work1().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(1);
+
+      // Restart daemon against the same persisted hq2Home and Board (acks now healthy)
+      await daemon1.shutdown();
+      board.afterReplyCommit = undefined;
+
+      const secondSpawn = createFakeClaudeSpawner();
+      const daemon2 = createTestDaemon({
+        hq2Home,
+        spawnProcess: secondSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon2.start({ listenSocket: false });
+
+      const work2 = daemon2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      expect(work2.passes?.[1]?.resultPostedAt).toBeTruthy();
+      expect(work2.passes?.[1]?.issueNotePostedAt).toBeTruthy();
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(1);
+    });
+
+    it("8. A36@3: failed authoritative read leaves uncertain Board leg pending without blindly reposting", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-uncertain-read-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const firstSpawn = createFakeClaudeSpawner();
+      const daemon1 = createTestDaemon({
+        hq2Home,
+        spawnProcess: firstSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon1.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon1.createTeam({
+        name: "uncertain-read-team",
+        cwd: repoDir,
+        slots: [{ name: "neon", harness: "claude" }],
+      });
+      const neon = sessions.find((s) => s.name === "neon")!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue with unreadable thread during recovery",
+        by: { handle: "operator" },
+      });
+
+      neon.activeBoardThreadIds = [issue.id];
+      neon.activeBoardThreadId = issue.id;
+      neon.status = "working";
+
+      const w = await daemon1.spawnWork({ callerSessionId: neon.id, brief: "Check uncertain read" });
+      await waitFor(() => firstSpawn.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = firstSpawn.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work1 = () => daemon1.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+
+      // Helper thread commits then drops ack; issue thread fails BEFORE committing
+      board.onReplyDelayMs = (threadId) => {
+        if (threadId === issue.id) throw new Error("Board issue endpoint down before commit");
+      };
+      board.afterReplyCommit = (msg) => {
+        if (msg.threadId === w.helperThreadId) {
+          throw new Error("connection reset after helper reply commit");
+        }
+      };
+
+      child.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Pass 1 result." }] },
+      });
+      child.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(() => Boolean(work1().passes?.[1]?.deliveredAt));
+
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(0);
+
+      // Now simulate Board reads failing during restart recovery:
+      // Neither leg may blindly repost while reconciliation is uncertain!
+      await daemon1.shutdown();
+      board.onReplyDelayMs = undefined;
+      board.afterReplyCommit = undefined;
+      board.onReadError = (target) => {
+        if (target === w.helperThreadId || target === issue.id) {
+          throw new Error("Board read endpoint unavailable");
+        }
+      };
+
+      const secondSpawn = createFakeClaudeSpawner();
+      const daemon2 = createTestDaemon({
+        hq2Home,
+        spawnProcess: secondSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon2.start({ listenSocket: false });
+
+      const work2 = () => daemon2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      expect(work2().passes?.[1]?.resultPostedAt).toBeUndefined();
+      expect(work2().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(0);
+
+      // Restore reads and trigger recovery via teammate start:
+      // helper thread reconciles as "found" (still 1 reply), issue thread reconciles as "missing" (posts once -> 1 reply)
+      board.onReadError = undefined;
+      await daemon2.stopSession(neon.id);
+      await daemon2.startSession(neon.id);
+
+      await waitFor(
+        () => Boolean(work2().passes?.[1]?.resultPostedAt) && Boolean(work2().passes?.[1]?.issueNotePostedAt),
+      );
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(1);
+    });
+
+    it("9. A36@3: BoardRouter.replyToThread reconciles ambiguous direct HTTP failure before CLI fallback", async () => {
+      const boardUrl = "https://api.vercel.com/v1/messageboard/boards/brd_test123?teamId=team_test";
+      const threadId = "msg_11111111-1111-1111-1111-111111111111_1";
+      const deliveryKey = "hq2:work:w123:pass:1:issue";
+      const replyText = "helper w123 finished pass 1 · completed · thread msg_222";
+
+      // Case A: Direct HTTP POST commits on server then returns 502; subsequent GET finds committed reply -> no CLI fallback!
+      const cliCallsA: string[][] = [];
+      let postedBody: Record<string, unknown> | undefined;
+      const fetchA = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "POST" && url.includes("/threads/thr_11111111-1111-1111-1111-111111111111/messages")) {
+          postedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return new Response(JSON.stringify({ error: { message: "Bad Gateway" } }), { status: 502 });
+        }
+        if (method === "GET" && url.includes("/threads/thr_11111111-1111-1111-1111-111111111111/messages")) {
+          return new Response(
+            JSON.stringify({
+              messages: [
+                {
+                  id: threadId,
+                  seq: 1,
+                  text: "Root issue",
+                  createdAt: "2026-01-01T00:00:00.000Z",
+                  by: { handle: "operator" },
+                },
+                {
+                  id: "msg_11111111-1111-1111-1111-111111111111_2",
+                  seq: 2,
+                  text: replyText,
+                  createdAt: "2026-01-01T00:01:00.000Z",
+                  by: { profile: "hq2" },
+                  labels: { work_delivery: deliveryKey },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ thread: { messageCount: 2 } }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const routerA = new BoardRouter({
+        boardConfig: { url: boardUrl },
+        useDirectHttp: true,
+        tokenProvider: () => "tok_test",
+        fetchImpl: fetchA,
+        runner: async (_cmd, args) => {
+          cliCallsA.push([...args]);
+          throw new Error("CLI fallback must not be invoked when authoritative read finds reply");
+        },
+      });
+
+      const reconciled = await routerA.replyToThread({
+        threadId,
+        text: replyText,
+        asProfile: "hq2",
+        idempotencyKey: deliveryKey,
+        labels: { work_delivery: deliveryKey },
+      });
+      expect(postedBody?.idempotencyKey).toBe(deliveryKey);
+      expect(postedBody?.operationId).toBe(deliveryKey);
+      expect(postedBody?.labels).toEqual({ work_delivery: deliveryKey });
+      expect(reconciled?.id).toBe("msg_11111111-1111-1111-1111-111111111111_2");
+      expect(cliCallsA).toHaveLength(0);
+
+      // Case B: Direct HTTP POST returns 502 AND authoritative read also fails -> throws instead of blindly calling CLI reply!
+      const cliCallsB: string[][] = [];
+      const fetchB = vi.fn(async () => {
+        return new Response(JSON.stringify({ error: { message: "Service Unavailable" } }), { status: 503 });
+      }) as unknown as typeof fetch;
+
+      const routerB = new BoardRouter({
+        boardConfig: { url: boardUrl },
+        useDirectHttp: true,
+        tokenProvider: () => "tok_test",
+        fetchImpl: fetchB,
+        runner: async (_cmd, args) => {
+          cliCallsB.push([...args]);
+          if (args[0] === "board" && args[1] === "read") {
+            throw new Error("CLI read also failed");
+          }
+          throw new Error("CLI reply must not be invoked when authoritative read fails");
+        },
+      });
+
+      await expect(
+        routerB.replyToThread({
+          threadId,
+          text: replyText,
+          asProfile: "hq2",
+          idempotencyKey: deliveryKey,
+          labels: { work_delivery: deliveryKey },
+        }),
+      ).rejects.toThrow(/ambiguous status 503/i);
+      expect(cliCallsB.some((a) => a[1] === "reply")).toBe(false);
+    });
+  });
+});

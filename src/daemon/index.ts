@@ -95,8 +95,10 @@ import type {
   WorkDoneResult,
   WorkListItem,
   WorkListParams,
+  WorkPassRecord,
   WorkSendParams,
   WorkSendResult,
+  WorkStatus,
   WorkStopParams,
 } from "../shared/protocol.js";
 import { NdjsonRpcPeer } from "../shared/rpc-stdio.js";
@@ -141,7 +143,9 @@ import {
   BoardRouter,
   formatInlineWakeupMessages,
   formatWakeupPrompt,
+  helperChannelForTeam,
   normalizeChannel,
+  stripQuotedAndCodeMentions,
   type WorkspaceRoutingContext,
 } from "./board-router.js";
 import {
@@ -320,11 +324,20 @@ export class Hq2Daemon {
   private readonly previewMode: boolean;
   private readonly requirePreviewGreeting: boolean;
   private readonly greetedPreviewPeers = new WeakSet<NdjsonRpcPeer>();
-  /** Atomic in-flight reservation counter per owning persistent agent so concurrent `hq2 spawn` calls never exceed 3. */
-  private readonly reservedWorkSlotsByOwner = new Map<string, number>();
+  /** Atomic in-flight reservation counter per helper slot pool (`team:<teamId>` or `agent:<callerId>`). */
+  private readonly reservedWorkSlotsByPool = new Map<string, number>();
+  /** Prevents overlapping/duplicate completion handling for the same `(workSessionId, passSeq)`. */
+  private readonly inFlightWorkCompletions = new Set<string>();
+  /** Per-leg in-flight delivery reservations (`${workSessionId}:${passSeq}:${leg}`) preventing duplicate concurrent recovery posts. */
+  private readonly inFlightWorkDeliveryLegs = new Set<string>();
+  /** Serializes ONLY first-use creation of a team's companion `-helpers` channel across concurrent spawns. */
+  private readonly helperChannelInitPromises = new Map<string, Promise<void>>();
+  private readonly initializedHelperChannels = new Set<string>();
   /** Interruption notices collected during boot reconcile and delivered strictly AFTER `restoreProtocolQueues()` completes. */
   private pendingBootWorkNotices: Array<{
     ownerId: string;
+    workSessionId: string;
+    passSeq: number;
     message: string;
     work: NonNullable<AgentSession["work"]>;
   }> = [];
@@ -1395,39 +1408,7 @@ export class Hq2Daemon {
           workspace: this.buildWorkspaceRoutingContext(),
         }),
         (res) => {
-          let stateDirty = false;
-          if (res.cursor && res.cursor !== this.state.boardCursor) {
-            this.state.boardCursor = res.cursor;
-            stateDirty = true;
-          }
-          if (res.lastMessageAt && res.lastMessageAt !== this.state.boardLastMessageAt) {
-            this.state.boardLastMessageAt = res.lastMessageAt;
-            stateDirty = true;
-          }
-          const seenIds = this.boardRouter.getSeenMessageIds(2000);
-          if (seenIds.length > 0) {
-            this.state.boardSeenMessageIds = seenIds;
-            stateDirty = true;
-          }
-          if (stateDirty) {
-            this.saveState();
-          }
-          for (const msg of res.messages) {
-            const tid = msg.threadId ?? msg.parentId ?? msg.id;
-            if (tid !== msg.id && msg.by?.profile && this.pendingThreadReplyAnalytics.has(tid)) {
-              const prof = msg.by.profile.trim().toLowerCase();
-              const writer = this.getMergedSessions().find(
-                (s) => s.boardProfile?.toLowerCase() === prof,
-              );
-              this.settleThreadReplyAnalytics(tid, writer, msg.createdAt);
-            }
-            this.broadcast({
-              type: "board.activity",
-              channel: msg.channel,
-              threadId: tid,
-            });
-          }
-          this.dispatchBoardWakeupBatch(res.wakeups);
+          void this.processBoardPollResult(res);
         },
       );
     }
@@ -4219,6 +4200,14 @@ export class Hq2Daemon {
             return Object.keys(cleaned).length > 0 ? { ephemeralModels: cleaned } : {};
           })()
         : {}),
+      ...(params.ephemeralMaxPerTeam !== undefined
+        ? {
+            ephemeralMaxPerTeam: this.validateMaxHelpers(
+              params.ephemeralMaxPerTeam,
+              "ephemeralMaxPerTeam",
+            ),
+          }
+        : {}),
       ...(params.ephemeralMaxPerAgent !== undefined
         ? {
             ephemeralMaxPerAgent: this.validateMaxHelpers(
@@ -4832,6 +4821,28 @@ export class Hq2Daemon {
             .catch(() => {});
         }
       }
+      // Team helpers (`s.teamId === session.teamId`) belong to the team and MUST survive
+      // individual persistent teammate removal untouched!
+    } else if (session.kind !== "work") {
+      // Standalone owner removal cleans up only that standalone owner's personal helpers (`!s.teamId`)
+      // under the existing clean+merged safety rule.
+      const standaloneWorks = this.state.sessions.filter(
+        (s) =>
+          s.kind === "work" &&
+          !s.teamId &&
+          s.work &&
+          s.work.ownerSessionId === session.id &&
+          s.work.state !== "done",
+      );
+      for (const w of standaloneWorks) {
+        const doneRes = await this.completeWork({
+          workId: w.work!.workId,
+          operatorOverride: true,
+        }).catch(() => null);
+        if (doneRes?.removedWorktree) {
+          await this.removeSession(w.id);
+        }
+      }
     }
 
     this.state.sessions = this.state.sessions.filter((s) => s.id !== session.id);
@@ -5205,6 +5216,16 @@ export class Hq2Daemon {
           : this.validateEffortLevel(params.ephemeralEffort, "ephemeralEffort");
     }
 
+    let hasEphemeralMaxPerTeamUpdate = false;
+    let nextEphemeralMaxPerTeam: number | undefined;
+    if (params.ephemeralMaxPerTeam !== undefined) {
+      hasEphemeralMaxPerTeamUpdate = true;
+      nextEphemeralMaxPerTeam =
+        params.ephemeralMaxPerTeam === null
+          ? undefined
+          : this.validateMaxHelpers(params.ephemeralMaxPerTeam, "ephemeralMaxPerTeam");
+    }
+
     let hasEphemeralMaxUpdate = false;
     let nextEphemeralMax: number | undefined;
     if (params.ephemeralMaxPerAgent !== undefined) {
@@ -5278,11 +5299,24 @@ export class Hq2Daemon {
         team.ephemeralEffort = nextEphemeralEffort;
       }
     }
+    if (hasEphemeralMaxPerTeamUpdate) {
+      if (nextEphemeralMaxPerTeam === undefined) {
+        delete team.ephemeralMaxPerTeam;
+        if (!hasEphemeralMaxUpdate) {
+          delete team.ephemeralMaxPerAgent;
+        }
+      } else {
+        team.ephemeralMaxPerTeam = nextEphemeralMaxPerTeam;
+      }
+    }
     if (hasEphemeralMaxUpdate) {
       if (nextEphemeralMax === undefined) {
         delete team.ephemeralMaxPerAgent;
       } else {
         team.ephemeralMaxPerAgent = nextEphemeralMax;
+      }
+      if (!hasEphemeralMaxPerTeamUpdate) {
+        delete team.ephemeralMaxPerTeam;
       }
     }
     if (hasEphemeralModelsUpdate) {
@@ -5319,7 +5353,7 @@ export class Hq2Daemon {
     const team = owner.teamId
       ? this.state.teams.find((t) => t.id === owner.teamId)
       : undefined;
-    const configured = team?.ephemeralMaxPerAgent;
+    const configured = team?.ephemeralMaxPerTeam ?? team?.ephemeralMaxPerAgent;
     if (
       typeof configured === "number" &&
       Number.isInteger(configured) &&
@@ -5464,6 +5498,754 @@ export class Hq2Daemon {
   }
 
   /**
+   * Authorization check for team-scoped and standalone helper visibility & control.
+   * - Ephemeral helpers (`kind === "work"`), Assistant, and unknown callers are NEVER allowed.
+   * - Team helpers (`workSession.teamId` set): any persistent agent in the SAME `teamId` is allowed;
+   *   cross-team and standalone agents are forbidden.
+   * - Standalone helpers (`!workSession.teamId`): only `workSession.work.ownerSessionId` is allowed.
+   */
+  canCallerControlWork(callerId: string | undefined, workSession: AgentSession): boolean {
+    if (workSession.kind !== "work" || !workSession.work) return false;
+    const cleanCallerId = callerId?.trim();
+    if (!cleanCallerId) return false;
+    const caller =
+      this.state.sessions.find((s) => s.id === cleanCallerId) ??
+      this.getMergedSessions().find((s) => s.id === cleanCallerId);
+    if (!caller) return false;
+    if (caller.kind === "work" || caller.kind === "assistant") return false;
+    if (workSession.teamId) {
+      return caller.teamId === workSession.teamId;
+    }
+    return caller.id === workSession.work.ownerSessionId;
+  }
+
+  private assertCallerCanControlWork(
+    callerId: string | undefined,
+    workSession: AgentSession,
+    operatorOverride?: boolean,
+  ): AgentSession | undefined {
+    const work = workSession.work!;
+    const cleanCallerId = callerId?.trim();
+    if (!cleanCallerId) {
+      if (operatorOverride) return undefined;
+      throw new Error(
+        `Work "${work.workId}" requires callerSessionId (owner: ${work.ownerName}) or explicit operatorOverride.`,
+      );
+    }
+    const caller =
+      this.state.sessions.find((s) => s.id === cleanCallerId) ??
+      this.getMergedSessions().find((s) => s.id === cleanCallerId);
+    if (!caller) {
+      throw new Error(`Calling session "${cleanCallerId}" not found.`);
+    }
+    if (caller.kind === "work") {
+      throw new Error("Ephemeral helper sessions cannot control other helpers.");
+    }
+    if (caller.kind === "assistant") {
+      throw new Error("The hq2 Assistant cannot control ephemeral helpers.");
+    }
+    if (workSession.teamId) {
+      if (caller.teamId !== workSession.teamId) {
+        const team = this.state.teams.find((t) => t.id === workSession.teamId);
+        const teamLabel = team ? `team "${team.name}"` : `team ${workSession.teamId}`;
+        throw new Error(
+          `Helper "${work.workId}" belongs to ${teamLabel}; only persistent teammates in that team can control it.`,
+        );
+      }
+      return caller;
+    }
+    if (caller.id !== work.ownerSessionId) {
+      throw new Error(
+        `Work "${work.workId}" belongs to ${work.ownerName}; only its owner can control it.`,
+      );
+    }
+    return caller;
+  }
+
+  private ensureWorkPassRecord(
+    work: NonNullable<AgentSession["work"]>,
+    passSeq: number,
+  ): WorkPassRecord {
+    if (!work.passes) {
+      work.passes = {};
+    }
+    const existing = work.passes[passSeq];
+    if (existing) return existing;
+    if (work.activePass && work.activePass.passSeq === passSeq) {
+      work.passes[passSeq] = work.activePass;
+      return work.activePass;
+    }
+    const fallback: WorkPassRecord = {
+      passSeq,
+      requesterSessionId: work.ownerSessionId,
+      requesterName: work.ownerName,
+      requesterKind: "agent",
+      ...(work.threadId ? { issueThreadId: work.threadId } : {}),
+      acceptedAt: new Date().toISOString(),
+    };
+    work.passes[passSeq] = fallback;
+    if (passSeq === work.passSeq && !work.activePass) {
+      work.activePass = fallback;
+    }
+    return fallback;
+  }
+
+  private getActiveWorkPass(work: NonNullable<AgentSession["work"]>): WorkPassRecord {
+    return this.ensureWorkPassRecord(work, work.passSeq);
+  }
+
+  private recordAcceptedBoardMessageId(
+    work: NonNullable<AgentSession["work"]>,
+    messageId: string | undefined,
+  ): void {
+    const clean = messageId?.trim();
+    if (!clean) return;
+    const list = work.acceptedBoardMessageIds ?? [];
+    if (!list.includes(clean)) {
+      list.push(clean);
+      work.acceptedBoardMessageIds = list.length > 200 ? list.slice(list.length - 200) : list;
+    }
+  }
+
+  private hasAcceptedBoardMessageId(
+    work: NonNullable<AgentSession["work"]>,
+    messageId: string | undefined,
+  ): boolean {
+    const clean = messageId?.trim();
+    if (!clean) return false;
+    if (work.acceptedBoardMessageIds?.includes(clean)) return true;
+    if (work.passes) {
+      for (const p of Object.values(work.passes)) {
+        if (p.boardMessageId === clean) return true;
+      }
+    }
+    return work.activePass?.boardMessageId === clean;
+  }
+
+  private recordRefusedBoardMessageId(
+    work: NonNullable<AgentSession["work"]>,
+    messageId: string | undefined,
+  ): void {
+    const clean = messageId?.trim();
+    if (!clean) return;
+    const list = work.refusedBoardMessageIds ?? [];
+    if (!list.includes(clean)) {
+      list.push(clean);
+      work.refusedBoardMessageIds = list.length > 200 ? list.slice(list.length - 200) : list;
+    }
+  }
+
+  private async createHelperRootThread(params: {
+    team: Team;
+    workId: string;
+    title: string;
+    brief: string;
+    branch: string;
+    startedBy: string;
+    issueThreadId?: string;
+  }): Promise<{ helperChannel: string; helperThreadId: string }> {
+    const helperChannel = helperChannelForTeam(params.team);
+    const issueSuffix = params.issueThreadId ? ` · Issue: ${params.issueThreadId}` : "";
+    const rootText = [
+      `Helper ${params.workId}: ${params.title}`,
+      `Started by: ${params.startedBy} · Branch: ${params.branch}${issueSuffix}`,
+      "",
+      params.brief,
+    ].join("\n");
+    const labels: Record<string, string> = {
+      work: params.workId,
+      kind: "helper",
+      status: "active",
+      ...(params.issueThreadId ? { issue: params.issueThreadId } : {}),
+    };
+
+    const postToBoard = async (): Promise<string | null> => {
+      if (!this.boardRouter.getResolvedTarget().configured) return null;
+      try {
+        const msg = await this.boardRouter.postMessage({
+          channel: helperChannel,
+          text: rootText,
+          asProfile: "hq2",
+          labels,
+        });
+        if (msg?.id) {
+          this.initializedHelperChannels.add(helperChannel);
+          this.broadcast({ type: "board.activity", channel: helperChannel, threadId: msg.id });
+          return msg.id;
+        }
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to post helper root thread to #${helperChannel} (falling back to local thread): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return null;
+    };
+
+    let helperThreadId: string | null = null;
+    if (this.boardRouter.getResolvedTarget().configured) {
+      // Serialize ONLY the very first post per companion channel so concurrent first-use spawns
+      // establish `<team.boardChannel>-helpers` idempotently while each gets its own thread.
+      const pendingInit = this.helperChannelInitPromises.get(helperChannel);
+      if (pendingInit) {
+        await pendingInit.catch(() => {});
+        helperThreadId = await postToBoard();
+      } else if (!this.initializedHelperChannels.has(helperChannel)) {
+        let resolveInit!: () => void;
+        const initGate = new Promise<void>((r) => {
+          resolveInit = r;
+        });
+        this.helperChannelInitPromises.set(helperChannel, initGate);
+        try {
+          helperThreadId = await postToBoard();
+        } finally {
+          this.helperChannelInitPromises.delete(helperChannel);
+          resolveInit();
+        }
+      } else {
+        helperThreadId = await postToBoard();
+      }
+    }
+
+    if (!helperThreadId) {
+      const localConvId = `team:${params.team.id}:helpers`;
+      const localMsg = this.workspaceStore.appendLocalMessage(localConvId, {
+        channel: helperChannel,
+        text: rootText,
+        labels,
+        by: { profile: "hq2", name: "hq2" },
+      });
+      helperThreadId = localMsg.id;
+      this.broadcast({ type: "board.activity", channel: helperChannel, threadId: helperThreadId });
+    }
+
+    return { helperChannel, helperThreadId };
+  }
+
+  private async postHelperThreadReply(
+    workSession: AgentSession,
+    text: string,
+    options?: {
+      asProfile?: string;
+      authorName?: string;
+      sessionId?: string;
+      idempotencyKey?: string;
+      labels?: Record<string, string>;
+    },
+  ): Promise<BoardMessage | null> {
+    const helperThreadId = workSession.work?.helperThreadId;
+    if (!helperThreadId) return null;
+    const asProfile = options?.asProfile ?? "hq2";
+    if (helperThreadId.startsWith("local_")) {
+      const found = this.workspaceStore.findLocalThread(helperThreadId);
+      if (!found) return null;
+      const localMsg = this.workspaceStore.appendLocalMessage(found.conversationId, {
+        channel: found.thread.root.channel,
+        threadId: helperThreadId,
+        parentId: helperThreadId,
+        text,
+        by: { profile: asProfile, name: options?.authorName ?? asProfile },
+        ...(options?.labels ? { labels: options.labels } : {}),
+        sessionId: options?.sessionId,
+      });
+      this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: localMsg });
+      this.broadcast({ type: "board.activity", channel: localMsg.channel, threadId: helperThreadId });
+      return localMsg;
+    }
+    if (!this.boardRouter.getResolvedTarget().configured) return null;
+    try {
+      const msg = await this.boardRouter.replyToThread({
+        threadId: helperThreadId,
+        text,
+        asProfile,
+        idempotencyKey: options?.idempotencyKey,
+        labels: options?.labels,
+      });
+      if (msg) {
+        this.broadcast({
+          type: "board.activity",
+          channel: msg.channel || workSession.work?.helperChannel || "",
+          threadId: helperThreadId,
+        });
+      }
+      return msg;
+    } catch (err) {
+      this.log(
+        "warn",
+        `Failed to post reply to helper thread ${helperThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
+  private async postIssueThreadNote(
+    issueThreadId: string,
+    text: string,
+    options?: {
+      idempotencyKey?: string;
+      labels?: Record<string, string>;
+    },
+  ): Promise<BoardMessage | null> {
+    if (!issueThreadId) return null;
+    if (issueThreadId.startsWith("local_")) {
+      const found = this.workspaceStore.findLocalThread(issueThreadId);
+      if (!found) return null;
+      const localMsg = this.workspaceStore.appendLocalMessage(found.conversationId, {
+        channel: found.thread.root.channel,
+        threadId: issueThreadId,
+        parentId: issueThreadId,
+        text,
+        by: { profile: "hq2", name: "hq2" },
+        ...(options?.labels ? { labels: options.labels } : {}),
+      });
+      this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: localMsg });
+      this.broadcast({ type: "board.activity", channel: localMsg.channel, threadId: issueThreadId });
+      return localMsg;
+    }
+    if (!this.boardRouter.getResolvedTarget().configured) return null;
+    try {
+      const msg = await this.boardRouter.replyToThread({
+        threadId: issueThreadId,
+        text,
+        asProfile: "hq2",
+        idempotencyKey: options?.idempotencyKey,
+        labels: options?.labels,
+      });
+      if (msg) {
+        this.broadcast({ type: "board.activity", channel: msg.channel, threadId: issueThreadId });
+      }
+      return msg;
+    } catch (err) {
+      this.log(
+        "warn",
+        `Failed to post helper note to issue thread ${issueThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
+  private workBoardDeliveryKey(
+    workId: string,
+    passSeq: number,
+    destination: "helper" | "issue",
+  ): string {
+    return `hq2:work:${workId}:pass:${passSeq}:${destination}`;
+  }
+
+  private async reconcileDaemonThreadDelivery(
+    threadId: string,
+    expectedText: string,
+    deliveryKey: string,
+  ): Promise<"found" | "missing" | "uncertain"> {
+    const normalizedExpected = expectedText.trim();
+    const matches = (reply: BoardMessage): boolean => {
+      if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
+      if (reply.labels?.work_delivery === deliveryKey) return true;
+      return reply.text.trim() === normalizedExpected;
+    };
+
+    if (threadId.startsWith("local_")) {
+      const found = this.workspaceStore.findLocalThread(threadId);
+      if (!found) return "uncertain";
+      return found.thread.replies.some(matches) ? "found" : "missing";
+    }
+
+    if (!this.boardRouter.getResolvedTarget().configured) {
+      return "uncertain";
+    }
+
+    try {
+      const live = await this.boardRouter.readThread(threadId, { authoritative: true });
+      if (!live) return "uncertain";
+      return live.replies.some(matches) ? "found" : "missing";
+    } catch {
+      return "uncertain";
+    }
+  }
+
+  private async deliverDaemonWorkBoardLeg(
+    ws: AgentSession,
+    passRecord: WorkPassRecord,
+    destination: "helper" | "issue",
+    threadId: string,
+    text: string,
+    options?: { reconcileFirst?: boolean },
+  ): Promise<boolean> {
+    const work = ws.work;
+    if (!work || !threadId || !text.trim()) return false;
+    const isHelper = destination === "helper";
+    if (isHelper ? passRecord.resultPostedAt : passRecord.issueNotePostedAt) {
+      return false;
+    }
+    if (!threadId.startsWith("local_") && !this.boardRouter.getResolvedTarget().configured) {
+      return false;
+    }
+
+    const legKey = this.workDeliveryLegKey(ws.id, passRecord.passSeq, destination);
+    if (this.inFlightWorkDeliveryLegs.has(legKey)) {
+      return false;
+    }
+    this.inFlightWorkDeliveryLegs.add(legKey);
+    try {
+      if (isHelper ? passRecord.resultPostedAt : passRecord.issueNotePostedAt) {
+        return false;
+      }
+
+      const deliveryKey = this.workBoardDeliveryKey(work.workId, passRecord.passSeq, destination);
+      const previouslyAttempted = Boolean(
+        isHelper ? passRecord.resultPostAttemptedAt : passRecord.issueNoteAttemptedAt,
+      );
+
+      if (previouslyAttempted || options?.reconcileFirst || threadId.startsWith("local_")) {
+        const status = await this.reconcileDaemonThreadDelivery(threadId, text, deliveryKey);
+        if (status === "found") {
+          const nowIso = new Date().toISOString();
+          if (isHelper) {
+            passRecord.resultPostedAt = nowIso;
+          } else {
+            passRecord.issueNotePostedAt = nowIso;
+          }
+          this.saveState();
+          return true;
+        }
+        if (status === "uncertain") {
+          return false;
+        }
+      }
+
+      const attemptIso = new Date().toISOString();
+      if (isHelper) {
+        passRecord.resultPostAttemptedAt = attemptIso;
+      } else {
+        passRecord.issueNoteAttemptedAt = attemptIso;
+      }
+      this.saveState();
+
+      const deliveryOpts = {
+        idempotencyKey: deliveryKey,
+        labels: { work_delivery: deliveryKey },
+      };
+      const posted = isHelper
+        ? await this.postHelperThreadReply(ws, text, deliveryOpts)
+        : await this.postIssueThreadNote(threadId, text, deliveryOpts);
+
+      if (posted) {
+        const postedIso = new Date().toISOString();
+        if (isHelper) {
+          passRecord.resultPostedAt = postedIso;
+        } else {
+          passRecord.issueNotePostedAt = postedIso;
+        }
+        this.saveState();
+        return true;
+      }
+      return false;
+    } finally {
+      this.inFlightWorkDeliveryLegs.delete(legKey);
+    }
+  }
+
+  private async processBoardPollResult(res: {
+    messages: BoardMessage[];
+    candidateMessages?: BoardMessage[];
+    wakeups: Array<{ sessionId: string; event: WakeupEvent }>;
+    cursor?: string;
+    lastMessageAt?: string;
+  }): Promise<void> {
+    let stateDirty = false;
+    if (res.cursor && res.cursor !== this.state.boardCursor) {
+      this.state.boardCursor = res.cursor;
+      stateDirty = true;
+    }
+    if (res.lastMessageAt && res.lastMessageAt !== this.state.boardLastMessageAt) {
+      this.state.boardLastMessageAt = res.lastMessageAt;
+      stateDirty = true;
+    }
+    const seenIds = this.boardRouter.getSeenMessageIds(2000);
+    if (seenIds.length > 0) {
+      this.state.boardSeenMessageIds = seenIds;
+      stateDirty = true;
+    }
+    if (stateDirty) {
+      this.saveState();
+    }
+    for (const msg of res.messages) {
+      const tid = msg.threadId ?? msg.parentId ?? msg.id;
+      if (tid !== msg.id && msg.by?.profile && this.pendingThreadReplyAnalytics.has(tid)) {
+        const prof = msg.by.profile.trim().toLowerCase();
+        const writer = this.getMergedSessions().find(
+          (s) => s.boardProfile?.toLowerCase() === prof,
+        );
+        this.settleThreadReplyAnalytics(tid, writer, msg.createdAt);
+      }
+      this.broadcast({
+        type: "board.activity",
+        channel: msg.channel,
+        threadId: tid,
+      });
+    }
+    if (res.candidateMessages?.length) {
+      await this.handleHelperThreadMessages(res.candidateMessages).catch(() => {});
+    }
+    await this.dispatchBoardWakeupBatch(res.wakeups);
+  }
+
+  /** Executes a single deterministic Board poll cycle and dispatches wakeups + helper thread replies. */
+  async pollBoardOnce(nowMs = Date.now()) {
+    const res = await this.boardRouter.pollOnce(
+      this.state.sessions,
+      this.state.teams,
+      nowMs,
+      this.buildWorkspaceRoutingContext(),
+    );
+    await this.processBoardPollResult(res);
+    return res;
+  }
+
+  /**
+   * Routes Board / local replies posted inside active helpers' dedicated threads (`work.helperThreadId`).
+   * - Never triggers on `@all`, root posts, daemon (`hq2`) posts, or done helpers.
+   * - Idempotent across daemon restarts & re-polls via `acceptedBoardMessageIds` / `refusedBoardMessageIds`.
+   * - Security invariant: NEVER resolves or approves tool `pendingInteraction` permissions from thread text!
+   */
+  async handleHelperThreadMessages(messages: readonly BoardMessage[]): Promise<void> {
+    if (this.shuttingDown || messages.length === 0) return;
+    for (const msg of messages) {
+      await this.handleSingleHelperThreadMessage(msg);
+    }
+  }
+
+  private async handleSingleHelperThreadMessage(msg: BoardMessage): Promise<void> {
+    const threadId = msg.threadId ?? msg.parentId;
+    if (!threadId || threadId === msg.id) return;
+    const workSession = this.state.sessions.find(
+      (s) => s.kind === "work" && s.work && s.work.helperThreadId === threadId && s.work.state !== "done",
+    );
+    if (!workSession || !workSession.work) return;
+    const work = workSession.work;
+
+    const authorProfile = msg.by?.profile?.trim().toLowerCase();
+    if (authorProfile === "hq2") return;
+
+    // Strict idempotency across daemon restarts & re-polls
+    if (this.hasAcceptedBoardMessageId(work, msg.id)) return;
+    if (msg.id && work.refusedBoardMessageIds?.includes(msg.id)) return;
+
+    const stripped = stripQuotedAndCodeMentions(msg.text);
+    const mentions = parseAgentMentions(stripped);
+    const team = workSession.teamId
+      ? this.state.teams.find((t) => t.id === workSession.teamId)
+      : undefined;
+    const workIdLower = work.workId.toLowerCase();
+    const teamSlugLower = team?.name.toLowerCase();
+    const helperProfileLower = teamSlugLower ? `${teamSlugLower}-${workIdLower}` : undefined;
+    const mentionsHelper =
+      mentions.bare.has(workIdLower) ||
+      mentions.profiles.has(workIdLower) ||
+      mentions.qualified.has(`hq2/${workIdLower}`) ||
+      Boolean(
+        helperProfileLower &&
+          (mentions.bare.has(helperProfileLower) ||
+            mentions.profiles.has(helperProfileLower) ||
+            mentions.qualified.has(`hq2/${helperProfileLower}`)),
+      );
+
+    const mentionsAll =
+      mentions.bare.has("all") ||
+      mentions.profiles.has("all") ||
+      mentions.qualified.has("hq2/all");
+    // `@all` broadcasts NEVER wake or start a pass on `kind === "work"` helpers.
+    if (mentionsAll && !mentionsHelper) {
+      return;
+    }
+
+    const persistentSessions = this.getMergedSessions().filter((s) => s.kind !== "work");
+    const mentionsPersistentAgent = persistentSessions.some((s) => {
+      const prof = s.boardProfile?.toLowerCase();
+      if (
+        prof &&
+        (mentions.bare.has(prof) ||
+          mentions.profiles.has(prof) ||
+          mentions.qualified.has(`hq2/${prof}`))
+      ) {
+        return true;
+      }
+      if (team && s.teamId === team.id) {
+        const nameLower = s.name.toLowerCase();
+        if (
+          mentions.bare.has(nameLower) ||
+          mentions.qualified.has(`${team.name.toLowerCase()}/${nameLower}`)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    const isHuman = !authorProfile;
+    if (isHuman) {
+      // Human explicitly mentioning a persistent teammate (and not the helper) talks to that teammate.
+      if (mentionsPersistentAgent && !mentionsHelper) return;
+
+      // CRITICAL SECURITY INVARIANT: Typing "yes", "approve", "allow", etc. in a helper thread
+      // MUST NEVER approve or resolve any pending tool permission! Approvals stay strictly in Activity.
+      const pendingInteractions = this.protocolManager.getPendingInteractions(workSession.id);
+      const hasPendingPermission = pendingInteractions.some((i) => i.kind !== "question");
+      if (hasPendingPermission) {
+        return;
+      }
+
+      // If helper is waiting on an ordinary (non-permission) question, answer it cleanly.
+      if (pendingInteractions.length === 1 && pendingInteractions[0]!.kind === "question") {
+        const q = pendingInteractions[0]!;
+        const replyText = msg.text.trim();
+        if (!replyText) return;
+        const answers: Record<string, string[]> | undefined =
+          q.questions && q.questions.length === 1 && q.questions[0]?.id
+            ? { [q.questions[0].id]: [replyText] }
+            : undefined;
+        const answered = this.protocolManager.respondInteraction(workSession.id, {
+          interactionId: q.id,
+          ...(answers ? { answers } : {}),
+          comment: replyText,
+        });
+        if (answered) {
+          this.recordAcceptedBoardMessageId(work, msg.id);
+          this.saveState();
+        }
+        return;
+      }
+
+      if (work.state === "running") {
+        const activePass = this.getActiveWorkPass(work);
+        const activeName = activePass.requesterName || work.ownerName;
+        this.recordRefusedBoardMessageId(work, msg.id);
+        this.saveState();
+        await this.postHelperThreadReply(
+          workSession,
+          `Seen in thread · not started, ${activeName}'s pass is running.`,
+        );
+        return;
+      }
+
+      const humanLabel = msg.by?.handle?.trim() || msg.by?.name?.trim() || "you";
+      await this.startWorkPassFromBoard({
+        workSession,
+        message: msg.text.trim(),
+        boardMessageId: msg.id,
+        requesterKind: "human",
+        requesterName: humanLabel,
+      });
+      return;
+    }
+
+    // Teammate reply in helper thread
+    const sender = this.getMergedSessions().find(
+      (s) => s.boardProfile?.toLowerCase() === authorProfile,
+    );
+    if (!sender || !this.canCallerControlWork(sender.id, workSession)) {
+      return;
+    }
+    if (mentionsPersistentAgent && !mentionsHelper) {
+      return;
+    }
+
+    if (work.state === "running") {
+      const activePass = this.getActiveWorkPass(work);
+      const activeName = activePass.requesterName || work.ownerName;
+      this.recordRefusedBoardMessageId(work, msg.id);
+      this.saveState();
+      await this.postHelperThreadReply(
+        workSession,
+        `Seen in thread · not started, ${activeName}'s pass is running.`,
+      );
+      return;
+    }
+
+    // When idle (`review` or `interrupted`), a teammate reply mentioning the helper starts the next pass.
+    if (!mentionsHelper) return;
+    await this.startWorkPassFromBoard({
+      workSession,
+      message: msg.text.trim(),
+      boardMessageId: msg.id,
+      requesterKind: "agent",
+      requesterSessionId: sender.id,
+      requesterName: sender.name,
+    });
+  }
+
+  private async startWorkPassFromBoard(params: {
+    workSession: AgentSession;
+    message: string;
+    boardMessageId?: string;
+    requesterKind: "agent" | "human";
+    requesterSessionId?: string;
+    requesterName: string;
+  }): Promise<void> {
+    const work = params.workSession.work;
+    if (!work) return;
+    const text = params.message.trim();
+    if (!text) return;
+    if (work.state === "done" || work.state === "running") return;
+    if (this.hasAcceptedBoardMessageId(work, params.boardMessageId)) return;
+    if (!existsSync(work.worktreePath)) return;
+
+    const now = new Date().toISOString();
+    const nextPassSeq = work.passSeq + 1;
+    const passRecord: WorkPassRecord = {
+      passSeq: nextPassSeq,
+      ...(params.requesterSessionId ? { requesterSessionId: params.requesterSessionId } : {}),
+      requesterName: params.requesterName,
+      requesterKind: params.requesterKind,
+      ...(work.threadId ? { issueThreadId: work.threadId } : {}),
+      ...(params.boardMessageId ? { boardMessageId: params.boardMessageId } : {}),
+      acceptedAt: now,
+    };
+
+    work.passSeq = nextPassSeq;
+    work.activePass = passRecord;
+    work.passes = { ...(work.passes ?? {}), [nextPassSeq]: passRecord };
+    this.recordAcceptedBoardMessageId(work, params.boardMessageId);
+    work.resultDelivered = false;
+    work.state = "running";
+    params.workSession.desiredState = "running";
+    params.workSession.status = "working";
+    params.workSession.statusDetail = `Pass ${nextPassSeq} for ${params.requesterName} on "${work.title}"`;
+    params.workSession.lastActivityAt = now;
+    params.workSession.lastMessageAt = now;
+    this.saveState();
+    this.broadcast({
+      type: "session.updated",
+      session: this.enrichSessionWithPending(params.workSession),
+    });
+    this.broadcastSnapshot();
+
+    if (
+      work.passSeq !== nextPassSeq ||
+      work.state !== "running" ||
+      params.workSession.desiredState !== "running"
+    ) {
+      return;
+    }
+
+    await this.protocolManager
+      .sendMessage(params.workSession, text, {
+        source: {
+          kind: params.requesterKind === "human" ? "human" : "peer",
+          label: params.requesterName,
+          channel: work.helperChannel ?? work.channel,
+        },
+        bypassQuotaPause: true,
+      })
+      .catch((err) => {
+        this.log(
+          "warn",
+          `Failed to start helper pass ${nextPassSeq} on ${work.workId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+  }
+
+  /**
    * Spawns a headless ephemeral helper (`kind: "work"`) in a managed worktree under
    * `~/.hq2/worktrees/<workId>` on behalf of a persistent agent.
    *
@@ -5507,19 +6289,26 @@ export class Hq2Daemon {
 
     // Reserve a slot synchronously BEFORE any `await` so concurrent `hq2 spawn` calls never exceed the configured cap!
     const maxActiveWorks = this.resolveMaxWorksForSession(caller);
-    const existingActive = this.state.sessions.filter(
-      (s) =>
-        s.kind === "work" &&
-        s.work?.ownerSessionId === caller.id &&
-        s.work.state !== "done",
-    ).length;
-    const inFlight = this.reservedWorkSlotsByOwner.get(caller.id) ?? 0;
+    const slotPoolKey = caller.teamId ? `team:${caller.teamId}` : `agent:${caller.id}`;
+    const existingActive = this.state.sessions.filter((s) => {
+      if (s.kind !== "work" || !s.work || s.work.state === "done") return false;
+      if (caller.teamId) {
+        return s.teamId === caller.teamId;
+      }
+      return !s.teamId && s.work.ownerSessionId === caller.id;
+    }).length;
+    const inFlight = this.reservedWorkSlotsByPool.get(slotPoolKey) ?? 0;
     if (existingActive + inFlight >= maxActiveWorks) {
+      if (caller.teamId) {
+        throw new Error(
+          `Team helper limit reached (${maxActiveWorks} per team). Finish one with \`hq2 spawn done <id>\` to free its place; a stopped helper keeps its place, because \`hq2 spawn send\` can resume it.`,
+        );
+      }
       throw new Error(
         `Helper limit reached (${maxActiveWorks} per agent). Finish one with \`hq2 spawn done <id>\` to free its place; a stopped helper keeps its place, because \`hq2 spawn send\` can resume it.`,
       );
     }
-    this.reservedWorkSlotsByOwner.set(caller.id, inFlight + 1);
+    this.reservedWorkSlotsByPool.set(slotPoolKey, inFlight + 1);
 
     let createdWt: { worktreePath: string; branch: string; baseRef: string } | null = null;
     let workRepoRoot: string | null = null;
@@ -5552,6 +6341,19 @@ export class Hq2Daemon {
       const boundChannel = caller.activeBoardChannel ?? team?.boardChannel;
       const now = new Date().toISOString();
 
+      // Team helpers get a dedicated thread in `<team.boardChannel>-helpers` (or local fallback when Board is offline).
+      const helperThreadInfo = team
+        ? await this.createHelperRootThread({
+            team,
+            workId,
+            title,
+            brief,
+            branch: createdWt.branch,
+            startedBy: caller.name,
+            issueThreadId: boundThreadId,
+          })
+        : undefined;
+
       // Same permission/sandbox ceiling as owner, never more; model & effort follow
       // per-spawn override -> team helper default -> owner inherit.
       const resolvedModelEffort = this.resolveEphemeralModelAndEffort(caller, team, {
@@ -5566,6 +6368,15 @@ export class Hq2Daemon {
         subagents: subagentsAllowed ? "on" : "off",
         swarmsAndWorkflows: "off",
         ...(caller.settings.extraArgs ? { extraArgs: [...caller.settings.extraArgs] } : {}),
+      };
+
+      const initialPass: WorkPassRecord = {
+        passSeq: 1,
+        requesterSessionId: caller.id,
+        requesterName: caller.name,
+        requesterKind: "agent",
+        ...(boundThreadId ? { issueThreadId: boundThreadId } : {}),
+        acceptedAt: now,
       };
 
       const workSession: AgentSession = {
@@ -5601,6 +6412,8 @@ export class Hq2Daemon {
           ownerName: caller.name,
           ...(boundThreadId ? { threadId: boundThreadId } : {}),
           ...(boundChannel ? { channel: boundChannel } : {}),
+          ...(helperThreadInfo ? { helperChannel: helperThreadInfo.helperChannel } : {}),
+          ...(helperThreadInfo ? { helperThreadId: helperThreadInfo.helperThreadId } : {}),
           title,
           brief,
           worktreePath: createdWt.worktreePath,
@@ -5609,6 +6422,9 @@ export class Hq2Daemon {
           state: "running",
           subagentsAllowed,
           passSeq: 1,
+          activePass: initialPass,
+          passes: { 1: initialPass },
+          acceptedBoardMessageIds: [],
           resultDelivered: false,
         },
       };
@@ -5651,6 +6467,11 @@ export class Hq2Daemon {
         branch: createdWt.branch,
         worktreePath: createdWt.worktreePath,
         ...(boundThreadId ? { threadId: boundThreadId } : {}),
+        ...(workSession.teamId ? { teamId: workSession.teamId } : {}),
+        ...(helperThreadInfo ? { helperChannel: helperThreadInfo.helperChannel } : {}),
+        ...(helperThreadInfo ? { helperThreadId: helperThreadInfo.helperThreadId } : {}),
+        activeRequesterName: caller.name,
+        activePassSeq: 1,
         subagentsAllowed,
         harness: workSession.harness,
         ...(workSession.model ? { model: workSession.model } : {}),
@@ -5668,9 +6489,9 @@ export class Hq2Daemon {
       }
       throw err;
     } finally {
-      const next = (this.reservedWorkSlotsByOwner.get(caller.id) ?? 1) - 1;
-      if (next <= 0) this.reservedWorkSlotsByOwner.delete(caller.id);
-      else this.reservedWorkSlotsByOwner.set(caller.id, next);
+      const next = (this.reservedWorkSlotsByPool.get(slotPoolKey) ?? 1) - 1;
+      if (next <= 0) this.reservedWorkSlotsByPool.delete(slotPoolKey);
+      else this.reservedWorkSlotsByPool.set(slotPoolKey, next);
     }
   }
 
@@ -5683,48 +6504,114 @@ export class Hq2Daemon {
     if (!workSession || !workSession.work) {
       throw new Error(`Work "${params.workId}" not found.`);
     }
-    const callerId = params.callerSessionId?.trim();
-    if (!callerId && !params.operatorOverride) {
-      throw new Error(
-        `Work "${workSession.work.workId}" requires callerSessionId (owner: ${workSession.work.ownerName}) or explicit operatorOverride.`,
-      );
+    const caller = this.assertCallerCanControlWork(
+      params.callerSessionId,
+      workSession,
+      params.operatorOverride,
+    );
+    const work = workSession.work;
+    if (work.state === "done") {
+      throw new Error(`Work "${work.workId}" is already done.`);
     }
-    if (callerId && callerId !== workSession.work.ownerSessionId) {
-      throw new Error(
-        `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}; only its owner can send follow-up instructions.`,
-      );
-    }
-    if (workSession.work.state === "done") {
-      throw new Error(`Work "${workSession.work.workId}" is already done.`);
-    }
-    if (!existsSync(workSession.work.worktreePath)) {
-      throw new Error(`Worktree folder no longer exists: ${workSession.work.worktreePath}`);
+    if (!existsSync(work.worktreePath)) {
+      throw new Error(`Worktree folder no longer exists: ${work.worktreePath}`);
     }
 
-    workSession.work.passSeq += 1;
-    workSession.work.resultDelivered = false;
-    workSession.work.state = "running";
+    // Strict one-pass-at-a-time guard: never silently queue another pass while a pass is running!
+    if (work.state === "running") {
+      const activePass = this.getActiveWorkPass(work);
+      const activeRequesterName = activePass.requesterName || work.ownerName;
+      const activeIssueId = activePass.issueThreadId ?? work.threadId;
+      const issuePart = activeIssueId ? ` (thread ${activeIssueId})` : "";
+      throw new Error(
+        `Helper ${work.workId} is currently running pass ${work.passSeq} for ${activeRequesterName}${issuePart}; wait for it to finish or stop it first.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const nextPassSeq = work.passSeq + 1;
+    const requesterName = caller ? caller.name : "you";
+    const requesterKind: "agent" | "human" = caller ? "agent" : "human";
+    const activeThreads = caller ? this.getActiveWorkThreadIds(caller) : [];
+    const issueThreadId = activeThreads.length === 1 ? activeThreads[0] : work.threadId;
+
+    const passRecord: WorkPassRecord = {
+      passSeq: nextPassSeq,
+      ...(caller ? { requesterSessionId: caller.id } : {}),
+      requesterName,
+      requesterKind,
+      ...(issueThreadId ? { issueThreadId } : {}),
+      acceptedAt: now,
+    };
+
+    // Claim pass synchronously BEFORE any await so concurrent `work.send` calls never collide.
+    work.passSeq = nextPassSeq;
+    work.activePass = passRecord;
+    work.passes = { ...(work.passes ?? {}), [nextPassSeq]: passRecord };
+    work.resultDelivered = false;
+    work.state = "running";
     workSession.desiredState = "running";
     workSession.status = "working";
-    workSession.statusDetail = `Follow-up on "${workSession.work.title}"`;
-    workSession.lastActivityAt = new Date().toISOString();
-    workSession.lastMessageAt = workSession.lastActivityAt;
+    workSession.statusDetail = `Pass ${nextPassSeq} for ${requesterName} on "${work.title}"`;
+    workSession.lastActivityAt = now;
+    workSession.lastMessageAt = now;
     this.saveState();
     this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
     this.broadcastSnapshot();
 
+    // Mirror the pass instruction into the helper's dedicated thread and bind its boardMessageId
+    // idempotently so a subsequent daemon restart or Board poll NEVER starts a duplicate pass.
+    if (work.helperThreadId) {
+      const posted = await this.postHelperThreadReply(
+        workSession,
+        `Pass ${nextPassSeq} (${requesterName}): ${message}`,
+        {
+          asProfile: caller?.boardProfile ?? "hq2",
+          authorName: requesterName,
+          sessionId: caller?.id,
+        },
+      );
+      if (posted?.id) {
+        passRecord.boardMessageId = posted.id;
+        this.recordAcceptedBoardMessageId(work, posted.id);
+        this.saveState();
+      }
+    }
+
+    // Re-check pass ownership & running state AFTER the awaited Board post:
+    // if `stopWork` / `completeWork` / a newer pass ran while Board was posting,
+    // NEVER dispatch the stopped instruction to the harness!
+    if (
+      work.passSeq !== nextPassSeq ||
+      work.state !== "running" ||
+      workSession.desiredState !== "running"
+    ) {
+      return {
+        workId: work.workId,
+        sessionId: workSession.id,
+        state: work.state,
+        queued: false,
+        branch: work.branch,
+        worktreePath: work.worktreePath,
+      };
+    }
+
     const res = await this.protocolManager.sendMessage(workSession, message, {
-      source: { kind: "peer", label: workSession.work.ownerName },
+      source: {
+        kind: caller ? "peer" : "human",
+        label: requesterName,
+        channel: work.helperChannel ?? work.channel,
+      },
       bypassQuotaPause: true,
     });
 
     return {
-      workId: workSession.work.workId,
+      workId: work.workId,
       sessionId: workSession.id,
-      state: workSession.work.state,
+      state: work.state,
       queued: res.queued,
-      branch: workSession.work.branch,
-      worktreePath: workSession.work.worktreePath,
+      branch: work.branch,
+      worktreePath: work.worktreePath,
     };
   }
 
@@ -5733,24 +6620,21 @@ export class Hq2Daemon {
     if (!workSession || !workSession.work) {
       throw new Error(`Work "${params.workId}" not found.`);
     }
-    const callerId = params.callerSessionId?.trim();
-    if (!callerId && !params.operatorOverride) {
-      throw new Error(
-        `Work "${workSession.work.workId}" requires callerSessionId (owner: ${workSession.work.ownerName}) or explicit operatorOverride.`,
-      );
-    }
-    if (callerId && callerId !== workSession.work.ownerSessionId) {
-      throw new Error(
-        `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}.`,
-      );
-    }
+    const caller = this.assertCallerCanControlWork(
+      params.callerSessionId,
+      workSession,
+      params.operatorOverride,
+    );
     await this.protocolManager.stopSession(workSession.id, { clearQueue: true });
     if (workSession.work.state === "running") {
       workSession.work.state = "interrupted";
+      const activePass = this.ensureWorkPassRecord(workSession.work, workSession.work.passSeq);
+      activePass.resultStatus = "interrupted";
+      activePass.deliveredAt = activePass.deliveredAt ?? new Date().toISOString();
     }
     workSession.desiredState = "stopped";
     workSession.status = "stopped";
-    workSession.statusDetail = "Stopped by owner";
+    workSession.statusDetail = caller ? `Stopped by ${caller.name}` : "Stopped by operator";
     workSession.lastActivityAt = new Date().toISOString();
     const createdMs = Date.parse(workSession.createdAt);
     this.trackAnalytics({
@@ -5774,17 +6658,11 @@ export class Hq2Daemon {
     if (!workSession || !workSession.work) {
       throw new Error(`Work "${params.workId}" not found.`);
     }
-    const callerId = params.callerSessionId?.trim();
-    if (!callerId && !params.operatorOverride) {
-      throw new Error(
-        `Work "${workSession.work.workId}" requires callerSessionId (owner: ${workSession.work.ownerName}) or explicit operatorOverride.`,
-      );
-    }
-    if (callerId && callerId !== workSession.work.ownerSessionId) {
-      throw new Error(
-        `Work "${workSession.work.workId}" belongs to ${workSession.work.ownerName}.`,
-      );
-    }
+    const caller = this.assertCallerCanControlWork(
+      params.callerSessionId,
+      workSession,
+      params.operatorOverride,
+    );
 
     await this.protocolManager.stopSession(workSession.id, { clearQueue: true });
     const now = new Date().toISOString();
@@ -5803,6 +6681,7 @@ export class Hq2Daemon {
       baseRef: workSession.work.baseRef,
     });
 
+    const closedBy = caller ? ` by ${caller.name}` : "";
     if (!inspection.exists || (!inspection.dirty && inspection.merged)) {
       const removed = await removeManagedWorktree({
         repoRoot,
@@ -5830,6 +6709,12 @@ export class Hq2Daemon {
         this.saveState();
         this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
         this.broadcastSnapshot();
+        if (workSession.work.helperThreadId) {
+          await this.postHelperThreadReply(
+            workSession,
+            `Helper ${workSession.work.workId} closed${closedBy} · worktree removed.`,
+          );
+        }
         return {
           workId: workSession.work.workId,
           sessionId: workSession.id,
@@ -5891,6 +6776,12 @@ export class Hq2Daemon {
     this.saveState();
     this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
     this.broadcastSnapshot();
+    if (workSession.work.helperThreadId) {
+      await this.postHelperThreadReply(
+        workSession,
+        `Helper ${workSession.work.workId} closed${closedBy} · worktree kept for review (${reason}).`,
+      );
+    }
 
     return {
       workId: workSession.work.workId,
@@ -6025,10 +6916,14 @@ export class Hq2Daemon {
   async listWorks(params: WorkListParams = {}): Promise<Array<WorkListItem & { host?: string }>> {
     const callerId = params.callerSessionId?.trim();
     const includeDone = Boolean(params.includeDone);
+    const caller = callerId
+      ? (this.state.sessions.find((s) => s.id === callerId) ??
+        this.getMergedSessions().find((s) => s.id === callerId))
+      : undefined;
     const localItems: Array<WorkListItem & { host?: string }> = this.state.sessions
       .filter((s) => {
         if (s.kind !== "work" || !s.work) return false;
-        if (callerId && s.work.ownerSessionId !== callerId) return false;
+        if (callerId && !this.canCallerControlWork(callerId, s)) return false;
         if (!includeDone && s.work.state === "done") return false;
         return true;
       })
@@ -6046,6 +6941,14 @@ export class Hq2Daemon {
           10_000,
         );
         for (const item of remoteItems ?? []) {
+          if (callerId) {
+            if (!caller || caller.kind === "work" || caller.kind === "assistant") continue;
+            if (item.teamId) {
+              if (caller.teamId !== item.teamId) continue;
+            } else if (item.ownerSessionId !== caller.id) {
+              continue;
+            }
+          }
           const host = item.host && item.host !== "local" ? item.host : alias;
           const key = `${host}:${item.workId}`;
           if (seen.has(key)) continue;
@@ -6062,6 +6965,7 @@ export class Hq2Daemon {
 
   private toWorkListItem(s: AgentSession): WorkListItem {
     const w = s.work!;
+    const activePass = w.activePass ?? w.passes?.[w.passSeq];
     return {
       workId: w.workId,
       sessionId: s.id,
@@ -6071,6 +6975,11 @@ export class Hq2Daemon {
       branch: w.branch,
       worktreePath: w.worktreePath,
       ...(w.threadId ? { threadId: w.threadId } : {}),
+      ...(s.teamId ? { teamId: s.teamId } : {}),
+      ...(w.helperChannel ? { helperChannel: w.helperChannel } : {}),
+      ...(w.helperThreadId ? { helperThreadId: w.helperThreadId } : {}),
+      ...(activePass?.requesterName ? { activeRequesterName: activePass.requesterName } : {}),
+      activePassSeq: activePass?.passSeq ?? w.passSeq,
       ownerSessionId: w.ownerSessionId,
       ownerName: w.ownerName,
       harness: s.harness,
@@ -6081,6 +6990,14 @@ export class Hq2Daemon {
       lastActivityAt: s.lastActivityAt,
       ...(w.cleanupBlockedReason ? { cleanupBlockedReason: w.cleanupBlockedReason } : {}),
     };
+  }
+
+  private workDeliveryLegKey(
+    workSessionId: string,
+    passSeq: number,
+    leg: "helper" | "issue" | "requester",
+  ): string {
+    return `${workSessionId}:${passSeq}:${leg}`;
   }
 
   private removePendingWorkCleanupByWorkId(workId: string): void {
@@ -6101,115 +7018,220 @@ export class Hq2Daemon {
     const work = workSession.work;
     if (!work) return;
     const completedPassSeq = work.passSeq;
+    const inFlightKey = `${workSession.id}:${completedPassSeq}`;
+    if (this.inFlightWorkCompletions.has(inFlightKey)) {
+      return;
+    }
+
+    const existingPassRecord = work.passes?.[completedPassSeq];
     // Strict once-per-pass deduplication and never deliver for already-done/interrupted works
-    if (
-      work.state === "done" ||
-      work.state === "interrupted" ||
-      (work.lastDeliveredPassSeq ?? 0) >= completedPassSeq
-    ) {
+    if (work.state === "done" || work.state === "interrupted") {
       return;
     }
-    work.state = info?.interrupted ? "interrupted" : "review";
-    const helperStage =
-      info?.hadError || workSession.status === "crashed"
-        ? "failed"
-        : info?.interrupted
-          ? "interrupted"
-          : "completed";
-    const createdMs = Date.parse(workSession.createdAt);
-    this.trackAnalytics({
-      type: "helper.lifecycle",
-      stage: helperStage,
-      harness: workSession.harness,
-      effort: workSession.settings.effort,
-      durationMs: Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : undefined,
-      sessionId: workSession.id,
-      teamId: workSession.teamId,
-      threadId: work.threadId,
-    });
-    // Sleep through review/interrupted; `hq2 spawn send` re-arms `desiredState: "running"`.
-    workSession.desiredState = "stopped";
+    if (!existingPassRecord && (work.lastDeliveredPassSeq ?? 0) >= completedPassSeq) {
+      return;
+    }
+    const passRecord = this.ensureWorkPassRecord(work, completedPassSeq);
+    const boundIssueThreadId = passRecord.issueThreadId ?? work.threadId;
+    const alreadyFullyReported =
+      Boolean(passRecord.deliveredAt) &&
+      (!work.helperThreadId || Boolean(passRecord.resultPostedAt)) &&
+      (!boundIssueThreadId ||
+        boundIssueThreadId === work.helperThreadId ||
+        Boolean(passRecord.issueNotePostedAt));
+    if (alreadyFullyReported) {
+      return;
+    }
 
-    const transcript = this.protocolManager.getTranscript(workSession, 60);
-    let summary = "";
-    for (let i = transcript.items.length - 1; i >= 0; i--) {
-      const it = transcript.items[i]!;
-      if (it.kind === "assistant" && it.text.trim()) {
-        summary = it.text.trim();
-        break;
+    this.inFlightWorkCompletions.add(inFlightKey);
+    try {
+      const nextState: WorkStatus = info?.interrupted ? "interrupted" : "review";
+      work.state = nextState;
+      const helperStage =
+        info?.hadError || workSession.status === "crashed"
+          ? "failed"
+          : info?.interrupted
+            ? "interrupted"
+            : "completed";
+      const createdMs = Date.parse(workSession.createdAt);
+      this.trackAnalytics({
+        type: "helper.lifecycle",
+        stage: helperStage,
+        harness: workSession.harness,
+        effort: workSession.settings.effort,
+        durationMs: Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : undefined,
+        sessionId: workSession.id,
+        teamId: workSession.teamId,
+        threadId: boundIssueThreadId,
+      });
+      // Sleep through review/interrupted; `hq2 spawn send` or a thread reply re-arms `desiredState: "running"`.
+      workSession.desiredState = "stopped";
+
+      // Capture summary & pass metadata SYNCHRONOUSLY before any `await`, so even if another
+      // teammate starts pass N+1 while pass N delivery is in flight, pass N's report & target
+      // remain strictly bound to pass N!
+      const transcript = this.protocolManager.getTranscript(workSession, 60);
+      let summary = "";
+      for (let i = transcript.items.length - 1; i >= 0; i--) {
+        const it = transcript.items[i]!;
+        if (it.kind === "assistant" && it.text.trim()) {
+          summary = it.text.trim();
+          break;
+        }
       }
-    }
-    if (!summary) {
-      summary = workSession.statusDetail?.trim() || "(no summary text produced)";
-    }
-    if (summary.length > 3500) {
-      summary = `${summary.slice(0, 3500)}…`;
-    }
-    work.lastResultSummary = summary;
+      if (!summary) {
+        summary = workSession.statusDetail?.trim() || "(no summary text produced)";
+      }
+      if (summary.length > 3500) {
+        summary = `${summary.slice(0, 3500)}…`;
+      }
+      work.lastResultSummary = summary;
 
-    const repoRoot = workSession.repoRoot ?? dirname(work.worktreePath);
-    const inspection = await inspectWorktreeState({
-      repoRoot,
-      worktreePath: work.worktreePath,
-      branch: work.branch,
-      baseRef: work.baseRef,
-    }).catch(() => null);
+      const statusWord = info?.hitQuota
+        ? "quota_limited"
+        : info?.hadError
+          ? "failed"
+          : info?.interrupted
+            ? "interrupted"
+            : "completed";
+      const targetRequesterSessionId = passRecord.requesterSessionId;
+      const targetRequesterKind = passRecord.requesterKind;
+      const targetRequesterName = passRecord.requesterName || work.ownerName;
 
-    work.lastHead = inspection?.head;
-    work.lastDiffStat = inspection?.diffStat;
+      const repoRoot = workSession.repoRoot ?? dirname(work.worktreePath);
+      const inspection = await inspectWorktreeState({
+        repoRoot,
+        worktreePath: work.worktreePath,
+        branch: work.branch,
+        baseRef: work.baseRef,
+      }).catch(() => null);
 
-    const owner = this.state.sessions.find((s) => s.id === work.ownerSessionId);
-    if (!owner) {
-      work.lastDeliveredPassSeq = work.passSeq;
-      work.resultDelivered = true;
+      const head = inspection?.head;
+      const diffStat = inspection?.diffStat;
+      if (work.passSeq === completedPassSeq || !work.lastHead) {
+        work.lastHead = head;
+        work.lastDiffStat = diffStat;
+      }
+
+      const threadTag = boundIssueThreadId ? ` · thread ${boundIssueThreadId}` : "";
+      const diffBlock = diffStat?.trim() ? diffStat.trim() : "(no diff)";
+      const message = [
+        `[Work result: ${work.workId} — "${work.title}"${threadTag}]`,
+        `Pass: ${completedPassSeq} · Requested by: ${targetRequesterName}`,
+        `Status: ${statusWord} · state: ${nextState} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+        `Branch: ${work.branch} · HEAD: ${head ?? "unknown"} · Folder: ${work.worktreePath}`,
+        `Diff stat:\n${diffBlock}`,
+        `\nSummary:\n${summary}`,
+      ].join("\n");
+      const helperThreadSuffix = work.helperThreadId ? ` · thread ${work.helperThreadId}` : "";
+      const issueLine =
+        boundIssueThreadId && boundIssueThreadId !== work.helperThreadId
+          ? `helper ${work.workId} finished pass ${completedPassSeq} · ${statusWord}${helperThreadSuffix}`
+          : undefined;
+
+      // Persist this completed pass's immutable snapshot on its own WorkPassRecord so independent
+      // per-leg retries always use the original pass's result even after a later pass starts!
+      passRecord.resultStatus = statusWord;
+      passRecord.resultSummary = summary;
+      passRecord.resultHead = head;
+      passRecord.resultDiffStat = diffStat;
+      passRecord.resultMessage = message;
+      if (issueLine) {
+        passRecord.issueNoteLine = issueLine;
+      }
       this.saveState();
-      this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
-      this.broadcastSnapshot();
-      return;
-    }
 
-    const statusWord = info?.hitQuota
-      ? "quota_limited"
-      : info?.hadError
-        ? "failed"
-        : info?.interrupted
-          ? "interrupted"
-          : "completed";
-    const threadTag = work.threadId ? ` · thread ${work.threadId}` : "";
-    const diffBlock = inspection?.diffStat?.trim()
-      ? inspection.diffStat.trim()
-      : "(no diff)";
-    const message = [
-      `[Work result: ${work.workId} — "${work.title}"${threadTag}]`,
-      `Status: ${statusWord} · state: ${work.state} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
-      `Branch: ${work.branch} · HEAD: ${inspection?.head ?? "unknown"} · Folder: ${work.worktreePath}`,
-      `Diff stat:\n${diffBlock}`,
-      `\nSummary:\n${summary}`,
-    ].join("\n");
-
-    const deliveredNow = await this.deliverMessageToWorkOwner(owner, message, work);
-    if (deliveredNow) {
-      work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
-      if (work.passSeq === completedPassSeq) {
-        work.resultDelivered = true;
+      // 1. Post the pass report into the helper's dedicated thread (at most once per pass).
+      if (work.helperThreadId && !passRecord.resultPostedAt) {
+        await this.deliverDaemonWorkBoardLeg(
+          workSession,
+          passRecord,
+          "helper",
+          work.helperThreadId,
+          passRecord.resultMessage,
+        );
       }
+
+      // 2. Post ONE concise line into the bound issue thread (at most once per pass).
+      if (
+        boundIssueThreadId &&
+        boundIssueThreadId !== work.helperThreadId &&
+        !passRecord.issueNotePostedAt &&
+        passRecord.issueNoteLine
+      ) {
+        await this.deliverDaemonWorkBoardLeg(
+          workSession,
+          passRecord,
+          "issue",
+          boundIssueThreadId,
+          passRecord.issueNoteLine,
+        );
+      }
+
+      // 3. Deliver result to THIS pass's requester (at most once per pass).
+      //    If the requester left the team / was removed, persist cleanly without crashing!
+      const requesterLegKey = this.workDeliveryLegKey(workSession.id, completedPassSeq, "requester");
+      if (!passRecord.deliveredAt && !this.inFlightWorkDeliveryLegs.has(requesterLegKey)) {
+        if (targetRequesterKind === "human" || !targetRequesterSessionId) {
+          passRecord.deliveredAt = new Date().toISOString();
+          work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
+          if (work.passSeq === completedPassSeq) {
+            work.resultDelivered = true;
+          }
+        } else {
+          const requester = this.state.sessions.find((s) => s.id === targetRequesterSessionId);
+          if (!requester) {
+            passRecord.deliveredAt = new Date().toISOString();
+            work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
+            if (work.passSeq === completedPassSeq) {
+              work.resultDelivered = true;
+            }
+          } else {
+            this.inFlightWorkDeliveryLegs.add(requesterLegKey);
+            try {
+              const deliveredNow = await this.deliverMessageToWorkOwner(
+                requester,
+                passRecord.resultMessage,
+                work,
+                completedPassSeq,
+              );
+              if (deliveredNow) {
+                passRecord.deliveredAt = new Date().toISOString();
+                work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
+                if (work.passSeq === completedPassSeq) {
+                  work.resultDelivered = true;
+                }
+              }
+            } finally {
+              this.inFlightWorkDeliveryLegs.delete(requesterLegKey);
+            }
+          }
+        }
+      }
+
+      this.saveState();
+      this.broadcast({
+        type: "session.updated",
+        session: this.enrichSessionWithPending(workSession),
+      });
+      this.broadcastSnapshot();
+    } finally {
+      this.inFlightWorkCompletions.delete(inFlightKey);
     }
-    this.saveState();
-    this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
-    this.broadcastSnapshot();
   }
 
   /**
-   * Delivers a work result or restart-interruption notice back to its owning persistent agent
+   * Delivers a work result or restart-interruption notice back to the requesting persistent agent
    * strictly as peer traffic (`isHuman: false`, `steerIfBusy: false`) so it NEVER interrupts
-   * or mid-run steers an active turn of the owner. Returns `true` when accepted by a running
-   * owner; if the owner is stopped, queues in-memory (and returns `false` so `startSession`
-   * can also re-deliver after a daemon restart).
+   * or mid-run steers an active turn of the requester. Returns `true` when accepted by a running
+   * requester; if the requester is stopped or delivery throws/rejects, returns `false` so the
+   * receipt stays pending for recovery.
    */
   private async deliverMessageToWorkOwner(
     owner: AgentSession,
     message: string,
     work: NonNullable<AgentSession["work"]>,
+    passSeq = work.passSeq,
   ): Promise<boolean> {
     if (owner.runtimeMode === "protocol") {
       if (owner.desiredState !== "running") {
@@ -6218,24 +7240,32 @@ export class Hq2Daemon {
         });
         return false;
       }
-      await this.protocolManager
-        .sendMessage(owner, message, {
+      try {
+        const res = await this.protocolManager.sendMessage(owner, message, {
           source: { kind: "peer", label: `work:${work.workId}`, channel: work.channel },
           steerIfBusy: false,
-        })
-        .catch((err) => {
+        });
+        if (res?.rejected) {
           this.log(
             "warn",
-            `Failed to deliver work result ${work.workId} to ${owner.name}: ${err instanceof Error ? err.message : String(err)}`,
+            `Work result ${work.workId} rejected for ${owner.name}: ${res.error ?? "rejected"}`,
           );
-        });
-      return true;
+          return false;
+        }
+        return true;
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to deliver work result ${work.workId} to ${owner.name}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return false;
+      }
     }
 
     // Interactive tmux fallback: hold durably in `queuedWakeups` with isHuman: false.
     // Because `queuedWakeups` persists in state.json and drains on startup/detach, this counts
     // as durably delivered (preventing duplicate delivery if `startSession` switches to protocol).
-    const wakeupId = `work-${work.workId}-${work.passSeq}`;
+    const wakeupId = `work-${work.workId}-${passSeq}`;
     if (!owner.queuedWakeups.some((w) => w.id === wakeupId)) {
       owner.queuedWakeups.push({
         id: wakeupId,
@@ -6255,54 +7285,201 @@ export class Hq2Daemon {
     return true;
   }
 
-  private async flushUndeliveredWorkResultsForOwner(owner: AgentSession): Promise<void> {
-    if (owner.desiredState !== "running") return;
-    const pendingWorks = this.state.sessions.filter(
-      (s) =>
-        s.kind === "work" &&
-        s.work &&
-        s.work.ownerSessionId === owner.id &&
-        (s.work.state === "review" || s.work.state === "interrupted") &&
-        s.work.lastDeliveredPassSeq !== s.work.passSeq,
-    );
-    if (pendingWorks.length === 0) return;
-    const alreadyQueued = this.protocolManager.getQueuedMessages(owner.id);
-    for (const ws of pendingWorks) {
-      const work = ws.work!;
-      const wakeupId = `work-${work.workId}-${work.passSeq}`;
-      const alreadyInWakeups = owner.queuedWakeups.some((w) => w.id === wakeupId);
-      const alreadyInProto = alreadyQueued.some(
-        (m) =>
-          m.includes(`[Work result: ${work.workId}`) ||
-          m.includes(`[Work interrupted: ${work.workId}`),
-      );
-      if (alreadyInWakeups || alreadyInProto) {
-        work.lastDeliveredPassSeq = work.passSeq;
-        work.resultDelivered = true;
-        continue;
-      }
-      const message =
-        work.state === "interrupted"
-          ? [
-              `[Work interrupted: ${work.workId} — "${work.title}"]`,
-              `hq2d restarted while this work was running. Nothing was re-run automatically.`,
-              `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
-              `Resume with \`hq2 spawn send ${work.workId} "<instructions>"\` or close with \`hq2 spawn done ${work.workId}\`.`,
-            ].join("\n")
-          : [
-              `[Work result: ${work.workId} — "${work.title}"${work.threadId ? ` · thread ${work.threadId}` : ""}]`,
-              `Status: completed · state: ${work.state} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
-              `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
-              `Diff stat:\n${work.lastDiffStat?.trim() || "(no diff)"}`,
-              `\nSummary:\n${work.lastResultSummary ?? "(no summary text produced)"}`,
-            ].join("\n");
-      const ok = await this.deliverMessageToWorkOwner(owner, message, work);
-      if (ok) {
-        work.lastDeliveredPassSeq = work.passSeq;
-        work.resultDelivered = true;
+  private async recoverPendingBoardLegsForPass(
+    ws: AgentSession,
+    passRecord: WorkPassRecord,
+  ): Promise<boolean> {
+    const work = ws.work;
+    if (!work) return false;
+    const pSeq = passRecord.passSeq;
+    // Only recover Board posts for passes that actually completed a non-interrupted turn!
+    const hasCompletedResult =
+      (passRecord.resultStatus !== undefined && passRecord.resultStatus !== "interrupted") ||
+      (passRecord.resultStatus === undefined && work.state === "review" && pSeq === work.passSeq);
+    if (!hasCompletedResult) return false;
+
+    const boundIssueThreadId = passRecord.issueThreadId ?? work.threadId;
+    const statusWord = passRecord.resultStatus ?? "completed";
+    const head = passRecord.resultHead ?? work.lastHead ?? "unknown";
+    const diffStat = passRecord.resultDiffStat ?? work.lastDiffStat;
+    const summary = passRecord.resultSummary ?? work.lastResultSummary ?? "(no summary text produced)";
+    const helperMessage =
+      passRecord.resultMessage ??
+      [
+        `[Work result: ${work.workId} — "${work.title}"${boundIssueThreadId ? ` · thread ${boundIssueThreadId}` : ""}]`,
+        `Pass: ${pSeq} · Requested by: ${passRecord.requesterName || work.ownerName}`,
+        `Status: ${statusWord} · state: review (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+        `Branch: ${work.branch} · HEAD: ${head} · Folder: ${work.worktreePath}`,
+        `Diff stat:\n${diffStat?.trim() || "(no diff)"}`,
+        `\nSummary:\n${summary}`,
+      ].join("\n");
+    const helperThreadSuffix = work.helperThreadId ? ` · thread ${work.helperThreadId}` : "";
+    const issueLine =
+      passRecord.issueNoteLine ??
+      `helper ${work.workId} finished pass ${pSeq} · ${statusWord}${helperThreadSuffix}`;
+
+    let changed = false;
+    if (work.helperThreadId && !passRecord.resultPostedAt) {
+      if (
+        await this.deliverDaemonWorkBoardLeg(
+          ws,
+          passRecord,
+          "helper",
+          work.helperThreadId,
+          helperMessage,
+          { reconcileFirst: true },
+        )
+      ) {
+        changed = true;
       }
     }
-    this.saveState();
+    if (
+      boundIssueThreadId &&
+      boundIssueThreadId !== work.helperThreadId &&
+      !passRecord.issueNotePostedAt
+    ) {
+      if (
+        await this.deliverDaemonWorkBoardLeg(
+          ws,
+          passRecord,
+          "issue",
+          boundIssueThreadId,
+          issueLine,
+          { reconcileFirst: true },
+        )
+      ) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private async flushUndeliveredWorkResultsForOwner(owner: AgentSession): Promise<void> {
+    if (owner.desiredState !== "running") return;
+    const workSessions = this.state.sessions.filter(
+      (s) => s.kind === "work" && Boolean(s.work),
+    );
+    if (workSessions.length === 0) return;
+
+    const alreadyQueued = this.protocolManager.getQueuedMessages(owner.id);
+    let anyChanged = false;
+
+    for (const ws of workSessions) {
+      const work = ws.work!;
+      const passesToCheck: WorkPassRecord[] = [];
+      if (work.passes && Object.keys(work.passes).length > 0) {
+        const sorted = Object.values(work.passes).sort((a, b) => a.passSeq - b.passSeq);
+        for (const p of sorted) {
+          const isFinishedPass =
+            Boolean(p.resultStatus) ||
+            (p.passSeq === work.passSeq && (work.state === "review" || work.state === "interrupted"));
+          if (!isFinishedPass) continue;
+
+          const belongsToOwner = p.requesterSessionId === owner.id;
+          const belongsToTeam = Boolean(ws.teamId && ws.teamId === owner.teamId);
+          if (!belongsToOwner && !belongsToTeam) continue;
+
+          const boundIssueThreadId = p.issueThreadId ?? work.threadId;
+          const hasCompletedResult =
+            (p.resultStatus !== undefined && p.resultStatus !== "interrupted") ||
+            (p.resultStatus === undefined && work.state === "review" && p.passSeq === work.passSeq);
+          const needsHelperPost =
+            hasCompletedResult && Boolean(work.helperThreadId) && !p.resultPostedAt;
+          const needsIssueNote =
+            hasCompletedResult &&
+            Boolean(boundIssueThreadId) &&
+            boundIssueThreadId !== work.helperThreadId &&
+            !p.issueNotePostedAt;
+          const needsRequesterDelivery = belongsToOwner && !p.deliveredAt;
+
+          if (needsHelperPost || needsIssueNote || needsRequesterDelivery) {
+            passesToCheck.push(p);
+          }
+        }
+      } else if (
+        work.ownerSessionId === owner.id &&
+        (work.state === "review" || work.state === "interrupted") &&
+        work.lastDeliveredPassSeq !== work.passSeq
+      ) {
+        passesToCheck.push(this.ensureWorkPassRecord(work, work.passSeq));
+      }
+
+      for (const passRecord of passesToCheck) {
+        const pSeq = passRecord.passSeq;
+        if (this.inFlightWorkCompletions.has(`${ws.id}:${pSeq}`)) continue;
+
+        // Legs 1 & 2: independently recover any missing helper-thread post or issue-thread note
+        // using this pass's stored snapshot (without re-delivering to an already-notified requester!).
+        if (await this.recoverPendingBoardLegsForPass(ws, passRecord)) {
+          anyChanged = true;
+        }
+
+        // Leg 3: deliver to THIS pass's requester ONLY if `deliveredAt` is still unset and not in flight!
+        const requesterLegKey = this.workDeliveryLegKey(ws.id, pSeq, "requester");
+        if (
+          passRecord.requesterSessionId !== owner.id ||
+          passRecord.deliveredAt ||
+          this.inFlightWorkDeliveryLegs.has(requesterLegKey)
+        ) {
+          continue;
+        }
+
+        const wakeupId = `work-${work.workId}-${pSeq}`;
+        const alreadyInWakeups = owner.queuedWakeups.some((w) => w.id === wakeupId);
+        const alreadyInProto = alreadyQueued.some(
+          (m) =>
+            (m.includes(`[Work result: ${work.workId}`) &&
+              (m.includes(`Pass: ${pSeq} `) || !m.includes("Pass: "))) ||
+            m.includes(`[Work interrupted: ${work.workId}`),
+        );
+        if (alreadyInWakeups || alreadyInProto) {
+          passRecord.deliveredAt = new Date().toISOString();
+          work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, pSeq);
+          if (work.passSeq === pSeq) work.resultDelivered = true;
+          anyChanged = true;
+          continue;
+        }
+
+        const boundIssueThreadId = passRecord.issueThreadId ?? work.threadId;
+        const isInterrupted =
+          passRecord.resultStatus === "interrupted" ||
+          (!passRecord.resultStatus && work.state === "interrupted" && pSeq === work.passSeq);
+        const statusWord = passRecord.resultStatus ?? "completed";
+        const message =
+          passRecord.resultMessage ??
+          (isInterrupted
+            ? [
+                `[Work interrupted: ${work.workId} — "${work.title}"]`,
+                `hq2d restarted while this work was running. Nothing was re-run automatically.`,
+                `Branch: ${work.branch} · HEAD: ${passRecord.resultHead ?? work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
+                `Resume with \`hq2 spawn send ${work.workId} "<instructions>"\` or close with \`hq2 spawn done ${work.workId}\`.`,
+              ].join("\n")
+            : [
+                `[Work result: ${work.workId} — "${work.title}"${boundIssueThreadId ? ` · thread ${boundIssueThreadId}` : ""}]`,
+                `Pass: ${pSeq} · Requested by: ${passRecord.requesterName || owner.name}`,
+                `Status: ${statusWord} · state: review (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+                `Branch: ${work.branch} · HEAD: ${passRecord.resultHead ?? work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
+                `Diff stat:\n${(passRecord.resultDiffStat ?? work.lastDiffStat)?.trim() || "(no diff)"}`,
+                `\nSummary:\n${passRecord.resultSummary ?? work.lastResultSummary ?? "(no summary text produced)"}`,
+              ].join("\n"));
+
+        this.inFlightWorkDeliveryLegs.add(requesterLegKey);
+        try {
+          const ok = await this.deliverMessageToWorkOwner(owner, message, work, pSeq);
+          if (ok) {
+            passRecord.deliveredAt = new Date().toISOString();
+            work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, pSeq);
+            if (work.passSeq === pSeq) work.resultDelivered = true;
+            anyChanged = true;
+          }
+        } finally {
+          this.inFlightWorkDeliveryLegs.delete(requesterLegKey);
+        }
+      }
+    }
+    if (anyChanged) {
+      this.saveState();
+    }
   }
 
   private async flushPendingBootWorkNotices(): Promise<void> {
@@ -6311,14 +7488,52 @@ export class Hq2Daemon {
     for (const item of notices) {
       const owner = this.state.sessions.find((s) => s.id === item.ownerId);
       if (!owner) continue;
-      const deliveredNow = await this.deliverMessageToWorkOwner(owner, item.message, item.work);
+      const passRecord = this.ensureWorkPassRecord(item.work, item.passSeq);
+      const requesterLegKey = this.workDeliveryLegKey(item.workSessionId, item.passSeq, "requester");
+      if (passRecord.deliveredAt || this.inFlightWorkDeliveryLegs.has(requesterLegKey)) continue;
+      this.inFlightWorkDeliveryLegs.add(requesterLegKey);
+      let deliveredNow = false;
+      try {
+        deliveredNow = await this.deliverMessageToWorkOwner(
+          owner,
+          item.message,
+          item.work,
+          item.passSeq,
+        );
+      } finally {
+        this.inFlightWorkDeliveryLegs.delete(requesterLegKey);
+      }
       if (deliveredNow) {
-        item.work.lastDeliveredPassSeq = item.work.passSeq;
-        item.work.resultDelivered = true;
+        passRecord.deliveredAt = new Date().toISOString();
+        item.work.lastDeliveredPassSeq = Math.max(item.work.lastDeliveredPassSeq ?? 0, item.passSeq);
+        if (item.work.passSeq === item.passSeq) {
+          item.work.resultDelivered = true;
+        }
         anyMarked = true;
       }
     }
     if (anyMarked) this.saveState();
+
+    // Also finish any completed (`review`) pass deliveries that crashed mid-delivery before restart.
+    for (const s of this.state.sessions) {
+      if (s.kind !== "work" && s.kind !== "assistant" && s.desiredState === "running") {
+        await this.flushUndeliveredWorkResultsForOwner(s);
+      }
+    }
+
+    // Also recover any missing Board legs (helper thread post / issue thread note) for completed passes
+    // whose requester was human or removed.
+    let boardRecovered = false;
+    for (const ws of this.state.sessions) {
+      if (ws.kind !== "work" || !ws.work?.passes) continue;
+      const sorted = Object.values(ws.work.passes).sort((a, b) => a.passSeq - b.passSeq);
+      for (const p of sorted) {
+        if (await this.recoverPendingBoardLegsForPass(ws, p)) {
+          boardRecovered = true;
+        }
+      }
+    }
+    if (boardRecovered) this.saveState();
   }
 
   private enrichSessionWithPending(s: AgentSession): AgentSession {
@@ -6536,17 +7751,30 @@ export class Hq2Daemon {
     return this.protocolManager.getTranscript(resolved.session, maxItems);
   }
 
-  async captureSessionPane(sessionIdOrName: string, lines = 80): Promise<string> {
-    const resolved = this.findSession(sessionIdOrName);
+  async captureSessionPane(
+    sessionIdOrName: string,
+    lines = 80,
+    callerSessionId?: string,
+  ): Promise<string> {
+    const resolved: { session: AgentSession; remoteHost?: string } | undefined =
+      this.findSession(sessionIdOrName) ??
+      (() => {
+        const w = this.findWorkSession(sessionIdOrName);
+        return w ? { session: w } : undefined;
+      })();
     if (!resolved) return "";
     if (resolved.remoteHost) {
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
       return await proxy.call<string>("session.capture", {
         target: resolved.session.id,
         lines,
+        ...(callerSessionId ? { callerSessionId } : {}),
       });
     }
     const session = resolved.session;
+    if (session.kind === "work" && callerSessionId?.trim()) {
+      this.assertCallerCanControlWork(callerSessionId, session, false);
+    }
     return this.protocolManager.getStreamTail(session.id, lines, session);
   }
 
@@ -10121,7 +11349,10 @@ export class Hq2Daemon {
       Date.now(),
       this.buildWorkspaceRoutingContext(),
     );
-    return this.dispatchBoardWakeupBatch(wakeups);
+    return Promise.all([
+      this.handleHelperThreadMessages([msg]).catch(() => {}),
+      this.dispatchBoardWakeupBatch(wakeups),
+    ]).then(([, delivery]) => delivery);
   }
 
   private dispatchBoardWakeupBatch(
@@ -10257,11 +11488,18 @@ export class Hq2Daemon {
           session.status = "stopped";
           session.statusDetail = "Interrupted by daemon restart";
           session.lastActivityAt = new Date(nowMs).toISOString();
+          const bootInterruptedPass = this.ensureWorkPassRecord(session.work, session.work.passSeq);
+          bootInterruptedPass.resultStatus = "interrupted";
           anyChanged = true;
           if (session.work.lastDeliveredPassSeq !== session.work.passSeq) {
             const workRef = session.work;
+            const passRecord = bootInterruptedPass;
+            const targetRequesterId = passRecord.requesterSessionId ?? workRef.ownerSessionId;
             const repoRoot = session.repoRoot ?? dirname(workRef.worktreePath);
-            const owner = this.state.sessions.find((x) => x.id === workRef.ownerSessionId);
+            const owner =
+              !passRecord.deliveredAt && targetRequesterId
+                ? this.state.sessions.find((x) => x.id === targetRequesterId)
+                : undefined;
             if (owner) {
               const inspection = await inspectWorktreeState({
                 repoRoot,
@@ -10282,11 +11520,13 @@ export class Hq2Daemon {
                 `Git status: ${gitSummary}`,
                 `Resume with \`hq2 spawn send ${workRef.workId} "<instructions>"\` or close with \`hq2 spawn done ${workRef.workId}\`.`,
               ].join("\n");
-              // Defer delivery until AFTER `restoreProtocolQueues()` so saved owner queues are never clobbered!
-              // `lastDeliveredPassSeq` is marked only once `flushPendingBootWorkNotices()` confirms delivery,
-              // so a stopped owner still receives the notice even across a double restart.
+              // Defer delivery until AFTER `restoreProtocolQueues()` so saved requester queues are never clobbered!
+              // `deliveredAt`/`lastDeliveredPassSeq` are marked only once `flushPendingBootWorkNotices()` confirms delivery,
+              // so a stopped requester still receives the notice even across a double restart.
               this.pendingBootWorkNotices.push({
                 ownerId: owner.id,
+                workSessionId: session.id,
+                passSeq: workRef.passSeq,
                 message: notice,
                 work: workRef,
               });
@@ -12037,7 +13277,13 @@ export class Hq2Daemon {
         this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportReconcile(params as TeleportReconcileParams);
       case "session.capture":
-        return this.captureSessionPane(String(p.target), typeof p.lines === "number" ? p.lines : 80);
+        return this.captureSessionPane(
+          String(p.target),
+          typeof p.lines === "number" ? p.lines : 80,
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined,
+        );
       case "session.getTranscript":
         return this.getSessionTranscript(
           String(p.target),

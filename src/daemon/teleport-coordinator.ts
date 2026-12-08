@@ -1133,10 +1133,12 @@ export class TeleportCoordinator {
       );
     }
 
-    // 3. Active ephemeral helper guard
+    // 3. Active ephemeral helper guard (standalone personal helpers only;
+    //    team helpers belong to the team and survive individual teammate teleports).
     const openHelpers = state.sessions.filter(
       (s) =>
         s.kind === "work" &&
+        !s.teamId &&
         s.work &&
         s.work.ownerSessionId === session.id &&
         s.work.state !== "done",
