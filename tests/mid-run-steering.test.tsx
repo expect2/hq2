@@ -1686,7 +1686,7 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
     const snap = {
       daemonPid: 1,
       hostAlias: "local",
-      sessions: [assistant],
+      sessions: [], // the daemon keeps the assistant out of `sessions`
       teams: [],
       boardConfigured: false,
       hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
@@ -1697,13 +1697,14 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
       artifacts: [],
       assistant: { session: assistant },
     } as unknown as DaemonSnapshot;
-    const items: Array<{ id: string; kind: "user"; text: string; timestamp: string }> = [];
+    const items: Array<{ id: string; kind: "user" | "assistant"; text: string; timestamp: string }> = [];
     let releaseSend: () => void = () => {};
     const sendAssistantMessage = vi.fn(
       (text: string) =>
         new Promise((resolve) => {
           releaseSend = () => {
             items.push({ id: "u-1", kind: "user", text, timestamp: new Date().toISOString() });
+            items.push({ id: "a-1", kind: "assistant", text: "live reply arrives", timestamp: new Date().toISOString() });
             resolve({ ...assistant, send: { delivered: true, steered: false, queued: false } });
           };
         }),
@@ -1737,6 +1738,9 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
       await new Promise((r) => setTimeout(r, 1_600));
       await tui.settle();
       expect(count(tui.lastFrame())).toBe(1);
+      // The assistant's reply shows without leaving the chat, and nothing is left "sending".
+      expect(tui.lastFrame()).toContain("live reply arrives");
+      expect(tui.lastFrame()).not.toContain("sending");
     } finally {
       await tui.unmount();
     }
@@ -1750,7 +1754,7 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
       const snap = {
         daemonPid: 1,
         hostAlias: "local",
-        sessions: [assistant],
+        sessions: [], // the daemon keeps the assistant out of `sessions`
         teams: [],
         boardConfigured: false,
         hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],

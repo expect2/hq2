@@ -448,6 +448,8 @@ export function WorkspaceApp({
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
   const [boardActivityTick, setBoardActivityTick] = useState(0);
+  const assistantSessionRef = useRef<AgentSession | undefined>(snapshot.assistant?.session);
+  assistantSessionRef.current = snapshot.assistant?.session;
   const [transcripts, setTranscripts] = useState<Map<string, SessionTranscriptSnapshot>>(
     () => new Map(),
   );
@@ -997,10 +999,12 @@ export function WorkspaceApp({
           : curTarget.kind === "standalone"
             ? curTarget.sessionId
             : curTarget.kind === "assistant"
-              ? snapshot.assistant?.session?.id
+              ? assistantSessionRef.current?.id
               : undefined;
       if (focusedSessionId) activeIds.add(focusedSessionId);
-      const targets = snapshot.sessions.filter((s) => activeIds.has(s.id));
+      // The daemon keeps the assistant out of `sessions`; without adding it here its chat never refreshed.
+      const asst = assistantSessionRef.current;
+      const targets = [...snapshot.sessions, ...(asst ? [asst] : [])].filter((s) => activeIds.has(s.id));
       for (const s of targets) {
         try {
           const limit = expandedTranscriptSessionsRef.current.has(s.id) ? 240 : 80;
@@ -1156,16 +1160,23 @@ export function WorkspaceApp({
   }, [threadCache, localMessagesByConv]);
 
   // The assistant chat has no Board receipt: drop its optimistic message once the transcript shows the real one.
-  const assistantTranscript = snapshot.assistant?.session ? transcripts.get(snapshot.assistant.session.id) : undefined;
+  const assistantSessionId = snapshot.assistant?.session?.id;
+  const assistantTranscript = assistantSessionId ? transcripts.get(assistantSessionId) : undefined;
+  const lastAssistantSessionIdRef = useRef(assistantSessionId);
   useEffect(() => {
+    // A reset assistant starts a new conversation: messages still waiting for the old one will never appear.
+    const reset = lastAssistantSessionIdRef.current !== assistantSessionId;
+    lastAssistantSessionIdRef.current = assistantSessionId;
     setOptimisticPosts((prev) => {
       const mine = prev.filter((p) => p.convId === ASSISTANT_CONV_ID);
       if (mine.length === 0) return prev;
-      const keep = new Set(filterUnmatchedOptimisticEntries(mine, assistantServerLite(assistantTranscript)).map((p) => p.tempId));
+      const keep = reset
+        ? new Set<string>()
+        : new Set(filterUnmatchedOptimisticEntries(mine, assistantServerLite(assistantTranscript)).map((p) => p.tempId));
       const next = prev.filter((p) => p.convId !== ASSISTANT_CONV_ID || keep.has(p.tempId));
       return next.length === prev.length ? prev : next;
     });
-  }, [assistantTranscript]);
+  }, [assistantTranscript, assistantSessionId]);
 
   // Surface any corrupt workspace.json load warning once on boot (review 453)
   useEffect(() => {
