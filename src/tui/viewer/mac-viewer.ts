@@ -5,7 +5,10 @@
  * - Builds `native/macos/hq2-viewer/main.swift` on demand with `xcrun swiftc` into
  *   `~/.hq2/bin/hq2-viewer`, rebuilding only when the source hash changes.
  * - Starts the viewer once per TUI process, talks to it with JSON lines on stdin/stdout
- *   (one reply per command), restarts it if it died, and shuts it down when the TUI exits.
+ *   (one reply per command, matched by a monotonic `id` the viewer echoes back), restarts it
+ *   if it died, and shuts it down when the TUI exits.
+ * - While the first build runs (it can take ~20 s), opens fall back to the browser after a
+ *   short wait instead of leaving the human staring at nothing; the build finishes for next time.
  * - Any failure (not a Mac, build failed, viewer crashed, non-local URL, `surface: "browser"`)
  *   falls back to the browser: opening an artifact must never break.
  */
@@ -175,7 +178,19 @@ export async function ensureViewerBinary(opts: {
     if (!existsSync(tmpOut)) return { ok: false, error: "compiler produced no binary" };
     chmodSync(tmpOut, 0o755);
     renameSync(tmpOut, binPath);
-    writeFileSync(stampPath, `${hash}\n`, { encoding: "utf8", mode: 0o600 });
+    // Stamp atomically too: a torn stamp would only force a rebuild, but a reader must never
+    // see a stamp that matches a binary that isn't there yet.
+    const tmpStamp = `${stampPath}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      writeFileSync(tmpStamp, `${hash}\n`, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmpStamp, stampPath);
+    } finally {
+      try {
+        if (existsSync(tmpStamp)) unlinkSync(tmpStamp);
+      } catch {
+        // ignore
+      }
+    }
     return { ok: true, binPath, built: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -188,7 +203,14 @@ export async function ensureViewerBinary(opts: {
   }
 }
 
-export type ViewerResult = { ok: true } | { ok: false; error: string };
+/**
+ * `building: true` marks the "viewer is still being built" refusal: the caller should use the
+ * browser this time; the build keeps running and later opens use the viewer.
+ */
+export type ViewerResult = { ok: true } | { ok: false; error: string; building?: boolean };
+
+/** Message for the open that falls back to the browser while the first build runs. */
+export const VIEWER_BUILDING_MESSAGE = "Building hq2 viewer… opened in browser this time";
 
 export interface MacViewerOptions {
   platform?: NodeJS.Platform;
@@ -200,12 +222,21 @@ export interface MacViewerOptions {
   command?: { cmd: string; args: string[] };
   /** How long to wait for a reply before treating the viewer as broken (default 8s). */
   replyTimeoutMs?: number;
+  /**
+   * How long an open waits for the viewer binary to be ready (built or verified) before
+   * giving up for this open so the caller can use the browser (default 1.5s). The build
+   * keeps running in the background.
+   */
+  buildWaitMs?: number;
   /** Unexpected exits allowed within a minute before the viewer is disabled for this TUI. */
   maxCrashesPerMinute?: number;
   log?: (message: string) => void;
 }
 
 interface PendingReply {
+  id: number;
+  /** The viewer process this command was written to. */
+  child: ChildProcess;
   resolve: (res: ViewerResult) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -214,9 +245,10 @@ interface PendingReply {
 export class MacViewer {
   private readonly opts: MacViewerOptions;
   private child?: ChildProcess;
-  private stdoutBuffer = "";
-  private pending: PendingReply[] = [];
+  private pending = new Map<number, PendingReply>();
+  private nextId = 1;
   private preparePromise?: Promise<ViewerResult>;
+  private prepared?: ViewerResult;
   private launchCommand?: { cmd: string; args: string[] };
   private disabledReason?: string;
   private crashTimes: number[] = [];
@@ -246,6 +278,7 @@ export class MacViewer {
   prepare(): Promise<ViewerResult> {
     if (!this.preparePromise) {
       this.preparePromise = this.doPrepare().then((res) => {
+        this.prepared = res;
         if (!res.ok) {
           this.disabledReason = res.error;
           this.log(`viewer unavailable: ${res.error}`);
@@ -289,25 +322,70 @@ export class MacViewer {
     return this.send({ cmd: "hide" });
   }
 
+  /**
+   * Shows the window again if it still holds a page — a hidden page kept because it had
+   * unsaved input, which ide2 then steered in place (`reusedTab`). Never starts a viewer.
+   */
+  async reveal(): Promise<ViewerResult> {
+    if (!this.child) return { ok: false, error: "viewer is not running" };
+    return this.send({ cmd: "show" });
+  }
+
+  /** True once the binary is built (or verified) and usable. */
+  get ready(): boolean {
+    return this.prepared?.ok === true;
+  }
+
+  /**
+   * Waits up to `buildWaitMs` for `prepare()`. A slow first build must not leave an open
+   * hanging for ~20 s: give up for this open (the caller uses the browser) and let the
+   * build finish in the background for the next one.
+   */
+  private async prepareWithin(): Promise<ViewerResult> {
+    if (this.prepared) return this.prepared;
+    const preparing = this.prepare();
+    const waitMs = this.opts.buildWaitMs ?? 1500;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const slow = new Promise<"slow">((done) => {
+      timer = setTimeout(() => done("slow"), waitMs);
+    });
+    const outcome = await Promise.race([preparing, slow]);
+    if (timer) clearTimeout(timer);
+    if (outcome === "slow") {
+      this.log("viewer still building; this open uses the browser");
+      return { ok: false, error: VIEWER_BUILDING_MESSAGE, building: true };
+    }
+    return outcome;
+  }
+
   private async send(command: Record<string, unknown>): Promise<ViewerResult> {
     if (this.shuttingDown) return { ok: false, error: "viewer is shutting down" };
-    const ready = await this.prepare();
+    const ready = await this.prepareWithin();
     if (!ready.ok) return ready;
+    if (this.shuttingDown) return { ok: false, error: "viewer is shutting down" };
     if (this.disabledReason) return { ok: false, error: this.disabledReason };
     const child = this.ensureRunning();
     if (!child) return { ok: false, error: this.disabledReason ?? "viewer failed to start" };
+    const id = this.nextId++;
     return new Promise<ViewerResult>((resolveReply) => {
       const entry: PendingReply = {
+        id,
+        child,
         resolve: resolveReply,
         timer: setTimeout(() => {
           this.failPending(entry, "viewer did not reply in time");
-          // The protocol is out of step: drop this process, the next command starts a fresh one.
-          this.child?.kill("SIGKILL");
+          // That process is out of step: kill it (not whichever viewer is current now);
+          // the next command starts a fresh one.
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
         }, this.opts.replyTimeoutMs ?? 8000),
       };
-      this.pending.push(entry);
+      this.pending.set(id, entry);
       try {
-        child.stdin?.write(`${JSON.stringify(command)}\n`);
+        child.stdin?.write(`${JSON.stringify({ ...command, id })}\n`);
       } catch (err) {
         this.failPending(entry, err instanceof Error ? err.message : String(err));
       }
@@ -315,9 +393,8 @@ export class MacViewer {
   }
 
   private failPending(entry: PendingReply, error: string): void {
-    const idx = this.pending.indexOf(entry);
-    if (idx === -1) return;
-    this.pending.splice(idx, 1);
+    if (this.pending.get(entry.id) !== entry) return;
+    this.pending.delete(entry.id);
     clearTimeout(entry.timer);
     entry.resolve({ ok: false, error });
   }
@@ -337,16 +414,32 @@ export class MacViewer {
     }
     this.launches += 1;
     this.child = child;
-    this.stdoutBuffer = "";
     child.stdin?.on("error", () => {
       // EPIPE after the viewer died: the exit handler reports it.
     });
     child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => this.onStdout(chunk));
+    // Per-process buffer: a dying viewer's last bytes never mix with its successor's.
+    let stdoutBuffer = "";
+    child.stdout?.on("data", (chunk: string) => {
+      stdoutBuffer += chunk;
+      let newline = stdoutBuffer.indexOf("\n");
+      while (newline !== -1) {
+        const line = stdoutBuffer.slice(0, newline).trim();
+        stdoutBuffer = stdoutBuffer.slice(newline + 1);
+        if (line) this.onReply(line);
+        newline = stdoutBuffer.indexOf("\n");
+      }
+    });
+    let gone = false;
     const onGone = (reason: string) => {
+      if (gone) return;
+      gone = true;
+      // Fail only the commands written to this process; a newer viewer keeps its own.
+      for (const entry of [...this.pending.values()]) {
+        if (entry.child === child) this.failPending(entry, reason);
+      }
       if (this.child !== child) return;
       this.child = undefined;
-      for (const entry of [...this.pending]) this.failPending(entry, reason);
       if (!this.shuttingDown) this.noteCrash(reason);
     };
     child.on("error", (err) => onGone(`viewer process error: ${err.message}`));
@@ -366,17 +459,6 @@ export class MacViewer {
     }
   }
 
-  private onStdout(chunk: string): void {
-    this.stdoutBuffer += chunk;
-    let newline = this.stdoutBuffer.indexOf("\n");
-    while (newline !== -1) {
-      const line = this.stdoutBuffer.slice(0, newline).trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
-      if (line) this.onReply(line);
-      newline = this.stdoutBuffer.indexOf("\n");
-    }
-  }
-
   private onReply(line: string): void {
     let parsed: unknown;
     try {
@@ -385,10 +467,14 @@ export class MacViewer {
       this.log(`viewer: ignoring non-JSON output: ${line.slice(0, 200)}`);
       return;
     }
-    const entry = this.pending.shift();
-    if (!entry) return;
-    clearTimeout(entry.timer);
     const obj = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
+    const entry = typeof obj.id === "number" ? this.pending.get(obj.id) : undefined;
+    if (!entry) {
+      this.log(`viewer: ignoring reply without a matching id: ${line.slice(0, 200)}`);
+      return;
+    }
+    this.pending.delete(entry.id);
+    clearTimeout(entry.timer);
     if (obj.ok === true) entry.resolve({ ok: true });
     else entry.resolve({ ok: false, error: typeof obj.error === "string" ? obj.error : "viewer refused the command" });
   }
@@ -458,6 +544,8 @@ export interface ReviewUrlOpenerDeps {
   viewer?: Pick<MacViewer, "open">;
   platform?: NodeJS.Platform;
   log?: (message: string) => void;
+  /** Short human-facing notice (e.g. a toast) — used when the first build sends an open to the browser. */
+  notify?: (message: string) => void;
 }
 
 /**
@@ -482,9 +570,14 @@ export function createReviewUrlOpener(deps: ReviewUrlOpenerDeps): (url: string) 
       deps.log?.(`hq2 viewer could not open ${url}: ${reason}; opening the browser instead`);
       deps.openInBrowser(url);
     };
+    // Resolves within `buildWaitMs` (default 1.5s) plus one reply: while the first build runs
+    // the viewer refuses with `building`, so the page shows up in the browser right away
+    // instead of ~20 s later in the viewer.
     void viewer.open(url).then(
       (res) => {
-        if (!res.ok) fallback(res.error);
+        if (res.ok) return;
+        if (res.building) deps.notify?.(VIEWER_BUILDING_MESSAGE);
+        fallback(res.error);
       },
       (err: unknown) => fallback(err instanceof Error ? err.message : String(err)),
     );

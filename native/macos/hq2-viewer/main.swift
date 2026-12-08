@@ -7,6 +7,9 @@
 // Protocol: JSON lines on stdin, exactly one JSON line reply per command on stdout.
 //   {"cmd":"open","url":"http://127.0.0.1:4317/..."}  -> {"ok":true} | {"error":"..."}
 //   {"cmd":"hide"}                                     -> {"ok":true}
+//   {"cmd":"show"}                                     -> {"ok":true} | {"error":"..."}
+//       Shows the window again if it still holds a page (a hidden page kept because it had
+//       unsaved input, then steered in place by ide2). Never loads anything.
 //   {"cmd":"quit"}                                     -> {"ok":true}, then exits
 // An optional "id" field on a command is echoed back on its reply.
 // EOF on stdin (the TUI exited or died) quits the viewer.
@@ -30,6 +33,72 @@ let dockGap: CGFloat = 6
 func isAllowedViewerURL(_ url: URL) -> Bool {
   guard url.scheme?.lowercased() == "http", let host = url.host?.lowercased() else { return false }
   return allowedHosts.contains(host)
+}
+
+// MARK: - Page script
+
+/// Injected into every page. Esc is the page's first: the viewer hides only when the page let
+/// Esc go unhandled (no preventDefault / stopPropagation) and no editable element had focus,
+/// so closing a composer or cancelling an edit never hides the window or loses a draft.
+/// `hasUnsavedInput()` lets a hide keep the page loaded instead of unloading typed text.
+let pageScriptSource = #"""
+(() => {
+  if (window.__hq2Viewer) return;
+  const TEXT_TYPES = new Set(["", "text", "search", "email", "url", "tel", "password", "number",
+    "date", "datetime-local", "month", "time", "week"]);
+  const isTextField = (el) => el.tagName === "TEXTAREA" ||
+    (el.tagName === "INPUT" && TEXT_TYPES.has((el.getAttribute("type") || "").toLowerCase()));
+  const isEditable = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) return true;
+    if (isTextField(el)) return !el.disabled && !el.readOnly;
+    if (el.tagName === "SELECT") return !el.disabled;
+    // Focus inside a frame we can't inspect: assume it's editable.
+    return el.tagName === "IFRAME";
+  };
+  const deepActive = () => {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  };
+  const post = (msg) => {
+    try { window.webkit.messageHandlers.hq2Viewer.postMessage(msg); } catch (_) {}
+  };
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const target = (e.composedPath && e.composedPath()[0]) || e.target;
+    const editable = e.isComposing || e.keyCode === 229 || isEditable(target) || isEditable(deepActive());
+    let stopped = false;
+    for (const name of ["stopPropagation", "stopImmediatePropagation"]) {
+      const orig = e[name];
+      e[name] = function () { stopped = true; return orig.apply(this, arguments); };
+    }
+    // Decide after every page handler ran (this capture listener runs first).
+    setTimeout(() => {
+      if (!editable && !stopped && !e.defaultPrevented) post("escape");
+    }, 0);
+  }, true);
+  const hasUnsavedInput = () => {
+    for (const el of document.querySelectorAll("textarea, input")) {
+      if (!isTextField(el) || el.disabled || el.readOnly) continue;
+      if (el.value.trim() !== "" && el.value !== el.defaultValue) return true;
+    }
+    for (const el of document.querySelectorAll("[contenteditable]")) {
+      if (el.isContentEditable && (el.textContent || "").trim() !== "") return true;
+    }
+    return false;
+  };
+  Object.defineProperty(window, "__hq2Viewer", { value: Object.freeze({ hasUnsavedInput }) });
+})();
+"""#
+
+/// Breaks the WKUserContentController -> handler retain cycle.
+final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
+  weak var target: WKScriptMessageHandler?
+  init(_ target: WKScriptMessageHandler) { self.target = target }
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    target?.userContentController(controller, didReceive: message)
+  }
 }
 
 // MARK: - Replies
@@ -207,12 +276,14 @@ final class TerminalLocator {
 
 final class ViewerWindow: NSWindow {
   var onHideRequest: (() -> Void)?
+  /// Esc that reached the window unhandled (the page script normally decides; see below).
+  var onCancel: (() -> Void)?
 
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
 
   override func cancelOperation(_ sender: Any?) {
-    onHideRequest?()
+    onCancel?()
   }
 
   override func performClose(_ sender: Any?) {
@@ -223,7 +294,7 @@ final class ViewerWindow: NSWindow {
 // MARK: - App
 
 final class ViewerController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate,
-  WKUIDelegate
+  WKUIDelegate, WKScriptMessageHandler
 {
   private var window: ViewerWindow!
   private var webView: WKWebView!
@@ -268,9 +339,16 @@ final class ViewerController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     window.delegate = self
     window.onHideRequest = { [weak self] in self?.hideWindow() }
+    window.onCancel = { [weak self] in self?.cancelWithoutPageScript() }
 
     let config = WKWebViewConfiguration()
+    // Persistent on purpose: ide2's review page keeps unsent draft notes in localStorage
+    // (`ide2:review-drafts:*`); a non-persistent store would drop them whenever the TUI
+    // (and so this viewer) restarts. Auth needs no persistence (fresh /auth URL per open).
     config.websiteDataStore = .default()
+    config.userContentController.addUserScript(
+      WKUserScript(source: pageScriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    config.userContentController.add(WeakScriptHandler(self), name: "hq2Viewer")
     webView = WKWebView(frame: NSRect(origin: .zero, size: frame.size), configuration: config)
     webView.autoresizingMask = [.width, .height]
     webView.navigationDelegate = self
@@ -327,14 +405,12 @@ final class ViewerController: NSObject, NSApplicationDelegate, NSWindowDelegate,
   }
 
   private func installKeyMonitor() {
+    // Esc is NOT caught here: it goes to the page first (see `pageScriptSource`), so an
+    // in-page Esc (close a composer, cancel an edit) never hides the window.
     NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self = self, event.window === self.window else { return event }
       let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-      // Esc (keyCode 53) hides the window; it never quits.
-      if event.keyCode == 53 && flags.subtracting([.capsLock, .function]).isEmpty {
-        self.hideWindow()
-        return nil
-      }
+      // Cmd-W always hides (it never quits).
       if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
         self.hideWindow()
         return nil
@@ -387,6 +463,13 @@ final class ViewerController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     case "hide":
       hideWindow()
       reply(["ok": true], id: id)
+    case "show":
+      if hasPage() {
+        showWindow()
+        reply(["ok": true], id: id)
+      } else {
+        reply(["error": "no page to show"], id: id)
+      }
     case "quit":
       reply(["ok": true], id: id)
       NSApp.terminate(nil)
@@ -397,6 +480,15 @@ final class ViewerController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
   private func open(url: URL) {
     webView.load(URLRequest(url: url))
+    showWindow()
+  }
+
+  private func hasPage() -> Bool {
+    guard let url = webView.url else { return false }
+    return isAllowedViewerURL(url)
+  }
+
+  private func showWindow() {
     let wasKey = window.isKeyWindow
     if !window.isVisible || window.isMiniaturized {
       if window.isMiniaturized { window.deminiaturize(nil) }
@@ -427,9 +519,47 @@ final class ViewerController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
   private func hideWindow() {
     window.orderOut(nil)
-    // Unload the page so live review pages (ide2) disconnect: hq2 then opens the next
-    // artifact through this window again instead of steering a hidden tab.
-    webView.load(URLRequest(url: URL(string: "about:blank")!))
+    unloadUnlessUnsaved()
+  }
+
+  /// Unloads the page so live review pages (ide2) disconnect: hq2 then opens the next artifact
+  /// through this window again instead of steering a hidden tab. A page with unsaved input is
+  /// kept (hq2 sends `show` when ide2 reports it steered an existing tab).
+  private func unloadUnlessUnsaved() {
+    guard let pageURL = webView.url, isAllowedViewerURL(pageURL) else { return }
+    let check = "(window.__hq2Viewer ? window.__hq2Viewer.hasUnsavedInput() : false) === true"
+    webView.evaluateJavaScript(check) { [weak self] result, _ in
+      guard let self = self else { return }
+      // Shown again, or another page loaded, while we asked: leave it alone.
+      guard !self.window.isVisible, self.webView.url == pageURL else { return }
+      if (result as? Bool) == true { return }
+      self.webView.load(URLRequest(url: URL(string: "about:blank")!))
+    }
+  }
+
+  /// Esc that reached the window's responder chain. Pages with the viewer script decide via
+  /// `userContentController(_:didReceive:)`, so only a page without it (blank, error, still
+  /// loading) hides here.
+  private func cancelWithoutPageScript() {
+    guard hasPage() else {
+      hideWindow()
+      return
+    }
+    webView.evaluateJavaScript("typeof window.__hq2Viewer === 'object'") { [weak self] result, _ in
+      guard let self = self, (result as? Bool) != true else { return }
+      self.hideWindow()
+    }
+  }
+
+  // MARK: WKScriptMessageHandler
+
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard message.name == "hq2Viewer", message.frameInfo.isMainFrame,
+      let body = message.body as? String
+    else { return }
+    if body == "escape", window.isVisible, window.isKeyWindow {
+      hideWindow()
+    }
   }
 
   @objc private func hideFromMenu(_ sender: Any?) { hideWindow() }

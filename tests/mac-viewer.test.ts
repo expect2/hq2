@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +24,7 @@ import {
   isLocalViewerUrl,
   MacViewer,
   resolveViewerSourcePath,
+  VIEWER_BUILDING_MESSAGE,
   type CompileFn,
 } from "../src/tui/viewer/mac-viewer.js";
 
@@ -41,7 +51,7 @@ function fakeViewer(opts: { mode?: string; replyTimeoutMs?: number } = {}) {
     platform: "darwin",
     command: {
       cmd: process.execPath,
-      args: [FAKE_VIEWER, "--log", logPath, "--mode", opts.mode ?? "ok"],
+      args: [FAKE_VIEWER, "--log", logPath, "--mode", opts.mode ?? "ok", "--marker", join(dir, "first")],
     },
     replyTimeoutMs: opts.replyTimeoutMs ?? 5000,
   });
@@ -52,7 +62,7 @@ function fakeViewer(opts: { mode?: string; replyTimeoutMs?: number } = {}) {
           .trim()
           .split("\n")
           .filter(Boolean)
-          .map((l) => JSON.parse(l) as { pid: number; cmd: string; url?: string })
+          .map((l) => JSON.parse(l) as { pid: number; cmd: string; url?: string; id?: number })
       : [];
   return { viewer, commands };
 }
@@ -162,6 +172,58 @@ describe("MacViewer launcher (fake viewer)", () => {
     expect(res).toEqual({ ok: false, error: "viewer did not reply in time" });
     await waitFor(() => viewer.pid === undefined);
   });
+
+  it("sends a monotonic id with every command", async () => {
+    const { viewer, commands } = fakeViewer();
+    await viewer.open(LOCAL_URL);
+    await viewer.hide();
+    await viewer.open(LOCAL_URL);
+    const ids = commands().map((c) => c.id);
+    expect(ids).toEqual([1, 2, 3]);
+  });
+
+  it("matches replies by id, not arrival order", async () => {
+    const { viewer } = fakeViewer({ mode: "swap" });
+    // The fake answers the second command first; first-in-first-out would swap the results.
+    const [refused, opened] = await Promise.all([
+      viewer.open("http://127.0.0.1:4317/refuse"),
+      viewer.open(LOCAL_URL),
+    ]);
+    expect(refused).toEqual({ ok: false, error: "refused" });
+    expect(opened).toEqual({ ok: true });
+  });
+
+  it("ignores replies with an unknown id or no id", async () => {
+    const { viewer } = fakeViewer({ mode: "stray" });
+    expect(await viewer.open(LOCAL_URL)).toEqual({ ok: true });
+    expect(await viewer.hide()).toEqual({ ok: true });
+  });
+
+  it("a timed-out command kills the viewer it was sent to, not a newer one", async () => {
+    const { viewer, commands } = fakeViewer({ mode: "silent-first", replyTimeoutMs: 400 });
+    const late = viewer.open(LOCAL_URL); // goes to the silent first viewer
+    await waitFor(() => commands().length === 1);
+    const firstPid = viewer.pid!;
+    // Simulate the viewer being replaced while that command is still in flight.
+    (viewer as unknown as { child?: unknown }).child = undefined;
+    expect(await viewer.open(LOCAL_URL)).toEqual({ ok: true });
+    const secondPid = viewer.pid!;
+    expect(secondPid).not.toBe(firstPid);
+    expect(await late).toEqual({ ok: false, error: "viewer did not reply in time" });
+    await waitFor(() => !isAlive(firstPid));
+    expect(isAlive(secondPid)).toBe(true);
+    expect(viewer.pid).toBe(secondPid);
+    expect(await viewer.hide()).toEqual({ ok: true });
+  });
+
+  it("reveal shows a kept page but never starts a viewer", async () => {
+    const { viewer, commands } = fakeViewer();
+    expect((await viewer.reveal()).ok).toBe(false);
+    expect(viewer.launches).toBe(0);
+    await viewer.open(LOCAL_URL);
+    expect(await viewer.reveal()).toEqual({ ok: true });
+    expect(commands().map((c) => c.cmd)).toEqual(["open", "show"]);
+  });
 });
 
 describe("createReviewUrlOpener", () => {
@@ -246,6 +308,66 @@ describe("on-demand viewer build", () => {
     writeFileSync(sourcePath, "print(2)\n");
     expect(await ensureViewerBinary({ sourcePath, binPath, compile })).toEqual({ ok: true, binPath, built: true });
     expect(compiled).toHaveLength(2);
+    // Binary and stamp are renamed into place: no temp files are left behind.
+    expect(readdirSync(join(dir, "bin")).sort()).toEqual(["hq2-viewer", "hq2-viewer.sha256"]);
+  });
+
+  it("opens in the browser while the first build runs, then uses the viewer once it is built", async () => {
+    const dir = tempDir();
+    const sourcePath = join(dir, "main.swift");
+    writeFileSync(sourcePath, "print(1)\n");
+    let finishBuild!: () => void;
+    const buildGate = new Promise<void>((done) => {
+      finishBuild = done;
+    });
+    const compiled: string[] = [];
+    const inner = fakeCompiler(compiled);
+    const slowCompile: CompileFn = async (src, out) => {
+      const res = await inner(src, out);
+      await buildGate; // a ~20 s first build
+      return res;
+    };
+    const viewer = new MacViewer({
+      platform: "darwin",
+      hq2Home: join(dir, "home"),
+      sourcePath,
+      compile: slowCompile,
+      buildWaitMs: 150,
+    });
+    cleanups.push(() => viewer.shutdown(500));
+    const browser = vi.fn(() => true);
+    const notices: string[] = [];
+    const open = createReviewUrlOpener({
+      viewer,
+      platform: "darwin",
+      readSurface: () => "viewer",
+      openInBrowser: browser,
+      notify: (text) => notices.push(text),
+    });
+
+    const started = Date.now();
+    expect(open(LOCAL_URL)).toBe(true);
+    await waitFor(() => browser.mock.calls.length === 1, 3000);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(browser).toHaveBeenCalledWith(LOCAL_URL);
+    expect(notices).toEqual([VIEWER_BUILDING_MESSAGE]);
+    expect(viewer.launches).toBe(0);
+    expect(viewer.ready).toBe(false);
+
+    // A second open during the same build also goes to the browser and doesn't rebuild.
+    open(LOCAL_URL);
+    await waitFor(() => browser.mock.calls.length === 2, 3000);
+    expect(compiled).toHaveLength(1);
+
+    finishBuild();
+    await viewer.prepare();
+    expect(viewer.ready).toBe(true);
+    expect(viewer.disabled).toBeUndefined();
+    open(LOCAL_URL);
+    await waitFor(() => viewer.launches === 1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(browser).toHaveBeenCalledTimes(2);
+    expect(notices).toHaveLength(2);
   });
 
   it("reports compile failures and leaves no partial binary", async () => {
@@ -316,9 +438,15 @@ describe("on-demand viewer build", () => {
       "orderFrontRegardless",
       "kAXFocusedWindowAttribute",
       "AXIsProcessTrustedWithOptions",
+      'case "show"',
+      "WKUserScript",
+      "hasUnsavedInput",
+      "override func cancelOperation",
     ]) {
       expect(src).toContain(needle);
     }
+    // Esc must reach the page first: the key monitor no longer swallows keyCode 53.
+    expect(src).not.toContain("keyCode == 53");
   });
 });
 
@@ -402,5 +530,49 @@ describe("viewer.json surface preference", () => {
     await expect(runCli(["config", "viewer-surface", "tab"])).rejects.toThrow(/Usage/);
     await runCli(["config", "viewer-surface", "--clear"]);
     expect(JSON.parse(readFileSync(prefPath, "utf8"))).toEqual({ version: 1 });
+  });
+
+  it("refuses to change viewer-surface from the hq2 assistant or an agent session", async () => {
+    const keys = [
+      "HOME",
+      "HQ2_HOME",
+      "XDG_CONFIG_HOME",
+      "HQ2_PREVIEW",
+      "HQ2_VIEWER_PREF_PATH",
+      "HQ2_VIEWER_SURFACE",
+      "HQ2_SESSION_ID",
+      "HQ2_SESSION_KIND",
+      "HQ2_BOARD_PROFILE",
+    ] as const;
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    cleanups.push(() => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+    const home = tempDir();
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = join(home, "xdg");
+    for (const k of keys.slice(3)) delete process.env[k];
+    delete process.env.HQ2_HOME;
+    const prefPath = join(home, "xdg", "hq2", "viewer.json");
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    cleanups.push(() => logSpy.mockRestore());
+
+    process.env.HQ2_SESSION_KIND = "assistant";
+    await expect(runCli(["config", "viewer-surface", "browser"])).rejects.toThrow(
+      /Refused to run `hq2 config viewer-surface` from inside the hq2 Assistant session/,
+    );
+    await expect(runCli(["config", "viewer-surface", "--clear"])).rejects.toThrow(/Refused/);
+    expect(existsSync(prefPath)).toBe(false);
+    // Reading the setting stays allowed.
+    await runCli(["config", "viewer-surface"]);
+    expect(logSpy.mock.calls.flat().join("\n")).toMatch(/\((default|preference|env)\)/);
+
+    delete process.env.HQ2_SESSION_KIND;
+    process.env.HQ2_SESSION_ID = "sess-agent-1";
+    await expect(runCli(["config", "viewer-surface", "viewer"])).rejects.toThrow(/Refused/);
+    expect(existsSync(prefPath)).toBe(false);
   });
 });
