@@ -388,6 +388,30 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-quit", label: "/quit", detail: "Close TUI (agents keep running)", insertText: "/quit" },
 ];
 
+/** Commands `runSlashCommand` handles that the completion menu doesn't list (aliases and extras). */
+const UNLISTED_SLASH_COMMANDS = ["/settings", "/participants", "/take-control", "/new-group"] as const;
+
+/** Every slash command name the composers run. Kept in step with `runSlashCommand` by a test. */
+export const SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set([
+  ...SLASH_COMMANDS.map((c) => c.label),
+  ...UNLISTED_SLASH_COMMANDS,
+]);
+
+/**
+ * One rule for both composers:
+ * - "command": the first word is a command hq2 runs; never post it.
+ * - "unknown": a single command-shaped word (e.g. `/artifact`): warn, don't post a typo.
+ * - "text": anything else, e.g. a path like `/tmp/build.log` or `/etc is…`: post it as a message.
+ */
+export function classifySlashInput(text: string): "command" | "unknown" | "text" {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return "text";
+  const first = trimmed.split(/\s+/)[0]!.toLowerCase();
+  if (SLASH_COMMAND_NAMES.has(first)) return "command";
+  if (/^\/[a-z][a-z-]*$/.test(trimmed.toLowerCase())) return "unknown";
+  return "text";
+}
+
 type ActiveDialog =
   | null
   | { kind: "review"; request: FrozenPermissionRequest }
@@ -2962,7 +2986,12 @@ export function WorkspaceApp({
       const submittedKey = activeMainDraftKeyRef.current;
       if ((!text && !isRetrySettleOnly) || inFlightSendKeysRef.current.has(submittedKey)) return;
 
-      if (text.startsWith("/") && !isRetrySettleOnly) {
+      const slashKind = isRetrySettleOnly ? "text" : classifySlashInput(text);
+      if (slashKind === "unknown") {
+        pushToast("warn", `Unknown command "${text.split(/\s+/)[0]}". Type /help for commands.`);
+        return;
+      }
+      if (slashKind === "command") {
         draftsRef.current[submittedKey] = "";
         mainPromptRef.current?.setText("");
         const handled = await runSlashCommand(text);
@@ -3464,13 +3493,13 @@ export function WorkspaceApp({
       // /teleport is handled below; /queue targets an agent session, so it stays a reply here.
       {
         const commandText = livePlainText.trim();
-        const first = commandText.startsWith("/") ? commandText.split(/\s+/)[0]!.toLowerCase() : "";
-        if (
-          first &&
-          first !== "/teleport" &&
-          first !== "/queue" &&
-          SLASH_COMMANDS.some((c) => c.label === first)
-        ) {
+        const first = commandText.split(/\s+/)[0]!.toLowerCase();
+        const kind = classifySlashInput(commandText);
+        if (kind === "unknown") {
+          pushToast("warn", `Unknown command "${first}". Type /help for commands.`);
+          return;
+        }
+        if (kind === "command" && first !== "/teleport" && first !== "/queue") {
           draftsRef.current[activeThreadDraftKeyRef.current] = "";
           panelPromptRef.current?.setText("");
           await runSlashCommand(commandText);
