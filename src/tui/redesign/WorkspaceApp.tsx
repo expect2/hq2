@@ -3808,6 +3808,13 @@ export function WorkspaceApp({
         run: () => setLegacyModal({ kind: "settings", section: "appearance" }),
       },
       {
+        id: "settings-agent-prompt",
+        title: "Settings: Agent prompt",
+        section: "Actions",
+        detail: "inspect, edit, or reset unified agent system prompt",
+        run: () => setLegacyModal({ kind: "settings", section: "agent-prompt" }),
+      },
+      {
         id: "ranking",
         title: "Settings: Point person ranking",
         section: "Actions",

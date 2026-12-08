@@ -6,12 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bundlePluginDirectory } from "../src/daemon/plugins/bundler.js";
 import type { Hq2PluginManifest } from "../src/shared/plugin-protocol.js";
 import type {
+  AgentSession,
   DaemonSnapshot,
   ExternalSessionCandidate,
   HarnessProbeResult,
   HostRuntimeState,
   Ide2RepoCandidate,
   InstalledPluginStatus,
+  RenderedSystemPromptPreview,
   Team,
 } from "../src/shared/protocol.js";
 import { loadAllTemplates, loadAllTemplatesAndPrompts } from "../src/shared/templates.js";
@@ -194,6 +196,11 @@ const MODALS: Array<{ name: string; title: string; node: () => ReactNode }> = [
     name: "SettingsModal",
     title: "hq2 Settings",
     node: () => <SettingsModal {...settingsProps()} />,
+  },
+  {
+    name: "SettingsModal (agent-prompt)",
+    title: "hq2 Settings · Agent prompt",
+    node: () => <SettingsModal {...settingsProps({ initialSection: "agent-prompt" })} />,
   },
   {
     name: "SettingsModal (appearance)",
@@ -603,6 +610,210 @@ describe("Settings → Teams", () => {
     expect(tui.lastFrame()).not.toContain("Teams");
     await tui.unmount();
   });
+});
+
+describe("SettingsModal Agent prompt & grouped TemplatesModal", () => {
+  const sampleSessions: AgentSession[] = [
+    {
+      id: "sess-neon",
+      name: "neon",
+      teamId: team.id,
+      role: "lead",
+      boardProfile: "payments-neon",
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: "/workspace/payments",
+      repoRoot: "/workspace/payments",
+      tmuxSession: "hq2-neon",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: NOW,
+      lastActivityAt: NOW,
+    },
+    {
+      id: "sess-miles",
+      name: "miles",
+      boardProfile: "miles",
+      host: "local",
+      harness: "codex",
+      settings: {},
+      cwd: "/workspace/other",
+      tmuxSession: "hq2-miles",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: NOW,
+      lastActivityAt: NOW,
+    },
+  ];
+
+  const previews: Record<string, RenderedSystemPromptPreview> = {
+    "sess-neon": {
+      sessionId: "sess-neon",
+      sessionName: "payments/neon",
+      harness: "claude",
+      kind: "agent",
+      teamName: "payments",
+      role: "lead",
+      templateSource: "builtin",
+      templatePath: "/repo/templates/system/agent-system-prompt.md",
+      appliesNote: "Takes effect at each agent's next launch.",
+      sections: [
+        {
+          id: "identity",
+          label: "IDENTITY & RULES",
+          source: "builtin",
+          content:
+            "hq2 Identity: You are `payments/neon`.\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10",
+        },
+        {
+          id: "team-context",
+          label: "SHARED TEAM CONTEXT",
+          source: "team:payments",
+          content: "Always check Stripe idempotency keys.",
+        },
+        {
+          id: "team-rules",
+          label: "TEAM COOPERATION & ROLE",
+          source: "builtin:jam",
+          content: "Collective Jam shared rules.",
+        },
+      ],
+      fullText: "full text neon",
+    },
+    "sess-miles": {
+      sessionId: "sess-miles",
+      sessionName: "miles",
+      harness: "codex",
+      kind: "agent",
+      templateSource: "user",
+      templatePath: "~/.hq2/templates/system/agent-system-prompt.md",
+      appliesNote: "Takes effect at each agent's next launch.",
+      sections: [
+        {
+          id: "identity",
+          label: "IDENTITY & RULES",
+          source: "user",
+          content: "hq2 Identity: You are `miles` (standalone).",
+        },
+        {
+          id: "standalone-board-rules",
+          label: "STANDALONE BOARD RULES",
+          source: "builtin",
+          content: "Use --as miles when posting on Vercel Board.",
+        },
+        {
+          id: "harness-codex",
+          label: "HARNESS EXTRAS (codex)",
+          source: "builtin",
+          content: "Safe hq2 commands permitted.",
+        },
+      ],
+      fullText: "full text miles",
+    },
+  };
+
+  for (const size of [
+    { columns: 80, rows: 24 },
+    { columns: 140, rows: 36 },
+  ]) {
+    it(`renders SettingsModal → Agent prompt cleanly with agent cycling and scrolling at ${size.columns}x${size.rows}`, async () => {
+      const loadPreview = vi.fn(async (id: string) => previews[id]!);
+      const onRestart = vi.fn(async () => ({ restarted: ["neon", "miles"], failed: [] }));
+      const tui = await renderTui(
+        <SettingsModal
+          {...settingsProps({
+            initialSection: "agent-prompt",
+            teams: [team],
+            sessions: sampleSessions,
+            loadSystemPromptPreview: loadPreview,
+            onRestartAgentsForPrompt: onRestart,
+          })}
+        />,
+        size,
+      );
+      await tui.settle();
+      const firstFrame = tui.lastFrame();
+      expectSingleClosedFrame(firstFrame, size.columns);
+      expect(bracketedKeyHints(firstFrame)).toEqual([]);
+      expect(firstFrame).toContain("Agent System Prompt");
+      expect(firstFrame).toContain("Takes effect at each agent's next launch.");
+      expect(firstFrame).toContain("payments/neon");
+      expect(firstFrame).toContain("IDENTITY & RULES");
+
+      // Scroll down through the preview to reveal later sections
+      for (let i = 0; i < 12; i++) {
+        tui.stdin.write("j");
+      }
+      await tui.settle();
+      const scrolledFrame = tui.lastFrame();
+      expectSingleClosedFrame(scrolledFrame, size.columns);
+      expect(scrolledFrame).toContain("SHARED TEAM CONTEXT");
+
+      // Cycle to second persistent agent (`miles`)
+      tui.stdin.write("]");
+      await tui.settle();
+      const secondFrame = tui.lastFrame();
+      expectSingleClosedFrame(secondFrame, size.columns);
+      expect(secondFrame).toContain("miles");
+      expect(secondFrame).toContain("STANDALONE BOARD RULES");
+
+      // Trigger restart running agents (`R`)
+      tui.stdin.write("R");
+      await tui.settle();
+      expect(onRestart).toHaveBeenCalledTimes(1);
+      expect(tui.lastFrame()).toContain("Restarted 2");
+
+      await tui.unmount();
+    });
+
+    it(`renders TemplatesModal with 3 system prompt groups, descriptions, and cooperation label at ${size.columns}x${size.rows}`, async () => {
+      const data = loadAllTemplatesAndPrompts({ hq2Home: "/tmp/nonexistent-hq2-home" });
+      const tui = await renderTui(
+        <TemplatesModal
+          data={data}
+          repoRoot="/workspace/payments"
+          onEdit={vi.fn(async () => {})}
+          onReset={vi.fn(async () => {})}
+          onRefresh={vi.fn(async () => {})}
+          onClose={vi.fn()}
+        />,
+        size,
+      );
+      await tui.settle();
+      const frame = tui.lastFrame();
+      expectSingleClosedFrame(frame, size.columns);
+      expect(bracketedKeyHints(frame)).toEqual([]);
+
+      // Cooperation templates header & description visible
+      if (size.columns >= 140) {
+        expect(frame).toContain("COOPERATION TEMPLATES (added into system prompt)");
+        expect(frame).toContain("AGENT SYSTEM PROMPT");
+        expect(frame).toContain("MESSAGES SENT TO AGENTS");
+        expect(frame).toContain("BOARD NOTICES");
+      } else {
+        expect(frame).toContain("COOPERATION TEMPLATES");
+        expect(frame).toContain("AGENT SYSTEM PROMPT");
+      }
+
+      // Navigate down into AGENT SYSTEM PROMPT and MESSAGES SENT TO AGENTS and BOARD NOTICES
+      for (let i = 0; i < data.team.length + 12; i++) {
+        tui.stdin.write("j");
+      }
+      await tui.settle();
+      const lowerFrame = tui.lastFrame();
+      expectSingleClosedFrame(lowerFrame, size.columns);
+      expect(lowerFrame).toContain("BOARD NOTICES");
+
+      await tui.unmount();
+    });
+  }
 });
 
 describe("plugin client SDK", () => {

@@ -3,6 +3,7 @@ import { useKeyboard } from "@opentui/react";
 import { useMemo, useRef, useState } from "react";
 import {
   DEFAULT_MAX_HELPERS_PER_AGENT,
+  type AgentSession,
   type AssistantCodeEditPolicy,
   type AssistantStateSnapshot,
   type BoardAuthStatus,
@@ -13,6 +14,8 @@ import {
   type HostConfig,
   type HostRuntimeState,
   type InstalledPluginStatus,
+  type RenderedSystemPromptPreview,
+  type RestartAgentsForPromptResult,
   type Team,
   type UpdateHq2ConfigParams,
 } from "../../shared/protocol.js";
@@ -25,6 +28,7 @@ import { useApp, useTextPaste, useWindowSize } from "../session.js";
 import { insertTextAtCursor } from "../TextInputBox.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { applyTheme, isThemeName, T, THEMES, type ThemeName, truncate } from "../tokens.js";
+import { AgentPromptSection } from "./AgentPromptSection.js";
 import { BoardSetupModal } from "./BoardSetupModal.js";
 import {
   CycleValue,
@@ -47,10 +51,19 @@ import { HostModal } from "./HostModal.js";
 import { PluginModal } from "./PluginModal.js";
 import { TemplatesModal } from "./TemplatesModal.js";
 
-export type SettingsSection = "assistant" | "appearance" | "board" | "teams" | "templates" | "plugins" | "hosts";
+export type SettingsSection =
+  | "assistant"
+  | "agent-prompt"
+  | "appearance"
+  | "board"
+  | "teams"
+  | "templates"
+  | "plugins"
+  | "hosts";
 
 const ALL_SECTIONS: Array<{ id: SettingsSection; label: string; shortcut: string }> = [
   { id: "assistant", label: "Assistant", shortcut: "S" },
+  { id: "agent-prompt", label: "Agent prompt", shortcut: "" },
   { id: "appearance", label: "Appearance", shortcut: "" },
   { id: "board", label: "Board", shortcut: "B" },
   // Shown only when the host can open Team Settings (`onOpenTeamSettings`); no single-letter shortcut.
@@ -122,6 +135,12 @@ export interface SettingsModalProps {
   analyticsEnvPinned?: boolean;
   /** Teams listed in the Teams section (`snapshot.teams`). */
   teams?: Team[];
+  /** Sessions for live preview in the Agent prompt section (`snapshot.sessions`). */
+  sessions?: AgentSession[];
+  /** Loads the exact rendered system prompt for a session (daemon RPC `session.getSystemPrompt`). */
+  loadSystemPromptPreview?: (sessionId: string) => Promise<RenderedSystemPromptPreview>;
+  /** Restarts running persistent agents so edited system prompt takes effect. */
+  onRestartAgentsForPrompt?: () => Promise<RestartAgentsForPromptResult>;
   /**
    * Opens Team Settings for a team (↵ on a Teams row). When absent, the Teams section is hidden.
    */
@@ -819,6 +838,22 @@ export function SettingsModal(props: SettingsModalProps) {
                 ]}
               />
             </DialogFrame>
+          ) : activeSection === "agent-prompt" ? (
+            <AgentPromptSection
+              width={contentW}
+              height={innerH}
+              active={contentFocused}
+              repoRoot={props.repoRoot}
+              templates={props.templates}
+              sessions={props.sessions ?? []}
+              teams={teams}
+              loadPreview={props.loadSystemPromptPreview}
+              onEdit={props.onEditTemplate}
+              onReset={props.onResetTemplate}
+              onRefreshTemplates={props.onRefreshTemplates}
+              onRestartAgents={props.onRestartAgentsForPrompt}
+              onClose={() => updateFocusPane("nav")}
+            />
           ) : activeSection === "appearance" ? (
             <DialogFrame embedded title="Appearance" embeddedAside="saved to tui.json" width={contentW}>
               <FieldRow focused={contentFocused && appearanceField === 0} label="Theme" labelWidth={labelW}>

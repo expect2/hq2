@@ -358,6 +358,25 @@ export function ModalHost(props: ModalHostProps) {
             return backend.removeHost(alias);
           }}
           teams={snapshot.teams}
+          sessions={snapshot.sessions}
+          loadSystemPromptPreview={
+            backend.getSessionSystemPrompt
+              ? (sessionId) => backend.getSessionSystemPrompt!(sessionId)
+              : undefined
+          }
+          onRestartAgentsForPrompt={
+            backend.restartSessionsForPrompt
+              ? async () => {
+                  markActed();
+                  const res = await backend.restartSessionsForPrompt!();
+                  setNotice({
+                    level: res.failed.length > 0 ? "warn" : "info",
+                    text: `Restarted ${res.restarted.length} running agent${res.restarted.length === 1 ? "" : "s"} to apply prompt.`,
+                  });
+                  return res;
+                }
+              : undefined
+          }
           onOpenTeamSettings={
             onOpenTeamSettings
               ? (team) => {
