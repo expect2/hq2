@@ -69,6 +69,7 @@ import {
   buildReaderHelpRows,
   captureShownThrough,
   captureTopPassage,
+  collectMountedItemRects,
   matchReaderCommand,
   restoreTopPassage,
   measureViewportPosition,
@@ -116,6 +117,7 @@ import {
   sessionsWithAssistant,
   liveRequestList,
   canInterruptSession,
+  isAgentMessage,
   messageAuthorName,
   threadDecisionAuthorProfile,
   threadStarterName,
@@ -147,6 +149,7 @@ import {
   classifyPost,
   newCountForThread,
   formatAgo,
+  isWrittenByMe,
   markThreadSeen,
   mergeThreadLists,
   rememberThreadForConversation,
@@ -437,6 +440,14 @@ type ActiveDialog =
  * - Artifacts open in the local browser viewer (served by `hq2d`).
  */
 const EMPTY_TEAM_ITEMS: TeamPageItem[] = [];
+
+/** Default TeamPage selection: the latest-started thread (at the bottom), falling back to index 0 when there are no threads. */
+function defaultTeamItemIndex(items: readonly TeamPageItem[]): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]!.kind === "thread") return i;
+  }
+  return 0;
+}
 
 function threadsSignature(list: readonly BoardThreadSummary[]): string {
   if (list.length === 0) return "";
@@ -1883,6 +1894,8 @@ export function WorkspaceApp({
           isOpenReq && pendingRepliesForThread.length > 0
             ? pendingRepliesForThread[pendingRepliesForThread.length - 1]!.message.text
             : undefined;
+        const starterName = threadStarterName(th, snapshot.sessions, myAccountIds);
+        const starterIsMe = starterName === "You";
         items.push({
           id: th.id,
           message: {
@@ -1895,9 +1908,11 @@ export function WorkspaceApp({
             labels: th.labels,
             replyCount: th.replyCount,
           },
-          authorName: threadStarterName(th, snapshot.sessions, myAccountIds),
+          authorName: starterName,
           authorRole: authorSession?.role,
           authorSession,
+          isMe: starterIsMe,
+          isAgent: !starterIsMe && (!th.isHuman || Boolean(authorSession)),
           replyCount: th.replyCount + pendingRepliesForThread.length,
           isOpenRequest: isOpenReq,
           requestKind: isOpenReq ? "decision" : undefined,
@@ -1916,6 +1931,8 @@ export function WorkspaceApp({
           id: m.id,
           message: m,
           authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
+          isMe: isWrittenByMe(m.by, myAccountIds),
+          isAgent: isAgentMessage(m.by, snapshot.sessions, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -1940,6 +1957,8 @@ export function WorkspaceApp({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
           authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
+          isMe: isWrittenByMe(opt.message.by, myAccountIds),
+          isAgent: isAgentMessage(opt.message.by, snapshot.sessions, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -1964,6 +1983,8 @@ export function WorkspaceApp({
             authorName: member.name,
             authorRole: member.role,
             authorSession: member,
+            isMe: false,
+            isAgent: true,
             replyCount: 0,
             isOpenRequest: true,
             requestKind: pending.kind === "question" ? "question" : "permission",
@@ -1984,6 +2005,8 @@ export function WorkspaceApp({
           id: m.id,
           message: m,
           authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
+          isMe: isWrittenByMe(m.by, myAccountIds),
+          isAgent: isAgentMessage(m.by, snapshot.sessions, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -2004,6 +2027,8 @@ export function WorkspaceApp({
           id: opt.confirmedId ?? opt.tempId,
           message: opt.message,
           authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
+          isMe: isWrittenByMe(opt.message.by, myAccountIds),
+          isAgent: isAgentMessage(opt.message.by, snapshot.sessions, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -2026,6 +2051,8 @@ export function WorkspaceApp({
           },
           authorName: activeSolo.name,
           authorSession: activeSolo,
+          isMe: false,
+          isAgent: true,
           replyCount: 0,
           isOpenRequest: true,
           requestKind: soloPending.kind === "question" ? "question" : "permission",
@@ -2048,7 +2075,9 @@ export function WorkspaceApp({
                 createdAt: it.timestamp ?? new Date().toISOString(),
                 by: { name: "you" },
               },
-              authorName: "you",
+              authorName: "You",
+              isMe: true,
+              isAgent: false,
               replyCount: 0,
             });
           } else if (it.kind === "assistant" && it.text.trim()) {
@@ -2062,6 +2091,8 @@ export function WorkspaceApp({
                 by: { name: "hq2" },
               },
               authorName: "hq2",
+              isMe: false,
+              isAgent: true,
               replyCount: 0,
             });
           }
@@ -2074,7 +2105,9 @@ export function WorkspaceApp({
         items.push({
           id: opt.tempId,
           message: opt.message,
-          authorName: "you",
+          authorName: "You",
+          isMe: true,
+          isAgent: false,
           replyCount: 0,
           pending: opt.pending,
         });
@@ -2280,14 +2313,21 @@ export function WorkspaceApp({
       const replies = allLocal.filter((m) => m.threadId === post.id);
       const latest = replies.at(-1);
       const profile = post.message.by?.profile;
+      const latestAuthorLabel = latest
+        ? latest.by?.profile
+          ? `@${latest.by.profile}`
+          : latest.by?.handle ?? latest.by?.name ?? "human"
+        : undefined;
       pageThreads.push({
         id: post.id,
         channel: chan,
         title: (post.message.text.split(/\r?\n/).find((l) => l.trim()) ?? "").trim().slice(0, 96),
         rootText: post.message.text,
         preview: (latest?.text ?? post.message.text).replace(/\s+/g, " ").trim().slice(0, 140),
-        authorLabel: profile ? `@${profile}` : (post.message.by?.name ?? "human"),
-        isHuman: !profile && post.authorName === "you",
+        authorLabel: profile ? `@${profile}` : (post.message.by?.handle ?? post.message.by?.name ?? "human"),
+        ...(latestAuthorLabel ? { latestAuthorLabel } : {}),
+        ...(latest?.by ? { latestAuthorBy: latest.by } : {}),
+        isHuman: !profile && (post.isMe ?? post.authorName.toLowerCase() === "you"),
         labels: post.message.labels ?? {},
         replyCount: Math.max(post.replyCount, replies.length),
         createdAt: post.message.createdAt,
@@ -2342,6 +2382,7 @@ export function WorkspaceApp({
     readState,
     snapshot.sessions,
     humanHandles,
+    myAccountIds,
     settledIdSet,
     foldExpandedByConv,
   ]);
@@ -2356,16 +2397,26 @@ export function WorkspaceApp({
   const teamSelIdx = useMemo(() => {
     const id = teamSelByConv[activeConvId];
     const idx = id ? teamItems.findIndex((item) => item.id === id) : -1;
-    return idx >= 0 ? idx : 0;
+    if (idx >= 0) return idx;
+    return defaultTeamItemIndex(teamItems);
   }, [teamSelByConv, activeConvId, teamItems]);
-  // The lit row is held by id from the moment the page shows, so a thread that arrives (or one the human just
-  // started) appears above it without moving the highlight under their fingers.
+  // Default selection is the latest-started thread (bottom, right above the composer). Once pinned by id it stays
+  // stable while background updates arrive; if a non-thread item was auto-pinned before threads loaded and the user
+  // hasn't manually moved selection, move to the latest-started thread once threads appear.
   const pinnedTeamSel = teamSelByConv[activeConvId];
   useEffect(() => {
     if (!activePageChannel || teamItems.length === 0) return;
-    if (pinnedTeamSel && teamItems.some((item) => item.id === pinnedTeamSel)) return;
-    const firstId = teamItems[0]!.id;
-    setTeamSelByConv((prev) => (prev[activeConvId] === firstId ? prev : { ...prev, [activeConvId]: firstId }));
+    const pinnedItem = pinnedTeamSel ? teamItems.find((item) => item.id === pinnedTeamSel) : undefined;
+    if (pinnedItem) {
+      const hasThread = teamItems.some((item) => item.kind === "thread");
+      if (pinnedItem.kind === "thread" || !hasThread || teamSelChosenRef.current[activeConvId]) {
+        return;
+      }
+    }
+    const defaultItem = teamItems[defaultTeamItemIndex(teamItems)];
+    if (!defaultItem) return;
+    const nextId = defaultItem.id;
+    setTeamSelByConv((prev) => (prev[activeConvId] === nextId ? prev : { ...prev, [activeConvId]: nextId }));
   }, [activePageChannel, teamItems, pinnedTeamSel, activeConvId]);
   const teamItemsRef = useRef(teamItems);
   teamItemsRef.current = teamItems;
@@ -3052,6 +3103,9 @@ export function WorkspaceApp({
             p.tempId === tempId ? { ...p, pending: false, confirmedId: realId, message: created } : p,
           ),
         );
+        setTeamSelByConv((prev) =>
+          prev[currentConvId] === tempId ? { ...prev, [currentConvId]: realId } : prev,
+        );
       };
       const removeOptReply = (tid: string, tempId: string) => {
         setOptimisticReplies((prev) => {
@@ -3254,8 +3308,9 @@ export function WorkspaceApp({
             },
           };
           setOptimisticPosts((prev) => [...prev, optEntry]);
-          // A team's page lists the newest thread first: the thread just started is at the top.
-          scrollPaneTo("stream", "top");
+          // Slack-style order: the thread just started sits at the bottom right above the composer.
+          setTeamSelByConv((prev) => ({ ...prev, [currentConvId]: tempId }));
+          scrollPaneTo("stream", "bottom");
           const created = extractCreatedMessage(await backend.postBoardMessage(channel, text));
           if (created) {
             // Confirm receipt WITHOUT self-populating `threads` so stale refreshes keep count 1->1->1 (astra 881 #1)
@@ -3293,6 +3348,9 @@ export function WorkspaceApp({
             );
             if (echo) {
               knownReceiptIdsRef.current.add(echo.id);
+              setTeamSelByConv((prev) =>
+                prev[currentConvId] === tempId ? { ...prev, [currentConvId]: echo.id } : prev,
+              );
             } else {
               // Missing receipt AND absent (or ambiguous) on server -> keep draft recoverable with unconfirmed notice (astra 881 #3, 893 #1)
               const newer = draftsRef.current[submittedKey] ?? "";
@@ -3334,7 +3392,10 @@ export function WorkspaceApp({
             },
           };
           setOptimisticPosts((prev) => [...prev, optEntry]);
-          scrollPaneTo("stream", currentTeam || currentGroup ? "top" : "bottom");
+          if (currentTeam || currentGroup) {
+            setTeamSelByConv((prev) => ({ ...prev, [currentConvId]: tempId }));
+          }
+          scrollPaneTo("stream", "bottom");
           const localRes = await backend.sendLocalConversationPost({
             conversationId: currentConvId,
             text,
@@ -4371,6 +4432,46 @@ export function WorkspaceApp({
     },
     [commitThreadSeen, focusContent, openConversationPage, setFocusRegion],
   );
+
+  /** Jumps selection & scroll up to the nearest unread thread above the viewport (or above the current selection). */
+  const jumpToUnreadTeamThreadAbove = useCallback((): boolean => {
+    const items = teamItemsRef.current;
+    if (items.length === 0) return false;
+    const sb = streamScrollRef.current;
+    let targetIdx = -1;
+    if (sb && !sb.isDestroyed) {
+      const top = Math.round(sb.scrollTop);
+      if (top > 0) {
+        const rects = collectMountedItemRects(sb, "tp-row-");
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i]!;
+          if (it.kind !== "thread" || it.newCount <= 0) continue;
+          const rect = rects.get(it.id);
+          if (rect && rect.localTop + rect.height <= top) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+    }
+    if (targetIdx < 0) {
+      const cur = teamSelIdxRef.current;
+      for (let i = cur - 1; i >= 0; i--) {
+        const it = items[i]!;
+        if (it.kind === "thread" && it.newCount > 0) {
+          targetIdx = i;
+          break;
+        }
+      }
+    }
+    if (targetIdx < 0) return false;
+    teamSelIdxRef.current = targetIdx;
+    const conv = activeConvIdRef.current;
+    teamSelChosenRef.current[conv] = true;
+    const id = items[targetIdx]!.id;
+    setTeamSelByConv((prev) => ({ ...prev, [conv]: id }));
+    return true;
+  }, []);
 
   /** Moves the lit row on the team page; it stops at the ends. Returns false when it could not move. */
   const moveTeamSelection = useCallback((delta: number, absolute?: "first" | "last"): boolean => {
@@ -6792,6 +6893,9 @@ export function WorkspaceApp({
           key.preventDefault();
           if (teamItemsRef.current.length > 0) openTeamItem(teamSelIdxRef.current);
           else setFocusRegion("composer");
+        } else if (letter === "[") {
+          key.preventDefault();
+          jumpToUnreadTeamThreadAbove();
         } else if (letter === "r" || letter === "i") {
           key.preventDefault();
           setFocusRegion("composer");
@@ -7401,6 +7505,7 @@ export function WorkspaceApp({
               posts={displayedPosts}
               artifacts={activeArtifacts}
               sessions={snapshot.sessions}
+              myAccountIds={myAccountIds}
               focusedRegion={
                 !overlayOpen && !readerPrompt && focusRegion === "composer"
                   ? "composer"
@@ -8260,6 +8365,7 @@ export function WorkspaceApp({
               <text fg={T.ink}>{"↑ ↓           choose · in your text: move the cursor · ← back · → open"}</text>
               <text fg={T.ink}>{"Tab           complete a name after @ or a command after /"}</text>
               <text fg={T.ink}>{"Ctrl+K / :    jump to a team, agent or command · Ctrl+] next request for you"}</text>
+              <text fg={T.ink}>{"[             jump to the nearest unread thread scrolled above (team threads)"}</text>
               <text fg={T.dim}>Reading keys:</text>
               <scrollbox
                 focused={true}

@@ -200,8 +200,8 @@ describe("who wrote each reply in a thread", () => {
     const tui = await openThread(MY_ID);
     try {
       const frame = tui.lastFrame();
-      expect(authorAbove(frame, "MINE_ONE")).toMatch(/^you\s/);
-      expect(authorAbove(frame, "AGENT_TWO")).toMatch(/^monk\s/);
+      expect(authorAbove(frame, "MINE_ONE")).toMatch(/^▌\s+You\s/);
+      expect(authorAbove(frame, "AGENT_TWO")).toMatch(/^monk\s+agent\s/);
       expect(authorAbove(frame, "NAMED_THREE")).toMatch(/^Dana\s/);
       expect(authorAbove(frame, "UNNAMED_FOUR")).toMatch(/^someone\s/);
       expect(frame).not.toContain(MY_ID);
@@ -218,7 +218,7 @@ describe("who wrote each reply in a thread", () => {
       expect(authorAbove(frame, "MINE_ONE")).toMatch(/^someone\s/);
       expect(authorAbove(frame, "NAMED_THREE")).toMatch(/^Dana\s/);
       expect(authorAbove(frame, "UNNAMED_FOUR")).toMatch(/^someone\s/);
-      expect(frame).not.toMatch(/^\s*you\s/m);
+      expect(frame).not.toMatch(/^\s*(?:▌\s+)?[Yy]ou\s/m);
       expect(frame).not.toContain(MY_ID);
       expect(frame).not.toContain(OTHER_ID);
     } finally {

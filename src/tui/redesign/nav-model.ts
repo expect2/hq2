@@ -1,6 +1,6 @@
 import type { AgentSession, BoardMessage, BoardThread, BoardThreadSummary, WorkStatus } from "../../shared/protocol.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
-import { resolveDisplayAuthorName, stripInlineMarkdown, threadStarterName } from "./model.js";
+import { latestReplyAuthorName, resolveDisplayAuthorName, stripInlineMarkdown, threadStarterName } from "./model.js";
 
 /**
  * Navigation model for the "threads first" workspace (UX rework, steps 1 and 2).
@@ -297,8 +297,12 @@ export interface TeamThreadRow {
   newExact: boolean;
   /** Author of the first post, as shown. */
   startedBy: string;
+  /** Author of the latest reply (when `replyCount > 0` and known), for `name: text` previews. */
+  latestAuthor?: string;
   /** Latest text in the thread, one line. */
   latestText: string;
+  /** When the thread was started (used for ascending Slack-style sort & day breaks). */
+  createdAt: string;
   updatedAt: string;
   /** Set when the thread is an open decision or question for the human. */
   asksYou: boolean;
@@ -400,6 +404,8 @@ export function buildTeamPage(options: {
         (labels.request === "decision" || labels.request === "question") &&
         !options.settledIds?.has(th.id);
       const boundWorks = worksByThread.get(th.id);
+      const latestAuthor =
+        th.replyCount > 0 ? latestReplyAuthorName(th, options.sessions, options.myAccountIds) : undefined;
       threadRows.push({
         kind: "thread",
         id: th.id,
@@ -408,7 +414,9 @@ export function buildTeamPage(options: {
         newCount: newCountForThread(th, options.readState),
         newExact: isNewCountExact(th, options.readState),
         startedBy: threadStarterName(th, options.sessions, options.myAccountIds),
+        ...(latestAuthor ? { latestAuthor } : {}),
         latestText: th.replyCount > 0 ? oneLine(th.preview) : "",
+        createdAt: th.createdAt,
         updatedAt: th.updatedAt,
         asksYou,
         ...(labels.artifact ? { artifactRef: labels.artifact } : {}),
@@ -430,10 +438,19 @@ export function buildTeamPage(options: {
     }
   }
 
-  threadRows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  // Slack-style order: oldest-started at the top, latest-started at the bottom right above the composer.
+  threadRows.sort((a, b) => {
+    const aMs = Date.parse(a.createdAt);
+    const bMs = Date.parse(b.createdAt);
+    if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs - bMs;
+    const cmp = a.createdAt.localeCompare(b.createdAt);
+    if (cmp !== 0) return cmp;
+    return a.id.localeCompare(b.id);
+  });
   otherRows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-  const rows: TeamPageRow[] = [...threadRows];
+  // Folded agent messages & notices sit above the threads so the latest-started thread stays right above the box.
+  const rows: TeamPageRow[] = [];
   if (otherRows.length > 0) {
     const notices = otherRows.filter((r) => r.isNotice).length;
     rows.push({
@@ -445,6 +462,7 @@ export function buildTeamPage(options: {
     });
     if (options.foldExpanded) rows.push(...otherRows);
   }
+  rows.push(...threadRows);
   return {
     rows,
     threadCount: threadRows.length,
@@ -510,7 +528,7 @@ export function agentStateWord(
   return { word: "idle", tone: "muted" };
 }
 
-/** "8 hours ago", "3 days ago", "just now": relative times in words for the team page. */
+/** "8 hours ago", "3 days ago", "just now": relative times in words for list rows. */
 export function formatAgo(iso: string | undefined, nowMs = Date.now()): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
@@ -523,6 +541,99 @@ export function formatAgo(iso: string | undefined, nowMs = Date.now()): string {
   if (hr < 24) return `${hr} ${hr === 1 ? "hour" : "hours"} ago`;
   const days = Math.floor(hr / 24);
   return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Conversation clock times, day breaks, and speaker turn grouping (A30).
+// ---------------------------------------------------------------------------------------------------------------
+
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
+/** Maximum elapsed time between two consecutive messages from the same speaker to group under one turn header. */
+export const SPEAKER_TURN_GROUP_MS = 5 * 60_000;
+
+function startOfLocalDayMs(ms: number): number {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+/** Local calendar day key (`YYYY-MM-DD`) for day-break comparison, or null when invalid. */
+export function calendarDayKey(iso: string | undefined): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * Label for a centered day-break divider:
+ * - Today -> "Today"
+ * - Yesterday -> "Yesterday"
+ * - Earlier -> "Mon 7 Dec"
+ */
+export function formatDayBreakLabel(iso: string | undefined, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffDays = Math.round((startOfLocalDayMs(nowMs) - startOfLocalDayMs(ms)) / 86_400_000);
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  const d = new Date(ms);
+  return `${DAY_NAMES[d.getDay()]} ${d.getDate()} ${MONTH_NAMES[d.getMonth()]}`;
+}
+
+/**
+ * Clock timestamp for message headers and thread meta lines:
+ * - Same local day: `09:05` (24-hour zero-padded)
+ * - Earlier this week (1..6 days ago): `Mon 09:05`
+ * - Older: `7 Dec 09:05`
+ */
+export function formatMessageClockTime(iso: string | undefined, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const diffDays = Math.round((startOfLocalDayMs(nowMs) - startOfLocalDayMs(ms)) / 86_400_000);
+  if (diffDays === 0) return hm;
+  if (diffDays >= 1 && diffDays <= 6) return `${DAY_NAMES[d.getDay()]} ${hm}`;
+  return `${d.getDate()} ${MONTH_NAMES[d.getMonth()]} ${hm}`;
+}
+
+/** Stable identity key for deciding whether two consecutive messages belong to the same speaker turn. */
+export function speakerTurnKey(opts: {
+  isMe: boolean;
+  isAgent: boolean;
+  authorName: string;
+  handle?: string;
+}): string {
+  if (opts.isMe) return "me";
+  if (opts.isAgent) return `agent:${opts.authorName.trim().toLowerCase()}`;
+  const handle = opts.handle?.trim();
+  return handle ? `human:${handle}` : `human:${opts.authorName.trim().toLowerCase()}`;
+}
+
+/**
+ * True when `cur` continues `prev`'s speaker turn: same speaker, same calendar day, within 5 minutes (`<= 5 * 60_000` ms),
+ * and not separated by a boundary (day break, marker, hidden gap, artifact, request, pending change).
+ */
+export function canGroupSpeakerTurn(
+  prev: { speakerKey: string; createdAt: string; pending?: boolean; breaksAfter?: boolean },
+  cur: { speakerKey: string; createdAt: string; pending?: boolean; breaksBefore?: boolean },
+): boolean {
+  if (prev.breaksAfter || cur.breaksBefore) return false;
+  if (prev.pending || cur.pending) return false;
+  if (prev.speakerKey !== cur.speakerKey) return false;
+  const prevDay = calendarDayKey(prev.createdAt);
+  const curDay = calendarDayKey(cur.createdAt);
+  if (!prevDay || !curDay || prevDay !== curDay) return false;
+  const prevMs = Date.parse(prev.createdAt);
+  const curMs = Date.parse(cur.createdAt);
+  if (!Number.isFinite(prevMs) || !Number.isFinite(curMs)) return false;
+  const delta = curMs - prevMs;
+  return delta >= 0 && delta <= SPEAKER_TURN_GROUP_MS;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

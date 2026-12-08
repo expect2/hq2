@@ -1,11 +1,21 @@
 import { MouseButton, type MouseEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core";
-import { memo, useEffect, useRef, type MutableRefObject, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge } from "../wordmark.js";
 import type { ComposerAudiencePreview } from "./model.js";
-import { foldLabel, formatAgo, type TeamPageItem } from "./nav-model.js";
+import {
+  calendarDayKey,
+  foldLabel,
+  formatAgo,
+  formatDayBreakLabel,
+  formatMessageClockTime,
+  type TeamPageItem,
+  type TeamThreadRow,
+} from "./nav-model.js";
+import { collectMountedItemRects } from "./less-reader.js";
 import { nativeScrollbarOptions } from "./native-list.js";
+import { DayBreakDivider } from "./ConversationParts.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
 
@@ -31,6 +41,8 @@ export interface TeamPageProps {
   /** Posts still on their way to the Board; their row says "sending…". */
   sendingIds?: ReadonlySet<string>;
   reducedMotion?: boolean;
+  /** Optional clock override for deterministic timestamp & day-break rendering in tests. */
+  nowMs?: number;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   draftKey: string;
   draftsRef: MutableRefObject<Record<string, string>>;
@@ -56,10 +68,12 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
   selected: boolean;
   typing: boolean;
   sending: boolean;
+  marginTop?: number;
+  nowMs?: number;
   width: number;
   onOpenItem: (index: number) => void;
 }) {
-  const { item, index, selected, typing, sending, width } = props;
+  const { item, index, selected, typing, sending, marginTop = 0, nowMs, width } = props;
   const bg = selected ? T.selection : T.paper;
   const innerW = Math.max(20, width - 6);
   const marker = (
@@ -79,7 +93,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
 
   if (item.kind === "request") {
     const what = item.requestKind === "question" ? "asks you a question" : "asks your permission";
-    const head = `${item.agentName} ${what} · ${formatAgo(item.requestedAt)}`;
+    const head = `${item.agentName} ${what} · ${formatAgo(item.requestedAt, nowMs)}`;
     return (
       <box
         id={`tp-row-${item.id}`}
@@ -115,8 +129,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
         width={width - 1}
         paddingLeft={1}
         paddingRight={2}
-        marginTop={1}
-        marginBottom={item.expanded ? 1 : 0}
+        marginTop={marginTop}
         flexDirection="row"
         justifyContent="space-between"
         backgroundColor={bg}
@@ -140,7 +153,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
         ? `${item.from} to ${item.to}`
         : item.from;
     const tail = item.replyCount > 0 ? ` · ${plural(item.replyCount, "reply", "replies")}` : "";
-    const head = `${who} · ${formatAgo(item.createdAt)}${tail}`;
+    const head = `${who} · ${formatAgo(item.createdAt, nowMs)}${tail}`;
     const headW = Math.min(displayWidth(head), Math.max(16, Math.floor(innerW * 0.45)));
     return (
       <box
@@ -164,30 +177,36 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
     );
   }
 
-  // A thread.
-  const counts: string[] = [];
-  if (item.replyCount > 0) counts.push(plural(item.replyCount, "reply", "replies"));
-  else counts.push("no replies yet");
-  const newText =
-    item.newCount > 0 ? (item.newExact ? `${item.newCount} new` : "new replies") : "";
-  const rightPlain = [
-    item.asksYou ? "asks you" : "",
-    counts.join(" · "),
-    newText,
-  ]
+  // A thread (A30 3-line layout + optional helper line):
+  //   Line 1: selection marker + title
+  //   Line 2: <startedBy> · <clockTime> · <replyCount> [· last <clockTime>] ...   [asks you · ] [● new]
+  //   Line 3: <latestAuthor>: <latestText> (dim, when replyCount > 0 && latestText)
+  const emphasised = item.newCount > 0 || item.asksYou;
+  const startClock = formatMessageClockTime(item.createdAt, nowMs);
+  const lastClock = item.replyCount > 0 ? formatMessageClockTime(item.updatedAt, nowMs) : "";
+  const replyLabel = item.replyCount > 0 ? plural(item.replyCount, "reply", "replies") : "no replies yet";
+  const rightPlain = [item.asksYou ? "asks you" : "", item.newCount > 0 ? "● new" : ""]
     .filter(Boolean)
     .join(" · ");
-  const titleW = Math.max(12, innerW - displayWidth(rightPlain) - 3);
-  const emphasised = item.newCount > 0 || item.asksYou;
-  const second = [
-    `started by ${item.startedBy}`,
-    `newest ${formatAgo(item.updatedAt)}`,
+  const rightW = displayWidth(rightPlain);
+  const metaLeftBudget = Math.max(12, innerW - 2 - (rightW > 0 ? rightW + 2 : 0));
+  const metaLeft = [
+    item.startedBy,
+    startClock,
+    replyLabel,
+    lastClock ? `last ${lastClock}` : "",
     item.artifactRef ? `artifact ${item.artifactRef}` : "",
     sending ? "sending…" : "",
     typing ? "someone is typing…" : "",
   ]
     .filter(Boolean)
     .join(" · ");
+  const latestLine =
+    item.replyCount > 0 && item.latestText
+      ? item.latestAuthor
+        ? `${item.latestAuthor}: ${item.latestText}`
+        : item.latestText
+      : "";
 
   return (
     <box
@@ -196,36 +215,39 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
       width={width - 1}
       paddingLeft={1}
       paddingRight={2}
-      marginBottom={1}
+      marginTop={marginTop}
       backgroundColor={bg}
       onMouse={handleRowMouse}
     >
-      <box height={1} flexDirection="row" justifyContent="space-between">
+      <box height={1} flexDirection="row">
         <text wrapMode="none">
           {marker}
           <span fg={emphasised || selected ? T.ink : T.dim}>
             {emphasised || selected ? (
-              <b>{truncateToWidth(item.title, titleW)}</b>
+              <b>{truncateToWidth(item.title, innerW)}</b>
             ) : (
-              truncateToWidth(item.title, titleW)
+              truncateToWidth(item.title, innerW)
             )}
           </span>
         </text>
-        <text wrapMode="none">
-          {item.asksYou ? <span fg={T.warn}>asks you · </span> : null}
-          <span fg={T.muted}>{counts.join(" · ")}</span>
-          {newText ? (
-            <span fg={T.ink}>
-              {" · "}
-              <b>{newText}</b>
-            </span>
-          ) : null}
-        </text>
       </box>
-      <text wrapMode="none" fg={typing ? T.working : T.muted}>
-        {"    "}
-        {truncateToWidth(second, innerW - 2)}
-      </text>
+      <box height={1} flexDirection="row" justifyContent="space-between">
+        <text wrapMode="none" fg={typing ? T.working : T.muted}>
+          {"    "}
+          {truncateToWidth(metaLeft, metaLeftBudget)}
+        </text>
+        {rightW > 0 ? (
+          <text wrapMode="none">
+            {item.asksYou ? <span fg={T.warn}>asks you</span> : null}
+            {item.asksYou && item.newCount > 0 ? <span fg={T.muted}>{" · "}</span> : null}
+            {item.newCount > 0 ? (
+              <span fg={T.focus}>
+                <b>● new</b>
+              </span>
+            ) : null}
+          </text>
+        ) : null}
+      </box>
       {item.works && item.works.length > 0 ? (
         <text
           wrapMode="none"
@@ -253,10 +275,10 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
           )}
         </text>
       ) : null}
-      {item.latestText ? (
+      {latestLine ? (
         <text wrapMode="none" fg={T.dim}>
           {"    "}
-          {truncateToWidth(item.latestText, innerW - 2)}
+          {truncateToWidth(latestLine, innerW - 2)}
         </text>
       ) : null}
     </box>
@@ -264,36 +286,108 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
 });
 
 /**
- * A team's (or group's) page: its threads first, newest activity on top, each with its latest reply; agents waiting
- * for the human above them; messages agents sent each other folded into one line below. One message box at the
- * bottom starts a new thread. The lit row is always visible, so it is always clear what Enter will open.
+ * A team's (or group's) page (A30 Slack-style layout):
+ * - Threads sorted by start time (`createdAt` ascending), latest-started at the bottom right above the composer.
+ * - Centered calendar day breaks between threads started on different days.
+ * - Folded agent messages / notices sit above the threads; agents waiting for you sit above that.
+ * - When an unread thread is scrolled out of view above, the THREADS header shows `↑ N with new replies` (`[` jumps).
  */
 export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
-  const { width, height, title, subtitle, items, selectedIndex, narrowMode, awaitingTotal } = props;
+  const { width, height, title, subtitle, items, selectedIndex, narrowMode, awaitingTotal, draftKey, nowMs } = props;
   const localScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const setRef = (el: ScrollBoxRenderable | null) => {
     localScrollRef.current = el;
     if (props.scrollboxRef) props.scrollboxRef.current = el;
   };
 
+  const unreadThreadIds = useMemo(
+    () =>
+      new Set(
+        items
+          .filter((i): i is TeamThreadRow => i.kind === "thread" && i.newCount > 0)
+          .map((i) => i.id),
+      ),
+    [items],
+  );
+  const [unreadAboveCount, setUnreadAboveCount] = useState(0);
+
+  const measureUnreadAbove = useCallback(() => {
+    const sb = localScrollRef.current;
+    if (!sb || sb.isDestroyed || unreadThreadIds.size === 0) {
+      setUnreadAboveCount(0);
+      return;
+    }
+    const top = Math.round(sb.scrollTop);
+    if (top <= 0) {
+      setUnreadAboveCount(0);
+      return;
+    }
+    const rects = collectMountedItemRects(sb, "tp-row-");
+    let count = 0;
+    for (const id of unreadThreadIds) {
+      const rect = rects.get(id);
+      if (rect && rect.localTop + rect.height <= top) {
+        count += 1;
+      }
+    }
+    setUnreadAboveCount(count);
+  }, [unreadThreadIds]);
+
   const selectedId = items[selectedIndex]?.id;
+  const itemsLen = items.length;
   useEffect(() => {
     const sb = localScrollRef.current;
     if (!sb || sb.isDestroyed || !selectedId) return;
-    if (selectedIndex === 0) {
-      sb.scrollTo(0);
+    let cancelled = false;
+    const syncScroll = () => {
+      if (cancelled || sb.isDestroyed) return;
+      if (selectedIndex === 0) {
+        sb.scrollTo(0);
+      } else if (selectedIndex === itemsLen - 1) {
+        sb.scrollTo(Infinity);
+      } else {
+        sb.scrollChildIntoView(`tp-row-${selectedId}`, { align: "nearest", inset: 1 });
+      }
+      measureUnreadAbove();
+    };
+    syncScroll();
+    sb.afterLayout(() => {
+      syncScroll();
+      if (!cancelled && !sb.isDestroyed) sb.afterLayout(measureUnreadAbove);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, selectedIndex, itemsLen, draftKey, measureUnreadAbove]);
+
+  useEffect(() => {
+    const sb = localScrollRef.current;
+    if (!sb || sb.isDestroyed) {
+      setUnreadAboveCount(0);
       return;
     }
-    sb.scrollChildIntoView(`tp-row-${selectedId}`, { align: "nearest", inset: 1 });
-  }, [selectedId, selectedIndex]);
+    measureUnreadAbove();
+    const bar = sb.verticalScrollBar;
+    bar.on("change", measureUnreadAbove);
+    sb.afterLayout(measureUnreadAbove);
+    return () => {
+      bar.off("change", measureUnreadAbove);
+    };
+  }, [measureUnreadAbove, width, height, itemsLen]);
 
   const innerW = Math.max(24, width - 4);
+  const rowWidth = Math.max(20, width - 1);
   const threadCount = items.filter((i) => i.kind === "thread").length;
   const requestCount = items.filter((i) => i.kind === "request").length;
   const titleW = Math.max(10, Math.floor(innerW * 0.45));
-  const firstThreadIdx = items.findIndex((i) => i.kind !== "request");
+  const firstNonRequestIdx = items.findIndex((i) => i.kind !== "request");
+  const showPinnedThreadsHeader = requestCount === 0 || unreadAboveCount > 0;
+  const unreadHint = unreadAboveCount > 0 ? `↑ ${unreadAboveCount} with new replies` : "";
 
   const body: ReactNode[] = [];
+  let prevThreadDayKey: string | null = null;
+  let seenNonRequestBeforeThread = false;
+
   items.forEach((item, idx) => {
     if (idx === 0 && item.kind === "request") {
       body.push(
@@ -304,37 +398,129 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
         </box>,
       );
     }
-    if (idx === firstThreadIdx) {
+    if (idx === firstNonRequestIdx && !showPinnedThreadsHeader) {
       body.push(
-        <box key="h-threads" height={1} paddingLeft={3} marginBottom={1} marginTop={requestCount > 0 ? 1 : 0}>
+        <box
+          key="h-threads"
+          height={1}
+          width={rowWidth}
+          paddingLeft={2}
+          paddingRight={2}
+          marginBottom={1}
+          marginTop={requestCount > 0 ? 1 : 0}
+          flexDirection="row"
+          justifyContent="space-between"
+        >
           <text fg={T.muted} wrapMode="none">
             THREADS
           </text>
+          {unreadHint ? (
+            <text fg={T.focus} wrapMode="none">
+              {unreadHint}
+            </text>
+          ) : null}
         </box>,
       );
-      if (threadCount === 0) {
+    }
+
+    if (item.kind === "fold" || item.kind === "agent-message") {
+      seenNonRequestBeforeThread = true;
+      body.push(
+        <TeamPageRowView
+          key={item.id}
+          item={item}
+          index={idx}
+          selected={idx === selectedIndex}
+          typing={false}
+          sending={Boolean(props.sendingIds?.has(item.id))}
+          nowMs={nowMs}
+          width={width}
+          onOpenItem={props.onOpenItem}
+        />,
+      );
+      if (threadCount === 0 && idx === items.length - 1) {
         body.push(
-          <box key="h-empty" height={1} paddingLeft={3} marginBottom={1}>
+          <box key="h-empty" height={1} paddingLeft={3} marginTop={1}>
             <text fg={T.muted} wrapMode="none">
               No threads yet. Type below to start one.
             </text>
           </box>,
         );
       }
+      return;
     }
+
+    if (item.kind === "thread") {
+      const dayKey = calendarDayKey(item.createdAt);
+      const showDayBreak = Boolean(dayKey && dayKey !== prevThreadDayKey);
+      if (showDayBreak) {
+        body.push(
+          <DayBreakDivider
+            key={`tp-day-${dayKey}-${idx}`}
+            label={formatDayBreakLabel(item.createdAt, nowMs)}
+            width={rowWidth}
+            ground={T.paper}
+            marginTop={prevThreadDayKey !== null || seenNonRequestBeforeThread ? 1 : 0}
+          />,
+        );
+      }
+      const isFirstThreadWithoutDayBreak = !showDayBreak && prevThreadDayKey === null;
+      const threadMarginTop = showDayBreak
+        ? 0
+        : isFirstThreadWithoutDayBreak
+          ? seenNonRequestBeforeThread
+            ? 1
+            : 0
+          : 1;
+      prevThreadDayKey = dayKey ?? prevThreadDayKey;
+
+      body.push(
+        <TeamPageRowView
+          key={item.id}
+          item={item}
+          index={idx}
+          selected={idx === selectedIndex}
+          typing={Boolean(props.typingThreadIds?.has(item.id))}
+          sending={Boolean(props.sendingIds?.has(item.id))}
+          marginTop={threadMarginTop}
+          nowMs={nowMs}
+          width={width}
+          onOpenItem={props.onOpenItem}
+        />,
+      );
+      return;
+    }
+
+    // request row
     body.push(
       <TeamPageRowView
         key={item.id}
         item={item}
         index={idx}
         selected={idx === selectedIndex}
-        typing={item.kind === "thread" && Boolean(props.typingThreadIds?.has(item.id))}
+        typing={false}
         sending={Boolean(props.sendingIds?.has(item.id))}
+        nowMs={nowMs}
         width={width}
         onOpenItem={props.onOpenItem}
       />,
     );
   });
+
+  if (requestCount > 0 && firstNonRequestIdx === -1) {
+    body.push(
+      <box key="h-threads-empty" height={1} paddingLeft={2} marginTop={1}>
+        <text fg={T.muted} wrapMode="none">
+          THREADS
+        </text>
+      </box>,
+      <box key="h-empty" height={1} paddingLeft={3} marginTop={1}>
+        <text fg={T.muted} wrapMode="none">
+          No threads yet. Type below to start one.
+        </text>
+      </box>,
+    );
+  }
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -388,6 +574,28 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
         </box>
       ) : null}
 
+      {showPinnedThreadsHeader ? (
+        <box
+          height={1}
+          flexShrink={0}
+          width={width}
+          paddingLeft={2}
+          paddingRight={2}
+          flexDirection="row"
+          justifyContent="space-between"
+          backgroundColor={T.paper}
+        >
+          <text fg={T.muted} wrapMode="none">
+            THREADS
+          </text>
+          {unreadHint ? (
+            <text fg={T.focus} wrapMode="none">
+              {unreadHint}
+            </text>
+          ) : null}
+        </box>
+      ) : null}
+
       {/* Focused in reading mode, like the conversation and thread bodies: the renderer then also routes a wheel
           step here when its hit test finds nothing under the pointer. Keys are handled by the workspace first. */}
       <scrollbox
@@ -400,22 +608,15 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
         backgroundColor={T.paper}
         viewportCulling={true}
         verticalScrollbarOptions={nativeScrollbarOptions(T.paper)}
-        paddingTop={1}
+        paddingTop={showPinnedThreadsHeader ? 0 : 1}
       >
-        <box flexDirection="column" paddingBottom={1}>
+        <box flexDirection="column" paddingBottom={0}>
           {items.length === 0 ? (
-            <>
-              <box height={1} paddingLeft={3} marginBottom={1}>
-                <text fg={T.muted} wrapMode="none">
-                  THREADS
-                </text>
-              </box>
-              <box height={1} paddingLeft={3}>
-                <text fg={T.muted} wrapMode="none">
-                  No threads yet. Type below to start one.
-                </text>
-              </box>
-            </>
+            <box height={1} paddingLeft={3} marginTop={1}>
+              <text fg={T.muted} wrapMode="none">
+                No threads yet. Type below to start one.
+              </text>
+            </box>
           ) : (
             body
           )}

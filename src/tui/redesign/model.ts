@@ -465,7 +465,7 @@ export function resolveDisplayAuthorName(
 export const UNKNOWN_HUMAN_LABEL = "someone";
 
 /**
- * The name shown over a message in the new UI: the agent's name for an agent, "you" when the signed-in human wrote
+ * The name shown over a message in the new UI: the agent's name for an agent, "You" when the signed-in human wrote
  * it (`isWrittenByMe`, against the Board account id the sign-in reports), else the other person's display name,
  * or "someone" when it has none. A handle is never shown: the Board's is an opaque id.
  */
@@ -474,11 +474,38 @@ export function messageAuthorName(
   sessions: readonly AgentSession[],
   myAccountIds: readonly string[] = [],
 ): string {
-  if (by?.profile) return resolveDisplayAuthorName(by.profile, sessions);
-  if (isWrittenByMe(by, myAccountIds)) return "you";
+  if (by?.profile) {
+    const shown = resolveDisplayAuthorName(by.profile, sessions);
+    return shown === "you" ? "You" : shown;
+  }
+  if (isWrittenByMe(by, myAccountIds)) return "You";
   const name = by?.name?.trim();
   const shown = name ? resolveDisplayAuthorName(name, sessions) : "";
   return shown && shown !== "you" ? shown : UNKNOWN_HUMAN_LABEL;
+}
+
+/**
+ * True when a message was written by an agent (has a non-human agent profile, matches an agent session,
+ * or is `hq2` assistant). False for the signed-in human (`You`) and for human colleagues.
+ */
+export function isAgentMessage(
+  by: BoardMessage["by"],
+  sessions: readonly AgentSession[],
+  myAccountIds: readonly string[] = [],
+): boolean {
+  if (isWrittenByMe(by, myAccountIds)) return false;
+  if (by?.profile) {
+    return resolveDisplayAuthorName(by.profile, sessions) !== "you";
+  }
+  const rawName = by?.name?.trim().replace(/^@?(?:hq2\/)?/i, "").toLowerCase();
+  if (!rawName) return false;
+  if (rawName === "hq2" || rawName === "assistant") return true;
+  return sessions.some(
+    (s) =>
+      s.boardProfile?.toLowerCase() === rawName ||
+      s.name.toLowerCase() === rawName ||
+      s.id.toLowerCase() === rawName,
+  );
 }
 
 /**
@@ -491,13 +518,43 @@ export function threadStarterName(
   sessions: readonly AgentSession[],
   myAccountIds: readonly string[] = [],
 ): string {
-  if (!th.isHuman) return resolveDisplayAuthorName(th.authorLabel, sessions);
+  if (!th.isHuman) {
+    const shown = resolveDisplayAuthorName(th.authorLabel, sessions);
+    return shown === "you" ? "You" : shown;
+  }
   const label = th.authorLabel?.trim() ?? "";
-  if (label.toLowerCase() === "you") return "you";
-  if (label && myAccountIds.some((id) => id === label)) return "you";
+  if (label.toLowerCase() === "you") return "You";
+  if (label && myAccountIds.some((id) => id === label)) return "You";
   // Not mine: a display name is shown, an opaque account id or a missing author is not.
   if (!label || label.toLowerCase() === "human" || /^[A-Za-z0-9]{20,}$/.test(label)) return UNKNOWN_HUMAN_LABEL;
-  return resolveDisplayAuthorName(label, sessions);
+  const shown = resolveDisplayAuthorName(label, sessions);
+  return shown === "you" ? "You" : shown;
+}
+
+/** Resolves the display author of a thread summary's latest reply, or undefined if unavailable. */
+export function latestReplyAuthorName(
+  th: Pick<BoardThreadSummary, "latestAuthorLabel" | "latestAuthorBy">,
+  sessions: readonly AgentSession[],
+  myAccountIds: readonly string[] = [],
+): string | undefined {
+  if (th.latestAuthorBy) {
+    return messageAuthorName(th.latestAuthorBy, sessions, myAccountIds);
+  }
+  const label = th.latestAuthorLabel?.trim();
+  if (!label) return undefined;
+  if (label.startsWith("@")) {
+    const shown = resolveDisplayAuthorName(label, sessions);
+    return shown === "you" ? "You" : shown;
+  }
+  const cleanLower = label.replace(/^hq2\//i, "").toLowerCase();
+  const matched = sessions.find(
+    (s) =>
+      s.boardProfile?.toLowerCase() === cleanLower ||
+      s.name.toLowerCase() === cleanLower ||
+      s.id.toLowerCase() === cleanLower,
+  );
+  if (matched) return matched.name;
+  return threadStarterName({ authorLabel: label, isHuman: true }, sessions, myAccountIds);
 }
 
 export function buildActivityItems(options: {

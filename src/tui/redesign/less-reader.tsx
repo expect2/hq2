@@ -433,7 +433,7 @@ export function restoreTopPassage(
  * Walks the scrollbox's laid-out child tree ONCE in O(N) (~0.1–0.2 ms for 751 items; avoids O(N²)
  * `findDescendantById` loops) to collect exact native `(localTop, height)` for every rendered item row.
  */
-function collectMountedItemRects(
+export function collectMountedItemRects(
   sb: ScrollBoxRenderable,
   nodeIdPrefix: string,
 ): Map<string, { localTop: number; height: number }> {

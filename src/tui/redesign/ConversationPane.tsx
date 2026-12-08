@@ -17,10 +17,20 @@ import { Hq2CompactBadge, Hq2Wordmark } from "../wordmark.js";
 import {
   findArtifactForMessage,
   formatSpecTimestamp,
+  isAgentMessage,
   resolveDisplayAuthorName,
   type ComposerAudiencePreview,
   type WorkspaceNavTarget,
 } from "./model.js";
+import {
+  calendarDayKey,
+  canGroupSpeakerTurn,
+  formatDayBreakLabel,
+  formatMessageClockTime,
+  isWrittenByMe,
+  speakerTurnKey,
+} from "./nav-model.js";
+import { DayBreakDivider, SELECTED_BAR_BORDER, YOUR_BAND_BORDER } from "./ConversationParts.js";
 import {
   nativeScrollbarOptions,
   useHq2MarkdownStyle,
@@ -44,6 +54,10 @@ export interface StreamPostItem {
   authorName: string;
   authorRole?: string;
   authorSession?: AgentSession;
+  /** True when written by the signed-in human (`You`). */
+  isMe?: boolean;
+  /** True when written by an agent (shows dim `agent` tag in header). */
+  isAgent?: boolean;
   replyCount: number;
   artifact?: ArtifactSummary;
   isOpenRequest?: boolean;
@@ -77,6 +91,10 @@ export interface ConversationPaneProps {
   posts: readonly StreamPostItem[];
   artifacts: readonly ArtifactSummary[];
   sessions?: readonly AgentSession[];
+  /** Signed-in human Board account ids for `isWrittenByMe` fallback. */
+  myAccountIds?: readonly string[];
+  /** Optional clock override for deterministic timestamp & day-break rendering in tests. */
+  nowMs?: number;
   focusedRegion: "main" | "composer" | "other";
   selectedPostIndex: number;
   selectedCardActionIndex?: number;
@@ -131,7 +149,11 @@ export interface ConversationPaneProps {
 const ConversationPostRow = memo(function ConversationPostRow(props: {
   post: StreamPostItem;
   postIdx: number;
+  isMe: boolean;
+  isAgent: boolean;
   groupedWithPrev: boolean;
+  marginTop: number;
+  nowMs?: number;
   artifact?: ArtifactSummary;
   artifactAuthor: string;
   isSelected: boolean;
@@ -158,7 +180,11 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
   const {
     post,
     postIdx,
+    isMe,
+    isAgent,
     groupedWithPrev,
+    marginTop,
+    nowMs,
     artifact,
     artifactAuthor,
     isSelected,
@@ -175,8 +201,13 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
     [searchController, post.id],
   );
 
-  const rowBg = isSelected ? T.selection : T.paper;
-  const timeStr = formatSpecTimestamp(post.message.createdAt);
+  // Selection draws `T.selection` + `▎` in `T.focus` over your band; otherwise your turns sit on neutral `T.pane` + `▌` in `T.borderStrong`.
+  const rowBg = isSelected ? T.selection : isMe ? T.pane : T.paper;
+  const hasLeftBar = isSelected || isMe;
+  const leftBarChars = isSelected ? SELECTED_BAR_BORDER : YOUR_BAND_BORDER;
+  const leftBarColor = isSelected ? T.focus : T.borderStrong;
+  const displayName = isMe ? "You" : post.authorName;
+  const timeStr = formatMessageClockTime(post.message.createdAt, nowMs);
   const isRequest = Boolean(post.isOpenRequest || post.pendingInteraction);
   const suppressProse =
     Boolean(artifact) &&
@@ -187,13 +218,16 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
       id={`post-${post.id}`}
       flexDirection="column"
       width={Math.max(20, width - 1)}
-      marginTop={groupedWithPrev ? 0 : postIdx === 0 ? 0 : 1}
-      paddingLeft={2}
+      marginTop={marginTop}
+      border={hasLeftBar ? ["left"] : undefined}
+      customBorderChars={hasLeftBar ? leftBarChars : undefined}
+      borderColor={hasLeftBar ? leftBarColor : undefined}
+      paddingLeft={hasLeftBar ? 1 : 2}
       paddingRight={2}
       backgroundColor={rowBg}
       onMouseDown={() => props.onSelectPost?.(postIdx)}
     >
-      {/* Author header (omitted when grouped within 2 minutes; always shown for requests/artifacts) */}
+      {/* Author header (omitted when grouped within 5 minutes on the same day; always shown for requests/artifacts) */}
       {!groupedWithPrev ? (
         <box height={1} flexDirection="row" justifyContent="space-between">
           <text
@@ -206,13 +240,12 @@ const ConversationPostRow = memo(function ConversationPostRow(props: {
               }
             }}
           >
-            {isSelected ? <span fg={T.focus}>▎</span> : null}
             <span fg={T.ink}>
-              <b>{post.authorName}</b>
+              <b>{displayName}</b>
             </span>
-            {post.authorRole ? <span fg={T.muted}>  {post.authorRole}</span> : null}
-            <span fg={T.muted}>  {timeStr}</span>
-            {post.pending ? <span fg={T.muted}>  sending…</span> : null}
+            {isAgent ? <span fg={T.muted}>{"  agent"}</span> : null}
+            {timeStr ? <span fg={T.muted}>{`  ${timeStr}`}</span> : null}
+            {post.pending ? <span fg={T.muted}>{"  sending…"}</span> : null}
           </text>
         </box>
       ) : null}
@@ -351,6 +384,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   posts: readonly StreamPostItem[];
   artifacts: readonly ArtifactSummary[];
   sessions?: readonly AgentSession[];
+  myAccountIds?: readonly string[];
+  nowMs?: number;
   streamFocused: boolean;
   selectedPostIndex: number;
   selectedCardActionIndex: number;
@@ -386,6 +421,8 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     posts,
     artifacts,
     sessions,
+    myAccountIds,
+    nowMs,
     streamFocused,
     selectedPostIndex,
     selectedCardActionIndex,
@@ -418,41 +455,87 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     historyBridgeRef,
   });
 
+  const rowWidth = Math.max(20, width - 1);
   const visibleSlice = useMemo(() => {
+    const effectiveSessions = sessions ?? [];
+    const effectiveAccountIds = myAccountIds ?? [];
     const out: Array<{
       post: StreamPostItem;
       postIdx: number;
+      isMe: boolean;
+      isAgent: boolean;
+      showDayBreak: boolean;
+      dayLabel: string;
       groupedWithPrev: boolean;
+      marginTop: number;
       artifact?: ArtifactSummary;
       artifactAuthor: string;
     }> = [];
+    let prevDayKey: string | null =
+      history.startIndex > 0 ? calendarDayKey(posts[history.startIndex - 1]?.message.createdAt) : null;
+    let prevTurnMeta: {
+      speakerKey: string;
+      createdAt: string;
+      pending: boolean;
+      breaksAfter: boolean;
+    } | null = null;
+
     for (let idx = history.startIndex; idx < posts.length; idx++) {
       const post = posts[idx]!;
-      const prev = idx > 0 ? posts[idx - 1] : undefined;
       const artifact = post.artifact ?? findArtifactForMessage(post.message, artifacts);
       const isRequest = Boolean(post.isOpenRequest || post.pendingInteraction);
-      const prevMs = prev ? Date.parse(prev.message.createdAt) : 0;
-      const curMs = Date.parse(post.message.createdAt);
+      const isMe =
+        post.isMe !== undefined
+          ? post.isMe
+          : post.authorName.trim().toLowerCase() === "you" || isWrittenByMe(post.message.by, effectiveAccountIds);
+      const isAgent =
+        post.isAgent !== undefined
+          ? post.isAgent
+          : !isMe && (Boolean(post.authorSession) || isAgentMessage(post.message.by, effectiveSessions, effectiveAccountIds));
+      const dayKey = calendarDayKey(post.message.createdAt);
+      const showDayBreak = Boolean(dayKey && (idx === history.startIndex || dayKey !== prevDayKey));
+      const speakerKey = speakerTurnKey({
+        isMe,
+        isAgent,
+        authorName: isMe ? "You" : post.authorName,
+        handle: post.message.by?.handle,
+      });
+      const breaksBefore = showDayBreak || isRequest || Boolean(artifact);
       const groupedWithPrev =
-        !isRequest &&
-        !artifact &&
-        !post.pending &&
-        prev !== undefined &&
-        !prev.pending &&
-        prev.authorName === post.authorName &&
-        !prev.isOpenRequest &&
-        !prev.pendingInteraction &&
-        Number.isFinite(prevMs) &&
-        Number.isFinite(curMs) &&
-        curMs - prevMs >= 0 &&
-        curMs - prevMs <= 2 * 60_000;
+        prevTurnMeta !== null &&
+        canGroupSpeakerTurn(prevTurnMeta, {
+          speakerKey,
+          createdAt: post.message.createdAt,
+          pending: Boolean(post.pending),
+          breaksBefore,
+        });
+      const marginTop = groupedWithPrev || showDayBreak || idx === history.startIndex ? 0 : 1;
       const artifactAuthor = artifact
-        ? resolveDisplayAuthorName(artifact.author, sessions ?? [])
+        ? resolveDisplayAuthorName(artifact.author, effectiveSessions)
         : "";
-      out.push({ post, postIdx: idx, groupedWithPrev, artifact, artifactAuthor });
+      out.push({
+        post,
+        postIdx: idx,
+        isMe,
+        isAgent,
+        showDayBreak,
+        dayLabel: showDayBreak ? formatDayBreakLabel(post.message.createdAt, nowMs) : "",
+        groupedWithPrev,
+        marginTop,
+        artifact,
+        artifactAuthor,
+      });
+
+      prevDayKey = dayKey ?? prevDayKey;
+      prevTurnMeta = {
+        speakerKey,
+        createdAt: post.message.createdAt,
+        pending: Boolean(post.pending),
+        breaksAfter: isRequest || Boolean(artifact) || post.replyCount > 0 || Boolean(typingThreadIds?.has(post.id)),
+      };
     }
     return out;
-  }, [posts, history.startIndex, artifacts, sessions]);
+  }, [posts, history.startIndex, artifacts, sessions, myAccountIds, nowMs, typingThreadIds]);
 
   const setRef = (el: ScrollBoxRenderable | null) => {
     localScrollRef.current = el;
@@ -481,7 +564,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
       stickyStart="bottom"
       viewportCulling={true}
       verticalScrollbarOptions={nativeScrollbarOptions(T.paper)}
-      paddingTop={1}
+      paddingTop={0}
     >
       {emptyWorkspace ? (
         <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} gap={1}>
@@ -540,31 +623,50 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
               </text>
             </box>
           ) : null}
-          {visibleSlice.map((entry) => (
-            <ConversationPostRow
-              key={entry.post.id}
-              post={entry.post}
-              postIdx={entry.postIdx}
-              groupedWithPrev={entry.groupedWithPrev}
-              artifact={entry.artifact}
-              artifactAuthor={entry.artifactAuthor}
-              isSelected={streamFocused && entry.postIdx === selectedPostIndex}
-              isThreadTyping={Boolean(typingThreadIds?.has(entry.post.id))}
-              selectedCardActionIndex={selectedCardActionIndex}
-              width={width}
-              innerW={innerW}
-              syntaxStyle={syntaxStyle}
-              renderBlock={codeRenderer}
-              searchController={searchController}
-              onSelectPost={props.onSelectPost}
-              onOpenSession={props.onOpenSession}
-              onOpenThread={props.onOpenThread}
-              onOpenArtifactBrowser={props.onOpenArtifactBrowser}
-              onReviewPermission={props.onReviewPermission}
-              waitingCount={props.waitingCount}
-              onAnswerRequest={props.onAnswerRequest}
-            />
-          ))}
+          {visibleSlice.flatMap((entry, i) => {
+            const nodes: ReactNode[] = [];
+            if (entry.showDayBreak) {
+              nodes.push(
+                <DayBreakDivider
+                  key={`post-day-${entry.post.id}`}
+                  label={entry.dayLabel}
+                  width={rowWidth}
+                  ground={T.paper}
+                  marginTop={i === 0 ? 0 : 1}
+                />,
+              );
+            }
+            nodes.push(
+              <ConversationPostRow
+                key={entry.post.id}
+                post={entry.post}
+                postIdx={entry.postIdx}
+                isMe={entry.isMe}
+                isAgent={entry.isAgent}
+                groupedWithPrev={entry.groupedWithPrev}
+                marginTop={entry.marginTop}
+                nowMs={nowMs}
+                artifact={entry.artifact}
+                artifactAuthor={entry.artifactAuthor}
+                isSelected={streamFocused && entry.postIdx === selectedPostIndex}
+                isThreadTyping={Boolean(typingThreadIds?.has(entry.post.id))}
+                selectedCardActionIndex={selectedCardActionIndex}
+                width={width}
+                innerW={innerW}
+                syntaxStyle={syntaxStyle}
+                renderBlock={codeRenderer}
+                searchController={searchController}
+                onSelectPost={props.onSelectPost}
+                onOpenSession={props.onOpenSession}
+                onOpenThread={props.onOpenThread}
+                onOpenArtifactBrowser={props.onOpenArtifactBrowser}
+                onReviewPermission={props.onReviewPermission}
+                waitingCount={props.waitingCount}
+                onAnswerRequest={props.onAnswerRequest}
+              />,
+            );
+            return nodes;
+          })}
         </box>
       )}
     </scrollbox>
@@ -811,6 +913,8 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         posts={posts}
         artifacts={artifacts}
         sessions={sessions}
+        myAccountIds={props.myAccountIds}
+        nowMs={props.nowMs}
         streamFocused={streamFocused}
         selectedPostIndex={selectedPostIndex}
         selectedCardActionIndex={props.selectedCardActionIndex ?? 0}
