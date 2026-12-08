@@ -19,13 +19,6 @@ import type {
   HarnessResumeContext,
 } from "./types.js";
 
-/**
- * Coordination commands hq2 approves for a grok agent without asking (helpers and plan mode get
- * none). Only commands that can't read arbitrary files or run plugins: `hq2 artifact` (publish
- * --file), `hq2 x` (plugins), `hq2 spawn`/`work` and `vercel board` go to Activity. The ACP driver
- * also refuses file-reading flags (`--file`, `--edit`), `$` expansion and chaining.
- */
-const GROK_AUTO_ALLOWED_HQ2_COMMANDS = ["hq2 board", "hq2 send", "hq2 peers", "hq2 whoami", "hq2 peek"];
 
 /** Commands an ephemeral helper must never run (the daemon also refuses most of them). */
 const GROK_WORK_DENIED_COMMANDS = [
@@ -293,10 +286,9 @@ export class GrokHarnessAdapter implements HarnessAdapter {
     if (isWorkSession) {
       deniedTools.push(...GROK_WORK_DENIED_COMMANDS.map((c) => `command(${c})`));
     }
-    const autoAllowedTools =
-      isWorkSession || settings.permissions === "plan"
-        ? []
-        : GROK_AUTO_ALLOWED_HQ2_COMMANDS.map((c) => `command(${c})`);
+    // hq2 board reply|post|read, send, peers, whoami and peek in exact shapes are approved without
+    // asking (never for helpers or in plan mode); see protocol/hq2-command-allowlist.ts.
+    const autoApproveHq2Commands = !isWorkSession && settings.permissions !== "plan";
 
     env.GROK_AUTO_PERMISSION_MODE = settings.permissions === "auto" ? "1" : "0";
     const sandbox =
@@ -344,7 +336,7 @@ export class GrokHarnessAdapter implements HarnessAdapter {
         ...(settings.effort ? { effort: settings.effort } : {}),
         bypassPermissions: settings.permissions === "bypass",
         ...(deniedTools.length > 0 ? { deniedTools } : {}),
-        ...(autoAllowedTools.length > 0 ? { autoAllowedTools } : {}),
+        ...(autoApproveHq2Commands ? { autoApproveHq2Commands } : {}),
         ...(resumeSessionId ? { resumeSessionId } : {}),
         ...(forkFrom ? { forkFromSessionId: forkFrom } : {}),
         ...(resumePromptPreamble ? { resumePromptPreamble } : {}),

@@ -74,10 +74,10 @@ export interface AcpProtocolConfig {
   /** Text prefixed to the first prompt after a resume, e.g. rules the stored system prompt lacks. */
   resumePromptPreamble?: string;
   /**
-   * Shell command prefixes (`command(<prefix>)`) hq2 approves client-side when a permission request
-   * is exactly that command with no chaining, pipes, redirects or substitutions.
+   * Approve a shell-exec permission request client-side when its command is exactly one of the
+   * allowlisted hq2 coordination shapes (`protocol/hq2-command-allowlist.ts`).
    */
-  autoAllowedTools?: string[];
+  autoApproveHq2Commands?: boolean;
   /** Whether an overlapping `session/prompt` steers the active run (default true). */
   supportsSteer?: boolean;
   mode?: string;

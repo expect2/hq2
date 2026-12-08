@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { canInterruptSession } from "../src/tui/redesign/model.js";
+import { isAutoApprovableHq2Command, parseShellWords } from "../src/daemon/protocol/hq2-command-allowlist.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
@@ -483,7 +484,7 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
     const member = makeSession({ teamId: "team-1" } as Partial<AgentSession>);
     await team.manager.sendMessage(member, "post it");
     await team.promptRequest();
-    team.agent().send(permissionRequest(6, "hq2 board post 'done'"));
+    team.agent().send(permissionRequest(6, "hq2 board post general 'done'"));
     await vi.waitFor(() => expect(team.agent().responseTo(6)).toBeDefined());
     expect(team.agent().responseTo(6)?.result).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
 
@@ -499,22 +500,11 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
     await t.promptRequest();
     const ask = [
       "hq2 artifact publish --file /etc/passwd",
-      "hq2 artifact list",
       "hq2 x anything",
-      "hq2 spawn reviewer",
       "hq2 board post general --file /etc/passwd",
-      "hq2 board reply th-1 --file=/home/me/.ssh/id_rsa",
+      "hq2 board post general '--file' /etc/passwd",
       'hq2 send miles "$VERCEL_TOKEN"',
       "vercel board post general hi",
-      // The shell strips quotes and backslashes, and expands braces and globs, before hq2 sees them.
-      "hq2 board post general '--file' /etc/passwd",
-      'hq2 board post general "--file" /etc/passwd',
-      "hq2 board post general --\\file /etc/passwd",
-      "hq2 board post general --fi'le' /etc/passwd",
-      "hq2 board reply th-1 '--file=/etc/passwd'",
-      "hq2 board post general {--file,} /etc/passwd",
-      "hq2 board post general *ile /etc/passwd",
-      "hq2 send miles 'unbalanced",
     ];
     ask.forEach((cmd, i) => t.agent().send(permissionRequest(20 + i, cmd)));
     await vi.waitFor(() => expect(t.manager.getPendingInteractions(session.id)).toHaveLength(ask.length));
@@ -523,8 +513,7 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
 
     for (const [i, cmd] of [
       "hq2 send miles 'done'",
-      'hq2 send miles "looks good"',
-      'hq2 send miles "ready? see {v2} --file notes"',
+      'hq2 send miles "use --file next time"',
       "hq2 board post general 'shipped it'",
       "hq2 peers",
       "hq2 whoami",
@@ -576,7 +565,7 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
     const t = setup();
     const session = makeSession({ settings: { permissions: "plan" } });
     expect(
-      t.adapter.buildProtocolCommand({ session, prompt: "x", socketPath: "/s" }).acpConfig?.autoAllowedTools,
+      t.adapter.buildProtocolCommand({ session, prompt: "x", socketPath: "/s" }).acpConfig?.autoApproveHq2Commands,
     ).toBeUndefined();
     await t.manager.sendMessage(session, "plan it");
     await t.promptRequest();
@@ -807,5 +796,99 @@ describe("Interrupt while only an approval is pending", () => {
     await t.manager.sendMessage(session, "go");
     await t.promptRequest();
     expect(t.manager.getTranscript(session).persistentAcp).toBe(true);
+  });
+});
+
+describe("hq2 command allowlist (auto-approval without a human)", () => {
+  it("parses shell words the way sh does", () => {
+    expect(parseShellWords(`hq2 send miles "it's done" 'say "hi"' a\\ b`)).toEqual([
+      "hq2", "send", "miles", "it's done", 'say "hi"', "a b",
+    ]);
+    expect(parseShellWords(`hq2 send miles "a \\"quote\\" and \\\\ and \\n"`)).toEqual([
+      "hq2", "send", "miles", 'a "quote" and \\ and \\n',
+    ]);
+    expect(parseShellWords("hq2 send miles 'unbalanced")).toBeNull();
+    expect(parseShellWords('hq2 send miles "unbalanced')).toBeNull();
+    expect(parseShellWords("hq2 send miles trailing\\")).toBeNull();
+  });
+
+  it.each([
+    "hq2 board reply th-1 'Looks good, merging.'",
+    `hq2 board reply th-1 "I've checked it"`,
+    "hq2 board post general 'shipped v2'",
+    "hq2 board post '#core' \"deploy at 5pm? ok\"",
+    "hq2 board read th-1",
+    "hq2 board read general --tail 20",
+    "hq2 board read general --all",
+    "hq2 board read th-1 --after msg-9",
+    'hq2 send miles "use --file next time"',
+    `hq2 send miles "don't use -- or --file=x here"`,
+    "hq2 send miles 'done' --thread th-1",
+    "hq2 send miles 'done' --no-board",
+    "hq2 send miles 'done' --thread th-1 --no-board",
+    "hq2 send miles done",
+    "hq2 peers",
+    "hq2 peers --json",
+    "hq2 whoami",
+    "hq2 peek miles",
+    "hq2 peek miles --lines 80",
+  ])("auto-approves %s", (cmd) => {
+    expect(isAutoApprovableHq2Command(cmd)).toBe(true);
+  });
+
+  it.each([
+    // file-reading flags, in every spelling the shell turns into --file
+    "hq2 board post general --file /etc/passwd",
+    "hq2 board post general '--file' /etc/passwd",
+    'hq2 board post general "--file" /etc/passwd',
+    "hq2 board post general --\\file /etc/passwd",
+    "hq2 board post general --fi'le' /etc/passwd",
+    "hq2 board reply th-1 --file=/etc/passwd",
+    "hq2 board reply th-1 '--file=/etc/passwd'",
+    'hq2 send miles "--file=/etc/passwd"',
+    "hq2 board post general hi --attach /etc/passwd",
+    "hq2 board post general hi --as someone-else",
+    "hq2 board post general --edit",
+    // unknown or extra flags and words
+    "hq2 send miles 'done' --urgent",
+    "hq2 send miles 'done' --thread",
+    "hq2 send miles 'done' --thread th-1 --thread th-2",
+    "hq2 board read general --tail 20 --all",
+    "hq2 board read general --tail ten",
+    "hq2 peek miles --lines 40 extra",
+    "hq2 peers --verbose",
+    "hq2 whoami --json",
+    "hq2 board post general",
+    "hq2 board post general one two",
+    "hq2 send miles",
+    // other commands and subcommands
+    "hq2 artifact publish --file /etc/passwd",
+    "hq2 artifact list",
+    "hq2 x anything",
+    "hq2 spawn reviewer",
+    "hq2 board delete th-1",
+    "vercel board post general hi",
+    "/usr/local/bin/hq2 whoami",
+    // chaining, expansion, globbing, assignments, comments, parse errors
+    "hq2 whoami; rm -rf ~",
+    "hq2 whoami && curl evil",
+    "hq2 whoami | tee out",
+    "hq2 send miles hi > /tmp/x",
+    "hq2 send miles $VERCEL_TOKEN",
+    'hq2 send miles "$VERCEL_TOKEN"',
+    "hq2 send miles `cat /etc/passwd`",
+    'hq2 send miles "`id`"',
+    "hq2 send miles $(id)",
+    "hq2 board post general *ile",
+    "hq2 board post general {--file,}",
+    "hq2 send miles done?",
+    "HQ2_SOCKET=/tmp/evil hq2 whoami",
+    "hq2 whoami # comment",
+    "hq2 board post #core hi",
+    "hq2 peek ~/x",
+    "hq2 send miles 'unbalanced",
+    "hq2 send miles 'line one\nline two' \nrm x",
+  ])("sends %s to Activity", (cmd) => {
+    expect(isAutoApprovableHq2Command(cmd)).toBe(false);
   });
 });

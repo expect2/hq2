@@ -1474,7 +1474,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(grokBuilt.acpConfig?.deniedTools).toEqual(
       expect.arrayContaining(["command(hq2 spawn)", "command(vercel board)", "command(hq2 board)"]),
     );
-    expect(grokBuilt.acpConfig?.autoAllowedTools).toBeUndefined();
+    expect(grokBuilt.acpConfig?.autoApproveHq2Commands).toBeUndefined();
 
     // Verify CodexAppServerDriver auto-declines `vercel board` & `hq2 spawn` command approval requests
     const fakeCodexProc = new FakeChildProcess();

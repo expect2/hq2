@@ -27,6 +27,7 @@ import {
   type SpawnProcessFn,
 } from "./types.js";
 import { detectQuotaSignalFromText } from "../quota.js";
+import { isAutoApprovableHq2Command } from "./hq2-command-allowlist.js";
 
 interface PendingAcpPermission {
   rpcId: string | number;
@@ -108,82 +109,8 @@ function findConfigOption(options: AcpConfigOption[], id: string, category: stri
   );
 }
 
-/**
- * Shell metacharacters that could smuggle a second command past a prefix auto-approval, or expand
- * a variable (`$TOKEN`) into a message.
- */
-const SHELL_CHAINING_RE = /[;&|`<>$\n\r]/;
-
-/** Flags that make an hq2 command read a file or open an editor (`hq2 board post --file <path>`). */
-const FILE_READING_FLAG_RE = /^--?(file|edit|context-file|attach[\w-]*)(=|$)/i;
-
-/**
- * Splits a shell command into the words the program will receive (quotes and backslashes removed,
- * as the shell does), and reports unquoted glob or brace characters, which the shell would expand
- * (e.g. `*ile` or `{--file,}` into `--file`). Returns null for unbalanced quotes.
- */
-function shellWords(cmd: string): { words: string[]; unquotedExpansion: boolean } | null {
-  const words: string[] = [];
-  let word = "";
-  let inWord = false;
-  let quote: "'" | '"' | null = null;
-  let unquotedExpansion = false;
-  for (let i = 0; i < cmd.length; i++) {
-    const ch = cmd[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else word += ch;
-      continue;
-    }
-    if (ch === "\\") {
-      const next = cmd[i + 1];
-      if (next === undefined) return null;
-      word += next;
-      inWord = true;
-      i += 1;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = null;
-      else word += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inWord = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inWord) words.push(word);
-      word = "";
-      inWord = false;
-      continue;
-    }
-    if ("*?[]{}".includes(ch)) unquotedExpansion = true;
-    word += ch;
-    inWord = true;
-  }
-  if (quote) return null;
-  if (inWord) words.push(word);
-  return { words, unquotedExpansion };
-}
-
-/**
- * True when the command, as the program will see it, uses no file-reading flag and nothing the
- * shell would expand into one.
- */
-function isFileSafeCommand(cmd: string): boolean {
-  const parsed = shellWords(cmd);
-  if (!parsed || parsed.unquotedExpansion) return false;
-  return !parsed.words.some((w) => FILE_READING_FLAG_RE.test(w));
-}
-
-/** Shell-exec tools: the only ones whose command a prefix rule may auto-approve. */
+/** Shell-exec tools: the only ones whose command the hq2 allowlist may auto-approve. */
 const SHELL_EXEC_TOOL_NAMES = new Set(["run_terminal_command", "bash", "run_command", "shell", "shell_command"]);
-
-function commandMatchesPrefix(command: string, prefix: string): boolean {
-  return command === prefix || command.startsWith(`${prefix} `);
-}
 
 function extractAcpCommand(rawInput: unknown): string {
   if (typeof rawInput === "string") return rawInput;
@@ -1309,26 +1236,15 @@ export class AcpProtocolDriver implements ProtocolDriver {
       }
     }
 
-    // hq2's own safe commands (e.g. `hq2 board`), approved only when the request is exactly that
-    // command: no chaining, pipes, redirects or substitutions that could smuggle another command.
-    const autoAllowed = this.opts.acpConfig?.autoAllowedTools;
-    // Only a shell-exec tool qualifies: when grok names the tool it must be a shell tool, otherwise
-    // the ACP kind must be `execute`. A non-shell tool with a `command` field never matches.
+    // hq2 coordination commands in an exact allowlisted shape (see hq2-command-allowlist.ts), and
+    // only from a shell-exec tool: when grok names the tool it must be a shell tool, otherwise the
+    // ACP kind must be `execute`. Everything else goes to the human.
     const isShellExec = nativeToolName
       ? SHELL_EXEC_TOOL_NAMES.has(nativeToolName.toLowerCase())
       : toolKind === "execute";
-    if (autoAllowed && autoAllowed.length > 0 && isShellExec) {
-      const cmd = rawCmdForDeny.trim();
-      const matched =
-        cmd.length > 0 &&
-        !SHELL_CHAINING_RE.test(cmd) &&
-        isFileSafeCommand(cmd) &&
-        autoAllowed.some((rule) => {
-          const m = /^command\((.+)\)$/.exec(rule.trim());
-          return Boolean(m?.[1] && commandMatchesPrefix(cmd, m[1].trim()));
-        });
+    if (this.opts.acpConfig?.autoApproveHq2Commands && isShellExec && isAutoApprovableHq2Command(rawCmdForDeny)) {
       const allowOnce = acpOptions.find((o) => o.kind.toLowerCase() === "allow_once");
-      if (matched && allowOnce) {
+      if (allowOnce) {
         this.rpc?.respondResult(req.id, { outcome: { outcome: "selected", optionId: allowOnce.optionId } });
         return;
       }
