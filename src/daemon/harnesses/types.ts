@@ -100,6 +100,11 @@ export interface AcpProtocolConfig {
   }) => boolean;
   /** Invoked when this specific ACP driver generation retires (exit, stop, /control attach, or failed startup). */
   onDriverRetired?: () => void;
+  /**
+   * Live "post & message without asking" switch (global + team) for `autoApproveHq2Commands`;
+   * when present and false, allowlisted hq2 shell commands go to Activity too.
+   */
+  isHq2AutoApproveEnabled?: () => boolean;
 }
 
 export interface CodexAppServerProtocolConfig {
@@ -144,6 +149,8 @@ export interface HarnessProtocolContext {
       arguments?: unknown;
     }) => boolean;
     onDriverRetired?: () => void;
+    /** Live "post & message without asking" switch, for harnesses with a shell-command fallback. */
+    isHq2AutoApproveEnabled?: () => boolean;
   };
 }
 

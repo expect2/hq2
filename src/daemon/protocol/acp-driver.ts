@@ -129,6 +129,76 @@ function xaiToolName(rec: Record<string, unknown>): string | undefined {
   return typeof tool?.name === "string" && tool.name.trim() ? tool.name.trim() : undefined;
 }
 
+/** An MCP tool call named by a permission request's structured fields (never its title). */
+export interface AcpMcpToolCallIdentity {
+  serverName: string;
+  toolName: string;
+  arguments?: unknown;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Antigravity: `rawInput: { ServerName, ToolName, Arguments }`. */
+function extractAgyMcpToolCall(toolCall: Record<string, unknown>): AcpMcpToolCallIdentity | null {
+  const rawRec = toolCall.rawInput;
+  if (!isPlainRecord(rawRec)) return null;
+  const serverName = typeof rawRec.ServerName === "string" ? rawRec.ServerName : undefined;
+  const toolName = typeof rawRec.ToolName === "string" ? rawRec.ToolName : undefined;
+  if (serverName === undefined || toolName === undefined) return null;
+  const args = Object.prototype.hasOwnProperty.call(rawRec, "Arguments")
+    ? rawRec.Arguments
+    : Object.prototype.hasOwnProperty.call(rawRec, "arguments")
+      ? rawRec.arguments
+      : undefined;
+  return { serverName, toolName, arguments: args };
+}
+
+const GROK_USE_TOOL_KEYS = new Set(["variant", "tool_name", "tool_input"]);
+
+/**
+ * Grok 1.0.106 asks for MCP calls through its `use_tool` meta-tool (captured live):
+ * `toolCall._meta["x.ai/tool"].name === "use_tool"` and
+ * `rawInput: { variant: "UseTool", tool_name: "<server>__<tool>", tool_input: {…} }`.
+ * Grok admits catalog keys with exactly one `__`, so the split is unambiguous. Only the inline
+ * form matches: the file forms (`file`, `tool_input_file`) or any extra key fall through to Activity.
+ */
+function extractGrokMcpToolCall(toolCall: Record<string, unknown>): AcpMcpToolCallIdentity | null {
+  const meta = toolCall._meta;
+  if (!isPlainRecord(meta)) return null;
+  const xaiTool = meta["x.ai/tool"];
+  if (!isPlainRecord(xaiTool) || xaiTool.name !== "use_tool") return null;
+  const rawRec = toolCall.rawInput;
+  if (!isPlainRecord(rawRec)) return null;
+  const keys = Object.keys(rawRec);
+  if (keys.length !== GROK_USE_TOOL_KEYS.size || !keys.every((k) => GROK_USE_TOOL_KEYS.has(k))) return null;
+  if (rawRec.variant !== "UseTool") return null;
+  const qualified = rawRec.tool_name;
+  if (typeof qualified !== "string") return null;
+  const sep = qualified.indexOf("__");
+  if (sep <= 0 || qualified.indexOf("__", sep + 1) !== -1) return null;
+  const serverName = qualified.slice(0, sep);
+  const toolName = qualified.slice(sep + 2);
+  if (!toolName || toolName.startsWith("_") || serverName.endsWith("_")) return null;
+  if (!isPlainRecord(rawRec.tool_input)) return null;
+  return { serverName, toolName, arguments: rawRec.tool_input };
+}
+
+/**
+ * The structured MCP call identity for this harness's permission-request shape, or `null`.
+ * Fails closed: only `agy` and `grok` have a captured shape; any other harness (e.g. a plugin
+ * ACP harness) gets `null`, so its MCP calls always go to Activity.
+ */
+export function extractAcpMcpToolCall(
+  harness: HarnessId,
+  toolCall: Record<string, unknown>,
+): AcpMcpToolCallIdentity | null {
+  if (harness === "agy") return extractAgyMcpToolCall(toolCall);
+  if (harness === "grok") return extractGrokMcpToolCall(toolCall);
+  return null;
+}
+
 function extractAcpContentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!content) return "";
@@ -1242,7 +1312,12 @@ export class AcpProtocolDriver implements ProtocolDriver {
     const isShellExec = nativeToolName
       ? SHELL_EXEC_TOOL_NAMES.has(nativeToolName.toLowerCase())
       : toolKind === "execute";
-    if (this.opts.acpConfig?.autoApproveHq2Commands && isShellExec && isAutoApprovableHq2Command(rawCmdForDeny)) {
+    if (
+      this.opts.acpConfig?.autoApproveHq2Commands &&
+      isShellExec &&
+      isAutoApprovableHq2Command(rawCmdForDeny) &&
+      (this.opts.acpConfig.isHq2AutoApproveEnabled?.() ?? true) === true
+    ) {
       const allowOnce = acpOptions.find((o) => o.kind.toLowerCase() === "allow_once");
       if (allowOnce) {
         this.rpc?.respondResult(req.id, { outcome: { outcome: "selected", optionId: allowOnce.optionId } });
@@ -1267,28 +1342,20 @@ export class AcpProtocolDriver implements ProtocolDriver {
     // Selective auto-approval strictly for built-in hq2 coordination MCP tools:
     // requires exact server name, allowlisted tool name, an affirmative verifier callback,
     // and the exact native `allow_once` option (unknown/broader scopes always go to Activity).
+    // The server and tool names come from the harness's structured fields, never the title.
     const acpCfg = this.opts.acpConfig;
-    if (
+    const mcpCall =
       acpCfg?.hq2McpServerName &&
       acpCfg.autoApproveMcpTools &&
       acpCfg.autoApproveMcpTools.length > 0 &&
-      typeof acpCfg.shouldAutoApproveMcpTool === "function" &&
-      toolCall.rawInput &&
-      typeof toolCall.rawInput === "object" &&
-      !Array.isArray(toolCall.rawInput)
-    ) {
-      const rawRec = toolCall.rawInput as Record<string, unknown>;
-      const serverName = typeof rawRec.ServerName === "string" ? rawRec.ServerName : undefined;
-      const toolArgName = typeof rawRec.ToolName === "string" ? rawRec.ToolName : undefined;
-      const rawArgs =
-        Object.prototype.hasOwnProperty.call(rawRec, "Arguments")
-          ? rawRec.Arguments
-          : Object.prototype.hasOwnProperty.call(rawRec, "arguments")
-            ? rawRec.arguments
-            : undefined;
+      typeof acpCfg.shouldAutoApproveMcpTool === "function"
+        ? // The declared harness only, not the getter's `agy` default: an ACP harness that doesn't
+          // say which one it is never inherits a captured shape.
+          extractAcpMcpToolCall(acpCfg.harness ?? "", toolCall)
+        : null;
+    if (acpCfg?.hq2McpServerName && acpCfg.autoApproveMcpTools && acpCfg.shouldAutoApproveMcpTool && mcpCall) {
+      const { serverName, toolName: toolArgName, arguments: rawArgs } = mcpCall;
       if (
-        serverName !== undefined &&
-        toolArgName !== undefined &&
         serverName === acpCfg.hq2McpServerName &&
         acpCfg.autoApproveMcpTools.includes(toolArgName) &&
         acpCfg.shouldAutoApproveMcpTool({ serverName, toolName: toolArgName, arguments: rawArgs }) === true

@@ -155,6 +155,7 @@ import {
   extractAgyEffortFromModel,
   resolveAgyModelWithEffort,
 } from "./harnesses/agy.js";
+import { GROK_MCP_TOOLS_GUIDANCE, grokUsesPersistentAcp } from "./harnesses/grok.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
@@ -664,14 +665,27 @@ export class Hq2Daemon {
                   arguments?: unknown;
                 }) => boolean;
                 onDriverRetired: () => void;
+                isHq2AutoApproveEnabled: () => boolean;
               }
             | undefined;
           let issuedMcpGrantGeneration: number | undefined;
-          if (session.harness === "agy" && session.kind !== "work") {
+          // Antigravity and Grok on persistent ACP get the built-in hq2 MCP server (never helpers).
+          if (this.sessionGetsHq2McpTools(session)) {
             await this.mcpServer.ensureStarted();
             const grant = this.mcpServer.issueTokenForSession(session.id);
             issuedMcpGrantGeneration = grant.generation;
+            const isHq2AutoApproveEnabled = (): boolean => {
+              const liveSession = this.state.sessions.find((s) => s.id === session.id);
+              if (!liveSession || liveSession.kind === "work") return false;
+              if (this.isSessionTeleportFenced(liveSession)) return false;
+              // Grok in plan mode asks for everything, as with its shell allowlist.
+              if (liveSession.harness === "grok" && liveSession.settings.permissions === "plan") {
+                return false;
+              }
+              return this.isAgyAutoApproveHq2ToolsEnabled(liveSession);
+            };
             acpMcp = {
+              isHq2AutoApproveEnabled,
               mcpServers: [buildAcpHttpMcpServerEntry(grant)],
               hq2McpServerName: grant.serverName,
               autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
@@ -693,11 +707,8 @@ export class Hq2Daemon {
                     }
                   }
                 }
-                const liveSession = this.state.sessions.find((s) => s.id === session.id);
-                if (!liveSession || liveSession.kind === "work") return false;
-                if (this.isSessionTeleportFenced(liveSession)) return false;
-                if (!this.isAgyAutoApproveHq2ToolsEnabled(liveSession)) return false;
-                return this.mcpServer.hasVerifiedSessionHandshake(liveSession.id, {
+                if (!isHq2AutoApproveEnabled()) return false;
+                return this.mcpServer.hasVerifiedSessionHandshake(session.id, {
                   expectedGeneration: grant.generation,
                   expectedServerName: grant.serverName,
                 });
@@ -948,6 +959,21 @@ export class Hq2Daemon {
     });
   }
 
+  /**
+   * Whether a protocol launch of `session` gets hq2's loopback MCP server: a persistent (non-helper)
+   * Antigravity session, or Grok on its persistent ACP transport (not the `print` fallback, which
+   * attaches no MCP servers). Gates the listener, the session grant and the prompt's tool guidance.
+   */
+  private sessionGetsHq2McpTools(session: AgentSession): boolean {
+    if (session.kind === "work") return false;
+    if (session.harness === "agy") return true;
+    return session.harness === "grok" && grokUsesPersistentAcp();
+  }
+
+  /**
+   * The "post & message without asking" switch for Antigravity and Grok (team override, else
+   * global). The config key keeps its original `agy` name so saved settings still apply.
+   */
   isAgyAutoApproveHq2ToolsEnabled(session: AgentSession): boolean {
     if (session.kind === "work") return false;
     const team = session.teamId
@@ -11581,6 +11607,13 @@ export class Hq2Daemon {
         source: "builtin",
         content: AGY_MCP_TOOLS_GUIDANCE,
       });
+    } else if (session.harness === "grok" && this.sessionGetsHq2McpTools(session)) {
+      sections.push({
+        id: "harness-grok-mcp",
+        label: "HARNESS EXTRAS (grok)",
+        source: "builtin",
+        content: GROK_MCP_TOOLS_GUIDANCE,
+      });
     }
 
     const persistentRules = rendered.trim() || undefined;
@@ -11594,6 +11627,8 @@ export class Hq2Daemon {
     if (persistentRules) fullTextParts.push(persistentRules);
     if (session.harness === "agy") {
       fullTextParts.push(AGY_MCP_TOOLS_GUIDANCE);
+    } else if (session.harness === "grok" && this.sessionGetsHq2McpTools(session)) {
+      fullTextParts.push(GROK_MCP_TOOLS_GUIDANCE);
     }
 
     return {
