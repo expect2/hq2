@@ -44,6 +44,7 @@ import type { Hq2TuiBackend } from "../App.js";
 import { CommandPalette, type CommandPaletteItem } from "../shell/CommandPalette.js";
 import { ModalHost } from "../shell/ModalHost.js";
 import { TeamSettingsModal } from "../modals/TeamSettingsModal.js";
+import { TeleportModal, type TeleportModalTarget } from "../modals/TeleportModal.js";
 import type { ActiveModal } from "../shell/types.js";
 import { useApp, useTextPaste, useWindowSize } from "../session.js";
 import { sanitizePastedText } from "../clipboard.js";
@@ -378,6 +379,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-group", label: "/group", detail: "Create a new group conversation", insertText: "/group" },
   { id: "cmd-ranking", label: "/ranking", detail: "Configure point person model ranking", insertText: "/ranking" },
   { id: "cmd-team-settings", label: "/team-settings", detail: "Team subagents & helper settings", insertText: "/team-settings" },
+  { id: "cmd-teleport", label: "/teleport", detail: "Move agent or team to another host", insertText: "/teleport " },
   { id: "cmd-help", label: "/help", detail: "Show keyboard & slash shortcuts", insertText: "/help" },
   { id: "cmd-quit", label: "/quit", detail: "Close TUI (agents keep running)", insertText: "/quit" },
 ];
@@ -389,6 +391,7 @@ type ActiveDialog =
   | AssistantConsentRequest
   | { kind: "work-cleanup"; request: PendingWorkCleanupRequest }
   | { kind: "team-settings"; team: Team }
+  | { kind: "teleport"; target: TeleportModalTarget; initialHost?: string }
   | { kind: "new-group" }
   | { kind: "remove-group"; groupId: string; groupName: string }
   | { kind: "ranking" }
@@ -1586,6 +1589,7 @@ export function WorkspaceApp({
           session,
           teamId: team.id,
           awaiting: sessionAwaiting,
+          requests: liveRequestList(session, transcripts.get(session.id)),
           activeWorks: activeWorksByOwner.get(session.id) ?? 0,
           state: agentStateWord(session, { asksYou: sessionAwaiting > 0 }),
         });
@@ -1613,13 +1617,14 @@ export function WorkspaceApp({
         kind: "standalone",
         session,
         awaiting: aw,
+        requests: liveRequestList(session, transcripts.get(session.id)),
         activeWorks: activeWorksByOwner.get(session.id) ?? 0,
         state: agentStateWord(session, { asksYou: aw > 0 }),
       });
     }
     out.push({ kind: "settings", label: "Settings" });
     return out;
-  }, [snapshot.teams, snapshot.sessions, snapshot.assistant?.session, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
+  }, [snapshot.teams, snapshot.sessions, snapshot.assistant?.session, transcripts, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
 
   const activeSidebarIndex = useMemo(
     () => sidebarItems.findIndex((item) => sidebarItemMatchesTarget(item, target)),
@@ -1857,30 +1862,30 @@ export function WorkspaceApp({
 
       // Inline live permission/question requests for members of this team/group (Review/Answer button only!)
       for (const member of activeMembers) {
-        const pending = member.pendingInteraction ?? transcripts.get(member.id)?.pendingInteraction;
-        if (!pending) continue;
-        const promptText =
-          pending.kind === "question"
-            ? pending.questions?.[0]?.question || pending.detail || pending.title
-            : `Wants to run \`${pending.detail || pending.title}\``;
-        items.push({
-          id: `perm:${member.id}:${pending.id}`,
-          message: {
+        for (const pending of liveRequestList(member, transcripts.get(member.id))) {
+          const promptText =
+            pending.kind === "question"
+              ? pending.questions?.[0]?.question || pending.detail || pending.title
+              : `Wants to run \`${pending.detail || pending.title}\``;
+          items.push({
             id: `perm:${member.id}:${pending.id}`,
-            channel: chan,
-            text: promptText,
-            createdAt: pending.requestedAt,
-            by: { name: member.name, profile: member.boardProfile },
-          },
-          authorName: member.name,
-          authorRole: member.role,
-          authorSession: member,
-          replyCount: 0,
-          isOpenRequest: true,
-          requestKind: pending.kind === "question" ? "question" : "permission",
-          pendingInteraction: pending,
-          sessionId: member.id,
-        });
+            message: {
+              id: `perm:${member.id}:${pending.id}`,
+              channel: chan,
+              text: promptText,
+              createdAt: pending.requestedAt,
+              by: { name: member.name, profile: member.boardProfile },
+            },
+            authorName: member.name,
+            authorRole: member.role,
+            authorSession: member,
+            replyCount: 0,
+            isOpenRequest: true,
+            requestKind: pending.kind === "question" ? "question" : "permission",
+            pendingInteraction: pending,
+            sessionId: member.id,
+          });
+        }
       }
     } else if (activeSolo) {
       // Standalone Tier-1 conversation shows ONLY explicit conversation posts + live pending requests.
@@ -2513,6 +2518,65 @@ export function WorkspaceApp({
     [executeTakeControl, transcripts],
   );
 
+  const openTeleportForCurrentView = useCallback(
+    (initialHost?: string) => {
+      if (target.kind === "assistant") {
+        pushToast("warn", "The hq2 Assistant stays local and cannot be teleported.");
+        return;
+      }
+      const focusedSession = activeTier2Session ?? activeSolo;
+      if (focusedSession) {
+        if (focusedSession.kind === "assistant") {
+          pushToast("warn", "The hq2 Assistant stays local and cannot be teleported.");
+          return;
+        }
+        if (focusedSession.kind === "work") {
+          pushToast("warn", "Ephemeral helper sessions cannot be teleported.");
+          return;
+        }
+        const hasOtherHost = snapshot.hosts.some((h) => h.alias !== focusedSession.host);
+        if (focusedSession.host === "local" && !hasOtherHost) {
+          pushToast("warn", "No remote SSH hosts configured. Add one in Settings → Hosts first.");
+          return;
+        }
+        setDialog({
+          kind: "teleport",
+          target: { kind: "session", session: focusedSession },
+          initialHost: initialHost?.trim() || undefined,
+        });
+        return;
+      }
+      if (activeTeam) {
+        const members = snapshot.sessions.filter(
+          (s) => s.teamId === activeTeam.id && s.kind !== "assistant" && s.kind !== "work",
+        );
+        if (members.length === 0) {
+          pushToast("info", `Team #${activeTeam.name} has no agents to teleport.`);
+          return;
+        }
+        const hasRemoteHost = snapshot.hosts.some((h) => h.alias !== "local");
+        if (!hasRemoteHost && members.every((m) => m.host === "local")) {
+          pushToast("warn", "No remote SSH hosts configured. Add one in Settings → Hosts first.");
+          return;
+        }
+        const harnesses = [...new Set(members.map((m) => m.harness))];
+        setDialog({
+          kind: "teleport",
+          target: {
+            kind: "team",
+            team: activeTeam,
+            memberCount: members.length,
+            harnesses,
+          },
+          initialHost: initialHost?.trim() || undefined,
+        });
+        return;
+      }
+      pushToast("info", "Open an agent or team first to teleport.");
+    },
+    [target.kind, activeTier2Session, activeSolo, activeTeam, snapshot.hosts, snapshot.sessions, pushToast],
+  );
+
   const runSlashCommand = useCallback(
     async (raw: string): Promise<boolean> => {
       const cmd = raw.trim().split(/\s+/)[0]?.toLowerCase();
@@ -2763,6 +2827,11 @@ export function WorkspaceApp({
         setDialog({ kind: "team-settings", team });
         return true;
       }
+      if (cmd === "/teleport") {
+        const requestedHost = raw.trim().slice(cmd.length).trim();
+        openTeleportForCurrentView(requestedHost || undefined);
+        return true;
+      }
       if (cmd === "/ranking") {
         setDialog({ kind: "ranking" });
         return true;
@@ -2791,7 +2860,10 @@ export function WorkspaceApp({
       activeConvId,
       selectedPendingKey,
       teamSelByConv,
+      activeTeam,
+      snapshot.teams,
       snapshot.sessions,
+      openTeleportForCurrentView,
       handleTakeControlRequest,
       pushToast,
       backend,
@@ -3332,6 +3404,13 @@ export function WorkspaceApp({
       const submittedKey = activeThreadDraftKeyRef.current;
       const settleRetry = !text ? unsettledDecisionRetries[tid] ?? null : null;
       if ((!text && !settleRetry) || inFlightSendKeysRef.current.has(submittedKey)) return;
+      if (!settleRetry && (text === "/teleport" || text.startsWith("/teleport "))) {
+        draftsRef.current[submittedKey] = "";
+        panelPromptRef.current?.setText("");
+        const requestedHost = text.slice("/teleport".length).trim();
+        openTeleportForCurrentView(requestedHost || undefined);
+        return;
+      }
       if (!settleRetry && hasAmbiguousRecipient(text, true)) return;
 
       const currentConvId = activeConvId;
@@ -3601,6 +3680,7 @@ export function WorkspaceApp({
       verifiedBoardAuthor,
       updateReadState,
       scrollPaneTo,
+      openTeleportForCurrentView,
     ],
   );
 
@@ -3768,6 +3848,33 @@ export function WorkspaceApp({
         },
       });
     }
+    const teleportSessionTarget = activeTier2Session ?? activeSolo;
+    if (
+      teleportSessionTarget &&
+      teleportSessionTarget.kind !== "assistant" &&
+      teleportSessionTarget.kind !== "work"
+    ) {
+      cmds.push({
+        id: "teleport-target",
+        title: `Teleport ${teleportSessionTarget.name}…`,
+        section: "Actions",
+        detail: `on ${teleportSessionTarget.host}`,
+        shortcut: "/teleport",
+        run: () => openTeleportForCurrentView(),
+      });
+    } else if (activeTeam) {
+      const teamMemberCount = snapshot.sessions.filter(
+        (s) => s.teamId === activeTeam.id && s.kind !== "assistant" && s.kind !== "work",
+      ).length;
+      cmds.push({
+        id: "teleport-target",
+        title: `Teleport #${activeTeam.name}…`,
+        section: "Actions",
+        detail: `${teamMemberCount} ${teamMemberCount === 1 ? "agent" : "agents"}`,
+        shortcut: "/teleport",
+        run: () => openTeleportForCurrentView(),
+      });
+    }
     for (const team of snapshot.teams) {
       cmds.push({
         id: `team-${team.id}`,
@@ -3886,6 +3993,7 @@ export function WorkspaceApp({
     activePointPerson,
     activeConvId,
     openAddAgent,
+    openTeleportForCurrentView,
     pushToast,
   ]);
 
@@ -4179,14 +4287,8 @@ export function WorkspaceApp({
       setTeamSelByConv((prev) => (prev[conv] === item.id ? prev : { ...prev, [conv]: item.id }));
       if (item.kind === "request") {
         const session = sessionsRef.current.find((x) => x.id === item.sessionId);
-        const list =
-          session?.pendingInteractions ??
-          transcriptsRef.current.get(item.sessionId)?.pendingInteractions ??
-          [];
-        const pending =
-          (item.interactionId ? list.find((i) => i.id === item.interactionId) : undefined) ??
-          session?.pendingInteraction ??
-          transcriptsRef.current.get(item.sessionId)?.pendingInteraction;
+        const pending = session && liveRequestList(session, transcriptsRef.current.get(session.id))
+          .find(request => request.id === item.interactionId);
         if (!pending) return;
         setDialog({
           kind: "review",
@@ -6963,7 +7065,9 @@ export function WorkspaceApp({
     : activeGroup
       ? activeGroup.name
       : activeSolo
-        ? activeSolo.name
+        ? activeSolo.host && activeSolo.host !== "local"
+          ? `${activeSolo.name} @${activeSolo.host}`
+          : activeSolo.name
         : "hq2";
 
   // Never let background composers capture keystrokes while Ctrl+K palette or any modal dialog is open!
@@ -7000,6 +7104,7 @@ export function WorkspaceApp({
               activeTarget={target}
               snapshot={snapshot}
               onSelect={selectSidebarItem}
+              onReviewPermission={handleReviewPermission}
             />
             {layout.showMain || layout.showPanel ? (
               <box width={1} height={bodyHeight} backgroundColor={T.paper}>
@@ -7155,7 +7260,11 @@ export function WorkspaceApp({
               target={target}
               conversationId={activeConvId}
               title={convTitle}
-              localBadge={target.kind === "standalone" && !snapshot.boardConfigured}
+              localBadge={
+                target.kind === "standalone" &&
+                !snapshot.boardConfigured &&
+                (!activeSolo || activeSolo.host === "local")
+              }
               previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
               headerDoors={{
                 agentsCount: activeTeam ? activeMembers.length : undefined,
@@ -7652,6 +7761,7 @@ export function WorkspaceApp({
                 comment: choice.comment,
                 answers: choice.answers,
               });
+              if (!res?.ok && res?.stillPending) throw new Error("the harness did not accept the response");
               setDialog(null);
               // Never claim success when daemon rejected/expired the interaction (review 468 #2)!
               if (!res || res.ok === false) {
@@ -7817,6 +7927,71 @@ export function WorkspaceApp({
             pushToast(level, message);
           }}
         />
+      ) : null}
+
+      {dialog?.kind === "teleport" ? (
+        <Backdrop>
+          <TeleportModal
+            target={dialog.target}
+            hosts={snapshot.hosts}
+            initialHost={dialog.initialHost}
+            onSubmit={async (params) => {
+              if (!backend.teleportSession) {
+                throw new Error("Teleport requires the updated hq2d daemon.");
+              }
+              const res = await backend.teleportSession(params);
+              if (!res.ok && res.moved.length === 0) {
+                const detail = res.failed?.map((f) => `${f.sessionName}: ${f.error}`).join("; ");
+                throw new Error(detail || "Teleport failed.");
+              }
+              const applyMoved = (snap: DaemonSnapshot): DaemonSnapshot => {
+                if (res.moved.length === 0) return snap;
+                const movedById = new Map(res.moved.map((m) => [m.sessionId, m]));
+                return {
+                  ...snap,
+                  sessions: snap.sessions.map((s) => {
+                    const m = movedById.get(s.id);
+                    if (!m) return s;
+                    const snapGen = s.teleport?.generation ?? 0;
+                    const movedGen = m.session.teleport?.generation ?? m.generation;
+                    if (snapGen > movedGen) return s;
+                    return { ...s, ...m.session, host: m.toHost, cwd: m.toCwd };
+                  }),
+                };
+              };
+              setSnapshot((prev) => applyMoved(prev));
+              const nextSnap = await backend.getSnapshot().catch(() => null);
+              if (nextSnap) setSnapshot(applyMoved(nextSnap));
+
+              if (res.kind === "team") {
+                const movedCount = res.moved.length;
+                const failedList = res.failed ?? [];
+                if (failedList.length > 0) {
+                  const names = failedList.map((f) => f.sessionName).join(", ");
+                  pushToast(
+                    "warn",
+                    `#${res.targetName}: ${movedCount} moved to ${res.toHost}, ${failedList.length} failed (${names})`,
+                  );
+                } else {
+                  pushToast(
+                    "info",
+                    `#${res.targetName} (${movedCount} ${movedCount === 1 ? "agent" : "agents"}) moved to ${res.toHost}`,
+                  );
+                }
+              } else {
+                const member = res.moved[0];
+                const name = member?.sessionName ?? res.targetName;
+                if (member?.resumeMode === "context-handoff") {
+                  pushToast("info", `${name} moved to ${res.toHost}, starting fresh with a summary`);
+                } else {
+                  pushToast("info", `${name} moved to ${res.toHost}, with its conversation`);
+                }
+              }
+              return res;
+            }}
+            onClose={() => setDialog(null)}
+          />
+        </Backdrop>
       ) : null}
 
       {dialog?.kind === "work-cleanup" ? (() => {

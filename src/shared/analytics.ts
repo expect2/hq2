@@ -86,9 +86,15 @@ export type AnalyticsHelperStage =
   | "done";
 
 export type AnalyticsTeleportStage = "started" | "completed" | "failed";
-export type AnalyticsTeleportDirection = "push" | "pull" | "local_to_remote" | "remote_to_local" | "other";
-export type AnalyticsTeleportGitMode = "patch" | "branch" | "clone" | "none" | "other";
-export type AnalyticsTeleportResumeMode = "resume" | "fork" | "fresh" | "other";
+export type AnalyticsTeleportDirection =
+  | "push"
+  | "pull"
+  | "local_to_remote"
+  | "remote_to_local"
+  | "remote_to_remote"
+  | "other";
+export type AnalyticsTeleportGitMode = "patch" | "wip-commit" | "branch" | "clone" | "none" | "other";
+export type AnalyticsTeleportResumeMode = "native" | "context-handoff" | "resume" | "fork" | "fresh" | "other";
 
 export type AnalyticsDaemonStage = "started" | "restarted" | "shutdown";
 
@@ -139,6 +145,7 @@ export type AnalyticsDialogKind =
   | "take_control_guard"
   | "confirm_delete"
   | "handoff_confirm"
+  | "teleport"
   | "other";
 
 export interface AnalyticsBaseEvent {
@@ -491,10 +498,25 @@ const VALID_TELEPORT_DIRECTIONS = new Set<AnalyticsTeleportDirection>([
   "pull",
   "local_to_remote",
   "remote_to_local",
+  "remote_to_remote",
   "other",
 ]);
-const VALID_TELEPORT_GIT_MODES = new Set<AnalyticsTeleportGitMode>(["patch", "branch", "clone", "none", "other"]);
-const VALID_TELEPORT_RESUME_MODES = new Set<AnalyticsTeleportResumeMode>(["resume", "fork", "fresh", "other"]);
+const VALID_TELEPORT_GIT_MODES = new Set<AnalyticsTeleportGitMode>([
+  "patch",
+  "wip-commit",
+  "branch",
+  "clone",
+  "none",
+  "other",
+]);
+const VALID_TELEPORT_RESUME_MODES = new Set<AnalyticsTeleportResumeMode>([
+  "native",
+  "context-handoff",
+  "resume",
+  "fork",
+  "fresh",
+  "other",
+]);
 
 const VALID_DAEMON_STAGES = new Set<AnalyticsDaemonStage>(["started", "restarted", "shutdown"]);
 const VALID_TOAST_TONES = new Set<AnalyticsToastTone>(["warn", "danger", "error"]);
@@ -544,6 +566,7 @@ const VALID_DIALOGS = new Set<AnalyticsDialogKind>([
   "take_control_guard",
   "confirm_delete",
   "handoff_confirm",
+  "teleport",
   "other",
 ]);
 

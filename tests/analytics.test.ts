@@ -800,4 +800,64 @@ describe("CLI hq2 analytics commands", () => {
     expect(logs.join("\n")).toContain("Cleared local analytics data");
     expect(readAnalyticsEvents(home)).toHaveLength(0);
   });
+
+  it("blocks agent sessions from mutating analytics (on/off/clear) while allowing read-only report/status and teleport analytics", async () => {
+    const home = makeTempHome("hq2-cli-analytics-guard-");
+    process.env.HQ2_HOME = home;
+    const prevId = process.env.HQ2_SESSION_ID;
+    const prevKind = process.env.HQ2_SESSION_KIND;
+    const prevProfile = process.env.HQ2_BOARD_PROFILE;
+    cleanups.push(() => {
+      if (prevId === undefined) delete process.env.HQ2_SESSION_ID;
+      else process.env.HQ2_SESSION_ID = prevId;
+      if (prevKind === undefined) delete process.env.HQ2_SESSION_KIND;
+      else process.env.HQ2_SESSION_KIND = prevKind;
+      if (prevProfile === undefined) delete process.env.HQ2_BOARD_PROFILE;
+      else process.env.HQ2_BOARD_PROFILE = prevProfile;
+    });
+
+    recordAnalyticsEvent(
+      {
+        type: "teleport.lifecycle",
+        src: "daemon",
+        stage: "completed",
+        direction: "remote_to_remote",
+        gitMode: "wip-commit",
+        resumeMode: "native",
+        durationMs: 2_300,
+        harness: "claude",
+        sessionId: "s_secret_agent",
+        teamId: "t_secret_team",
+      },
+      { hq2Home: home },
+    );
+
+    process.env.HQ2_SESSION_ID = "s_agent_1";
+    delete process.env.HQ2_SESSION_KIND;
+    delete process.env.HQ2_BOARD_PROFILE;
+
+    // Agents cannot toggle or wipe operator analytics
+    await expect(runCli(["analytics", "off"])).rejects.toThrow(/Refused to run `hq2 analytics off`/);
+    await expect(runCli(["analytics", "on"])).rejects.toThrow(/Refused to run `hq2 analytics on`/);
+    await expect(runCli(["analytics", "clear", "--yes"])).rejects.toThrow(/Refused to run `hq2 analytics clear`/);
+
+    // Assistant cannot mutate either
+    process.env.HQ2_SESSION_KIND = "assistant";
+    await expect(runCli(["analytics", "clear", "--yes"])).rejects.toThrow(/hq2 Assistant session/);
+
+    // Persistent agents CAN read anonymized report & status
+    delete process.env.HQ2_SESSION_KIND;
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...args) => {
+      logs.push(args.map(String).join(" "));
+    });
+    cleanups.push(() => spy.mockRestore());
+
+    await runCli(["analytics", "status"]);
+    await runCli(["analytics", "report", "--json"]);
+    const out = logs.join("\n");
+    expect(out).toContain("analytics:");
+    expect(out).not.toContain("s_secret_agent");
+    expect(out).not.toContain("t_secret_team");
+  });
 });

@@ -100,6 +100,9 @@ import type {
   SpawnWorkResult,
   Team,
   TeamAddMemberParams,
+  TeleportGitMode,
+  TeleportSessionParams,
+  TeleportSessionResult,
   TriStateToggle,
   UpdateHq2ConfigParams,
   UpdateTeamContextParams,
@@ -769,6 +772,17 @@ export async function runCli(argv: string[]): Promise<void> {
         break;
       }
 
+      case "teleport": {
+        if (process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work") {
+          throw new Error(
+            "Refused to run `hq2 teleport` from inside an ephemeral work session. Teleport is reserved for the human operator.",
+          );
+        }
+        assertNotBlockedInAgentSession("teleport");
+        await handleTeleport(client, rest);
+        break;
+      }
+
       case "host": {
         await handleHost(client, rest);
         break;
@@ -862,7 +876,7 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         input,
       }),
     respondInteraction: (params) =>
-      client.call<{ ok: boolean }>("session.respondInteraction", params),
+      client.call<import("../shared/protocol.js").RespondInteractionResult>("session.respondInteraction", params),
     setAutoApprove: (sessionId, enabled) =>
       client.call<{ enabled: boolean }>("session.setAutoApprove", { target: sessionId, enabled }),
     manageQueue: (sessionId, action) =>
@@ -881,6 +895,8 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
       } satisfies UpdateTeamTemplateParams),
     updateTeamSettings: (params) =>
       client.call<Team>("team.updateSettings", params),
+    teleportSession: (params) =>
+      client.call<TeleportSessionResult>("session.teleport", params, 180_000),
     respondWorkCleanup: (params) =>
       client.call<{ ok: boolean; removed: boolean; workId?: string; reason?: string }>(
         "work.respondCleanup",
@@ -2465,6 +2481,10 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "tui",
   "attach",
   "down",
+  "teleport",
+  "analytics on",
+  "analytics off",
+  "analytics clear",
   "config ide2-bin",
   "internal install-boot",
 ]);
@@ -2472,15 +2492,17 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
 function assertNotBlockedInAgentSession(commandLabel: string): void {
   const agentSessionId =
     process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim();
-  if (!agentSessionId) return;
-  const isAssistant = process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "assistant";
+  const sessionKind = process.env.HQ2_SESSION_KIND?.trim().toLowerCase();
+  const isAssistant = sessionKind === "assistant";
+  const isWork = sessionKind === "work";
+  if (!agentSessionId && !isAssistant && !isWork) return;
   if (isAssistant && !ALWAYS_BLOCKED_IN_ANY_SESSION.has(commandLabel)) {
     return;
   }
   throw new Error(
     isAssistant
       ? `Refused to run \`hq2 ${commandLabel}\` from inside the hq2 Assistant session.`
-      : `Refused to run \`hq2 ${commandLabel}\` from inside an agent session ($HQ2_SESSION_ID=${agentSessionId}). Lifecycle & host configuration commands are reserved for the human operator.`,
+      : `Refused to run \`hq2 ${commandLabel}\` from inside an agent session ($HQ2_SESSION_ID=${agentSessionId || sessionKind}). Lifecycle & host configuration commands are reserved for the human operator.`,
   );
 }
 
@@ -3633,6 +3655,7 @@ Usage:
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
   hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
+  hq2 teleport <agent|team> <host> [options]           Teleport an agent or team across local/SSH hosts
   hq2 ls [--json]                                      List teams, sessions, profiles, and statuses
   hq2 whoami [--json]                                  Show calling agent's hq2 identity & profile
   hq2 peers [--json]                                   Show complete org chart (teams & standalone)
@@ -3885,6 +3908,7 @@ async function handleAnalytics(args: string[]): Promise<void> {
   }
 
   if (sub === "on" || sub === "off") {
+    assertNotBlockedInAgentSession(`analytics ${sub}`);
     const enabled = sub === "on";
     const existing = readGlobalConfigStrict(paths.home);
     const nextConfig = {
@@ -3914,6 +3938,7 @@ async function handleAnalytics(args: string[]): Promise<void> {
   }
 
   if (sub === "clear") {
+    assertNotBlockedInAgentSession("analytics clear");
     if (!flags.has("yes") && !subArgs.includes("-y")) {
       throw new Error("Refusing to clear local analytics data without --yes.");
     }
@@ -3929,6 +3954,279 @@ async function handleAnalytics(args: string[]): Promise<void> {
   throw new Error(
     "Usage: hq2 analytics report [--days <N>] [--json] | status [--json] | on | off | clear --yes",
   );
+}
+
+const VALID_TELEPORT_GIT_MODES = new Set<TeleportGitMode>([
+  "patch",
+  "wip-commit",
+  "branch",
+  "none",
+]);
+
+const TELEPORT_USAGE =
+  "Usage: hq2 teleport <session-or-team> <target-host> [--git patch|wip-commit|branch|none] [--path <dir>] [--interrupt] [--no-memory] [--handoff|--allow-handoff] [--force] [--force-detach] [--team|--session] [--json]";
+
+export interface ParsedTeleportArgs {
+  params: TeleportSessionParams;
+  json: boolean;
+  help: boolean;
+}
+
+export function parseTeleportArgs(args: string[]): ParsedTeleportArgs {
+  if (args.includes("-h") || args.includes("--help")) {
+    return {
+      params: { target: "", toHost: "" },
+      json: false,
+      help: true,
+    };
+  }
+
+  const positionals: string[] = [];
+  let gitMode: TeleportGitMode | undefined;
+  let toCwd: string | undefined;
+  let interruptIfBusy: boolean | undefined;
+  let syncMemory: boolean | undefined;
+  let allowContextHandoffFallback: boolean | undefined;
+  let forceOverwrite: boolean | undefined;
+  let forceDetach: boolean | undefined;
+  let targetKind: "session" | "team" | undefined;
+  let json = false;
+  let endOfFlags = false;
+
+  const consumeValue = (flagName: string, inlineVal: string | undefined, idx: number): [string, number] => {
+    if (inlineVal !== undefined) {
+      const trimmed = inlineVal.trim();
+      if (!trimmed) {
+        throw new Error(`Missing value for --${flagName}. ${TELEPORT_USAGE}`);
+      }
+      return [trimmed, idx];
+    }
+    const next = args[idx + 1];
+    if (next === undefined || next.startsWith("-") || !next.trim()) {
+      throw new Error(`Missing value for --${flagName}. ${TELEPORT_USAGE}`);
+    }
+    return [next.trim(), idx + 1];
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (!endOfFlags && token === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      const flag = eq > 0 ? token.slice(2, eq) : token.slice(2);
+      const inlineVal = eq > 0 ? token.slice(eq + 1) : undefined;
+
+      switch (flag) {
+        case "git": {
+          const [rawMode, nextIdx] = consumeValue("git", inlineVal, i);
+          i = nextIdx;
+          if (!VALID_TELEPORT_GIT_MODES.has(rawMode as TeleportGitMode)) {
+            throw new Error(
+              `Invalid --git value "${rawMode}". Expected one of: patch, wip-commit, branch, none. ${TELEPORT_USAGE}`,
+            );
+          }
+          gitMode = rawMode as TeleportGitMode;
+          break;
+        }
+        case "path": {
+          const [rawPath, nextIdx] = consumeValue("path", inlineVal, i);
+          i = nextIdx;
+          toCwd = rawPath;
+          break;
+        }
+        case "interrupt":
+          if (inlineVal !== undefined) {
+            throw new Error(`--interrupt does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          interruptIfBusy = true;
+          break;
+        case "no-memory":
+          if (inlineVal !== undefined) {
+            throw new Error(`--no-memory does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          syncMemory = false;
+          break;
+        case "memory":
+          if (inlineVal !== undefined) {
+            throw new Error(`--memory does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          syncMemory = true;
+          break;
+        case "handoff":
+        case "allow-handoff":
+          if (inlineVal !== undefined) {
+            throw new Error(`--${flag} does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          allowContextHandoffFallback = true;
+          break;
+        case "force":
+          if (inlineVal !== undefined) {
+            throw new Error(`--force does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          forceOverwrite = true;
+          break;
+        case "force-detach":
+          if (inlineVal !== undefined) {
+            throw new Error(`--force-detach does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          forceDetach = true;
+          break;
+        case "team":
+          if (inlineVal !== undefined) {
+            throw new Error(`--team does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          if (targetKind === "session") {
+            throw new Error(`Cannot combine --team and --session. ${TELEPORT_USAGE}`);
+          }
+          targetKind = "team";
+          break;
+        case "session":
+          if (inlineVal !== undefined) {
+            throw new Error(`--session does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          if (targetKind === "team") {
+            throw new Error(`Cannot combine --team and --session. ${TELEPORT_USAGE}`);
+          }
+          targetKind = "session";
+          break;
+        case "json":
+          if (inlineVal !== undefined) {
+            throw new Error(`--json does not accept a value. ${TELEPORT_USAGE}`);
+          }
+          json = true;
+          break;
+        default:
+          throw new Error(`Unknown option "--${flag}". ${TELEPORT_USAGE}`);
+      }
+      continue;
+    }
+
+    if (!endOfFlags && token.startsWith("-") && token.length > 1) {
+      throw new Error(`Unknown option "${token}". ${TELEPORT_USAGE}`);
+    }
+
+    positionals.push(token);
+  }
+
+  const target = positionals[0]?.trim();
+  const toHost = positionals[1]?.trim();
+  if (!target || !toHost) {
+    throw new Error(TELEPORT_USAGE);
+  }
+  if (positionals.length > 2) {
+    throw new Error(`Unexpected extra argument "${positionals[2]}". ${TELEPORT_USAGE}`);
+  }
+
+  const params: TeleportSessionParams = {
+    target,
+    toHost,
+    ...(targetKind !== undefined ? { targetKind } : {}),
+    ...(toCwd !== undefined ? { toCwd } : {}),
+    ...(gitMode !== undefined ? { gitMode } : {}),
+    ...(interruptIfBusy !== undefined ? { interruptIfBusy } : {}),
+    ...(syncMemory !== undefined ? { syncMemory } : {}),
+    ...(allowContextHandoffFallback !== undefined ? { allowContextHandoffFallback } : {}),
+    ...(forceOverwrite !== undefined ? { forceOverwrite } : {}),
+    ...(forceDetach !== undefined ? { forceDetach } : {}),
+  };
+
+  return { params, json, help: false };
+}
+
+export function formatTeleportResult(result: TeleportSessionResult): string {
+  const lines: string[] = [];
+  const failed = result.failed ?? [];
+
+  if (result.kind === "team") {
+    const failedSuffix = failed.length > 0 ? `, ${failed.length} failed` : "";
+    lines.push(
+      `Teleported team "${result.targetName}" -> ${result.toHost} (${result.moved.length} moved${failedSuffix}):`,
+    );
+  }
+
+  for (const member of result.moved) {
+    const shortSha = member.headSha ? member.headSha.slice(0, 7) : undefined;
+    const gitRef =
+      member.branch && shortSha
+        ? `${member.branch}@${shortSha}`
+        : member.branch ?? shortSha;
+    const resumeLabel =
+      member.resumeMode === "context-handoff"
+        ? "context handoff (fresh harness session)"
+        : "native resume";
+    const metaParts = [
+      gitRef,
+      `git: ${member.gitMode}`,
+      `gen ${member.generation}`,
+      resumeLabel,
+    ].filter(Boolean);
+    lines.push(
+      `${member.sessionName} (${member.harness})  ${member.fromHost} -> ${member.toHost}  ${member.toCwd}  [${metaParts.join(" · ")}]`,
+    );
+  }
+
+  if (failed.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push(`Failed (${failed.length}):`);
+    for (const f of failed) {
+      lines.push(`  - ${f.sessionName} (${f.sessionId}): ${f.error}`);
+    }
+  }
+
+  if (result.moved.length === 0 && failed.length === 0) {
+    lines.push(`No sessions were teleported for "${result.targetName}".`);
+  }
+
+  return lines.join("\n");
+}
+
+async function handleTeleport(client: Hq2Client, args: string[]): Promise<void> {
+  if (process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work") {
+    throw new Error(
+      "Refused to run `hq2 teleport` from inside an ephemeral work session. Teleport is reserved for the human operator.",
+    );
+  }
+  assertNotBlockedInAgentSession("teleport");
+
+  const parsed = parseTeleportArgs(args);
+  if (parsed.help) {
+    console.log(
+      [
+        "hq2 teleport — move a live agent session or entire team across local and SSH hosts",
+        "",
+        TELEPORT_USAGE,
+        "",
+        "Options:",
+        "  --git <patch|wip-commit|branch|none>  Working-tree sync strategy",
+        "  --path <dir>                          Explicit destination workspace directory",
+        "  --interrupt                           Interrupt an active turn instead of waiting",
+        "  --no-memory                           Skip syncing Claude project memory/",
+        "  --handoff, --allow-handoff            Allow context-handoff fallback if native state is unavailable",
+        "  --force                               Overwrite an unrelated existing transcript on target",
+        "  --force-detach                        Force-detach attached interactive clients before cutover",
+        "  --team | --session                    Disambiguate when target matches both a team and session",
+        "  --json                                Print full TeleportSessionResult JSON",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  const result = await client.call<TeleportSessionResult>(
+    "session.teleport",
+    parsed.params,
+    180_000,
+  );
+  if (parsed.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(formatTeleportResult(result));
+  }
+  if (!result.ok) {
+    process.exitCode = 1;
+  }
 }
 
 if (import.meta.main) {

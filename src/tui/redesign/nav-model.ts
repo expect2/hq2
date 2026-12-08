@@ -496,7 +496,9 @@ export function agentStateWord(
   opts: { typing?: boolean; asksYou?: boolean } = {},
 ): { word: string; tone: AgentStateTone } {
   const status: string = session.status;
-  if (opts.asksYou || session.pendingInteraction || status === "waiting_for_input" || status === "needs_permission") {
+  if (session.pendingInteraction) return { word: session.pendingInteraction.kind, tone: "warn" };
+  if (status === "waiting_for_input" || status === "needs_permission") return { word: "waiting", tone: "warn" };
+  if (opts.asksYou) {
     return { word: "asks you", tone: "warn" };
   }
   if (session.desiredState !== "running" || status === "stopped") return { word: "stopped", tone: "muted" };

@@ -1,6 +1,6 @@
 import type { ScrollBoxRenderable } from "@opentui/core";
 import { memo, useEffect, useRef, type ReactNode } from "react";
-import type { AgentSession, DaemonSnapshot, Team } from "../../shared/protocol.js";
+import type { AgentSession, DaemonSnapshot, PendingInteraction, Team } from "../../shared/protocol.js";
 import type { GroupChat } from "../../shared/workspace.js";
 import { T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
@@ -19,9 +19,9 @@ export type SidebarItem =
   | { kind: "assistant"; label: string; awaiting: number; typing?: boolean }
   | { kind: "team"; team: Team; awaiting: number; unread: number; typing?: boolean }
   /** A member of the team listed just above it. */
-  | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; activeWorks?: number; state: SidebarAgentState }
+  | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; requests?: PendingInteraction[]; activeWorks?: number; state: SidebarAgentState }
   | { kind: "group"; group: GroupChat; awaiting: number; unread: number; typing?: boolean }
-  | { kind: "standalone"; session: AgentSession; awaiting: number; activeWorks?: number; state?: SidebarAgentState }
+  | { kind: "standalone"; session: AgentSession; awaiting: number; requests?: PendingInteraction[]; activeWorks?: number; state?: SidebarAgentState }
   | { kind: "settings"; label: string };
 
 export interface SidebarProps {
@@ -32,6 +32,7 @@ export interface SidebarProps {
   selectedIndex: number;
   activeTarget: WorkspaceNavTarget;
   snapshot: DaemonSnapshot;
+  onReviewPermission?: (sessionId: string, interaction: PendingInteraction) => void;
   onSelect: (item: SidebarItem, index: number) => void;
 }
 
@@ -70,6 +71,7 @@ export const Sidebar = memo(function Sidebar({
   selectedIndex,
   activeTarget,
   snapshot,
+  onReviewPermission,
   onSelect,
 }: SidebarProps) {
   const innerW = Math.max(12, width - 2);
@@ -167,7 +169,10 @@ export const Sidebar = memo(function Sidebar({
       leftColor = isCursor ? T.ink : T.muted;
     }
 
-    const rightW = rightText ? displayWidth(rightText) + 1 : 0;
+    const agent = item.kind === "agent" || item.kind === "standalone" ? item : undefined;
+    const requests = agent?.requests ?? [];
+    const badges = requests.map((request, index) => requests.length === 1 ? request.kind : `${request.kind} ${index + 1}`);
+    const rightW = badges.length ? Math.max(...badges.map(displayWidth)) + 1 : rightText ? displayWidth(rightText) + 1 : 0;
     const availW = Math.max(4, innerW - 2 - indent.length - rightW);
     const labelStr = truncateToWidth(leftText, availW);
 
@@ -175,7 +180,7 @@ export const Sidebar = memo(function Sidebar({
       <box
         key={`sb-${idx}-${item.kind}`}
         id={`sb-row-${idx}`}
-        height={1}
+        height={Math.max(1, requests.length)}
         width={width}
         backgroundColor={bg}
         paddingLeft={1}
@@ -189,7 +194,16 @@ export const Sidebar = memo(function Sidebar({
           {indent}
           <span fg={leftColor}>{leftBold ? <b>{labelStr}</b> : labelStr}</span>
         </text>
-        {rightText ? (
+        {agent && requests.length ? (
+          <box flexDirection="column" alignItems="flex-end">
+            {requests.map((request, index) => (
+              <text key={request.id} fg={T.warn} wrapMode="none" onMouseDown={(event) => {
+                event.stopPropagation();
+                onReviewPermission?.(agent.session.id, request);
+              }}>{badges[index]}</text>
+            ))}
+          </box>
+        ) : rightText ? (
           <text wrapMode="none" fg={rightColor}>
             {rightText}
           </text>

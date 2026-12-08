@@ -385,7 +385,7 @@ describe("words", () => {
     expect(agentStateWord({ ...running, status: "completed" } as never).word).toBe("idle");
     expect(agentStateWord({ ...running, status: "working" } as never).word).toBe("working…");
     expect(agentStateWord({ ...running, status: "working" } as never, { typing: true }).word).toBe("typing…");
-    expect(agentStateWord({ ...running, status: "needs_permission" } as never)).toEqual({ word: "asks you", tone: "warn" });
+    expect(agentStateWord({ ...running, status: "needs_permission" } as never)).toEqual({ word: "waiting", tone: "warn" });
     expect(agentStateWord({ desiredState: "stopped", status: "idle" } as never).word).toBe("stopped");
   });
 

@@ -19,7 +19,7 @@ export interface Hq2HandshakePayload {
   buildTag?: string;
   /** Bound absolute CLI command for this preview daemon. */
   cliCommand?: string;
-  /** Advertised daemon capabilities (e.g. `"stdio-socket-bridge"`). */
+  /** Advertised daemon capabilities (e.g. `"stdio-socket-bridge"`, `"teleport-v1"`). */
   capabilities?: string[];
 }
 
