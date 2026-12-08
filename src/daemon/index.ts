@@ -328,6 +328,8 @@ export class Hq2Daemon {
   private readonly reservedWorkSlotsByPool = new Map<string, number>();
   /** Prevents overlapping/duplicate completion handling for the same `(workSessionId, passSeq)`. */
   private readonly inFlightWorkCompletions = new Set<string>();
+  /** Per-leg in-flight delivery reservations (`${workSessionId}:${passSeq}:${leg}`) preventing duplicate concurrent recovery posts. */
+  private readonly inFlightWorkDeliveryLegs = new Set<string>();
   /** Serializes ONLY first-use creation of a team's companion `-helpers` channel across concurrent spawns. */
   private readonly helperChannelInitPromises = new Map<string, Promise<void>>();
   private readonly initializedHelperChannels = new Set<string>();
@@ -6853,6 +6855,14 @@ export class Hq2Daemon {
     };
   }
 
+  private workDeliveryLegKey(
+    workSessionId: string,
+    passSeq: number,
+    leg: "helper" | "issue" | "requester",
+  ): string {
+    return `${workSessionId}:${passSeq}:${leg}`;
+  }
+
   private removePendingWorkCleanupByWorkId(workId: string): void {
     if (!this.state.pendingWorkCleanups?.length) return;
     const next = this.state.pendingWorkCleanups.filter((r) => r.workId !== workId);
@@ -6995,34 +7005,52 @@ export class Hq2Daemon {
       this.saveState();
 
       // 1. Post the pass report into the helper's dedicated thread (at most once per pass).
-      if (work.helperThreadId && !passRecord.resultPostedAt) {
-        const posted = await this.postHelperThreadReply(workSession, passRecord.resultMessage);
-        if (posted) {
-          passRecord.resultPostedAt = new Date().toISOString();
-          this.saveState();
+      const helperLegKey = this.workDeliveryLegKey(workSession.id, completedPassSeq, "helper");
+      if (
+        work.helperThreadId &&
+        !passRecord.resultPostedAt &&
+        !this.inFlightWorkDeliveryLegs.has(helperLegKey)
+      ) {
+        this.inFlightWorkDeliveryLegs.add(helperLegKey);
+        try {
+          const posted = await this.postHelperThreadReply(workSession, passRecord.resultMessage);
+          if (posted) {
+            passRecord.resultPostedAt = new Date().toISOString();
+            this.saveState();
+          }
+        } finally {
+          this.inFlightWorkDeliveryLegs.delete(helperLegKey);
         }
       }
 
       // 2. Post ONE concise line into the bound issue thread (at most once per pass).
+      const issueLegKey = this.workDeliveryLegKey(workSession.id, completedPassSeq, "issue");
       if (
         boundIssueThreadId &&
         boundIssueThreadId !== work.helperThreadId &&
         !passRecord.issueNotePostedAt &&
-        passRecord.issueNoteLine
+        passRecord.issueNoteLine &&
+        !this.inFlightWorkDeliveryLegs.has(issueLegKey)
       ) {
-        const postedNote = await this.postIssueThreadNote(
-          boundIssueThreadId,
-          passRecord.issueNoteLine,
-        );
-        if (postedNote) {
-          passRecord.issueNotePostedAt = new Date().toISOString();
-          this.saveState();
+        this.inFlightWorkDeliveryLegs.add(issueLegKey);
+        try {
+          const postedNote = await this.postIssueThreadNote(
+            boundIssueThreadId,
+            passRecord.issueNoteLine,
+          );
+          if (postedNote) {
+            passRecord.issueNotePostedAt = new Date().toISOString();
+            this.saveState();
+          }
+        } finally {
+          this.inFlightWorkDeliveryLegs.delete(issueLegKey);
         }
       }
 
       // 3. Deliver result to THIS pass's requester (at most once per pass).
       //    If the requester left the team / was removed, persist cleanly without crashing!
-      if (!passRecord.deliveredAt) {
+      const requesterLegKey = this.workDeliveryLegKey(workSession.id, completedPassSeq, "requester");
+      if (!passRecord.deliveredAt && !this.inFlightWorkDeliveryLegs.has(requesterLegKey)) {
         if (targetRequesterKind === "human" || !targetRequesterSessionId) {
           passRecord.deliveredAt = new Date().toISOString();
           work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
@@ -7038,18 +7066,23 @@ export class Hq2Daemon {
               work.resultDelivered = true;
             }
           } else {
-            const deliveredNow = await this.deliverMessageToWorkOwner(
-              requester,
-              passRecord.resultMessage,
-              work,
-              completedPassSeq,
-            );
-            if (deliveredNow) {
-              passRecord.deliveredAt = new Date().toISOString();
-              work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
-              if (work.passSeq === completedPassSeq) {
-                work.resultDelivered = true;
+            this.inFlightWorkDeliveryLegs.add(requesterLegKey);
+            try {
+              const deliveredNow = await this.deliverMessageToWorkOwner(
+                requester,
+                passRecord.resultMessage,
+                work,
+                completedPassSeq,
+              );
+              if (deliveredNow) {
+                passRecord.deliveredAt = new Date().toISOString();
+                work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
+                if (work.passSeq === completedPassSeq) {
+                  work.resultDelivered = true;
+                }
               }
+            } finally {
+              this.inFlightWorkDeliveryLegs.delete(requesterLegKey);
             }
           }
         }
@@ -7165,22 +7198,41 @@ export class Hq2Daemon {
       `helper ${work.workId} finished pass ${pSeq} · ${statusWord}${helperThreadSuffix}`;
 
     let changed = false;
-    if (work.helperThreadId && !passRecord.resultPostedAt) {
-      const posted = await this.postHelperThreadReply(ws, helperMessage);
-      if (posted) {
-        passRecord.resultPostedAt = new Date().toISOString();
-        changed = true;
+    const helperLegKey = this.workDeliveryLegKey(ws.id, pSeq, "helper");
+    if (
+      work.helperThreadId &&
+      !passRecord.resultPostedAt &&
+      !this.inFlightWorkDeliveryLegs.has(helperLegKey)
+    ) {
+      this.inFlightWorkDeliveryLegs.add(helperLegKey);
+      try {
+        const posted = await this.postHelperThreadReply(ws, helperMessage);
+        if (posted) {
+          passRecord.resultPostedAt = new Date().toISOString();
+          this.saveState();
+          changed = true;
+        }
+      } finally {
+        this.inFlightWorkDeliveryLegs.delete(helperLegKey);
       }
     }
+    const issueLegKey = this.workDeliveryLegKey(ws.id, pSeq, "issue");
     if (
       boundIssueThreadId &&
       boundIssueThreadId !== work.helperThreadId &&
-      !passRecord.issueNotePostedAt
+      !passRecord.issueNotePostedAt &&
+      !this.inFlightWorkDeliveryLegs.has(issueLegKey)
     ) {
-      const postedNote = await this.postIssueThreadNote(boundIssueThreadId, issueLine);
-      if (postedNote) {
-        passRecord.issueNotePostedAt = new Date().toISOString();
-        changed = true;
+      this.inFlightWorkDeliveryLegs.add(issueLegKey);
+      try {
+        const postedNote = await this.postIssueThreadNote(boundIssueThreadId, issueLine);
+        if (postedNote) {
+          passRecord.issueNotePostedAt = new Date().toISOString();
+          this.saveState();
+          changed = true;
+        }
+      } finally {
+        this.inFlightWorkDeliveryLegs.delete(issueLegKey);
       }
     }
     return changed;
@@ -7246,8 +7298,13 @@ export class Hq2Daemon {
           anyChanged = true;
         }
 
-        // Leg 3: deliver to THIS pass's requester ONLY if `deliveredAt` is still unset!
-        if (passRecord.requesterSessionId !== owner.id || passRecord.deliveredAt) {
+        // Leg 3: deliver to THIS pass's requester ONLY if `deliveredAt` is still unset and not in flight!
+        const requesterLegKey = this.workDeliveryLegKey(ws.id, pSeq, "requester");
+        if (
+          passRecord.requesterSessionId !== owner.id ||
+          passRecord.deliveredAt ||
+          this.inFlightWorkDeliveryLegs.has(requesterLegKey)
+        ) {
           continue;
         }
 
@@ -7290,12 +7347,17 @@ export class Hq2Daemon {
                 `\nSummary:\n${passRecord.resultSummary ?? work.lastResultSummary ?? "(no summary text produced)"}`,
               ].join("\n"));
 
-        const ok = await this.deliverMessageToWorkOwner(owner, message, work, pSeq);
-        if (ok) {
-          passRecord.deliveredAt = new Date().toISOString();
-          work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, pSeq);
-          if (work.passSeq === pSeq) work.resultDelivered = true;
-          anyChanged = true;
+        this.inFlightWorkDeliveryLegs.add(requesterLegKey);
+        try {
+          const ok = await this.deliverMessageToWorkOwner(owner, message, work, pSeq);
+          if (ok) {
+            passRecord.deliveredAt = new Date().toISOString();
+            work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, pSeq);
+            if (work.passSeq === pSeq) work.resultDelivered = true;
+            anyChanged = true;
+          }
+        } finally {
+          this.inFlightWorkDeliveryLegs.delete(requesterLegKey);
         }
       }
     }
@@ -7311,13 +7373,20 @@ export class Hq2Daemon {
       const owner = this.state.sessions.find((s) => s.id === item.ownerId);
       if (!owner) continue;
       const passRecord = this.ensureWorkPassRecord(item.work, item.passSeq);
-      if (passRecord.deliveredAt) continue;
-      const deliveredNow = await this.deliverMessageToWorkOwner(
-        owner,
-        item.message,
-        item.work,
-        item.passSeq,
-      );
+      const requesterLegKey = this.workDeliveryLegKey(item.workSessionId, item.passSeq, "requester");
+      if (passRecord.deliveredAt || this.inFlightWorkDeliveryLegs.has(requesterLegKey)) continue;
+      this.inFlightWorkDeliveryLegs.add(requesterLegKey);
+      let deliveredNow = false;
+      try {
+        deliveredNow = await this.deliverMessageToWorkOwner(
+          owner,
+          item.message,
+          item.work,
+          item.passSeq,
+        );
+      } finally {
+        this.inFlightWorkDeliveryLegs.delete(requesterLegKey);
+      }
       if (deliveredNow) {
         passRecord.deliveredAt = new Date().toISOString();
         item.work.lastDeliveredPassSeq = Math.max(item.work.lastDeliveredPassSeq ?? 0, item.passSeq);

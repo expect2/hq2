@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -16,24 +16,49 @@ const GIT_LOCK_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
 
 const repoWorktreeQueues = new Map<string, Promise<unknown>>();
 
-function canonicalRepoKey(repoRoot: string): string {
+function canonicalRepoLockKey(repoRoot: string): string {
   const abs = resolve(repoRoot);
+  let target = abs;
   try {
-    return realpathSync(abs);
+    const commonDir = execFileSync(
+      "git",
+      ["-C", abs, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim();
+    if (commonDir) {
+      target = resolve(abs, commonDir);
+    }
   } catch {
-    return abs;
+    try {
+      const commonDir = execFileSync("git", ["-C", abs, "rev-parse", "--git-common-dir"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (commonDir) {
+        target = resolve(abs, commonDir);
+      }
+    } catch {
+      // Not a Git repository or git unavailable: fall back to canonical directory path.
+    }
+  }
+  try {
+    return realpathSync(target);
+  } catch {
+    return target;
   }
 }
 
 /**
  * Serializes mutating Git worktree/branch operations per repository within this daemon process
- * so concurrent `hq2 spawn` / `hq2 spawn done` calls never contend on `.git/worktrees` or locks.
+ * (keyed by Git's canonical common directory so linked worktrees share the same lock as their
+ * primary checkout) so concurrent `hq2 spawn` / `hq2 spawn done` calls never contend on
+ * `.git/worktrees` or locks.
  */
 export async function withRepoWorktreeLock<T>(
   repoRoot: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const key = canonicalRepoKey(repoRoot);
+  const key = canonicalRepoLockKey(repoRoot);
   const prev = repoWorktreeQueues.get(key) ?? Promise.resolve();
   let release!: () => void;
   const next = new Promise<void>((r) => {

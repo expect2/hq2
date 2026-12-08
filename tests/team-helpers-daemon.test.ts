@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -1440,6 +1441,154 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
       });
       expect(work().passSeq).toBe(2);
       expect(work().state).toBe("running");
+    });
+
+    it("5. A36@2: withRepoWorktreeLock serializes linked worktree checkouts with their primary checkout while allowing independent repos concurrently", async () => {
+      const scratch = mkdtempSync(join(tmpdir(), "hq2-a36-linked-checkout-"));
+      cleanups.push(() => rmSync(scratch, { recursive: true, force: true }));
+      const primary = join(scratch, "primary");
+      const linked = join(scratch, "linked");
+      const independent = join(scratch, "independent");
+      const git = (...args: string[]) =>
+        execFileSync("git", args, {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+      git("init", "-b", "main", primary);
+      git(
+        "-C",
+        primary,
+        "-c",
+        "user.name=Review",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "base",
+      );
+      git("-C", primary, "worktree", "add", "--detach", linked, "HEAD");
+      git("init", independent);
+
+      const commonDir = (dir: string) =>
+        realpathSync(git("-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"));
+      expect(commonDir(primary)).toBe(commonDir(linked));
+
+      let release!: () => void;
+      const latch = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const locked = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const order: string[] = [];
+      const jobs: Promise<void>[] = [];
+      try {
+        jobs.push(
+          withRepoWorktreeLock(primary, async () => {
+            entered();
+            await latch;
+            order.push("released");
+          }),
+        );
+        await locked;
+        jobs.push(
+          withRepoWorktreeLock(linked, async () => {
+            order.push("linked");
+          }),
+        );
+        await withRepoWorktreeLock(independent, async () => {
+          order.push("independent");
+        });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        release();
+        await Promise.all(jobs);
+        expect(order).toEqual(["independent", "released", "linked"]);
+      } finally {
+        release();
+        await Promise.allSettled(jobs);
+      }
+    });
+
+    it("6. A36@2: starting two teammates concurrently while missing issue-note recovery is in flight posts exactly one issue note", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-recovery-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const { spawned, spawnProcess } = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon.createTeam({
+        name: "recovery-team",
+        cwd: repoDir,
+        slots: [
+          { name: "neon", harness: "claude" },
+          { name: "astra", harness: "claude" },
+        ],
+      });
+      const neon = sessions.find((s) => s.name === "neon")!;
+      const astra = sessions.find((s) => s.name === "astra")!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue for concurrent recovery",
+        by: { handle: "operator" },
+      });
+
+      neon.activeBoardThreadIds = [issue.id];
+      neon.activeBoardThreadId = issue.id;
+      neon.status = "working";
+      const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Recover once" });
+      await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work = () => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+
+      // Fail issue-thread note during initial completion while helper thread + requester succeed
+      board.onReplyDelayMs = (id) => {
+        if (id === issue.id) throw new Error("Board issue endpoint temporarily down");
+      };
+      child.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Pass 1 done" }] },
+      });
+      child.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(() => Boolean(work().passes?.[1]?.deliveredAt));
+      expect(work().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+
+      // Stop both teammates, restore Board with a slow gate on the issue-thread recovery post,
+      // then start BOTH teammates while the first recovery post is still in flight!
+      await daemon.stopSession(neon.id);
+      await daemon.stopSession(astra.id);
+
+      let releaseRecovery!: () => void;
+      const heldRecovery = new Promise<void>((resolve) => {
+        releaseRecovery = resolve;
+      });
+      let issuePostCalls = 0;
+      board.onReplyDelayMs = async (id) => {
+        if (id === issue.id) {
+          issuePostCalls += 1;
+          await heldRecovery;
+        }
+      };
+
+      await daemon.startSession(neon.id);
+      await waitFor(() => issuePostCalls === 1);
+      await daemon.startSession(astra.id);
+      // Give any racing second recovery a chance to fire before releasing
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      releaseRecovery();
+
+      await waitFor(() => Boolean(work().passes?.[1]?.issueNotePostedAt));
+      expect(issuePostCalls).toBe(1);
+      expect(
+        board.getThreadReplies(issue.id).filter((m) => m.text.includes("finished pass 1")),
+      ).toHaveLength(1);
     });
   });
 });
