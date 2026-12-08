@@ -5725,7 +5725,13 @@ export class Hq2Daemon {
   private async postHelperThreadReply(
     workSession: AgentSession,
     text: string,
-    options?: { asProfile?: string; authorName?: string; sessionId?: string },
+    options?: {
+      asProfile?: string;
+      authorName?: string;
+      sessionId?: string;
+      idempotencyKey?: string;
+      labels?: Record<string, string>;
+    },
   ): Promise<BoardMessage | null> {
     const helperThreadId = workSession.work?.helperThreadId;
     if (!helperThreadId) return null;
@@ -5739,6 +5745,7 @@ export class Hq2Daemon {
         parentId: helperThreadId,
         text,
         by: { profile: asProfile, name: options?.authorName ?? asProfile },
+        ...(options?.labels ? { labels: options.labels } : {}),
         sessionId: options?.sessionId,
       });
       this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: localMsg });
@@ -5751,6 +5758,8 @@ export class Hq2Daemon {
         threadId: helperThreadId,
         text,
         asProfile,
+        idempotencyKey: options?.idempotencyKey,
+        labels: options?.labels,
       });
       if (msg) {
         this.broadcast({
@@ -5772,6 +5781,10 @@ export class Hq2Daemon {
   private async postIssueThreadNote(
     issueThreadId: string,
     text: string,
+    options?: {
+      idempotencyKey?: string;
+      labels?: Record<string, string>;
+    },
   ): Promise<BoardMessage | null> {
     if (!issueThreadId) return null;
     if (issueThreadId.startsWith("local_")) {
@@ -5783,6 +5796,7 @@ export class Hq2Daemon {
         parentId: issueThreadId,
         text,
         by: { profile: "hq2", name: "hq2" },
+        ...(options?.labels ? { labels: options.labels } : {}),
       });
       this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: localMsg });
       this.broadcast({ type: "board.activity", channel: localMsg.channel, threadId: issueThreadId });
@@ -5794,6 +5808,8 @@ export class Hq2Daemon {
         threadId: issueThreadId,
         text,
         asProfile: "hq2",
+        idempotencyKey: options?.idempotencyKey,
+        labels: options?.labels,
       });
       if (msg) {
         this.broadcast({ type: "board.activity", channel: msg.channel, threadId: issueThreadId });
@@ -5805,6 +5821,127 @@ export class Hq2Daemon {
         `Failed to post helper note to issue thread ${issueThreadId}: ${err instanceof Error ? err.message : String(err)}`,
       );
       return null;
+    }
+  }
+
+  private workBoardDeliveryKey(
+    workId: string,
+    passSeq: number,
+    destination: "helper" | "issue",
+  ): string {
+    return `hq2:work:${workId}:pass:${passSeq}:${destination}`;
+  }
+
+  private async reconcileDaemonThreadDelivery(
+    threadId: string,
+    expectedText: string,
+    deliveryKey: string,
+  ): Promise<"found" | "missing" | "uncertain"> {
+    const normalizedExpected = expectedText.trim();
+    const matches = (reply: BoardMessage): boolean => {
+      if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
+      if (reply.labels?.work_delivery === deliveryKey) return true;
+      return reply.text.trim() === normalizedExpected;
+    };
+
+    if (threadId.startsWith("local_")) {
+      const found = this.workspaceStore.findLocalThread(threadId);
+      if (!found) return "uncertain";
+      return found.thread.replies.some(matches) ? "found" : "missing";
+    }
+
+    if (!this.boardRouter.getResolvedTarget().configured) {
+      return "uncertain";
+    }
+
+    try {
+      const live = await this.boardRouter.readThread(threadId, { authoritative: true });
+      if (!live) return "uncertain";
+      return live.replies.some(matches) ? "found" : "missing";
+    } catch {
+      return "uncertain";
+    }
+  }
+
+  private async deliverDaemonWorkBoardLeg(
+    ws: AgentSession,
+    passRecord: WorkPassRecord,
+    destination: "helper" | "issue",
+    threadId: string,
+    text: string,
+    options?: { reconcileFirst?: boolean },
+  ): Promise<boolean> {
+    const work = ws.work;
+    if (!work || !threadId || !text.trim()) return false;
+    const isHelper = destination === "helper";
+    if (isHelper ? passRecord.resultPostedAt : passRecord.issueNotePostedAt) {
+      return false;
+    }
+    if (!threadId.startsWith("local_") && !this.boardRouter.getResolvedTarget().configured) {
+      return false;
+    }
+
+    const legKey = this.workDeliveryLegKey(ws.id, passRecord.passSeq, destination);
+    if (this.inFlightWorkDeliveryLegs.has(legKey)) {
+      return false;
+    }
+    this.inFlightWorkDeliveryLegs.add(legKey);
+    try {
+      if (isHelper ? passRecord.resultPostedAt : passRecord.issueNotePostedAt) {
+        return false;
+      }
+
+      const deliveryKey = this.workBoardDeliveryKey(work.workId, passRecord.passSeq, destination);
+      const previouslyAttempted = Boolean(
+        isHelper ? passRecord.resultPostAttemptedAt : passRecord.issueNoteAttemptedAt,
+      );
+
+      if (previouslyAttempted || options?.reconcileFirst || threadId.startsWith("local_")) {
+        const status = await this.reconcileDaemonThreadDelivery(threadId, text, deliveryKey);
+        if (status === "found") {
+          const nowIso = new Date().toISOString();
+          if (isHelper) {
+            passRecord.resultPostedAt = nowIso;
+          } else {
+            passRecord.issueNotePostedAt = nowIso;
+          }
+          this.saveState();
+          return true;
+        }
+        if (status === "uncertain") {
+          return false;
+        }
+      }
+
+      const attemptIso = new Date().toISOString();
+      if (isHelper) {
+        passRecord.resultPostAttemptedAt = attemptIso;
+      } else {
+        passRecord.issueNoteAttemptedAt = attemptIso;
+      }
+      this.saveState();
+
+      const deliveryOpts = {
+        idempotencyKey: deliveryKey,
+        labels: { work_delivery: deliveryKey },
+      };
+      const posted = isHelper
+        ? await this.postHelperThreadReply(ws, text, deliveryOpts)
+        : await this.postIssueThreadNote(threadId, text, deliveryOpts);
+
+      if (posted) {
+        const postedIso = new Date().toISOString();
+        if (isHelper) {
+          passRecord.resultPostedAt = postedIso;
+        } else {
+          passRecord.issueNotePostedAt = postedIso;
+        }
+        this.saveState();
+        return true;
+      }
+      return false;
+    } finally {
+      this.inFlightWorkDeliveryLegs.delete(legKey);
     }
   }
 
@@ -7005,46 +7142,30 @@ export class Hq2Daemon {
       this.saveState();
 
       // 1. Post the pass report into the helper's dedicated thread (at most once per pass).
-      const helperLegKey = this.workDeliveryLegKey(workSession.id, completedPassSeq, "helper");
-      if (
-        work.helperThreadId &&
-        !passRecord.resultPostedAt &&
-        !this.inFlightWorkDeliveryLegs.has(helperLegKey)
-      ) {
-        this.inFlightWorkDeliveryLegs.add(helperLegKey);
-        try {
-          const posted = await this.postHelperThreadReply(workSession, passRecord.resultMessage);
-          if (posted) {
-            passRecord.resultPostedAt = new Date().toISOString();
-            this.saveState();
-          }
-        } finally {
-          this.inFlightWorkDeliveryLegs.delete(helperLegKey);
-        }
+      if (work.helperThreadId && !passRecord.resultPostedAt) {
+        await this.deliverDaemonWorkBoardLeg(
+          workSession,
+          passRecord,
+          "helper",
+          work.helperThreadId,
+          passRecord.resultMessage,
+        );
       }
 
       // 2. Post ONE concise line into the bound issue thread (at most once per pass).
-      const issueLegKey = this.workDeliveryLegKey(workSession.id, completedPassSeq, "issue");
       if (
         boundIssueThreadId &&
         boundIssueThreadId !== work.helperThreadId &&
         !passRecord.issueNotePostedAt &&
-        passRecord.issueNoteLine &&
-        !this.inFlightWorkDeliveryLegs.has(issueLegKey)
+        passRecord.issueNoteLine
       ) {
-        this.inFlightWorkDeliveryLegs.add(issueLegKey);
-        try {
-          const postedNote = await this.postIssueThreadNote(
-            boundIssueThreadId,
-            passRecord.issueNoteLine,
-          );
-          if (postedNote) {
-            passRecord.issueNotePostedAt = new Date().toISOString();
-            this.saveState();
-          }
-        } finally {
-          this.inFlightWorkDeliveryLegs.delete(issueLegKey);
-        }
+        await this.deliverDaemonWorkBoardLeg(
+          workSession,
+          passRecord,
+          "issue",
+          boundIssueThreadId,
+          passRecord.issueNoteLine,
+        );
       }
 
       // 3. Deliver result to THIS pass's requester (at most once per pass).
@@ -7198,41 +7319,36 @@ export class Hq2Daemon {
       `helper ${work.workId} finished pass ${pSeq} · ${statusWord}${helperThreadSuffix}`;
 
     let changed = false;
-    const helperLegKey = this.workDeliveryLegKey(ws.id, pSeq, "helper");
-    if (
-      work.helperThreadId &&
-      !passRecord.resultPostedAt &&
-      !this.inFlightWorkDeliveryLegs.has(helperLegKey)
-    ) {
-      this.inFlightWorkDeliveryLegs.add(helperLegKey);
-      try {
-        const posted = await this.postHelperThreadReply(ws, helperMessage);
-        if (posted) {
-          passRecord.resultPostedAt = new Date().toISOString();
-          this.saveState();
-          changed = true;
-        }
-      } finally {
-        this.inFlightWorkDeliveryLegs.delete(helperLegKey);
+    if (work.helperThreadId && !passRecord.resultPostedAt) {
+      if (
+        await this.deliverDaemonWorkBoardLeg(
+          ws,
+          passRecord,
+          "helper",
+          work.helperThreadId,
+          helperMessage,
+          { reconcileFirst: true },
+        )
+      ) {
+        changed = true;
       }
     }
-    const issueLegKey = this.workDeliveryLegKey(ws.id, pSeq, "issue");
     if (
       boundIssueThreadId &&
       boundIssueThreadId !== work.helperThreadId &&
-      !passRecord.issueNotePostedAt &&
-      !this.inFlightWorkDeliveryLegs.has(issueLegKey)
+      !passRecord.issueNotePostedAt
     ) {
-      this.inFlightWorkDeliveryLegs.add(issueLegKey);
-      try {
-        const postedNote = await this.postIssueThreadNote(boundIssueThreadId, issueLine);
-        if (postedNote) {
-          passRecord.issueNotePostedAt = new Date().toISOString();
-          this.saveState();
-          changed = true;
-        }
-      } finally {
-        this.inFlightWorkDeliveryLegs.delete(issueLegKey);
+      if (
+        await this.deliverDaemonWorkBoardLeg(
+          ws,
+          passRecord,
+          "issue",
+          boundIssueThreadId,
+          issueLine,
+          { reconcileFirst: true },
+        )
+      ) {
+        changed = true;
       }
     }
     return changed;

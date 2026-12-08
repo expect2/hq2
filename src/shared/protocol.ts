@@ -85,7 +85,9 @@ export interface WorkPassRecord {
   boardMessageId?: string;
   acceptedAt: string;
   deliveredAt?: string;
+  resultPostAttemptedAt?: string;
   resultPostedAt?: string;
+  issueNoteAttemptedAt?: string;
   issueNotePostedAt?: string;
   /** Completed pass outcome & snapshot preserved for independent-leg retries even after a later pass starts. */
   resultStatus?: "completed" | "failed" | "interrupted" | "quota_limited";

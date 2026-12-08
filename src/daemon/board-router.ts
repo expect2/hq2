@@ -798,7 +798,7 @@ export class BoardRouter {
 
   async readThread(
     threadId: string,
-    options?: { tail?: number; after?: string },
+    options?: { tail?: number; after?: string; authoritative?: boolean },
   ): Promise<BoardThread | null> {
     const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
     const cachedChannel =
@@ -843,9 +843,10 @@ export class BoardRouter {
         }
       }
     } catch {
-      // fall back to cache
+      // fall back to cache unless authoritative read was requested
     }
 
+    if (options?.authoritative) return null;
     if (!cachedRoot) return null;
     const allReplies = this.cachedMessages
       .filter((m) => m.id !== cachedRoot.id && (m.threadId === cachedRoot.id || m.parentId === cachedRoot.id))
@@ -925,6 +926,8 @@ export class BoardRouter {
     text: string;
     asProfile?: string;
     after?: string;
+    idempotencyKey?: string;
+    labels?: Record<string, string>;
   }): Promise<BoardMessage | null> {
     const threadId = params.threadId.trim();
     const text = params.text.trim();
@@ -946,6 +949,8 @@ export class BoardRouter {
           asProfile: params.asProfile,
           after: params.after,
           cachedChannel,
+          idempotencyKey: params.idempotencyKey,
+          labels: params.labels,
         });
         if (direct) {
           this.seenMessageIds.add(direct.id);
@@ -955,6 +960,30 @@ export class BoardRouter {
       } catch (err) {
         if (err instanceof BoardHttpConflictError) {
           throw err;
+        }
+        // When an idempotent direct HTTP write fails ambiguously (e.g., dropped ack after commit),
+        // reconcile against the authoritative thread BEFORE falling back to CLI!
+        if (params.idempotencyKey?.trim()) {
+          const live = await this.readThread(threadId, { authoritative: true });
+          if (!live) {
+            throw err instanceof Error
+              ? err
+              : new Error("Direct Board reply failed with ambiguous outcome and thread reconciliation failed.");
+          }
+          const expectedProfile = params.asProfile?.trim().toLowerCase();
+          const deliveryLabel = params.labels?.work_delivery;
+          const existing = live.replies.find((r) => {
+            const replyProfile = r.by?.profile?.trim().toLowerCase();
+            if (expectedProfile && replyProfile !== expectedProfile) return false;
+            if (!expectedProfile && replyProfile) return false;
+            if (deliveryLabel && r.labels?.work_delivery === deliveryLabel) return true;
+            return r.text.trim() === text;
+          });
+          if (existing) {
+            this.seenMessageIds.add(existing.id);
+            this.mergeCachedMessages([existing]);
+            return existing;
+          }
         }
         // Fall through to Vercel CLI
       }
@@ -967,6 +996,14 @@ export class BoardRouter {
     }
     if (params.after) {
       args.push("--after", params.after);
+    }
+    if (params.idempotencyKey?.trim()) {
+      args.push("--idempotency-key", params.idempotencyKey.trim());
+    }
+    if (params.labels) {
+      for (const [k, v] of Object.entries(params.labels)) {
+        args.push("--label", `${k}=${v}`);
+      }
     }
     args.push(...target.cliFlags);
 

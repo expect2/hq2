@@ -151,6 +151,8 @@ class InMemoryBoard {
   messages: BoardMessage[] = [];
   private seq = 0;
   onReplyDelayMs?: (threadId: string, text: string) => Promise<void> | void;
+  afterReplyCommit?: (msg: BoardMessage) => Promise<void> | void;
+  onReadError?: (target?: string) => void;
 
   seed(msg: Omit<BoardMessage, "id" | "createdAt"> & { id?: string; createdAt?: string }): BoardMessage {
     this.seq += 1;
@@ -210,9 +212,14 @@ class InMemoryBoard {
         const threadId = args[2]!;
         const text = args[3]!;
         let asProfile: string | undefined;
+        const labels: Record<string, string> = {};
         for (let i = 4; i < args.length; i++) {
           if (args[i] === "--as" && args[i + 1]) {
             asProfile = args[++i];
+          } else if (args[i] === "--label" && args[i + 1]) {
+            const pair = args[++i]!;
+            const eq = pair.indexOf("=");
+            if (eq > 0) labels[pair.slice(0, eq)] = pair.slice(eq + 1);
           }
         }
         if (this.onReplyDelayMs) {
@@ -224,13 +231,20 @@ class InMemoryBoard {
           threadId,
           parentId: threadId,
           text,
+          labels,
           by: asProfile ? { profile: asProfile } : { handle: "meir" },
         });
+        if (this.afterReplyCommit) {
+          await this.afterReplyCommit(created);
+        }
         return { stdout: JSON.stringify({ message: created }), stderr: "" };
       }
 
       if (sub === "read") {
         const target = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+        if (this.onReadError) {
+          this.onReadError(target);
+        }
         const afterIdx = args.indexOf("--after");
         const afterId = afterIdx >= 0 ? args[afterIdx + 1] : undefined;
 
@@ -1589,6 +1603,271 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
       expect(
         board.getThreadReplies(issue.id).filter((m) => m.text.includes("finished pass 1")),
       ).toHaveLength(1);
+    });
+
+    it("7. A36@3: committed Board replies with lost acks reconcile on daemon restart without duplicating", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-lost-ack-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const firstSpawn = createFakeClaudeSpawner();
+      const daemon1 = createTestDaemon({
+        hq2Home,
+        spawnProcess: firstSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon1.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon1.createTeam({
+        name: "lost-ack-team",
+        cwd: repoDir,
+        slots: [{ name: "neon", harness: "claude" }],
+      });
+      const neon = sessions.find((s) => s.name === "neon")!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue with dropped ack",
+        by: { handle: "operator" },
+      });
+
+      neon.activeBoardThreadIds = [issue.id];
+      neon.activeBoardThreadId = issue.id;
+      neon.status = "working";
+
+      const w = await daemon1.spawnWork({ callerSessionId: neon.id, brief: "Run pass with lost ack" });
+      await waitFor(() => firstSpawn.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = firstSpawn.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work1 = () => daemon1.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+
+      // Board stores both replies (helper thread report + issue thread note), then drops connection before ack!
+      board.afterReplyCommit = (msg) => {
+        if (msg.threadId === w.helperThreadId || msg.threadId === issue.id) {
+          throw new Error("connection reset after Board committed reply");
+        }
+      };
+
+      child.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Pass 1 completed despite lost ack." }] },
+      });
+      child.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(() => Boolean(work1().passes?.[1]?.deliveredAt));
+
+      expect(work1().passes?.[1]?.resultPostAttemptedAt).toBeTruthy();
+      expect(work1().passes?.[1]?.issueNoteAttemptedAt).toBeTruthy();
+      expect(work1().passes?.[1]?.resultPostedAt).toBeUndefined();
+      expect(work1().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(1);
+
+      // Restart daemon against the same persisted hq2Home and Board (acks now healthy)
+      await daemon1.shutdown();
+      board.afterReplyCommit = undefined;
+
+      const secondSpawn = createFakeClaudeSpawner();
+      const daemon2 = createTestDaemon({
+        hq2Home,
+        spawnProcess: secondSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon2.start({ listenSocket: false });
+
+      const work2 = daemon2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      expect(work2.passes?.[1]?.resultPostedAt).toBeTruthy();
+      expect(work2.passes?.[1]?.issueNotePostedAt).toBeTruthy();
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(1);
+    });
+
+    it("8. A36@3: failed authoritative read leaves uncertain Board leg pending without blindly reposting", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-uncertain-read-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const firstSpawn = createFakeClaudeSpawner();
+      const daemon1 = createTestDaemon({
+        hq2Home,
+        spawnProcess: firstSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon1.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon1.createTeam({
+        name: "uncertain-read-team",
+        cwd: repoDir,
+        slots: [{ name: "neon", harness: "claude" }],
+      });
+      const neon = sessions.find((s) => s.name === "neon")!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue with unreadable thread during recovery",
+        by: { handle: "operator" },
+      });
+
+      neon.activeBoardThreadIds = [issue.id];
+      neon.activeBoardThreadId = issue.id;
+      neon.status = "working";
+
+      const w = await daemon1.spawnWork({ callerSessionId: neon.id, brief: "Check uncertain read" });
+      await waitFor(() => firstSpawn.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = firstSpawn.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work1 = () => daemon1.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+
+      // Helper thread commits then drops ack; issue thread fails BEFORE committing
+      board.onReplyDelayMs = (threadId) => {
+        if (threadId === issue.id) throw new Error("Board issue endpoint down before commit");
+      };
+      board.afterReplyCommit = (msg) => {
+        if (msg.threadId === w.helperThreadId) {
+          throw new Error("connection reset after helper reply commit");
+        }
+      };
+
+      child.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Pass 1 result." }] },
+      });
+      child.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(() => Boolean(work1().passes?.[1]?.deliveredAt));
+
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(0);
+
+      // Now simulate Board reads failing during restart recovery:
+      // Neither leg may blindly repost while reconciliation is uncertain!
+      await daemon1.shutdown();
+      board.onReplyDelayMs = undefined;
+      board.afterReplyCommit = undefined;
+      board.onReadError = (target) => {
+        if (target === w.helperThreadId || target === issue.id) {
+          throw new Error("Board read endpoint unavailable");
+        }
+      };
+
+      const secondSpawn = createFakeClaudeSpawner();
+      const daemon2 = createTestDaemon({
+        hq2Home,
+        spawnProcess: secondSpawn.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon2.start({ listenSocket: false });
+
+      const work2 = () => daemon2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      expect(work2().passes?.[1]?.resultPostedAt).toBeUndefined();
+      expect(work2().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(0);
+
+      // Restore reads and trigger recovery via teammate start:
+      // helper thread reconciles as "found" (still 1 reply), issue thread reconciles as "missing" (posts once -> 1 reply)
+      board.onReadError = undefined;
+      await daemon2.stopSession(neon.id);
+      await daemon2.startSession(neon.id);
+
+      await waitFor(
+        () => Boolean(work2().passes?.[1]?.resultPostedAt) && Boolean(work2().passes?.[1]?.issueNotePostedAt),
+      );
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(1);
+      expect(board.getThreadReplies(issue.id)).toHaveLength(1);
+    });
+
+    it("9. A36@3: BoardRouter.replyToThread reconciles ambiguous direct HTTP failure before CLI fallback", async () => {
+      const boardUrl = "https://api.vercel.com/v1/messageboard/boards/brd_test123?teamId=team_test";
+      const threadId = "msg_11111111-1111-1111-1111-111111111111_1";
+      const deliveryKey = "hq2:work:w123:pass:1:issue";
+      const replyText = "helper w123 finished pass 1 · completed · thread msg_222";
+
+      // Case A: Direct HTTP POST commits on server then returns 502; subsequent GET finds committed reply -> no CLI fallback!
+      const cliCallsA: string[][] = [];
+      let postedBody: Record<string, unknown> | undefined;
+      const fetchA = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "POST" && url.includes("/threads/thr_11111111-1111-1111-1111-111111111111/messages")) {
+          postedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return new Response(JSON.stringify({ error: { message: "Bad Gateway" } }), { status: 502 });
+        }
+        if (method === "GET" && url.includes("/threads/thr_11111111-1111-1111-1111-111111111111/messages")) {
+          return new Response(
+            JSON.stringify({
+              messages: [
+                {
+                  id: threadId,
+                  seq: 1,
+                  text: "Root issue",
+                  createdAt: "2026-01-01T00:00:00.000Z",
+                  by: { handle: "operator" },
+                },
+                {
+                  id: "msg_11111111-1111-1111-1111-111111111111_2",
+                  seq: 2,
+                  text: replyText,
+                  createdAt: "2026-01-01T00:01:00.000Z",
+                  by: { profile: "hq2" },
+                  labels: { work_delivery: deliveryKey },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ thread: { messageCount: 2 } }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const routerA = new BoardRouter({
+        boardConfig: { url: boardUrl },
+        useDirectHttp: true,
+        tokenProvider: () => "tok_test",
+        fetchImpl: fetchA,
+        runner: async (_cmd, args) => {
+          cliCallsA.push([...args]);
+          throw new Error("CLI fallback must not be invoked when authoritative read finds reply");
+        },
+      });
+
+      const reconciled = await routerA.replyToThread({
+        threadId,
+        text: replyText,
+        asProfile: "hq2",
+        idempotencyKey: deliveryKey,
+        labels: { work_delivery: deliveryKey },
+      });
+      expect(postedBody?.idempotencyKey).toBe(deliveryKey);
+      expect(postedBody?.operationId).toBe(deliveryKey);
+      expect(postedBody?.labels).toEqual({ work_delivery: deliveryKey });
+      expect(reconciled?.id).toBe("msg_11111111-1111-1111-1111-111111111111_2");
+      expect(cliCallsA).toHaveLength(0);
+
+      // Case B: Direct HTTP POST returns 502 AND authoritative read also fails -> throws instead of blindly calling CLI reply!
+      const cliCallsB: string[][] = [];
+      const fetchB = vi.fn(async () => {
+        return new Response(JSON.stringify({ error: { message: "Service Unavailable" } }), { status: 503 });
+      }) as unknown as typeof fetch;
+
+      const routerB = new BoardRouter({
+        boardConfig: { url: boardUrl },
+        useDirectHttp: true,
+        tokenProvider: () => "tok_test",
+        fetchImpl: fetchB,
+        runner: async (_cmd, args) => {
+          cliCallsB.push([...args]);
+          if (args[0] === "board" && args[1] === "read") {
+            throw new Error("CLI read also failed");
+          }
+          throw new Error("CLI reply must not be invoked when authoritative read fails");
+        },
+      });
+
+      await expect(
+        routerB.replyToThread({
+          threadId,
+          text: replyText,
+          asProfile: "hq2",
+          idempotencyKey: deliveryKey,
+          labels: { work_delivery: deliveryKey },
+        }),
+      ).rejects.toThrow(/ambiguous status 503/i);
+      expect(cliCallsB.some((a) => a[1] === "reply")).toBe(false);
     });
   });
 });

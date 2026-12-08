@@ -556,6 +556,8 @@ export class DirectBoardHttpClient {
       asProfile?: string;
       after?: string;
       cachedChannel?: string;
+      idempotencyKey?: string;
+      labels?: Record<string, string>;
     },
   ): Promise<BoardMessage | null> {
     const api = parseVercelBoardApiUrl(boardUrl);
@@ -568,10 +570,17 @@ export class DirectBoardHttpClient {
       return null; // Fall back to CLI
     }
 
+    const idempotencyKey = params.idempotencyKey?.trim();
     const body: Record<string, unknown> = {
-      operationId: randomUUID(),
+      operationId: idempotencyKey || randomUUID(),
       text: params.text.trim(),
     };
+    if (idempotencyKey) {
+      body.idempotencyKey = idempotencyKey;
+    }
+    if (params.labels && Object.keys(params.labels).length > 0) {
+      body.labels = params.labels;
+    }
     if (target.replyToSeq && target.replyToSeq > 1) {
       body.replyTo = target.replyToSeq;
     }
@@ -600,18 +609,35 @@ export class DirectBoardHttpClient {
       throw new BoardHttpConflictError(msg);
     }
 
-    if (!res.ok || !res.data) return null;
+    if (!res.ok || !res.data) {
+      if (idempotencyKey) {
+        throw new Error(
+          `Direct Board HTTP reply failed with ambiguous status ${res.status || "unknown"}`,
+        );
+      }
+      return null;
+    }
 
     const rawMsg =
       (res.data.message && typeof res.data.message === "object" ? res.data.message : null) ??
       (typeof res.data.id === "string" ? res.data : null);
-    if (!rawMsg) return null;
+    if (!rawMsg) {
+      if (idempotencyKey) {
+        throw new Error("Direct Board HTTP reply returned an unreadable receipt body.");
+      }
+      return null;
+    }
 
     const msg = normalizeHttpMessage(rawMsg, {
       channel: params.cachedChannel || "general",
       rootMessageId: target.rootMessageId,
     });
-    if (!msg) return null;
+    if (!msg) {
+      if (idempotencyKey) {
+        throw new Error("Direct Board HTTP reply returned an unnormalizable receipt body.");
+      }
+      return null;
+    }
     if (params.asProfile && !msg.by?.profile) {
       msg.by = { ...(msg.by ?? {}), profile: params.asProfile };
     }
