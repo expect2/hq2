@@ -7,6 +7,7 @@ import { ArtifactBrowserServer } from "../src/daemon/artifact-server.js";
 import { ArtifactStore } from "../src/daemon/artifacts.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { AgentSession, Team } from "../src/shared/protocol.js";
+import { ReviewPageHarness } from "./helpers/review-page-harness.js";
 
 const dirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -616,9 +617,19 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
       expect(opened.ref).toBe("builder:A1@1");
       expect(opened.url).toContain("/a/builder%3AA1/1");
 
-      // Browser HTML viewer's Post handler MUST use `displayRef` (`builder:A1`), NOT bare `state.artifact.ref` (review 492 #2)!
-      const pageHtml = await (await fetch(opened.url)).text();
-      expect(pageHtml).toContain("const postRef = state.displayRef || ARTIFACT_REF || state.artifact.ref;");
+      // Browser HTML viewer's Post MUST go to `builder:A1` (its displayRef), NOT the bare local `A1`
+      // (review 492 #2). Run the page's real script, type a note and click Post, then check where the
+      // note actually landed: on Builder, never on Desk's own colliding A1.
+      const viewer = new ReviewPageHarness(new URL(opened.url).origin, opened.url);
+      const pageHtml = await viewer.start();
+      viewer.el("note-input").value = "Posted from the Desk viewer";
+      await viewer.click("submit-note");
+      await viewer.settle();
+      expect(viewer.annotatePosts().map((f) => f.url)).toEqual(["/api/artifact/builder%3AA1/1/annotate"]);
+      expect(viewer.status()).toContain("Annotation posted on A1@1");
+      const builderNotes = builder.artifactStore.read("A1@1").annotations;
+      expect(builderNotes.map((a) => a.text)).toEqual(["Posted from the Desk viewer"]);
+      expect(desk.artifactStore.read("A1@1").annotations).toHaveLength(0);
 
       // Fetching Desk's own local API for `builder:A1` returns Builder's document (NOT Desk's!)
       const apiUrl = opened.url.replace("/a/builder%3AA1/1", "/api/artifact/builder%3AA1/1");
@@ -651,7 +662,7 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
         }),
       });
       expect(postRes.status).toBe(201);
-      expect(builder.artifactStore.read("A1@1").annotations).toHaveLength(1);
+      expect(builder.artifactStore.read("A1@1").annotations).toHaveLength(2);
       expect(desk.artifactStore.read("A1@1").annotations).toHaveLength(0);
     } finally {
       await desk.shutdown();

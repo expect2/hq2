@@ -262,6 +262,8 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
     noOpen?: boolean;
   }): Promise<{ ok: boolean; url?: string; error?: string }>;
   openUrlInBrowser?(url: string): boolean;
+  /** Short notices from the URL opener (e.g. the hq2 viewer is still building); shown as toasts. */
+  onOpenerNotice?(listener: (text: string) => void): () => void;
   openLegacySetupModal?(kind: "new-team" | "new-agent" | "board-setup" | "settings" | "help"): void;
 }
 
@@ -1214,6 +1216,11 @@ export function WorkspaceApp({
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, level === "error" ? 7_000 : 4_000);
   }, [trackAnalytics]);
+
+  useEffect(() => {
+    if (!backend.onOpenerNotice) return;
+    return backend.onOpenerNotice((text) => pushToast("info", text));
+  }, [backend, pushToast]);
 
   const copySelection = useCallback((text: string) => {
     if (app.copyText(text)) pushToast("info", "Copied selection");
