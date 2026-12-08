@@ -331,10 +331,10 @@ hq2 plugin install ./my-plugin --link                # Symlink local plugin with
 hq2 plugin init ./my-plugin --id my-plugin           # Scaffold starter TypeScript/TSX plugin
 hq2 plugin list | update [id] | disable <id> | remove <id>
 ```
-- **Immutable SHA pinning & explicit permissions:** Recorded in `~/.hq2/plugins/lock.json`. Plugins are read-only observers by default; elevated capabilities (`"exec"`, `"network"`, `"session-control"`, `"board"`) declared in `hq2-plugin.json` require explicit user approval on install or permission escalation.
+- **Immutable SHA pinning & explicit permissions:** Recorded in `~/.hq2/plugins/lock.json`. Elevated capabilities (`"exec"`, `"network"`, `"session-control"`, `"board"`) declared in `hq2-plugin.json` require explicit user approval on install or permission escalation. They define what `hq2d` does on a plugin's behalf, and `hq2d` checks them on every host call. They are not a sandbox: an installed plugin runs as trusted code with the user's access.
 - **Zero publisher build boilerplate:** Plugin repos ship plain TypeScript/TSX (`src/server.ts`, `src/client.tsx`) with zero `node_modules` — `hq2` compiles them on install via `esbuild` against shared `@opentui/react`, `react`, and `@expect2/hq2-plugin/*` runtime shims.
 - **Dual-host affinity (`"host": "client" | "daemon"`, default `"daemon"`):**
-  - `"daemon"`: Runs inside `hq2d` (in isolated `worker_threads`), staying active 24/7 even when all `hq2` TUI windows are closed (ideal for harness adapters, Telegram/Slack alerts, CI/`expect2` gates, and issue intake!).
+  - `"daemon"`: Runs inside `hq2d` (in its own worker thread, not a sandbox), staying active 24/7 even when all `hq2` TUI windows are closed (ideal for harness adapters, Telegram/Slack alerts, CI/`expect2` gates, and issue intake!).
   - `"client"`: Contributes TUI tabs or right-pane inspector views inside `hq2`.
 
 ### 8.2 Manifest (`hq2-plugin.json`) & Extension Surfaces

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, watch, type FSWatcher } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
@@ -26,7 +26,11 @@ import type {
   HarnessImportContext,
   HarnessResumeContext,
 } from "../harnesses/types.js";
-import type { Hq2PluginManifest, PluginLockEntry } from "../../shared/plugin-protocol.js";
+import type {
+  Hq2PluginManifest,
+  Hq2PluginPermission,
+  PluginLockEntry,
+} from "../../shared/plugin-protocol.js";
 import { readJsonFile, writeJsonAtomic } from "../config.js";
 import { probeBinary } from "../harnesses/probe.js";
 import type { HarnessRegistry } from "../harnesses/registry.js";
@@ -48,6 +52,34 @@ export interface PluginHostBridge {
   onPluginsChanged?: () => void;
 }
 
+/**
+ * Every host method a plugin worker may call, and the approved permission
+ * `hq2d` requires before doing it on the plugin's behalf (`null` = none).
+ *
+ * The worker runtime (`runner.ts`) checks the same permissions, but plugin code
+ * shares that worker and can post raw `worker-call` messages, so the host
+ * re-checks here on every call. Methods missing from this table are refused.
+ * `exec` and outbound network access never go through the host: plugin code
+ * runs them itself, inside the worker, with the user's own access.
+ */
+export const WORKER_CALL_PERMISSIONS: Readonly<Record<string, Hq2PluginPermission | null>> =
+  Object.freeze({
+    listSessions: null,
+    listTeams: null,
+    "templates.list": null,
+    "templates.renderSystemPrompt": null,
+    "storage.get": null,
+    "storage.set": null,
+    "storage.delete": null,
+    wakeSession: "session-control",
+    sendKeys: "session-control",
+    spawnTeam: "session-control",
+    postBoard: "board",
+  });
+
+const STORAGE_FILE_MODE = 0o600;
+const STORAGE_DIR_MODE = 0o700;
+
 interface ActivePluginRecord {
   entry: PluginLockEntry;
   manifest: Hq2PluginManifest;
@@ -64,11 +96,13 @@ interface ActivePluginRecord {
   systemTemplateFiles: string[];
   pendingCalls: Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
   nextCallId: number;
+  /** Set synchronously when the record is stopped or replaced; it never becomes current again. */
+  retired?: boolean;
 }
 
 /**
  * Supervises all installed `hq2` plugins inside `hq2d`:
- * - Spawns isolated `worker_threads` workers for `"daemon"` plugins
+ * - Spawns a `worker_threads` worker (not a sandbox) for `"daemon"` plugins
  * - Watches `--link` plugins for live hot-reload (auto re-bundle + worker restart)
  * - Registers plugin-contributed harnesses into `HarnessRegistry`
  * - Exposes plugin views, templates, and `hq2 x <subcommand>` handlers
@@ -107,28 +141,53 @@ export class PluginHost {
   async stopPlugin(pluginId: string): Promise<void> {
     const rec = this.records.get(pluginId);
     if (!rec) return;
+    const worker = this.retireRecord(rec);
+    await terminateWorker(worker);
+  }
+
+  /**
+   * Synchronously takes a record out of service: it stops being the current
+   * record, goes inactive and drops its worker, its harnesses are unregistered
+   * and its pending calls are rejected. Nothing here awaits, so no worker
+   * message, host call or replacement load can see a half-stopped record, and
+   * the caller's later `terminate()` touches only the returned worker, never a
+   * replacement registered by a reload.
+   */
+  private retireRecord(rec: ActivePluginRecord): Worker | undefined {
+    const pluginId = rec.manifest.id;
+    const isCurrent = this.records.get(pluginId) === rec;
+    const worker = rec.worker;
+    rec.retired = true;
+    rec.state = "disabled";
+    rec.worker = undefined;
     if (rec.reloadTimer) clearTimeout(rec.reloadTimer);
+    rec.reloadTimer = undefined;
     if (rec.watcher) {
       try {
         rec.watcher.close();
       } catch {
         // ignore
       }
+      rec.watcher = undefined;
     }
-    this.registry.unregisterPluginHarnesses(pluginId);
-    if (rec.worker) {
-      for (const [, p] of rec.pendingCalls) {
-        p.reject(new Error(`Plugin "${pluginId}" stopped`));
-      }
-      rec.pendingCalls.clear();
-      try {
-        rec.worker.postMessage({ kind: "shutdown" });
-        await rec.worker.terminate();
-      } catch {
-        // ignore
-      }
+    if (isCurrent) {
+      this.records.delete(pluginId);
+      this.registry.unregisterPluginHarnesses(pluginId);
     }
-    this.records.delete(pluginId);
+    for (const [, p] of rec.pendingCalls) {
+      p.reject(new Error(`Plugin "${pluginId}" stopped`));
+    }
+    rec.pendingCalls.clear();
+    return worker;
+  }
+
+  /** True only for the plugin's current, non-retired record and (if given) its current worker. */
+  private isCurrent(rec: ActivePluginRecord, worker?: Worker): boolean {
+    return (
+      !rec.retired &&
+      this.records.get(rec.manifest.id) === rec &&
+      (worker === undefined || rec.worker === worker)
+    );
   }
 
   async shutdown(): Promise<void> {
@@ -311,7 +370,7 @@ export class PluginHost {
     try {
       manifest = readPluginManifest(entry.installDir);
     } catch (err) {
-      this.records.set(entry.id, {
+      this.installRecord({
         entry,
         manifest: {
           id: entry.id,
@@ -374,25 +433,37 @@ export class PluginHost {
       pendingCalls: new Map(),
       nextCallId: 1,
     };
-    this.records.set(entry.id, rec);
+    this.installRecord(rec);
 
     if (!entry.enabled) return;
 
     try {
       const built = await bundlePluginDirectory(entry.installDir, manifest);
+      if (!this.isCurrent(rec)) return;
       rec.clientBundlePath = built.clientOutPath;
 
       if (manifest.server && built.serverOutPath) {
         await this.spawnPluginWorker(rec, built.serverOutPath);
+        if (!this.isCurrent(rec)) return;
       }
 
       if (entry.linked) {
         this.attachLinkWatcher(rec);
       }
     } catch (err) {
+      if (!this.isCurrent(rec)) return;
       rec.state = "error";
       rec.error = err instanceof Error ? err.message : String(err);
     }
+  }
+
+  /** Makes `rec` current, first retiring any record still registered under its id (overlapping reloads). */
+  private installRecord(rec: ActivePluginRecord): void {
+    const previous = this.records.get(rec.manifest.id);
+    if (previous && previous !== rec) {
+      void terminateWorker(this.retireRecord(previous));
+    }
+    this.records.set(rec.manifest.id, rec);
   }
 
   private async spawnPluginWorker(rec: ActivePluginRecord, serverBundlePath: string): Promise<void> {
@@ -404,6 +475,11 @@ export class PluginHost {
         serverBundlePath,
       },
     });
+    if (!this.isCurrent(rec)) {
+      // Retired while bundling: never let this worker register anything.
+      await terminateWorker(worker);
+      return;
+    }
     rec.worker = worker;
 
     await new Promise<void>((resolveReady, rejectReady) => {
@@ -411,7 +487,21 @@ export class PluginHost {
         rejectReady(new Error(`Plugin "${rec.manifest.id}" timed out during activation`));
       }, 10_000);
 
+      worker.on("exit", () => {
+        clearTimeout(timer);
+        rejectReady(new Error(`Plugin "${rec.manifest.id}" worker exited during activation`));
+      });
+
       worker.on("message", async (msg: Record<string, unknown>) => {
+        // Late messages from a stopped, replaced or stale worker (harness/CLI/
+        // prompt-transform registration, logs, results, host calls) are dropped.
+        if (!this.isCurrent(rec, worker)) {
+          if (msg.kind === "ready" || msg.kind === "init-error") {
+            clearTimeout(timer);
+            rejectReady(new Error(`Plugin "${rec.manifest.id}" stopped during activation`));
+          }
+          return;
+        }
         if (msg.kind === "ready") {
           clearTimeout(timer);
           resolveReady();
@@ -450,7 +540,7 @@ export class PluginHost {
         }
         if (msg.kind === "worker-call" && typeof msg.id === "string" && typeof msg.method === "string") {
           try {
-            const result = await this.handleWorkerCall(rec.manifest.id, msg.method, msg.params);
+            const result = await this.handleWorkerCall(rec, msg.method, msg.params, worker);
             worker.postMessage({ kind: "host-res", id: msg.id, ok: true, result });
           } catch (err) {
             worker.postMessage({
@@ -465,8 +555,10 @@ export class PluginHost {
 
       worker.on("error", (err: unknown) => {
         clearTimeout(timer);
-        rec.state = "error";
-        rec.error = err instanceof Error ? err.message : String(err);
+        if (this.isCurrent(rec, worker)) {
+          rec.state = "error";
+          rec.error = err instanceof Error ? err.message : String(err);
+        }
         rejectReady(err instanceof Error ? err : new Error(String(err)));
       });
     });
@@ -559,7 +651,40 @@ export class PluginHost {
     };
   }
 
-  private async handleWorkerCall(pluginId: string, method: string, params: unknown): Promise<unknown> {
+  /**
+   * Refuses a worker call unless the plugin is still the live, enabled record
+   * (the call comes from its current worker) and its approved permissions,
+   * read fresh from `rec.entry` on every call, cover the method.
+   */
+  private authorizeWorkerCall(rec: ActivePluginRecord, method: string, source?: Worker): void {
+    const pluginId = rec.manifest.id;
+    if (
+      !this.isCurrent(rec) ||
+      rec.state !== "active" ||
+      !rec.entry.enabled ||
+      (source !== undefined && rec.worker !== source)
+    ) {
+      throw new Error(`Plugin "${pluginId}" is not active; host call "${method}" refused.`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(WORKER_CALL_PERMISSIONS, method)) {
+      throw new Error(`Plugin "${pluginId}" called unknown host method "${method}"; refused.`);
+    }
+    const required = WORKER_CALL_PERMISSIONS[method];
+    if (required && !rec.entry.approvedPermissions.includes(required)) {
+      throw new Error(
+        `Plugin "${pluginId}" called ${method}() without approved "${required}" permission.`,
+      );
+    }
+  }
+
+  private async handleWorkerCall(
+    rec: ActivePluginRecord,
+    method: string,
+    params: unknown,
+    source?: Worker,
+  ): Promise<unknown> {
+    this.authorizeWorkerCall(rec, method, source);
+    const pluginId = rec.manifest.id;
     switch (method) {
       case "listSessions":
         return this.bridge.listSessions();
@@ -655,10 +780,13 @@ export class PluginHost {
     return readJsonFile<Record<string, unknown>>(file) ?? {};
   }
 
+  /** Plugin storage is private to the user: directory 0o700, files 0o600 (existing ones are tightened on write). */
   private writePluginStorage(pluginId: string, data: Record<string, unknown>): void {
-    const paths = getHq2Paths(this.hq2Home);
-    mkdirSync(paths.pluginStorageDir, { recursive: true });
-    writeJsonAtomic(join(paths.pluginStorageDir, `${pluginId}.json`), data);
+    const dir = getHq2Paths(this.hq2Home).pluginStorageDir;
+    mkdirSync(dirname(dir), { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: STORAGE_DIR_MODE });
+    chmodSync(dir, STORAGE_DIR_MODE);
+    writeJsonAtomic(join(dir, `${pluginId}.json`), data, { mode: STORAGE_FILE_MODE });
   }
 
   private callWorker(rec: ActivePluginRecord, method: string, params?: unknown): Promise<unknown> {
@@ -702,6 +830,16 @@ export class PluginHost {
     } catch {
       // Recursive fs.watch unavailable on some platforms
     }
+  }
+}
+
+async function terminateWorker(worker: Worker | undefined): Promise<void> {
+  if (!worker) return;
+  try {
+    worker.postMessage({ kind: "shutdown" });
+    await worker.terminate();
+  } catch {
+    // ignore
   }
 }
 
