@@ -159,7 +159,7 @@ hq2 team settings billing --ephemeral-subagents on   # on | off | inherit
 
 - A helper is recognised by environment variables, backed by command rules in its CLI. This is not cryptographic isolation.
 - If the owner runs Codex without approvals, a Codex helper never asks before a command. A direct `vercel board` call is then blocked only by the helper's instructions. `hq2d` still refuses `hq2 board`, `hq2 send` and `hq2 spawn` from it.
-- Helpers run on their owner's machine. A remote agent can spawn helpers on its own host, but you can't spawn a helper on another host or attach to one. You cannot attach to one; open its worktree instead.
+- Helpers run on their owner's machine. A remote agent can spawn helpers on its own host, but not on another host. You can't attach to a helper; open its worktree instead.
 
 ---
 
