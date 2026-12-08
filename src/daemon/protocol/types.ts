@@ -70,6 +70,12 @@ export interface ProtocolDriverCallbacks {
     outputTokens?: number;
     model?: string;
     interrupted?: boolean;
+    /**
+     * The harness ended the turn early for a reason the human must see (a cancelled or denied
+     * approval, a refusal, a turn limit). The turn is not reported as completed; the session waits
+     * for the human with this plain-language reason.
+     */
+    needsAttention?: string;
   }): void;
   onError(
     message: string,

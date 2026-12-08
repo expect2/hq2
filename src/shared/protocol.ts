@@ -1401,7 +1401,16 @@ export interface SessionTranscriptSnapshot {
   availableCommands?: SlashCommandInfo[];
   supportsInterrupt?: boolean;
   supportsSteer?: boolean;
+  /**
+   * The session's live driver runs persistent ACP (agy, grok, ACP plugin harnesses). Its approval
+   * options are native (distinct scopes and ids, kept as labelled), and Interrupt also withdraws
+   * requests that outlive a turn, so Interrupt stays available while only requests are pending.
+   */
+  persistentAcp?: boolean;
 }
+
+/** Built-in harnesses whose protocol mode runs persistent ACP (used until a transcript says so). */
+export const PERSISTENT_ACP_HARNESSES: ReadonlySet<string> = new Set(["agy", "grok"]);
 
 export interface SystemPromptSection {
   id: string;

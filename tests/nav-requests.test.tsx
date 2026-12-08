@@ -337,6 +337,46 @@ describe("requests are cards that say what is asked, in full and in plain words"
     }
   });
 
+  it.each([[4, "reject-once"], [5, "reject-always"]] as const)(
+    "native Grok choices keep their own labels and scope; %s presses send %s",
+    async (presses, expectedId) => {
+      const request: PendingInteraction = {
+        id: "acp-perm-17", kind: "permission", toolName: "Bash", title: "Run date?",
+        detail: Array.from({ length: 100 }, (_, i) => `scratch/file-${i}.txt`).join(", "),
+        requestedAt: "2026-12-06T10:20:00Z",
+        options: [
+          { id: "always-allow", label: "Yes, and don't ask again for bash commands", decision: "allow_session" },
+          { id: "allow-once", label: "Yes, proceed", decision: "allow" },
+          { id: "hq2_allow_always", label: "Allow always (all)", decision: "allow_always" },
+          { id: "reject-once", label: "No, and tell Grok what to do differently", decision: "deny" },
+          { id: "reject-always", label: "No, and don't ask again for this command", decision: "deny" },
+        ],
+      };
+      const agent = makeAgent("s_grok", "evans", {
+        harness: "grok", status: "waiting_for_input", pendingInteraction: request, pendingInteractions: [request],
+      });
+      const snap = makeSnapshot({ sessions: [agent] });
+      snap.workspace!.lastConversationId = "activity";
+      const respondInteraction = vi.fn(async () => ({ ok: true }));
+      const backend = makeBackend(snap, { respondInteraction });
+      const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, { columns: 80, rows: 24 });
+      try {
+        await keys(tui, ESC, ENTER);
+        const dialog = dialogLines(tui.lastFrame(), "evans asks permission").join("\n");
+        // Two denials with different effects must not both read "Refuse".
+        expect(dialog.match(/Refuse/g)?.length ?? 0).toBeLessThan(2);
+        const flat = dialog.replace(/[\s│]+/g, " ");
+        for (const option of request.options) expect(flat).toContain(option.label);
+        await keys(tui, ...Array<string>(presses).fill(RIGHT), ENTER);
+        expect(respondInteraction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          sessionId: agent.id, interactionId: request.id, optionId: expectedId, decision: "deny",
+        }));
+      } finally {
+        tui.unmount();
+      }
+    },
+  );
+
   it("opens a multiline agy command from the sidebar agent and Activity by mouse", async () => {
     const command = Array.from({ length: 15 }, (_, i) =>
       `printf '%s\\n' 'scratch-line-${i}' # `.padEnd(i === 14 ? 189 : 192, "x"),
@@ -592,6 +632,38 @@ describe("requests are cards that say what is asked, in full and in plain words"
 
   it("the agent view announces a waiting request in words and says what opens it", async () => {
     const ella = { ...permissionAgent(), harness: "agy" };
+    const snap = makeSnapshot({ teams: [ALPHA], sessions: [ella] });
+    const interruptSession = vi.fn(async () => ({ interrupted: true }));
+    const backend = makeBackend(snap, { interruptSession });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, {
+      columns: 120,
+      rows: 40,
+    });
+    try {
+      await tui.settle();
+      await keys(tui, CTRL_K);
+      for (const ch of "ella") await keys(tui, ch);
+      await keys(tui, ENTER);
+      await tui.settle();
+      const frame = tui.lastFrame();
+      const banner = frame.split("\n").find((l) => l.includes("ella asks your permission"));
+      expect(banner).toBeDefined();
+      // The agent view opens with the keyboard in its message box, so the hint names Ctrl+].
+      expect(banner).toContain("Ctrl+] opens the request");
+      expect(frame).not.toContain("Esc → ↵");
+      expect(frame).not.toContain("/review ·");
+      expect(frame).toContain("/interrupt");
+      expect(interruptSession).not.toHaveBeenCalled();
+      await keys(tui, ..."/interrupt", ENTER);
+      expect(interruptSession).toHaveBeenCalledExactlyOnceWith(ella.id);
+      expect(tui.lastFrame()).toContain("Interrupt sent to ella.");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("a protocol Grok agent waiting on an approval keeps Interrupt, and /interrupt sends it", async () => {
+    const ella = { ...permissionAgent(), harness: "grok", runtimeMode: "protocol" as const };
     const snap = makeSnapshot({ teams: [ALPHA], sessions: [ella] });
     const interruptSession = vi.fn(async () => ({ interrupted: true }));
     const backend = makeBackend(snap, { interruptSession });

@@ -236,18 +236,40 @@ describe("Protocol-first harness command builders", () => {
       prompt: "Summarize diff",
       socketPath: "/tmp/hq2d.sock",
     });
-    expect(grokTurn.transport).toBe("turn-grok-stream-json");
-    expect(grokTurn.argv).toEqual(
-      expect.arrayContaining([
-        "grok",
-        "--output-format",
-        "streaming-json",
-        "-r",
-        "grok-1",
-        "-p",
-        "Summarize diff",
-      ]),
-    );
+    expect(grokTurn.transport).toBe("persistent-acp");
+    expect(grokTurn.argv).toEqual(["grok", "agent", "--no-leader", "stdio"]);
+    expect(grokTurn.acpConfig?.harness).toBe("grok");
+    expect(grokTurn.acpConfig?.resumeSessionId).toBe("grok-1");
+    // hq2 "auto" maps to grok Auto mode; grok is never left in always-approve (yolo).
+    expect(grokTurn.acpConfig?.sessionMeta).toEqual({ yoloMode: false, autoMode: true });
+    expect(grokTurn.env.GROK_AUTO_PERMISSION_MODE).toBe("1");
+
+    const prevTransport = process.env.HQ2_GROK_TRANSPORT;
+    process.env.HQ2_GROK_TRANSPORT = "print";
+    try {
+      const grokPrint = grok.buildProtocolCommand({
+        session: makeSession({ harness: "grok", harnessSessionId: "grok-1", harnessSessionPersisted: true }),
+        prompt: "Summarize diff",
+        socketPath: "/tmp/hq2d.sock",
+      });
+      expect(grokPrint.transport).toBe("turn-grok-stream-json");
+      expect(grokPrint.argv).toEqual(
+        expect.arrayContaining([
+          "grok",
+          "--output-format",
+          "streaming-json",
+          "-r",
+          "grok-1",
+          "--allow",
+          "Bash(hq2 board *)",
+          "-p",
+          "Summarize diff",
+        ]),
+      );
+    } finally {
+      if (prevTransport === undefined) delete process.env.HQ2_GROK_TRANSPORT;
+      else process.env.HQ2_GROK_TRANSPORT = prevTransport;
+    }
   });
 });
 
@@ -474,7 +496,6 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-proto-all-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
 
-    const grok = new GrokHarnessAdapter();
     const discovered = new Map<string, string>();
     const spawnProcess: SpawnProcessFn = (cmd) => {
       const child = new FakeChildProcess(false);
@@ -510,8 +531,9 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       {
         buildCommand: async (session, prompt) => {
           if (session.harness === "grok") {
+            // The one-shot `grok -p` fallback (HQ2_GROK_TRANSPORT=print).
             return {
-              built: grok.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+              built: { transport: "turn-grok-stream-json", argv: ["grok", "-p", prompt], env: {} },
               env: {},
             };
           }

@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
+  AgentSession,
   ExternalSessionCandidate,
   HarnessProbeResult,
   HarnessSettings,
@@ -17,6 +18,18 @@ import type {
   HarnessProtocolContext,
   HarnessResumeContext,
 } from "./types.js";
+
+
+/** Commands an ephemeral helper must never run (the daemon also refuses most of them). */
+const GROK_WORK_DENIED_COMMANDS = [
+  "hq2 spawn",
+  "hq2 work",
+  "hq2 board",
+  "hq2 send",
+  "hq2 broadcast",
+  "hq2 decision",
+  "vercel board",
+];
 
 function buildGrokCommonFlags(
   settings: HarnessSettings,
@@ -86,6 +99,7 @@ function buildGrokCommonFlags(
       "Bash(hq2 broadcast*)",
       "Bash(hq2 peek*)",
       "Bash(hq2 decision*)",
+      "Bash(hq2 board *)",
       "Bash(hq2 spawn*)",
       "Bash(hq2 work*)",
       "Bash(hq2 x *)",
@@ -191,7 +205,153 @@ export class GrokHarnessAdapter implements HarnessAdapter {
     };
   }
 
+  /**
+   * Grok's sessions live under `~/.grok/sessions/<url-encoded cwd>/<session id>/`. Grok may record
+   * the canonical path (e.g. `/private/tmp` for `/tmp`), so both spellings are checked.
+   */
+  private grokSessionDir(cwd: string, sessionId: string): string | undefined {
+    const roots = new Set<string>([cwd]);
+    try {
+      roots.add(realpathSync(cwd));
+    } catch {
+      // cwd may not exist on this host
+    }
+    for (const root of roots) {
+      const dir = join(this.homeDir, ".grok", "sessions", encodeURIComponent(root), sessionId);
+      if (isDirectory(dir)) return dir;
+    }
+    return undefined;
+  }
+
+  hasConversationOnDisk(session: AgentSession): boolean {
+    return Boolean(session.harnessSessionId && this.grokSessionDir(session.cwd, session.harnessSessionId));
+  }
+
+  /**
+   * Grok stores the system prompt (with `_meta.rules`) when a session is created and ignores new
+   * rules on resume. When the stored prompt lacks hq2's current rules (team or identity changed,
+   * or it can't be read), the rules are prefixed to the first prompt after the resume instead.
+   */
+  private resumeRulesPreamble(cwd: string, sessionId: string, rules: string | undefined): string | undefined {
+    const trimmed = rules?.trim();
+    if (!trimmed) return undefined;
+    const dir = this.grokSessionDir(cwd, sessionId);
+    if (dir) {
+      try {
+        if (readFileSync(join(dir, "system_prompt.txt"), "utf8").includes(trimmed)) return undefined;
+      } catch {
+        // unreadable: fall through and resend the rules
+      }
+    }
+    return `[hq2 session rules, updated since this conversation started. They replace any earlier hq2 rules.]\n${trimmed}\n[end of hq2 session rules]`;
+  }
+
+  /**
+   * Persistent ACP over `grok agent stdio`.
+   *
+   * Permission mapping (verified live with grok 1.0.106; see the commit message):
+   * - Grok never runs in always-approve under hq2: `_meta.yoloMode` is always `false`, overriding
+   *   a user's `[ui] permission_mode = "always-approve"`, and top-level `--allow`/`--deny` are
+   *   ignored by `agent stdio`, so hq2 decides every approval request itself.
+   * - `inherit` → grok Ask: `GROK_AUTO_PERMISSION_MODE=0` turns off the auto-review classifier a
+   *   user's config or Claude `defaultMode` would otherwise apply; non-read-only calls reach
+   *   Activity as `session/request_permission`.
+   * - `auto` → grok Auto (`_meta.autoMode: true`); calls its classifier won't allow reach Activity.
+   * - `accept-edits` → Ask (grok refuses `--permission-mode acceptEdits` outside its daemon route).
+   * - `plan` → `grok --permission-mode plan` with a read-only sandbox; the finished plan is shown
+   *   and the agent holds in plan mode (needs-you) until permissions change.
+   * - `bypass` → Ask, with hq2 approving every request after its deny rules (so helper denies and
+   *   subagents-off still hold).
+   */
   buildProtocolCommand(ctx: HarnessProtocolContext): BuiltProtocolCommand {
+    if (process.env.HQ2_GROK_TRANSPORT === "print") return this.buildPrintProtocolCommand(ctx);
+    const session = ctx.session;
+    const settings = session.settings;
+    const isWorkSession = session.kind === "work";
+    const rules = ctx.persistentRules ?? session.persistentRules;
+
+    const env: Record<string, string> = { ...(settings.env ?? {}) };
+    if (settings.swarmsAndWorkflows === "on") {
+      env.GROK_WORKFLOWS = "1";
+      env.GROK_SUBAGENTS = "1";
+    } else if (settings.swarmsAndWorkflows === "off") {
+      env.GROK_WORKFLOWS = "0";
+      env.GROK_GOAL = "0";
+    }
+    const deniedTools: string[] = [];
+    if (settings.subagents === "off") {
+      env.GROK_SUBAGENTS = "0";
+      deniedTools.push("spawn_subagent");
+    }
+    if (isWorkSession) {
+      deniedTools.push(...GROK_WORK_DENIED_COMMANDS.map((c) => `command(${c})`));
+    }
+    // hq2 board reply|post|read, send, peers, whoami and peek in exact shapes are approved without
+    // asking (never for helpers or in plan mode); see protocol/hq2-command-allowlist.ts.
+    const autoApproveHq2Commands = !isWorkSession && settings.permissions !== "plan";
+
+    env.GROK_AUTO_PERMISSION_MODE = settings.permissions === "auto" ? "1" : "0";
+    const sandbox =
+      settings.permissions === "plan"
+        ? "read-only"
+        : settings.sandbox && settings.sandbox !== "inherit"
+          ? settings.sandbox
+          : undefined;
+    if (sandbox) env.GROK_SANDBOX = sandbox;
+
+    // Top-level flags precede the `agent` subcommand; `--no-leader` keeps this agent off a shared
+    // leader process the human's own grok windows may use.
+    const argv = [this.binary];
+    if (settings.permissions === "plan") argv.push("--permission-mode", "plan");
+    if (settings.extraArgs?.length) argv.push(...settings.extraArgs);
+    argv.push("agent", "--no-leader", "stdio");
+
+    const forkFrom =
+      session.importedFrom?.forked && !session.harnessSessionPersisted && !this.hasConversationOnDisk(session)
+        ? session.importedFrom.originalSessionId
+        : undefined;
+    const resumeSessionId =
+      !forkFrom &&
+      session.harnessSessionId &&
+      (session.harnessSessionPersisted || session.importedFrom || this.hasConversationOnDisk(session))
+        ? session.harnessSessionId
+        : undefined;
+    const resumeFrom = forkFrom ?? resumeSessionId;
+    const resumePromptPreamble = resumeFrom ? this.resumeRulesPreamble(session.cwd, resumeFrom, rules) : undefined;
+
+    return {
+      transport: "persistent-acp",
+      argv,
+      env: {
+        ...env,
+        HQ2_SESSION_ID: session.id,
+        HQ2_SOCKET: ctx.socketPath,
+      },
+      preassignedSessionId: session.harnessSessionId,
+      acpConfig: {
+        harness: "grok",
+        systemPromptAppend: rules,
+        sessionMeta: { yoloMode: false, autoMode: settings.permissions === "auto" },
+        ...(settings.model ? { model: settings.model } : {}),
+        ...(settings.effort ? { effort: settings.effort } : {}),
+        bypassPermissions: settings.permissions === "bypass",
+        ...(deniedTools.length > 0 ? { deniedTools } : {}),
+        ...(autoApproveHq2Commands ? { autoApproveHq2Commands } : {}),
+        ...(resumeSessionId ? { resumeSessionId } : {}),
+        ...(forkFrom ? { forkFromSessionId: forkFrom } : {}),
+        ...(resumePromptPreamble ? { resumePromptPreamble } : {}),
+        // An overlapping `session/prompt` is not verified to steer grok in place; queue instead.
+        supportsSteer: false,
+      },
+    };
+  }
+
+  /**
+   * Fallback one-shot `grok -p` turn (`HQ2_GROK_TRANSPORT=print` on the daemon). Kept as insurance
+   * while the ACP path beds in. Approvals can't be answered here: a tool that needs one is
+   * cancelled by grok, and the turn surfaces as needs-you (see `TurnCliDriver`).
+   */
+  private buildPrintProtocolCommand(ctx: HarnessProtocolContext): BuiltProtocolCommand {
     const session = ctx.session;
     const { args, env } = buildGrokCommonFlags(session.settings, {
       isTeamSession: Boolean(session.teamId) && session.kind !== "work",
@@ -199,12 +359,7 @@ export class GrokHarnessAdapter implements HarnessAdapter {
       persistentRules: ctx.persistentRules ?? session.persistentRules,
     });
 
-    const argv = [
-      this.binary,
-      "--output-format",
-      "streaming-json",
-      "--include-partial-messages",
-    ];
+    const argv = [this.binary, "--output-format", "streaming-json"];
 
     let preassignedSessionId = session.harnessSessionId;
     if (session.importedFrom?.forked && !session.harnessSessionPersisted) {

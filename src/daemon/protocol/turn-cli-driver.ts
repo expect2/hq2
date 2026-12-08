@@ -40,6 +40,10 @@ export class TurnCliDriver implements ProtocolDriver {
   private currentModel: string | undefined;
   private stopping = false;
   private interrupted = false;
+  private turnCompletedEmitted = false;
+  private grokToolCount = 0;
+  private grokInputTokens = 0;
+  private grokOutputTokens = 0;
 
   constructor(private readonly opts: TurnCliDriverOptions) {
     this.transport = opts.transport;
@@ -55,6 +59,10 @@ export class TurnCliDriver implements ProtocolDriver {
 
     this.stopping = false;
     this.interrupted = false;
+    this.turnCompletedEmitted = false;
+    this.grokToolCount = 0;
+    this.grokInputTokens = 0;
+    this.grokOutputTokens = 0;
     this.stdoutBuf = "";
     this.stderrBuf = "";
     this.stderrLines.length = 0;
@@ -105,6 +113,7 @@ export class TurnCliDriver implements ProtocolDriver {
       }
       this.child = null;
       if (this.interrupted) {
+        if (this.turnCompletedEmitted) return;
         this.opts.callbacks.onTurnCompleted({
           durationMs: Math.max(0, Date.now() - this.turnStartedMs),
           interrupted: true,
@@ -402,12 +411,43 @@ export class TurnCliDriver implements ProtocolDriver {
     }
     if (type === "text" && typeof obj.data === "string") {
       this.streamedTextInTurn = true;
+      if (this.turnAssistantText.length < 1024) this.turnAssistantText += obj.data;
       this.opts.callbacks.onAssistantDelta(obj.data);
       return;
     }
-    if ((type === "tool_use" || type === "tool_call") && typeof obj.name === "string") {
-      const callId = typeof obj.id === "string" ? obj.id : undefined;
-      this.opts.callbacks.onToolStart({ callId, name: obj.name, input: obj.input ?? obj.args });
+    if (type === "thinking" && typeof obj.data === "string") {
+      this.opts.callbacks.onThinkingDelta(obj.data);
+      return;
+    }
+    if (type === "tool_use" || type === "tool_call") {
+      const name =
+        (typeof obj.toolName === "string" && obj.toolName.trim()) ||
+        (typeof obj.name === "string" && obj.name.trim()) ||
+        (typeof obj.title === "string" && obj.title.trim()) ||
+        "";
+      if (!name) return;
+      const callId =
+        (typeof obj.toolCallId === "string" && obj.toolCallId) || (typeof obj.id === "string" && obj.id) || undefined;
+      if (callId) {
+        if (this.renderedItemIds.has(callId)) return;
+        this.renderedItemIds.add(callId);
+      }
+      this.grokToolCount += 1;
+      this.opts.callbacks.onToolStart({ callId, name, input: obj.rawInput ?? obj.input ?? obj.args });
+      return;
+    }
+    if (type === "tool_call_update") {
+      const status = typeof obj.status === "string" ? obj.status.toLowerCase() : "";
+      if (status !== "completed" && status !== "failed" && status !== "error" && status !== "cancelled") return;
+      const callId = typeof obj.toolCallId === "string" ? obj.toolCallId : undefined;
+      const raw = obj.rawOutput && typeof obj.rawOutput === "object" ? (obj.rawOutput as Record<string, unknown>) : undefined;
+      const exitCode = typeof raw?.exit_code === "number" ? raw.exit_code : undefined;
+      this.opts.callbacks.onToolResult({
+        callId,
+        output: typeof raw?.output_for_prompt === "string" ? raw.output_for_prompt : (obj.rawOutput ?? obj.content),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        isError: status !== "completed" || (exitCode !== undefined && exitCode !== 0),
+      });
       return;
     }
     if (type === "tool_result") {
@@ -417,6 +457,13 @@ export class TurnCliDriver implements ProtocolDriver {
         output: obj.output ?? obj.data ?? obj.result,
         isError: obj.is_error === true || obj.error === true,
       });
+      return;
+    }
+    if (type === "usage") {
+      // One `usage` event per model call; `end.usage` carries the turn total when present.
+      const usage = obj.usage as Record<string, unknown> | undefined;
+      if (typeof usage?.input_tokens === "number") this.grokInputTokens += usage.input_tokens;
+      if (typeof usage?.output_tokens === "number") this.grokOutputTokens += usage.output_tokens;
       return;
     }
     if (type === "error") {
@@ -435,10 +482,55 @@ export class TurnCliDriver implements ProtocolDriver {
       return;
     }
     if (type === "end") {
+      const modelUsage = obj.modelUsage && typeof obj.modelUsage === "object" ? Object.keys(obj.modelUsage) : [];
+      const model =
+        (typeof obj.model === "string" && obj.model.trim()) || modelUsage[0] || this.currentModel;
+      if (model && model !== this.currentModel) {
+        this.currentModel = model;
+        this.opts.callbacks.onModel(model);
+      }
+      const endUsage = obj.usage as Record<string, unknown> | undefined;
+      const inputTokens =
+        typeof endUsage?.input_tokens === "number" ? endUsage.input_tokens : this.grokInputTokens || undefined;
+      const outputTokens =
+        typeof endUsage?.output_tokens === "number" ? endUsage.output_tokens : this.grokOutputTokens || undefined;
+      const stopReason = typeof obj.stopReason === "string" ? obj.stopReason : "end_turn";
+      if (this.grokToolCount === 0 && this.turnAssistantText.trim()) {
+        const quotaSignal = detectQuotaSignalFromText("grok", this.turnAssistantText, { fromAssistantText: true });
+        if (quotaSignal) this.opts.callbacks.onQuotaSignal?.(quotaSignal);
+      }
+      const needsAttention = this.interrupted ? undefined : describeGrokPrintStop(stopReason, obj);
+      this.turnCompletedEmitted = true;
       this.opts.callbacks.onTurnCompleted({
         durationMs: Math.max(0, Date.now() - this.turnStartedMs),
+        inputTokens,
+        outputTokens,
         model: this.currentModel,
+        ...(this.interrupted && stopReason === "cancelled" ? { interrupted: true } : {}),
+        ...(needsAttention ? { needsAttention } : {}),
       });
     }
   }
+}
+
+/**
+ * Plain reason for a `grok -p` turn that ended without finishing. Under one-shot `-p` nobody can
+ * answer an approval, so grok cancels the tool and ends the turn `cancelled`.
+ */
+function describeGrokPrintStop(stopReason: string, end: Record<string, unknown>): string | undefined {
+  if (stopReason === "end_turn" || stopReason === "") return undefined;
+  const category =
+    (typeof end.cancellationCategory === "string" && end.cancellationCategory) ||
+    (typeof end.cancellation_category === "string" && end.cancellation_category) ||
+    "";
+  if (stopReason === "cancelled") {
+    if (/permission/i.test(category) || !category) {
+      return "Grok stopped: a tool needed approval, which one-shot grok -p can't ask for. Use /control to approve it in the native CLI.";
+    }
+    return `Grok cancelled the turn before it finished (${category}).`;
+  }
+  if (stopReason === "refusal") return "Grok refused to continue this turn.";
+  if (stopReason === "max_tokens") return "Grok stopped at the model's output limit before finishing.";
+  if (/max_turn/i.test(stopReason)) return "Grok stopped after reaching its turn limit before finishing.";
+  return `Grok ended the turn early (${stopReason}).`;
 }

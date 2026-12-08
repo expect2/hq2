@@ -7874,6 +7874,7 @@ export function WorkspaceApp({
             request={dialog.request}
             stillPending={stillPending}
             liveSession={liveSession}
+            liveTranscript={liveSession ? transcripts.get(liveSession.id) : undefined}
             columns={columns}
             rows={rows}
             onRespond={async (choice) => {

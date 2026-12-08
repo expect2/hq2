@@ -25,6 +25,7 @@ export function classifyToolCategory(rawName: string): { displayName: string; ca
     lower === "read_file" ||
     lower === "view_file" ||
     lower === "read_notebook" ||
+    lower === "hashline_read" ||
     lower === "notebookread"
   ) {
     return { displayName: "Read", category: "read" };
@@ -35,6 +36,8 @@ export function classifyToolCategory(rawName: string): { displayName: string; ca
     lower === "multiedit" ||
     lower === "replace_file_content" ||
     lower === "multi_replace_file_content" ||
+    lower === "search_replace" ||
+    lower === "hashline_edit" ||
     lower === "apply_patch" ||
     lower === "file_change" ||
     lower === "notebookedit"
@@ -47,6 +50,7 @@ export function classifyToolCategory(rawName: string): { displayName: string; ca
   if (
     lower === "bash" ||
     lower === "run_command" ||
+    lower === "run_terminal_command" ||
     lower === "exec_command" ||
     lower === "command_execution" ||
     lower === "shell" ||
@@ -58,6 +62,7 @@ export function classifyToolCategory(rawName: string): { displayName: string; ca
     lower === "grep" ||
     lower === "glob" ||
     lower === "grep_search" ||
+    lower === "hashline_grep" ||
     lower === "find_by_name" ||
     lower === "list_dir" ||
     lower === "ls" ||
@@ -76,6 +81,7 @@ export function classifyToolCategory(rawName: string): { displayName: string; ca
     lower === "task" ||
     lower === "invoke_subagent" ||
     lower === "spawn_agent" ||
+    lower === "spawn_subagent" ||
     lower === "send_message"
   ) {
     return { displayName: lower === "send_message" ? "Message" : "Agent", category: "agent" };
@@ -84,6 +90,8 @@ export function classifyToolCategory(rawName: string): { displayName: string; ca
     lower === "websearch" ||
     lower === "webfetch" ||
     lower === "search_web" ||
+    lower === "web_search" ||
+    lower === "web_fetch" ||
     lower === "read_url_content"
   ) {
     return { displayName: lower.includes("search") ? "WebSearch" : "WebFetch", category: "web" };

@@ -135,6 +135,12 @@ interface ProtocolRuntimeEntry {
   turnFailedError: string | null;
   turnQuotaExhaustedSignal: QuotaSignal | null;
   headlessPermissionDenied: string | null;
+  /**
+   * Set when the last turn ended needing the human (an unexpected cancel, a refusal, a turn limit,
+   * a headless permission denial): the plain reason shown as the session's status detail. Cleared
+   * when the next turn starts or the session stops, so reconciliation keeps needs-you until then.
+   */
+  needsAttention: string | null;
 }
 
 const MAX_MEMORY_ITEMS = 240;
@@ -333,6 +339,7 @@ export class ProtocolSessionManager {
         turnFailedError: null,
         turnQuotaExhaustedSignal: null,
         headlessPermissionDenied: null,
+        needsAttention: null,
       };
       this.entries.set(session.id, entry);
     } else {
@@ -429,6 +436,7 @@ export class ProtocolSessionManager {
       availableCommands: entry?.availableCommands.length ? [...entry.availableCommands] : undefined,
       supportsInterrupt: entry?.driver?.supportsInterrupt ?? false,
       supportsSteer: entry?.driver?.supportsSteer ?? false,
+      ...(entry?.driver?.transport === "persistent-acp" ? { persistentAcp: true } : {}),
     };
   }
 
@@ -475,6 +483,11 @@ export class ProtocolSessionManager {
    */
   isDraining(sessionId: string): boolean {
     return Boolean(this.entries.get(sessionId)?.draining);
+  }
+
+  /** The reason the session's last turn needs the human, until the next turn starts or it stops. */
+  getNeedsAttention(sessionId: string): string | undefined {
+    return this.entries.get(sessionId)?.needsAttention ?? undefined;
   }
 
   hasPendingPermission(sessionId: string): boolean {
@@ -1030,6 +1043,7 @@ export class ProtocolSessionManager {
   ): Promise<void> {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
+    entry.needsAttention = null;
 
     if (options?.forAttach) {
       entry.closingForAttach = true;
@@ -1098,6 +1112,7 @@ export class ProtocolSessionManager {
     entry.turnFailedError = null;
     entry.turnQuotaExhaustedSignal = null;
     entry.headlessPermissionDenied = null;
+    entry.needsAttention = null;
     this.hooks.onStatusChange(entry.sessionId, "working");
 
     // Reuse an already-alive persistent driver!
@@ -1219,10 +1234,11 @@ export class ProtocolSessionManager {
         cwd: entry.session.cwd,
         env,
         resumeSessionId:
-          entry.session.harnessSessionId &&
+          built.acpConfig?.resumeSessionId ??
+          (entry.session.harnessSessionId &&
           (entry.session.harnessSessionPersisted || entry.session.importedFrom)
             ? entry.session.harnessSessionId
-            : undefined,
+            : undefined),
         acpConfig: built.acpConfig,
         spawnProcess: this.spawnProcess,
         callbacks,
@@ -1475,7 +1491,9 @@ export class ProtocolSessionManager {
         entry.turnCompletedInRun = true;
         this.finishActiveThinking(entry);
         this.finishActiveAssistant(entry);
-        store.markRunningToolsFinished(entry.turnFailedError ? "error" : "ok");
+        store.markRunningToolsFinished(
+          entry.turnFailedError || (meta?.needsAttention && !meta.interrupted) ? "error" : "ok",
+        );
 
         if (
           meta &&
@@ -1502,6 +1520,15 @@ export class ProtocolSessionManager {
             timestamp: new Date().toISOString(),
           });
         }
+        const needsAttention = meta?.needsAttention?.trim() || undefined;
+        if (needsAttention && !meta?.interrupted) {
+          store.push({
+            id: store.nextId("n"),
+            kind: "notice",
+            text: needsAttention,
+            timestamp: new Date().toISOString(),
+          });
+        }
 
         const quotaSig = entry.turnQuotaExhaustedSignal;
         const hadError = Boolean(entry.turnFailedError);
@@ -1511,7 +1538,7 @@ export class ProtocolSessionManager {
         );
         const hasTokens = (meta?.inputTokens ?? 0) > 0 || (meta?.outputTokens ?? 0) > 0;
         const hadApiActivity = hasTokens || (!promptWasSlash && entry.turnHadModelActivity);
-        const succeeded = !quotaSig && !hadError && !meta?.interrupted;
+        const succeeded = !quotaSig && !hadError && !meta?.interrupted && !needsAttention;
         entry.busy = false;
         const transport = entry.driver?.transport;
         const acceptsBackgroundRequests =
@@ -1544,8 +1571,13 @@ export class ProtocolSessionManager {
         }
         if (entry.pendingInteractions.size > 0) {
           this.refreshInteractionStatus(entry, "Working");
+        } else if (hadError) {
+          this.hooks.onStatusChange(entry.sessionId, "crashed", errDetail);
+        } else if (needsAttention && !meta?.interrupted) {
+          entry.needsAttention = needsAttention;
+          this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", needsAttention);
         } else {
-          this.hooks.onStatusChange(entry.sessionId, hadError ? "crashed" : "completed", errDetail);
+          this.hooks.onStatusChange(entry.sessionId, "completed", errDetail);
         }
         this.hooks.onTurnCompleted(entry.sessionId, {
           succeeded,
@@ -1688,6 +1720,7 @@ export class ProtocolSessionManager {
           store.markRunningToolsFinished("error");
           const denied = entry.headlessPermissionDenied;
           const detail = `Run ended after "${denied}" was denied. Use /control to retry in the native CLI.`;
+          entry.needsAttention = detail;
           this.hooks.onSessionPersisted(entry.sessionId);
           this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", detail);
           this.hooks.onTurnCompleted(entry.sessionId, {

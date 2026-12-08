@@ -57,7 +57,29 @@ export type ProtocolTransportKind =
   | "turn-grok-stream-json";
 
 export interface AcpProtocolConfig {
+  /**
+   * Harness behind the ACP server (defaults to `agy`). Selects harness-specific wire details:
+   * Antigravity takes the system prompt in `_meta.antigravity.systemPrompt.append` and encodes
+   * effort in suffixed model ids; Grok takes `_meta.rules`, advertises model and effort as ACP
+   * `configOptions`, and resumes without replaying history (`session/resume`).
+   */
+  harness?: HarnessId;
   systemPromptAppend?: string;
+  /** Extra `_meta` fields sent on `session/new`, `session/load` and `session/resume` (e.g. grok `yoloMode`). */
+  sessionMeta?: Record<string, unknown>;
+  /** Resume this harness conversation (overrides the runner's persisted-id check). */
+  resumeSessionId?: string;
+  /** Fork this conversation into a new one before the first turn (grok `_x.ai/session/fork`). */
+  forkFromSessionId?: string;
+  /** Text prefixed to the first prompt after a resume, e.g. rules the stored system prompt lacks. */
+  resumePromptPreamble?: string;
+  /**
+   * Approve a shell-exec permission request client-side when its command is exactly one of the
+   * allowlisted hq2 coordination shapes (`protocol/hq2-command-allowlist.ts`).
+   */
+  autoApproveHq2Commands?: boolean;
+  /** Whether an overlapping `session/prompt` steers the active run (default true). */
+  supportsSteer?: boolean;
   mode?: string;
   model?: string;
   effort?: import("../../shared/protocol.js").EffortLevel;

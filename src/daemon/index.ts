@@ -10338,6 +10338,15 @@ export class Hq2Daemon {
               session.statusDetail = detail;
               anyChanged = true;
             }
+          } else if (this.protocolManager.getNeedsAttention(session.id)) {
+            // The last turn ended needing the human (cancel, refusal, turn limit): keep needs-you
+            // and its reason until the next turn starts or the session stops.
+            const reason = this.protocolManager.getNeedsAttention(session.id);
+            if (session.status !== "waiting_for_input" || session.statusDetail !== reason) {
+              session.status = "waiting_for_input";
+              session.statusDetail = reason;
+              anyChanged = true;
+            }
           } else if (
             session.status === "working" ||
             session.status === "waiting_for_input" ||
