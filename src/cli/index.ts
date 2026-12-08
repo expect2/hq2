@@ -852,11 +852,20 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
     // Build ahead of the first open (no-op when the binary matches the source hash).
     void macViewer.prepare();
   }
+  // ide2 steered an already-open review tab: if that tab is a hidden viewer page (kept because
+  // it had unsaved input), bring the window back instead of steering an invisible page.
+  const revealViewer = () => {
+    if (macViewer && readViewerSurface() === "viewer") void macViewer.reveal();
+  };
+  const openerNoticeListeners = new Set<(text: string) => void>();
   const openReviewUrl = createReviewUrlOpener({
     viewer: macViewer,
     readSurface: readViewerSurface,
     openInBrowser: openUrlInDefaultBrowser,
     log: viewerLog,
+    notify: (text) => {
+      for (const listener of openerNoticeListeners) listener(text);
+    },
   });
 
   const backend: WorkspaceRedesignBackend = {
@@ -1115,24 +1124,34 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         stdio: "inherit",
       });
     },
-    openArtifactUrl: (ref, revision, opts) =>
-      client.call<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }>(
+    openArtifactUrl: async (ref, revision, opts) => {
+      const res = await client.call<{ url: string; ref: string; usedIde2?: boolean; reusedTab?: boolean }>(
         "artifact.openUrl",
         { ref, revision, ...opts },
-      ),
+      );
+      if (res.reusedTab) revealViewer();
+      return res;
+    },
     openIde2Workspace: (params) =>
       client.call<{ ok: boolean; url?: string; error?: string }>("ide2.openWorkspace", params),
-    openProposedEdit: (params) =>
-      client.call<{
+    openProposedEdit: async (params) => {
+      const res = await client.call<{
         ok: boolean;
         url?: string;
         usedIde2?: boolean;
         reusedTab?: boolean;
         error?: string;
-      }>("ide2.openProposedEdit", params),
+      }>("ide2.openProposedEdit", params);
+      if (res.reusedTab) revealViewer();
+      return res;
+    },
     startLiveWalkthrough: (params) =>
       client.call<{ ok: boolean; url?: string; error?: string }>("ide2.startLiveWalkthrough", params),
     openUrlInBrowser: (url) => openReviewUrl(url),
+    onOpenerNotice: (listener) => {
+      openerNoticeListeners.add(listener);
+      return () => openerNoticeListeners.delete(listener);
+    },
   };
 
   const rootEl = options?.legacy
@@ -2517,6 +2536,7 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "analytics off",
   "analytics clear",
   "config ide2-bin",
+  "config viewer-surface",
   "internal install-boot",
 ]);
 
