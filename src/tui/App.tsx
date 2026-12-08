@@ -5199,9 +5199,12 @@ export function Hq2App(props: Hq2AppProps) {
               );
           }
         }
+      } else {
+        const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
+        if (keyToken) noteClassicNoopKey(keyToken);
+        return;
       }
-      const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
-      if (keyToken) noteClassicNoopKey(keyToken);
+      flushClassicNoopKey();
       return;
     }
 
@@ -5310,7 +5313,9 @@ export function Hq2App(props: Hq2AppProps) {
         } else {
           const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
           if (keyToken) noteClassicNoopKey(keyToken);
+          return;
         }
+        flushClassicNoopKey();
         return;
       }
     }

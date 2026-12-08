@@ -5900,6 +5900,11 @@ export function WorkspaceApp({
     if (key.ctrl && (key.name === "k" || key.name === "o")) {
       key.preventDefault();
       key.stopPropagation();
+      trackAnalytics({
+        type: "nav.command",
+        kind: "shortcut",
+        command: "palette",
+      });
       setPaletteOpen(true);
       return;
     }

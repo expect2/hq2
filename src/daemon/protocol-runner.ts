@@ -65,6 +65,7 @@ export interface ProtocolRunnerHooks {
       hadError?: boolean;
       interrupted?: boolean;
       hadApiActivity?: boolean;
+      hadAssistantReply?: boolean;
     },
   ): void;
   /**
@@ -85,8 +86,9 @@ export interface ProtocolRunnerHooks {
   onInteractionAnswered?(
     sessionId: string,
     interaction: PendingInteraction,
-    outcome: "allow" | "allow_session" | "allow_always" | "deny" | "answered" | "withdrawn",
+    outcome: "allow" | "allow_session" | "allow_always" | "deny" | "answered",
   ): void;
+  onInteractionWithdrawn?(sessionId: string, interaction: PendingInteraction): void;
   onLog?(level: "info" | "warn" | "error", message: string): void;
 }
 
@@ -980,6 +982,9 @@ export class ProtocolSessionManager {
   }
 
   private withdrawPendingInteractions(entry: ProtocolRuntimeEntry): void {
+    for (const interaction of entry.pendingInteractions.values()) {
+      this.hooks.onInteractionWithdrawn?.(entry.sessionId, interaction);
+    }
     this.getStore(entry.sessionId).withdrawPendingPermissions();
     entry.pendingInteractions.clear();
     entry.pendingPermissionItemIds.clear();
@@ -1374,7 +1379,7 @@ export class ProtocolSessionManager {
         const resolvedInteraction = entry.pendingInteractions.get(id);
         if (!entry.pendingInteractions.delete(id)) return;
         if (resolvedInteraction && status === "withdrawn") {
-          this.hooks.onInteractionAnswered?.(entry.sessionId, resolvedInteraction, "withdrawn");
+          this.hooks.onInteractionWithdrawn?.(entry.sessionId, resolvedInteraction);
         }
         const permItemId = entry.pendingPermissionItemIds.get(id);
         if (permItemId) {
@@ -1456,6 +1461,7 @@ export class ProtocolSessionManager {
             hadError,
             interrupted: Boolean(meta?.interrupted),
             hadApiActivity,
+            hadAssistantReply: entry.streamedAssistantInTurn,
           });
           return;
         }
@@ -1470,6 +1476,7 @@ export class ProtocolSessionManager {
           hadError,
           interrupted: Boolean(meta?.interrupted),
           hadApiActivity,
+          hadAssistantReply: entry.streamedAssistantInTurn,
         });
         // Read any background requests following this result in the same stdout batch first.
         if (acceptsBackgroundRequests) queueMicrotask(() => void this.drainNextQueued(entry));

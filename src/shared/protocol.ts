@@ -876,6 +876,10 @@ export interface DaemonSnapshot {
   workspaceWarning?: string | null;
   /** Effective local analytics enabled state (after HQ2_ANALYTICS env override and config). */
   analyticsEnabled?: boolean;
+  /** Where the daemon's effective analytics state came from ("env" | "config" | "default"). */
+  analyticsSource?: "env" | "config" | "default";
+  /** True when the daemon's analytics state is pinned by the HQ2_ANALYTICS environment variable. */
+  analyticsEnvPinned?: boolean;
 }
 
 export interface PluginViewRegistration {

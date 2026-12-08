@@ -2,8 +2,10 @@ import { createHmac, randomBytes } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   statSync,
@@ -57,7 +59,7 @@ export type AnalyticsRequestKind =
   | "assistant_edit"
   | "notify_auth";
 
-export type AnalyticsRequestStage = "appeared" | "opened" | "answered";
+export type AnalyticsRequestStage = "appeared" | "opened" | "answered" | "withdrawn";
 
 export type AnalyticsRequestOutcome =
   | "allow"
@@ -76,6 +78,7 @@ export type AnalyticsRequestOutcome =
 
 export type AnalyticsMessageChannel = "direct" | "thread";
 export type AnalyticsMessageDelivery = "immediate" | "steered" | "queued";
+export type AnalyticsMessageSource = "human" | "peer" | "system";
 
 export type AnalyticsHelperStage =
   | "spawned"
@@ -192,7 +195,13 @@ export type AnalyticsEvent =
       type: "message.sent";
       channel: AnalyticsMessageChannel;
       delivery: AnalyticsMessageDelivery;
+      source?: AnalyticsMessageSource;
       replyMs?: number;
+    })
+  | (AnalyticsBaseEvent & {
+      type: "message.reply";
+      channel: AnalyticsMessageChannel;
+      replyMs: number;
     })
   | (AnalyticsBaseEvent & {
       type: "helper.lifecycle";
@@ -272,9 +281,10 @@ export type AnalyticsEventInput = {
   outcome?: string;
   waitMs?: number;
   openToAnswerMs?: number;
-  // message.sent / friction.slow_send
+  // message.sent / message.reply / friction.slow_send
   channel?: string;
   delivery?: string;
+  source?: string;
   replyMs?: number;
   failed?: boolean;
   // helper.lifecycle
@@ -455,7 +465,7 @@ const ALLOWED_SHORTCUTS = new Set<string>([
   "other",
 ]);
 
-const VALID_REQUEST_STAGES = new Set<AnalyticsRequestStage>(["appeared", "opened", "answered"]);
+const VALID_REQUEST_STAGES = new Set<AnalyticsRequestStage>(["appeared", "opened", "answered", "withdrawn"]);
 const VALID_REQUEST_KINDS = new Set<AnalyticsRequestKind>([
   "permission",
   "question",
@@ -482,6 +492,7 @@ const VALID_REQUEST_OUTCOMES = new Set<AnalyticsRequestOutcome>([
 
 const VALID_CHANNELS = new Set<AnalyticsMessageChannel>(["direct", "thread"]);
 const VALID_DELIVERIES = new Set<AnalyticsMessageDelivery>(["immediate", "steered", "queued"]);
+const VALID_MESSAGE_SOURCES = new Set<AnalyticsMessageSource>(["human", "peer", "system"]);
 
 const VALID_HELPER_STAGES = new Set<AnalyticsHelperStage>([
   "spawned",
@@ -603,7 +614,14 @@ const VALID_NAMED_KEYS = new Set<string>([
 
 const ANON_TOKEN_RE = /^(t|s|th)_[0-9a-f]{12}$/;
 
-const saltCache = new Map<string, string>();
+interface CachedSaltEntry {
+  salt: string;
+  ino: number;
+  mtimeMs: number;
+  size: number;
+}
+
+const saltCache = new Map<string, CachedSaltEntry>();
 
 // ── Env / config enablement ──────────────────────────────────────────────────
 
@@ -696,20 +714,52 @@ export function getAnalyticsSaltPath(hq2Home = getHq2Home()): string {
 export function getOrCreateAnalyticsSalt(hq2Home = getHq2Home()): string {
   const saltPath = getAnalyticsSaltPath(hq2Home);
   const cached = saltCache.get(saltPath);
-  if (cached && existsSync(saltPath)) return cached;
+  try {
+    const st = statSync(saltPath);
+    if (
+      cached &&
+      cached.ino === st.ino &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.size === st.size
+    ) {
+      return cached.salt;
+    }
+    const existing = readFileSync(saltPath, "utf8").trim();
+    if (existing.length >= 16) {
+      saltCache.set(saltPath, {
+        salt: existing,
+        ino: st.ino,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+      });
+      return existing;
+    }
+  } catch {
+    // Missing or unreadable salt file — invalidate stale cache and recreate below
+    saltCache.delete(saltPath);
+  }
 
   const paths = getHq2Paths(hq2Home);
   mkdirSync(paths.analyticsDir, { recursive: true, mode: 0o700 });
 
-  if (existsSync(saltPath)) {
-    const existing = readFileSync(saltPath, "utf8").trim();
-    if (existing.length >= 16) {
-      saltCache.set(saltPath, existing);
-      return existing;
-    }
-  }
-
   const fresh = randomBytes(32).toString("hex");
+  const cacheFromDisk = (fallbackSalt: string): string => {
+    try {
+      const st = statSync(saltPath);
+      const diskSalt = readFileSync(saltPath, "utf8").trim();
+      const chosen = diskSalt.length >= 16 ? diskSalt : fallbackSalt;
+      saltCache.set(saltPath, {
+        salt: chosen,
+        ino: st.ino,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+      });
+      return chosen;
+    } catch {
+      return fallbackSalt;
+    }
+  };
+
   try {
     writeFileSync(saltPath, `${fresh}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
     try {
@@ -717,16 +767,11 @@ export function getOrCreateAnalyticsSalt(hq2Home = getHq2Home()): string {
     } catch {
       // ignore chmod errors on unsupported filesystems
     }
-    saltCache.set(saltPath, fresh);
-    return fresh;
+    return cacheFromDisk(fresh);
   } catch {
     // Another process may have created the salt concurrently
     if (existsSync(saltPath)) {
-      const existing = readFileSync(saltPath, "utf8").trim();
-      if (existing.length >= 16) {
-        saltCache.set(saltPath, existing);
-        return existing;
-      }
+      return cacheFromDisk(fresh);
     }
     writeFileSync(saltPath, `${fresh}\n`, { encoding: "utf8", mode: 0o600 });
     try {
@@ -734,8 +779,7 @@ export function getOrCreateAnalyticsSalt(hq2Home = getHq2Home()): string {
     } catch {
       // ignore
     }
-    saltCache.set(saltPath, fresh);
-    return fresh;
+    return cacheFromDisk(fresh);
   }
 }
 
@@ -999,18 +1043,20 @@ export function sanitizeAnalyticsEvent(
     case "request.lifecycle": {
       if (!input.stage || !VALID_REQUEST_STAGES.has(input.stage as AnalyticsRequestStage)) return null;
       if (!input.requestKind || !VALID_REQUEST_KINDS.has(input.requestKind as AnalyticsRequestKind)) return null;
+      const stage = input.stage as AnalyticsRequestStage;
       const outcome =
         typeof input.outcome === "string" && VALID_REQUEST_OUTCOMES.has(input.outcome as AnalyticsRequestOutcome)
           ? (input.outcome as AnalyticsRequestOutcome)
           : input.outcome !== undefined
             ? "other"
             : undefined;
-      const waitMs = clampInt(input.waitMs);
-      const openToAnswerMs = clampInt(input.openToAnswerMs);
+      // Withdrawn requests never carry human wait times
+      const waitMs = stage === "withdrawn" ? undefined : clampInt(input.waitMs);
+      const openToAnswerMs = stage === "withdrawn" ? undefined : clampInt(input.openToAnswerMs);
       return {
         ...base,
         type: "request.lifecycle",
-        stage: input.stage as AnalyticsRequestStage,
+        stage,
         requestKind: input.requestKind as AnalyticsRequestKind,
         ...(outcome ? { outcome } : {}),
         ...(waitMs !== undefined ? { waitMs } : {}),
@@ -1021,13 +1067,30 @@ export function sanitizeAnalyticsEvent(
     case "message.sent": {
       if (!input.channel || !VALID_CHANNELS.has(input.channel as AnalyticsMessageChannel)) return null;
       if (!input.delivery || !VALID_DELIVERIES.has(input.delivery as AnalyticsMessageDelivery)) return null;
+      const source =
+        typeof input.source === "string" && VALID_MESSAGE_SOURCES.has(input.source as AnalyticsMessageSource)
+          ? (input.source as AnalyticsMessageSource)
+          : undefined;
       const replyMs = clampInt(input.replyMs);
       return {
         ...base,
         type: "message.sent",
         channel: input.channel as AnalyticsMessageChannel,
         delivery: input.delivery as AnalyticsMessageDelivery,
+        ...(source ? { source } : {}),
         ...(replyMs !== undefined ? { replyMs } : {}),
+      };
+    }
+
+    case "message.reply": {
+      if (!input.channel || !VALID_CHANNELS.has(input.channel as AnalyticsMessageChannel)) return null;
+      const replyMs = clampInt(input.replyMs);
+      if (replyMs === undefined) return null;
+      return {
+        ...base,
+        type: "message.reply",
+        channel: input.channel as AnalyticsMessageChannel,
+        replyMs,
       };
     }
 
@@ -1158,6 +1221,39 @@ function rotatedPath(analyticsDir: string, index: number): string {
   return join(analyticsDir, `events.${index}.jsonl`);
 }
 
+const ROTATION_LOCK_STALE_MS = 5_000;
+
+function acquireRotationLock(analyticsDir: string): string | null {
+  const lockPath = join(analyticsDir, ".rotate.lock");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+      return lockPath;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") return null;
+      if (attempt === 0) {
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > ROTATION_LOCK_STALE_MS) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          // Lock vanished between EEXIST and stat; retry once
+          continue;
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 function rotateAnalyticsFilesIfNeeded(
   analyticsDir: string,
   eventsPath: string,
@@ -1174,33 +1270,54 @@ function rotateAnalyticsFilesIfNeeded(
   }
   if (size + incomingBytes <= maxFileBytes && size < maxFileBytes) return;
 
-  // Delete oldest rotated file
-  const oldest = rotatedPath(analyticsDir, maxRotatedFiles);
-  if (existsSync(oldest)) {
-    try {
-      unlinkSync(oldest);
-    } catch {
-      // ignore
-    }
-  }
+  const lockPath = acquireRotationLock(analyticsDir);
+  if (!lockPath) return;
 
-  // Shift events.(i-1).jsonl -> events.i.jsonl
-  for (let i = maxRotatedFiles - 1; i >= 1; i--) {
-    const src = rotatedPath(analyticsDir, i);
-    const dst = rotatedPath(analyticsDir, i + 1);
-    if (existsSync(src)) {
+  try {
+    // Re-check size after acquiring the lock so concurrent daemon + TUI writers never double-rotate
+    if (!existsSync(eventsPath)) return;
+    let lockedSize = 0;
+    try {
+      lockedSize = statSync(eventsPath).size;
+    } catch {
+      return;
+    }
+    if (lockedSize + incomingBytes <= maxFileBytes && lockedSize < maxFileBytes) return;
+
+    // Delete oldest rotated file
+    const oldest = rotatedPath(analyticsDir, maxRotatedFiles);
+    if (existsSync(oldest)) {
       try {
-        renameSync(src, dst);
+        unlinkSync(oldest);
       } catch {
         // ignore
       }
     }
-  }
 
-  // Move active events.jsonl -> events.1.jsonl
-  if (existsSync(eventsPath)) {
+    // Shift events.(i-1).jsonl -> events.i.jsonl
+    for (let i = maxRotatedFiles - 1; i >= 1; i--) {
+      const src = rotatedPath(analyticsDir, i);
+      const dst = rotatedPath(analyticsDir, i + 1);
+      if (existsSync(src)) {
+        try {
+          renameSync(src, dst);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // Move active events.jsonl -> events.1.jsonl
+    if (existsSync(eventsPath)) {
+      try {
+        renameSync(eventsPath, rotatedPath(analyticsDir, 1));
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
     try {
-      renameSync(eventsPath, rotatedPath(analyticsDir, 1));
+      unlinkSync(lockPath);
     } catch {
       // ignore
     }
@@ -1346,6 +1463,7 @@ export interface RequestKindSummary {
   appeared: number;
   opened: number;
   answered: number;
+  withdrawn: number;
   waitMs: PercentilesSummary;
   openToAnswerMs: PercentilesSummary;
   outcomes: Record<string, number>;
@@ -1377,6 +1495,7 @@ export interface AnalyticsPeriodSummary {
     appeared: number;
     opened: number;
     answered: number;
+    withdrawn: number;
     waitMs: PercentilesSummary;
     openToAnswerMs: PercentilesSummary;
     byKind: RequestKindSummary[];
@@ -1427,6 +1546,9 @@ export interface AnalyticsPeriodSummary {
 export interface AnalyticsReport {
   generatedAt: string;
   days: number;
+  analyticsEnabled?: boolean;
+  analyticsSource?: "env" | "config" | "default";
+  totalStoredEvents?: number;
   current: AnalyticsPeriodSummary;
   previous: AnalyticsPeriodSummary;
   trends: {
@@ -1496,12 +1618,14 @@ function summarizePeriod(
   let reqAppeared = 0;
   let reqOpened = 0;
   let reqAnswered = 0;
+  let reqWithdrawn = 0;
   const reqKindMap = new Map<
     AnalyticsRequestKind,
     {
       appeared: number;
       opened: number;
       answered: number;
+      withdrawn: number;
       waits: number[];
       openToAnswers: number[];
       outcomes: Record<string, number>;
@@ -1586,6 +1710,7 @@ function summarizePeriod(
           appeared: 0,
           opened: 0,
           answered: 0,
+          withdrawn: 0,
           waits: [],
           openToAnswers: [],
           outcomes: {},
@@ -1596,6 +1721,9 @@ function summarizePeriod(
         } else if (ev.stage === "opened") {
           reqOpened += 1;
           cur.opened += 1;
+        } else if (ev.stage === "withdrawn") {
+          reqWithdrawn += 1;
+          cur.withdrawn += 1;
         } else if (ev.stage === "answered") {
           reqAnswered += 1;
           cur.answered += 1;
@@ -1616,11 +1744,18 @@ function summarizePeriod(
       }
 
       case "message.sent": {
+        // Count human-initiated messages only (exclude peer/system traffic from human totals)
+        if (ev.source !== undefined && ev.source !== "human") break;
         if (ev.channel === "direct") msgDirect += 1;
         else msgThread += 1;
         if (ev.delivery === "immediate") msgImmediate += 1;
         else if (ev.delivery === "steered") msgSteered += 1;
         else msgQueued += 1;
+        if (typeof ev.replyMs === "number") replyTimes.push(ev.replyMs);
+        break;
+      }
+
+      case "message.reply": {
         if (typeof ev.replyMs === "number") replyTimes.push(ev.replyMs);
         break;
       }
@@ -1720,6 +1855,7 @@ function summarizePeriod(
       appeared: data.appeared,
       opened: data.opened,
       answered: data.answered,
+      withdrawn: data.withdrawn,
       waitMs: summarizePercentiles(data.waits),
       openToAnswerMs: summarizePercentiles(data.openToAnswers),
       outcomes: data.outcomes,
@@ -1749,6 +1885,7 @@ function summarizePeriod(
       appeared: reqAppeared,
       opened: reqOpened,
       answered: reqAnswered,
+      withdrawn: reqWithdrawn,
       waitMs: summarizePercentiles(reqWaitAll),
       openToAnswerMs: summarizePercentiles(reqOpenAnswerAll),
       byKind,
@@ -1836,11 +1973,12 @@ export function generateAnalyticsReport(
   const currentStartMs = endMs - windowMs;
   const prevStartMs = currentStartMs - windowMs;
 
-  const allEvents = readAnalyticsEvents(hq2Home, { sinceMs: prevStartMs, untilMs: endMs });
+  const allStoredEvents = readAnalyticsEvents(hq2Home);
+  const status = getAnalyticsStatus({ hq2Home });
   const currentEvents: AnalyticsEvent[] = [];
   const previousEvents: AnalyticsEvent[] = [];
 
-  for (const ev of allEvents) {
+  for (const ev of allStoredEvents) {
     const t = Date.parse(ev.ts);
     if (t >= currentStartMs && t <= endMs) {
       currentEvents.push(ev);
@@ -1855,6 +1993,9 @@ export function generateAnalyticsReport(
   return {
     generatedAt: nowDate.toISOString(),
     days,
+    analyticsEnabled: status.enabled,
+    analyticsSource: status.source,
+    totalStoredEvents: allStoredEvents.length,
     current,
     previous,
     trends: {
@@ -1910,6 +2051,19 @@ export function formatAnalyticsReport(report: AnalyticsReport): string {
   lines.push(`Window: ${c.startIso.slice(0, 10)} → ${c.endIso.slice(0, 10)}`);
   lines.push("");
 
+  if (c.totalEvents === 0 && report.previous.totalEvents === 0 && (report.totalStoredEvents ?? 0) === 0) {
+    if (report.analyticsEnabled === false) {
+      const reason =
+        report.analyticsSource === "env"
+          ? "disabled by HQ2_ANALYTICS"
+          : "local analytics is currently off — run `hq2 analytics on` to enable";
+      lines.push(`No events yet (${reason}).`);
+    } else {
+      lines.push("No events yet (is analytics off? Run `hq2 analytics status` to check).");
+    }
+    return lines.join("\n");
+  }
+
   // 1. Overview
   lines.push("Overview");
   lines.push(`  Active days:           ${c.activeDays} / ${c.days}`);
@@ -1950,7 +2104,7 @@ export function formatAnalyticsReport(report: AnalyticsReport): string {
   // 3. Requests & Wait Times
   lines.push("Requests & Wait Times");
   lines.push(
-    `  Totals:                appeared ${c.requests.appeared} · opened ${c.requests.opened} · answered ${c.requests.answered}`,
+    `  Totals:                appeared ${c.requests.appeared} · opened ${c.requests.opened} · answered ${c.requests.answered}${c.requests.withdrawn > 0 ? ` · withdrawn ${c.requests.withdrawn}` : ""}`,
   );
   lines.push(
     `  Wait time (all):       p50 ${formatDurationMs(c.requests.waitMs.p50Ms)} · p90 ${formatDurationMs(c.requests.waitMs.p90Ms)} (n=${c.requests.waitMs.count})`,

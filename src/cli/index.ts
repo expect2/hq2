@@ -3869,21 +3869,76 @@ async function handleAnalytics(args: string[]): Promise<void> {
   }
 
   if (sub === "status") {
-    const status = getAnalyticsStatus({ hq2Home: paths.home });
+    const shellStatus = getAnalyticsStatus({ hq2Home: paths.home });
     const eventCount = readAnalyticsEvents(paths.home).length;
-    const payload = { ...status, eventCount };
+
+    let daemonStatus: {
+      running: boolean;
+      enabled?: boolean;
+      source?: "env" | "config" | "default";
+      envPinned?: boolean;
+    } = { running: false };
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+      try {
+        const snap = await client.call<DaemonSnapshot>("snapshot");
+        daemonStatus = {
+          running: true,
+          enabled: snap.analyticsEnabled,
+          source: snap.analyticsSource,
+          envPinned: snap.analyticsEnvPinned,
+        };
+      } catch {
+        // Daemon unreachable
+      } finally {
+        client.close();
+      }
+    }
+
+    const effectiveEnabled =
+      daemonStatus.running && typeof daemonStatus.enabled === "boolean"
+        ? daemonStatus.enabled
+        : shellStatus.enabled;
+    const effectiveSource =
+      daemonStatus.running && daemonStatus.source
+        ? daemonStatus.source
+        : shellStatus.source;
+    const shellDiffersFromDaemon =
+      daemonStatus.running &&
+      typeof daemonStatus.enabled === "boolean" &&
+      daemonStatus.enabled !== shellStatus.enabled;
+
+    const payload = {
+      ...shellStatus,
+      enabled: effectiveEnabled,
+      source: effectiveSource,
+      shellEnabled: shellStatus.enabled,
+      shellSource: shellStatus.source,
+      daemon: daemonStatus,
+      eventCount,
+    };
     if (flags.has("json")) {
       console.log(JSON.stringify(payload, null, 2));
       return;
     }
-    console.log(`analytics:    ${status.enabled ? "on" : "off"} (source: ${status.source})`);
-    if (status.envOverride) {
-      console.log(`env override: HQ2_ANALYTICS=${status.envValue}`);
+    console.log(
+      `analytics:    ${effectiveEnabled ? "on" : "off"} (source: ${effectiveSource}${daemonStatus.running ? ", live hq2d" : ""})`,
+    );
+    if (shellDiffersFromDaemon) {
+      console.log(
+        `this shell:   ${shellStatus.enabled ? "on" : "off"} (source: ${shellStatus.source}) — differs from running hq2d!`,
+      );
     }
-    if (typeof status.configEnabled === "boolean") {
-      console.log(`config:       ${status.configEnabled ? "on" : "off"}`);
+    if (shellStatus.envOverride) {
+      console.log(`env override: HQ2_ANALYTICS=${shellStatus.envValue}`);
     }
-    console.log(`events path:  ${status.eventsPath}`);
+    if (daemonStatus.running && daemonStatus.envPinned && !shellStatus.envOverride) {
+      console.log("daemon pin:   HQ2_ANALYTICS is set in the running hq2d environment");
+    }
+    if (typeof shellStatus.configEnabled === "boolean") {
+      console.log(`config:       ${shellStatus.configEnabled ? "on" : "off"}`);
+    }
+    console.log(`events path:  ${shellStatus.eventsPath}`);
     console.log(`stored events:${String(eventCount).padStart(2)}`);
     return;
   }
@@ -3919,10 +3974,11 @@ async function handleAnalytics(args: string[]): Promise<void> {
       },
     };
     saveGlobalHq2Config(nextConfig, paths.home);
+    let daemonSnap: DaemonSnapshot | null = null;
     if (existsSync(paths.socketPath)) {
       const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
       try {
-        await client.call("config.update", { analytics: { enabled } });
+        daemonSnap = await client.call<DaemonSnapshot>("config.update", { analytics: { enabled } });
       } catch {
         // Daemon offline or older daemon; config.json already persisted
       } finally {
@@ -3933,6 +3989,11 @@ async function handleAnalytics(args: string[]): Promise<void> {
     console.log(`Local analytics ${enabled ? "enabled" : "disabled"} in ${paths.configPath}.`);
     if (status.envOverride && status.enabled !== enabled) {
       console.log(`Note: HQ2_ANALYTICS=${status.envValue} currently overrides this setting in your shell.`);
+    }
+    if (daemonSnap?.analyticsEnvPinned && daemonSnap.analyticsEnabled !== enabled) {
+      console.log(
+        `Note: the running hq2d daemon has HQ2_ANALYTICS pinned (${daemonSnap.analyticsEnabled ? "on" : "off"}) and will ignore config until restarted without that env var.`,
+      );
     }
     return;
   }

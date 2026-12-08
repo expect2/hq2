@@ -1,6 +1,6 @@
 import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   DEFAULT_MAX_HELPERS_PER_AGENT,
   type AssistantCodeEditPolicy,
@@ -118,6 +118,8 @@ export interface SettingsModalProps {
   onAppearanceChange?: (prefs: TuiPrefs) => void;
   /** Effective local analytics state from daemon snapshot (default true). */
   analyticsEnabled?: boolean;
+  /** True when the running daemon's analytics state is pinned by HQ2_ANALYTICS. */
+  analyticsEnvPinned?: boolean;
   /** Teams listed in the Teams section (`snapshot.teams`). */
   teams?: Team[];
   /**
@@ -303,7 +305,8 @@ export function SettingsModal(props: SettingsModalProps) {
 
   // ── Appearance (client-local `tui.json`, never sent to hq2d) ──────────────────────────────────
   const [appearance] = useState(() => loadTuiPrefs());
-  const envPins = appearanceEnvPins();
+  const envPins = useMemo(() => appearanceEnvPins(), []);
+  const analyticsPinnedBy = envPins.analytics ?? (props.analyticsEnvPinned ? "HQ2_ANALYTICS (daemon)" : undefined);
   const initThemeIdx = Math.max(0, THEME_NAMES.indexOf(isThemeName(appearance.theme) ? appearance.theme : "obsidian"));
   const [themeIdx, setThemeIdx] = useState(initThemeIdx);
   const themeIdxRef = useRef(initThemeIdx);
@@ -311,7 +314,13 @@ export function SettingsModal(props: SettingsModalProps) {
   const mouseOnRef = useRef(appearance.mouse);
   const [reducedOn, setReducedOn] = useState(appearance.reducedMotion);
   const reducedOnRef = useRef(appearance.reducedMotion);
-  const initialAnalyticsEnabled = getAnalyticsStatus({ configEnabled: props.analyticsEnabled }).enabled;
+  const initialAnalyticsEnabled = useMemo(
+    () =>
+      props.analyticsEnvPinned && props.analyticsEnabled !== undefined
+        ? props.analyticsEnabled
+        : getAnalyticsStatus({ configEnabled: props.analyticsEnabled }).enabled,
+    [],
+  );
   const [analyticsOn, setAnalyticsOn] = useState(initialAnalyticsEnabled);
   const analyticsOnRef = useRef(initialAnalyticsEnabled);
   const [appearanceField, setAppearanceField] = useState(0);
@@ -382,9 +391,9 @@ export function SettingsModal(props: SettingsModalProps) {
       setReducedOn(next);
       commitAppearance({ reducedMotion: next });
     } else {
-      if (envPins.analytics) {
+      if (analyticsPinnedBy) {
         setStatusMsg(null);
-        setError(`Local analytics is pinned by ${envPins.analytics} — unset it to change it here.`);
+        setError(`Local analytics is pinned by ${analyticsPinnedBy} — unset it to change it here.`);
         return;
       }
       const prev = analyticsOnRef.current;
@@ -874,7 +883,7 @@ export function SettingsModal(props: SettingsModalProps) {
               <FieldRow focused={contentFocused && appearanceField === 3} label="Local analytics" labelWidth={labelW}>
                 <ToggleValue
                   on={analyticsOn}
-                  note={envPins.analytics ? `pinned by ${envPins.analytics}` : "local-only, no message text"}
+                  note={analyticsPinnedBy ? `pinned by ${analyticsPinnedBy}` : "local-only, no message text"}
                   width={valueW}
                 />
               </FieldRow>

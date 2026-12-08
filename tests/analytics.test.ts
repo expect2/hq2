@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,9 +37,11 @@ import {
   type AnalyticsEventInput,
 } from "../src/shared/analytics.js";
 import { getHq2Paths } from "../src/shared/paths.js";
-import type { HarnessProbeResult } from "../src/shared/protocol.js";
+import type { DaemonEvent, DaemonSnapshot, HarnessProbeResult } from "../src/shared/protocol.js";
 import { loadAllTemplatesAndPrompts } from "../src/shared/templates.js";
+import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
 import { SettingsModal, type SettingsModalProps } from "../src/tui/modals/SettingsModal.js";
+import { WorkspaceApp, type WorkspaceRedesignBackend } from "../src/tui/redesign/WorkspaceApp.js";
 import { renderTui } from "./helpers/tui.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -548,7 +551,7 @@ describe("daemon analytics integration", () => {
     });
     const nova = sessions[0]!;
 
-    // 1. Direct message -> turn completes -> message.sent with replyMs
+    // 1. Direct message -> turn completes with assistant text -> message.sent + message.reply
     await daemon.sendInputToSession(nova.id, "hello nova", { source: { kind: "human" } });
     await waitFor(() => spawned.length >= 1);
     const novaProc = spawned[0]!.proc;
@@ -559,7 +562,7 @@ describe("daemon analytics integration", () => {
     });
     novaProc.emitStdout({ type: "result", subtype: "success", is_error: false });
     await waitFor(() =>
-      readAnalyticsEvents(hq2Home).some((e) => e.type === "message.sent" && e.channel === "direct"),
+      readAnalyticsEvents(hq2Home).some((e) => e.type === "message.reply" && e.channel === "direct"),
     );
 
     // 2. Notification auth request appeared + answered with waitMs
@@ -608,7 +611,9 @@ describe("daemon analytics integration", () => {
     const directMsg = events.find((e) => e.type === "message.sent" && e.channel === "direct");
     expect(directMsg).toBeDefined();
     expect(directMsg?.type === "message.sent" && directMsg.delivery).toBe("immediate");
-    expect(typeof (directMsg?.type === "message.sent" ? directMsg.replyMs : undefined)).toBe("number");
+    const directReply = events.find((e) => e.type === "message.reply" && e.channel === "direct");
+    expect(directReply).toBeDefined();
+    expect(typeof (directReply?.type === "message.reply" ? directReply.replyMs : undefined)).toBe("number");
 
     expect(
       events.some((e) => e.type === "request.lifecycle" && e.requestKind === "notify_auth" && e.stage === "appeared"),
@@ -859,5 +864,244 @@ describe("CLI hq2 analytics commands", () => {
     expect(out).toContain("analytics:");
     expect(out).not.toContain("s_secret_agent");
     expect(out).not.toContain("t_secret_team");
+  });
+});
+
+describe("Astra A21@1 & Fable #8 review regressions", () => {
+  async function createTwoAgentRig() {
+    const home = makeTempHome("hq2-review-rig-");
+    const repo = makeTempGitRepo();
+    const procs: FakeChildProcess[] = [];
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      registry: new HarnessRegistry(home),
+      tmux: makeFakeTmux(),
+      boardRouter: new BoardRouter({ boardConfig: {} }),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess: () => {
+        const p = new FakeChildProcess();
+        procs.push(p);
+        return p as unknown as ChildProcess;
+      },
+    });
+    await daemon.start({ listenSocket: false });
+    cleanups.push(() => daemon.shutdown());
+    const { team, sessions } = await daemon.createTeam({
+      name: "demo",
+      cwd: repo,
+      slots: [
+        { name: "alto", harness: "claude" },
+        { name: "tenor", harness: "claude" },
+      ],
+    });
+    const finishSilent = (i: number) => {
+      procs[i]!.emitStdout({ type: "result", subtype: "success", is_error: false });
+    };
+    return { daemon, home, procs, team, sessions, finishSilent };
+  }
+
+  it("Astra #1 + Fable #2: a message sent while disabled stays excluded after opt-in", async () => {
+    const { daemon, home, sessions, finishSilent } = await createTwoAgentRig();
+    await daemon.updateConfig({ analytics: { enabled: false } });
+    await daemon.sendInputToSession(sessions[0]!.id, "fixture correction", { source: { kind: "human" } });
+    await daemon.updateConfig({ analytics: { enabled: true } });
+    finishSilent(0);
+    await new Promise((r) => setTimeout(r, 80));
+    const events = readAnalyticsEvents(home);
+    expect(events.filter((e) => e.type === "message.sent")).toHaveLength(0);
+    expect(events.filter((e) => e.type === "message.reply")).toHaveLength(0);
+  });
+
+  it("Astra #2: clearAnalyticsData invalidates cached salt across processes so old and new writers agree", () => {
+    const home = makeTempHome("hq2-cross-proc-salt-");
+    const write = () =>
+      recordAnalyticsEvent(
+        { type: "nav.view", src: "tui", view: "activity", dwellMs: 1, sessionId: "fixture" },
+        { hq2Home: home },
+      )!.anonSessionId;
+    const prior = write();
+    const childScript =
+      'import {clearAnalyticsData,recordAnalyticsEvent} from "./src/shared/analytics.ts"; const home=process.argv.at(-1); clearAnalyticsData(home); console.log(recordAnalyticsEvent({type:"nav.view",src:"tui",view:"activity",dwellMs:1,sessionId:"fixture"}, {hq2Home:home}).anonSessionId)';
+    const newWriter = execFileSync(process.execPath, ["-e", childScript, home], { encoding: "utf8" }).trim();
+    const oldWriter = write();
+    expect(newWriter).not.toBe(prior);
+    expect(oldWriter).toBe(newWriter);
+  });
+
+  it("Astra #3 + Fable #3: one team post counts once immediately; silent turns record no replyMs; peer sends excluded", async () => {
+    const { home, daemon, procs, team, sessions, finishSilent } = await createTwoAgentRig();
+    const sent = await daemon.sendLocalConversationPost({
+      conversationId: `team:${team.id}`,
+      text: "@all status check",
+    });
+    expect(sent.deliveredSessionIds).toHaveLength(2);
+    const afterSend = generateAnalyticsReport(home).current.messaging;
+
+    // Neither harness emits assistant text or a Board reply
+    for (let i = 0; i < procs.length; i++) finishSilent(i);
+    await new Promise((r) => setTimeout(r, 100));
+    const afterFinish = generateAnalyticsReport(home).current.messaging;
+    expect([afterSend.total, afterFinish.total, afterFinish.replyMs.count]).toEqual([1, 1, 0]);
+
+    // Peer / system sends do not inflate human messaging counts
+    await daemon.sendInputToSession(sessions[0]!.id, "peer ping", { source: { kind: "peer", label: "tenor" } });
+    await daemon.sendInputToSession(sessions[1]!.id, "system notice", { source: { kind: "system", label: "hq2" } });
+    expect(generateAnalyticsReport(home).current.messaging.total).toBe(1);
+  });
+
+  it("Astra #4: a withdrawn permission records stage=withdrawn and adds 0 human answers and 0 wait samples", async () => {
+    const { daemon, home, procs, sessions } = await createTwoAgentRig();
+    await daemon.sendInputToSession(sessions[0]!.id, "fixture", { source: { kind: "human" } });
+    const p = procs[0]!;
+    p.emitStdout({
+      type: "control_request",
+      request_id: "fixture-request",
+      request: { subtype: "can_use_tool", tool_name: "Read", input: { file_path: "fixture.txt" } },
+    });
+    await waitFor(() =>
+      readAnalyticsEvents(home).some((e) => e.type === "request.lifecycle" && e.stage === "appeared"),
+    );
+    p.emitStdout({ type: "control_cancel_request", request_id: "fixture-request" });
+    await waitFor(() =>
+      readAnalyticsEvents(home).some((e) => e.type === "request.lifecycle" && e.stage === "withdrawn"),
+    );
+    const report = generateAnalyticsReport(home).current.requests;
+    expect(report.appeared).toBe(1);
+    expect(report.withdrawn).toBe(1);
+    expect([report.answered, report.waitMs.count]).toEqual([0, 0]);
+  });
+
+  it("Astra #5: Ctrl+K in redesigned WorkspaceApp records a palette shortcut command", async () => {
+    const home = makeTempHome("hq2-ctrlk-shortcut-");
+    process.env.HQ2_HOME = home;
+    const snap: DaemonSnapshot = {
+      daemonPid: 1,
+      hostAlias: "local",
+      sessions: [],
+      teams: [],
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [{ id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" }],
+      boardConfigured: true,
+      boardStatus: "eng/hq2",
+      pluginViews: [],
+      plugins: [],
+      workspace: createEmptyWorkspaceState(),
+      artifacts: [],
+      analyticsEnabled: true,
+    };
+    const backend = {
+      getSnapshot: async () => snap,
+      subscribe: (_l: (evt: DaemonEvent) => void) => () => {},
+      capturePane: async () => "",
+      getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+      sendInput: async () => {},
+      respondInteraction: async () => ({ ok: true }),
+      listTemplates: async () => [],
+      listAllTemplates: async () => ({ team: [], system: [] }),
+      listBoardChannels: async () => [],
+      listBoardThreads: async () => [],
+      readBoardThread: async () => null,
+      postBoardMessage: async () => null,
+      replyBoardThread: async () => null,
+      setLastConversation: async () => {},
+      markActivityRead: async () => {},
+    } as unknown as WorkspaceRedesignBackend;
+
+    const tui = await renderTui(createElement(WorkspaceApp, { initialSnapshot: snap, backend }));
+    tui.stdin.write("\x0b"); // Ctrl+K
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Commands");
+    tui.stdin.write("\x1b"); // Esc
+    await tui.settle();
+    await tui.unmount();
+
+    const shortcuts = readAnalyticsEvents(home).filter(
+      (e) => e.type === "nav.command" && e.kind === "shortcut",
+    );
+    expect(shortcuts).toEqual([expect.objectContaining({ command: "palette" })]);
+  });
+
+  it("Fable #1 & #4 & #8b: empty report wording, daemon env pin in SettingsModal, and stale rotation lock recovery", async () => {
+    const home = makeTempHome("hq2-fable-fixes-");
+    const paths = getHq2Paths(home);
+
+    // Fable #4: empty report shows concise message and never claims every feature is unused
+    const emptyReport = generateAnalyticsReport(home, { days: 7 });
+    const emptyText = formatAnalyticsReport(emptyReport);
+    expect(emptyText).toContain("No events yet");
+    expect(emptyText).not.toContain("Unused known features");
+
+    writeFileSync(paths.configPath, JSON.stringify({ analytics: { enabled: false } }), "utf8");
+    const offEmptyText = formatAnalyticsReport(generateAnalyticsReport(home, { days: 7 }));
+    expect(offEmptyText).toContain("local analytics is currently off");
+
+    // Fable #1: SettingsModal refuses toggle when daemon reports analyticsEnvPinned=true
+    process.env.HQ2_HOME = home;
+    const onUpdateConfig = vi.fn(async () => {});
+    const tui = await renderTui(
+      createElement(SettingsModal, {
+        initialSection: "appearance",
+        cwd: "/workspace/demo",
+        harnesses: [{ id: "claude", name: "claude", available: true, binary: "claude", source: "builtin" }],
+        templates: loadAllTemplatesAndPrompts({ hq2Home: "/tmp/nonexistent-hq2-home" }),
+        plugins: [],
+        hosts: [],
+        analyticsEnabled: false,
+        analyticsEnvPinned: true,
+        onUpdateConfig,
+        loadBoardStatus: vi.fn(async () => ({
+          state: "unconfigured" as const,
+          vercelCliAvailable: true,
+          availableTeams: [],
+          checkedAt: "2026-12-08T00:00:00.000Z",
+        })),
+        onRunVercelLogin: vi.fn(async () => {}),
+        onConfigureBoard: vi.fn(async () => ({
+          state: "ready" as const,
+          vercelCliAvailable: true,
+          availableTeams: [],
+          checkedAt: "2026-12-08T00:00:00.000Z",
+        })),
+        onEditTemplate: vi.fn(async () => {}),
+        onResetTemplate: vi.fn(async () => {}),
+        onRefreshTemplates: vi.fn(async () => {}),
+        onTogglePlugin: vi.fn(async () => {}),
+        onRemovePlugin: vi.fn(async () => {}),
+        onInstallPlugin: vi.fn(async () => {}),
+        onAddHost: vi.fn(async () => {}),
+        onRemoveHost: vi.fn(async () => {}),
+        onClose: vi.fn(),
+      }),
+      { columns: 100, rows: 28 },
+    );
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("pinned by HQ2_ANALYTICS (daemon)");
+    tui.stdin.write("\x1b[B");
+    tui.stdin.write("\x1b[B");
+    tui.stdin.write("\x1b[B");
+    tui.stdin.write(" ");
+    await tui.settle();
+    expect(onUpdateConfig).not.toHaveBeenCalled();
+    await tui.unmount();
+
+    // Fable #8b: stale rotation lock (>5s old) is recovered cleanly
+    const lockHome = makeTempHome("hq2-stale-lock-");
+    const lockPaths = getHq2Paths(lockHome);
+    mkdirSync(lockPaths.analyticsDir, { recursive: true });
+    const lockFile = join(lockPaths.analyticsDir, ".rotate.lock");
+    writeFileSync(lockFile, "", "utf8");
+    const tenSecAgo = new Date(Date.now() - 10_000);
+    utimesSync(lockFile, tenSecAgo, tenSecAgo);
+    for (let i = 0; i < 6; i++) {
+      recordAnalyticsEvent(
+        { type: "nav.view", src: "tui", ui: "redesign", view: "team", dwellMs: i * 10 },
+        { hq2Home: lockHome, maxFileBytes: 180, maxRotatedFiles: 5 },
+      );
+    }
+    expect(existsSync(join(lockPaths.analyticsDir, "events.1.jsonl"))).toBe(true);
+    expect(existsSync(lockFile)).toBe(false);
   });
 });

@@ -15,6 +15,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HQ2_BUILD_ID } from "../shared/build-info.js";
 import {
+  getAnalyticsStatus,
   isAnalyticsEnabled,
   recordAnalyticsEvent,
   type AnalyticsEventInput,
@@ -706,7 +707,7 @@ export class Hq2Daemon {
             void this.handleWorkTurnCompleted(s, info);
             return;
           }
-          this.flushMessageAnalyticsOnTurnCompleted(sessionId);
+          this.flushMessageAnalyticsOnTurnCompleted(sessionId, Boolean(info?.hadAssistantReply));
           // Protocol-mode sessions get their held wakeups from the runner's drain step
           // (`takePendingThreadNotes`), merged with any queued agent messages.
           if (
@@ -750,6 +751,17 @@ export class Hq2Daemon {
             requestKind: interaction.kind,
             outcome,
             waitMs: Number.isFinite(reqMs) ? Math.max(0, Date.now() - reqMs) : undefined,
+            sessionId,
+            teamId: s?.teamId,
+            harness: s?.harness,
+          });
+        },
+        onInteractionWithdrawn: (sessionId, interaction) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          this.trackAnalytics({
+            type: "request.lifecycle",
+            stage: "withdrawn",
+            requestKind: interaction.kind,
             sessionId,
             teamId: s?.teamId,
             harness: s?.harness,
@@ -826,11 +838,36 @@ export class Hq2Daemon {
     }
   }
 
+  private isAnalyticsEnabled(): boolean {
+    return isAnalyticsEnabled({
+      hq2Home: this.hq2Home,
+      configEnabled: this.config.analytics?.enabled,
+    });
+  }
+
   private trackAnalytics(input: Omit<AnalyticsEventInput, "src">): void {
     recordAnalyticsEvent(
       { ...input, src: "daemon" },
       { hq2Home: this.hq2Home, configEnabled: this.config.analytics?.enabled },
     );
+  }
+
+  private pruneStaleMessageAnalytics(now = Date.now()): void {
+    const MAX_AGE_MS = 30 * 60_000;
+    const MAX_SESSIONS = 256;
+    for (const [sid, list] of this.pendingMessageAnalytics.entries()) {
+      const fresh = list.filter((item) => now - item.sentAt <= MAX_AGE_MS);
+      if (fresh.length === 0) {
+        this.pendingMessageAnalytics.delete(sid);
+      } else if (fresh.length !== list.length) {
+        this.pendingMessageAnalytics.set(sid, fresh);
+      }
+    }
+    while (this.pendingMessageAnalytics.size > MAX_SESSIONS) {
+      const oldestKey = this.pendingMessageAnalytics.keys().next().value;
+      if (!oldestKey) break;
+      this.pendingMessageAnalytics.delete(oldestKey);
+    }
   }
 
   private enqueueMessageAnalytics(
@@ -843,16 +880,22 @@ export class Hq2Daemon {
       harness?: string;
     },
   ): void {
+    if (!this.isAnalyticsEnabled()) return;
+    const now = Date.now();
+    this.pruneStaleMessageAnalytics(now);
     const list = this.pendingMessageAnalytics.get(sessionId) ?? [];
-    list.push({ ...entry, sentAt: Date.now() });
+    if (list.length >= 64) {
+      list.shift();
+    }
+    list.push({ ...entry, sentAt: now });
     this.pendingMessageAnalytics.set(sessionId, list);
   }
 
-  private flushMessageAnalyticsOnTurnCompleted(sessionId: string): void {
+  private flushMessageAnalyticsOnTurnCompleted(sessionId: string, observedReply: boolean): void {
     const list = this.pendingMessageAnalytics.get(sessionId);
     if (!list || list.length === 0) return;
     const now = Date.now();
-    // Flush the active message plus any steered messages that rode the same turn.
+    // Drain the active turn's message plus any steered messages that rode the same turn.
     const toFlush = [list.shift()!];
     while (list.length > 0 && list[0]!.delivery === "steered") {
       toFlush.push(list.shift()!);
@@ -860,11 +903,11 @@ export class Hq2Daemon {
     if (list.length === 0) {
       this.pendingMessageAnalytics.delete(sessionId);
     }
+    if (!observedReply || !this.isAnalyticsEnabled()) return;
     for (const item of toFlush) {
       this.trackAnalytics({
-        type: "message.sent",
+        type: "message.reply",
         channel: item.channel,
-        delivery: item.delivery,
         replyMs: Math.max(0, now - item.sentAt),
         sessionId,
         teamId: item.teamId,
@@ -874,60 +917,85 @@ export class Hq2Daemon {
     }
   }
 
-  private flushAllPendingMessageAnalytics(): void {
-    for (const [sessionId, list] of this.pendingMessageAnalytics.entries()) {
-      for (const item of list) {
-        this.trackAnalytics({
-          type: "message.sent",
-          channel: item.channel,
-          delivery: item.delivery,
-          sessionId,
-          teamId: item.teamId,
-          threadId: item.threadId,
-          harness: item.harness,
-        });
-      }
+  private flushThreadReplyAnalyticsForSession(sessionId: string, threadId: string): void {
+    const list = this.pendingMessageAnalytics.get(sessionId);
+    if (!list || list.length === 0) return;
+    const idx = list.findIndex((item) => item.channel === "thread" && item.threadId === threadId);
+    if (idx < 0) return;
+    const [matched] = list.splice(idx, 1);
+    if (list.length === 0) {
+      this.pendingMessageAnalytics.delete(sessionId);
     }
+    if (!matched || !this.isAnalyticsEnabled()) return;
+    this.trackAnalytics({
+      type: "message.reply",
+      channel: "thread",
+      replyMs: Math.max(0, Date.now() - matched.sentAt),
+      sessionId,
+      teamId: matched.teamId,
+      threadId: matched.threadId,
+      harness: matched.harness,
+    });
+  }
+
+  private flushAllPendingMessageAnalytics(): void {
+    // message.sent is already emitted synchronously when accepted; pendingMessageAnalytics only tracks reply latency
     this.pendingMessageAnalytics.clear();
   }
 
   private recordThreadDeliveryAnalytics(
     threadId: string,
-    hq2Delivery?: import("../shared/protocol.js").MessageDeliveryStatus,
+    hq2Delivery: import("../shared/protocol.js").MessageDeliveryStatus | undefined,
+    options: { isHuman: boolean; authorSessionId?: string; teamId?: string },
   ): void {
+    if (!options.isHuman) {
+      if (options.authorSessionId) {
+        this.flushThreadReplyAnalyticsForSession(options.authorSessionId, threadId);
+      }
+      return;
+    }
+    if (!this.isAnalyticsEnabled()) return;
+
     const steeredSet = new Set(hq2Delivery?.steeredSessionIds ?? []);
     const deliveredIds = hq2Delivery?.deliveredSessionIds ?? [];
     const queuedIds = hq2Delivery?.queuedSessionIds ?? [];
-    let trackedAny = false;
+    const delivery: AnalyticsMessageDelivery =
+      steeredSet.size > 0
+        ? "steered"
+        : deliveredIds.length > 0
+          ? "immediate"
+          : queuedIds.length > 0
+            ? "queued"
+            : "immediate";
+
+    // Record exactly ONE message.sent per accepted human thread post/reply
+    this.trackAnalytics({
+      type: "message.sent",
+      channel: "thread",
+      delivery,
+      source: "human",
+      threadId,
+      teamId: options.teamId,
+    });
 
     for (const sid of deliveredIds) {
       const s = this.state.sessions.find((x) => x.id === sid);
       this.enqueueMessageAnalytics(sid, {
         channel: "thread",
         delivery: steeredSet.has(sid) ? "steered" : "immediate",
-        teamId: s?.teamId,
+        teamId: s?.teamId ?? options.teamId,
         threadId,
         harness: s?.harness,
       });
-      trackedAny = true;
     }
     for (const sid of queuedIds) {
       const s = this.state.sessions.find((x) => x.id === sid);
       this.enqueueMessageAnalytics(sid, {
         channel: "thread",
         delivery: "queued",
-        teamId: s?.teamId,
+        teamId: s?.teamId ?? options.teamId,
         threadId,
         harness: s?.harness,
-      });
-      trackedAny = true;
-    }
-    if (!trackedAny) {
-      this.trackAnalytics({
-        type: "message.sent",
-        channel: "thread",
-        delivery: "immediate",
-        threadId,
       });
     }
   }
@@ -1307,10 +1375,17 @@ export class Hq2Daemon {
       artifacts: this.getMergedArtifacts(),
       previewMode: this.previewMode || undefined,
       workspaceWarning: this.workspaceStore.loadWarning,
-      analyticsEnabled: isAnalyticsEnabled({
-        hq2Home: this.hq2Home,
-        configEnabled: this.config.analytics?.enabled,
-      }),
+      ...(() => {
+        const analyticsStatus = getAnalyticsStatus({
+          hq2Home: this.hq2Home,
+          configEnabled: this.config.analytics?.enabled,
+        });
+        return {
+          analyticsEnabled: analyticsStatus.enabled,
+          analyticsSource: analyticsStatus.source,
+          analyticsEnvPinned: Boolean(analyticsStatus.envOverride),
+        };
+      })(),
     };
   }
 
@@ -1620,43 +1695,25 @@ export class Hq2Daemon {
       if (delivery?.steered) {
         steeredSessionIds.push(target.id);
         deliveredSessionIds.push(target.id);
-        this.enqueueMessageAnalytics(target.id, {
-          channel: "thread",
-          delivery: "steered",
-          teamId: target.teamId,
-          threadId: rootThreadId,
-          harness: target.harness,
-        });
       } else if (delivery?.delivered) {
         deliveredSessionIds.push(target.id);
-        this.enqueueMessageAnalytics(target.id, {
-          channel: "thread",
-          delivery: "immediate",
-          teamId: target.teamId,
-          threadId: rootThreadId,
-          harness: target.harness,
-        });
       } else if (delivery?.queued) {
         queuedSessionIds.push(target.id);
-        this.enqueueMessageAnalytics(target.id, {
-          channel: "thread",
-          delivery: "queued",
-          teamId: target.teamId,
-          threadId: rootThreadId,
-          harness: target.harness,
-        });
       } else if (delivery?.rejected) {
         rejectedSessionIds.push(target.id);
       }
     }
-    if (deliveredSessionIds.length === 0 && queuedSessionIds.length === 0 && rejectedSessionIds.length === 0) {
-      this.trackAnalytics({
-        type: "message.sent",
-        channel: "thread",
-        delivery: "immediate",
-        threadId: rootThreadId,
-      });
-    }
+    const postTeamId = convId.startsWith("team:") ? convId.slice("team:".length) : undefined;
+    this.recordThreadDeliveryAnalytics(
+      rootThreadId,
+      {
+        deliveredSessionIds,
+        steeredSessionIds,
+        queuedSessionIds,
+        ...(rejectedSessionIds.length > 0 ? { rejectedSessionIds } : {}),
+      },
+      { isHuman: true, teamId: postTeamId },
+    );
 
     this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
     this.broadcastSnapshot();
@@ -2944,6 +3001,9 @@ export class Hq2Daemon {
 
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    if (!this.isAnalyticsEnabled()) {
+      this.pendingMessageAnalytics.clear();
+    }
 
     if (shouldResetAssistantSession) {
       await this.resetAssistantSession({ preserveTranscriptHint: true });
@@ -4445,6 +4505,7 @@ export class Hq2Daemon {
 
     const session = resolved.session;
     this.clearFlushTimer(session.id);
+    this.pendingMessageAnalytics.delete(session.id);
     await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
 
@@ -6280,18 +6341,32 @@ export class Hq2Daemon {
       const steerIfBusy =
         options?.delivery !== "queue" &&
         (options?.delivery === "steer" || options?.source?.kind === "human");
+      const isHumanDirectSend = options?.source?.kind === "human";
+      const recordHumanDirectSend = (delivery: AnalyticsMessageDelivery) => {
+        if (!isHumanDirectSend || !this.isAnalyticsEnabled()) return;
+        this.trackAnalytics({
+          type: "message.sent",
+          channel: "direct",
+          delivery,
+          source: "human",
+          sessionId: session.id,
+          teamId: session.teamId,
+          harness: session.harness,
+        });
+        this.enqueueMessageAnalytics(session.id, {
+          channel: "direct",
+          delivery,
+          teamId: session.teamId,
+          harness: session.harness,
+        });
+      };
       if (session.runtimeMode === "protocol" && this.supportsProtocol(session.harness)) {
         const res = await this.protocolManager.sendMessage(session, input, {
           source: options?.source,
           steerIfBusy,
         });
         if (!res?.rejected) {
-          this.enqueueMessageAnalytics(session.id, {
-            channel: "direct",
-            delivery: res?.steered ? "steered" : res?.queued ? "queued" : "immediate",
-            teamId: session.teamId,
-            harness: session.harness,
-          });
+          recordHumanDirectSend(res?.steered ? "steered" : res?.queued ? "queued" : "immediate");
         }
         return {
           delivered: !res?.queued && !res?.rejected,
@@ -6316,12 +6391,7 @@ export class Hq2Daemon {
             this.supportsProtocol(session.harness))
         ) {
           this.protocolManager.enqueueMessage(session, input, { source: options?.source });
-          this.enqueueMessageAnalytics(session.id, {
-            channel: "direct",
-            delivery: "queued",
-            teamId: session.teamId,
-            harness: session.harness,
-          });
+          recordHumanDirectSend("queued");
           return { delivered: false, steered: false, queued: true };
         }
         // Seamlessly hand back an idle unattached interactive tmux TUI to protocol mode
@@ -6342,12 +6412,7 @@ export class Hq2Daemon {
             source: options?.source,
             steerIfBusy,
           });
-          this.enqueueMessageAnalytics(session.id, {
-            channel: "direct",
-            delivery: res?.steered ? "steered" : res?.queued ? "queued" : "immediate",
-            teamId: session.teamId,
-            harness: session.harness,
-          });
+          recordHumanDirectSend(res?.steered ? "steered" : res?.queued ? "queued" : "immediate");
           return {
             delivered: !res?.queued,
             steered: Boolean(res?.steered),
@@ -6362,7 +6427,16 @@ export class Hq2Daemon {
       await this.tmux.sendKey(session.tmuxSession, input);
     } else {
       await this.tmux.sendText(session.tmuxSession, input, options?.enter ?? true);
-      if (!isPermissionKey && input.trim().length > 0) {
+      if (!isPermissionKey && input.trim().length > 0 && options?.source?.kind === "human" && this.isAnalyticsEnabled()) {
+        this.trackAnalytics({
+          type: "message.sent",
+          channel: "direct",
+          delivery: "immediate",
+          source: "human",
+          sessionId: session.id,
+          teamId: session.teamId,
+          harness: session.harness,
+        });
         this.enqueueMessageAnalytics(session.id, {
           channel: "direct",
           delivery: "immediate",
@@ -6521,8 +6595,8 @@ export class Hq2Daemon {
     } else if (payload.event === "PostToolUse" || payload.event === "Stop" || payload.event === "PermissionRequest") {
       this.preToolUseSince.delete(session.id);
     }
-    if (payload.event === "Stop") {
-      this.flushMessageAnalyticsOnTurnCompleted(session.id);
+    if (payload.event === "Stop" && session.runtimeMode !== "protocol") {
+      this.flushMessageAnalyticsOnTurnCompleted(session.id, true);
     }
 
     // While a protocol child process is actively running (e.g. Agy waiting on background tasks
@@ -9559,7 +9633,10 @@ export class Hq2Daemon {
         sessionId: authorSession?.id,
       });
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
-      this.recordThreadDeliveryAnalytics(threadId, hq2Delivery);
+      this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
+        isHuman: !cleanProfile,
+        authorSessionId: authorSession?.id,
+      });
       this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: msg });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
       this.broadcastSnapshot();
@@ -9577,7 +9654,16 @@ export class Hq2Daemon {
     });
     if (msg) {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
-      this.recordThreadDeliveryAnalytics(threadId, hq2Delivery);
+      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+      const authorSession = cleanProfile
+        ? this.getMergedSessions().find(
+            (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
+          )
+        : undefined;
+      this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
+        isHuman: !cleanProfile,
+        authorSessionId: authorSession?.id,
+      });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     } else {
@@ -9616,7 +9702,10 @@ export class Hq2Daemon {
         sessionId: authorSession?.id,
       });
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
-      this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery);
+      this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
+        isHuman: false,
+        authorSessionId: authorSession?.id,
+      });
       this.broadcast({ type: "board.activity", channel, threadId: msg.id });
       this.broadcastSnapshot();
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
@@ -9630,7 +9719,16 @@ export class Hq2Daemon {
     });
     if (msg) {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
-      this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery);
+      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+      const authorSession = cleanProfile
+        ? this.getMergedSessions().find(
+            (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
+          )
+        : undefined;
+      this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
+        isHuman: !cleanProfile,
+        authorSessionId: authorSession?.id,
+      });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId: msg.id });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }

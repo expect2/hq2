@@ -251,6 +251,7 @@ export function ModalHost(props: ModalHostProps) {
           plugins={snapshot.plugins}
           hosts={snapshot.hosts}
           analyticsEnabled={snapshot.analyticsEnabled}
+          analyticsEnvPinned={snapshot.analyticsEnvPinned}
           onUpdateConfig={async (p) => {
             markActed();
             if (!backend.updateConfig) {
