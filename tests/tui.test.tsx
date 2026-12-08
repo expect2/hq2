@@ -1014,8 +1014,10 @@ describe("Pure-black OpenTUI cockpit", () => {
     await tui.settle();
     const frame = tui.lastFrame();
     expect(frame).toContain("Templates & System Prompts");
-    expect(frame).toContain("TEAM TEMPLATES");
-    expect(frame).toContain("SYSTEM PROMPTS");
+    expect(frame).toContain("COOPERATION TEMPLATES");
+    expect(frame).toContain("AGENT SYSTEM PROMPT");
+    expect(frame).toContain("MESSAGES SENT TO AGENTS");
+    expect(frame).toContain("BOARD NOTICES");
     expect(frame).toContain("jam");
     expect(frame).toContain("spotlight");
 
