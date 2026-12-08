@@ -381,6 +381,8 @@ export class Hq2Daemon {
     string,
     {
       sentAt: number;
+      /** Board message `createdAt` timestamp (ms) of the human post when available, for accurate Board-clock latency & stale-reply rejection. */
+      boardCreatedAtMs?: number;
       teamId?: string;
       threadId: string;
     }
@@ -962,15 +964,36 @@ export class Hq2Daemon {
     this.settleDirectMessageAnalytics(ids, true);
   }
 
-  private settleThreadReplyAnalytics(threadId: string, writer?: AgentSession): void {
+  private parseBoardTimestampMs(raw?: string): number | undefined {
+    if (!raw) return undefined;
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+
+  private settleThreadReplyAnalytics(
+    threadId: string,
+    writer?: AgentSession,
+    replyCreatedAt?: string,
+  ): void {
     const pending = this.pendingThreadReplyAnalytics.get(threadId);
     if (!pending) return;
+    const replyCreatedAtMs = this.parseBoardTimestampMs(replyCreatedAt);
+    const baselineMs = pending.boardCreatedAtMs ?? pending.sentAt;
+    // Never let an older/stale Board reply created BEFORE the human's tracked post consume the sample!
+    if (replyCreatedAtMs !== undefined && replyCreatedAtMs < baselineMs) {
+      return;
+    }
     this.pendingThreadReplyAnalytics.delete(threadId);
     if (!this.isAnalyticsEnabled()) return;
+    // Compare Board creation timestamps directly when both are present so poll intervals do not inflate latency.
+    const replyMs =
+      pending.boardCreatedAtMs !== undefined && replyCreatedAtMs !== undefined
+        ? Math.max(0, replyCreatedAtMs - pending.boardCreatedAtMs)
+        : Math.max(0, (replyCreatedAtMs ?? Date.now()) - baselineMs);
     this.trackAnalytics({
       type: "message.reply",
       channel: "thread",
-      replyMs: Math.max(0, Date.now() - pending.sentAt),
+      replyMs,
       threadId: pending.threadId,
       teamId: pending.teamId ?? writer?.teamId,
       sessionId: writer?.id,
@@ -985,10 +1008,10 @@ export class Hq2Daemon {
   private recordThreadDeliveryAnalytics(
     threadId: string,
     hq2Delivery: import("../shared/protocol.js").MessageDeliveryStatus | undefined,
-    options: { isHuman: boolean; authorSession?: AgentSession; teamId?: string },
+    options: { isHuman: boolean; authorSession?: AgentSession; teamId?: string; createdAt?: string },
   ): void {
     if (!options.isHuman) {
-      this.settleThreadReplyAnalytics(threadId, options.authorSession);
+      this.settleThreadReplyAnalytics(threadId, options.authorSession, options.createdAt);
       return;
     }
     if (!this.isAnalyticsEnabled()) return;
@@ -1017,9 +1040,11 @@ export class Hq2Daemon {
 
     // Track thread reply latency strictly until a visible agent reply lands in this thread
     const now = Date.now();
+    const boardCreatedAtMs = this.parseBoardTimestampMs(options.createdAt);
     this.pruneStaleAnalytics(now);
     this.pendingThreadReplyAnalytics.set(threadId, {
       sentAt: now,
+      ...(boardCreatedAtMs !== undefined ? { boardCreatedAtMs } : {}),
       teamId: options.teamId,
       threadId,
     });
@@ -1175,7 +1200,7 @@ export class Hq2Daemon {
               const writer = this.getMergedSessions().find(
                 (s) => s.boardProfile?.toLowerCase() === prof,
               );
-              this.settleThreadReplyAnalytics(tid, writer);
+              this.settleThreadReplyAnalytics(tid, writer, msg.createdAt);
             }
             this.broadcast({
               type: "board.activity",
@@ -1745,7 +1770,7 @@ export class Hq2Daemon {
         queuedSessionIds,
         ...(rejectedSessionIds.length > 0 ? { rejectedSessionIds } : {}),
       },
-      { isHuman: true, teamId: postTeamId },
+      { isHuman: true, teamId: postTeamId, createdAt: msg.createdAt },
     );
 
     this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
@@ -9684,6 +9709,7 @@ export class Hq2Daemon {
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
         isHuman: !cleanProfile,
         authorSession,
+        createdAt: msg.createdAt,
       });
       this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: msg });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
@@ -9711,6 +9737,7 @@ export class Hq2Daemon {
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
         isHuman: !cleanProfile,
         authorSession,
+        createdAt: msg.createdAt,
       });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
@@ -9753,6 +9780,7 @@ export class Hq2Daemon {
       this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
         isHuman: false,
         authorSession,
+        createdAt: msg.createdAt,
       });
       this.broadcast({ type: "board.activity", channel, threadId: msg.id });
       this.broadcastSnapshot();
@@ -9776,6 +9804,7 @@ export class Hq2Daemon {
       this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
         isHuman: !cleanProfile,
         authorSession,
+        createdAt: msg.createdAt,
       });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId: msg.id });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;

@@ -1270,4 +1270,94 @@ describe("Astra A21@1 & Fable #8 review regressions", () => {
     const afterPost = count();
     expect([actualReplies, afterTranscript, afterPost]).toEqual([0, 0, 1]);
   });
+
+  it("Astra A21@3: ignores older polled Board replies and computes latency from Board creation timestamps", async () => {
+    const home = makeTempHome("hq2-analytics-board-poll-");
+    const boardConfig = { scope: "example-scope", name: "example-board" };
+    writeFileSync(getHq2Paths(home).configPath, JSON.stringify({ board: boardConfig }), "utf8");
+    const threadId = "msg_poll_thread";
+    const agentProfile = "fixture-agent";
+    const baseMs = Date.now();
+    const humanCreatedAt = new Date(baseMs).toISOString();
+    const staleReplyCreatedAt = new Date(baseMs - 60_000).toISOString();
+    const freshReplyCreatedAt = new Date(baseMs + 4_200).toISOString();
+
+    let pollRows: import("../src/shared/protocol.js").BoardMessage[] = [];
+    let polls = 0;
+    const router = new BoardRouter({
+      boardConfig,
+      pollIntervalMs: 20,
+      useDirectHttp: false,
+      runner: async (_exe, argv) => {
+        if (argv[0] === "board" && argv[1] === "reply") {
+          return {
+            stdout: JSON.stringify([
+              {
+                id: "msg_human_q",
+                threadId,
+                parentId: threadId,
+                channel: "hq/test",
+                text: String(argv[3]),
+                createdAt: humanCreatedAt,
+                by: { name: "you" },
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        if (argv[0] === "board" && argv[1] === "read") {
+          if (argv[2] === "--json") polls += 1;
+          return { stdout: JSON.stringify(pollRows), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    router.seedThreadParticipation(threadId, agentProfile);
+
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      boardRouter: router,
+      tmux: makeFakeTmux(),
+      enablePlugins: false,
+      enableBoardPolling: true,
+      installGlobalHooks: false,
+    });
+    await daemon.start({ listenSocket: false });
+    cleanups.push(() => daemon.shutdown());
+
+    await daemon.replyBoardThread(threadId, "new human question");
+    expect(generateAnalyticsReport(home).current.messaging.total).toBe(1);
+
+    // 1. Poll returns an older unseen agent reply created 60s before the human question -> MUST NOT consume!
+    const staleReply: import("../src/shared/protocol.js").BoardMessage = {
+      id: "msg_old_agent_reply",
+      threadId,
+      parentId: threadId,
+      channel: "hq/test",
+      text: "older answer",
+      createdAt: staleReplyCreatedAt,
+      by: { profile: agentProfile },
+    };
+    pollRows = [staleReply];
+    const beforeStale = polls;
+    await waitFor(() => polls >= beforeStale + 2);
+    expect(generateAnalyticsReport(home).current.messaging.replyMs.count).toBe(0);
+
+    // 2. Poll returns fresh reply created 4,200ms after the human question -> consumes once with exact 4200ms!
+    const freshReply: import("../src/shared/protocol.js").BoardMessage = {
+      id: "msg_fresh_agent_reply",
+      threadId,
+      parentId: threadId,
+      channel: "hq/test",
+      text: "fresh answer",
+      createdAt: freshReplyCreatedAt,
+      by: { profile: agentProfile },
+    };
+    pollRows = [staleReply, freshReply];
+    const beforeFresh = polls;
+    await waitFor(() => polls >= beforeFresh + 2);
+    const report = generateAnalyticsReport(home).current.messaging;
+    expect(report.replyMs.count).toBe(1);
+    expect(report.replyMs.p50Ms).toBe(4_200);
+  });
 });
