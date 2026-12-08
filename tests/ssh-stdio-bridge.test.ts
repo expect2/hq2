@@ -1,5 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,9 +11,13 @@ import {
   buildSshDoctorCommand,
   describeCapabilityMismatch,
   formatSshDiagnostic,
+  HQ2_DOCTOR_LINE_PREFIX,
+  parseDoctorOutput,
   REMOTE_STANDARD_USER_PATH_PREFIX,
   RemoteHostProxy,
+  wrapRemoteLoginShell,
 } from "../src/daemon/ssh-host.js";
+import { shellQuote } from "../src/daemon/tmux.js";
 import type { DaemonSnapshot, HostConfig } from "../src/shared/protocol.js";
 import {
   HQ2_DAEMON_HANDSHAKE_PREFIX,
@@ -314,7 +318,7 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     expect(isPidAlive(recordedPid)).toBe(true);
   }, 25_000);
 
-  it("builds non-login PATH-safe SSH commands and passes --host-alias in RemoteHostProxy", () => {
+  it("builds login-shell PATH-safe SSH commands (including mise shims) and passes --host-alias in RemoteHostProxy", () => {
     const host: HostConfig = {
       alias: "gpu box",
       target: "ops@gpu.tailnet",
@@ -322,11 +326,14 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
       addedAt: "2026-12-08T00:00:00Z",
     };
 
+    expect(REMOTE_STANDARD_USER_PATH_PREFIX).toContain("$HOME/.local/share/mise/shims");
     const expectedPathExport = `export PATH="${REMOTE_STANDARD_USER_PATH_PREFIX}:$PATH"`;
 
-    // 1. doctorSshHost command
+    // 1. doctorSshHost command (wrapped in POSIX login shell + anchored output lines)
     const doctorCmd = buildSshDoctorCommand();
-    expect(doctorCmd.startsWith(`${expectedPathExport}; `)).toBe(true);
+    expect(doctorCmd).toContain('exec "$SHELL" -lc "$1"');
+    expect(doctorCmd).toContain(expectedPathExport);
+    expect(doctorCmd).toContain(`${HQ2_DOCTOR_LINE_PREFIX}PLATFORM=`);
     expect(doctorCmd).toContain("command -v hq2");
     expect(doctorCmd).toContain("command -v claude");
     expect(doctorCmd).toContain("command -v codex");
@@ -336,9 +343,9 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
 
     // 2. bootstrapSshHost command
     const bootstrapCmd = buildSshBootstrapCommand(host, { previewMode: false });
-    expect(bootstrapCmd).toBe(`${expectedPathExport}; hq2 internal install-boot`);
+    expect(bootstrapCmd).toBe(wrapRemoteLoginShell("hq2 internal install-boot"));
 
-    // 3. RemoteHostProxy.connect command (--stdio + quoted --host-alias + PATH prefix)
+    // 3. RemoteHostProxy.connect command (--stdio + quoted --host-alias + login shell wrapper)
     const stdioArgs = buildSshDaemonStdioArgs(host, { previewMode: false });
     expect(stdioArgs).toContain("-T");
     expect(stdioArgs).toContain("BatchMode=yes");
@@ -346,15 +353,15 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     expect(stdioArgs).toContain("2222");
     expect(stdioArgs[stdioArgs.length - 2]).toBe("ops@gpu.tailnet");
     expect(stdioArgs.at(-1)).toBe(
-      `${expectedPathExport}; hq2 daemon --stdio --host-alias 'gpu box'`,
+      wrapRemoteLoginShell("hq2 daemon --stdio --host-alias 'gpu box'"),
     );
 
-    // 4. buildSshAttachArgs command (PATH prefix + quoted session)
+    // 4. buildSshAttachArgs command (login shell wrapper + quoted session)
     const attachArgs = buildSshAttachArgs(host, "s_miles", { previewMode: false });
     expect(attachArgs[0]).toBe("-t");
-    expect(attachArgs.at(-1)).toBe(`${expectedPathExport}; hq2 attach s_miles`);
+    expect(attachArgs.at(-1)).toBe(wrapRemoteLoginShell("hq2 attach s_miles"));
 
-    // 5. Preview mode keeps isolated remotePreviewCommand after PATH prefix
+    // 5. Preview mode keeps isolated remotePreviewCommand inside login shell wrapper
     const previewHost: HostConfig = {
       ...host,
       alias: "builder",
@@ -362,12 +369,135 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     };
     const previewStdioArgs = buildSshDaemonStdioArgs(previewHost, { previewMode: true });
     expect(previewStdioArgs.at(-1)).toBe(
-      `${expectedPathExport}; HQ2_HOME=/tmp/p HQ2_PREVIEW=1 /opt/hq2-preview/bin/hq2 daemon --stdio --host-alias builder`,
+      wrapRemoteLoginShell(
+        "HQ2_HOME=/tmp/p HQ2_PREVIEW=1 /opt/hq2-preview/bin/hq2 daemon --stdio --host-alias builder",
+      ),
     );
     const previewAttachArgs = buildSshAttachArgs(previewHost, "s_miles", { previewMode: true });
     expect(previewAttachArgs.at(-1)).toBe(
-      `${expectedPathExport}; HQ2_HOME=/tmp/p HQ2_PREVIEW=1 /opt/hq2-preview/bin/hq2 attach s_miles`,
+      wrapRemoteLoginShell("HQ2_HOME=/tmp/p HQ2_PREVIEW=1 /opt/hq2-preview/bin/hq2 attach s_miles"),
     );
+  });
+
+  it("executes wrapRemoteLoginShell under bash/zsh login profiles, fish fallback, and nested single quotes", () => {
+    const fakeHome = mkdtempSync(join("/tmp", "hq2-login-shell-"));
+    cleanups.push(() => rmSync(fakeHome, { recursive: true, force: true }));
+
+    // Tool installed behind a custom manager dir (like nvm/asdf/volta) sourced only in login profile
+    const profileToolDir = join(fakeHome, ".custom-nvm", "bin");
+    // Tool installed in mise shims dir (resolved even when falling back to /bin/sh)
+    const miseShimDir = join(fakeHome, ".local", "share", "mise", "shims");
+    mkdirSync(profileToolDir, { recursive: true });
+    mkdirSync(miseShimDir, { recursive: true });
+
+    const fakeHq2 = join(miseShimDir, "hq2");
+    writeFileSync(fakeHq2, "#!/bin/sh\necho hq2-from-mise\n", "utf8");
+    chmodSync(fakeHq2, 0o755);
+
+    const fakeClaude = join(profileToolDir, "claude");
+    writeFileSync(fakeClaude, "#!/bin/sh\necho claude-from-profile\n", "utf8");
+    chmodSync(fakeClaude, 0o755);
+
+    // Noisy login profiles with MOTD + decoy KEY=VALUE lines + banner without trailing newline
+    const noisyProfile = [
+      'echo "Welcome to Garcia (Omarchy Linux)"',
+      'echo "PLATFORM=BOGUS_MOTD"',
+      'echo "HQ2=/wrong/path"',
+      'echo "CLAUDE=0"',
+      'printf "Loading mise..."',
+      `export PATH="${profileToolDir}:$PATH"`,
+    ].join("\n");
+    writeFileSync(join(fakeHome, ".bash_profile"), `${noisyProfile}\n`, "utf8");
+    writeFileSync(join(fakeHome, ".zprofile"), `${noisyProfile}\n`, "utf8");
+
+    const baseEnv = {
+      HOME: fakeHome,
+      PATH: "/usr/bin:/bin",
+    };
+
+    // 1. bash login shell: loads .bash_profile (resolves claude + mise hq2) and ignores MOTD noise
+    if (existsSync("/bin/bash")) {
+      const doctorOut = execFileSync("/bin/sh", ["-c", buildSshDoctorCommand()], {
+        encoding: "utf8",
+        env: { ...baseEnv, SHELL: "/bin/bash" },
+      });
+      expect(doctorOut).toContain("Welcome to Garcia (Omarchy Linux)");
+      const parsed = parseDoctorOutput(doctorOut);
+      expect(parsed.PLATFORM).toBeTruthy();
+      expect(parsed.PLATFORM).not.toBe("BOGUS_MOTD");
+      expect(parsed.HQ2).toBe(fakeHq2);
+      expect(parsed.CLAUDE).toBe("1");
+    }
+
+    // 2. zsh login shell: loads .zprofile (resolves claude + mise hq2) and ignores MOTD noise
+    if (existsSync("/bin/zsh")) {
+      const doctorOut = execFileSync("/bin/sh", ["-c", buildSshDoctorCommand()], {
+        encoding: "utf8",
+        env: { ...baseEnv, SHELL: "/bin/zsh", ZDOTDIR: fakeHome },
+      });
+      const parsed = parseDoctorOutput(doctorOut);
+      expect(parsed.PLATFORM).toBeTruthy();
+      expect(parsed.PLATFORM).not.toBe("BOGUS_MOTD");
+      expect(parsed.HQ2).toBe(fakeHq2);
+      expect(parsed.CLAUDE).toBe("1");
+    }
+
+    // 3. Non-POSIX login shell (e.g. fish): falls back cleanly to /bin/sh and still resolves mise shims
+    const fishFallbackOut = execFileSync("/bin/sh", ["-c", buildSshDoctorCommand()], {
+      encoding: "utf8",
+      env: { ...baseEnv, SHELL: "/usr/bin/fish" },
+    });
+    const fishParsed = parseDoctorOutput(fishFallbackOut);
+    expect(fishParsed.HQ2).toBe(fakeHq2);
+    expect(fishParsed.PLATFORM).toBeTruthy();
+
+    // 4. Nested single quotes, spaces, and $ literals survive intact without breaking shell parsing
+    const trickyAlias = "meir's gpu $box";
+    const nestedCmd = wrapRemoteLoginShell(`printf 'ALIAS=<%s>\\n' ${shellQuote(trickyAlias)}`);
+    for (const shellPath of ["/bin/bash", "/bin/zsh", "/usr/bin/fish"]) {
+      if (shellPath !== "/usr/bin/fish" && !existsSync(shellPath)) continue;
+      const out = execFileSync("/bin/sh", ["-c", nestedCmd], {
+        encoding: "utf8",
+        env: { ...baseEnv, SHELL: shellPath, ZDOTDIR: fakeHome },
+      });
+      expect(out).toContain(`ALIAS=<${trickyAlias}>`);
+    }
+  });
+
+  it("ignores stray MOTD/banner lines and unprefixed KEY=VALUE pairs in parseDoctorOutput", () => {
+    const noisyStdout = [
+      "Welcome to Arch Linux (Omarchy)!",
+      "=== System Info ===",
+      "PLATFORM=evil",
+      "TMUX=fake 0.0",
+      "HQ2=/fake/hq2",
+      "CLAUDE=1",
+      `Loading shims...${HQ2_DOCTOR_LINE_PREFIX}PLATFORM=Linux`,
+      `${HQ2_DOCTOR_LINE_PREFIX}TMUX=tmux 3.5a`,
+      `${HQ2_DOCTOR_LINE_PREFIX}GIT=git version 2.48.0`,
+      `${HQ2_DOCTOR_LINE_PREFIX}HQ2=/home/meir/.local/share/mise/shims/hq2`,
+      `${HQ2_DOCTOR_LINE_PREFIX}CLAUDE=1`,
+      `${HQ2_DOCTOR_LINE_PREFIX}CODEX=1`,
+      `${HQ2_DOCTOR_LINE_PREFIX}AGY=0`,
+      `${HQ2_DOCTOR_LINE_PREFIX}GROK=1`,
+      `${HQ2_DOCTOR_LINE_PREFIX}VERCEL=1`,
+      `${HQ2_DOCTOR_LINE_PREFIX}VERCEL_USER=meir`,
+      "Trailing banner line with=equals",
+    ].join("\n");
+
+    const parsed = parseDoctorOutput(noisyStdout);
+    expect(parsed).toEqual({
+      PLATFORM: "Linux",
+      TMUX: "tmux 3.5a",
+      GIT: "git version 2.48.0",
+      HQ2: "/home/meir/.local/share/mise/shims/hq2",
+      CLAUDE: "1",
+      CODEX: "1",
+      AGY: "0",
+      GROK: "1",
+      VERCEL: "1",
+      VERCEL_USER: "meir",
+    });
   });
 
   it("surfaces clear upgrade guidance when remote capabilities or protocol version mismatch", async () => {

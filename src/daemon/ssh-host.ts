@@ -12,12 +12,15 @@ import { shellQuote } from "./tmux.js";
 const execFileAsync = promisify(execFile);
 
 /**
- * Standard user toolchain bin directories prepended to non-login remote SSH commands
- * so `hq2`, `bun`, `claude`, `codex`, `agy`, `grok`, and `vercel` resolve on Linux/macOS
- * remote hosts without requiring a login shell.
+ * Standard user toolchain bin directories prepended to remote SSH commands
+ * (including mise shims) so `hq2`, `bun`, `claude`, `codex`, `agy`, `grok`, and
+ * `vercel` resolve on Linux/macOS remote hosts even when non-interactive profile
+ * scripts return early or `$SHELL` is non-POSIX (e.g. fish).
  */
 export const REMOTE_STANDARD_USER_PATH_PREFIX =
-  "$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin";
+  "$HOME/.local/bin:$HOME/.bun/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin";
+
+export const HQ2_DOCTOR_LINE_PREFIX = "@@HQ2_DOCTOR@@";
 
 export function buildRemotePathPrefixCommand(): string {
   return `export PATH="${REMOTE_STANDARD_USER_PATH_PREFIX}:$PATH"`;
@@ -25,6 +28,23 @@ export function buildRemotePathPrefixCommand(): string {
 
 export function withRemoteStandardPath(command: string): string {
   return `${buildRemotePathPrefixCommand()}; ${command}`;
+}
+
+/**
+ * Wraps a POSIX shell command for remote SSH execution so it runs under the user's
+ * POSIX login shell (`bash -lc` / `zsh -lc`) when `$SHELL` is bash or zsh — picking up
+ * user-configured tool managers (mise, nvm, asdf, volta, pyenv, homebrew, etc.) — while
+ * falling back cleanly to `/bin/sh -c` for non-POSIX shells (e.g. fish) and always
+ * prepending `REMOTE_STANDARD_USER_PATH_PREFIX`.
+ *
+ * Uses `sh -c '...' _ <quoted>` so the inner command is passed directly via `$1` with
+ * single-layer quoting (zero double-escaping issues for nested single quotes).
+ */
+export function wrapRemoteLoginShell(command: string): string {
+  const innerScript = withRemoteStandardPath(command);
+  const launcher =
+    'case "${SHELL##*/}" in bash|zsh) [ -x "$SHELL" ] && exec "$SHELL" -lc "$1" ;; esac; exec /bin/sh -c "$1"';
+  return `sh -c '${launcher}' _ ${shellQuote(innerScript)}`;
 }
 
 export interface HostDoctorReport {
@@ -81,7 +101,7 @@ export function buildSshAttachArgs(
   options?: { previewMode?: boolean },
 ): string[] {
   const cli = resolveRemoteHq2Cli(host, options?.previewMode);
-  const remoteCmd = withRemoteStandardPath(`${cli} attach ${shellQuote(sessionIdOrName)}`);
+  const remoteCmd = wrapRemoteLoginShell(`${cli} attach ${shellQuote(sessionIdOrName)}`);
   return [
     "-t",
     ...(host.sshOptions ?? []),
@@ -91,33 +111,56 @@ export function buildSshAttachArgs(
 }
 
 /**
- * Builds the non-login SSH diagnostic probe command used by `doctorSshHost`.
+ * Builds the SSH diagnostic probe command used by `doctorSshHost`.
+ * Every output line is anchored with `HQ2_DOCTOR_LINE_PREFIX` so stray login-shell
+ * banners or MOTD noise are safely ignored.
  */
 export function buildSshDoctorCommand(): string {
+  const p = HQ2_DOCTOR_LINE_PREFIX;
   const probeScript = [
-    'printf "PLATFORM=%s\\n" "$(uname -s)"',
-    'printf "TMUX=%s\\n" "$(tmux -V 2>/dev/null || true)"',
-    'printf "GIT=%s\\n" "$(git --version 2>/dev/null || true)"',
-    'printf "HQ2=%s\\n" "$(command -v hq2 2>/dev/null || echo "")"',
-    'printf "CLAUDE=%s\\n" "$(command -v claude >/dev/null 2>&1 && echo 1 || echo 0)"',
-    'printf "AGY=%s\\n" "$(command -v agy >/dev/null 2>&1 && echo 1 || echo 0)"',
-    'printf "GROK=%s\\n" "$(command -v grok >/dev/null 2>&1 && echo 1 || echo 0)"',
-    'printf "CODEX=%s\\n" "$(command -v codex >/dev/null 2>&1 && echo 1 || echo 0)"',
-    'printf "VERCEL=%s\\n" "$(command -v vercel >/dev/null 2>&1 && echo 1 || echo 0)"',
-    'printf "VERCEL_USER=%s\\n" "$(vercel whoami 2>/dev/null | tail -n 1 || echo "")"',
+    'printf "\\n"',
+    `printf "${p}PLATFORM=%s\\n" "$(uname -s)"`,
+    `printf "${p}TMUX=%s\\n" "$(tmux -V 2>/dev/null || true)"`,
+    `printf "${p}GIT=%s\\n" "$(git --version 2>/dev/null || true)"`,
+    `printf "${p}HQ2=%s\\n" "$(command -v hq2 2>/dev/null || echo "")"`,
+    `printf "${p}CLAUDE=%s\\n" "$(command -v claude >/dev/null 2>&1 && echo 1 || echo 0)"`,
+    `printf "${p}AGY=%s\\n" "$(command -v agy >/dev/null 2>&1 && echo 1 || echo 0)"`,
+    `printf "${p}GROK=%s\\n" "$(command -v grok >/dev/null 2>&1 && echo 1 || echo 0)"`,
+    `printf "${p}CODEX=%s\\n" "$(command -v codex >/dev/null 2>&1 && echo 1 || echo 0)"`,
+    `printf "${p}VERCEL=%s\\n" "$(command -v vercel >/dev/null 2>&1 && echo 1 || echo 0)"`,
+    `printf "${p}VERCEL_USER=%s\\n" "$(vercel whoami 2>/dev/null | tail -n 1 || echo "")"`,
   ].join("; ");
-  return withRemoteStandardPath(probeScript);
+  return wrapRemoteLoginShell(probeScript);
 }
 
 /**
- * Builds the non-login SSH command used by `bootstrapSshHost` to install boot persistence.
+ * Parses anchored `@@HQ2_DOCTOR@@KEY=VALUE` lines from `doctorSshHost` stdout,
+ * ignoring any stray login-shell MOTD, banner text, or unrelated `KEY=VALUE` lines.
+ */
+export function parseDoctorOutput(stdout: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const prefixIdx = rawLine.indexOf(HQ2_DOCTOR_LINE_PREFIX);
+    if (prefixIdx < 0) continue;
+    const line = rawLine.slice(prefixIdx + HQ2_DOCTOR_LINE_PREFIX.length);
+    const idx = line.indexOf("=");
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    if (!/^[A-Z0-9_]+$/.test(key)) continue;
+    out[key] = line.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+/**
+ * Builds the SSH command used by `bootstrapSshHost` to install boot persistence.
  */
 export function buildSshBootstrapCommand(
   host: HostConfig,
   options?: { previewMode?: boolean },
 ): string {
   const cli = resolveRemoteHq2Cli(host, options?.previewMode);
-  return withRemoteStandardPath(`${cli} internal install-boot`);
+  return wrapRemoteLoginShell(`${cli} internal install-boot`);
 }
 
 /**
@@ -129,7 +172,7 @@ export function buildSshDaemonStdioArgs(
   options?: { previewMode?: boolean },
 ): string[] {
   const remoteCli = resolveRemoteHq2Cli(host, options?.previewMode);
-  const remoteCmd = withRemoteStandardPath(
+  const remoteCmd = wrapRemoteLoginShell(
     `${remoteCli} daemon --stdio --host-alias ${shellQuote(host.alias)}`,
   );
   return [
@@ -194,7 +237,7 @@ export async function doctorSshHost(
       [...buildSshBaseArgs(host), host.target, probeScript],
       { timeout: 15_000 },
     );
-    const kv = parseKeyValueLines(stdout);
+    const kv = parseDoctorOutput(stdout);
     return {
       alias: host.alias,
       target: host.target,
@@ -607,14 +650,4 @@ export class RemoteHostProxy {
     this.runtimeState = { ...this.runtimeState, ...patch };
     this.options.onStateChange?.(this.state);
   }
-}
-
-function parseKeyValueLines(stdout: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of stdout.split(/\r?\n/)) {
-    const idx = line.indexOf("=");
-    if (idx <= 0) continue;
-    out[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-  }
-  return out;
 }
