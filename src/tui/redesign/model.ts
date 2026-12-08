@@ -7,6 +7,7 @@ import type {
   BoardThreadSummary,
   DaemonSnapshot,
   PendingInteraction,
+  PendingNotificationAuthRequest,
   PendingWorkCleanupRequest,
   SessionTranscriptSnapshot,
   Team,
@@ -378,6 +379,7 @@ export interface ActivityItem {
   threadId?: string;
   sessionId?: string;
   interaction?: PendingInteraction;
+  notificationAuth?: PendingNotificationAuthRequest;
   assistantConsent?: AssistantConsentRequest;
   workCleanupRequest?: PendingWorkCleanupRequest;
   artifactRef?: string;
@@ -656,6 +658,7 @@ export function buildActivityItems(options: {
       id: `notify-auth:${req.id}`,
       group: "awaiting",
       kind: "notify_auth",
+      notificationAuth: req,
       title: "Notification permission",
       detail: req.message,
       requestText: req.message,

@@ -9,6 +9,7 @@ import type {
   DaemonSnapshot,
   PendingInteraction,
   PendingWorkCleanupRequest,
+  PendingNotificationAuthRequest,
   PermissionDecision,
   SessionTranscriptSnapshot,
   Team,
@@ -119,6 +120,7 @@ import {
 } from "./model.js";
 import type { PromptBoxHandle, PromptCompletionItem } from "./PromptBox.js";
 import { HQ2_BUILD_ID } from "../../shared/build-info.js";
+import { ConsentDialog } from "./ConsentDialog.js";
 import { AssistantConsentDialog } from "./AssistantConsentDialog.js";
 import { RequestReviewDialog, type FrozenPermissionRequest } from "./RequestReviewDialog.js";
 import {
@@ -378,6 +380,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
 type ActiveDialog =
   | null
   | { kind: "review"; request: FrozenPermissionRequest }
+  | { kind: "notification-auth"; request: PendingNotificationAuthRequest }
   | AssistantConsentRequest
   | { kind: "work-cleanup"; request: PendingWorkCleanupRequest }
   | { kind: "team-settings"; team: Team }
@@ -3892,6 +3895,10 @@ export function WorkspaceApp({
       if (item.group === "for_you" && item.unread) {
         void backend.markActivityRead?.([item.id]).catch(() => {});
       }
+      if (item.notificationAuth) {
+        setDialog({ kind: "notification-auth", request: item.notificationAuth });
+        return;
+      }
       if (item.assistantConsent) {
         setDialog(item.assistantConsent);
         return;
@@ -7381,6 +7388,40 @@ export function WorkspaceApp({
           onClose={() => setDialog(null)}
         />
       ) : null}
+
+      {dialog?.kind === "notification-auth" ? (() => {
+        const req = dialog.request;
+        return (
+          <ConsentDialog
+            key={req.id}
+            title="Review desktop notifications"
+            details={[
+              `Allow ${req.agentLabel} to send desktop notifications permanently?`,
+              "",
+              req.title,
+              req.message,
+            ].filter((line) => line !== undefined).join("\n")}
+            choices={[{ key: "y", label: "Allow permanently" }, { key: "n", label: "Deny" }]}
+            pending={Boolean(snapshot.pendingNotificationAuthRequests?.some((r) => r.id === req.id))}
+            columns={columns}
+            rows={rows}
+            onChoose={async (key) => {
+              if (!backend.respondNotificationAuth) throw new Error("Notification review is unavailable.");
+              const decision = key === "y" ? "allow" : "deny";
+              const res = await backend.respondNotificationAuth({ requestId: req.id, decision });
+              setDialog(null);
+              if (!res.ok) {
+                pushToast("warn", "Notification request already answered or expired.");
+              } else {
+                pushToast("info", decision === "allow"
+                  ? `Permanently allowed desktop notifications for ${req.agentLabel}.`
+                  : `Denied desktop notifications for ${req.agentLabel}.`);
+              }
+            }}
+            onClose={() => setDialog(null)}
+          />
+        );
+      })() : null}
 
       {dialog?.kind === "assistant-code-edit" || dialog?.kind === "assistant-bug-report" ? (
         <AssistantConsentDialog

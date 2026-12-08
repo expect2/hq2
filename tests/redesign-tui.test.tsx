@@ -541,6 +541,52 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
+  it.each(["allow", "deny", "expired", "rejected"] as const)(
+    "reviews desktop notification permission in Activity (%s)", async (outcome) => {
+      const agent = makeAgent("agent-id", "atlas");
+      const request = {
+        id: "newer", sessionId: agent.id, agentName: agent.name, agentLabel: "team/atlas",
+        title: "Build finished", message: "Ready for review", priority: "normal" as const,
+        requestedAt: "2026-12-06T11:00:00Z",
+      };
+      const older = { ...request, id: "older", requestedAt: "2026-12-06T10:00:00Z" };
+      const snap = makeSnapshot({ sessions: [agent], pendingNotificationAuthRequests: [older, request] });
+      const respondNotificationAuth = vi.fn(async ({ decision }: { decision: "allow" | "deny" }) => ({
+        ok: outcome !== "rejected", decision,
+      }));
+      const { backend, respondInteraction } = makeBackend(snap, { respondNotificationAuth });
+      const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+        { columns: 120, rows: 32 });
+      try {
+        await keys(tui, CTRL_K, ..."Activity", "\r", "\r");
+        expect(tui.lastFrame()).toContain("Review desktop notifications");
+        expect(tui.lastFrame()).toContain("team/atlas");
+        expect(tui.lastFrame()).toContain("Build finished");
+        expect(tui.lastFrame()).toContain("Ready for review");
+        expect(tui.lastFrame()).toContain("Allow permanently");
+
+        await keys(tui, "\r", ESC);
+        expect(respondNotificationAuth).not.toHaveBeenCalled();
+        await keys(tui, "\r");
+        if (outcome === "expired") {
+          backend.emit({ type: "snapshot", snapshot: { ...snap, pendingNotificationAuthRequests: [older] } });
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("expired");
+          await keys(tui, "y");
+          expect(respondNotificationAuth).not.toHaveBeenCalled();
+        } else {
+          const decision = outcome === "deny" ? "deny" : "allow";
+          await keys(tui, decision === "allow" ? "y" : "n");
+          expect(respondNotificationAuth.mock.calls).toEqual([[{ requestId: request.id, decision }]]);
+          if (outcome === "rejected") expect(tui.lastFrame()).toContain("already answered or expired");
+        }
+        expect(respondInteraction).not.toHaveBeenCalled();
+      } finally {
+        tui.unmount();
+      }
+    },
+  );
+
   const consentSnapshot = () => {
     const requestedAt = "2026-12-06T10:00:00Z";
     return makeSnapshot({ assistant: {
