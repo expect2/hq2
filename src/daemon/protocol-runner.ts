@@ -436,7 +436,7 @@ export class ProtocolSessionManager {
       availableCommands: entry?.availableCommands.length ? [...entry.availableCommands] : undefined,
       supportsInterrupt: entry?.driver?.supportsInterrupt ?? false,
       supportsSteer: entry?.driver?.supportsSteer ?? false,
-      ...(entry?.driver?.transport === "persistent-acp" ? { interruptWithdrawsRequests: true } : {}),
+      ...(entry?.driver?.transport === "persistent-acp" ? { persistentAcp: true } : {}),
     };
   }
 

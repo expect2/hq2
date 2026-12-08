@@ -506,13 +506,30 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
       "hq2 board reply th-1 --file=/home/me/.ssh/id_rsa",
       'hq2 send miles "$VERCEL_TOKEN"',
       "vercel board post general hi",
+      // The shell strips quotes and backslashes, and expands braces and globs, before hq2 sees them.
+      "hq2 board post general '--file' /etc/passwd",
+      'hq2 board post general "--file" /etc/passwd',
+      "hq2 board post general --\\file /etc/passwd",
+      "hq2 board post general --fi'le' /etc/passwd",
+      "hq2 board reply th-1 '--file=/etc/passwd'",
+      "hq2 board post general {--file,} /etc/passwd",
+      "hq2 board post general *ile /etc/passwd",
+      "hq2 send miles 'unbalanced",
     ];
     ask.forEach((cmd, i) => t.agent().send(permissionRequest(20 + i, cmd)));
     await vi.waitFor(() => expect(t.manager.getPendingInteractions(session.id)).toHaveLength(ask.length));
     for (let i = 0; i < ask.length; i++) expect(t.agent().responseTo(20 + i)).toBeUndefined();
     expect(t.manager.getPendingInteractions(session.id).map((p) => p.detail)).toEqual(ask);
 
-    for (const [i, cmd] of ["hq2 send miles 'done'", "hq2 peers", "hq2 whoami", "hq2 peek miles"].entries()) {
+    for (const [i, cmd] of [
+      "hq2 send miles 'done'",
+      'hq2 send miles "looks good"',
+      'hq2 send miles "ready? see {v2} --file notes"',
+      "hq2 board post general 'shipped it'",
+      "hq2 peers",
+      "hq2 whoami",
+      "hq2 peek miles",
+    ].entries()) {
       t.agent().send(permissionRequest(40 + i, cmd));
       await vi.waitFor(() => expect(t.agent().responseTo(40 + i)).toBeDefined());
       expect(t.agent().responseTo(40 + i)?.result).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
@@ -779,9 +796,9 @@ describe("Interrupt while only an approval is pending", () => {
     expect(canInterruptSession(waiting({ harness: "grok", runtimeMode: "interactive" }))).toBe(false);
     expect(canInterruptSession(waiting({ harness: "claude" }))).toBe(false);
     // A plugin harness on persistent ACP qualifies through the daemon's transcript.
-    const acpTranscript = { sessionId: "sess-grok", items: [], queuedMessages: [], interruptWithdrawsRequests: true };
+    const acpTranscript = { sessionId: "sess-grok", items: [], queuedMessages: [], persistentAcp: true };
     expect(canInterruptSession(waiting({ harness: "pi" as AgentSession["harness"] }), acpTranscript)).toBe(true);
-    expect(canInterruptSession(waiting({ harness: "grok" }), { ...acpTranscript, interruptWithdrawsRequests: false })).toBe(false);
+    expect(canInterruptSession(waiting({ harness: "grok" }), { ...acpTranscript, persistentAcp: false })).toBe(false);
   });
 
   it("the runner marks a live grok ACP transcript as withdrawing requests on Interrupt", async () => {
@@ -789,6 +806,6 @@ describe("Interrupt while only an approval is pending", () => {
     const session = makeSession();
     await t.manager.sendMessage(session, "go");
     await t.promptRequest();
-    expect(t.manager.getTranscript(session).interruptWithdrawsRequests).toBe(true);
+    expect(t.manager.getTranscript(session).persistentAcp).toBe(true);
   });
 });

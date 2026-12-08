@@ -332,14 +332,22 @@ export function liveRequestList(session: AgentSession, transcript?: SessionTrans
 }
 
 /**
+ * True when a protocol session runs persistent ACP. The daemon's transcript says so for any harness
+ * (including ACP plugins); before one is loaded, the built-in ACP harnesses (agy, grok) qualify.
+ */
+export function usesPersistentAcp(session: AgentSession, transcript?: SessionTranscriptSnapshot): boolean {
+  if (session.runtimeMode !== "protocol") return false;
+  return transcript?.persistentAcp ?? PERSISTENT_ACP_HARNESSES.has(session.harness);
+}
+
+/**
  * Working sessions can always be interrupted. A protocol session waiting only on approval requests
- * can be too when its transport withdraws them on Interrupt (persistent ACP). The daemon's
- * transcript says so; before one is loaded, the built-in ACP harnesses (agy, grok) qualify.
+ * can be too on persistent ACP, where Interrupt withdraws requests that outlive a turn.
  */
 export function canInterruptSession(session: AgentSession, transcript?: SessionTranscriptSnapshot): boolean {
   if (session.status === "working") return true;
-  if (session.runtimeMode !== "protocol" || liveRequestList(session, transcript).length === 0) return false;
-  return transcript?.interruptWithdrawsRequests ?? PERSISTENT_ACP_HARNESSES.has(session.harness);
+  if (liveRequestList(session, transcript).length === 0) return false;
+  return usesPersistentAcp(session, transcript);
 }
 
 function hasNativePrompt(snapshot: DaemonSnapshot, session: AgentSession): boolean {

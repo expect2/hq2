@@ -115,7 +115,68 @@ function findConfigOption(options: AcpConfigOption[], id: string, category: stri
 const SHELL_CHAINING_RE = /[;&|`<>$\n\r]/;
 
 /** Flags that make an hq2 command read a file or open an editor (`hq2 board post --file <path>`). */
-const FILE_READING_FLAG_RE = /(^|\s)--?(file|edit|context-file|attach[\w-]*)(=|\s|$)/i;
+const FILE_READING_FLAG_RE = /^--?(file|edit|context-file|attach[\w-]*)(=|$)/i;
+
+/**
+ * Splits a shell command into the words the program will receive (quotes and backslashes removed,
+ * as the shell does), and reports unquoted glob or brace characters, which the shell would expand
+ * (e.g. `*ile` or `{--file,}` into `--file`). Returns null for unbalanced quotes.
+ */
+function shellWords(cmd: string): { words: string[]; unquotedExpansion: boolean } | null {
+  const words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote: "'" | '"' | null = null;
+  let unquotedExpansion = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else word += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = cmd[i + 1];
+      if (next === undefined) return null;
+      word += next;
+      inWord = true;
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else word += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inWord) words.push(word);
+      word = "";
+      inWord = false;
+      continue;
+    }
+    if ("*?[]{}".includes(ch)) unquotedExpansion = true;
+    word += ch;
+    inWord = true;
+  }
+  if (quote) return null;
+  if (inWord) words.push(word);
+  return { words, unquotedExpansion };
+}
+
+/**
+ * True when the command, as the program will see it, uses no file-reading flag and nothing the
+ * shell would expand into one.
+ */
+function isFileSafeCommand(cmd: string): boolean {
+  const parsed = shellWords(cmd);
+  if (!parsed || parsed.unquotedExpansion) return false;
+  return !parsed.words.some((w) => FILE_READING_FLAG_RE.test(w));
+}
 
 /** Shell-exec tools: the only ones whose command a prefix rule may auto-approve. */
 const SHELL_EXEC_TOOL_NAMES = new Set(["run_terminal_command", "bash", "run_command", "shell", "shell_command"]);
@@ -1261,7 +1322,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       const matched =
         cmd.length > 0 &&
         !SHELL_CHAINING_RE.test(cmd) &&
-        !FILE_READING_FLAG_RE.test(cmd) &&
+        isFileSafeCommand(cmd) &&
         autoAllowed.some((rule) => {
           const m = /^command\((.+)\)$/.exec(rule.trim());
           return Boolean(m?.[1] && commandMatchesPrefix(cmd, m[1].trim()));

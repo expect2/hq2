@@ -1,13 +1,19 @@
 import type { ScrollBoxRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
-import type { AgentSession, PendingInteraction, PermissionDecision } from "../../shared/protocol.js";
+import type {
+  AgentSession,
+  PendingInteraction,
+  PermissionDecision,
+  SessionTranscriptSnapshot,
+} from "../../shared/protocol.js";
 import { SingleLineInput } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 import { ModalOverlay } from "../ui/ModalOverlay.js";
 import { KeyHints } from "../ui/KeyHints.js";
 import { wrapTextLines } from "../text-wrap.js";
 import { NOTHING_CHOSEN_LINE, permissionChoiceLabel } from "./request-wording.js";
+import { usesPersistentAcp } from "./model.js";
 
 export interface FrozenPermissionRequest {
   sessionId: string;
@@ -88,6 +94,8 @@ export interface RequestReviewDialogProps {
   /** Live session state to detect if the request was already answered or withdrawn elsewhere. */
   stillPending: boolean;
   liveSession?: AgentSession;
+  /** The live session's transcript, which says whether it runs persistent ACP. */
+  liveTranscript?: SessionTranscriptSnapshot;
   columns: number;
   rows: number;
   onRespond: (choice: RequestReviewResponseChoice) => Promise<void>;
@@ -106,6 +114,7 @@ export interface RequestReviewDialogProps {
 export function RequestReviewDialog({
   request,
   liveSession,
+  liveTranscript,
   stillPending,
   columns,
   rows,
@@ -179,8 +188,9 @@ export function RequestReviewDialog({
     rawOptions.length > 0
       ? rawOptions.map((o) => ({
           id: o.id,
-          // ACP options can differ in scope even when they map to the same hq2 decision.
-          label: liveSession?.harness === "agy" ? o.label : permissionChoiceLabel(o.decision, o.label),
+          // ACP options can differ in scope even when they map to the same hq2 decision
+          // (grok's reject-once vs reject-always, "don't ask again for bash commands"): keep them.
+          label: liveSession && usesPersistentAcp(liveSession, liveTranscript) ? o.label : permissionChoiceLabel(o.decision, o.label),
           tone:
             o.decision === "deny"
               ? ("danger" as const)
