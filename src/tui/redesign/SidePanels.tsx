@@ -39,7 +39,13 @@ import {
   mineToggleAnchor,
   speakerTurnKey,
 } from "./nav-model.js";
-import { DayBreakDivider, YOUR_BAND_BORDER, yourBandBackground } from "./ConversationParts.js";
+import {
+  BOTTOM_ANCHOR_CONTENT_OPTIONS,
+  DayBreakDivider,
+  TOP_ALIGN_CONTENT_OPTIONS,
+  YOUR_BAND_BORDER,
+  yourBandBackground,
+} from "./ConversationParts.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { decisionAsksYouLine } from "./request-wording.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
@@ -441,7 +447,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   ) => {
     // The signed-in human reads "You"; another person keeps their name; an account id is never shown.
     const isMe = isWrittenByMe(msg.by, effectiveAccountIds);
-    const isAgent = isAgentMessage(msg.by, effectiveSessions, effectiveAccountIds);
+    const isAgent = isAgentMessage(msg.by, effectiveAccountIds);
     const author = messageAuthorName(msg.by, effectiveSessions, effectiveAccountIds);
     const passage = extractArtifactPassageRef(msg);
     const isPassageSelected = Boolean(passage && msg.id === activePassageMsgId);
@@ -485,7 +491,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         ? rootDayKey
         : calendarDayKey(replies[history.startIndex - 1]?.createdAt);
     let prevTurnMeta: {
-      speakerKey: string;
+      speakerKey: string | null;
       createdAt: string;
       pending: boolean;
       breaksAfter: boolean;
@@ -502,9 +508,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         : undefined;
       const hiddenAfter = mine?.shown[absIdx]?.hiddenAfter ?? 0;
       const isMe = isWrittenByMe(r.by, effectiveAccountIds);
-      const isAgent = isAgentMessage(r.by, effectiveSessions, effectiveAccountIds);
-      const author = messageAuthorName(r.by, effectiveSessions, effectiveAccountIds);
-      const speakerKey = speakerTurnKey({ isMe, isAgent, authorName: author, handle: r.by?.handle });
+      const speakerKey = speakerTurnKey({ isMe, by: r.by });
       const isPending = r.id.startsWith(OPTIMISTIC_ID_PREFIX);
       const hasPassage = Boolean(extractArtifactPassageRef(r));
       const breaksBefore = showDayBreak || hasNewMarkerBefore || Boolean(replyCard) || hasPassage;
@@ -604,6 +608,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       stickyStart="bottom"
       viewportCulling={true}
       verticalScrollbarOptions={nativeScrollbarOptions(ground)}
+      contentOptions={thread && !loadingError && !filterView ? BOTTOM_ANCHOR_CONTENT_OPTIONS : TOP_ALIGN_CONTENT_OPTIONS}
       paddingTop={0}
     >
       {loadingError ? (
@@ -617,7 +622,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       ) : filterView ? (
         <FilteredLinesList filterView={filterView} itemPrefix="tmsg-" ground={ground} padX={2} />
       ) : (
-        <box flexDirection="column" paddingBottom={1}>
+        <box flexDirection="column" paddingBottom={0}>
           {rootDayKey ? (
             <DayBreakDivider
               key={`day-root-${rootDayKey}`}

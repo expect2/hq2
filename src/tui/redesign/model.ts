@@ -485,27 +485,22 @@ export function messageAuthorName(
 }
 
 /**
- * True when a message was written by an agent (has a non-human agent profile, matches an agent session,
- * or is `hq2` assistant). False for the signed-in human (`You`) and for human colleagues.
+ * True iff a message was written by an agent:
+ * - `isWrittenByMe(by, myAccountIds)` -> `false` (signed-in human `You`).
+ * - `by?.profile` present -> `true` (agent profile).
+ * - `!by?.profile && by?.handle` present -> `false` (human Board handle takes precedence over agent display names).
+ * - `!by?.profile && !by?.handle` -> `true` only when an explicit `authorSession` is provided (e.g. local agent
+ *   post without `by.profile`); unresolved/authorless or name-only messages return `false`.
  */
 export function isAgentMessage(
   by: BoardMessage["by"],
-  sessions: readonly AgentSession[],
   myAccountIds: readonly string[] = [],
+  authorSession?: Pick<AgentSession, "id"> | null,
 ): boolean {
   if (isWrittenByMe(by, myAccountIds)) return false;
-  if (by?.profile) {
-    return resolveDisplayAuthorName(by.profile, sessions) !== "you";
-  }
-  const rawName = by?.name?.trim().replace(/^@?(?:hq2\/)?/i, "").toLowerCase();
-  if (!rawName) return false;
-  if (rawName === "hq2" || rawName === "assistant") return true;
-  return sessions.some(
-    (s) =>
-      s.boardProfile?.toLowerCase() === rawName ||
-      s.name.toLowerCase() === rawName ||
-      s.id.toLowerCase() === rawName,
-  );
+  if (by?.profile?.trim()) return true;
+  if (by?.handle?.trim()) return false;
+  return Boolean(authorSession);
 }
 
 /**

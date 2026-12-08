@@ -1882,9 +1882,10 @@ export function WorkspaceApp({
       const settledSet = new Set(effectiveWorkspace.settledDecisionIds ?? []);
       for (const th of matchingThreads) {
         const cleanAuthor = th.authorLabel.toLowerCase().replace(/^@?(?:hq2\/)?/, "");
-        const authorSession =
-          sessionsByProfile.get(cleanAuthor) ??
-          snapshot.sessions.find((s) => s.name.toLowerCase() === cleanAuthor);
+        const authorSession = th.isHuman
+          ? undefined
+          : (sessionsByProfile.get(cleanAuthor) ??
+              snapshot.sessions.find((s) => s.name.toLowerCase() === cleanAuthor));
         const isOpenReq =
           th.labels?.status === "open" &&
           (th.labels?.request === "decision" || th.labels?.request === "question") &&
@@ -1896,6 +1897,11 @@ export function WorkspaceApp({
             : undefined;
         const starterName = threadStarterName(th, snapshot.sessions, myAccountIds);
         const starterIsMe = starterName === "You";
+        const rootBy: BoardMessage["by"] = th.isHuman
+          ? th.authorLabel.trim().toLowerCase() === "you"
+            ? { name: "you" }
+            : { handle: th.authorLabel }
+          : { name: th.authorLabel, profile: th.authorLabel };
         items.push({
           id: th.id,
           message: {
@@ -1904,7 +1910,7 @@ export function WorkspaceApp({
             // Always show the real root message text — NEVER concatenate the latest reply preview under the root author (review 469 #1)!
             text: th.rootText ?? th.title,
             createdAt: th.createdAt,
-            by: { name: th.authorLabel, profile: th.isHuman ? undefined : th.authorLabel },
+            by: rootBy,
             labels: th.labels,
             replyCount: th.replyCount,
           },
@@ -1912,7 +1918,7 @@ export function WorkspaceApp({
           authorRole: authorSession?.role,
           authorSession,
           isMe: starterIsMe,
-          isAgent: !starterIsMe && (!th.isHuman || Boolean(authorSession)),
+          isAgent: !starterIsMe && !th.isHuman,
           replyCount: th.replyCount + pendingRepliesForThread.length,
           isOpenRequest: isOpenReq,
           requestKind: isOpenReq ? "decision" : undefined,
@@ -1932,7 +1938,7 @@ export function WorkspaceApp({
           message: m,
           authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
           isMe: isWrittenByMe(m.by, myAccountIds),
-          isAgent: isAgentMessage(m.by, snapshot.sessions, myAccountIds),
+          isAgent: isAgentMessage(m.by, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -1958,7 +1964,7 @@ export function WorkspaceApp({
           message: opt.message,
           authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
           isMe: isWrittenByMe(opt.message.by, myAccountIds),
-          isAgent: isAgentMessage(opt.message.by, snapshot.sessions, myAccountIds),
+          isAgent: isAgentMessage(opt.message.by, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -2006,7 +2012,7 @@ export function WorkspaceApp({
           message: m,
           authorName: messageAuthorName(m.by, snapshot.sessions, myAccountIds),
           isMe: isWrittenByMe(m.by, myAccountIds),
-          isAgent: isAgentMessage(m.by, snapshot.sessions, myAccountIds),
+          isAgent: isAgentMessage(m.by, myAccountIds),
           replyCount: replies.length,
         });
       }
@@ -2028,7 +2034,7 @@ export function WorkspaceApp({
           message: opt.message,
           authorName: messageAuthorName(opt.message.by, snapshot.sessions, myAccountIds),
           isMe: isWrittenByMe(opt.message.by, myAccountIds),
-          isAgent: isAgentMessage(opt.message.by, snapshot.sessions, myAccountIds),
+          isAgent: isAgentMessage(opt.message.by, myAccountIds),
           replyCount: 0,
           pending: opt.pending,
         });
@@ -2088,9 +2094,10 @@ export function WorkspaceApp({
                 channel: "assistant",
                 text: it.text,
                 createdAt: it.timestamp ?? new Date().toISOString(),
-                by: { name: "hq2" },
+                by: { profile: "hq2", name: "hq2" },
               },
               authorName: "hq2",
+              authorSession: asstSession,
               isMe: false,
               isAgent: true,
               replyCount: 0,

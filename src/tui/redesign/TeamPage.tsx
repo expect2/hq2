@@ -15,7 +15,11 @@ import {
 } from "./nav-model.js";
 import { collectMountedItemRects } from "./less-reader.js";
 import { nativeScrollbarOptions } from "./native-list.js";
-import { DayBreakDivider } from "./ConversationParts.js";
+import {
+  BOTTOM_ANCHOR_CONTENT_OPTIONS,
+  DayBreakDivider,
+  TOP_ALIGN_CONTENT_OPTIONS,
+} from "./ConversationParts.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
 
@@ -333,8 +337,15 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
     setUnreadAboveCount(count);
   }, [unreadThreadIds]);
 
+  const measureUnreadAboveRef = useRef(measureUnreadAbove);
+  measureUnreadAboveRef.current = measureUnreadAbove;
+
   const selectedId = items[selectedIndex]?.id;
   const itemsLen = items.length;
+  const itemsLenRef = useRef(itemsLen);
+  itemsLenRef.current = itemsLen;
+  // Scroll ONLY on mount, conversation switch (`draftKey`), or explicit selection change (`selectedId`/`selectedIndex`).
+  // Live refreshes that update `items` (e.g. a new reply on an earlier thread) MUST NOT snap a scrolled-up viewport!
   useEffect(() => {
     const sb = localScrollRef.current;
     if (!sb || sb.isDestroyed || !selectedId) return;
@@ -343,23 +354,24 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
       if (cancelled || sb.isDestroyed) return;
       if (selectedIndex === 0) {
         sb.scrollTo(0);
-      } else if (selectedIndex === itemsLen - 1) {
+      } else if (selectedIndex === itemsLenRef.current - 1) {
         sb.scrollTo(Infinity);
       } else {
         sb.scrollChildIntoView(`tp-row-${selectedId}`, { align: "nearest", inset: 1 });
       }
-      measureUnreadAbove();
+      measureUnreadAboveRef.current();
     };
     syncScroll();
     sb.afterLayout(() => {
       syncScroll();
-      if (!cancelled && !sb.isDestroyed) sb.afterLayout(measureUnreadAbove);
+      if (!cancelled && !sb.isDestroyed) sb.afterLayout(() => measureUnreadAboveRef.current());
     });
     return () => {
       cancelled = true;
     };
-  }, [selectedId, selectedIndex, itemsLen, draftKey, measureUnreadAbove]);
+  }, [selectedId, selectedIndex, draftKey]);
 
+  // Separate effect: recounts off-screen unread threads on items/size/scroll changes without ever moving scrollTop.
   useEffect(() => {
     const sb = localScrollRef.current;
     if (!sb || sb.isDestroyed) {
@@ -608,6 +620,7 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
         backgroundColor={T.paper}
         viewportCulling={true}
         verticalScrollbarOptions={nativeScrollbarOptions(T.paper)}
+        contentOptions={items.length > 0 ? BOTTOM_ANCHOR_CONTENT_OPTIONS : TOP_ALIGN_CONTENT_OPTIONS}
         paddingTop={showPinnedThreadsHeader ? 0 : 1}
       >
         <box flexDirection="column" paddingBottom={0}>

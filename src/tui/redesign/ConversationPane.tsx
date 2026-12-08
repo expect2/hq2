@@ -30,7 +30,13 @@ import {
   isWrittenByMe,
   speakerTurnKey,
 } from "./nav-model.js";
-import { DayBreakDivider, SELECTED_BAR_BORDER, YOUR_BAND_BORDER } from "./ConversationParts.js";
+import {
+  BOTTOM_ANCHOR_CONTENT_OPTIONS,
+  DayBreakDivider,
+  SELECTED_BAR_BORDER,
+  TOP_ALIGN_CONTENT_OPTIONS,
+  YOUR_BAND_BORDER,
+} from "./ConversationParts.js";
 import {
   nativeScrollbarOptions,
   useHq2MarkdownStyle,
@@ -474,7 +480,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     let prevDayKey: string | null =
       history.startIndex > 0 ? calendarDayKey(posts[history.startIndex - 1]?.message.createdAt) : null;
     let prevTurnMeta: {
-      speakerKey: string;
+      speakerKey: string | null;
       createdAt: string;
       pending: boolean;
       breaksAfter: boolean;
@@ -487,18 +493,17 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
       const isMe =
         post.isMe !== undefined
           ? post.isMe
-          : post.authorName.trim().toLowerCase() === "you" || isWrittenByMe(post.message.by, effectiveAccountIds);
+          : isWrittenByMe(post.message.by, effectiveAccountIds);
       const isAgent =
         post.isAgent !== undefined
           ? post.isAgent
-          : !isMe && (Boolean(post.authorSession) || isAgentMessage(post.message.by, effectiveSessions, effectiveAccountIds));
+          : isAgentMessage(post.message.by, effectiveAccountIds, post.authorSession);
       const dayKey = calendarDayKey(post.message.createdAt);
       const showDayBreak = Boolean(dayKey && (idx === history.startIndex || dayKey !== prevDayKey));
       const speakerKey = speakerTurnKey({
         isMe,
-        isAgent,
-        authorName: isMe ? "You" : post.authorName,
-        handle: post.message.by?.handle,
+        by: post.message.by,
+        authorSession: post.authorSession,
       });
       const breaksBefore = showDayBreak || isRequest || Boolean(artifact);
       const groupedWithPrev =
@@ -564,6 +569,11 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
       stickyStart="bottom"
       viewportCulling={true}
       verticalScrollbarOptions={nativeScrollbarOptions(T.paper)}
+      contentOptions={
+        !emptyWorkspace && !filterView && posts.length > 0
+          ? BOTTOM_ANCHOR_CONTENT_OPTIONS
+          : TOP_ALIGN_CONTENT_OPTIONS
+      }
       paddingTop={0}
     >
       {emptyWorkspace ? (
@@ -615,7 +625,7 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
           </text>
         </box>
       ) : (
-        <box flexDirection="column" paddingBottom={1}>
+        <box flexDirection="column" paddingBottom={0}>
           {history.hiddenAboveCount > 0 ? (
             <box height={1} paddingLeft={2} marginBottom={1}>
               <text fg={T.muted}>

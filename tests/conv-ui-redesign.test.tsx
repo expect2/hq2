@@ -1,3 +1,5 @@
+import type { ScrollBoxRenderable } from "@opentui/core";
+import { useState } from "react";
 import { describe, expect, it } from "vitest";
 import type {
   AgentSession,
@@ -180,8 +182,19 @@ describe("A30 pure helpers: clock time, day breaks, speaker turn grouping, lates
   });
 
   it("groups same-speaker messages within 5 minutes on the same day, and breaks on >5 min or across days", () => {
-    const ella = speakerTurnKey({ isMe: false, isAgent: true, authorName: "ella" });
-    const neon = speakerTurnKey({ isMe: false, isAgent: true, authorName: "neon" });
+    const ella = speakerTurnKey({ isMe: false, by: { profile: "alpha-ella" } });
+    const neon = speakerTurnKey({ isMe: false, by: { profile: "alpha-neon" } });
+    const designRobin = speakerTurnKey({ isMe: false, by: { profile: "design-robin" } });
+    const engineRobin = speakerTurnKey({ isMe: false, by: { profile: "engine-robin" } });
+    const humanElla = speakerTurnKey({ isMe: false, by: { handle: OTHER_ID, name: "ella" } });
+    const unknown1 = speakerTurnKey({ isMe: false, by: undefined });
+    const unknown2 = speakerTurnKey({ isMe: false, by: {} });
+    expect(ella).toBe("profile:alpha-ella");
+    expect(designRobin).not.toBe(engineRobin);
+    expect(humanElla).toBe(`handle:${OTHER_ID}`);
+    expect(unknown1).toBeNull();
+    expect(unknown2).toBeNull();
+
     expect(
       canGroupSpeakerTurn(
         { speakerKey: ella, createdAt: localIso(2026, 12, 8, 9, 5) },
@@ -202,6 +215,24 @@ describe("A30 pure helpers: clock time, day breaks, speaker turn grouping, lates
     ).toBe(false); // different speaker
     expect(
       canGroupSpeakerTurn(
+        { speakerKey: designRobin, createdAt: localIso(2026, 12, 8, 9, 5) },
+        { speakerKey: engineRobin, createdAt: localIso(2026, 12, 8, 9, 6) },
+      ),
+    ).toBe(false); // two distinct agents sharing display name "robin"
+    expect(
+      canGroupSpeakerTurn(
+        { speakerKey: ella, createdAt: localIso(2026, 12, 8, 9, 5) },
+        { speakerKey: humanElla, createdAt: localIso(2026, 12, 8, 9, 6) },
+      ),
+    ).toBe(false); // agent ella vs human ella
+    expect(
+      canGroupSpeakerTurn(
+        { speakerKey: unknown1, createdAt: localIso(2026, 12, 8, 9, 5) },
+        { speakerKey: unknown2, createdAt: localIso(2026, 12, 8, 9, 6) },
+      ),
+    ).toBe(false); // two unidentified authors never collapse
+    expect(
+      canGroupSpeakerTurn(
         { speakerKey: ella, createdAt: localIso(2026, 12, 7, 23, 59) },
         { speakerKey: ella, createdAt: localIso(2026, 12, 8, 0, 1) },
       ),
@@ -211,15 +242,23 @@ describe("A30 pure helpers: clock time, day breaks, speaker turn grouping, lates
     );
   });
 
-  it("classifies agent vs human speakers accurately via isAgentMessage", () => {
+  it("classifies agent vs human speakers accurately via isAgentMessage (human handle takes precedence over agent names)", () => {
     const ella = makeAgent("s_ella", "ella", { boardProfile: "alpha-ella" });
-    expect(isAgentMessage({ profile: "alpha-ella" }, [ella], [MY_ID])).toBe(true);
-    expect(isAgentMessage({ name: "ella" }, [ella], [MY_ID])).toBe(true);
-    expect(isAgentMessage({ name: "hq2" }, [ella], [MY_ID])).toBe(true);
-    expect(isAgentMessage({ handle: MY_ID }, [ella], [MY_ID])).toBe(false);
-    expect(isAgentMessage({ name: "you" }, [ella], [MY_ID])).toBe(false);
-    expect(isAgentMessage({ handle: OTHER_ID, name: "Dana" }, [ella], [MY_ID])).toBe(false);
-    expect(isAgentMessage({ handle: OTHER_ID }, [ella], [MY_ID])).toBe(false);
+    expect(isAgentMessage({ profile: "alpha-ella" }, [MY_ID])).toBe(true);
+    expect(isAgentMessage({ profile: "hq2" }, [MY_ID])).toBe(true);
+    // Explicit local authorSession with no profile/handle -> agent
+    expect(isAgentMessage({ name: "ella" }, [MY_ID], ella)).toBe(true);
+    // Human handle ALWAYS takes precedence over agent display names, even if authorSession is passed!
+    expect(isAgentMessage({ handle: OTHER_ID, name: "ella" }, [MY_ID], ella)).toBe(false);
+    expect(isAgentMessage({ handle: OTHER_ID, name: "Dana" }, [MY_ID])).toBe(false);
+    expect(isAgentMessage({ handle: OTHER_ID }, [MY_ID])).toBe(false);
+    // Signed-in human is never an agent
+    expect(isAgentMessage({ handle: MY_ID }, [MY_ID])).toBe(false);
+    expect(isAgentMessage({ name: "you" }, [MY_ID])).toBe(false);
+    // Unresolved / authorless or name-only without handle/profile/authorSession -> not an agent
+    expect(isAgentMessage(undefined, [MY_ID])).toBe(false);
+    expect(isAgentMessage({}, [MY_ID])).toBe(false);
+    expect(isAgentMessage({ name: "ella" }, [MY_ID])).toBe(false);
   });
 
   it("populates latestAuthorLabel and latestAuthorBy in buildThreadSummaries and resolves name: text in buildTeamPage", () => {
@@ -799,6 +838,511 @@ describe.each([
       expect(p3Spans[0]!.text).toContain("▌");
       expect(tokenMatches(p3Spans[0]!.fg, "borderStrong")).toBe(true);
       expect(tokenMatches(p3Spans[0]!.bg, "pane")).toBe(true);
+    } finally {
+      await tui.unmount();
+    }
+  });
+});
+
+describe("Fable & Astra A30 review fixes", () => {
+  const NOW = new Date(2026, 11, 9, 15, 0, 0, 0).getTime();
+
+  it("bottom-anchors short content directly above the composer rule in TeamPage (3 threads at 120×34), ThreadDrawer, and ConversationPane", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t_a", boardProfile: "alpha-ella" });
+    const neon = makeAgent("s_neon", "neon", { teamId: "t_a", boardProfile: "alpha-neon" });
+    const threads: BoardThreadSummary[] = [
+      {
+        id: "t1",
+        channel: "hq/alpha",
+        title: "Plan for the sync rewrite",
+        rootText: "Plan for the sync rewrite",
+        preview: "Found one: 502 after compaction.",
+        authorLabel: MY_ID,
+        latestAuthorLabel: "@alpha-neon",
+        latestAuthorBy: { profile: "alpha-neon" },
+        isHuman: true,
+        labels: {},
+        replyCount: 5,
+        createdAt: localIso(2026, 12, 9, 9, 0),
+        updatedAt: localIso(2026, 12, 9, 11, 0),
+      },
+      {
+        id: "t2",
+        channel: "hq/alpha",
+        title: "Release notes draft for v0.4",
+        rootText: "Release notes draft for v0.4",
+        preview: "Release notes draft for v0.4",
+        authorLabel: "@alpha-ella",
+        isHuman: false,
+        labels: {},
+        replyCount: 0,
+        createdAt: localIso(2026, 12, 9, 10, 0),
+        updatedAt: localIso(2026, 12, 9, 10, 0),
+      },
+      {
+        id: "t3",
+        channel: "hq/alpha",
+        title: "Can we drop Node 18?",
+        rootText: "Can we drop Node 18?",
+        preview: "Yes, nothing depends on it.",
+        authorLabel: MY_ID,
+        latestAuthorLabel: "@alpha-neon",
+        latestAuthorBy: { profile: "alpha-neon" },
+        isHuman: true,
+        labels: {},
+        replyCount: 1,
+        createdAt: localIso(2026, 12, 9, 10, 30),
+        updatedAt: localIso(2026, 12, 9, 10, 31),
+      },
+    ];
+    const page = buildTeamPage({
+      threads,
+      channel: "hq/alpha",
+      readState: emptyReadState(localIso(2026, 12, 9, 12, 0)),
+      sessions: [ella, neon],
+      myAccountIds: [MY_ID],
+    });
+
+    // (a) TeamPage: 3 threads at 120×34 -> last thread's bottom line sits directly above composer rule (`─`)
+    const tp = await renderTui(
+      <TeamPage
+        width={120}
+        height={34}
+        title="#alpha"
+        subtitle="2 agents · ella answers first"
+        items={page.rows}
+        selectedIndex={page.rows.length - 1}
+        listFocused={false}
+        boxFocused={true}
+        narrowMode={false}
+        awaitingTotal={0}
+        nowMs={NOW}
+        draftKey="conv:a"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "New thread in #alpha · ella answers unless you @mention someone",
+          compactLabel: "New thread in #alpha",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onOpenItem={() => {}}
+      />,
+      { columns: 120, rows: 34 },
+    );
+    try {
+      const lines = tp.lastFrame().split("\n");
+      const composerIdx = lines.findIndex((l) => l.includes("New thread in #alpha"));
+      expect(composerIdx).toBeGreaterThan(2);
+      // Composer rule `─` sits at `composerIdx - 1`; the last thread's bottom line sits directly above it!
+      expect(lines[composerIdx - 1]).toMatch(/^─{40,}/);
+      expect(lines[composerIdx - 2]).toContain("neon: Yes, nothing depends on it.");
+    } finally {
+      await tp.unmount();
+    }
+
+    // (b) ThreadDrawer: short thread at 120×34 -> last message sits directly above composer rule (`─`)
+    const shortThread: BoardThread = {
+      root: {
+        id: "t3",
+        channel: "hq/alpha",
+        text: "Can we drop Node 18?",
+        createdAt: localIso(2026, 12, 9, 10, 30),
+        by: { handle: MY_ID },
+      },
+      replies: [
+        {
+          id: "r1",
+          channel: "hq/alpha",
+          threadId: "t3",
+          text: "Yes, nothing depends on it.",
+          createdAt: localIso(2026, 12, 9, 10, 31),
+          by: { profile: "alpha-neon" },
+        },
+      ],
+    };
+    const td = await renderTui(
+      <ThreadDrawer
+        width={120}
+        height={34}
+        channelTitle="#alpha"
+        threadTitle="Can we drop Node 18?"
+        thread={shortThread}
+        sessions={[ella, neon]}
+        guests={[]}
+        narrowMode={false}
+        focusedRegion="panel"
+        ground={T.paper}
+        myAccountIds={[MY_ID]}
+        nowMs={NOW}
+        draftKey="th:t3"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "Reply in this thread · #alpha",
+          compactLabel: "Reply in this thread",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onRemoveGuest={() => {}}
+        onClose={() => {}}
+      />,
+      { columns: 120, rows: 34 },
+    );
+    try {
+      const lines = td.lastFrame().split("\n");
+      const composerIdx = lines.findIndex((l) => l.includes("Reply in this thread · #alpha"));
+      expect(composerIdx).toBeGreaterThan(2);
+      expect(lines[composerIdx - 1]).toMatch(/^─{40,}/);
+      expect(lines[composerIdx - 2]).toContain("Yes, nothing depends on it.");
+    } finally {
+      await td.unmount();
+    }
+
+    // (c) ConversationPane: short stream at 120×34 -> last post sits directly above composer rule (`─`)
+    const cp = await renderTui(
+      <ConversationPane
+        width={120}
+        height={34}
+        target={{ kind: "standalone", sessionId: "s_ella" }}
+        conversationId="standalone:s_ella"
+        title="ella"
+        headerDoors={{ showOpenSession: true, artifactsCount: 0 }}
+        narrowMode={false}
+        awaitingTotal={0}
+        posts={[
+          {
+            id: "p1",
+            message: {
+              id: "p1",
+              channel: "standalone:s_ella",
+              text: "Short standalone ping.",
+              createdAt: localIso(2026, 12, 9, 10, 30),
+              by: { handle: MY_ID },
+            },
+            authorName: "You",
+            replyCount: 0,
+          },
+          {
+            id: "p2",
+            message: {
+              id: "p2",
+              channel: "standalone:s_ella",
+              text: "Standalone reply right above composer.",
+              createdAt: localIso(2026, 12, 9, 10, 31),
+              by: { profile: "alpha-ella" },
+            },
+            authorName: "ella",
+            authorSession: ella,
+            replyCount: 0,
+          },
+        ]}
+        artifacts={[]}
+        sessions={[ella]}
+        myAccountIds={[MY_ID]}
+        nowMs={NOW}
+        focusedRegion="composer"
+        selectedPostIndex={0}
+        unreadBelowCount={0}
+        draftKey="conv:standalone:s_ella"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "Message ella",
+          compactLabel: "Message ella",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onOpenThread={() => {}}
+        onOpenArtifactBrowser={() => {}}
+        onReviewPermission={() => {}}
+        onAnswerRequest={() => {}}
+      />,
+      { columns: 120, rows: 34 },
+    );
+    try {
+      const lines = cp.lastFrame().split("\n");
+      const composerIdx = lines.findIndex((l) => l.includes("Message ella"));
+      expect(composerIdx).toBeGreaterThan(2);
+      expect(lines[composerIdx - 1]).toMatch(/^─{40,}/);
+      expect(lines[composerIdx - 2]).toContain("Standalone reply right above composer.");
+    } finally {
+      await cp.unmount();
+    }
+  });
+
+  it("keeps distinct speakers apart in BOTH ThreadDrawer and ConversationPane: two agents named robin, a human named ella, and two unidentified authors (A34@1)", async () => {
+    const designRobin = makeAgent("s_r1", "robin", { teamId: "t_d", boardProfile: "design-robin" });
+    const engineRobin = makeAgent("s_r2", "robin", { teamId: "t_e", boardProfile: "engine-robin" });
+    const agentElla = makeAgent("s_ella", "ella", { teamId: "t_a", boardProfile: "alpha-ella" });
+    const sessions = [designRobin, engineRobin, agentElla];
+
+    const messages: BoardMessage[] = [
+      // Case 1: two agents with one display name ("robin") 1 minute apart -> MUST NOT collapse!
+      {
+        id: "m1",
+        channel: "hq/alpha",
+        threadId: "root",
+        text: "DESIGN_ROBIN_MSG",
+        createdAt: localIso(2026, 12, 9, 9, 1),
+        by: { profile: "design-robin" },
+      },
+      {
+        id: "m2",
+        channel: "hq/alpha",
+        threadId: "root",
+        text: "ENGINE_ROBIN_MSG",
+        createdAt: localIso(2026, 12, 9, 9, 2),
+        by: { profile: "engine-robin" },
+      },
+      // Case 2: agent "ella" vs human "ella" (with handle) 1 minute apart -> human gets NO agent tag & MUST NOT collapse!
+      {
+        id: "m3",
+        channel: "hq/alpha",
+        threadId: "root",
+        text: "AGENT_ELLA_MSG",
+        createdAt: localIso(2026, 12, 9, 9, 3),
+        by: { profile: "alpha-ella" },
+      },
+      {
+        id: "m4",
+        channel: "hq/alpha",
+        threadId: "root",
+        text: "HUMAN_ELLA_MSG",
+        createdAt: localIso(2026, 12, 9, 9, 4),
+        by: { handle: OTHER_ID, name: "ella" },
+      },
+      // Case 3: two unidentified / authorless authors 1 minute apart -> MUST NOT collapse!
+      {
+        id: "m5",
+        channel: "hq/alpha",
+        threadId: "root",
+        text: "UNKNOWN_FIRST_MSG",
+        createdAt: localIso(2026, 12, 9, 9, 5),
+        by: undefined,
+      },
+      {
+        id: "m6",
+        channel: "hq/alpha",
+        threadId: "root",
+        text: "UNKNOWN_SECOND_MSG",
+        createdAt: localIso(2026, 12, 9, 9, 6),
+        by: {},
+      },
+    ];
+
+    const assertCases = (frame: string) => {
+      const lines = frame.split("\n");
+      const headerAbove = (marker: string) => {
+        const idx = lines.findIndex((l) => l.includes(marker));
+        expect(idx).toBeGreaterThan(0);
+        return lines[idx - 1]!.trim();
+      };
+      // Case 1: both robins have their own `robin  agent` header (not collapsed!)
+      expect(headerAbove("DESIGN_ROBIN_MSG")).toBe("robin  agent  09:01");
+      expect(headerAbove("ENGINE_ROBIN_MSG")).toBe("robin  agent  09:02");
+      // Case 2: agent ella has `agent` tag; human ella has NO `agent` tag and her own header!
+      expect(headerAbove("AGENT_ELLA_MSG")).toBe("ella  agent  09:03");
+      expect(headerAbove("HUMAN_ELLA_MSG")).toBe("ella  09:04");
+      expect(headerAbove("HUMAN_ELLA_MSG")).not.toContain("agent");
+      // Case 3: both unidentified messages keep their own `someone` header (no `agent` tag, never collapsed!)
+      expect(headerAbove("UNKNOWN_FIRST_MSG")).toBe("someone  09:05");
+      expect(headerAbove("UNKNOWN_SECOND_MSG")).toBe("someone  09:06");
+    };
+
+    // (a) Verify in ThreadDrawer
+    const td = await renderTui(
+      <ThreadDrawer
+        width={120}
+        height={36}
+        channelTitle="#alpha"
+        threadTitle="Identity check"
+        thread={{
+          root: {
+            id: "root",
+            channel: "hq/alpha",
+            text: "Identity check",
+            createdAt: localIso(2026, 12, 9, 9, 0),
+            by: { handle: MY_ID },
+          },
+          replies: messages,
+        }}
+        sessions={sessions}
+        guests={[]}
+        narrowMode={false}
+        focusedRegion="panel"
+        ground={T.paper}
+        myAccountIds={[MY_ID]}
+        nowMs={NOW}
+        draftKey="th:id"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "Reply in this thread · #alpha",
+          compactLabel: "Reply",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onRemoveGuest={() => {}}
+        onClose={() => {}}
+      />,
+      { columns: 120, rows: 36 },
+    );
+    try {
+      assertCases(td.lastFrame());
+    } finally {
+      await td.unmount();
+    }
+
+    // (b) Verify in ConversationPane
+    const posts: StreamPostItem[] = [
+      { id: "m1", message: messages[0]!, authorName: "robin", authorSession: designRobin, replyCount: 0 },
+      { id: "m2", message: messages[1]!, authorName: "robin", authorSession: engineRobin, replyCount: 0 },
+      { id: "m3", message: messages[2]!, authorName: "ella", authorSession: agentElla, replyCount: 0 },
+      // Even if a caller accidentally passes nothing (or even sessions with "ella"), human handle takes precedence!
+      { id: "m4", message: messages[3]!, authorName: "ella", replyCount: 0 },
+      { id: "m5", message: messages[4]!, authorName: "someone", replyCount: 0 },
+      { id: "m6", message: messages[5]!, authorName: "someone", replyCount: 0 },
+    ];
+    const cp = await renderTui(
+      <ConversationPane
+        width={120}
+        height={36}
+        target={{ kind: "standalone", sessionId: "s_ella" }}
+        conversationId="standalone:s_ella"
+        title="ella"
+        headerDoors={{ showOpenSession: true, artifactsCount: 0 }}
+        narrowMode={false}
+        awaitingTotal={0}
+        posts={posts}
+        artifacts={[]}
+        sessions={sessions}
+        myAccountIds={[MY_ID]}
+        nowMs={NOW}
+        focusedRegion="composer"
+        selectedPostIndex={0}
+        unreadBelowCount={0}
+        draftKey="conv:id"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "Message ella",
+          compactLabel: "Message ella",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onOpenThread={() => {}}
+        onOpenArtifactBrowser={() => {}}
+        onReviewPermission={() => {}}
+        onAnswerRequest={() => {}}
+      />,
+      { columns: 120, rows: 36 },
+    );
+    try {
+      assertCases(cp.lastFrame());
+    } finally {
+      await cp.unmount();
+    }
+  });
+
+  it("preserves TeamPage scroll position on live refresh when scrolled up, and updates '↑ 1 with new replies' (A34@1)", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t_a", boardProfile: "alpha-ella" });
+    const makeThreads = (replyOnThread2: boolean): BoardThreadSummary[] =>
+      Array.from({ length: 24 }, (_, i) => {
+        const n = i + 1;
+        const pad = String(n).padStart(2, "0");
+        const hasNew = replyOnThread2 && n === 2;
+        return {
+          id: `th_${pad}`,
+          channel: "hq/alpha",
+          title: `Thread ${pad} topic`,
+          rootText: `Thread ${pad} topic`,
+          preview: hasNew ? "Brand new reply arrived" : `Latest reply ${pad}`,
+          authorLabel: "@alpha-ella",
+          latestAuthorLabel: "@alpha-ella",
+          latestAuthorBy: { profile: "alpha-ella" },
+          isHuman: false,
+          labels: {},
+          replyCount: hasNew ? 3 : 2,
+          createdAt: localIso(2026, 12, 9, 9, n),
+          updatedAt: hasNew ? localIso(2026, 12, 9, 14, 0) : localIso(2026, 12, 9, 9, n + 1),
+        };
+      });
+
+    let rs = emptyReadState(localIso(2026, 12, 8, 0, 0));
+    for (let n = 1; n <= 24; n++) {
+      rs = markThreadSeen(rs, `th_${String(n).padStart(2, "0")}`, 2, localIso(2026, 12, 9, 12, 0));
+    }
+    const scrollboxRef: { current: ScrollBoxRenderable | null } = { current: null };
+    let triggerLiveReply!: () => void;
+
+    function LiveTeamPageHarness() {
+      const [hasReply, setHasReply] = useState(false);
+      triggerLiveReply = () => setHasReply(true);
+      const page = buildTeamPage({
+        threads: makeThreads(hasReply),
+        channel: "hq/alpha",
+        readState: rs,
+        sessions: [ella],
+        myAccountIds: [MY_ID],
+      });
+      return (
+        <TeamPage
+          width={80}
+          height={24}
+          title="#alpha"
+          subtitle="1 agent · ella answers first"
+          items={page.rows}
+          selectedIndex={page.rows.length - 1}
+          listFocused={true}
+          boxFocused={false}
+          narrowMode={true}
+          awaitingTotal={0}
+          nowMs={NOW}
+          scrollboxRef={scrollboxRef}
+          draftKey="conv:team:t_a"
+          draftsRef={{ current: {} }}
+          resolveAudience={() => ({
+            label: "New thread in #alpha",
+            compactLabel: "New thread in #alpha",
+            guestInvites: [],
+            tone: "default",
+          })}
+          onSubmitDraft={() => {}}
+          onFocusComposer={() => {}}
+          onOpenItem={() => {}}
+        />
+      );
+    }
+
+    const tui = await renderTui(<LiveTeamPageHarness />, { columns: 80, rows: 24 });
+    try {
+      await tui.settle();
+      const sb = scrollboxRef.current!;
+      expect(sb).toBeTruthy();
+      // Initially scrolled to the bottom (showing Thread 24 right above the composer)
+      expect(sb.scrollTop).toBeGreaterThan(20);
+      expect(tui.lastFrame()).toContain("▸ Thread 24 topic");
+      expect(tui.lastFrame()).not.toContain("with new replies");
+
+      // Scroll up to offset 12 (thread 2 is still wholly above offset 12)
+      sb.scrollTo(12);
+      await tui.settle();
+      expect(Math.round(sb.scrollTop)).toBe(12);
+
+      // Live refresh: thread 2 receives a new reply while user is reading at offset 12
+      triggerLiveReply();
+      await tui.settle();
+      await tui.settle();
+
+      // Viewport MUST stay at offset 12 (no snap back to bottom!), AND header now reports `↑ 1 with new replies`!
+      expect(Math.round(sb.scrollTop)).toBe(12);
+      expect(tui.lastFrame()).toContain("↑ 1 with new replies");
     } finally {
       await tui.unmount();
     }

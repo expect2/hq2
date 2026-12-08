@@ -3,6 +3,18 @@ import { memo } from "react";
 import { T } from "../tokens.js";
 import { displayWidth } from "../text-wrap.js";
 
+/** Scrollbox contentOptions to anchor short content at the bottom (Slack-style) while overflowing content scrolls normally. */
+export const BOTTOM_ANCHOR_CONTENT_OPTIONS = {
+  minHeight: "100%" as const,
+  justifyContent: "flex-end" as const,
+};
+
+/** Scrollbox contentOptions to reset top-alignment for empty/loading/welcome/filtered states. */
+export const TOP_ALIGN_CONTENT_OPTIONS = {
+  minHeight: 0,
+  justifyContent: "flex-start" as const,
+};
+
 /** Left-edge neutral bar `▌` for your own message turns (A30). */
 export const YOUR_BAND_BORDER: BorderCharacters = {
   topLeft: "▌",

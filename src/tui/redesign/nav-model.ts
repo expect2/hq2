@@ -602,29 +602,40 @@ export function formatMessageClockTime(iso: string | undefined, nowMs = Date.now
   return `${d.getDate()} ${MONTH_NAMES[d.getMonth()]} ${hm}`;
 }
 
-/** Stable identity key for deciding whether two consecutive messages belong to the same speaker turn. */
+/**
+ * Stable identity key for deciding whether two consecutive messages belong to the same speaker turn:
+ * - `isMe` -> `"me"`
+ * - `by?.profile` present -> `"profile:" + by.profile.trim().toLowerCase()` (keeps distinct agents sharing one display name apart)
+ * - `!by?.profile && by?.handle` present -> `"handle:" + by.handle.trim()` (exact case-sensitive human handle)
+ * - `!by?.profile && !by?.handle && authorSession` -> `"session:" + authorSession.id`
+ * - Otherwise (unresolved / authorless / name-only without handle) -> `null` (never collapsed into one turn).
+ */
 export function speakerTurnKey(opts: {
   isMe: boolean;
-  isAgent: boolean;
-  authorName: string;
-  handle?: string;
-}): string {
+  by?: BoardMessage["by"];
+  authorSession?: Pick<AgentSession, "id"> | null;
+}): string | null {
   if (opts.isMe) return "me";
-  if (opts.isAgent) return `agent:${opts.authorName.trim().toLowerCase()}`;
-  const handle = opts.handle?.trim();
-  return handle ? `human:${handle}` : `human:${opts.authorName.trim().toLowerCase()}`;
+  const profile = opts.by?.profile?.trim();
+  if (profile) return `profile:${profile.toLowerCase()}`;
+  const handle = opts.by?.handle?.trim();
+  if (handle) return `handle:${handle}`;
+  if (opts.authorSession) return `session:${opts.authorSession.id}`;
+  return null;
 }
 
 /**
- * True when `cur` continues `prev`'s speaker turn: same speaker, same calendar day, within 5 minutes (`<= 5 * 60_000` ms),
- * and not separated by a boundary (day break, marker, hidden gap, artifact, request, pending change).
+ * True when `cur` continues `prev`'s speaker turn: same non-null speaker identity, same calendar day,
+ * within 5 minutes (`<= 5 * 60_000` ms), and not separated by a boundary (day break, marker, hidden gap,
+ * artifact, request, pending change).
  */
 export function canGroupSpeakerTurn(
-  prev: { speakerKey: string; createdAt: string; pending?: boolean; breaksAfter?: boolean },
-  cur: { speakerKey: string; createdAt: string; pending?: boolean; breaksBefore?: boolean },
+  prev: { speakerKey: string | null; createdAt: string; pending?: boolean; breaksAfter?: boolean },
+  cur: { speakerKey: string | null; createdAt: string; pending?: boolean; breaksBefore?: boolean },
 ): boolean {
   if (prev.breaksAfter || cur.breaksBefore) return false;
   if (prev.pending || cur.pending) return false;
+  if (!prev.speakerKey || !cur.speakerKey) return false;
   if (prev.speakerKey !== cur.speakerKey) return false;
   const prevDay = calendarDayKey(prev.createdAt);
   const curDay = calendarDayKey(cur.createdAt);
