@@ -3490,7 +3490,7 @@ export function WorkspaceApp({
       // Known slash commands typed here run, as in the main composer (the completion list offers
       // them in this box), even while the thread is loading or failed to load, so e.g. /activity
       // still gets you out. Text that merely starts with "/" (a path) is posted as a reply.
-      // /teleport is handled below; /queue targets an agent session, so it stays a reply here.
+      // /queue targets an agent session, so it stays a reply here.
       {
         const commandText = livePlainText.trim();
         const first = commandText.split(/\s+/)[0]!.toLowerCase();
@@ -3499,7 +3499,7 @@ export function WorkspaceApp({
           pushToast("warn", `Unknown command "${first}". Type /help for commands.`);
           return;
         }
-        if (kind === "command" && first !== "/teleport" && first !== "/queue") {
+        if (kind === "command" && first !== "/queue") {
           draftsRef.current[activeThreadDraftKeyRef.current] = "";
           panelPromptRef.current?.setText("");
           await runSlashCommand(commandText);
@@ -3523,13 +3523,6 @@ export function WorkspaceApp({
       const submittedKey = activeThreadDraftKeyRef.current;
       const settleRetry = !text ? unsettledDecisionRetries[tid] ?? null : null;
       if ((!text && !settleRetry) || inFlightSendKeysRef.current.has(submittedKey)) return;
-      if (!settleRetry && (text === "/teleport" || text.startsWith("/teleport "))) {
-        draftsRef.current[submittedKey] = "";
-        panelPromptRef.current?.setText("");
-        const requestedHost = text.slice("/teleport".length).trim();
-        openTeleportForCurrentView(requestedHost || undefined);
-        return;
-      }
       if (!settleRetry && hasAmbiguousRecipient(text, true)) return;
 
       const currentConvId = activeConvId;

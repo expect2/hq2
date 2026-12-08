@@ -18,6 +18,7 @@ describe("slash command recognition (shared by the main and thread composers)", 
     for (const t of ["/artifacts", "/settings", "/participants", "/take-control", "/new-group", "/queue ship it", "/teleport garcia"]) {
       expect(classifySlashInput(t), t).toBe("command");
     }
+    expect(classifySlashInput("/TELEPORT garcia")).toBe("command");
     expect(classifySlashInput("/artifact")).toBe("unknown");
     expect(classifySlashInput("/tmp/build.log has the trace")).toBe("text");
     expect(classifySlashInput("/etc is read-only")).toBe("text");
