@@ -395,10 +395,17 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
                   : metaWork.state === "interrupted"
                     ? "○"
                     : "✓";
+            const workModel = w.model ?? w.settings.model;
+            const workEffort = w.settings.effort;
+            const modelBits = [
+              ...(workModel ? [workModel] : []),
+              ...(workEffort && !(workModel && workModel.toLowerCase().endsWith(`-${workEffort.toLowerCase()}`)) ? [workEffort] : []),
+            ];
+            const modelSuffix = modelBits.length > 0 ? ` · ${modelBits.join(" · ")}` : "";
             const rightMeta = `${metaWork.workId} · ${metaWork.branch}`;
             const rightBudget = Math.min(rightMeta.length, Math.max(14, Math.floor(innerW * 0.36)));
             const leftBudget = Math.max(14, innerW - rightBudget - 6);
-            const leftText = `"${metaWork.title}" · ${stateWord}`;
+            const leftText = `"${metaWork.title}" · ${stateWord}${modelSuffix}`;
             return (
               <box
                 key={w.id}

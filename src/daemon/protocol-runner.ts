@@ -1081,6 +1081,11 @@ export class ProtocolSessionManager {
         timestamp: new Date().toISOString(),
       });
       this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
+      this.hooks.onTurnCompleted?.(entry.sessionId, {
+        succeeded: false,
+        hadError: true,
+        interrupted: true,
+      });
     }
   }
 

@@ -283,6 +283,8 @@ export interface TeamThreadWorkSummary {
   title: string;
   state: WorkStatus;
   asksYou: boolean;
+  model?: string;
+  effort?: string;
 }
 
 export interface TeamThreadRow {
@@ -380,6 +382,8 @@ export function buildTeamPage(options: {
       title: s.work.title,
       state: s.work.state,
       asksYou: Boolean(s.pendingInteraction || (s.pendingInteractions && s.pendingInteractions.length > 0) || s.status === "waiting_for_input"),
+      ...(s.model ?? s.settings.model ? { model: s.model ?? s.settings.model } : {}),
+      ...(s.settings.effort ? { effort: s.settings.effort } : {}),
     });
     worksByThread.set(s.work.threadId, list);
   }

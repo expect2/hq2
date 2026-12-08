@@ -3365,7 +3365,7 @@ export function WorkspaceApp({
         id: "team-settings",
         title: `Team settings: #${team.name}`,
         section: "Actions",
-        detail: `subagents: ${team.subagents ?? "on"} · helpers: ${team.ephemeralSubagents ?? "default"}`,
+        detail: `subagents: ${team.subagents ?? "on"} · helpers: ${team.ephemeralSubagents ?? "default"}${team.ephemeralEffort && team.ephemeralEffort !== "inherit" ? ` · effort: ${team.ephemeralEffort}` : ""}`,
         shortcut: "/team-settings",
         run: () => setDialog({ kind: "team-settings", team }),
       });
@@ -7372,22 +7372,37 @@ export function WorkspaceApp({
         />
       ) : null}
 
-      {dialog?.kind === "team-settings" ? (
-        <TeamSettingsModal
-          team={snapshot.teams.find((t) => t.id === dialog.team.id) ?? dialog.team}
-          onSave={async (params) => {
-            if (!backend.updateTeamSettings) {
-              throw new Error("Updating team settings needs the updated hq2d daemon.");
-            }
-            const updated = await backend.updateTeamSettings(params);
-            pushToast(
-              "info",
-              `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}).`,
-            );
-          }}
-          onClose={() => setDialog(null)}
-        />
-      ) : null}
+      {dialog?.kind === "team-settings" ? (() => {
+        const liveTeam = snapshot.teams.find((t) => t.id === dialog.team.id) ?? dialog.team;
+        const teamHarnesses = Array.from(
+          new Set(
+            snapshot.sessions
+              .filter((s) => s.teamId === liveTeam.id && s.kind !== "work" && s.kind !== "assistant")
+              .map((s) => s.harness),
+          ),
+        );
+        return (
+          <TeamSettingsModal
+            team={liveTeam}
+            teamHarnesses={teamHarnesses}
+            onSave={async (params) => {
+              if (!backend.updateTeamSettings) {
+                throw new Error("Updating team settings needs the updated hq2d daemon.");
+              }
+              const updated = await backend.updateTeamSettings(params);
+              const effPart =
+                updated.ephemeralEffort && updated.ephemeralEffort !== "inherit"
+                  ? `, effort: ${updated.ephemeralEffort}`
+                  : "";
+              pushToast(
+                "info",
+                `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}${effPart}).`,
+              );
+            }}
+            onClose={() => setDialog(null)}
+          />
+        );
+      })() : null}
 
       {dialog?.kind === "notification-auth" ? (() => {
         const req = dialog.request;
