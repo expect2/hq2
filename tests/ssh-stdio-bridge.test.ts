@@ -234,9 +234,10 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     // Both handshakes must match the exact persistent socket daemon PID & advertise capabilities
     expect(client1.handshake.pid).toBe(daemonPid);
     expect(client2.handshake.pid).toBe(daemonPid);
-    expect(client1.handshake.capabilities).toEqual(["stdio-socket-bridge"]);
-    expect(client2.handshake.capabilities).toEqual(["stdio-socket-bridge"]);
-    expect(client1.handshake.capabilities).not.toContain("teleport-v1");
+    expect(client1.handshake.capabilities).toContain("stdio-socket-bridge");
+    expect(client1.handshake.capabilities).toContain("teleport-v1");
+    expect(client2.handshake.capabilities).toContain("stdio-socket-bridge");
+    expect(client2.handshake.capabilities).toContain("teleport-v1");
 
     // Mutate daemon state through client 1 so we can verify state persists across reconnects
     await client1.peer.call("workspace.setLastConversation", {
@@ -668,7 +669,7 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     expect(snap.hostAlias).toBe("prev-box");
     expect(proxy.handshake?.previewMode).toBe(true);
     expect(proxy.hasCapability("stdio-socket-bridge")).toBe(true);
-    expect(proxy.hasCapability("teleport-v1")).toBe(false);
+    expect(proxy.hasCapability("teleport-v1")).toBe(true);
     expect(proxy.state.status).toBe("connected");
     expect(proxy.state.lastError).toBeUndefined();
   }, 20_000);
