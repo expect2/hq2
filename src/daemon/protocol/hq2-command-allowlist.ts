@@ -108,7 +108,7 @@ const COUNT_RE = /^[1-9][0-9]{0,5}$/;
 
 /**
  * Parses `rest` as positionals followed by flags from `allowed` (`flag -> "bool" | value check`),
- * each at most once. Returns null for anything else.
+ * each at most once. Returns false for anything else.
  */
 function matchShape(
   rest: string[],
@@ -122,8 +122,10 @@ function matchShape(
   let i = positionals;
   while (i < rest.length) {
     const flag = rest[i]!;
+    // Own keys only: `--constructor`, `--toString` or `--__proto__` must not find an inherited value.
+    if (!Object.hasOwn(allowed, flag) || seen.has(flag)) return false;
     const rule = allowed[flag];
-    if (!rule || seen.has(flag)) return false;
+    if (rule !== "bool" && typeof rule !== "function") return false;
     seen.add(flag);
     if (rule === "bool") {
       i += 1;
@@ -136,8 +138,20 @@ function matchShape(
   return exclusive.filter((f) => seen.has(f)).length <= 1;
 }
 
-/** True when `cmd` is exactly one of the allowlisted hq2 coordination command shapes. */
+/**
+ * True when `cmd` is exactly one of the allowlisted hq2 coordination command shapes. Never throws:
+ * any unexpected error means "not auto-approved", so the request goes to the human.
+ */
 export function isAutoApprovableHq2Command(cmd: string): boolean {
+  try {
+    return matchHq2Command(cmd);
+  } catch {
+    return false;
+  }
+}
+
+function matchHq2Command(cmd: string): boolean {
+  if (typeof cmd !== "string") return false;
   const words = parseShellWords(cmd.trim());
   if (!words || words[0] !== "hq2") return false;
   const [, sub, ...rest] = words;

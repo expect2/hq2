@@ -857,6 +857,17 @@ describe("hq2 command allowlist (auto-approval without a human)", () => {
     "hq2 board read general --tail ten",
     "hq2 peek miles --lines 40 extra",
     "hq2 peers --verbose",
+    // inherited Object properties are not declared flags
+    "hq2 peers --constructor",
+    "hq2 peers constructor",
+    "hq2 send miles hi --toString",
+    "hq2 send miles hi --__proto__",
+    "hq2 send miles hi --hasOwnProperty x",
+    "hq2 board read general --valueOf 3",
+    "hq2 peek miles --__proto__ 5",
+    "hq2 send miles hi __proto__ x",
+    "hq2 peek miles toString 5",
+    "hq2 board read general constructor",
     "hq2 whoami --json",
     "hq2 board post general",
     "hq2 board post general one two",
@@ -889,6 +900,14 @@ describe("hq2 command allowlist (auto-approval without a human)", () => {
     "hq2 send miles 'unbalanced",
     "hq2 send miles 'line one\nline two' \nrm x",
   ])("sends %s to Activity", (cmd) => {
+    expect(() => isAutoApprovableHq2Command(cmd)).not.toThrow();
     expect(isAutoApprovableHq2Command(cmd)).toBe(false);
+  });
+
+  it("never throws, even on input it doesn't expect", () => {
+    for (const bad of [undefined, null, 42, {}, ["hq2", "whoami"]] as unknown[]) {
+      expect(() => isAutoApprovableHq2Command(bad as string)).not.toThrow();
+      expect(isAutoApprovableHq2Command(bad as string)).toBe(false);
+    }
   });
 });
