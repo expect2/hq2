@@ -5911,6 +5911,15 @@ export class Hq2Daemon {
             mentions.qualified.has(`hq2/${helperProfileLower}`)),
       );
 
+    const mentionsAll =
+      mentions.bare.has("all") ||
+      mentions.profiles.has("all") ||
+      mentions.qualified.has("hq2/all");
+    // `@all` broadcasts NEVER wake or start a pass on `kind === "work"` helpers.
+    if (mentionsAll && !mentionsHelper) {
+      return;
+    }
+
     const persistentSessions = this.getMergedSessions().filter((s) => s.kind !== "work");
     const mentionsPersistentAgent = persistentSessions.some((s) => {
       const prof = s.boardProfile?.toLowerCase();
@@ -6071,6 +6080,14 @@ export class Hq2Daemon {
       session: this.enrichSessionWithPending(params.workSession),
     });
     this.broadcastSnapshot();
+
+    if (
+      work.passSeq !== nextPassSeq ||
+      work.state !== "running" ||
+      params.workSession.desiredState !== "running"
+    ) {
+      return;
+    }
 
     await this.protocolManager
       .sendMessage(params.workSession, text, {
@@ -6422,6 +6439,24 @@ export class Hq2Daemon {
       }
     }
 
+    // Re-check pass ownership & running state AFTER the awaited Board post:
+    // if `stopWork` / `completeWork` / a newer pass ran while Board was posting,
+    // NEVER dispatch the stopped instruction to the harness!
+    if (
+      work.passSeq !== nextPassSeq ||
+      work.state !== "running" ||
+      workSession.desiredState !== "running"
+    ) {
+      return {
+        workId: work.workId,
+        sessionId: workSession.id,
+        state: work.state,
+        queued: false,
+        branch: work.branch,
+        worktreePath: work.worktreePath,
+      };
+    }
+
     const res = await this.protocolManager.sendMessage(workSession, message, {
       source: {
         kind: caller ? "peer" : "human",
@@ -6454,6 +6489,9 @@ export class Hq2Daemon {
     await this.protocolManager.stopSession(workSession.id, { clearQueue: true });
     if (workSession.work.state === "running") {
       workSession.work.state = "interrupted";
+      const activePass = this.ensureWorkPassRecord(workSession.work, workSession.work.passSeq);
+      activePass.resultStatus = "interrupted";
+      activePass.deliveredAt = activePass.deliveredAt ?? new Date().toISOString();
     }
     workSession.desiredState = "stopped";
     workSession.status = "stopped";
@@ -6938,10 +6976,27 @@ export class Hq2Daemon {
         `Diff stat:\n${diffBlock}`,
         `\nSummary:\n${summary}`,
       ].join("\n");
+      const helperThreadSuffix = work.helperThreadId ? ` · thread ${work.helperThreadId}` : "";
+      const issueLine =
+        boundIssueThreadId && boundIssueThreadId !== work.helperThreadId
+          ? `helper ${work.workId} finished pass ${completedPassSeq} · ${statusWord}${helperThreadSuffix}`
+          : undefined;
+
+      // Persist this completed pass's immutable snapshot on its own WorkPassRecord so independent
+      // per-leg retries always use the original pass's result even after a later pass starts!
+      passRecord.resultStatus = statusWord;
+      passRecord.resultSummary = summary;
+      passRecord.resultHead = head;
+      passRecord.resultDiffStat = diffStat;
+      passRecord.resultMessage = message;
+      if (issueLine) {
+        passRecord.issueNoteLine = issueLine;
+      }
+      this.saveState();
 
       // 1. Post the pass report into the helper's dedicated thread (at most once per pass).
       if (work.helperThreadId && !passRecord.resultPostedAt) {
-        const posted = await this.postHelperThreadReply(workSession, message);
+        const posted = await this.postHelperThreadReply(workSession, passRecord.resultMessage);
         if (posted) {
           passRecord.resultPostedAt = new Date().toISOString();
           this.saveState();
@@ -6952,11 +7007,13 @@ export class Hq2Daemon {
       if (
         boundIssueThreadId &&
         boundIssueThreadId !== work.helperThreadId &&
-        !passRecord.issueNotePostedAt
+        !passRecord.issueNotePostedAt &&
+        passRecord.issueNoteLine
       ) {
-        const helperThreadSuffix = work.helperThreadId ? ` · thread ${work.helperThreadId}` : "";
-        const issueLine = `helper ${work.workId} finished pass ${completedPassSeq} · ${statusWord}${helperThreadSuffix}`;
-        const postedNote = await this.postIssueThreadNote(boundIssueThreadId, issueLine);
+        const postedNote = await this.postIssueThreadNote(
+          boundIssueThreadId,
+          passRecord.issueNoteLine,
+        );
         if (postedNote) {
           passRecord.issueNotePostedAt = new Date().toISOString();
           this.saveState();
@@ -6983,7 +7040,7 @@ export class Hq2Daemon {
           } else {
             const deliveredNow = await this.deliverMessageToWorkOwner(
               requester,
-              message,
+              passRecord.resultMessage,
               work,
               completedPassSeq,
             );
@@ -7013,8 +7070,8 @@ export class Hq2Daemon {
    * Delivers a work result or restart-interruption notice back to the requesting persistent agent
    * strictly as peer traffic (`isHuman: false`, `steerIfBusy: false`) so it NEVER interrupts
    * or mid-run steers an active turn of the requester. Returns `true` when accepted by a running
-   * requester; if the requester is stopped, queues in-memory (and returns `false` so `startSession`
-   * can also re-deliver after a daemon restart).
+   * requester; if the requester is stopped or delivery throws/rejects, returns `false` so the
+   * receipt stays pending for recovery.
    */
   private async deliverMessageToWorkOwner(
     owner: AgentSession,
@@ -7029,18 +7086,26 @@ export class Hq2Daemon {
         });
         return false;
       }
-      await this.protocolManager
-        .sendMessage(owner, message, {
+      try {
+        const res = await this.protocolManager.sendMessage(owner, message, {
           source: { kind: "peer", label: `work:${work.workId}`, channel: work.channel },
           steerIfBusy: false,
-        })
-        .catch((err) => {
+        });
+        if (res?.rejected) {
           this.log(
             "warn",
-            `Failed to deliver work result ${work.workId} to ${owner.name}: ${err instanceof Error ? err.message : String(err)}`,
+            `Work result ${work.workId} rejected for ${owner.name}: ${res.error ?? "rejected"}`,
           );
-        });
-      return true;
+          return false;
+        }
+        return true;
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to deliver work result ${work.workId} to ${owner.name}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return false;
+      }
     }
 
     // Interactive tmux fallback: hold durably in `queuedWakeups` with isHuman: false.
@@ -7066,6 +7131,61 @@ export class Hq2Daemon {
     return true;
   }
 
+  private async recoverPendingBoardLegsForPass(
+    ws: AgentSession,
+    passRecord: WorkPassRecord,
+  ): Promise<boolean> {
+    const work = ws.work;
+    if (!work) return false;
+    const pSeq = passRecord.passSeq;
+    // Only recover Board posts for passes that actually completed a non-interrupted turn!
+    const hasCompletedResult =
+      (passRecord.resultStatus !== undefined && passRecord.resultStatus !== "interrupted") ||
+      (passRecord.resultStatus === undefined && work.state === "review" && pSeq === work.passSeq);
+    if (!hasCompletedResult) return false;
+
+    const boundIssueThreadId = passRecord.issueThreadId ?? work.threadId;
+    const statusWord = passRecord.resultStatus ?? "completed";
+    const head = passRecord.resultHead ?? work.lastHead ?? "unknown";
+    const diffStat = passRecord.resultDiffStat ?? work.lastDiffStat;
+    const summary = passRecord.resultSummary ?? work.lastResultSummary ?? "(no summary text produced)";
+    const helperMessage =
+      passRecord.resultMessage ??
+      [
+        `[Work result: ${work.workId} — "${work.title}"${boundIssueThreadId ? ` · thread ${boundIssueThreadId}` : ""}]`,
+        `Pass: ${pSeq} · Requested by: ${passRecord.requesterName || work.ownerName}`,
+        `Status: ${statusWord} · state: review (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+        `Branch: ${work.branch} · HEAD: ${head} · Folder: ${work.worktreePath}`,
+        `Diff stat:\n${diffStat?.trim() || "(no diff)"}`,
+        `\nSummary:\n${summary}`,
+      ].join("\n");
+    const helperThreadSuffix = work.helperThreadId ? ` · thread ${work.helperThreadId}` : "";
+    const issueLine =
+      passRecord.issueNoteLine ??
+      `helper ${work.workId} finished pass ${pSeq} · ${statusWord}${helperThreadSuffix}`;
+
+    let changed = false;
+    if (work.helperThreadId && !passRecord.resultPostedAt) {
+      const posted = await this.postHelperThreadReply(ws, helperMessage);
+      if (posted) {
+        passRecord.resultPostedAt = new Date().toISOString();
+        changed = true;
+      }
+    }
+    if (
+      boundIssueThreadId &&
+      boundIssueThreadId !== work.helperThreadId &&
+      !passRecord.issueNotePostedAt
+    ) {
+      const postedNote = await this.postIssueThreadNote(boundIssueThreadId, issueLine);
+      if (postedNote) {
+        passRecord.issueNotePostedAt = new Date().toISOString();
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   private async flushUndeliveredWorkResultsForOwner(owner: AgentSession): Promise<void> {
     if (owner.desiredState !== "running") return;
     const workSessions = this.state.sessions.filter(
@@ -7082,12 +7202,31 @@ export class Hq2Daemon {
       if (work.passes && Object.keys(work.passes).length > 0) {
         const sorted = Object.values(work.passes).sort((a, b) => a.passSeq - b.passSeq);
         for (const p of sorted) {
-          if (p.requesterSessionId !== owner.id) continue;
-          if (p.deliveredAt) continue;
           const isFinishedPass =
-            p.passSeq < work.passSeq || work.state === "review" || work.state === "interrupted";
+            Boolean(p.resultStatus) ||
+            (p.passSeq === work.passSeq && (work.state === "review" || work.state === "interrupted"));
           if (!isFinishedPass) continue;
-          passesToCheck.push(p);
+
+          const belongsToOwner = p.requesterSessionId === owner.id;
+          const belongsToTeam = Boolean(ws.teamId && ws.teamId === owner.teamId);
+          if (!belongsToOwner && !belongsToTeam) continue;
+
+          const boundIssueThreadId = p.issueThreadId ?? work.threadId;
+          const hasCompletedResult =
+            (p.resultStatus !== undefined && p.resultStatus !== "interrupted") ||
+            (p.resultStatus === undefined && work.state === "review" && p.passSeq === work.passSeq);
+          const needsHelperPost =
+            hasCompletedResult && Boolean(work.helperThreadId) && !p.resultPostedAt;
+          const needsIssueNote =
+            hasCompletedResult &&
+            Boolean(boundIssueThreadId) &&
+            boundIssueThreadId !== work.helperThreadId &&
+            !p.issueNotePostedAt;
+          const needsRequesterDelivery = belongsToOwner && !p.deliveredAt;
+
+          if (needsHelperPost || needsIssueNote || needsRequesterDelivery) {
+            passesToCheck.push(p);
+          }
         }
       } else if (
         work.ownerSessionId === owner.id &&
@@ -7099,6 +7238,19 @@ export class Hq2Daemon {
 
       for (const passRecord of passesToCheck) {
         const pSeq = passRecord.passSeq;
+        if (this.inFlightWorkCompletions.has(`${ws.id}:${pSeq}`)) continue;
+
+        // Legs 1 & 2: independently recover any missing helper-thread post or issue-thread note
+        // using this pass's stored snapshot (without re-delivering to an already-notified requester!).
+        if (await this.recoverPendingBoardLegsForPass(ws, passRecord)) {
+          anyChanged = true;
+        }
+
+        // Leg 3: deliver to THIS pass's requester ONLY if `deliveredAt` is still unset!
+        if (passRecord.requesterSessionId !== owner.id || passRecord.deliveredAt) {
+          continue;
+        }
+
         const wakeupId = `work-${work.workId}-${pSeq}`;
         const alreadyInWakeups = owner.queuedWakeups.some((w) => w.id === wakeupId);
         const alreadyInProto = alreadyQueued.some(
@@ -7107,46 +7259,6 @@ export class Hq2Daemon {
               (m.includes(`Pass: ${pSeq} `) || !m.includes("Pass: "))) ||
             m.includes(`[Work interrupted: ${work.workId}`),
         );
-        const boundIssueThreadId = passRecord.issueThreadId ?? work.threadId;
-        const isInterrupted = work.state === "interrupted" && pSeq === work.passSeq;
-        const message = isInterrupted
-          ? [
-              `[Work interrupted: ${work.workId} — "${work.title}"]`,
-              `hq2d restarted while this work was running. Nothing was re-run automatically.`,
-              `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
-              `Resume with \`hq2 spawn send ${work.workId} "<instructions>"\` or close with \`hq2 spawn done ${work.workId}\`.`,
-            ].join("\n")
-          : [
-              `[Work result: ${work.workId} — "${work.title}"${boundIssueThreadId ? ` · thread ${boundIssueThreadId}` : ""}]`,
-              `Pass: ${pSeq} · Requested by: ${passRecord.requesterName || owner.name}`,
-              `Status: completed · state: ${work.state} (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
-              `Branch: ${work.branch} · HEAD: ${work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
-              `Diff stat:\n${work.lastDiffStat?.trim() || "(no diff)"}`,
-              `\nSummary:\n${work.lastResultSummary ?? "(no summary text produced)"}`,
-            ].join("\n");
-
-        if (!isInterrupted && work.helperThreadId && !passRecord.resultPostedAt) {
-          const posted = await this.postHelperThreadReply(ws, message);
-          if (posted) {
-            passRecord.resultPostedAt = new Date().toISOString();
-            anyChanged = true;
-          }
-        }
-        if (
-          !isInterrupted &&
-          boundIssueThreadId &&
-          boundIssueThreadId !== work.helperThreadId &&
-          !passRecord.issueNotePostedAt
-        ) {
-          const helperThreadSuffix = work.helperThreadId ? ` · thread ${work.helperThreadId}` : "";
-          const issueLine = `helper ${work.workId} finished pass ${pSeq} · completed${helperThreadSuffix}`;
-          const postedNote = await this.postIssueThreadNote(boundIssueThreadId, issueLine);
-          if (postedNote) {
-            passRecord.issueNotePostedAt = new Date().toISOString();
-            anyChanged = true;
-          }
-        }
-
         if (alreadyInWakeups || alreadyInProto) {
           passRecord.deliveredAt = new Date().toISOString();
           work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, pSeq);
@@ -7154,6 +7266,30 @@ export class Hq2Daemon {
           anyChanged = true;
           continue;
         }
+
+        const boundIssueThreadId = passRecord.issueThreadId ?? work.threadId;
+        const isInterrupted =
+          passRecord.resultStatus === "interrupted" ||
+          (!passRecord.resultStatus && work.state === "interrupted" && pSeq === work.passSeq);
+        const statusWord = passRecord.resultStatus ?? "completed";
+        const message =
+          passRecord.resultMessage ??
+          (isInterrupted
+            ? [
+                `[Work interrupted: ${work.workId} — "${work.title}"]`,
+                `hq2d restarted while this work was running. Nothing was re-run automatically.`,
+                `Branch: ${work.branch} · HEAD: ${passRecord.resultHead ?? work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
+                `Resume with \`hq2 spawn send ${work.workId} "<instructions>"\` or close with \`hq2 spawn done ${work.workId}\`.`,
+              ].join("\n")
+            : [
+                `[Work result: ${work.workId} — "${work.title}"${boundIssueThreadId ? ` · thread ${boundIssueThreadId}` : ""}]`,
+                `Pass: ${pSeq} · Requested by: ${passRecord.requesterName || owner.name}`,
+                `Status: ${statusWord} · state: review (worktree kept for follow-up via \`hq2 spawn send ${work.workId} "..."\` or close via \`hq2 spawn done ${work.workId}\`)`,
+                `Branch: ${work.branch} · HEAD: ${passRecord.resultHead ?? work.lastHead ?? "unknown"} · Folder: ${work.worktreePath}`,
+                `Diff stat:\n${(passRecord.resultDiffStat ?? work.lastDiffStat)?.trim() || "(no diff)"}`,
+                `\nSummary:\n${passRecord.resultSummary ?? work.lastResultSummary ?? "(no summary text produced)"}`,
+              ].join("\n"));
+
         const ok = await this.deliverMessageToWorkOwner(owner, message, work, pSeq);
         if (ok) {
           passRecord.deliveredAt = new Date().toISOString();
@@ -7199,6 +7335,20 @@ export class Hq2Daemon {
         await this.flushUndeliveredWorkResultsForOwner(s);
       }
     }
+
+    // Also recover any missing Board legs (helper thread post / issue thread note) for completed passes
+    // whose requester was human or removed.
+    let boardRecovered = false;
+    for (const ws of this.state.sessions) {
+      if (ws.kind !== "work" || !ws.work?.passes) continue;
+      const sorted = Object.values(ws.work.passes).sort((a, b) => a.passSeq - b.passSeq);
+      for (const p of sorted) {
+        if (await this.recoverPendingBoardLegsForPass(ws, p)) {
+          boardRecovered = true;
+        }
+      }
+    }
+    if (boardRecovered) this.saveState();
   }
 
   private enrichSessionWithPending(s: AgentSession): AgentSession {
@@ -11153,10 +11303,12 @@ export class Hq2Daemon {
           session.status = "stopped";
           session.statusDetail = "Interrupted by daemon restart";
           session.lastActivityAt = new Date(nowMs).toISOString();
+          const bootInterruptedPass = this.ensureWorkPassRecord(session.work, session.work.passSeq);
+          bootInterruptedPass.resultStatus = "interrupted";
           anyChanged = true;
           if (session.work.lastDeliveredPassSeq !== session.work.passSeq) {
             const workRef = session.work;
-            const passRecord = this.ensureWorkPassRecord(workRef, workRef.passSeq);
+            const passRecord = bootInterruptedPass;
             const targetRequesterId = passRecord.requesterSessionId ?? workRef.ownerSessionId;
             const repoRoot = session.repoRoot ?? dirname(workRef.worktreePath);
             const owner =

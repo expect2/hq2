@@ -1215,4 +1215,231 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
     expect(rmRes.removed).toBe(true);
     expect(existsSync(created.worktreePath)).toBe(false);
   });
+
+  describe("A36@1 Astra adversarial review regressions", () => {
+    async function createReviewFixture() {
+      const board = new InMemoryBoard();
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a36-review-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const { spawned, spawnProcess } = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+      const { team, sessions } = await daemon.createTeam({
+        name: "review",
+        cwd: repoDir,
+        slots: [{ name: "riley", harness: "claude" }],
+      });
+      const owner = sessions[0]!;
+      const issue = board.seed({
+        channel: team.boardChannel,
+        text: "Issue",
+        by: { handle: "operator" },
+      });
+      owner.activeBoardThreadIds = [issue.id];
+      owner.activeBoardThreadId = issue.id;
+      owner.status = "working";
+      const w = await daemon.spawnWork({ callerSessionId: owner.id, brief: "Review" });
+      await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const child = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      const work = () => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      const finish = async (summaryText = "Review complete") => {
+        child.emitStdout({
+          type: "assistant",
+          message: { content: [{ type: "text", text: summaryText }] },
+        });
+        child.emitStdout({ type: "result", subtype: "success", is_error: false });
+        await waitFor(() => Boolean(work().passes?.[1]?.deliveredAt));
+      };
+      return { daemon, board, owner, w, work, finish, issue, spawned, child };
+    }
+
+    it("1. confirmed stop during a slow Board post prevents that pass from reaching the harness, and a later pass can start cleanly", async () => {
+      const { daemon, owner, board, w, finish, spawned } = await createReviewFixture();
+      await finish();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let postStarted = false;
+      const brief = "Review the updated heading";
+      board.onReplyDelayMs = (id, text) => {
+        if (id === w.helperThreadId && text.includes(brief)) {
+          postStarted = true;
+          return held;
+        }
+      };
+
+      const followup = daemon
+        .sendToWork({ workId: w.workId, callerSessionId: owner.id, message: brief })
+        .catch(() => {});
+      await waitFor(() => postStarted);
+      try {
+        const stopped = await daemon.stopWork({ workId: w.workId, callerSessionId: owner.id });
+        expect(stopped.state).toBe("interrupted");
+      } finally {
+        release();
+      }
+      await followup;
+
+      const helperInputsAfterStop = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === w.sessionId)
+        .flatMap((s) => s.proc.writtenLines);
+      expect(helperInputsAfterStop.filter((input) => input.includes(brief))).toHaveLength(0);
+
+      // A later pass can still start with its own instruction
+      board.onReplyDelayMs = undefined;
+      const nextBrief = "Proceed with the replacement instruction";
+      const nextRes = await daemon.sendToWork({
+        workId: w.workId,
+        callerSessionId: owner.id,
+        message: nextBrief,
+      });
+      expect(nextRes.state).toBe("running");
+      const helperInputsAfterNext = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === w.sessionId)
+        .flatMap((s) => s.proc.writtenLines);
+      expect(helperInputsAfterNext.filter((input) => input.includes(nextBrief))).toHaveLength(1);
+      expect(helperInputsAfterNext.filter((input) => input.includes(brief))).toHaveLength(0);
+    });
+
+    it("2. keeps the requester's receipt pending when its first delivery fails, then retries cleanly on recovery", async () => {
+      const { daemon, owner, work, finish } = await createReviewFixture();
+      const manager = daemon.protocolManager as unknown as {
+        sendMessage: (session: AgentSession, message: string, ...rest: unknown[]) => Promise<unknown>;
+      };
+      const originalSend = manager.sendMessage.bind(manager);
+      let attempts = 0;
+      manager.sendMessage = (session: AgentSession, message: string, ...rest: unknown[]) => {
+        if (session.id === owner.id && message.includes("[Work result:")) {
+          attempts += 1;
+          if (attempts === 1) {
+            return Promise.reject(new Error("requester temporarily unavailable"));
+          }
+        }
+        return originalSend(session, message, ...rest);
+      };
+
+      const ended = finish().catch(() => {});
+      await waitFor(() => attempts === 1);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const markedBeforeRetry = Boolean(work().passes?.[1]?.deliveredAt);
+      const resultDeliveredBeforeRetry = work().resultDelivered;
+
+      await (daemon as unknown as { flushUndeliveredWorkResultsForOwner(s: AgentSession): Promise<void> })
+        .flushUndeliveredWorkResultsForOwner(owner);
+      await ended;
+
+      expect({
+        markedBeforeRetry,
+        resultDeliveredBeforeRetry,
+        attempts,
+        markedAfterRetry: Boolean(work().passes?.[1]?.deliveredAt),
+      }).toEqual({
+        markedBeforeRetry: false,
+        resultDeliveredBeforeRetry: false,
+        attempts: 2,
+        markedAfterRetry: true,
+      });
+    });
+
+    it("3. recovers a missing issue note independently after requester delivery (with zero duplicate requester sends) and preserves original pass snapshot after pass 2 starts", async () => {
+      const { daemon, board, owner, w, work, finish, issue, spawned } = await createReviewFixture();
+      board.onReplyDelayMs = (id) => {
+        if (id === issue.id) throw new Error("offline fixture");
+      };
+      await finish("Pass 1 original summary");
+      expect(work().passes?.[1]?.deliveredAt).toBeTruthy();
+      expect(work().passes?.[1]?.resultPostedAt).toBeTruthy();
+      expect(work().passes?.[1]?.issueNotePostedAt).toBeUndefined();
+      expect(work().passes?.[1]?.resultSummary).toBe("Pass 1 original summary");
+      expect(work().passes?.[1]?.issueNoteLine).toContain("finished pass 1");
+
+      const ownerMessagesBeforeRecovery = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === owner.id)
+        .flatMap((s) => s.proc.writtenLines)
+        .filter((l) => l.includes("Pass 1 original summary")).length;
+      expect(ownerMessagesBeforeRecovery).toBe(1);
+
+      // Even if pass 2 starts while pass 1's issue note is still pending, recovery posts pass 1's own note once!
+      board.onReplyDelayMs = undefined;
+      await daemon.sendToWork({
+        workId: w.workId,
+        callerSessionId: owner.id,
+        message: "Start pass 2 while pass 1 issue note recovers",
+      });
+      await (daemon as unknown as { flushUndeliveredWorkResultsForOwner(s: AgentSession): Promise<void> })
+        .flushUndeliveredWorkResultsForOwner(owner);
+
+      expect(
+        board.getThreadReplies(issue.id).filter((m) => m.text.includes("finished pass 1")),
+      ).toHaveLength(1);
+      expect(work().passes?.[1]?.issueNotePostedAt).toBeTruthy();
+
+      // Zero duplicate requester deliveries and zero duplicate helper-thread posts for pass 1!
+      const ownerMessagesAfterRecovery = spawned
+        .filter((s) => s.env.HQ2_SESSION_ID === owner.id)
+        .flatMap((s) => s.proc.writtenLines)
+        .filter((l) => l.includes("Pass 1 original summary")).length;
+      expect(ownerMessagesAfterRecovery).toBe(1);
+      expect(
+        board
+          .getThreadReplies(w.helperThreadId!)
+          .filter((m) => m.text.includes("Pass 1 original summary")),
+      ).toHaveLength(1);
+    });
+
+    it("4. a human @all reply in the companion thread leaves an idle helper asleep while ordinary replies still start a pass", async () => {
+      const { board, w, daemon, finish, work } = await createReviewFixture();
+      await finish();
+      const broadcastMsg = board.seed({
+        channel: w.helperChannel!,
+        threadId: w.helperThreadId!,
+        text: "@all status update",
+        by: { handle: "operator" },
+      });
+      await (
+        daemon as unknown as {
+          processBoardPollResult(res: {
+            messages: BoardMessage[];
+            candidateMessages?: BoardMessage[];
+            wakeups: [];
+          }): Promise<void>;
+        }
+      ).processBoardPollResult({
+        messages: [broadcastMsg],
+        candidateMessages: [broadcastMsg],
+        wakeups: [],
+      });
+      expect(work().passSeq).toBe(1);
+      expect(work().state).toBe("review");
+
+      // Ordinary follow-up reply without `@all` still starts pass 2 cleanly
+      const followUpMsg = board.seed({
+        channel: w.helperChannel!,
+        threadId: w.helperThreadId!,
+        text: "Please also add unit test coverage",
+        by: { handle: "operator" },
+      });
+      await (
+        daemon as unknown as {
+          processBoardPollResult(res: {
+            messages: BoardMessage[];
+            candidateMessages?: BoardMessage[];
+            wakeups: [];
+          }): Promise<void>;
+        }
+      ).processBoardPollResult({
+        messages: [followUpMsg],
+        candidateMessages: [followUpMsg],
+        wakeups: [],
+      });
+      expect(work().passSeq).toBe(2);
+      expect(work().state).toBe("running");
+    });
+  });
 });

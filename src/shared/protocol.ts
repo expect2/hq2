@@ -87,6 +87,13 @@ export interface WorkPassRecord {
   deliveredAt?: string;
   resultPostedAt?: string;
   issueNotePostedAt?: string;
+  /** Completed pass outcome & snapshot preserved for independent-leg retries even after a later pass starts. */
+  resultStatus?: "completed" | "failed" | "interrupted" | "quota_limited";
+  resultSummary?: string;
+  resultHead?: string;
+  resultDiffStat?: string;
+  resultMessage?: string;
+  issueNoteLine?: string;
 }
 
 export interface WorkMetadata {
