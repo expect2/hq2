@@ -1004,7 +1004,9 @@ export function WorkspaceApp({
       if (focusedSessionId) activeIds.add(focusedSessionId);
       // The daemon keeps the assistant out of `sessions`; without adding it here its chat never refreshed.
       const asst = assistantSessionRef.current;
-      const targets = [...snapshot.sessions, ...(asst ? [asst] : [])].filter((s) => activeIds.has(s.id));
+      const targets = [...snapshot.sessions, ...(asst && !snapshot.sessions.some((s) => s.id === asst.id) ? [asst] : [])].filter(
+        (s) => activeIds.has(s.id),
+      );
       for (const s of targets) {
         try {
           const limit = expandedTranscriptSessionsRef.current.has(s.id) ? 240 : 80;
@@ -1165,7 +1167,9 @@ export function WorkspaceApp({
   const lastAssistantSessionIdRef = useRef(assistantSessionId);
   useEffect(() => {
     // A reset assistant starts a new conversation: messages still waiting for the old one will never appear.
-    const reset = lastAssistantSessionIdRef.current !== assistantSessionId;
+    // Only a change between two real sessions is a reset; the first send creates the session (undefined → id).
+    const prevId = lastAssistantSessionIdRef.current;
+    const reset = Boolean(prevId && assistantSessionId && prevId !== assistantSessionId);
     lastAssistantSessionIdRef.current = assistantSessionId;
     setOptimisticPosts((prev) => {
       const mine = prev.filter((p) => p.convId === ASSISTANT_CONV_ID);
