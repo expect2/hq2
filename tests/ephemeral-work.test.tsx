@@ -2171,4 +2171,142 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(tpText).toContain("gemini-4-neon-medium");
     expect(tpText).not.toContain("gemini-4-neon-medium · medium");
   });
+
+  it("14. Astra A16 retry hardening: preserves requested model/effort across ACP reject, recover, no-catalog, and fallback, and reports failed starts to owner", async () => {
+    for (const mode of ["reject", "recover", "no-catalog", "fallback"] as const) {
+      const cwd = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), `hq2-work-acp-${mode}-`));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const wires = new Map<string, { models: string[]; prompts: string[] }>();
+      let requestedLowAccepted = false;
+      const catalog = ["gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
+      const spawnProcess: SpawnProcessFn = (_cmd, _args, options) => {
+        const proc = new FakeChildProcess();
+        const sid = String(options?.env?.HQ2_SESSION_ID ?? "");
+        let wire = wires.get(sid);
+        if (!wire) {
+          wire = { models: [], prompts: [] };
+          wires.set(sid, wire);
+        }
+        proc.on("stdin-line", (line: string) => {
+          const m = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+          if (!m.method || m.id === undefined) return;
+          const res = (result: unknown) => proc.emitStdout({ jsonrpc: "2.0", id: m.id, result });
+          switch (m.method) {
+            case "initialize":
+              res({ protocolVersion: 1 });
+              return;
+            case "session/new":
+            case "session/load":
+            case "session/resume":
+              if (mode === "no-catalog") {
+                res({ sessionId: "fixture-id" });
+                return;
+              }
+              res({
+                sessionId: "fixture-id",
+                models: {
+                  currentModelId: catalog[mode === "fallback" ? 0 : 2],
+                  availableModels: catalog.map((modelId) => ({ modelId })),
+                },
+              });
+              return;
+            case "session/set_model":
+              wire!.models.push(String(m.params?.modelId ?? ""));
+              if (mode === "reject" || (mode === "recover" && !requestedLowAccepted)) {
+                proc.emitStdout({
+                  jsonrpc: "2.0",
+                  id: m.id,
+                  error: { code: -32602, message: "not available now" },
+                });
+                return;
+              }
+              res({});
+              return;
+            case "session/prompt": {
+              const promptArr = (m.params?.prompt as Array<{ text?: string }>) ?? [];
+              wire!.prompts.push(String(promptArr[0]?.text ?? ""));
+              res({ stopReason: "end_turn" });
+              return;
+            }
+            default:
+              res({});
+          }
+        });
+        return proc as unknown as ChildProcess;
+      };
+
+      const daemon = createTestDaemon({ hq2Home, spawnProcess });
+      await daemon.start({ listenSocket: false });
+      const {
+        sessions: [owner],
+      } = await daemon.createTeam({
+        name: `t-${mode}`,
+        cwd,
+        slots: [
+          {
+            name: "owner",
+            harness: "agy",
+            settings: { model: "gemini-4-carbon-high", effort: "high" },
+          },
+        ],
+      });
+      const sendToOwnerSpy = vi.spyOn(daemon.protocolManager, "sendMessage");
+
+      const w = await daemon.spawnWork({
+        callerSessionId: owner!.id,
+        brief: "fixture one",
+        model: "gemini-4-carbon",
+        effort: mode === "fallback" ? "max" : "low",
+      });
+      const getWorkState = () => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!;
+      await waitFor(() => getWorkState()?.status === "crashed" || getWorkState()?.work?.state === "review");
+      const wire = wires.get(w.sessionId)!;
+
+      if (mode === "fallback") {
+        expect(wire.models).toEqual(["gemini-4-carbon-high"]);
+        expect(daemon.listWorks({ callerSessionId: owner!.id }).find((x) => x.workId === w.workId)).toMatchObject({
+          model: "gemini-4-carbon-high",
+          effort: "high",
+        });
+      } else if (mode === "no-catalog") {
+        expect(wire.prompts).toHaveLength(0);
+        expect(getWorkState().work?.state).toBe("interrupted");
+        expect(getWorkState().settings.effort).toBe("low");
+        await waitFor(() =>
+          sendToOwnerSpy.mock.calls.some(
+            ([sess, text]) => sess.id === owner!.id && typeof text === "string" && text.includes("Status: failed"),
+          ),
+        );
+      } else {
+        expect(wire.prompts).toHaveLength(0);
+        expect(getWorkState().work?.state).toBe("interrupted");
+        expect(getWorkState().settings.model).toBe("gemini-4-carbon");
+        expect(getWorkState().settings.effort).toBe("low");
+        await waitFor(() =>
+          sendToOwnerSpy.mock.calls.some(
+            ([sess, text]) => sess.id === owner!.id && typeof text === "string" && text.includes("Status: failed"),
+          ),
+        );
+
+        requestedLowAccepted = true;
+        await daemon.sendToWork({
+          callerSessionId: owner!.id,
+          workId: w.workId,
+          message: "fixture retry",
+        });
+        if (mode === "recover") {
+          await waitFor(() => getWorkState().work?.state === "review");
+          expect(wire.models.filter((m) => m === "gemini-4-carbon-low").length).toBeGreaterThanOrEqual(2);
+          expect(wire.prompts).toEqual(["fixture retry"]);
+          expect(getWorkState().model).toBe("gemini-4-carbon-low");
+          expect(getWorkState().settings.effort).toBe("low");
+        } else {
+          await waitFor(() => getWorkState().work?.state === "interrupted" && getWorkState().status === "crashed");
+          expect(wire.prompts).toHaveLength(0);
+          expect(getWorkState().settings.effort).toBe("low");
+        }
+      }
+    }
+  });
 });

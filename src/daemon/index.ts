@@ -5195,11 +5195,12 @@ export class Hq2Daemon {
   ): Promise<void> {
     const work = workSession.work;
     if (!work) return;
+    const completedPassSeq = work.passSeq;
     // Strict once-per-pass deduplication and never deliver for already-done/interrupted works
     if (
       work.state === "done" ||
       work.state === "interrupted" ||
-      work.lastDeliveredPassSeq === work.passSeq
+      (work.lastDeliveredPassSeq ?? 0) >= completedPassSeq
     ) {
       return;
     }
@@ -5266,8 +5267,10 @@ export class Hq2Daemon {
 
     const deliveredNow = await this.deliverMessageToWorkOwner(owner, message, work);
     if (deliveredNow) {
-      work.lastDeliveredPassSeq = work.passSeq;
-      work.resultDelivered = true;
+      work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
+      if (work.passSeq === completedPassSeq) {
+        work.resultDelivered = true;
+      }
     }
     this.saveState();
     this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });

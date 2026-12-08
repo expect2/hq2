@@ -112,6 +112,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private child: ChildProcess | null = null;
   private rpc: JsonRpcStdioTransport | null = null;
   private acpSessionId: string | null = null;
+  private initialized = false;
+  private pendingSessionId: string | null = null;
+  private pendingSessionResp: Record<string, unknown> | null = null;
   private initPromise: Promise<void> | null = null;
   private turnActive = false;
   private activePromptCount = 0;
@@ -138,6 +141,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
     this.stopping = false;
     this.acpSessionId = null;
+    this.initialized = false;
+    this.pendingSessionId = null;
+    this.pendingSessionResp = null;
     this.initPromise = null;
     this.pendingPermissions.clear();
     this.startedTools.clear();
@@ -160,6 +166,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
         this.handoffWaiters.clear();
         this.pendingPermissions.clear();
         this.acpSessionId = null;
+        this.initialized = false;
+        this.pendingSessionId = null;
+        this.pendingSessionResp = null;
         this.initPromise = null;
         this.child = null;
         this.rpc = null;
@@ -189,11 +198,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private async runHandshake(): Promise<void> {
     if (!this.rpc) throw new Error("ACP transport unavailable");
 
-    await this.rpc.request("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: "hq2", version: "0.1.0" },
-    }, 15_000);
+    if (!this.initialized) {
+      await this.rpc.request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: "hq2", version: "0.1.0" },
+      }, 15_000);
+      this.initialized = true;
+    }
 
     const cfg = this.opts.acpConfig;
     const metaPayload = cfg?.systemPromptAppend
@@ -204,8 +216,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
         }
       : undefined;
 
-    let sessionResp: Record<string, unknown> | null = null;
-    if (this.opts.resumeSessionId) {
+    let sid = this.pendingSessionId;
+    let sessionResp: Record<string, unknown> | null = this.pendingSessionResp;
+
+    if (!sid && this.opts.resumeSessionId) {
       try {
         const loaded = await this.rpc.request<Record<string, unknown>>(
           "session/load",
@@ -218,7 +232,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
           20_000,
         );
         sessionResp = loaded ?? { sessionId: this.opts.resumeSessionId };
-        this.acpSessionId =
+        sid =
           (typeof sessionResp.sessionId === "string" && sessionResp.sessionId) ||
           this.opts.resumeSessionId;
       } catch {
@@ -233,17 +247,18 @@ export class AcpProtocolDriver implements ProtocolDriver {
             20_000,
           );
           sessionResp = resumed ?? { sessionId: this.opts.resumeSessionId };
-          this.acpSessionId =
+          sid =
             (typeof sessionResp.sessionId === "string" && sessionResp.sessionId) ||
             this.opts.resumeSessionId;
         } catch {
           // Fall back to starting a fresh ACP session
-          this.acpSessionId = null;
+          sid = null;
+          sessionResp = null;
         }
       }
     }
 
-    if (!this.acpSessionId) {
+    if (!sid) {
       const created = await this.rpc.request<Record<string, unknown>>(
         "session/new",
         {
@@ -254,32 +269,40 @@ export class AcpProtocolDriver implements ProtocolDriver {
         20_000,
       );
       sessionResp = created ?? {};
-      const sid = typeof sessionResp.sessionId === "string" ? sessionResp.sessionId : "";
-      if (!sid) {
+      const createdSid = typeof sessionResp.sessionId === "string" ? sessionResp.sessionId : "";
+      if (!createdSid) {
         throw new Error("ACP session/new returned no sessionId");
       }
-      this.acpSessionId = sid;
+      sid = createdSid;
     }
 
-    this.opts.callbacks.onSessionId(this.acpSessionId);
+    // Hold the unconfigured session ID privately so a failed configuration attempt
+    // retries configuration on the next turn rather than bypassing it!
+    this.pendingSessionId = sid;
+    this.pendingSessionResp = sessionResp;
 
-    // Inspect discovered model / modes / commands if returned
+    // Inspect discovered model / modes / commands if returned (do NOT emit `onModel`
+    // until requested model/effort configuration has succeeded!)
     const modelsObj = sessionResp?.models as Record<string, unknown> | undefined;
     const currentModel =
       (typeof modelsObj?.currentModelId === "string" && modelsObj.currentModelId) ||
       (typeof sessionResp?.model === "string" && sessionResp.model) ||
       undefined;
-    if (currentModel) {
-      this.opts.callbacks.onModel(currentModel);
-    }
 
-    // Best-effort mode & model configuration (only when advertised by the ACP server)
+    // Best-effort mode configuration (only when advertised by the ACP server)
     if (cfg?.mode && sessionResp?.modes) {
       await this.rpc
-        .request("session/set_mode", { sessionId: this.acpSessionId, modeId: cfg.mode }, 2_000)
+        .request("session/set_mode", { sessionId: sid, modeId: cfg.mode }, 2_000)
         .catch(() => {});
     }
-    if ((cfg?.model || cfg?.effort) && sessionResp?.models) {
+
+    let effectiveModel = currentModel;
+    if (cfg?.model || cfg?.effort) {
+      if (!sessionResp?.models) {
+        throw new Error(
+          `Antigravity ACP server did not advertise model selection while explicit model/effort (${[cfg.model, cfg.effort].filter(Boolean).join(" / ")}) was requested.`,
+        );
+      }
       const rawAvailable = Array.isArray(modelsObj?.availableModels)
         ? (modelsObj.availableModels as unknown[])
         : [];
@@ -300,14 +323,19 @@ export class AcpProtocolDriver implements ProtocolDriver {
         currentModelId: currentModel,
         availableModels: availableModelIds,
       });
-      if (targetModel && targetModel !== currentModel) {
+      if (!targetModel) {
+        throw new Error(
+          `Unable to resolve Antigravity model for requested configuration (${[cfg.model, cfg.effort].filter(Boolean).join(" / ")}).`,
+        );
+      }
+      if (targetModel !== currentModel) {
         try {
           await this.rpc.request(
             "session/set_model",
-            { sessionId: this.acpSessionId, modelId: targetModel },
+            { sessionId: sid, modelId: targetModel },
             2_000,
           );
-          this.opts.callbacks.onModel(targetModel);
+          effectiveModel = targetModel;
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err);
           throw new Error(
@@ -315,6 +343,15 @@ export class AcpProtocolDriver implements ProtocolDriver {
           );
         }
       }
+    }
+
+    // Configuration confirmed — publish session ID & effective model!
+    this.acpSessionId = sid;
+    this.pendingSessionId = null;
+    this.pendingSessionResp = null;
+    this.opts.callbacks.onSessionId(sid);
+    if (effectiveModel) {
+      this.opts.callbacks.onModel(effectiveModel);
     }
   }
 
