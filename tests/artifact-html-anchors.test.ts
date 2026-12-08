@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ANCHOR_LIMITS,
+  ANCHOR_REPORTER_JS,
   ArtifactBrowserServer,
   RAW_ARTIFACT_CSP,
   createAnchorMessageValidator,
@@ -12,6 +13,7 @@ import {
 } from "../src/daemon/artifact-server.js";
 import { ArtifactStore } from "../src/daemon/artifacts.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { ReviewPageHarness } from "./helpers/review-page-harness.js";
 
 const dirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -349,6 +351,290 @@ describe("HTML artifact element/selection anchors", () => {
       expect(reopened.searchParams.get("note")).toBe(noteId);
     } finally {
       await daemon.shutdown();
+    }
+  });
+});
+
+/**
+ * Astra's requirements, exercised against the review page's REAL script (fake DOM, real server).
+ * A message from the iframe is only a proposed anchor; only the parent's Post button saves.
+ */
+describe("review page: proposed in-page anchors (real page script)", () => {
+  const ANCHOR = {
+    type: "hq2-anchor",
+    quote: "Plan price",
+    prefix: "Hello bold world\n",
+    suffix: "\n",
+    elementPath: "#pricing > p:nth-of-type(2)",
+    renderedOccurrence: 1,
+    renderedTotal: 2,
+  };
+
+  async function openReview(query = "?part=demo.html") {
+    const home = tempDir("hq2-anchor-page-");
+    const store = new ArtifactStore(home);
+    const work = tempDir("hq2-anchor-page-work-");
+    writeFileSync(join(work, "demo.html"), PAGE_HTML, "utf8");
+    writeFileSync(join(work, "demo.css"), "p { color: #ededf0; }", "utf8");
+    writeFileSync(join(work, "notes.md"), "# Notes\n\nPlain notes.\n", "utf8");
+    const files = [join(work, "demo.html"), join(work, "demo.css"), join(work, "notes.md")];
+    const base = { title: "Pricing", conversationId: "team:alpha", channel: "hq/alpha", author: "alpha-neon", files };
+    store.publish({ ...base, summary: "v1" });
+    store.publish({ ...base, summary: "v2", revise: "A1@1" });
+    const server = startServer(store);
+    const { baseUrl } = await server.ensureStarted();
+    const page = new ReviewPageHarness(baseUrl, `${baseUrl}/a/A1/1${query}`);
+    await page.start();
+    return { store, server, baseUrl, page };
+  }
+
+  /** Annotate mode on, the iframe has loaded and the reviewer clicked into it. */
+  function readyFrame(page: ReviewPageHarness) {
+    if (!page.el("annotate-toggle").textContent.startsWith("Annotating")) page.click("annotate-toggle");
+    page.loadFrame();
+    page.focusFrame();
+  }
+
+  it("binds a proposal to the frame, part, revision and host recorded at the iframe's load", async () => {
+    const { server, page } = await openReview();
+    try {
+      page.click("annotate-toggle");
+      const f1 = page.frame()!;
+      expect(f1.getAttribute("sandbox")).toBe("allow-scripts");
+
+      // Bound but not loaded yet -> ignored (see the dedicated test below)
+      page.focusFrame();
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).not.toContain("Proposed");
+
+      // Loaded and focused -> proposal bound to demo.html @1 on the local host
+      page.loadFrame();
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).toBe("Proposed anchor on A1@1 · “Plan price” in demo.html · #pricing > p:nth-of-type(2)");
+      page.click("clear-quote");
+
+      // Wrong sender (another window), or the reviewer is not interacting with the frame -> ignored
+      page.postFromFrame(ANCHOR, page.newFrameWindow());
+      expect(page.label()).not.toContain("Proposed");
+      page.el("note-input").focus();
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).not.toContain("Proposed");
+
+      // Switch to @2: the old frame is no longer the bound one, even after it (re)loads
+      page.clickButton("revs", "@2");
+      await page.settle();
+      const f2 = page.frame()!;
+      expect(f2).not.toBe(f1);
+      expect(f2.getAttribute("src")).toContain("/raw/A1/2/");
+      page.loadFrame(f1);
+      page.focusFrame(f1);
+      page.postFromFrame(ANCHOR, f1.contentWindow);
+      expect(page.label()).not.toContain("Proposed");
+
+      // The new frame, once loaded, proposes against @2
+      page.loadFrame(f2);
+      page.focusFrame(f2);
+      page.postFromFrame(ANCHOR, f2.contentWindow);
+      expect(page.label()).toContain("Proposed anchor on A1@2");
+
+      // Malformed or oversize fields from the bound frame are still rejected
+      page.click("clear-quote");
+      page.postFromFrame({ ...ANCHOR, quote: "x".repeat(ANCHOR_LIMITS.quote + 1) }, f2.contentWindow);
+      expect(page.label()).not.toContain("Proposed");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects a message that arrives before the frame's first load, even from the bound, focused frame", async () => {
+    const { server, store, page } = await openReview();
+    try {
+      page.click("annotate-toggle");
+      expect(page.el("annotate-toggle").textContent).toMatch(/^Annotating/);
+      const frame = page.frame()!;
+      // Everything else a valid proposal needs is in place: right sender, focus, annotate mode on.
+      page.focusFrame(frame);
+      page.postFromFrame(ANCHOR, frame.contentWindow);
+      page.postFromFrame({ ...ANCHOR, quote: "Hello" }, frame.contentWindow);
+      expect(page.label()).toBe("Annotate A1@1 · whole part (demo.html)");
+      expect(page.status()).not.toContain("Proposed anchor");
+
+      // Posting now saves a whole-part note: the pre-load message left no anchor behind.
+      page.el("note-input").value = "Whole-part note";
+      await page.click("submit-note");
+      await page.settle();
+      expect(JSON.parse(page.annotatePosts()[0]!.body!)).toEqual({ part: "demo.html", text: "Whole-part note" });
+      expect(store.read("A1@1").annotations[0]!.anchor).toEqual({ part: "demo.html" });
+
+      // The same message after the first load is accepted, so the load state was the only reason.
+      page.loadFrame(frame);
+      page.focusFrame(frame);
+      page.postFromFrame(ANCHOR, frame.contentWindow);
+      expect(page.label()).toContain("Proposed anchor on A1@1");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("clears a pending proposal on part switch, revision switch and iframe reload", async () => {
+    const { server, page } = await openReview();
+    try {
+      // Part switch
+      readyFrame(page);
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).toContain("Proposed anchor");
+      page.clickButton("part-tabs", "notes.md");
+      expect(page.label()).toBe("Annotate A1@1 · whole part (notes.md)");
+      expect(page.status()).toBe("Proposed selection cleared: part changed.");
+
+      // Revision switch: cleared immediately, before the new revision has even loaded
+      page.clickButton("part-tabs", "demo.html");
+      readyFrame(page);
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).toContain("Proposed anchor on A1@1");
+      page.clickButton("revs", "@2");
+      expect(page.label()).not.toContain("Proposed");
+      expect(page.status()).toBe("Proposed selection cleared: revision changed.");
+      await page.settle();
+      expect(page.label()).toBe("Annotate A1@2 · whole part (demo.html)");
+
+      // Iframe reload/navigation: cleared, and that frame stops proposing until the part is reopened
+      readyFrame(page);
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).toContain("Proposed anchor on A1@2");
+      page.loadFrame();
+      expect(page.label()).not.toContain("Proposed");
+      expect(page.status()).toContain("reloaded or navigated");
+      page.focusFrame();
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).not.toContain("Proposed");
+      // Reopening the part tab creates and binds a fresh frame
+      const stale = page.frame();
+      page.clickButton("part-tabs", "demo.html");
+      expect(page.frame()).not.toBe(stale);
+      page.loadFrame();
+      page.focusFrame();
+      page.postFromFrame(ANCHOR);
+      expect(page.label()).toContain("Proposed anchor on A1@2");
+
+      // A typed draft is kept when its proposal is cleared (only the anchor goes)
+      page.el("note-input").value = "my draft";
+      page.clickButton("part-tabs", "notes.md");
+      expect(page.el("note-input").value).toBe("my draft");
+      expect(page.label()).not.toContain("Proposed");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("saves only when the parent's Post button is clicked; no iframe message can trigger a save", async () => {
+    const { server, store, page } = await openReview();
+    try {
+      readyFrame(page);
+      page.el("note-input").value = "Second price is stale";
+      // A barrage of messages, including ones shaped like save requests, with a note already typed
+      const hostile = [
+        ANCHOR,
+        { ...ANCHOR, text: "injected", submit: true },
+        { type: "hq2-submit", text: "injected" },
+        { type: "hq2-post" },
+        { type: "hq2-anchor", quote: "Plan price", autoPost: true },
+        { type: "hq2-highlight-result", found: false },
+        { type: "hq2-annotate-mode", on: false },
+      ];
+      for (const msg of hostile) page.postFromFrame(msg);
+      page.postFromFrame(ANCHOR, page.newFrameWindow());
+      await page.settle();
+      expect(page.annotatePosts()).toHaveLength(0);
+      expect(store.read("A1@1").annotations).toHaveLength(0);
+      // The last valid proposal is what the editor shows; the typed note is untouched
+      expect(page.label()).toContain("Proposed anchor on A1@1 · “Plan price”");
+      expect(page.el("note-input").value).toBe("Second price is stale");
+
+      // The reviewer clicks Post -> exactly one save, with the proposed anchor
+      await page.click("submit-note");
+      await page.settle();
+      const posts = page.annotatePosts();
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.url).toBe("/api/artifact/A1/1/annotate");
+      expect(JSON.parse(posts[0]!.body!)).toEqual({
+        part: "demo.html",
+        quote: "Plan price",
+        occurrence: 1,
+        elementPath: "#pricing > p:nth-of-type(2)",
+        text: "Second price is stale",
+      });
+      const saved = store.read("A1@1").annotations;
+      expect(saved).toHaveLength(1);
+      expect(saved[0]!.anchor).toMatchObject({ part: "demo.html", quote: "Plan price", occurrence: 1, elementPath: "#pricing > p:nth-of-type(2)" });
+
+      // Messages after the save still never save anything
+      readyFrame(page);
+      for (const msg of hostile) page.postFromFrame(msg);
+      await page.settle();
+      expect(page.annotatePosts()).toHaveLength(1);
+      expect(store.read("A1@1").annotations).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("never puts the write token in the iframe URL, the injected script, or any message to the iframe", async () => {
+    const first = await openReview();
+    let noteId = "";
+    try {
+      // Make a note so the second page sends a highlight into the iframe as well
+      readyFrame(first.page);
+      first.page.postFromFrame(ANCHOR);
+      first.page.el("note-input").value = "Check this";
+      await first.page.click("submit-note");
+      await first.page.settle();
+      noteId = first.store.read("A1@1").annotations[0]!.id;
+    } finally {
+      await first.server.close();
+    }
+
+    const store = first.store;
+    const server = startServer(store);
+    const { baseUrl } = await server.ensureStarted();
+    const page = new ReviewPageHarness(baseUrl, `${baseUrl}/a/A1/1?part=demo.html&note=${noteId}`);
+    try {
+      await page.start();
+      readyFrame(page); // annotate mode on + load -> mode message and the note's highlight are sent
+      page.click("annotate-toggle"); // and off again -> another message
+      const token = server.csrfToken;
+
+      // Messages to the iframe: only mode toggles and the highlight, none carrying the token
+      const sent = page.messagesToFrames();
+      expect(sent.map((m) => (m as { type: string }).type).sort()).toEqual([
+        "hq2-annotate-mode",
+        "hq2-annotate-mode",
+        "hq2-annotate-mode",
+        "hq2-highlight",
+      ]);
+      expect(sent).toContainEqual({ type: "hq2-highlight", quote: "Plan price", elementPath: "#pricing > p:nth-of-type(2)", occurrence: 1 });
+      expect(JSON.stringify(sent)).not.toContain(token);
+
+      // Iframe URL
+      for (const frame of page.frames) {
+        expect(frame.getAttribute("src")).not.toContain(token);
+        expect(frame.getAttribute("src")).not.toMatch(/token|csrf/i);
+        expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+      }
+
+      // Injected script and the document the iframe actually receives
+      expect(ANCHOR_REPORTER_JS).not.toMatch(/token|csrf|\/api\//i);
+      const framed = await (await fetch(`${baseUrl}${page.frame()!.getAttribute("src")}`)).text();
+      expect(framed).toContain("data-hq2-anchor-reporter");
+      expect(framed).not.toContain(token);
+
+      // The token is used by the parent only, as the Post request header
+      page.el("note-input").value = "parent-only token";
+      await page.click("submit-note");
+      await page.settle();
+      expect(page.annotatePosts()[0]!.headers["X-Hq2-Token"]).toBe(token);
+    } finally {
+      await server.close();
     }
   });
 });
