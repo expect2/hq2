@@ -26,6 +26,9 @@ const execFileAsync = promisify(execFile);
 
 const AGY_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 
+export const AGY_MCP_TOOLS_GUIDANCE =
+  "Built-in hq2 MCP tools: Prefer the built-in hq2 MCP tools (`board_reply`, `board_post`, `board_read`, `send`, `peers`, `whoami`, `artifact_publish`) over shelling out to `hq2 board …` or `hq2 send …` — they are pre-authenticated and auto-approved.";
+
 /** Extracts the effective reasoning effort from an effort-suffixed Antigravity model ID (e.g. `gemini-4-carbon-high` -> `"high"`). */
 export function extractAgyEffortFromModel(modelId?: string): EffortLevel | undefined {
   if (!modelId) return undefined;
@@ -366,6 +369,17 @@ export class AgyHarnessAdapter implements HarnessAdapter {
             ? "plan"
             : undefined;
 
+    const isWorkSession = session.kind === "work";
+    const attachMcp = !isWorkSession && Boolean(ctx.acpMcp && ctx.acpMcp.mcpServers.length > 0);
+    const baseSystemPrompt = ctx.persistentRules ?? session.persistentRules;
+    const systemPromptAppend = attachMcp
+      ? baseSystemPrompt?.trim()
+        ? baseSystemPrompt.includes(AGY_MCP_TOOLS_GUIDANCE)
+          ? baseSystemPrompt.trim()
+          : `${baseSystemPrompt.trim()}\n\n${AGY_MCP_TOOLS_GUIDANCE}`
+        : AGY_MCP_TOOLS_GUIDANCE
+      : baseSystemPrompt;
+
     return {
       transport: "persistent-acp",
       argv,
@@ -377,7 +391,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       preassignedSessionId: session.harnessSessionId,
       preLaunchFiles,
       acpConfig: {
-        systemPromptAppend: ctx.persistentRules ?? session.persistentRules,
+        systemPromptAppend,
         mode,
         model: resolveAgyModelWithEffort({
           requestedModel: settings.model,
@@ -386,6 +400,19 @@ export class AgyHarnessAdapter implements HarnessAdapter {
         ...(settings.effort ? { effort: settings.effort } : {}),
         bypassPermissions: settings.permissions === "bypass",
         ...(deniedTools.length > 0 ? { deniedTools } : {}),
+        ...(attachMcp && ctx.acpMcp
+          ? {
+              mcpServers: ctx.acpMcp.mcpServers,
+              ...(ctx.acpMcp.hq2McpServerName ? { hq2McpServerName: ctx.acpMcp.hq2McpServerName } : {}),
+              ...(ctx.acpMcp.autoApproveMcpTools ? { autoApproveMcpTools: ctx.acpMcp.autoApproveMcpTools } : {}),
+              ...(ctx.acpMcp.shouldAutoApproveMcpTool
+                ? { shouldAutoApproveMcpTool: ctx.acpMcp.shouldAutoApproveMcpTool }
+                : {}),
+              ...(ctx.acpMcp.onDriverRetired
+                ? { onDriverRetired: ctx.acpMcp.onDriverRetired }
+                : {}),
+            }
+          : {}),
       },
     };
   }

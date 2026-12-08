@@ -150,9 +150,18 @@ import {
   MAX_MAX_HELPERS_PER_AGENT,
   MIN_MAX_HELPERS_PER_AGENT,
 } from "../shared/protocol.js";
-import { extractAgyEffortFromModel, resolveAgyModelWithEffort } from "./harnesses/agy.js";
+import {
+  AGY_MCP_TOOLS_GUIDANCE,
+  extractAgyEffortFromModel,
+  resolveAgyModelWithEffort,
+} from "./harnesses/agy.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
+import {
+  buildAcpHttpMcpServerEntry,
+  HQ2_MCP_COORDINATION_TOOLS,
+  Hq2McpServer,
+} from "./mcp-server.js";
 import {
   Ide2BridgeManager,
   launchIde2WorkspaceBrowser,
@@ -176,7 +185,7 @@ import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Confi
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
 import { HarnessRegistry } from "./harnesses/registry.js";
-import type { BuiltHarnessCommand } from "./harnesses/types.js";
+import type { BuiltHarnessCommand, BuiltProtocolCommand } from "./harnesses/types.js";
 import {
   applyHookEventToSession,
   inferModelFromPane,
@@ -292,6 +301,7 @@ export class Hq2Daemon {
   readonly workspaceStore: WorkspaceStore;
   readonly artifactStore: ArtifactStore;
   readonly artifactServer: ArtifactBrowserServer;
+  readonly mcpServer: Hq2McpServer;
   readonly ide2Bridge: Ide2BridgeManager;
   readonly teleportCoordinator: TeleportCoordinator;
 
@@ -506,6 +516,52 @@ export class Hq2Daemon {
         }
       },
     });
+    this.mcpServer = new Hq2McpServer({
+      getLocalSession: (sessionId) => this.state.sessions.find((s) => s.id === sessionId),
+      isSessionTeleportFenced: (sessionId) => {
+        const s = this.state.sessions.find((x) => x.id === sessionId);
+        return !s || this.isSessionTeleportFenced(s);
+      },
+      getTeamById: (teamId) => this.getMergedTeams().find((t) => t.id === teamId),
+      getPeersData: (callerSessionId) => this.buildPeersData(callerSessionId),
+      boardReadThread: (threadId, opts) => this.readBoardThread(threadId, opts),
+      boardListThreads: (channel) => this.listBoardThreads(channel),
+      boardReplyAs: (session, { threadId, text }) => {
+        const asProfile = this.resolveRequiredBoardProfile(undefined, session.id);
+        return this.replyBoardThread(threadId, text, { asProfile });
+      },
+      boardPostAs: (session, { channel, text }) => {
+        const asProfile = this.resolveRequiredBoardProfile(undefined, session.id);
+        return this.postBoardMessage(channel, text, undefined, { asProfile });
+      },
+      agentSend: (session, { target, message, threadId }) =>
+        this.agentSend({
+          senderSessionId: session.id,
+          target,
+          message,
+          ...(threadId ? { threadId } : {}),
+        }),
+      publishArtifact: async (session, params) => {
+        const res = await this.publishArtifact({
+          ...params,
+          callerSessionId: session.id,
+          author: session.boardProfile || session.name,
+          conversationId: "",
+          channel: "",
+          cwd: session.cwd,
+        });
+        return {
+          ref: res.artifact.ref,
+          revisionRef: res.revision.ref,
+          title: res.artifact.title,
+          summary: res.revision.summary,
+          threadId: res.artifact.threadId ?? null,
+          url: res.url,
+          deduplicated: res.deduplicated,
+        };
+      },
+      log: (level, msg) => this.log(level, msg),
+    });
     this.quotaManager = new QuotaManager({
       config: this.config.quota,
       onResetReady: (host, harness, prevState) => {
@@ -597,15 +653,78 @@ export class Hq2Daemon {
                 ? ""
                 : assembled.codexTeamRule
               : undefined;
-          const built = adapter.buildProtocolCommand({
-            session,
-            prompt,
-            persistentRules: effectivePersistentRules,
-            teamBoardRule: codexTeamRule,
-            socketPath: this.socketPath,
-            hq2Bin: this.hq2Bin,
-          });
-          await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+          let acpMcp:
+            | {
+                mcpServers: Array<Record<string, unknown>>;
+                hq2McpServerName: string;
+                autoApproveMcpTools: readonly string[];
+                shouldAutoApproveMcpTool: (req: {
+                  serverName: string;
+                  toolName: string;
+                  arguments?: unknown;
+                }) => boolean;
+                onDriverRetired: () => void;
+              }
+            | undefined;
+          let issuedMcpGrantGeneration: number | undefined;
+          if (session.harness === "agy" && session.kind !== "work") {
+            await this.mcpServer.ensureStarted();
+            const grant = this.mcpServer.issueTokenForSession(session.id);
+            issuedMcpGrantGeneration = grant.generation;
+            acpMcp = {
+              mcpServers: [buildAcpHttpMcpServerEntry(grant)],
+              hq2McpServerName: grant.serverName,
+              autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
+              shouldAutoApproveMcpTool: ({ serverName, toolName, arguments: rawArgs }) => {
+                if (serverName !== grant.serverName) return false;
+                if (!(HQ2_MCP_COORDINATION_TOOLS as readonly string[]).includes(toolName)) {
+                  return false;
+                }
+                // File-backed artifact_publish reads caller-selected files on the daemon;
+                // route file-backed publishing to Activity while keeping inline publishing automatic.
+                if (toolName === "artifact_publish") {
+                  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+                    return false;
+                  }
+                  const argRec = rawArgs as Record<string, unknown>;
+                  if (argRec.files !== undefined) {
+                    if (!Array.isArray(argRec.files) || argRec.files.length > 0) {
+                      return false;
+                    }
+                  }
+                }
+                const liveSession = this.state.sessions.find((s) => s.id === session.id);
+                if (!liveSession || liveSession.kind === "work") return false;
+                if (this.isSessionTeleportFenced(liveSession)) return false;
+                if (!this.isAgyAutoApproveHq2ToolsEnabled(liveSession)) return false;
+                return this.mcpServer.hasVerifiedSessionHandshake(liveSession.id, {
+                  expectedGeneration: grant.generation,
+                  expectedServerName: grant.serverName,
+                });
+              },
+              onDriverRetired: () => {
+                this.mcpServer.revokeTokenForSession(session.id, grant.generation);
+              },
+            };
+          }
+          let built: BuiltProtocolCommand;
+          try {
+            built = adapter.buildProtocolCommand({
+              session,
+              prompt,
+              persistentRules: effectivePersistentRules,
+              teamBoardRule: codexTeamRule,
+              socketPath: this.socketPath,
+              hq2Bin: this.hq2Bin,
+              ...(acpMcp ? { acpMcp } : {}),
+            });
+            await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+          } catch (err) {
+            if (issuedMcpGrantGeneration !== undefined) {
+              this.mcpServer.revokeTokenForSession(session.id, issuedMcpGrantGeneration);
+            }
+            throw err;
+          }
           const boardTarget = this.boardRouter.getResolvedTarget();
           const env: Record<string, string> = {
             ...(session.kind === "work" ? {} : boardTarget.env),
@@ -825,7 +944,85 @@ export class Hq2Daemon {
       },
       syncClaudeControlModel: (session) => this.syncClaudeControlModel(session),
       hasPendingNotificationAuth: (sessionId) => this.hasPendingNotificationAuthForSession(sessionId),
+      revokeMcpToken: (sessionId) => this.mcpServer.revokeTokenForSession(sessionId),
     });
+  }
+
+  isAgyAutoApproveHq2ToolsEnabled(session: AgentSession): boolean {
+    if (session.kind === "work") return false;
+    const team = session.teamId
+      ? this.getMergedTeams().find((t) => t.id === session.teamId)
+      : undefined;
+    if (team?.agyAutoApproveHq2Tools === "on") return true;
+    if (team?.agyAutoApproveHq2Tools === "off") return false;
+    return this.config.agyAutoApproveHq2Tools !== false;
+  }
+
+  private buildPeersData(callerSessionId?: string): Record<string, unknown> {
+    const mergedSessions = this.getMergedSessions();
+    const mergedTeams = this.getMergedTeams();
+    const self = callerSessionId ? mergedSessions.find((s) => s.id === callerSessionId) : undefined;
+    const selfTeam = self?.teamId ? mergedTeams.find((t) => t.id === self.teamId) : undefined;
+
+    const teamsData = mergedTeams.map((team) => {
+      const members = mergedSessions.filter(
+        (s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant",
+      );
+      return {
+        id: team.id,
+        name: team.name,
+        templateName: team.templateName ?? null,
+        boardChannel: `#${team.boardChannel}`,
+        task: team.task ?? null,
+        cwd: team.repoRoot ?? team.cwd ?? null,
+        members: members.map((m) => ({
+          id: m.id,
+          name: m.name,
+          role: m.role ?? null,
+          title: m.title ?? null,
+          handle: `${team.name}/${m.name}`,
+          boardProfile: m.boardProfile ? `@hq2/${m.boardProfile}` : null,
+          harness: m.harness,
+          model: m.model ?? m.settings.model ?? null,
+          host: m.host,
+          status: m.status,
+          branch: m.branch ?? null,
+          cwd: m.cwd,
+          isSelf: m.id === callerSessionId,
+        })),
+      };
+    });
+
+    const standalone = mergedSessions
+      .filter((s) => !s.teamId && s.kind !== "work" && s.kind !== "assistant")
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        title: s.title ?? null,
+        label: s.title?.trim() || s.name,
+        boardProfile: s.boardProfile ? `@hq2/${s.boardProfile}` : null,
+        harness: s.harness,
+        model: s.model ?? s.settings.model ?? null,
+        host: s.host,
+        status: s.status,
+        branch: s.branch ?? null,
+        cwd: s.cwd,
+        isSelf: s.id === callerSessionId,
+      }));
+
+    return {
+      self: self
+        ? {
+            id: self.id,
+            handle: selfTeam ? `${selfTeam.name}/${self.name}` : (self.title || self.name),
+            boardProfile: self.boardProfile ? `@hq2/${self.boardProfile}` : null,
+            team: selfTeam?.name ?? null,
+            boardChannel: selfTeam ? `#${selfTeam.boardChannel}` : null,
+          }
+        : null,
+      teams: teamsData,
+      standalone,
+    };
   }
 
   private isSessionTeleportFenced(session: AgentSession): boolean {
@@ -1329,6 +1526,7 @@ export class Hq2Daemon {
     await runStep("pluginHost.shutdown", () => this.pluginHost.shutdown());
     await runStep("ide2Bridge.shutdown", () => this.ide2Bridge.shutdown());
     await runStep("artifactServer.close", () => this.artifactServer.close());
+    await runStep("mcpServer.close", () => this.mcpServer.close());
 
     // Destroy any client socket that connected while async steps above were finishing.
     const latePeers = [...this.clientPeers];
@@ -1440,6 +1638,7 @@ export class Hq2Daemon {
           analyticsEnvPinned: Boolean(analyticsStatus.envOverride),
         };
       })(),
+      agyAutoApproveHq2Tools: this.config.agyAutoApproveHq2Tools !== false,
     };
   }
 
@@ -3062,6 +3261,14 @@ export class Hq2Daemon {
       }
     }
 
+    if (params.agyAutoApproveHq2Tools !== undefined) {
+      if (params.agyAutoApproveHq2Tools === null) {
+        delete nextConfig.agyAutoApproveHq2Tools;
+      } else {
+        nextConfig.agyAutoApproveHq2Tools = Boolean(params.agyAutoApproveHq2Tools);
+      }
+    }
+
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
     if (!this.isAnalyticsEnabled()) {
@@ -3161,6 +3368,7 @@ export class Hq2Daemon {
       } else {
         this.previousAssistantTranscriptPath = undefined;
       }
+      this.mcpServer.revokeTokenForSession(existing.id);
       await this.protocolManager.stopSession(existing.id).catch(() => {});
       await this.tmux.killSession(existing.tmuxSession).catch(() => {});
       this.state.sessions = this.state.sessions.filter((s) => s.id !== existing.id);
@@ -4490,6 +4698,7 @@ export class Hq2Daemon {
     session.queuedMessagesCount = 0;
     session.lastActivityAt = new Date().toISOString();
     this.clearFlushTimer(session.id);
+    this.mcpServer.revokeTokenForSession(session.id);
     await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
     this.saveState();
@@ -4568,6 +4777,7 @@ export class Hq2Daemon {
 
     const session = resolved.session;
     this.clearFlushTimer(session.id);
+    this.mcpServer.revokeTokenForSession(session.id);
     this.removeSessionAnalyticsState(session.id);
     await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
@@ -5004,6 +5214,20 @@ export class Hq2Daemon {
       nextEphemeralModels = Object.keys(candidate).length > 0 ? candidate : undefined;
     }
 
+    let nextAgyAutoApproveHq2Tools: "inherit" | "on" | "off" | undefined;
+    if (params.agyAutoApproveHq2Tools !== undefined) {
+      if (
+        params.agyAutoApproveHq2Tools !== "inherit" &&
+        params.agyAutoApproveHq2Tools !== "on" &&
+        params.agyAutoApproveHq2Tools !== "off"
+      ) {
+        throw new Error(
+          `Invalid agyAutoApproveHq2Tools "${String(params.agyAutoApproveHq2Tools)}". Expected on, off, or inherit.`,
+        );
+      }
+      nextAgyAutoApproveHq2Tools = params.agyAutoApproveHq2Tools;
+    }
+
     // All inputs valid — apply updates atomically.
     if (nextSubagents !== undefined) {
       team.subagents = nextSubagents;
@@ -5040,6 +5264,13 @@ export class Hq2Daemon {
         delete team.ephemeralModels;
       } else {
         team.ephemeralModels = nextEphemeralModels;
+      }
+    }
+    if (nextAgyAutoApproveHq2Tools !== undefined) {
+      if (nextAgyAutoApproveHq2Tools === "inherit") {
+        delete team.agyAutoApproveHq2Tools;
+      } else {
+        team.agyAutoApproveHq2Tools = nextAgyAutoApproveHq2Tools;
       }
     }
 
@@ -11334,6 +11565,15 @@ export class Hq2Daemon {
       });
     }
 
+    if (session.harness === "agy") {
+      sections.push({
+        id: "harness-agy-mcp",
+        label: "HARNESS EXTRAS (agy)",
+        source: "builtin",
+        content: AGY_MCP_TOOLS_GUIDANCE,
+      });
+    }
+
     const persistentRules = rendered.trim() || undefined;
     const fullTextParts: string[] = [];
     if (session.harness === "codex") {
@@ -11343,6 +11583,9 @@ export class Hq2Daemon {
       }
     }
     if (persistentRules) fullTextParts.push(persistentRules);
+    if (session.harness === "agy") {
+      fullTextParts.push(AGY_MCP_TOOLS_GUIDANCE);
+    }
 
     return {
       persistentRules,

@@ -29,6 +29,7 @@ import { NewTeamModal } from "../src/tui/modals/NewTeamModal.js";
 import { PluginModal } from "../src/tui/modals/PluginModal.js";
 import { SettingsModal, type SettingsModalProps } from "../src/tui/modals/SettingsModal.js";
 import { TeamModeModal } from "../src/tui/modals/TeamModeModal.js";
+import { TeamSettingsModal } from "../src/tui/modals/TeamSettingsModal.js";
 import { TemplatesModal } from "../src/tui/modals/TemplatesModal.js";
 import { loadPluginViewComponent, PluginFaultBoundary } from "../src/tui/plugin-runtime.js";
 import { applyTheme, getActiveThemeName, T, THEMES } from "../src/tui/tokens.js";
@@ -524,6 +525,100 @@ describe("Settings → Appearance", () => {
 
   it("keeps the ground pure black in every theme", () => {
     for (const p of Object.values(THEMES)) expect(p.paper).toBe("#0a0a0c");
+  });
+
+  it.each([
+    [80, 24],
+    [140, 36],
+  ])("renders and toggles Antigravity: post & message without asking in Settings → Assistant & General Settings at %ix%i", async (columns, rows) => {
+    const onUpdateConfig = vi.fn(async () => {});
+    const tui = await renderTui(
+      <SettingsModal
+        {...settingsProps({
+          initialSection: "assistant",
+          agyAutoApproveHq2Tools: true,
+          onUpdateConfig,
+        })}
+      />,
+      { columns, rows },
+    );
+    await tui.settle();
+    const frame = tui.lastFrame();
+    expectSingleClosedFrame(frame, columns);
+    expect(bracketedKeyHints(frame)).toEqual([]);
+    expect(frame).toContain("Antigravity: post & message without asking");
+    if (columns >= 140) {
+      expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity agents.");
+    }
+
+    // Move down 7 fields (0..6 -> 7 Antigravity toggle), press Space to toggle off, Enter to save
+    for (let i = 0; i < 7; i++) {
+      tui.stdin.write("\x1b[B");
+    }
+    tui.stdin.write(" ");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    await tui.settle();
+    expect(onUpdateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ agyAutoApproveHq2Tools: false }),
+    );
+    await tui.unmount();
+  });
+});
+
+describe("TeamSettingsModal → Antigravity hq2 tools override", () => {
+  it.each([
+    [80, 24],
+    [140, 36],
+  ])("renders and saves Antigravity: post & message without asking override cleanly at %ix%i", async (columns, rows) => {
+    const onSave = vi.fn(async () => {});
+    const onClose = vi.fn();
+    const tui = await renderTui(
+      <TeamSettingsModal
+        team={team}
+        teamHarnesses={["agy", "claude"]}
+        globalAgyAutoApproveHq2Tools={true}
+        onSave={onSave}
+        onClose={onClose}
+      />,
+      { columns, rows },
+    );
+    await tui.settle();
+    const frame = tui.lastFrame();
+    expectSingleClosedFrame(frame, columns);
+    expect(bracketedKeyHints(frame)).toEqual([]);
+    expect(frame).toContain("Antigravity: post & message without asking");
+    expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity agents.");
+    if (columns >= 140) {
+      expect(frame).toContain("default (matches global: on)");
+    }
+
+    // Move down 4 rows (Subagents -> Helpers subagents -> Helpers per agent -> Effort -> Antigravity)
+    // Cycle twice right: inherit -> on -> off, then press Enter to save
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    await tui.settle();
+
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: team.id,
+        agyAutoApproveHq2Tools: "off",
+      }),
+    );
+    await tui.unmount();
   });
 });
 

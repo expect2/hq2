@@ -192,6 +192,7 @@ export interface TeleportDaemonHost {
   clearFlushTimer(sessionId: string): void;
   syncClaudeControlModel(session: AgentSession): void;
   hasPendingNotificationAuth(sessionId: string): boolean;
+  revokeMcpToken?(sessionId: string): void;
 }
 
 export function wakeupOutboxKey(wakeup: Pick<WakeupEvent, "id" | "messageId">): string {
@@ -1242,6 +1243,7 @@ export class TeleportCoordinator {
       }
 
       this.host.clearFlushTimer(session.id);
+      this.host.revokeMcpToken?.(session.id);
       await this.host.protocolManager.stopSession(session.id, { forAttach: true });
       if (session.tmuxSession && (await this.host.tmux.hasSession(session.tmuxSession))) {
         await this.host.tmux.killSession(session.tmuxSession);
@@ -1762,6 +1764,7 @@ export class TeleportCoordinator {
       // message/wakeup arriving during `stopSession` / `tmux.hasSession` / `tmux.killSession`
       // is captured directly in `moveRec.outbox`!
       this.host.clearFlushTimer(session.id);
+      this.host.revokeMcpToken?.(session.id);
       await this.host.protocolManager.stopSession(session.id, { clearQueue: true });
       if (session.tmuxSession && (await this.host.tmux.hasSession(session.tmuxSession))) {
         await this.host.tmux.killSession(session.tmuxSession);

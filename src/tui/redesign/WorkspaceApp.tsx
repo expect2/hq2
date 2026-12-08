@@ -7980,6 +7980,7 @@ export function WorkspaceApp({
             <TeamSettingsModal
               team={liveTeam}
               teamHarnesses={teamHarnesses}
+              globalAgyAutoApproveHq2Tools={snapshot.agyAutoApproveHq2Tools}
               onSave={async (params) => {
                 dialogActedRef.current = true;
                 if (!backend.updateTeamSettings) {
