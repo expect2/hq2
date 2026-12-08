@@ -694,16 +694,23 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     expect(whoami.name).toBe("nova");
     expect(whoami.handle).toBe("core/nova");
     expect(whoami.profile).toBe(nova.boardProfile);
-    expect(whoami.mention).toBe(`@${nova.boardProfile}`);
+    expect(whoami.mention).toBe(`@hq2/${nova.boardProfile}`);
     expect(whoami.team).toBe("core");
     expect(whoami.role).toBe("driver");
 
     // 2. peers
     const peers = await callTool("peers");
     expect((peers.self as Record<string, unknown>)?.id).toBe(nova.id);
-    const peerTeams = peers.teams as Array<{ name: string; members: Array<{ name: string }> }>;
+    expect((peers.self as Record<string, unknown>)?.boardProfile).toBe(`@hq2/${nova.boardProfile}`);
+    const peerTeams = peers.teams as Array<{
+      name: string;
+      members: Array<{ name: string; boardProfile: string | null }>;
+    }>;
     expect(peerTeams.some((t) => t.name === "core")).toBe(true);
     expect(peerTeams[0]!.members.map((m) => m.name).sort()).toEqual(["fable", "nova"]);
+    expect(peerTeams[0]!.members.find((m) => m.name === "fable")?.boardProfile).toBe(
+      `@hq2/${fable.boardProfile}`,
+    );
 
     // 3. board_post (defaults to team channel, ignores spoofed profile)
     const postedMsg = await callTool("board_post", {

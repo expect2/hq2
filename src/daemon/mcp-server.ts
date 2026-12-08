@@ -209,6 +209,15 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
 ];
 
+function isAllowedLoopbackHost(hostHeader: string | string[] | undefined): boolean {
+  const raw = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader)?.trim().toLowerCase();
+  if (!raw) return true;
+  if (/^127\.0\.0\.1(?::\d+)?$/.test(raw)) return true;
+  if (/^localhost(?::\d+)?$/.test(raw)) return true;
+  if (/^\[::1\](?::\d+)?$/.test(raw)) return true;
+  return false;
+}
+
 function extractBearerToken(authHeader: string | string[] | undefined): string | null {
   const raw = Array.isArray(authHeader) ? authHeader[0] : authHeader;
   if (typeof raw !== "string") return null;
@@ -418,6 +427,12 @@ export class Hq2McpServer {
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!isAllowedLoopbackHost(req.headers.host)) {
+      res.writeHead(403, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+
     if (req.method !== "POST") {
       res.writeHead(405, {
         Allow: "POST",
@@ -621,7 +636,7 @@ export class Hq2McpServer {
           name: session.name,
           handle: team ? `${team.name}/${session.name}` : (session.title || session.name),
           profile: session.boardProfile ?? null,
-          mention: session.boardProfile ? `@${session.boardProfile}` : null,
+          mention: session.boardProfile ? `@hq2/${session.boardProfile}` : null,
           harness: session.harness,
           host: session.host,
           cwd: session.cwd,

@@ -542,6 +542,47 @@ describe("Non-Claude hook installers & pane state inference", () => {
     expect(inferSessionStateFromPane(pane)).toEqual({ status: "waiting_for_input", detail });
   });
 
+  it("resumes a Claude session whose transcript is on disk even if hq2 never recorded a finished turn", () => {
+    // A daemon restart during the first turn leaves harnessSessionPersisted unset while Claude
+    // already wrote <id>.jsonl; `--session-id <id>` would then fail with "already in use".
+    const fakeHome = mkdtempSync(join(tmpdir(), "hq2-claude-first-turn-"));
+    tempDirs.push(fakeHome);
+    const projDir = join(fakeHome, ".claude", "projects", "-work-repo");
+    mkdirSync(projDir, { recursive: true });
+    const adapter = new ClaudeHarnessAdapter(fakeHome);
+    const sid = "4c1e2d3f-0000-4aaa-8bbb-123456789abc";
+    const session: AgentSession = {
+      id: "hq2-work-1",
+      name: "helper",
+      host: "local",
+      harness: "claude",
+      settings: { permissions: "auto" },
+      cwd: "/work/repo",
+      tmuxSession: "hq2-work-helper",
+      harnessSessionId: sid,
+      desiredState: "running",
+      status: "crashed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+
+    // No transcript yet: a fresh start with the preassigned id.
+    expect(adapter.buildProtocolCommand({ session, prompt: "go", socketPath: "/tmp/hq2.sock" }).argv).toContain("--session-id");
+
+    writeFileSync(join(projDir, `${sid}.jsonl`), JSON.stringify({ type: "user" }) + "\n", "utf8");
+    for (const argv of [
+      adapter.buildProtocolCommand({ session, prompt: "continue", socketPath: "/tmp/hq2.sock" }).argv,
+      adapter.buildResumeCommand({ session, socketPath: "/tmp/hq2.sock" }).argv,
+    ]) {
+      expect(argv).toContain("--resume");
+      expect(argv).toContain(sid);
+      expect(argv).not.toContain("--session-id");
+    }
+  });
+
   it("falls back to --session-id when Claude transcript .jsonl does not exist on disk yet", () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "hq2-claude-unpersisted-"));
     tempDirs.push(fakeHome);

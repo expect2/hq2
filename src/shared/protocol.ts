@@ -1403,6 +1403,37 @@ export interface SessionTranscriptSnapshot {
   supportsSteer?: boolean;
 }
 
+export interface SystemPromptSection {
+  id: string;
+  label: string;
+  source: string;
+  filePath?: string;
+  content: string;
+}
+
+export interface RenderedSystemPromptPreview {
+  sessionId: string;
+  sessionName: string;
+  harness: HarnessId;
+  kind: "agent" | "assistant" | "work";
+  teamName?: string;
+  role?: string;
+  /** Resolved git repository root for this session (when inside a git repo). */
+  repoRoot?: string;
+  templateSource: "builtin" | "user" | "repo" | "plugin";
+  templatePath?: string;
+  appliesNote: string;
+  sections: SystemPromptSection[];
+  fullText: string;
+  routingSafeguardApplied?: boolean;
+}
+
+export interface RestartAgentsForPromptResult {
+  restarted: string[];
+  skipped?: Array<{ name: string; reason: string }>;
+  failed: Array<{ name: string; error: string }>;
+}
+
 export type DaemonEvent =
   | { type: "snapshot"; snapshot: DaemonSnapshot }
   | { type: "session.updated"; session: AgentSession }

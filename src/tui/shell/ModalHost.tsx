@@ -307,7 +307,7 @@ export function ModalHost(props: ModalHostProps) {
                   : undefined) ?? cwd;
             const prepared = await backend.prepareTemplateForEdit({
               ...p,
-              repoRoot: activeRepo,
+              repoRoot: p.repoRoot ?? activeRepo,
             });
             await app.suspendTerminal(() => backend.openInEditor!(prepared.filePath));
           }}
@@ -323,7 +323,7 @@ export function ModalHost(props: ModalHostProps) {
                   : undefined) ?? cwd;
             await backend.resetTemplateOverride({
               ...p,
-              repoRoot: activeRepo,
+              repoRoot: p.repoRoot ?? activeRepo,
             });
           }}
           onRefreshTemplates={() => {
@@ -359,6 +359,25 @@ export function ModalHost(props: ModalHostProps) {
             return backend.removeHost(alias);
           }}
           teams={snapshot.teams}
+          sessions={snapshot.sessions}
+          loadSystemPromptPreview={
+            backend.getSessionSystemPrompt
+              ? (sessionId) => backend.getSessionSystemPrompt!(sessionId)
+              : undefined
+          }
+          onRestartAgentsForPrompt={
+            backend.restartSessionsForPrompt
+              ? async () => {
+                  markActed();
+                  const res = await backend.restartSessionsForPrompt!();
+                  setNotice({
+                    level: res.failed.length > 0 ? "warn" : "info",
+                    text: `Restarted ${res.restarted.length} running agent${res.restarted.length === 1 ? "" : "s"} to apply prompt.`,
+                  });
+                  return res;
+                }
+              : undefined
+          }
           onOpenTeamSettings={
             onOpenTeamSettings
               ? (team) => {

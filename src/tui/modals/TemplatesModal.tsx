@@ -1,10 +1,13 @@
 import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useMemo, useRef, useState } from "react";
-import type {
-  AllTemplatesResult,
-  SystemPromptTemplate,
-  TeamTemplate,
+import {
+  classifySystemPromptCategory,
+  SYSTEM_PROMPT_CATEGORY_LABELS,
+  type AllTemplatesResult,
+  type SystemPromptCategory,
+  type SystemPromptTemplate,
+  type TeamTemplate,
 } from "../../shared/templates.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste, useWindowSize } from "../session.js";
@@ -53,19 +56,50 @@ function formatSourceBadge(source: TeamTemplate["source"], pluginId?: string): {
   return { label: "builtin", color: T.muted };
 }
 
+const SYSTEM_CATEGORY_ORDER: readonly SystemPromptCategory[] = [
+  "agent-prompt",
+  "agent-message",
+  "board-notice",
+];
+
+const SYSTEM_CATEGORY_SINGULAR: Record<SystemPromptCategory, string> = {
+  "agent-prompt": "Agent System Prompt",
+  "agent-message": "Message Sent to Agents",
+  "board-notice": "Board Notice",
+};
+
+function resolveSystemCategory(item: SystemPromptTemplate): SystemPromptCategory {
+  return item.category ?? classifySystemPromptCategory(item.name);
+}
+
 export function TemplatesModal(props: TemplatesModalProps) {
   const app = useApp();
   const { columns, rows } = useWindowSize();
+
+  const groupedSystem = useMemo(() => {
+    const groups: Record<SystemPromptCategory, SystemPromptTemplate[]> = {
+      "agent-prompt": [],
+      "agent-message": [],
+      "board-notice": [],
+    };
+    for (const item of props.data.system) {
+      groups[resolveSystemCategory(item)].push(item);
+    }
+    return groups;
+  }, [props.data.system]);
+
   const selectableRows = useMemo<Array<Exclude<TemplateRow, { kind: "header" }>>>(() => {
     const out: Array<Exclude<TemplateRow, { kind: "header" }>> = [];
     for (const item of props.data.team) {
       out.push({ kind: "team", id: `team:${item.name}`, item });
     }
-    for (const item of props.data.system) {
-      out.push({ kind: "system", id: `system:${item.name}`, item });
+    for (const cat of SYSTEM_CATEGORY_ORDER) {
+      for (const item of groupedSystem[cat]) {
+        out.push({ kind: "system", id: `system:${item.name}`, item });
+      }
     }
     return out;
-  }, [props.data]);
+  }, [props.data.team, groupedSystem]);
 
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [previewScroll, setPreviewScroll] = useState(0);
@@ -81,23 +115,29 @@ export function TemplatesModal(props: TemplatesModalProps) {
   const displayRows = useMemo<TemplateRow[]>(() => {
     const out: TemplateRow[] = [];
     if (props.data.team.length > 0) {
-      out.push({ kind: "header", id: "hdr:team", label: `TEAM TEMPLATES (${props.data.team.length})` });
+      out.push({
+        kind: "header",
+        id: "hdr:team",
+        label: "COOPERATION TEMPLATES (added into system prompt)",
+      });
       for (const item of props.data.team) {
         out.push({ kind: "team", id: `team:${item.name}`, item });
       }
     }
-    if (props.data.system.length > 0) {
+    for (const cat of SYSTEM_CATEGORY_ORDER) {
+      const items = groupedSystem[cat];
+      if (items.length === 0) continue;
       out.push({
         kind: "header",
-        id: "hdr:system",
-        label: `SYSTEM PROMPTS (${props.data.system.length})`,
+        id: `hdr:system:${cat}`,
+        label: SYSTEM_PROMPT_CATEGORY_LABELS[cat],
       });
-      for (const item of props.data.system) {
+      for (const item of items) {
         out.push({ kind: "system", id: `system:${item.name}`, item });
       }
     }
     return out;
-  }, [props.data]);
+  }, [props.data.team, groupedSystem]);
 
   const previewLines = useMemo(() => {
     if (!selected) return [];
@@ -112,7 +152,11 @@ export function TemplatesModal(props: TemplatesModalProps) {
   const availH = props.embedded ? modalHeight : modalHeight - DIALOG_CHROME_ROWS;
   // embedded title (2) + optional create bar (2) + status line (2) + key hints (1)
   const innerPaneHeight = Math.max(4, availH - (props.embedded ? 2 : 0) - (creating ? 2 : 0) - 3);
-  const listW = Math.max(18, Math.floor(width * 0.4));
+  // Wide layouts give the left pane enough width to show the full group heading untruncated
+  const listW =
+    width >= 94
+      ? Math.min(54, Math.max(50, Math.floor(width * 0.48)))
+      : Math.max(18, Math.floor(width * 0.42));
   const previewW = Math.max(10, width - listW - 1);
   const listViewport = Math.max(2, innerPaneHeight);
   // Preview: 4 metadata lines + 1 gap row
@@ -306,6 +350,13 @@ export function TemplatesModal(props: TemplatesModalProps) {
             const active = selected?.id === row.id && !creating;
             const badge = formatSourceBadge(row.item.source, row.item.pluginId);
             const badgeText = truncateToWidth(badge.label, Math.min(14, Math.max(4, listTextW - 8)));
+            const leftBudget = Math.max(3, listTextW - badgeText.length - 1);
+            const nameText = truncateToWidth(row.item.name, leftBudget);
+            const descBudget = listW >= 46 ? leftBudget - nameText.length - 3 : 0;
+            const descInline =
+              descBudget >= 10 && row.item.description
+                ? ` · ${truncateToWidth(row.item.description, descBudget)}`
+                : "";
             return (
               <box
                 key={row.id}
@@ -317,9 +368,8 @@ export function TemplatesModal(props: TemplatesModalProps) {
               >
                 <text wrapMode="none" height={1}>
                   <span fg={T.focus}>{active ? "▸ " : "  "}</span>
-                  <span fg={active ? T.ink : T.dim}>
-                    {truncateToWidth(row.item.name, Math.max(3, listTextW - badgeText.length - 1))}
-                  </span>
+                  <span fg={active ? T.ink : T.dim}>{nameText}</span>
+                  {descInline ? <span fg={T.muted}>{descInline}</span> : null}
                 </text>
                 <text fg={badge.color} wrapMode="none" height={1}>
                   {badgeText}
@@ -337,7 +387,11 @@ export function TemplatesModal(props: TemplatesModalProps) {
                 <text fg={T.ink} wrapMode="none" height={1}>
                   <b>{truncateToWidth(selected.item.name, Math.max(4, previewTextW - 30))}</b>
                   <span fg={T.muted}>
-                    {` ${selected.kind === "team" ? "Team Template" : "System Prompt"}`}
+                    {` ${
+                      selected.kind === "team"
+                        ? "Cooperation Template"
+                        : SYSTEM_CATEGORY_SINGULAR[resolveSystemCategory(selected.item)]
+                    }`}
                   </span>
                 </text>
                 <text

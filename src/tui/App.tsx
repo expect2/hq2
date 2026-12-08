@@ -156,6 +156,12 @@ export interface Hq2TuiBackend {
   subscribe(listener: (event: DaemonEvent) => void): () => void;
   capturePane(sessionId: string, lines?: number): Promise<string>;
   getTranscript?(sessionId: string, maxItems?: number): Promise<SessionTranscriptSnapshot>;
+  getSessionSystemPrompt?(
+    target: string,
+  ): Promise<import("../shared/protocol.js").RenderedSystemPromptPreview>;
+  restartSessionsForPrompt?(): Promise<
+    import("../shared/protocol.js").RestartAgentsForPromptResult
+  >;
   sendInput(
     sessionId: string,
     input: string,
@@ -2429,6 +2435,7 @@ export function Hq2App(props: Hq2AppProps) {
     action("import", "Import session", () => setModal({ kind: "import" }), "m", "external resume");
     action("filter", "Filter agents", openAgentFilter, "/", "search find");
     action("settings", "Open Settings", () => openSettings("assistant"), "S", "preferences config");
+    action("settings-agent-prompt", "Settings: Agent prompt", () => openSettings("agent-prompt"), undefined, "system prompt delegation rules");
     action("settings-appearance", "Settings: Appearance", () => openSettings("appearance"), undefined, "theme motion mouse");
     action("settings-board", "Settings: Board", () => openSettings("board"), "B", "vercel connect");
     action("settings-templates", "Settings: Templates & prompts", () => openSettings("templates"), "T", "cooperation system");

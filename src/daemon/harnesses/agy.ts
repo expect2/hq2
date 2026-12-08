@@ -26,6 +26,9 @@ const execFileAsync = promisify(execFile);
 
 const AGY_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 
+export const AGY_MCP_TOOLS_GUIDANCE =
+  "Built-in hq2 MCP tools: Prefer the `hq2` MCP tools (`board_reply`, `board_post`, `board_read`, `send`, `peers`, `whoami`, `artifact_publish`) over shelling out to `hq2 board …` or `hq2 send …` — they are pre-authenticated and auto-approved.";
+
 /** Extracts the effective reasoning effort from an effort-suffixed Antigravity model ID (e.g. `gemini-4-carbon-high` -> `"high"`). */
 export function extractAgyEffortFromModel(modelId?: string): EffortLevel | undefined {
   if (!modelId) return undefined;
@@ -344,7 +347,8 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       isTeamSession: Boolean(session.teamId) && session.kind !== "work",
       isAssistantSession: session.kind === "assistant",
       isWorkSession: session.kind === "work",
-      persistentRules: ctx.persistentRules ?? session.persistentRules,
+      // Protocol mode injects persistentRules via acpConfig.systemPromptAppend;
+      // skip writing .agents/rules/hq2-session.md to avoid double-injection.
       hq2Bin,
     });
 
@@ -368,12 +372,12 @@ export class AgyHarnessAdapter implements HarnessAdapter {
     const isWorkSession = session.kind === "work";
     const attachMcp = !isWorkSession && Boolean(ctx.acpMcp && ctx.acpMcp.mcpServers.length > 0);
     const baseSystemPrompt = ctx.persistentRules ?? session.persistentRules;
-    const mcpGuidance =
-      "Built-in hq2 MCP tools: Prefer the `hq2` MCP tools (`board_reply`, `board_post`, `board_read`, `send`, `peers`, `whoami`, `artifact_publish`) over shelling out to `hq2 board …` or `hq2 send …` — they are pre-authenticated and auto-approved.";
     const systemPromptAppend = attachMcp
       ? baseSystemPrompt?.trim()
-        ? `${baseSystemPrompt.trim()}\n\n${mcpGuidance}`
-        : mcpGuidance
+        ? baseSystemPrompt.includes(AGY_MCP_TOOLS_GUIDANCE)
+          ? baseSystemPrompt.trim()
+          : `${baseSystemPrompt.trim()}\n\n${AGY_MCP_TOOLS_GUIDANCE}`
+        : AGY_MCP_TOOLS_GUIDANCE
       : baseSystemPrompt;
 
     return {
