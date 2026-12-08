@@ -21,6 +21,8 @@ import {
   formatMessageClockTime,
   markThreadSeen,
   speakerTurnKey,
+  type TeamPageItem,
+  type TeamRequestRow,
 } from "../src/tui/redesign/nav-model.js";
 import { isAgentMessage } from "../src/tui/redesign/model.js";
 import { createMemoryReadStateStore } from "../src/tui/redesign/read-state.js";
@@ -1347,4 +1349,131 @@ describe("Fable & Astra A30 review fixes", () => {
       await tui.unmount();
     }
   });
+
+  it.each(["permission", "older thread"] as const)(
+    "preserves TeamPage scroll position at 80×24 when a %s is prepended above 24 threads (shifting selectedIndex while selectedId stays the same, A34@2)",
+    async (prependKind) => {
+      const ella = makeAgent("s_ella", "ella", { teamId: "t_a", boardProfile: "alpha-ella" });
+      const baseThreads: BoardThreadSummary[] = Array.from({ length: 24 }, (_, i) => {
+        const n = i + 1;
+        const pad = String(n).padStart(2, "0");
+        return {
+          id: `thread-${i}`,
+          channel: "hq/alpha",
+          title: `Thread ${pad} topic`,
+          rootText: `Thread ${pad} topic`,
+          preview: `Latest reply ${pad}`,
+          authorLabel: "@alpha-ella",
+          latestAuthorLabel: "@alpha-ella",
+          latestAuthorBy: { profile: "alpha-ella" },
+          isHuman: false,
+          labels: {},
+          replyCount: 2,
+          createdAt: localIso(2026, 12, 9, 9, n),
+          updatedAt: localIso(2026, 12, 9, 9, n + 1),
+        };
+      });
+      const olderThread: BoardThreadSummary = {
+        id: "thread-older-synced",
+        channel: "hq/alpha",
+        title: "Older synced thread from earlier",
+        rootText: "Older synced thread from earlier",
+        preview: "Earlier summary",
+        authorLabel: "@alpha-ella",
+        latestAuthorLabel: "@alpha-ella",
+        latestAuthorBy: { profile: "alpha-ella" },
+        isHuman: false,
+        labels: {},
+        replyCount: 1,
+        createdAt: localIso(2026, 12, 9, 8, 0),
+        updatedAt: localIso(2026, 12, 9, 8, 5),
+      };
+      const permRequest: TeamRequestRow = {
+        kind: "request",
+        id: "perm:s_ella:req1",
+        sessionId: "s_ella",
+        interactionId: "req1",
+        agentName: "ella",
+        requestKind: "permission",
+        text: "wants to run: bun test",
+        requestedAt: localIso(2026, 12, 9, 14, 55),
+      };
+
+      const rs = emptyReadState(localIso(2026, 12, 9, 12, 0));
+      const scrollboxRef: { current: ScrollBoxRenderable | null } = { current: null };
+      let triggerPrepend!: () => void;
+
+      function PrependHarness() {
+        const [prepended, setPrepended] = useState(false);
+        triggerPrepend = () => setPrepended(true);
+        const threads =
+          prepended && prependKind === "older thread" ? [olderThread, ...baseThreads] : baseThreads;
+        const page = buildTeamPage({
+          threads,
+          channel: "hq/alpha",
+          readState: rs,
+          sessions: [ella],
+          myAccountIds: [MY_ID],
+        });
+        const items: TeamPageItem[] =
+          prepended && prependKind === "permission" ? [permRequest, ...page.rows] : page.rows;
+        // Same selectedId ("thread-23") stays pinned, shifting selectedIndex from 23 -> 24 on prepend!
+        const selectedIndex = items.findIndex((it) => it.id === "thread-23");
+        return (
+          <TeamPage
+            width={80}
+            height={24}
+            title="#alpha"
+            subtitle="1 agent · ella answers first"
+            items={items}
+            selectedIndex={selectedIndex}
+            listFocused={true}
+            boxFocused={false}
+            narrowMode={true}
+            awaitingTotal={prepended && prependKind === "permission" ? 1 : 0}
+            nowMs={NOW}
+            scrollboxRef={scrollboxRef}
+            draftKey="conv:team:t_a"
+            draftsRef={{ current: {} }}
+            resolveAudience={() => ({
+              label: "New thread in #alpha",
+              compactLabel: "New thread in #alpha",
+              guestInvites: [],
+              tone: "default",
+            })}
+            onSubmitDraft={() => {}}
+            onFocusComposer={() => {}}
+            onOpenItem={() => {}}
+          />
+        );
+      }
+
+      const tui = await renderTui(<PrependHarness />, { columns: 80, rows: 24 });
+      try {
+        await tui.settle();
+        const sb = scrollboxRef.current!;
+        expect(sb).toBeTruthy();
+        const endBefore = Math.round(sb.scrollTop);
+        expect(endBefore).toBeGreaterThan(40);
+        expect(tui.lastFrame()).toContain("▸ Thread 24 topic");
+
+        // User scrolls up to offset 12 while leaving thread-23 selected
+        sb.scrollTo(12);
+        await tui.settle();
+        expect(Math.round(sb.scrollTop)).toBe(12);
+
+        // Prepend permission request or older synced thread above (shifts selectedIndex 23 -> 24, selectedId unchanged)
+        triggerPrepend();
+        await tui.settle();
+        await tui.settle();
+
+        const after = Math.round(sb.scrollTop);
+        const endAfter = Math.max(0, sb.scrollHeight - sb.viewport.height);
+        expect(after).toBeLessThan(endAfter - 20);
+        expect(tui.lastFrame()).not.toContain("▸ Thread 24 topic");
+      } finally {
+        await tui.unmount();
+      }
+    },
+  );
 });

@@ -341,20 +341,24 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
   measureUnreadAboveRef.current = measureUnreadAbove;
 
   const selectedId = items[selectedIndex]?.id;
+  const selectedIndexRef = useRef(selectedIndex);
+  selectedIndexRef.current = selectedIndex;
   const itemsLen = items.length;
   const itemsLenRef = useRef(itemsLen);
   itemsLenRef.current = itemsLen;
-  // Scroll ONLY on mount, conversation switch (`draftKey`), or explicit selection change (`selectedId`/`selectedIndex`).
-  // Live refreshes that update `items` (e.g. a new reply on an earlier thread) MUST NOT snap a scrolled-up viewport!
+  // Scroll ONLY on mount, conversation switch (`draftKey`), or actual selected item change (`selectedId`).
+  // Live refreshes or prepended items (e.g. a new permission request or older synced thread shifting `selectedIndex`
+  // while `selectedId` stays the same) MUST NOT snap a scrolled-up viewport back to the bottom!
   useEffect(() => {
     const sb = localScrollRef.current;
     if (!sb || sb.isDestroyed || !selectedId) return;
     let cancelled = false;
     const syncScroll = () => {
       if (cancelled || sb.isDestroyed) return;
-      if (selectedIndex === 0) {
+      const curIdx = selectedIndexRef.current;
+      if (curIdx === 0) {
         sb.scrollTo(0);
-      } else if (selectedIndex === itemsLenRef.current - 1) {
+      } else if (curIdx === itemsLenRef.current - 1) {
         sb.scrollTo(Infinity);
       } else {
         sb.scrollChildIntoView(`tp-row-${selectedId}`, { align: "nearest", inset: 1 });
@@ -369,7 +373,7 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
     return () => {
       cancelled = true;
     };
-  }, [selectedId, selectedIndex, draftKey]);
+  }, [selectedId, draftKey]);
 
   // Separate effect: recounts off-screen unread threads on items/size/scroll changes without ever moving scrollTop.
   useEffect(() => {
