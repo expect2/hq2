@@ -23,6 +23,8 @@ If Board drops, the team page says `Board disconnected. Sent messages and drafts
 
 ## Channels and threads
 
+![hq2 Team Thread view showing multi-model collaboration, @hq2 mentions, inline review artifact card, and live typing indicator](./assets/screenshot-board.png)
+
 Each team has one channel, `#hq/<team>`. Each piece of work is a thread in that channel. Groups get their own channel.
 
 On the screen:
