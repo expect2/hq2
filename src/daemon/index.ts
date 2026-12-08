@@ -43,6 +43,8 @@ import type {
   DaemonEvent,
   DaemonSnapshot,
   DeferredQuotaContext,
+  EffortLevel,
+  EphemeralEffortSetting,
   ExternalSessionCandidate,
   HarnessId,
   HarnessProbeResult,
@@ -125,6 +127,8 @@ import {
   normalizeChannel,
   type WorkspaceRoutingContext,
 } from "./board-router.js";
+import { EFFORT_LEVELS } from "../shared/protocol.js";
+import { resolveAgyModelWithEffort } from "./harnesses/agy.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
@@ -3472,6 +3476,19 @@ export class Hq2Daemon {
         ? { subagents: params.subagents ?? template?.defaults.subagents }
         : {}),
       ...(params.ephemeralSubagents ? { ephemeralSubagents: params.ephemeralSubagents } : {}),
+      ...(params.ephemeralEffort && params.ephemeralEffort !== "inherit"
+        ? { ephemeralEffort: this.validateEffortLevel(params.ephemeralEffort, "ephemeralEffort") }
+        : {}),
+      ...(params.ephemeralModels
+        ? (() => {
+            const cleaned: Partial<Record<HarnessId, string>> = {};
+            for (const [k, v] of Object.entries(params.ephemeralModels)) {
+              const norm = this.validateOptionalModelName(v, `ephemeralModels.${k}`);
+              if (norm) cleaned[k as HarnessId] = norm;
+            }
+            return Object.keys(cleaned).length > 0 ? { ephemeralModels: cleaned } : {};
+          })()
+        : {}),
       boardChannel: `hq/${teamSlug}`,
       cwd: absCwd,
       repoRoot: repoInfo?.repoRoot,
@@ -4424,10 +4441,127 @@ export class Hq2Daemon {
     if (params.ephemeralSubagents !== undefined) {
       team.ephemeralSubagents = params.ephemeralSubagents;
     }
+    if (params.ephemeralEffort !== undefined) {
+      if (params.ephemeralEffort === "inherit") {
+        delete team.ephemeralEffort;
+      } else {
+        team.ephemeralEffort = this.validateEffortLevel(
+          params.ephemeralEffort,
+          "ephemeralEffort",
+        );
+      }
+    }
+    if (params.ephemeralModels !== undefined) {
+      const nextModels: Partial<Record<HarnessId, string>> = {
+        ...(team.ephemeralModels ?? {}),
+      };
+      for (const [rawHarness, rawModel] of Object.entries(params.ephemeralModels)) {
+        const harnessKey = rawHarness.trim() as HarnessId;
+        if (!harnessKey) continue;
+        if (
+          rawModel === null ||
+          rawModel === undefined ||
+          rawModel.trim() === "" ||
+          rawModel.trim().toLowerCase() === "inherit" ||
+          rawModel.trim().toLowerCase() === "default"
+        ) {
+          delete nextModels[harnessKey];
+        } else {
+          const validated = this.validateModelName(rawModel, `ephemeralModels.${harnessKey}`);
+          nextModels[harnessKey] = validated;
+        }
+      }
+      if (Object.keys(nextModels).length > 0) {
+        team.ephemeralModels = nextModels;
+      } else {
+        delete team.ephemeralModels;
+      }
+    }
     this.saveState();
     this.broadcast({ type: "team.updated", team });
     this.broadcastSnapshot();
     return team;
+  }
+
+  private validateEffortLevel(raw: string, fieldName: string): EffortLevel {
+    const normalized = raw.trim().toLowerCase() as EffortLevel;
+    if (!EFFORT_LEVELS.includes(normalized)) {
+      throw new Error(
+        `Invalid ${fieldName} "${raw}". Expected one of: ${EFFORT_LEVELS.join(", ")}.`,
+      );
+    }
+    return normalized;
+  }
+
+  private validateModelName(raw: string, fieldName: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error(`Invalid ${fieldName}: model name cannot be empty.`);
+    }
+    if (trimmed.startsWith("-")) {
+      throw new Error(`Invalid ${fieldName} "${trimmed}": model name cannot start with "-".`);
+    }
+    if (/[\s\r\n\0]/.test(trimmed)) {
+      throw new Error(`Invalid ${fieldName} "${trimmed}": model name cannot contain whitespace or control characters.`);
+    }
+    return trimmed;
+  }
+
+  private validateOptionalModelName(
+    raw: string | null | undefined,
+    fieldName: string,
+  ): string | undefined {
+    if (raw === null || raw === undefined) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === "inherit" || trimmed.toLowerCase() === "default") {
+      return undefined;
+    }
+    return this.validateModelName(trimmed, fieldName);
+  }
+
+  /**
+   * Resolves effective model & effort for an ephemeral helper.
+   * Precedence per field: explicit `hq2 spawn` flag -> team helper default -> owner's setting (inherit).
+   * For Antigravity (`agy`), aligns suffixed model IDs (e.g. `gemini-4-neon-high` + `--effort medium`
+   * -> `gemini-4-neon-medium`) so display, settings, and ACP `session/set_model` stay consistent.
+   */
+  resolveEphemeralModelAndEffort(
+    owner: AgentSession,
+    team: Team | undefined,
+    overrides?: { model?: string; effort?: EffortLevel },
+  ): { model?: string; effort?: EffortLevel } {
+    const explicitEffort =
+      overrides?.effort !== undefined
+        ? this.validateEffortLevel(overrides.effort, "effort")
+        : undefined;
+    const teamEffort =
+      team?.ephemeralEffort && team.ephemeralEffort !== "inherit"
+        ? team.ephemeralEffort
+        : undefined;
+    const effort = explicitEffort ?? teamEffort ?? owner.settings.effort;
+
+    const explicitModel =
+      overrides?.model !== undefined
+        ? this.validateModelName(overrides.model, "model")
+        : undefined;
+    const teamModel = team?.ephemeralModels?.[owner.harness]?.trim() || undefined;
+    const inheritedModel = owner.settings.model ?? owner.model;
+    let model = explicitModel ?? teamModel ?? inheritedModel;
+
+    if (owner.harness === "agy" && (explicitModel || teamModel || explicitEffort || teamEffort)) {
+      const agyResolved = resolveAgyModelWithEffort({
+        requestedModel: model,
+        requestedEffort: effort,
+      });
+      if (agyResolved) {
+        model = agyResolved;
+      }
+    }
+
+    return {
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+    };
   }
 
   /**
@@ -4517,6 +4651,12 @@ export class Hq2Daemon {
       throw new Error(`Harness "${caller.harness}" does not support headless ephemeral work sessions.`);
     }
 
+    // Validate optional model/effort overrides BEFORE reserving a slot or creating a worktree!
+    const validatedOverrideModel =
+      params.model !== undefined ? this.validateModelName(params.model, "model") : undefined;
+    const validatedOverrideEffort =
+      params.effort !== undefined ? this.validateEffortLevel(params.effort, "effort") : undefined;
+
     // Reserve a slot synchronously BEFORE any `await` so concurrent `hq2 spawn` calls never exceed 3!
     const existingActive = this.state.sessions.filter(
       (s) =>
@@ -4563,10 +4703,15 @@ export class Hq2Daemon {
       const boundChannel = caller.activeBoardChannel ?? team?.boardChannel;
       const now = new Date().toISOString();
 
-      // Same powers as its owner, never more: inherit permissions, sandbox, model, effort.
+      // Same permission/sandbox ceiling as owner, never more; model & effort follow
+      // per-spawn override -> team helper default -> owner inherit.
+      const resolvedModelEffort = this.resolveEphemeralModelAndEffort(caller, team, {
+        model: validatedOverrideModel,
+        effort: validatedOverrideEffort,
+      });
       const workSettings: HarnessSettings = {
-        ...(caller.settings.model ? { model: caller.settings.model } : {}),
-        ...(caller.settings.effort ? { effort: caller.settings.effort } : {}),
+        ...(resolvedModelEffort.model ? { model: resolvedModelEffort.model } : {}),
+        ...(resolvedModelEffort.effort ? { effort: resolvedModelEffort.effort } : {}),
         ...(caller.settings.permissions ? { permissions: caller.settings.permissions } : {}),
         ...(caller.settings.sandbox ? { sandbox: caller.settings.sandbox } : {}),
         subagents: subagentsAllowed ? "on" : "off",
@@ -4583,7 +4728,7 @@ export class Hq2Daemon {
         host: "local",
         harness: caller.harness,
         settings: workSettings,
-        model: caller.model ?? caller.settings.model,
+        model: resolvedModelEffort.model ?? caller.model ?? caller.settings.model,
         repoRoot: repoInfo.repoRoot,
         repoOriginUrl: repoInfo.originUrl,
         cwd: createdWt.worktreePath,
@@ -4649,6 +4794,9 @@ export class Hq2Daemon {
         worktreePath: createdWt.worktreePath,
         ...(boundThreadId ? { threadId: boundThreadId } : {}),
         subagentsAllowed,
+        harness: workSession.harness,
+        ...(workSession.model ? { model: workSession.model } : {}),
+        ...(workSession.settings.effort ? { effort: workSession.settings.effort } : {}),
       };
     } catch (err) {
       if (createdWt && workRepoRoot && !workRegistered) {
@@ -4917,6 +5065,9 @@ export class Hq2Daemon {
       ...(w.threadId ? { threadId: w.threadId } : {}),
       ownerSessionId: w.ownerSessionId,
       ownerName: w.ownerName,
+      harness: s.harness,
+      ...(s.model ?? s.settings.model ? { model: s.model ?? s.settings.model } : {}),
+      ...(s.settings.effort ? { effort: s.settings.effort } : {}),
       subagentsAllowed: w.subagentsAllowed,
       createdAt: s.createdAt,
       lastActivityAt: s.lastActivityAt,
@@ -9803,7 +9954,7 @@ export class Hq2Daemon {
         `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}).${this.previewMode ? ` PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH) — e.g. \`${cli} board reply <id> "..."\`, \`${cli} artifact publish ...\`, \`${cli} peers\`.` : ""} Load the \`hq2\` skill (\`${cli} peers\`, \`${cli} send\`, \`${cli} broadcast\`, \`${cli} peek\`, \`${cli} decision\`, \`${cli} notify\`, \`${cli} artifact\`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run \`${cli} notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`${cli} notify "<msg>"\` when the event occurs.`,
         `- Threads & channel communication: Discuss all work on the channel as replies inside the originating thread (\`${cli} board reply <threadId> "..."\` or \`${cli} send <peer> --thread <threadId> "..."\`); start a new top-level thread only for a genuinely new subject. Never rely on hidden DMs for work. On Board posts/replies, always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning) — only explicitly \`@hq2/<profile>\`-mentioned agents are woken (unaddressed updates stay quiet for others to read later).`,
         `- Artifacts for human review: When asking the human to review a finished unit of work (plan, design, diff, walkthrough, report), publish an artifact into the work thread (\`${cli} artifact publish --thread <threadId> ...\`), state what feedback you need, and revise the same artifact in place (\`--revise\`) on subsequent passes. Progress updates alone need only a reply.`,
-        `- Parallel work (ephemeral agents): To hand off a scoped coding/research task in its own Git worktree while staying free on the Board, run \`${cli} spawn "<brief>"\` (it returns immediately and delivers the result back to you when done; follow up with \`${cli} spawn send <id> "<more>"\`, inspect with \`${cli} spawn list\`, stop with \`${cli} spawn stop <id>\`, and close with \`${cli} spawn done <id>\`).`,
+        `- Parallel work (ephemeral agents): To hand off a scoped coding/research task in its own Git worktree while staying free on the Board, run \`${cli} spawn "<brief>" [--title "..."] [--model <m>] [--effort low|medium|high|xhigh|max]\` (use lighter effort/model for smaller checks; it returns immediately and delivers the result back to you when done; follow up with \`${cli} spawn send <id> "<more>"\`, inspect with \`${cli} spawn list\`, stop with \`${cli} spawn stop <id>\`, and close with \`${cli} spawn done <id>\`).`,
       ].join("\n"),
     );
     if (team?.context?.trim()) {

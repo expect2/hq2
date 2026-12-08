@@ -1,6 +1,14 @@
+import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { useRef, useState } from "react";
-import type { Team, TriStateToggle, UpdateTeamSettingsParams } from "../../shared/protocol.js";
+import { useMemo, useRef, useState } from "react";
+import {
+  EFFORT_LEVELS,
+  type EphemeralEffortSetting,
+  type HarnessId,
+  type Team,
+  type TriStateToggle,
+  type UpdateTeamSettingsParams,
+} from "../../shared/protocol.js";
 import { useWindowSize } from "../session.js";
 import {
   CycleValue,
@@ -10,16 +18,20 @@ import {
   dialogWidth,
   ErrorLine,
   FieldRow,
+  InputFieldRow,
   Note,
 } from "./dialog.js";
 
 export interface TeamSettingsModalProps {
   team: Team;
+  /** Distinct harnesses of persistent members in this team (enables per-harness helper model rows). */
+  teamHarnesses?: HarnessId[];
   onSave(params: UpdateTeamSettingsParams): Promise<void>;
   onClose(): void;
 }
 
 const SUBAGENT_CYCLE: TriStateToggle[] = ["inherit", "on", "off"];
+const EFFORT_CYCLE: EphemeralEffortSetting[] = ["inherit", ...EFFORT_LEVELS];
 
 function formatTeamSubagentsLabel(value: TriStateToggle): string {
   if (value === "on") return "on";
@@ -37,12 +49,31 @@ function formatEphemeralSubagentsLabel(
   return `default (matches team: ${resolved})`;
 }
 
+function formatEphemeralEffortLabel(value: EphemeralEffortSetting): string {
+  return value === "inherit" ? "inherit (owner)" : value;
+}
+
 /**
- * Team Settings dialog: configures team-level subagents and whether ephemeral
- * agents spawned via `hq2 spawn` may use their harness's native subagents.
+ * Team Settings dialog: configures team-level subagents and helper defaults
+ * (subagents, reasoning effort, and optional per-harness model overrides).
  */
 export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const { columns } = useWindowSize();
+  const harnesses = useMemo(() => {
+    const ordered: HarnessId[] = [];
+    const seen = new Set<string>();
+    for (const h of [
+      ...(props.teamHarnesses ?? []),
+      ...(Object.keys(props.team.ephemeralModels ?? {}) as HarnessId[]),
+    ]) {
+      if (h && !seen.has(h)) {
+        seen.add(h);
+        ordered.push(h);
+      }
+    }
+    return ordered;
+  }, [props.teamHarnesses, props.team.ephemeralModels]);
+
   const initSubIdx = Math.max(
     0,
     SUBAGENT_CYCLE.indexOf(props.team.subagents ?? "inherit"),
@@ -51,6 +82,14 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     0,
     SUBAGENT_CYCLE.indexOf(props.team.ephemeralSubagents ?? "inherit"),
   );
+  const initEffIdx = Math.max(
+    0,
+    EFFORT_CYCLE.indexOf(props.team.ephemeralEffort ?? "inherit"),
+  );
+  const initModels: Record<string, string> = {};
+  for (const h of harnesses) {
+    initModels[h] = props.team.ephemeralModels?.[h] ?? "";
+  }
 
   const [focused, setFocused] = useState(0);
   const focusedRef = useRef(0);
@@ -58,11 +97,23 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const subIdxRef = useRef(initSubIdx);
   const [ephIdx, setEphIdx] = useState(initEphIdx);
   const ephIdxRef = useRef(initEphIdx);
+  const [effIdx, setEffIdx] = useState(initEffIdx);
+  const effIdxRef = useRef(initEffIdx);
+  const [modelValues, setModelValues] = useState<Record<string, string>>(initModels);
+  const modelValuesRef = useRef<Record<string, string>>(initModels);
+  const inputRefs = useRef<Record<string, { current: InputRenderable | null }>>({});
+  const getInputRef = (h: string) => {
+    if (!inputRefs.current[h]) {
+      inputRefs.current[h] = { current: null };
+    }
+    return inputRefs.current[h]!;
+  };
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fieldCount = 2;
+  const cyclerCount = 3;
+  const fieldCount = cyclerCount + harnesses.length;
 
   const moveFocus = (next: number) => {
     const norm = ((next % fieldCount) + fieldCount) % fieldCount;
@@ -82,32 +133,41 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     setEphIdx(norm);
   };
 
+  const cycleEff = (delta: number) => {
+    const norm = ((effIdxRef.current + delta) % EFFORT_CYCLE.length + EFFORT_CYCLE.length) % EFFORT_CYCLE.length;
+    effIdxRef.current = norm;
+    setEffIdx(norm);
+  };
+
   useKeyboard((key) => {
+    const onTextRow = focusedRef.current >= cyclerCount;
     if (key.name === "escape") {
       key.preventDefault();
       props.onClose();
       return;
     }
-    if (key.name === "up" || key.sequence === "k") {
+    if (key.name === "up" || (!onTextRow && key.sequence === "k")) {
       key.preventDefault();
       moveFocus(focusedRef.current - 1);
       return;
     }
-    if (key.name === "down" || key.name === "tab" || key.sequence === "j") {
+    if (key.name === "down" || key.name === "tab" || (!onTextRow && key.sequence === "j")) {
       key.preventDefault();
       moveFocus(focusedRef.current + 1);
       return;
     }
-    if (key.name === "left") {
+    if (!onTextRow && key.name === "left") {
       key.preventDefault();
       if (focusedRef.current === 0) cycleSub(-1);
-      else cycleEph(-1);
+      else if (focusedRef.current === 1) cycleEph(-1);
+      else cycleEff(-1);
       return;
     }
-    if (key.name === "right" || key.name === "space") {
+    if (!onTextRow && (key.name === "right" || key.name === "space")) {
       key.preventDefault();
       if (focusedRef.current === 0) cycleSub(1);
-      else cycleEph(1);
+      else if (focusedRef.current === 1) cycleEph(1);
+      else cycleEff(1);
       return;
     }
     if ((key.name === "return" || key.name === "kpenter") && !submittingRef.current) {
@@ -117,11 +177,19 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       setError(null);
       const subagents = SUBAGENT_CYCLE[subIdxRef.current] ?? "inherit";
       const ephemeralSubagents = SUBAGENT_CYCLE[ephIdxRef.current] ?? "inherit";
+      const ephemeralEffort = EFFORT_CYCLE[effIdxRef.current] ?? "inherit";
+      const ephemeralModels: Partial<Record<HarnessId, string | null>> = {};
+      for (const h of harnesses) {
+        const raw = (modelValuesRef.current[h] ?? "").trim();
+        ephemeralModels[h] = raw ? raw : null;
+      }
       void props
         .onSave({
           target: props.team.id,
           subagents,
           ephemeralSubagents,
+          ephemeralEffort,
+          ...(harnesses.length > 0 ? { ephemeralModels } : {}),
         })
         .then(() => props.onClose())
         .catch((err) => {
@@ -134,6 +202,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
 
   const subagents = SUBAGENT_CYCLE[subIdx] ?? "inherit";
   const ephemeralSubagents = SUBAGENT_CYCLE[ephIdx] ?? "inherit";
+  const ephemeralEffort = EFFORT_CYCLE[effIdx] ?? "inherit";
   const frameW = dialogWidth(columns, 86, 54);
   const innerW = frameW - DIALOG_CHROME_COLS;
   const labelW = 28;
@@ -155,9 +224,35 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           width={valueW}
         />
       </FieldRow>
+      <FieldRow label="Helper default effort" labelWidth={labelW} focused={focused === 2}>
+        <CycleValue
+          value={formatEphemeralEffortLabel(ephemeralEffort)}
+          focused={focused === 2}
+          width={valueW}
+        />
+      </FieldRow>
+      {harnesses.map((h, i) => {
+        const rowIdx = cyclerCount + i;
+        return (
+          <InputFieldRow
+            key={h}
+            label={`Helper model (${h})`}
+            labelWidth={labelW}
+            focused={focused === rowIdx}
+            value={modelValues[h] ?? ""}
+            onChange={(next) => {
+              const updated = { ...modelValuesRef.current, [h]: next };
+              modelValuesRef.current = updated;
+              setModelValues(updated);
+            }}
+            placeholder="inherit (owner)"
+            inputRef={getInputRef(h)}
+          />
+        );
+      })}
 
       <Note
-        text="Enforced by harness flags and stated in each helper's prompt. Helpers can never run hq2 spawn."
+        text="Applies to new hq2 spawn helpers unless overridden via --model / --effort. Helpers can never run hq2 spawn."
         width={innerW}
       />
 

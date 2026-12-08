@@ -7,6 +7,7 @@ import type {
   UserMessageSource,
 } from "../../shared/protocol.js";
 import type { AcpProtocolConfig } from "../harnesses/types.js";
+import { resolveAgyModelWithEffort } from "../harnesses/agy.js";
 import {
   JsonRpcStdioTransport,
   type JsonRpcNotificationMessage,
@@ -278,13 +279,35 @@ export class AcpProtocolDriver implements ProtocolDriver {
         .request("session/set_mode", { sessionId: this.acpSessionId, modeId: cfg.mode }, 2_000)
         .catch(() => {});
     }
-    if (cfg?.model && sessionResp?.models) {
-      const switched = await this.rpc
-        .request("session/set_model", { sessionId: this.acpSessionId, modelId: cfg.model }, 2_000)
-        .then(() => true)
-        .catch(() => false);
-      if (switched) {
-        this.opts.callbacks.onModel(cfg.model);
+    if ((cfg?.model || cfg?.effort) && sessionResp?.models) {
+      const rawAvailable = Array.isArray(modelsObj?.availableModels)
+        ? (modelsObj.availableModels as unknown[])
+        : [];
+      const availableModelIds = rawAvailable
+        .map((entry) => {
+          if (typeof entry === "string") return entry;
+          if (entry && typeof entry === "object") {
+            const rec = entry as Record<string, unknown>;
+            if (typeof rec.modelId === "string") return rec.modelId;
+            if (typeof rec.id === "string") return rec.id;
+          }
+          return "";
+        })
+        .filter((id) => id.length > 0);
+      const targetModel = resolveAgyModelWithEffort({
+        requestedModel: cfg.model,
+        requestedEffort: cfg.effort,
+        currentModelId: currentModel,
+        availableModels: availableModelIds,
+      });
+      if (targetModel && targetModel !== currentModel) {
+        const switched = await this.rpc
+          .request("session/set_model", { sessionId: this.acpSessionId, modelId: targetModel }, 2_000)
+          .then(() => true)
+          .catch(() => false);
+        if (switched) {
+          this.opts.callbacks.onModel(targetModel);
+        }
       }
     }
   }

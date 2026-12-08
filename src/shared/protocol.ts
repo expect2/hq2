@@ -12,6 +12,14 @@ export type SessionRuntimeStatus =
   | "crashed";
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export const EFFORT_LEVELS: readonly EffortLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+export type EphemeralEffortSetting = EffortLevel | "inherit";
 export type PermissionMode = "inherit" | "auto" | "accept-edits" | "plan" | "bypass";
 export type SandboxMode = "inherit" | "workspace" | "read-only" | "off";
 export type TriStateToggle = "inherit" | "on" | "off";
@@ -198,6 +206,10 @@ export interface Team {
   subagents?: TriStateToggle;
   /** Whether ephemeral agents spawned via `hq2 spawn` may use their harness's subagents (defaults to `subagents`). */
   ephemeralSubagents?: TriStateToggle;
+  /** Default reasoning effort for ephemeral helpers spawned by members of this team (`"inherit"` or unset = owner's effort). */
+  ephemeralEffort?: EphemeralEffortSetting;
+  /** Optional per-harness default model for ephemeral helpers (unset/empty = owner's model). */
+  ephemeralModels?: Partial<Record<HarnessId, string>>;
   boardChannel: string;
   cwd?: string;
   repoRoot?: string;
@@ -789,6 +801,10 @@ export interface CreateTeamParams {
   subagents?: TriStateToggle;
   /** Optional switch for whether ephemeral agents may use harness subagents (defaults to `subagents`). */
   ephemeralSubagents?: TriStateToggle;
+  /** Optional default reasoning effort for ephemeral helpers. */
+  ephemeralEffort?: EphemeralEffortSetting;
+  /** Optional per-harness default model for ephemeral helpers. */
+  ephemeralModels?: Partial<Record<HarnessId, string>>;
   cwd: string;
   baseRef?: string;
   slots: CreateTeamSlotInput[];
@@ -809,12 +825,19 @@ export interface UpdateTeamSettingsParams {
   target: string;
   subagents?: TriStateToggle;
   ephemeralSubagents?: TriStateToggle;
+  ephemeralEffort?: EphemeralEffortSetting;
+  /** Per-harness helper model overrides; pass `null`, `""`, or `"inherit"` for a key to clear it. */
+  ephemeralModels?: Partial<Record<HarnessId, string | null>>;
 }
 
 export interface SpawnWorkParams {
   callerSessionId?: string;
   brief: string;
   title?: string;
+  /** Optional model override for this helper (defaults to team helper default, then owner's model). */
+  model?: string;
+  /** Optional reasoning effort override for this helper (defaults to team helper default, then owner's effort). */
+  effort?: EffortLevel;
 }
 
 export interface SpawnWorkResult {
@@ -825,6 +848,9 @@ export interface SpawnWorkResult {
   worktreePath: string;
   threadId?: string;
   subagentsAllowed: boolean;
+  harness?: HarnessId;
+  model?: string;
+  effort?: EffortLevel;
 }
 
 export interface WorkSendParams {
@@ -884,6 +910,9 @@ export interface WorkListItem {
   threadId?: string;
   ownerSessionId: string;
   ownerName: string;
+  harness?: HarnessId;
+  model?: string;
+  effort?: EffortLevel;
   subagentsAllowed: boolean;
   createdAt: string;
   lastActivityAt: string;

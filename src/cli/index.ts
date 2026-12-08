@@ -42,6 +42,7 @@ import { TmuxController } from "../daemon/tmux.js";
 import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
 import { getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
 import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
+import { EFFORT_LEVELS } from "../shared/protocol.js";
 import type {
   AgentBroadcastParams,
   AgentBroadcastResult,
@@ -67,6 +68,7 @@ import type {
   DaemonSnapshot,
   DeferredQuotaContext,
   EffortLevel,
+  EphemeralEffortSetting,
   ExternalSessionCandidate,
   HarnessId,
   HarnessQuotaState,
@@ -1244,37 +1246,111 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
     const teamTarget = flags.positionals[0];
     if (!teamTarget) {
       throw new Error(
-        "Usage: hq2 team settings <team> [--subagents on|off|inherit] [--ephemeral-subagents on|off|inherit]",
+        "Usage: hq2 team settings <team> [--subagents on|off|inherit] [--ephemeral-subagents on|off|inherit] [--ephemeral-effort low|medium|high|xhigh|max|inherit] [--ephemeral-model <harness>=<model|inherit>]",
       );
     }
     const subagentsRaw = flags.get("subagents")?.trim().toLowerCase();
     const ephemeralRaw = flags.get("ephemeral-subagents")?.trim().toLowerCase();
+    const ephemeralEffortRaw = flags.get("ephemeral-effort")?.trim().toLowerCase();
+    const ephemeralModelRaws = parseMultiFlagValues(rest, "ephemeral-model");
     const parseToggle = (val: string | undefined, flagName: string): TriStateToggle | undefined => {
       if (val === undefined) return undefined;
       if (val === "on" || val === "off" || val === "inherit") return val;
       if (val === "default") return "inherit";
       throw new Error(`Invalid --${flagName} value "${val}". Expected on, off, or inherit.`);
     };
+    const parseEffortSetting = (val: string | undefined): EphemeralEffortSetting | undefined => {
+      if (val === undefined) return undefined;
+      if (val === "inherit" || val === "default") return "inherit";
+      if ((EFFORT_LEVELS as readonly string[]).includes(val)) return val as EffortLevel;
+      throw new Error(
+        `Invalid --ephemeral-effort value "${val}". Expected one of: ${EFFORT_LEVELS.join(", ")}, inherit.`,
+      );
+    };
     const subagents = parseToggle(subagentsRaw, "subagents");
     const ephemeralSubagents = parseToggle(ephemeralRaw, "ephemeral-subagents");
-    if (subagents === undefined && ephemeralSubagents === undefined) {
+    const ephemeralEffort = parseEffortSetting(ephemeralEffortRaw);
+    if (
+      subagents === undefined &&
+      ephemeralSubagents === undefined &&
+      ephemeralEffort === undefined &&
+      ephemeralModelRaws.length === 0
+    ) {
       const snap = await client.snapshot();
       const team = snap.teams.find((t) => t.id === teamTarget || t.name === teamTarget);
       if (!team) throw new Error(`Team "${teamTarget}" not found.`);
       const teamSub = team.subagents ?? "inherit";
       const ephSub = team.ephemeralSubagents ?? "inherit";
+      const ephEff = team.ephemeralEffort ?? "inherit";
+      const ephModels = team.ephemeralModels
+        ? Object.entries(team.ephemeralModels)
+            .map(([h, m]) => `${h}=${m}`)
+            .join(", ")
+        : "";
       console.log(`Team "${team.name}" settings:`);
       console.log(`  subagents: ${teamSub}`);
       console.log(`  ephemeral agents may use subagents: ${ephSub === "inherit" ? `default (${teamSub === "off" ? "off" : "on"})` : ephSub}`);
+      console.log(`  helper default effort: ${ephEff === "inherit" ? "inherit (owner)" : ephEff}`);
+      console.log(`  helper default models: ${ephModels || "inherit (owner)"}`);
       return;
     }
+
+    let ephemeralModels: Partial<Record<HarnessId, string | null>> | undefined;
+    if (ephemeralModelRaws.length > 0) {
+      const snap = await client.snapshot();
+      const team = snap.teams.find((t) => t.id === teamTarget || t.name === teamTarget);
+      const teamHarnesses = team
+        ? Array.from(
+            new Set(
+              snap.sessions
+                .filter((s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant")
+                .map((s) => s.harness),
+            ),
+          )
+        : [];
+      ephemeralModels = {};
+      for (const rawEntry of ephemeralModelRaws) {
+        const trimmed = rawEntry.trim();
+        if (!trimmed) {
+          throw new Error("Invalid --ephemeral-model: value cannot be empty.");
+        }
+        const eq = trimmed.indexOf("=");
+        if (eq > 0) {
+          const h = trimmed.slice(0, eq).trim() as HarnessId;
+          const m = trimmed.slice(eq + 1).trim();
+          if (!h) {
+            throw new Error(`Invalid --ephemeral-model "${trimmed}". Expected <harness>=<model|inherit>.`);
+          }
+          ephemeralModels[h] = !m || m.toLowerCase() === "inherit" || m.toLowerCase() === "default" ? null : m;
+        } else if (trimmed.toLowerCase() === "inherit" || trimmed.toLowerCase() === "default") {
+          for (const existingHarness of Object.keys(team?.ephemeralModels ?? {}) as HarnessId[]) {
+            ephemeralModels[existingHarness] = null;
+          }
+        } else if (teamHarnesses.length === 1) {
+          ephemeralModels[teamHarnesses[0]!] = trimmed;
+        } else {
+          const hint = teamHarnesses.length > 1 ? ` (team harnesses: ${teamHarnesses.join(", ")})` : "";
+          throw new Error(
+            `Ambiguous --ephemeral-model "${trimmed}"${hint}. Specify <harness>=<model> (e.g. --ephemeral-model claude=sonnet).`,
+          );
+        }
+      }
+    }
+
     const updated = await client.call<Team>("team.updateSettings", {
       target: teamTarget,
       ...(subagents !== undefined ? { subagents } : {}),
       ...(ephemeralSubagents !== undefined ? { ephemeralSubagents } : {}),
+      ...(ephemeralEffort !== undefined ? { ephemeralEffort } : {}),
+      ...(ephemeralModels !== undefined ? { ephemeralModels } : {}),
     } satisfies UpdateTeamSettingsParams);
+    const modelsSummary = updated.ephemeralModels
+      ? Object.entries(updated.ephemeralModels)
+          .map(([h, m]) => `${h}=${m}`)
+          .join(", ")
+      : "inherit";
     console.log(
-      `Updated team "${updated.name}" settings: subagents=${updated.subagents ?? "inherit"}, ephemeralSubagents=${updated.ephemeralSubagents ?? "inherit"}`,
+      `Updated team "${updated.name}" settings: subagents=${updated.subagents ?? "inherit"}, ephemeralSubagents=${updated.ephemeralSubagents ?? "inherit"}, ephemeralEffort=${updated.ephemeralEffort ?? "inherit"}, ephemeralModels=${modelsSummary}`,
     );
     return;
   }
@@ -1377,10 +1453,12 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
       return;
     }
     for (const item of items) {
+      const modelEffortParts = [item.model, item.effort].filter(Boolean);
+      const modelEffortTag = modelEffortParts.length > 0 ? ` · ${modelEffortParts.join(" · ")}` : "";
       const threadTag = item.threadId ? ` · thread ${item.threadId}` : "";
       const blocked = item.cleanupBlockedReason ? ` · held: ${item.cleanupBlockedReason}` : "";
       console.log(
-        `${item.workId}  [${item.state}]  "${item.title}"  (${item.ownerName} · ${item.branch} · ${item.worktreePath}${threadTag}${blocked})`,
+        `${item.workId}  [${item.state}]  "${item.title}"  (${item.ownerName}${modelEffortTag} · ${item.branch} · ${item.worktreePath}${threadTag}${blocked})`,
       );
     }
     return;
@@ -1438,28 +1516,50 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
     return;
   }
 
-  // Default: `hq2 spawn "<brief>" [--title "..."]`
+  // Default: `hq2 spawn "<brief>" [--title "..."] [--model <m>] [--effort low|medium|high|xhigh|max]`
   const flags = parseFlags(args);
   const brief = flags.positionals.join(" ").trim();
   if (!brief) {
     throw new Error(
-      'Usage: hq2 spawn "<brief>" | hq2 spawn send <id> "<more>" | hq2 spawn done <id> | hq2 spawn list | hq2 spawn stop <id>',
+      'Usage: hq2 spawn "<brief>" [--title "..."] [--model <m>] [--effort low|medium|high|xhigh|max] | hq2 spawn send <id> "<more>" | hq2 spawn done <id> | hq2 spawn list | hq2 spawn stop <id>',
     );
   }
   const title = flags.get("title")?.trim() || undefined;
+  const model = flags.get("model")?.trim() || undefined;
+  const effortRaw = flags.get("effort")?.trim().toLowerCase();
+  if (flags.has("model") && !model) {
+    throw new Error("Invalid --model: model name cannot be empty.");
+  }
+  if (flags.has("effort") && !effortRaw) {
+    throw new Error(`Invalid --effort: expected one of ${EFFORT_LEVELS.join(", ")}.`);
+  }
+  let effort: EffortLevel | undefined;
+  if (effortRaw !== undefined) {
+    if (!(EFFORT_LEVELS as readonly string[]).includes(effortRaw)) {
+      throw new Error(
+        `Invalid --effort value "${effortRaw}". Expected one of: ${EFFORT_LEVELS.join(", ")}.`,
+      );
+    }
+    effort = effortRaw as EffortLevel;
+  }
   const res = await client.call<SpawnWorkResult>("work.start", {
     callerSessionId,
     brief,
     ...(title ? { title } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
   } satisfies SpawnWorkParams);
   if (flags.has("json")) {
     console.log(JSON.stringify(res, null, 2));
     return;
   }
-  const threadNote = res.threadId ? ` · thread ${res.threadId}` : "";
-  const subNote = res.subagentsAllowed ? "subagents: on" : "subagents: off";
+  const metaParts: string[] = [];
+  if (res.model) metaParts.push(`model: ${res.model}`);
+  if (res.effort) metaParts.push(`effort: ${res.effort}`);
+  metaParts.push(res.subagentsAllowed ? "subagents: on" : "subagents: off");
+  if (res.threadId) metaParts.push(`thread ${res.threadId}`);
   console.log(
-    `Spawned work ${res.workId} ("${res.title}") · branch ${res.branch} · ${res.worktreePath} (${subNote}${threadNote})`,
+    `Spawned work ${res.workId} ("${res.title}") · branch ${res.branch} · ${res.worktreePath} (${metaParts.join(" · ")})`,
   );
   console.log("Result will be delivered back to you when this pass finishes.");
 }
@@ -3493,7 +3593,7 @@ Usage:
   hq2 broadcast "<message>" [--team <name>]            Broadcast message to team channel & members
   hq2 peek <target> [--lines 40]                       Read-only tail of a peer's recent output
   hq2 decision "<question>" [--context "..."]          Escalate an open decision to #decisions
-  hq2 spawn "<brief>"                                  Hand work to a temporary helper in its own worktree (agents only)
+  hq2 spawn "<brief>" [--title] [--model] [--effort]   Hand work to a temporary helper in its own worktree (agents only)
   hq2 spawn list | send <id> "<more>" | done <id> | stop <id>  Manage your helpers (max 3; done frees a place)
   hq2 notify request [--reason "..."]                  Pre-authorize this agent once in the TUI for future alerts
   hq2 notify "<message>" [--title] [--priority]        Send a push notification to the human (once authorized)

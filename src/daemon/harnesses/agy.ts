@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type {
   AgentSession,
+  EffortLevel,
   ExternalSessionCandidate,
   HarnessProbeResult,
   HarnessSettings,
@@ -22,6 +23,83 @@ import type {
 } from "./types.js";
 
 const execFileAsync = promisify(execFile);
+
+const AGY_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
+
+function effortFallbackChain(effort: EffortLevel): EffortLevel[] {
+  switch (effort) {
+    case "max":
+      return ["max", "xhigh", "high"];
+    case "xhigh":
+      return ["xhigh", "high"];
+    default:
+      return [effort];
+  }
+}
+
+/**
+ * Resolves an Antigravity (`agy`) model ID when `model` and/or `effort` is requested.
+ *
+ * Antigravity ACP encodes reasoning effort directly in model IDs
+ * (e.g. `gemini-4-neon-low`, `gemini-4-neon-medium`, `gemini-4-neon-high`, `gemini-4-neon-xhigh`).
+ * - If `availableModels` is provided, matches advertised IDs (stepping `max -> xhigh -> high`
+ *   when a model family does not advertise `-max`).
+ * - Without `availableModels` (CLI args / initial display), rewrites an existing effort suffix
+ *   on `requestedModel` while leaving suffixless model IDs untouched for ACP runtime resolution.
+ */
+export function resolveAgyModelWithEffort(options: {
+  requestedModel?: string;
+  requestedEffort?: EffortLevel;
+  currentModelId?: string;
+  availableModels?: readonly string[];
+}): string | undefined {
+  const reqModel = options.requestedModel?.trim() || undefined;
+  const reqEffort = options.requestedEffort;
+  const current = options.currentModelId?.trim() || undefined;
+  const available = (options.availableModels ?? []).filter((m) => m.trim().length > 0);
+  const findAdvertised = (candidate: string): string | undefined => {
+    const lower = candidate.toLowerCase();
+    return available.find((m) => m.toLowerCase() === lower);
+  };
+
+  if (reqModel && reqEffort) {
+    const hasSuffix = AGY_EFFORT_SUFFIX_RE.test(reqModel);
+    const base = hasSuffix ? reqModel.replace(AGY_EFFORT_SUFFIX_RE, "") : reqModel;
+    if (available.length > 0) {
+      for (const eff of effortFallbackChain(reqEffort)) {
+        const hit = findAdvertised(`${base}-${eff}`);
+        if (hit) return hit;
+      }
+      const exact = findAdvertised(reqModel);
+      if (exact) return exact;
+    }
+    return hasSuffix ? `${base}-${reqEffort}` : reqModel;
+  }
+
+  if (reqModel) {
+    if (available.length > 0) {
+      const exact = findAdvertised(reqModel);
+      if (exact) return exact;
+    }
+    return reqModel;
+  }
+
+  if (reqEffort && current) {
+    const hasSuffix = AGY_EFFORT_SUFFIX_RE.test(current);
+    const base = hasSuffix ? current.replace(AGY_EFFORT_SUFFIX_RE, "") : current;
+    if (available.length > 0) {
+      for (const eff of effortFallbackChain(reqEffort)) {
+        const hit = findAdvertised(`${base}-${eff}`);
+        if (hit) return hit;
+      }
+    }
+    if (hasSuffix) {
+      return `${base}-${reqEffort}`;
+    }
+  }
+
+  return undefined;
+}
 
 function buildAgyCommon(
   settings: HarnessSettings,
@@ -44,7 +122,11 @@ function buildAgyCommon(
   const isAssistantSession =
     Boolean(options.isAssistantSession) || env.HQ2_SESSION_KIND === "assistant";
 
-  if (settings.model) args.push("--model", settings.model);
+  const resolvedModel = resolveAgyModelWithEffort({
+    requestedModel: settings.model,
+    requestedEffort: settings.effort,
+  });
+  if (resolvedModel) args.push("--model", resolvedModel);
   if (settings.effort) args.push("--effort", settings.effort);
 
   switch (settings.permissions) {
@@ -288,7 +370,11 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       acpConfig: {
         systemPromptAppend: ctx.persistentRules ?? session.persistentRules,
         mode,
-        model: settings.model,
+        model: resolveAgyModelWithEffort({
+          requestedModel: settings.model,
+          requestedEffort: settings.effort,
+        }) ?? settings.model,
+        ...(settings.effort ? { effort: settings.effort } : {}),
         bypassPermissions: settings.permissions === "bypass",
         ...(deniedTools.length > 0 ? { deniedTools } : {}),
       },

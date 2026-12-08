@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter } from "../src/daemon/board-router.js";
-import { AgyHarnessAdapter } from "../src/daemon/harnesses/agy.js";
+import { AgyHarnessAdapter, resolveAgyModelWithEffort } from "../src/daemon/harnesses/agy.js";
 import { ClaudeHarnessAdapter } from "../src/daemon/harnesses/claude.js";
 import { CodexHarnessAdapter } from "../src/daemon/harnesses/codex.js";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
@@ -989,6 +989,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       target: team.id,
       subagents: "on",
       ephemeralSubagents: "off",
+      ephemeralEffort: "inherit",
     });
   });
 
@@ -1596,5 +1597,462 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     );
     const fableProc3 = sp3.spawned.find((s) => s.env.HQ2_SESSION_ID === fable.id)!.proc;
     expect(fableProc3.writtenLines.filter((l) => l.includes(`Work interrupted: ${w1.workId}`))).toHaveLength(1);
+  });
+
+  it("11. Model & effort control: per-spawn overrides > team defaults > owner inherit, mixed-model team safety, validation, and list visibility", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-model-effort-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({ hq2Home, spawnProcess });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "mixed-team",
+      cwd: repoDir,
+      slots: [
+        { name: "fable", harness: "claude", settings: { model: "claude-opus-5-5", effort: "high" } },
+        { name: "astra", harness: "codex", settings: { model: "gpt-6.2-astra", effort: "xhigh" } },
+        { name: "neon", harness: "agy", settings: { model: "gemini-4-neon-high", effort: "high" } },
+      ],
+    });
+    const fable = sessions.find((s) => s.name === "fable")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const neon = sessions.find((s) => s.name === "neon")!;
+
+    // Validation rejects bad effort or flag-like model BEFORE consuming a work slot
+    await expect(
+      daemon.spawnWork({ callerSessionId: fable.id, brief: "Bad effort", effort: "turbo" as never }),
+    ).rejects.toThrow(/Invalid effort/i);
+    await expect(
+      daemon.spawnWork({ callerSessionId: fable.id, brief: "Bad model", model: "--dangerously-skip" }),
+    ).rejects.toThrow(/cannot start with "-"/i);
+    expect(daemon.listWorks({ callerSessionId: fable.id })).toHaveLength(0);
+
+    // 1. Default inherit: inherits owner's model and effort
+    const wInherit = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Inherit task" });
+    expect(wInherit.model).toBe("claude-opus-5-5");
+    expect(wInherit.effort).toBe("high");
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === wInherit.sessionId));
+    const recInherit = spawned.find((s) => s.env.HQ2_SESSION_ID === wInherit.sessionId)!;
+    expect(recInherit.args).toContain("--model");
+    expect(recInherit.args).toContain("claude-opus-5-5");
+    expect(recInherit.args).toContain("--effort");
+    expect(recInherit.args).toContain("high");
+
+    // 2. Team defaults: universal ephemeralEffort + per-harness ephemeralModels (does NOT leak claude model to codex/agy!)
+    const updatedTeam = await daemon.updateTeamSettings({
+      target: team.id,
+      ephemeralEffort: "medium",
+      ephemeralModels: { claude: "claude-sonnet-5-5" },
+    });
+    expect(updatedTeam.ephemeralEffort).toBe("medium");
+    expect(updatedTeam.ephemeralModels).toEqual({ claude: "claude-sonnet-5-5" });
+
+    const wTeamClaude = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Team default Claude" });
+    expect(wTeamClaude.model).toBe("claude-sonnet-5-5");
+    expect(wTeamClaude.effort).toBe("medium");
+
+    const wTeamCodex = await daemon.spawnWork({ callerSessionId: astra.id, brief: "Team default Codex" });
+    expect(wTeamCodex.model).toBe("gpt-6.2-astra"); // keeps Codex model, NOT claude-sonnet-5-5
+    expect(wTeamCodex.effort).toBe("medium"); // applies team effort
+
+    const wTeamAgy = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Team default Agy" });
+    expect(wTeamAgy.model).toBe("gemini-4-neon-medium"); // rewrites suffixed agy model to match team effort!
+    expect(wTeamAgy.effort).toBe("medium");
+
+    // 3. Explicit per-spawn override beats team default
+    const wOverride = await daemon.spawnWork({
+      callerSessionId: fable.id,
+      brief: "Explicit override",
+      model: "claude-haiku-4-5",
+      effort: "low",
+    });
+    expect(wOverride.model).toBe("claude-haiku-4-5");
+    expect(wOverride.effort).toBe("low");
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === wOverride.sessionId));
+    const recOverride = spawned.find((s) => s.env.HQ2_SESSION_ID === wOverride.sessionId)!;
+    expect(recOverride.args).toContain("claude-haiku-4-5");
+    expect(recOverride.args).toContain("low");
+
+    // 4. `listWorks` exposes harness, model, and effort for visibility
+    const listed = daemon.listWorks({ callerSessionId: fable.id });
+    const itemOverride = listed.find((i) => i.workId === wOverride.workId)!;
+    expect(itemOverride.harness).toBe("claude");
+    expect(itemOverride.model).toBe("claude-haiku-4-5");
+    expect(itemOverride.effort).toBe("low");
+
+    // 5. Clearing team defaults back to inherit
+    const clearedTeam = await daemon.updateTeamSettings({
+      target: team.id,
+      ephemeralEffort: "inherit",
+      ephemeralModels: { claude: null },
+    });
+    expect(clearedTeam.ephemeralEffort).toBeUndefined();
+    expect(clearedTeam.ephemeralModels).toBeUndefined();
+  });
+
+  it("12. Harness correctness: Claude/Codex/Grok pass model+effort and Agy ACP resolves suffixed model IDs via availableModels", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-work-harnesses-me-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    // Unit checks on `resolveAgyModelWithEffort`
+    const agyCatalog = [
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-pro-orchestrator-neon",
+    ];
+    expect(
+      resolveAgyModelWithEffort({
+        requestedModel: "gemini-4-neon-high",
+        requestedEffort: "medium",
+        availableModels: agyCatalog,
+      }),
+    ).toBe("gemini-4-neon-medium");
+    expect(
+      resolveAgyModelWithEffort({
+        requestedModel: "gemini-4-neon",
+        requestedEffort: "low",
+        availableModels: agyCatalog,
+      }),
+    ).toBe("gemini-4-neon-low");
+    expect(
+      resolveAgyModelWithEffort({
+        requestedModel: "gemini-4-neon-high",
+        requestedEffort: "max",
+        availableModels: agyCatalog,
+      }),
+    ).toBe("gemini-4-neon-xhigh"); // graceful step-down when -max isn't advertised
+    expect(
+      resolveAgyModelWithEffort({
+        requestedEffort: "low",
+        currentModelId: "gemini-4-neon-high",
+        availableModels: agyCatalog,
+      }),
+    ).toBe("gemini-4-neon-low");
+    expect(
+      resolveAgyModelWithEffort({
+        requestedModel: "gemini-pro-orchestrator-neon",
+        requestedEffort: "medium",
+        availableModels: agyCatalog,
+      }),
+    ).toBe("gemini-pro-orchestrator-neon");
+
+    const makeWork = (
+      harness: "claude" | "codex" | "agy" | "grok",
+      model: string,
+      effort: "low" | "medium" | "high" | "xhigh",
+    ): AgentSession => ({
+      id: `w-${harness}-me`,
+      name: `w-${harness}-me`,
+      kind: "work",
+      host: "local",
+      harness,
+      settings: { model, effort, permissions: "bypass", subagents: "off" },
+      model,
+      cwd: repoDir,
+      tmuxSession: `hq2-work-${harness}`,
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    });
+
+    const claudeCmd = new ClaudeHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWork("claude", "claude-sonnet-5-5", "medium"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(claudeCmd.argv).toContain("--model");
+    expect(claudeCmd.argv).toContain("claude-sonnet-5-5");
+    expect(claudeCmd.argv).toContain("--effort");
+    expect(claudeCmd.argv).toContain("medium");
+
+    const codexCmd = new CodexHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWork("codex", "gpt-5.4-mini", "low"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(codexCmd.codexAppServerConfig?.model).toBe("gpt-5.4-mini");
+    expect(codexCmd.codexAppServerConfig?.effort).toBe("low");
+
+    const grokCmd = new GrokHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWork("grok", "grok-4.7-fast", "medium"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(grokCmd.argv).toContain("-m");
+    expect(grokCmd.argv).toContain("grok-4.7-fast");
+    expect(grokCmd.argv).toContain("--effort");
+    expect(grokCmd.argv).toContain("medium");
+
+    const agyCmd = new AgyHarnessAdapter(hq2Home).buildProtocolCommand({
+      session: makeWork("agy", "gemini-4-neon-high", "medium"),
+      prompt: "hi",
+      socketPath: "/tmp/s",
+    });
+    expect(agyCmd.acpConfig?.model).toBe("gemini-4-neon-medium");
+    expect(agyCmd.acpConfig?.effort).toBe("medium");
+
+    // Live AcpProtocolDriver check: switches session/set_model to `gemini-4-neon-low` when only effort="low" is set!
+    const fakeAcp = new FakeChildProcess();
+    const setModelRequests: string[] = [];
+    const observedModels: string[] = [];
+    fakeAcp.stdin.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").split("\n").filter(Boolean)) {
+        const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize" && msg.id !== undefined) {
+          fakeAcp.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new" && msg.id !== undefined) {
+          fakeAcp.emitStdout({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              sessionId: "acp-me-1",
+              models: {
+                currentModelId: "gemini-4-neon-high",
+                availableModels: agyCatalog.map((modelId) => ({ modelId })),
+              },
+            },
+          });
+        } else if (msg.method === "session/set_model" && msg.id !== undefined) {
+          setModelRequests.push(String(msg.params?.modelId ?? ""));
+          fakeAcp.emitStdout({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "session/prompt" && msg.id !== undefined) {
+          fakeAcp.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    });
+    const driver = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd: repoDir,
+      env: {},
+      acpConfig: { effort: "low" },
+      spawnProcess: () => fakeAcp as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: (m) => observedModels.push(m),
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest: () => {},
+        onInteractionResolved: () => {},
+        onTurnCompleted: () => {},
+        onError: () => {},
+        onNotice: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    await driver.startTurn("quick check");
+    expect(setModelRequests).toEqual(["gemini-4-neon-low"]);
+    expect(observedModels).toContain("gemini-4-neon-low");
+    await driver.stop();
+  });
+
+  it("13. TUI TeamSettingsModal saves helper effort/models and AgentSessionPane + TeamPage show helper model & effort", async () => {
+    const team: Team = {
+      id: "t-me",
+      name: "hq2-improve",
+      boardChannel: "hq/hq2-improve",
+      subagents: "on",
+      ephemeralSubagents: "inherit",
+      ephemeralEffort: "inherit",
+      createdAt: new Date().toISOString(),
+    };
+    let saved: unknown = null;
+    const modal = await renderTui(
+      <TeamSettingsModal
+        team={team}
+        teamHarnesses={["claude", "codex"]}
+        onSave={async (params) => {
+          saved = params;
+        }}
+        onClose={() => {}}
+      />,
+      { columns: 100, rows: 30 },
+    );
+    cleanups.push(() => modal.unmount());
+    const frame0 = modal.lastFrame();
+    expect(frame0).toContain("Helper default effort");
+    expect(frame0).toContain("inherit (owner)");
+    expect(frame0).toContain("Helper model (claude)");
+    expect(frame0).toContain("Helper model (codex)");
+
+    // Move down twice to "Helper default effort", cycle right twice (inherit -> low -> medium), then Enter to save
+    modal.stdin.write("\x1b[B");
+    await modal.settle();
+    modal.stdin.write("\x1b[B");
+    await modal.settle();
+    modal.stdin.write("\x1b[C");
+    await modal.settle();
+    modal.stdin.write("\x1b[C");
+    await modal.settle();
+    modal.stdin.write("\r");
+    await waitFor(() => saved !== null);
+    expect(saved).toMatchObject({
+      target: "t-me",
+      ephemeralEffort: "medium",
+    });
+
+    // Verify AgentSessionPane & TeamPage show helper model & effort (deduping suffix on suffixed agy models)
+    const now = new Date().toISOString();
+    const owner: AgentSession = {
+      id: "s-astra",
+      name: "astra",
+      teamId: "t-me",
+      host: "local",
+      harness: "codex",
+      settings: { model: "gpt-6.2-astra", effort: "xhigh" },
+      model: "gpt-6.2-astra",
+      cwd: "/tmp/repo",
+      tmuxSession: "hq2-astra",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: now,
+      lastActivityAt: now,
+    };
+    const codexHelper: AgentSession = {
+      id: "w-m1",
+      name: "w-m1",
+      kind: "work",
+      title: "verify patch",
+      teamId: "t-me",
+      host: "local",
+      harness: "codex",
+      settings: { model: "gpt-5.4-mini", effort: "medium" },
+      model: "gpt-5.4-mini",
+      cwd: "/tmp/wt1",
+      branch: "hq2-work/w-m1",
+      tmuxSession: "hq2-work-w-m1",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: now,
+      lastActivityAt: now,
+      work: {
+        workId: "w-m1",
+        ownerSessionId: "s-astra",
+        ownerName: "astra",
+        threadId: "th-1",
+        title: "verify patch",
+        brief: "verify",
+        worktreePath: "/tmp/wt1",
+        branch: "hq2-work/w-m1",
+        baseRef: "main",
+        state: "running",
+        subagentsAllowed: false,
+        passSeq: 1,
+        resultDelivered: false,
+      },
+    };
+    const agyHelper: AgentSession = {
+      ...codexHelper,
+      id: "w-m2",
+      name: "w-m2",
+      harness: "agy",
+      settings: { model: "gemini-4-neon-medium", effort: "medium" },
+      model: "gemini-4-neon-medium",
+      work: {
+        ...codexHelper.work!,
+        workId: "w-m2",
+        ownerName: "neon",
+        title: "check docs",
+        branch: "hq2-work/w-m2",
+      },
+    };
+
+    const pane = await renderTui(
+      <AgentSessionPane
+        width={120}
+        height={24}
+        session={owner}
+        works={[codexHelper, agyHelper]}
+        returnLabel="#hq2-improve"
+        transcript={null}
+        focusedRegion="main"
+        draftKey="sess:astra"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "Message astra", compactLabel: "astra", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onBack={() => {}}
+        onInterrupt={() => {}}
+        onTakeControl={() => {}}
+        onReviewPermission={() => {}}
+      />,
+      { columns: 120, rows: 24 },
+    );
+    cleanups.push(() => pane.unmount());
+    const paneText = pane.lastFrame();
+    expect(paneText).toContain("gpt-5.4-mini · medium");
+    expect(paneText).toContain("gemini-4-neon-medium");
+    expect(paneText).not.toContain("gemini-4-neon-medium · medium");
+
+    const page = buildTeamPage({
+      threads: [
+        {
+          id: "th-1",
+          channel: "hq/hq2-improve",
+          title: "Teleport plan",
+          preview: "Working on it",
+          authorLabel: "meir",
+          isHuman: true,
+          labels: {},
+          replyCount: 1,
+          updatedAt: now,
+          createdAt: now,
+        },
+      ],
+      channel: "hq/hq2-improve",
+      readState: emptyReadState(now),
+      sessions: [owner, codexHelper, agyHelper],
+    });
+    const tp = await renderTui(
+      <TeamPage
+        width={140}
+        height={24}
+        title="#hq2-improve"
+        subtitle="1 agent"
+        items={page.rows}
+        selectedIndex={0}
+        listFocused={true}
+        boxFocused={false}
+        narrowMode={false}
+        awaitingTotal={0}
+        draftKey="team:t-me"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "New thread", compactLabel: "New", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onOpenItem={() => {}}
+      />,
+      { columns: 140, rows: 24 },
+    );
+    cleanups.push(() => tp.unmount());
+    const tpText = tp.lastFrame();
+    expect(tpText).toContain("gpt-5.4-mini · medium");
+    expect(tpText).toContain("gemini-4-neon-medium");
+    expect(tpText).not.toContain("gemini-4-neon-medium · medium");
   });
 });
