@@ -550,8 +550,8 @@ describe("the signed-in human's replies read 'you'", () => {
     const tui = await openThread(by, id);
     try {
       const frame = tui.lastFrame();
-      expect(authorAbove(frame, "HUMAN_ONE")).toMatch(/^you\s/);
-      expect(authorAbove(frame, "AGENT_TWO")).toMatch(/^monk\s/);
+      expect(authorAbove(frame, "HUMAN_ONE")).toMatch(/^▌\s+You\s/);
+      expect(authorAbove(frame, "AGENT_TWO")).toMatch(/^monk\s+agent\s/);
       expect(authorAbove(frame, "OTHER_THREE")).toMatch(/^Dana\s/);
       expect(frame).not.toContain(ID);
       expect(frame).not.toContain(OTHER_ID);

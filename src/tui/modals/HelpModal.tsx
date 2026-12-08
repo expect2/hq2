@@ -92,6 +92,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
     rows: [
       ["Type + Enter", "Post to #channel (reply when a thread is open)"],
       ["↑↓ · j k", "Browse messages (newest at bottom) or channels"],
+      ["[", "Jump to the nearest unread thread above (team threads)"],
       ["Enter · → · r", "Open the thread drawer (r: with the reply box focused)"],
       ["← · Tab", "Focus channels or close the drawer (Tab cycles #channel while drafting)"],
       ["p · R", "New post · refresh"],
