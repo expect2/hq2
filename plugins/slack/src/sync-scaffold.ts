@@ -135,37 +135,34 @@ export function renderVercelBoardSyncProject(
   )}\n`;
 
   const channelEntries = validated
-    .map((m) => `          ${JSON.stringify(m.slackChannel)}: ${JSON.stringify(m.boardChannel)},`)
+    .map((m) => `        ${JSON.stringify(m.slackChannel)}: ${JSON.stringify(m.boardChannel)},`)
     .join("\n");
 
   const routeTs = `import { board } from "@vercel/board";
 import { channels, slack } from "@vercel/board/sync-slack";
 
-const handler = board({
-  sync: [
-    slack({
-      connector: ${JSON.stringify(connector)},
-      channels: channels({
+const team = board({
+  sync: {
+    slack: slack(
+      ${JSON.stringify(connector)},
+      channels({
 ${channelEntries}
       }),
-    }),
-  ],
+    ),
+  },
 });
 
-export const GET = handler;
-export const POST = handler;
-export const PUT = handler;
-export const PATCH = handler;
-export const DELETE = handler;
+export const GET = team.fetch;
+export const POST = team.fetch;
 `;
 
-  const mappedGrants = validated
-    .map((m) => `${m.boardChannel}=read,post,react,label,sync`)
-    .join(",");
+  const grantFlags = validated
+    .map((m) => `--can "${m.boardChannel}=read,post,react,label,sync"`)
+    .join(" ");
 
   const setupCommands: string[] = [
     `vercel board grants update g2 --can "*=read,post,react,label"`,
-    `vercel board grants update <deployment-project-id> --can "${mappedGrants}"`,
+    `vercel board grants create --project <deployment-project-id> ${grantFlags}`,
     ...validated.map((m) => `hq2 config slack-channels add ${m.boardChannel}`),
     `hq2 config pair-human add slack:user:<U_SLACK_USER_ID> --principal <prj_...>`,
   ];

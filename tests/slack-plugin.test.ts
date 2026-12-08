@@ -606,14 +606,17 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       const routeTs = rendered.files["app/api/board/[[...path]]/route.ts"]!;
       expect(routeTs).toContain('import { board } from "@vercel/board"');
       expect(routeTs).toContain('import { channels, slack } from "@vercel/board/sync-slack"');
-      expect(routeTs).toContain('connector: "slack/acme"');
+      expect(routeTs).toContain("sync: {");
+      expect(routeTs).toContain('slack: slack(\n      "slack/acme",\n      channels({');
       expect(routeTs).toContain('"#team-core": "hq/core"');
       expect(routeTs).toContain('"#team-infra": "hq/infra"');
+      expect(routeTs).toContain("export const GET = team.fetch;");
+      expect(routeTs).toContain("export const POST = team.fetch;");
       expect(routeTs).not.toContain("-helpers");
 
       expect(rendered.setupCommands).toEqual([
         'vercel board grants update g2 --can "*=read,post,react,label"',
-        'vercel board grants update <deployment-project-id> --can "hq/core=read,post,react,label,sync,hq/infra=read,post,react,label,sync"',
+        'vercel board grants create --project <deployment-project-id> --can "hq/core=read,post,react,label,sync" --can "hq/infra=read,post,react,label,sync"',
         "hq2 config slack-channels add hq/core",
         "hq2 config slack-channels add hq/infra",
         "hq2 config pair-human add slack:user:<U_SLACK_USER_ID> --principal <prj_...>",
@@ -1254,6 +1257,197 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       // Teardown cleanly closes all handles
       await runtime.dispose();
       expect(runtime.isSocketConnected()).toBe(false);
+    });
+
+    it("settles/pauses immediately when interaction.resolved or plugin.approvals_toggled arrives while postMessage is in flight", async () => {
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore({
+        botToken: "xoxb-test-bot",
+        appToken: "xapp-test-app",
+      });
+      const host = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_PAIRED_1",
+            dmChannelId: "D_PAIR_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+      });
+
+      let releasePost1!: () => void;
+      const gate1 = new Promise<void>((r) => {
+        releasePost1 = r;
+      });
+      let releasePost2!: () => void;
+      const gate2 = new Promise<void>((r) => {
+        releasePost2 = r;
+      });
+
+      const origPost = slack.api.postMessage.bind(slack.api);
+      let postCallIdx = 0;
+      vi.spyOn(slack.api, "postMessage").mockImplementation(async (token, params) => {
+        const idx = ++postCallIdx;
+        if (idx === 1) await gate1;
+        if (idx === 2) await gate2;
+        return await origPost(token, params);
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => runtime.dispose());
+      await runtime.activate();
+
+      // Case A: interaction.resolved arrives BEFORE postMessage returns
+      const itemA = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-race-resolved" },
+      });
+      const postPromiseA = host.emitEvent({ type: "interaction.requested", ...itemA });
+      await flushMicrotasks();
+
+      await host.emitEvent({
+        type: "interaction.resolved",
+        sessionId: itemA.sessionId,
+        interactionId: itemA.interaction.id,
+        outcome: "allow",
+        source: "activity",
+        host: "local",
+      });
+      releasePost1();
+      await postPromiseA;
+
+      expect(slack.postedMessages).toHaveLength(1);
+      expect(slack.updatedMessages).toHaveLength(1);
+      expect(slack.updatedMessages[0]!.ts).toBe(slack.postedMessages[0]!.ts);
+      expect(slack.updatedMessages[0]!.blocks?.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(slack.updatedMessages[0]!.blocks)).toContain(
+        "Answered in hq2 Activity",
+      );
+      expect(runtime.getConfig().activeCards["local:s-nova:int-race-resolved"]).toBeUndefined();
+
+      // Case B: plugin.approvals_toggled { enabled: false } arrives BEFORE postMessage returns
+      const itemB = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-race-paused" },
+      });
+      const postPromiseB = host.emitEvent({ type: "interaction.requested", ...itemB });
+      await flushMicrotasks();
+
+      host.setApprovalConfig({ enabled: false });
+      await host.emitEvent({ type: "plugin.approvals_toggled", enabled: false });
+      releasePost2();
+      await postPromiseB;
+
+      expect(host.respondCalls).toHaveLength(0);
+      expect(slack.postedMessages).toHaveLength(2);
+      expect(slack.updatedMessages).toHaveLength(2);
+      expect(slack.updatedMessages[1]!.ts).toBe(slack.postedMessages[1]!.ts);
+      expect(slack.updatedMessages[1]!.blocks?.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(slack.updatedMessages[1]!.blocks)).toContain(
+        "Phone approvals paused — still waiting in hq2 Activity",
+      );
+      expect(runtime.getConfig().activeCards["local:s-nova:int-race-paused"]?.paused).toBe(true);
+    });
+
+    it("loads tokens via --tokens-file --delete-tokens-file and ignores block_actions from non-DM channels fail-closed", async () => {
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore();
+      const host = createFakeHostContext();
+
+      const tmpDir = makeTempDir("hq2-tokens-file-");
+      const tokensFile = join(tmpDir, "slack.env");
+      writeFileSync(
+        tokensFile,
+        "BOT_TOKEN=xoxb-file-secret-1\nAPP_TOKEN=xapp-1-file-secret-2\n",
+        { mode: 0o600 },
+      );
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => runtime.dispose());
+      await runtime.activate();
+
+      const setupRes = await runtime.handleCli([
+        "setup",
+        "--user",
+        "U01234567",
+        "--tokens-file",
+        tokensFile,
+        "--delete-tokens-file",
+      ]);
+      expect(setupRes.exitCode).toBe(0);
+      expect(setupRes.stdout).not.toContain("xoxb-file-secret-1");
+      expect(setupRes.stdout).not.toContain("xapp-1-file-secret-2");
+      expect(setupRes.stdout).toContain("Deleted temporary tokens file");
+      expect(existsSync(tokensFile)).toBe(false);
+      expect(await secrets.load()).toEqual({
+        botToken: "xoxb-file-secret-1",
+        appToken: "xapp-1-file-secret-2",
+      });
+
+      // Post an approval card so dmChannelId is established ("D_PAIR_1")
+      const item = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-dm-check" },
+      });
+      await host.emitEvent({ type: "interaction.requested", ...item });
+      expect(runtime.getConfig().dmChannelId).toBe("D_PAIR_1");
+
+      // block_actions from a public/non-DM channel (even by the paired user!) MUST be ignored fail-closed
+      await runtime.handleInteractive({
+        type: "block_actions",
+        user: { id: "U01234567" },
+        channel: { id: "C_PUBLIC_CHANNEL" },
+        message: {
+          ts: slack.postedMessages[0]!.ts,
+          text: slack.postedMessages[0]!.text,
+          blocks: slack.postedMessages[0]!.blocks,
+        },
+        actions: [
+          {
+            action_id: ACTION_APPROVAL_ALLOW_ONCE,
+            value: JSON.stringify({
+              sessionId: item.sessionId,
+              interactionId: item.interaction.id,
+              host: item.host,
+            }),
+          },
+        ],
+      });
+      expect(host.respondCalls).toHaveLength(0);
+      expect(slack.updatedMessages).toHaveLength(0);
+
+      // Same paired user in the actual DM channel ("D_PAIR_1") succeeds
+      await runtime.handleInteractive({
+        type: "block_actions",
+        user: { id: "U01234567" },
+        channel: { id: "D_PAIR_1" },
+        message: {
+          ts: slack.postedMessages[0]!.ts,
+          text: slack.postedMessages[0]!.text,
+          blocks: slack.postedMessages[0]!.blocks,
+        },
+        actions: [
+          {
+            action_id: ACTION_APPROVAL_ALLOW_ONCE,
+            value: JSON.stringify({
+              sessionId: item.sessionId,
+              interactionId: item.interaction.id,
+              host: item.host,
+            }),
+          },
+        ],
+      });
+      expect(host.respondCalls).toHaveLength(1);
+      expect(slack.updatedMessages).toHaveLength(1);
     });
   });
 });

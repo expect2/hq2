@@ -37,14 +37,16 @@ hq2 x slack setup
 
 ### 3. Store tokens in Keychain & verify DM connectivity
 
-Pass tokens over stdin so they never appear in shell history or process arguments:
+Write tokens to a temporary `0600` file and ingest them with `--tokens-file ... --delete-tokens-file` so they never appear in shell history or process arguments and work cleanly with the background `hq2d` daemon:
 
 ```bash
-hq2 x slack setup --user U01234567 --tokens-stdin <<'EOF'
+(umask 077 && cat <<'EOF' > /tmp/hq2-slack.env
 BOT_TOKEN=xoxb-...
 APP_TOKEN=xapp-...
 EOF
+)
 
+hq2 x slack setup --user U01234567 --tokens-file /tmp/hq2-slack.env --delete-tokens-file
 hq2 x slack test
 ```
 
@@ -61,14 +63,20 @@ hq2 x slack channels add #team-core hq/core
 hq2 x slack channels scaffold ./board-slack-sync --connector slack/<workspace>
 ```
 
-Deploy the generated Next.js project (`cd ./board-slack-sync && npm install && vercel deploy --prod`), grab its Vercel project ID (`prj_...` from `.vercel/project.json`), and run the printed lock-down commands:
+Deploy the generated Next.js project (`app/api/board/[[...path]]/route.ts` exports `GET` / `POST` from `board({ sync: { slack: slack(connector, channels({ ... })) } }).fetch`):
+
+```bash
+cd ./board-slack-sync && npm install && vercel deploy --prod
+```
+
+Grab its Vercel project ID (`prj_...` from `.vercel/project.json`), and run the printed lock-down commands (passing one `--can` flag per mapped channel):
 
 ```bash
 # 1. Remove broad sync rights from the default global grant
 vercel board grants update g2 --can "*=read,post,react,label"
 
-# 2. Grant sync strictly to your sync deployment on ONLY the mapped channels
-vercel board grants update <prj_...> --can "hq/core=read,post,react,label,sync"
+# 2. Grant sync strictly to your sync deployment on ONLY the mapped channels (repeat --can per channel)
+vercel board grants create --project <prj_...> --can "hq/core=read,post,react,label,sync"
 
 # 3. Enable single-main-document .md artifact attachments on synced channels
 hq2 config slack-channels add hq/core
@@ -94,7 +102,7 @@ Phone approvals are deliberately narrow and fail-closed:
 
 - **Single-action only (`allow_once` / `deny`):** Buttons appear **only** when the permission prompt has an explicit single-action allow/deny option (`singleActionEligible === true`). Broader-scope prompts (`allow_session`, `allow_always`, persistent denies, or questions) render **zero buttons** and direct you to `hq2` Activity.
 - **Built-in assistant never approvable from Slack:** Assistant permission prompts are always refused fail-closed in `hq2d`.
-- **Paired caller check:** Every button click is checked against your configured `slackUserId`. Clicks from any other Slack user are ignored without calling `respondApprovalOnce`.
+- **Paired caller & DM channel check:** Every button click is checked against both your configured `slackUserId` and your private DM channel ID (`dmChannelId`). Clicks from any other Slack user or any non-DM/public channel are ignored without calling `respondApprovalOnce`.
 - **Idempotent & synchronized:** Answering in `hq2` Activity, interrupting an agent, or tapping a button from Slack updates the DM card in place to remove buttons (`Approved once via Slack`, `Denied via Slack`, `Answered in hq2 Activity`, `Withdrawn — no longer pending`, or `Already answered`).
 - **Live off-switch & team allowlist:**
 

@@ -1,3 +1,6 @@
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { defineServerPlugin } from "@expect2/hq2-plugin/server";
 import {
   ACTION_APPROVAL_ALLOW_ONCE,
@@ -263,6 +266,8 @@ export function createSlackPluginRuntime(
   let unsubscribeEvents: (() => void) | null = null;
   let digestTimer: ReturnType<typeof setInterval> | null = null;
   const inFlightPosts = new Set<string>();
+  const inFlightTerminalStatus = new Map<string, string>();
+  const inFlightPausedKeys = new Set<string>();
   const settledBySlackKeys = new Set<string>();
 
   const socketClient = new SlackSocketModeClient({
@@ -290,6 +295,24 @@ export function createSlackPluginRuntime(
     config.dmChannelId = channelId;
     await saveConfig();
     return channelId;
+  }
+
+  function findInFlightKey(
+    sessionId: string,
+    interactionId: string,
+    host?: string,
+  ): string | null {
+    if (host) {
+      const exactKey = approvalCardKey(host, sessionId, interactionId);
+      if (inFlightPosts.has(exactKey)) return exactKey;
+    }
+    const localKey = approvalCardKey("local", sessionId, interactionId);
+    if (!host && inFlightPosts.has(localKey)) return localKey;
+    const suffix = `:${sessionId}:${interactionId}`;
+    for (const key of inFlightPosts) {
+      if (key.endsWith(suffix)) return key;
+    }
+    return null;
   }
 
   function findActiveCard(
@@ -350,6 +373,8 @@ export function createSlackPluginRuntime(
     if (!tokens.botToken) return;
 
     inFlightPosts.add(key);
+    inFlightTerminalStatus.delete(key);
+    inFlightPausedKeys.delete(key);
     try {
       const card = buildApprovalCard(item);
       const summary = extractApprovalCardSummary(item);
@@ -357,6 +382,41 @@ export function createSlackPluginRuntime(
       if (existing && existing.paused) {
         // Restore previously paused card in place without posting a duplicate DM
         await updateCardInPlace(tokens.botToken, existing.channel, existing.ts, card);
+
+        const terminalLine = inFlightTerminalStatus.get(key);
+        if (terminalLine !== undefined) {
+          inFlightTerminalStatus.delete(key);
+          await updateCardInPlace(
+            tokens.botToken,
+            existing.channel,
+            existing.ts,
+            buildSettledApprovalCard(summary, terminalLine),
+          );
+          delete config.activeCards[key];
+          await saveConfig();
+          return;
+        }
+
+        const latestApprovalCfg = await ctx.getPluginApprovalConfig();
+        const pausedWhilePosting =
+          inFlightPausedKeys.delete(key) || !isTeamPermitted(latestApprovalCfg, item.teamId);
+        if (pausedWhilePosting) {
+          await updateCardInPlace(
+            tokens.botToken,
+            existing.channel,
+            existing.ts,
+            buildPausedApprovalCard(summary),
+          );
+          config.activeCards[key] = {
+            ...existing,
+            teamId: item.teamId,
+            summary,
+            paused: true,
+          };
+          await saveConfig();
+          return;
+        }
+
         config.activeCards[key] = {
           ...existing,
           teamId: item.teamId,
@@ -373,6 +433,46 @@ export function createSlackPluginRuntime(
         text: card.text,
         blocks: card.blocks,
       });
+
+      // Check if interaction resolved/withdrawn while postMessage was in flight
+      const terminalLine = inFlightTerminalStatus.get(key);
+      if (terminalLine !== undefined) {
+        inFlightTerminalStatus.delete(key);
+        await updateCardInPlace(
+          tokens.botToken,
+          posted.channel,
+          posted.ts,
+          buildSettledApprovalCard(summary, terminalLine),
+        );
+        return;
+      }
+
+      // Check if approvals were paused or team removed from allowlist while postMessage was in flight
+      const latestApprovalCfg = await ctx.getPluginApprovalConfig();
+      const pausedWhilePosting =
+        inFlightPausedKeys.delete(key) || !isTeamPermitted(latestApprovalCfg, item.teamId);
+      if (pausedWhilePosting) {
+        await updateCardInPlace(
+          tokens.botToken,
+          posted.channel,
+          posted.ts,
+          buildPausedApprovalCard(summary),
+        );
+        config.activeCards[key] = {
+          key,
+          channel: posted.channel,
+          ts: posted.ts,
+          sessionId: item.sessionId,
+          interactionId: item.interaction.id,
+          host: item.host || "local",
+          teamId: item.teamId,
+          summary,
+          paused: true,
+          createdAt: new Date(now()).toISOString(),
+        };
+        await saveConfig();
+        return;
+      }
 
       config.activeCards[key] = {
         key,
@@ -392,6 +492,8 @@ export function createSlackPluginRuntime(
       ctx.log(`Failed to post Slack approval card: ${redactSecretsInText(msg)}`);
     } finally {
       inFlightPosts.delete(key);
+      inFlightTerminalStatus.delete(key);
+      inFlightPausedKeys.delete(key);
     }
   }
 
@@ -478,6 +580,17 @@ export function createSlackPluginRuntime(
     }
 
     if (event.type === "interaction.resolved") {
+      const statusLine =
+        event.source === "Slack"
+          ? event.outcome === "deny"
+            ? "Denied via Slack"
+            : "Approved once via Slack"
+          : "Answered in hq2 Activity";
+      const inFlightKey = findInFlightKey(event.sessionId, event.interactionId, event.host);
+      if (inFlightKey) {
+        inFlightTerminalStatus.set(inFlightKey, statusLine);
+        return;
+      }
       const found = findActiveCard(event.sessionId, event.interactionId, event.host);
       const exactKey = found?.key ?? approvalCardKey(event.host, event.sessionId, event.interactionId);
       if (settledBySlackKeys.has(exactKey)) {
@@ -491,12 +604,6 @@ export function createSlackPluginRuntime(
       if (!found) return;
       const tokens = await secretStore.load();
       if (tokens.botToken) {
-        const statusLine =
-          event.source === "Slack"
-            ? event.outcome === "deny"
-              ? "Denied via Slack"
-              : "Approved once via Slack"
-            : "Answered in hq2 Activity";
         const settled = buildSettledApprovalCard(found.card.summary, statusLine);
         await updateCardInPlace(tokens.botToken, found.card.channel, found.card.ts, settled);
       }
@@ -506,6 +613,11 @@ export function createSlackPluginRuntime(
     }
 
     if (event.type === "interaction.withdrawn") {
+      const inFlightKey = findInFlightKey(event.sessionId, event.interactionId, event.host);
+      if (inFlightKey) {
+        inFlightTerminalStatus.set(inFlightKey, "Withdrawn — no longer pending");
+        return;
+      }
       const found = findActiveCard(event.sessionId, event.interactionId, event.host);
       if (!found) return;
       const tokens = await secretStore.load();
@@ -523,8 +635,12 @@ export function createSlackPluginRuntime(
 
     if (event.type === "plugin.approvals_toggled") {
       if (event.enabled === false) {
+        for (const inFlightKey of inFlightPosts) {
+          inFlightPausedKeys.add(inFlightKey);
+        }
         await pauseAllOpenCards();
       } else {
+        inFlightPausedKeys.clear();
         await reconcilePendingInteractions();
       }
     }
@@ -535,6 +651,13 @@ export function createSlackPluginRuntime(
     const callerId = payload.user?.id?.trim();
     if (!config.slackUserId || !callerId || callerId !== config.slackUserId) {
       ctx.log("Ignored Slack interactive action from unpaired or mismatched user.");
+      return;
+    }
+
+    // Enforce private DM channel match — never approve from a non-DM or mismatched channel
+    const payloadChannelId = payload.channel?.id?.trim();
+    if (config.dmChannelId && payloadChannelId && payloadChannelId !== config.dmChannelId) {
+      ctx.log("Ignored Slack interactive action from non-DM or mismatched channel.");
       return;
     }
 
@@ -687,10 +810,12 @@ export function createSlackPluginRuntime(
       "   - Under Basic Information -> App-Level Tokens, generate a token with scope `connections:write` (xapp-...).",
       "",
       "2. Store tokens securely (macOS Keychain / 0600 file) & pair your Slack member ID:",
-      "   hq2 x slack setup --user <U_SLACK_USER_ID> --tokens-stdin <<'EOF'",
+      "   (umask 077 && cat <<'EOF' > /tmp/hq2-slack.env",
       "   BOT_TOKEN=xoxb-...",
       "   APP_TOKEN=xapp-...",
       "   EOF",
+      "   )",
+      "   hq2 x slack setup --user <U_SLACK_USER_ID> --tokens-file /tmp/hq2-slack.env --delete-tokens-file",
       "",
       "3. (Optional) Scaffold Vercel Board <-> Slack channel sync & enable daily digest:",
       "   hq2 x slack setup --connector slack/<workspace> --map #team-core=hq/core --scaffold-dir ./board-slack-sync --digest 09:00",
@@ -707,6 +832,8 @@ export function createSlackPluginRuntime(
     let botToken: string | undefined;
     let appToken: string | undefined;
     let tokensFromStdin = false;
+    let tokensFilePath: string | undefined;
+    let deleteTokensFile = false;
     let connector: string | undefined;
     const rawMaps: string[] = [];
     let scaffoldDir: string | undefined;
@@ -735,6 +862,12 @@ export function createSlackPluginRuntime(
         case "--tokens-stdin":
           tokensFromStdin = true;
           break;
+        case "--tokens-file":
+          tokensFilePath = next().trim();
+          break;
+        case "--delete-tokens-file":
+          deleteTokensFile = true;
+          break;
         case "--connector":
           connector = next().trim();
           break;
@@ -759,6 +892,20 @@ export function createSlackPluginRuntime(
     }
 
     const tokenPatch: SlackTokens = {};
+    let resolvedTokensFile: string | undefined;
+    if (tokensFilePath) {
+      const expanded = tokensFilePath.startsWith("~/")
+        ? join(homedir(), tokensFilePath.slice(2))
+        : tokensFilePath;
+      resolvedTokensFile = resolve(expanded);
+      if (!existsSync(resolvedTokensFile)) {
+        throw new Error(`Tokens file not found: ${resolvedTokensFile}`);
+      }
+      const fileText = readFileSync(resolvedTokensFile, "utf8");
+      const parsed = parseTokensFromStdin(fileText);
+      if (parsed.botToken) tokenPatch.botToken = parsed.botToken;
+      if (parsed.appToken) tokenPatch.appToken = parsed.appToken;
+    }
     if (tokensFromStdin) {
       const stdinText = await readStdin();
       const parsed = parseTokensFromStdin(stdinText);
@@ -807,6 +954,9 @@ export function createSlackPluginRuntime(
 
     if (tokenPatch.botToken || tokenPatch.appToken) {
       await secretStore.save(tokenPatch);
+      if (deleteTokensFile && resolvedTokensFile) {
+        rmSync(resolvedTokensFile, { force: true });
+      }
     }
     await saveConfig();
 
@@ -817,6 +967,9 @@ export function createSlackPluginRuntime(
     }
     if (tokenPatch.appToken) {
       lines.push(`- App token: ${redactSlackToken(tokenPatch.appToken)} (${secretStore.describeBackend()})`);
+    }
+    if (deleteTokensFile && resolvedTokensFile && (tokenPatch.botToken || tokenPatch.appToken)) {
+      lines.push(`- Deleted temporary tokens file: ${resolvedTokensFile}`);
     }
     if (connector) lines.push(`- Board sync connector: ${connector}`);
     if (newMappings.length > 0) {
@@ -1109,7 +1262,7 @@ export function createSlackPluginRuntime(
               "Usage: hq2 x slack <subcommand>",
               "",
               "Subcommands:",
-              "  setup [flags]          Guided 3-step setup (or configure --user, --tokens-stdin, --map, --scaffold-dir, --digest)",
+              "  setup [flags]          Guided 3-step setup (or configure --user, --tokens-file, --delete-tokens-file, --map, --scaffold-dir, --digest)",
               "  status [--json]        Show Slack pairing, token, Socket Mode, digest, and approval status",
               "  channels <subcommand>  Manage Slack <-> Board mappings (add, remove, list, scaffold)",
               "  digest [--dry-run]     Preview or send the Needs-You digest DM now",
