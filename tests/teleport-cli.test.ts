@@ -229,18 +229,23 @@ describe("formatTeleportResult", () => {
   });
 });
 
-describe("hq2 teleport ephemeral work session guard", () => {
+describe("hq2 teleport operator-only session guard", () => {
   const prevKind = process.env.HQ2_SESSION_KIND;
+  const prevId = process.env.HQ2_SESSION_ID;
+  const prevProfile = process.env.HQ2_BOARD_PROFILE;
 
   afterEach(() => {
-    if (prevKind === undefined) {
-      delete process.env.HQ2_SESSION_KIND;
-    } else {
-      process.env.HQ2_SESSION_KIND = prevKind;
-    }
+    if (prevKind === undefined) delete process.env.HQ2_SESSION_KIND;
+    else process.env.HQ2_SESSION_KIND = prevKind;
+    if (prevId === undefined) delete process.env.HQ2_SESSION_ID;
+    else process.env.HQ2_SESSION_ID = prevId;
+    if (prevProfile === undefined) delete process.env.HQ2_BOARD_PROFILE;
+    else process.env.HQ2_BOARD_PROFILE = prevProfile;
   });
 
   it("refuses running `hq2 teleport` when HQ2_SESSION_KIND=work", async () => {
+    delete process.env.HQ2_SESSION_ID;
+    delete process.env.HQ2_BOARD_PROFILE;
     process.env.HQ2_SESSION_KIND = "work";
     await expect(runCli(["teleport", "miles", "mini"])).rejects.toThrow(
       /Refused to run `hq2 teleport` from inside an ephemeral work session/,
@@ -249,6 +254,28 @@ describe("hq2 teleport ephemeral work session guard", () => {
     process.env.HQ2_SESSION_KIND = " WORK ";
     await expect(runCli(["teleport", "miles", "mini", "--force"])).rejects.toThrow(
       /ephemeral work session/,
+    );
+  });
+
+  it("refuses running `hq2 teleport` from persistent agent, profile-only agent, and assistant sessions", async () => {
+    delete process.env.HQ2_SESSION_KIND;
+    delete process.env.HQ2_BOARD_PROFILE;
+    process.env.HQ2_SESSION_ID = "s_miles";
+    await expect(runCli(["teleport", "miles", "mini"])).rejects.toThrow(
+      /Refused to run `hq2 teleport` from inside an agent session.*reserved for the human operator/,
+    );
+
+    delete process.env.HQ2_SESSION_ID;
+    process.env.HQ2_BOARD_PROFILE = "hq2-improve-neon";
+    await expect(runCli(["teleport", "hq2-improve", "mini", "--team"])).rejects.toThrow(
+      /Refused to run `hq2 teleport` from inside an agent session/,
+    );
+
+    delete process.env.HQ2_BOARD_PROFILE;
+    process.env.HQ2_SESSION_KIND = "assistant";
+    process.env.HQ2_SESSION_ID = "s_assistant";
+    await expect(runCli(["teleport", "miles", "mini"])).rejects.toThrow(
+      /Refused to run `hq2 teleport` from inside the hq2 Assistant session/,
     );
   });
 });

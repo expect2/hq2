@@ -2080,4 +2080,57 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
     // Keep remoteHome variable referenced so linter/ts stays happy
     expect(remoteHome.length).toBeGreaterThan(0);
   });
+
+  it("17. Daemon refuses every session.teleport* RPC from agent, assistant, or work callers (operator-only guard)", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-op-only-")));
+    const localHome = join(base, "home-local");
+    const localRepo = join(localHome, "git", "demo-app");
+    mkdirSync(localRepo, { recursive: true });
+
+    const sess = makeClaudeSession({ cwd: localRepo });
+    const pair = await createDaemonPair(base, { localState: { sessions: [sess] } });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    const methods = [
+      "session.teleport",
+      "session.teleportProbe",
+      "session.teleportExport",
+      "session.teleportImport",
+      "session.teleportFinalize",
+      "session.teleportListPendingMoves",
+      "session.teleportDeliverOutbox",
+      "session.teleportAckOutbox",
+      "session.teleportReconcile",
+    ] as const;
+
+    for (const method of methods) {
+      await expect(
+        pair.localDaemon.handleRpcRequest(method, {
+          target: sess.id,
+          toHost: "remote",
+          callerSessionId: "s_miles",
+        }),
+      ).rejects.toThrow(/Refused to run `session\.teleport.*` from an agent session.*operator/i);
+
+      await expect(
+        pair.localDaemon.handleRpcRequest(method, {
+          callerSessionKind: "work",
+        }),
+      ).rejects.toThrow(/Refused to run `session\.teleport.*` from an agent session/i);
+
+      await expect(
+        pair.localDaemon.handleRpcRequest(method, {
+          callerProfile: "hq2-improve-neon",
+        }),
+      ).rejects.toThrow(/Refused to run `session\.teleport.*` from an agent session/i);
+    }
+
+    // Operator call (no callerSessionId/Kind/Profile) still works normally!
+    const pending = await pair.localDaemon.handleRpcRequest("session.teleportListPendingMoves", {});
+    expect(Array.isArray(pending)).toBe(true);
+  });
 });

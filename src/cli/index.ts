@@ -761,6 +761,12 @@ export async function runCli(argv: string[]): Promise<void> {
       }
 
       case "teleport": {
+        if (process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work") {
+          throw new Error(
+            "Refused to run `hq2 teleport` from inside an ephemeral work session. Teleport is reserved for the human operator.",
+          );
+        }
+        assertNotBlockedInAgentSession("teleport");
         await handleTeleport(client, rest);
         break;
       }
@@ -2463,6 +2469,7 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "tui",
   "attach",
   "down",
+  "teleport",
   "config ide2-bin",
   "internal install-boot",
 ]);
@@ -2470,15 +2477,17 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
 function assertNotBlockedInAgentSession(commandLabel: string): void {
   const agentSessionId =
     process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim();
-  if (!agentSessionId) return;
-  const isAssistant = process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "assistant";
+  const sessionKind = process.env.HQ2_SESSION_KIND?.trim().toLowerCase();
+  const isAssistant = sessionKind === "assistant";
+  const isWork = sessionKind === "work";
+  if (!agentSessionId && !isAssistant && !isWork) return;
   if (isAssistant && !ALWAYS_BLOCKED_IN_ANY_SESSION.has(commandLabel)) {
     return;
   }
   throw new Error(
     isAssistant
       ? `Refused to run \`hq2 ${commandLabel}\` from inside the hq2 Assistant session.`
-      : `Refused to run \`hq2 ${commandLabel}\` from inside an agent session ($HQ2_SESSION_ID=${agentSessionId}). Lifecycle & host configuration commands are reserved for the human operator.`,
+      : `Refused to run \`hq2 ${commandLabel}\` from inside an agent session ($HQ2_SESSION_ID=${agentSessionId || sessionKind}). Lifecycle & host configuration commands are reserved for the human operator.`,
   );
 }
 
@@ -4049,9 +4058,10 @@ export function formatTeleportResult(result: TeleportSessionResult): string {
 async function handleTeleport(client: Hq2Client, args: string[]): Promise<void> {
   if (process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work") {
     throw new Error(
-      "Refused to run `hq2 teleport` from inside an ephemeral work session. Only persistent operators/agents may teleport sessions.",
+      "Refused to run `hq2 teleport` from inside an ephemeral work session. Teleport is reserved for the human operator.",
     );
   }
+  assertNotBlockedInAgentSession("teleport");
 
   const parsed = parseTeleportArgs(args);
   if (parsed.help) {

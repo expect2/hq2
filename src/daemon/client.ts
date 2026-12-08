@@ -393,7 +393,25 @@ export class Hq2Client {
 
   async call<T = unknown>(method: string, params?: unknown, timeoutMs = 30_000): Promise<T> {
     await this.connect();
-    return this.peer!.call<T>(method, params, timeoutMs);
+    let effectiveParams = params;
+    if (method.startsWith("session.teleport")) {
+      const callerSessionId = process.env.HQ2_SESSION_ID?.trim() || undefined;
+      const callerSessionKind = process.env.HQ2_SESSION_KIND?.trim() || undefined;
+      const callerProfile = process.env.HQ2_BOARD_PROFILE?.trim() || undefined;
+      if (callerSessionId || callerSessionKind || callerProfile) {
+        const base =
+          params && typeof params === "object" && !Array.isArray(params)
+            ? (params as Record<string, unknown>)
+            : {};
+        effectiveParams = {
+          ...base,
+          ...(callerSessionId ? { callerSessionId } : {}),
+          ...(callerSessionKind ? { callerSessionKind } : {}),
+          ...(callerProfile ? { callerProfile } : {}),
+        };
+      }
+    }
+    return this.peer!.call<T>(method, effectiveParams, timeoutMs);
   }
 
   async snapshot(): Promise<DaemonSnapshot> {

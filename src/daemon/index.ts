@@ -10658,6 +10658,21 @@ export class Hq2Daemon {
     );
   }
 
+  private assertOperatorOnlyTeleportRpc(method: string, params: Record<string, unknown>): void {
+    const callerSessionId =
+      typeof params.callerSessionId === "string" ? params.callerSessionId.trim() : "";
+    const callerSessionKind =
+      typeof params.callerSessionKind === "string" ? params.callerSessionKind.trim() : "";
+    const callerProfile =
+      typeof params.callerProfile === "string" ? params.callerProfile.trim() : "";
+    const caller = callerSessionId || callerProfile || callerSessionKind;
+    if (caller) {
+      throw new Error(
+        `Refused to run \`${method}\` from an agent session (${caller}). Teleport is reserved for the human operator.`,
+      );
+    }
+  }
+
   async handleRpcRequest(method: string, params: unknown): Promise<unknown> {
     const p = (params ?? {}) as Record<string, unknown>;
     switch (method) {
@@ -10675,24 +10690,33 @@ export class Hq2Daemon {
       case "session.move":
         return this.moveSession(params as MoveSessionParams);
       case "session.teleport":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.teleport(params as TeleportSessionParams);
       case "session.teleportProbe":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportProbe(params as TeleportProbeParams);
       case "session.teleportExport":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportExport(params as TeleportExportParams);
       case "session.teleportImport":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportImport(params as TeleportImportParams);
       case "session.teleportFinalize":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportFinalize(params as TeleportFinalizeParams);
       case "session.teleportListPendingMoves":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportListPendingMoves();
       case "session.teleportDeliverOutbox":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportDeliverOutbox(
           params as TeleportDeliverOutboxParams,
         );
       case "session.teleportAckOutbox":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportAckOutbox(params as TeleportAckOutboxParams);
       case "session.teleportReconcile":
+        this.assertOperatorOnlyTeleportRpc(method, p);
         return this.teleportCoordinator.handleTeleportReconcile(params as TeleportReconcileParams);
       case "session.capture":
         return this.captureSessionPane(String(p.target), typeof p.lines === "number" ? p.lines : 80);
