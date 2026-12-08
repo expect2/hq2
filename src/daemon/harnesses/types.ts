@@ -92,6 +92,45 @@ export interface HarnessProtocolContext {
   hq2Bin?: string;
 }
 
+export interface TeleportHarnessExportContext {
+  session: AgentSession;
+  homeDir: string;
+  /** Whether to include harness project memory (e.g. Claude `memory/`). Defaults to `true`. */
+  syncMemory?: boolean;
+  /** Maximum archive size cap in bytes (default: 50 MB). */
+  maxArchiveBytes?: number;
+}
+
+export type TeleportHarnessExportResult =
+  | {
+      kind: "archive";
+      archiveTarGz: Buffer;
+      formatVersion: number;
+      fileCount?: number;
+      uncompressedBytes?: number;
+    }
+  | {
+      kind: "fallback-only";
+      reason?: string;
+    };
+
+export interface TeleportHarnessImportContext {
+  session: AgentSession;
+  archiveTarGz: Buffer;
+  sourceHome: string;
+  sourceCwd: string;
+  targetHome: string;
+  targetCwd: string;
+  /** Overwrite an existing transcript on target even if it appears unrelated. */
+  forceOverwrite?: boolean;
+  /** Allow overwriting an existing transcript on target for a known round-trip teleport. */
+  allowKnownRoundTrip?: boolean;
+  /** Whether to materialize project memory files if present in the archive. Defaults to `true`. */
+  syncMemory?: boolean;
+  /** Maximum archive size cap in bytes (default: 50 MB). */
+  maxArchiveBytes?: number;
+}
+
 export interface HarnessAdapter {
   readonly id: HarnessId;
   readonly name: string;
@@ -107,5 +146,9 @@ export interface HarnessAdapter {
   buildProtocolCommand?(ctx: HarnessProtocolContext): BuiltProtocolCommand;
   /** Optional disk-based inspection of a session's latest active model & last message timestamp. */
   detectSessionMetadata?(session: AgentSession): { model?: string; modelExplicitlySelected?: boolean; lastMessageAt?: string } | null;
+  /** Optional native harness state exporter for session teleportation. */
+  exportTeleportState?(ctx: TeleportHarnessExportContext): Promise<TeleportHarnessExportResult | null>;
+  /** Optional native harness state importer with path rewriting for session teleportation. */
+  importTeleportState?(ctx: TeleportHarnessImportContext): Promise<void>;
   discoverExternalSessions(options?: { host?: string; managedIds?: Set<string> }): Promise<ExternalSessionCandidate[]>;
 }
