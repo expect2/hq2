@@ -116,6 +116,8 @@ export interface PendingWorkCleanupRequest {
   ownerSessionId: string;
   ownerName: string;
   teamId?: string;
+  /** Originating host alias for this cleanup request (e.g. `"local"` or remote SSH host alias). */
+  host?: string;
   worktreePath: string;
   branch: string;
   baseRef: string;
@@ -123,6 +125,129 @@ export interface PendingWorkCleanupRequest {
   unmerged: boolean;
   reason: string;
   requestedAt: string;
+}
+
+export type TeleportGitMode = "patch" | "wip-commit" | "branch" | "none";
+
+export type TeleportResumeMode = "native" | "context-handoff";
+
+export interface TeleportProvenance {
+  fromHost: string;
+  fromCwd: string;
+  teleportedAt: string;
+  generation: number;
+  moveId: string;
+  resumeMode: TeleportResumeMode;
+}
+
+export type TeleportMovePhase =
+  | "preparing"
+  | "exported"
+  | "importing"
+  | "committed"
+  | "aborted";
+
+export interface TeleportMoveRecord {
+  moveId: string;
+  sessionId: string;
+  sessionName: string;
+  sourceHost: string;
+  targetHost: string;
+  fromGeneration: number;
+  toGeneration: number;
+  phase: TeleportMovePhase;
+  targetCwd?: string;
+  gitMode?: TeleportGitMode;
+  startedAt: string;
+  updatedAt: string;
+  error?: string;
+}
+
+export interface TeleportSessionParams {
+  /** Session id/name or team id/name to teleport. */
+  target: string;
+  /** Optional explicit disambiguation when target could match either a session or a team. */
+  targetKind?: "session" | "team";
+  /** Destination host alias (`"local"` or a configured SSH host alias). */
+  toHost: "local" | string;
+  /** Optional explicit destination directory override. */
+  toCwd?: string;
+  /** Working-tree sync mode (defaults to `"patch"` when dirty, `"branch"` when clean). */
+  gitMode?: TeleportGitMode;
+  /** If true, interrupt an active turn instead of waiting for it to finish. */
+  interruptIfBusy?: boolean;
+  /** If true, sync Claude project memory directory (`~/.claude/projects/<key>/memory/`). Defaults to `true`. */
+  syncMemory?: boolean;
+  /** Explicit opt-in to fall back to a structured context-handoff prompt when a harness has no portable disk state. */
+  allowContextHandoffFallback?: boolean;
+  /** Force overwrite of an unrelated existing harness transcript on target. */
+  forceOverwrite?: boolean;
+  /** Force detaching attached terminal clients before cutover (default: false, refuses if attached). */
+  forceDetach?: boolean;
+}
+
+export interface TeleportMemberResult {
+  sessionId: string;
+  sessionName: string;
+  harness: HarnessId;
+  fromHost: string;
+  toHost: string;
+  fromCwd: string;
+  toCwd: string;
+  branch?: string;
+  headSha?: string;
+  gitMode: TeleportGitMode;
+  resumeMode: TeleportResumeMode;
+  generation: number;
+  moveId: string;
+  session: AgentSession;
+}
+
+export interface TeleportSessionResult {
+  ok: boolean;
+  kind: "session" | "team";
+  targetName: string;
+  toHost: string;
+  moved: TeleportMemberResult[];
+  failed?: Array<{ sessionId: string; sessionName: string; error: string }>;
+}
+
+export interface TeleportProbeParams {
+  sessionId: string;
+  harness: HarnessId;
+  harnessSessionId?: string;
+  sourceHome: string;
+  sourceCwd: string;
+  toCwd?: string;
+  gitMode: TeleportGitMode;
+  originUrl?: string;
+  headSha?: string;
+  allowKnownRoundTrip?: boolean;
+  forceOverwrite?: boolean;
+  pathMappings?: Record<string, string>;
+}
+
+export interface TeleportProbeResult {
+  ok: boolean;
+  targetHome: string;
+  targetCwd: string;
+  harnessAvailable: boolean;
+  collides: boolean;
+  existingTranscriptPath?: string;
+  error?: string;
+}
+
+export interface TeleportReconcileParams {
+  sessionId: string;
+  moveId: string;
+  expectedGeneration: number;
+}
+
+export interface TeleportReconcileResult {
+  owned: boolean;
+  generation?: number;
+  moveId?: string;
+  phase?: TeleportMovePhase;
 }
 
 export interface AgentSession {
@@ -159,6 +284,15 @@ export interface AgentSession {
   /** Number of messages queued in the daemon waiting for the current protocol turn to complete. */
   queuedMessagesCount?: number;
   importedFrom?: ImportedSessionProvenance;
+  /** Latest successful teleport provenance and monotonic ownership generation. */
+  teleport?: TeleportProvenance;
+  /** Durable in-flight move fence preventing split-brain restarts until reconciled. */
+  pendingTeleportMove?: {
+    moveId: string;
+    targetHost: string;
+    nextGeneration: number;
+    phase: TeleportMovePhase;
+  };
   desiredState: "running" | "stopped";
   status: SessionRuntimeStatus;
   statusDetail?: string;
@@ -228,6 +362,8 @@ export interface HostConfig {
   sshOptions?: string[];
   /** Explicit isolated remote CLI command for preview mode (prevents preview from hitting live remote `~/.hq2`). */
   remotePreviewCommand?: string;
+  /** Optional source-to-target path prefix mappings used by `hq2 teleport` (e.g. `{ "~/git": "/srv/git" }`). */
+  pathMappings?: Record<string, string>;
   platform?: NodeJS.Platform;
   bootMethod?: "launchd" | "systemd" | "crontab" | "none";
   addedAt: string;
@@ -645,6 +781,8 @@ export interface Hq2DaemonState {
   deferredQuotaContext?: Record<string, DeferredQuotaContext>;
   /** Pending human decisions for dirty or unmerged ephemeral worktree cleanups. */
   pendingWorkCleanups?: PendingWorkCleanupRequest[];
+  /** Durable teleport move records keyed by sessionId for crash-safe owner/generation reconciliation. */
+  teleportMoves?: Record<string, TeleportMoveRecord>;
 }
 
 export interface PersistedQueuedPrompt {
