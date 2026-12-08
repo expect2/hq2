@@ -1702,6 +1702,27 @@ describe("Merged delivery of queued board traffic", () => {
     return { daemon, turns };
   }
 
+  it("steers the next Claude turn when an interrupted request receives only the final result", async () => {
+    const { daemon, session, children, finishTurn } = await makeDaemon();
+    const proc = children[0]!;
+    proc.emitStdout({
+      type: "control_request",
+      request_id: "old-turn",
+      request: { subtype: "can_use_tool", tool_name: "Write", input: { file_path: "example.txt" } },
+    });
+    expect(await daemon.protocolManager.interruptTurn(session.id)).toBe(true);
+    await finishTurn();
+    expect(await daemon.respondSessionInteraction({
+      sessionId: session.id, interactionId: "old-turn", decision: "allow",
+    })).toEqual({ ok: false });
+    await daemon.sendInputToSession(session.id, "next task", { textOnly: true });
+    expect(await daemon.protocolManager.tryNativeSteer(session, "one correction")).toBe(true);
+    expect((await daemon.getSessionTranscript(session.id)).items.filter(i => i.kind === "permission").map(i => i.status))
+      .toEqual(["withdrawn"]);
+    expect(proc.writtenLines.map(line => JSON.parse(line)).filter(f => f.request?.subtype === "interrupt")).toHaveLength(1);
+    expect(children).toHaveLength(1);
+  });
+
   it("withdraws only the named Claude request while the same turn owns queued work", async () => {
     const { daemon, session, current, children, prompts, finishTurn } = await makeDaemon();
     const proc = children[0]!;

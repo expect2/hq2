@@ -553,6 +553,11 @@ export class ClaudeStreamDriver implements ProtocolDriver {
     }
 
     if (type === "result") {
+      // An interrupted turn may end without a separate cancel frame for every request.
+      for (const requestId of this.pendingControls.keys()) {
+        this.pendingControls.delete(requestId);
+        this.opts.callbacks.onInteractionResolved(requestId, "withdrawn");
+      }
       const isError = obj.is_error === true || obj.subtype === "error";
       const resultText = typeof obj.result === "string" ? obj.result.trim() : "";
       if (isError && resultText) {
