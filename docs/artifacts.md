@@ -66,7 +66,7 @@ hq2 artifact annotate A1@1 "@hq2/my-team-fable cap the retry budget at 30s" \
   --part billing.md \
   --quote "retry with exponential backoff"
 
-hq2 artifact list             # artifacts in your conversation (--to <conv>, --json)
+hq2 artifact list             # artifacts in your conversation; add --to <conv> or --json
 hq2 artifact open A1@1        # print the browser URL for an artifact
 ```
 

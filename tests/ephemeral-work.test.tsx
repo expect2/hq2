@@ -219,7 +219,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
         callerSessionId: fable.id,
         brief: "Fourth work must fail cap",
       }),
-    ).rejects.toThrow(/3 max per agent/);
+    ).rejects.toThrow(/Helper limit reached \(3 per agent\)\. Finish one with `hq2 spawn done <id>` to free its place/);
 
     // Ephemeral work itself can NEVER run hq2 spawn!
     await expect(

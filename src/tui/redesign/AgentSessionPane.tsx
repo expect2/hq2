@@ -323,8 +323,8 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         </text>
         <box flexDirection="row" gap={2}>
           {session.status === "working" ? (
-            <text fg={T.muted} onMouseDown={props.onInterrupt}>
-              ^K interrupt
+            <text fg={T.dim} onMouseDown={props.onInterrupt}>
+              /interrupt
             </text>
           ) : null}
           <text fg={T.dim} onMouseDown={props.onTakeControl}>

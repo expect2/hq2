@@ -87,3 +87,35 @@ describe("a direct message to an agent is visible right away", () => {
     }
   });
 });
+
+describe("agent view interrupt hint", () => {
+  it("names a command that exists instead of Ctrl+K, which opens the palette", async () => {
+    const t = await renderTui(
+      <AgentSessionPane
+        width={110}
+        height={12}
+        session={fable}
+        returnLabel="#core"
+        transcript={null}
+        focusedRegion="main"
+        draftKey="sess:fable"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "Message fable", compactLabel: "fable", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onBack={() => {}}
+        onInterrupt={() => {}}
+        onTakeControl={() => {}}
+        onReviewPermission={() => {}}
+      />,
+      { columns: 110, rows: 12 },
+    );
+    try {
+      await t.settle();
+      expect(t.lastFrame()).toContain("/interrupt");
+      expect(t.lastFrame()).not.toContain("^K interrupt");
+    } finally {
+      await t.unmount();
+    }
+  });
+});

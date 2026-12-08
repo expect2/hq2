@@ -3493,6 +3493,8 @@ Usage:
   hq2 broadcast "<message>" [--team <name>]            Broadcast message to team channel & members
   hq2 peek <target> [--lines 40]                       Read-only tail of a peer's recent output
   hq2 decision "<question>" [--context "..."]          Escalate an open decision to #decisions
+  hq2 spawn "<brief>"                                  Hand work to a temporary helper in its own worktree (agents only)
+  hq2 spawn list | send <id> "<more>" | done <id> | stop <id>  Manage your helpers (max 3; done frees a place)
   hq2 notify request [--reason "..."]                  Pre-authorize this agent once in the TUI for future alerts
   hq2 notify "<message>" [--title] [--priority]        Send a push notification to the human (once authorized)
   hq2 notify setup | status | allow | revoke | test    Configure ntfy alerts & per-agent notification access

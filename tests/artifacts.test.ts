@@ -760,6 +760,7 @@ describe("Artifacts store, CLI semantics, browser server & wakeup discipline", (
         "repo",
         "walkthrough",
         "to",
+        "thread",
         "idempotency-key",
         "json",
       ]),

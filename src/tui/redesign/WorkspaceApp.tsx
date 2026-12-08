@@ -358,6 +358,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-panes", label: "/panes", detail: "Open team split panes (side by side)", insertText: "/panes" },
   { id: "cmd-watch", label: "/watch", detail: "Open live Watching view for standalone agent", insertText: "/watch" },
   { id: "cmd-control", label: "/control", detail: "Take control of focused agent CLI", insertText: "/control" },
+  { id: "cmd-interrupt", label: "/interrupt", detail: "Stop the focused agent's current turn", insertText: "/interrupt" },
   { id: "cmd-review", label: "/review", detail: "Review waiting permission or question", insertText: "/review" },
   { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
   { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
@@ -2466,6 +2467,18 @@ export function WorkspaceApp({
           return true;
         }
         pushToast("info", "Open an agent session first, or pick an agent from Agents (n).");
+        return true;
+      }
+      if (cmd === "/interrupt") {
+        const working = activeTier2Session ?? activeSolo;
+        if (!working) {
+          pushToast("info", "Open an agent first.");
+        } else if (working.status !== "working") {
+          pushToast("info", `${working.name} is not working right now.`);
+        } else {
+          void backend.interruptSession?.(working.id);
+          pushToast("info", `Interrupting ${working.name}…`);
+        }
         return true;
       }
       if (cmd === "/activity") {

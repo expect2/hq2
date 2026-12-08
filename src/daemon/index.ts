@@ -4527,7 +4527,7 @@ export class Hq2Daemon {
     const inFlight = this.reservedWorkSlotsByOwner.get(caller.id) ?? 0;
     if (existingActive + inFlight >= MAX_ACTIVE_WORKS_PER_AGENT) {
       throw new Error(
-        `Active work limit reached (${MAX_ACTIVE_WORKS_PER_AGENT} max per agent). Finish or stop an existing work with \`hq2 spawn done <id>\` or \`hq2 spawn stop <id>\`.`,
+        `Helper limit reached (${MAX_ACTIVE_WORKS_PER_AGENT} per agent). Finish one with \`hq2 spawn done <id>\` to free its place; a stopped helper keeps its place, because \`hq2 spawn send\` can resume it.`,
       );
     }
     this.reservedWorkSlotsByOwner.set(caller.id, inFlight + 1);
