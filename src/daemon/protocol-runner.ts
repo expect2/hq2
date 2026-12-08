@@ -871,29 +871,32 @@ export class ProtocolSessionManager {
       }
     }
 
-    const nextPending = entry.pendingInteractions.values().next().value as PendingInteraction | undefined;
-    if (nextPending) {
-      entry.activeAction =
-        nextPending.kind === "question"
-          ? `Question: ${truncateSingleLine(nextPending.title, 48)}`
-          : `Permission required: ${nextPending.toolName ?? "Tool"}`;
-      this.hooks.onStatusChange(
-        sessionId,
-        "waiting_for_input",
-        nextPending.detail
-          ? `${nextPending.toolName ?? nextPending.title}: ${truncateSingleLine(nextPending.detail, 80)}`
-          : nextPending.title,
-      );
-      return true;
-    }
-
-    entry.activeAction = isDeny
+    const action = isDeny
       ? "Continuing after denial"
       : interaction.toolName
         ? `Running ${interaction.toolName}`
         : "Continuing";
-    this.hooks.onStatusChange(sessionId, "working");
+    this.refreshInteractionStatus(entry, action);
     return true;
+  }
+
+  private refreshInteractionStatus(entry: ProtocolRuntimeEntry, continuingAction: string): void {
+    const pending = entry.pendingInteractions.values().next().value;
+    if (pending) {
+      entry.activeAction = pending.kind === "question"
+        ? `Question: ${truncateSingleLine(pending.title, 48)}`
+        : `Permission required: ${pending.toolName ?? "Tool"}`;
+      this.hooks.onStatusChange(
+        entry.sessionId,
+        "waiting_for_input",
+        pending.detail
+          ? `${pending.toolName ?? pending.title}: ${truncateSingleLine(pending.detail, 80)}`
+          : pending.title,
+      );
+    } else {
+      entry.activeAction = continuingAction;
+      this.hooks.onStatusChange(entry.sessionId, "working");
+    }
   }
 
   /**
@@ -1314,19 +1317,19 @@ export class ProtocolSessionManager {
       },
 
       onInteractionResolved: (id, status, comment) => {
-        const resolvedId = id || entry.pendingInteractions.keys().next().value;
-        if (resolvedId) {
-          const permItemId = entry.pendingPermissionItemIds.get(resolvedId);
-          if (permItemId) {
-            const permItem = store.findById(permItemId);
-            if (permItem?.kind === "permission") {
-              permItem.status = status;
-              if (comment?.trim()) permItem.comment = comment.trim();
-              store.persist();
-            }
+        if (!entry.pendingInteractions.delete(id)) return;
+        const permItemId = entry.pendingPermissionItemIds.get(id);
+        if (permItemId) {
+          const permItem = store.findById(permItemId);
+          if (permItem?.kind === "permission") {
+            permItem.status = status;
+            if (comment?.trim()) permItem.comment = comment.trim();
+            store.persist();
           }
-          entry.pendingPermissionItemIds.delete(resolvedId);
-          entry.pendingInteractions.delete(resolvedId);
+          entry.pendingPermissionItemIds.delete(id);
+        }
+        if (status === "withdrawn" && entry.busy) {
+          this.refreshInteractionStatus(entry, "Working");
         }
       },
 

@@ -1512,7 +1512,7 @@ describe("Merged delivery of queued board traffic", () => {
       });
       await new Promise((r) => setTimeout(r, 40));
     };
-    return { prompts, spawnProcess, finishTurn };
+    return { children, prompts, spawnProcess, finishTurn };
   }
 
   function makeManager(
@@ -1701,6 +1701,56 @@ describe("Merged delivery of queued board traffic", () => {
     await daemon.start({ listenSocket: options?.listenSocket ?? false });
     return { daemon, turns };
   }
+
+  it("withdraws only the named Claude request while the same turn owns queued work", async () => {
+    const { daemon, session, current, children, prompts, finishTurn } = await makeDaemon();
+    const proc = children[0]!;
+    const snapshot = () => daemon.getSessionTranscript(session.id);
+    const withdraw = (id?: string) =>
+      proc.emitStdout({ type: "control_cancel_request", request_id: id });
+    const answer = (id: string) =>
+      daemon.respondSessionInteraction({ sessionId: session.id, interactionId: id, decision: "allow" });
+    for (const id of ["first", "second", "third"]) {
+      proc.emitStdout({
+        type: "control_request",
+        request_id: id,
+        request: { subtype: "can_use_tool", tool_name: "Write", input: { file_path: id } },
+      });
+    }
+    await daemon.sendInputToSession(session.id, "next turn", peer);
+    const started = (await snapshot()).turnStartedAt;
+    withdraw();
+    withdraw("unknown");
+    expect(current().pendingInteractions?.map(i => i.id)).toEqual(["first", "second", "third"]);
+    withdraw("third");
+    expect(current().pendingInteractions?.map(i => i.id)).toEqual(["first", "second"]);
+    expect(current().statusDetail).toBe("Write: first");
+    withdraw("second");
+    withdraw("second");
+    expect(await answer("second")).toEqual({ ok: false });
+    expect(current()).toMatchObject({
+      status: "waiting_for_input", statusDetail: "Write: first", pendingInteraction: { id: "first" },
+    });
+    expect((await snapshot()).pendingInteractions?.map(i => i.id)).toEqual(["first"]);
+    expect((await snapshot()).items.filter(i => i.kind === "permission").map(i => i.status))
+      .toEqual(["pending", "withdrawn", "withdrawn"]);
+
+    withdraw("first");
+    expect(await answer("first")).toEqual({ ok: false });
+    expect(current().status).toBe("working");
+    expect(await snapshot()).toMatchObject({
+      turnStartedAt: started, pendingInteraction: null, queuedMessages: ["next turn"],
+    });
+    expect((await snapshot()).items.filter(i => i.kind === "permission").map(i => i.status))
+      .toEqual(["withdrawn", "withdrawn", "withdrawn"]);
+    expect(proc.writtenLines.map(line => JSON.parse(line).type)).toEqual(["user"]);
+    // Claude's own driver also blocks steering as long as it holds a pending control.
+    expect(await daemon.protocolManager.tryNativeSteer(session, "continue")).toBe(true);
+    expect(prompts).toEqual(["long run", "continue"]);
+    await finishTurn();
+    expect(prompts).toEqual(["long run", "continue", "next turn"]);
+    expect(children).toHaveLength(1);
+  });
 
   const boardWakeup = (id: string, threadId: string) => ({
     id,

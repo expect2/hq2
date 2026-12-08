@@ -1126,7 +1126,7 @@ export type ConversationItem =
       kind: "permission";
       toolName: string;
       summary?: string;
-      status: "pending" | "approved" | "denied";
+      status: "pending" | "approved" | "denied" | "withdrawn";
       comment?: string;
       timestamp?: string;
     }

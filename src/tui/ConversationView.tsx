@@ -472,20 +472,13 @@ export function buildConversationRenderLines(
       }
 
       case "permission": {
-        const badge =
-          item.status === "approved"
-            ? "approved"
-            : item.status === "denied"
-              ? "denied"
-              : "waiting";
-        const color =
-          item.status === "approved"
-            ? T.working
-            : item.status === "denied"
-              ? T.danger
-              : T.warn;
-        const glyph =
-          item.status === "approved" ? "✓" : item.status === "denied" ? "✗" : "⚠";
+        const badge = item.status === "pending" ? "waiting" : item.status;
+        const { glyph, color } = {
+          pending: { glyph: "⚠", color: T.warn },
+          approved: { glyph: "✓", color: T.working },
+          denied: { glyph: "✗", color: T.danger },
+          withdrawn: { glyph: "·", color: T.muted },
+        }[item.status];
         const detail = item.summary
           ? ` · ${truncate(item.summary, Math.max(10, safeW - item.toolName.length - 24))}`
           : "";

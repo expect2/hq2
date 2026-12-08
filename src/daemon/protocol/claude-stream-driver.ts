@@ -462,6 +462,14 @@ export class ClaudeStreamDriver implements ProtocolDriver {
       return;
     }
 
+    if (type === "control_cancel_request") {
+      const id = obj.request_id;
+      if (typeof id === "string" && this.pendingControls.delete(id)) {
+        this.opts.callbacks.onInteractionResolved(id, "withdrawn");
+      }
+      return;
+    }
+
     if (type === "control_request") {
       const requestId = typeof obj.request_id === "string" ? obj.request_id : "";
       const req = obj.request as Record<string, unknown> | undefined;
