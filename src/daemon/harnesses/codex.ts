@@ -18,6 +18,12 @@ import type {
   HarnessResumeContext,
 } from "./types.js";
 
+export const CODEX_SAFE_COMMANDS_RULE =
+  "You are permitted to run safe `hq2` coordination commands (`hq2 whoami`, `hq2 peers`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`, `hq2 spawn`, `hq2 x`).";
+
+export const CODEX_WORK_FORBIDDEN_RULE =
+  "You are strictly forbidden from running `hq2 spawn`, `hq2 work`, `hq2 board`, `hq2 send`, `hq2 broadcast`, `hq2 decision`, or `vercel board`.";
+
 function resolveCodexWorkspaceWritableRoots(homeDir: string, socketPath: string): string[] {
   const roots: string[] = [];
   if (socketPath) {
@@ -260,12 +266,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       "vercel board",
     ];
     const rulesParts: string[] = isWork
-      ? [
-          "You are strictly forbidden from running `hq2 spawn`, `hq2 work`, `hq2 board`, `hq2 send`, `hq2 broadcast`, `hq2 decision`, or `vercel board`.",
-        ]
-      : [
-          "You are permitted to run safe `hq2` coordination commands (`hq2 whoami`, `hq2 peers`, `hq2 send`, `hq2 broadcast`, `hq2 peek`, `hq2 decision`, `hq2 spawn`, `hq2 x`).",
-        ];
+      ? [CODEX_WORK_FORBIDDEN_RULE]
+      : [CODEX_SAFE_COMMANDS_RULE];
     if (session.teamId && !isWork) {
       const teamRule =
         ctx.teamBoardRule !== undefined

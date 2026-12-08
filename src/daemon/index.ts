@@ -72,10 +72,13 @@ import type {
   PendingNotificationAuthRequest,
   PendingWorkCleanupRequest,
   QuotaSignal,
+  RenderedSystemPromptPreview,
   ResolveIde2TargetsParams,
   RespondWorkCleanupParams,
+  RestartAgentsForPromptResult,
   SpawnWorkParams,
   SpawnWorkResult,
+  SystemPromptSection,
   Team,
   TeamAddMemberParams,
   TeleportProbeParams,
@@ -98,6 +101,7 @@ import type {
 } from "../shared/protocol.js";
 import { NdjsonRpcPeer } from "../shared/rpc-stdio.js";
 import {
+  DEFAULT_AGENT_SYSTEM_PROMPT_BODY,
   loadAllSystemPrompts,
   loadAllTemplates,
   loadAllTemplatesAndPrompts,
@@ -111,6 +115,7 @@ import {
   type SystemPromptTemplate,
   type TeamTemplate,
 } from "../shared/templates.js";
+import { CODEX_SAFE_COMMANDS_RULE, CODEX_WORK_FORBIDDEN_RULE } from "./harnesses/codex.js";
 import {
   detectHq2SourceRepoPath,
   ensureAssistantGuides,
@@ -584,22 +589,13 @@ export class Hq2Daemon {
           if (!adapter.buildProtocolCommand) {
             throw new Error(`Harness "${session.harness}" does not support protocol mode.`);
           }
-          const effectivePersistentRules = await this.buildEffectivePersistentRules(session);
+          const assembled = await this.assembleSessionSystemPrompt(session);
+          const effectivePersistentRules = assembled.persistentRules;
           const codexTeamRule =
             session.harness === "codex" && session.teamId && session.kind !== "work"
-              ? await this.renderSystemPrompt(
-                  "codex-team-rules",
-                  {
-                    "agent.name": session.name,
-                    "agent.profile": session.boardProfile ?? session.name,
-                    "board.flags": this.boardRouter.getResolvedTarget().flagsString,
-                  },
-                  {
-                    repoRoot: session.repoRoot,
-                    fallback:
-                      "You are permitted to run `vercel board` commands to read and post team updates on Vercel Board.",
-                  },
-                )
+              ? assembled.codexTeamRuleIncluded
+                ? ""
+                : assembled.codexTeamRule
               : undefined;
           const built = adapter.buildProtocolCommand({
             session,
@@ -10840,7 +10836,8 @@ export class Hq2Daemon {
     extra?: { prompt?: string; nudgePrompt?: string; originalSessionId?: string; fork?: boolean },
   ): Promise<BuiltHarnessCommand> {
     const adapter = this.registry.get(session.harness);
-    const effectivePersistentRules = await this.buildEffectivePersistentRules(session);
+    const assembled = await this.assembleSessionSystemPrompt(session);
+    const effectivePersistentRules = assembled.persistentRules;
 
     if (adapter.source === "plugin" && adapter.pluginId) {
       const ctx =
@@ -10891,20 +10888,10 @@ export class Hq2Daemon {
     }
 
     const codexTeamRule =
-      session.harness === "codex" && session.teamId
-        ? await this.renderSystemPrompt(
-            "codex-team-rules",
-            {
-              "agent.name": session.name,
-              "agent.profile": session.boardProfile ?? session.name,
-              "board.flags": this.boardRouter.getResolvedTarget().flagsString,
-            },
-            {
-              repoRoot: session.repoRoot,
-              fallback:
-                "You are permitted to run `vercel board` commands to read and post team updates on Vercel Board.",
-            },
-          )
+      session.harness === "codex" && session.teamId && session.kind !== "work"
+        ? assembled.codexTeamRuleIncluded
+          ? ""
+          : assembled.codexTeamRule
         : undefined;
 
     if (mode === "resume") {
@@ -10951,19 +10938,61 @@ export class Hq2Daemon {
     });
   }
 
-  private async buildEffectivePersistentRules(session: AgentSession): Promise<string | undefined> {
+  private async assembleSessionSystemPrompt(session: AgentSession): Promise<{
+    persistentRules: string | undefined;
+    codexTeamRule?: string;
+    codexTeamRuleIncluded?: boolean;
+    preview: RenderedSystemPromptPreview;
+  }> {
+    const appliesNote = "Takes effect at each agent's next launch.";
+    const kind: "agent" | "assistant" | "work" =
+      session.kind === "assistant" ? "assistant" : session.kind === "work" ? "work" : "agent";
+    const team = session.teamId
+      ? this.state.teams.find((t) => t.id === session.teamId)
+      : undefined;
+
     if (session.kind === "work" && session.work) {
       const w = session.work;
       const subagentLine = w.subagentsAllowed
         ? WORK_SUBAGENTS_ALLOWED_LINE
         : WORK_SUBAGENTS_DISABLED_LINE;
-      return [
+      const workBody = [
         `Ephemeral Work Session (${w.workId}): You were spawned by persistent agent \`${w.ownerName}\` to complete a focused task in worktree \`${w.worktreePath}\` on branch \`${w.branch}\`.`,
         subagentLine,
         `- Only persistent agents speak on the Board: NEVER run \`hq2 board\`, \`vercel board\`, \`hq2 send\`, \`hq2 broadcast\`, or \`hq2 decision\`.`,
         `- You cannot run \`hq2 spawn\`.`,
         `- Do all edits and verification inside \`${w.worktreePath}\` (do not touch other checkouts). When finished, write a concise summary of what changed, tests/checks run, and any remaining caveats — your final response is delivered back to \`${w.ownerName}\` automatically.`,
       ].join("\n");
+      const sections: SystemPromptSection[] = [
+        { id: "work-rules", label: "EPHEMERAL HELPER RULES", source: "builtin", content: workBody },
+      ];
+      const fullParts: string[] = [];
+      if (session.harness === "codex") {
+        sections.push({
+          id: "harness-codex",
+          label: "HARNESS EXTRAS (codex)",
+          source: "builtin",
+          content: CODEX_WORK_FORBIDDEN_RULE,
+        });
+        fullParts.push(CODEX_WORK_FORBIDDEN_RULE);
+      }
+      fullParts.push(workBody);
+      return {
+        persistentRules: workBody,
+        preview: {
+          sessionId: session.id,
+          sessionName: session.name,
+          harness: session.harness,
+          kind: "work",
+          teamName: team?.name,
+          role: session.role,
+          repoRoot: session.repoRoot,
+          templateSource: "builtin",
+          appliesNote,
+          sections,
+          fullText: fullParts.join("\n\n"),
+        },
+      };
     }
 
     if (session.kind === "assistant") {
@@ -10976,6 +11005,7 @@ export class Hq2Daemon {
         bugReportRepo,
         boardFlags: this.boardRouter.getResolvedTarget().flagsString,
       });
+      const assistantTpl = this.getSystemPromptTemplate("assistant", sourceRepo);
       const rendered = await this.renderSystemPrompt(
         "assistant",
         {
@@ -10996,42 +11026,80 @@ export class Hq2Daemon {
         },
       );
       const extras: string[] = [];
-      if (rendered) extras.push(rendered);
-      if (this.previousAssistantTranscriptPath && existsSync(this.previousAssistantTranscriptPath)) {
-        extras.push(
-          `Previous assistant session transcript (from before harness switch): \`${this.previousAssistantTranscriptPath}\` (read only if the user references prior context).`,
-        );
+      const sections: SystemPromptSection[] = [];
+      if (rendered) {
+        extras.push(rendered);
+        sections.push({
+          id: "assistant",
+          label: "ASSISTANT SYSTEM PROMPT",
+          source: assistantTpl?.source ?? "builtin",
+          filePath: assistantTpl?.filePath,
+          content: rendered,
+        });
       }
-      return extras.join("\n\n").trim() || undefined;
+      if (this.previousAssistantTranscriptPath && existsSync(this.previousAssistantTranscriptPath)) {
+        const prevText = `Previous assistant session transcript (from before harness switch): \`${this.previousAssistantTranscriptPath}\` (read only if the user references prior context).`;
+        extras.push(prevText);
+        sections.push({
+          id: "previous-transcript",
+          label: "PREVIOUS TRANSCRIPT",
+          source: "runtime",
+          content: prevText,
+        });
+      }
+      const persistentRules = extras.join("\n\n").trim() || undefined;
+      const fullParts: string[] = [];
+      if (session.harness === "codex") {
+        sections.push({
+          id: "harness-codex",
+          label: "HARNESS EXTRAS (codex)",
+          source: "builtin",
+          content: CODEX_SAFE_COMMANDS_RULE,
+        });
+        fullParts.push(CODEX_SAFE_COMMANDS_RULE);
+      }
+      if (persistentRules) fullParts.push(persistentRules);
+      return {
+        persistentRules,
+        preview: {
+          sessionId: session.id,
+          sessionName: session.name,
+          harness: session.harness,
+          kind: "assistant",
+          repoRoot: sourceRepo,
+          templateSource: assistantTpl?.source ?? "builtin",
+          templatePath: assistantTpl?.filePath,
+          appliesNote,
+          sections,
+          fullText: fullParts.join("\n\n"),
+        },
+      };
     }
 
     const target = this.boardRouter.getResolvedTarget();
-    const parts: string[] = [];
-    const team = session.teamId
-      ? this.state.teams.find((t) => t.id === session.teamId)
-      : undefined;
     const handleLabel = team ? `${team.name}/${session.name}` : (session.title?.trim() || session.name);
     const rawProfile = session.boardProfile ?? session.name;
-    const roleSnippet = session.role ? `, role \`${session.role}\`` : "";
     const modeSnippet = team?.templateName ? `, mode \`${team.templateName}\`` : "";
     const cli = this.getAgentCliCommand();
-    parts.push(
-      [
-        `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}).${this.previewMode ? ` PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH) — e.g. \`${cli} board reply <id> "..."\`, \`${cli} artifact publish ...\`, \`${cli} peers\`.` : ""} Load the \`hq2\` skill (\`${cli} peers\`, \`${cli} send\`, \`${cli} broadcast\`, \`${cli} peek\`, \`${cli} decision\`, \`${cli} notify\`, \`${cli} artifact\`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run \`${cli} notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`${cli} notify "<msg>"\` when the event occurs.`,
-        `- Threads & channel communication: Discuss all work on the channel as replies inside the originating thread (\`${cli} board reply <threadId> "..."\` or \`${cli} send <peer> --thread <threadId> "..."\`); start a new top-level thread only for a genuinely new subject. Never rely on hidden DMs for work. On Board posts/replies, always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning) — only explicitly \`@hq2/<profile>\`-mentioned agents are woken (unaddressed updates stay quiet for others to read later).`,
-        `- Artifacts for human review: When asking the human to review a finished unit of work (plan, design, diff, walkthrough, report), publish an artifact into the work thread (\`${cli} artifact publish --thread <threadId> ...\`), state what feedback you need, and revise the same artifact in place (\`--revise\`) on subsequent passes. Progress updates alone need only a reply.`,
-        `- Parallel work (ephemeral agents): To hand off a scoped coding/research task in its own Git worktree while staying free on the Board, run \`${cli} spawn "<brief>" [--title "..."] [--model <m>] [--effort low|medium|high|xhigh|max]\` (use lighter effort/model for smaller checks; it returns immediately and delivers the result back to you when done; follow up with \`${cli} spawn send <id> "<more>"\`, inspect with \`${cli} spawn list\`, stop with \`${cli} spawn stop <id>\`, and close with \`${cli} spawn done <id>\`).`,
-      ].join("\n"),
-    );
-    if (team?.context?.trim()) {
-      parts.push(`## Shared Team Context (${team.name})\n\n${team.context.trim()}`);
-    }
-    if (session.persistentRules?.trim()) {
-      parts.push(session.persistentRules.trim());
-    }
+    const previewNotice = this.previewMode
+      ? `PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH) — e.g. \`${cli} board reply <id> "..."\`, \`${cli} artifact publish ...\`, \`${cli} peers\`.`
+      : "";
+    const agentScope = team
+      ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\``
+      : "standalone";
+    const hasRepo = Boolean(session.repoRoot?.trim());
+
+    const teamContextText = team?.context?.trim()
+      ? `## Shared Team Context (${team.name})\n\n${team.context.trim()}`
+      : "";
+    const teamRulesText = session.persistentRules?.trim() ?? "";
+
+    let standaloneBoardRulesText = "";
+    let standaloneTpl: SystemPromptTemplate | undefined;
     if (target.configured && session.boardProfile && !session.teamId) {
       const flagPart = target.flagsString ? ` (${target.flagsString})` : "";
-      const standaloneRules = await this.renderSystemPrompt(
+      standaloneTpl = this.getSystemPromptTemplate("standalone-board-rules", session.repoRoot);
+      standaloneBoardRulesText = await this.renderSystemPrompt(
         "standalone-board-rules",
         {
           "agent.name": session.name,
@@ -11044,11 +11112,360 @@ export class Hq2Daemon {
           fallback: `Your hq2 Vercel Board profile is \`${session.boardProfile}\` (env \`BOARD_PROFILE=${session.boardProfile}\`, Board mention \`@hq2/${session.boardProfile}\`). Whenever you post or reply on Vercel Board${flagPart}, always use \`--as ${session.boardProfile}\` (never generic harness names like \`antigravity\`, \`claude\`, or \`codex\`) so teammates can mention you back as \`@hq2/${session.boardProfile}\`. When mentioning other hq2 agents on Vercel Board, always write \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning).`,
         },
       );
-      if (standaloneRules) {
-        parts.push(standaloneRules);
+    }
+
+    let codexTeamRule = "";
+    let codexTpl: SystemPromptTemplate | undefined;
+    if (session.harness === "codex" && session.teamId) {
+      codexTpl = this.getSystemPromptTemplate("codex-team-rules", session.repoRoot);
+      codexTeamRule = await this.renderSystemPrompt(
+        "codex-team-rules",
+        {
+          "agent.name": session.name,
+          "agent.profile": rawProfile,
+          "board.flags": target.flagsString,
+        },
+        {
+          repoRoot: session.repoRoot,
+          fallback:
+            "You are permitted to run `vercel board` commands to read and post team updates on Vercel Board.",
+        },
+      );
+    }
+
+    const baseVars: Record<string, string> = {
+      "agent.handle": handleLabel,
+      "agent.name": session.name,
+      "agent.profile": rawProfile,
+      "agent.role": session.role?.trim() ?? "",
+      "agent.scope": agentScope,
+      "agent.hasRepo": hasRepo ? "1" : "",
+      "hq2.cli": cli,
+      "hq2.previewNotice": previewNotice,
+      "team.name": team?.name ?? "",
+      "team.channel": team ? `#${team.boardChannel}` : "",
+      "team.mode": team?.templateName ?? "",
+    };
+
+    const teamTpl = team?.templateName
+      ? this.listTemplates(session.repoRoot).find((t) => t.name === team.templateName)
+      : undefined;
+
+    const slotDefs: Array<{
+      slotKey: "team.context" | "agent.teamRules" | "standalone.boardRules" | "harness.codexTeamRules";
+      id: string;
+      label: string;
+      source: string;
+      filePath?: string;
+      value: string;
+    }> = [
+      {
+        slotKey: "team.context",
+        id: "team-context",
+        label: "SHARED TEAM CONTEXT",
+        source: team ? `team:${team.name}` : "team",
+        value: teamContextText,
+      },
+      {
+        slotKey: "agent.teamRules",
+        id: "team-rules",
+        label: "TEAM COOPERATION & ROLE",
+        source: teamTpl ? `${teamTpl.source}:${teamTpl.name}` : "team",
+        filePath: teamTpl?.filePath,
+        value: teamRulesText,
+      },
+      {
+        slotKey: "standalone.boardRules",
+        id: "standalone-board-rules",
+        label: "STANDALONE BOARD RULES",
+        source: standaloneTpl?.source ?? "builtin",
+        filePath: standaloneTpl?.filePath,
+        value: standaloneBoardRulesText,
+      },
+      {
+        slotKey: "harness.codexTeamRules",
+        id: "codex-team-rules",
+        label: "HARNESS EXTRAS (codex-team-rules)",
+        source: codexTpl?.source ?? "builtin",
+        filePath: codexTpl?.filePath,
+        value: codexTeamRule,
+      },
+    ];
+    const slotById = new Map(slotDefs.map((s) => [s.id, s]));
+
+    // Wrap non-empty composed slots with per-call non-colliding sentinels so the labelled
+    // preview is sliced directly from the single final rendered text (preserving all custom
+    // conditional text and user-defined section ordering verbatim).
+    const markerNonce = randomUUID().replace(/-/g, "");
+    const makeStartMarker = (id: string) => `\u001eHQ2_SLOT_S_${markerNonce}_${id}\u001e`;
+    const makeEndMarker = (id: string) => `\u001eHQ2_SLOT_E_${markerNonce}_${id}\u001e`;
+    const stripMarkersRe = new RegExp(`\u001eHQ2_SLOT_[SE]_${markerNonce}_[a-z0-9-]+\u001e`, "g");
+    const slotSpanRe = new RegExp(
+      `\u001eHQ2_SLOT_S_${markerNonce}_([a-z0-9-]+)\u001e([\\s\\S]*?)\u001eHQ2_SLOT_E_${markerNonce}_\\1\u001e`,
+      "g",
+    );
+
+    const markedVars: Record<string, string> = { ...baseVars };
+    for (const slot of slotDefs) {
+      markedVars[slot.slotKey] = slot.value
+        ? `${makeStartMarker(slot.id)}${slot.value}${makeEndMarker(slot.id)}`
+        : "";
+    }
+
+    const promptTpl = this.getSystemPromptTemplate("agent-system-prompt", session.repoRoot);
+    const renderedMarked = await this.renderSystemPrompt("agent-system-prompt", markedVars, {
+      repoRoot: session.repoRoot,
+      fallback: DEFAULT_AGENT_SYSTEM_PROMPT_BODY,
+    });
+    let rendered = renderedMarked.replace(stripMarkersRe, "");
+
+    const codexTeamRuleIncluded = Boolean(codexTeamRule && rendered.includes(codexTeamRule));
+
+    // Runtime routing fail-safe: guarantee Board mention routing & preview CLI binding never break
+    const hasProfileMention = rendered.includes(`@hq2/${rawProfile}`);
+    const hasMentionRule = rendered.includes("@hq2/<profile>");
+    const hasPreviewCli = !this.previewMode || rendered.includes(cli);
+    let routingSafeguardApplied = false;
+    let safeguardBlock = "";
+    if (!hasProfileMention || !hasMentionRule || !hasPreviewCli) {
+      routingSafeguardApplied = true;
+      const safeguardParts: string[] = [];
+      if (!hasProfileMention || !hasMentionRule) {
+        safeguardParts.push(
+          `You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`). On Board posts/replies, always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning) — only explicitly \`@hq2/<profile>\`-mentioned agents are woken.`,
+        );
+      }
+      if (!hasPreviewCli) {
+        safeguardParts.push(
+          `PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH).`,
+        );
+      }
+      safeguardBlock = `hq2 Routing (required): ${safeguardParts.join(" ")}`;
+      rendered = rendered ? `${rendered}\n\n${safeguardBlock}` : safeguardBlock;
+    }
+
+    // Slice structured preview sections directly from the single rendered text in exact order
+    const sections: SystemPromptSection[] = [];
+    if (session.harness === "codex") {
+      sections.push({
+        id: "harness-codex",
+        label: "HARNESS EXTRAS (codex)",
+        source: "builtin",
+        content: CODEX_SAFE_COMMANDS_RULE,
+      });
+      if (codexTeamRule && !codexTeamRuleIncluded) {
+        sections.push({
+          id: "codex-team-rules",
+          label: "HARNESS EXTRAS (codex-team-rules)",
+          source: codexTpl?.source ?? "builtin",
+          filePath: codexTpl?.filePath,
+          content: codexTeamRule,
+        });
       }
     }
-    return parts.length > 0 ? parts.join("\n\n") : undefined;
+
+    let cursor = 0;
+    let templateChunkIdx = 0;
+    const pushTemplateChunk = (rawChunk: string) => {
+      const cleaned = rawChunk.replace(stripMarkersRe, "").replace(/^\n+/, "").replace(/\n+$/, "");
+      if (!cleaned.trim()) return;
+      sections.push({
+        id: templateChunkIdx === 0 ? "identity" : `identity-${templateChunkIdx}`,
+        label: "IDENTITY & RULES",
+        source: promptTpl?.source ?? "builtin",
+        filePath: promptTpl?.filePath,
+        content: cleaned,
+      });
+      templateChunkIdx += 1;
+    };
+
+    for (const match of renderedMarked.matchAll(slotSpanRe)) {
+      const matchStart = match.index ?? 0;
+      if (matchStart > cursor) {
+        pushTemplateChunk(renderedMarked.slice(cursor, matchStart));
+      }
+      const slotId = match[1]!;
+      const slotContent = (match[2] ?? "")
+        .replace(stripMarkersRe, "")
+        .replace(/^\n+/, "")
+        .replace(/\n+$/, "");
+      const meta = slotById.get(slotId);
+      if (meta && slotContent.trim()) {
+        sections.push({
+          id: meta.id,
+          label: meta.label,
+          source: meta.source,
+          filePath: meta.filePath,
+          content: slotContent,
+        });
+      }
+      cursor = matchStart + match[0].length;
+    }
+    if (cursor < renderedMarked.length) {
+      pushTemplateChunk(renderedMarked.slice(cursor));
+    }
+
+    if (routingSafeguardApplied && safeguardBlock) {
+      sections.push({
+        id: "routing-safeguard",
+        label: "ROUTING SAFEGUARD (required)",
+        source: "runtime",
+        content: safeguardBlock,
+      });
+    }
+
+    const persistentRules = rendered.trim() || undefined;
+    const fullTextParts: string[] = [];
+    if (session.harness === "codex") {
+      fullTextParts.push(CODEX_SAFE_COMMANDS_RULE);
+      if (codexTeamRule && !codexTeamRuleIncluded) {
+        fullTextParts.push(codexTeamRule);
+      }
+    }
+    if (persistentRules) fullTextParts.push(persistentRules);
+
+    return {
+      persistentRules,
+      codexTeamRule: codexTeamRule || undefined,
+      codexTeamRuleIncluded,
+      preview: {
+        sessionId: session.id,
+        sessionName: handleLabel,
+        harness: session.harness,
+        kind,
+        teamName: team?.name,
+        role: session.role,
+        repoRoot: session.repoRoot,
+        templateSource: promptTpl?.source ?? "builtin",
+        templatePath: promptTpl?.filePath,
+        appliesNote,
+        sections,
+        fullText: fullTextParts.join("\n\n"),
+        ...(routingSafeguardApplied ? { routingSafeguardApplied: true } : {}),
+      },
+    };
+  }
+
+  private async buildEffectivePersistentRules(session: AgentSession): Promise<string | undefined> {
+    const assembled = await this.assembleSessionSystemPrompt(session);
+    return assembled.persistentRules;
+  }
+
+  async getSessionSystemPromptPreview(target: string): Promise<RenderedSystemPromptPreview> {
+    const cleanTarget = target.trim();
+    if (!cleanTarget) {
+      throw new Error("Target agent session is required.");
+    }
+    const resolved = this.findSession(cleanTarget);
+    if (!resolved) {
+      throw new Error(`Session "${cleanTarget}" not found.`);
+    }
+    if (resolved.remoteHost) {
+      const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      return await proxy.call<RenderedSystemPromptPreview>("session.getSystemPrompt", {
+        target: resolved.session.id,
+      });
+    }
+    const assembled = await this.assembleSessionSystemPrompt(resolved.session);
+    return assembled.preview;
+  }
+
+  async restartAllSessionsForPrompt(options?: {
+    localOnly?: boolean;
+  }): Promise<RestartAgentsForPromptResult> {
+    const localTargets = this.state.sessions.filter(
+      (s) => s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant",
+    );
+
+    const restarted: string[] = [];
+    const skipped: Array<{ name: string; reason: string }> = [];
+    const failed: Array<{ name: string; error: string }> = [];
+
+    for (const session of localTargets) {
+      // Never interrupt busy turns, wipe pending permission/input requests, drop accepted
+      // queued messages/wakeups, kick attached /control clients, or touch teleport-fenced sessions!
+      if (session.attachedClients > 0) {
+        skipped.push({ name: session.name, reason: "attached terminal client" });
+        continue;
+      }
+      if (
+        session.status === "waiting_for_input" ||
+        this.protocolManager.hasPendingPermission(session.id) ||
+        this.protocolManager.getPendingInteractions(session.id).length > 0
+      ) {
+        skipped.push({ name: session.name, reason: "waiting for approval or input" });
+        continue;
+      }
+      if (session.status === "working" || this.protocolManager.isBusy(session.id)) {
+        skipped.push({ name: session.name, reason: "currently working" });
+        continue;
+      }
+      if (
+        this.protocolManager.getQueuedCount(session.id) > 0 ||
+        (session.queuedMessagesCount ?? 0) > 0 ||
+        session.queuedWakeups.length > 0 ||
+        this.flushTimers.has(session.id)
+      ) {
+        skipped.push({ name: session.name, reason: "queued messages pending delivery" });
+        continue;
+      }
+      if (Boolean(session.pendingTeleportMove) || this.isSessionTeleportFenced(session)) {
+        skipped.push({ name: session.name, reason: "teleport in progress" });
+        continue;
+      }
+      try {
+        await this.stopSession(session.id);
+        await this.startSession(session.id);
+        restarted.push(session.name);
+      } catch (err) {
+        failed.push({
+          name: session.name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // Delegate remote prompt-restarts to each owning daemon so eligibility is checked
+    // against the owner's live state (never stale hub snapshots + raw stop/start).
+    if (!options?.localOnly) {
+      const remoteHosts = new Set<string>([
+        ...this.remoteProxies.keys(),
+        ...this.remoteSnapshots.keys(),
+      ]);
+      for (const host of remoteHosts) {
+        const proxy = this.remoteProxies.get(host);
+        if (!proxy) {
+          const snap = this.remoteSnapshots.get(host);
+          const remoteRunning = (snap?.sessions ?? []).filter(
+            (s) => s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant",
+          );
+          for (const s of remoteRunning) {
+            failed.push({
+              name: `${host}:${s.name}`,
+              error: `Remote host "${host}" is disconnected.`,
+            });
+          }
+          continue;
+        }
+        try {
+          const remoteRes = await proxy.call<RestartAgentsForPromptResult>(
+            "session.restartAllForPrompt",
+            { localOnly: true },
+          );
+          restarted.push(...(remoteRes.restarted ?? []));
+          if (remoteRes.skipped) skipped.push(...remoteRes.skipped);
+          if (remoteRes.failed) failed.push(...remoteRes.failed);
+          await this.refreshRemoteSnapshot(host).catch(() => {});
+        } catch (err) {
+          failed.push({
+            name: host,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    return { restarted, ...(skipped.length > 0 ? { skipped } : {}), failed };
   }
 
   private allocateStandaloneBoardProfile(
@@ -11319,6 +11736,21 @@ export class Hq2Daemon {
           String(p.target),
           typeof p.maxItems === "number" ? p.maxItems : 120,
         );
+      case "session.getSystemPrompt":
+        return this.getSessionSystemPromptPreview(String(p.target ?? ""));
+      case "session.restartAllForPrompt": {
+        const caller =
+          (typeof p.callerSessionId === "string" && p.callerSessionId.trim()) ||
+          (typeof p.callerProfile === "string" && p.callerProfile.trim()) ||
+          (typeof p.callerSessionKind === "string" && p.callerSessionKind.trim()) ||
+          "";
+        if (caller) {
+          throw new Error(
+            `Refused to run \`session.restartAllForPrompt\` from an agent session (${caller}). Restarting agents is reserved for the human operator.`,
+          );
+        }
+        return this.restartAllSessionsForPrompt({ localOnly: Boolean(p.localOnly) });
+      }
       case "session.sendInput": {
         const res = await this.sendInputToSession(
           String(p.target),

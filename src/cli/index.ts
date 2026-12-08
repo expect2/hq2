@@ -97,8 +97,10 @@ import type {
   NotificationPriority,
   NotificationStatusSnapshot,
   PermissionMode,
+  RenderedSystemPromptPreview,
   ResolveIde2TargetsParams,
   RespondWorkCleanupParams,
+  RestartAgentsForPromptResult,
   SandboxMode,
   SpawnWorkParams,
   SpawnWorkResult,
@@ -126,6 +128,7 @@ import {
   loadAllTemplatesAndPrompts,
   prepareTemplateForEdit,
   resetTemplateOverride,
+  validateAgentSystemPromptTemplate,
   type AllTemplatesResult,
   type PluginTemplateEntry,
   type TeamTemplate,
@@ -222,6 +225,11 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
+  if (cmd === "prompt" && rest[0] !== "show") {
+    await handlePromptOffline(rest);
+    return;
+  }
+
   if (cmd === "plugin") {
     await handlePlugin(rest);
     return;
@@ -314,6 +322,11 @@ export async function runCli(argv: string[]): Promise<void> {
 
       case "artifact": {
         await handleArtifact(client, rest);
+        break;
+      }
+
+      case "prompt": {
+        await handlePromptShow(client, rest.slice(1));
         break;
       }
 
@@ -878,6 +891,10 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         "session.getTranscript",
         { target: sessionId, maxItems },
       ),
+    getSessionSystemPrompt: (target) =>
+      client.call<RenderedSystemPromptPreview>("session.getSystemPrompt", { target }),
+    restartSessionsForPrompt: () =>
+      client.call<RestartAgentsForPromptResult>("session.restartAllForPrompt", {}),
     sendInput: async (sessionId, input, options) => {
       const res = await client.call<Partial<import("../shared/protocol.js").SendInputResult> | undefined>(
         "session.sendInput",
@@ -2292,6 +2309,14 @@ async function handleTemplate(args: string[]): Promise<void> {
       pluginSystemTemplateFiles,
     });
     openFileInEditor(prepared.filePath);
+    if (kind === "system" && lower === "agent-system-prompt" && existsSync(prepared.filePath)) {
+      const validation = validateAgentSystemPromptTemplate(readFileSync(prepared.filePath, "utf8"));
+      if (!validation.valid) {
+        console.error(
+          `Warning: agent-system-prompt is missing required routing element(s): ${validation.missing.join(", ")}. hq2d will auto-append a mandatory routing safeguard at launch until restored.`,
+        );
+      }
+    }
     console.log(`Edited ${scope} ${kind} template: ${prepared.filePath}`);
     return;
   }
@@ -2320,6 +2345,121 @@ async function handleTemplate(args: string[]): Promise<void> {
   }
 
   throw new Error("Usage: hq2 template ls | edit <name> [--system] [--repo] | init <name> [--system] [--user] | reset <name> [--system] [--repo]");
+}
+
+export function formatSystemPromptPreview(preview: RenderedSystemPromptPreview): string {
+  const metaParts: string[] = [preview.harness, preview.kind];
+  if (preview.teamName) metaParts.push(`team ${preview.teamName}`);
+  if (preview.role) metaParts.push(`role ${preview.role}`);
+  const lines: string[] = [
+    `Agent: ${preview.sessionName} (${metaParts.join(" · ")})`,
+    `Template: ${preview.kind === "assistant" ? "assistant" : "agent-system-prompt"} (${preview.templateSource}${preview.templatePath ? ` · ${preview.templatePath}` : ""})`,
+    `Note: ${preview.appliesNote}`,
+  ];
+  if (preview.routingSafeguardApplied) {
+    lines.push(
+      "WARNING: Routing safeguard was auto-appended because the active template omitted required Board routing rules.",
+    );
+  }
+  for (const section of preview.sections) {
+    const src = section.filePath ? `${section.source} · ${section.filePath}` : section.source;
+    lines.push("", `=== ${section.label} (${src}) ===`, section.content);
+  }
+  return lines.join("\n");
+}
+
+async function handlePromptOffline(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const flags = parseFlags(rest);
+  if (!sub || sub === "help" || flags.has("help") || args.includes("-h")) {
+    console.log(
+      [
+        "hq2 prompt — inspect or edit the unified Agent System Prompt",
+        "",
+        "Usage:",
+        "  hq2 prompt show <agent> [--raw | --json]   Show the exact rendered system prompt for an agent",
+        "  hq2 prompt edit [--user | --repo]          Edit agent-system-prompt.md in $EDITOR (operator only)",
+        "  hq2 prompt reset [--user | --repo]         Reset override back to default (operator only)",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  const repoRoot = findWorkspaceRoot(process.cwd()) ?? undefined;
+  const { pluginTemplateFiles, pluginSystemTemplateFiles } = collectInstalledPluginTemplateEntries();
+
+  if (sub === "edit") {
+    assertNotBlockedInAgentSession("prompt edit");
+    const scope = flags.has("repo") ? "repo" : "user";
+    const prepared = prepareTemplateForEdit({
+      kind: "system",
+      name: "agent-system-prompt",
+      scope,
+      repoRoot,
+      pluginTemplateFiles,
+      pluginSystemTemplateFiles,
+    });
+    openFileInEditor(prepared.filePath);
+    if (existsSync(prepared.filePath)) {
+      const validation = validateAgentSystemPromptTemplate(readFileSync(prepared.filePath, "utf8"));
+      if (!validation.valid) {
+        console.error(
+          `Warning: agent-system-prompt is missing required routing element(s): ${validation.missing.join(", ")}.`,
+        );
+        console.error(
+          "hq2d will automatically append a mandatory routing safeguard at launch until these are restored.",
+        );
+      } else if (validation.warnings.length > 0) {
+        for (const w of validation.warnings) {
+          console.error(`Note: ${w}`);
+        }
+      }
+    }
+    console.log(`Edited ${scope} agent system prompt: ${prepared.filePath}`);
+    console.log("Takes effect at each agent's next launch.");
+    return;
+  }
+
+  if (sub === "reset") {
+    assertNotBlockedInAgentSession("prompt reset");
+    const scope = flags.has("repo") ? "repo" : "user";
+    const res = resetTemplateOverride({
+      kind: "system",
+      name: "agent-system-prompt",
+      scope,
+      repoRoot,
+    });
+    console.log(
+      res.deleted
+        ? `Reset ${scope} agent system prompt override: deleted ${res.filePath}`
+        : `No ${scope} agent system prompt override existed at ${res.filePath}`,
+    );
+    return;
+  }
+
+  throw new Error(
+    "Usage: hq2 prompt show <agent> [--raw | --json] | edit [--user | --repo] | reset [--user | --repo]",
+  );
+}
+
+async function handlePromptShow(client: Hq2Client, args: string[]): Promise<void> {
+  const flags = parseFlags(args);
+  const target = flags.positionals[0];
+  if (!target) {
+    throw new Error("Usage: hq2 prompt show <agent> [--raw | --json]");
+  }
+  const preview = await client.call<RenderedSystemPromptPreview>("session.getSystemPrompt", {
+    target,
+  });
+  if (flags.has("json")) {
+    console.log(JSON.stringify(preview, null, 2));
+    return;
+  }
+  if (flags.has("raw")) {
+    console.log(preview.fullText);
+    return;
+  }
+  console.log(formatSystemPromptPreview(preview));
 }
 
 async function handlePlugin(args: string[]): Promise<void> {
@@ -2538,6 +2678,8 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "config ide2-bin",
   "config viewer-surface",
   "internal install-boot",
+  "prompt edit",
+  "prompt reset",
 ]);
 
 function assertNotBlockedInAgentSession(commandLabel: string): void {
@@ -3726,6 +3868,8 @@ Usage:
   hq2 board status | login | setup [--scope --name]    Authenticate & connect Vercel Board
   hq2 board read <id|ch> [--tail N] | post | reply     Fast daemon-backed Board read, post, and reply
   hq2 board channels                                   List Vercel Board channels
+  hq2 prompt show <agent> [--raw | --json]             Inspect an agent's exact rendered system prompt
+  hq2 prompt edit | reset [--repo | --user]            Edit or reset the unified agent system prompt
   hq2 template ls | edit | init | reset <name>         Manage team templates & system prompts
   hq2 plugin install <spec> [--link] [--yes]           Install GitHub/local plugin (40-char SHA)
   hq2 plugin init | list | update | disable | remove   Manage plugins

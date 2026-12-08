@@ -246,6 +246,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
               sessionId: this.opts.resumeSessionId,
               cwd: this.opts.cwd,
               mcpServers: [],
+              ...(metaPayload ? { _meta: metaPayload } : {}),
             },
             20_000,
           );

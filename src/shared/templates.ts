@@ -30,9 +30,56 @@ export interface TeamTemplate {
   rawContent: string;
 }
 
+export type SystemPromptCategory = "agent-prompt" | "agent-message" | "board-notice";
+
+export const SYSTEM_PROMPT_CATEGORY_LABELS: Record<SystemPromptCategory, string> = {
+  "agent-prompt": "AGENT SYSTEM PROMPT",
+  "agent-message": "MESSAGES SENT TO AGENTS",
+  "board-notice": "BOARD NOTICES",
+};
+
+const BUILTIN_SYSTEM_PROMPT_CATEGORIES: Record<string, SystemPromptCategory> = {
+  "agent-system-prompt": "agent-prompt",
+  assistant: "agent-prompt",
+  "standalone-board-rules": "agent-prompt",
+  "codex-team-rules": "agent-prompt",
+  "board-wakeup": "agent-message",
+  "board-wakeup-batch": "agent-message",
+  "join-team": "agent-message",
+  "join-team-fallback": "agent-message",
+  "resume-boot": "agent-message",
+  "resume-crash": "agent-message",
+  "quota-reset-resume": "agent-message",
+  "import-standalone": "agent-message",
+  "board-notice-joined": "board-notice",
+  "board-notice-left": "board-notice",
+  "board-notice-moved": "board-notice",
+  "board-notice-removed": "board-notice",
+  "quota-team-notice": "board-notice",
+};
+
+export function classifySystemPromptCategory(
+  name: string,
+  frontmatterCategory?: unknown,
+): SystemPromptCategory {
+  if (typeof frontmatterCategory === "string") {
+    const normalized = frontmatterCategory.trim().toLowerCase();
+    if (
+      normalized === "agent-prompt" ||
+      normalized === "agent-message" ||
+      normalized === "board-notice"
+    ) {
+      return normalized;
+    }
+  }
+  const key = name.trim().toLowerCase();
+  return BUILTIN_SYSTEM_PROMPT_CATEGORIES[key] ?? "agent-message";
+}
+
 export interface SystemPromptTemplate {
   name: string;
   description: string;
+  category: SystemPromptCategory;
   variables: string[];
   body: string;
   source: "repo" | "user" | "builtin" | "plugin";
@@ -40,6 +87,37 @@ export interface SystemPromptTemplate {
   filePath: string;
   rawContent: string;
 }
+
+export interface AgentSystemPromptValidation {
+  valid: boolean;
+  missing: string[];
+  warnings: string[];
+}
+
+export const DEFAULT_AGENT_SYSTEM_PROMPT_BODY = [
+  'hq2 Identity: You are `{{agent.handle}}` (profile `{{agent.profile}}`, Board mention `@hq2/{{agent.profile}}`{{#if agent.role}}, role `{{agent.role}}`{{/if}}, {{agent.scope}}).{{#if hq2.previewNotice}} {{hq2.previewNotice}}{{/if}} Load the `hq2` skill (`{{hq2.cli}} peers`, `{{hq2.cli}} send`, `{{hq2.cli}} broadcast`, `{{hq2.cli}} peek`, `{{hq2.cli}} decision`, `{{hq2.cli}} notify`, `{{hq2.cli}} artifact`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run `{{hq2.cli}} notify request --reason "<what you will notify about>"` immediately in that turn so they can approve notification access once while at the terminal, then run `{{hq2.cli}} notify "<msg>"` when the event occurs.',
+  '- Threads & channel communication: Discuss all work on the channel as replies inside the originating thread (`{{hq2.cli}} board reply <threadId> "..."` or `{{hq2.cli}} send <peer> --thread <threadId> "..."`); start a new top-level thread only for a genuinely new subject. Never rely on hidden DMs for work. On Board posts/replies, always mention hq2 agents as `@hq2/<profile>` (never `@<vercel-user>/<profile>` or bare `@<profile>`, and ignore Vercel CLI\'s "names no one here" warning) — only explicitly `@hq2/<profile>`-mentioned agents are woken (unaddressed updates stay quiet for others to read later).',
+  '- Artifacts for human review: When asking the human to review a finished unit of work (plan, design, diff, walkthrough, report), publish an artifact into the work thread (`{{hq2.cli}} artifact publish --thread <threadId> ...`), state what feedback you need, and revise the same artifact in place (`--revise`) on subsequent passes. Progress updates alone need only a reply.',
+  "{{#if agent.hasRepo}}",
+  '- Prefer delegating implementation (ephemeral helpers): When work can be handed off in this Git repo, prefer handing implementation work (writing or changing code, long builds or test runs) to an hq2 helper via `{{hq2.cli}} spawn "<brief>" [--title "..."] [--model <m>] [--effort low|medium|high|xhigh|max]` (use lighter effort/model for smaller checks; give each helper a clear goal, scope/files, and acceptance check). Stay free to think, coordinate, and review; verify returned changes before merging, and close helpers with `{{hq2.cli}} spawn done <id>` when finished (follow up with `{{hq2.cli}} spawn send <id> "<more>"`, inspect with `{{hq2.cli}} spawn list`, stop with `{{hq2.cli}} spawn stop <id>`). Do small few-line edits, quick read-only checks, or work that needs your live session yourself.',
+  "{{/if}}",
+  "",
+  "{{#if team.context}}",
+  "{{team.context}}",
+  "{{/if}}",
+  "",
+  "{{#if agent.teamRules}}",
+  "{{agent.teamRules}}",
+  "{{/if}}",
+  "",
+  "{{#if standalone.boardRules}}",
+  "{{standalone.boardRules}}",
+  "{{/if}}",
+  "",
+  "{{#if harness.codexTeamRules}}",
+  "{{harness.codexTeamRules}}",
+  "{{/if}}",
+].join("\n");
 
 export interface AllTemplatesResult {
   team: TeamTemplate[];
@@ -229,9 +307,12 @@ export function parseSystemPromptTemplate(
     ? frontmatter.variables.map((v) => String(v).trim()).filter(Boolean)
     : [];
 
+  const category = classifySystemPromptCategory(name, frontmatter.category);
+
   return {
     name,
     description,
+    category,
     variables,
     body: body.trim(),
     source: meta.source,
@@ -242,21 +323,103 @@ export function parseSystemPromptTemplate(
 }
 
 /**
- * Interpolates `{{var}}` and `{{#if var}}...{{/if}}` against a flat string map.
+ * Validates an `agent-system-prompt.md` template override to verify that critical
+ * Board routing invariants (`@hq2/<profile>` mention rule, `{{agent.profile}}`,
+ * and `{{hq2.cli}}`) were not accidentally removed.
+ */
+export function validateAgentSystemPromptTemplate(rawContent: string): AgentSystemPromptValidation {
+  const { body } = splitFrontmatter(rawContent);
+  const trimmed = body.trim();
+  const missing: string[] = [];
+  const warnings: string[] = [];
+
+  if (!trimmed) {
+    missing.push("non-empty prompt body");
+  }
+  if (!trimmed.includes("@hq2/<profile>")) {
+    missing.push("@hq2/<profile> mention rule");
+  }
+  if (!/\{\{\s*agent\.profile\s*\}\}/.test(trimmed)) {
+    missing.push("{{agent.profile}}");
+  }
+  if (!/\{\{\s*hq2\.cli\s*\}\}/.test(trimmed)) {
+    missing.push("{{hq2.cli}}");
+  }
+
+  if (!/\{\{\s*hq2\.previewNotice\s*\}\}/.test(trimmed)) {
+    warnings.push("Missing {{hq2.previewNotice}} — preview mode CLI notice will rely on the runtime safeguard.");
+  }
+  if (!/\{\{\s*team\.context\s*\}\}/.test(trimmed)) {
+    warnings.push("Missing {{team.context}} — shared team context will not appear in this prompt.");
+  }
+  if (!/\{\{\s*agent\.teamRules\s*\}\}/.test(trimmed)) {
+    warnings.push("Missing {{agent.teamRules}} — team cooperation model rules will not appear in this prompt.");
+  }
+
+  return {
+    valid: missing.length === 0,
+    missing,
+    warnings,
+  };
+}
+
+/**
+ * Resolves nested and sequential `{{#if var}}...{{/if}}` conditionals cleanly
+ * without leaving stray blank lines when block-level conditionals evaluate false.
+ */
+function resolveIfBlocks(
+  text: string,
+  isTruthy: (key: string) => boolean,
+): string {
+  // Match innermost {{#if key}}...{{/if}} blocks first (no nested {{#if inside inner)
+  const innermostRe =
+    /(^|\r?\n)?\{\{#if\s+([a-zA-Z0-9_.]+)\s*\}\}((?:(?!\{\{#if\b)[\s\S])*?)\{\{\/if\}\}(\r?\n)?/g;
+  let out = text;
+  for (let pass = 0; pass < 20; pass++) {
+    let changed = false;
+    out = out.replace(
+      innermostRe,
+      (
+        _match,
+        leadingNl: string | undefined,
+        key: string,
+        inner: string,
+        trailingNl: string | undefined,
+      ) => {
+        changed = true;
+        const isBlock = Boolean(
+          (leadingNl !== undefined || /^\r?\n/.test(inner)) &&
+            (trailingNl !== undefined || /\r?\n$/.test(inner)),
+        );
+        if (!isTruthy(key)) {
+          if (isBlock) {
+            // Preserve a single newline separating surrounding lines, dropping the removed block's own line
+            return leadingNl ?? "";
+          }
+          return `${leadingNl ?? ""}${trailingNl ?? ""}`;
+        }
+        // Preserve inline conditionals like `{{#if agent.role}} (role: ...){{/if}}` without stripping spaces
+        const bodyInner = inner.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+        return `${leadingNl ?? ""}${bodyInner}${trailingNl ?? ""}`;
+      },
+    );
+    if (!changed) break;
+  }
+  return out;
+}
+
+/**
+ * Interpolates `{{var}}` and `{{#if var}}...{{/if}}` (nested or sequential) against a flat string map.
  */
 export function renderSystemPromptBody(
   body: string,
   vars: Record<string, string | number | undefined>,
 ): string {
   if (!body.trim()) return "";
-  let out = body.replace(
-    /\{\{#if\s+([a-zA-Z0-9_.]+)\s*\}\}([\s\S]*?)\{\{\/if\}\}/g,
-    (_match, key: string, inner: string) => {
-      const val = vars[key];
-      const truthy = val !== undefined && String(val).trim().length > 0;
-      return truthy ? inner.replace(/^\n/, "").replace(/\n$/, "") : "";
-    },
-  );
+  let out = resolveIfBlocks(body, (key) => {
+    const val = vars[key];
+    return val !== undefined && String(val).trim().length > 0;
+  });
   out = out.replace(/\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}/g, (match, key: string) =>
     key in vars && vars[key] !== undefined ? String(vars[key]) : match,
   );

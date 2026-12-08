@@ -344,7 +344,8 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       isTeamSession: Boolean(session.teamId) && session.kind !== "work",
       isAssistantSession: session.kind === "assistant",
       isWorkSession: session.kind === "work",
-      persistentRules: ctx.persistentRules ?? session.persistentRules,
+      // Protocol mode injects persistentRules via acpConfig.systemPromptAppend;
+      // skip writing .agents/rules/hq2-session.md to avoid double-injection.
       hq2Bin,
     });
 
