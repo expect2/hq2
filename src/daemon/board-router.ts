@@ -1,15 +1,17 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type {
-  AgentSession,
-  BoardAuthStatus,
-  BoardConfig,
-  BoardMessage,
-  BoardThread,
-  BoardThreadSummary,
-  Team,
-  VercelTeamInfo,
-  WakeupEvent,
+import { existsSync } from "node:fs";
+import {
+  isExternalSyncActor,
+  type AgentSession,
+  type BoardAuthStatus,
+  type BoardConfig,
+  type BoardMessage,
+  type BoardThread,
+  type BoardThreadSummary,
+  type Team,
+  type VercelTeamInfo,
+  type WakeupEvent,
 } from "../shared/protocol.js";
 
 import {
@@ -39,6 +41,12 @@ export interface WorkspaceRoutingContext {
   removedThreadGuests: Readonly<Record<string, readonly string[]>>;
   /** Persisted decision/question threadId -> asking agent profile (survives daemon restarts; review 476 #2). */
   decisionThreadAuthors?: Readonly<Record<string, string>>;
+  /** Normalized lower-case human IDs/handles authorized to wake or steer agents (owner + paired humans). */
+  authorizedHumanIds?: ReadonlySet<string>;
+  /** True when paired human actor IDs/handles are explicitly configured in global config. */
+  requireAuthorizedHuman?: boolean;
+  /** Optional normalized lower-case trusted external sync principals (e.g. hosted Board sync project IDs). */
+  trustedSyncPrincipals?: ReadonlySet<string>;
   assistantSession?: AgentSession;
   onAmbiguousMention?: (message: string) => void;
   onGuestReinvited?: (threadId: string, profile: string) => void;
@@ -859,14 +867,22 @@ export class BoardRouter {
     text: string;
     asProfile?: string;
     labels?: Record<string, string>;
+    noSync?: boolean;
+    attachFiles?: string[];
   }): Promise<BoardMessage | null> {
     const channel = normalizeChannel(params.channel);
     const text = params.text.trim();
     if (!channel) throw new Error("Channel name is required.");
     if (!text) throw new Error("Message text cannot be empty.");
 
+    const existingAttachFiles = (params.attachFiles ?? [])
+      .map((f) => f.trim())
+      .filter((f) => Boolean(f) && existsSync(f));
+    const skipDirectHttp = Boolean(params.noSync) || existingAttachFiles.length > 0;
+
     // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
-    const http = await this.ensureDirectHttpReady();
+    // Skip direct HTTP when `--no-sync` or `--attach` is requested so Vercel CLI guarantees both flags.
+    const http = skipDirectHttp ? null : await this.ensureDirectHttpReady();
     if (http) {
       try {
         const direct = await this.directHttp.postMessage(http.boardUrl, http.token, {
@@ -889,6 +905,12 @@ export class BoardRouter {
     const args = ["board", "post", channel, text, "--json"];
     if (params.asProfile) {
       args.push("--as", params.asProfile);
+    }
+    if (params.noSync) {
+      args.push("--no-sync");
+    }
+    for (const file of existingAttachFiles) {
+      args.push("--attach", file);
     }
     if (params.labels) {
       for (const [k, v] of Object.entries(params.labels)) {
@@ -928,11 +950,18 @@ export class BoardRouter {
     after?: string;
     idempotencyKey?: string;
     labels?: Record<string, string>;
+    noSync?: boolean;
+    attachFiles?: string[];
   }): Promise<BoardMessage | null> {
     const threadId = params.threadId.trim();
     const text = params.text.trim();
     if (!threadId) throw new Error("Thread ID is required.");
     if (!text) throw new Error("Reply text cannot be empty.");
+
+    const existingAttachFiles = (params.attachFiles ?? [])
+      .map((f) => f.trim())
+      .filter((f) => Boolean(f) && existsSync(f));
+    const skipDirectHttp = Boolean(params.noSync) || existingAttachFiles.length > 0;
 
     const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
     const cachedChannel =
@@ -940,7 +969,8 @@ export class BoardRouter {
       this.cachedMessages.find((m) => m.threadId === threadId || m.parentId === threadId)?.channel;
 
     // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
-    const http = await this.ensureDirectHttpReady();
+    // Skip direct HTTP when `--no-sync` or `--attach` is requested so Vercel CLI guarantees both flags.
+    const http = skipDirectHttp ? null : await this.ensureDirectHttpReady();
     if (http) {
       try {
         const direct = await this.directHttp.replyToThread(http.boardUrl, http.token, {
@@ -994,6 +1024,12 @@ export class BoardRouter {
     if (params.asProfile) {
       args.push("--as", params.asProfile);
     }
+    if (params.noSync) {
+      args.push("--no-sync");
+    }
+    for (const file of existingAttachFiles) {
+      args.push("--attach", file);
+    }
     if (params.after) {
       args.push("--after", params.after);
     }
@@ -1038,6 +1074,41 @@ export class BoardRouter {
       this.mergeCachedMessages([msg]);
     }
     return msg;
+  }
+
+  /**
+   * Best-effort typing indicator (`vercel board typing <threadId> [status] [--as <profile>]`).
+   * Short timeout and non-fatal catch so it never throws or blocks turns.
+   */
+  async sendTyping(params: {
+    threadId: string;
+    status?: string;
+    asProfile?: string;
+  }): Promise<boolean> {
+    const threadId = params.threadId?.trim();
+    if (!threadId) return false;
+    const target = this.getResolvedTarget();
+    const args = ["board", "typing", threadId];
+    const status = params.status?.trim();
+    if (status) {
+      args.push(status);
+    }
+    const asProfile = params.asProfile?.trim();
+    if (asProfile) {
+      args.push("--as", asProfile);
+    }
+    args.push(...target.cliFlags);
+    try {
+      const { stdout } = await this.runner("vercel", args, {
+        cwd: this.cwd,
+        env: target.env,
+        timeoutMs: 3_000,
+      });
+      if (extractJsonErrorStatus(stdout)) return false;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1291,7 +1362,8 @@ export class BoardRouter {
       if (removedChannels.has(channel)) continue;
 
       const threadId = msg.threadId ?? msg.parentId ?? msg.id;
-      const authorProfile = msg.by?.profile?.toLowerCase();
+      const isExternalPerson = isExternalSyncedHumanMessage(msg);
+      const authorProfile = isExternalPerson ? undefined : msg.by?.profile?.trim().toLowerCase();
       const isHuman = !authorProfile;
 
       // Update thread participation map
@@ -1302,6 +1374,19 @@ export class BoardRouter {
       }
       if (authorProfile) {
         participants.add(authorProfile);
+      }
+
+      // Authorization gate for human / external synced messages:
+      // unauthorized external messages remain visible in thread (board.activity),
+      // but NEVER wake or steer persistent agents.
+      if (
+        isHuman &&
+        !isAuthorizedHumanMessage(msg, workspace?.authorizedHumanIds, {
+          requirePairedMatch: workspace?.requireAuthorizedHuman,
+          trustedSyncPrincipals: workspace?.trustedSyncPrincipals,
+        })
+      ) {
+        continue;
       }
 
       const removedGuestsInThread = new Set(
@@ -1681,6 +1766,101 @@ export function normalizeChannel(channel: string): string {
   return channel.trim().replace(/^#/, "");
 }
 
+export function normalizeHumanIdentity(raw?: string): string {
+  return (raw ?? "").trim().replace(/^@/, "").toLowerCase();
+}
+
+export function isExternalSyncedHumanMessage(msg: BoardMessage): boolean {
+  if (isExternalSyncActor(msg.by)) return true;
+  const source = msg.labels?.source?.trim().toLowerCase();
+  if (
+    source === "slack" ||
+    source === "discord" ||
+    source === "github" ||
+    source === "linear" ||
+    source === "telegram"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a human/external Board message (`!msg.by?.profile` or external synced person) is authorized to wake
+ * or steer agents/helpers:
+ * (a) External synced person (`isExternalSyncActor(msg.by)` or external `labels.source`):
+ *     - If `trustedSyncPrincipals` is non-empty, normalized `msg.by?.principal` MUST be in `trustedSyncPrincipals`.
+ *     - At least one stable actor identity (`by.actor`, `by.id`, external `by.profile`, or prefixed `by.handle`
+ *       containing `:`) must match `authorizedHumanIds` (either exact or scoped `"<principal>::<actor>"`).
+ *       Never authorizes solely by mutable display name or bare unprefixed handle.
+ * (b) Otherwise, when paired humans are explicitly configured (`requirePairedMatch: true`), `authorizedHumanIds`
+ *     is non-empty, and `msg.by` carries an `id` or `handle`, require it to be in `authorizedHumanIds`.
+ * (c) Otherwise (default local/unpaired Board owner messages), allow for full backwards compatibility.
+ */
+export function isAuthorizedHumanMessage(
+  msg: BoardMessage,
+  authorizedHumanIds?: ReadonlySet<string>,
+  options?: { requirePairedMatch?: boolean; trustedSyncPrincipals?: ReadonlySet<string> },
+): boolean {
+  const isExternal = isExternalSyncedHumanMessage(msg);
+  if (!isExternal && msg.by?.profile?.trim()) return true;
+
+  if (isExternal) {
+    if (!authorizedHumanIds || authorizedHumanIds.size === 0) return false;
+    const normPrincipal = normalizeHumanIdentity(msg.by?.principal);
+    if (options?.trustedSyncPrincipals && options.trustedSyncPrincipals.size > 0) {
+      if (!normPrincipal || !options.trustedSyncPrincipals.has(normPrincipal)) {
+        return false;
+      }
+    }
+
+    const stableCandidates: string[] = [];
+    const pushStable = (raw?: string) => {
+      const norm = normalizeHumanIdentity(raw);
+      if (norm && !stableCandidates.includes(norm)) stableCandidates.push(norm);
+    };
+    pushStable(msg.by?.actor);
+    pushStable(msg.by?.id);
+    if (isExternalSyncActor(msg.by)) {
+      pushStable(msg.by?.profile);
+    }
+    const rawHandle = normalizeHumanIdentity(msg.by?.handle);
+    if (rawHandle && rawHandle.includes(":")) {
+      pushStable(rawHandle);
+    }
+
+    if (stableCandidates.length === 0) return false;
+
+    for (const candidate of stableCandidates) {
+      if (authorizedHumanIds.has(candidate)) return true;
+      if (normPrincipal && authorizedHumanIds.has(`${normPrincipal}::${candidate}`)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const normId = normalizeHumanIdentity(msg.by?.id);
+  const normHandle = normalizeHumanIdentity(msg.by?.handle);
+  const matchesAuthorized = Boolean(
+    authorizedHumanIds &&
+      authorizedHumanIds.size > 0 &&
+      ((normId && authorizedHumanIds.has(normId)) ||
+        (normHandle && authorizedHumanIds.has(normHandle))),
+  );
+
+  if (
+    options?.requirePairedMatch &&
+    authorizedHumanIds &&
+    authorizedHumanIds.size > 0 &&
+    (normId || normHandle)
+  ) {
+    return matchesAuthorized;
+  }
+
+  return true;
+}
+
 /**
  * Deterministic companion Board channel for a team's ephemeral helpers:
  * `<normalizeChannel(team.boardChannel)>-helpers` (e.g. `hq/hq2-improve-helpers`).
@@ -1774,6 +1954,31 @@ function normalizeRawMessage(
     typeof byObj?.profile === "string" && byObj.profile.trim()
       ? byObj.profile.trim()
       : undefined;
+  const rawActor =
+    typeof byObj?.actor === "string" && byObj.actor.trim()
+      ? byObj.actor.trim()
+      : typeof authorObj?.actor === "string" && authorObj.actor.trim()
+        ? authorObj.actor.trim()
+        : undefined;
+  const rawPrincipal =
+    typeof byObj?.principal === "string" && byObj.principal.trim()
+      ? byObj.principal.trim()
+      : typeof authorObj?.principal === "string" && authorObj.principal.trim()
+        ? authorObj.principal.trim()
+        : undefined;
+  const platform =
+    typeof authorObj?.platform === "string" && authorObj.platform.trim()
+      ? authorObj.platform.trim()
+      : typeof byObj?.platform === "string" && byObj.platform.trim()
+        ? byObj.platform.trim()
+        : undefined;
+  const rawId =
+    typeof byObj?.id === "string" && byObj.id.trim()
+      ? byObj.id.trim()
+      : typeof authorObj?.id === "string" && authorObj.id.trim()
+        ? authorObj.id.trim()
+        : undefined;
+  const actorId = rawId ?? rawActor;
   const handle =
     typeof byObj?.handle === "string"
       ? byObj.handle
@@ -1787,6 +1992,11 @@ function normalizeRawMessage(
         ? authorObj.name
         : undefined;
   const email = typeof byObj?.email === "string" ? byObj.email : undefined;
+  const external =
+    authorObj?.kind === "external" ||
+    byObj?.external === true ||
+    Boolean(platform) ||
+    isExternalSyncActor({ id: actorId, actor: rawActor, handle, profile });
 
   const replyCount =
     options?.replyCountOverride !== undefined
@@ -1805,6 +2015,11 @@ function normalizeRawMessage(
     by:
       byObj || authorObj
         ? {
+            ...(actorId ? { id: actorId } : {}),
+            ...(rawActor ? { actor: rawActor } : {}),
+            ...(rawPrincipal ? { principal: rawPrincipal } : {}),
+            ...(platform ? { platform } : {}),
+            ...(external ? { external: true } : {}),
             handle,
             name,
             profile,
@@ -1933,14 +2148,21 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
     );
     const latest = replies.at(-1) ?? root;
     const firstLine = root.text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? root.id;
-    const authorLabel = root.by?.profile
-      ? `@${root.by.profile}`
-      : root.by?.handle ?? root.by?.name ?? "human";
+    const rootExternal = isExternalSyncActor(root.by);
+    const authorLabel =
+      root.by?.profile && !rootExternal
+        ? `@${root.by.profile}`
+        : rootExternal
+          ? root.by?.actor ?? root.by?.id ?? root.by?.name ?? root.by?.handle ?? "human"
+          : root.by?.handle ?? root.by?.name ?? "human";
     const latestReply = replies.at(-1);
+    const latestExternal = isExternalSyncActor(latestReply?.by);
     const latestAuthorLabel = latestReply
-      ? latestReply.by?.profile
+      ? latestReply.by?.profile && !latestExternal
         ? `@${latestReply.by.profile}`
-        : latestReply.by?.handle ?? latestReply.by?.name ?? "human"
+        : latestExternal
+          ? latestReply.by?.actor ?? latestReply.by?.id ?? latestReply.by?.name ?? latestReply.by?.handle ?? "human"
+          : latestReply.by?.handle ?? latestReply.by?.name ?? "human"
       : undefined;
 
     summaries.push({
@@ -1950,9 +2172,10 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
       rootText: root.text,
       preview: latest.text.replace(/\s+/g, " ").trim().slice(0, 140),
       authorLabel,
+      ...(root.by ? { authorBy: root.by } : {}),
       ...(latestAuthorLabel ? { latestAuthorLabel } : {}),
       ...(latestReply?.by ? { latestAuthorBy: latestReply.by } : {}),
-      isHuman: !root.by?.profile,
+      isHuman: !root.by?.profile || rootExternal,
       labels: root.labels ?? {},
       replyCount: Math.max(replies.length, root.replyCount ?? 0),
       createdAt: root.createdAt,

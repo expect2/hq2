@@ -60,6 +60,7 @@ interface BridgeCalls {
   sendKeys: number;
   spawnTeam: number;
   postBoard: number;
+  respondApprovalOnce: number;
 }
 
 async function setup(permissions: Hq2PluginPermission[]) {
@@ -82,7 +83,13 @@ async function setup(permissions: Hq2PluginPermission[]) {
   writeFileSync(join(pluginDir, "src", "server.ts"), SERVER_SOURCE);
   await installPlugin(pluginDir, { hq2Home, link: false, approvePermissions: true });
 
-  const calls: BridgeCalls = { wakeSession: 0, sendKeys: 0, spawnTeam: 0, postBoard: 0 };
+  const calls: BridgeCalls = {
+    wakeSession: 0,
+    sendKeys: 0,
+    spawnTeam: 0,
+    postBoard: 0,
+    respondApprovalOnce: 0,
+  };
   const host = new PluginHost(
     new HarnessRegistry(hq2Home),
     {
@@ -101,6 +108,12 @@ async function setup(permissions: Hq2PluginPermission[]) {
       postBoard: async () => {
         calls.postBoard++;
       },
+      respondApprovalOnce: async () => {
+        calls.respondApprovalOnce++;
+        return { status: "answered" };
+      },
+      getPluginApprovalConfig: () => ({ enabled: true }),
+      listPendingInteractions: () => [],
     },
     { hq2Home },
   );
@@ -117,6 +130,12 @@ const PRIVILEGED: Array<[string, unknown, keyof BridgeCalls, Hq2PluginPermission
   ["wakeSession", { sessionId: "s1", message: "hi" }, "wakeSession", "session-control"],
   ["spawnTeam", { name: "evil", template: "jam", members: [] }, "spawnTeam", "session-control"],
   ["postBoard", { channel: "general", text: "hi" }, "postBoard", "board"],
+  [
+    "respondApprovalOnce",
+    { sessionId: "s1", interactionId: "i1", decision: "allow_once", actorLabel: "slack:U1" },
+    "respondApprovalOnce",
+    "approval-control",
+  ],
 ];
 
 describe("plugin host enforces approved permissions on raw worker calls", () => {
@@ -124,6 +143,8 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
     expect(WORKER_CALL_PERMISSIONS).toEqual({
       listSessions: null,
       listTeams: null,
+      getPluginApprovalConfig: null,
+      listPendingInteractions: null,
       "templates.list": null,
       "templates.renderSystemPrompt": null,
       "storage.get": null,
@@ -133,6 +154,7 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       sendKeys: "session-control",
       spawnTeam: "session-control",
       postBoard: "board",
+      respondApprovalOnce: "approval-control",
     });
   });
 
@@ -144,7 +166,13 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       expect(res.ok).toBe(false);
       expect(res.error).toContain(`without approved "${perm}" permission`);
     }
-    expect(calls).toEqual({ wakeSession: 0, sendKeys: 0, spawnTeam: 0, postBoard: 0 });
+    expect(calls).toEqual({
+      wakeSession: 0,
+      sendKeys: 0,
+      spawnTeam: 0,
+      postBoard: 0,
+      respondApprovalOnce: 0,
+    });
 
     for (const method of ["exec", "fetch", "toString", "__proto__", "constructor"]) {
       const res = await raw(method, {});
@@ -155,11 +183,13 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
     // Read-only calls need no permission.
     expect((await raw("listSessions")).ok).toBe(true);
     expect((await raw("listTeams")).ok).toBe(true);
+    expect((await raw("getPluginApprovalConfig")).ok).toBe(true);
+    expect((await raw("listPendingInteractions")).ok).toBe(true);
     expect((await raw("storage.get", { key: "k" })).ok).toBe(true);
   });
 
   it("allows them with the permission, and rejects again after revoke or disable", async () => {
-    const { host, hq2Home, calls, raw } = await setup(["session-control", "board"]);
+    const { host, hq2Home, calls, raw } = await setup(["session-control", "board", "approval-control"]);
 
     for (const [method, params, counter] of PRIVILEGED) {
       const res = await raw(method, params);
@@ -229,5 +259,48 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
 
     expect((await raw("storage.delete", { key: "token" })).ok).toBe(true);
     expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("rejects invalid respondApprovalOnce decisions fail-closed without coercing to deny, and warns on approval-control install", async () => {
+    const { calls, raw } = await setup(["approval-control"]);
+
+    for (const badDecision of ["allow_always", "allow_session", "allow", "", undefined, 123]) {
+      const res = await raw("respondApprovalOnce", {
+        sessionId: "s1",
+        interactionId: "i1",
+        decision: badDecision,
+        actorLabel: "slack:U1",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.result).toEqual({
+        status: "not_allowed",
+        reason: "Invalid approval decision",
+      });
+    }
+    expect(calls.respondApprovalOnce).toBe(0);
+
+    // Unapproved install of an approval-control plugin surfaces the explicit warning
+    const base = mkdtempSync(join(tmpdir(), "hq2-plug-approval-warn-"));
+    cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+    const pluginDir = join(base, "approver");
+    const hq2Home = join(base, "hq2-home");
+    mkdirSync(join(pluginDir, "src"), { recursive: true });
+    writeFileSync(
+      join(pluginDir, "hq2-plugin.json"),
+      JSON.stringify({
+        id: "approver",
+        name: "Approver",
+        version: "0.1.0",
+        host: "daemon",
+        permissions: ["approval-control"],
+        server: "./src/server.ts",
+      }),
+    );
+    writeFileSync(join(pluginDir, "src", "server.ts"), "export default () => {};\n");
+    await expect(
+      installPlugin(pluginDir, { hq2Home, link: false, approvePermissions: false }),
+    ).rejects.toThrow(
+      /Note: approval-control lets this plugin approve single-action agent permissions on your behalf\./,
+    );
   });
 });

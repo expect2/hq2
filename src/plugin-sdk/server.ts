@@ -3,6 +3,9 @@ import type {
   CreateTeamParams,
   DaemonEvent,
   ExternalSessionCandidate,
+  PendingInteractionSnapshotItem,
+  PluginApprovalConfig,
+  PluginApprovalResponse,
   Team,
 } from "../shared/protocol.js";
 import type {
@@ -73,6 +76,20 @@ export interface ServerPluginContext {
   sendKeys(sessionId: string, keys: string, options?: { literal?: boolean; enter?: boolean }): Promise<void>;
   spawnTeam(params: CreateTeamParams): Promise<Team>;
   postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;
+  /**
+   * Answers a live single-action permission interaction strictly by `interactionId`
+   * (requires approved `"approval-control"` permission and fails closed on broad scope, off-switch, or team allowlist).
+   */
+  respondApprovalOnce(params: {
+    sessionId: string;
+    interactionId: string;
+    decision: "allow_once" | "deny";
+    actorLabel: string;
+  }): Promise<PluginApprovalResponse>;
+  /** Returns current live plugin approval off-switch & optional team allowlist (read-only). */
+  getPluginApprovalConfig(): Promise<PluginApprovalConfig>;
+  /** Lists all live pending interactions across sessions with single-action eligibility metadata (read-only). */
+  listPendingInteractions(): Promise<PendingInteractionSnapshotItem[]>;
   handleCli(
     subcommand: string,
     handler: (args: string[]) => Promise<{ exitCode?: number; stdout?: string; stderr?: string } | string | void> | string | void,

@@ -133,6 +133,19 @@ const ctx: ServerPluginContext = {
     return callHost("postBoard", { channel, text, labels });
   },
 
+  respondApprovalOnce(params) {
+    assertPermission("approval-control", "respondApprovalOnce");
+    return callHost("respondApprovalOnce", params);
+  },
+
+  getPluginApprovalConfig() {
+    return callHost("getPluginApprovalConfig");
+  },
+
+  listPendingInteractions() {
+    return callHost("listPendingInteractions");
+  },
+
   handleCli(subcommand, handler) {
     cliHandlers.set(subcommand, handler);
     port.postMessage({ kind: "register-cli", subcommand });
