@@ -33,7 +33,7 @@ hq2 bug-report --title "..." [--summary "..."]
 
 The assistant drafts a report with environment details and log excerpts. It removes secrets, API keys, home paths, emails, SSH targets and private Board or repo names, and saves the draft in `~/.hq2/bug-reports/`. Nothing is filed until you approve it.
 
-> Answering code-edit and bug-report requests (`y` once · `a` for the session · `n` deny; `e` to edit a bug report) currently works on the classic screen: `hq2 --legacy`.
+Open **Activity → NEEDS YOU** and select the assistant’s request. For code edits, press `y` to allow once, `a` to allow for the session, or `n` to deny. For bug reports, inspect the repository and draft, then press `e` to edit, `y` to submit, or `n` to cancel.
 
 ---
 

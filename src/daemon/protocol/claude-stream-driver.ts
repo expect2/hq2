@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import type {
   InteractionOption,
+  InteractionQuestion,
   PendingInteraction,
   SlashCommandInfo,
 } from "../../shared/protocol.js";
@@ -27,6 +28,32 @@ interface PendingClaudeControl {
   requestId: string;
   toolName: string;
   input?: Record<string, unknown>;
+  questions?: ClaudeQuestion[];
+}
+
+interface ClaudeQuestion extends InteractionQuestion {
+  multiSelect: boolean;
+}
+
+function parseClaudeQuestions(input?: Record<string, unknown>): ClaudeQuestion[] {
+  if (!Array.isArray(input?.questions)) return [];
+  const questions: ClaudeQuestion[] = [];
+  for (const raw of input.questions) {
+    if (!raw || typeof raw.question !== "string" || !raw.question.trim()) return [];
+    questions.push({
+      id: `q-${questions.length + 1}`,
+      header: typeof raw.header === "string" ? raw.header : undefined,
+      question: raw.question,
+      multiSelect: raw.multiSelect === true,
+      options: Array.isArray(raw.options) ? raw.options.filter(
+        (opt: unknown) => opt && typeof opt === "object" && "label" in opt && typeof opt.label === "string",
+      ).map((opt: Record<string, unknown>) => ({
+        label: opt.label as string,
+        description: typeof opt.description === "string" ? opt.description : undefined,
+      })) : undefined,
+    });
+  }
+  return questions;
 }
 
 export interface ClaudeStreamDriverOptions {
@@ -197,9 +224,19 @@ export class ClaudeStreamDriver implements ProtocolDriver {
   ): boolean {
     const pending = this.pendingControls.get(interactionId);
     if (!pending || !this.child?.stdin || this.child.stdin.destroyed) return false;
-    this.pendingControls.delete(interactionId);
-
     const isDeny = response.decision === "deny" || response.optionId === "deny";
+    let updatedInput = pending.input ?? {};
+    if (pending.questions && !isDeny) {
+      if (pending.questions.length === 0) return false;
+      const answers: Array<[string, string]> = [];
+      for (const q of pending.questions) {
+        const values = response.answers?.[q.id];
+        if (!Array.isArray(values) || !values.length || (!q.multiSelect && values.length > 1)) return false;
+        if (!values.every((v) => typeof v === "string" && v.trim())) return false;
+        answers.push([q.question, values.join(", ")]);
+      }
+      updatedInput = { ...updatedInput, answers: Object.fromEntries(answers) };
+    }
     const isAllowSession =
       response.decision === "allow_session" ||
       response.decision === "allow_always" ||
@@ -225,8 +262,8 @@ export class ClaudeStreamDriver implements ProtocolDriver {
             request_id: pending.requestId,
             response: {
               behavior: "allow",
-              updatedInput: pending.input ?? {},
-              ...(isAllowSession
+              updatedInput,
+              ...(isAllowSession && !pending.questions
                 ? {
                     updatedPermissions: [
                       {
@@ -244,6 +281,7 @@ export class ClaudeStreamDriver implements ProtocolDriver {
 
     try {
       this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+      this.pendingControls.delete(interactionId);
       this.opts.callbacks.onInteractionResolved(
         interactionId,
         isDeny ? "denied" : "approved",
@@ -435,6 +473,28 @@ export class ClaudeStreamDriver implements ProtocolDriver {
           req.input && typeof req.input === "object"
             ? (req.input as Record<string, unknown>)
             : undefined;
+        if (toolName === "AskUserQuestion") {
+          const questions = parseClaudeQuestions(input);
+          this.pendingControls.set(requestId, { requestId, toolName, input, questions });
+          if (questions.length === 0) {
+            this.respondInteraction(requestId, { decision: "deny", comment: "AskUserQuestion requires a question" });
+            return;
+          }
+          const first = questions[0]!;
+          this.opts.callbacks.onInteractionRequest({
+            id: requestId,
+            kind: "question",
+            title: first.header || "Agent question",
+            detail: first.question,
+            options: questions.length === 1 ? (first.options ?? []).map((opt) => ({ id: opt.label, ...opt })) : [],
+            questions: questions.map(({ multiSelect, ...q }) => multiSelect
+              ? { ...q, question: `${q.question} To choose several, type the labels separated by commas.` }
+              : q),
+            allowComment: true,
+            requestedAt: new Date().toISOString(),
+          });
+          return;
+        }
         const detail =
           typeof input?.command === "string"
             ? input.command

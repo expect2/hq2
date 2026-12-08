@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatOrgChart } from "../src/cli/index.js";
 import {
   ensureAssistantGuides,
@@ -162,6 +162,72 @@ describe("hq2 Assistant & code-edit authorization gate", () => {
     });
     expect(deniedReadOnly.decision).toBe("deny");
     expect(deniedReadOnly.reason).toContain("read-only");
+  });
+
+  it("checks each Activity consent ID at the RPC boundary before granting or publishing", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-asst-consent-"));
+    tempDirs.push(hq2Home);
+    const execGh = vi.fn(() => ({ ok: true, stdout: "test issue", stderr: "" }));
+    const daemon = new Hq2Daemon({
+      hq2Home, enableBoardPolling: false, enablePlugins: false, installGlobalHooks: false, execGh,
+    });
+    daemons.push(daemon);
+    await daemon.updateConfig({ assistant: { sourceRepoPath: process.cwd() } });
+    const edit = daemon.requestAssistantCodeEdit("Fix navigation");
+    const report = daemon.requestAssistantBugReportSubmit({ title: "Navigation freezes", repo: "test/issues" });
+    const snapshot = daemon.getAssistantSnapshot();
+    const editId = snapshot.pendingCodeEditRequest!.id;
+    const reportId = snapshot.pendingBugReportRequest!.id;
+    const respondEdit = (requestId: string) =>
+      daemon.handleRpcRequest("assistant.respondCodeEdit", { requestId, decision: "once" });
+    const submitReport = (requestId: string) =>
+      daemon.handleRpcRequest("assistant.respondBugReport", { requestId, decision: "submit" });
+
+    await expect(respondEdit(reportId)).rejects.toThrow(/expired|replaced/);
+    await expect(submitReport(editId)).rejects.toThrow(/expired|replaced/);
+    expect(execGh).not.toHaveBeenCalled();
+    expect(daemon.getAssistantSnapshot()).toMatchObject({
+      pendingCodeEditRequest: { id: editId }, pendingBugReportRequest: { id: reportId }, codeEditGrant: null,
+    });
+    await respondEdit(editId);
+    expect(await edit).toMatchObject({ approved: true, scope: "once" });
+    await submitReport(reportId);
+    expect(await report).toMatchObject({ submitted: true });
+    await expect(respondEdit(editId)).rejects.toThrow(/expired|replaced/);
+    await expect(submitReport(reportId)).rejects.toThrow(/expired|replaced/);
+    expect(execGh).toHaveBeenCalledTimes(1);
+  });
+
+  it("snapshots simultaneous assistant harness requests and responds only to the requested ID", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-asst-harness-"));
+    tempDirs.push(hq2Home);
+    const child = new MockChild();
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: () => child as unknown as ReturnType<SpawnProcessFn>,
+    });
+    daemons.push(daemon);
+    await daemon.updateConfig({ assistant: { enabled: true, harness: "claude" } });
+    const { id: sessionId } = await daemon.sendAssistantMessage("Inspect the repository");
+    for (const id of ["first", "second"]) {
+      child.stdout.write(JSON.stringify({
+        type: "control_request",
+        request_id: id,
+        request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "git status" } },
+      }) + "\n");
+    }
+    const pendingIds = () => daemon.getSnapshot().assistant?.session?.pendingInteractions?.map((p) => p.id) ?? [];
+    await vi.waitFor(() => expect(pendingIds()).toEqual(["first", "second"]));
+    expect(daemon.getSnapshot().sessions).toEqual([]);
+    const reply = { sessionId, interactionId: "second", decision: "deny" as const };
+    expect(await daemon.respondSessionInteraction(reply)).toEqual({ ok: true });
+    expect(await daemon.respondSessionInteraction(reply)).toEqual({ ok: false });
+    expect(pendingIds()).toEqual(["first"]);
+    expect(await daemon.respondSessionInteraction({ ...reply, interactionId: "first" })).toEqual({ ok: true });
+    expect(pendingIds()).toEqual([]);
   });
 
   it("manages assistant lifecycle in Hq2Daemon: isolated from peers, enforces PreToolUse & auto-relocks once grants, switches harnesses, and reports diagnostics", async () => {

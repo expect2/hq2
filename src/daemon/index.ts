@@ -2542,6 +2542,7 @@ export class Hq2Daemon {
 
   getAssistantSnapshot(): AssistantStateSnapshot {
     const cfg = this.config.assistant ?? {};
+    const session = this.getAssistantSession();
     return {
       config: {
         enabled: cfg.enabled ?? Boolean(cfg.harness),
@@ -2552,7 +2553,7 @@ export class Hq2Daemon {
         sourceRepoPath: cfg.sourceRepoPath,
         bugReportRepo: cfg.bugReportRepo,
       },
-      session: this.getAssistantSession(),
+      session: session && this.enrichSessionWithPending(session),
       sourceRepoPath: this.getResolvedAssistantSourceRepo(),
       bugReportRepo: this.getResolvedBugReportRepo(),
       codeEditGrant: this.assistantCodeEditGrant,
@@ -2872,9 +2873,13 @@ export class Hq2Daemon {
   }
 
   respondAssistantBugReport(params: {
+    requestId?: string;
     decision: "submit" | "cancel";
   }): { snapshot: AssistantStateSnapshot; result?: SubmitBugReportResult } {
     const pending = this.pendingAssistantBugReport;
+    if (params.requestId !== undefined && pending?.id !== params.requestId) {
+      throw new Error("This bug-report request has expired or was replaced.");
+    }
     const assistant = this.getAssistantSession();
     if (!pending) {
       return { snapshot: this.getAssistantSnapshot() };
@@ -3022,10 +3027,14 @@ export class Hq2Daemon {
   }
 
   respondAssistantCodeEdit(params: {
+    requestId?: string;
     decision: "once" | "session" | "deny";
     reason?: string;
   }): AssistantStateSnapshot {
     const pending = this.pendingAssistantCodeEditRequest;
+    if (params.requestId !== undefined && pending?.id !== params.requestId) {
+      throw new Error("This code-edit request has expired or was replaced.");
+    }
     const assistant = this.getAssistantSession();
 
     if (params.decision === "deny") {
@@ -5209,21 +5218,26 @@ export class Hq2Daemon {
    */
   async prepareAttachSession(
     sessionIdOrName: string,
-    options?: { allowInterrupt?: boolean },
+    options?: { allowInterrupt?: boolean; nativePromptOnly?: boolean },
   ): Promise<{ session: AgentSession; tmuxSession: string; host: string }> {
     const resolved = this.findSession(sessionIdOrName);
     if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
     if (resolved.remoteHost) {
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
-      return await proxy.call<{ session: AgentSession; tmuxSession: string; host: string }>(
-        "session.prepareAttach",
+      const prepared = await proxy.call<{ session: AgentSession; tmuxSession: string; host: string }>(
+        options?.nativePromptOnly ? "session.prepareNativePrompt" : "session.prepareAttach",
         {
           target: resolved.session.id,
-          ...(options?.allowInterrupt !== undefined
+          ...(!options?.nativePromptOnly && options?.allowInterrupt !== undefined
             ? { allowInterrupt: options.allowInterrupt }
             : {}),
         },
       );
+      return {
+        ...prepared,
+        host: resolved.remoteHost,
+        session: { ...prepared.session, host: resolved.remoteHost },
+      };
     }
 
     const session = resolved.session;
@@ -5232,8 +5246,22 @@ export class Hq2Daemon {
         `Cannot attach interactively to ephemeral work session "${session.name}". Use \`hq2 spawn send ${session.name} "..."\` or inspect its worktree at ${session.cwd}.`,
       );
     }
-    const aliveInTmux = await this.tmux.hasSession(session.tmuxSession);
+    if (options?.nativePromptOnly) {
+      const panes = await this.tmux.listSessions();
+      if (
+        !panes.some((pane) => pane.name === session.tmuxSession && !pane.paneDead) ||
+        session.runtimeMode !== "interactive" ||
+        session.desiredState !== "running" ||
+        session.status !== "waiting_for_input" ||
+        this.hasPendingNotificationAuthForSession(session.id) ||
+        (session.kind === "assistant" && (this.pendingAssistantCodeEditRequest || this.pendingAssistantBugReport))
+      ) {
+        throw new Error("The native terminal prompt is no longer waiting.");
+      }
+      return { session, host: session.host, tmuxSession: session.tmuxSession };
+    }
 
+    const aliveInTmux = await this.tmux.hasSession(session.tmuxSession);
     if (session.runtimeMode === "protocol" || !aliveInTmux) {
       const isBusyProtocol =
         session.runtimeMode === "protocol" &&
@@ -8861,14 +8889,17 @@ export class Hq2Daemon {
           const claudeBusy =
             claudeMeta?.status === "busy" || claudeMeta?.status === "working";
 
-          if (protoPendingPerm || claudeBlocked) {
+          // A generic native dialog can outlive a turn. Only a live request should
+          // displace a quota pause in the operator's waiting-for-input list.
+          const quotaPaused = this.isSessionQuotaPaused(session.id);
+          if (protoPendingPerm || (claudeBlocked && !quotaPaused)) {
             if (session.status !== "waiting_for_input") {
               session.status = "waiting_for_input";
               session.lastActivityAt = new Date(nowMs).toISOString();
               session.lastMessageAt = session.lastActivityAt;
               anyChanged = true;
             }
-          } else if (protoBusy || claudeBusy) {
+          } else if (protoBusy || (claudeBusy && !quotaPaused)) {
             if (session.status !== "working") {
               session.status = "working";
               if (!protoBusy && claudeBusy) {
@@ -8878,7 +8909,7 @@ export class Hq2Daemon {
               session.lastMessageAt = session.lastActivityAt;
               anyChanged = true;
             }
-          } else if (this.isSessionQuotaPaused(session.id)) {
+          } else if (quotaPaused) {
             const qState = this.getEffectiveSessionQuota(session);
             const detail = buildQuotaStatusDetail(qState?.resetsAt);
             if (
@@ -10088,6 +10119,8 @@ export class Hq2Daemon {
           String(p.target),
           p.action === "clear" ? "clear" : "pop",
         );
+      case "session.prepareNativePrompt":
+        return this.prepareAttachSession(String(p.target), { nativePromptOnly: true });
       case "session.prepareAttach":
         return this.prepareAttachSession(String(p.target), {
           allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),
@@ -10164,6 +10197,7 @@ export class Hq2Daemon {
         );
       case "assistant.respondCodeEdit":
         return this.respondAssistantCodeEdit({
+          requestId: p.requestId === undefined ? undefined : String(p.requestId),
           decision: (p.decision as "once" | "session" | "deny") ?? "deny",
           reason: typeof p.reason === "string" ? p.reason : undefined,
         });
@@ -10201,6 +10235,7 @@ export class Hq2Daemon {
         });
       case "assistant.respondBugReport":
         return this.respondAssistantBugReport({
+          requestId: p.requestId === undefined ? undefined : String(p.requestId),
           decision: p.decision === "submit" ? "submit" : "cancel",
         });
       case "assistant.prepareAttach": {
@@ -10938,6 +10973,10 @@ export class Hq2Daemon {
   }
 
   private broadcast(event: DaemonEvent): void {
+    // Metadata and queue updates also replace the entire assistant session on clients.
+    if (event.type === "session.updated" && event.session.kind === "assistant") {
+      event = { ...event, session: this.enrichSessionWithPending(event.session) };
+    }
     for (const peer of this.clientPeers) {
       peer.emitEvent(event);
     }

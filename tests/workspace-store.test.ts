@@ -519,6 +519,66 @@ describe("Point person model classification & configurable ranking", () => {
     expect(prompt).toContain(`${boundCli} board read th_1`);
   });
 
+  it("opens only a still-waiting live native pane for an Activity handoff", async () => {
+    let paneAlive = true;
+    let paneDead = false;
+    const tmux = {
+      hasSession: async () => paneAlive,
+      listSessions: async () => paneAlive ? [{ name: "hq2-miles", paneDead }] : [],
+    } as unknown as TmuxController;
+    const daemon = new Hq2Daemon({ hq2Home: tempHome(), tmux, enableBoardPolling: false, enablePlugins: false });
+    const session = makeSession({ runtimeMode: "interactive", status: "waiting_for_input" });
+    daemon["state"].sessions.push(session);
+    const options = { allowInterrupt: false, nativePromptOnly: true };
+    try {
+      expect((await daemon.prepareAttachSession(session.id, options)).tmuxSession).toBe(session.tmuxSession);
+      session.status = "completed";
+      await expect(daemon.prepareAttachSession(session.id, options)).rejects.toThrow(/no longer waiting/i);
+      session.status = "waiting_for_input";
+      paneAlive = false;
+      await expect(daemon.prepareAttachSession(session.id, options)).rejects.toThrow(/no longer waiting/i);
+      paneAlive = true;
+      paneDead = true;
+      await expect(daemon.prepareAttachSession(session.id, options)).rejects.toThrow(/no longer waiting/i);
+      paneDead = false;
+      session.runtimeMode = "protocol";
+      await expect(daemon.prepareAttachSession(session.id, options)).rejects.toThrow(/no longer waiting/i);
+    } finally {
+      await daemon.shutdown();
+    }
+  });
+
+  it("keeps the remote host on a native prompt handoff so the CLI attaches to the right machine", async () => {
+    const daemon = new Hq2Daemon({
+      hq2Home: tempHome(),
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+    });
+    const session = makeSession({ id: "remote-agent", host: "local", runtimeMode: "interactive", status: "waiting_for_input" });
+    daemon["remoteSnapshots"].set("studio", { ...daemon.getSnapshot(), sessions: [session] });
+    const calls: unknown[] = [];
+    const proxy = {
+      call: async (method: string, params: unknown) => {
+        calls.push([method, params]);
+        return { session, host: "local", tmuxSession: session.tmuxSession };
+      },
+      dispose: () => {},
+    };
+    daemon["remoteProxies"].set("studio", proxy as unknown as import("../src/daemon/ssh-host.js").RemoteHostProxy);
+    try {
+      const prepared = await daemon.prepareAttachSession(session.id, { allowInterrupt: false, nativePromptOnly: true });
+      expect(calls).toEqual([["session.prepareNativePrompt", { target: session.id }]]);
+      expect(buildSshAttachArgs({ alias: "studio", target: "remote", addedAt: "" }, session.id, {
+        nativePromptOnly: true, previewMode: false,
+      }).at(-1)).toContain("attach-native-prompt");
+      expect(prepared.session.host).toBe("studio");
+      expect(prepared.host).toBe("studio");
+    } finally {
+      await daemon.shutdown();
+    }
+  });
+
   it("builds local conversation receipts from actual delivery results and forwards remote sessions over RemoteHostProxy (reviews 479 #1, 480 #1)", async () => {
     const home = tempHome();
     const daemon = new Hq2Daemon({

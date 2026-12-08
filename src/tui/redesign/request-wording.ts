@@ -25,7 +25,9 @@ export function requestOpenHint(opts: { enterOpens: boolean; waitingCount?: numb
 export function permissionChoiceLabel(decision: PermissionDecision | undefined, fallback: string): string {
   switch (decision) {
     case "allow":
-      return "Approve once";
+      // A harness may grant permissions for the rest of a turn under this same decision.
+      if (/^(?:allow|approve) for this turn$/i.test(fallback)) return "Approve for this turn";
+      return !fallback || /^allow(?: once)?$/i.test(fallback) ? "Approve once" : fallback;
     case "allow_session":
       return "Approve for this session";
     case "allow_always":

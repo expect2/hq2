@@ -53,7 +53,10 @@ Activity has two lists:
 - **NEEDS YOU**: an agent waiting for your permission or answer, an open decision, an assistant request, or a helper cleanup. A row stays until you answer it. Opening it does not answer it.
 - **NEW FOR YOU**: threads with unread replies that are for you, and review requests. A reply is for you when it names you, answers a message of yours, or comes right after yours. The row says `3 for you · of 12 new`, `mentions you` or `review asked`. It leaves once you have read it.
 
-Requests open as plain-word cards, for example `fable asks your permission`. Nothing is chosen when a card opens: choose with `← →`, then press `↵`. `Esc` leaves the request waiting.
+Press `Ctrl+]` or open **Activity → NEEDS YOU**. A tool permission card shows what the agent wants to do. Choose with `← →` and press Enter to answer the waiting turn. Esc leaves it waiting.
+
+- If the row says **Waiting for input in the agent's terminal**, press Enter and answer in its running terminal.
+- For an assistant code edit or bug report, click the labeled action or press the key beside it. You can inspect and edit the local report draft before submitting it to GitHub.
 
 ### Read marks and "N new"
 

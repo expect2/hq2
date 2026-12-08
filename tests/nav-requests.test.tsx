@@ -7,6 +7,7 @@ import type {
   DaemonSnapshot,
   PendingInteraction,
 } from "../src/shared/protocol.js";
+import { parseRawHookStdin, applyHookEventToSession } from "../src/daemon/hooks-receiver.js";
 import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
 import {
   WorkspaceApp,
@@ -169,6 +170,146 @@ function permissionAgent(name = "ella", id = "s_ella"): AgentSession {
 }
 
 describe("requests are cards that say what is asked, in full and in plain words", () => {
+  it("opens a waiting interactive agent's native prompt directly from its Activity row", async () => {
+    const agent = makeAgent("s_echo", "echo", {
+      harness: "codex",
+      runtimeMode: "interactive",
+    });
+    applyHookEventToSession(agent, parseRawHookStdin({
+      hq2SessionId: agent.id, harness: "codex", event: "PermissionRequest",
+      stdinText: JSON.stringify({
+        hook_event_name: "PermissionRequest", session_id: "thread-1", turn_id: "turn-1",
+        tool_name: "Bash", tool_input: { command: "ls -la", description: "List files" },
+      }),
+    }));
+    const snap = makeSnapshot({ sessions: [agent] });
+    snap.workspace!.lastConversationId = "activity";
+    const attachSession = vi.fn(async () => {});
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const sendInput = vi.fn(async () => {});
+    const backend = makeBackend(snap, { attachSession, respondInteraction, sendInput });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, { columns: 120, rows: 32 });
+    try {
+      await keys(tui, ESC);
+      expect(tui.lastFrame()).toContain("NEEDS YOU (1)");
+      expect(tui.lastFrame()).toContain("ls -la");
+      expect(tui.lastFrame()).toContain("Enter opens the agent's terminal");
+      await keys(tui, ENTER);
+      expect(attachSession).toHaveBeenCalledExactlyOnceWith(agent, { allowInterrupt: false, nativePromptOnly: true });
+      expect(respondInteraction).not.toHaveBeenCalled();
+      expect(sendInput).not.toHaveBeenCalled();
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("keeps one native terminal handoff in flight and allows a retry after a rejected attachment", async () => {
+    const agent = makeAgent("s_echo", "echo", { runtimeMode: "interactive", status: "waiting_for_input" });
+    const snap = makeSnapshot({ sessions: [agent] });
+    snap.workspace!.lastConversationId = "activity";
+    const handoff = Promise.withResolvers<void>();
+    const attachSession = vi.fn(async () => {}).mockImplementationOnce(() => handoff.promise);
+    const backend = makeBackend(snap, { attachSession });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />);
+    try {
+      await keys(tui, ESC, ENTER, ENTER);
+      expect(attachSession).toHaveBeenCalledTimes(1);
+      handoff.reject(new Error("Session switched modes and is busy"));
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Session switched modes and is busy");
+      expect(tui.lastFrame()).not.toContain("Interrupt & attach");
+      await keys(tui, ENTER);
+      expect(attachSession).toHaveBeenCalledTimes(2);
+      expect(attachSession).toHaveBeenLastCalledWith(agent, { allowInterrupt: false, nativePromptOnly: true });
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("finds a new transcript-only wait while Activity is open on an unchanged roster", async () => {
+    const agent = makeAgent("s_ella", "ella");
+    const snap = makeSnapshot({ sessions: [agent] });
+    snap.workspace!.lastConversationId = "activity";
+    const backend = makeBackend(snap, {
+      getTranscript: async () => ({
+        sessionId: agent.id, items: [], queuedMessages: [], pendingInteraction: permissionAgent().pendingInteraction,
+      }),
+    });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />);
+    try {
+      expect(tui.lastFrame()).toContain("Nothing needs you.");
+      backend.emit({ type: "session.updated", session: { ...agent, status: "waiting_for_input" } });
+      await vi.waitFor(() => expect(tui.lastFrame()).toContain("NEEDS YOU (1)"), { timeout: 4000 });
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("withdraws a transcript-backed review when a new session update clears the wait", async () => {
+    const request = permissionAgent().pendingInteraction!;
+    const agent = makeAgent("s_ella", "ella", { status: "waiting_for_input" });
+    const snap = makeSnapshot({ sessions: [agent] });
+    snap.workspace!.lastConversationId = "activity";
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const backend = makeBackend(snap, {
+      respondInteraction,
+      getTranscript: async () => ({ sessionId: agent.id, items: [], queuedMessages: [], pendingInteraction: request }),
+    });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />);
+    try {
+      await keys(tui, CTRL_RBRACKET);
+      expect(tui.lastFrame()).toContain("ella asks permission");
+      backend.emit({ type: "session.updated", session: { ...agent, status: "completed" } });
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("already answered or withdrawn");
+      await keys(tui, RIGHT, ENTER);
+      expect(respondInteraction).not.toHaveBeenCalled();
+      expect(tui.lastFrame()).toContain("Nothing needs you.");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("shows the scope of a Codex turn-wide permission grant on the approval button", async () => {
+    const agent = permissionAgent();
+    agent.harness = "codex";
+    agent.pendingInteraction!.options = [{ id: "allow", decision: "allow", label: "Allow for this turn" }];
+    const snap = makeSnapshot({ sessions: [agent] });
+    const backend = makeBackend(snap);
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />);
+    try {
+      await keys(tui, CTRL_RBRACKET, RIGHT);
+      expect(tui.lastFrame()).toContain("▸ Approve for this turn");
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("reviews the assistant's harness request when the daemon lists it outside the agent roster", async () => {
+    const assistant = { ...permissionAgent("helper", "s_helper"), teamId: undefined, kind: "assistant" as const };
+    const snap = makeSnapshot({
+      sessions: [],
+      assistant: { config: { enabled: true, harness: "claude" }, session: assistant, bugReportRepo: "" },
+    });
+    snap.workspace!.lastConversationId = "activity";
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const backend = makeBackend(snap, { respondInteraction });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, { columns: 120, rows: 32 });
+    try {
+      await keys(tui, ESC);
+      expect(tui.lastFrame()).toContain("NEEDS YOU (1)");
+      await keys(tui, ENTER);
+      expect(tui.lastFrame()).toContain("helper asks permission");
+      expect(tui.lastFrame()).toContain("in /repo/helper");
+      await keys(tui, RIGHT, ENTER);
+      expect(respondInteraction).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: "s_helper", interactionId: "perm_helper", optionId: "allow", decision: "allow" }),
+      );
+    } finally {
+      tui.unmount();
+    }
+  });
+
   it("permission card: the full long command wrapped, three choices none lit, Enter waits for a choice, then answers once", async () => {
     const ella = permissionAgent();
     const snap = makeSnapshot({ teams: [ALPHA], sessions: [ella] });
