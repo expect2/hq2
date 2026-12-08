@@ -127,6 +127,8 @@ export interface PendingWorkCleanupRequest {
   ownerSessionId: string;
   ownerName: string;
   teamId?: string;
+  /** Originating host alias where the worktree lives (e.g. `"local"` or remote alias). */
+  host?: string;
   worktreePath: string;
   branch: string;
   baseRef: string;

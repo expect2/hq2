@@ -866,6 +866,7 @@ export class Hq2Daemon {
       pid: process.pid,
       platform: process.platform,
       hostAlias: this.hostAlias,
+      capabilities: ["stdio-socket-bridge"],
     });
     return peer;
   }
@@ -1044,7 +1045,7 @@ export class Hq2Daemon {
         : undefined,
       boardAuth: this.cachedBoardAuth,
       pendingNotificationAuthRequests: [...this.pendingNotificationAuth.values()],
-      pendingWorkCleanups: [...(this.state.pendingWorkCleanups ?? [])],
+      pendingWorkCleanups: this.getMergedPendingWorkCleanups(),
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.quotaManager.getAllStates(),
@@ -1053,6 +1054,28 @@ export class Hq2Daemon {
       previewMode: this.previewMode || undefined,
       workspaceWarning: this.workspaceStore.loadWarning,
     };
+  }
+
+  private getMergedPendingWorkCleanups(): PendingWorkCleanupRequest[] {
+    const seen = new Set<string>();
+    const out: PendingWorkCleanupRequest[] = [];
+    for (const req of this.state.pendingWorkCleanups ?? []) {
+      const host = req.host?.trim() || this.hostAlias;
+      const key = `${host}:${req.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ...req, host });
+    }
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      for (const req of snap.pendingWorkCleanups ?? []) {
+        const host = req.host && req.host !== "local" ? req.host : alias;
+        const key = `${host}:${req.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ ...req, host });
+      }
+    }
+    return out.sort((a, b) => Date.parse(b.requestedAt) - Date.parse(a.requestedAt));
   }
 
   getMergedArtifacts(): import("../shared/artifacts.js").ArtifactSummary[] {
@@ -5086,6 +5109,7 @@ export class Hq2Daemon {
       ownerSessionId: workSession.work.ownerSessionId,
       ownerName: workSession.work.ownerName,
       teamId: workSession.teamId,
+      host: this.hostAlias,
       worktreePath: workSession.work.worktreePath,
       branch: workSession.work.branch,
       baseRef: workSession.work.baseRef,
@@ -5115,10 +5139,77 @@ export class Hq2Daemon {
     params: RespondWorkCleanupParams,
   ): Promise<{ ok: boolean; removed: boolean; workId?: string; reason?: string }> {
     const list = this.state.pendingWorkCleanups ?? [];
-    const req = list.find((r) => r.id === params.requestId || r.workId === params.requestId);
-    if (!req) {
-      return { ok: false, removed: false, reason: "Cleanup request not found." };
+    const localReq = list.find((r) => r.id === params.requestId || r.workId === params.requestId);
+    const localReqIsRemote =
+      Boolean(localReq?.host) && localReq!.host !== "local" && localReq!.host !== this.hostAlias;
+
+    if (!localReq || localReqIsRemote) {
+      let remoteAlias: string | undefined = localReqIsRemote ? localReq!.host : undefined;
+      let remoteReq: PendingWorkCleanupRequest | undefined = localReqIsRemote ? localReq : undefined;
+
+      if (!remoteAlias) {
+        for (const [alias, snap] of this.remoteSnapshots.entries()) {
+          const found = (snap.pendingWorkCleanups ?? []).find(
+            (r) => r.id === params.requestId || r.workId === params.requestId,
+          );
+          if (found) {
+            remoteAlias = found.host && found.host !== "local" ? found.host : alias;
+            remoteReq = found;
+            break;
+          }
+        }
+      }
+
+      if (!remoteAlias || !remoteReq) {
+        return { ok: false, removed: false, reason: "Cleanup request not found." };
+      }
+
+      const proxy = this.remoteProxies.get(remoteAlias);
+      if (!proxy || proxy.state.status !== "connected") {
+        return {
+          ok: false,
+          removed: false,
+          workId: remoteReq.workId,
+          reason: `Remote host "${remoteAlias}" is ${proxy?.state.status ?? "offline"}; cleanup request "${remoteReq.id}" was preserved untouched.`,
+        };
+      }
+
+      try {
+        let remoteRes: { ok: boolean; removed: boolean; workId?: string; reason?: string };
+        try {
+          remoteRes = await proxy.call<{
+            ok: boolean;
+            removed: boolean;
+            workId?: string;
+            reason?: string;
+          }>("work.cleanupAnswer", params, 15_000);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/unknown rpc method/i.test(msg)) {
+            remoteRes = await proxy.call<{
+              ok: boolean;
+              removed: boolean;
+              workId?: string;
+              reason?: string;
+            }>("work.respondCleanup", params, 15_000);
+          } else {
+            throw err;
+          }
+        }
+        await this.refreshRemoteSnapshot(remoteAlias);
+        return remoteRes;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          removed: false,
+          workId: remoteReq.workId,
+          reason: `Failed to forward cleanup decision to remote host "${remoteAlias}": ${msg}. Cleanup request "${remoteReq.id}" was preserved untouched.`,
+        };
+      }
     }
+
+    const req = localReq;
     const workSession = this.findWorkSession(req.workId);
     let removed = false;
     let reason: string | undefined;
@@ -5150,18 +5241,42 @@ export class Hq2Daemon {
     return { ok: true, removed, workId: req.workId, ...(reason ? { reason } : {}) };
   }
 
-  listWorks(params: WorkListParams = {}): WorkListItem[] {
+  async listWorks(params: WorkListParams = {}): Promise<Array<WorkListItem & { host?: string }>> {
     const callerId = params.callerSessionId?.trim();
     const includeDone = Boolean(params.includeDone);
-    return this.state.sessions
+    const localItems: Array<WorkListItem & { host?: string }> = this.state.sessions
       .filter((s) => {
         if (s.kind !== "work" || !s.work) return false;
         if (callerId && s.work.ownerSessionId !== callerId) return false;
         if (!includeDone && s.work.state === "done") return false;
         return true;
       })
-      .map((s) => this.toWorkListItem(s))
-      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+      .map((s) => ({ ...this.toWorkListItem(s), host: this.hostAlias }));
+
+    const merged: Array<WorkListItem & { host?: string }> = [...localItems];
+    const seen = new Set(localItems.map((it) => `${it.host ?? this.hostAlias}:${it.workId}`));
+
+    for (const [alias, proxy] of this.remoteProxies.entries()) {
+      if (proxy.state.status !== "connected") continue;
+      try {
+        const remoteItems = await proxy.call<Array<WorkListItem & { host?: string }>>(
+          "work.list",
+          params,
+          10_000,
+        );
+        for (const item of remoteItems ?? []) {
+          const host = item.host && item.host !== "local" ? item.host : alias;
+          const key = `${host}:${item.workId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push({ ...item, host });
+        }
+      } catch {
+        // Gracefully skip unreachable or errored remote hosts
+      }
+    }
+
+    return merged.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
   }
 
   private toWorkListItem(s: AgentSession): WorkListItem {
@@ -10268,6 +10383,7 @@ export class Hq2Daemon {
         pid: process.pid,
         platform: process.platform,
         hostAlias: this.hostAlias,
+        capabilities: ["stdio-socket-bridge"],
         ...(this.previewMode
           ? {
               previewMode: true,
@@ -10420,6 +10536,7 @@ export class Hq2Daemon {
       case "work.list":
         return this.listWorks((params ?? {}) as WorkListParams);
       case "work.respondCleanup":
+      case "work.cleanupAnswer":
         return this.respondWorkCleanup(params as RespondWorkCleanupParams);
       case "config.update": {
         // Security invariant (reviews 681.1, 683, 688): viewer selection is operator-owned
@@ -11282,6 +11399,9 @@ export class Hq2Daemon {
           parsed.deferredQuotaContext && typeof parsed.deferredQuotaContext === "object"
             ? parsed.deferredQuotaContext
             : undefined,
+        pendingWorkCleanups: Array.isArray(parsed.pendingWorkCleanups)
+          ? parsed.pendingWorkCleanups
+          : undefined,
       };
     }
     return {

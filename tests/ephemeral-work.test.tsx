@@ -1633,7 +1633,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     await expect(
       daemon.spawnWork({ callerSessionId: fable.id, brief: "Bad model", model: "--dangerously-skip" }),
     ).rejects.toThrow(/cannot start with "-"/i);
-    expect(daemon.listWorks({ callerSessionId: fable.id })).toHaveLength(0);
+    expect(await daemon.listWorks({ callerSessionId: fable.id })).toHaveLength(0);
 
     // 1. Default inherit: inherits owner's model and effort
     const wInherit = await daemon.spawnWork({ callerSessionId: fable.id, brief: "Inherit task" });
@@ -1682,7 +1682,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(recOverride.args).toContain("low");
 
     // 4. `listWorks` exposes harness, model, and effort for visibility
-    const listed = daemon.listWorks({ callerSessionId: fable.id });
+    const listed = await daemon.listWorks({ callerSessionId: fable.id });
     const itemOverride = listed.find((i) => i.workId === wOverride.workId)!;
     expect(itemOverride.harness).toBe("claude");
     expect(itemOverride.model).toBe("claude-haiku-4-5");
@@ -2265,7 +2265,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
 
       if (mode === "fallback") {
         expect(wire.models).toEqual(["gemini-4-carbon-high"]);
-        expect(daemon.listWorks({ callerSessionId: owner!.id }).find((x) => x.workId === w.workId)).toMatchObject({
+        expect((await daemon.listWorks({ callerSessionId: owner!.id })).find((x) => x.workId === w.workId)).toMatchObject({
           model: "gemini-4-carbon-high",
           effort: "high",
         });
