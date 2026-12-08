@@ -1,7 +1,7 @@
 import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
 import { useRenderer } from "@opentui/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
-import type { AgentSession, BoardMessage, BoardThread } from "../../shared/protocol.js";
+import type { AgentSession, BoardMessage, BoardThread, PendingWorkCleanupRequest } from "../../shared/protocol.js";
 import type { ArtifactCardAction, ArtifactSummary } from "../../shared/artifacts.js";
 import { ArtifactCard } from "./ArtifactCard.js";
 import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
@@ -179,6 +179,8 @@ export interface ThreadDrawerProps {
   onClose: () => void;
   /** First line of the thread's first post, shown in the header next to the team's name. */
   threadTitle?: string;
+  /** When rendering a helper's thread, renders daemon-posted (`profile: "hq2"`) messages as `◇ <title>` + `helper` badge. */
+  helperAuthorTitle?: string;
   /** Background of the whole view. The thread is the page being read, so it sits on the main ground. */
   ground?: string;
   /** Shown in the header when the list (which carries the badge otherwise) is not on screen. */
@@ -213,7 +215,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
   isRoot: boolean;
   author: string;
   isMe: boolean;
-  isAgent: boolean;
+  authorBadge?: string | null;
   groupedWithPrev: boolean;
   marginTop: number;
   width: number;
@@ -231,7 +233,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
     isRoot,
     author,
     isMe,
-    isAgent,
+    authorBadge,
     groupedWithPrev,
     marginTop,
     width,
@@ -272,7 +274,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
             <span fg={T.ink}>
               <b>{author}</b>
             </span>
-            {isAgent ? <span fg={T.muted}>{"  agent"}</span> : null}
+            {authorBadge ? <span fg={T.muted}>{authorBadge}</span> : null}
             {time ? <span fg={T.muted}>{`  ${time}`}</span> : null}
             {isPending ? <span fg={T.muted}>{"  sending…"}</span> : null}
           </text>
@@ -301,6 +303,13 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
   );
 });
 
+const HELPER_DAEMON_NOTICE_RE =
+  /^(?:Seen in thread\b|\[quota\b|Helper\s+[A-Za-z0-9_-]+\s+closed\b)/i;
+
+function isHelperDaemonNotice(text: string | undefined): boolean {
+  return HELPER_DAEMON_NOTICE_RE.test((text ?? "").trim());
+}
+
 const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   width: number;
   ground: string;
@@ -328,6 +337,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   mineIds?: ReadonlySet<string> | null;
   mineSwitch?: { top: { id: string; offset: number } | null } | null;
   myAccountIds?: readonly string[];
+  helperAuthorTitle?: string;
 }) {
   const {
     width,
@@ -349,6 +359,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     mineIds,
     mineSwitch,
     myAccountIds,
+    helperAuthorTitle,
   } = props;
 
   const renderer = useRenderer();
@@ -442,6 +453,14 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   const effectiveAccountIds = myAccountIds ?? [];
   const rootDayKey = thread ? calendarDayKey(thread.root.createdAt) : null;
 
+  const trimmedHelperAuthorTitle = helperAuthorTitle?.trim() || undefined;
+  const isHelperReportMsg = (msg: BoardMessage): boolean =>
+    Boolean(
+      trimmedHelperAuthorTitle &&
+        msg.by?.profile?.trim().toLowerCase() === "hq2" &&
+        !isHelperDaemonNotice(msg.text),
+    );
+
   const renderMsg = (
     msg: BoardMessage,
     isRoot: boolean,
@@ -449,8 +468,12 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   ) => {
     // The signed-in human reads "You"; another person keeps their name; an account id is never shown.
     const isMe = isWrittenByMe(msg.by, effectiveAccountIds);
-    const isAgent = isAgentMessage(msg.by, effectiveAccountIds);
-    const author = messageAuthorName(msg.by, effectiveSessions, effectiveAccountIds);
+    const isHelperDaemonAuthor = isHelperReportMsg(msg);
+    const isAgent = isHelperDaemonAuthor ? false : isAgentMessage(msg.by, effectiveAccountIds);
+    const author = isHelperDaemonAuthor
+      ? `◇ ${truncateToWidth(trimmedHelperAuthorTitle!, 28)}`
+      : messageAuthorName(msg.by, effectiveSessions, effectiveAccountIds);
+    const authorBadge = isHelperDaemonAuthor ? "  helper" : isAgent ? "  agent" : null;
     const passage = extractArtifactPassageRef(msg);
     const isPassageSelected = Boolean(passage && msg.id === activePassageMsgId);
     return (
@@ -460,7 +483,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         isRoot={isRoot}
         author={author}
         isMe={isMe}
-        isAgent={isAgent}
+        authorBadge={authorBadge}
         groupedWithPrev={opts.groupedWithPrev}
         marginTop={opts.marginTop}
         width={width}
@@ -510,7 +533,9 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         : undefined;
       const hiddenAfter = mine?.shown[absIdx]?.hiddenAfter ?? 0;
       const isMe = isWrittenByMe(r.by, effectiveAccountIds);
-      const speakerKey = speakerTurnKey({ isMe, by: r.by });
+      const speakerKey = isHelperReportMsg(r)
+        ? "helper-report"
+        : speakerTurnKey({ isMe, by: r.by });
       const isPending = r.id.startsWith(OPTIMISTIC_ID_PREFIX);
       const hasPassage = Boolean(extractArtifactPassageRef(r));
       const breaksBefore = showDayBreak || hasNewMarkerBefore || Boolean(replyCard) || hasPassage;
@@ -555,6 +580,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     mine,
     effectiveAccountIds,
     effectiveSessions,
+    trimmedHelperAuthorTitle,
     nowMs,
   ]);
 
@@ -943,6 +969,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         mineIds={props.mineIds}
         mineSwitch={props.mineSwitch}
         myAccountIds={props.myAccountIds}
+        helperAuthorTitle={props.helperAuthorTitle}
         artifacts={props.artifacts}
         selectedReplyCardAction={props.selectedReplyCardAction}
         onOpenReplyArtifactAction={props.onOpenReplyArtifactAction}
@@ -995,6 +1022,9 @@ export interface AgentsDrawerProps {
   members: readonly AgentSession[];
   /** Active team helpers shown in a quiet HELPERS subsection below persistent members. */
   helpers?: readonly AgentSession[];
+  /** Live pending worktree cleanup decisions for helpers in this drawer. */
+  pendingWorkCleanups?: readonly PendingWorkCleanupRequest[];
+  onReviewWorkCleanup?: (request: PendingWorkCleanupRequest) => void;
   pointPersonId?: string;
   selectedIndex: number;
   selectedActionIndex?: number;
@@ -1173,10 +1203,11 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
               const rowIdx = 1 + members.length + hIdx;
               const isSel = focused && selectedIndex === rowIdx;
               const hPending = h.pendingInteraction ?? h.pendingInteractions?.[0] ?? null;
-              const needsYou = Boolean(hPending || work.cleanupBlockedReason);
+              const hCleanup = props.pendingWorkCleanups?.find((r) => r.workSessionId === h.id) ?? null;
+              const needsYou = Boolean(hPending || hCleanup);
               const statusLabel = hPending
                 ? hPending.kind
-                : work.cleanupBlockedReason
+                : hCleanup
                   ? "needs you"
                   : work.state === "running" || h.status === "working"
                     ? "working…"
@@ -1218,7 +1249,18 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
                         )}
                       </span>
                     </text>
-                    <text fg={statusColor} wrapMode="none">
+                    <text
+                      fg={statusColor}
+                      wrapMode="none"
+                      onMouseDown={
+                        !hPending && hCleanup
+                          ? (event) => {
+                              event.stopPropagation();
+                              props.onReviewWorkCleanup?.(hCleanup);
+                            }
+                          : undefined
+                      }
+                    >
                       {statusLabel}
                     </text>
                   </box>

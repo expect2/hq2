@@ -24,6 +24,7 @@ import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import {
   createManagedWorktree,
+  inspectWorktreeState,
   removeManagedWorktree,
   withRepoWorktreeLock,
 } from "../src/daemon/worktree.js";
@@ -1868,6 +1869,661 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
         }),
       ).rejects.toThrow(/ambiguous status 503/i);
       expect(cliCallsB.some((a) => a[1] === "reply")).toBe(false);
+    });
+
+    it("10. Startup loadState() reconciles local pendingWorkCleanups safely without touching remote-host entries", async () => {
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-cleanup-reconcile-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+      const existingKeptWt = join(hq2Home, "worktrees", "w-kept");
+      const existingDirtyWt = join(hq2Home, "worktrees", "w-remat-dirty");
+      const existingUnmergedWt = join(hq2Home, "worktrees", "w-remat-unmerged");
+      const existingValidWt = join(hq2Home, "worktrees", "w-valid");
+      const existingRunningWt = join(hq2Home, "worktrees", "w-running");
+      for (const dir of [
+        existingKeptWt,
+        existingDirtyWt,
+        existingUnmergedWt,
+        existingValidWt,
+        existingRunningWt,
+      ]) {
+        mkdirSync(dir, { recursive: true });
+      }
+      const goneWt = join(hq2Home, "worktrees", "w-gone");
+      const remoteGoneWt = "/remote/machine/worktrees/w-remote-dirty";
+
+      const makePersistedWorkSession = (
+        workId: string,
+        opts: {
+          host?: string;
+          state: "running" | "review" | "interrupted" | "done";
+          worktreePath: string;
+          cleanupBlockedReason?: string;
+          doneAt?: string;
+        },
+      ): AgentSession => ({
+        id: workId,
+        name: workId,
+        kind: "work",
+        title: `Title ${workId}`,
+        teamId: "team-1",
+        host: opts.host ?? "local",
+        harness: "claude",
+        settings: {},
+        cwd: opts.worktreePath,
+        branch: `hq2-work/${workId}`,
+        tmuxSession: `hq2-work-${workId}`,
+        runtimeMode: "protocol",
+        desiredState: opts.state === "done" ? "stopped" : "running",
+        status: opts.state === "done" ? "completed" : "working",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: "2026-12-08T09:00:00Z",
+        lastActivityAt: "2026-12-08T09:30:00Z",
+        work: {
+          workId,
+          ownerSessionId: "sess-owner",
+          ownerName: "neon",
+          title: `Title ${workId}`,
+          brief: `Brief ${workId}`,
+          worktreePath: opts.worktreePath,
+          branch: `hq2-work/${workId}`,
+          baseRef: "main",
+          state: opts.state,
+          subagentsAllowed: true,
+          passSeq: 1,
+          ...(opts.cleanupBlockedReason ? { cleanupBlockedReason: opts.cleanupBlockedReason } : {}),
+          ...(opts.doneAt ? { doneAt: opts.doneAt } : {}),
+        },
+      });
+
+      const persistedState = {
+        version: 1,
+        teams: [],
+        hosts: [],
+        sessions: [
+          // 1. Local done helper whose worktree is already gone -> clear cleanupBlockedReason & drop pending card
+          makePersistedWorkSession("w-gone", {
+            state: "done",
+            worktreePath: goneWt,
+            cleanupBlockedReason: "uncommitted changes",
+            doneAt: "2026-12-08T09:40:00Z",
+          }),
+          // 2. Local done helper explicitly "Kept by operator" -> keep passive, do NOT create a cleanup card
+          makePersistedWorkSession("w-kept", {
+            state: "done",
+            worktreePath: existingKeptWt,
+            cleanupBlockedReason: "Kept by operator",
+            doneAt: "2026-12-08T09:41:00Z",
+          }),
+          // 3. Local done helper with unacknowledged dirty reason and NO pending card -> re-materialize live card!
+          makePersistedWorkSession("w-remat-dirty", {
+            state: "done",
+            worktreePath: existingDirtyWt,
+            cleanupBlockedReason: "uncommitted changes",
+            doneAt: "2026-12-08T09:42:00Z",
+          }),
+          // 4. Local done helper with unmerged-only reason and NO pending card -> re-materialize with dirty=false, unmerged=true
+          makePersistedWorkSession("w-remat-unmerged", {
+            state: "done",
+            worktreePath: existingUnmergedWt,
+            cleanupBlockedReason: "2 commits ahead of main (unmerged only)",
+            doneAt: "2026-12-08T09:43:00Z",
+          }),
+          // 5. Local valid done helper with duplicate pending cards -> deduplicate to 1
+          makePersistedWorkSession("w-valid", {
+            state: "done",
+            worktreePath: existingValidWt,
+            cleanupBlockedReason: "uncommitted changes",
+            doneAt: "2026-12-08T09:44:00Z",
+          }),
+          // 6. Local non-done helper referenced by stale pending card -> drop card & clear cleanupBlockedReason
+          makePersistedWorkSession("w-running", {
+            state: "running",
+            worktreePath: existingRunningWt,
+            cleanupBlockedReason: "stale reason",
+          }),
+          // 7. Remote done helper with non-existent local path -> NEVER touch!
+          makePersistedWorkSession("w-remote-sess", {
+            host: "mac-mini",
+            state: "done",
+            worktreePath: remoteGoneWt,
+            cleanupBlockedReason: "uncommitted changes",
+            doneAt: "2026-12-08T09:45:00Z",
+          }),
+        ],
+        pendingWorkCleanups: [
+          {
+            id: "work-cleanup-w-gone",
+            workId: "w-gone",
+            workSessionId: "w-gone",
+            workTitle: "Title w-gone",
+            ownerSessionId: "sess-owner",
+            ownerName: "neon",
+            host: "local",
+            worktreePath: goneWt,
+            branch: "hq2-work/w-gone",
+            baseRef: "main",
+            dirty: true,
+            unmerged: false,
+            reason: "uncommitted changes",
+            requestedAt: "2026-12-08T09:40:00Z",
+          },
+          {
+            id: "work-cleanup-w-missing",
+            workId: "w-missing",
+            workSessionId: "w-missing",
+            workTitle: "Missing session",
+            ownerSessionId: "sess-owner",
+            ownerName: "neon",
+            host: "local",
+            worktreePath: existingValidWt,
+            branch: "hq2-work/w-missing",
+            baseRef: "main",
+            dirty: true,
+            unmerged: false,
+            reason: "uncommitted changes",
+            requestedAt: "2026-12-08T09:40:00Z",
+          },
+          {
+            id: "work-cleanup-w-running",
+            workId: "w-running",
+            workSessionId: "w-running",
+            workTitle: "Title w-running",
+            ownerSessionId: "sess-owner",
+            ownerName: "neon",
+            host: "local",
+            worktreePath: existingRunningWt,
+            branch: "hq2-work/w-running",
+            baseRef: "main",
+            dirty: true,
+            unmerged: false,
+            reason: "stale reason",
+            requestedAt: "2026-12-08T09:40:00Z",
+          },
+          {
+            id: "work-cleanup-w-valid",
+            workId: "w-valid",
+            workSessionId: "w-valid",
+            workTitle: "Title w-valid",
+            ownerSessionId: "sess-owner",
+            ownerName: "neon",
+            host: "local",
+            worktreePath: existingValidWt,
+            branch: "hq2-work/w-valid",
+            baseRef: "main",
+            dirty: true,
+            unmerged: false,
+            reason: "uncommitted changes",
+            requestedAt: "2026-12-08T09:44:00Z",
+          },
+          {
+            id: "work-cleanup-w-valid-dup",
+            workId: "w-valid",
+            workSessionId: "w-valid",
+            workTitle: "Title w-valid",
+            ownerSessionId: "sess-owner",
+            ownerName: "neon",
+            host: "local",
+            worktreePath: existingValidWt,
+            branch: "hq2-work/w-valid",
+            baseRef: "main",
+            dirty: true,
+            unmerged: false,
+            reason: "uncommitted changes",
+            requestedAt: "2026-12-08T09:44:00Z",
+          },
+          // Remote cleanup entry whose path does NOT exist locally -> MUST be preserved untouched!
+          {
+            id: "work-cleanup-w-remote-card",
+            workId: "w-remote-card",
+            workSessionId: "w-remote-card",
+            workTitle: "Remote helper",
+            ownerSessionId: "sess-remote-owner",
+            ownerName: "astra",
+            host: "mac-mini",
+            worktreePath: "/remote/path/that/does/not/exist/locally",
+            branch: "hq2-work/w-remote-card",
+            baseRef: "main",
+            dirty: true,
+            unmerged: false,
+            reason: "uncommitted changes",
+            requestedAt: "2026-12-08T09:46:00Z",
+          },
+        ],
+      };
+      writeFileSync(join(hq2Home, "state.json"), JSON.stringify(persistedState, null, 2), "utf8");
+
+      const { spawnProcess } = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({ hq2Home, spawnProcess });
+      await daemon.start({ listenSocket: false });
+
+      const snap = daemon.getSnapshot();
+      const byId = new Map(snap.sessions.map((s) => [s.id, s]));
+      const cleanupsList = snap.pendingWorkCleanups ?? [];
+
+      // 1. Stale gone worktree: card dropped, cleanupBlockedReason cleared
+      expect(cleanupsList.some((c) => c.workId === "w-gone")).toBe(false);
+      expect(byId.get("w-gone")?.work?.cleanupBlockedReason).toBeUndefined();
+
+      // 2. Missing session & non-done session cards dropped; running session's cleanupBlockedReason cleared
+      expect(cleanupsList.some((c) => c.workId === "w-missing")).toBe(false);
+      expect(cleanupsList.some((c) => c.workId === "w-running")).toBe(false);
+      expect(byId.get("w-running")?.work?.cleanupBlockedReason).toBeUndefined();
+
+      // 3. "Kept by operator" stays passive (kept reason, NO cleanup card)
+      expect(byId.get("w-kept")?.work?.cleanupBlockedReason).toBe("Kept by operator");
+      expect(cleanupsList.some((c) => c.workId === "w-kept")).toBe(false);
+
+      // 4. Unacknowledged dirty/unmerged worktrees re-materialized as live pending cards
+      const rematDirty = cleanupsList.find((c) => c.workId === "w-remat-dirty");
+      expect(rematDirty).toMatchObject({
+        id: "work-cleanup-w-remat-dirty",
+        workId: "w-remat-dirty",
+        workSessionId: "w-remat-dirty",
+        dirty: true,
+        unmerged: false,
+        reason: "uncommitted changes",
+        requestedAt: "2026-12-08T09:42:00Z",
+      });
+      const rematUnmerged = cleanupsList.find((c) => c.workId === "w-remat-unmerged");
+      expect(rematUnmerged).toMatchObject({
+        id: "work-cleanup-w-remat-unmerged",
+        workId: "w-remat-unmerged",
+        workSessionId: "w-remat-unmerged",
+        dirty: false,
+        unmerged: true,
+        reason: "2 commits ahead of main (unmerged only)",
+        requestedAt: "2026-12-08T09:43:00Z",
+      });
+
+      // 5. Duplicate w-valid deduplicated to exactly 1 entry
+      expect(cleanupsList.filter((c) => c.workId === "w-valid")).toHaveLength(1);
+
+      // 6. Remote-host entries untouched (card preserved, remote session reason preserved, no local card synthesized)
+      expect(cleanupsList.find((c) => c.workId === "w-remote-card")).toMatchObject({
+        id: "work-cleanup-w-remote-card",
+        host: "mac-mini",
+      });
+      expect(byId.get("w-remote-sess")?.work?.cleanupBlockedReason).toBe("uncommitted changes");
+      expect(cleanupsList.some((c) => c.workId === "w-remote-sess")).toBe(false);
+
+      // 7. Persisted state.json on disk reflects reconciled cleanups
+      const onDisk = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+        pendingWorkCleanups?: Array<{ workId: string }>;
+      };
+      expect((onDisk.pendingWorkCleanups ?? []).map((c) => c.workId).sort()).toEqual([
+        "w-remat-dirty",
+        "w-remat-unmerged",
+        "w-remote-card",
+        "w-valid",
+      ]);
+    });
+
+    it("11. Astra A41@1: preserves card on failed Remove, routes same-workId local/remote cleanups strictly by host, and recovers real inspectWorktreeState flags", async () => {
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a41-cleanup-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+      const localWt = join(hq2Home, "worktrees", "w100001");
+      mkdirSync(localWt, { recursive: true });
+
+      const localSession: AgentSession = {
+        id: "helper-local",
+        name: "helper-local",
+        kind: "work",
+        title: "Fix cleanup",
+        teamId: "team-1",
+        host: "local",
+        harness: "claude",
+        settings: {},
+        cwd: localWt,
+        branch: "topic",
+        tmuxSession: "hq2-work-w100001",
+        runtimeMode: "protocol",
+        desiredState: "stopped",
+        status: "completed",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: "2026-12-08T09:00:00Z",
+        lastActivityAt: "2026-12-08T09:30:00Z",
+        work: {
+          workId: "w100001",
+          ownerSessionId: "starter",
+          ownerName: "starter",
+          title: "Fix cleanup",
+          brief: "Fix cleanup",
+          worktreePath: localWt,
+          branch: "topic",
+          baseRef: "main",
+          state: "done",
+          subagentsAllowed: true,
+          passSeq: 1,
+          cleanupBlockedReason: "1 uncommitted change",
+          doneAt: "2026-12-08T09:35:00Z",
+        },
+      };
+      const localReq = {
+        id: "work-cleanup-w100001",
+        workId: "w100001",
+        workSessionId: localSession.id,
+        workTitle: "Fix cleanup",
+        ownerSessionId: "starter",
+        ownerName: "starter",
+        teamId: "team-1",
+        host: "local",
+        worktreePath: localWt,
+        branch: "topic",
+        baseRef: "main",
+        dirty: true,
+        unmerged: false,
+        reason: "1 uncommitted change",
+        requestedAt: "2026-12-08T09:35:00Z",
+      };
+      const remoteReq = {
+        ...localReq,
+        host: "satellite",
+        workSessionId: "helper-remote",
+        worktreePath: "/remote/worktrees/w100001",
+      };
+
+      const bootWith = (sessions: AgentSession[], pending: object[]) => {
+        writeFileSync(
+          join(hq2Home, "state.json"),
+          JSON.stringify({ version: 1, sessions, pendingWorkCleanups: pending, teams: [], hosts: [] }, null, 2),
+          "utf8",
+        );
+        return createTestDaemon({ hq2Home, spawnProcess: createFakeClaudeSpawner().spawnProcess });
+      };
+
+      // (a) Restores BOTH local and remote cards sharing the same workId & id
+      const d1 = bootWith([localSession], [localReq, remoteReq]);
+      expect(d1.getSnapshot().pendingWorkCleanups?.map((r) => r.host).sort()).toEqual([
+        "local",
+        "satellite",
+      ]);
+
+      // (b) Answering for offline remote host routes strictly to "satellite" and NEVER resolves the local card
+      const offlineRemoteRes = await d1.respondWorkCleanup({
+        requestId: "work-cleanup-w100001",
+        action: "keep",
+        host: "satellite",
+      });
+      expect(offlineRemoteRes.ok).toBe(false);
+      expect(offlineRemoteRes.removed).toBe(false);
+      expect(offlineRemoteRes.reason).toMatch(/Remote host "satellite" is offline/i);
+      expect(d1.getSnapshot().pendingWorkCleanups?.map((r) => r.host).sort()).toEqual([
+        "local",
+        "satellite",
+      ]);
+
+      // (c) Failed Git remove on local card returns { ok: false, removed: false } and keeps BOTH cards pending
+      const failRemoveRes = await d1.respondWorkCleanup({
+        requestId: "work-cleanup-w100001",
+        action: "remove",
+        host: "local",
+      });
+      expect(failRemoveRes.ok).toBe(false);
+      expect(failRemoveRes.removed).toBe(false);
+      expect(failRemoveRes.reason).toBeTruthy();
+      expect(d1.getSnapshot().pendingWorkCleanups?.map((r) => r.host).sort()).toEqual([
+        "local",
+        "satellite",
+      ]);
+
+      // (d) Answering Keep for host: "local" resolves ONLY the local card and preserves the remote card
+      const keepLocalRes = await d1.respondWorkCleanup({
+        requestId: "work-cleanup-w100001",
+        action: "keep",
+        host: "local",
+      });
+      expect(keepLocalRes).toMatchObject({ ok: true, removed: false, workId: "w100001" });
+      expect(d1.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["satellite"]);
+      expect(d1.getSnapshot().sessions[0]?.work?.cleanupBlockedReason).toBe("Kept by operator");
+
+      // Reload confirms local Keep stays resolved while remote card stays intact
+      const d2 = createTestDaemon({ hq2Home, spawnProcess: createFakeClaudeSpawner().spawnProcess });
+      expect(d2.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["satellite"]);
+      expect(d2.getSnapshot().sessions[0]?.work?.cleanupBlockedReason).toBe("Kept by operator");
+
+      // (e) Removing the local worktree on disk drops ONLY the local card on reload, never the remote card with same workId
+      const localUnack: AgentSession = {
+        ...localSession,
+        work: { ...localSession.work!, cleanupBlockedReason: "1 uncommitted change" },
+      };
+      rmSync(localWt, { recursive: true, force: true });
+      const d3 = bootWith([localUnack], [localReq, remoteReq]);
+      expect(d3.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["satellite"]);
+      expect(d3.getSnapshot().sessions[0]?.work?.cleanupBlockedReason).toBeUndefined();
+
+      // (f) Real inspectWorktreeState reason formats recover accurate dirty/unmerged flags
+      const gitWt = join(hq2Home, "worktrees", "w-git-unmerged");
+      mkdirSync(gitWt, { recursive: true });
+      const runGit = (...args: string[]) =>
+        execFileSync(
+          "git",
+          [
+            "-C",
+            gitWt,
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            ...args,
+          ],
+          { stdio: "pipe" },
+        );
+      runGit("init", "-b", "main");
+      runGit("commit", "--allow-empty", "-m", "base");
+      runGit("checkout", "-b", "topic");
+      runGit("commit", "--allow-empty", "-m", "unmerged helper work");
+      const inspected = await inspectWorktreeState({
+        repoRoot: gitWt,
+        worktreePath: gitWt,
+        branch: "topic",
+        baseRef: "main",
+      });
+      expect(inspected).toMatchObject({ dirty: false, merged: false });
+
+      const unmergedOnlySession: AgentSession = {
+        ...localSession,
+        id: "helper-unmerged",
+        cwd: gitWt,
+        work: {
+          ...localSession.work!,
+          workId: "w-git-unmerged",
+          worktreePath: gitWt,
+          cleanupBlockedReason: inspected.reason!,
+        },
+      };
+      const dirtyAndUnmergedWt = join(hq2Home, "worktrees", "w-both");
+      const unknownErrWt = join(hq2Home, "worktrees", "w-unknown");
+      mkdirSync(dirtyAndUnmergedWt, { recursive: true });
+      mkdirSync(unknownErrWt, { recursive: true });
+      const bothSession: AgentSession = {
+        ...localSession,
+        id: "helper-both",
+        cwd: dirtyAndUnmergedWt,
+        work: {
+          ...localSession.work!,
+          workId: "w-both",
+          worktreePath: dirtyAndUnmergedWt,
+          cleanupBlockedReason: "2 uncommitted changes; branch topic is not merged into main",
+        },
+      };
+      const unknownSession: AgentSession = {
+        ...localSession,
+        id: "helper-unknown",
+        cwd: unknownErrWt,
+        work: {
+          ...localSession.work!,
+          workId: "w-unknown",
+          worktreePath: unknownErrWt,
+          cleanupBlockedReason: "git worktree remove failed",
+        },
+      };
+
+      const d4 = bootWith([unmergedOnlySession, bothSession, unknownSession], []);
+      const cleanups4 = d4.getSnapshot().pendingWorkCleanups ?? [];
+      expect(cleanups4.find((r) => r.workId === "w-git-unmerged")).toMatchObject({
+        reason: inspected.reason,
+        dirty: false,
+        unmerged: true,
+      });
+      expect(cleanups4.find((r) => r.workId === "w-both")).toMatchObject({
+        dirty: true,
+        unmerged: true,
+      });
+      expect(cleanups4.find((r) => r.workId === "w-unknown")).toMatchObject({
+        dirty: true,
+        unmerged: false,
+      });
+    });
+
+    it("12. Astra A41@2: concurrent remote+local Keep never resurrects local card, and hub forwards host: 'local' to remote daemon whose own alias is 'local'", async () => {
+      const makeCleanupFixture = () => {
+        const home = mkdtempSync(join(tmpdir(), "hq2-a41v2-"));
+        cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+        const wtPath = join(home, "worktrees", "w100001");
+        mkdirSync(wtPath, { recursive: true });
+        const session: AgentSession = {
+          id: "helper-session",
+          name: "helper",
+          kind: "work",
+          title: "Fix",
+          teamId: "team-1",
+          host: "local",
+          harness: "claude",
+          settings: {},
+          cwd: wtPath,
+          branch: "topic",
+          tmuxSession: "hq2-work-w100001",
+          runtimeMode: "protocol",
+          desiredState: "stopped",
+          status: "completed",
+          attachedClients: 0,
+          queuedWakeups: [],
+          restartCountWindow: [],
+          createdAt: "2026-12-08T09:00:00Z",
+          lastActivityAt: "2026-12-08T09:30:00Z",
+          work: {
+            workId: "w100001",
+            ownerSessionId: "starter",
+            ownerName: "starter",
+            title: "Fix",
+            brief: "Fix",
+            worktreePath: wtPath,
+            branch: "topic",
+            baseRef: "main",
+            state: "done",
+            subagentsAllowed: true,
+            passSeq: 1,
+            cleanupBlockedReason: "1 uncommitted change",
+            doneAt: "2026-12-08T09:35:00Z",
+          },
+        };
+        const req = {
+          id: "work-cleanup-w100001",
+          workId: "w100001",
+          workSessionId: session.id,
+          workTitle: "Fix",
+          ownerSessionId: "starter",
+          ownerName: "starter",
+          teamId: "team-1",
+          host: "local",
+          worktreePath: wtPath,
+          branch: "topic",
+          baseRef: "main",
+          dirty: true,
+          unmerged: false,
+          reason: "1 uncommitted change",
+          requestedAt: "2026-12-08T09:35:00Z",
+        };
+        const boot = (pending: object[]) => {
+          writeFileSync(
+            join(home, "state.json"),
+            JSON.stringify({ version: 1, sessions: [session], pendingWorkCleanups: pending, teams: [], hosts: [] }),
+            "utf8",
+          );
+          return createTestDaemon({ hq2Home: home, spawnProcess: createFakeClaudeSpawner().spawnProcess });
+        };
+        return { req, boot };
+      };
+
+      // (a) Concurrent remote Keep (deferred ack) + local Keep -> late remote ack MUST NOT resurrect local card!
+      const f1 = makeCleanupFixture();
+      const remoteCopy = {
+        ...f1.req,
+        host: "satellite",
+        workSessionId: "remote-session",
+        worktreePath: "/remote/worktrees/w100001",
+      };
+      const daemon = f1.boot([f1.req, remoteCopy]);
+      let resolveRemoteAck!: (value: { ok: boolean; removed: boolean; workId?: string }) => void;
+      const remoteReply = new Promise<{ ok: boolean; removed: boolean; workId?: string }>((r) => {
+        resolveRemoteAck = r;
+      });
+      const fakeProxy = {
+        state: { status: "connected" },
+        dispose: () => {},
+        call: (method: string) =>
+          method === "work.cleanupAnswer"
+            ? remoteReply
+            : Promise.resolve({ sessions: [], teams: [], hosts: [], pendingWorkCleanups: [] }),
+      };
+      (daemon as unknown as { remoteProxies: Map<string, typeof fakeProxy> }).remoteProxies.set(
+        "satellite",
+        fakeProxy,
+      );
+
+      const pendingRemoteCall = daemon.respondWorkCleanup({
+        host: "satellite",
+        requestId: f1.req.id,
+        action: "keep",
+      });
+      expect(
+        await daemon.respondWorkCleanup({ host: "local", requestId: f1.req.id, action: "keep" }),
+      ).toMatchObject({ ok: true, removed: false });
+      expect(daemon.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["satellite"]);
+
+      resolveRemoteAck({ ok: true, removed: false, workId: f1.req.workId });
+      expect(await pendingRemoteCall).toMatchObject({ ok: true });
+      expect(daemon.getSnapshot().pendingWorkCleanups ?? []).toEqual([]);
+
+      // (b) Hub forwards `host: "local"` to remote daemon whose own alias is `"local"`, preserving hub's local card
+      const hub = makeCleanupFixture();
+      const peer = makeCleanupFixture();
+      const destination = peer.boot([peer.req]);
+      const origin = hub.boot([hub.req, { ...peer.req, host: "satellite" }]);
+      const forwardedHosts: Array<string | undefined> = [];
+      const peerProxy = {
+        state: { status: "connected" },
+        dispose: () => {},
+        call: (method: string, params: Parameters<typeof destination.respondWorkCleanup>[0]) => {
+          if (method === "work.cleanupAnswer") {
+            forwardedHosts.push(params.host);
+            return destination.respondWorkCleanup(params);
+          }
+          return Promise.resolve(destination.getSnapshot());
+        },
+      };
+      (origin as unknown as { remoteProxies: Map<string, typeof peerProxy> }).remoteProxies.set(
+        "satellite",
+        peerProxy,
+      );
+
+      const fwdRes = await origin.respondWorkCleanup({
+        requestId: peer.req.id,
+        host: "satellite",
+        action: "keep",
+      });
+      expect(fwdRes).toMatchObject({ ok: true, removed: false });
+      expect(forwardedHosts).toEqual(["local"]);
+      expect(destination.getSnapshot().pendingWorkCleanups ?? []).toHaveLength(0);
+      expect(origin.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["local"]);
     });
   });
 });

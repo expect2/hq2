@@ -673,7 +673,10 @@ export function buildActivityItems(options: {
     const team = req.teamId ? teamsById.get(req.teamId) : undefined;
     const shortPath = shortenHome(req.worktreePath);
     awaiting.push({
-      id: `work-cleanup:${req.id}`,
+      id:
+        req.host && req.host !== "local"
+          ? `work-cleanup:${req.host}:${req.id}`
+          : `work-cleanup:${req.id}`,
       group: "awaiting",
       kind: "work_cleanup",
       title: `Worktree cleanup: ${req.workId}`,

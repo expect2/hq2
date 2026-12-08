@@ -680,6 +680,7 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     const remoteHome = join(base, "remote-hq2");
     mkdirSync(localHome, { recursive: true });
     mkdirSync(remoteHome, { recursive: true });
+    mkdirSync(join(base, "wt-r1"), { recursive: true });
 
     const now = new Date().toISOString();
     const remoteWorkSession: AgentSession = {
@@ -711,7 +712,8 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
         worktreePath: join(base, "wt-r1"),
         branch: "hq2-work/w_rem01",
         baseRef: "main",
-        state: "review",
+        state: "done",
+        cleanupBlockedReason: "Uncommitted changes",
         subagentsAllowed: false,
         passSeq: 1,
       },

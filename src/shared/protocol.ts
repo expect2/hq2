@@ -1174,6 +1174,7 @@ export interface WorkListItem {
 export interface RespondWorkCleanupParams {
   requestId: string;
   action: "remove" | "keep";
+  host?: string;
 }
 
 export interface ImportSessionParams {
