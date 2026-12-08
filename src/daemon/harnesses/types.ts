@@ -27,6 +27,12 @@ export interface HarnessBuildContext {
   isTeamSession: boolean;
   socketPath: string;
   hq2Bin?: string;
+  /**
+   * Reuse this harness conversation id instead of minting a new one (start, or the destination of
+   * a fork). hq2 passes it when it already recorded an id the harness hasn't written yet, so the
+   * launched process and hq2's record agree. Harnesses that can't choose an id ignore it.
+   */
+  preassignedSessionId?: string;
 }
 
 export interface HarnessResumeContext {
