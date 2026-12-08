@@ -74,7 +74,7 @@ The generated Next.js project includes all `@vercel/board` Slack connector depen
    cd ./board-slack-sync && npm install && vercel deploy --prod
    ```
 
-2. Configure your **Vercel Connect Slack trigger** to forward Slack events to `https://<your-deployment>/api/board`.
+2. Configure your **Vercel Connect Slack trigger** to forward Slack events to `https://<your-deployment>/api/board/webhooks/slack`.
 3. Invite the Slack bot into each mapped private Slack channel (`/invite @<your-slack-bot>`).
 4. Grab your deployment's Vercel project ID (`prj_...` from `.vercel/project.json`), inspect existing grants first, then lock down grants, enable single-document attachments, and pair your hosted Slack identity:
 

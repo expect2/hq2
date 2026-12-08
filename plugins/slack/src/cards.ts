@@ -7,6 +7,33 @@ export const ACTION_APPROVAL_DENY = "hq2_approval_deny";
 export const SLACK_SECTION_TEXT_LIMIT = 3000;
 const DETAIL_CODE_BUDGET = 2200;
 
+const FILE_MODIFICATION_TOOL_RE =
+  /\b(?:file\s*change|edit|write|patch|apply_patch|multiedit|notebookedit)\b/i;
+const FILE_MODIFICATION_TITLE_RE = /approve\s+file\s+changes?/i;
+const FILE_WRITE_TOOL_RE = /\b(?:write|write_file|create_file)\b/i;
+const INCOMPLETE_FILE_CHANGE_NOTE =
+  "File change details are incomplete for phone review — decide in hq2 Activity";
+
+function isFileModificationSummary(summary: Pick<ApprovalCardSummary, "toolName" | "title">): boolean {
+  return (
+    FILE_MODIFICATION_TOOL_RE.test(summary.toolName ?? "") ||
+    FILE_MODIFICATION_TITLE_RE.test(summary.title ?? "")
+  );
+}
+
+function hasCompleteProposedEditSummary(
+  summary: Pick<ApprovalCardSummary, "toolName" | "proposedEdit">,
+): boolean {
+  const edit = summary.proposedEdit;
+  if (!edit || typeof edit.filePath !== "string" || !edit.filePath.trim()) {
+    return false;
+  }
+  if (typeof edit.newText !== "string") {
+    return false;
+  }
+  return FILE_WRITE_TOOL_RE.test(summary.toolName ?? "") || typeof edit.oldText === "string";
+}
+
 export interface SlackTextObject {
   type: "plain_text" | "mrkdwn";
   text: string;
@@ -60,7 +87,7 @@ function sanitizeCodeBlock(input: string, maxLen = DETAIL_CODE_BUDGET): string {
 }
 
 function escapeFenceRaw(input: string): string {
-  return redactSecretsInText(input).replace(/\r\n/g, "\n").trim().replace(/```/g, "`\u200b``");
+  return redactSecretsInText(input).replace(/\r\n/g, "\n").replace(/```/g, "`\u200b``");
 }
 
 function formatFullProposedEdit(edit: NonNullable<ApprovalCardSummary["proposedEdit"]>): string {
@@ -235,7 +262,10 @@ export function buildApprovalCard(item: SlackPendingInteractionItem): SlackCardP
     300,
   );
 
-  if (item.singleActionEligible === true && !actionTruncated) {
+  const incompleteFileChange =
+    isFileModificationSummary(summary) && !hasCompleteProposedEditSummary(summary);
+
+  if (item.singleActionEligible === true && !actionTruncated && !incompleteFileChange) {
     const buttonValue = JSON.stringify({
       sessionId: item.sessionId,
       interactionId: item.interaction.id,
@@ -269,6 +299,11 @@ export function buildApprovalCard(item: SlackPendingInteractionItem): SlackCardP
     blocks.push({
       type: "context",
       elements: [{ type: "mrkdwn", text: `:warning: ${note}` }],
+    });
+  } else if (incompleteFileChange) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: `:warning: ${INCOMPLETE_FILE_CHANGE_NOTE}` }],
     });
   } else {
     blocks.push({

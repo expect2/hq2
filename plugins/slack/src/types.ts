@@ -92,6 +92,8 @@ export interface ActiveApprovalCard {
   host: string;
   teamId?: string;
   summary: ApprovalCardSummary;
+  /** True only when the rendered Slack card actually offered Allow once / Deny buttons. */
+  actionable?: boolean;
   paused?: boolean;
   /** Terminal status waiting to be persisted to Slack after a transient `chat.update` failure. */
   pendingTerminalStatus?: string;

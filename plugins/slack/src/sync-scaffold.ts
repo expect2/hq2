@@ -248,10 +248,10 @@ ${mappingTable}
    vercel deploy --prod
    \`\`\`
 
-2. Configure your **Vercel Connect Slack trigger** to forward Slack events to your deployed route:
+2. Configure your **Vercel Connect Slack trigger** to forward Slack events to your deployed Slack webhook route:
 
    \`\`\`text
-   https://<your-deployment>/api/board
+   https://<your-deployment>/api/board/webhooks/slack
    \`\`\`
 
 3. Invite the Slack bot into each mapped private Slack channel so Slack delivers events to the connector:

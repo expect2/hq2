@@ -632,10 +632,13 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
         "hq2 config pair-human add slack:<U_SLACK_USER_ID> --principal <prj_...>",
       ]);
 
-      // README documents Vercel Connect Slack trigger URL + /invite step
+      // README documents Vercel Connect Slack trigger webhook URL + /invite step
       const readme = rendered.files["README.md"]!;
-      expect(readme).toContain("https://<your-deployment>/api/board");
+      expect(readme).toContain("https://<your-deployment>/api/board/webhooks/slack");
       expect(readme).toContain("/invite @");
+      expect(
+        readFileSync(resolve(import.meta.dirname, "..", "docs", "slack.md"), "utf8"),
+      ).toContain("/api/board/webhooks/slack");
 
       // Generated pair-human command matches real Part 1 hosted Slack author shape
       const pairCmd = rendered.setupCommands
@@ -1754,6 +1757,222 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       expect(digestPreview.stdout).toContain("#core");
       expect(digestPreview.stdout).not.toContain("secret-agent");
       expect(digestPreview.stdout).not.toContain("Private prompt");
+    });
+
+    it("guards incomplete file changes + non-actionable cards, preserves indentation whitespace, handles recipient re-pair mid-post, and retains withdrawal during final policy refresh (A48@2)", async () => {
+      // 1. Incomplete file change renders ZERO buttons even if singleActionEligible=true, and non-actionable cards refuse forged button taps
+      const incompleteFileChange = makePendingItem({
+        singleActionEligible: true,
+        interaction: {
+          id: "int-incomplete-edit",
+          kind: "permission",
+          toolName: "Edit",
+          title: "Approve file changes?",
+          detail: "Adjust formatting",
+          options: [
+            { id: "allow", label: "Allow once", decision: "allow" },
+            { id: "deny", label: "Deny", decision: "deny" },
+          ],
+          requestedAt: "2026-12-08T10:00:00.000Z",
+        },
+      });
+      const incompleteCard = buildApprovalCard(incompleteFileChange);
+      expect(incompleteCard.blocks.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(incompleteCard)).toContain("File change details are incomplete");
+
+      // 2. Indentation-only proposedEdit preserves literal leading spaces inside fenced code blocks
+      const indentCard = buildApprovalCard(
+        makePendingItem({
+          singleActionEligible: true,
+          interaction: {
+            id: "int-indent",
+            kind: "permission",
+            toolName: "Edit",
+            title: "Edit example.py",
+            detail: "example.py",
+            proposedEdit: {
+              filePath: "example.py",
+              oldText: "    return 1",
+              newText: "        return 1",
+            },
+            options: [
+              { id: "allow", label: "Allow once", decision: "allow" },
+              { id: "deny", label: "Deny", decision: "deny" },
+            ],
+            requestedAt: "2026-12-08T10:00:00.000Z",
+          },
+        }),
+      );
+      expect(indentCard.blocks.some((b) => b.type === "actions")).toBe(true);
+      const indentSections = indentCard.blocks
+        .filter((b): b is Extract<SlackBlock, { type: "section" }> => b.type === "section")
+        .map((b) => b.text.text)
+        .join("\n");
+      expect(indentSections).toContain("\n    return 1\n");
+      expect(indentSections).toContain("\n        return 1\n");
+
+      // 3. Forged block_actions against a posted non-actionable card is ignored fail-closed (0 respondApprovalOnce calls)
+      const slack0 = createFakeSlackHarness();
+      const secrets0 = new MemorySecretStore({ botToken: "xoxb-test-bot", appToken: "xapp-test-app" });
+      const host0 = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_PAIRED_1",
+            dmChannelId: "D_PAIR_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+      });
+      const rt0 = createSlackPluginRuntime(host0.ctx, {
+        secretStore: secrets0,
+        api: slack0.api,
+        webSocketFactory: slack0.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => rt0.dispose());
+      await rt0.activate();
+      await host0.emitEvent({ type: "interaction.requested", ...incompleteFileChange });
+      expect(rt0.getConfig().activeCards["local:s-nova:int-incomplete-edit"]?.actionable).toBe(false);
+      await rt0.handleInteractive({
+        type: "block_actions",
+        user: { id: "U_PAIRED_1" },
+        channel: { id: slack0.postedMessages[0]!.channel },
+        message: { ts: slack0.postedMessages[0]!.ts },
+        actions: [
+          {
+            action_id: ACTION_APPROVAL_ALLOW_ONCE,
+            value: JSON.stringify({
+              sessionId: incompleteFileChange.sessionId,
+              interactionId: incompleteFileChange.interaction.id,
+              host: incompleteFileChange.host,
+            }),
+          },
+        ],
+      });
+      expect(host0.respondCalls).toHaveLength(0);
+
+      // 4. Re-pairing --user mid-post retires the old-DM card and keeps the only active card in the new DM
+      const slack1 = createFakeSlackHarness();
+      const secrets1 = new MemorySecretStore({ botToken: "xoxb-test-bot", appToken: "xapp-test-app" });
+      const raceItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-gen-race" },
+      });
+      const host1 = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U11111111",
+            dmChannelId: "D_OLD_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+      });
+      vi.spyOn(slack1.api, "openDmChannel").mockResolvedValue("D_NEW_2");
+      let markPostStarted!: () => void;
+      const postStarted = new Promise<void>((r) => {
+        markPostStarted = r;
+      });
+      let releaseOldPost!: () => void;
+      const oldPostGate = new Promise<void>((r) => {
+        releaseOldPost = r;
+      });
+      const origPost1 = slack1.api.postMessage.bind(slack1.api);
+      vi.spyOn(slack1.api, "postMessage")
+        .mockImplementationOnce(async (token, params) => {
+          markPostStarted();
+          await oldPostGate;
+          return await origPost1(token, params);
+        })
+        .mockImplementation(async (token, params) => await origPost1(token, params));
+
+      const rt1 = createSlackPluginRuntime(host1.ctx, {
+        secretStore: secrets1,
+        api: slack1.api,
+        webSocketFactory: slack1.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => rt1.dispose());
+      await rt1.activate();
+      host1.setPendingInteractions([raceItem]);
+
+      const oldPostPromise = rt1.handleEvent({ type: "interaction.requested", ...raceItem });
+      await postStarted;
+      const reparentPromise = rt1.handleCli(["setup", "--user", "U22222222"]);
+      await new Promise((r) => setTimeout(r, 15));
+      releaseOldPost();
+      await Promise.all([oldPostPromise, reparentPromise]);
+      await rt1.reconcilePendingInteractions();
+
+      expect(rt1.getConfig().slackUserId).toBe("U22222222");
+      expect(Object.values(rt1.getConfig().activeCards).map((c) => c.channel)).toEqual(["D_NEW_2"]);
+      expect(
+        slack1.updatedMessages.some(
+          (u) =>
+            u.channel === "D_OLD_1" &&
+            JSON.stringify(u.blocks).includes("Recipient changed — moved to updated DM"),
+        ),
+      ).toBe(true);
+
+      // 5. Withdrawal arriving during post's final getPluginApprovalConfig() lookup still settles card cleanly
+      const slack2 = createFakeSlackHarness();
+      const secrets2 = new MemorySecretStore({ botToken: "xoxb-test-bot", appToken: "xapp-test-app" });
+      const host2 = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U11111111",
+            dmChannelId: "D_PAIR_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+      });
+      let markPolicyStarted!: () => void;
+      const policyStarted = new Promise<void>((r) => {
+        markPolicyStarted = r;
+      });
+      let releasePolicy!: () => void;
+      const policyGate = new Promise<void>((r) => {
+        releasePolicy = r;
+      });
+      const rt2 = createSlackPluginRuntime(host2.ctx, {
+        secretStore: secrets2,
+        api: slack2.api,
+        webSocketFactory: slack2.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => rt2.dispose());
+      await rt2.activate();
+
+      vi.spyOn(host2.ctx, "getPluginApprovalConfig")
+        .mockResolvedValueOnce({ enabled: true })
+        .mockImplementationOnce(async () => {
+          markPolicyStarted();
+          await policyGate;
+          return { enabled: true };
+        });
+
+      const policyRaceItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-policy-race" },
+      });
+      const postPromise2 = rt2.handleEvent({ type: "interaction.requested", ...policyRaceItem });
+      await policyStarted;
+      const withdrawPromise2 = rt2.handleEvent({
+        type: "interaction.withdrawn",
+        sessionId: policyRaceItem.sessionId,
+        interactionId: policyRaceItem.interaction.id,
+        host: policyRaceItem.host,
+      });
+      releasePolicy();
+      await Promise.all([withdrawPromise2, postPromise2]);
+
+      expect(
+        Object.values(rt2.getConfig().activeCards).filter((c) => !c.pendingTerminalStatus),
+      ).toHaveLength(0);
+      expect(slack2.updatedMessages.some((u) => u.text.includes("Withdrawn"))).toBe(true);
     });
   });
 });
