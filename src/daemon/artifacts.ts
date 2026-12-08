@@ -86,9 +86,14 @@ export interface AnnotateArtifactInput {
   startLine?: number;
   endLine?: number;
   stopId?: string;
+  /** CSS-like element path inside an HTML part (see `ArtifactAnnotationAnchor.elementPath`). */
+  elementPath?: string;
   threadMessageId?: string;
   idempotencyKey?: string;
 }
+
+/** Maximum stored length of an HTML element path anchor. */
+export const MAX_ELEMENT_PATH_LENGTH = 512;
 
 export interface AnnotateArtifactResult {
   ok: true;
@@ -800,6 +805,13 @@ export class ArtifactStore {
     if (input.stopId) anchor.stopId = input.stopId;
     if (input.startLine !== undefined) anchor.startLine = input.startLine;
     if (input.endLine !== undefined) anchor.endLine = input.endLine;
+    const elementPath = input.elementPath?.trim();
+    if (elementPath) {
+      if (elementPath.length > MAX_ELEMENT_PATH_LENGTH) {
+        throw new Error(`Element path is longer than ${MAX_ELEMENT_PATH_LENGTH} characters.`);
+      }
+      anchor.elementPath = elementPath;
+    }
 
     let partName = input.part?.trim();
     let matchedChangeFile: ArtifactChangedFile | undefined;
@@ -864,10 +876,21 @@ export class ArtifactStore {
       } else {
         candidates = findQuoteOccurrences(content, input.quote);
       }
-      if (candidates.length === 0) {
+      // A quote picked from a rendered HTML part may not match its source verbatim (text split across
+      // tags, entities, collapsed whitespace). When the element path pins the spot, keep the quote as-is.
+      const anchoredByElement = Boolean(anchor.elementPath) && partObj?.kind === "html";
+      const occurrenceOutOfRange =
+        input.occurrence !== undefined && !candidates[input.occurrence - 1];
+      const keepElementQuote =
+        anchoredByElement &&
+        (candidates.length === 0 ||
+          (candidates.length > 1 && input.occurrence === undefined) ||
+          occurrenceOutOfRange);
+      if (keepElementQuote) {
+        anchor.quote = input.quote;
+      } else if (candidates.length === 0) {
         throw new Error(`Quoted text not found in ${revision.ref} (${partName}).`);
-      }
-      if (candidates.length > 1 && input.occurrence === undefined) {
+      } else if (candidates.length > 1 && input.occurrence === undefined) {
         return {
           ok: false,
           ambiguous: true,
@@ -875,20 +898,21 @@ export class ArtifactStore {
           quote: input.quote,
           candidates,
         };
+      } else {
+        const idx = (input.occurrence ?? 1) - 1;
+        const chosen = candidates[idx];
+        if (!chosen) {
+          throw new Error(
+            `Occurrence ${input.occurrence} out of range for quote in ${revision.ref} (${partName}); found ${candidates.length} match(es).`,
+          );
+        }
+        anchor.quote = input.quote;
+        anchor.occurrence = chosen.occurrence;
+        anchor.contextBefore = input.contextBefore ?? chosen.contextBefore;
+        anchor.contextAfter = input.contextAfter ?? chosen.contextAfter;
+        anchor.startLine = input.startLine ?? chosen.line;
+        anchor.endLine = input.endLine ?? chosen.line + input.quote.split("\n").length - 1;
       }
-      const idx = (input.occurrence ?? 1) - 1;
-      const chosen = candidates[idx];
-      if (!chosen) {
-        throw new Error(
-          `Occurrence ${input.occurrence} out of range for quote in ${revision.ref} (${partName}); found ${candidates.length} match(es).`,
-        );
-      }
-      anchor.quote = input.quote;
-      anchor.occurrence = chosen.occurrence;
-      anchor.contextBefore = input.contextBefore ?? chosen.contextBefore;
-      anchor.contextAfter = input.contextAfter ?? chosen.contextAfter;
-      anchor.startLine = input.startLine ?? chosen.line;
-      anchor.endLine = input.endLine ?? chosen.line + input.quote.split("\n").length - 1;
     }
 
     const annotation: ArtifactAnnotation = {

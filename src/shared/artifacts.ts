@@ -111,6 +111,11 @@ export interface ArtifactAnnotationAnchor {
   endLine?: number;
   /** Optional walkthrough stop ID when asked from a walkthrough stop. */
   stopId?: string;
+  /**
+   * CSS-like element path inside an HTML part (e.g. `#pricing > p:nth-of-type(2)`), captured by the
+   * review page's in-frame anchor reporter. Used to highlight the element when the note is reopened.
+   */
+  elementPath?: string;
 }
 
 export interface ArtifactAnnotation {

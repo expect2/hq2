@@ -2621,10 +2621,11 @@ export class Hq2Daemon {
 
     if (!res.deduplicated) {
       const ann = res.annotation;
+      const elementSuffix = ann.anchor.elementPath ? `, element \`${ann.anchor.elementPath}\`` : "";
       const quotePrefix = ann.anchor.quote
-        ? `> "${ann.anchor.quote}"${ann.anchor.part ? ` (${ann.anchor.part})` : ""}\n`
+        ? `> "${ann.anchor.quote}"${ann.anchor.part ? ` (${ann.anchor.part}${elementSuffix})` : ""}\n`
         : ann.anchor.part
-          ? `> on ${ann.anchor.part}\n`
+          ? `> on ${ann.anchor.part}${elementSuffix}\n`
           : "";
       const threadText = `Annotated **${ann.revisionRef}**:\n${quotePrefix}${ann.text}`;
 
@@ -2809,9 +2810,14 @@ export class Hq2Daemon {
             (matchedAnnotation?.anchor.part &&
               parsed.revision.change?.files.some((f) => f.path === matchedAnnotation.anchor.part))
           ? "diff"
-          : matchedAnnotation?.anchor.part
-            ? "read"
-            : undefined);
+          : matchedAnnotation?.anchor.part &&
+              parsed.revision.parts.some(
+                (p) => p.kind === "html" && p.name === matchedAnnotation.anchor.part,
+              )
+            ? "preview"
+            : matchedAnnotation?.anchor.part
+              ? "read"
+              : undefined);
     // For walkthrough annotations, route by the stored stopId (two stops can target the same file; review 630)
     const effectiveTarget =
       effectiveView === "walkthrough" && matchedAnnotation?.anchor.stopId
@@ -2849,16 +2855,19 @@ export class Hq2Daemon {
       }
     }
 
-    // Direct HTML preview action -> hq2's own isolated preview directly (never goes through ide2)
+    // Direct HTML preview action -> hq2's own trusted review page focused on that HTML part, so the
+    // reviewer can annotate elements inside the sandboxed frame (never goes through ide2).
     if (effectiveView === "preview") {
       const htmlPart =
         (effectiveTarget &&
           parsed.revision.parts.find((p) => p.kind === "html" && p.name === effectiveTarget)) ||
         parsed.revision.parts.find((p) => p.kind === "html");
-      const base = this.artifactServer.getBaseUrl();
-      if (htmlPart?.storedRelPath && base) {
+      if (htmlPart && baseFallbackUrl) {
+        const previewQs = new URLSearchParams();
+        previewQs.set("part", htmlPart.name);
+        if (effectiveNoteId) previewQs.set("note", effectiveNoteId);
         return {
-          url: `${base}/raw/${encodeURIComponent(urlRef)}/${parsed.revision.number}/${htmlPart.storedRelPath}`,
+          url: `${baseFallbackUrl}?${previewQs.toString()}`,
           ref: displayOpenedRef,
           usedIde2: false,
           reusedTab: false,
