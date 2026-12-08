@@ -56,6 +56,8 @@ export interface ModalHostProps {
   onTeamCreated?: (result: { team: Team; sessions: AgentSession[] }) => void;
   /** Called with the new agent, after Add Teammate added one. */
   onMemberAdded?: (session: AgentSession) => void;
+  /** Opens Team Settings for a team from Settings → Teams. When absent, Settings hides the Teams section. */
+  onOpenTeamSettings?: (team: Team) => void;
 }
 
 /** Appearance prefs reported by Settings (the persisted `TuiPrefs`; all fields optional). */
@@ -86,6 +88,7 @@ export function ModalHost(props: ModalHostProps) {
     newTeamWithAgents,
     onTeamCreated,
     onMemberAdded,
+    onOpenTeamSettings,
   } = props;
   const app = useApp();
   const availableHarnesses = useMemo(
@@ -300,6 +303,8 @@ export function ModalHost(props: ModalHostProps) {
           }}
           onAddHost={(h) => backend.addHost(h)}
           onRemoveHost={(alias) => backend.removeHost(alias)}
+          teams={snapshot.teams}
+          onOpenTeamSettings={onOpenTeamSettings}
           onClose={onClose}
           onAppearanceChange={onAppearanceChange}
         />

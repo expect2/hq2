@@ -201,6 +201,15 @@ const MODALS: Array<{ name: string; title: string; node: () => ReactNode }> = [
     node: () => <SettingsModal {...settingsProps({ initialSection: "appearance" })} />,
   },
   {
+    name: "SettingsModal (teams)",
+    title: "hq2 Settings · Teams",
+    node: () => (
+      <SettingsModal
+        {...settingsProps({ initialSection: "teams", teams: [team], onOpenTeamSettings: vi.fn() })}
+      />
+    ),
+  },
+  {
     name: "SettingsModal (templates)",
     title: "Templates & System Prompts",
     node: () => <SettingsModal {...settingsProps({ initialSection: "templates" })} />,
@@ -508,6 +517,91 @@ describe("Settings → Appearance", () => {
 
   it("keeps the ground pure black in every theme", () => {
     for (const p of Object.values(THEMES)) expect(p.paper).toBe("#0a0a0c");
+  });
+});
+
+describe("Settings → Teams", () => {
+  const helperTeam: Team = {
+    ...team,
+    id: "team-2",
+    name: "hq2-improve",
+    ephemeralMaxPerAgent: 4,
+    ephemeralEffort: "high",
+    ephemeralSubagents: "off",
+  };
+
+  it.each([
+    [80, 24],
+    [140, 36],
+  ])("lists every team with a helper summary and ↵ opens its Team Settings at %ix%i", async (columns, rows) => {
+    const onOpenTeamSettings = vi.fn();
+    const tui = await renderTui(
+      <SettingsModal
+        {...settingsProps({ initialSection: "teams", teams: [team, helperTeam], onOpenTeamSettings })}
+      />,
+      { columns, rows },
+    );
+    await tui.settle();
+    const frame = tui.lastFrame();
+    expectSingleClosedFrame(frame, columns);
+    expect(bracketedKeyHints(frame)).toEqual([]);
+    // Teams sits right after Board in the nav and has no single-letter shortcut.
+    const lines = frame.split("\n");
+    const boardRow = lines.findIndex((l) => /Board\s+B\s*│/.test(l));
+    expect(lines[boardRow + 1]).toMatch(/Teams\s+│/);
+    expect(frame).toContain("#payments");
+    expect(frame).toContain("#hq2-improve");
+    // Defaults: 10 helpers per agent, effort inherit, helpers' subagents follow the team (on).
+    if (columns === 80) {
+      expect(frame).toContain("Helpers per agent 10 · effort inherit · subagents on");
+      expect(frame).toContain("Helpers per agent 4 · effort high · subagents off");
+    } else {
+      expect(frame).toContain("Helpers per agent 10 · helper effort inherit · helpers may use subagents: on");
+      expect(frame).toContain("Helpers per agent 4 · helper effort high · helpers may use subagents: off");
+    }
+    expect(frame).toMatch(/↵ team settings/);
+
+    // ↓ then ↵ opens the second team's settings.
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(onOpenTeamSettings).toHaveBeenCalledTimes(1);
+    expect(onOpenTeamSettings).toHaveBeenCalledWith(helperTeam);
+
+    // Esc returns to the section list (does not close Settings).
+    const onClose = vi.fn();
+    await tui.unmount();
+    const tui2 = await renderTui(
+      <SettingsModal {...settingsProps({ initialSection: "teams", teams: [team], onOpenTeamSettings, onClose })} />,
+      { columns, rows },
+    );
+    tui2.stdin.write("\x1b");
+    await tui2.settle();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(tui2.lastFrame()).toContain("↑↓ section");
+    await tui2.unmount();
+  });
+
+  it("shows an empty state with no teams", async () => {
+    const onOpenTeamSettings = vi.fn();
+    const tui = await renderTui(
+      <SettingsModal {...settingsProps({ initialSection: "teams", teams: [], onOpenTeamSettings })} />,
+      { columns: 80, rows: 24 },
+    );
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("No teams yet. Create one with /team.");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(onOpenTeamSettings).not.toHaveBeenCalled();
+    await tui.unmount();
+  });
+
+  it("hides the Teams section when the host cannot open Team Settings", async () => {
+    const tui = await renderTui(<SettingsModal {...settingsProps({ teams: [team] })} />, { columns: 80, rows: 24 });
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("Teams");
+    await tui.unmount();
   });
 });
 

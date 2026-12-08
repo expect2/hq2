@@ -1,18 +1,20 @@
 import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
-import type {
-  AssistantCodeEditPolicy,
-  AssistantStateSnapshot,
-  BoardAuthStatus,
-  ConfigureBoardParams,
-  EffortLevel,
-  HarnessId,
-  HarnessProbeResult,
-  HostConfig,
-  HostRuntimeState,
-  InstalledPluginStatus,
-  UpdateHq2ConfigParams,
+import {
+  DEFAULT_MAX_HELPERS_PER_AGENT,
+  type AssistantCodeEditPolicy,
+  type AssistantStateSnapshot,
+  type BoardAuthStatus,
+  type ConfigureBoardParams,
+  type EffortLevel,
+  type HarnessId,
+  type HarnessProbeResult,
+  type HostConfig,
+  type HostRuntimeState,
+  type InstalledPluginStatus,
+  type Team,
+  type UpdateHq2ConfigParams,
 } from "../../shared/protocol.js";
 import type { AllTemplatesResult } from "../../shared/templates.js";
 import { setReducedMotion } from "../animations.js";
@@ -20,6 +22,7 @@ import { sanitizePastedText } from "../clipboard.js";
 import { loadTuiPrefs, saveTuiPrefs, type TuiPrefs } from "../prefs.js";
 import { useApp, useTextPaste, useWindowSize } from "../session.js";
 import { insertTextAtCursor } from "../TextInputBox.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { applyTheme, isThemeName, T, THEMES, type ThemeName, truncate } from "../tokens.js";
 import { BoardSetupModal } from "./BoardSetupModal.js";
 import {
@@ -33,20 +36,24 @@ import {
   ErrorLine,
   FieldRow,
   InputFieldRow,
+  ListRow,
   Note,
   StatusLine,
   ToggleValue,
+  windowStart,
 } from "./dialog.js";
 import { HostModal } from "./HostModal.js";
 import { PluginModal } from "./PluginModal.js";
 import { TemplatesModal } from "./TemplatesModal.js";
 
-export type SettingsSection = "assistant" | "appearance" | "board" | "templates" | "plugins" | "hosts";
+export type SettingsSection = "assistant" | "appearance" | "board" | "teams" | "templates" | "plugins" | "hosts";
 
-const SECTIONS: Array<{ id: SettingsSection; label: string; shortcut: string }> = [
+const ALL_SECTIONS: Array<{ id: SettingsSection; label: string; shortcut: string }> = [
   { id: "assistant", label: "Assistant", shortcut: "S" },
   { id: "appearance", label: "Appearance", shortcut: "" },
   { id: "board", label: "Board", shortcut: "B" },
+  // Shown only when the host can open Team Settings (`onOpenTeamSettings`); no single-letter shortcut.
+  { id: "teams", label: "Teams", shortcut: "" },
   { id: "templates", label: "Templates", shortcut: "T" },
   { id: "plugins", label: "Plugins", shortcut: "P" },
   { id: "hosts", label: "Hosts", shortcut: "H" },
@@ -62,6 +69,21 @@ const EFFORT_CYCLE: Array<EffortLevel | undefined> = [
 ];
 
 const POLICY_CYCLE: AssistantCodeEditPolicy[] = ["ask", "read-only"];
+
+/**
+ * One-line summary of a team's helper settings, in Team Settings' words. Uses the long form when it
+ * fits `width`, else a compact form, else truncates.
+ */
+export function teamHelperSummary(team: Team, width: number): string {
+  const perAgent = team.ephemeralMaxPerAgent ?? DEFAULT_MAX_HELPERS_PER_AGENT;
+  const effort = team.ephemeralEffort ?? "inherit";
+  const eph = team.ephemeralSubagents ?? "inherit";
+  const subagents = eph === "inherit" ? (team.subagents === "off" ? "off" : "on") : eph;
+  const long = `Helpers per agent ${perAgent} · helper effort ${effort} · helpers may use subagents: ${subagents}`;
+  if (displayWidth(long) <= width) return long;
+  const short = `Helpers per agent ${perAgent} · effort ${effort} · subagents ${subagents}`;
+  return truncateToWidth(short, Math.max(1, width));
+}
 
 export interface SettingsModalProps {
   initialSection?: SettingsSection;
@@ -93,6 +115,12 @@ export interface SettingsModalProps {
    * (`applyTheme` / `setReducedMotion`) with the persisted `tui.json` prefs, so the host can re-render.
    */
   onAppearanceChange?: (prefs: TuiPrefs) => void;
+  /** Teams listed in the Teams section (`snapshot.teams`). */
+  teams?: Team[];
+  /**
+   * Opens Team Settings for a team (↵ on a Teams row). When absent, the Teams section is hidden.
+   */
+  onOpenTeamSettings?: (team: Team) => void;
   onClose(): void;
 }
 
@@ -128,9 +156,11 @@ export function appearanceEnvPins(env: NodeJS.ProcessEnv = process.env): {
 export function SettingsModal(props: SettingsModalProps) {
   const app = useApp();
   const { columns, rows } = useWindowSize();
+  const sections = props.onOpenTeamSettings ? ALL_SECTIONS : ALL_SECTIONS.filter((s) => s.id !== "teams");
+  const teams = props.teams ?? [];
   const initialIdx = Math.max(
     0,
-    SECTIONS.findIndex((s) => s.id === (props.initialSection ?? "assistant")),
+    sections.findIndex((s) => s.id === (props.initialSection ?? "assistant")),
   );
   const [sectionIdx, setSectionIdx] = useState(initialIdx);
   const sectionIdxRef = useRef(initialIdx);
@@ -193,10 +223,10 @@ export function SettingsModal(props: SettingsModalProps) {
   const [error, setError] = useState<string | null>(null);
 
   const ASSISTANT_FIELD_COUNT = 7;
-  const activeSection = SECTIONS[sectionIdx]?.id ?? "assistant";
+  const activeSection = sections[sectionIdx]?.id ?? "assistant";
 
   const updateSectionIdx = (next: number) => {
-    const norm = ((next % SECTIONS.length) + SECTIONS.length) % SECTIONS.length;
+    const norm = ((next % sections.length) + sections.length) % sections.length;
     sectionIdxRef.current = norm;
     setSectionIdx(norm);
     setStatusMsg(null);
@@ -285,6 +315,16 @@ export function SettingsModal(props: SettingsModalProps) {
     setAppearanceField(norm);
   };
 
+  // ── Teams (opens the existing Team Settings dialog) ───────────────────────────────────────────
+  const [teamIdx, setTeamIdx] = useState(0);
+  const teamIdxRef = useRef(0);
+  const updateTeamIdx = (next: number) => {
+    const n = teams.length;
+    const norm = n === 0 ? 0 : ((next % n) + n) % n;
+    teamIdxRef.current = norm;
+    setTeamIdx(norm);
+  };
+
   const commitAppearance = (partial: TuiPrefs) => {
     setError(null);
     try {
@@ -338,7 +378,7 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const applyAssistantPaste = (raw: string) => {
     if (focusPaneRef.current !== "content") return;
-    const curSec = SECTIONS[sectionIdxRef.current]?.id ?? "assistant";
+    const curSec = sections[sectionIdxRef.current]?.id ?? "assistant";
     if (curSec !== "assistant") return;
     const clean = sanitizePastedText(raw, { singleLine: true });
     if (!clean) return;
@@ -377,7 +417,7 @@ export function SettingsModal(props: SettingsModalProps) {
 
   useKeyboard((key) => {
     const curPane = focusPaneRef.current;
-    const curSec = SECTIONS[sectionIdxRef.current]?.id ?? "assistant";
+    const curSec = sections[sectionIdxRef.current]?.id ?? "assistant";
 
     if (curPane === "nav") {
       if (key.name === "escape" || key.sequence === "q") {
@@ -428,6 +468,32 @@ export function SettingsModal(props: SettingsModalProps) {
       if (key.name === "right" || key.name === "space" || key.name === "return" || key.sequence === "l") {
         key.preventDefault();
         changeAppearance(appearanceFieldRef.current, 1);
+        return;
+      }
+      return;
+    }
+
+    // Built-in `teams` section: ↑/↓ team · ↵ opens that team's Team Settings.
+    if (curSec === "teams") {
+      if (key.name === "escape") {
+        key.preventDefault();
+        updateFocusPane("nav");
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        key.preventDefault();
+        updateTeamIdx(teamIdxRef.current - 1);
+        return;
+      }
+      if (key.name === "down" || key.name === "tab" || key.sequence === "j") {
+        key.preventDefault();
+        updateTeamIdx(teamIdxRef.current + 1);
+        return;
+      }
+      if (key.name === "return" || key.name === "kpenter") {
+        key.preventDefault();
+        const team = teams[Math.min(teamIdxRef.current, teams.length - 1)];
+        if (team) props.onOpenTeamSettings?.(team);
         return;
       }
       return;
@@ -576,10 +642,14 @@ export function SettingsModal(props: SettingsModalProps) {
     ? `(auto: ${truncate(props.assistant.sourceRepoPath, 42)})`
     : "(not detected — enter path to hq2 git repo)";
 
-  const sectionLabel = SECTIONS[sectionIdx]?.label ?? "";
+  const sectionLabel = sections[sectionIdx]?.label ?? "";
   const contentFocused = focusPane === "content";
   const themeName = THEME_NAMES[themeIdx] ?? "obsidian";
   const preview = THEMES[themeName];
+  const clampedTeamIdx = Math.min(teamIdx, Math.max(0, teams.length - 1));
+  // Embedded title (2) + footer (2); each team row is 2 lines tall.
+  const teamViewport = Math.max(1, Math.floor((innerH - 4) / 2));
+  const teamStart = windowStart(teams.length, teamViewport, clampedTeamIdx);
 
   return (
     <DialogFrame
@@ -599,7 +669,7 @@ export function SettingsModal(props: SettingsModalProps) {
           border={["right"]}
           borderColor={T.border}
         >
-          {SECTIONS.map((sec, idx) => {
+          {sections.map((sec, idx) => {
             const isSel = idx === sectionIdx;
             return (
               <box
@@ -790,6 +860,46 @@ export function SettingsModal(props: SettingsModalProps) {
                   { key: "space", label: "toggle", priority: 2 },
                   { key: "esc", label: "sections", priority: 1 },
                 ]}
+              />
+            </DialogFrame>
+          ) : activeSection === "teams" ? (
+            <DialogFrame
+              embedded
+              title="Teams"
+              embeddedAside={`${teams.length} team${teams.length === 1 ? "" : "s"}`}
+              width={contentW}
+            >
+              {teams.length === 0 ? (
+                <Note width={contentW} text="No teams yet. Create one with /team." />
+              ) : (
+                teams.slice(teamStart, teamStart + teamViewport).map((team, i) => {
+                  const idx = teamStart + i;
+                  const sel = contentFocused && idx === clampedTeamIdx;
+                  return (
+                    <ListRow key={team.id} selected={sel} height={2}>
+                      <text wrapMode="none" height={1} fg={sel ? T.ink : T.dim}>
+                        {sel ? <b>{truncateToWidth(`#${team.name}`, contentW - 2)}</b> : truncateToWidth(`#${team.name}`, contentW - 2)}
+                      </text>
+                      <text wrapMode="none" height={1} fg={T.muted}>
+                        {teamHelperSummary(team, contentW - 2)}
+                      </text>
+                    </ListRow>
+                  );
+                })
+              )}
+
+              <box flexGrow={1} />
+              <DialogFooter
+                width={contentW}
+                hints={
+                  teams.length > 0
+                    ? [
+                        { key: "↑↓", label: "team", priority: 3 },
+                        { key: "↵", label: "team settings", priority: 4 },
+                        { key: "esc", label: "sections", priority: 1 },
+                      ]
+                    : [{ key: "esc", label: "sections", priority: 1 }]
+                }
               />
             </DialogFrame>
           ) : activeSection === "board" ? (

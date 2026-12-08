@@ -581,3 +581,41 @@ describe("a session is imported once", () => {
     }
   });
 });
+
+describe("Settings → Teams opens Team Settings", () => {
+  it.each([
+    [80, 24],
+    [140, 36],
+  ])("↵ on a team row closes Settings and opens that team's Team Settings at %ix%i", async (columns, rows) => {
+    const team: Team = { ...ALPHA, ephemeralMaxPerAgent: 3, ephemeralEffort: "low" };
+    const snap = makeSnapshot({ teams: [team] });
+    const updateTeamSettings = vi.fn(async () => team);
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={makeBackend(snap, { updateTeamSettings })} cwd="/repo" />,
+      { columns, rows },
+    );
+    try {
+      await tui.settle();
+      await keys(tui, "/settings", ENTER);
+      expect(tui.lastFrame()).toContain("hq2 Settings");
+      // Settings opens on Appearance: esc to the section list, then Board → Teams.
+      await keys(tui, "\x1b", DOWN, DOWN);
+      expect(tui.lastFrame()).toContain("hq2 Settings · Teams");
+      expect(tui.lastFrame()).toContain("#alpha");
+      expect(tui.lastFrame()).toContain("Helpers per agent 3 · ");
+      await keys(tui, ENTER, ENTER);
+      const frame = tui.lastFrame();
+      expect(frame).not.toContain("hq2 Settings");
+      expect(frame).toContain("Team Settings → #alpha");
+      expect(frame).toContain("‹ 3 ›");
+      expect(updateTeamSettings).not.toHaveBeenCalled();
+      // Esc closes it; /team-settings opens the same dialog on screen.
+      await keys(tui, "\x1b");
+      expect(tui.lastFrame()).not.toContain("Team Settings → #alpha");
+      await keys(tui, "/team-settings", ENTER);
+      expect(tui.lastFrame()).toContain("Team Settings → #alpha");
+    } finally {
+      await tui.unmount();
+    }
+  });
+});
