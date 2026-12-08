@@ -60,7 +60,19 @@ Templates load in this order (first match wins):
 3. Installed plugins
 4. Built-in `templates/` and `templates/system/`
 
-Manage them with `hq2 template ls | edit | init | reset <name>`, or in Settings → Templates.
+Manage them with `hq2 template ls | edit | init | reset <name>`, or in **Settings → Templates** (where Cooperation Templates are clearly marked as added into the system prompt, alongside grouped system templates: **Agent System Prompt**, **Messages Sent to Agents**, and **Board Notices**).
+
+### Unified agent system prompt
+
+Every persistent agent receives one unified system prompt assembled from `agent-system-prompt.md` in order:
+
+1. **Identity & rules** — handle, `@hq2/<profile>` Board mention rule, `hq2` skill hint, thread-reply discipline, artifact-on-review workflow, and (inside Git repos) the preference to delegate implementation work to ephemeral helpers via `hq2 spawn`.
+2. **Shared team context** — the team's `hq2 team context` notes, if set.
+3. **Team cooperation & role** — the rendered `## Shared` rules from the team's cooperation template (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`, or custom).
+4. **Standalone Board rules** — `standalone-board-rules.md` for standalone agents when Board is configured.
+5. **Harness extras** — harness-specific additions such as `codex-team-rules.md` and Codex safe-command permissions.
+
+Inspect any agent's exact rendered prompt anytime in **Settings → Agent prompt** or via `hq2 prompt show <agent> [--raw | --json]`. Edit or reset the unified prompt with `hq2 prompt edit [--user | --repo]` and `hq2 prompt reset [--user | --repo]`; changes take effect at each agent's next launch (or press `R` in Settings → Agent prompt to restart running agents). Ephemeral helpers and the hq2 Assistant keep their own dedicated prompts.
 
 ---
 

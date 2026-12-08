@@ -350,7 +350,7 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
   }
 
   buildStartCommand(ctx: HarnessBuildContext): BuiltHarnessCommand {
-    const sessionUuid = randomUUID();
+    const sessionUuid = ctx.preassignedSessionId ?? randomUUID();
     const hq2Bin = ctx.hq2Bin ?? "hq2";
     const { args, env } = buildCommonClaudeFlags(ctx.settings, {
       isTeamSession: ctx.isTeamSession,
@@ -391,6 +391,29 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
       if (existsSync(candidate)) return candidate;
     }
     return null;
+  }
+
+  /**
+   * Resume when hq2 recorded the session as persisted (and the transcript is there), or when
+   * the transcript is on disk even though hq2 never recorded it: hq2 only sets
+   * `harnessSessionPersisted` when a turn ends, so a daemon restart during the first turn
+   * leaves the flag unset while Claude already wrote `<id>.jsonl`. Starting again with
+   * `--session-id <id>` then fails with "Session ID … is already in use".
+   */
+  private canResumeSession(session: AgentSession): boolean {
+    const sessionId = session.harnessSessionId;
+    if (!sessionId) return false;
+    if (session.harnessSessionPersisted || session.importedFrom) {
+      return this.hasPersistedTranscript(sessionId, session.cwd);
+    }
+    return this.hasConversationOnDisk(session);
+  }
+
+  /** `<harnessSessionId>.jsonl` exists, whether or not hq2 recorded a finished turn. */
+  hasConversationOnDisk(session: AgentSession): boolean {
+    const sessionId = session.harnessSessionId;
+    if (!sessionId) return false;
+    return this.findTranscriptFile(sessionId, session.cwd) !== null;
   }
 
   private hasPersistedTranscript(sessionId: string, cwd?: string): boolean {
@@ -437,10 +460,7 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
 
     const argv = [this.binary];
     let preassignedSessionId = ctx.session.harnessSessionId;
-    const canResume =
-      Boolean(ctx.session.harnessSessionId) &&
-      (ctx.session.harnessSessionPersisted || Boolean(ctx.session.importedFrom)) &&
-      this.hasPersistedTranscript(ctx.session.harnessSessionId!, ctx.session.cwd);
+    const canResume = this.canResumeSession(ctx.session);
     if (canResume && ctx.session.harnessSessionId) {
       argv.push("--resume", ctx.session.harnessSessionId);
     } else {
@@ -469,7 +489,7 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
       hq2Bin,
     });
 
-    const newSessionId = ctx.fork ? randomUUID() : ctx.originalSessionId;
+    const newSessionId = ctx.fork ? (ctx.preassignedSessionId ?? randomUUID()) : ctx.originalSessionId;
     const argv = [this.binary, "--resume", ctx.originalSessionId];
     if (ctx.fork) {
       argv.push("--fork-session", "--session-id", newSessionId);
@@ -520,7 +540,9 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
     ];
 
     let preassignedSessionId = session.harnessSessionId;
-    if (session.importedFrom?.forked && !session.harnessSessionPersisted) {
+    // Fork from the original only until the fork has its own conversation; after that (even if a
+    // restart interrupted its first turn) resume the fork itself: forking again collides with its id.
+    if (session.importedFrom?.forked && !session.harnessSessionPersisted && !this.hasConversationOnDisk(session)) {
       preassignedSessionId = session.harnessSessionId ?? randomUUID();
       argv.push(
         "--resume",
@@ -531,12 +553,8 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
       );
       const label = session.title?.trim() || session.name;
       if (label) argv.push("-n", label);
-    } else if (
-      session.harnessSessionId &&
-      (session.harnessSessionPersisted || session.importedFrom) &&
-      this.hasPersistedTranscript(session.harnessSessionId, session.cwd)
-    ) {
-      argv.push("--resume", session.harnessSessionId);
+    } else if (this.canResumeSession(session)) {
+      argv.push("--resume", session.harnessSessionId!);
     } else {
       preassignedSessionId = session.harnessSessionId ?? randomUUID();
       argv.push("--session-id", preassignedSessionId, "-n", session.title?.trim() || session.name);

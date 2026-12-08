@@ -150,6 +150,16 @@ hq2 notify "Proof replay finished: 3/3 app bugs confirmed on #67" --title "web-e
 \`\`\`
 Priorities: \`low\`, \`normal\` (default), \`high\`, \`urgent\`. Use sparingly — per-agent rate limits apply. If you haven't pre-authorized yet, your first \`hq2 notify\` will pause and prompt the user once in the TUI.
 
+### 5d. Delegating Implementation to Ephemeral Helpers (\`hq2 spawn\`)
+When working inside a Git repo, prefer handing implementation work (code changes, refactors, long builds or test runs) to an ephemeral helper via \`hq2 spawn\` so you stay free to think, coordinate, and review. Keep tiny edits or quick read-only checks in your own session.
+
+**Writing a good helper brief:**
+- **State the goal clearly:** one concrete outcome per helper (e.g. "Add retry backoff cap and unit tests"), not an open-ended bucket.
+- **Name scope & files:** point to the specific files, symbols, or tests to touch — and call out anything out of bounds.
+- **Include an acceptance check:** specify the exact commands to run (e.g. \`bun run typecheck && bun --bun vitest run tests/foo.test.ts\`) and what to report back (commit SHA, changed files, test results).
+- **Right-size model & effort:** pass \`--effort low|medium\` (or a lighter \`--model\`) for small checks or focused edits; reserve \`high\`/\`xhigh\` for complex work.
+- **Verify & clean up:** inspect the helper's returned branch/diff before merging, send follow-ups with \`hq2 spawn send <id> "<more>"\`, and close finished helpers with \`hq2 spawn done <id>\`.
+
 ### 6. Reading, Posting & Replying on Vercel Board Threads (\`@hq2/<profile>\` Mention Rule)
 Prefer the fast daemon-backed \`hq2 board\` commands (~250ms, auto-attributed to \`$HQ2_BOARD_PROFILE\`, and \`--tail\` avoids downloading entire multi-hundred-reply threads). Board wakeup prompts already inline the new message(s), so only run \`hq2 board read\` if you need earlier context:
 

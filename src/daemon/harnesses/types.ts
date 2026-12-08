@@ -27,6 +27,12 @@ export interface HarnessBuildContext {
   isTeamSession: boolean;
   socketPath: string;
   hq2Bin?: string;
+  /**
+   * Reuse this harness conversation id instead of minting a new one (start, or the destination of
+   * a fork). hq2 passes it when it already recorded an id the harness hasn't written yet, so the
+   * launched process and hq2's record agree. Harnesses that can't choose an id ignore it.
+   */
+  preassignedSessionId?: string;
 }
 
 export interface HarnessResumeContext {
@@ -145,6 +151,12 @@ export interface HarnessAdapter {
   buildImportCommand(ctx: HarnessImportContext): BuiltHarnessCommand;
   /** Optional Paseo-style structured stdio protocol command builder for reliable headless turns. */
   buildProtocolCommand?(ctx: HarnessProtocolContext): BuiltProtocolCommand;
+  /**
+   * Optional: true when the harness has this session's conversation saved on disk, even if hq2
+   * never recorded a finished turn (e.g. the daemon restarted during the first turn). Launch paths
+   * use it to resume that conversation instead of starting or forking it again.
+   */
+  hasConversationOnDisk?(session: AgentSession): boolean;
   /** Optional disk-based inspection of a session's latest active model & last message timestamp. */
   detectSessionMetadata?(session: AgentSession): { model?: string; modelExplicitlySelected?: boolean; lastMessageAt?: string } | null;
   /** Optional native harness state exporter for session teleportation. */

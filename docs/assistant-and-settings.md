@@ -46,14 +46,35 @@ Press `S` in the sidebar, pick **Settings** at the bottom of the sidebar, or typ
 | Section | What it holds |
 | --- | --- |
 | **Assistant** | Assistant harness, model and effort; hq2 Code Edits; hq2 Source Repo; Bug Report Repo; Default Harness for new agents |
+| **Agent prompt** | Inspect any agent's full rendered system prompt, edit user/repo `agent-system-prompt.md` overrides, reset to default, or restart running agents to apply |
 | **Appearance** | Theme, mouse support, reduced motion |
 | **Board** | Vercel login, team scope, board name or URL, global or repo config |
 | **Teams** | Every team with its helper settings; `↵` opens that team's [Team settings](#team-settings) |
-| **Templates** | Cooperation models and system prompts |
+| **Templates** | Cooperation templates (added into system prompt) and system templates grouped by Agent System Prompt, Messages Sent to Agents, and Board Notices |
 | **Plugins** | Installed plugins |
 | **Hosts** | Remote SSH hosts ([Remote SSH Hosts](./remote-hosts.md)) |
 
 Use `↑↓` and `↵` to open a section, `esc` to go back to the list, and `esc` again to close. Values that cycle change with `←→` (or `space` for on/off).
+
+### Agent prompt
+
+Every persistent agent's system prompt is rendered from one editable template: `templates/system/agent-system-prompt.md` (override per-user at `~/.hq2/templates/system/agent-system-prompt.md` or per-repo at `<repo>/.hq2/templates/system/agent-system-prompt.md`).
+
+Open **Settings → Agent prompt** (or `Ctrl+K` → `Settings: Agent prompt`) to:
+
+- Cycle through any real persistent agent (`←→`) and scroll (`j/k`, `PgUp`/`PgDn`) through its exact rendered system prompt, with each composed section labelled (`IDENTITY & RULES`, `SHARED TEAM CONTEXT`, `TEAM COOPERATION & ROLE`, `STANDALONE BOARD RULES`, `HARNESS EXTRAS`).
+- Edit the user (`e`) or repo (`E`) override in `$EDITOR`, reset an override back to default (`x`), or restart running persistent agents (`R`) to apply immediately.
+- Edits take effect at each agent's next launch. If an override removes critical Board routing rules (`@hq2/<profile>`, `{{agent.profile}}`, or preview-mode CLI binding), hq2 warns after editing and automatically appends a mandatory `hq2 Routing (required)` safeguard at runtime so routing never breaks.
+
+From the command line:
+
+```bash
+hq2 prompt show <agent>              # labelled sections of the agent's rendered system prompt
+hq2 prompt show <agent> --raw        # exact raw prompt text sent to the harness
+hq2 prompt show <agent> --json       # structured JSON preview
+hq2 prompt edit [--user | --repo]    # edit agent-system-prompt.md in $EDITOR (operator only)
+hq2 prompt reset [--user | --repo]   # remove override and restore default (operator only)
+```
 
 ### Team settings
 
