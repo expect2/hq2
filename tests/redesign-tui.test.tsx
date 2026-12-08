@@ -436,6 +436,77 @@ describe("Redesign model: responsive layout, Activity split & live composer audi
 });
 
 describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
+  it("copies only the selected thread text on mouse release, and Ctrl+C keeps the thread open", async () => {
+    const root: BoardMessage = {
+      id: "copy-thread", channel: "hq/alpha", text: "Clipboard review",
+      createdAt: "2026-12-06T10:00:00Z", by: { profile: "alpha-ella" },
+    };
+    const reply = { ...root, id: "copy-reply", threadId: root.id, text: "Before café notes after." };
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: root.channel, createdAt: root.createdAt }],
+    });
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => buildThreadSummaries([root, reply]),
+      readBoardThread: async () => ({ root, replies: [reply] }),
+    });
+    const write = vi.fn(() => true);
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, {
+      columns: 120, rows: 32, clipboard: { write },
+    });
+    await tui.settle();
+    const lines = tui.lastFrame().split("\n");
+    const row = lines.findIndex(line => line.includes(reply.text));
+    expect(row).toBeGreaterThan(0);
+    const selected = "café notes";
+    const col = lines[row]!.indexOf(selected);
+    // SGR mouse reports use one-based terminal cells.
+    const mouse = (y: number, button: number, x: number, released = false) =>
+      tui.stdin.write(`\x1b[<${button};${x + 1};${y + 1}${released ? "m" : "M"}`);
+    mouse(row, 0, col - 3);
+    mouse(row, 0, col - 3, true);
+    expect(write).not.toHaveBeenCalled();
+    mouse(row, 0, col);
+    mouse(row, 32, col + selected.length - 1);
+    expect(write).not.toHaveBeenCalled();
+    mouse(row, 0, col + selected.length - 1, true);
+    await tui.settle();
+    expect(write.mock.calls).toEqual([[selected]]);
+    await keys(tui, "\x03");
+    expect(write.mock.calls).toEqual([[selected], [selected]]);
+    await keys(tui, ESC, ESC);
+    const page = tui.lastFrame().split("\n");
+    const titleRow = page.findIndex(line => line.includes("▸ Clipboard review"));
+    expect(titleRow).toBeGreaterThan(0);
+    const title = page[titleRow]!.indexOf("Clipboard");
+    mouse(titleRow, 0, title);
+    mouse(titleRow, 32, title + 8);
+    mouse(titleRow, 0, title + 8, true);
+    await tui.settle();
+    expect(write).toHaveBeenLastCalledWith("Clipboard");
+    expect(tui.lastFrame()).toContain("▸ Clipboard review");
+    mouse(titleRow, 0, title + 4);
+    mouse(titleRow, 0, title + 4, true);
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Reply in this thread");
+  });
+
+  it("copies keyboard-selected draft text and keeps it editable when clipboard access fails", async () => {
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+    });
+    const { backend } = makeBackend(snap);
+    const write = vi.fn(() => false);
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, {
+      columns: 120, rows: 32, clipboard: { write },
+    });
+    tui.paste("Keep draft");
+    await tui.settle();
+    await keys(tui, "\x1b[1;2D", "\x1b[1;2D", "\x03");
+    expect(write.mock.calls).toEqual([["ft"]]);
+    expect(tui.lastFrame()).toContain("Couldn't copy the selection");
+    expect(tui.lastFrame()).toContain("Keep draft");
+  });
+
   it("preserves pure-black token ground, fixed sidebar order, and omits GROUPS when none exist", async () => {
     expect(T.paper).toBe("#0a0a0c");
 

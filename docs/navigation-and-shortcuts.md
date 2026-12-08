@@ -96,7 +96,7 @@ The footer shows the mode on the left and its keys on the right.
 | `:` | Open the palette (not while typing) |
 | `Ctrl+]` | Next request that needs you. With one, it opens. With several, Activity opens. |
 | `Esc` | One step back. First it stops follow, clears a count or hides the search highlight. |
-| `Ctrl+C` | Quit when the message box is empty. With a draft, hq2 keeps it and stays open. |
+| `Ctrl+C` | Copy selected text. With no selection, stop Follow or quit if the message box is empty. An unsent draft stays in the box. |
 | `?` | All keys, from the list, a team page or Activity |
 | `h` | All keys, while reading a thread, a conversation or an agent's view |
 
@@ -284,6 +284,8 @@ With reduced motion, the spinner is a still dot.
 
 The mouse is on by default. Turn it off with `HQ2_MOUSE=0`, or with `"mouse": false` in `~/.hq2/tui.json`.
 
+- Drag across the text you want and release to copy it. Paste into another app with its usual Paste shortcut (`Cmd+V` on macOS). You can also press `Ctrl+C` to copy a selection, including text selected in a message box.
+- For your terminal’s own selection, hold its mouse override while dragging (often `Shift` or `Option`), then use the terminal’s Copy command.
 - The wheel scrolls the list, pages, threads and agent views.
 - A click on a list row, a thread row, an Activity row or a request opens it.
 - A click on a message box puts the cursor there.

@@ -85,7 +85,7 @@ hq2 team settings my-team --ephemeral-model claude=sonnet   # <harness>=<model|i
 Appearance changes apply at once. They are saved in `~/.hq2/tui.json` (under `HQ2_HOME` if set), stay on this machine, and are never sent to hq2d.
 
 - **Theme** — `obsidian` (default), `high-contrast` or `soft`. Every theme keeps the pure-black ground and the brand colours; only the grey surfaces and text change.
-- **Mouse support** — on by default: wheel scrolling and clicking. While it's on, hold `Shift` (or `Option`, depending on your terminal) to drag-select text. Applies on the next launch.
+- **Mouse support** — on by default: wheel scrolling, clicking and copying. Drag across text and release to copy it to your clipboard. Applies on the next launch.
 - **Reduced motion** — stops spinners and animated bars.
 
 Environment variables always win over `tui.json`:

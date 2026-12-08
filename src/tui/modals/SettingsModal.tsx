@@ -843,8 +843,8 @@ export function SettingsModal(props: SettingsModalProps) {
               </FieldRow>
 
               <box marginTop={1} flexDirection="column" flexShrink={0}>
-                <Note width={contentW} text="Mouse support changes terminal text selection —" />
-                <Note width={contentW} text="hold Shift (or Option) while dragging to select text." />
+                <Note width={contentW} text="Drag across text and release to copy it." />
+                <Note width={contentW} text="For terminal selection, hold Shift or Option while dragging." />
                 <Note width={contentW} text="Environment overrides (HQ2_THEME, HQ2_MOUSE, HQ2_REDUCED_MOTION) always win." />
               </box>
 

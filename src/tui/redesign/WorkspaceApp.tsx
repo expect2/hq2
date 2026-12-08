@@ -1,4 +1,4 @@
-import type { InputRenderable, OptimizedBuffer, ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
+import { CliRenderEvents, type InputRenderable, type OptimizedBuffer, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core";
 import { useKeyboard, useRenderer } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -1019,6 +1019,20 @@ export function WorkspaceApp({
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, level === "error" ? 7_000 : 4_000);
   }, []);
+
+  const copySelection = useCallback((text: string) => {
+    if (app.copyText(text)) pushToast("info", "Copied selection");
+    else pushToast("warn", "Couldn't copy the selection to the clipboard.");
+  }, [app, pushToast]);
+
+  useEffect(() => {
+    const onSelection = () => {
+      const text = renderer.getSelection()?.getSelectedText();
+      if (text) copySelection(text);
+    };
+    renderer.on(CliRenderEvents.SELECTION, onSelection);
+    return () => { renderer.off(CliRenderEvents.SELECTION, onSelection); };
+  }, [renderer, copySelection]);
 
   // Subscribe to live daemon updates + periodic Board thread & transcript polling
   useEffect(() => {
@@ -5340,6 +5354,15 @@ export function WorkspaceApp({
   // - KEYS mode (sidebar / activity / drawers): intuitive arrows + j/k + →/Enter + r/Space to type.
   // - Tab / Shift+Tab remain supported as an alternative cycle across all regions.
   useKeyboard((key) => {
+    if (key.name === "c" && (key.ctrl || key.super)) {
+      const text = renderer.getSelection()?.getSelectedText() || renderer.currentFocusedRenderable?.getSelectedText();
+      if (text) {
+        key.preventDefault();
+        key.stopPropagation();
+        copySelection(text);
+        return;
+      }
+    }
     if (paletteOpen || legacyModal) return;
     // Read at the moment of the key, not from the last render (see `focusRegionRef`).
     const focusRegion = focusRegionRef.current;

@@ -1,9 +1,13 @@
+import { createRequire } from "node:module";
 import { TextAttributes, type CliRenderer, type OptimizedBuffer, type RGBA } from "@opentui/core";
-import { createTestRenderer } from "@opentui/core/testing";
 import type { ReactNode } from "react";
 import { afterEach } from "vitest";
 import { mount, type Mounted } from "../../src/tui/session.js";
 import { T, type Token } from "../../src/tui/tokens.js";
+
+// Use the same runtime export as @opentui/react. Mixing the Node and Bun
+// renderers creates two hit-test registries, so mouse events miss the rendered text.
+const { createTestRenderer } = createRequire(import.meta.url)("@opentui/core/testing") as typeof import("@opentui/core/testing");
 
 const textOf = (frame: string) =>
   frame

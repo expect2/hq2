@@ -1,4 +1,4 @@
-import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
+import { MouseButton, type MouseEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core";
 import { memo, useEffect, useRef, type MutableRefObject, type ReactNode } from "react";
 import { T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
@@ -65,7 +65,17 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
   const marker = (
     <span fg={selected ? T.focus : T.paper}>{selected ? "▸ " : "  "}</span>
   );
-  const open = () => props.onOpenItem(index);
+  const press = useRef<{ x: number; y: number } | null>(null);
+  function handleRowMouse(event: MouseEvent) {
+    if (event.button !== MouseButton.LEFT) return;
+    if (event.type === "down") press.current = { x: event.x, y: event.y };
+    if (event.type === "drag" || event.type === "out") press.current = null;
+    if (event.type === "up") {
+      const start = press.current;
+      press.current = null;
+      if (start?.x === event.x && start.y === event.y) props.onOpenItem(index);
+    }
+  }
 
   if (item.kind === "request") {
     const what = item.requestKind === "question" ? "asks you a question" : "asks your permission";
@@ -79,7 +89,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
         paddingRight={2}
         marginBottom={1}
         backgroundColor={bg}
-        onMouseDown={open}
+        onMouse={handleRowMouse}
       >
         <text wrapMode="none">
           {marker}
@@ -110,7 +120,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
         flexDirection="row"
         justifyContent="space-between"
         backgroundColor={bg}
-        onMouseDown={open}
+        onMouse={handleRowMouse}
       >
         <text wrapMode="none">
           {marker}
@@ -140,7 +150,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
         paddingLeft={1}
         paddingRight={2}
         backgroundColor={bg}
-        onMouseDown={open}
+        onMouse={handleRowMouse}
       >
         <text wrapMode="none">
           {marker}
@@ -188,7 +198,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
       paddingRight={2}
       marginBottom={1}
       backgroundColor={bg}
-      onMouseDown={open}
+      onMouse={handleRowMouse}
     >
       <box height={1} flexDirection="row" justifyContent="space-between">
         <text wrapMode="none">
