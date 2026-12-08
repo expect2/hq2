@@ -1419,6 +1419,7 @@ export interface RenderedSystemPromptPreview {
 
 export interface RestartAgentsForPromptResult {
   restarted: string[];
+  skipped?: Array<{ name: string; reason: string }>;
   failed: Array<{ name: string; error: string }>;
 }
 

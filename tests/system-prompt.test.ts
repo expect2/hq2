@@ -319,14 +319,19 @@ describe("Daemon unified prompt assembly, delegation preference, fail-safe & RPC
     expect(asstPreview.fullText).toContain("hq2 Assistant");
     expect(asstPreview.fullText).not.toContain("Prefer delegating implementation");
 
-    // 6. Restart running persistent agents RPC restarts persistent sessions only (skips work & assistant)
+    // 6. Restart running persistent agents RPC restarts idle persistent sessions only (skips work, assistant, and busy turns)
     const restartRes = (await daemon.handleRpcRequest(
       "session.restartAllForPrompt",
       {},
     )) as RestartAgentsForPromptResult;
     expect(restartRes.failed).toEqual([]);
-    expect(restartRes.restarted).toEqual(expect.arrayContaining(["neon", "miles", "ella"]));
+    expect(restartRes.restarted).toEqual(expect.arrayContaining(["neon", "miles"]));
+    const ellaHandled =
+      restartRes.restarted.includes("ella") ||
+      Boolean(restartRes.skipped?.some((s) => s.name === "ella" && s.reason === "currently working"));
+    expect(ellaHandled).toBe(true);
     expect(restartRes.restarted).not.toContain("assistant");
+    expect(restartRes.restarted.some((n) => n.startsWith("work-"))).toBe(false);
   });
 
   it("enforces runtime routing fail-safe when a user override deletes @hq2/<profile> or preview CLI binding", async () => {
@@ -563,5 +568,39 @@ describe("CLI hq2 prompt show / edit / reset", () => {
     expect(parsed.sessionId).toBe(member.id);
     expect(parsed.sections.length).toBeGreaterThanOrEqual(2);
     expect(parsed.fullText.trim()).toBe(raw.stdout.trim());
+
+    // session.restartAllForPrompt refuses agent/assistant/work callers (operator-only)
+    await expect(
+      daemon.handleRpcRequest("session.restartAllForPrompt", { callerSessionId: member.id }),
+    ).rejects.toThrow(/Refused to run `session\.restartAllForPrompt` from an agent session/);
+    await expect(
+      daemon.handleRpcRequest("session.restartAllForPrompt", { callerSessionKind: "assistant" }),
+    ).rejects.toThrow(/Refused to run `session\.restartAllForPrompt` from an agent session/);
+
+    // restartAllSessionsForPrompt restarts idle running persistent agents and safely skips working/waiting/attached agents
+    const busyMember = await daemon.addTeamMember({
+      teamId: team.id,
+      name: "lyra",
+      harness: "claude",
+    });
+    const attachedMember = await daemon.addTeamMember({
+      teamId: team.id,
+      name: "orion",
+      harness: "claude",
+    });
+    const waitingMember = await daemon.addTeamMember({
+      teamId: team.id,
+      name: "vega",
+      harness: "claude",
+    });
+    const internalSessions = (daemon as unknown as { state: { sessions: Array<{ id: string; status: string; attachedClients: number }> } }).state.sessions;
+    internalSessions.find((s) => s.id === busyMember.id)!.status = "working";
+    internalSessions.find((s) => s.id === attachedMember.id)!.attachedClients = 1;
+    internalSessions.find((s) => s.id === waitingMember.id)!.status = "waiting_for_input";
+
+    const restartRes = await daemon.restartAllSessionsForPrompt();
+    expect(restartRes.restarted).toEqual(["nova"]);
+    expect(restartRes.skipped?.map((s) => s.name).sort()).toEqual(["lyra", "orion", "vega"]);
+    expect(restartRes.failed).toEqual([]);
   });
 });

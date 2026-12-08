@@ -11312,22 +11312,51 @@ export class Hq2Daemon {
   }
 
   async restartAllSessionsForPrompt(): Promise<RestartAgentsForPromptResult> {
-    const targets: AgentSession[] = [
-      ...this.state.sessions.filter(
-        (s) => s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant",
-      ),
+    const targets: Array<{ session: AgentSession; isRemote: boolean }> = [
+      ...this.state.sessions
+        .filter((s) => s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant")
+        .map((session) => ({ session, isRemote: false })),
     ];
     for (const [host, snap] of this.remoteSnapshots) {
       for (const s of snap.sessions) {
         if (s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant") {
-          targets.push({ ...s, host });
+          targets.push({ session: { ...s, host }, isRemote: true });
         }
       }
     }
 
     const restarted: string[] = [];
+    const skipped: Array<{ name: string; reason: string }> = [];
     const failed: Array<{ name: string; error: string }> = [];
-    for (const session of targets) {
+    for (const { session, isRemote } of targets) {
+      // Never interrupt busy turns, wipe pending permission/input requests, kick attached /control clients, or touch teleport-fenced sessions!
+      if (session.attachedClients > 0) {
+        skipped.push({ name: session.name, reason: "attached terminal client" });
+        continue;
+      }
+      if (
+        session.status === "waiting_for_input" ||
+        (!isRemote &&
+          (this.protocolManager.hasPendingPermission(session.id) ||
+            this.protocolManager.getPendingInteractions(session.id).length > 0))
+      ) {
+        skipped.push({ name: session.name, reason: "waiting for approval or input" });
+        continue;
+      }
+      if (
+        session.status === "working" ||
+        (!isRemote && this.protocolManager.isBusy(session.id))
+      ) {
+        skipped.push({ name: session.name, reason: "currently working" });
+        continue;
+      }
+      if (
+        Boolean(session.pendingTeleportMove) ||
+        (!isRemote && this.isSessionTeleportFenced(session))
+      ) {
+        skipped.push({ name: session.name, reason: "teleport in progress" });
+        continue;
+      }
       try {
         await this.stopSession(session.id);
         await this.startSession(session.id);
@@ -11339,7 +11368,7 @@ export class Hq2Daemon {
         });
       }
     }
-    return { restarted, failed };
+    return { restarted, ...(skipped.length > 0 ? { skipped } : {}), failed };
   }
 
   private allocateStandaloneBoardProfile(
@@ -11612,8 +11641,19 @@ export class Hq2Daemon {
         );
       case "session.getSystemPrompt":
         return this.getSessionSystemPromptPreview(String(p.target ?? ""));
-      case "session.restartAllForPrompt":
+      case "session.restartAllForPrompt": {
+        const caller =
+          (typeof p.callerSessionId === "string" && p.callerSessionId.trim()) ||
+          (typeof p.callerProfile === "string" && p.callerProfile.trim()) ||
+          (typeof p.callerSessionKind === "string" && p.callerSessionKind.trim()) ||
+          "";
+        if (caller) {
+          throw new Error(
+            `Refused to run \`session.restartAllForPrompt\` from an agent session (${caller}). Restarting agents is reserved for the human operator.`,
+          );
+        }
         return this.restartAllSessionsForPrompt();
+      }
       case "session.sendInput": {
         const res = await this.sendInputToSession(
           String(p.target),

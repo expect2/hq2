@@ -394,7 +394,7 @@ export class Hq2Client {
   async call<T = unknown>(method: string, params?: unknown, timeoutMs = 30_000): Promise<T> {
     await this.connect();
     let effectiveParams = params;
-    if (method.startsWith("session.teleport")) {
+    if (method.startsWith("session.teleport") || method === "session.restartAllForPrompt") {
       const callerSessionId = process.env.HQ2_SESSION_ID?.trim() || undefined;
       const callerSessionKind = process.env.HQ2_SESSION_KIND?.trim() || undefined;
       const callerProfile = process.env.HQ2_BOARD_PROFILE?.trim() || undefined;

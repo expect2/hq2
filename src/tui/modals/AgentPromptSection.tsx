@@ -227,15 +227,24 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     void props
       .onRestartAgents()
       .then((res) => {
-        if (res.restarted.length === 0 && res.failed.length === 0) {
+        const skippedCount = res.skipped?.length ?? 0;
+        const skippedNote =
+          skippedCount > 0
+            ? `; skipped ${skippedCount} busy/waiting/attached (will apply on next launch)`
+            : "";
+        if (res.restarted.length === 0 && skippedCount === 0 && res.failed.length === 0) {
           setStatusMsg("No running persistent agents to restart.");
         } else if (res.failed.length > 0) {
           setError(
-            `Restarted ${res.restarted.length}, failed ${res.failed.length}: ${res.failed[0]!.name} (${res.failed[0]!.error})`,
+            `Restarted ${res.restarted.length}${skippedNote}, failed ${res.failed.length}: ${res.failed[0]!.name} (${res.failed[0]!.error})`,
+          );
+        } else if (res.restarted.length === 0 && skippedCount > 0) {
+          setStatusMsg(
+            `Skipped ${skippedCount} busy/waiting/attached agent${skippedCount === 1 ? "" : "s"} (will apply on next launch).`,
           );
         } else {
           setStatusMsg(
-            `Restarted ${res.restarted.length} running agent${res.restarted.length === 1 ? "" : "s"} to apply prompt.`,
+            `Restarted ${res.restarted.length} agent${res.restarted.length === 1 ? "" : "s"} to apply prompt${skippedNote}.`,
           );
         }
         setBusy(false);
