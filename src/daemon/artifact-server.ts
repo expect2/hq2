@@ -1341,7 +1341,14 @@ function bindFrame(frame, src, part) {
     if (binding.loaded) {
       // The page navigated or reloaded itself: it is no longer the document we bound to.
       binding.navigated = true;
-      clearProposal("The page navigated; its proposed selection was cleared. Reopen the part tab to annotate again.");
+      clearProposal("The page reloaded or navigated; its proposed selection was cleared. Reopen the part tab to annotate again.");
+      return;
+    }
+    // Record the binding as of this first load: the view on screen must still be the one the frame
+    // was created for, otherwise the frame never becomes a valid proposal source.
+    const view = currentView();
+    if (view.part !== binding.part || view.revisionNumber !== binding.revisionNumber || view.displayRef !== binding.displayRef) {
+      binding.navigated = true;
       return;
     }
     binding.loaded = true;
@@ -1782,8 +1789,9 @@ document.getElementById("submit-note").onclick = async () => {
     return;
   }
   status.textContent = "Posting annotation on " + (tgt.revisionRef || state.revision.ref) + "…";
-  // (A proposed anchor passed proposalStillBound, so its host/displayRef equals the one on screen.)
-  const postRef = state.displayRef || ARTIFACT_REF || state.artifact.ref;
+  // A proposed anchor posts to the host it was bound to (proposalStillBound just confirmed it is the
+  // one on screen); other notes post to the displayed ref, which keeps a remote "builder:A1" prefix.
+  const postRef = tgt.displayRef || state.displayRef || ARTIFACT_REF || state.artifact.ref;
   const res = await fetch("/api/artifact/" + encodeURIComponent(postRef) + "/" + tgt.revisionNumber + "/annotate", {
     method: "POST",
     headers: {
