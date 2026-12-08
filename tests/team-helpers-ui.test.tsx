@@ -18,6 +18,7 @@ import type {
   DaemonEvent,
   DaemonSnapshot,
   PendingInteraction,
+  PendingWorkCleanupRequest,
   SessionTranscriptSnapshot,
   Team,
 } from "../src/shared/protocol.js";
@@ -27,6 +28,7 @@ import { TeamSettingsModal } from "../src/tui/modals/TeamSettingsModal.js";
 import { AgentSessionPane } from "../src/tui/redesign/AgentSessionPane.js";
 import { buildActivityItems, computeResponsiveLayout } from "../src/tui/redesign/model.js";
 import { Sidebar, sidebarItemMatchesTarget, type SidebarItem } from "../src/tui/redesign/Sidebar.js";
+import { ThreadDrawer } from "../src/tui/redesign/SidePanels.js";
 import { WorkspaceApp, type WorkspaceRedesignBackend } from "../src/tui/redesign/WorkspaceApp.js";
 import { renderTui } from "./helpers/tui.js";
 
@@ -220,6 +222,7 @@ function makeBackend(
     transcripts?: Record<string, SessionTranscriptSnapshot>;
     onReplyThread?: (threadId: string, text: string) => void;
     onSendInput?: (sessionId: string, text: string) => void;
+    onRespondWorkCleanup?: (params: { requestId: string; action: "remove" | "keep" }) => Promise<{ ok: boolean; removed: boolean; workId?: string; reason?: string }>;
     emitRef?: { current: ((evt: DaemonEvent) => void) | null };
   } = {},
 ): WorkspaceRedesignBackend {
@@ -249,7 +252,8 @@ function makeBackend(
       return { delivered: true, queued: false, steered: false };
     },
     respondInteraction: async () => ({ ok: true }),
-    respondWorkCleanup: async () => ({ ok: true, removed: false }),
+    respondWorkCleanup: async (params) =>
+      opts.onRespondWorkCleanup ? opts.onRespondWorkCleanup(params) : { ok: true, removed: false },
     updateTeamSettings: async (params) => ({
       ...TEAM,
       ephemeralMaxPerTeam: params.ephemeralMaxPerTeam ?? undefined,
@@ -1467,5 +1471,421 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     );
     cleanups.push(() => legacyPane.unmount());
     expect(legacyPane.lastFrame()).toContain('issue "ALPHA"');
+  });
+
+  it("12. Done helper with 'Kept by operator' or stale orphaned cleanupBlockedReason (no live pendingWorkCleanups) stays out of sidebar/drawer/pane and never shows 'needs you'", async () => {
+    const wKept = makeTeamHelper(
+      "w901",
+      "kept folder work",
+      { status: "completed" },
+      { state: "done", cleanupBlockedReason: "Kept by operator" },
+    );
+    const wOrphaned = makeTeamHelper(
+      "w902",
+      "stale dirty work",
+      { status: "completed" },
+      { state: "done", cleanupBlockedReason: "uncommitted changes" },
+    );
+    const snap = makeSnapshot([FABLE, ASTRA, wKept, wOrphaned], {
+      pendingWorkCleanups: [],
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: `team:${TEAM.id}` },
+    });
+    const backend = makeBackend(snap);
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
+      columns: 120,
+      rows: 36,
+    });
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    const frame = tui.lastFrame();
+    expect(frame).not.toContain("Helpers (");
+    expect(frame).not.toContain("kept folder work");
+    expect(frame).not.toContain("stale dirty work");
+    expect(frame).not.toContain("needs you");
+
+    // AgentSessionPane for a done helper with cleanupBlockedReason but no live pendingWorkCleanup does NOT show "needs you" or cleanup banner
+    const keptPane = await renderTui(
+      <AgentSessionPane
+        width={100}
+        height={24}
+        session={wKept}
+        teamName={TEAM.name}
+        returnLabel={`#${TEAM.name}`}
+        transcript={null}
+        focusedRegion="main"
+        draftKey="sess:w901"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "Message helper", compactLabel: "helper", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onBack={() => {}}
+        onInterrupt={() => {}}
+        onTakeControl={() => {}}
+        onReviewPermission={() => {}}
+      />,
+      { columns: 100, rows: 24 },
+    );
+    cleanups.push(() => keptPane.unmount());
+    const keptPaneFrame = keptPane.lastFrame();
+    expect(keptPaneFrame).not.toContain("needs you");
+    expect(keptPaneFrame).not.toContain("Worktree kept");
+  });
+
+  it("13. Live pendingWorkCleanups is actionable from Sidebar click, AgentSessionPane banner click, Enter in main, and standalone Helpers row; 'Keep folder' clears it immediately", async () => {
+    const wDirty = makeTeamHelper(
+      "w903",
+      "dirty worktree task",
+      { status: "completed" },
+      {
+        state: "done",
+        cleanupBlockedReason: "uncommitted changes",
+        worktreePath: "/tmp/wt/w903",
+        branch: "hq2-work/w903",
+      },
+    );
+    const cleanupReq: PendingWorkCleanupRequest = {
+      id: "work-cleanup-w903",
+      workId: "w903",
+      workSessionId: "w903",
+      workTitle: "dirty worktree task",
+      ownerSessionId: FABLE.id,
+      ownerName: "fable",
+      teamId: TEAM.id,
+      host: "local",
+      worktreePath: "/tmp/wt/w903",
+      branch: "hq2-work/w903",
+      baseRef: "main",
+      dirty: true,
+      unmerged: false,
+      reason: "uncommitted changes",
+      requestedAt: "2026-12-08T10:10:00Z",
+    };
+    const helperThread: BoardThread = {
+      root: {
+        id: "th-helper-w903",
+        channel: "hq/hq2-improve-helpers",
+        text: "Helper brief: dirty worktree task",
+        createdAt: "2026-12-08T10:00:00Z",
+        by: { profile: "hq2", name: "hq2" },
+      },
+      replies: [],
+    };
+    const snap = makeSnapshot([FABLE, ASTRA, wDirty], {
+      pendingWorkCleanups: [cleanupReq],
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: `team:${TEAM.id}` },
+    });
+    const emitRef: { current: ((evt: DaemonEvent) => void) | null } = { current: null };
+    const answered: Array<{ requestId: string; action: "remove" | "keep" }> = [];
+    const backend = makeBackend(snap, {
+      emitRef,
+      threadsById: { "th-helper-w903": helperThread },
+      onRespondWorkCleanup: async (params) => {
+        answered.push(params);
+        const keptHelper = makeTeamHelper(
+          "w903",
+          "dirty worktree task",
+          { status: "completed" },
+          {
+            state: "done",
+            cleanupBlockedReason: "Kept by operator",
+            worktreePath: "/tmp/wt/w903",
+            branch: "hq2-work/w903",
+          },
+        );
+        emitRef.current?.({
+          type: "snapshot",
+          snapshot: makeSnapshot([FABLE, ASTRA, keptHelper], {
+            pendingWorkCleanups: [],
+            workspace: { ...createEmptyWorkspaceState(), lastConversationId: `team:${TEAM.id}` },
+          }),
+        });
+        return { ok: true, removed: false, workId: "w903" };
+      },
+    });
+
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
+      columns: 120,
+      rows: 36,
+    });
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    const initialFrame = tui.lastFrame();
+    expect(initialFrame).toContain("Helpers (1)");
+    expect(initialFrame).toContain("dirty w");
+    expect(initialFrame).toContain("needs you");
+
+    // 1. Click "needs you" on the helper sidebar row -> opens Keep/Remove work-cleanup dialog
+    const lines = initialFrame.split("\n");
+    const helperRowY = lines.findIndex((line) => line.includes("dirty w") && line.includes("needs you"));
+    expect(helperRowY).toBeGreaterThanOrEqual(0);
+    const needsYouX = lines[helperRowY]!.indexOf("needs you");
+    expect(needsYouX).toBeGreaterThan(0);
+    tui.stdin.write(`\x1b[<0;${needsYouX + 2};${helperRowY + 1}M`);
+    tui.stdin.write(`\x1b[<0;${needsYouX + 2};${helperRowY + 1}m`);
+    await tui.settle();
+
+    expect(tui.lastFrame()).toContain("Worktree cleanup /tmp/wt/w903");
+    expect(tui.lastFrame()).toContain("Remove anyway");
+
+    // Leave pending with Esc
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("Worktree cleanup /tmp/wt/w903");
+
+    // 2. Open the helper from the sidebar -> AgentSessionPane shows actionable "Worktree kept (uncommitted changes)" banner
+    //    AND companion ThreadDrawer renders daemon-posted root as "◇ dirty worktree task  helper"
+    const helperTitleX = lines[helperRowY]!.indexOf("dirty w");
+    tui.stdin.write(`\x1b[<0;${helperTitleX + 2};${helperRowY + 1}M`);
+    tui.stdin.write(`\x1b[<0;${helperTitleX + 2};${helperRowY + 1}m`);
+    await tui.settle();
+    await tui.settle();
+
+    const openHelperFrame = tui.lastFrame();
+    expect(openHelperFrame).toContain("Worktree kept (uncommitted");
+    expect(openHelperFrame).toContain("◇ dirty worktree task  helper");
+
+    // 3. Click the "Worktree kept (...)" banner -> opens the Keep/Remove dialog
+    const openLines = openHelperFrame.split("\n");
+    const bannerY = openLines.findIndex((line) => line.includes("Worktree kept (uncommitted"));
+    expect(bannerY).toBeGreaterThanOrEqual(0);
+    const bannerX = openLines[bannerY]!.indexOf("Worktree kept");
+    tui.stdin.write(`\x1b[<0;${bannerX + 2};${bannerY + 1}M`);
+    tui.stdin.write(`\x1b[<0;${bannerX + 2};${bannerY + 1}m`);
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Worktree cleanup /tmp/wt/w903");
+
+    // Close with Esc
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain("Worktree cleanup /tmp/wt/w903");
+
+    // 4. Focus main (AgentSessionPane) via Ctrl+\ and press Enter -> opens the Keep/Remove dialog
+    tui.stdin.write("\x1c");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Enter opens the request");
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Worktree cleanup /tmp/wt/w903");
+
+    // 5. Answer "Keep folder" (option 0: Right chooses first option, Enter confirms)
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    await tui.settle();
+
+    expect(answered).toEqual([{ requestId: "work-cleanup-w903", action: "keep" }]);
+    const afterKeepFrame = tui.lastFrame();
+    expect(afterKeepFrame).not.toContain("Worktree cleanup /tmp/wt/w903");
+    expect(afterKeepFrame).not.toContain("Worktree kept (");
+    expect(afterKeepFrame).not.toContain("needs you");
+
+    // Navigate back to sidebar/team and confirm the closed helper is gone from the sidebar completely
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    const sidebarAfterKeep = tui
+      .lastFrame()
+      .split("\n")
+      .map((l) => l.split("│")[0] ?? "")
+      .join("\n");
+    expect(sidebarAfterKeep).not.toContain("Helpers (");
+    expect(sidebarAfterKeep).not.toContain("dirty w");
+
+    // 6. Standalone owner AgentSessionPane: clicking a helper row with live cleanup triggers onReviewWorkCleanup
+    const soloDone = makeStandaloneHelper("w-solo-clean", "solo dirty branch");
+    soloDone.status = "completed";
+    soloDone.work!.state = "done";
+    soloDone.work!.cleanupBlockedReason = "uncommitted changes";
+    const soloCleanup: PendingWorkCleanupRequest = {
+      id: "work-cleanup-w-solo-clean",
+      workId: "w-solo-clean",
+      workSessionId: "w-solo-clean",
+      workTitle: "solo dirty branch",
+      ownerSessionId: SOLO.id,
+      ownerName: "solo",
+      host: "local",
+      worktreePath: "/tmp/wt/w-solo-clean",
+      branch: "hq2-work/w-solo-clean",
+      baseRef: "main",
+      dirty: true,
+      unmerged: false,
+      reason: "uncommitted changes",
+      requestedAt: "2026-12-08T10:12:00Z",
+    };
+    const reviewedSolo: PendingWorkCleanupRequest[] = [];
+    const soloPane = await renderTui(
+      <AgentSessionPane
+        width={100}
+        height={24}
+        session={SOLO}
+        works={[soloDone]}
+        pendingWorkCleanups={[soloCleanup]}
+        onReviewWorkCleanup={(req) => reviewedSolo.push(req)}
+        returnLabel="back"
+        transcript={null}
+        focusedRegion="main"
+        draftKey="sess:solo"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "Message solo", compactLabel: "solo", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onBack={() => {}}
+        onInterrupt={() => {}}
+        onTakeControl={() => {}}
+        onReviewPermission={() => {}}
+      />,
+      { columns: 100, rows: 24 },
+    );
+    cleanups.push(() => soloPane.unmount());
+    const soloLines = soloPane.lastFrame().split("\n");
+    const soloRowY = soloLines.findIndex((l) => l.includes("solo dirty branch"));
+    expect(soloRowY).toBeGreaterThanOrEqual(0);
+    expect(soloLines[soloRowY]).toContain("needs you");
+    soloPane.stdin.write(`\x1b[<0;6;${soloRowY + 1}M`);
+    soloPane.stdin.write(`\x1b[<0;6;${soloRowY + 1}m`);
+    await soloPane.settle();
+    expect(reviewedSolo).toEqual([soloCleanup]);
+  });
+
+  it("14. Helper thread renders daemon-posted (profile: 'hq2') messages as '◇ <title>' + 'helper' badge while preserving teammate and human headers", async () => {
+    const helperThread: BoardThread = {
+      root: {
+        id: "th-helper-w904",
+        channel: "hq/hq2-improve-helpers",
+        text: "Helper brief: fix auth refresh race",
+        createdAt: "2026-12-08T10:00:00Z",
+        by: { profile: "hq2", name: "hq2" },
+      },
+      replies: [
+        {
+          id: "r-fable",
+          threadId: "th-helper-w904",
+          channel: "hq/hq2-improve-helpers",
+          text: "Please also cover token expiry.",
+          createdAt: "2026-12-08T10:01:00Z",
+          by: { profile: FABLE.boardProfile, name: "fable" },
+        },
+        {
+          id: "r-human",
+          threadId: "th-helper-w904",
+          channel: "hq/hq2-improve-helpers",
+          text: "Check retry jitter too.",
+          createdAt: "2026-12-08T10:02:00Z",
+          by: { handle: "acct-meir", name: "Meir" },
+        },
+        {
+          id: "r-helper-1",
+          threadId: "th-helper-w904",
+          channel: "hq/hq2-improve-helpers",
+          text: "Pass 1 report: fixed refresh mutex.",
+          createdAt: "2026-12-08T10:03:00Z",
+          by: { profile: "hq2", name: "hq2" },
+        },
+        {
+          id: "r-helper-2",
+          threadId: "th-helper-w904",
+          channel: "hq/hq2-improve-helpers",
+          text: "Added jitter regression test as well.",
+          createdAt: "2026-12-08T10:04:00Z",
+          by: { profile: "hq2", name: "hq2" },
+        },
+      ],
+    };
+
+    const drawer = await renderTui(
+      <ThreadDrawer
+        width={90}
+        height={32}
+        channelTitle="#hq2-improve-helpers"
+        threadTitle="fix auth refresh race"
+        helperAuthorTitle="fix auth refresh race"
+        thread={helperThread}
+        sessions={[FABLE, ASTRA]}
+        guests={[]}
+        narrowMode={false}
+        focusedRegion="panel"
+        draftKey="thread:w904"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "Reply in helper thread",
+          compactLabel: "Reply in helper thread",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onRemoveGuest={() => {}}
+        onClose={() => {}}
+        myAccountIds={["acct-meir"]}
+        nowMs={Date.parse("2026-12-08T10:10:00Z")}
+      />,
+      { columns: 90, rows: 32 },
+    );
+    cleanups.push(() => drawer.unmount());
+    await drawer.settle();
+
+    const frame = drawer.lastFrame();
+    // Root and helper reply use "◇ fix auth refresh race" + "helper" badge (NOT "hq2  agent")
+    expect(frame).toContain("◇ fix auth refresh race  helper");
+    expect(frame).not.toContain("hq2  agent");
+    // Consecutive helper replies (10:03 and 10:04) group into a single header (1 for root + 1 for the 2 grouped replies = 2)
+    const helperHeaders = frame.split("\n").filter((l) => l.includes("◇ fix auth refresh race  helper"));
+    expect(helperHeaders).toHaveLength(2);
+    // Teammate header keeps "fable  agent", human header keeps "You" (without agent/helper)
+    expect(frame).toContain("fable  agent");
+    expect(frame).toMatch(/\bYou\b/);
+    expect(frame).not.toContain("You  agent");
+    expect(frame).not.toContain("You  helper");
+
+    // Verify styling tokens: author is bold T.ink and "  helper" badge is T.muted
+    const helperHeaderSpans = drawer
+      .spans()
+      .find((line) => line.map((s) => s.text).join("").includes("◇ fix auth refresh race  helper"));
+    expect(helperHeaderSpans).toBeDefined();
+    const authorSpan = helperHeaderSpans?.find((s) => s.text.includes("◇ fix auth refresh race"));
+    const badgeSpan = helperHeaderSpans?.find((s) => s.text.includes("helper"));
+    expect(authorSpan?.fg).toBe("ink");
+    expect(authorSpan?.bold).toBe(true);
+    expect(badgeSpan?.fg).toBe("muted");
+
+    // Non-helper thread (no helperAuthorTitle) still renders profile: "hq2" as "hq2  agent"
+    const normalDrawer = await renderTui(
+      <ThreadDrawer
+        width={90}
+        height={24}
+        channelTitle="#hq2-improve"
+        threadTitle="Regular thread"
+        thread={{
+          root: {
+            id: "th-regular",
+            channel: "hq/hq2-improve",
+            text: "System update from hq2",
+            createdAt: "2026-12-08T10:00:00Z",
+            by: { profile: "hq2", name: "hq2" },
+          },
+          replies: [],
+        }}
+        sessions={[FABLE]}
+        guests={[]}
+        narrowMode={false}
+        focusedRegion="panel"
+        draftKey="thread:regular"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "Reply", compactLabel: "Reply", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onRemoveGuest={() => {}}
+        onClose={() => {}}
+        nowMs={Date.parse("2026-12-08T10:10:00Z")}
+      />,
+      { columns: 90, rows: 24 },
+    );
+    cleanups.push(() => normalDrawer.unmount());
+    await normalDrawer.settle();
+    expect(normalDrawer.lastFrame()).toContain("hq2  agent");
   });
 });

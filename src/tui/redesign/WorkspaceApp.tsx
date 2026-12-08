@@ -1644,9 +1644,13 @@ export function WorkspaceApp({
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
 
-  const pendingCleanupSessionIds = useMemo(
-    () => new Set((snapshot.pendingWorkCleanups ?? []).map((r) => r.workSessionId)),
+  const pendingCleanupBySessionId = useMemo(
+    () => new Map((snapshot.pendingWorkCleanups ?? []).map((r) => [r.workSessionId, r])),
     [snapshot.pendingWorkCleanups],
+  );
+  const pendingCleanupSessionIds = useMemo(
+    () => new Set(pendingCleanupBySessionId.keys()),
+    [pendingCleanupBySessionId],
   );
 
   // The list on the left, in fixed order: Activity, the assistant, each team with its agents and collapsible
@@ -1726,13 +1730,14 @@ export function WorkspaceApp({
           s.kind === "work" &&
           Boolean(s.work) &&
           s.teamId === team.id &&
-          (s.work!.state !== "done" || Boolean(s.work!.cleanupBlockedReason) || pendingCleanupSessionIds.has(s.id)),
+          (s.work!.state !== "done" || pendingCleanupSessionIds.has(s.id)),
       );
       if (teamHelpers.length > 0) {
         const collapsed = Boolean(collapsedTeamHelpers[team.id]);
         const helperEntries = teamHelpers.map((w) => {
           const requests = liveRequestList(w, transcripts.get(w.id));
-          const hasCleanup = Boolean(w.work!.cleanupBlockedReason || pendingCleanupSessionIds.has(w.id));
+          const cleanupRequest = pendingCleanupBySessionId.get(w.id);
+          const hasCleanup = Boolean(cleanupRequest);
           const helperAwaiting = Math.max(awaitingForSession(w.id), requests.length, hasCleanup ? 1 : 0);
           return {
             kind: "helper" as const,
@@ -1741,6 +1746,7 @@ export function WorkspaceApp({
             title: w.work!.title || w.name,
             awaiting: helperAwaiting,
             requests,
+            cleanupRequest,
             state: helperSidebarState(w, requests, helperAwaiting, hasCleanup),
           };
         });
@@ -1798,6 +1804,7 @@ export function WorkspaceApp({
     readState,
     humanHandles,
     collapsedTeamHelpers,
+    pendingCleanupBySessionId,
     pendingCleanupSessionIds,
   ]);
 
@@ -1929,7 +1936,7 @@ export function WorkspaceApp({
         s.kind === "work" &&
         Boolean(s.work) &&
         s.teamId === activeTeam.id &&
-        (s.work!.state !== "done" || Boolean(s.work!.cleanupBlockedReason) || pendingCleanupSessionIds.has(s.id)),
+        (s.work!.state !== "done" || pendingCleanupSessionIds.has(s.id)),
     );
   }, [activeTeam, snapshot.sessions, pendingCleanupSessionIds]);
   const tier2Transcript = useMemo(
@@ -4950,6 +4957,9 @@ export function WorkspaceApp({
     },
     [],
   );
+  const handleReviewWorkCleanup = useCallback((request: PendingWorkCleanupRequest) => {
+    setDialog({ kind: "work-cleanup", request });
+  }, []);
   const handleAnswerRequest = useCallback(
     (post: StreamPostItem) => {
       const retry = unsettledDecisionRetries[post.id];
@@ -7081,13 +7091,14 @@ export function WorkspaceApp({
         const livePending =
           activeTier2Session.pendingInteraction ??
           transcripts.get(activeTier2Session.id)?.pendingInteraction;
+        const pendingCleanup = pendingCleanupBySessionId.get(activeTier2Session.id);
         if (isHelperWithThread && !key.ctrl && !key.meta && key.sequence === "v") {
           key.preventDefault();
           key.stopPropagation();
           toggleHelperView();
           return;
         }
-        if (handleLessScrollKey("stream", { arrowsSelectItems: false, enterOpensItem: Boolean(livePending) })) return;
+        if (handleLessScrollKey("stream", { arrowsSelectItems: false, enterOpensItem: Boolean(livePending || pendingCleanup) })) return;
         if (key.name === "right") {
           key.preventDefault();
           key.stopPropagation();
@@ -7115,6 +7126,9 @@ export function WorkspaceApp({
                 interaction: livePending,
               },
             });
+          } else if (pendingCleanup) {
+            key.preventDefault();
+            setDialog({ kind: "work-cleanup", request: pendingCleanup });
           }
         }
       } else if (isWorkspaceEmpty) {
@@ -7638,6 +7652,13 @@ export function WorkspaceApp({
           ).slice(0, 160)
         : undefined;
 
+  const openHelperAuthorTitle =
+    sidePanel?.kind === "thread"
+      ? snapshot.sessions.find(
+          (s) => s.kind === "work" && s.work?.helperThreadId === sidePanel.threadId,
+        )?.work?.title
+      : undefined;
+
   const threadDrawerNode =
     layout.showPanel && sidePanel?.kind === "thread" ? (
       <ThreadDrawer
@@ -7650,6 +7671,7 @@ export function WorkspaceApp({
         height={bodyHeight}
         channelTitle={helperThreadChannelTitle}
         threadTitle={helperThreadTitle}
+        helperAuthorTitle={openHelperAuthorTitle}
         headerAction={
           isHelperWithThread && layout.narrowMode
             ? { label: "Live session →", onClick: toggleHelperView }
@@ -7813,6 +7835,7 @@ export function WorkspaceApp({
               snapshot={snapshot}
               onSelect={selectSidebarItem}
               onReviewPermission={handleReviewPermission}
+              onReviewWorkCleanup={handleReviewWorkCleanup}
             />
             {layout.showMain || layout.showPanel ? (
               <box width={1} height={bodyHeight} backgroundColor={T.paper}>
@@ -7869,7 +7892,7 @@ export function WorkspaceApp({
                       (s) =>
                         s.kind === "work" &&
                         s.work?.ownerSessionId === activeTier2Session.id &&
-                        (s.work.state !== "done" || Boolean(s.work.cleanupBlockedReason)),
+                        (s.work.state !== "done" || pendingCleanupSessionIds.has(s.id)),
                     )
               }
               returnLabel={
@@ -7950,6 +7973,9 @@ export function WorkspaceApp({
               onInterrupt={() => void interruptSession(activeTier2Session)}
               onTakeControl={() => handleTakeControlRequest(activeTier2Session)}
               onReviewPermission={handleReviewPermission}
+              pendingWorkCleanup={pendingCleanupBySessionId.get(activeTier2Session.id)}
+              pendingWorkCleanups={snapshot.pendingWorkCleanups}
+              onReviewWorkCleanup={handleReviewWorkCleanup}
             />
           ) : activePageChannel && teamPageData ? (
             <TeamPage
@@ -8139,6 +8165,8 @@ export function WorkspaceApp({
                 channelTitle={convTitle}
                 members={activeMembers}
                 helpers={activeTeamHelpers}
+                pendingWorkCleanups={snapshot.pendingWorkCleanups}
+                onReviewWorkCleanup={handleReviewWorkCleanup}
                 pointPersonId={activePointPerson?.id}
                 selectedIndex={panelIdx}
                 selectedActionIndex={agentActionIdx}
@@ -8605,7 +8633,7 @@ export function WorkspaceApp({
           <RequestReviewDialog
             request={{
               sessionId: req.workSessionId,
-              host: "local",
+              host: req.host ?? "local",
               agentName: cleanupTeam
                 ? `#${cleanupTeam.name} · helper "${req.workTitle}"`
                 : `${req.ownerName}'s helper "${req.workTitle}"`,

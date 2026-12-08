@@ -417,6 +417,7 @@ export class Hq2Daemon {
     }
   >();
   private ownsPidFile = false;
+  private dirtyStartupState = false;
 
   constructor(options?: Hq2DaemonOptions) {
     this.hq2Home = getHq2Paths(options?.hq2Home).home;
@@ -1370,6 +1371,10 @@ export class Hq2Daemon {
 
     // Reconcile persisted sessions (boot/crash recovery via --resume!)
     await this.reconcileTmuxAndRecover({ isBoot: true });
+    if (this.dirtyStartupState) {
+      this.dirtyStartupState = false;
+      this.saveState();
+    }
 
     // Bring back follow-up messages that were queued when the previous daemon stopped
     await this.restoreProtocolQueues();
@@ -14285,7 +14290,7 @@ export class Hq2Daemon {
             queuedWakeups: collapseWakeups(Array.isArray(s.queuedWakeups) ? s.queuedWakeups : []),
           }))
         : [];
-      return {
+      const loaded: Hq2DaemonState = {
         version: 1,
         sessions: migratedSessions,
         teams: Array.isArray(parsed.teams) ? parsed.teams : [],
@@ -14320,6 +14325,10 @@ export class Hq2Daemon {
             ? parsed.teleportDeliveredIds
             : undefined,
       };
+      if (this.reconcileLoadedWorkCleanups(loaded)) {
+        this.dirtyStartupState = true;
+      }
+      return loaded;
     }
     return {
       version: 1,
@@ -14327,6 +14336,118 @@ export class Hq2Daemon {
       teams: [],
       hosts: this.config.hosts ?? [],
     };
+  }
+
+  private isLocalWorkHost(host?: string): boolean {
+    return !host || host === "local" || host === this.hostAlias;
+  }
+
+  /**
+   * Reconciles local `pendingWorkCleanups` and local `done` work sessions safely on startup load.
+   * NEVER touches remote-host entries (`host` other than empty, `"local"`, or `this.hostAlias`).
+   */
+  private reconcileLoadedWorkCleanups(state: Hq2DaemonState): boolean {
+    let changed = false;
+    const sessionById = new Map<string, AgentSession>();
+    const sessionByWorkId = new Map<string, AgentSession>();
+    for (const session of state.sessions) {
+      sessionById.set(session.id, session);
+      if (session.kind === "work" && session.work?.workId) {
+        sessionByWorkId.set(session.work.workId, session);
+      }
+    }
+
+    const reconciled: PendingWorkCleanupRequest[] = [];
+    const seenWorkIds = new Set<string>();
+    const rawPending = Array.isArray(state.pendingWorkCleanups) ? state.pendingWorkCleanups : [];
+
+    for (const req of rawPending) {
+      if (!req || !req.workId) {
+        changed = true;
+        continue;
+      }
+      if (seenWorkIds.has(req.workId)) {
+        changed = true;
+        continue;
+      }
+      if (!this.isLocalWorkHost(req.host)) {
+        seenWorkIds.add(req.workId);
+        reconciled.push(req);
+        continue;
+      }
+      const session = sessionById.get(req.workSessionId) ?? sessionByWorkId.get(req.workId);
+      if (session && !this.isLocalWorkHost(session.host)) {
+        seenWorkIds.add(req.workId);
+        reconciled.push(req);
+        continue;
+      }
+      const work = session?.kind === "work" ? session.work : undefined;
+      const wtPath = req.worktreePath || work?.worktreePath;
+      const pathExists =
+        Boolean(wtPath && existsSync(wtPath)) && (!work?.worktreePath || existsSync(work.worktreePath));
+      if (!session || !work || work.state !== "done" || !pathExists) {
+        if (work && work.cleanupBlockedReason !== undefined) {
+          work.cleanupBlockedReason = undefined;
+        }
+        changed = true;
+        continue;
+      }
+      seenWorkIds.add(req.workId);
+      reconciled.push(req);
+    }
+
+    for (const session of state.sessions) {
+      if (session.kind !== "work" || !session.work) continue;
+      if (!this.isLocalWorkHost(session.host)) continue;
+      const work = session.work;
+      const reason = work.cleanupBlockedReason?.trim();
+      if (work.state !== "done" || !reason) continue;
+
+      if (!work.worktreePath || !existsSync(work.worktreePath)) {
+        work.cleanupBlockedReason = undefined;
+        for (let i = reconciled.length - 1; i >= 0; i--) {
+          const item = reconciled[i]!;
+          if (item.workId === work.workId || item.workSessionId === session.id) {
+            reconciled.splice(i, 1);
+            seenWorkIds.delete(item.workId);
+          }
+        }
+        changed = true;
+        continue;
+      }
+
+      if (reason === "Kept by operator") {
+        // Operator explicitly chose "Keep folder": remain passive without creating a cleanup card.
+        continue;
+      }
+
+      if (!seenWorkIds.has(work.workId)) {
+        const unmerged = /unmerged|ahead/i.test(reason);
+        const dirty = /uncommitted|dirty/i.test(reason) || !unmerged;
+        reconciled.push({
+          id: `work-cleanup-${work.workId}`,
+          workId: work.workId,
+          workSessionId: session.id,
+          workTitle: work.title || session.title || session.name,
+          ownerSessionId: work.ownerSessionId,
+          ownerName: work.ownerName,
+          teamId: session.teamId,
+          host: this.hostAlias,
+          worktreePath: work.worktreePath,
+          branch: work.branch,
+          baseRef: work.baseRef,
+          dirty,
+          unmerged,
+          reason,
+          requestedAt: work.doneAt ?? session.lastActivityAt ?? new Date().toISOString(),
+        });
+        seenWorkIds.add(work.workId);
+        changed = true;
+      }
+    }
+
+    state.pendingWorkCleanups = reconciled.length > 0 ? reconciled : undefined;
+    return changed;
   }
 
   private isPidFileOwnedBySelf(): boolean {

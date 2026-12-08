@@ -928,6 +928,8 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
 
   it("syncs remote helper works & pendingWorkCleanups into hub, forwards cleanup answers, and preserves cleanup when remote is offline", async () => {
     const base = mkdtempSync(join("/tmp", "hq2-tp-work-sync-"));
+    mkdirSync(join(base, "wt-rem"), { recursive: true });
+    mkdirSync(join(base, "wt-rem-done2"), { recursive: true });
     const now = new Date().toISOString();
 
     const localWork = makeClaudeSession({
@@ -988,6 +990,26 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
         passSeq: 1,
       },
     });
+    const remoteWorkDone2 = makeClaudeSession({
+      id: "s_w_remote_done2",
+      name: "w-rem3",
+      kind: "work",
+      host: "remote",
+      work: {
+        workId: "wrem3",
+        ownerSessionId: "s_owner_r",
+        ownerName: "evans",
+        title: "Remote unmerged helper",
+        brief: "Remote unmerged helper",
+        worktreePath: join(base, "wt-rem-done2"),
+        branch: "hq2-work/wrem3",
+        baseRef: "main",
+        state: "done",
+        subagentsAllowed: true,
+        passSeq: 1,
+        cleanupBlockedReason: "unmerged commits",
+      },
+    });
     const remoteCleanup1: PendingWorkCleanupRequest = {
       id: "work-cleanup-wrem1",
       workId: "wrem1",
@@ -1005,13 +1027,13 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
     };
     const remoteCleanup2: PendingWorkCleanupRequest = {
       id: "work-cleanup-wrem2",
-      workId: "wrem2",
-      workSessionId: "s_w_remote_active",
-      workTitle: "Remote active helper",
+      workId: "wrem3",
+      workSessionId: "s_w_remote_done2",
+      workTitle: "Remote unmerged helper",
       ownerSessionId: "s_owner_r",
       ownerName: "evans",
-      worktreePath: join(base, "wt-rem2"),
-      branch: "hq2-work/wrem2",
+      worktreePath: join(base, "wt-rem-done2"),
+      branch: "hq2-work/wrem3",
       baseRef: "main",
       dirty: false,
       unmerged: true,
@@ -1022,7 +1044,7 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
     const pair = await createDaemonPair(base, {
       localState: { sessions: [localWork] },
       remoteState: {
-        sessions: [remoteWork, remoteWorkActive],
+        sessions: [remoteWork, remoteWorkActive, remoteWorkDone2],
         pendingWorkCleanups: [remoteCleanup1, remoteCleanup2],
       },
     });

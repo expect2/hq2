@@ -4,6 +4,7 @@ import { memo, useMemo, useRef, type MutableRefObject, type ReactNode } from "re
 import type {
   AgentSession,
   PendingInteraction,
+  PendingWorkCleanupRequest,
   SessionTranscriptSnapshot,
 } from "../../shared/protocol.js";
 
@@ -63,6 +64,11 @@ export interface AgentSessionPaneProps {
   onInterrupt: () => void;
   onTakeControl: () => void;
   onReviewPermission: (sessionId: string, interaction: PendingInteraction) => void;
+  /** Live pending worktree cleanup decision for this helper session (if any). */
+  pendingWorkCleanup?: PendingWorkCleanupRequest;
+  /** All live pending worktree cleanup decisions (for standalone owner `works` rows). */
+  pendingWorkCleanups?: readonly PendingWorkCleanupRequest[];
+  onReviewWorkCleanup?: (request: PendingWorkCleanupRequest) => void;
   /** How many requests wait for the human in all (decides what Ctrl+] does, so the hint stays true). */
   waitingCount?: number;
 }
@@ -321,7 +327,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
       : (works ?? []).filter((w) => w.kind === "work" && Boolean(w.work));
 
   const helperTeamBadge = teamName ? `#${teamName}` : returnLabel.startsWith("#") ? returnLabel : "";
-  const helperNeedsYou = Boolean(livePending || work?.cleanupBlockedReason);
+  const helperNeedsYou = Boolean(livePending || props.pendingWorkCleanup);
   const helperStatusLabel = helperNeedsYou
     ? "needs you"
     : work?.state === "running" || session.status === "working"
@@ -541,7 +547,36 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
             })}
           </text>
         </box>
-      ) : null}
+      ) : props.pendingWorkCleanup ? (() => {
+        const cleanupReq = props.pendingWorkCleanup;
+        const cleanupHint = requestOpenHint({
+          enterOpens: props.focusedRegion === "main",
+          waitingCount: props.waitingCount,
+        });
+        return (
+          <box
+            height={1}
+            flexShrink={0}
+            width={width}
+            paddingLeft={2}
+            paddingRight={2}
+            backgroundColor={T.elevated}
+            flexDirection="row"
+            justifyContent="space-between"
+            onMouseDown={() => props.onReviewWorkCleanup?.(cleanupReq)}
+          >
+            <text fg={T.warn} wrapMode="none">
+              {truncateToWidth(
+                `Worktree kept (${cleanupReq.reason})`,
+                Math.max(16, innerW - displayWidth(cleanupHint) - 2),
+              )}
+            </text>
+            <text fg={props.focusedRegion === "main" ? T.focus : T.muted} wrapMode="none">
+              {cleanupHint}
+            </text>
+          </box>
+        );
+      })() : null}
 
       {/* Helpers spawned by this agent */}
       {visibleWorks.length > 0 ? (
@@ -559,8 +594,9 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
           {visibleWorks.map((w) => {
             const metaWork = w.work!;
             const wPending = w.pendingInteraction ?? w.pendingInteractions?.[0] ?? null;
-            const needsUser = Boolean(wPending || metaWork.cleanupBlockedReason);
-            const stateWord = wPending ? "asks you" : metaWork.state;
+            const wCleanup = props.pendingWorkCleanups?.find((r) => r.workSessionId === w.id) ?? null;
+            const needsUser = Boolean(wPending || wCleanup);
+            const stateWord = wPending ? "asks you" : wCleanup ? "needs you" : metaWork.state;
             // Colour semantics: gold only for needs-Meir (asks you / cleanup decision);
             // interrupted waits on its owner, so render muted.
             const stateColor = needsUser
@@ -594,7 +630,13 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
                 height={1}
                 flexDirection="row"
                 justifyContent="space-between"
-                onMouseDown={wPending ? () => props.onReviewPermission(w.id, wPending) : undefined}
+                onMouseDown={
+                  wPending
+                    ? () => props.onReviewPermission(w.id, wPending)
+                    : wCleanup
+                      ? () => props.onReviewWorkCleanup?.(wCleanup)
+                      : undefined
+                }
               >
                 <text wrapMode="none">
                   <span fg={stateColor}>{glyph} </span>

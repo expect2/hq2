@@ -1,6 +1,12 @@
 import type { ScrollBoxRenderable } from "@opentui/core";
 import { memo, useEffect, useRef, type ReactNode } from "react";
-import type { AgentSession, DaemonSnapshot, PendingInteraction, Team } from "../../shared/protocol.js";
+import type {
+  AgentSession,
+  DaemonSnapshot,
+  PendingInteraction,
+  PendingWorkCleanupRequest,
+  Team,
+} from "../../shared/protocol.js";
 import type { GroupChat } from "../../shared/workspace.js";
 import { T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
@@ -23,7 +29,16 @@ export type SidebarItem =
   /** Collapsible "Helpers (N)" heading under a team's persistent members. */
   | { kind: "team-helpers-header"; teamId: string; count: number; collapsed: boolean; awaiting: number }
   /** An active (or pending-cleanup) team helper nested under its team's Helpers (N) heading. */
-  | { kind: "helper"; session: AgentSession; teamId: string; title: string; awaiting: number; requests?: PendingInteraction[]; state: SidebarAgentState }
+  | {
+      kind: "helper";
+      session: AgentSession;
+      teamId: string;
+      title: string;
+      awaiting: number;
+      requests?: PendingInteraction[];
+      cleanupRequest?: PendingWorkCleanupRequest;
+      state: SidebarAgentState;
+    }
   | { kind: "group"; group: GroupChat; awaiting: number; unread: number; typing?: boolean }
   | { kind: "standalone"; session: AgentSession; awaiting: number; requests?: PendingInteraction[]; activeWorks?: number; state?: SidebarAgentState }
   | { kind: "settings"; label: string };
@@ -37,6 +52,7 @@ export interface SidebarProps {
   activeTarget: WorkspaceNavTarget;
   snapshot: DaemonSnapshot;
   onReviewPermission?: (sessionId: string, interaction: PendingInteraction) => void;
+  onReviewWorkCleanup?: (request: PendingWorkCleanupRequest) => void;
   onSelect: (item: SidebarItem, index: number) => void;
 }
 
@@ -78,6 +94,7 @@ export const Sidebar = memo(function Sidebar({
   activeTarget,
   snapshot,
   onReviewPermission,
+  onReviewWorkCleanup,
   onSelect,
 }: SidebarProps) {
   const innerW = Math.max(12, width - 2);
@@ -182,7 +199,10 @@ export const Sidebar = memo(function Sidebar({
       prefixColor = T.muted;
       leftText = item.title;
       const helperNeedsYou = Boolean(
-        (item.requests && item.requests.length > 0) || item.awaiting > 0 || item.state.tone === "warn",
+        (item.requests && item.requests.length > 0) ||
+          item.cleanupRequest ||
+          item.awaiting > 0 ||
+          item.state.tone === "warn",
       );
       rightText = helperNeedsYou ? "needs you" : item.state.word;
       rightColor = helperNeedsYou ? T.warn : toneColor(item.state.tone);
@@ -217,6 +237,7 @@ export const Sidebar = memo(function Sidebar({
     const requestOwner =
       item.kind === "agent" || item.kind === "standalone" ? item : undefined;
     const helperPrimaryRequest = item.kind === "helper" ? item.requests?.[0] : undefined;
+    const helperCleanupRequest = item.kind === "helper" ? item.cleanupRequest : undefined;
     const requests = requestOwner?.requests ?? [];
     const badges = requests.map((request, index) => requests.length === 1 ? request.kind : `${request.kind} ${index + 1}`);
     const rightW = badges.length ? Math.max(...badges.map(displayWidth)) + 1 : rightText ? displayWidth(rightText) + 1 : 0;
@@ -256,10 +277,14 @@ export const Sidebar = memo(function Sidebar({
             wrapMode="none"
             fg={rightColor}
             onMouseDown={
-              item.kind === "helper" && helperPrimaryRequest
+              item.kind === "helper" && (helperPrimaryRequest || helperCleanupRequest)
                 ? (event) => {
                     event.stopPropagation();
-                    onReviewPermission?.(item.session.id, helperPrimaryRequest);
+                    if (helperPrimaryRequest) {
+                      onReviewPermission?.(item.session.id, helperPrimaryRequest);
+                    } else if (helperCleanupRequest) {
+                      onReviewWorkCleanup?.(helperCleanupRequest);
+                    }
                   }
                 : undefined
             }
