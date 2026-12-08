@@ -1271,6 +1271,12 @@ export interface PendingInteraction {
   requestedAt: string;
 }
 
+export interface RespondInteractionResult {
+  ok: boolean;
+  /** The same request is still live after a refused response. */
+  stillPending?: boolean;
+}
+
 export interface RespondInteractionParams {
   sessionId: string;
   interactionId?: string;

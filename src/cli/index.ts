@@ -858,7 +858,7 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         input,
       }),
     respondInteraction: (params) =>
-      client.call<{ ok: boolean }>("session.respondInteraction", params),
+      client.call<import("../shared/protocol.js").RespondInteractionResult>("session.respondInteraction", params),
     setAutoApprove: (sessionId, enabled) =>
       client.call<{ enabled: boolean }>("session.setAutoApprove", { target: sessionId, enabled }),
     manageQueue: (sessionId, action) =>

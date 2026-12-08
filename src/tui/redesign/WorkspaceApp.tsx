@@ -7427,6 +7427,7 @@ export function WorkspaceApp({
                 comment: choice.comment,
                 answers: choice.answers,
               });
+              if (!res?.ok && res?.stillPending) throw new Error("the harness did not accept the response");
               setDialog(null);
               // Never claim success when daemon rejected/expired the interaction (review 468 #2)!
               if (!res || res.ok === false) {

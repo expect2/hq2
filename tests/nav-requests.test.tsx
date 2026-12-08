@@ -300,6 +300,106 @@ describe("requests are cards that say what is asked, in full and in plain words"
     }
   });
 
+  it("reviews native agy option labels in Activity and sends the selected opaque ID", async () => {
+    const request: PendingInteraction = {
+      id: "acp-perm-17", kind: "permission", toolName: "Read", title: "Read files?",
+      detail: Array.from({ length: 100 }, (_, i) => `scratch/file-${i}.txt`).join(", "),
+      requestedAt: "2026-12-06T10:20:00Z",
+      options: [
+        { id: "native-31", label: "Allow once", decision: "allow" },
+        { id: "native-82", label: "Always allow reading here", decision: "allow_session" },
+        { id: "hq2_allow_always", label: "Allow always (all)", decision: "allow_always" },
+        { id: "native-43", label: "Reject once", decision: "deny" },
+        { id: "native-74", label: "Always reject reading here", decision: "deny" },
+      ],
+    };
+    const agent = makeAgent("s_agy", "echo", {
+      harness: "agy", status: "waiting_for_input", pendingInteraction: request, pendingInteractions: [request],
+    });
+    const snap = makeSnapshot({ sessions: [agent] });
+    snap.workspace!.lastConversationId = "activity";
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const backend = makeBackend(snap, { respondInteraction });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, { columns: 80, rows: 24 });
+    try {
+      await keys(tui, ESC, ENTER);
+      const dialog = dialogLines(tui.lastFrame(), "echo asks permission").join("\n");
+      for (const option of request.options) expect(dialog).toContain(option.label);
+      expect(dialog).toContain("← → choose");
+      await keys(tui, ENTER);
+      expect(respondInteraction).not.toHaveBeenCalled();
+      await keys(tui, RIGHT, RIGHT, RIGHT, RIGHT, RIGHT, ENTER);
+      expect(respondInteraction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        sessionId: agent.id, interactionId: request.id, optionId: "native-74", decision: "deny",
+      }));
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("opens a multiline agy command from the sidebar agent and Activity by mouse", async () => {
+    const command = Array.from({ length: 15 }, (_, i) =>
+      `printf '%s\\n' 'scratch-line-${i}' # `.padEnd(i === 14 ? 189 : 192, "x"),
+    ).join("\n");
+    expect(command).toHaveLength(2891);
+    const summary = command.slice(0, 139) + "…";
+    const request: PendingInteraction = {
+      id: "acp-perm-34", kind: "permission", toolName: command, title: `Allow ${command}?`, detail: command,
+      requestedAt: "2026-12-06T10:20:00Z",
+      options: [{ id: "tool:allow", label: "Allow once", decision: "allow" },
+        { id: "tool:deny", label: "Deny once", decision: "deny" }],
+    };
+    const agent = makeAgent("s_agy", "wayne", {
+      harness: "agy", status: "waiting_for_input", pendingInteraction: request, pendingInteractions: [request],
+    });
+    const snap = makeSnapshot({ sessions: [agent] });
+    snap.workspace!.lastConversationId = "activity";
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const backend = makeBackend(snap, {
+      respondInteraction,
+      getTranscript: async () => ({
+        sessionId: agent.id, items: [{ id: "perm_1", kind: "permission", toolName: command, summary,
+          status: "pending", timestamp: request.requestedAt }], queuedMessages: [], pendingInteraction: request,
+      }),
+    });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 24 });
+    const clickText = async (text: string, matching?: RegExp) => {
+      const frame = tui.lastFrame().split("\n");
+      const y = frame.findIndex(line => line.includes(text) && (!matching || matching.test(line)));
+      expect(y, `Missing ${text} in\n${frame.join("\n")}`).toBeGreaterThanOrEqual(0);
+      const x = frame[y]!.indexOf(text);
+      const mouse = `\x1b[<0;${x + 1};${y + 1}`;
+      await keys(tui, mouse + "M", mouse + "m");
+    };
+    try {
+      await clickText("wayne", /wayne\s+permission/);
+      await clickText("wayne asks your permission");
+      expect(tui.lastFrame()).toContain("Allow once");
+      expect(tui.lastFrame()).toContain("Deny once");
+      let passedFirstLine = false;
+      for (let page = 0; page < 32; page++) {
+        const previous = tui.lastFrame();
+        await keys(tui, "\x1b[6~");
+        if (previous === tui.lastFrame()) break;
+        const frame = dialogLines(tui.lastFrame(), "wayne asks permission").join("\n");
+        if (passedFirstLine) expect(frame).not.toContain("scratch-line-0");
+        if (!frame.includes("scratch-line-0")) passedFirstLine = true;
+      }
+      expect(tui.lastFrame()).toContain("scratch-line-14");
+      await keys(tui, ESC);
+      expect(respondInteraction).not.toHaveBeenCalled();
+      await clickText("Activity");
+      await clickText("permission", /wayne ·/);
+      await clickText("Deny once");
+      expect(respondInteraction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        sessionId: agent.id, interactionId: request.id, optionId: "tool:deny",
+      }));
+    } finally {
+      await tui.unmount();
+    }
+  });
+
   it("shows the scope of a Codex turn-wide permission grant on the approval button", async () => {
     const agent = permissionAgent();
     agent.harness = "codex";

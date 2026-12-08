@@ -153,6 +153,8 @@ class SessionItemStore {
       }
       this.items = loaded.slice(-MAX_MEMORY_ITEMS);
       this.seq = this.items.length;
+      // Restored history cannot answer a request owned by the previous process.
+      this.withdrawPendingPermissions();
     } catch {
       // ignore read errors
     }
@@ -199,6 +201,17 @@ class SessionItemStore {
       if (this.items[i]!.id === id) return this.items[i];
     }
     return undefined;
+  }
+
+  withdrawPendingPermissions(): void {
+    let changed = false;
+    for (const item of this.items) {
+      if (item.kind === "permission" && item.status === "pending") {
+        item.status = "withdrawn";
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
   }
 
   markRunningToolsFinished(status: "ok" | "error" = "ok"): void {
@@ -822,21 +835,16 @@ export class ProtocolSessionManager {
     const effectiveDecision = response.decision ?? matchedOption?.decision;
     const permItemId = entry.pendingPermissionItemIds.get(interaction.id) ?? null;
 
-    const isDeny =
-      effectiveDecision === "deny" ||
-      response.optionId === "deny" ||
-      response.optionId === "decline";
+    const isDeny = effectiveDecision === "deny";
     const isAllowAlways =
-      interaction.kind === "permission" &&
-      (effectiveDecision === "allow_always" ||
-        response.optionId === "allow_always" ||
-        response.optionId === "hq2_allow_always");
+      interaction.kind === "permission" && effectiveDecision === "allow_always";
     const isAllowSession =
       interaction.kind === "permission" && effectiveDecision === "allow_session";
 
     const prevAutoApprove = entry.autoApprovePermissions;
     const addedTool =
       isAllowSession &&
+      entry.driver.transport !== "persistent-acp" &&
       interaction.toolName &&
       !/\s/.test(interaction.toolName.trim()) &&
       interaction.toolName.trim().length <= 40
@@ -953,6 +961,12 @@ export class ProtocolSessionManager {
     return this.respondInteraction(sessionId, { decision, comment });
   }
 
+  private withdrawPendingInteractions(entry: ProtocolRuntimeEntry): void {
+    this.getStore(entry.sessionId).withdrawPendingPermissions();
+    entry.pendingInteractions.clear();
+    entry.pendingPermissionItemIds.clear();
+  }
+
   async stopSession(
     sessionId: string,
     options?: { forAttach?: boolean; clearQueue?: boolean },
@@ -969,8 +983,7 @@ export class ProtocolSessionManager {
       entry.queue.length = 0;
       this.hooks.onQueueChanged(sessionId, 0);
     }
-    entry.pendingInteractions.clear();
-    entry.pendingPermissionItemIds.clear();
+    this.withdrawPendingInteractions(entry);
     entry.activeAction = undefined;
     entry.turnStartedAt = undefined;
     entry.busy = false;
@@ -1311,8 +1324,7 @@ export class ProtocolSessionManager {
           (entry.autoApprovePermissions ||
             (interaction.toolName && entry.allowedTools.has(interaction.toolName.trim())))
         ) {
-          entry.driver.respondInteraction(interaction.id, { decision: "allow_always" });
-          return;
+          if (entry.driver.respondInteraction(interaction.id, { decision: "allow_always" })) return;
         }
         entry.pendingInteractions.set(interaction.id, interaction);
         const permItem = store.push({
@@ -1398,11 +1410,10 @@ export class ProtocolSessionManager {
         const hadApiActivity = hasTokens || (!promptWasSlash && entry.turnHadModelActivity);
         const succeeded = !quotaSig && !hadError && !meta?.interrupted;
         entry.busy = false;
-        const claudeStream = entry.driver?.transport === "persistent-claude-stream-json";
-        if (!claudeStream) {
-          entry.pendingInteractions.clear();
-          entry.pendingPermissionItemIds.clear();
-        }
+        const transport = entry.driver?.transport;
+        const acceptsBackgroundRequests =
+          transport === "persistent-claude-stream-json" || transport === "persistent-acp";
+        if (!acceptsBackgroundRequests) this.withdrawPendingInteractions(entry);
         entry.activeAction = undefined;
         entry.turnStartedAt = undefined;
         entry.activeTurnPrompt = undefined;
@@ -1438,7 +1449,7 @@ export class ProtocolSessionManager {
           hadApiActivity,
         });
         // Read any background requests following this result in the same stdout batch first.
-        if (claudeStream) queueMicrotask(() => void this.drainNextQueued(entry));
+        if (acceptsBackgroundRequests) queueMicrotask(() => void this.drainNextQueued(entry));
         else void this.drainNextQueued(entry);
       },
 
@@ -1522,15 +1533,18 @@ export class ProtocolSessionManager {
 
         this.finishActiveThinking(entry);
         this.finishActiveAssistant(entry);
-        entry.pendingInteractions.clear();
-        entry.pendingPermissionItemIds.clear();
+        const hadPending = entry.pendingInteractions.size > 0;
+        this.withdrawPendingInteractions(entry);
         entry.activeAction = undefined;
         entry.turnStartedAt = undefined;
 
         const wasBusy = entry.busy;
         entry.busy = false;
 
-        if (!wasBusy && wasPersistent) return;
+        if (!wasBusy && wasPersistent) {
+          if (hadPending) this.refreshInteractionStatus(entry, "Working");
+          return;
+        }
 
         const failed = (code !== null && code !== 0) || Boolean(signal);
         const quotaSig = entry.turnQuotaExhaustedSignal;

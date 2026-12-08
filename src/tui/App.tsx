@@ -177,7 +177,7 @@ export interface Hq2TuiBackend {
   steerSession?(sessionId: string, input: string): Promise<{ steered: boolean; queued: boolean }>;
   respondInteraction?(
     params: import("../shared/protocol.js").RespondInteractionParams,
-  ): Promise<{ ok: boolean }>;
+  ): Promise<import("../shared/protocol.js").RespondInteractionResult>;
   respondNotificationAuth?(params: {
     requestId?: string;
     sessionId?: string;

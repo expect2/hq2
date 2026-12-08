@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { AgyHarnessAdapter } from "../src/daemon/harnesses/agy.js";
 import { CodexHarnessAdapter } from "../src/daemon/harnesses/codex.js";
+import { Hq2Client } from "../src/daemon/client.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
 import { ClaudeStreamDriver } from "../src/daemon/protocol/claude-stream-driver.js";
@@ -1495,6 +1496,104 @@ describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated
       initiallyQueued: 0,
       calls: 2,
     });
+  });
+
+  it("answers a still-open ACP permission from Activity after the prompt completes and the client reconnects", async () => {
+    let promptId: number | undefined;
+    const { daemon, hq2Home, children } = createDaemonHarness((line, child) => {
+      const msg = JSON.parse(line);
+      if (msg.method === "session/prompt") promptId = msg.id;
+      else if (msg.method && msg.id !== undefined) {
+        child.emitJson({
+          jsonrpc: "2.0", id: msg.id,
+          result: msg.method === "session/new" ? { sessionId: "fixture" } : {},
+        });
+      }
+    });
+    await daemon.start();
+    const session = await daemon.createSession({ name: "reader", harness: "agy", cwd: hq2Home });
+    await daemon.sendInputToSession(session.id, "Read the marker file", { literal: true, enter: true });
+    const child = children.get(session.id)!;
+    const command = Array.from({ length: 15 }, (_, i) =>
+      `printf 'marker-${i}' # `.padEnd(i === 14 ? 189 : 192, "x"),
+    ).join("\n");
+    expect(command).toHaveLength(2891);
+    const toolCall = {
+      toolCallId: "read-marker", kind: "execute", title: command, rawInput: { CommandLine: command },
+    };
+    child.emitJson({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: "fixture", update: { sessionUpdate: "tool_call", ...toolCall, status: "pending" } },
+    });
+    child.emitJson({
+      jsonrpc: "2.0", id: "native-42", method: "session/request_permission",
+      params: { sessionId: "fixture", toolCall, options: [
+        { optionId: "read:42", name: "Allow reading marker", kind: "allow_once" },
+        { optionId: "skip:42", name: "Skip reading marker", kind: "reject_once" },
+      ] },
+    });
+    const first = new Hq2Client({ hq2Home, autoStart: false });
+    let interactionId: string | undefined;
+    try {
+      const pending = (await first.snapshot()).sessions.find(s => s.id === session.id)?.pendingInteraction;
+      expect(pending?.detail).toBe(command);
+      const transcript = await daemon.getSessionTranscript(session.id);
+      const historyItem = transcript.items.find(item => item.kind === "permission");
+      expect(historyItem).toMatchObject({ kind: "permission", status: "pending" });
+      expect(historyItem?.id).not.toBe(pending?.id);
+      if (historyItem?.kind === "permission") expect(historyItem.summary).toHaveLength(140);
+      interactionId = pending?.id;
+    } finally {
+      first.close();
+    }
+    expect(promptId).toBeDefined();
+    child.emitJson({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+    const client = new Hq2Client({ hq2Home, autoStart: false });
+    cleanups.push(() => client.close());
+    const snap = await client.snapshot();
+    expect(snap.sessions.find(s => s.id === session.id)?.pendingInteraction?.options.map(o => o.id)).toContain("read:42");
+    const respondInteraction = vi.fn((params) => client.call("session.respondInteraction", params));
+    const backend = {
+      getSnapshot: () => client.snapshot(),
+      subscribe: () => () => {},
+      capturePane: async () => "",
+      getTranscript: daemon.getSessionTranscript.bind(daemon),
+      listBoardThreads: async () => [], listTemplates: async () => [], getLocalMessages: async () => [],
+      listAllTemplates: async () => ({ team: [], system: [] }),
+      setLastConversation: async () => {}, markActivityRead: async () => {},
+      respondInteraction,
+    } as unknown as WorkspaceRedesignBackend;
+    const tui = await renderTui(createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: hq2Home }),
+      { columns: 140, rows: 36 });
+    try {
+      for (const key of ["\x0b", ..."Activity", "\r", "\r"]) {
+        tui.stdin.write(key);
+        await tui.settle();
+      }
+      expect(tui.lastFrame()).toContain("Allow reading marker");
+      vi.spyOn(child.stdin, "write").mockImplementationOnce(() => {
+        throw new Error("fixture refuses this write");
+      });
+      for (const key of ["\t", "\r"]) {
+        tui.stdin.write(key);
+        await tui.settle();
+      }
+      expect(tui.lastFrame()).toContain("Enter to try again");
+      expect(child.stdinLines.map(line => JSON.parse(line)).some(msg => msg.id === "native-42")).toBe(false);
+      expect((await client.snapshot()).sessions.find(s => s.id === session.id)?.pendingInteraction?.id).toBe(interactionId);
+      tui.stdin.write("\r");
+      await tui.settle();
+      expect(respondInteraction).toHaveBeenCalledTimes(2);
+      expect(respondInteraction).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: session.id, interactionId, optionId: "read:42",
+      }));
+      expect(child.stdinLines.map(line => JSON.parse(line))).toContainEqual({
+        jsonrpc: "2.0", id: "native-42", result: { outcome: { outcome: "selected", optionId: "read:42" } },
+      });
+      expect((await client.snapshot()).sessions.find(s => s.id === session.id)?.pendingInteraction).toBeFalsy();
+    } finally {
+      await tui.unmount();
+    }
   });
 
   it("restores a rejected private correction into the WorkspaceApp composer so the operator can edit and retry", async () => {
