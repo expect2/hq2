@@ -363,17 +363,27 @@ export class Hq2Daemon {
   private started = false;
   private shuttingDown = false;
   private restoringQueues = false;
-  /** Tracks in-flight user/thread messages per session so `message.sent` records `replyMs` on turn completion. */
-  private readonly pendingMessageAnalytics = new Map<
+  /** Tracks in-flight human direct messages keyed by correlation `analyticsId` until their consuming turn completes. */
+  private readonly pendingDirectMessageAnalytics = new Map<
     string,
-    Array<{
+    {
+      id: string;
+      sessionId: string;
       sentAt: number;
-      channel: AnalyticsMessageChannel;
-      delivery: AnalyticsMessageDelivery;
       teamId?: string;
-      threadId?: string;
       harness?: string;
-    }>
+    }
+  >();
+  /** Tracks correlation IDs for non-protocol interactive tmux human DMs settled on Stop hook. */
+  private readonly pendingInteractiveDirectBySession = new Map<string, string[]>();
+  /** Tracks human thread/team posts keyed by `threadId` until a visible agent reply lands in that thread. */
+  private readonly pendingThreadReplyAnalytics = new Map<
+    string,
+    {
+      sentAt: number;
+      teamId?: string;
+      threadId: string;
+    }
   >();
   private ownsPidFile = false;
 
@@ -707,7 +717,10 @@ export class Hq2Daemon {
             void this.handleWorkTurnCompleted(s, info);
             return;
           }
-          this.flushMessageAnalyticsOnTurnCompleted(sessionId, Boolean(info?.hadAssistantReply));
+          this.settleDirectMessageAnalytics(
+            info?.completedAnalyticsIds,
+            Boolean(info?.hadAssistantReply),
+          );
           // Protocol-mode sessions get their held wakeups from the runner's drain step
           // (`takePendingThreadNotes`), merged with any queued agent messages.
           if (
@@ -852,106 +865,130 @@ export class Hq2Daemon {
     );
   }
 
-  private pruneStaleMessageAnalytics(now = Date.now()): void {
+  private pruneStaleAnalytics(now = Date.now()): void {
     const MAX_AGE_MS = 30 * 60_000;
-    const MAX_SESSIONS = 256;
-    for (const [sid, list] of this.pendingMessageAnalytics.entries()) {
-      const fresh = list.filter((item) => now - item.sentAt <= MAX_AGE_MS);
-      if (fresh.length === 0) {
-        this.pendingMessageAnalytics.delete(sid);
-      } else if (fresh.length !== list.length) {
-        this.pendingMessageAnalytics.set(sid, fresh);
+    const MAX_ENTRIES = 256;
+    for (const [id, item] of this.pendingDirectMessageAnalytics.entries()) {
+      if (now - item.sentAt > MAX_AGE_MS) {
+        this.pendingDirectMessageAnalytics.delete(id);
       }
     }
-    while (this.pendingMessageAnalytics.size > MAX_SESSIONS) {
-      const oldestKey = this.pendingMessageAnalytics.keys().next().value;
+    while (this.pendingDirectMessageAnalytics.size > MAX_ENTRIES) {
+      const oldestKey = this.pendingDirectMessageAnalytics.keys().next().value;
       if (!oldestKey) break;
-      this.pendingMessageAnalytics.delete(oldestKey);
+      this.pendingDirectMessageAnalytics.delete(oldestKey);
+    }
+    for (const [sid, ids] of this.pendingInteractiveDirectBySession.entries()) {
+      const kept = ids.filter((id) => this.pendingDirectMessageAnalytics.has(id));
+      if (kept.length === 0) this.pendingInteractiveDirectBySession.delete(sid);
+      else if (kept.length !== ids.length) this.pendingInteractiveDirectBySession.set(sid, kept);
+    }
+    for (const [tid, item] of this.pendingThreadReplyAnalytics.entries()) {
+      if (now - item.sentAt > MAX_AGE_MS) {
+        this.pendingThreadReplyAnalytics.delete(tid);
+      }
+    }
+    while (this.pendingThreadReplyAnalytics.size > MAX_ENTRIES) {
+      const oldestKey = this.pendingThreadReplyAnalytics.keys().next().value;
+      if (!oldestKey) break;
+      this.pendingThreadReplyAnalytics.delete(oldestKey);
     }
   }
 
-  private enqueueMessageAnalytics(
-    sessionId: string,
-    entry: {
-      channel: AnalyticsMessageChannel;
-      delivery: AnalyticsMessageDelivery;
-      teamId?: string;
-      threadId?: string;
-      harness?: string;
-    },
+  private clearPendingAnalyticsState(): void {
+    this.pendingDirectMessageAnalytics.clear();
+    this.pendingInteractiveDirectBySession.clear();
+    this.pendingThreadReplyAnalytics.clear();
+  }
+
+  private removeSessionAnalyticsState(sessionId: string): void {
+    for (const [id, item] of this.pendingDirectMessageAnalytics.entries()) {
+      if (item.sessionId === sessionId) {
+        this.pendingDirectMessageAnalytics.delete(id);
+      }
+    }
+    this.pendingInteractiveDirectBySession.delete(sessionId);
+  }
+
+  private registerDirectMessageAnalytics(
+    analyticsId: string,
+    session: AgentSession,
+    options?: { interactive?: boolean },
   ): void {
     if (!this.isAnalyticsEnabled()) return;
     const now = Date.now();
-    this.pruneStaleMessageAnalytics(now);
-    const list = this.pendingMessageAnalytics.get(sessionId) ?? [];
-    if (list.length >= 64) {
-      list.shift();
+    this.pruneStaleAnalytics(now);
+    this.pendingDirectMessageAnalytics.set(analyticsId, {
+      id: analyticsId,
+      sessionId: session.id,
+      sentAt: now,
+      teamId: session.teamId,
+      harness: session.harness,
+    });
+    if (options?.interactive) {
+      const ids = this.pendingInteractiveDirectBySession.get(session.id) ?? [];
+      ids.push(analyticsId);
+      this.pendingInteractiveDirectBySession.set(session.id, ids);
     }
-    list.push({ ...entry, sentAt: now });
-    this.pendingMessageAnalytics.set(sessionId, list);
   }
 
-  private flushMessageAnalyticsOnTurnCompleted(sessionId: string, observedReply: boolean): void {
-    const list = this.pendingMessageAnalytics.get(sessionId);
-    if (!list || list.length === 0) return;
+  private settleDirectMessageAnalytics(
+    completedAnalyticsIds: string[] | undefined,
+    observedReply: boolean,
+  ): void {
+    if (!completedAnalyticsIds || completedAnalyticsIds.length === 0) return;
     const now = Date.now();
-    // Drain the active turn's message plus any steered messages that rode the same turn.
-    const toFlush = [list.shift()!];
-    while (list.length > 0 && list[0]!.delivery === "steered") {
-      toFlush.push(list.shift()!);
-    }
-    if (list.length === 0) {
-      this.pendingMessageAnalytics.delete(sessionId);
-    }
-    if (!observedReply || !this.isAnalyticsEnabled()) return;
-    for (const item of toFlush) {
+    const enabled = this.isAnalyticsEnabled();
+    for (const id of completedAnalyticsIds) {
+      const item = this.pendingDirectMessageAnalytics.get(id);
+      if (!item) continue;
+      this.pendingDirectMessageAnalytics.delete(id);
+      if (!observedReply || !enabled) continue;
       this.trackAnalytics({
         type: "message.reply",
-        channel: item.channel,
+        channel: "direct",
         replyMs: Math.max(0, now - item.sentAt),
-        sessionId,
+        sessionId: item.sessionId,
         teamId: item.teamId,
-        threadId: item.threadId,
         harness: item.harness,
       });
     }
   }
 
-  private flushThreadReplyAnalyticsForSession(sessionId: string, threadId: string): void {
-    const list = this.pendingMessageAnalytics.get(sessionId);
-    if (!list || list.length === 0) return;
-    const idx = list.findIndex((item) => item.channel === "thread" && item.threadId === threadId);
-    if (idx < 0) return;
-    const [matched] = list.splice(idx, 1);
-    if (list.length === 0) {
-      this.pendingMessageAnalytics.delete(sessionId);
-    }
-    if (!matched || !this.isAnalyticsEnabled()) return;
+  private settleInteractiveDirectAnalyticsOnStop(sessionId: string): void {
+    const ids = this.pendingInteractiveDirectBySession.get(sessionId);
+    if (!ids || ids.length === 0) return;
+    this.pendingInteractiveDirectBySession.delete(sessionId);
+    this.settleDirectMessageAnalytics(ids, true);
+  }
+
+  private settleThreadReplyAnalytics(threadId: string, writer?: AgentSession): void {
+    const pending = this.pendingThreadReplyAnalytics.get(threadId);
+    if (!pending) return;
+    this.pendingThreadReplyAnalytics.delete(threadId);
+    if (!this.isAnalyticsEnabled()) return;
     this.trackAnalytics({
       type: "message.reply",
       channel: "thread",
-      replyMs: Math.max(0, Date.now() - matched.sentAt),
-      sessionId,
-      teamId: matched.teamId,
-      threadId: matched.threadId,
-      harness: matched.harness,
+      replyMs: Math.max(0, Date.now() - pending.sentAt),
+      threadId: pending.threadId,
+      teamId: pending.teamId ?? writer?.teamId,
+      sessionId: writer?.id,
+      harness: writer?.harness,
     });
   }
 
   private flushAllPendingMessageAnalytics(): void {
-    // message.sent is already emitted synchronously when accepted; pendingMessageAnalytics only tracks reply latency
-    this.pendingMessageAnalytics.clear();
+    this.clearPendingAnalyticsState();
   }
 
   private recordThreadDeliveryAnalytics(
     threadId: string,
     hq2Delivery: import("../shared/protocol.js").MessageDeliveryStatus | undefined,
-    options: { isHuman: boolean; authorSessionId?: string; teamId?: string },
+    options: { isHuman: boolean; authorSession?: AgentSession; teamId?: string },
   ): void {
     if (!options.isHuman) {
-      if (options.authorSessionId) {
-        this.flushThreadReplyAnalyticsForSession(options.authorSessionId, threadId);
-      }
+      this.settleThreadReplyAnalytics(threadId, options.authorSession);
       return;
     }
     if (!this.isAnalyticsEnabled()) return;
@@ -978,26 +1015,14 @@ export class Hq2Daemon {
       teamId: options.teamId,
     });
 
-    for (const sid of deliveredIds) {
-      const s = this.state.sessions.find((x) => x.id === sid);
-      this.enqueueMessageAnalytics(sid, {
-        channel: "thread",
-        delivery: steeredSet.has(sid) ? "steered" : "immediate",
-        teamId: s?.teamId ?? options.teamId,
-        threadId,
-        harness: s?.harness,
-      });
-    }
-    for (const sid of queuedIds) {
-      const s = this.state.sessions.find((x) => x.id === sid);
-      this.enqueueMessageAnalytics(sid, {
-        channel: "thread",
-        delivery: "queued",
-        teamId: s?.teamId ?? options.teamId,
-        threadId,
-        harness: s?.harness,
-      });
-    }
+    // Track thread reply latency strictly until a visible agent reply lands in this thread
+    const now = Date.now();
+    this.pruneStaleAnalytics(now);
+    this.pendingThreadReplyAnalytics.set(threadId, {
+      sentAt: now,
+      teamId: options.teamId,
+      threadId,
+    });
   }
 
   private supportsProtocol(harness: HarnessId): boolean {
@@ -1144,10 +1169,18 @@ export class Hq2Daemon {
             this.saveState();
           }
           for (const msg of res.messages) {
+            const tid = msg.threadId ?? msg.parentId ?? msg.id;
+            if (tid !== msg.id && msg.by?.profile && this.pendingThreadReplyAnalytics.has(tid)) {
+              const prof = msg.by.profile.trim().toLowerCase();
+              const writer = this.getMergedSessions().find(
+                (s) => s.boardProfile?.toLowerCase() === prof,
+              );
+              this.settleThreadReplyAnalytics(tid, writer);
+            }
             this.broadcast({
               type: "board.activity",
               channel: msg.channel,
-              threadId: msg.threadId ?? msg.parentId ?? msg.id,
+              threadId: tid,
             });
           }
           this.dispatchBoardWakeupBatch(res.wakeups);
@@ -3002,7 +3035,7 @@ export class Hq2Daemon {
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
     if (!this.isAnalyticsEnabled()) {
-      this.pendingMessageAnalytics.clear();
+      this.clearPendingAnalyticsState();
     }
 
     if (shouldResetAssistantSession) {
@@ -4505,7 +4538,7 @@ export class Hq2Daemon {
 
     const session = resolved.session;
     this.clearFlushTimer(session.id);
-    this.pendingMessageAnalytics.delete(session.id);
+    this.removeSessionAnalyticsState(session.id);
     await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
 
@@ -6342,8 +6375,10 @@ export class Hq2Daemon {
         options?.delivery !== "queue" &&
         (options?.delivery === "steer" || options?.source?.kind === "human");
       const isHumanDirectSend = options?.source?.kind === "human";
+      const directAnalyticsId =
+        isHumanDirectSend && this.isAnalyticsEnabled() ? randomUUID() : undefined;
       const recordHumanDirectSend = (delivery: AnalyticsMessageDelivery) => {
-        if (!isHumanDirectSend || !this.isAnalyticsEnabled()) return;
+        if (!directAnalyticsId || !this.isAnalyticsEnabled()) return;
         this.trackAnalytics({
           type: "message.sent",
           channel: "direct",
@@ -6353,17 +6388,13 @@ export class Hq2Daemon {
           teamId: session.teamId,
           harness: session.harness,
         });
-        this.enqueueMessageAnalytics(session.id, {
-          channel: "direct",
-          delivery,
-          teamId: session.teamId,
-          harness: session.harness,
-        });
+        this.registerDirectMessageAnalytics(directAnalyticsId, session);
       };
       if (session.runtimeMode === "protocol" && this.supportsProtocol(session.harness)) {
         const res = await this.protocolManager.sendMessage(session, input, {
           source: options?.source,
           steerIfBusy,
+          analyticsId: directAnalyticsId,
         });
         if (!res?.rejected) {
           recordHumanDirectSend(res?.steered ? "steered" : res?.queued ? "queued" : "immediate");
@@ -6390,7 +6421,10 @@ export class Hq2Daemon {
             options?.delivery === "queue" ||
             this.supportsProtocol(session.harness))
         ) {
-          this.protocolManager.enqueueMessage(session, input, { source: options?.source });
+          this.protocolManager.enqueueMessage(session, input, {
+            source: options?.source,
+            analyticsId: directAnalyticsId,
+          });
           recordHumanDirectSend("queued");
           return { delivered: false, steered: false, queued: true };
         }
@@ -6411,6 +6445,7 @@ export class Hq2Daemon {
           const res = await this.protocolManager.sendMessage(session, input, {
             source: options?.source,
             steerIfBusy,
+            analyticsId: directAnalyticsId,
           });
           recordHumanDirectSend(res?.steered ? "steered" : res?.queued ? "queued" : "immediate");
           return {
@@ -6428,6 +6463,7 @@ export class Hq2Daemon {
     } else {
       await this.tmux.sendText(session.tmuxSession, input, options?.enter ?? true);
       if (!isPermissionKey && input.trim().length > 0 && options?.source?.kind === "human" && this.isAnalyticsEnabled()) {
+        const interactiveAnalyticsId = randomUUID();
         this.trackAnalytics({
           type: "message.sent",
           channel: "direct",
@@ -6437,12 +6473,7 @@ export class Hq2Daemon {
           teamId: session.teamId,
           harness: session.harness,
         });
-        this.enqueueMessageAnalytics(session.id, {
-          channel: "direct",
-          delivery: "immediate",
-          teamId: session.teamId,
-          harness: session.harness,
-        });
+        this.registerDirectMessageAnalytics(interactiveAnalyticsId, session, { interactive: true });
       }
     }
 
@@ -6490,7 +6521,24 @@ export class Hq2Daemon {
     }
     const session = resolved.session;
     if (session.runtimeMode === "protocol" && this.supportsProtocol(session.harness)) {
-      return await this.protocolManager.steerTurn(session, input);
+      const steerAnalyticsId = input.trim() && this.isAnalyticsEnabled() ? randomUUID() : undefined;
+      const res = await this.protocolManager.steerTurn(session, input, {
+        source: { kind: "human" },
+        analyticsId: steerAnalyticsId,
+      });
+      if (steerAnalyticsId && (res.steered || res.queued) && this.isAnalyticsEnabled()) {
+        this.trackAnalytics({
+          type: "message.sent",
+          channel: "direct",
+          delivery: res.steered ? "steered" : "queued",
+          source: "human",
+          sessionId: session.id,
+          teamId: session.teamId,
+          harness: session.harness,
+        });
+        this.registerDirectMessageAnalytics(steerAnalyticsId, session);
+      }
+      return res;
     }
     await this.sendInputToSession(session.id, input, { literal: true, enter: true });
     return { steered: true, queued: false };
@@ -6596,7 +6644,7 @@ export class Hq2Daemon {
       this.preToolUseSince.delete(session.id);
     }
     if (payload.event === "Stop" && session.runtimeMode !== "protocol") {
-      this.flushMessageAnalyticsOnTurnCompleted(session.id, true);
+      this.settleInteractiveDirectAnalyticsOnStop(session.id);
     }
 
     // While a protocol child process is actively running (e.g. Agy waiting on background tasks
@@ -9635,7 +9683,7 @@ export class Hq2Daemon {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
         isHuman: !cleanProfile,
-        authorSessionId: authorSession?.id,
+        authorSession,
       });
       this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: msg });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
@@ -9662,7 +9710,7 @@ export class Hq2Daemon {
         : undefined;
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
         isHuman: !cleanProfile,
-        authorSessionId: authorSession?.id,
+        authorSession,
       });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
@@ -9704,7 +9752,7 @@ export class Hq2Daemon {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
         isHuman: false,
-        authorSessionId: authorSession?.id,
+        authorSession,
       });
       this.broadcast({ type: "board.activity", channel, threadId: msg.id });
       this.broadcastSnapshot();
@@ -9727,7 +9775,7 @@ export class Hq2Daemon {
         : undefined;
       this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
         isHuman: !cleanProfile,
-        authorSessionId: authorSession?.id,
+        authorSession,
       });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId: msg.id });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;

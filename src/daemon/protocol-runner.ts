@@ -66,6 +66,7 @@ export interface ProtocolRunnerHooks {
       interrupted?: boolean;
       hadApiActivity?: boolean;
       hadAssistantReply?: boolean;
+      completedAnalyticsIds?: string[];
     },
   ): void;
   /**
@@ -126,6 +127,8 @@ interface ProtocolRuntimeEntry {
   turnStartedAt?: string;
   activeTurnPrompt?: string;
   activeTurnSource?: UserMessageSource;
+  /** Transient analytics correlation IDs for human messages consumed by the currently running turn. */
+  activeTurnAnalyticsIds: string[];
   toolsByCallId: Map<string, Extract<ConversationItem, { kind: "tool" }>>;
   turnFailedError: string | null;
   turnQuotaExhaustedSignal: QuotaSignal | null;
@@ -322,6 +325,7 @@ export class ProtocolSessionManager {
         activeAssistantId: null,
         activeThinkingId: null,
         activeThinkingStartedAt: null,
+        activeTurnAnalyticsIds: [],
         toolsByCallId: new Map(),
         turnFailedError: null,
         turnQuotaExhaustedSignal: null,
@@ -554,7 +558,7 @@ export class ProtocolSessionManager {
   enqueueMessage(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; preserveAcrossRestart?: boolean },
+    options?: { source?: UserMessageSource; preserveAcrossRestart?: boolean; analyticsId?: string },
   ): boolean {
     const trimmed = prompt.trim();
     if (!trimmed) return false;
@@ -564,6 +568,7 @@ export class ProtocolSessionManager {
       source: options?.source,
       queuedAt: new Date().toISOString(),
       ...(options?.preserveAcrossRestart ? { preserveAcrossRestart: true } : {}),
+      ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
     });
     this.hooks.onQueueChanged(session.id, entry.queue.length);
     return true;
@@ -612,7 +617,7 @@ export class ProtocolSessionManager {
   async tryNativeSteer(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number },
+    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number; analyticsId?: string },
   ): Promise<boolean> {
     const outcome = await this.tryNativeSteerOutcome(session, prompt, options);
     return outcome.status === "steered";
@@ -626,7 +631,7 @@ export class ProtocolSessionManager {
   async tryNativeSteerOutcome(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number },
+    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number; analyticsId?: string },
   ): Promise<{ status: "steered" | "queue" | "rejected"; error?: string }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { status: "queue" };
@@ -656,6 +661,9 @@ export class ProtocolSessionManager {
         return { status: "rejected", error: res.error };
       }
       if (!res) return { status: "queue" };
+      if (options?.analyticsId) {
+        entry.activeTurnAnalyticsIds.push(options.analyticsId);
+      }
       const store = this.getStore(entry.sessionId);
       store.push({
         id: store.nextId("u"),
@@ -682,7 +690,12 @@ export class ProtocolSessionManager {
   async sendMessage(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; bypassQuotaPause?: boolean; steerIfBusy?: boolean },
+    options?: {
+      source?: UserMessageSource;
+      bypassQuotaPause?: boolean;
+      steerIfBusy?: boolean;
+      analyticsId?: string;
+    },
   ): Promise<{ queued: boolean; steered: boolean; rejected?: boolean; error?: string }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { queued: false, steered: false };
@@ -709,6 +722,7 @@ export class ProtocolSessionManager {
         source: options?.source,
         expectedRunSeq,
         steerSeq: attemptedSteerSeq,
+        analyticsId: options?.analyticsId,
       });
       if (outcome.status === "steered") {
         return { queued: false, steered: true };
@@ -739,11 +753,17 @@ export class ProtocolSessionManager {
         source: options?.source,
         queuedAt: new Date().toISOString(),
         steerOrder: attemptedSteerSeq,
+        ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
       });
       return { queued: true, steered: false };
     }
 
-    await this.dispatchTurn(entry, trimmed, options?.source);
+    await this.dispatchTurn(
+      entry,
+      trimmed,
+      options?.source,
+      options?.analyticsId ? [options.analyticsId] : [],
+    );
     return { queued: false, steered: false };
   }
 
@@ -770,7 +790,7 @@ export class ProtocolSessionManager {
   async steerTurn(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource },
+    options?: { source?: UserMessageSource; analyticsId?: string },
   ): Promise<{ steered: boolean; queued: boolean }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { steered: false, queued: false };
@@ -782,6 +802,7 @@ export class ProtocolSessionManager {
         text: trimmed,
         source: options?.source,
         queuedAt: new Date().toISOString(),
+        ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
       });
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { steered: false, queued: true };
@@ -791,17 +812,26 @@ export class ProtocolSessionManager {
         text: trimmed,
         source: options?.source,
         queuedAt: new Date().toISOString(),
+        ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
       });
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { steered: false, queued: true };
     }
     if (!entry.busy) {
-      await this.dispatchTurn(entry, trimmed, options?.source);
+      await this.dispatchTurn(
+        entry,
+        trimmed,
+        options?.source,
+        options?.analyticsId ? [options.analyticsId] : [],
+      );
       return { steered: true, queued: false };
     }
 
     if (entry.driver?.supportsSteer && entry.driver.steerTurn) {
-      const ok = await this.tryNativeSteer(session, trimmed, { source: options?.source });
+      const ok = await this.tryNativeSteer(session, trimmed, {
+        source: options?.source,
+        analyticsId: options?.analyticsId,
+      });
       if (ok) {
         return { steered: true, queued: false };
       }
@@ -812,6 +842,7 @@ export class ProtocolSessionManager {
       text: trimmed,
       source: options?.source,
       queuedAt: new Date().toISOString(),
+      ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
     });
     this.hooks.onQueueChanged(session.id, entry.queue.length);
     if (entry.driver?.interruptTurn) {
@@ -1009,6 +1040,7 @@ export class ProtocolSessionManager {
     this.withdrawPendingInteractions(entry);
     entry.activeAction = undefined;
     entry.turnStartedAt = undefined;
+    entry.activeTurnAnalyticsIds.length = 0;
     entry.busy = false;
 
     const driver = entry.driver;
@@ -1031,6 +1063,7 @@ export class ProtocolSessionManager {
     entry: ProtocolRuntimeEntry,
     prompt: string,
     source?: UserMessageSource,
+    analyticsIds: string[] = [],
   ): Promise<void> {
     const store = this.getStore(entry.sessionId);
     store.push({
@@ -1053,6 +1086,7 @@ export class ProtocolSessionManager {
     entry.turnStartedAt = new Date().toISOString();
     entry.activeTurnPrompt = prompt;
     entry.activeTurnSource = source;
+    entry.activeTurnAnalyticsIds = [...analyticsIds];
     entry.toolsByCallId.clear();
     entry.turnFailedError = null;
     entry.turnQuotaExhaustedSignal = null;
@@ -1120,11 +1154,14 @@ export class ProtocolSessionManager {
         text: `Protocol turn failed: ${msg}`,
         timestamp: new Date().toISOString(),
       });
+      const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
       this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
       this.hooks.onTurnCompleted?.(entry.sessionId, {
         succeeded: false,
         hadError: true,
         interrupted: true,
+        hadAssistantReply: false,
+        completedAnalyticsIds,
       });
     }
   }
@@ -1448,6 +1485,7 @@ export class ProtocolSessionManager {
         entry.activeTurnSource = undefined;
         entry.turnQuotaExhaustedSignal = null;
         entry.turnHadModelActivity = false;
+        const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
         this.hooks.onSessionPersisted(entry.sessionId);
         if (quotaSig) {
           const detail = quotaSig.resetsAt
@@ -1462,6 +1500,7 @@ export class ProtocolSessionManager {
             interrupted: Boolean(meta?.interrupted),
             hadApiActivity,
             hadAssistantReply: entry.streamedAssistantInTurn,
+            completedAnalyticsIds,
           });
           return;
         }
@@ -1477,6 +1516,7 @@ export class ProtocolSessionManager {
           interrupted: Boolean(meta?.interrupted),
           hadApiActivity,
           hadAssistantReply: entry.streamedAssistantInTurn,
+          completedAnalyticsIds,
         });
         // Read any background requests following this result in the same stdout batch first.
         if (acceptsBackgroundRequests) queueMicrotask(() => void this.drainNextQueued(entry));
@@ -1578,6 +1618,7 @@ export class ProtocolSessionManager {
 
         const failed = (code !== null && code !== 0) || Boolean(signal);
         const quotaSig = entry.turnQuotaExhaustedSignal;
+        const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
         entry.activeTurnPrompt = undefined;
         entry.activeTurnSource = undefined;
         entry.turnQuotaExhaustedSignal = null;
@@ -1588,7 +1629,12 @@ export class ProtocolSessionManager {
             : "Quota reached";
           this.hooks.onSessionPersisted(entry.sessionId);
           this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
-          this.hooks.onTurnCompleted(entry.sessionId);
+          this.hooks.onTurnCompleted(entry.sessionId, {
+            succeeded: false,
+            hitQuota: true,
+            hadAssistantReply: false,
+            completedAnalyticsIds,
+          });
           return;
         }
         if (entry.headlessPermissionDenied) {
@@ -1597,7 +1643,11 @@ export class ProtocolSessionManager {
           const detail = `Run ended after "${denied}" was denied. Use /control to retry in the native CLI.`;
           this.hooks.onSessionPersisted(entry.sessionId);
           this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", detail);
-          this.hooks.onTurnCompleted(entry.sessionId);
+          this.hooks.onTurnCompleted(entry.sessionId, {
+            succeeded: false,
+            hadAssistantReply: false,
+            completedAnalyticsIds,
+          });
           return;
         }
 
@@ -1617,7 +1667,12 @@ export class ProtocolSessionManager {
             });
           }
           this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-          this.hooks.onTurnCompleted(entry.sessionId);
+          this.hooks.onTurnCompleted(entry.sessionId, {
+            succeeded: false,
+            hadError: true,
+            hadAssistantReply: false,
+            completedAnalyticsIds,
+          });
           return;
         }
 
@@ -1636,7 +1691,12 @@ export class ProtocolSessionManager {
           });
           this.hooks.onSessionPersisted(entry.sessionId);
           this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-          this.hooks.onTurnCompleted(entry.sessionId);
+          this.hooks.onTurnCompleted(entry.sessionId, {
+            succeeded: false,
+            hadError: true,
+            hadAssistantReply: false,
+            completedAnalyticsIds,
+          });
           return;
         }
 
@@ -1647,7 +1707,12 @@ export class ProtocolSessionManager {
           entry.turnFailedError ? "crashed" : "completed",
           entry.turnFailedError ?? undefined,
         );
-        this.hooks.onTurnCompleted(entry.sessionId);
+        this.hooks.onTurnCompleted(entry.sessionId, {
+          succeeded: !entry.turnFailedError,
+          hadError: Boolean(entry.turnFailedError),
+          hadAssistantReply: entry.streamedAssistantInTurn,
+          completedAnalyticsIds,
+        });
         void this.drainNextQueued(entry);
       },
     };
@@ -1769,7 +1834,12 @@ export class ProtocolSessionManager {
     if (head && !isBoardTraffic(head)) {
       entry.queue.shift();
       this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
-      await this.dispatchTurn(entry, head.text, head.source);
+      await this.dispatchTurn(
+        entry,
+        head.text,
+        head.source,
+        head.analyticsId ? [head.analyticsId] : [],
+      );
       return;
     }
     if (!head && !this.hooks.takePendingThreadNotes) return;
@@ -1809,7 +1879,10 @@ export class ProtocolSessionManager {
       itemCount > 1 || messages.length === 0
         ? { kind: "board", label: "merged" }
         : messages[0]!.source;
-    const dispatched = this.dispatchTurn(entry, text, source);
+    const batchAnalyticsIds = messages
+      .map((m) => m.analyticsId)
+      .filter((id): id is string => Boolean(id));
+    const dispatched = this.dispatchTurn(entry, text, source, batchAnalyticsIds);
     if (notes?.text) notes.commit();
     await dispatched;
   }

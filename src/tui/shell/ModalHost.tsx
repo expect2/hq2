@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { recordAnalyticsEvent, type AnalyticsUiMode } from "../../shared/analytics.js";
+import { isAnalyticsEnabled, recordAnalyticsEvent, type AnalyticsUiMode } from "../../shared/analytics.js";
 import type { AgentSession, BoardThreadSummary, DaemonSnapshot, Team } from "../../shared/protocol.js";
 import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
 import type { Hq2TuiBackend } from "../App.js";
@@ -95,18 +95,25 @@ export function ModalHost(props: ModalHostProps) {
     analyticsUi,
   } = props;
   const app = useApp();
-  const openedAtRef = useRef<number>(Date.now());
+  const effectiveAnalyticsEnabled = useMemo(
+    () => isAnalyticsEnabled({ configEnabled: snapshot.analyticsEnabled }),
+    [snapshot.analyticsEnabled],
+  );
+  const openedAtRef = useRef<number | null>(effectiveAnalyticsEnabled ? Date.now() : null);
   const actedRef = useRef<boolean>(false);
   useEffect(() => {
-    openedAtRef.current = Date.now();
+    openedAtRef.current = effectiveAnalyticsEnabled ? Date.now() : null;
     actedRef.current = false;
   }, [modal.kind]);
+  useEffect(() => {
+    openedAtRef.current = effectiveAnalyticsEnabled ? Date.now() : null;
+  }, [effectiveAnalyticsEnabled]);
 
   const markActed = () => {
     actedRef.current = true;
   };
   const handleClose = () => {
-    if (!actedRef.current && modal.kind !== "help") {
+    if (!actedRef.current && modal.kind !== "help" && openedAtRef.current !== null && effectiveAnalyticsEnabled) {
       recordAnalyticsEvent(
         {
           type: "friction.dialog_abandoned",

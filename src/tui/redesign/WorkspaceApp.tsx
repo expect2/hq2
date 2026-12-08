@@ -34,6 +34,7 @@ import {
 import { normalizeChannel } from "../../daemon/board-router.js";
 import {
   categorizeToastMessage,
+  isAnalyticsEnabled,
   recordAnalyticsEvent,
   type AnalyticsEventInput,
 } from "../../shared/analytics.js";
@@ -447,8 +448,14 @@ export function WorkspaceApp({
   const app = useApp();
 
   const [snapshot, setSnapshot] = useState<DaemonSnapshot>(initialSnapshot);
-  const analyticsEnabledRef = useRef<boolean | undefined>(initialSnapshot.analyticsEnabled);
+  const effectiveAnalyticsEnabled = useMemo(
+    () => isAnalyticsEnabled({ configEnabled: snapshot.analyticsEnabled }),
+    [snapshot.analyticsEnabled],
+  );
+  const analyticsEnabledRef = useRef<boolean | undefined>(snapshot.analyticsEnabled);
   analyticsEnabledRef.current = snapshot.analyticsEnabled;
+  const effectiveAnalyticsEnabledRef = useRef<boolean>(effectiveAnalyticsEnabled);
+  effectiveAnalyticsEnabledRef.current = effectiveAnalyticsEnabled;
   const columnsRef = useRef(columns);
   const rowsRef = useRef(rows);
   columnsRef.current = columns;
@@ -460,23 +467,30 @@ export function WorkspaceApp({
     );
   }, []);
 
-  // UI session lifecycle (start on mount, end with dwellMs on unmount)
+  // UI session lifecycle: start timers strictly while opted in (never include disabled intervals)
+  const sessionStartedAtRef = useRef<number | null>(effectiveAnalyticsEnabled ? Date.now() : null);
+  const viewEnteredAtRef = useRef<number | null>(effectiveAnalyticsEnabled ? Date.now() : null);
+  const prevAnalyticsEnabledRef = useRef<boolean>(effectiveAnalyticsEnabled);
   useEffect(() => {
-    const startedAt = Date.now();
-    trackAnalytics({
-      type: "ui.session",
-      action: "start",
-      cols: columnsRef.current,
-      rows: rowsRef.current,
-    });
-    return () => {
+    if (sessionStartedAtRef.current !== null) {
       trackAnalytics({
         type: "ui.session",
-        action: "end",
-        dwellMs: Math.max(0, Date.now() - startedAt),
+        action: "start",
         cols: columnsRef.current,
         rows: rowsRef.current,
       });
+    }
+    return () => {
+      const startedAt = sessionStartedAtRef.current;
+      if (startedAt !== null && effectiveAnalyticsEnabledRef.current) {
+        trackAnalytics({
+          type: "ui.session",
+          action: "end",
+          dwellMs: Math.max(0, Date.now() - startedAt),
+          cols: columnsRef.current,
+          rows: rowsRef.current,
+        });
+      }
     };
   }, [trackAnalytics]);
 
@@ -802,42 +816,81 @@ export function WorkspaceApp({
   const analyticsViewRef = useRef<string>(analyticsView);
   analyticsViewRef.current = analyticsView;
   useEffect(() => {
-    const enteredAt = Date.now();
+    viewEnteredAtRef.current = effectiveAnalyticsEnabledRef.current ? Date.now() : null;
     const viewName = analyticsView;
     return () => {
-      trackAnalytics({
-        type: "nav.view",
-        view: viewName,
-        dwellMs: Math.max(0, Date.now() - enteredAt),
-      });
+      const enteredAt = viewEnteredAtRef.current;
+      if (enteredAt !== null && effectiveAnalyticsEnabledRef.current) {
+        trackAnalytics({
+          type: "nav.view",
+          view: viewName,
+          dwellMs: Math.max(0, Date.now() - enteredAt),
+        });
+      }
     };
   }, [analyticsView, trackAnalytics]);
 
-  const paletteOpenedAtRef = useRef<number>(0);
+  const paletteOpenedAtRef = useRef<number | null>(null);
   useEffect(() => {
-    if (paletteOpen) paletteOpenedAtRef.current = Date.now();
+    paletteOpenedAtRef.current = paletteOpen && effectiveAnalyticsEnabledRef.current ? Date.now() : null;
   }, [paletteOpen]);
 
-  const dialogOpenedAtRef = useRef<number>(0);
+  const dialogOpenedAtRef = useRef<number | null>(null);
   const dialogActedRef = useRef<boolean>(false);
   useEffect(() => {
     if (dialog) {
-      dialogOpenedAtRef.current = Date.now();
+      dialogOpenedAtRef.current = effectiveAnalyticsEnabledRef.current ? Date.now() : null;
       dialogActedRef.current = false;
+    } else {
+      dialogOpenedAtRef.current = null;
     }
   }, [dialog?.kind]);
+
+  // Reset / clear dwell and dialog timers on live opt-in or opt-out transitions
+  useEffect(() => {
+    const prev = prevAnalyticsEnabledRef.current;
+    if (prev === effectiveAnalyticsEnabled) return;
+    prevAnalyticsEnabledRef.current = effectiveAnalyticsEnabled;
+    if (!prev && effectiveAnalyticsEnabled) {
+      const now = Date.now();
+      sessionStartedAtRef.current = now;
+      viewEnteredAtRef.current = now;
+      if (paletteOpen) paletteOpenedAtRef.current = now;
+      if (dialog) dialogOpenedAtRef.current = now;
+      trackAnalytics({
+        type: "ui.session",
+        action: "start",
+        cols: columnsRef.current,
+        rows: rowsRef.current,
+      });
+    } else if (prev && !effectiveAnalyticsEnabled) {
+      sessionStartedAtRef.current = null;
+      viewEnteredAtRef.current = null;
+      paletteOpenedAtRef.current = null;
+      dialogOpenedAtRef.current = null;
+      const cur = noopKeyRef.current;
+      if (cur.timer) {
+        clearTimeout(cur.timer);
+        cur.timer = null;
+      }
+      cur.key = "";
+      cur.view = "";
+      cur.count = 0;
+    }
+  }, [effectiveAnalyticsEnabled, paletteOpen, dialog, trackAnalytics]);
 
   const closeDialogTracked = useCallback(
     (kind: Exclude<ActiveDialog, null>["kind"], acted = false) => {
       if (acted) {
         dialogActedRef.current = true;
-      } else if (!dialogActedRef.current && kind !== "help") {
+      } else if (!dialogActedRef.current && kind !== "help" && dialogOpenedAtRef.current !== null) {
         trackAnalytics({
           type: "friction.dialog_abandoned",
           dialog: kind,
           dwellMs: Math.max(0, Date.now() - dialogOpenedAtRef.current),
         });
       }
+      dialogOpenedAtRef.current = null;
       setDialog(null);
     },
     [trackAnalytics],
@@ -7732,11 +7785,14 @@ export function WorkspaceApp({
           rows={rows}
           onClose={() => {
             setPaletteOpen(false);
-            trackAnalytics({
-              type: "friction.dialog_abandoned",
-              dialog: "palette",
-              dwellMs: Math.max(0, Date.now() - paletteOpenedAtRef.current),
-            });
+            if (paletteOpenedAtRef.current !== null) {
+              trackAnalytics({
+                type: "friction.dialog_abandoned",
+                dialog: "palette",
+                dwellMs: Math.max(0, Date.now() - paletteOpenedAtRef.current),
+              });
+            }
+            paletteOpenedAtRef.current = null;
           }}
           onRun={(cmd) => {
             setPaletteOpen(false);

@@ -41,6 +41,7 @@ import type { DaemonEvent, DaemonSnapshot, HarnessProbeResult } from "../src/sha
 import { loadAllTemplatesAndPrompts } from "../src/shared/templates.js";
 import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
 import { SettingsModal, type SettingsModalProps } from "../src/tui/modals/SettingsModal.js";
+import { Hq2App, type Hq2TuiBackend } from "../src/tui/App.js";
 import { WorkspaceApp, type WorkspaceRedesignBackend } from "../src/tui/redesign/WorkspaceApp.js";
 import { renderTui } from "./helpers/tui.js";
 
@@ -1103,5 +1104,170 @@ describe("Astra A21@1 & Fable #8 review regressions", () => {
     }
     expect(existsSync(join(lockPaths.analyticsDir, "events.1.jsonl"))).toBe(true);
     expect(existsSync(lockFile)).toBe(false);
+  });
+
+  it("Astra A21@2 #1: enabling analytics mid-session resets dwell timers in both WorkspaceApp and classic Hq2App", async () => {
+    // 1. Redesign WorkspaceApp
+    {
+      const home = makeTempHome("hq2-consent-redesign-");
+      process.env.HQ2_HOME = home;
+      let listeners: Array<(evt: DaemonEvent) => void> = [];
+      const snapshot: DaemonSnapshot = {
+        daemonPid: 1,
+        hostAlias: "local",
+        sessions: [],
+        teams: [],
+        hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+        harnesses: [{ id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" }],
+        boardConfigured: true,
+        boardStatus: "eng/hq2",
+        pluginViews: [],
+        plugins: [],
+        workspace: createEmptyWorkspaceState(),
+        artifacts: [],
+        analyticsEnabled: false,
+      };
+      const backend = {
+        getSnapshot: async () => snapshot,
+        subscribe: (l: (evt: DaemonEvent) => void) => {
+          listeners.push(l);
+          return () => {
+            listeners = listeners.filter((x) => x !== l);
+          };
+        },
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+        sendInput: async () => {},
+        respondInteraction: async () => ({ ok: true }),
+        listTemplates: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        listBoardChannels: async () => [],
+        listBoardThreads: async () => [],
+        readBoardThread: async () => null,
+        postBoardMessage: async () => null,
+        replyBoardThread: async () => null,
+        setLastConversation: async () => {},
+        markActivityRead: async () => {},
+      } as unknown as WorkspaceRedesignBackend;
+
+      const tui = await renderTui(createElement(WorkspaceApp, { initialSnapshot: snapshot, backend }));
+      await new Promise((r) => setTimeout(r, 350));
+      expect(readAnalyticsEvents(home)).toHaveLength(0);
+
+      const enabledAt = Date.now();
+      for (const l of listeners) l({ type: "snapshot", snapshot: { ...snapshot, analyticsEnabled: true } });
+      await tui.settle();
+      tui.stdin.write("\x0b"); // Ctrl+K
+      await tui.settle();
+      expect(readAnalyticsEvents(home).some((e) => e.type === "nav.command")).toBe(true);
+      await tui.unmount();
+
+      const eligibleMs = Date.now() - enabledAt;
+      const durations = readAnalyticsEvents(home).flatMap((e) =>
+        (e.type === "nav.view" || e.type === "ui.session") && e.dwellMs !== undefined ? [e.dwellMs] : [],
+      );
+      expect(durations.length).toBeGreaterThanOrEqual(2);
+      expect(durations.some((dwell) => dwell > eligibleMs + 70)).toBe(false);
+    }
+
+    // 2. Classic Hq2App
+    {
+      const home = makeTempHome("hq2-consent-classic-");
+      process.env.HQ2_HOME = home;
+      let listeners: Array<(evt: DaemonEvent) => void> = [];
+      const snapshot: DaemonSnapshot = {
+        daemonPid: 1,
+        hostAlias: "local",
+        sessions: [],
+        teams: [],
+        hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+        harnesses: [{ id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" }],
+        boardConfigured: false,
+        pluginViews: [],
+        plugins: [],
+        analyticsEnabled: false,
+      };
+      const backend = {
+        getSnapshot: async () => snapshot,
+        subscribe: (l: (evt: DaemonEvent) => void) => {
+          listeners.push(l);
+          return () => {
+            listeners = listeners.filter((x) => x !== l);
+          };
+        },
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+        sendInput: async () => {},
+        listTemplates: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        listBoardChannels: async () => [],
+        listBoardThreads: async () => [],
+        readBoardThread: async () => null,
+      } as unknown as Hq2TuiBackend;
+
+      const tui = await renderTui(createElement(Hq2App, { cwd: "/workspace", initialSnapshot: snapshot, backend }));
+      await new Promise((r) => setTimeout(r, 350));
+      expect(readAnalyticsEvents(home)).toHaveLength(0);
+
+      const enabledAt = Date.now();
+      for (const l of listeners) l({ type: "snapshot", snapshot: { ...snapshot, analyticsEnabled: true } });
+      await tui.settle();
+      await tui.unmount();
+
+      const eligibleMs = Date.now() - enabledAt;
+      const durations = readAnalyticsEvents(home).flatMap((e) =>
+        (e.type === "nav.view" || e.type === "ui.session") && e.dwellMs !== undefined ? [e.dwellMs] : [],
+      );
+      expect(durations.length).toBeGreaterThanOrEqual(2);
+      expect(durations.some((dwell) => dwell > eligibleMs + 70)).toBe(false);
+    }
+  });
+
+  it("Astra A21@2 #2: a queued human DM only records replyMs from its own consuming turn, never an earlier peer turn", async () => {
+    const { daemon, sessions, home, procs, finishSilent } = await createTwoAgentRig();
+    const id = sessions[0]!.id;
+    const peer = await daemon.sendInputToSession(id, "peer task", { source: { kind: "peer", label: "tenor" } });
+    expect(peer.delivered).toBe(true);
+    const proc = procs[0]!;
+    const queued = await daemon.sendInputToSession(id, "human follow-up", {
+      source: { kind: "human" },
+      delivery: "queue",
+    });
+    expect(queued.queued).toBe(true);
+
+    const count = () => generateAnalyticsReport(home).current.messaging.replyMs.count;
+    proc.emitStdout({ type: "assistant", message: { content: [{ type: "text", text: "answer to the peer" }] } });
+    finishSilent(0);
+    await new Promise((r) => setTimeout(r, 80));
+    const afterPeer = count();
+
+    proc.emitStdout({ type: "assistant", message: { content: [{ type: "text", text: "answer to the human" }] } });
+    finishSilent(0);
+    await new Promise((r) => setTimeout(r, 80));
+    expect([afterPeer, count()]).toEqual([0, 1]);
+  });
+
+  it("Astra A21@2 #3: private transcript text does not settle a team/thread reply sample until a visible thread reply lands", async () => {
+    const { daemon, sessions, home, procs, finishSilent, team } = await createTwoAgentRig();
+    const sent = await daemon.sendLocalConversationPost({
+      conversationId: `team:${team.id}`,
+      text: "@alto review this",
+    });
+    expect(sent.deliveredSessionIds).toHaveLength(1);
+    const count = () => generateAnalyticsReport(home).current.messaging.replyMs.count;
+
+    procs[0]!.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "private progress in transcript only" }] },
+    });
+    finishSilent(0);
+    await new Promise((r) => setTimeout(r, 85));
+    const actualReplies = (await daemon.readBoardThread(sent.message.id))!.replies.length;
+    const afterTranscript = count();
+
+    const writer = sessions.find((s) => s.id === sent.deliveredSessionIds[0])!;
+    await daemon.replyBoardThread(sent.message.id, "visible thread reply", { asProfile: writer.boardProfile });
+    const afterPost = count();
+    expect([actualReplies, afterTranscript, afterPost]).toEqual([0, 0, 1]);
   });
 });

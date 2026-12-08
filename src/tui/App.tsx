@@ -5,6 +5,7 @@ import type { PluginViewProps } from "../plugin-sdk/client.js";
 import { resolveEffectiveQuotaForSession } from "../daemon/quota.js";
 import {
   categorizeToastMessage,
+  isAnalyticsEnabled,
   recordAnalyticsEvent,
   type AnalyticsEventInput,
 } from "../shared/analytics.js";
@@ -366,8 +367,14 @@ export function Hq2App(props: Hq2AppProps) {
       plugins: [],
     },
   );
-  const analyticsEnabledRef = useRef<boolean | undefined>(props.initialSnapshot?.analyticsEnabled);
+  const effectiveAnalyticsEnabled = useMemo(
+    () => isAnalyticsEnabled({ configEnabled: snapshot.analyticsEnabled }),
+    [snapshot.analyticsEnabled],
+  );
+  const analyticsEnabledRef = useRef<boolean | undefined>(snapshot.analyticsEnabled);
   analyticsEnabledRef.current = snapshot.analyticsEnabled;
+  const effectiveAnalyticsEnabledRef = useRef<boolean>(effectiveAnalyticsEnabled);
+  effectiveAnalyticsEnabledRef.current = effectiveAnalyticsEnabled;
   const columnsRef = useRef(columns);
   const rowsRef = useRef(rows);
   columnsRef.current = columns;
@@ -378,22 +385,29 @@ export function Hq2App(props: Hq2AppProps) {
       { configEnabled: analyticsEnabledRef.current },
     );
   };
+  const sessionStartedAtRef = useRef<number | null>(effectiveAnalyticsEnabled ? Date.now() : null);
+  const viewEnteredAtRef = useRef<number | null>(effectiveAnalyticsEnabled ? Date.now() : null);
+  const prevAnalyticsEnabledRef = useRef<boolean>(effectiveAnalyticsEnabled);
   useEffect(() => {
-    const startedAt = Date.now();
-    trackAnalytics({
-      type: "ui.session",
-      action: "start",
-      cols: columnsRef.current,
-      rows: rowsRef.current,
-    });
-    return () => {
+    if (sessionStartedAtRef.current !== null) {
       trackAnalytics({
         type: "ui.session",
-        action: "end",
-        dwellMs: Math.max(0, Date.now() - startedAt),
+        action: "start",
         cols: columnsRef.current,
         rows: rowsRef.current,
       });
+    }
+    return () => {
+      const startedAt = sessionStartedAtRef.current;
+      if (startedAt !== null && effectiveAnalyticsEnabledRef.current) {
+        trackAnalytics({
+          type: "ui.session",
+          action: "end",
+          dwellMs: Math.max(0, Date.now() - startedAt),
+          cols: columnsRef.current,
+          rows: rowsRef.current,
+        });
+      }
     };
   }, []);
   const [templates, setTemplates] = useState<TeamTemplate[]>([]);
@@ -1652,14 +1666,17 @@ export function Hq2App(props: Hq2AppProps) {
   const classicViewRef = useRef(classicView);
   classicViewRef.current = classicView;
   useEffect(() => {
-    const enteredAt = Date.now();
+    viewEnteredAtRef.current = effectiveAnalyticsEnabledRef.current ? Date.now() : null;
     const viewName = classicView;
     return () => {
-      trackAnalytics({
-        type: "nav.view",
-        view: viewName,
-        dwellMs: Math.max(0, Date.now() - enteredAt),
-      });
+      const enteredAt = viewEnteredAtRef.current;
+      if (enteredAt !== null && effectiveAnalyticsEnabledRef.current) {
+        trackAnalytics({
+          type: "nav.view",
+          view: viewName,
+          dwellMs: Math.max(0, Date.now() - enteredAt),
+        });
+      }
     };
   }, [classicView]);
 
@@ -1686,20 +1703,54 @@ export function Hq2App(props: Hq2AppProps) {
     }
   }, [displayedRequest?.key]);
 
-  const classicPaletteOpenedAtRef = useRef(0);
+  const classicPaletteOpenedAtRef = useRef<number | null>(null);
   useEffect(() => {
-    if (paletteOpen) classicPaletteOpenedAtRef.current = Date.now();
+    classicPaletteOpenedAtRef.current = paletteOpen && effectiveAnalyticsEnabledRef.current ? Date.now() : null;
   }, [paletteOpen]);
 
-  const confirmDeleteOpenedAtRef = useRef(0);
+  const confirmDeleteOpenedAtRef = useRef<number | null>(null);
   useEffect(() => {
-    if (confirmDelete) confirmDeleteOpenedAtRef.current = Date.now();
+    confirmDeleteOpenedAtRef.current = confirmDelete && effectiveAnalyticsEnabledRef.current ? Date.now() : null;
   }, [confirmDelete]);
 
-  const handoffOpenedAtRef = useRef(0);
+  const handoffOpenedAtRef = useRef<number | null>(null);
   useEffect(() => {
-    if (handoffConfirm) handoffOpenedAtRef.current = Date.now();
+    handoffOpenedAtRef.current = handoffConfirm && effectiveAnalyticsEnabledRef.current ? Date.now() : null;
   }, [handoffConfirm]);
+
+  useEffect(() => {
+    const prev = prevAnalyticsEnabledRef.current;
+    if (prev === effectiveAnalyticsEnabled) return;
+    prevAnalyticsEnabledRef.current = effectiveAnalyticsEnabled;
+    if (!prev && effectiveAnalyticsEnabled) {
+      const now = Date.now();
+      sessionStartedAtRef.current = now;
+      viewEnteredAtRef.current = now;
+      if (paletteOpen) classicPaletteOpenedAtRef.current = now;
+      if (confirmDelete) confirmDeleteOpenedAtRef.current = now;
+      if (handoffConfirm) handoffOpenedAtRef.current = now;
+      trackAnalytics({
+        type: "ui.session",
+        action: "start",
+        cols: columnsRef.current,
+        rows: rowsRef.current,
+      });
+    } else if (prev && !effectiveAnalyticsEnabled) {
+      sessionStartedAtRef.current = null;
+      viewEnteredAtRef.current = null;
+      classicPaletteOpenedAtRef.current = null;
+      confirmDeleteOpenedAtRef.current = null;
+      handoffOpenedAtRef.current = null;
+      const cur = classicNoopKeyRef.current;
+      if (cur.timer) {
+        clearTimeout(cur.timer);
+        cur.timer = null;
+      }
+      cur.key = "";
+      cur.view = "";
+      cur.count = 0;
+    }
+  }, [effectiveAnalyticsEnabled, paletteOpen, confirmDelete, handoffConfirm]);
 
   const classicNoopKeyRef = useRef<{ key: string; view: string; count: number; timer: ReturnType<typeof setTimeout> | null }>({
     key: "",
@@ -2632,20 +2683,26 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
       if (key.name === "escape" || key.sequence === "n" || key.sequence === "N") {
-        trackAnalytics({
-          type: "friction.dialog_abandoned",
-          dialog: "handoff_confirm",
-          dwellMs: Math.max(0, Date.now() - handoffOpenedAtRef.current),
-        });
+        if (handoffOpenedAtRef.current !== null) {
+          trackAnalytics({
+            type: "friction.dialog_abandoned",
+            dialog: "handoff_confirm",
+            dwellMs: Math.max(0, Date.now() - handoffOpenedAtRef.current),
+          });
+        }
+        handoffOpenedAtRef.current = null;
         updateHandoffConfirm(null);
         return;
       }
       if (key.ctrl && key.name === "c") {
-        trackAnalytics({
-          type: "friction.dialog_abandoned",
-          dialog: "handoff_confirm",
-          dwellMs: Math.max(0, Date.now() - handoffOpenedAtRef.current),
-        });
+        if (handoffOpenedAtRef.current !== null) {
+          trackAnalytics({
+            type: "friction.dialog_abandoned",
+            dialog: "handoff_confirm",
+            dwellMs: Math.max(0, Date.now() - handoffOpenedAtRef.current),
+          });
+        }
+        handoffOpenedAtRef.current = null;
         updateHandoffConfirm(null);
       }
       return;
@@ -5996,11 +6053,14 @@ export function Hq2App(props: Hq2AppProps) {
           width={dialogWidth}
           onConfirm={() => performDelete(confirmDelete)}
           onCancel={() => {
-            trackAnalytics({
-              type: "friction.dialog_abandoned",
-              dialog: "confirm_delete",
-              dwellMs: Math.max(0, Date.now() - confirmDeleteOpenedAtRef.current),
-            });
+            if (confirmDeleteOpenedAtRef.current !== null) {
+              trackAnalytics({
+                type: "friction.dialog_abandoned",
+                dialog: "confirm_delete",
+                dwellMs: Math.max(0, Date.now() - confirmDeleteOpenedAtRef.current),
+              });
+            }
+            confirmDeleteOpenedAtRef.current = null;
             updateConfirmDelete(null);
           }}
         />
@@ -6055,11 +6115,14 @@ export function Hq2App(props: Hq2AppProps) {
           columns={columns}
           rows={rows}
           onClose={() => {
-            trackAnalytics({
-              type: "friction.dialog_abandoned",
-              dialog: "palette",
-              dwellMs: Math.max(0, Date.now() - classicPaletteOpenedAtRef.current),
-            });
+            if (classicPaletteOpenedAtRef.current !== null) {
+              trackAnalytics({
+                type: "friction.dialog_abandoned",
+                dialog: "palette",
+                dwellMs: Math.max(0, Date.now() - classicPaletteOpenedAtRef.current),
+              });
+            }
+            classicPaletteOpenedAtRef.current = null;
             closePalette();
           }}
           onRun={(cmd) => {

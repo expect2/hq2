@@ -5,8 +5,8 @@ import type {
   WakeupMessageSnippet,
 } from "../shared/protocol.js";
 
-/** A follow-up prompt waiting in a protocol session's queue. */
-export type QueuedPrompt = PersistedQueuedPrompt;
+/** A follow-up prompt waiting in a protocol session's queue (`analyticsId` is in-memory only, never persisted). */
+export type QueuedPrompt = PersistedQueuedPrompt & { analyticsId?: string };
 
 const MAX_NOTE_AUTHORS = 5;
 const MAX_COALESCED_MESSAGES = 5;
