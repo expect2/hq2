@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { extname } from "node:path";
-import type { ArtifactStore, ReadArtifactResult } from "./artifacts.js";
+import { MAX_ELEMENT_PATH_LENGTH, type ArtifactStore, type ReadArtifactResult } from "./artifacts.js";
 import { locateAnnotationInText, type ArtifactAnnotation } from "../shared/artifacts.js";
 
 export interface ReviewBatchNoteInput {
@@ -32,6 +32,7 @@ export interface ArtifactServerCallbacks {
     startLine?: number;
     endLine?: number;
     stopId?: string;
+    elementPath?: string;
   }) => Promise<{ ok: true; annotation: ArtifactAnnotation } | { ok: false; error: string }>;
   /** Batched Send from ide2 review views: posts each note once to thread, wakes author ONCE, and optionally settles matching revision review request. */
   onSendReviewBatch?: (params: {
@@ -103,6 +104,224 @@ const MIME_BY_EXT: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+/**
+ * CSP for every stored artifact file served from `/raw/`. The `sandbox allow-scripts` directive keeps the
+ * document in an opaque origin even when opened top-level; `connect-src 'none'` blocks fetch/XHR/WebSocket
+ * so artifact scripts can neither call `/api/*` nor exfiltrate (review 453 C).
+ */
+export const RAW_ARTIFACT_CSP =
+  "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'";
+
+/** Query flag the review page adds to its iframe `src`; only then is the anchor reporter injected. */
+export const REVIEW_FRAME_PARAM = "hq2-review";
+
+/** Field limits shared by the in-frame anchor reporter and the review page's message validator. */
+export const ANCHOR_LIMITS = {
+  quote: 1000,
+  prefix: 64,
+  suffix: 64,
+  elementPath: MAX_ELEMENT_PATH_LENGTH,
+  elementId: 200,
+  count: 100000,
+} as const;
+
+/**
+ * Self-contained script appended to an HTML part when the review page frames it. It does nothing until the
+ * parent turns on annotate mode; then a text selection or an Alt-click posts a candidate anchor
+ * `{type:'hq2-anchor', quote, prefix, suffix, elementPath, elementId?}` to `window.parent`. The parent can
+ * also ask it to highlight a stored anchor (`{type:'hq2-highlight', quote?, elementPath?, occurrence?}`).
+ * Messages are accepted only from `window.parent`. Must never contain a closing script tag.
+ */
+export const ANCHOR_REPORTER_JS = String.raw`(function () {
+  "use strict";
+  var parentWin = window.parent;
+  if (!parentWin || parentWin === window) return;
+  var MAX_QUOTE = ${ANCHOR_LIMITS.quote}, MAX_CTX = ${ANCHOR_LIMITS.prefix}, MAX_PATH = ${ANCHOR_LIMITS.elementPath}, MAX_ID = ${ANCHOR_LIMITS.elementId};
+  var annotating = false, lastSig = "", altGesture = false, marked = null, savedOutline = "", savedOffset = "";
+  function clip(s, n) { s = String(s || ""); return s.length > n ? s.slice(0, n) : s; }
+  function countIn(hay, needle) {
+    var n = 0, i = 0;
+    if (!needle) return 0;
+    while ((i = hay.indexOf(needle, i)) >= 0) { n++; i += needle.length; }
+    return n;
+  }
+  function elementPath(el) {
+    var parts = [];
+    while (el && el.nodeType === 1 && el !== document.documentElement) {
+      if (el.id && /^[A-Za-z][A-Za-z0-9_-]*$/.test(el.id) && document.querySelectorAll("#" + el.id).length === 1) {
+        parts.unshift("#" + el.id);
+        break;
+      }
+      var tag = String(el.tagName).toLowerCase();
+      if (tag === "body") { parts.unshift("body"); break; }
+      var idx = 1, sib = el.previousElementSibling;
+      while (sib) { if (sib.tagName === el.tagName) idx++; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ":nth-of-type(" + idx + ")");
+      el = el.parentElement;
+    }
+    while (parts.length > 1 && parts.join(" > ").length > MAX_PATH) parts.shift();
+    return clip(parts.join(" > "), MAX_PATH);
+  }
+  function send(msg) {
+    msg.type = "hq2-anchor";
+    parentWin.postMessage(msg, "*");
+  }
+  function reportSelection() {
+    var sel = window.getSelection();
+    var body = document.body;
+    if (!annotating || !body || !sel || sel.isCollapsed || !sel.rangeCount) return;
+    var quote = clip(sel.toString().trim(), MAX_QUOTE);
+    if (!quote) return;
+    var range = sel.getRangeAt(0);
+    // Tightest element around the selection start that still contains the whole quote
+    // (a triple-click range ends in the next block, so the common ancestor is too coarse).
+    var node = range.startContainer;
+    var el = node.nodeType === 1 ? node : node.parentElement;
+    while (el && el !== body && (el.textContent || "").indexOf(quote) < 0) el = el.parentElement;
+    if (!el) return;
+    var before = "", after = "";
+    try {
+      var pre = document.createRange();
+      pre.selectNodeContents(body);
+      pre.setEnd(range.startContainer, range.startOffset);
+      before = pre.toString();
+      var post = document.createRange();
+      post.selectNodeContents(body);
+      post.setStart(range.endContainer, range.endOffset);
+      after = post.toString();
+    } catch (err) {}
+    var msg = {
+      quote: quote,
+      prefix: before.slice(-MAX_CTX),
+      suffix: after.slice(0, MAX_CTX),
+      elementPath: elementPath(el),
+      renderedOccurrence: countIn(before, quote) + 1,
+      renderedTotal: countIn(body.textContent || "", quote)
+    };
+    if (el.id) msg.elementId = clip(el.id, MAX_ID);
+    var sig = msg.quote + "|" + msg.elementPath + "|" + msg.renderedOccurrence;
+    if (sig === lastSig) return;
+    lastSig = sig;
+    send(msg);
+  }
+  function onClick(e) {
+    if (!annotating || !e.altKey) return;
+    var el = e.target && e.target.nodeType === 1 ? e.target : e.target && e.target.parentElement;
+    if (!el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    var msg = { quote: clip((el.innerText || el.textContent || "").replace(/\s+/g, " ").trim(), 160), elementPath: elementPath(el) };
+    if (el.id) msg.elementId = clip(el.id, MAX_ID);
+    send(msg);
+  }
+  function findTextRange(root, quote, nth) {
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    var nodes = [], text = "", n, at = -1, from = 0;
+    while ((n = walker.nextNode())) { nodes.push([n, text.length]); text += n.nodeValue; }
+    for (var k = 0; k < nth; k++) {
+      at = text.indexOf(quote, from);
+      if (at < 0) return null;
+      from = at + quote.length;
+    }
+    var end = at + quote.length, range = document.createRange(), started = false;
+    for (var i = 0; i < nodes.length; i++) {
+      var tn = nodes[i][0], off = nodes[i][1], len = tn.nodeValue.length;
+      if (!started && at < off + len) { range.setStart(tn, at - off); started = true; }
+      if (started && end <= off + len) { range.setEnd(tn, end - off); return range; }
+    }
+    return null;
+  }
+  function highlight(d) {
+    if (marked) { marked.style.outline = savedOutline; marked.style.outlineOffset = savedOffset; marked = null; }
+    var quote = typeof d.quote === "string" ? clip(d.quote, MAX_QUOTE) : "";
+    var path = typeof d.elementPath === "string" ? clip(d.elementPath, MAX_PATH) : "";
+    var nth = typeof d.occurrence === "number" && d.occurrence >= 1 && d.occurrence <= ${ANCHOR_LIMITS.count} ? Math.floor(d.occurrence) : 1;
+    var el = null, range = null;
+    if (path) { try { el = document.querySelector(path); } catch (err) { el = null; } }
+    if (quote && document.body) {
+      range = findTextRange(el || document.body, quote, el ? 1 : nth);
+      if (!range && el) range = findTextRange(document.body, quote, nth);
+    }
+    if (range) {
+      var sel = window.getSelection();
+      if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+    }
+    if (el) {
+      marked = el;
+      savedOutline = el.style.outline;
+      savedOffset = el.style.outlineOffset;
+      el.style.outline = "2px solid #6c92ff";
+      el.style.outlineOffset = "2px";
+    }
+    var target = el || (range && (range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement));
+    if (target && target.scrollIntoView) target.scrollIntoView({ block: "center", behavior: "smooth" });
+    parentWin.postMessage({ type: "hq2-highlight-result", found: Boolean(el || range) }, "*");
+  }
+  window.addEventListener("click", onClick, true);
+  document.addEventListener("mousedown", function (e) { altGesture = e.altKey; }, true);
+  document.addEventListener("mouseup", function () { if (annotating && !altGesture) setTimeout(reportSelection, 0); }, true);
+  // A selection is reported once; picking it again needs a fresh selection (clicks never re-send a stale one).
+  document.addEventListener("selectionchange", function () {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed) lastSig = "";
+  });
+  document.addEventListener("keyup", function () { if (annotating) reportSelection(); }, true);
+  window.addEventListener("message", function (e) {
+    if (e.source !== parentWin) return;
+    var d = e.data;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "hq2-annotate-mode") { annotating = d.on === true; lastSig = ""; }
+    else if (d.type === "hq2-highlight") highlight(d);
+  });
+})();`;
+
+/** Appends the anchor reporter to an HTML document (before the last `</body>` when present). */
+export function injectAnchorReporter(html: string): string {
+  const tag = `<script data-hq2-anchor-reporter>${ANCHOR_REPORTER_JS}</script>`;
+  const idx = html.toLowerCase().lastIndexOf("</body>");
+  return idx >= 0 ? `${html.slice(0, idx)}${tag}${html.slice(idx)}` : `${html}${tag}`;
+}
+
+/**
+ * Validator the review page runs on every `message` event (embedded verbatim into the page). Accepts only
+ * `hq2-anchor` messages whose `event.source` is the artifact iframe's `contentWindow` (sandboxed frames
+ * report origin "null", so the origin cannot be used), and rejects any field of the wrong type or over its
+ * length limit. Returns the sanitised anchor or `null`.
+ */
+export const ANCHOR_MESSAGE_VALIDATOR_JS = String.raw`function hq2ValidateAnchorMessage(event, frameWindow) {
+  if (!event || !frameWindow || event.source !== frameWindow) return null;
+  var d = event.data;
+  if (!d || typeof d !== "object" || Array.isArray(d) || d.type !== "hq2-anchor") return null;
+  var limits = { quote: ${ANCHOR_LIMITS.quote}, prefix: ${ANCHOR_LIMITS.prefix}, suffix: ${ANCHOR_LIMITS.suffix}, elementPath: ${ANCHOR_LIMITS.elementPath}, elementId: ${ANCHOR_LIMITS.elementId} };
+  var out = {};
+  for (var key in limits) {
+    var v = d[key];
+    if (v === undefined || v === null || v === "") continue;
+    if (typeof v !== "string" || v.length > limits[key]) return null;
+    out[key] = v;
+  }
+  var ints = ["renderedOccurrence", "renderedTotal"];
+  for (var i = 0; i < ints.length; i++) {
+    var n = d[ints[i]];
+    if (n === undefined || n === null) continue;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > ${ANCHOR_LIMITS.count}) return null;
+    out[ints[i]] = n;
+  }
+  if (out.quote !== undefined) out.quote = out.quote.trim();
+  if (!out.quote) delete out.quote;
+  if (!out.quote && !out.elementPath) return null;
+  return out;
+}`;
+
+/** Test helper: compiles the page's anchor-message validator so its rules can be exercised outside a browser. */
+export function createAnchorMessageValidator(): (
+  event: { source?: unknown; data?: unknown },
+  frameWindow: unknown,
+) => Record<string, unknown> | null {
+  return new Function(`${ANCHOR_MESSAGE_VALIDATOR_JS}\nreturn hq2ValidateAnchorMessage;`)() as never;
+}
+
 function readBodyJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = [];
@@ -142,8 +361,9 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
  * pure-black obsidian Artifact Viewer inspired by `expect2/ide2`.
  * - Renders Markdown (headings, tables, code, Mermaid blocks, revision diffs).
  * - Renders HTML parts in a sandboxed iframe serving co-located immutable assets.
- * - Accepts text-selection annotations (with surrounding context) and whole-part HTML
- *   comments, posting them straight back to `hq2d` and the conversation thread.
+ * - Accepts text-selection annotations (with surrounding context), whole-part HTML comments, and
+ *   element/selection anchors picked inside a framed HTML part (via the injected anchor reporter),
+ *   posting them straight back to `hq2d` and the conversation thread.
  */
 export class ArtifactBrowserServer {
   private server: Server | null = null;
@@ -289,6 +509,7 @@ export class ArtifactBrowserServer {
       const rawRef = rawMatch[1]!;
       const revNum = Number.parseInt(rawMatch[2]!, 10);
       const relPath = rawMatch[3]!;
+      const reviewFrame = url.searchParams.get(REVIEW_FRAME_PARAM) === "1";
       const qualified = rawRef.match(/^([a-zA-Z0-9._-]+):(A\d+)$/i);
       if (qualified && this.callbacks.readRemoteRawFile) {
         const remoteFile = await this.callbacks.readRemoteRawFile(
@@ -302,13 +523,14 @@ export class ArtifactBrowserServer {
           res.end("Asset not found");
           return;
         }
+        const remoteBody = Buffer.from(remoteFile.contentBase64, "base64");
+        const injectRemote = reviewFrame && remoteFile.mime.toLowerCase().startsWith("text/html");
         res.writeHead(200, {
           "Content-Type": remoteFile.mime,
-          "Cache-Control": "public, max-age=31536000, immutable",
-          "Content-Security-Policy":
-            "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'",
+          "Cache-Control": injectRemote ? "no-store" : "public, max-age=31536000, immutable",
+          "Content-Security-Policy": RAW_ARTIFACT_CSP,
         });
-        res.end(Buffer.from(remoteFile.contentBase64, "base64"));
+        res.end(injectRemote ? injectAnchorReporter(remoteBody.toString("utf8")) : remoteBody);
         return;
       }
       const ref = (qualified ? qualified[2]! : rawRef).toUpperCase();
@@ -319,14 +541,16 @@ export class ArtifactBrowserServer {
         return;
       }
       const mime = MIME_BY_EXT[extname(fullPath).toLowerCase()] ?? "application/octet-stream";
+      // The anchor reporter goes ONLY into the HTML document the review page frames (`?hq2-review=1`);
+      // plain /raw/ responses and every non-HTML asset stay byte-for-byte as stored.
+      const inject = reviewFrame && mime.startsWith("text/html");
       res.writeHead(200, {
         "Content-Type": mime,
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": inject ? "no-store" : "public, max-age=31536000, immutable",
         // Block sandboxed artifact HTML/JS from calling /api/* or exfiltrating over network (review 453 C)
-        "Content-Security-Policy":
-          "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'",
+        "Content-Security-Policy": RAW_ARTIFACT_CSP,
       });
-      res.end(readFileSync(fullPath));
+      res.end(inject ? injectAnchorReporter(readFileSync(fullPath, "utf8")) : readFileSync(fullPath));
       return;
     }
 
@@ -404,6 +628,13 @@ export class ArtifactBrowserServer {
         sendJson(res, 400, { error: "Annotation text is required." });
         return;
       }
+      if (
+        body.elementPath !== undefined &&
+        (typeof body.elementPath !== "string" || body.elementPath.length > ANCHOR_LIMITS.elementPath)
+      ) {
+        sendJson(res, 400, { error: "Invalid element path." });
+        return;
+      }
       // Server-stamped author — NEVER trust client-supplied body.author!
       const result = await this.callbacks.onAnnotate({
         revisionRef: `${ref}@${revNum}`,
@@ -416,6 +647,7 @@ export class ArtifactBrowserServer {
         contextAfter: typeof body.contextAfter === "string" ? body.contextAfter : undefined,
         startLine: typeof body.startLine === "number" ? body.startLine : undefined,
         endLine: typeof body.endLine === "number" ? body.endLine : undefined,
+        elementPath: typeof body.elementPath === "string" && body.elementPath.trim() ? body.elementPath : undefined,
       });
       if (!result.ok) {
         sendJson(res, 400, { error: result.error });
@@ -841,6 +1073,13 @@ function buildArtifactViewerHtml(ref: string, csrfToken: string, initialRev?: nu
     white-space: pre-wrap; word-break: break-word;
   }
   .note-body { color: var(--ink); font-size: 13px; white-space: pre-wrap; }
+  .note-element {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; color: var(--faint);
+    margin: -4px 0 8px; word-break: break-all;
+  }
+  .note-card[data-note-id] { cursor: pointer; }
+  .note-card[data-note-id]:hover { border-color: var(--focus); }
+  .annotate-hint { font-size: 12px; color: var(--muted); }
   .composer {
     padding: 12px 16px; border-top: 1px solid var(--border); background: var(--pane);
     display: flex; flex-direction: column; gap: 8px;
@@ -877,6 +1116,8 @@ function buildArtifactViewerHtml(ref: string, csrfToken: string, initialRev?: nu
   <div class="parts-bar">
     <div id="part-tabs" class="tabs"></div>
     <div class="tabs">
+      <span id="annotate-hint" class="annotate-hint" style="display:none">Select text or Alt-click an element in the page</span>
+      <button id="annotate-toggle" class="btn" style="display:none" title="Pick a text selection or an element inside the page to annotate">Annotate in page</button>
       <button id="diff-toggle" class="btn" style="display:none">Changed since prev</button>
     </div>
   </div>
@@ -912,7 +1153,13 @@ const ARTIFACT_REF = ${safeRef};
 const HQ2_TOKEN = ${safeToken};
 let currentRev = ${safeRev};
 let state = null;
-let activePart = null;
+const INITIAL_QS = new URLSearchParams(location.search);
+let activePart = INITIAL_QS.get("part") || null;
+let initialFocusPending = true;
+// In-page annotation of framed HTML parts: the server injects an anchor reporter into the iframe document.
+let annotateMode = false;
+let frameReady = false;
+let pendingHighlight = null;
 let showDiff = false;
 // Pinned annotation draft target: stays bound to the revision, part, quote and occurrence
 // where the draft started, even if the reviewer opens another revision to compare (review 451 #1).
@@ -1017,6 +1264,100 @@ function renderSimpleDiff(prevText, nextText) {
   return '<div class="diff-view">' + out.join("") + "</div>";
 }
 
+${ANCHOR_MESSAGE_VALIDATOR_JS}
+
+function htmlFrame() {
+  return document.querySelector("#viewer iframe.html-preview");
+}
+
+function postToFrame(msg) {
+  const frame = htmlFrame();
+  if (frame && frame.contentWindow) frame.contentWindow.postMessage(msg, "*");
+}
+
+function onFrameLoad() {
+  frameReady = true;
+  postToFrame({ type: "hq2-annotate-mode", on: annotateMode });
+  if (pendingHighlight) {
+    postToFrame(Object.assign({ type: "hq2-highlight" }, pendingHighlight));
+    pendingHighlight = null;
+  }
+}
+
+function syncAnnotateToggle(isHtml) {
+  const btn = document.getElementById("annotate-toggle");
+  btn.style.display = isHtml ? "inline-block" : "none";
+  btn.className = "btn" + (annotateMode ? " active" : "");
+  btn.textContent = annotateMode ? "Annotating · click to stop" : "Annotate in page";
+  document.getElementById("annotate-hint").style.display = isHtml && annotateMode ? "inline" : "none";
+}
+
+function shortElementPath(path) {
+  const segs = String(path || "").split(" > ");
+  return segs.length > 2 ? "… > " + segs.slice(-2).join(" > ") : segs.join(" > ");
+}
+
+// Map a quote picked in the rendered page to its 1-based occurrence in the HTML source, so the stored
+// anchor uses the same quote/occurrence model as Markdown notes. Returns undefined when the quote is not
+// in the source verbatim (the element path then pins the spot).
+function pickSourceOccurrence(src, anchor) {
+  const quote = anchor.quote;
+  const hits = [];
+  let i = 0;
+  while (quote && (i = src.indexOf(quote, i)) >= 0) { hits.push(i); i += quote.length; }
+  if (hits.length === 0) return undefined;
+  if (hits.length === 1) return 1;
+  const rOcc = anchor.renderedOccurrence;
+  if (anchor.renderedTotal === hits.length && rOcc >= 1 && rOcc <= hits.length) return rOcc;
+  const norm = (t) => t.replace(/<[^>]*>/g, "").replace(/\\s+/g, " ");
+  const pre = norm(anchor.prefix || "").slice(-24).trim();
+  const suf = norm(anchor.suffix || "").slice(0, 24).trim();
+  let best = 1;
+  let bestScore = -1;
+  hits.forEach((at, k) => {
+    let score = 0;
+    if (pre && norm(src.slice(Math.max(0, at - 400), at)).trimEnd().endsWith(pre)) score += 2;
+    if (suf && norm(src.slice(at + quote.length, at + quote.length + 400)).trimStart().startsWith(suf)) score += 2;
+    if (k + 1 === rOcc) score += 1;
+    if (score > bestScore) { bestScore = score; best = k + 1; }
+  });
+  return best;
+}
+
+function findAnnotation(id) {
+  if (!state) return null;
+  return state.annotations.find(a => a.id === id) ||
+    (state.earlierResolved || []).map(x => x.annotation).find(a => a.id === id) || null;
+}
+
+function isHtmlAnchor(ann) {
+  if (!state || !ann || !ann.anchor || !ann.anchor.part) return false;
+  if (!ann.anchor.quote && !ann.anchor.elementPath) return false;
+  const part = state.revision.parts.find(p => p.name === ann.anchor.part);
+  return Boolean(part && part.kind === "html");
+}
+
+// Opening a note highlights its element or quote inside the framed page.
+function focusNote(id) {
+  const ann = findAnnotation(id);
+  if (!isHtmlAnchor(ann)) return;
+  const msg = {
+    quote: ann.anchor.quote || undefined,
+    elementPath: ann.anchor.elementPath || undefined,
+    occurrence: ann.anchor.occurrence,
+  };
+  if (activePart !== ann.anchor.part || !htmlFrame()) {
+    activePart = ann.anchor.part;
+    showDiff = false;
+    pendingHighlight = msg;
+    render();
+  } else if (!frameReady) {
+    pendingHighlight = msg;
+  } else {
+    postToFrame(Object.assign({ type: "hq2-highlight" }, msg));
+  }
+}
+
 async function load(rev) {
   const q = rev ? "?rev=" + rev : "";
   const res = await fetch("/api/artifact/" + encodeURIComponent(ARTIFACT_REF) + q);
@@ -1030,6 +1371,17 @@ async function load(rev) {
     activePart = state.revision.parts[0]?.name || null;
   }
   render();
+  if (initialFocusPending) {
+    initialFocusPending = false;
+    const noteId = INITIAL_QS.get("note");
+    const curPart = state.revision.parts.find(p => p.name === activePart);
+    if (noteId) {
+      focusNote(noteId);
+    } else if (INITIAL_QS.get("quote") && curPart && curPart.kind === "html") {
+      pendingHighlight = { quote: INITIAL_QS.get("quote"), occurrence: Number(INITIAL_QS.get("occ")) || undefined };
+      if (frameReady) onFrameLoad();
+    }
+  }
 }
 
 function getEffectiveTarget() {
@@ -1042,6 +1394,7 @@ function getEffectiveTarget() {
     occurrence: undefined,
     contextBefore: undefined,
     contextAfter: undefined,
+    elementPath: undefined,
   };
 }
 
@@ -1055,7 +1408,11 @@ function updateTargetLabel() {
   if (tgt.quote) {
     const short = tgt.quote.length > 42 ? tgt.quote.slice(0, 40) + "…" : tgt.quote;
     const occLabel = tgt.occurrence && tgt.occurrence > 1 ? " (#" + tgt.occurrence + ")" : "";
-    label.textContent = "Annotate " + revRef + " · “" + short + "”" + occLabel + (tgt.part ? " in " + tgt.part : "");
+    const elLabel = tgt.elementPath ? " · " + shortElementPath(tgt.elementPath) : "";
+    label.textContent = "Annotate " + revRef + " · “" + short + "”" + occLabel + (tgt.part ? " in " + tgt.part : "") + elLabel;
+    clearBtn.style.display = "inline-block";
+  } else if (tgt.elementPath) {
+    label.textContent = "Annotate " + revRef + " · element " + shortElementPath(tgt.elementPath) + (tgt.part ? " in " + tgt.part : "");
     clearBtn.style.display = "inline-block";
   } else if (tgt.part) {
     label.textContent = "Annotate " + revRef + " · whole part (" + tgt.part + ")";
@@ -1128,6 +1485,7 @@ function render() {
   diffBtn.className = "btn" + (showDiff ? " active" : "");
   diffBtn.textContent = "Changed since @" + state.prevRevisionNumber;
   diffBtn.onclick = () => { showDiff = !showDiff; render(); };
+  syncAnnotateToggle(Boolean(curPartObj && curPartObj.kind === "html"));
 
   // Main viewer (preserve subdirectory path segments so relative HTML assets resolve cleanly)
   const viewer = document.getElementById("viewer");
@@ -1135,8 +1493,15 @@ function render() {
     viewer.innerHTML = '<div class="empty">No readable part selected.</div>';
   } else if (curPartObj.kind === "html") {
     const encodedPath = (curPartObj.storedRelPath || curPartObj.name).split("/").map(encodeURIComponent).join("/");
-    const src = "/raw/" + encodeURIComponent(state.displayRef || ARTIFACT_REF) + "/" + state.revision.number + "/" + encodedPath;
-    viewer.innerHTML = '<iframe class="html-preview" sandbox="allow-scripts" src="' + src + '"></iframe>';
+    // "?hq2-review=1" asks the server to append the anchor reporter. The frame stays sandboxed with
+    // allow-scripts ONLY (never allow-same-origin), and keeps the raw route's CSP.
+    const src = "/raw/" + encodeURIComponent(state.displayRef || ARTIFACT_REF) + "/" + state.revision.number + "/" + encodedPath + "?${REVIEW_FRAME_PARAM}=1";
+    const existingFrame = htmlFrame();
+    if (!existingFrame || existingFrame.getAttribute("src") !== src) {
+      frameReady = false;
+      viewer.innerHTML = '<iframe class="html-preview" sandbox="allow-scripts" src="' + src + '"></iframe>';
+      htmlFrame().addEventListener("load", onFrameLoad);
+    }
   } else if (showDiff && canDiff) {
     viewer.innerHTML = renderSimpleDiff(state.prevContents[curPartObj.name], state.partContents[curPartObj.name] || "");
   } else if (curPartObj.kind === "markdown") {
@@ -1173,7 +1538,11 @@ function render() {
 
   // Wire "view @1" links
   listEl.querySelectorAll("[data-jump-rev]").forEach(el => {
-    el.onclick = () => load(Number(el.getAttribute("data-jump-rev")));
+    el.onclick = (ev) => { ev.stopPropagation(); load(Number(el.getAttribute("data-jump-rev"))); };
+  });
+  // Clicking a note anchored inside an HTML part highlights its element/quote in the page
+  listEl.querySelectorAll("[data-note-id]").forEach(el => {
+    el.onclick = () => focusNote(el.getAttribute("data-note-id"));
   });
 
   updateTargetLabel();
@@ -1186,9 +1555,13 @@ function renderNoteCard(ann, isEarlier, loc) {
   const badge = isEarlier
     ? '<button class="rev-tag" data-jump-rev="' + ann.revisionNumber + '" style="border:none;cursor:pointer">on @' + ann.revisionNumber + (loc && !loc.matched ? " · changed · view" : "") + "</button>"
     : '<span class="meta">@' + ann.revisionNumber + "</span>";
-  return '<div class="note-card' + (isEarlier ? " earlier" : "") + '">' +
+  const elementHtml = ann.anchor?.elementPath
+    ? '<div class="note-element">element · ' + esc(ann.anchor.elementPath) + "</div>"
+    : "";
+  const focusAttr = isHtmlAnchor(ann) ? ' data-note-id="' + esc(ann.id) + '" title="Show in page"' : "";
+  return '<div class="note-card' + (isEarlier ? " earlier" : "") + '"' + focusAttr + '>' +
     '<div class="note-head"><span class="note-author">' + esc(ann.author) + "</span>" + badge + "</div>" +
-    quoteHtml +
+    quoteHtml + elementHtml +
     '<div class="note-body">' + esc(ann.text) + "</div></div>";
 }
 
@@ -1311,6 +1684,7 @@ document.getElementById("submit-note").onclick = async () => {
       occurrence: tgt.occurrence,
       contextBefore: tgt.contextBefore,
       contextAfter: tgt.contextAfter,
+      elementPath: tgt.elementPath || undefined,
       text,
     }),
   });
@@ -1324,6 +1698,47 @@ document.getElementById("submit-note").onclick = async () => {
   status.textContent = "Annotation posted on " + (tgt.revisionRef || state.revision.ref) + " and mirrored to thread.";
   await load(currentRev);
 };
+
+document.getElementById("annotate-toggle").onclick = () => {
+  annotateMode = !annotateMode;
+  postToFrame({ type: "hq2-annotate-mode", on: annotateMode });
+  syncAnnotateToggle(true);
+  document.getElementById("status-msg").textContent = annotateMode
+    ? "Select text or Alt-click an element in the page to anchor a note"
+    : "Select text in the document to anchor a quote";
+};
+
+// Anchor candidates from the framed page. Only the iframe's own contentWindow is trusted as a sender
+// (sandboxed frames report origin "null"); every field is type- and length-checked by the validator.
+window.addEventListener("message", (event) => {
+  const frame = htmlFrame();
+  const frameWin = frame ? frame.contentWindow : null;
+  if (!frameWin || event.source !== frameWin || !state) return;
+  if (event.data && event.data.type === "hq2-highlight-result") {
+    if (event.data.found === false) {
+      document.getElementById("status-msg").textContent = "That spot was not found in this revision of the page.";
+    }
+    return;
+  }
+  if (!annotateMode) return;
+  const anchor = hq2ValidateAnchorMessage(event, frameWin);
+  if (!anchor) return;
+  const curPart = state.revision.parts.find(p => p.name === activePart);
+  if (!curPart || curPart.kind !== "html") return;
+  pinnedTarget = {
+    revisionNumber: state.revision.number,
+    revisionRef: state.revision.ref,
+    part: curPart.name,
+    quote: anchor.quote || null,
+    occurrence: anchor.quote ? pickSourceOccurrence(state.partContents[curPart.name] || "", anchor) : undefined,
+    contextBefore: undefined,
+    contextAfter: undefined,
+    elementPath: anchor.elementPath,
+  };
+  updateTargetLabel();
+  document.getElementById("status-msg").textContent = "Type a note, then Post to confirm (Clear selection to cancel).";
+  document.getElementById("note-input").focus();
+});
 
 load(currentRev);
 </script>

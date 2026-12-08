@@ -95,7 +95,7 @@ In a conversation, select the post and use `←/→ choose  ↵ open`. On a thre
 
 **Read**, **Diff** and **Walkthrough** open focused review pages in ide2 (`ide2 serve --review-hq2`), not a full IDE. If an ide2 review tab is already open, it switches to the new artifact instead of opening another tab. The toast says `Opened A1@1 in ide2.` or `Switched ide2 review tab to A1@1.`
 
-**Preview** and links never go through ide2. Preview opens hq2's own sandboxed HTML page; links open directly.
+**Preview** and links never go through ide2. Preview opens hq2's built-in review page on that HTML part (see [Annotating inside an HTML part](#annotating-inside-an-html-part)); links open directly.
 
 In ide2, **Send** posts each of your notes once to the artifact's thread and wakes the author once. **Finish review** marks that revision as reviewed.
 
@@ -108,6 +108,20 @@ Every annotation, from the CLI, ide2 or the built-in viewer, is posted as a repl
 If hq2d can't find a compatible ide2, actions open hq2's built-in viewer instead. The toast says `Opened A1@1 in hq2 built-in viewer (ide2 not found).`
 
 The built-in viewer runs on `127.0.0.1` while hq2d runs. It renders Markdown (with Mermaid), HTML parts, and changes since the previous revision. Select text and use **Annotate selection**, or **Comment on whole part**. HTML runs in a sandboxed iframe with no network access.
+
+### Annotating inside an HTML part
+
+1. Open the HTML part (the card's **Preview** action, or its tab in the built-in viewer).
+2. Click **Annotate in page**.
+3. Select text in the page, or hold Alt (⌥) and click an element. The composer shows the anchor, for example `Annotate A1@1 · "Plan price" (#2) in demo.html · #pricing > p:nth-of-type(3)`.
+4. Type the note and click **Post on A1@1** to confirm. **Clear selection** cancels.
+5. Click **Annotating · click to stop** to use the page normally again.
+
+Outside annotate mode, the page behaves exactly as published. In annotate mode, Alt-click is taken for annotating and does not reach the page.
+
+The note keeps the quote, its occurrence in the HTML source when the text appears there verbatim, and the element's path. Clicking a note in the list, or opening the artifact from its thread reply, highlights that element or passage in the page.
+
+The page stays in a sandboxed iframe (`allow-scripts` only) with no network access. hq2 adds a small script to it only on the review page; the plain `/raw/` file is served unchanged.
 
 ### Choosing the ide2 binary (`viewer.json`)
 
