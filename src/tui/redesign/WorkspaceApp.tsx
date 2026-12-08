@@ -7588,10 +7588,13 @@ export function WorkspaceApp({
 
   const helperSessionTeam =
     activeTier2Session?.teamId ? snapshot.teams.find((t) => t.id === activeTier2Session.teamId) : undefined;
-  const helperIssueTitle =
-    activeTier2Session?.kind === "work" && activeTier2Session.work?.threadId
-      ? (() => {
-          const issueTid = activeTier2Session.work!.threadId!;
+  const activeHelperIssueId =
+    activeTier2Session?.kind === "work" && activeTier2Session.work
+      ? (activeTier2Session.work.activePass?.issueThreadId ?? activeTier2Session.work.threadId)
+      : undefined;
+  const helperIssueTitle = activeHelperIssueId
+    ? (() => {
+        const issueTid = activeHelperIssueId;
           const fromThreads = threads.find((th) => th.id === issueTid);
           if (fromThreads?.title) {
             return stripInlineMarkdown(fromThreads.title).slice(0, 80);

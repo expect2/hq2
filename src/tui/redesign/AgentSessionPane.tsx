@@ -354,10 +354,11 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
     ? [`started by ${work.ownerName}`, helperPassText, ...workModelBits].filter(Boolean).join(" · ")
     : "";
   const helperBranchMeta = work ? [work.workId, work.branch].filter(Boolean).join(" · ") : "";
-  const helperIssueText = work?.threadId
+  const activeIssueId = work ? (work.activePass?.issueThreadId ?? work.threadId) : undefined;
+  const helperIssueText = activeIssueId
     ? issueTitle
       ? `issue "${issueTitle}"`
-      : `issue ${work.threadId}`
+      : `issue ${activeIssueId}`
     : "";
 
   // Exact 1-line header budgeting: status word MUST NEVER clip mid-word.

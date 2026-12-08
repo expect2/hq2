@@ -1,6 +1,18 @@
+import { execFileSync, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoardRouter, type CommandRunner } from "../src/daemon/board-router.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
   AgentSession,
+  BoardMessage,
   BoardThread,
   BoardThreadSummary,
   DaemonEvent,
@@ -959,7 +971,7 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
       "w601",
       "fix local thread title",
       {},
-      { threadId: localIssueId },
+      { threadId: localIssueId, activePass: undefined },
     );
     const wUnbound = makeTeamHelper(
       "w602",
@@ -1046,5 +1058,414 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     tui.stdin.write("ping unbound\r");
     await tui.settle();
     expect(directInputs).toEqual([{ sessionId: "w602", text: "ping unbound" }]);
+  });
+
+  // ── A38@2 daemon + UI integration regressions ─────────────────────────────────────────────────
+
+  class FakeHelperProc extends EventEmitter {
+    readonly stdin = new PassThrough();
+    readonly stdout = new PassThrough();
+    readonly stderr = new PassThrough();
+    exitCode: number | null = null;
+    readonly writtenLines: string[] = [];
+
+    constructor() {
+      super();
+      let buf = "";
+      this.stdin.on("data", (chunk: Buffer) => {
+        buf += chunk.toString();
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.trim()) this.writtenLines.push(line);
+        }
+      });
+    }
+
+    emitStdout(obj: Record<string, unknown>): void {
+      this.stdout.write(`${JSON.stringify(obj)}\n`);
+    }
+
+    kill(): boolean {
+      if (this.exitCode !== null) return true;
+      this.exitCode = 0;
+      this.stdout.end();
+      this.stderr.end();
+      this.emit("close", 0, null);
+      return true;
+    }
+  }
+
+  function makeFakeTmux(): TmuxController {
+    return {
+      tmuxBin: "tmux",
+      socketName: "hq2-test",
+      listSessions: vi.fn(async () => []),
+      hasSession: vi.fn(async () => false),
+      createSession: vi.fn(async () => {}),
+      killSession: vi.fn(async () => {}),
+      sendText: vi.fn(async () => {}),
+      capturePane: vi.fn(async () => ""),
+      switchClient: vi.fn(async () => {}),
+      ensureLayoutWindow: vi.fn(async () => {}),
+      setWaitingBanner: vi.fn(async () => {}),
+    } as unknown as TmuxController;
+  }
+
+  function makeTempRepo(): string {
+    const dir = mkdtempSync(join(tmpdir(), "hq2-helper-ui-repo-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+    writeFileSync(join(dir, "README.md"), "# demo\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "ignore" });
+    return dir;
+  }
+
+  async function waitForCond(fn: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (await fn()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for condition");
+  }
+
+  function makeMiniBoard(): { messages: BoardMessage[]; router: BoardRouter } {
+    const messages: BoardMessage[] = [];
+    let seq = 0;
+    const runner: CommandRunner = async (_cmd, args) => {
+      if (args[0] !== "board") return { stdout: "{}", stderr: "" };
+      const sub = args[1];
+      if (sub === "post" || sub === "reply") {
+        const target = args[2]!;
+        const text = args[3]!;
+        let asProfile: string | undefined;
+        const labels: Record<string, string> = {};
+        for (let i = 4; i < args.length; i++) {
+          if (args[i] === "--as" && args[i + 1]) asProfile = args[++i];
+          else if (args[i] === "--label" && args[i + 1]) {
+            const pair = args[++i]!;
+            const eq = pair.indexOf("=");
+            if (eq > 0) labels[pair.slice(0, eq)] = pair.slice(eq + 1);
+          }
+        }
+        seq += 1;
+        const root = sub === "reply" ? messages.find((m) => m.id === target) : undefined;
+        const created: BoardMessage = {
+          id: `msg_${seq}`,
+          channel: sub === "reply" ? (root?.channel ?? "general") : target,
+          ...(sub === "reply" ? { threadId: target, parentId: target } : {}),
+          text,
+          createdAt: new Date(Date.now() + seq * 10).toISOString(),
+          by: asProfile ? { profile: asProfile } : { handle: "meir" },
+          labels,
+        };
+        messages.push(created);
+        return { stdout: JSON.stringify({ message: created }), stderr: "" };
+      }
+      if (sub === "read") {
+        const target = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+        if (target) {
+          const root = messages.find((m) => m.id === target);
+          if (root) {
+            const replies = messages.filter(
+              (m) => m.id !== target && (m.threadId === target || m.parentId === target),
+            );
+            return { stdout: JSON.stringify({ message: root, replies }), stderr: "" };
+          }
+        }
+        return { stdout: JSON.stringify({ messages }), stderr: "" };
+      }
+      return { stdout: "{}", stderr: "" };
+    };
+    return {
+      messages,
+      router: new BoardRouter({
+        boardConfig: { scope: "test-scope", name: "test-board" },
+        runner,
+        useDirectHttp: false,
+      }),
+    };
+  }
+
+  it("9. Offline local helper thread reply via real Hq2Daemon starts pass 2 when idle and posts 'Seen in thread · not started' when busy (A38@2)", async () => {
+    const runOfflineScenario = async (finishPass1: boolean, columns: number) => {
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-offline-helper-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const spawned: Array<{ env: NodeJS.ProcessEnv; proc: FakeHelperProc }> = [];
+      const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
+        const proc = new FakeHelperProc();
+        spawned.push({ env: (opts?.env ?? {}) as NodeJS.ProcessEnv, proc });
+        return proc as unknown as ChildProcess;
+      };
+      const daemon = new Hq2Daemon({
+        hq2Home,
+        registry: new HarnessRegistry(hq2Home),
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({ boardConfig: {} }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        spawnProtocolProcess: spawnProcess,
+      });
+      cleanups.push(() => daemon.shutdown());
+      await daemon.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon.createTeam({
+        name: "pilot",
+        cwd: makeTempRepo(),
+        slots: [{ name: "riley", harness: "claude" }],
+      });
+      const w = await daemon.spawnWork({
+        callerSessionId: sessions[0]!.id,
+        brief: "Review color contrast",
+        title: "contrast",
+      });
+      expect(w.helperThreadId).toMatch(/^local_/);
+      const getWork = () => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      await waitForCond(() => spawned.some((e) => e.env.HQ2_SESSION_ID === w.sessionId));
+      const child = spawned.find((e) => e.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      if (finishPass1) {
+        child.emitStdout({ type: "assistant", message: { content: [{ type: "text", text: "Pass 1 done" }] } });
+        child.emitStdout({ type: "result", subtype: "success", is_error: false });
+        await waitForCond(() => Boolean(getWork().passes?.[1]?.deliveredAt));
+      }
+
+      const snap = daemon.getSnapshot();
+      snap.workspace = { ...snap.workspace!, lastConversationId: `team:${team.id}` };
+      const backend = makeBackend(snap);
+      backend.getLocalMessages = async (id) => (daemon as unknown as { workspaceStore: { getLocalMessages(convId: string): BoardMessage[] } }).workspaceStore.getLocalMessages(id);
+      const errors: string[] = [];
+      backend.sendLocalConversationPost = async (params) => {
+        try {
+          return await daemon.sendLocalConversationPost(params);
+        } catch (err) {
+          errors.push(String(err));
+          throw err;
+        }
+      };
+      const directCalls: string[] = [];
+      backend.sendInput = async (id, input, options) => {
+        directCalls.push(input);
+        return daemon.sendInputToSession(id, input, options);
+      };
+
+      const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
+        columns,
+        rows: columns < 120 ? 24 : 36,
+      });
+      cleanups.push(() => tui.unmount());
+      await tui.settle();
+      for (const key of ["\x1b", "\x1b", "\x1b[B", "\x1b[B", "\x1b[B", "\r"]) {
+        tui.stdin.write(key);
+        await tui.settle();
+      }
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("contrast");
+
+      tui.stdin.write("Check the legend\r");
+      await tui.settle();
+      await tui.settle();
+
+      const localHelperMsgs = (
+        daemon as unknown as { workspaceStore: { getLocalMessages(convId: string): BoardMessage[] } }
+      ).workspaceStore.getLocalMessages(`team:${team.id}:helpers`);
+      return { errors, directCalls, work: getWork(), child, localHelperMsgs };
+    };
+
+    // Idle helper at 80x24: starts pass 2 for human, reply appears once, zero errors
+    const idle = await runOfflineScenario(true, 80);
+    expect(idle.errors).toEqual([]);
+    expect(idle.directCalls).toEqual([]);
+    expect(idle.work.passSeq).toBe(2);
+    expect(idle.work.activePass?.requesterKind).toBe("human");
+    expect(idle.localHelperMsgs.filter((m) => m.text === "Check the legend")).toHaveLength(1);
+
+    // Busy helper at 120x36: refused with "Seen in thread · not started, riley's pass is running." and NEVER reaches child stdin
+    const busy = await runOfflineScenario(false, 120);
+    expect(busy.errors).toEqual([]);
+    expect(busy.directCalls).toEqual([]);
+    expect(busy.work.passSeq).toBe(1);
+    expect(busy.work.activePass?.requesterName).toBe("riley");
+    expect(busy.child.writtenLines.some((l) => l.includes("Check the legend"))).toBe(false);
+    expect(
+      busy.localHelperMsgs.some((m) => m.text.includes("Seen in thread · not started, riley's pass is running.")),
+    ).toBe(true);
+  });
+
+  it("10. Hosted UI board.reply immediately routes helper thread replies (idle -> pass 2; busy -> Seen in thread · not started) even without polling (A38@2)", async () => {
+    const runHostedScenario = async (finishPass1: boolean) => {
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-hosted-helper-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const spawned: Array<{ env: NodeJS.ProcessEnv; proc: FakeHelperProc }> = [];
+      const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
+        const proc = new FakeHelperProc();
+        spawned.push({ env: (opts?.env ?? {}) as NodeJS.ProcessEnv, proc });
+        return proc as unknown as ChildProcess;
+      };
+      const board = makeMiniBoard();
+      const daemon = new Hq2Daemon({
+        hq2Home,
+        registry: new HarnessRegistry(hq2Home),
+        tmux: makeFakeTmux(),
+        boardRouter: board.router,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        spawnProtocolProcess: spawnProcess,
+      });
+      cleanups.push(() => daemon.shutdown());
+      await daemon.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon.createTeam({
+        name: "pilot",
+        cwd: makeTempRepo(),
+        slots: [{ name: "riley", harness: "claude" }],
+      });
+      const w = await daemon.spawnWork({
+        callerSessionId: sessions[0]!.id,
+        brief: "Audit hosted helper reply",
+        title: "hosted-audit",
+      });
+      expect(w.helperThreadId).toMatch(/^msg_/);
+      const getWork = () => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      await waitForCond(() => spawned.some((e) => e.env.HQ2_SESSION_ID === w.sessionId));
+      const child = spawned.find((e) => e.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      if (finishPass1) {
+        child.emitStdout({ type: "assistant", message: { content: [{ type: "text", text: "Pass 1 done" }] } });
+        child.emitStdout({ type: "result", subtype: "success", is_error: false });
+        await waitForCond(() => Boolean(getWork().passes?.[1]?.deliveredAt));
+      }
+
+      const snap = daemon.getSnapshot();
+      snap.workspace = { ...snap.workspace!, lastConversationId: `team:${team.id}` };
+      const backend = makeBackend(snap);
+      backend.readBoardThread = async (tid) => daemon.readBoardThread(tid);
+      backend.replyBoardThread = async (tid, text) => daemon.replyBoardThread(tid, text);
+      const directCalls: string[] = [];
+      backend.sendInput = async (id, input, options) => {
+        directCalls.push(input);
+        return daemon.sendInputToSession(id, input, options);
+      };
+
+      const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
+        columns: 120,
+        rows: 36,
+      });
+      cleanups.push(() => tui.unmount());
+      await tui.settle();
+      for (const key of ["\x1b", "\x1b", "\x1b[B", "\x1b[B", "\x1b[B", "\r"]) {
+        tui.stdin.write(key);
+        await tui.settle();
+      }
+      await tui.settle();
+
+      tui.stdin.write("Follow up on hosted helper\r");
+      await tui.settle();
+      await tui.settle();
+
+      return { directCalls, work: getWork(), child, boardMessages: board.messages };
+    };
+
+    const idle = await runHostedScenario(true);
+    expect(idle.directCalls).toEqual([]);
+    expect(idle.work.passSeq).toBe(2);
+    expect(idle.work.activePass?.requesterKind).toBe("human");
+
+    const busy = await runHostedScenario(false);
+    expect(busy.directCalls).toEqual([]);
+    expect(busy.work.passSeq).toBe(1);
+    expect(busy.work.activePass?.requesterName).toBe("riley");
+    expect(busy.child.writtenLines.some((l) => l.includes("Follow up on hosted helper"))).toBe(false);
+    expect(
+      busy.boardMessages.some((m) => m.text.includes("Seen in thread · not started, riley's pass is running.")),
+    ).toBe(true);
+  });
+
+  it("11. Helper details show activePass.issueThreadId title after takeover and fall back to work.threadId when unset (A38@2)", async () => {
+    const helper = makeTeamHelper("w811", "contrast", {}, { threadId: "issue-alpha" });
+    helper.work!.activePass!.issueThreadId = "issue-beta";
+    const tid = helper.work!.helperThreadId!;
+    const thread: BoardThread = {
+      root: { id: tid, channel: helper.work!.helperChannel!, text: "Review contrast", createdAt: FABLE.createdAt },
+      replies: [],
+    };
+    const summaries: BoardThreadSummary[] = [
+      {
+        id: "issue-alpha",
+        channel: TEAM.boardChannel,
+        title: "ALPHA",
+        preview: "",
+        labels: {},
+        authorLabel: "hq2",
+        isHuman: false,
+        replyCount: 1,
+        createdAt: FABLE.createdAt,
+        updatedAt: FABLE.createdAt,
+      },
+      {
+        id: "issue-beta",
+        channel: TEAM.boardChannel,
+        title: "BETA",
+        preview: "",
+        labels: {},
+        authorLabel: "hq2",
+        isHuman: false,
+        replyCount: 1,
+        createdAt: FABLE.createdAt,
+        updatedAt: FABLE.createdAt,
+      },
+    ];
+    const snap = makeSnapshot([FABLE, ASTRA, helper], {
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: `team:${TEAM.id}` },
+    });
+    const backend = makeBackend(snap, { threads: summaries, threadsById: { [tid]: thread } });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
+      columns: 160,
+      rows: 36,
+    });
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+    for (const key of ["\x1b", "\x1b", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"]) {
+      tui.stdin.write(key);
+      await tui.settle();
+    }
+    await tui.settle();
+    const frame = tui.lastFrame();
+    expect(frame).toContain("pass 2 · for astra");
+    expect(frame).toContain('issue "BETA"');
+    expect(frame).not.toContain('issue "ALPHA"');
+
+    // Fallback: older record without activePass.issueThreadId falls back to work.threadId ("ALPHA")
+    const legacyHelper = makeTeamHelper("w812", "legacy", {}, { threadId: "issue-alpha", activePass: undefined });
+    const legacyPane = await renderTui(
+      <AgentSessionPane
+        width={100}
+        height={24}
+        session={legacyHelper}
+        teamName={TEAM.name}
+        issueTitle="ALPHA"
+        returnLabel={`#${TEAM.name}`}
+        transcript={null}
+        focusedRegion="main"
+        draftKey="sess:legacy"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({ label: "Reply in helper thread", compactLabel: "Reply in helper thread", guestInvites: [], tone: "default" })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onBack={() => {}}
+        onInterrupt={() => {}}
+        onTakeControl={() => {}}
+        onReviewPermission={() => {}}
+      />,
+      { columns: 100, rows: 24 },
+    );
+    cleanups.push(() => legacyPane.unmount());
+    expect(legacyPane.lastFrame()).toContain('issue "ALPHA"');
   });
 });
