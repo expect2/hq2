@@ -375,7 +375,7 @@ describe("patch mode (text + binary diff + untracked files, zero wip commits)", 
     });
     expect(payload.mode).toBe("patch");
     expect(payload.headSha).toBe(initialSha);
-    expect(payload.binaryDiffBase64).toBeTruthy();
+    expect(payload.unstagedDiffBase64).toBeTruthy();
     expect(payload.untrackedTarGzBase64).toBeTruthy();
     expect(payload.skippedFiles).toContain("escape-link.txt");
 
@@ -406,6 +406,73 @@ describe("patch mode (text + binary diff + untracked files, zero wip commits)", 
     expect(logB).not.toContain("wip:");
     expect(git(repoB, ["rev-parse", "HEAD"])).toBe(initialSha);
   });
+
+  it("preserves separate staged vs. unstaged changes on the same file + binary untracked file while excluding ignored .env.local", async () => {
+    const base = makeTempDir("hq2-staged-unstaged-");
+    const { repoA, repoB, initialSha } = initBareOriginWithTwoClones(base);
+
+    // Add .gitignore ignoring .env.local and commit on both via push/export
+    writeFileSync(join(repoA, ".gitignore"), ".env.local\n", "utf8");
+    writeFileSync(join(repoA, "app.ts"), "const a = 1;\nconst b = 2;\nconst c = 3;\n", "utf8");
+    git(repoA, ["add", ".gitignore", "app.ts"]);
+    git(repoA, ["commit", "-m", "add gitignore and app.ts"]);
+    const baseSha = git(repoA, ["rev-parse", "HEAD"]);
+    expect(baseSha).not.toBe(initialSha);
+
+    // 1. Seed ONE file (`app.ts`) with staged content in index...
+    writeFileSync(join(repoA, "app.ts"), "const a = 100; // staged\nconst b = 2;\nconst c = 3;\n", "utf8");
+    // Also stage a binary change and a brand-new staged file
+    writeFileSync(join(repoA, "asset.bin"), Buffer.from([0x00, 0xaa, 0xbb, 0xcc]));
+    writeFileSync(join(repoA, "staged-new.txt"), "staged line 1\n", "utf8");
+    git(repoA, ["add", "app.ts", "asset.bin", "staged-new.txt"]);
+
+    // 2. ...and DIFFERENT unstaged working-tree content on the SAME files!
+    writeFileSync(
+      join(repoA, "app.ts"),
+      "const a = 100; // staged\nconst b = 2;\nconst c = 300; // unstaged\n",
+      "utf8",
+    );
+    writeFileSync(join(repoA, "asset.bin"), Buffer.from([0x00, 0xaa, 0xbb, 0xdd, 0xee]));
+    writeFileSync(join(repoA, "staged-new.txt"), "staged line 1\nunstaged line 2\n", "utf8");
+
+    // 3. Add a binary untracked file + an ignored .env.local sentinel
+    const untrackedBin = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]);
+    writeFileSync(join(repoA, "untracked.bin"), untrackedBin);
+    const IGNORED_SENTINEL = "HQ2_IGNORED_ENV_LOCAL_SENTINEL_777";
+    writeFileSync(join(repoA, ".env.local"), `SECRET=${IGNORED_SENTINEL}\n`, "utf8");
+
+    const srcStagedDiff = execFileSync("git", ["diff", "--cached", "--binary"], { cwd: repoA });
+    const srcUnstagedDiff = execFileSync("git", ["diff", "--binary"], { cwd: repoA });
+    expect(srcStagedDiff.length).toBeGreaterThan(0);
+    expect(srcUnstagedDiff.length).toBeGreaterThan(0);
+
+    const payload = await exportGitWorkspace({ cwd: repoA, gitMode: "patch" });
+    expect(payload.stagedDiffBase64).toBeTruthy();
+    expect(payload.unstagedDiffBase64).toBeTruthy();
+    expect(JSON.stringify(payload)).not.toContain(IGNORED_SENTINEL);
+
+    const res = await materializeGitWorkspace({ targetCwd: repoB, payload });
+    expect(res.ok).toBe(true);
+    expect(res.appliedPatch).toBe(true);
+    expect(res.headSha).toBe(baseSha);
+
+    // Assert BOTH `git diff --cached` AND `git diff` match byte-for-byte on destination!
+    const dstStagedDiff = execFileSync("git", ["diff", "--cached", "--binary"], { cwd: repoB });
+    const dstUnstagedDiff = execFileSync("git", ["diff", "--binary"], { cwd: repoB });
+    expect(Buffer.compare(dstStagedDiff, srcStagedDiff)).toBe(0);
+    expect(Buffer.compare(dstUnstagedDiff, srcUnstagedDiff)).toBe(0);
+
+    // Assert staged index content vs working-tree content on the same file
+    expect(git(repoB, ["show", ":app.ts"])).toBe("const a = 100; // staged\nconst b = 2;\nconst c = 3;");
+    expect(readFileSync(join(repoB, "app.ts"), "utf8")).toBe(
+      "const a = 100; // staged\nconst b = 2;\nconst c = 300; // unstaged\n",
+    );
+
+    // Assert untracked binary file matches byte-for-byte and .env.local is absent
+    expect(Buffer.compare(readFileSync(join(repoB, "untracked.bin")), untrackedBin)).toBe(0);
+    expect(existsSync(join(repoB, ".env.local"))).toBe(false);
+    expect(git(repoB, ["log", "--pretty=%s"])).not.toContain("wip:");
+  });
 });
 
 describe("synthetic .env sentinel protection (patch & wip-commit modes)", () => {
@@ -434,11 +501,13 @@ describe("synthetic .env sentinel protection (patch & wip-commit modes)", () => 
       expect(serialized).not.toContain(SENTINEL_ROOT);
       expect(serialized).not.toContain(SENTINEL_LOCAL);
       expect(serialized).not.toContain(SENTINEL_PROD);
-      if (payload.binaryDiffBase64) {
-        const diffText = Buffer.from(payload.binaryDiffBase64, "base64").toString("utf8");
-        expect(diffText).not.toContain(SENTINEL_ROOT);
-        expect(diffText).not.toContain(SENTINEL_LOCAL);
-        expect(diffText).not.toContain(SENTINEL_PROD);
+      for (const diffB64 of [payload.stagedDiffBase64, payload.unstagedDiffBase64]) {
+        if (diffB64) {
+          const diffText = Buffer.from(diffB64, "base64").toString("utf8");
+          expect(diffText).not.toContain(SENTINEL_ROOT);
+          expect(diffText).not.toContain(SENTINEL_LOCAL);
+          expect(diffText).not.toContain(SENTINEL_PROD);
+        }
       }
 
       const res = await materializeGitWorkspace({ targetCwd: repoB, payload });
@@ -453,6 +522,12 @@ describe("synthetic .env sentinel protection (patch & wip-commit modes)", () => 
       expect(readFileSync(join(repoB, ".env.example"), "utf8")).toBe("API_KEY=your-key-here\n");
       expect(readFileSync(join(repoB, "sub", ".env.sample"), "utf8")).toBe("DB_PASS=changeme\n");
       expect(readFileSync(join(repoB, "README.md"), "utf8")).toBe("# Edited with env files present\n");
+
+      // Patch mode MUST refuse cleanly if a secret .env* file is staged in the index!
+      git(repoA, ["add", "-f", ".env.local"]);
+      await expect(exportGitWorkspace({ cwd: repoA, gitMode: "patch" })).rejects.toThrow(
+        /secret \.env.*staged/i,
+      );
     }
 
     // --- Test 2: wip-commit mode (including pre-staged .env!) ---
@@ -639,11 +714,16 @@ describe("fail-closed refusal guarantees (zero modification to target)", () => {
     expect(existsSync(join(occupied, ".git"))).toBe(false);
   });
 
-  it("restores target working tree cleanly when binary diff patch fails to apply", async () => {
+  it("restores target working tree and index cleanly when staged or unstaged patch fails to apply", async () => {
     const base = makeTempDir();
     const { repoA, repoB, initialSha } = initBareOriginWithTwoClones(base);
 
+    // Stage a valid change on A so stagedDiffBase64 succeeds, then inject a broken unstagedDiffBase64
+    writeFileSync(join(repoA, "new-staged.txt"), "staged file\n", "utf8");
+    git(repoA, ["add", "new-staged.txt"]);
     const payload = await exportGitWorkspace({ cwd: repoA, gitMode: "patch" });
+    expect(payload.stagedDiffBase64).toBeTruthy();
+
     const badPatch = [
       "diff --git a/README.md b/README.md",
       "--- a/README.md",
@@ -655,7 +735,7 @@ describe("fail-closed refusal guarantees (zero modification to target)", () => {
     ].join("\n");
     const tampered: TeleportGitPayload = {
       ...payload,
-      binaryDiffBase64: Buffer.from(badPatch, "utf8").toString("base64"),
+      unstagedDiffBase64: Buffer.from(badPatch, "utf8").toString("base64"),
     };
 
     const res = await materializeGitWorkspace({ targetCwd: repoB, payload: tampered });
@@ -663,6 +743,7 @@ describe("fail-closed refusal guarantees (zero modification to target)", () => {
     expect(res.error).toMatch(/patch/i);
     expect(git(repoB, ["rev-parse", "HEAD"])).toBe(initialSha);
     expect(git(repoB, ["status", "--porcelain"])).toBe("");
+    expect(existsSync(join(repoB, "new-staged.txt"))).toBe(false);
     expect(readFileSync(join(repoB, "README.md"), "utf8")).toBe("# Teleport Repo\n");
   });
 });
@@ -827,7 +908,7 @@ describe("path-traversal rejection, import .env defense-in-depth, and size cap e
       expect(git(repoB, ["status", "--porcelain"])).toBe("");
     }
 
-    // Crafted binary diff attempting to create .env on import is ALSO refused!
+    // Crafted staged or unstaged diff attempting to create .env on import is ALSO refused!
     const envPatch = [
       "diff --git a/.env b/.env",
       "new file mode 100644",
@@ -837,18 +918,21 @@ describe("path-traversal rejection, import .env defense-in-depth, and size cap e
       "+INJECTED=1",
       "",
     ].join("\n");
-    const envPatchRes = await materializeGitWorkspace({
-      targetCwd: repoB,
-      payload: {
-        ...basePayload,
-        mode: "patch",
-        headSha: initialSha,
-        binaryDiffBase64: Buffer.from(envPatch, "utf8").toString("base64"),
-      },
-    });
-    expect(envPatchRes.ok).toBe(false);
-    expect(envPatchRes.error).toMatch(/secret \.env/i);
-    expect(existsSync(join(repoB, ".env"))).toBe(false);
+    const envPatchB64 = Buffer.from(envPatch, "utf8").toString("base64");
+    for (const field of ["stagedDiffBase64", "unstagedDiffBase64"] as const) {
+      const envPatchRes = await materializeGitWorkspace({
+        targetCwd: repoB,
+        payload: {
+          ...basePayload,
+          mode: "patch",
+          headSha: initialSha,
+          [field]: envPatchB64,
+        },
+      });
+      expect(envPatchRes.ok).toBe(false);
+      expect(envPatchRes.error).toMatch(/secret \.env/i);
+      expect(existsSync(join(repoB, ".env"))).toBe(false);
+    }
   });
 
   it("enforces maxUntrackedBytes on both export and import", async () => {

@@ -45,7 +45,10 @@ export interface TeleportGitPayload {
   headSha?: string;
   isDetachedHead?: boolean;
   repoSubdir?: string;
-  binaryDiffBase64?: string;
+  /** Base64-encoded `git diff --cached --binary` (HEAD -> index) */
+  stagedDiffBase64?: string;
+  /** Base64-encoded `git diff --binary` (index -> working tree) */
+  unstagedDiffBase64?: string;
   untrackedTarGzBase64?: string;
   untrackedFileCount?: number;
   untrackedTotalBytes?: number;
@@ -1299,32 +1302,50 @@ export async function exportGitWorkspace(
     allowBundleFallback,
   });
 
-  // 2. Capture binary diff against HEAD, strictly excluding any tracked/staged secret .env* files
-  const changedNamesBuf = await runGitBuffer(repoRoot, [
+  // 2. Capture staged diff (HEAD -> index) and unstaged diff (index -> working tree) separately
+  const stagedNamesBuf = await runGitBuffer(repoRoot, [
     "diff",
-    "HEAD",
+    "--cached",
     "--name-only",
     "--no-renames",
     "-z",
   ]);
-  const changedNames = parseNulSeparatedPaths(changedNamesBuf);
-  const secretChanged = changedNames.filter((p) => isSecretEnvPath(p));
-  let binaryDiffBuf: Buffer = Buffer.alloc(0);
+  const stagedNames = parseNulSeparatedPaths(stagedNamesBuf);
+  const secretStaged = stagedNames.filter((p) => isSecretEnvPath(p));
+  if (secretStaged.length > 0) {
+    throw new Error(
+      `Refusing to export patch: secret .env file(s) are staged in the Git index (${secretStaged.join(", ")}). Unstage them before teleporting.`,
+    );
+  }
 
-  if (changedNames.length > 0) {
-    if (secretChanged.length === 0) {
-      binaryDiffBuf = await runGitBuffer(repoRoot, ["diff", "HEAD", "--binary"]);
+  let stagedDiffBuf: Buffer = Buffer.alloc(0);
+  if (stagedNames.length > 0) {
+    stagedDiffBuf = await runGitBuffer(repoRoot, ["diff", "--cached", "--binary"]);
+  }
+
+  const unstagedNamesBuf = await runGitBuffer(repoRoot, [
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "-z",
+  ]);
+  const unstagedNames = parseNulSeparatedPaths(unstagedNamesBuf);
+  const secretUnstaged = unstagedNames.filter((p) => isSecretEnvPath(p));
+  let unstagedDiffBuf: Buffer = Buffer.alloc(0);
+
+  if (unstagedNames.length > 0) {
+    if (secretUnstaged.length === 0) {
+      unstagedDiffBuf = await runGitBuffer(repoRoot, ["diff", "--binary"]);
     } else {
-      skippedFiles.push(...secretChanged);
-      const nonSecretChanged = changedNames.filter((p) => !isSecretEnvPath(p));
-      if (nonSecretChanged.length > 0) {
-        binaryDiffBuf = await runGitBuffer(repoRoot, [
+      skippedFiles.push(...secretUnstaged);
+      const nonSecretUnstaged = unstagedNames.filter((p) => !isSecretEnvPath(p));
+      if (nonSecretUnstaged.length > 0) {
+        unstagedDiffBuf = await runGitBuffer(repoRoot, [
           "diff",
-          "HEAD",
           "--binary",
           "--no-renames",
           "--",
-          ...nonSecretChanged,
+          ...nonSecretUnstaged,
         ]);
       }
     }
@@ -1352,7 +1373,8 @@ export async function exportGitWorkspace(
     headSha: inspection.headSha,
     isDetachedHead: inspection.isDetachedHead,
     repoSubdir,
-    ...(binaryDiffBuf.length > 0 ? { binaryDiffBase64: binaryDiffBuf.toString("base64") } : {}),
+    ...(stagedDiffBuf.length > 0 ? { stagedDiffBase64: stagedDiffBuf.toString("base64") } : {}),
+    ...(unstagedDiffBuf.length > 0 ? { unstagedDiffBase64: unstagedDiffBuf.toString("base64") } : {}),
     ...(untrackedTarGzBase64 ? { untrackedTarGzBase64, untrackedFileCount, untrackedTotalBytes } : {}),
     ...(skippedFiles.length > 0 ? { skippedFiles: [...new Set(skippedFiles)] } : {}),
     ...transfer,
@@ -1838,64 +1860,99 @@ export async function materializeGitWorkspace(
       createdTempRef = false;
     }
 
-    // 5. Apply binary diff & extract untracked files for "patch" mode
+    // 5. Apply staged diff (--index), then unstaged diff (working tree only), then extract untracked files
     let appliedPatch = false;
     let extractedUntrackedCount = 0;
 
     if (payload.mode === "patch") {
-      if (payload.binaryDiffBase64) {
-        const patchBuf = Buffer.from(payload.binaryDiffBase64, "base64");
-        if (patchBuf.length > 0) {
-          const patchPath = join(scratchDir, "teleport.patch");
-          writeFileSync(patchPath, patchBuf);
+      const validatePatchFile = async (patchPath: string, label: string): Promise<string | null> => {
+        let numstatBuf: Buffer;
+        try {
+          numstatBuf = await runGitBuffer(repoRoot!, ["apply", "--numstat", "-z", patchPath]);
+        } catch (err) {
+          return `Invalid ${label} patch: ${formatExecError(err)}`;
+        }
+        const patchPaths = parseNumstatZPaths(numstatBuf);
+        for (const p of patchPaths) {
+          const safePath = isSafeRelativeArchivePath(p, { rejectNodeModules: false });
+          if (!safePath.ok) {
+            return `Refusing to apply ${label} patch touching disallowed path: ${safePath.reason}`;
+          }
+        }
+        return null;
+      };
 
-          // Defense-in-depth: inspect patch paths before checking or applying
-          let numstatBuf: Buffer;
+      if (payload.stagedDiffBase64) {
+        const stagedBuf = Buffer.from(payload.stagedDiffBase64, "base64");
+        if (stagedBuf.length > 0) {
+          const stagedPatchPath = join(scratchDir, "teleport-staged.patch");
+          writeFileSync(stagedPatchPath, stagedBuf);
+
+          const validationErr = await validatePatchFile(stagedPatchPath, "staged");
+          if (validationErr) {
+            await rollback();
+            return { ok: false, targetCwd, error: validationErr };
+          }
+
           try {
-            numstatBuf = await runGitBuffer(repoRoot, ["apply", "--numstat", "-z", patchPath]);
+            await runGitText(repoRoot, ["apply", "--check", "--index", stagedPatchPath]);
           } catch (err) {
             await rollback();
             return {
               ok: false,
               targetCwd,
-              error: `Invalid binary diff patch: ${formatExecError(err)}`,
-            };
-          }
-          const patchPaths = parseNumstatZPaths(numstatBuf);
-          for (const p of patchPaths) {
-            const safePath = isSafeRelativeArchivePath(p, { rejectNodeModules: false });
-            if (!safePath.ok) {
-              await rollback();
-              return {
-                ok: false,
-                targetCwd,
-                error: `Refusing to apply patch touching disallowed path: ${safePath.reason}`,
-              };
-            }
-          }
-
-          // Verify patch applies cleanly before modifying working tree
-          try {
-            await runGitText(repoRoot, ["apply", "--check", patchPath]);
-          } catch (err) {
-            await rollback();
-            return {
-              ok: false,
-              targetCwd,
-              error: `Binary diff patch failed clean check on "${repoRoot}": ${formatExecError(err)}`,
+              error: `Staged diff patch failed clean check on "${repoRoot}": ${formatExecError(err)}`,
             };
           }
 
           modifiedWorkingTree = true;
           try {
-            await runGitText(repoRoot, ["apply", "--3way", patchPath]);
+            await runGitText(repoRoot, ["apply", "--index", stagedPatchPath]);
             appliedPatch = true;
           } catch (err) {
             await rollback();
             return {
               ok: false,
               targetCwd,
-              error: `Failed to apply binary diff patch on "${repoRoot}": ${formatExecError(err)}`,
+              error: `Failed to apply staged diff patch on "${repoRoot}": ${formatExecError(err)}`,
+            };
+          }
+        }
+      }
+
+      if (payload.unstagedDiffBase64) {
+        const unstagedBuf = Buffer.from(payload.unstagedDiffBase64, "base64");
+        if (unstagedBuf.length > 0) {
+          const unstagedPatchPath = join(scratchDir, "teleport-unstaged.patch");
+          writeFileSync(unstagedPatchPath, unstagedBuf);
+
+          const validationErr = await validatePatchFile(unstagedPatchPath, "unstaged");
+          if (validationErr) {
+            await rollback();
+            return { ok: false, targetCwd, error: validationErr };
+          }
+
+          try {
+            await runGitText(repoRoot, ["apply", "--check", unstagedPatchPath]);
+          } catch (err) {
+            await rollback();
+            return {
+              ok: false,
+              targetCwd,
+              error: `Unstaged diff patch failed clean check on "${repoRoot}": ${formatExecError(err)}`,
+            };
+          }
+
+          modifiedWorkingTree = true;
+          try {
+            await runGitText(repoRoot, ["apply", unstagedPatchPath]);
+            appliedPatch = true;
+          } catch (err) {
+            await rollback();
+            return {
+              ok: false,
+              targetCwd,
+              error: `Failed to apply unstaged diff patch on "${repoRoot}": ${formatExecError(err)}`,
             };
           }
         }
