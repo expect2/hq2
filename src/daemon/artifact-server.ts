@@ -312,7 +312,41 @@ export const ANCHOR_MESSAGE_VALIDATOR_JS = String.raw`function hq2ValidateAnchor
   if (!out.quote) delete out.quote;
   if (!out.quote && !out.elementPath) return null;
   return out;
+}
+
+function hq2ProposalRejectReason(ctx) {
+  var b = ctx && ctx.binding;
+  if (!b || !ctx.frame || ctx.frame !== b.frame) return "no-bound-frame";
+  if (!b.loaded) return "frame-not-loaded";
+  if (b.navigated) return "frame-navigated";
+  if (!ctx.frame.contentWindow || ctx.eventSource !== ctx.frame.contentWindow) return "wrong-source";
+  if (ctx.frameSrc !== b.src) return "frame-src-changed";
+  var c = ctx.current || {};
+  if (c.part !== b.part) return "part-changed";
+  if (c.revisionNumber !== b.revisionNumber) return "revision-changed";
+  if (c.displayRef !== b.displayRef) return "host-changed";
+  if (!ctx.annotateMode) return "not-annotating";
+  if (ctx.activeElement !== ctx.frame) return "frame-not-focused";
+  return null;
 }`;
+
+/**
+ * The page's binding guard (embedded with the validator above). A message from the frame is only a
+ * *proposed* anchor, and only when the frame that sent it is the one the page created for the part,
+ * revision and host it is displaying now, has loaded once and not navigated since, annotate mode is on,
+ * and the frame holds focus (the reviewer is interacting with it). Returns `null` or a reject reason.
+ */
+export function createProposalGuard(): (ctx: {
+  binding: unknown;
+  frame: unknown;
+  frameSrc: unknown;
+  eventSource: unknown;
+  current: { part?: unknown; revisionNumber?: unknown; displayRef?: unknown };
+  annotateMode: boolean;
+  activeElement: unknown;
+}) => string | null {
+  return new Function(`${ANCHOR_MESSAGE_VALIDATOR_JS}\nreturn hq2ProposalRejectReason;`)() as never;
+}
 
 /** Test helper: compiles the page's anchor-message validator so its rules can be exercised outside a browser. */
 export function createAnchorMessageValidator(): (
@@ -1158,8 +1192,11 @@ let activePart = INITIAL_QS.get("part") || null;
 let initialFocusPending = true;
 // In-page annotation of framed HTML parts: the server injects an anchor reporter into the iframe document.
 let annotateMode = false;
-let frameReady = false;
 let pendingHighlight = null;
+// The frame the page created for the part/revision/host on screen. Messages from the frame are only
+// *proposed* anchors and are accepted only while this binding still matches the view (see guard).
+let frameBinding = null;
+let frameSeq = 0;
 let showDiff = false;
 // Pinned annotation draft target: stays bound to the revision, part, quote and occurrence
 // where the draft started, even if the reviewer opens another revision to compare (review 451 #1).
@@ -1275,8 +1312,63 @@ function postToFrame(msg) {
   if (frame && frame.contentWindow) frame.contentWindow.postMessage(msg, "*");
 }
 
+function frameReady() {
+  return Boolean(frameBinding && frameBinding.loaded && !frameBinding.navigated && frameBinding.frame === htmlFrame());
+}
+
+function currentView() {
+  return {
+    part: activePart,
+    revisionNumber: state ? state.revision.number : null,
+    displayRef: state ? (state.displayRef || ARTIFACT_REF) : null,
+  };
+}
+
+function bindFrame(frame, src, part) {
+  const binding = {
+    id: ++frameSeq,
+    frame,
+    src,
+    part: part.name,
+    revisionNumber: state.revision.number,
+    revisionRef: state.revision.ref,
+    displayRef: state.displayRef || ARTIFACT_REF,
+    loaded: false,
+    navigated: false,
+  };
+  frame.addEventListener("load", () => {
+    if (frameBinding !== binding) return;
+    if (binding.loaded) {
+      // The page navigated or reloaded itself: it is no longer the document we bound to.
+      binding.navigated = true;
+      clearProposal("The page navigated; its proposed selection was cleared. Reopen the part tab to annotate again.");
+      return;
+    }
+    binding.loaded = true;
+    onFrameLoad();
+  });
+  frameBinding = binding;
+}
+
+// A proposed anchor is valid only for the exact frame binding it came from.
+function proposalStillBound(tgt) {
+  if (!tgt || !tgt.proposedBy) return true;
+  const b = frameBinding;
+  const view = currentView();
+  return Boolean(b && b.id === tgt.proposedBy && frameReady() &&
+    b.part === view.part && b.revisionNumber === view.revisionNumber && b.displayRef === view.displayRef &&
+    tgt.part === b.part && tgt.revisionNumber === b.revisionNumber && tgt.displayRef === b.displayRef);
+}
+
+function clearProposal(message) {
+  if (!pinnedTarget || !pinnedTarget.proposedBy) return false;
+  pinnedTarget = null;
+  updateTargetLabel();
+  if (message) document.getElementById("status-msg").textContent = message;
+  return true;
+}
+
 function onFrameLoad() {
-  frameReady = true;
   postToFrame({ type: "hq2-annotate-mode", on: annotateMode });
   if (pendingHighlight) {
     postToFrame(Object.assign({ type: "hq2-highlight" }, pendingHighlight));
@@ -1351,7 +1443,7 @@ function focusNote(id) {
     showDiff = false;
     pendingHighlight = msg;
     render();
-  } else if (!frameReady) {
+  } else if (!frameReady()) {
     pendingHighlight = msg;
   } else {
     postToFrame(Object.assign({ type: "hq2-highlight" }, msg));
@@ -1379,7 +1471,7 @@ async function load(rev) {
       focusNote(noteId);
     } else if (INITIAL_QS.get("quote") && curPart && curPart.kind === "html") {
       pendingHighlight = { quote: INITIAL_QS.get("quote"), occurrence: Number(INITIAL_QS.get("occ")) || undefined };
-      if (frameReady) onFrameLoad();
+      if (frameReady()) onFrameLoad();
     }
   }
 }
@@ -1405,14 +1497,15 @@ function updateTargetLabel() {
   const tgt = getEffectiveTarget();
   const revRef = tgt.revisionRef || ARTIFACT_REF;
   submitBtn.textContent = "Post on " + revRef;
+  const verb = tgt.proposedBy ? "Proposed anchor on " : "Annotate ";
   if (tgt.quote) {
     const short = tgt.quote.length > 42 ? tgt.quote.slice(0, 40) + "…" : tgt.quote;
     const occLabel = tgt.occurrence && tgt.occurrence > 1 ? " (#" + tgt.occurrence + ")" : "";
     const elLabel = tgt.elementPath ? " · " + shortElementPath(tgt.elementPath) : "";
-    label.textContent = "Annotate " + revRef + " · “" + short + "”" + occLabel + (tgt.part ? " in " + tgt.part : "") + elLabel;
+    label.textContent = verb + revRef + " · “" + short + "”" + occLabel + (tgt.part ? " in " + tgt.part : "") + elLabel;
     clearBtn.style.display = "inline-block";
   } else if (tgt.elementPath) {
-    label.textContent = "Annotate " + revRef + " · element " + shortElementPath(tgt.elementPath) + (tgt.part ? " in " + tgt.part : "");
+    label.textContent = verb + revRef + " · element " + shortElementPath(tgt.elementPath) + (tgt.part ? " in " + tgt.part : "");
     clearBtn.style.display = "inline-block";
   } else if (tgt.part) {
     label.textContent = "Annotate " + revRef + " · whole part (" + tgt.part + ")";
@@ -1439,7 +1532,8 @@ function render() {
     b.textContent = "@" + r.number;
     b.onclick = () => {
       const draftVal = document.getElementById("note-input").value.trim();
-      if (draftVal && !pinnedTarget) {
+      // A proposed in-page selection never survives a revision switch (only typed drafts are kept).
+      if (!clearProposal("Proposed selection cleared: revision changed.") && draftVal && !pinnedTarget) {
         pinnedTarget = getEffectiveTarget();
       }
       showDiff = false;
@@ -1467,7 +1561,8 @@ function render() {
     b.textContent = p.name;
     b.onclick = () => {
       const draftVal = document.getElementById("note-input").value.trim();
-      if (draftVal && !pinnedTarget) {
+      // A proposed in-page selection never survives a part switch (only typed drafts are kept).
+      if (!clearProposal("Proposed selection cleared: part changed.") && draftVal && !pinnedTarget) {
         pinnedTarget = getEffectiveTarget();
       }
       activePart = p.name;
@@ -1489,6 +1584,7 @@ function render() {
 
   // Main viewer (preserve subdirectory path segments so relative HTML assets resolve cleanly)
   const viewer = document.getElementById("viewer");
+  if (!curPartObj || curPartObj.kind !== "html") frameBinding = null;
   if (!curPartObj) {
     viewer.innerHTML = '<div class="empty">No readable part selected.</div>';
   } else if (curPartObj.kind === "html") {
@@ -1497,10 +1593,10 @@ function render() {
     // allow-scripts ONLY (never allow-same-origin), and keeps the raw route's CSP.
     const src = "/raw/" + encodeURIComponent(state.displayRef || ARTIFACT_REF) + "/" + state.revision.number + "/" + encodedPath + "?${REVIEW_FRAME_PARAM}=1";
     const existingFrame = htmlFrame();
-    if (!existingFrame || existingFrame.getAttribute("src") !== src) {
-      frameReady = false;
+    if (!existingFrame || existingFrame.getAttribute("src") !== src || !frameBinding ||
+        frameBinding.frame !== existingFrame || frameBinding.navigated) {
       viewer.innerHTML = '<iframe class="html-preview" sandbox="allow-scripts" src="' + src + '"></iframe>';
-      htmlFrame().addEventListener("load", onFrameLoad);
+      bindFrame(htmlFrame(), src, curPartObj);
     }
   } else if (showDiff && canDiff) {
     viewer.innerHTML = renderSimpleDiff(state.prevContents[curPartObj.name], state.partContents[curPartObj.name] || "");
@@ -1508,6 +1604,13 @@ function render() {
     viewer.innerHTML = renderMarkdown(state.partContents[curPartObj.name] || "");
   } else {
     viewer.innerHTML = '<pre style="background:var(--pane);padding:14px;border-radius:6px;overflow:auto">' + esc(state.partContents[curPartObj.name] || "") + "</pre>";
+  }
+
+  // Any path that changed the part, revision, host or frame (tabs, revision buttons, "view @1" links,
+  // opening a note) drops a pending proposed selection.
+  if (pinnedTarget && pinnedTarget.proposedBy && !proposalStillBound(pinnedTarget)) {
+    pinnedTarget = null;
+    document.getElementById("status-msg").textContent = "Proposed selection cleared: the page view changed.";
   }
 
   // Annotations list + thread replies (review 451 #3)
@@ -1670,7 +1773,16 @@ document.getElementById("submit-note").onclick = async () => {
   const text = input.value.trim();
   if (!text) return;
   const tgt = getEffectiveTarget();
+  // Saving happens ONLY here, on the reviewer's click in this page. A proposed anchor from the frame
+  // must still be bound to the frame/part/revision/host on screen.
+  if (tgt.proposedBy && !proposalStillBound(tgt)) {
+    pinnedTarget = null;
+    updateTargetLabel();
+    status.textContent = "The proposed selection is stale (the page view changed). Select again.";
+    return;
+  }
   status.textContent = "Posting annotation on " + (tgt.revisionRef || state.revision.ref) + "…";
+  // (A proposed anchor passed proposalStillBound, so its host/displayRef equals the one on screen.)
   const postRef = state.displayRef || ARTIFACT_REF || state.artifact.ref;
   const res = await fetch("/api/artifact/" + encodeURIComponent(postRef) + "/" + tgt.revisionNumber + "/annotate", {
     method: "POST",
@@ -1710,25 +1822,39 @@ document.getElementById("annotate-toggle").onclick = () => {
 
 // Anchor candidates from the framed page. Only the iframe's own contentWindow is trusted as a sender
 // (sandboxed frames report origin "null"); every field is type- and length-checked by the validator.
+// A message is at most a PROPOSED anchor: it only fills the note editor. Nothing here saves; saving
+// happens only when the reviewer clicks Post. The write token never leaves this page.
 window.addEventListener("message", (event) => {
   const frame = htmlFrame();
   const frameWin = frame ? frame.contentWindow : null;
   if (!frameWin || event.source !== frameWin || !state) return;
   if (event.data && event.data.type === "hq2-highlight-result") {
-    if (event.data.found === false) {
+    if (event.data.found === false && frameReady()) {
       document.getElementById("status-msg").textContent = "That spot was not found in this revision of the page.";
     }
     return;
   }
-  if (!annotateMode) return;
+  const rejected = hq2ProposalRejectReason({
+    binding: frameBinding,
+    frame,
+    frameSrc: frame.getAttribute("src"),
+    eventSource: event.source,
+    current: currentView(),
+    annotateMode,
+    activeElement: document.activeElement,
+  });
+  if (rejected) return;
   const anchor = hq2ValidateAnchorMessage(event, frameWin);
   if (!anchor) return;
-  const curPart = state.revision.parts.find(p => p.name === activePart);
+  const b = frameBinding;
+  const curPart = state.revision.parts.find(p => p.name === b.part);
   if (!curPart || curPart.kind !== "html") return;
   pinnedTarget = {
-    revisionNumber: state.revision.number,
-    revisionRef: state.revision.ref,
-    part: curPart.name,
+    proposedBy: b.id,
+    displayRef: b.displayRef,
+    revisionNumber: b.revisionNumber,
+    revisionRef: b.revisionRef,
+    part: b.part,
     quote: anchor.quote || null,
     occurrence: anchor.quote ? pickSourceOccurrence(state.partContents[curPart.name] || "", anchor) : undefined,
     contextBefore: undefined,
@@ -1736,7 +1862,7 @@ window.addEventListener("message", (event) => {
     elementPath: anchor.elementPath,
   };
   updateTargetLabel();
-  document.getElementById("status-msg").textContent = "Type a note, then Post to confirm (Clear selection to cancel).";
+  document.getElementById("status-msg").textContent = "Proposed anchor from the page. Type a note and click Post to save it (Clear selection to cancel).";
   document.getElementById("note-input").focus();
 });
 

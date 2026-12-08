@@ -113,15 +113,17 @@ The built-in viewer runs on `127.0.0.1` while hq2d runs. It renders Markdown (wi
 
 1. Open the HTML part (the card's **Preview** action, or its tab in the built-in viewer).
 2. Click **Annotate in page**.
-3. Select text in the page, or hold Alt (⌥) and click an element. The composer shows the anchor, for example `Annotate A1@1 · "Plan price" (#2) in demo.html · #pricing > p:nth-of-type(3)`.
-4. Type the note and click **Post on A1@1** to confirm. **Clear selection** cancels.
+3. Select text in the page, or hold Alt (⌥) and click an element. The note editor shows it as a proposed anchor, for example `Proposed anchor on A1@1 · "Plan price" (#2) in demo.html · #pricing > p:nth-of-type(3)`.
+4. Type the note and click **Post on A1@1** to save it. Nothing is saved until you click Post. **Clear selection** cancels.
 5. Click **Annotating · click to stop** to use the page normally again.
 
 Outside annotate mode, the page behaves exactly as published. In annotate mode, Alt-click is taken for annotating and does not reach the page.
 
 The note keeps the quote, its occurrence in the HTML source when the text appears there verbatim, and the element's path. Clicking a note in the list, or opening the artifact from its thread reply, highlights that element or passage in the page.
 
-The page stays in a sandboxed iframe (`allow-scripts` only) with no network access. hq2 adds a small script to it only on the review page; the plain `/raw/` file is served unchanged.
+A proposed anchor belongs to the page, part, revision and host on screen when you picked it. Switching part or revision, or the page navigating or reloading itself, clears it. To annotate again after the page navigates, click the part tab.
+
+The page stays in a sandboxed iframe (`allow-scripts` only) with no network access. It cannot read the review page or its write token, and it cannot save notes. hq2 adds a small script to it only on the review page; the plain `/raw/` file is served unchanged.
 
 ### Choosing the ide2 binary (`viewer.json`)
 

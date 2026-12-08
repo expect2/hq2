@@ -7,6 +7,7 @@ import {
   ArtifactBrowserServer,
   RAW_ARTIFACT_CSP,
   createAnchorMessageValidator,
+  createProposalGuard,
   injectAnchorReporter,
 } from "../src/daemon/artifact-server.js";
 import { ArtifactStore } from "../src/daemon/artifacts.js";
@@ -170,6 +171,77 @@ describe("HTML artifact element/selection anchors", () => {
     expect(validate({ source: frameWin, data: { ...good, renderedTotal: ANCHOR_LIMITS.count + 1 } }, frameWin)).toBeNull();
     // At the limit is fine
     expect(validate({ source: frameWin, data: { ...good, quote: "q".repeat(ANCHOR_LIMITS.quote) } }, frameWin)).not.toBeNull();
+  });
+
+  it("treats frame messages as proposals bound to the frame, part, revision and host on screen", () => {
+    const guard = createProposalGuard();
+    const frameWin = { name: "frame-window" };
+    const frame = { contentWindow: frameWin };
+    const binding = {
+      id: 1,
+      frame,
+      src: "/raw/A1/1/parts/html-0/demo.html?hq2-review=1",
+      part: "demo.html",
+      revisionNumber: 1,
+      revisionRef: "A1@1",
+      displayRef: "A1",
+      loaded: true,
+      navigated: false,
+    };
+    const ok = {
+      binding,
+      frame,
+      frameSrc: binding.src,
+      eventSource: frameWin,
+      current: { part: "demo.html", revisionNumber: 1, displayRef: "A1" },
+      annotateMode: true,
+      activeElement: frame,
+    };
+    expect(guard(ok)).toBeNull();
+
+    // Not the bound frame / not loaded yet / navigated away since it loaded
+    expect(guard({ ...ok, binding: null })).toBe("no-bound-frame");
+    expect(guard({ ...ok, frame: { contentWindow: frameWin } })).toBe("no-bound-frame");
+    expect(guard({ ...ok, binding: { ...binding, loaded: false } })).toBe("frame-not-loaded");
+    expect(guard({ ...ok, binding: { ...binding, navigated: true } })).toBe("frame-navigated");
+    // Sent by another window (a nested frame, a popup, the page itself)
+    expect(guard({ ...ok, eventSource: { name: "other" } })).toBe("wrong-source");
+    expect(guard({ ...ok, frameSrc: "/raw/A1/1/parts/html-0/other.html?hq2-review=1" })).toBe("frame-src-changed");
+    // The view moved on since the frame loaded: part, revision or host changed
+    expect(guard({ ...ok, current: { ...ok.current, part: "notes.md" } })).toBe("part-changed");
+    expect(guard({ ...ok, current: { ...ok.current, revisionNumber: 2 } })).toBe("revision-changed");
+    expect(guard({ ...ok, current: { ...ok.current, displayRef: "builder:A1" } })).toBe("host-changed");
+    // Annotate mode off, or the reviewer is not interacting with the frame (e.g. typing in the editor)
+    expect(guard({ ...ok, annotateMode: false })).toBe("not-annotating");
+    expect(guard({ ...ok, activeElement: { tagName: "TEXTAREA" } })).toBe("frame-not-focused");
+  });
+
+  it("keeps the write token in the parent page only and never lets a frame message save", async () => {
+    const store = new ArtifactStore(tempDir("hq2-anchor-home-"));
+    const { htmlPath } = publishHtmlArtifact(store);
+    const server = startServer(store);
+    try {
+      const { baseUrl } = await server.ensureStarted();
+      const page = await (await fetch(`${baseUrl}/a/A1/1?part=demo.html`)).text();
+      const script = page.slice(page.indexOf("<script>"), page.lastIndexOf("</script>"));
+      // Token: declared once, used once as the POST header. Never in a postMessage or the iframe src.
+      expect(script.match(/HQ2_TOKEN/g)).toHaveLength(2);
+      expect(script).toContain('"X-Hq2-Token": HQ2_TOKEN');
+      expect(script.match(new RegExp(server.csrfToken, "g"))).toHaveLength(1);
+      // The only write path is the Post button handler; the message listener has no fetch.
+      expect(script.match(/\/annotate"/g)).toHaveLength(1);
+      const listener = script.slice(script.indexOf('window.addEventListener("message"'));
+      expect(listener.slice(0, listener.indexOf("\n});"))).not.toMatch(/fetch\(|submit-note"\)\.click|HQ2_TOKEN/);
+      // Proposals from a switched part/revision are dropped
+      expect(script).toContain('clearProposal("Proposed selection cleared: part changed.")');
+      expect(script).toContain('clearProposal("Proposed selection cleared: revision changed.")');
+      // Framed document never sees the token
+      const framed = await (await fetch(`${baseUrl}/raw/A1/1/${htmlPath}?hq2-review=1`)).text();
+      expect(framed).not.toContain(server.csrfToken);
+      expect(framed).not.toMatch(/hq2-token|HQ2_TOKEN|\/api\//i);
+    } finally {
+      await server.close();
+    }
   });
 
   it("persists HTML annotations with quote, occurrence and element path through the review API", async () => {
