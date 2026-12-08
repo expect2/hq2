@@ -6773,7 +6773,7 @@ export class Hq2Daemon {
     workSession.work.cleanupBlockedReason = reason;
     const reqId = `work-cleanup-${workSession.work.workId}`;
     const pendingList = (this.state.pendingWorkCleanups ?? []).filter(
-      (r) => r.workId !== workSession.work!.workId,
+      (r) => !(r.workId === workSession.work!.workId && this.isLocalWorkHost(r.host)),
     );
     const cleanupReq: PendingWorkCleanupRequest = {
       id: reqId,
@@ -6840,24 +6840,45 @@ export class Hq2Daemon {
     params: RespondWorkCleanupParams,
   ): Promise<{ ok: boolean; removed: boolean; workId?: string; reason?: string }> {
     const list = this.state.pendingWorkCleanups ?? [];
-    const localReq = list.find((r) => r.id === params.requestId || r.workId === params.requestId);
-    const localReqIsRemote =
-      Boolean(localReq?.host) && localReq!.host !== "local" && localReq!.host !== this.hostAlias;
+    const requestedHost = params.host?.trim();
+    const explicitRemoteHost =
+      requestedHost && !this.isLocalWorkHost(requestedHost) ? requestedHost : undefined;
+    const explicitLocalHost = Boolean(requestedHost && this.isLocalWorkHost(requestedHost));
 
-    if (!localReq || localReqIsRemote) {
-      // Look up originating remote host from either localReq.host or cached remote snapshots
-      let remoteAlias: string | undefined = localReqIsRemote ? localReq!.host : undefined;
-      let remoteReq: PendingWorkCleanupRequest | undefined = localReqIsRemote ? localReq : undefined;
+    const matchReq = (r: PendingWorkCleanupRequest): boolean =>
+      r.id === params.requestId || r.workId === params.requestId;
 
-      if (!remoteAlias) {
-        for (const [alias, snap] of this.remoteSnapshots.entries()) {
-          const found = (snap.pendingWorkCleanups ?? []).find(
-            (r) => r.id === params.requestId || r.workId === params.requestId,
-          );
-          if (found) {
-            remoteAlias = found.host && found.host !== "local" ? found.host : alias;
-            remoteReq = found;
-            break;
+    const localReq = explicitRemoteHost
+      ? undefined
+      : list.find((r) => this.isLocalWorkHost(r.host) && matchReq(r));
+
+    if (!localReq) {
+      if (explicitLocalHost) {
+        return { ok: false, removed: false, reason: "Cleanup request not found." };
+      }
+
+      // Look up originating remote host from explicit host, persisted remote entries, or cached remote snapshots
+      let remoteAlias: string | undefined = explicitRemoteHost;
+      let remoteReq: PendingWorkCleanupRequest | undefined;
+
+      if (explicitRemoteHost) {
+        const snap = this.remoteSnapshots.get(explicitRemoteHost);
+        remoteReq =
+          (snap?.pendingWorkCleanups ?? []).find(matchReq) ??
+          list.find((r) => r.host?.trim() === explicitRemoteHost && matchReq(r));
+      } else {
+        const persistedRemote = list.find((r) => !this.isLocalWorkHost(r.host) && matchReq(r));
+        if (persistedRemote) {
+          remoteAlias = persistedRemote.host!.trim();
+          remoteReq = persistedRemote;
+        } else {
+          for (const [alias, snap] of this.remoteSnapshots.entries()) {
+            const found = (snap.pendingWorkCleanups ?? []).find(matchReq);
+            if (found) {
+              remoteAlias = found.host && found.host !== "local" ? found.host.trim() : alias;
+              remoteReq = found;
+              break;
+            }
           }
         }
       }
@@ -6899,6 +6920,15 @@ export class Hq2Daemon {
             throw err;
           }
         }
+        if (remoteRes.ok) {
+          const pruned = list.filter(
+            (r) => !(r.id === remoteReq!.id && r.host?.trim() === remoteAlias),
+          );
+          if (pruned.length !== list.length) {
+            this.state.pendingWorkCleanups = pruned.length > 0 ? pruned : undefined;
+            this.saveState();
+          }
+        }
         await this.refreshRemoteSnapshot(remoteAlias);
         return remoteRes;
       } catch (err) {
@@ -6927,14 +6957,30 @@ export class Hq2Daemon {
       });
       removed = res.removed;
       reason = res.reason;
+      if (!removed) {
+        const failReason = reason ?? "Failed to remove worktree.";
+        req.reason = reason ?? req.reason;
+        if (workSession?.work) {
+          workSession.work.cleanupBlockedReason = reason ?? workSession.work.cleanupBlockedReason;
+        }
+        this.saveState();
+        if (workSession) {
+          this.broadcast({
+            type: "session.updated",
+            session: this.enrichSessionWithPending(workSession),
+          });
+        }
+        this.broadcastSnapshot();
+        return { ok: false, removed: false, workId: req.workId, reason: failReason };
+      }
       if (workSession?.work) {
-        workSession.work.cleanupBlockedReason = removed ? undefined : reason;
+        workSession.work.cleanupBlockedReason = undefined;
       }
     } else if (workSession?.work) {
       workSession.work.cleanupBlockedReason = "Kept by operator";
     }
 
-    const next = list.filter((r) => r.id !== req.id);
+    const next = list.filter((r) => !(r.id === req.id && this.isLocalWorkHost(r.host)));
     this.state.pendingWorkCleanups = next.length > 0 ? next : undefined;
     const reqMs = Date.parse(req.requestedAt);
     this.trackAnalytics({
@@ -7044,7 +7090,9 @@ export class Hq2Daemon {
 
   private removePendingWorkCleanupByWorkId(workId: string): void {
     if (!this.state.pendingWorkCleanups?.length) return;
-    const next = this.state.pendingWorkCleanups.filter((r) => r.workId !== workId);
+    const next = this.state.pendingWorkCleanups.filter(
+      (r) => !(r.workId === workId && this.isLocalWorkHost(r.host)),
+    );
     this.state.pendingWorkCleanups = next.length > 0 ? next : undefined;
   }
 
@@ -14342,6 +14390,11 @@ export class Hq2Daemon {
     return !host || host === "local" || host === this.hostAlias;
   }
 
+  private workCleanupHostKey(host: string | undefined, workId: string): string {
+    const normalizedHost = this.isLocalWorkHost(host) ? this.hostAlias : host!.trim();
+    return `${normalizedHost}:${workId}`;
+  }
+
   /**
    * Reconciles local `pendingWorkCleanups` and local `done` work sessions safely on startup load.
    * NEVER touches remote-host entries (`host` other than empty, `"local"`, or `this.hostAlias`).
@@ -14349,16 +14402,16 @@ export class Hq2Daemon {
   private reconcileLoadedWorkCleanups(state: Hq2DaemonState): boolean {
     let changed = false;
     const sessionById = new Map<string, AgentSession>();
-    const sessionByWorkId = new Map<string, AgentSession>();
+    const localSessionByWorkId = new Map<string, AgentSession>();
     for (const session of state.sessions) {
       sessionById.set(session.id, session);
-      if (session.kind === "work" && session.work?.workId) {
-        sessionByWorkId.set(session.work.workId, session);
+      if (session.kind === "work" && session.work?.workId && this.isLocalWorkHost(session.host)) {
+        localSessionByWorkId.set(session.work.workId, session);
       }
     }
 
     const reconciled: PendingWorkCleanupRequest[] = [];
-    const seenWorkIds = new Set<string>();
+    const seenWorkKeys = new Set<string>();
     const rawPending = Array.isArray(state.pendingWorkCleanups) ? state.pendingWorkCleanups : [];
 
     for (const req of rawPending) {
@@ -14366,18 +14419,19 @@ export class Hq2Daemon {
         changed = true;
         continue;
       }
-      if (seenWorkIds.has(req.workId)) {
+      const key = this.workCleanupHostKey(req.host, req.workId);
+      if (seenWorkKeys.has(key)) {
         changed = true;
         continue;
       }
       if (!this.isLocalWorkHost(req.host)) {
-        seenWorkIds.add(req.workId);
+        seenWorkKeys.add(key);
         reconciled.push(req);
         continue;
       }
-      const session = sessionById.get(req.workSessionId) ?? sessionByWorkId.get(req.workId);
+      const session = sessionById.get(req.workSessionId) ?? localSessionByWorkId.get(req.workId);
       if (session && !this.isLocalWorkHost(session.host)) {
-        seenWorkIds.add(req.workId);
+        seenWorkKeys.add(this.workCleanupHostKey(session.host, req.workId));
         reconciled.push(req);
         continue;
       }
@@ -14392,7 +14446,7 @@ export class Hq2Daemon {
         changed = true;
         continue;
       }
-      seenWorkIds.add(req.workId);
+      seenWorkKeys.add(key);
       reconciled.push(req);
     }
 
@@ -14407,9 +14461,12 @@ export class Hq2Daemon {
         work.cleanupBlockedReason = undefined;
         for (let i = reconciled.length - 1; i >= 0; i--) {
           const item = reconciled[i]!;
-          if (item.workId === work.workId || item.workSessionId === session.id) {
+          if (
+            this.isLocalWorkHost(item.host) &&
+            (item.workId === work.workId || item.workSessionId === session.id)
+          ) {
             reconciled.splice(i, 1);
-            seenWorkIds.delete(item.workId);
+            seenWorkKeys.delete(this.workCleanupHostKey(item.host, item.workId));
           }
         }
         changed = true;
@@ -14421,9 +14478,11 @@ export class Hq2Daemon {
         continue;
       }
 
-      if (!seenWorkIds.has(work.workId)) {
-        const unmerged = /unmerged|ahead/i.test(reason);
-        const dirty = /uncommitted|dirty/i.test(reason) || !unmerged;
+      const localKey = this.workCleanupHostKey(this.hostAlias, work.workId);
+      if (!seenWorkKeys.has(localKey)) {
+        const unmerged = /\bnot merged\b|\bunmerged\b|\bahead\b/i.test(reason);
+        const dirty =
+          /\buncommitted\b|\bdirty\b|\bmodified\b|\buntracked\b/i.test(reason) || !unmerged;
         reconciled.push({
           id: `work-cleanup-${work.workId}`,
           workId: work.workId,
@@ -14441,7 +14500,7 @@ export class Hq2Daemon {
           reason,
           requestedAt: work.doneAt ?? session.lastActivityAt ?? new Date().toISOString(),
         });
-        seenWorkIds.add(work.workId);
+        seenWorkKeys.add(localKey);
         changed = true;
       }
     }

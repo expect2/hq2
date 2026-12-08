@@ -8627,7 +8627,9 @@ export function WorkspaceApp({
 
       {dialog?.kind === "work-cleanup" ? (() => {
         const req = dialog.request;
-        const stillPending = (snapshot.pendingWorkCleanups ?? []).some((r) => r.id === req.id);
+        const stillPending = (snapshot.pendingWorkCleanups ?? []).some(
+          (r) => r.id === req.id && (r.host ?? "local") === (req.host ?? "local"),
+        );
         const cleanupTeam = req.teamId ? snapshot.teams.find((t) => t.id === req.teamId) : undefined;
         return (
           <RequestReviewDialog
@@ -8657,15 +8659,19 @@ export function WorkspaceApp({
             onRespond={async (choice) => {
               dialogActedRef.current = true;
               const action = choice.optionId === "remove" || choice.decision === "allow" ? "remove" : "keep";
-              const res = await backend.respondWorkCleanup?.({ requestId: req.id, action });
+              const res = await backend.respondWorkCleanup?.({
+                requestId: req.id,
+                action,
+                host: req.host,
+              });
               setDialog(null);
               if (!res?.ok) {
-                pushToast("warn", res?.reason ?? "Cleanup request already resolved.");
+                pushToast("warn", res?.reason ?? "Failed to resolve cleanup request.");
                 return;
               }
               pushToast(
                 "info",
-                action === "remove" && res.removed
+                action === "remove"
                   ? `Removed worktree for ${req.workId}.`
                   : `Kept worktree at ${req.worktreePath}.`,
               );

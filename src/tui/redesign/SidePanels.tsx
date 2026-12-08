@@ -303,6 +303,13 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
   );
 });
 
+const HELPER_DAEMON_NOTICE_RE =
+  /^(?:Seen in thread\b|\[quota\b|Helper\s+[A-Za-z0-9_-]+\s+closed\b)/i;
+
+function isHelperDaemonNotice(text: string | undefined): boolean {
+  return HELPER_DAEMON_NOTICE_RE.test((text ?? "").trim());
+}
+
 const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   width: number;
   ground: string;
@@ -447,6 +454,12 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   const rootDayKey = thread ? calendarDayKey(thread.root.createdAt) : null;
 
   const trimmedHelperAuthorTitle = helperAuthorTitle?.trim() || undefined;
+  const isHelperReportMsg = (msg: BoardMessage): boolean =>
+    Boolean(
+      trimmedHelperAuthorTitle &&
+        msg.by?.profile?.trim().toLowerCase() === "hq2" &&
+        !isHelperDaemonNotice(msg.text),
+    );
 
   const renderMsg = (
     msg: BoardMessage,
@@ -455,9 +468,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   ) => {
     // The signed-in human reads "You"; another person keeps their name; an account id is never shown.
     const isMe = isWrittenByMe(msg.by, effectiveAccountIds);
-    const isHelperDaemonAuthor = Boolean(
-      trimmedHelperAuthorTitle && msg.by?.profile?.trim().toLowerCase() === "hq2",
-    );
+    const isHelperDaemonAuthor = isHelperReportMsg(msg);
     const isAgent = isHelperDaemonAuthor ? false : isAgentMessage(msg.by, effectiveAccountIds);
     const author = isHelperDaemonAuthor
       ? `◇ ${truncateToWidth(trimmedHelperAuthorTitle!, 28)}`
@@ -522,7 +533,9 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         : undefined;
       const hiddenAfter = mine?.shown[absIdx]?.hiddenAfter ?? 0;
       const isMe = isWrittenByMe(r.by, effectiveAccountIds);
-      const speakerKey = speakerTurnKey({ isMe, by: r.by });
+      const speakerKey = isHelperReportMsg(r)
+        ? "helper-report"
+        : speakerTurnKey({ isMe, by: r.by });
       const isPending = r.id.startsWith(OPTIMISTIC_ID_PREFIX);
       const hasPassage = Boolean(extractArtifactPassageRef(r));
       const breaksBefore = showDayBreak || hasNewMarkerBefore || Boolean(replyCard) || hasPassage;
@@ -567,6 +580,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     mine,
     effectiveAccountIds,
     effectiveSessions,
+    trimmedHelperAuthorTitle,
     nowMs,
   ]);
 

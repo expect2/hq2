@@ -222,7 +222,7 @@ function makeBackend(
     transcripts?: Record<string, SessionTranscriptSnapshot>;
     onReplyThread?: (threadId: string, text: string) => void;
     onSendInput?: (sessionId: string, text: string) => void;
-    onRespondWorkCleanup?: (params: { requestId: string; action: "remove" | "keep" }) => Promise<{ ok: boolean; removed: boolean; workId?: string; reason?: string }>;
+    onRespondWorkCleanup?: (params: { requestId: string; action: "remove" | "keep"; host?: string }) => Promise<{ ok: boolean; removed: boolean; workId?: string; reason?: string }>;
     emitRef?: { current: ((evt: DaemonEvent) => void) | null };
   } = {},
 ): WorkspaceRedesignBackend {
@@ -1576,7 +1576,7 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
       workspace: { ...createEmptyWorkspaceState(), lastConversationId: `team:${TEAM.id}` },
     });
     const emitRef: { current: ((evt: DaemonEvent) => void) | null } = { current: null };
-    const answered: Array<{ requestId: string; action: "remove" | "keep" }> = [];
+    const answered: Array<{ requestId: string; action: "remove" | "keep"; host?: string }> = [];
     const backend = makeBackend(snap, {
       emitRef,
       threadsById: { "th-helper-w903": helperThread },
@@ -1676,7 +1676,7 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     await tui.settle();
     await tui.settle();
 
-    expect(answered).toEqual([{ requestId: "work-cleanup-w903", action: "keep" }]);
+    expect(answered).toEqual([{ requestId: "work-cleanup-w903", action: "keep", host: "local" }]);
     const afterKeepFrame = tui.lastFrame();
     expect(afterKeepFrame).not.toContain("Worktree cleanup /tmp/wt/w903");
     expect(afterKeepFrame).not.toContain("Worktree kept (");
@@ -1887,5 +1887,190 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     cleanups.push(() => normalDrawer.unmount());
     await normalDrawer.settle();
     expect(normalDrawer.lastFrame()).toContain("hq2  agent");
+  });
+
+  it("15. Astra A41@1: failed Remove surfaces error toast (never 'Kept worktree'), passes host, and helper thread keeps daemon notices ('Seen in thread', '[quota]', 'Helper ... closed') attributed to hq2 with separate turn headers", async () => {
+    // Part A: Failed Remove from work-cleanup dialog passes host and shows exact failure reason (never "Kept worktree")
+    const wRemote = makeTeamHelper(
+      "w905",
+      "remote dirty helper",
+      { status: "completed", host: "satellite" },
+      {
+        state: "done",
+        cleanupBlockedReason: "1 uncommitted change",
+        worktreePath: "/remote/wt/w905",
+        branch: "hq2-work/w905",
+      },
+    );
+    const remoteCleanup: PendingWorkCleanupRequest = {
+      id: "work-cleanup-w905",
+      workId: "w905",
+      workSessionId: "w905",
+      workTitle: "remote dirty helper",
+      ownerSessionId: FABLE.id,
+      ownerName: "fable",
+      teamId: TEAM.id,
+      host: "satellite",
+      worktreePath: "/remote/wt/w905",
+      branch: "hq2-work/w905",
+      baseRef: "main",
+      dirty: true,
+      unmerged: false,
+      reason: "1 uncommitted change",
+      requestedAt: "2026-12-08T10:15:00Z",
+    };
+    const snap = makeSnapshot([FABLE, ASTRA, wRemote], {
+      pendingWorkCleanups: [remoteCleanup],
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: `team:${TEAM.id}` },
+    });
+    const calls: Array<{ requestId: string; action: "remove" | "keep"; host?: string }> = [];
+    const backend = makeBackend(snap, {
+      onRespondWorkCleanup: async (params) => {
+        calls.push(params);
+        return {
+          ok: false,
+          removed: false,
+          workId: "w905",
+          reason: 'Remote host "satellite" is offline; cleanup request preserved.',
+        };
+      },
+    });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
+      columns: 120,
+      rows: 36,
+    });
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    // Click "needs you" on sidebar helper row -> open work-cleanup dialog
+    const lines = tui.lastFrame().split("\n");
+    const rowY = lines.findIndex((l) => l.includes("remote") && l.includes("needs you"));
+    expect(rowY).toBeGreaterThanOrEqual(0);
+    const needsX = lines[rowY]!.indexOf("needs you");
+    tui.stdin.write(`\x1b[<0;${needsX + 2};${rowY + 1}M`);
+    tui.stdin.write(`\x1b[<0;${needsX + 2};${rowY + 1}m`);
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Worktree cleanup /remote/wt/w905");
+
+    // Choose option 1 ("Remove anyway": Right -> Right -> Enter)
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+    await tui.settle();
+
+    expect(calls).toEqual([
+      { requestId: "work-cleanup-w905", action: "remove", host: "satellite" },
+    ]);
+    const afterFailFrame = tui.lastFrame();
+    expect(afterFailFrame).toContain('Remote host "satellite" is offline');
+    expect(afterFailFrame).not.toContain("Kept worktree");
+    // Card remains actionable in sidebar
+    expect(afterFailFrame).toContain("needs you");
+
+    // Part B: Helper thread keeps daemon system notices attributed to hq2 and separated from helper report headers
+    const helperThreadWithNotices: BoardThread = {
+      root: {
+        id: "th-helper-w905",
+        channel: "hq/hq2-improve-helpers",
+        text: "Helper brief: remote dirty helper",
+        createdAt: "2026-12-08T10:00:00Z",
+        by: { profile: "hq2", name: "hq2" },
+      },
+      replies: [
+        {
+          id: "r-rep1",
+          threadId: "th-helper-w905",
+          channel: "hq/hq2-improve-helpers",
+          text: "Pass 1 completed cleanly.",
+          createdAt: "2026-12-08T10:01:00Z",
+          by: { profile: "hq2", name: "hq2" },
+        },
+        {
+          id: "r-seen",
+          threadId: "th-helper-w905",
+          channel: "hq/hq2-improve-helpers",
+          text: "Seen in thread · not started, fable's pass is running.",
+          createdAt: "2026-12-08T10:02:00Z",
+          by: { profile: "hq2", name: "hq2" },
+        },
+        {
+          id: "r-rep2",
+          threadId: "th-helper-w905",
+          channel: "hq/hq2-improve-helpers",
+          text: "Pass 2 finished with tests.",
+          createdAt: "2026-12-08T10:03:00Z",
+          by: { profile: "hq2", name: "hq2" },
+        },
+        {
+          id: "r-quota",
+          threadId: "th-helper-w905",
+          channel: "hq/hq2-improve-helpers",
+          text: "[quota] Claude hit rate limit; pausing pass.",
+          createdAt: "2026-12-08T10:04:00Z",
+          by: { profile: "hq2", name: "hq2" },
+        },
+        {
+          id: "r-closed",
+          threadId: "th-helper-w905",
+          channel: "hq/hq2-improve-helpers",
+          text: "Helper w905 closed (worktree removed).",
+          createdAt: "2026-12-08T10:04:30Z",
+          by: { profile: "hq2", name: "hq2" },
+        },
+      ],
+    };
+
+    const drawer = await renderTui(
+      <ThreadDrawer
+        width={90}
+        height={40}
+        channelTitle="#hq2-improve-helpers"
+        threadTitle="remote dirty helper"
+        helperAuthorTitle="remote dirty helper"
+        thread={helperThreadWithNotices}
+        sessions={[FABLE, ASTRA]}
+        guests={[]}
+        narrowMode={false}
+        focusedRegion="panel"
+        draftKey="thread:w905"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "Reply in helper thread",
+          compactLabel: "Reply in helper thread",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onRemoveGuest={() => {}}
+        onClose={() => {}}
+        nowMs={Date.parse("2026-12-08T10:10:00Z")}
+      />,
+      { columns: 90, rows: 40 },
+    );
+    cleanups.push(() => drawer.unmount());
+    await drawer.settle();
+
+    const drawerLines = drawer.lastFrame().split("\n");
+    const seenLineIdx = drawerLines.findIndex((l) =>
+      l.includes("Seen in thread · not started, fable's pass is running."),
+    );
+    expect(seenLineIdx).toBeGreaterThan(0);
+    // The line directly above "Seen in thread..." MUST be an "hq2  agent" header, NOT collapsed under "◇ remote dirty helper  helper"!
+    expect(drawerLines[seenLineIdx - 1]).toContain("hq2  agent");
+    expect(drawerLines[seenLineIdx - 1]).not.toContain("◇ remote dirty helper");
+
+    const rep2LineIdx = drawerLines.findIndex((l) => l.includes("Pass 2 finished with tests."));
+    expect(rep2LineIdx).toBeGreaterThan(0);
+    expect(drawerLines[rep2LineIdx - 1]).toContain("◇ remote dirty helper  helper");
+
+    const quotaLineIdx = drawerLines.findIndex((l) =>
+      l.includes("[quota] Claude hit rate limit; pausing pass."),
+    );
+    expect(quotaLineIdx).toBeGreaterThan(0);
+    expect(drawerLines[quotaLineIdx - 1]).toContain("hq2  agent");
   });
 });
