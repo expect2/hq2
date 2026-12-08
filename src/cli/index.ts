@@ -24,9 +24,13 @@ import {
 } from "../daemon/ide2-bridge.js";
 import {
   getOperatorViewerPrefPath,
+  parseViewerSurface,
   readOperatorViewerIde2Bin,
+  readOperatorViewerSurface,
   writeOperatorViewerIde2Bin,
+  writeOperatorViewerSurface,
 } from "../daemon/viewer-pref.js";
+import { createReviewUrlOpener, getViewerBinPath, MacViewer } from "../tui/viewer/mac-viewer.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
 import {
   installPlugin,
@@ -47,7 +51,7 @@ import {
 import { ensureHq2AgentSkills } from "../daemon/skill-install.js";
 import { TmuxController } from "../daemon/tmux.js";
 import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
-import { getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
+import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
 import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
 import {
   DEFAULT_MAX_HELPERS_PER_AGENT,
@@ -837,6 +841,24 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
   await client.connect();
   const initialSnapshot = await client.snapshot();
 
+  // hq2 viewer (macOS): local review pages open in one native window beside the terminal.
+  // Every failure falls back to the browser; the viewer quits with this TUI.
+  const tuiHome = getHq2Paths().home;
+  const viewerLog = (message: string) => appendLog(getTuiLogPath(tuiHome), "info", "viewer", message);
+  const readViewerSurface = () => readOperatorViewerSurface({ hq2Home: tuiHome }).surface;
+  const macViewer =
+    process.platform === "darwin" ? new MacViewer({ hq2Home: tuiHome, log: viewerLog }) : undefined;
+  if (macViewer && readViewerSurface() === "viewer") {
+    // Build ahead of the first open (no-op when the binary matches the source hash).
+    void macViewer.prepare();
+  }
+  const openReviewUrl = createReviewUrlOpener({
+    viewer: macViewer,
+    readSurface: readViewerSurface,
+    openInBrowser: openUrlInDefaultBrowser,
+    log: viewerLog,
+  });
+
   const backend: WorkspaceRedesignBackend = {
     getSnapshot: () => client.snapshot(),
     subscribe: (listener) => client.onEvent(listener),
@@ -1110,24 +1132,7 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
       }>("ide2.openProposedEdit", params),
     startLiveWalkthrough: (params) =>
       client.call<{ ok: boolean; url?: string; error?: string }>("ide2.startLiveWalkthrough", params),
-    openUrlInBrowser: (url) => {
-      try {
-        const opener =
-          process.platform === "darwin"
-            ? { cmd: "open", args: [url] }
-            : process.platform === "win32"
-              ? { cmd: "cmd", args: ["/c", "start", "", url] }
-              : { cmd: "xdg-open", args: [url] };
-        const child = spawn(opener.cmd, opener.args, {
-          detached: true,
-          stdio: "ignore",
-        });
-        child.unref();
-        return true;
-      } catch {
-        return false;
-      }
-    },
+    openUrlInBrowser: (url) => openReviewUrl(url),
   };
 
   const rootEl = options?.legacy
@@ -1139,8 +1144,34 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         readStateStore: createFileReadStateStore(),
       });
   const mounted = await mount(rootEl);
-  await mounted.waitUntilExit();
-  client.close();
+  try {
+    await mounted.waitUntilExit();
+  } finally {
+    await macViewer?.shutdown();
+    client.close();
+  }
+}
+
+function openUrlInDefaultBrowser(url: string): boolean {
+  try {
+    const opener =
+      process.platform === "darwin"
+        ? { cmd: "open", args: [url] }
+        : process.platform === "win32"
+          ? { cmd: "cmd", args: ["/c", "start", "", url] }
+          : { cmd: "xdg-open", args: [url] };
+    const child = spawn(opener.cmd, opener.args, {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", () => {
+      // opener missing: nothing more we can do from the TUI
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
@@ -3651,6 +3682,7 @@ Usage:
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
   hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
   hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned viewer preference (~/.config/hq2/viewer.json)
+  hq2 config viewer-surface [viewer | browser]         Open review pages in the hq2 viewer window (macOS) or the browser
   hq2 analytics report|status|on|off|clear [--days N]  Inspect or manage local-only privacy-strict analytics
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
@@ -3685,7 +3717,9 @@ Usage:
 
 async function handleConfig(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
-  const flags = parseFlags(sub === "show" || sub === "ide2-bin" ? rest : args);
+  const flags = parseFlags(
+    sub === "show" || sub === "ide2-bin" || sub === "viewer-surface" ? rest : args,
+  );
   const paths = getHq2Paths();
 
   if (flags.has("help") || args.includes("-h")) {
@@ -3698,6 +3732,10 @@ async function handleConfig(args: string[]): Promise<void> {
         "  hq2 config ide2-bin                  Show active ide2 viewer path (override or saved preference)",
         "  hq2 config ide2-bin <path>           Save ide2 path to operator preference file (outside ~/.hq2; restart hq2d to apply)",
         "  hq2 config ide2-bin --clear          Clear saved ide2 path from operator preference file",
+        "  hq2 config viewer-surface            Show where review pages open (viewer or browser)",
+        "  hq2 config viewer-surface viewer     Open review pages in the hq2 viewer window beside the terminal (macOS)",
+        "  hq2 config viewer-surface browser    Open review pages in the default browser",
+        "  hq2 config viewer-surface --clear    Remove the saved choice (default: viewer on macOS, browser elsewhere)",
       ].join("\n"),
     );
     return;
@@ -3744,6 +3782,7 @@ async function handleConfig(args: string[]): Promise<void> {
     }
 
     const resolvedCmd = resolved ? [resolved.command, ...resolved.prefixArgs].join(" ") : null;
+    const surfaceInfo = readOperatorViewerSurface({ hq2Home: paths.home });
     const summary = {
       configPath: paths.configPath,
       viewerPrefPath: inPreview ? null : prefInfo.prefPath,
@@ -3756,6 +3795,10 @@ async function handleConfig(args: string[]): Promise<void> {
       ide2Compatible,
       daemonResolvedIde2: liveDaemonIde2,
       daemonIde2Source: liveDaemonIde2Source,
+      viewerSurface: surfaceInfo.surface,
+      viewerSurfaceSource: surfaceInfo.source,
+      viewerBinary: process.platform === "darwin" ? getViewerBinPath(paths.home) : null,
+      viewerBinaryBuilt: process.platform === "darwin" ? existsSync(getViewerBinPath(paths.home)) : null,
       defaultHarness: cfg.defaultHarness ?? null,
       board: cfg.board ?? null,
     };
@@ -3785,7 +3828,43 @@ async function handleConfig(args: string[]): Promise<void> {
         `daemonIde2:     ${liveDaemonIde2 ?? "(unavailable — built-in viewer)"} (${liveDaemonIde2Source})`,
       );
     }
+    console.log(`viewerSurface:  ${surfaceInfo.surface} (${surfaceInfo.source})`);
+    if (summary.viewerBinary) {
+      console.log(
+        `viewerBinary:   ${summary.viewerBinary}${summary.viewerBinaryBuilt ? "" : " (not built yet — built on first open)"}`,
+      );
+    }
     console.log(`defaultHarness: ${summary.defaultHarness ?? "(auto)"}`);
+    return;
+  }
+
+  if (sub === "viewer-surface") {
+    const rawValue = flags.positionals[0]?.trim();
+    const shouldClear = flags.has("clear") || flags.has("unset");
+    if (!rawValue && !shouldClear) {
+      const info = readOperatorViewerSurface({ hq2Home: paths.home });
+      console.log(`${info.surface} (${info.source})`);
+      return;
+    }
+    const next = shouldClear ? null : parseViewerSurface(rawValue);
+    if (!shouldClear && !next) {
+      throw new Error("Usage: hq2 config viewer-surface [viewer | browser | --clear]");
+    }
+    assertNotBlockedInAgentSession("config viewer-surface");
+    if (isPreviewHq2Home(paths.home)) {
+      throw new Error(
+        "Refused to modify the operator viewer preference from Preview mode (HQ2_PREVIEW=1 or non-default HQ2_HOME). Use HQ2_VIEWER_SURFACE=viewer|browser for a per-launch override.",
+      );
+    }
+    const { prefPath, surface } = writeOperatorViewerSurface(next ?? null);
+    console.log(
+      surface
+        ? `Saved surface = ${surface} in ${prefPath}. Applies to the next review page you open.`
+        : `Cleared surface in ${prefPath} (default: ${process.platform === "darwin" ? "viewer" : "browser"}).`,
+    );
+    if (surface === "viewer" && process.platform !== "darwin") {
+      console.log("Note: the hq2 viewer needs macOS; review pages keep opening in the browser here.");
+    }
     return;
   }
 
@@ -3840,7 +3919,7 @@ async function handleConfig(args: string[]): Promise<void> {
   }
 
   throw new Error(
-    "Usage: hq2 config [show [--json] | ide2-bin [<path> | --clear]]",
+    "Usage: hq2 config [show [--json] | ide2-bin [<path> | --clear] | viewer-surface [viewer | browser | --clear]]",
   );
 }
 
