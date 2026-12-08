@@ -5942,9 +5942,7 @@ export class Hq2Daemon {
       // CRITICAL SECURITY INVARIANT: Typing "yes", "approve", "allow", etc. in a helper thread
       // MUST NEVER approve or resolve any pending tool permission! Approvals stay strictly in Activity.
       const pendingInteractions = this.protocolManager.getPendingInteractions(workSession.id);
-      const hasPendingPermission =
-        this.protocolManager.hasPendingPermission(workSession.id) ||
-        pendingInteractions.some((i) => i.kind === "permission");
+      const hasPendingPermission = pendingInteractions.some((i) => i.kind !== "question");
       if (hasPendingPermission) {
         return;
       }

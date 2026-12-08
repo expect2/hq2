@@ -1032,6 +1032,47 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
     expect(daemon.protocolManager.getPendingInteraction(w.sessionId)).toBeNull();
     expect(wProc.writtenLines.some((l) => l.includes("req-perm-at6") && l.includes("allow"))).toBe(true);
 
+    // Sibling check: when the helper raises an ordinary `kind: "question"` (AskUserQuestion),
+    // a human reply in `helperThreadId` DOES resolve it cleanly and records its `boardMessageId`
+    // so re-polling / replay never re-submits it!
+    wProc.emitStdout({
+      type: "control_request",
+      request_id: "req-q-at6",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "AskUserQuestion",
+        input: {
+          questions: [
+            {
+              header: "Output format",
+              question: "Should the summary use JSON or Markdown?",
+              options: [
+                { label: "Markdown", description: "Human-readable markdown" },
+                { label: "JSON", description: "Machine-readable JSON" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    await waitFor(() => daemon.protocolManager.getPendingInteraction(w.sessionId)?.id === "req-q-at6");
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)?.kind).toBe("question");
+
+    const qReply = await daemon.replyBoardThread(w.helperThreadId!, "Markdown");
+    expect(qReply?.id).toBeTruthy();
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)).toBeNull();
+    const qResponses = wProc.writtenLines.filter((l) => l.includes("req-q-at6") && l.includes("Markdown"));
+    expect(qResponses).toHaveLength(1);
+    expect(
+      daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.acceptedBoardMessageIds,
+    ).toContain(qReply!.id);
+
+    // Replaying the exact same question-reply Board message MUST NOT re-submit or start a new pass!
+    const writtenCountAfterQ = wProc.writtenLines.length;
+    await daemon.handleHelperThreadMessages([qReply!]);
+    expect(wProc.writtenLines.length).toBe(writtenCountAfterQ);
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+
     // Finish pass 1, then verify a human reply in helperThreadId starts pass 2 directly on the helper!
     wProc.emitStdout({
       type: "assistant",
