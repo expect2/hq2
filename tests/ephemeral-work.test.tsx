@@ -656,7 +656,9 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       prompt: "hi",
       socketPath: "/tmp/s",
     });
-    expect(grokOff.argv).toContain("--no-subagents");
+    expect(grokOff.transport).toBe("persistent-acp");
+    expect(grokOff.env.GROK_SUBAGENTS).toBe("0");
+    expect(grokOff.acpConfig?.deniedTools).toContain("spawn_subagent");
 
     const agyOff = new AgyHarnessAdapter(hq2Home).buildProtocolCommand({
       session: makeWorkSession("agy", "off"),
@@ -1468,9 +1470,11 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       prompt: "hi",
       socketPath: "/tmp/s",
     });
-    expect(grokBuilt.argv).toContain("--deny");
-    expect(grokBuilt.argv).toContain("Bash(hq2 spawn*)");
-    expect(grokBuilt.argv).toContain("Bash(vercel board*)");
+    // `grok agent stdio` ignores --deny, so hq2's ACP driver declines these approval requests.
+    expect(grokBuilt.acpConfig?.deniedTools).toEqual(
+      expect.arrayContaining(["command(hq2 spawn)", "command(vercel board)", "command(hq2 board)"]),
+    );
+    expect(grokBuilt.acpConfig?.autoAllowedTools).toBeUndefined();
 
     // Verify CodexAppServerDriver auto-declines `vercel board` & `hq2 spawn` command approval requests
     const fakeCodexProc = new FakeChildProcess();
@@ -1817,10 +1821,9 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       prompt: "hi",
       socketPath: "/tmp/s",
     });
-    expect(grokCmd.argv).toContain("-m");
-    expect(grokCmd.argv).toContain("grok-4.7-fast");
-    expect(grokCmd.argv).toContain("--effort");
-    expect(grokCmd.argv).toContain("medium");
+    // Grok takes model and effort as ACP config options (session/set_config_option).
+    expect(grokCmd.acpConfig?.model).toBe("grok-4.7-fast");
+    expect(grokCmd.acpConfig?.effort).toBe("medium");
 
     const agyCmd = new AgyHarnessAdapter(hq2Home).buildProtocolCommand({
       session: makeWork("agy", "gemini-4-neon-high", "medium"),

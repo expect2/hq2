@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import type {
+  EffortLevel,
+  HarnessId,
   InteractionOption,
   PendingInteraction,
   PlanStep,
@@ -28,6 +30,7 @@ import { detectQuotaSignalFromText } from "../quota.js";
 
 interface PendingAcpPermission {
   rpcId: string | number;
+  toolName: string;
   alwaysOptionId?: string;
   options: Array<{ optionId: string; name: string; kind: string }>;
 }
@@ -47,6 +50,86 @@ function mapAcpOptionKind(kind: string): "allow" | "allow_session" | "deny" {
   if (lower === "allow_always" || lower === "allow_session") return "allow_session";
   if (lower.startsWith("allow")) return "allow";
   return "deny";
+}
+
+/** Grok's `reasoning_effort` values, mapped from hq2's effort scale (falling back downwards). */
+function grokEffortCandidates(effort: EffortLevel): string[] {
+  switch (effort) {
+    case "max":
+      return ["max", "xhigh", "high"];
+    case "xhigh":
+      return ["xhigh", "high"];
+    case "low":
+      return ["low", "minimal"];
+    default:
+      return [effort];
+  }
+}
+
+interface AcpConfigOption {
+  id: string;
+  category?: string;
+  currentValue?: string;
+  values: string[];
+}
+
+function parseAcpConfigOptions(raw: unknown): AcpConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AcpConfigOption[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !rec.id) continue;
+    const values = Array.isArray(rec.options)
+      ? (rec.options as unknown[])
+          .map((o) =>
+            typeof o === "string"
+              ? o
+              : o && typeof o === "object" && typeof (o as Record<string, unknown>).value === "string"
+                ? ((o as Record<string, unknown>).value as string)
+                : "",
+          )
+          .filter((v) => v.length > 0)
+      : [];
+    out.push({
+      id: rec.id,
+      category: typeof rec.category === "string" ? rec.category : undefined,
+      currentValue: typeof rec.currentValue === "string" ? rec.currentValue : undefined,
+      values,
+    });
+  }
+  return out;
+}
+
+function findConfigOption(options: AcpConfigOption[], id: string, category: string): AcpConfigOption | undefined {
+  return (
+    options.find((o) => o.id.toLowerCase() === id) ??
+    options.find((o) => o.category?.toLowerCase() === category)
+  );
+}
+
+/** Shell metacharacters that could smuggle a second command past a prefix auto-approval. */
+const SHELL_CHAINING_RE = /[;&|`<>\n\r]|\$\(/;
+
+function commandMatchesPrefix(command: string, prefix: string): boolean {
+  return command === prefix || command.startsWith(`${prefix} `);
+}
+
+function extractAcpCommand(rawInput: unknown): string {
+  if (typeof rawInput === "string") return rawInput;
+  if (rawInput && typeof rawInput === "object") {
+    const rec = rawInput as Record<string, unknown>;
+    if (typeof rec.command === "string") return rec.command;
+    if (typeof rec.CommandLine === "string") return rec.CommandLine;
+  }
+  return "";
+}
+
+/** Grok's `_meta["x.ai/tool"]` descriptor on tool calls and permission requests. */
+function xaiToolName(rec: Record<string, unknown>): string | undefined {
+  const meta = rec._meta as Record<string, unknown> | undefined;
+  const tool = meta?.["x.ai/tool"] as Record<string, unknown> | undefined;
+  return typeof tool?.name === "string" && tool.name.trim() ? tool.name.trim() : undefined;
 }
 
 function extractAcpContentText(content: unknown): string {
@@ -109,7 +192,6 @@ export class AcpProtocolDriver implements ProtocolDriver {
   readonly transport = "persistent-acp" as const;
   readonly persistent = true;
   readonly supportsInterrupt = true;
-  readonly supportsSteer = true;
 
   private child: ChildProcess | null = null;
   private rpc: JsonRpcStdioTransport | null = null;
@@ -130,8 +212,27 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private readonly startedTools = new Set<string>();
   private readonly handoffWaiters = new Set<() => void>();
   private stopping = false;
+  /** True while `session/load` replays history as `session/update` notifications. */
+  private replayingHistory = false;
+  private resumePreamblePending = false;
+  /** Per-turn facts used to explain an unexpected `stopReason: "cancelled"`. */
+  private turnPlanHeld: string | null = null;
+  private turnRefusedClientRequest: string | null = null;
+  private turnDenial: { tool: string; byPolicy: boolean } | null = null;
 
   constructor(private readonly opts: AcpProtocolDriverOptions) {}
+
+  private get harness(): HarnessId {
+    return this.opts.acpConfig?.harness ?? "agy";
+  }
+
+  private get harnessLabel(): string {
+    return this.harness === "agy" ? "Antigravity" : this.harness === "grok" ? "Grok" : this.harness;
+  }
+
+  get supportsSteer(): boolean {
+    return this.opts.acpConfig?.supportsSteer ?? true;
+  }
 
   isAlive(): boolean {
     return Boolean(this.child && this.rpc && !this.rpc.isClosed);
@@ -211,54 +312,70 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
 
     const cfg = this.opts.acpConfig;
-    const metaPayload = cfg?.systemPromptAppend
-      ? {
-          antigravity: {
-            systemPrompt: { append: cfg.systemPromptAppend },
-          },
-        }
-      : undefined;
+    const isGrok = this.harness === "grok";
+    const meta: Record<string, unknown> = { ...(cfg?.sessionMeta ?? {}) };
+    if (cfg?.systemPromptAppend) {
+      if (isGrok) {
+        // Grok appends `_meta.rules` to the system prompt it stores with the session.
+        meta.rules = cfg.systemPromptAppend;
+      } else {
+        meta.antigravity = { systemPrompt: { append: cfg.systemPromptAppend } };
+      }
+    }
+    const metaPayload = Object.keys(meta).length > 0 ? meta : undefined;
 
     let sid = this.pendingSessionId;
     let sessionResp: Record<string, unknown> | null = this.pendingSessionResp;
 
-    if (!sid && this.opts.resumeSessionId) {
-      try {
-        const loaded = await this.rpc.request<Record<string, unknown>>(
-          "session/load",
-          {
-            sessionId: this.opts.resumeSessionId,
-            cwd: this.opts.cwd,
-            mcpServers: [],
-            ...(metaPayload ? { _meta: metaPayload } : {}),
-          },
-          20_000,
-        );
-        sessionResp = loaded ?? { sessionId: this.opts.resumeSessionId };
-        sid =
-          (typeof sessionResp.sessionId === "string" && sessionResp.sessionId) ||
-          this.opts.resumeSessionId;
-      } catch {
+    let resumeId = this.opts.resumeSessionId;
+    if (!sid && cfg?.forkFromSessionId) {
+      // Fork the imported conversation first; never silently continue the original instead.
+      const forked = await this.rpc.request<Record<string, unknown>>(
+        "_x.ai/session/fork",
+        {
+          sourceSessionId: cfg.forkFromSessionId,
+          sourceCwd: this.opts.cwd,
+          newCwd: this.opts.cwd,
+        },
+        30_000,
+      );
+      const newId = typeof forked?.newSessionId === "string" ? forked.newSessionId : "";
+      if (!newId) throw new Error(`${this.harnessLabel} did not return a forked session id.`);
+      resumeId = newId;
+    }
+
+    if (!sid && resumeId) {
+      // Grok replays the whole history on `session/load`; `session/resume` reattaches silently.
+      const methods = isGrok ? ["session/resume", "session/load"] : ["session/load", "session/resume"];
+      for (const method of methods) {
         try {
+          this.replayingHistory = true;
           const resumed = await this.rpc.request<Record<string, unknown>>(
-            "session/resume",
+            method,
             {
-              sessionId: this.opts.resumeSessionId,
+              sessionId: resumeId,
               cwd: this.opts.cwd,
               mcpServers: [],
               ...(metaPayload ? { _meta: metaPayload } : {}),
             },
             20_000,
           );
-          sessionResp = resumed ?? { sessionId: this.opts.resumeSessionId };
-          sid =
-            (typeof sessionResp.sessionId === "string" && sessionResp.sessionId) ||
-            this.opts.resumeSessionId;
+          sessionResp = resumed ?? { sessionId: resumeId };
+          sid = (typeof sessionResp.sessionId === "string" && sessionResp.sessionId) || resumeId;
+          break;
         } catch {
-          // Fall back to starting a fresh ACP session
           sid = null;
           sessionResp = null;
+        } finally {
+          this.replayingHistory = false;
         }
+      }
+      if (sid) {
+        if (cfg?.resumePromptPreamble) this.resumePreamblePending = true;
+      } else if (isGrok) {
+        this.opts.callbacks.onNotice(
+          `Couldn't reopen the earlier ${this.harnessLabel} conversation (${resumeId}); starting a new one.`,
+        );
       }
     }
 
@@ -301,7 +418,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
 
     let effectiveModel = currentModel;
-    if (cfg?.model || cfg?.effort) {
+    if ((cfg?.model || cfg?.effort) && this.harness !== "agy") {
+      effectiveModel = await this.applyConfigOptions(sid, sessionResp ?? {}, currentModel);
+    } else if (cfg?.model || cfg?.effort) {
       if (!sessionResp?.models) {
         throw new Error(
           `Antigravity ACP server did not advertise model selection while explicit model/effort (${[cfg.model, cfg.effort].filter(Boolean).join(" / ")}) was requested.`,
@@ -359,6 +478,79 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
   }
 
+  /**
+   * Applies hq2's model and effort through standard ACP `configOptions`
+   * (`session/set_config_option`), as Grok advertises them (`model`, and `reasoning_effort` in
+   * category `thought_level`). Returns the effective model id.
+   */
+  private async applyConfigOptions(
+    sid: string,
+    sessionResp: Record<string, unknown>,
+    currentModel: string | undefined,
+  ): Promise<string | undefined> {
+    const cfg = this.opts.acpConfig;
+    if (!this.rpc) throw new Error("ACP transport unavailable");
+    let options = parseAcpConfigOptions(sessionResp.configOptions);
+    const label = this.harnessLabel;
+    let effectiveModel = findConfigOption(options, "model", "model")?.currentValue ?? currentModel;
+    const setOption = async (configId: string, value: string): Promise<void> => {
+      const res = await this.rpc!.request<Record<string, unknown>>(
+        "session/set_config_option",
+        { sessionId: sid, configId, value },
+        10_000,
+      );
+      const next = parseAcpConfigOptions(res?.configOptions);
+      if (next.length > 0) options = next;
+    };
+
+    if (cfg?.model) {
+      const modelOpt = findConfigOption(options, "model", "model");
+      if (!modelOpt) {
+        throw new Error(`${label} ACP server did not advertise model selection while model "${cfg.model}" was requested.`);
+      }
+      const wanted = cfg.model.trim().toLowerCase();
+      const value = modelOpt.values.find((v) => v.toLowerCase() === wanted);
+      if (!value) {
+        throw new Error(
+          `${label} does not offer model "${cfg.model}" (available: ${modelOpt.values.join(", ") || "none"}).`,
+        );
+      }
+      if (value !== modelOpt.currentValue) {
+        try {
+          await setOption(modelOpt.id, value);
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `Failed to switch ${label} model to "${value}" (active model remains "${effectiveModel ?? "unknown"}"): ${reason}`,
+          );
+        }
+      }
+      effectiveModel = value;
+    }
+
+    if (cfg?.effort) {
+      const effortOpt = findConfigOption(options, "reasoning_effort", "thought_level");
+      const value = effortOpt
+        ? grokEffortCandidates(cfg.effort)
+            .map((c) => effortOpt.values.find((v) => v.toLowerCase() === c))
+            .find((v): v is string => Boolean(v))
+        : undefined;
+      if (!effortOpt || !value) {
+        this.opts.callbacks.onNotice(
+          `${label} model ${effectiveModel ?? ""} doesn't offer effort "${cfg.effort}"; using its default.`.replace(/\s+/g, " "),
+        );
+      } else if (value !== effortOpt.currentValue) {
+        try {
+          await setOption(effortOpt.id, value);
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(`Failed to set ${label} reasoning effort to "${value}": ${reason}`);
+        }
+      }
+    }
+    return effectiveModel;
+  }
+
   async startTurn(prompt: string): Promise<void> {
     const sessionId = await this.ensureSession();
     if (!this.rpc) throw new Error("ACP transport closed");
@@ -370,12 +562,22 @@ export class AcpProtocolDriver implements ProtocolDriver {
     this.turnStartedMs = Date.now();
     this.turnAssistantText = "";
     this.turnToolCount = 0;
+    this.turnPlanHeld = null;
+    this.turnRefusedClientRequest = null;
+    this.turnDenial = null;
     this.startedTools.clear();
     this.opts.callbacks.onActiveAction("Thinking");
 
+    let text = prompt;
+    const preamble = this.opts.acpConfig?.resumePromptPreamble?.trim();
+    if (this.resumePreamblePending && preamble) {
+      text = `${preamble}\n\n${prompt}`;
+    }
+    this.resumePreamblePending = false;
+
     const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
       sessionId,
-      prompt: [{ type: "text", text: prompt }],
+      prompt: [{ type: "text", text }],
     });
     // Return once `session/prompt` has been dispatched (matching Claude & Codex startTurn semantics)
     // so callers don't block for the entire duration of the agent's run and can steer mid-run.
@@ -465,18 +667,64 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
   }
 
-  private emitPromptCompletion(res: Record<string, unknown>): void {
+  /** Plain-language reason for a `stopReason: "cancelled"` the human did not ask for. */
+  private describeUnexpectedCancel(resMeta: Record<string, unknown> | undefined): string {
+    const label = this.harnessLabel;
+    if (this.turnPlanHeld !== null) {
+      return `${label} finished a plan and is holding in plan mode. Review it above, then change this agent's permissions or reply to continue.`;
+    }
+    if (this.turnRefusedClientRequest) {
+      return `${label} stopped: it asked for "${this.turnRefusedClientRequest}", which hq2 can't show yet. Use /control to answer it in the native CLI.`;
+    }
+    const category = typeof resMeta?.cancellationCategory === "string" ? resMeta.cancellationCategory : "";
+    const ctx = resMeta?.cancellationContext as Record<string, unknown> | undefined;
+    const tool =
+      this.turnDenial?.tool ||
+      (typeof ctx?.tool_name === "string" && ctx.tool_name) ||
+      "a tool";
+    if (/permissionrejected/i.test(category) || this.turnDenial) {
+      return this.turnDenial?.byPolicy
+        ? `${label} stopped: hq2 blocked ${tool} for this session.`
+        : `${label} stopped after you denied ${tool}. Reply to tell it what to do instead.`;
+    }
+    if (/permission/i.test(category)) {
+      return `${label} stopped: the approval for ${tool} was cancelled before anyone answered it.`;
+    }
+    const reason = typeof ctx?.reason === "string" && ctx.reason.trim() ? `: ${ctx.reason.trim()}` : "";
+    return `${label} cancelled the turn before it finished${category ? ` (${category})` : ""}${reason}.`;
+  }
+
+  private emitPromptCompletion(res: Record<string, unknown>, options?: { fromHandoff?: boolean }): void {
     const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
+    const resMeta = res._meta && typeof res._meta === "object" ? (res._meta as Record<string, unknown>) : undefined;
     if (stopReason === "cancelled") this.cancelPendingPermissions();
     if (this.turnToolCount === 0 && this.turnAssistantText.trim()) {
-      const quotaSignal = detectQuotaSignalFromText("agy", this.turnAssistantText, {
+      const quotaSignal = detectQuotaSignalFromText(this.harness, this.turnAssistantText, {
         fromAssistantText: true,
       });
       if (quotaSignal) {
         this.opts.callbacks.onQuotaSignal?.(quotaSignal);
       }
     }
-    const usage = res.usage as Record<string, unknown> | undefined;
+    // Grok reports the turn's totals in `_meta.usage` (all model calls) and the model in `_meta.modelId`.
+    const usage =
+      (res.usage as Record<string, unknown> | undefined) ??
+      (resMeta?.usage as Record<string, unknown> | undefined) ??
+      resMeta;
+    const model = typeof resMeta?.modelId === "string" && resMeta.modelId.trim() ? resMeta.modelId.trim() : undefined;
+    if (model) this.opts.callbacks.onModel(model);
+
+    const userInterrupted = this.cancellingTurn || Boolean(options?.fromHandoff);
+    let needsAttention: string | undefined;
+    if (stopReason === "cancelled" && !userInterrupted) {
+      needsAttention = this.describeUnexpectedCancel(resMeta);
+    } else if (stopReason === "refusal") {
+      needsAttention = `${this.harnessLabel} refused to continue this turn.`;
+    } else if (stopReason === "max_tokens") {
+      needsAttention = `${this.harnessLabel} stopped at the model's output limit before finishing.`;
+    } else if (stopReason === "max_turn_requests") {
+      needsAttention = `${this.harnessLabel} stopped after reaching its limit of model requests for one turn.`;
+    }
     const inputTokens =
       typeof usage?.inputTokens === "number"
         ? usage.inputTokens
@@ -494,7 +742,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
       durationMs: Math.max(0, Date.now() - this.turnStartedMs),
       inputTokens,
       outputTokens,
-      interrupted: stopReason === "cancelled",
+      ...(model ? { model } : {}),
+      interrupted: stopReason === "cancelled" && userInterrupted,
+      ...(needsAttention ? { needsAttention } : {}),
     });
   }
 
@@ -546,7 +796,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
           } else {
             // Genuine provider/input error on the rejected correction while the original request is
             // still running: record the correction's error once without failing the original run!
-            const quotaSignal = detectQuotaSignalFromText("agy", errMsg);
+            const quotaSignal = detectQuotaSignalFromText(this.harness, errMsg);
             if (quotaSignal) {
               this.opts.callbacks.onQuotaSignal?.(quotaSignal);
             } else {
@@ -573,10 +823,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
               options!.steerSeq,
             );
           }
-          this.emitPromptCompletion(priorRes);
+          this.emitPromptCompletion(priorRes, { fromHandoff: true });
           return;
         }
-        const quotaSignal = detectQuotaSignalFromText("agy", errMsg);
+        const quotaSignal = detectQuotaSignalFromText(this.harness, errMsg);
         if (quotaSignal) {
           this.opts.callbacks.onQuotaSignal?.(quotaSignal);
         } else {
@@ -652,6 +902,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     this.pendingPermissions.delete(interactionId);
     const chosenOpt = pending.options.find((o) => o.optionId === chosenOptionId);
     const approved = chosenOpt ? mapAcpOptionKind(chosenOpt.kind) !== "deny" : false;
+    if (!approved && this.turnActive) this.turnDenial = { tool: pending.toolName, byPolicy: false };
     this.opts.callbacks.onInteractionResolved(
       interactionId,
       approved ? "approved" : "denied",
@@ -695,6 +946,19 @@ export class AcpProtocolDriver implements ProtocolDriver {
       (typeof update.type === "string" && update.type) ||
       "";
 
+    if (
+      this.replayingHistory &&
+      (kind === "agent_message_chunk" ||
+        kind === "agent_thought_chunk" ||
+        kind === "user_message_chunk" ||
+        kind === "tool_call" ||
+        kind === "tool_call_update" ||
+        kind === "plan")
+    ) {
+      // History replayed by `session/load` is already in hq2's transcript.
+      return;
+    }
+
     if (kind === "agent_message_chunk") {
       const text = extractAcpContentText(update.content ?? update.text);
       if (text) {
@@ -718,6 +982,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
         (typeof update.id === "string" && update.id) ||
         undefined;
       const rawTitle =
+        xaiToolName(update) ||
         (typeof update.title === "string" && update.title.trim()) ||
         (typeof update.name === "string" && update.name.trim()) ||
         (typeof update.kind === "string" && update.kind.trim()) ||
@@ -766,11 +1031,25 @@ export class AcpProtocolDriver implements ProtocolDriver {
             }
           }
         }
-        const rawOut = update.rawOutput ?? (textParts.length > 0 ? textParts.join("\n") : undefined);
+        const rawOutRec =
+          update.rawOutput && typeof update.rawOutput === "object"
+            ? (update.rawOutput as Record<string, unknown>)
+            : undefined;
+        // Grok's shell results carry raw bytes in `output`; the readable text is `output_for_prompt`.
+        const rawOut =
+          typeof rawOutRec?.output_for_prompt === "string"
+            ? rawOutRec.output_for_prompt
+            : update.rawOutput ?? (textParts.length > 0 ? textParts.join("\n") : undefined);
+        const exitCode = typeof rawOutRec?.exit_code === "number" ? rawOutRec.exit_code : undefined;
         this.opts.callbacks.onToolResult({
           callId,
           output: rawOut,
-          isError: status === "failed" || status === "error" || status === "cancelled",
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          isError:
+            status === "failed" ||
+            status === "error" ||
+            status === "cancelled" ||
+            (exitCode !== undefined && exitCode !== 0),
           diff: diffText ? parseUnifiedDiffPreview(diffText) : undefined,
         });
       }
@@ -878,6 +1157,17 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
   private handleServerRequest(req: JsonRpcRequestMessage): void {
     if (req.method !== "session/request_permission") {
+      const params = (req.params as Record<string, unknown> | undefined) ?? {};
+      if (/exit_plan_mode$/.test(req.method)) {
+        // Grok asks its client to approve a finished plan. hq2 has no plan-approval card yet, so the
+        // plan is shown in the transcript and declining keeps the agent in plan mode; the turn then
+        // ends `cancelled`, which surfaces as needs-you with the reason.
+        const plan = typeof params.planContent === "string" ? params.planContent.trim() : "";
+        this.turnPlanHeld = plan;
+        if (plan) this.opts.callbacks.onAssistantMessage(`Plan ready for review:\n\n${plan}`);
+      } else if (this.turnActive) {
+        this.turnRefusedClientRequest = req.method.replace(/^_?x\.ai\//, "").replace(/_/g, " ");
+      }
       this.rpc?.respondError(req.id, -32601, `Unsupported client method: ${req.method}`);
       return;
     }
@@ -899,19 +1189,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
       (typeof toolCall.title === "string" && toolCall.title.trim()) ||
       (typeof toolCall.kind === "string" && toolCall.kind.trim()) ||
       "Tool";
+    const nativeToolName = xaiToolName(toolCall);
     const toolKind = typeof toolCall.kind === "string" ? toolCall.kind.trim().toLowerCase() : "";
-    const rawInputForDeny = toolCall.rawInput;
-    const rawCmdForDeny =
-      typeof rawInputForDeny === "string"
-        ? rawInputForDeny
-        : rawInputForDeny && typeof rawInputForDeny === "object"
-          ? (() => {
-              const rec = rawInputForDeny as Record<string, unknown>;
-              if (typeof rec.command === "string") return rec.command;
-              if (typeof rec.CommandLine === "string") return rec.CommandLine;
-              return "";
-            })()
-          : "";
+    const rawCmdForDeny = extractAcpCommand(toolCall.rawInput);
     const deniedTools = this.opts.acpConfig?.deniedTools;
     if (deniedTools && deniedTools.length > 0) {
       const lowerName = toolName.toLowerCase();
@@ -932,16 +1212,38 @@ export class AcpProtocolDriver implements ProtocolDriver {
                 lowerCmd.includes(`| ${prefix}`)),
           );
         }
-        return lowerName === dl || toolKind === dl;
+        return lowerName === dl || toolKind === dl || nativeToolName?.toLowerCase() === dl;
       });
       if (matchedDenied) {
-        const denyOpt = acpOptions.find((o) => mapAcpOptionKind(o.kind) === "deny");
+        if (this.turnActive) this.turnDenial = { tool: nativeToolName ?? toolName, byPolicy: true };
+        const denyOpt =
+          acpOptions.find((o) => o.kind.toLowerCase() === "reject_once") ??
+          acpOptions.find((o) => mapAcpOptionKind(o.kind) === "deny");
         this.rpc?.respondResult(
           req.id,
           denyOpt
             ? { outcome: { outcome: "selected", optionId: denyOpt.optionId } }
             : { outcome: { outcome: "cancelled" } },
         );
+        return;
+      }
+    }
+
+    // hq2's own safe commands (e.g. `hq2 board`), approved only when the request is exactly that
+    // command: no chaining, pipes, redirects or substitutions that could smuggle another command.
+    const autoAllowed = this.opts.acpConfig?.autoAllowedTools;
+    if (autoAllowed && autoAllowed.length > 0) {
+      const cmd = rawCmdForDeny.trim();
+      const matched =
+        cmd.length > 0 &&
+        !SHELL_CHAINING_RE.test(cmd) &&
+        autoAllowed.some((rule) => {
+          const m = /^command\((.+)\)$/.exec(rule.trim());
+          return Boolean(m?.[1] && commandMatchesPrefix(cmd, m[1].trim()));
+        });
+      const allowOnce = acpOptions.find((o) => o.kind.toLowerCase() === "allow_once");
+      if (matched && allowOnce) {
+        this.rpc?.respondResult(req.id, { outcome: { outcome: "selected", optionId: allowOnce.optionId } });
         return;
       }
     }
@@ -999,7 +1301,12 @@ export class AcpProtocolDriver implements ProtocolDriver {
         decision: "allow_always",
       });
     }
-    this.pendingPermissions.set(interactionId, { rpcId: req.id, options: acpOptions, alwaysOptionId });
+    this.pendingPermissions.set(interactionId, {
+      rpcId: req.id,
+      toolName: nativeToolName ?? toolName,
+      options: acpOptions,
+      alwaysOptionId,
+    });
 
     const proposedEdit = extractProposedEditFromToolInput(toolName, rawInput);
     const interaction: PendingInteraction = {

@@ -1189,10 +1189,11 @@ export class ProtocolSessionManager {
         cwd: entry.session.cwd,
         env,
         resumeSessionId:
-          entry.session.harnessSessionId &&
+          built.acpConfig?.resumeSessionId ??
+          (entry.session.harnessSessionId &&
           (entry.session.harnessSessionPersisted || entry.session.importedFrom)
             ? entry.session.harnessSessionId
-            : undefined,
+            : undefined),
         acpConfig: built.acpConfig,
         spawnProcess: this.spawnProcess,
         callbacks,
@@ -1437,7 +1438,9 @@ export class ProtocolSessionManager {
         entry.turnCompletedInRun = true;
         this.finishActiveThinking(entry);
         this.finishActiveAssistant(entry);
-        store.markRunningToolsFinished(entry.turnFailedError ? "error" : "ok");
+        store.markRunningToolsFinished(
+          entry.turnFailedError || (meta?.needsAttention && !meta.interrupted) ? "error" : "ok",
+        );
 
         if (
           meta &&
@@ -1464,6 +1467,15 @@ export class ProtocolSessionManager {
             timestamp: new Date().toISOString(),
           });
         }
+        const needsAttention = meta?.needsAttention?.trim() || undefined;
+        if (needsAttention && !meta?.interrupted) {
+          store.push({
+            id: store.nextId("n"),
+            kind: "notice",
+            text: needsAttention,
+            timestamp: new Date().toISOString(),
+          });
+        }
 
         const quotaSig = entry.turnQuotaExhaustedSignal;
         const hadError = Boolean(entry.turnFailedError);
@@ -1473,7 +1485,7 @@ export class ProtocolSessionManager {
         );
         const hasTokens = (meta?.inputTokens ?? 0) > 0 || (meta?.outputTokens ?? 0) > 0;
         const hadApiActivity = hasTokens || (!promptWasSlash && entry.turnHadModelActivity);
-        const succeeded = !quotaSig && !hadError && !meta?.interrupted;
+        const succeeded = !quotaSig && !hadError && !meta?.interrupted && !needsAttention;
         entry.busy = false;
         const transport = entry.driver?.transport;
         const acceptsBackgroundRequests =
@@ -1506,8 +1518,12 @@ export class ProtocolSessionManager {
         }
         if (entry.pendingInteractions.size > 0) {
           this.refreshInteractionStatus(entry, "Working");
+        } else if (hadError) {
+          this.hooks.onStatusChange(entry.sessionId, "crashed", errDetail);
+        } else if (needsAttention && !meta?.interrupted) {
+          this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", needsAttention);
         } else {
-          this.hooks.onStatusChange(entry.sessionId, hadError ? "crashed" : "completed", errDetail);
+          this.hooks.onStatusChange(entry.sessionId, "completed", errDetail);
         }
         this.hooks.onTurnCompleted(entry.sessionId, {
           succeeded,
