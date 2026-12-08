@@ -10,7 +10,7 @@ import type {
 type TranscriptItem = SessionTranscriptSnapshot["items"][number];
 import { getActiveThemeName, statusGlyph, T } from "../tokens.js";
 import { truncateToWidth } from "../text-wrap.js";
-import { formatHumanStatus, type ComposerAudiencePreview } from "./model.js";
+import { canInterruptSession, formatHumanStatus, type ComposerAudiencePreview } from "./model.js";
 import {
   nativeScrollbarOptions,
   useHq2MarkdownStyle,
@@ -312,7 +312,7 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         flexDirection="row"
         justifyContent="space-between"
       >
-        <text onMouseDown={props.onBack}>
+        <text flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" onMouseDown={props.onBack}>
           <span fg={T.ink}>
             <b>{session.name}</b>
           </span>
@@ -321,8 +321,8 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
           <span fg={g.color}>  ·  {formatHumanStatus(session.status)}</span>
           <span fg={T.muted}>  ·  {truncateToWidth(meta, Math.max(12, Math.floor(innerW * 0.36)))}</span>
         </text>
-        <box flexDirection="row" gap={2}>
-          {session.status === "working" ? (
+        <box flexDirection="row" flexShrink={0} gap={2}>
+          {canInterruptSession(session, transcript ?? undefined) ? (
             <text fg={T.dim} onMouseDown={props.onInterrupt}>
               /interrupt
             </text>

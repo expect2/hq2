@@ -5927,17 +5927,17 @@ export class Hq2Daemon {
       this.protocolManager.hasPendingPermission(session.id)
     ) {
       const lowered = input.trim().toLowerCase();
-      if (lowered === "1" || lowered === "y") {
-        this.protocolManager.respondInteraction(session.id, { decision: "allow" });
-        return { delivered: true, steered: false, queued: false };
-      }
-      if (lowered === "a") {
-        this.protocolManager.respondInteraction(session.id, { decision: "allow_always" });
-        return { delivered: true, steered: false, queued: false };
-      }
-      if (lowered === "n" || lowered === "escape") {
-        this.protocolManager.respondInteraction(session.id, { decision: "deny" });
-        return { delivered: true, steered: false, queued: false };
+      const decision =
+        lowered === "1" || lowered === "y" ? "allow" :
+        lowered === "a" ? "allow_always" :
+        lowered === "n" || lowered === "escape" ? "deny" : undefined;
+      if (decision) {
+        const delivered = this.protocolManager.respondInteraction(session.id, { decision });
+        if (!delivered) {
+          return { delivered, steered: false, queued: false, rejected: true,
+            error: `The request did not accept "${lowered}". Review its options in Activity.` };
+        }
+        return { delivered, steered: false, queued: false };
       }
     }
 

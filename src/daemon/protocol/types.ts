@@ -109,7 +109,7 @@ export interface ProtocolDriver {
     source?: UserMessageSource,
     steerSeq?: number,
   ): Promise<boolean | { rejected: true; error?: string }>;
-  interruptTurn?(): Promise<boolean>;
+  interruptTurn?(options?: { withdrawBackgroundRequests?: boolean }): Promise<boolean>;
   respondInteraction(
     interactionId: string,
     response: InteractionResponsePayload,

@@ -740,13 +740,13 @@ export class ProtocolSessionManager {
   }
 
   /**
-   * Gracefully interrupts the currently running turn without tearing down persistent drivers.
+   * Explicit user Interrupt also withdraws outstanding ACP requests after the turn ends.
    */
   async interruptTurn(sessionId: string): Promise<boolean> {
     const entry = this.entries.get(sessionId);
     if (!entry?.driver?.interruptTurn || !this.isBusy(sessionId)) return false;
-    entry.activeAction = "Interrupting…";
-    const ok = await entry.driver.interruptTurn();
+    if (entry.busy) entry.activeAction = "Interrupting…";
+    const ok = await entry.driver.interruptTurn({ withdrawBackgroundRequests: true });
     if (ok) {
       this.appendNotice(sessionId, "Interrupt requested");
     }

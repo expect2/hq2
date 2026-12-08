@@ -1152,7 +1152,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     await manager.stopAll();
   });
 
-  it("routes each ACP permission to its original typed RPC and native option, including reused IDs", async () => {
+  async function startAcpPermissionRun() {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-acp-routing-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
     const proc = new FakeChildProcess(true);
@@ -1168,15 +1168,50 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     const session = makeSession({ harness: "agy", settings: {} });
     await manager.sendMessage(session, "Inspect scratch.txt");
     const toolCall = { toolCallId: "read-1", title: "Read scratch.txt", kind: "read", status: "pending" };
-    proc.emitStdout({ method: "session/update", params: { sessionId: "scratch", update: { sessionUpdate: "tool_call", ...toolCall } } });
-    expect(manager.getTranscript(session).pendingInteraction).toBeNull();
-
     function request(id: number | string) {
       proc.emitStdout({ id, method: "session/request_permission", params: { sessionId: "scratch", toolCall, options: [
         { optionId: "yes-7", name: "Approve", kind: "allow_once" },
         { optionId: "no-9", name: "Deny", kind: "reject_once" },
       ] } });
     }
+    return { manager, session, proc, rpcLog, request, toolCall };
+  }
+
+  it("interrupts outstanding ACP requests after the foreground result and drains queued work once", async () => {
+    const { manager, session, proc, rpcLog, request } = await startAcpPermissionRun();
+    const prompts = () => rpcLog.filter(frame => frame.method === "session/prompt");
+    request(90);
+    request("90");
+    expect(await manager.sendMessage(session, "queued follow-up")).toMatchObject({ queued: true });
+    proc.emitStdout({ id: prompts()[0]!.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(manager.getActiveRunSeq(session.id)).toBeNull());
+    const pending = manager.getPendingInteractions(session.id);
+    expect(pending).toHaveLength(2);
+    expect(prompts()).toHaveLength(1);
+
+    expect(await manager.interruptTurn(session.id)).toBe(true);
+    expect(rpcLog.filter(frame => frame.id === 90 || frame.id === "90")).toEqual(
+      [90, "90"].map(id => ({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } })),
+    );
+    expect(manager.respondInteraction(session.id, { interactionId: pending[0]!.id, decision: "allow" })).toBe(false);
+    await vi.waitFor(() => expect(prompts()).toHaveLength(2));
+    expect(prompts()[1]!.params).toMatchObject({ prompt: [{ text: "queued follow-up" }] });
+    const transcript = manager.getTranscript(session);
+    expect(transcript.pendingInteraction).toBeNull();
+    expect(transcript.queuedMessages).toEqual([]);
+    expect(transcript.items.filter(item => item.kind === "permission")).toMatchObject([
+      { status: "withdrawn" }, { status: "withdrawn" },
+    ]);
+    proc.emitStdout({ id: prompts()[1]!.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(manager.isBusy(session.id)).toBe(false));
+    expect(await manager.interruptTurn(session.id)).toBe(false);
+    expect(prompts()).toHaveLength(2);
+  });
+
+  it("routes each ACP permission to its original typed RPC and native option, including reused IDs", async () => {
+    const { manager, session, proc, rpcLog, request, toolCall } = await startAcpPermissionRun();
+    proc.emitStdout({ method: "session/update", params: { sessionId: "scratch", update: { sessionUpdate: "tool_call", ...toolCall } } });
+    expect(manager.getTranscript(session).pendingInteraction).toBeNull();
     request(90);
     request("90");
     const pending = manager.getTranscript(session).pendingInteractions!;
@@ -1198,20 +1233,33 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       ] },
     });
     expect(answer(manager.getTranscript(session).pendingInteraction!.id, "allow_always")).toBe(true);
-    for (const id of ["scope-1", "scope-2"]) {
+    function scopedRequest(id: string) {
       proc.emitStdout({
         id, method: "session/request_permission",
         params: { sessionId: "scratch", toolCall: { ...toolCall, title: "Read" }, options: [
           { optionId: "hq2_allow_always", name: "Approve this directory", kind: "allow_always" },
+          { optionId: "never-here", name: "Always reject in this directory", kind: "reject_always" },
         ] },
       });
-      const scoped = manager.getTranscript(session).pendingInteraction!;
-      expect(scoped?.options.map(o => o.id)).toHaveLength(2);
-      expect(new Set(scoped.options.map(o => o.id)).size).toBe(2);
-      expect(manager.respondInteraction(session.id, { interactionId: scoped.id, decision: "allow" })).toBe(false);
-      expect(rpcLog.some(m => m.id === id)).toBe(false);
-      expect(answer(scoped.id, "hq2_allow_always")).toBe(true);
+      return manager.getTranscript(session).pendingInteraction!;
     }
+    const scoped = scopedRequest("scope-1");
+    expect(new Set(scoped.options.map(o => o.id)).size).toBe(3);
+    expect(manager.respondPermission(session.id, "allow")).toBe(false);
+    expect(rpcLog.some(m => m.id === "scope-1")).toBe(false);
+    expect(manager.getTranscript(session).pendingInteraction?.id).toBe(scoped.id);
+    expect(answer(scoped.id, "hq2_allow_always")).toBe(true);
+    expect(rpcLog.find(m => m.id === "scope-1")?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "hq2_allow_always" },
+    });
+    const permanentDeny = scopedRequest("scope-2");
+    expect(manager.respondPermission(session.id, "deny")).toBe(false);
+    expect(rpcLog.some(m => m.id === "scope-2")).toBe(false);
+    expect(manager.getTranscript(session).pendingInteraction?.id).toBe(permanentDeny.id);
+    expect(answer(permanentDeny.id, "never-here")).toBe(true);
+    expect(rpcLog.find(m => m.id === "scope-2")?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "never-here" },
+    });
 
     proc.emitStdout({
       id: "empty", method: "session/request_permission", params: { sessionId: "scratch", toolCall, options: [] },

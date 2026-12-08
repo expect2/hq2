@@ -588,8 +588,15 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
   }
 
-  async interruptTurn(): Promise<boolean> {
-    if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
+  async interruptTurn(options?: { withdrawBackgroundRequests?: boolean }): Promise<boolean> {
+    if (!this.rpc || !this.acpSessionId) return false;
+    if (!this.turnActive) {
+      // Background requests can outlive session/prompt. Withdraw only the open
+      // requests on explicit Interrupt, leaving future requests actionable.
+      if (!options?.withdrawBackgroundRequests || this.pendingPermissions.size === 0) return false;
+      this.cancelPendingPermissions();
+      return this.pendingPermissions.size === 0;
+    }
     if (!this.rpc.notify("session/cancel", { sessionId: this.acpSessionId })) return false;
     this.cancellingTurn = true;
     this.cancelPendingPermissions();
@@ -626,25 +633,20 @@ export class AcpProtocolDriver implements ProtocolDriver {
       } else if (response.decision === "allow_session") {
         chosenOptionId = (scoped ?? allowOnce)?.optionId;
       } else if (response.decision === "allow") {
-        chosenOptionId = allowOnce?.optionId;
+        chosenOptionId = pending.options.find((o) => o.kind.toLowerCase() === "allow_once")?.optionId;
       } else if (response.decision === "deny") {
         chosenOptionId = pending.options.find((o) => o.kind === "reject_once")?.optionId;
       }
     }
 
-    if (!chosenOptionId && response.decision !== "deny") return false;
-    const ok = chosenOptionId
-      ? this.rpc.respondResult(pending.rpcId, {
-          outcome: {
-            outcome: "selected",
-            optionId: chosenOptionId,
-            ...(response.comment ? { comment: response.comment } : {}),
-          },
-        })
-      : this.rpc.respondResult(pending.rpcId, {
-          outcome: { outcome: "cancelled" },
-        });
-
+    if (!chosenOptionId) return false;
+    const ok = this.rpc.respondResult(pending.rpcId, {
+      outcome: {
+        outcome: "selected",
+        optionId: chosenOptionId,
+        ...(response.comment ? { comment: response.comment } : {}),
+      },
+    });
     if (!ok) return false;
     this.pendingPermissions.delete(interactionId);
     const chosenOpt = pending.options.find((o) => o.optionId === chosenOptionId);

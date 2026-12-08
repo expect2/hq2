@@ -2651,6 +2651,10 @@ export function Hq2App(props: Hq2AppProps) {
           return;
         }
         const decision = lower === "y" ? "allow" : lower === "a" ? "allow_always" : "deny";
+        if (decision === "allow" && target.harness === "agy" && !interaction.options.some(o => o.decision === "allow")) {
+          setNotice({ level: "warn", text: "No one-time approval is offered. Choose a listed option or press n to deny." });
+          return;
+        }
         confirmResponse(
           props.backend.respondInteraction({
             sessionId: req.sessionId,
