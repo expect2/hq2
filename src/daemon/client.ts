@@ -1,11 +1,20 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getHq2Paths } from "../shared/paths.js";
 import type { DaemonEvent, DaemonSnapshot } from "../shared/protocol.js";
-import { NdjsonRpcPeer } from "../shared/rpc-stdio.js";
+import { type Hq2HandshakePayload, NdjsonRpcPeer } from "../shared/rpc-stdio.js";
 
 export interface Hq2ClientOptions {
   hq2Home?: string;
@@ -13,7 +22,44 @@ export interface Hq2ClientOptions {
   connectTimeoutMs?: number;
 }
 
-function inspectExistingDaemonPid(pidPath: string): {
+export interface DaemonEndpoint {
+  hq2Home: string;
+  socketPath: string;
+  pidPath: string;
+}
+
+const START_LOCK_FILENAME = "hq2d.start.lock";
+const START_LOCK_STALE_MS = 15_000;
+
+export function resolveDaemonEndpoint(options?: { hq2Home?: string }): DaemonEndpoint {
+  const optHome = options?.hq2Home?.trim();
+  if (optHome) {
+    const paths = getHq2Paths(optHome);
+    return {
+      hq2Home: paths.home,
+      socketPath: paths.socketPath,
+      pidPath: paths.pidPath,
+    };
+  }
+  const envSocket = process.env.HQ2_SOCKET?.trim();
+  const envHome = process.env.HQ2_HOME?.trim();
+  const paths = getHq2Paths(envHome);
+  if (envSocket && envHome) {
+    const expectedSocket = resolve(paths.socketPath);
+    const providedSocket = resolve(envSocket);
+    if (expectedSocket !== providedSocket) {
+      throw new Error(
+        `hq2 endpoint mismatch: HQ2_SOCKET (${providedSocket}) disagrees with HQ2_HOME (${expectedSocket}). Unset one or use the preview launcher command.`,
+      );
+    }
+  }
+  const hq2Home = envSocket && !envHome ? dirname(resolve(envSocket)) : paths.home;
+  const socketPath = envSocket ? resolve(envSocket) : paths.socketPath;
+  const pidPath = envSocket && !envHome ? resolve(hq2Home, "hq2d.pid") : paths.pidPath;
+  return { hq2Home, socketPath, pidPath };
+}
+
+export function inspectExistingDaemonPid(pidPath: string): {
   pid: number | null;
   alive: boolean;
   sandboxBlocked: boolean;
@@ -44,6 +90,210 @@ function inspectExistingDaemonPid(pidPath: string): {
   }
 }
 
+export function resolveDaemonEntryPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "entry.ts"),
+    resolve(here, "..", "..", "dist", "hq2d.mjs"),
+    resolve(here, "hq2d.mjs"),
+  ];
+  return candidates.find((c) => existsSync(c)) ?? candidates[0]!;
+}
+
+export function spawnBackgroundDaemon(options: {
+  hq2Home: string;
+  hostAlias?: string;
+  ide2Bin?: string;
+}): void {
+  const entry = resolveDaemonEntryPath();
+  const args: string[] = [entry];
+  if (options.hostAlias?.trim()) {
+    args.push("--host-alias", options.hostAlias.trim());
+  }
+  if (options.ide2Bin?.trim()) {
+    args.push("--ide2-bin", options.ide2Bin.trim());
+  }
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HQ2_HOME: options.hq2Home,
+  };
+  // Never inherit transient agent session identity into the persistent host supervisor
+  delete childEnv.HQ2_SESSION_ID;
+  delete childEnv.HQ2_SESSION_KIND;
+  delete childEnv.HQ2_WORK_ID;
+  delete childEnv.HQ2_BOARD_PROFILE;
+
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: "ignore",
+    env: childEnv,
+  });
+  child.unref();
+}
+
+export function connectUnixSocket(socketPath: string): Promise<Socket> {
+  if (!existsSync(socketPath)) {
+    return Promise.reject(new Error("hq2d socket not found"));
+  }
+  return new Promise<Socket>((resolveConn, rejectConn) => {
+    const s = createConnection(socketPath);
+    const onError = (err: Error) => {
+      s.off("connect", onConnect);
+      rejectConn(err);
+    };
+    const onConnect = () => {
+      s.off("error", onError);
+      resolveConn(s);
+    };
+    s.once("error", onError);
+    s.once("connect", onConnect);
+  });
+}
+
+function isStartLockStale(lockPath: string): boolean {
+  try {
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs > START_LOCK_STALE_MS) {
+      return true;
+    }
+    const raw = readFileSync(lockPath, "utf8").trim();
+    const pid = Number.parseInt(raw, 10);
+    if (Number.isFinite(pid) && pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EPERM") return false;
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function tryAcquireStartLock(hq2Home: string): string | null {
+  mkdirSync(hq2Home, { recursive: true });
+  const lockPath = resolve(hq2Home, START_LOCK_FILENAME);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, `${process.pid}\n`, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      return lockPath;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        return null;
+      }
+      if (!isStartLockStale(lockPath)) {
+        return null;
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function releaseStartLock(lockPath: string | null): void {
+  if (!lockPath) return;
+  try {
+    unlinkSync(lockPath);
+  } catch {
+    // ignore
+  }
+}
+
+export async function connectOrStartDaemonSocket(options?: {
+  hq2Home?: string;
+  autoStart?: boolean;
+  allowStartInsideSession?: boolean;
+  connectTimeoutMs?: number;
+  hostAlias?: string;
+  ide2Bin?: string;
+}): Promise<{ socket: Socket; endpoint: DaemonEndpoint }> {
+  const endpoint = resolveDaemonEndpoint({ hq2Home: options?.hq2Home });
+  const autoStart = options?.autoStart ?? true;
+  const connectTimeoutMs = options?.connectTimeoutMs ?? 8_000;
+
+  let initialError: unknown;
+  try {
+    const socket = await connectUnixSocket(endpoint.socketPath);
+    return { socket, endpoint };
+  } catch (err) {
+    initialError = err;
+    if (!autoStart) throw err;
+  }
+
+  const existing = inspectExistingDaemonPid(endpoint.pidPath);
+  const errCode = (initialError as NodeJS.ErrnoException | undefined)?.code;
+  if (existing.sandboxBlocked || errCode === "EPERM" || errCode === "EACCES") {
+    const pidLabel = existing.pid ? ` (pid ${existing.pid})` : "";
+    throw new Error(
+      `Unable to connect to running hq2d${pidLabel} at ${endpoint.socketPath}: socket access blocked by command sandbox. Re-run this hq2 command outside the sandbox (e.g. BypassSandbox: true).`,
+    );
+  }
+
+  const canSpawn =
+    !existing.alive && (options?.allowStartInsideSession === true || !process.env.HQ2_SESSION_ID);
+
+  let lockPath: string | null = null;
+  let spawned = false;
+
+  const maybeSpawnOnce = () => {
+    if (spawned || !canSpawn) return;
+    if (inspectExistingDaemonPid(endpoint.pidPath).alive) return;
+    lockPath = tryAcquireStartLock(endpoint.hq2Home);
+    if (!lockPath) return;
+    if (!inspectExistingDaemonPid(endpoint.pidPath).alive) {
+      spawnBackgroundDaemon({
+        hq2Home: endpoint.hq2Home,
+        hostAlias: options?.hostAlias,
+        ide2Bin: options?.ide2Bin,
+      });
+      spawned = true;
+    }
+  };
+
+  maybeSpawnOnce();
+
+  const waitBudget =
+    existing.alive && !options?.allowStartInsideSession
+      ? Math.min(connectTimeoutMs, 2_500)
+      : connectTimeoutMs;
+  const deadline = Date.now() + waitBudget;
+  let lastError: unknown = initialError;
+
+  try {
+    while (Date.now() < deadline) {
+      await delay(100);
+      try {
+        const socket = await connectUnixSocket(endpoint.socketPath);
+        return { socket, endpoint };
+      } catch (err) {
+        lastError = err;
+        if (!lockPath && canSpawn && !spawned) {
+          maybeSpawnOnce();
+        }
+      }
+    }
+  } finally {
+    releaseStartLock(lockPath);
+  }
+
+  throw new Error(
+    `Unable to connect to hq2d at ${endpoint.socketPath}: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+  );
+}
+
 /**
  * Stateless NDJSON Unix-socket RPC client connecting any `hq2` CLI or TUI instance
  * to the local `hq2d` background daemon (auto-starting `hq2d` if not already running).
@@ -51,6 +301,7 @@ function inspectExistingDaemonPid(pidPath: string): {
 export class Hq2Client {
   private socket: Socket | null = null;
   private peer: NdjsonRpcPeer | null = null;
+  private handshakeMeta: Hq2HandshakePayload | null = null;
   private readonly socketPath: string;
   private readonly pidPath: string;
   private readonly hq2Home: string;
@@ -59,31 +310,20 @@ export class Hq2Client {
   private readonly eventListeners = new Set<(event: DaemonEvent) => void>();
 
   constructor(options?: Hq2ClientOptions) {
-    const optHome = options?.hq2Home?.trim();
-    if (optHome) {
-      const paths = getHq2Paths(optHome);
-      this.hq2Home = paths.home;
-      this.socketPath = paths.socketPath;
-      this.pidPath = paths.pidPath;
-    } else {
-      const envSocket = process.env.HQ2_SOCKET?.trim();
-      const envHome = process.env.HQ2_HOME?.trim();
-      const paths = getHq2Paths(envHome);
-      if (envSocket && envHome) {
-        const expectedSocket = resolve(paths.socketPath);
-        const providedSocket = resolve(envSocket);
-        if (expectedSocket !== providedSocket) {
-          throw new Error(
-            `hq2 endpoint mismatch: HQ2_SOCKET (${providedSocket}) disagrees with HQ2_HOME (${expectedSocket}). Unset one or use the preview launcher command.`,
-          );
-        }
-      }
-      this.hq2Home = envSocket && !envHome ? dirname(resolve(envSocket)) : paths.home;
-      this.socketPath = envSocket ? resolve(envSocket) : paths.socketPath;
-      this.pidPath = envSocket && !envHome ? resolve(this.hq2Home, "hq2d.pid") : paths.pidPath;
-    }
+    const endpoint = resolveDaemonEndpoint({ hq2Home: options?.hq2Home });
+    this.hq2Home = endpoint.hq2Home;
+    this.socketPath = endpoint.socketPath;
+    this.pidPath = endpoint.pidPath;
     this.autoStart = options?.autoStart ?? true;
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 8_000;
+  }
+
+  get handshake(): Hq2HandshakePayload | null {
+    return this.handshakeMeta;
+  }
+
+  hasCapability(capability: string): boolean {
+    return Boolean(this.handshakeMeta?.capabilities?.includes(capability));
   }
 
   async connect(): Promise<void> {
@@ -109,21 +349,41 @@ export class Hq2Client {
 
     // Never spawn a second daemon if hq2d is already alive (e.g. still booting) or
     // when invoked from inside an agent session where hq2d is guaranteed to own us.
-    if (!existing.alive && !process.env.HQ2_SESSION_ID) {
-      this.spawnBackgroundDaemon();
-    }
+    const canSpawn = !existing.alive && !process.env.HQ2_SESSION_ID;
+    let lockPath: string | null = null;
+    let spawned = false;
+
+    const maybeSpawnOnce = () => {
+      if (spawned || !canSpawn) return;
+      if (inspectExistingDaemonPid(this.pidPath).alive) return;
+      lockPath = tryAcquireStartLock(this.hq2Home);
+      if (!lockPath) return;
+      if (!inspectExistingDaemonPid(this.pidPath).alive) {
+        spawnBackgroundDaemon({ hq2Home: this.hq2Home });
+        spawned = true;
+      }
+    };
+
+    maybeSpawnOnce();
 
     const waitBudget = existing.alive ? Math.min(this.connectTimeoutMs, 2_500) : this.connectTimeoutMs;
     const deadline = Date.now() + waitBudget;
     let lastError: unknown = initialError;
-    while (Date.now() < deadline) {
-      await delay(120);
-      try {
-        await this.tryConnectOnce();
-        return;
-      } catch (err) {
-        lastError = err;
+    try {
+      while (Date.now() < deadline) {
+        await delay(120);
+        try {
+          await this.tryConnectOnce();
+          return;
+        } catch (err) {
+          lastError = err;
+          if (!lockPath && canSpawn && !spawned) {
+            maybeSpawnOnce();
+          }
+        }
       }
+    } finally {
+      releaseStartLock(lockPath);
     }
 
     throw new Error(
@@ -156,26 +416,11 @@ export class Hq2Client {
       this.socket.destroy();
       this.socket = null;
     }
+    this.handshakeMeta = null;
   }
 
   private async tryConnectOnce(): Promise<void> {
-    if (!existsSync(this.socketPath)) {
-      throw new Error("hq2d socket not found");
-    }
-
-    const socket = await new Promise<Socket>((resolveConn, rejectConn) => {
-      const s = createConnection(this.socketPath);
-      const onError = (err: Error) => {
-        s.off("connect", onConnect);
-        rejectConn(err);
-      };
-      const onConnect = () => {
-        s.off("error", onError);
-        resolveConn(s);
-      };
-      s.once("error", onError);
-      s.once("connect", onConnect);
-    });
+    const socket = await connectUnixSocket(this.socketPath);
 
     const peer = new NdjsonRpcPeer(socket, socket, {
       role: "client",
@@ -204,30 +449,12 @@ export class Hq2Client {
       }
       this.socket = socket;
       this.peer = peer;
+      this.handshakeMeta = meta;
     } catch (err) {
       peer.dispose();
       socket.destroy();
       throw err;
     }
-  }
-
-  private spawnBackgroundDaemon(): void {
-    const here = dirname(fileURLToPath(import.meta.url));
-    const candidates = [
-      resolve(here, "entry.ts"),
-      resolve(here, "..", "..", "dist", "hq2d.mjs"),
-      resolve(here, "hq2d.mjs"),
-    ];
-    const entry = candidates.find((c) => existsSync(c)) ?? candidates[0]!;
-    const child = spawn(process.execPath, [entry], {
-      detached: true,
-      stdio: "ignore",
-      env: {
-        ...process.env,
-        HQ2_HOME: this.hq2Home,
-      },
-    });
-    child.unref();
   }
 }
 
