@@ -683,31 +683,37 @@ describe("Antigravity (agy) teleport state bundler & importer", () => {
     });
     expect(existsSync(join(dstBrain, "metadata.json"))).toBe(true);
   });
-});
 
-describe("Grok, unknown/plugin harnesses, and context handoff prompt fallback", () => {
-  it("bundles Grok local session state when present and returns fallback-only when absent", async () => {
-    const srcHome = makeTempDir("hq2-grok-src-");
-    const dstHome = makeTempDir("hq2-grok-dst-");
-    const srcCwd = "/Users/alice/grok-app";
-    const dstCwd = "/home/bob/grok-app";
-    const sid = "55555555-6666-7777-8888-999999999999";
+  it("exports & imports conversations/<sid>.db (+ wal/shm/pb) and annotations/<sid>.pbtxt, cleans stale wal/shm, and detects db-only collisions", async () => {
+    const srcHome = makeTempDir("hq2-agy-db-src-");
+    const dstHome = makeTempDir("hq2-agy-db-dst-");
+    const srcCwd = join(srcHome, "git", "hq");
+    const dstCwd = "/srv/work/hq";
+    const sid = "44444444-5555-6666-7777-999999999999";
 
-    const session = makeSession({ harness: "grok", cwd: srcCwd, harnessSessionId: sid });
+    const srcAgy = join(srcHome, ".gemini", "antigravity-cli");
+    mkdirSync(join(srcAgy, "conversations"), { recursive: true });
+    mkdirSync(join(srcAgy, "annotations"), { recursive: true });
+    mkdirSync(join(srcAgy, "brain", sid), { recursive: true });
 
-    // Without local disk state -> fallback-only
-    const emptyExport = await exportHarnessTeleportState({ session, homeDir: srcHome });
-    expect(emptyExport.kind).toBe("fallback-only");
+    const dbBytes = Buffer.from("SQLite format 3\0mock-db-v1");
+    const walBytes = Buffer.from("wal-bytes-v1");
+    const shmBytes = Buffer.from("shm-bytes-v1");
+    const pbBytes = Buffer.from("pb-bytes-v1");
+    const annotationText = 'title: "Teleported Agy"\narchived: false\n';
 
-    // With local disk state under ~/.grok/sessions/<encodedCwd>/<sid>/
-    const srcSessionDir = join(srcHome, ".grok", "sessions", encodeURIComponent(srcCwd), sid);
-    mkdirSync(srcSessionDir, { recursive: true });
+    writeFileSync(join(srcAgy, "conversations", `${sid}.db`), dbBytes);
+    writeFileSync(join(srcAgy, "conversations", `${sid}.db-wal`), walBytes);
+    writeFileSync(join(srcAgy, "conversations", `${sid}.db-shm`), shmBytes);
+    writeFileSync(join(srcAgy, "conversations", `${sid}.pb`), pbBytes);
+    writeFileSync(join(srcAgy, "annotations", `${sid}.pbtxt`), annotationText, "utf8");
     writeFileSync(
-      join(srcSessionDir, "summary.json"),
-      JSON.stringify({ cwd: srcCwd, title: "Grok refactor", info: { cwd: `${srcCwd}/src` } }),
+      join(srcAgy, "brain", sid, "metadata.json"),
+      JSON.stringify({ cwd: srcCwd, workspace: srcCwd }),
       "utf8",
     );
 
+    const session = makeSession({ harness: "agy", cwd: srcCwd, harnessSessionId: sid });
     const exported = await exportHarnessTeleportState({ session, homeDir: srcHome });
     expect(exported.kind).toBe("archive");
     if (exported.kind !== "archive") throw new Error("expected archive");
@@ -721,16 +727,28 @@ describe("Grok, unknown/plugin harnesses, and context handoff prompt fallback", 
       targetCwd: dstCwd,
     });
 
-    const dstSummary = JSON.parse(
-      readFileSync(
-        join(dstHome, ".grok", "sessions", encodeURIComponent(dstCwd), sid, "summary.json"),
-        "utf8",
-      ),
-    ) as { cwd: string; info: { cwd: string } };
-    expect(dstSummary.cwd).toBe(dstCwd);
-    expect(dstSummary.info.cwd).toBe(`${dstCwd}/src`);
+    const dstAgy = join(dstHome, ".gemini", "antigravity-cli");
+    expect(readFileSync(join(dstAgy, "conversations", `${sid}.db`))).toEqual(dbBytes);
+    expect(readFileSync(join(dstAgy, "conversations", `${sid}.db-wal`))).toEqual(walBytes);
+    expect(readFileSync(join(dstAgy, "conversations", `${sid}.db-shm`))).toEqual(shmBytes);
+    expect(readFileSync(join(dstAgy, "conversations", `${sid}.pb`))).toEqual(pbBytes);
+    expect(readFileSync(join(dstAgy, "annotations", `${sid}.pbtxt`), "utf8")).toBe(annotationText);
+    expect(
+      (JSON.parse(readFileSync(join(dstAgy, "brain", sid, "metadata.json"), "utf8")) as { cwd: string })
+        .cwd,
+    ).toBe(dstCwd);
 
-    // Collision refusal
+    // DB-only collision detection: even if brain/ is removed on target, existing conversations/<sid>.db triggers collision
+    rmSync(join(dstAgy, "brain", sid), { recursive: true, force: true });
+    const dbProbe = probeHarnessTeleportCollision({
+      harness: "agy",
+      harnessSessionId: sid,
+      targetHome: dstHome,
+      targetCwd: dstCwd,
+    });
+    expect(dbProbe.collides).toBe(true);
+    expect(dbProbe.existingPath).toBe(join(dstAgy, "conversations", `${sid}.db`));
+
     await expect(
       importHarnessTeleportState({
         session,
@@ -741,6 +759,193 @@ describe("Grok, unknown/plugin harnesses, and context handoff prompt fallback", 
         targetCwd: dstCwd,
       }),
     ).rejects.toBeInstanceOf(TeleportCollisionError);
+
+    // Export succeeds with ONLY conversations/<sid>.db (no brain/, no wal/shm), and round-trip removes stale target wal/shm
+    rmSync(join(srcAgy, "brain", sid), { recursive: true, force: true });
+    rmSync(join(srcAgy, "conversations", `${sid}.db-wal`), { force: true });
+    rmSync(join(srcAgy, "conversations", `${sid}.db-shm`), { force: true });
+    const dbV2Bytes = Buffer.from("SQLite format 3\0mock-db-v2-checkpointed");
+    writeFileSync(join(srcAgy, "conversations", `${sid}.db`), dbV2Bytes);
+
+    const exportedDbOnly = await exportHarnessTeleportState({ session, homeDir: srcHome });
+    expect(exportedDbOnly.kind).toBe("archive");
+    if (exportedDbOnly.kind !== "archive") throw new Error("expected archive");
+
+    await importHarnessTeleportState({
+      session,
+      archiveTarGz: exportedDbOnly.archiveTarGz,
+      sourceHome: srcHome,
+      sourceCwd: srcCwd,
+      targetHome: dstHome,
+      targetCwd: dstCwd,
+      allowKnownRoundTrip: true,
+    });
+
+    expect(readFileSync(join(dstAgy, "conversations", `${sid}.db`))).toEqual(dbV2Bytes);
+    expect(existsSync(join(dstAgy, "conversations", `${sid}.db-wal`))).toBe(false);
+    expect(existsSync(join(dstAgy, "conversations", `${sid}.db-shm`))).toBe(false);
+  });
+});
+
+describe("Grok, unknown/plugin harnesses, and context handoff prompt fallback", () => {
+  it("bundles Grok %2F... session dir, rewrites summary.json/prompt_context.json/jsonl, skips .lock files, and enforces collisions + round-trip", async () => {
+    const srcHome = makeTempDir("hq2-grok-src-");
+    const dstHome = makeTempDir("hq2-grok-dst-");
+    const srcCwd = join(srcHome, "git", "hq");
+    const dstCwd = "/srv/work/hq";
+    const sid = "55555555-6666-7777-8888-999999999999";
+
+    const session = makeSession({ harness: "grok", cwd: srcCwd, harnessSessionId: sid });
+
+    // Without local disk state -> fallback-only
+    const emptyExport = await exportHarnessTeleportState({ session, homeDir: srcHome });
+    expect(emptyExport.kind).toBe("fallback-only");
+
+    // Realistic Grok CLI layout under ~/.grok/sessions/<encodeURIComponent(cwd)>/<sid>/
+    const encodedSrcCwd = encodeURIComponent(srcCwd);
+    expect(encodedSrcCwd.startsWith("%2F")).toBe(true);
+    const srcSessionDir = join(srcHome, ".grok", "sessions", encodedSrcCwd, sid);
+    mkdirSync(srcSessionDir, { recursive: true });
+
+    writeFileSync(
+      join(srcSessionDir, "summary.json"),
+      JSON.stringify(
+        {
+          id: sid,
+          generated_title: "Grok refactor",
+          grok_home: join(srcHome, ".grok"),
+          info: { cwd: srcCwd },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(srcSessionDir, "prompt_context.json"),
+      JSON.stringify(
+        {
+          working_directory: srcCwd,
+          agents_md_files: [
+            { file_path: join(srcCwd, "AGENTS.md"), content: "# Repo Rules" },
+            { file_path: join(srcHome, ".grok", "AGENTS.md"), content: "# Global Rules" },
+          ],
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(srcSessionDir, "chat_history.jsonl"),
+      [
+        JSON.stringify({ role: "user", cwd: srcCwd, content: "Fix parser" }),
+        JSON.stringify({ role: "assistant", cwd: `${srcCwd}/src`, content: "Done" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(srcSessionDir, "events.jsonl"),
+      `${JSON.stringify({ type: "session_start", cwd: srcCwd })}\n`,
+      "utf8",
+    );
+    writeFileSync(join(srcSessionDir, "system_prompt.txt"), "You are Grok.\n", "utf8");
+    writeFileSync(join(srcSessionDir, "title_refresh_idx"), "3", "utf8");
+    // Transient lock files must be excluded from teleport archives
+    writeFileSync(join(srcSessionDir, "session.lock"), "pid=12345", "utf8");
+    writeFileSync(join(srcSessionDir, ".write.lock"), "locked", "utf8");
+
+    const exported = await exportHarnessTeleportState({ session, homeDir: srcHome });
+    expect(exported.kind).toBe("archive");
+    if (exported.kind !== "archive") throw new Error("expected archive");
+
+    // Verify no .lock entries made it into the archive
+    const archiveNames = extractTarGzEntries(exported.archiveTarGz).map((e) => e.name);
+    expect(archiveNames.some((n) => n.endsWith(".lock"))).toBe(false);
+
+    await importHarnessTeleportState({
+      session,
+      archiveTarGz: exported.archiveTarGz,
+      sourceHome: srcHome,
+      sourceCwd: srcCwd,
+      targetHome: dstHome,
+      targetCwd: dstCwd,
+    });
+
+    const dstSessionDir = join(dstHome, ".grok", "sessions", encodeURIComponent(dstCwd), sid);
+    expect(existsSync(join(dstSessionDir, "session.lock"))).toBe(false);
+    expect(existsSync(join(dstSessionDir, ".write.lock"))).toBe(false);
+    expect(readFileSync(join(dstSessionDir, "system_prompt.txt"), "utf8")).toBe("You are Grok.\n");
+    expect(readFileSync(join(dstSessionDir, "title_refresh_idx"), "utf8")).toBe("3");
+
+    const dstSummary = JSON.parse(readFileSync(join(dstSessionDir, "summary.json"), "utf8")) as {
+      grok_home: string;
+      info: { cwd: string };
+    };
+    expect(dstSummary.info.cwd).toBe(dstCwd);
+    expect(dstSummary.grok_home).toBe(join(dstHome, ".grok"));
+
+    const dstPromptCtx = JSON.parse(
+      readFileSync(join(dstSessionDir, "prompt_context.json"), "utf8"),
+    ) as {
+      working_directory: string;
+      agents_md_files: Array<{ file_path: string }>;
+    };
+    expect(dstPromptCtx.working_directory).toBe(dstCwd);
+    expect(dstPromptCtx.agents_md_files[0]?.file_path).toBe(join(dstCwd, "AGENTS.md"));
+    expect(dstPromptCtx.agents_md_files[1]?.file_path).toBe(join(dstHome, ".grok", "AGENTS.md"));
+
+    const dstHistory = readFileSync(join(dstSessionDir, "chat_history.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { cwd: string });
+    expect(dstHistory[0]?.cwd).toBe(dstCwd);
+    expect(dstHistory[1]?.cwd).toBe(`${dstCwd}/src`);
+
+    // Collision probe & refusal
+    const probe = probeHarnessTeleportCollision({
+      harness: "grok",
+      harnessSessionId: sid,
+      targetHome: dstHome,
+      targetCwd: dstCwd,
+    });
+    expect(probe.collides).toBe(true);
+    expect(probe.existingPath).toBe(dstSessionDir);
+
+    await expect(
+      importHarnessTeleportState({
+        session,
+        archiveTarGz: exported.archiveTarGz,
+        sourceHome: srcHome,
+        sourceCwd: srcCwd,
+        targetHome: dstHome,
+        targetCwd: dstCwd,
+      }),
+    ).rejects.toBeInstanceOf(TeleportCollisionError);
+
+    // Round-trip overwrite succeeds (and fallback scan finds session when session.cwd differs via symlink)
+    const symlinkedSession = makeSession({
+      harness: "grok",
+      cwd: "/private/symlink-alias/hq",
+      harnessSessionId: sid,
+    });
+    const exportedViaScan = await exportHarnessTeleportState({
+      session: symlinkedSession,
+      homeDir: srcHome,
+    });
+    expect(exportedViaScan.kind).toBe("archive");
+    if (exportedViaScan.kind !== "archive") throw new Error("expected archive");
+
+    await importHarnessTeleportState({
+      session,
+      archiveTarGz: exportedViaScan.archiveTarGz,
+      sourceHome: srcHome,
+      sourceCwd: srcCwd,
+      targetHome: dstHome,
+      targetCwd: dstCwd,
+      allowKnownRoundTrip: true,
+    });
+    expect(existsSync(join(dstSessionDir, "summary.json"))).toBe(true);
   });
 
   it("returns fallback-only for unknown/plugin harnesses and dispatches custom plugin adapters", async () => {

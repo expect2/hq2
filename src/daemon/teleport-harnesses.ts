@@ -314,6 +314,8 @@ export function stringifyJsonPreservingSurrogates(value: unknown, space?: number
 
 interface JsonRewriteOptions {
   pathKeys: ReadonlySet<string>;
+  /** Keys whose string values prefer `<sourceHome>` / `<sourceHome>/.grok` mapping before `sourceCwd`. */
+  homeFirstPathKeys?: ReadonlySet<string>;
   uriOrCollectionKeys?: ReadonlySet<string>;
   supportFileUriOnPathKeys?: boolean;
 }
@@ -341,6 +343,19 @@ function rewriteStructuredJsonValue(
   const out: Record<string, unknown> = {};
 
   for (const [k, v] of Object.entries(record)) {
+    if (options.homeFirstPathKeys?.has(k) && typeof v === "string") {
+      const byGrokHome = replacePathPrefix(
+        v,
+        join(map.sourceHome, ".grok"),
+        join(map.targetHome, ".grok"),
+      );
+      const next =
+        byGrokHome ?? replacePathPrefix(v, map.sourceHome, map.targetHome) ?? rewritePathString(v, map);
+      if (next !== v) changed = true;
+      out[k] = next;
+      continue;
+    }
+
     if (options.pathKeys.has(k) && typeof v === "string") {
       const next =
         options.supportFileUriOnPathKeys && v.startsWith("file://")
@@ -1509,10 +1524,33 @@ interface AgyTeleportManifest {
   version: number;
   harness: "agy";
   sessionId: string;
+  hasConversationDb?: boolean;
+  hasBrain?: boolean;
+}
+
+function resolveAgyRoot(homeDir: string): string {
+  return join(homeDir, ".gemini", "antigravity-cli");
 }
 
 function resolveAgyBrainDir(homeDir: string, sessionId: string): string {
-  return join(homeDir, ".gemini", "antigravity-cli", "brain", sessionId);
+  return join(resolveAgyRoot(homeDir), "brain", sessionId);
+}
+
+function resolveAgyConversationDbPath(homeDir: string, sessionId: string): string {
+  return join(resolveAgyRoot(homeDir), "conversations", `${sessionId}.db`);
+}
+
+function readRegularFileIfPresent(
+  filePath: string,
+): { content: Buffer; mtimeMs: number } | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    return { content: readFileSync(filePath), mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
 }
 
 export async function exportAgyTeleportState(
@@ -1522,12 +1560,25 @@ export async function exportAgyTeleportState(
     return { kind: "fallback-only", reason: "Antigravity session has no harnessSessionId." };
   }
   const sid = validateSessionId(ctx.session.harnessSessionId);
+  const agyRoot = resolveAgyRoot(ctx.homeDir);
+  const convDir = join(agyRoot, "conversations");
+  const annotationsDir = join(agyRoot, "annotations");
   const brainDir = resolveAgyBrainDir(ctx.homeDir, sid);
-  const files = collectRegularFilesRecursive(brainDir);
-  if (files.length === 0) {
+
+  const dbFile = readRegularFileIfPresent(join(convDir, `${sid}.db`));
+  const dbWalFile = readRegularFileIfPresent(join(convDir, `${sid}.db-wal`));
+  const dbShmFile = readRegularFileIfPresent(join(convDir, `${sid}.db-shm`));
+  const pbFile = readRegularFileIfPresent(join(convDir, `${sid}.pb`));
+  const annotationFile = readRegularFileIfPresent(join(annotationsDir, `${sid}.pbtxt`));
+  const brainFiles = collectRegularFilesRecursive(brainDir);
+
+  const hasConversationDb = dbFile !== null;
+  const hasBrain = brainFiles.length > 0;
+
+  if (!hasConversationDb && !hasBrain) {
     return {
       kind: "fallback-only",
-      reason: `No Antigravity brain directory found on disk for session ${sid}.`,
+      reason: `No Antigravity conversation database or brain directory found on disk for session ${sid}.`,
     };
   }
 
@@ -1535,6 +1586,8 @@ export async function exportAgyTeleportState(
     version: TELEPORT_FORMAT_VERSION,
     harness: "agy",
     sessionId: sid,
+    hasConversationDb,
+    hasBrain,
   };
 
   const entries: TarEntryInput[] = [
@@ -1543,7 +1596,43 @@ export async function exportAgyTeleportState(
       content: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"),
     },
   ];
-  for (const file of files) {
+
+  if (dbFile) {
+    entries.push({
+      name: `conversations/${sid}.db`,
+      content: dbFile.content,
+      mtimeMs: dbFile.mtimeMs,
+    });
+  }
+  if (dbWalFile) {
+    entries.push({
+      name: `conversations/${sid}.db-wal`,
+      content: dbWalFile.content,
+      mtimeMs: dbWalFile.mtimeMs,
+    });
+  }
+  if (dbShmFile) {
+    entries.push({
+      name: `conversations/${sid}.db-shm`,
+      content: dbShmFile.content,
+      mtimeMs: dbShmFile.mtimeMs,
+    });
+  }
+  if (pbFile) {
+    entries.push({
+      name: `conversations/${sid}.pb`,
+      content: pbFile.content,
+      mtimeMs: pbFile.mtimeMs,
+    });
+  }
+  if (annotationFile) {
+    entries.push({
+      name: `annotations/${sid}.pbtxt`,
+      content: annotationFile.content,
+      mtimeMs: annotationFile.mtimeMs,
+    });
+  }
+  for (const file of brainFiles) {
     entries.push({
       name: `brain/${file.relativePath}`,
       content: readFileSync(file.fullPath),
@@ -1569,21 +1658,38 @@ export async function importAgyTeleportState(
     throw new Error("Cannot import Antigravity teleport state without session.harnessSessionId.");
   }
   const sid = validateSessionId(ctx.session.harnessSessionId);
-  const brainRoot = join(ctx.targetHome, ".gemini", "antigravity-cli", "brain");
-  const dstDir = join(brainRoot, sid);
+  const agyRoot = resolveAgyRoot(ctx.targetHome);
+  const convRoot = join(agyRoot, "conversations");
+  const annotationsRoot = join(agyRoot, "annotations");
+  const brainRoot = join(agyRoot, "brain");
+  const dstDbPath = join(convRoot, `${sid}.db`);
+  const dstDbWalPath = join(convRoot, `${sid}.db-wal`);
+  const dstDbShmPath = join(convRoot, `${sid}.db-shm`);
+  const dstPbPath = join(convRoot, `${sid}.pb`);
+  const dstAnnotationPath = join(annotationsRoot, `${sid}.pbtxt`);
+  const dstBrainDir = join(brainRoot, sid);
 
-  if (existsSync(dstDir) && !ctx.forceOverwrite && !ctx.allowKnownRoundTrip) {
-    throw new TeleportCollisionError("agy", sid, dstDir);
+  const existingCollision = existsSync(dstDbPath)
+    ? dstDbPath
+    : existsSync(dstBrainDir)
+      ? dstBrainDir
+      : null;
+  if (existingCollision && !ctx.forceOverwrite && !ctx.allowKnownRoundTrip) {
+    throw new TeleportCollisionError("agy", sid, existingCollision);
   }
 
   const entries = extractTarGzEntries(ctx.archiveTarGz, {
     maxBytes: ctx.maxArchiveBytes,
-    targetRootForValidation: brainRoot,
+    targetRootForValidation: agyRoot,
   });
 
-  const manifestEntry = entries.find((e) => e.name === "manifest.json");
+  const byName = new Map(entries.map((e) => [e.name, e]));
+  const manifestEntry = byName.get("manifest.json");
   if (manifestEntry) {
-    const manifest = parseManifestJson<Partial<AgyTeleportManifest>>(manifestEntry.content, "manifest.json");
+    const manifest = parseManifestJson<Partial<AgyTeleportManifest>>(
+      manifestEntry.content,
+      "manifest.json",
+    );
     if (manifest.harness && manifest.harness !== "agy") {
       throw new TeleportArchiveError(
         "ARCHIVE_CORRUPT",
@@ -1592,9 +1698,18 @@ export async function importAgyTeleportState(
     }
   }
 
+  const dbEntry = byName.get(`conversations/${sid}.db`);
+  const dbWalEntry = byName.get(`conversations/${sid}.db-wal`);
+  const dbShmEntry = byName.get(`conversations/${sid}.db-shm`);
+  const pbEntry = byName.get(`conversations/${sid}.pb`);
+  const annotationEntry = byName.get(`annotations/${sid}.pbtxt`);
   const brainEntries = entries.filter((e) => e.name.startsWith("brain/"));
-  if (brainEntries.length === 0) {
-    throw new TeleportArchiveError("ARCHIVE_CORRUPT", "Antigravity teleport archive contains no brain files");
+
+  if (!dbEntry && brainEntries.length === 0) {
+    throw new TeleportArchiveError(
+      "ARCHIVE_CORRUPT",
+      "Antigravity teleport archive contains neither conversation database nor brain files",
+    );
   }
 
   const pathMap: PathRewriteMap = {
@@ -1611,24 +1726,53 @@ export async function importAgyTeleportState(
 
   let stagedDir: string | null = null;
   try {
-    stagedDir = makeSiblingStagingDir(brainRoot);
-    for (const entry of brainEntries) {
-      const rel = entry.name.slice("brain/".length);
-      const target = assertPathWithinRoot(stagedDir, rel);
-      mkdirSync(dirname(target), { recursive: true });
-      if (rel.endsWith(".json")) {
-        const rewritten = rewriteJsonFilePaths(entry.content.toString("utf8"), pathMap, rewriteOptions);
-        writeFileSync(target, rewritten, "utf8");
-      } else if (rel.endsWith(".jsonl")) {
-        const rewritten = rewriteJsonlPaths(entry.content.toString("utf8"), pathMap, rewriteOptions);
-        writeFileSync(target, rewritten, "utf8");
-      } else {
-        writeFileSync(target, entry.content);
+    if (brainEntries.length > 0) {
+      stagedDir = makeSiblingStagingDir(brainRoot);
+      for (const entry of brainEntries) {
+        const rel = entry.name.slice("brain/".length);
+        const target = assertPathWithinRoot(stagedDir, rel);
+        mkdirSync(dirname(target), { recursive: true });
+        if (rel.endsWith(".json")) {
+          const rewritten = rewriteJsonFilePaths(entry.content.toString("utf8"), pathMap, rewriteOptions);
+          writeFileSync(target, rewritten, "utf8");
+        } else if (rel.endsWith(".jsonl")) {
+          const rewritten = rewriteJsonlPaths(entry.content.toString("utf8"), pathMap, rewriteOptions);
+          writeFileSync(target, rewritten, "utf8");
+        } else {
+          writeFileSync(target, entry.content);
+        }
       }
     }
 
-    replaceDirectoryAtomically(dstDir, stagedDir);
-    stagedDir = null;
+    // Restore conversation SQLite database & optional sidecars (.db-wal, .db-shm, .pb)
+    if (dbEntry) {
+      writeFileAtomically(dstDbPath, dbEntry.content);
+      if (dbWalEntry) {
+        writeFileAtomically(dstDbWalPath, dbWalEntry.content);
+      } else if (existsSync(dstDbWalPath)) {
+        rmSync(dstDbWalPath, { force: true });
+      }
+      if (dbShmEntry) {
+        writeFileAtomically(dstDbShmPath, dbShmEntry.content);
+      } else if (existsSync(dstDbShmPath)) {
+        rmSync(dstDbShmPath, { force: true });
+      }
+    } else {
+      if (dbWalEntry) writeFileAtomically(dstDbWalPath, dbWalEntry.content);
+      if (dbShmEntry) writeFileAtomically(dstDbShmPath, dbShmEntry.content);
+    }
+
+    if (pbEntry) {
+      writeFileAtomically(dstPbPath, pbEntry.content);
+    }
+    if (annotationEntry) {
+      writeFileAtomically(dstAnnotationPath, annotationEntry.content);
+    }
+
+    if (stagedDir) {
+      replaceDirectoryAtomically(dstBrainDir, stagedDir);
+      stagedDir = null;
+    }
   } finally {
     if (stagedDir) {
       rmSync(stagedDir, { recursive: true, force: true });
@@ -1637,54 +1781,59 @@ export async function importAgyTeleportState(
 }
 
 // ---------------------------------------------------------------------------
-// Grok Build teleport exporter & importer (portable when local files exist,
-// otherwise returns `{ kind: "fallback-only" }`)
+// Grok Build teleport exporter & importer
+// Stores sessions under `~/.grok/sessions/<encodeURIComponent(cwd)>/<sid>/`
 // ---------------------------------------------------------------------------
 
-const GROK_PATH_KEYS = new Set(["cwd", "workspace", "workingDirectory"]);
+const GROK_PATH_KEYS = new Set([
+  "cwd",
+  "working_directory",
+  "file_path",
+  "workspace",
+  "workingDirectory",
+]);
+const GROK_HOME_FIRST_KEYS = new Set(["grok_home"]);
 
 interface GrokTeleportManifest {
   version: number;
   harness: "grok";
   sessionId: string;
-  entryKind: "dir" | "file";
+  entryKind: "dir";
   entryName: string;
 }
 
-function findGrokSessionLocation(
+function isGrokLockFile(relativePath: string): boolean {
+  const base = relativePath.split("/").pop() ?? relativePath;
+  return base.endsWith(".lock");
+}
+
+function findGrokSessionDir(
   sessionId: string,
   cwd: string | undefined,
   homeDir: string,
-): { fullPath: string; entryKind: "dir" | "file"; entryName: string } | null {
+): string | null {
   const sessionsRoot = join(homeDir, ".grok", "sessions");
   if (!existsSync(sessionsRoot)) return null;
 
-  const candidateNames = [sessionId, `${sessionId}.jsonl`, `${sessionId}.json`];
-  const checkDir = (dir: string) => {
-    for (const name of candidateNames) {
-      const full = join(dir, name);
-      if (!existsSync(full)) continue;
-      try {
-        const st = lstatSync(full);
-        if (st.isSymbolicLink()) continue;
-        if (st.isDirectory()) return { fullPath: full, entryKind: "dir" as const, entryName: name };
-        if (st.isFile()) return { fullPath: full, entryKind: "file" as const, entryName: name };
-      } catch {
-        // ignore
-      }
+  const checkCwdDir = (cwdDir: string): string | null => {
+    const candidate = join(cwdDir, sessionId);
+    if (!existsSync(candidate)) return null;
+    try {
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      return candidate;
+    } catch {
+      return null;
     }
-    return null;
   };
 
   if (cwd) {
-    const directDir = join(sessionsRoot, encodeURIComponent(cwd));
-    const found = checkDir(directDir);
-    if (found) return found;
+    const direct = checkCwdDir(join(sessionsRoot, encodeURIComponent(cwd)));
+    if (direct) return direct;
   }
 
   for (const encodedCwd of safeReaddir(sessionsRoot).sort()) {
-    const cwdDir = join(sessionsRoot, encodedCwd);
-    const found = checkDir(cwdDir);
+    const found = checkCwdDir(join(sessionsRoot, encodedCwd));
     if (found) return found;
   }
   return null;
@@ -1697,11 +1846,22 @@ export async function exportGrokTeleportState(
     return { kind: "fallback-only", reason: "Grok session has no harnessSessionId." };
   }
   const sid = validateSessionId(ctx.session.harnessSessionId);
-  const found = findGrokSessionLocation(sid, ctx.session.cwd, ctx.homeDir);
-  if (!found) {
+  const sessionDir = findGrokSessionDir(sid, ctx.session.cwd, ctx.homeDir);
+  if (!sessionDir) {
     return {
       kind: "fallback-only",
-      reason: `No portable Grok session files found on disk for session ${sid}.`,
+      reason: `No portable Grok session directory found on disk for session ${sid}.`,
+    };
+  }
+
+  // Bundle all regular files inside the session dir, excluding transient *.lock files
+  const files = collectRegularFilesRecursive(sessionDir).filter(
+    (f) => !isGrokLockFile(f.relativePath),
+  );
+  if (files.length === 0) {
+    return {
+      kind: "fallback-only",
+      reason: `Grok session directory contains no portable files for session ${sid}.`,
     };
   }
 
@@ -1709,8 +1869,8 @@ export async function exportGrokTeleportState(
     version: TELEPORT_FORMAT_VERSION,
     harness: "grok",
     sessionId: sid,
-    entryKind: found.entryKind,
-    entryName: found.entryName,
+    entryKind: "dir",
+    entryName: sid,
   };
 
   const entries: TarEntryInput[] = [
@@ -1720,27 +1880,11 @@ export async function exportGrokTeleportState(
     },
   ];
 
-  if (found.entryKind === "dir") {
-    const files = collectRegularFilesRecursive(found.fullPath);
-    if (files.length === 0) {
-      return {
-        kind: "fallback-only",
-        reason: `Grok session directory is empty for session ${sid}.`,
-      };
-    }
-    for (const file of files) {
-      entries.push({
-        name: `session/${file.relativePath}`,
-        content: readFileSync(file.fullPath),
-        mtimeMs: file.mtimeMs,
-      });
-    }
-  } else {
-    const st = statSync(found.fullPath);
+  for (const file of files) {
     entries.push({
-      name: "session-file",
-      content: readFileSync(found.fullPath),
-      mtimeMs: st.mtimeMs,
+      name: `session/${file.relativePath}`,
+      content: readFileSync(file.fullPath),
+      mtimeMs: file.mtimeMs,
     });
   }
 
@@ -1763,6 +1907,11 @@ export async function importGrokTeleportState(
   }
   const sid = validateSessionId(ctx.session.harnessSessionId);
   const dstCwdDir = join(ctx.targetHome, ".grok", "sessions", encodeURIComponent(ctx.targetCwd));
+  const dstTarget = assertPathWithinRoot(dstCwdDir, sid);
+
+  if (existsSync(dstTarget) && !ctx.forceOverwrite && !ctx.allowKnownRoundTrip) {
+    throw new TeleportCollisionError("grok", sid, dstTarget);
+  }
 
   const entries = extractTarGzEntries(ctx.archiveTarGz, {
     maxBytes: ctx.maxArchiveBytes,
@@ -1773,29 +1922,27 @@ export async function importGrokTeleportState(
   if (!manifestEntry) {
     throw new TeleportArchiveError("ARCHIVE_CORRUPT", "Grok teleport archive missing manifest.json");
   }
-  const manifest = parseManifestJson<Partial<GrokTeleportManifest>>(manifestEntry.content, "manifest.json");
-  if (
-    manifest.harness !== "grok" ||
-    (manifest.entryKind !== "dir" && manifest.entryKind !== "file") ||
-    typeof manifest.entryName !== "string"
-  ) {
+  const manifest = parseManifestJson<Partial<GrokTeleportManifest>>(
+    manifestEntry.content,
+    "manifest.json",
+  );
+  if (manifest.harness !== "grok") {
     throw new TeleportArchiveError("ARCHIVE_CORRUPT", "Invalid Grok teleport manifest");
   }
-
-  const allowedNames = new Set([sid, `${sid}.json`, `${sid}.jsonl`]);
-  if (!allowedNames.has(manifest.entryName)) {
+  if (manifest.entryName !== undefined && manifest.entryName !== sid) {
     throw new TeleportArchiveError(
       "ARCHIVE_INVALID_PATH",
       `Grok archive entryName "${manifest.entryName}" does not match session "${sid}"`,
     );
   }
 
-  const dstTarget = assertPathWithinRoot(dstCwdDir, manifest.entryName);
-  const existingCollision = [sid, `${sid}.jsonl`, `${sid}.json`]
-    .map((n) => join(dstCwdDir, n))
-    .find((p) => existsSync(p));
-  if (existingCollision && !ctx.forceOverwrite && !ctx.allowKnownRoundTrip) {
-    throw new TeleportCollisionError("grok", sid, existingCollision);
+  const dirEntries = entries.filter((e) => {
+    if (!e.name.startsWith("session/")) return false;
+    const rel = e.name.slice("session/".length);
+    return !isGrokLockFile(rel);
+  });
+  if (dirEntries.length === 0) {
+    throw new TeleportArchiveError("ARCHIVE_CORRUPT", "Grok teleport archive contains no session files");
   }
 
   const pathMap: PathRewriteMap = {
@@ -1804,27 +1951,11 @@ export async function importGrokTeleportState(
     sourceHome: ctx.sourceHome,
     targetHome: ctx.targetHome,
   };
-  const rewriteOptions: JsonRewriteOptions = { pathKeys: GROK_PATH_KEYS };
+  const rewriteOptions: JsonRewriteOptions = {
+    pathKeys: GROK_PATH_KEYS,
+    homeFirstPathKeys: GROK_HOME_FIRST_KEYS,
+  };
 
-  if (manifest.entryKind === "file") {
-    const fileEntry = entries.find((e) => e.name === "session-file");
-    if (!fileEntry) {
-      throw new TeleportArchiveError("ARCHIVE_CORRUPT", "Grok teleport archive missing session-file");
-    }
-    const raw = fileEntry.content.toString("utf8");
-    const rewritten = manifest.entryName.endsWith(".jsonl")
-      ? rewriteJsonlPaths(raw, pathMap, rewriteOptions)
-      : manifest.entryName.endsWith(".json")
-        ? rewriteJsonFilePaths(raw, pathMap, rewriteOptions)
-        : raw;
-    writeFileAtomically(dstTarget, rewritten);
-    return;
-  }
-
-  const dirEntries = entries.filter((e) => e.name.startsWith("session/"));
-  if (dirEntries.length === 0) {
-    throw new TeleportArchiveError("ARCHIVE_CORRUPT", "Grok teleport archive contains no session files");
-  }
   let stagedDir: string | null = null;
   try {
     stagedDir = makeSiblingStagingDir(dstCwdDir);
@@ -1833,9 +1964,17 @@ export async function importGrokTeleportState(
       const target = assertPathWithinRoot(stagedDir, rel);
       mkdirSync(dirname(target), { recursive: true });
       if (rel.endsWith(".json")) {
-        writeFileSync(target, rewriteJsonFilePaths(entry.content.toString("utf8"), pathMap, rewriteOptions), "utf8");
+        writeFileSync(
+          target,
+          rewriteJsonFilePaths(entry.content.toString("utf8"), pathMap, rewriteOptions),
+          "utf8",
+        );
       } else if (rel.endsWith(".jsonl")) {
-        writeFileSync(target, rewriteJsonlPaths(entry.content.toString("utf8"), pathMap, rewriteOptions), "utf8");
+        writeFileSync(
+          target,
+          rewriteJsonlPaths(entry.content.toString("utf8"), pathMap, rewriteOptions),
+          "utf8",
+        );
       } else {
         writeFileSync(target, entry.content);
       }
@@ -1960,6 +2099,14 @@ export function probeHarnessTeleportCollision(
       return { collides: false };
     }
     case "agy": {
+      const dstDb = resolveAgyConversationDbPath(params.targetHome, sid);
+      if (existsSync(dstDb)) {
+        return {
+          collides: true,
+          existingPath: dstDb,
+          reason: `Existing Antigravity conversation database found at ${dstDb}`,
+        };
+      }
       const dstDir = resolveAgyBrainDir(params.targetHome, sid);
       if (existsSync(dstDir)) {
         return {
@@ -1971,16 +2118,19 @@ export function probeHarnessTeleportCollision(
       return { collides: false };
     }
     case "grok": {
-      const dstDir = join(params.targetHome, ".grok", "sessions", encodeURIComponent(params.targetCwd));
-      for (const candidate of [sid, `${sid}.jsonl`, `${sid}.json`]) {
-        const p = join(dstDir, candidate);
-        if (existsSync(p)) {
-          return {
-            collides: true,
-            existingPath: p,
-            reason: `Existing Grok session found at ${p}`,
-          };
-        }
+      const dstTarget = join(
+        params.targetHome,
+        ".grok",
+        "sessions",
+        encodeURIComponent(params.targetCwd),
+        sid,
+      );
+      if (existsSync(dstTarget)) {
+        return {
+          collides: true,
+          existingPath: dstTarget,
+          reason: `Existing Grok session directory found at ${dstTarget}`,
+        };
       }
       return { collides: false };
     }
