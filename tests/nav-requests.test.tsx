@@ -591,9 +591,10 @@ describe("requests are cards that say what is asked, in full and in plain words"
   });
 
   it("the agent view announces a waiting request in words and says what opens it", async () => {
-    const ella = permissionAgent();
+    const ella = { ...permissionAgent(), harness: "agy" };
     const snap = makeSnapshot({ teams: [ALPHA], sessions: [ella] });
-    const backend = makeBackend(snap);
+    const interruptSession = vi.fn(async () => ({ interrupted: true }));
+    const backend = makeBackend(snap, { interruptSession });
     const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, {
       columns: 120,
       rows: 40,
@@ -611,6 +612,11 @@ describe("requests are cards that say what is asked, in full and in plain words"
       expect(banner).toContain("Ctrl+] opens the request");
       expect(frame).not.toContain("Esc → ↵");
       expect(frame).not.toContain("/review ·");
+      expect(frame).toContain("/interrupt");
+      expect(interruptSession).not.toHaveBeenCalled();
+      await keys(tui, ..."/interrupt", ENTER);
+      expect(interruptSession).toHaveBeenCalledExactlyOnceWith(ella.id);
+      expect(tui.lastFrame()).toContain("Interrupt sent to ella.");
     } finally {
       tui.unmount();
     }

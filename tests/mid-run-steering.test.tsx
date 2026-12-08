@@ -1528,7 +1528,7 @@ describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated
     child.emitJson({
       jsonrpc: "2.0", id: "native-42", method: "session/request_permission",
       params: { sessionId: "fixture", toolCall, options: [
-        { optionId: "read:42", name: "Allow reading marker", kind: "allow_once" },
+        { optionId: "read:42", name: "Always allow reading marker", kind: "allow_always" },
         { optionId: "skip:42", name: "Skip reading marker", kind: "reject_once" },
       ] },
     });
@@ -1552,6 +1552,10 @@ describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated
     cleanups.push(() => client.close());
     const snap = await client.snapshot();
     expect(snap.sessions.find(s => s.id === session.id)?.pendingInteraction?.options.map(o => o.id)).toContain("read:42");
+    const keyResult = await client.call("session.sendInput", {
+      target: session.id, input: "y", options: { literal: false },
+    });
+    expect(keyResult).toMatchObject({ delivered: false, rejected: true, queued: false, error: expect.stringContaining("Activity") });
     const respondInteraction = vi.fn((params) => client.call("session.respondInteraction", params));
     const backend = {
       getSnapshot: () => client.snapshot(),
@@ -1570,7 +1574,7 @@ describe("Daemon steering policy: thread-scoped human steering vs peer/unrelated
         tui.stdin.write(key);
         await tui.settle();
       }
-      expect(tui.lastFrame()).toContain("Allow reading marker");
+      expect(tui.lastFrame()).toContain("Always allow reading marker");
       vi.spyOn(child.stdin, "write").mockImplementationOnce(() => {
         throw new Error("fixture refuses this write");
       });

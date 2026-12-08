@@ -426,8 +426,8 @@ export function layoutInteractionCard(
     hints.push({ key: "1-9", label: "answer", priority: 2 });
     if (!selectable) hints.push({ key: "↵", label: "send a custom reply", priority: 1 });
   } else {
+    if (interaction.options.some(o => o.decision === "allow")) hints.push({ key: "y", label: "allow", priority: 3 });
     hints.push(
-      { key: "y", label: "allow", priority: 3 },
       { key: "a", label: "always", priority: 2 },
       { key: "n", label: "deny", priority: 3 },
     );

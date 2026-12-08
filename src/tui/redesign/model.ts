@@ -330,6 +330,12 @@ export function liveRequestList(session: AgentSession, transcript?: SessionTrans
   return transcript?.pendingInteractions ?? (transcript?.pendingInteraction ? [transcript.pendingInteraction] : []);
 }
 
+export function canInterruptSession(session: AgentSession, transcript?: SessionTranscriptSnapshot): boolean {
+  return session.status === "working" || (
+    session.runtimeMode === "protocol" && session.harness === "agy" && liveRequestList(session, transcript).length > 0
+  );
+}
+
 function hasNativePrompt(snapshot: DaemonSnapshot, session: AgentSession): boolean {
   if (session.runtimeMode !== "interactive" || session.status !== "waiting_for_input") return false;
   if (session.kind === "work" || session.desiredState !== "running") return false;

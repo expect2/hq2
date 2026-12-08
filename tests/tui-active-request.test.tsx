@@ -310,6 +310,28 @@ describe("resolveActiveRequest (pure)", () => {
 // ─── Integrated behaviour ───────────────────────────────────────────────────────────────────────
 
 describe("one active request: what is drawn is what a key answers", () => {
+  it("explains y on an ACP card with only a persistent grant", async () => {
+    const atlas = agent("s-1", "atlas", { harness: "agy", status: "waiting_for_input", runtimeMode: "protocol" });
+    const snap = baseSnapshot([atlas]);
+    const req = permission();
+    req.options = [{ id: "here", label: "Always allow here", decision: "allow_session" }];
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const backend = makeBackend(snap, { respondInteraction, getTranscript: async id => transcriptWith(id, req) });
+    const tui = await renderTui(<Hq2App backend={backend} cwd="/repo" initialSnapshot={snap} />);
+    try {
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Always allow here");
+      expect(tui.lastFrame()).not.toContain("y allow");
+      await sleep(ARM_WAIT_MS);
+      tui.stdin.write("y");
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("No one-time approval is offered");
+      expect(respondInteraction).not.toHaveBeenCalled();
+    } finally {
+      await tui.unmount();
+    }
+  });
+
   it("notification-auth + interaction for the same agent: `y` answers the drawn notification card; the interaction then needs its own fresh arm", async () => {
     const atlas = agent("s-1", "atlas", { status: "waiting_for_input", runtimeMode: "protocol" } as Partial<AgentSession>);
     const snap = baseSnapshot([atlas], { pendingNotificationAuthRequests: [notifyReq("s-1")] } as Partial<DaemonSnapshot>);

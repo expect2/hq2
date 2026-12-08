@@ -114,6 +114,7 @@ import {
   resolveInitialNavTarget,
   sessionsWithAssistant,
   liveRequestList,
+  canInterruptSession,
   messageAuthorName,
   threadDecisionAuthorProfile,
   threadStarterName,
@@ -370,7 +371,7 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-panes", label: "/panes", detail: "Open team split panes (side by side)", insertText: "/panes" },
   { id: "cmd-watch", label: "/watch", detail: "Open live Watching view for standalone agent", insertText: "/watch" },
   { id: "cmd-control", label: "/control", detail: "Take control of focused agent CLI", insertText: "/control" },
-  { id: "cmd-interrupt", label: "/interrupt", detail: "Stop the focused agent's current turn", insertText: "/interrupt" },
+  { id: "cmd-interrupt", label: "/interrupt", detail: "Interrupt the agent’s turn or cancel a waiting Antigravity request", insertText: "/interrupt" },
   { id: "cmd-review", label: "/review", detail: "Review waiting permission or question", insertText: "/review" },
   { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
   { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
@@ -2577,6 +2578,16 @@ export function WorkspaceApp({
     [target.kind, activeTier2Session, activeSolo, activeTeam, snapshot.hosts, snapshot.sessions, pushToast],
   );
 
+  const interruptSession = useCallback(async (session: AgentSession) => {
+    try {
+      const result = await backend.interruptSession?.(session.id);
+      if (result?.interrupted) pushToast("info", `Interrupt sent to ${session.name}.`);
+      else pushToast("warn", `Could not interrupt ${session.name}.`);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  }, [backend, pushToast]);
+
   const runSlashCommand = useCallback(
     async (raw: string): Promise<boolean> => {
       const cmd = raw.trim().split(/\s+/)[0]?.toLowerCase();
@@ -2776,14 +2787,13 @@ export function WorkspaceApp({
         return true;
       }
       if (cmd === "/interrupt") {
-        const working = activeTier2Session ?? activeSolo;
-        if (!working) {
+        const session = activeTier2Session ?? activeSolo;
+        if (!session) {
           pushToast("info", "Open an agent first.");
-        } else if (working.status !== "working") {
-          pushToast("info", `${working.name} is not working right now.`);
+        } else if (canInterruptSession(session, transcripts.get(session.id))) {
+          await interruptSession(session);
         } else {
-          void backend.interruptSession?.(working.id);
-          pushToast("info", `Interrupting ${working.name}…`);
+          pushToast("info", `Nothing to interrupt for ${session.name}.`);
         }
         return true;
       }
@@ -2865,6 +2875,7 @@ export function WorkspaceApp({
       snapshot.sessions,
       openTeleportForCurrentView,
       handleTakeControlRequest,
+      interruptSession,
       pushToast,
       backend,
       app,
@@ -3820,19 +3831,14 @@ export function WorkspaceApp({
           }),
       });
     }
-    const workingTarget =
-      activeTier2Session?.status === "working"
-        ? activeTier2Session
-        : activeSolo?.status === "working"
-          ? activeSolo
-          : undefined;
-    if (workingTarget) {
+    const interruptTarget = activeTier2Session ?? activeSolo;
+    if (interruptTarget && canInterruptSession(interruptTarget, transcripts.get(interruptTarget.id))) {
       cmds.push({
         id: "interrupt-session",
-        title: `Interrupt ${workingTarget.name}`,
+        title: `Interrupt ${interruptTarget.name}`,
         section: "Actions",
-        detail: "stop current turn",
-        run: () => void backend.interruptSession?.(workingTarget.id),
+        detail: interruptTarget.status === "working" ? "stop current turn" : "cancel pending requests",
+        run: () => void interruptSession(interruptTarget),
       });
     }
     if (activeSolo) {
@@ -3982,6 +3988,8 @@ export function WorkspaceApp({
     snapshot.sessions,
     activeTier2Session,
     activeSolo,
+    interruptSession,
+    transcripts,
     backend,
     target,
     artifacts,
@@ -7212,7 +7220,7 @@ export function WorkspaceApp({
                 setTarget(target.returnTo);
                 setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");
               }}
-              onInterrupt={() => void backend.interruptSession?.(activeTier2Session.id)}
+              onInterrupt={() => void interruptSession(activeTier2Session)}
               onTakeControl={() => handleTakeControlRequest(activeTier2Session)}
               onReviewPermission={handleReviewPermission}
             />

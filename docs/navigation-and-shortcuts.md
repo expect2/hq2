@@ -53,7 +53,7 @@ Activity has two lists:
 - **NEEDS YOU**: an agent waiting for your permission or answer, an open decision, an assistant request, or a helper cleanup. A row stays until you answer it. Opening it does not answer it.
 - **NEW FOR YOU**: threads with unread replies that are for you, and review requests. A reply is for you when it names you, answers a message of yours, or comes right after yours. The row says `3 for you · of 12 new`, `mentions you` or `review asked`. It leaves once you have read it.
 
-Click **permission** beside the agent’s name, or open **Activity → NEEDS YOU** and select the request. The keyboard shortcut `Ctrl+]` opens a pending request. Read the command, choose with `← →`, and press Enter. Choosing **Allow once** lets the agent continue the same run. Esc leaves the request pending. If an agent has several requests, each has its own badge.
+Click **permission** or **question** beside an agent’s name to open that request. With the keyboard, open **Activity → NEEDS YOU**, select the request, and press Enter. `Ctrl+]` opens a pending request directly. On a permission card, read the command, choose with `← →`, and press Enter. **Allow once** lets the agent continue the same run. Esc leaves the request pending.
 
 - If the row says **Waiting for input in the agent's terminal**, press Enter and answer in its running terminal.
 - For an assistant code edit or bug report, click the labeled action or press the key beside it. You can inspect and edit the local report draft before submitting it to GitHub.

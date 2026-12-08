@@ -122,7 +122,6 @@ function buildAgyCommon(
   args: string[];
   env: Record<string, string>;
   preLaunchFiles: Array<{ relativePath: string; content: string; gitExclude?: boolean }>;
-  permissionArgs: string[];
   deniedTools: string[];
 } {
   const args: string[] = [];
@@ -214,13 +213,15 @@ function buildAgyCommon(
     deny.push("swarm", "run_workflow");
   }
 
-  const permissionArgs = ["--settings", JSON.stringify({
-    permissions: {
-      ...(allow.length > 0 ? { allow } : {}),
-      ...(deny.length > 0 ? { deny } : {}),
-    },
-  })];
-  args.push(...permissionArgs);
+  if (allow.length > 0 || deny.length > 0) {
+    const inlineSettings: Record<string, unknown> = {
+      permissions: {
+        ...(allow.length > 0 ? { allow } : {}),
+        ...(deny.length > 0 ? { deny } : {}),
+      },
+    };
+    args.push("--settings", JSON.stringify(inlineSettings));
+  }
 
   if (options.persistentRules) {
     preLaunchFiles.push({
@@ -244,7 +245,7 @@ function buildAgyCommon(
     args.push(...settings.extraArgs);
   }
 
-  return { args, env, preLaunchFiles, permissionArgs, deniedTools: deny };
+  return { args, env, preLaunchFiles, deniedTools: deny };
 }
 
 export class AgyHarnessAdapter implements HarnessAdapter {
@@ -339,7 +340,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
     const session = ctx.session;
     const settings = session.settings;
     const hq2Bin = ctx.hq2Bin ?? "hq2";
-    const { env, preLaunchFiles, permissionArgs, deniedTools } = buildAgyCommon(settings, {
+    const { env, preLaunchFiles, deniedTools } = buildAgyCommon(settings, {
       isTeamSession: Boolean(session.teamId) && session.kind !== "work",
       isAssistantSession: session.kind === "assistant",
       isWorkSession: session.kind === "work",
@@ -347,8 +348,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       hq2Bin,
     });
 
-    // --settings is a global agy option. The acp subcommand rejects it after "acp".
-    const argv = [this.binary, ...permissionArgs, "acp", "--stdio"];
+    const argv = [this.binary, "acp", "--stdio"];
     if (settings.permissions === "bypass") {
       argv.push("--dangerously-skip-permissions");
     }
