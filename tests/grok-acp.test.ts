@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { canInterruptSession } from "../src/tui/redesign/model.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
@@ -758,5 +759,36 @@ describe("needs-you survives daemon reconciliation", () => {
     await daemon.reconcileTmuxAndRecover({ isBoot: false });
     expect(current().status).toBe("completed");
     expect(current().statusDetail).toBeUndefined();
+  });
+});
+
+describe("Interrupt while only an approval is pending", () => {
+  const request = {
+    id: "p1",
+    kind: "permission" as const,
+    title: "Allow Run Command?",
+    options: [{ id: "allow-once", label: "Yes", decision: "allow" as const }],
+    requestedAt: new Date().toISOString(),
+  };
+  const waiting = (overrides: Partial<AgentSession>) =>
+    makeSession({ status: "waiting_for_input", pendingInteraction: request, ...overrides });
+
+  it("is offered for persistent-ACP sessions, by transcript or by built-in harness", () => {
+    expect(canInterruptSession(waiting({ harness: "grok" }))).toBe(true);
+    expect(canInterruptSession(waiting({ harness: "agy" }))).toBe(true);
+    expect(canInterruptSession(waiting({ harness: "grok", runtimeMode: "interactive" }))).toBe(false);
+    expect(canInterruptSession(waiting({ harness: "claude" }))).toBe(false);
+    // A plugin harness on persistent ACP qualifies through the daemon's transcript.
+    const acpTranscript = { sessionId: "sess-grok", items: [], queuedMessages: [], interruptWithdrawsRequests: true };
+    expect(canInterruptSession(waiting({ harness: "pi" as AgentSession["harness"] }), acpTranscript)).toBe(true);
+    expect(canInterruptSession(waiting({ harness: "grok" }), { ...acpTranscript, interruptWithdrawsRequests: false })).toBe(false);
+  });
+
+  it("the runner marks a live grok ACP transcript as withdrawing requests on Interrupt", async () => {
+    const t = setup();
+    const session = makeSession();
+    await t.manager.sendMessage(session, "go");
+    await t.promptRequest();
+    expect(t.manager.getTranscript(session).interruptWithdrawsRequests).toBe(true);
   });
 });

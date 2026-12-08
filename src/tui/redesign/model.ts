@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { PERSISTENT_ACP_HARNESSES } from "../../shared/protocol.js";
 import type {
   AgentSession,
   AssistantCodeEditRequest,
@@ -330,10 +331,15 @@ export function liveRequestList(session: AgentSession, transcript?: SessionTrans
   return transcript?.pendingInteractions ?? (transcript?.pendingInteraction ? [transcript.pendingInteraction] : []);
 }
 
+/**
+ * Working sessions can always be interrupted. A protocol session waiting only on approval requests
+ * can be too when its transport withdraws them on Interrupt (persistent ACP). The daemon's
+ * transcript says so; before one is loaded, the built-in ACP harnesses (agy, grok) qualify.
+ */
 export function canInterruptSession(session: AgentSession, transcript?: SessionTranscriptSnapshot): boolean {
-  return session.status === "working" || (
-    session.runtimeMode === "protocol" && session.harness === "agy" && liveRequestList(session, transcript).length > 0
-  );
+  if (session.status === "working") return true;
+  if (session.runtimeMode !== "protocol" || liveRequestList(session, transcript).length === 0) return false;
+  return transcript?.interruptWithdrawsRequests ?? PERSISTENT_ACP_HARNESSES.has(session.harness);
 }
 
 function hasNativePrompt(snapshot: DaemonSnapshot, session: AgentSession): boolean {

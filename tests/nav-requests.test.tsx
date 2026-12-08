@@ -622,6 +622,38 @@ describe("requests are cards that say what is asked, in full and in plain words"
     }
   });
 
+  it("a protocol Grok agent waiting on an approval keeps Interrupt, and /interrupt sends it", async () => {
+    const ella = { ...permissionAgent(), harness: "grok", runtimeMode: "protocol" as const };
+    const snap = makeSnapshot({ teams: [ALPHA], sessions: [ella] });
+    const interruptSession = vi.fn(async () => ({ interrupted: true }));
+    const backend = makeBackend(snap, { interruptSession });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, {
+      columns: 120,
+      rows: 40,
+    });
+    try {
+      await tui.settle();
+      await keys(tui, CTRL_K);
+      for (const ch of "ella") await keys(tui, ch);
+      await keys(tui, ENTER);
+      await tui.settle();
+      const frame = tui.lastFrame();
+      const banner = frame.split("\n").find((l) => l.includes("ella asks your permission"));
+      expect(banner).toBeDefined();
+      // The agent view opens with the keyboard in its message box, so the hint names Ctrl+].
+      expect(banner).toContain("Ctrl+] opens the request");
+      expect(frame).not.toContain("Esc → ↵");
+      expect(frame).not.toContain("/review ·");
+      expect(frame).toContain("/interrupt");
+      expect(interruptSession).not.toHaveBeenCalled();
+      await keys(tui, ..."/interrupt", ENTER);
+      expect(interruptSession).toHaveBeenCalledExactlyOnceWith(ella.id);
+      expect(tui.lastFrame()).toContain("Interrupt sent to ella.");
+    } finally {
+      tui.unmount();
+    }
+  });
+
   it("with several waiting requests the agent view's hint says Ctrl+] shows them all", async () => {
     const ella = permissionAgent("ella", "s_ella");
     const wayne = permissionAgent("wayne", "s_wayne");

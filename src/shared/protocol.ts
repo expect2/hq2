@@ -1401,7 +1401,15 @@ export interface SessionTranscriptSnapshot {
   availableCommands?: SlashCommandInfo[];
   supportsInterrupt?: boolean;
   supportsSteer?: boolean;
+  /**
+   * Interrupt also withdraws approval requests that outlive a turn (persistent ACP: agy, grok, and
+   * ACP plugin harnesses), so Interrupt stays available while only such requests are pending.
+   */
+  interruptWithdrawsRequests?: boolean;
 }
+
+/** Built-in harnesses whose protocol mode runs persistent ACP (used until a transcript says so). */
+export const PERSISTENT_ACP_HARNESSES: ReadonlySet<string> = new Set(["agy", "grok"]);
 
 export interface SystemPromptSection {
   id: string;
