@@ -1,6 +1,13 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  resolve: {
+    alias: {
+      "@expect2/hq2-plugin/server": resolve(import.meta.dirname, "src/plugin-sdk/server.ts"),
+      "@expect2/hq2-plugin/client": resolve(import.meta.dirname, "src/plugin-sdk/client.tsx"),
+    },
+  },
   oxc: {
     jsx: {
       runtime: "automatic",

@@ -1,0 +1,1259 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { bundlePluginDirectory } from "../src/daemon/plugins/bundler.js";
+import { installPlugin, readPluginManifest } from "../src/daemon/plugins/installer.js";
+import { PluginHost } from "../src/daemon/plugins/plugin-host.js";
+import { validatePluginManifest } from "../src/shared/plugin-protocol.js";
+import {
+  ACTION_APPROVAL_ALLOW_ONCE,
+  ACTION_APPROVAL_DENY,
+  buildApprovalCard,
+  buildNeedsYouDigestCard,
+  buildPausedApprovalCard,
+  buildSettledApprovalCard,
+  formatWaitDuration,
+  SLACK_SECTION_TEXT_LIMIT,
+  type SlackBlock,
+} from "../plugins/slack/src/cards.js";
+import {
+  buildSlackAppManifest,
+  buildSlackManifestInstallUrl,
+  DEFAULT_SLACK_BOT_SCOPES,
+} from "../plugins/slack/src/manifest.js";
+import {
+  createSlackSecretStore,
+  FileSecretStore,
+  MacKeychainSecretStore,
+  redactSecretsInText,
+  redactSlackToken,
+  validateAppToken,
+  validateBotToken,
+  type SecretCommandRunner,
+  type SlackSecretStore,
+} from "../plugins/slack/src/secrets.js";
+import {
+  createSlackPluginRuntime,
+  type SlackPluginRuntime,
+} from "../plugins/slack/src/server.js";
+import {
+  SlackApiClient,
+  type SlackInteractivePayload,
+  type WebSocketLike,
+} from "../plugins/slack/src/socket-mode.js";
+import {
+  renderVercelBoardSyncProject,
+  validateChannelMapping,
+  writeVercelBoardSyncScaffold,
+} from "../plugins/slack/src/sync-scaffold.js";
+import type {
+  SlackDaemonEvent,
+  SlackPendingInteractionItem,
+  SlackPluginApprovalConfig,
+  SlackPluginApprovalResponse,
+  SlackPluginHostContext,
+  SlackTokens,
+} from "../plugins/slack/src/types.js";
+
+const REPO_SLACK_PLUGIN_DIR = resolve(import.meta.dirname, "..", "plugins", "slack");
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+function makeTempDir(prefix = "hq2-slack-plugin-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+class MemorySecretStore implements SlackSecretStore {
+  tokens: SlackTokens;
+  constructor(initial: SlackTokens = {}) {
+    this.tokens = { ...initial };
+  }
+  describeBackend(): "keychain" {
+    return "keychain";
+  }
+  async load(): Promise<SlackTokens> {
+    return { ...this.tokens };
+  }
+  async save(tokens: SlackTokens): Promise<void> {
+    if (tokens.botToken !== undefined) this.tokens.botToken = validateBotToken(tokens.botToken);
+    if (tokens.appToken !== undefined) this.tokens.appToken = validateAppToken(tokens.appToken);
+  }
+  async clear(): Promise<void> {
+    this.tokens = {};
+  }
+}
+
+class FakeWebSocket implements WebSocketLike {
+  readyState = 1;
+  readonly sent: string[] = [];
+  closed = false;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(public readonly url: string) {
+    queueMicrotask(() => {
+      if (!this.closed) {
+        this.emit("open", {});
+        this.emit("message", { data: JSON.stringify({ type: "hello" }) });
+      }
+    });
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = 3;
+    this.emit("close", {});
+  }
+
+  emit(type: string, event: unknown): void {
+    for (const fn of this.listeners.get(type) ?? []) {
+      fn(event);
+    }
+  }
+
+  receiveFrame(frame: Record<string, unknown>): void {
+    this.emit("message", { data: JSON.stringify(frame) });
+  }
+}
+
+interface RecordedSlackApiCall {
+  method: string;
+  token: string;
+  body?: Record<string, unknown>;
+}
+
+function createFakeSlackHarness() {
+  const apiCalls: RecordedSlackApiCall[] = [];
+  const postedMessages: Array<{ channel: string; ts: string; text: string; blocks?: SlackBlock[] }> = [];
+  const updatedMessages: Array<{ channel: string; ts: string; text: string; blocks?: SlackBlock[] }> = [];
+  const sockets: FakeWebSocket[] = [];
+  let tsSeq = 1;
+
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = url.split("/").pop() ?? "";
+    const authHeader = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+    const token = authHeader.replace(/^Bearer\s+/i, "");
+    const body =
+      typeof init?.body === "string" && init.body.trim()
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : undefined;
+    apiCalls.push({ method, token, body });
+
+    if (method === "auth.test") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          user_id: "U_BOT_1",
+          team_id: "T_WORKSPACE_1",
+          team: "Test Workspace",
+          bot_id: "B_1",
+        }),
+        { status: 200 },
+      );
+    }
+    if (method === "conversations.open") {
+      return new Response(JSON.stringify({ ok: true, channel: { id: "D_PAIR_1" } }), { status: 200 });
+    }
+    if (method === "chat.postMessage") {
+      const ts = `1700000000.${String(tsSeq++).padStart(6, "0")}`;
+      const channel = String(body?.channel ?? "D_PAIR_1");
+      postedMessages.push({
+        channel,
+        ts,
+        text: String(body?.text ?? ""),
+        blocks: body?.blocks as SlackBlock[] | undefined,
+      });
+      return new Response(JSON.stringify({ ok: true, channel, ts }), { status: 200 });
+    }
+    if (method === "chat.update") {
+      updatedMessages.push({
+        channel: String(body?.channel ?? ""),
+        ts: String(body?.ts ?? ""),
+        text: String(body?.text ?? ""),
+        blocks: body?.blocks as SlackBlock[] | undefined,
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (method === "apps.connections.open") {
+      return new Response(
+        JSON.stringify({ ok: true, url: `wss://wss-primary.slack.test/link/${sockets.length + 1}` }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({ ok: false, error: `unknown_method_${method}` }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const api = new SlackApiClient({ fetchImpl });
+  const webSocketFactory = (url: string) => {
+    const ws = new FakeWebSocket(url);
+    sockets.push(ws);
+    return ws;
+  };
+
+  return { api, apiCalls, postedMessages, updatedMessages, sockets, webSocketFactory };
+}
+
+function createFakeHostContext(options?: {
+  initialStorage?: Record<string, unknown>;
+  approvalConfig?: SlackPluginApprovalConfig;
+  pendingInteractions?: SlackPendingInteractionItem[];
+  onRespondApprovalOnce?: (params: {
+    sessionId: string;
+    interactionId: string;
+    decision: "allow_once" | "deny";
+    actorLabel: string;
+  }) => Promise<SlackPluginApprovalResponse> | SlackPluginApprovalResponse;
+}) {
+  const storageMap = new Map<string, unknown>(Object.entries(options?.initialStorage ?? {}));
+  const eventHandlers = new Set<(e: SlackDaemonEvent) => void | Promise<void>>();
+  const respondCalls: Array<{
+    sessionId: string;
+    interactionId: string;
+    decision: "allow_once" | "deny";
+    actorLabel: string;
+  }> = [];
+  const logs: string[] = [];
+
+  let approvalConfig: SlackPluginApprovalConfig = options?.approvalConfig ?? { enabled: true };
+  let pendingInteractions: SlackPendingInteractionItem[] = [...(options?.pendingInteractions ?? [])];
+
+  const ctx: SlackPluginHostContext = {
+    pluginId: "slack",
+    onSessionEvent(handler) {
+      eventHandlers.add(handler);
+      return () => {
+        eventHandlers.delete(handler);
+      };
+    },
+    async respondApprovalOnce(params) {
+      respondCalls.push(params);
+      if (options?.onRespondApprovalOnce) {
+        return await options.onRespondApprovalOnce(params);
+      }
+      return { status: "answered" };
+    },
+    async getPluginApprovalConfig() {
+      return approvalConfig;
+    },
+    async listPendingInteractions() {
+      return pendingInteractions;
+    },
+    handleCli() {
+      // registered by runtime
+    },
+    storage: {
+      async get<T = unknown>(key: string) {
+        return storageMap.get(key) as T | undefined;
+      },
+      async set(key: string, value: unknown) {
+        storageMap.set(key, JSON.parse(JSON.stringify(value)));
+      },
+      async delete(key: string) {
+        storageMap.delete(key);
+      },
+    },
+    log(message) {
+      logs.push(message);
+    },
+  };
+
+  return {
+    ctx,
+    storageMap,
+    respondCalls,
+    logs,
+    setApprovalConfig(next: SlackPluginApprovalConfig) {
+      approvalConfig = next;
+    },
+    setPendingInteractions(next: SlackPendingInteractionItem[]) {
+      pendingInteractions = next;
+    },
+    async emitEvent(event: SlackDaemonEvent) {
+      for (const h of eventHandlers) {
+        await h(event);
+      }
+    },
+  };
+}
+
+function makePendingItem(overrides?: Partial<SlackPendingInteractionItem>): SlackPendingInteractionItem {
+  return {
+    sessionId: "s-nova",
+    agentName: "nova",
+    teamId: "t-core",
+    teamName: "core",
+    host: "local",
+    singleActionEligible: true,
+    interaction: {
+      id: "int-1",
+      kind: "permission",
+      toolName: "Bash",
+      title: "Run unit tests?",
+      detail: "bun run test",
+      options: [
+        { id: "allow", label: "Allow once", decision: "allow" },
+        { id: "deny", label: "Deny", decision: "deny" },
+      ],
+      requestedAt: "2026-12-08T10:00:00.000Z",
+    },
+    ...overrides,
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await new Promise((r) => setTimeout(r, 25));
+}
+
+describe("Slack Plugin (Part 2 — A35@3)", () => {
+  describe("1. Real manifest validation, esbuild bundling, and PluginHost boot", () => {
+    it("validates, bundles, installs, and boots plugins/slack cleanly through PluginHost with zero node_modules", async () => {
+      // Confirm zero node_modules inside plugins/slack
+      expect(existsSync(join(REPO_SLACK_PLUGIN_DIR, "node_modules"))).toBe(false);
+
+      const rawManifest = JSON.parse(
+        readFileSync(join(REPO_SLACK_PLUGIN_DIR, "hq2-plugin.json"), "utf8"),
+      );
+      const manifest = validatePluginManifest(rawManifest);
+      expect(manifest.id).toBe("slack");
+      expect(manifest.host).toBe("daemon");
+      expect(manifest.permissions).toEqual(["network", "approval-control", "exec"]);
+      expect(manifest.contributes?.cli?.[0]?.subcommand).toBe("slack");
+
+      // Install into an isolated temp hq2Home (copy mode, so repo plugins/slack stays untouched!)
+      const hq2Home = makeTempDir("hq2-slack-install-");
+      const secretsFile = join(hq2Home, "slack-secrets.json");
+      const prevSecretsEnv = process.env.HQ2_SLACK_SECRETS_FILE;
+      process.env.HQ2_SLACK_SECRETS_FILE = secretsFile;
+      cleanups.push(() => {
+        if (prevSecretsEnv === undefined) delete process.env.HQ2_SLACK_SECRETS_FILE;
+        else process.env.HQ2_SLACK_SECRETS_FILE = prevSecretsEnv;
+      });
+
+      const installed = await installPlugin(REPO_SLACK_PLUGIN_DIR, {
+        hq2Home,
+        link: false,
+        approvePermissions: true,
+      });
+      expect(installed.manifest.id).toBe("slack");
+
+      // Also verify direct bundlePluginDirectory on the installed copy succeeds cleanly
+      const copyManifest = readPluginManifest(installed.entry.installDir);
+      const bundled = await bundlePluginDirectory(installed.entry.installDir, copyManifest);
+      expect(bundled.serverOutPath).toBeTruthy();
+      expect(existsSync(bundled.serverOutPath!)).toBe(true);
+
+      const host = new PluginHost(
+        new HarnessRegistry(hq2Home),
+        {
+          listSessions: () => [],
+          listTeams: () => [],
+          wakeSession: async () => {},
+          sendKeys: async () => {},
+          spawnTeam: async () => {
+            throw new Error("unused");
+          },
+          postBoard: async () => {},
+          respondApprovalOnce: async () => ({ status: "not_found" }),
+          getPluginApprovalConfig: () => ({ enabled: true }),
+          listPendingInteractions: () => [],
+        },
+        { hq2Home },
+      );
+      cleanups.push(() => host.shutdown());
+      await host.startAll();
+
+      const statuses = host.listStatuses();
+      const slackStatus = statuses.find((s) => s.id === "slack");
+      expect(slackStatus?.state).toBe("active");
+      expect(slackStatus?.contributes?.cli).toContain("slack");
+
+      // Exercise CLI live through worker thread
+      const manifestRes = await host.invokeCli("slack", ["manifest", "--url-only"]);
+      expect(manifestRes.exitCode).toBe(0);
+      expect(manifestRes.stdout.trim()).toMatch(
+        /^https:\/\/api\.slack\.com\/apps\?new_app=1&manifest_json=/,
+      );
+
+      const setupRes = await host.invokeCli("slack", ["setup"]);
+      expect(setupRes.exitCode).toBe(0);
+      expect(setupRes.stdout).toContain("1. Create & install the Slack app");
+      expect(setupRes.stdout).toContain("https://api.slack.com/apps?new_app=1&manifest_json=");
+
+      const statusRes = await host.invokeCli("slack", ["status", "--json"]);
+      expect(statusRes.exitCode).toBe(0);
+      const parsedStatus = JSON.parse(statusRes.stdout);
+      expect(parsedStatus.botToken).toBe("not set");
+      expect(parsedStatus.appToken).toBe("not set");
+      expect(parsedStatus.approvals.enabled).toBe(true);
+    });
+  });
+
+  describe("2. Secret store: macOS Keychain via stdin, 0o600 fallback, validation & redaction", () => {
+    it("uses security -i over stdin on macOS and NEVER passes raw tokens in CLI argv", async () => {
+      const botToken = "xoxb-111111-222222-secretbotvalue";
+      const appToken = "xapp-1-A00000-333333-secretappvalue";
+      const calls: Array<{ cmd: string; args: string[]; stdin?: string }> = [];
+      const stored = new Map<string, string>();
+
+      const runner: SecretCommandRunner = async (cmd, args, opts) => {
+        calls.push({ cmd, args: [...args], stdin: opts?.stdin });
+        if (args[0] === "-i") {
+          const script = opts?.stdin ?? "";
+          for (const line of script.split("\n")) {
+            const addMatch = line.match(
+              /^add-generic-password -U -a "([^"]+)" -s "([^"]+)" -w "([^"]+)"$/,
+            );
+            if (addMatch) {
+              stored.set(`${addMatch[2]}:${addMatch[1]}`, addMatch[3]!);
+            }
+            const delMatch = line.match(/^delete-generic-password -a "([^"]+)" -s "([^"]+)"$/);
+            if (delMatch) {
+              const k = `${delMatch[2]}:${delMatch[1]}`;
+              if (!stored.has(k)) {
+                return { stdout: "", stderr: "The specified item could not be found in the keychain.", exitCode: 44 };
+              }
+              stored.delete(k);
+            }
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "find-generic-password") {
+          const account = args[args.indexOf("-a") + 1]!;
+          const service = args[args.indexOf("-s") + 1]!;
+          const val = stored.get(`${service}:${account}`);
+          if (!val) {
+            return { stdout: "", stderr: "could not be found", exitCode: 44 };
+          }
+          return { stdout: `${val}\n`, stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "unexpected command", exitCode: 1 };
+      };
+
+      const store = new MacKeychainSecretStore({ service: "hq2.slack.test", runner });
+      expect(store.describeBackend()).toBe("keychain");
+
+      await store.save({ botToken, appToken });
+
+      // Assert EVERY invocation never carried a raw secret in argv
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.cmd).toBe("security");
+      expect(calls[0]!.args).toEqual(["-i"]);
+      expect(calls[0]!.args.join(" ")).not.toContain(botToken);
+      expect(calls[0]!.args.join(" ")).not.toContain(appToken);
+      expect(calls[0]!.stdin).toContain(`-w "${botToken}"`);
+      expect(calls[0]!.stdin).toContain(`-w "${appToken}"`);
+
+      const loaded = await store.load();
+      expect(loaded).toEqual({ botToken, appToken });
+      // Read calls also never carry secret values in argv
+      for (const c of calls) {
+        expect(c.args.join(" ")).not.toContain(botToken);
+        expect(c.args.join(" ")).not.toContain(appToken);
+      }
+
+      await store.clear();
+      expect(await store.load()).toEqual({});
+      // Second clear ignores exit 44 ("not found")
+      await expect(store.clear()).resolves.toBeUndefined();
+    });
+
+    it("enforces 0o700 directory and 0o600 file permissions in fallback FileSecretStore", async () => {
+      const dir = makeTempDir("hq2-slack-file-sec-");
+      const subDir = join(dir, "secrets-dir");
+      const filePath = join(subDir, "slack-secrets.json");
+
+      // Pre-create with loose permissions to ensure tightening works
+      mkdirSync(subDir, { recursive: true });
+      chmodSync(subDir, 0o755);
+      writeFileSync(filePath, "{}\n");
+      chmodSync(filePath, 0o644);
+
+      const store = new FileSecretStore(filePath);
+      expect(store.describeBackend()).toBe("file");
+
+      await store.save({ botToken: "xoxb-123-abc" });
+      expect(statSync(subDir).mode & 0o777).toBe(0o700);
+      expect(statSync(filePath).mode & 0o777).toBe(0o600);
+
+      // Partial save merges cleanly with existing token
+      await store.save({ appToken: "xapp-1-xyz" });
+      expect(await store.load()).toEqual({
+        botToken: "xoxb-123-abc",
+        appToken: "xapp-1-xyz",
+      });
+
+      await store.clear();
+      expect(existsSync(filePath)).toBe(false);
+      expect(await store.load()).toEqual({});
+
+      // Factory honors HQ2_SLACK_SECRETS_FILE even when platform is darwin
+      const prev = process.env.HQ2_SLACK_SECRETS_FILE;
+      process.env.HQ2_SLACK_SECRETS_FILE = filePath;
+      try {
+        const created = createSlackSecretStore({ platform: "darwin" });
+        expect(created.describeBackend()).toBe("file");
+      } finally {
+        if (prev === undefined) delete process.env.HQ2_SLACK_SECRETS_FILE;
+        else process.env.HQ2_SLACK_SECRETS_FILE = prev;
+      }
+    });
+
+    it("validates token prefixes and redacts tokens in logs/errors", () => {
+      expect(validateBotToken("  xoxb-123-abc  ")).toBe("xoxb-123-abc");
+      expect(validateAppToken("xapp-1-A123-xyz")).toBe("xapp-1-A123-xyz");
+
+      expect(() => validateBotToken("xapp-wrong-prefix")).toThrow(/xoxb-/);
+      try {
+        validateBotToken("xoxp-super-secret-leak");
+      } catch (err) {
+        expect(String(err)).not.toContain("xoxp-super-secret-leak");
+      }
+      expect(() => validateAppToken("xoxb-wrong-prefix")).toThrow(/xapp-/);
+      expect(() => validateBotToken("xoxb-has\nnewline")).toThrow(/control characters/);
+
+      expect(redactSlackToken("xoxb-123456-abcdef")).toBe("xoxb-[REDACTED]");
+      expect(redactSlackToken("xapp-1-999999-abcdef")).toBe("xapp-[REDACTED]");
+      expect(redactSlackToken(undefined)).toBe("not set");
+
+      const scrubbed = redactSecretsInText(
+        "Failed with xoxb-111-secret and xapp-1-222-secret in header",
+      );
+      expect(scrubbed).toBe("Failed with [REDACTED] and [REDACTED] in header");
+      expect(scrubbed).not.toContain("111-secret");
+      expect(scrubbed).not.toContain("222-secret");
+    });
+  });
+
+  describe("3. 2-Click Slack App Manifest & Vercel Board Sync Scaffold", () => {
+    it("generates a valid Slack App Manifest and 2-click install URL with required scopes and Socket Mode", () => {
+      const manifest = buildSlackAppManifest({ appName: "hq2-ops" });
+      expect(manifest.display_information.name).toBe("hq2-ops");
+      expect(manifest.features.bot_user.always_online).toBe(true);
+      expect(manifest.settings.socket_mode_enabled).toBe(true);
+      expect(manifest.settings.interactivity.is_enabled).toBe(true);
+      expect(manifest.oauth_config.scopes.bot).toEqual([...DEFAULT_SLACK_BOT_SCOPES]);
+
+      const url = buildSlackManifestInstallUrl(manifest);
+      expect(url.startsWith("https://api.slack.com/apps?new_app=1&manifest_json=")).toBe(true);
+      const parsedUrl = new URL(url);
+      expect(JSON.parse(parsedUrl.searchParams.get("manifest_json")!)).toEqual(manifest);
+    });
+
+    it("validates channel mappings, refuses *-helpers and hq/messages, and scaffolds @vercel/board/sync-slack + grant commands", () => {
+      expect(validateChannelMapping("Team-Core", "#hq/core")).toEqual({
+        slackChannel: "#team-core",
+        boardChannel: "hq/core",
+      });
+
+      expect(() => validateChannelMapping("#helpers", "hq/core-helpers")).toThrow(
+        /\*-helpers/,
+      );
+      expect(() => validateChannelMapping("#helpers", "ops-HELPERS")).toThrow(
+        /\*-helpers/,
+      );
+      expect(() => validateChannelMapping("#internal", "hq/messages")).toThrow(
+        /hq\/messages/,
+      );
+      expect(() => validateChannelMapping("#bad channel", "hq/core")).toThrow(/Invalid Slack channel/);
+      expect(() => validateChannelMapping("#good", "../escape")).toThrow(/Invalid Board channel/);
+
+      const rendered = renderVercelBoardSyncProject({
+        connector: "slack/acme",
+        mappings: [
+          { slackChannel: "#team-core", boardChannel: "hq/core" },
+          { slackChannel: "team-infra", boardChannel: "hq/infra" },
+        ],
+        projectName: "acme-board-sync",
+      });
+
+      const pkg = JSON.parse(rendered.files["package.json"]!);
+      expect(pkg.name).toBe("acme-board-sync");
+      expect(pkg.dependencies).toMatchObject({
+        next: expect.any(String),
+        react: expect.any(String),
+        "react-dom": expect.any(String),
+        "@vercel/board": expect.any(String),
+      });
+
+      const routeTs = rendered.files["app/api/board/[[...path]]/route.ts"]!;
+      expect(routeTs).toContain('import { board } from "@vercel/board"');
+      expect(routeTs).toContain('import { channels, slack } from "@vercel/board/sync-slack"');
+      expect(routeTs).toContain('connector: "slack/acme"');
+      expect(routeTs).toContain('"#team-core": "hq/core"');
+      expect(routeTs).toContain('"#team-infra": "hq/infra"');
+      expect(routeTs).not.toContain("-helpers");
+
+      expect(rendered.setupCommands).toEqual([
+        'vercel board grants update g2 --can "*=read,post,react,label"',
+        'vercel board grants update <deployment-project-id> --can "hq/core=read,post,react,label,sync,hq/infra=read,post,react,label,sync"',
+        "hq2 config slack-channels add hq/core",
+        "hq2 config slack-channels add hq/infra",
+        "hq2 config pair-human add slack:user:<U_SLACK_USER_ID> --principal <prj_...>",
+      ]);
+
+      // Writes cleanly to disk
+      const outDir = join(makeTempDir("hq2-sync-scaffold-"), "board-sync");
+      const written = writeVercelBoardSyncScaffold(outDir, {
+        connector: "slack/acme",
+        mappings: [{ slackChannel: "#team-core", boardChannel: "hq/core" }],
+      });
+      expect(existsSync(join(written.targetDir, "package.json"))).toBe(true);
+      expect(existsSync(join(written.targetDir, "app/api/board/[[...path]]/route.ts"))).toBe(true);
+      expect(existsSync(join(written.targetDir, "README.md"))).toBe(true);
+    });
+  });
+
+  describe("4. Approval cards, Socket Mode E2E, guardrails, reconciliation, digest & teardown", () => {
+    it("renders single-action buttons ONLY when singleActionEligible=true, respects 3000-char limit, and scrubs secrets", () => {
+      const longSecretDetail = `echo xoxb-99999-leak\n${"a".repeat(5000)}`;
+      const singleCard = buildApprovalCard(
+        makePendingItem({
+          singleActionEligible: true,
+          interaction: {
+            id: "i-long",
+            kind: "permission",
+            toolName: "Bash",
+            title: "Run command",
+            detail: longSecretDetail,
+            options: [
+              { id: "allow", label: "Allow once", decision: "allow" },
+              { id: "deny", label: "Deny", decision: "deny" },
+            ],
+            requestedAt: "2026-12-08T10:00:00.000Z",
+          },
+        }),
+      );
+      const actionsBlock = singleCard.blocks.find((b) => b.type === "actions");
+      expect(actionsBlock).toBeDefined();
+      if (actionsBlock?.type === "actions") {
+        expect(actionsBlock.elements.map((e) => e.action_id)).toEqual([
+          ACTION_APPROVAL_ALLOW_ONCE,
+          ACTION_APPROVAL_DENY,
+        ]);
+      }
+      const section = singleCard.blocks.find((b) => b.type === "section");
+      expect(section?.type === "section" && section.text.text.length).toBeLessThanOrEqual(
+        SLACK_SECTION_TEXT_LIMIT,
+      );
+      expect(JSON.stringify(singleCard)).not.toContain("xoxb-99999-leak");
+      expect(JSON.stringify(singleCard)).toContain("[REDACTED]");
+
+      // Broader-scope request -> ZERO action buttons!
+      const broadCard = buildApprovalCard(
+        makePendingItem({
+          singleActionEligible: false,
+          scopeNote: "Persistent approval — decide in hq2 Activity",
+        }),
+      );
+      expect(broadCard.blocks.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(broadCard)).not.toContain(ACTION_APPROVAL_ALLOW_ONCE);
+      expect(JSON.stringify(broadCard)).toContain("Persistent approval — decide in hq2 Activity");
+
+      // Settled and paused cards remove all actions blocks
+      const settled = buildSettledApprovalCard(singleCard, "Approved once via Slack");
+      expect(settled.blocks.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(settled)).toContain("Approved once via Slack");
+
+      const paused = buildPausedApprovalCard(singleCard);
+      expect(paused.blocks.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(paused)).toContain(
+        "Phone approvals paused — still waiting in hq2 Activity",
+      );
+    });
+
+    it("handles Socket Mode single-action approval, idempotent second tap, and blocks unauthorized users fail-closed", async () => {
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore({
+        botToken: "xoxb-test-bot",
+        appToken: "xapp-test-app",
+      });
+      let answered = false;
+      const host = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_PAIRED_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+        onRespondApprovalOnce: async () => {
+          if (answered) return { status: "already_answered" };
+          answered = true;
+          return { status: "answered" };
+        },
+      });
+
+      const runtime: SlackPluginRuntime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => runtime.dispose());
+      await runtime.activate();
+      await flushMicrotasks();
+
+      expect(slack.sockets).toHaveLength(1);
+      expect(runtime.isSocketConnected()).toBe(true);
+
+      // 1. Live single-action interaction.requested posts DM card with Allow once + Deny
+      const item = makePendingItem();
+      await host.emitEvent({
+        type: "interaction.requested",
+        ...item,
+      });
+      expect(slack.postedMessages).toHaveLength(1);
+      const posted = slack.postedMessages[0]!;
+      expect(posted.blocks?.some((b) => b.type === "actions")).toBe(true);
+
+      const actionValue = JSON.stringify({
+        sessionId: item.sessionId,
+        interactionId: item.interaction.id,
+        host: item.host,
+      });
+
+      // 2. Unauthorized Slack user taps Allow once -> acked by Socket Mode, NEVER calls respondApprovalOnce!
+      const ws = slack.sockets[0]!;
+      ws.receiveFrame({
+        envelope_id: "env-unauth-1",
+        type: "interactive",
+        payload: {
+          type: "block_actions",
+          user: { id: "U_ATTACKER_9" },
+          channel: { id: posted.channel },
+          message: { ts: posted.ts, text: posted.text, blocks: posted.blocks },
+          actions: [{ action_id: ACTION_APPROVAL_ALLOW_ONCE, value: actionValue }],
+        } satisfies SlackInteractivePayload,
+      });
+      await flushMicrotasks();
+      expect(ws.sent.some((s) => s.includes('"env-unauth-1"'))).toBe(true);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(slack.updatedMessages).toHaveLength(0);
+
+      // 3. Paired user taps Allow once -> calls respondApprovalOnce once and updates card to "Approved once via Slack"
+      ws.receiveFrame({
+        envelope_id: "env-allow-1",
+        type: "interactive",
+        payload: {
+          type: "block_actions",
+          user: { id: "U_PAIRED_1" },
+          channel: { id: posted.channel },
+          message: { ts: posted.ts, text: posted.text, blocks: posted.blocks },
+          actions: [{ action_id: ACTION_APPROVAL_ALLOW_ONCE, value: actionValue }],
+        } satisfies SlackInteractivePayload,
+      });
+      await flushMicrotasks();
+      expect(ws.sent.some((s) => s.includes('"env-allow-1"'))).toBe(true);
+      expect(host.respondCalls).toEqual([
+        {
+          sessionId: "s-nova",
+          interactionId: "int-1",
+          decision: "allow_once",
+          actorLabel: "Slack",
+        },
+      ]);
+      expect(slack.updatedMessages).toHaveLength(1);
+      expect(slack.updatedMessages[0]!.blocks?.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(slack.updatedMessages[0]!.blocks)).toContain("Approved once via Slack");
+
+      // 4. Stale / duplicate tap from cached phone client -> "Already answered", does NOT re-approve!
+      ws.receiveFrame({
+        envelope_id: "env-allow-2",
+        type: "interactive",
+        payload: {
+          type: "block_actions",
+          user: { id: "U_PAIRED_1" },
+          channel: { id: posted.channel },
+          message: { ts: posted.ts, text: posted.text, blocks: posted.blocks },
+          actions: [{ action_id: ACTION_APPROVAL_ALLOW_ONCE, value: actionValue }],
+        } satisfies SlackInteractivePayload,
+      });
+      await flushMicrotasks();
+      expect(slack.updatedMessages).toHaveLength(2);
+      expect(JSON.stringify(slack.updatedMessages[1]!.blocks)).toContain("Already answered");
+
+      // 5. Deny button calls respondApprovalOnce with decision "deny" and updates card to "Denied via Slack"
+      answered = false;
+      const denyItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-deny-1" },
+      });
+      await host.emitEvent({ type: "interaction.requested", ...denyItem });
+      const denyPosted = slack.postedMessages[1]!;
+      ws.receiveFrame({
+        envelope_id: "env-deny-1",
+        type: "interactive",
+        payload: {
+          type: "block_actions",
+          user: { id: "U_PAIRED_1" },
+          channel: { id: denyPosted.channel },
+          message: { ts: denyPosted.ts, text: denyPosted.text, blocks: denyPosted.blocks },
+          actions: [
+            {
+              action_id: ACTION_APPROVAL_DENY,
+              value: JSON.stringify({
+                sessionId: denyItem.sessionId,
+                interactionId: denyItem.interaction.id,
+                host: denyItem.host,
+              }),
+            },
+          ],
+        } satisfies SlackInteractivePayload,
+      });
+      await flushMicrotasks();
+      expect(host.respondCalls.at(-1)).toEqual({
+        sessionId: "s-nova",
+        interactionId: "int-deny-1",
+        decision: "deny",
+        actorLabel: "Slack",
+      });
+      expect(JSON.stringify(slack.updatedMessages.at(-1)?.blocks)).toContain("Denied via Slack");
+    });
+
+    it("syncs Activity resolution, withdrawn prompts, live off-switch (without answering!), and team allowlist", async () => {
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore({
+        botToken: "xoxb-test-bot",
+        appToken: "xapp-test-app",
+      });
+      const host = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_PAIRED_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+        approvalConfig: { enabled: true, teamIds: ["t-core"] },
+        onRespondApprovalOnce: async () => ({ status: "off" }),
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => runtime.dispose());
+      await runtime.activate();
+      await flushMicrotasks();
+
+      // 1. Non-allowed team is filtered out
+      await host.emitEvent({
+        type: "interaction.requested",
+        ...makePendingItem({
+          sessionId: "s-other",
+          agentName: "miles",
+          teamId: "t-other",
+          teamName: "other",
+          interaction: { ...makePendingItem().interaction, id: "int-other" },
+        }),
+      });
+      expect(slack.postedMessages).toHaveLength(0);
+
+      // 2. Allowed team posts two cards (int-act and int-wd) + one broader-scope card (zero buttons)
+      const actItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-act" },
+      });
+      const wdItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-wd" },
+      });
+      const broadItem = makePendingItem({
+        singleActionEligible: false,
+        interaction: { ...makePendingItem().interaction, id: "int-broad" },
+      });
+      await host.emitEvent({ type: "interaction.requested", ...actItem });
+      await host.emitEvent({ type: "interaction.requested", ...wdItem });
+      await host.emitEvent({ type: "interaction.requested", ...broadItem });
+      expect(slack.postedMessages).toHaveLength(3);
+      expect(slack.postedMessages[2]!.blocks?.some((b) => b.type === "actions")).toBe(false);
+
+      // 3. Answered in hq2 Activity -> updates Slack DM in place
+      await host.emitEvent({
+        type: "interaction.resolved",
+        sessionId: actItem.sessionId,
+        interactionId: actItem.interaction.id,
+        outcome: "allow",
+        source: "activity",
+        host: "local",
+      });
+      expect(
+        slack.updatedMessages.some(
+          (m) =>
+            m.ts === slack.postedMessages[0]!.ts &&
+            !m.blocks?.some((b) => b.type === "actions") &&
+            JSON.stringify(m.blocks).includes("Answered in hq2 Activity"),
+        ),
+      ).toBe(true);
+
+      // 4. Withdrawn -> updates Slack DM in place
+      await host.emitEvent({
+        type: "interaction.withdrawn",
+        sessionId: wdItem.sessionId,
+        interactionId: wdItem.interaction.id,
+        reason: "interrupted",
+        host: "local",
+      });
+      expect(
+        slack.updatedMessages.some(
+          (m) =>
+            m.ts === slack.postedMessages[1]!.ts &&
+            !m.blocks?.some((b) => b.type === "actions") &&
+            JSON.stringify(m.blocks).includes("Withdrawn — no longer pending"),
+        ),
+      ).toBe(true);
+
+      // 5. Post another active card, then toggle plugin approvals OFF -> removes buttons WITHOUT calling respondApprovalOnce!
+      const liveItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-live" },
+      });
+      await host.emitEvent({ type: "interaction.requested", ...liveItem });
+      const livePosted = slack.postedMessages[3]!;
+      expect(livePosted.blocks?.some((b) => b.type === "actions")).toBe(true);
+
+      host.setApprovalConfig({ enabled: false, teamIds: ["t-core"] });
+      host.setPendingInteractions([liveItem]);
+      await host.emitEvent({ type: "plugin.approvals_toggled", enabled: false, teamIds: ["t-core"] });
+
+      expect(host.respondCalls).toHaveLength(0);
+      expect(
+        slack.updatedMessages.some(
+          (m) =>
+            m.ts === livePosted.ts &&
+            !m.blocks?.some((b) => b.type === "actions") &&
+            JSON.stringify(m.blocks).includes(
+              "Phone approvals paused — still waiting in hq2 Activity",
+            ),
+        ),
+      ).toBe(true);
+
+      // Tapping an old cached button while off returns "off" and updates card to paused (never answers!)
+      await runtime.handleInteractive({
+        type: "block_actions",
+        user: { id: "U_PAIRED_1" },
+        channel: { id: livePosted.channel },
+        message: { ts: livePosted.ts, text: livePosted.text, blocks: livePosted.blocks },
+        actions: [
+          {
+            action_id: ACTION_APPROVAL_ALLOW_ONCE,
+            value: JSON.stringify({
+              sessionId: liveItem.sessionId,
+              interactionId: liveItem.interaction.id,
+              host: liveItem.host,
+            }),
+          },
+        ],
+      });
+      expect(host.respondCalls).toHaveLength(1);
+      expect(
+        JSON.stringify(slack.updatedMessages.at(-1)?.blocks),
+      ).toContain("Phone approvals paused — still waiting in hq2 Activity");
+
+      // Re-enabling approvals reconciles and restores buttons in place WITHOUT posting a duplicate DM!
+      const postedCountBeforeReenable = slack.postedMessages.length;
+      host.setApprovalConfig({ enabled: true, teamIds: ["t-core"] });
+      await host.emitEvent({ type: "plugin.approvals_toggled", enabled: true, teamIds: ["t-core"] });
+      expect(slack.postedMessages.length).toBe(postedCountBeforeReenable);
+      expect(slack.updatedMessages.at(-1)?.ts).toBe(livePosted.ts);
+      expect(slack.updatedMessages.at(-1)?.blocks?.some((b) => b.type === "actions")).toBe(true);
+    });
+
+    it("reconciles persisted cards on startup without duplicating already-posted cards and retires stale ones", async () => {
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore({
+        botToken: "xoxb-test-bot",
+        appToken: "xapp-test-app",
+      });
+
+      const keptItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-kept" },
+      });
+      const newItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-new" },
+      });
+
+      const host = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_PAIRED_1",
+            dmChannelId: "D_PAIR_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {
+              "local:s-nova:int-kept": {
+                key: "local:s-nova:int-kept",
+                channel: "D_PAIR_1",
+                ts: "1700000000.000001",
+                sessionId: "s-nova",
+                interactionId: "int-kept",
+                host: "local",
+                teamId: "t-core",
+                summary: {
+                  agentName: "nova",
+                  teamName: "core",
+                  host: "local",
+                  toolName: "Bash",
+                  kind: "permission",
+                  title: "Run unit tests?",
+                  detail: "bun run test",
+                  singleActionEligible: true,
+                },
+                createdAt: "2026-12-08T10:00:00.000Z",
+              },
+              "local:s-nova:int-stale": {
+                key: "local:s-nova:int-stale",
+                channel: "D_PAIR_1",
+                ts: "1700000000.000002",
+                sessionId: "s-nova",
+                interactionId: "int-stale",
+                host: "local",
+                teamId: "t-core",
+                summary: {
+                  agentName: "nova",
+                  teamName: "core",
+                  host: "local",
+                  toolName: "Bash",
+                  kind: "permission",
+                  title: "Old prompt",
+                  singleActionEligible: true,
+                },
+                createdAt: "2026-12-08T09:00:00.000Z",
+              },
+            },
+          },
+        },
+        pendingInteractions: [keptItem, newItem],
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => runtime.dispose());
+      await runtime.activate();
+
+      // Only the missing item (int-new) was posted — int-kept was NOT duplicated!
+      expect(slack.postedMessages).toHaveLength(1);
+      expect(JSON.stringify(slack.postedMessages[0]!.blocks)).toContain("int-new");
+
+      // Stale card (int-stale) was retired in place!
+      expect(slack.updatedMessages).toHaveLength(1);
+      expect(slack.updatedMessages[0]!.ts).toBe("1700000000.000002");
+      expect(JSON.stringify(slack.updatedMessages[0]!.blocks)).toContain(
+        "Withdrawn — no longer pending",
+      );
+      expect(runtime.getConfig().activeCards["local:s-nova:int-stale"]).toBeUndefined();
+      expect(runtime.getConfig().activeCards["local:s-nova:int-kept"]).toBeDefined();
+      expect(runtime.getConfig().activeCards["local:s-nova:int-new"]).toBeDefined();
+    });
+
+    it("formats daily Needs-You digest with wait durations & per-team counts and sends at most once per day", async () => {
+      const nowMs = new Date(2026, 11, 8, 9, 30, 0).getTime(); // local 09:30
+      expect(formatWaitDuration(new Date(nowMs - (2 * 60 + 14) * 60_000).toISOString(), nowMs)).toBe(
+        "2h 14m",
+      );
+      expect(formatWaitDuration(new Date(nowMs - 45 * 60_000).toISOString(), nowMs)).toBe("45m");
+
+      const items: SlackPendingInteractionItem[] = [
+        makePendingItem({
+          teamId: "t-core",
+          teamName: "core",
+          singleActionEligible: true,
+          interaction: {
+            ...makePendingItem().interaction,
+            id: "d1",
+            title: "Run tests",
+            requestedAt: new Date(nowMs - (2 * 60 + 14) * 60_000).toISOString(),
+          },
+        }),
+        makePendingItem({
+          sessionId: "s-fable",
+          agentName: "fable",
+          teamId: "t-infra",
+          teamName: "infra",
+          singleActionEligible: false,
+          interaction: {
+            ...makePendingItem().interaction,
+            id: "d2",
+            kind: "question",
+            toolName: undefined,
+            title: "Approve schema rollout?",
+            requestedAt: new Date(nowMs - 45 * 60_000).toISOString(),
+          },
+        }),
+      ];
+
+      const card = buildNeedsYouDigestCard(items, nowMs);
+      const serialized = JSON.stringify(card);
+      expect(serialized).toContain("Needs You · 2 waiting");
+      expect(serialized).toContain("#core: *1*");
+      expect(serialized).toContain("#infra: *1*");
+      expect(serialized).toContain("2h 14m");
+      expect(serialized).toContain("45m");
+      expect(serialized).toContain("single-action");
+      expect(serialized).toContain("Activity only");
+
+      let currentNowMs = nowMs;
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore({
+        botToken: "xoxb-test-bot",
+        appToken: "xapp-test-app",
+      });
+      const host = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_PAIRED_1",
+            dmChannelId: "D_PAIR_1",
+            channelMappings: [],
+            digestEnabled: true,
+            digestTime: "09:00",
+            activeCards: {},
+          },
+        },
+        pendingInteractions: items,
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        now: () => currentNowMs,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => runtime.dispose());
+      await runtime.activate();
+
+      // Clear any startup approval card posts so we measure digest sends cleanly
+      const beforeDigestPosts = slack.postedMessages.length;
+
+      // 1st run at 09:30 -> sends digest
+      expect(await runtime.checkAndSendDailyDigest()).toBe(true);
+      expect(slack.postedMessages.length).toBe(beforeDigestPosts + 1);
+      expect(slack.postedMessages.at(-1)?.text).toContain("Needs You: 2 waiting");
+
+      // 2nd run same day -> skips (at most once per day)
+      expect(await runtime.checkAndSendDailyDigest()).toBe(false);
+      expect(slack.postedMessages.length).toBe(beforeDigestPosts + 1);
+
+      // Next day at 09:05 -> sends again
+      currentNowMs = new Date(2026, 11, 9, 9, 5, 0).getTime();
+      expect(await runtime.checkAndSendDailyDigest()).toBe(true);
+      expect(slack.postedMessages.length).toBe(beforeDigestPosts + 2);
+
+      // CLI dry-run previews without posting
+      const dryRun = await runtime.handleCli(["digest", "--dry-run"]);
+      expect(dryRun.exitCode).toBe(0);
+      expect(dryRun.stdout).toContain("Needs You · 2 waiting");
+      expect(slack.postedMessages.length).toBe(beforeDigestPosts + 2);
+    });
+
+    it("supports full CLI workflow (setup --tokens-stdin, channels, test, clear-tokens), reconnects on disconnect, and tears down cleanly", async () => {
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore();
+      const host = createFakeHostContext();
+      const scaffoldOut = join(makeTempDir("hq2-cli-scaffold-"), "sync-app");
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        initialReconnectMs: 20,
+        maxReconnectMs: 50,
+        digestCheckIntervalMs: 60_000,
+        readStdin: async () => "BOT_TOKEN=xoxb-cli-secret-1\nAPP_TOKEN=xapp-1-cli-secret-2\n",
+      });
+      await runtime.activate();
+
+      // Setup via stdin + flags (tokens NEVER echoed in stdout or stored in ctx.storage!)
+      const setupRes = await runtime.handleCli([
+        "setup",
+        "--user",
+        "U01234567",
+        "--tokens-stdin",
+        "--connector",
+        "slack/team",
+        "--map",
+        "#team-core=hq/core",
+        "--scaffold-dir",
+        scaffoldOut,
+        "--digest",
+        "08:30",
+      ]);
+      expect(setupRes.exitCode).toBe(0);
+      expect(setupRes.stdout).not.toContain("xoxb-cli-secret-1");
+      expect(setupRes.stdout).not.toContain("xapp-1-cli-secret-2");
+      expect(setupRes.stdout).toContain("xoxb-[REDACTED]");
+      expect(setupRes.stdout).toContain("xapp-[REDACTED]");
+      expect(existsSync(join(scaffoldOut, "app/api/board/[[...path]]/route.ts"))).toBe(true);
+
+      // Confirm ctx.storage holds ZERO secret tokens
+      const persistedJson = JSON.stringify(host.storageMap.get("slack:config:v1"));
+      expect(persistedJson).not.toContain("xoxb-cli-secret-1");
+      expect(persistedJson).not.toContain("xapp-1-cli-secret-2");
+
+      await flushMicrotasks();
+      expect(slack.sockets).toHaveLength(1);
+      expect(runtime.isSocketConnected()).toBe(true);
+
+      // Slack Socket Mode disconnect frame triggers clean reconnect
+      slack.sockets[0]!.receiveFrame({ type: "disconnect", reason: "refresh_requested" });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(slack.sockets.length).toBeGreaterThanOrEqual(2);
+      expect(runtime.isSocketConnected()).toBe(true);
+
+      // Test command calls auth.test and sends a test DM without leaking tokens
+      const testRes = await runtime.handleCli(["test"]);
+      expect(testRes.exitCode).toBe(0);
+      expect(testRes.stdout).toContain("Slack auth verified");
+      expect(testRes.stdout).not.toContain("xoxb-cli-secret-1");
+      expect(testRes.stdout).not.toContain("xapp-1-cli-secret-2");
+
+      // Channels subcommand refuses *-helpers
+      const badChan = await runtime.handleCli(["channels", "add", "#bad", "hq/core-helpers"]);
+      expect(badChan.exitCode).toBe(1);
+      expect(badChan.stderr).toContain("*-helpers");
+
+      // clear-tokens wipes secrets and disconnects Socket Mode cleanly
+      const clearRes = await runtime.handleCli(["clear-tokens"]);
+      expect(clearRes.exitCode).toBe(0);
+      expect(await secrets.load()).toEqual({});
+      expect(runtime.isSocketConnected()).toBe(false);
+      expect(slack.sockets.at(-1)?.closed).toBe(true);
+
+      // Teardown cleanly closes all handles
+      await runtime.dispose();
+      expect(runtime.isSocketConnected()).toBe(false);
+    });
+  });
+});
