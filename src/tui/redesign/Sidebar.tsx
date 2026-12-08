@@ -16,7 +16,7 @@ export interface SidebarAgentState {
 
 export type SidebarItem =
   | { kind: "activity"; label: string; awaiting: number; unread: number }
-  | { kind: "assistant"; label: string; awaiting: number }
+  | { kind: "assistant"; label: string; awaiting: number; typing?: boolean }
   | { kind: "team"; team: Team; awaiting: number; unread: number; typing?: boolean }
   /** A member of the team listed just above it. */
   | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; activeWorks?: number; state: SidebarAgentState }
@@ -122,6 +122,9 @@ export const Sidebar = memo(function Sidebar({
       if (item.awaiting > 0) {
         rightText = "asks you";
         rightColor = T.warn;
+      } else if (item.typing) {
+        rightText = "typing…";
+        rightColor = T.working;
       }
     } else if (item.kind === "team" || item.kind === "group") {
       leftText = item.kind === "team" ? `#${item.team.name}` : item.group.name;

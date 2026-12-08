@@ -252,6 +252,7 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
 }
 
 const EMPTY_TYPING_NAMES: readonly string[] = [];
+const ASSISTANT_TYPING_NAMES: readonly string[] = ["hq2"];
 /** A deferred read-mark save is retried this long after, at most this many times in a row. */
 const READ_SAVE_RETRY_MS = 1_000;
 const READ_SAVE_MAX_RETRIES = 5;
@@ -1260,6 +1261,8 @@ export function WorkspaceApp({
         kind: "assistant",
         label: "hq2",
         awaiting: awaiting.filter((a) => a.target.kind === "assistant").length,
+        typing:
+          (snapshot.assistant?.session ?? snapshot.sessions.find((s) => s.kind === "assistant"))?.status === "working",
       },
     ];
     const awaitingForSession = (sessionId: string) =>
@@ -1328,7 +1331,7 @@ export function WorkspaceApp({
     }
     out.push({ kind: "settings", label: "Settings" });
     return out;
-  }, [snapshot.teams, snapshot.sessions, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
+  }, [snapshot.teams, snapshot.sessions, snapshot.assistant?.session, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
 
   const activeSidebarIndex = useMemo(
     () => sidebarItems.findIndex((item) => sidebarItemMatchesTarget(item, target)),
@@ -3962,6 +3965,9 @@ export function WorkspaceApp({
     ],
   );
   const channelTypingNames = activeBoardChannelKey ? boardTyping.channelTypers : EMPTY_TYPING_NAMES;
+  // The assistant chat is not a Board channel, so the Board-based typing line never covers it: say it directly.
+  const assistantWorking =
+    (snapshot.assistant?.session ?? snapshot.sessions.find((s) => s.kind === "assistant"))?.status === "working";
   const threadTypingNames = sidePanel?.kind === "thread" ? boardTyping.threadTypers : EMPTY_TYPING_NAMES;
   const displayedSidebarItems = useMemo<SidebarItem[]>(() => {
     if (boardTyping.typingChannels.size === 0) return sidebarItems;
@@ -6661,7 +6667,7 @@ export function WorkspaceApp({
                   ? activeSolo.statusDetail || "Working…"
                   : null
               }
-              typingNames={channelTypingNames}
+              typingNames={target.kind === "assistant" ? (assistantWorking ? ASSISTANT_TYPING_NAMES : EMPTY_TYPING_NAMES) : channelTypingNames}
               typingThreadIds={boardTyping.typingThreadIds}
               reducedMotion={reducedMotion}
               emptyWorkspace={isWorkspaceEmpty}

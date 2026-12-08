@@ -1679,6 +1679,58 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
     );
   });
 
+  it("shows that the hq2 assistant is typing while it works, and stops when it is done", async () => {
+    for (const status of ["working", "completed"] as const) {
+      const assistant = makeAgent("asst", "hq2-assistant", { kind: "assistant", status });
+      const ws = createEmptyWorkspaceState();
+      ws.lastConversationId = "assistant";
+      const snap = {
+        daemonPid: 1,
+        hostAlias: "local",
+        sessions: [assistant],
+        teams: [],
+        boardConfigured: false,
+        hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+        harnesses: [],
+        pluginViews: [],
+        plugins: [],
+        workspace: ws,
+        artifacts: [],
+        assistant: { session: assistant },
+      } as unknown as DaemonSnapshot;
+      const backend = {
+        subscribe: () => () => {},
+        getSnapshot: async () => snap,
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+        listBoardThreads: async () => [],
+        listTemplates: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        setLastConversation: async () => {},
+        markActivityRead: async () => {},
+      } as unknown as WorkspaceRedesignBackend;
+      const tui = await renderTui(
+        createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: "/repo" }),
+        { columns: 120, rows: 30 },
+      );
+      try {
+        await tui.settle();
+        await tui.settle();
+        const frame = tui.lastFrame();
+        const sidebarRow = frame.split("\n").find((l) => l.includes("hq2 assistant")) ?? "";
+        if (status === "working") {
+          expect(frame).toContain("hq2 is typing");
+          expect(sidebarRow).toContain("typing…");
+        } else {
+          expect(frame).not.toContain("hq2 is typing");
+          expect(sidebarRow).not.toContain("typing…");
+        }
+      } finally {
+        await tui.unmount();
+      }
+    }
+  });
+
   it("tells the human when the hq2 assistant is busy instead of staying silent", async () => {
     for (const outcome of ["steered", "queued"] as const) {
       const assistant = makeAgent("asst", "hq2-assistant", { kind: "assistant", status: "working" });
