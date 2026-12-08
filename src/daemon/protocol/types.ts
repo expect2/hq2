@@ -61,7 +61,7 @@ export interface ProtocolDriverCallbacks {
   onInteractionRequest(interaction: PendingInteraction): void;
   onInteractionResolved(
     interactionId: string,
-    status: "approved" | "denied",
+    status: "approved" | "denied" | "withdrawn",
     comment?: string,
   ): void;
   onTurnCompleted(meta?: {

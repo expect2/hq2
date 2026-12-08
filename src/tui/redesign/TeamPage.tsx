@@ -230,7 +230,14 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
           {"    "}
           {truncateToWidth(
             item.works
-              .map((w) => `${w.ownerName}'s helper "${w.title}" (${w.asksYou ? "asks you" : w.state})`)
+              .map((w) => {
+                const statusBits = [
+                  w.asksYou ? "asks you" : w.state,
+                  ...(w.model ? [w.model] : []),
+                  ...(w.effort && !(w.model && w.model.toLowerCase().endsWith(`-${w.effort.toLowerCase()}`)) ? [w.effort] : []),
+                ];
+                return `${w.ownerName}'s helper "${w.title}" (${statusBits.join(" · ")})`;
+              })
               .join(" · "),
             innerW - 2,
           )}

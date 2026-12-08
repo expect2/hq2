@@ -9,6 +9,7 @@ import type {
   DaemonSnapshot,
   PendingInteraction,
   PendingWorkCleanupRequest,
+  PendingNotificationAuthRequest,
   PermissionDecision,
   SessionTranscriptSnapshot,
   Team,
@@ -106,17 +107,22 @@ import {
   resolveComposerAudience,
   resolveDisplayAuthorName,
   resolveInitialNavTarget,
+  sessionsWithAssistant,
+  liveRequestList,
   messageAuthorName,
   threadDecisionAuthorProfile,
   threadStarterName,
   stripInlineMarkdown,
   type ActivityItem,
+  type AssistantConsentRequest,
   type FocusRegion,
   type SidePanelState,
   type WorkspaceNavTarget,
 } from "./model.js";
 import type { PromptBoxHandle, PromptCompletionItem } from "./PromptBox.js";
 import { HQ2_BUILD_ID } from "../../shared/build-info.js";
+import { ConsentDialog } from "./ConsentDialog.js";
+import { AssistantConsentDialog } from "./AssistantConsentDialog.js";
 import { RequestReviewDialog, type FrozenPermissionRequest } from "./RequestReviewDialog.js";
 import {
   AgentsDrawer,
@@ -376,6 +382,8 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
 type ActiveDialog =
   | null
   | { kind: "review"; request: FrozenPermissionRequest }
+  | { kind: "notification-auth"; request: PendingNotificationAuthRequest }
+  | AssistantConsentRequest
   | { kind: "work-cleanup"; request: PendingWorkCleanupRequest }
   | { kind: "team-settings"; team: Team }
   | { kind: "teleport"; target: TeleportModalTarget; initialHost?: string }
@@ -1070,7 +1078,8 @@ export function WorkspaceApp({
     const refreshTranscripts = async () => {
       if (!backend.getTranscript) return;
       // NEVER cap waiting_for_input sessions (fixes 25-agent roster blind spot; review 459)!
-      const waiting = snapshot.sessions.filter((s) => s.status === "waiting_for_input");
+      const roster = sessionsWithAssistant(sessionsRef.current, assistantSessionRef.current);
+      const waiting = roster.filter((s) => s.status === "waiting_for_input");
       const activeIds = new Set(waiting.map((s) => s.id));
       const curTarget = targetRef.current;
       const focusedSessionId =
@@ -1082,11 +1091,7 @@ export function WorkspaceApp({
               ? assistantSessionRef.current?.id
               : undefined;
       if (focusedSessionId) activeIds.add(focusedSessionId);
-      // The daemon keeps the assistant out of `sessions`; without adding it here its chat never refreshed.
-      const asst = assistantSessionRef.current;
-      const targets = [...snapshot.sessions, ...(asst && !snapshot.sessions.some((s) => s.id === asst.id) ? [asst] : [])].filter(
-        (s) => activeIds.has(s.id),
-      );
+      const targets = roster.filter((session) => activeIds.has(session.id));
       for (const s of targets) {
         try {
           const limit = expandedTranscriptSessionsRef.current.has(s.id) ? 240 : 80;
@@ -2241,17 +2246,17 @@ export function WorkspaceApp({
   }, [activeTeam, activeGroup, activeConvId, backend, columns, rows, app, pushToast]);
 
   const executeTakeControl = useCallback(
-    async (session: AgentSession, allowInterrupt = false) => {
+    async (session: AgentSession, options: { allowInterrupt: boolean; nativePromptOnly?: boolean }) => {
       try {
         await app.suspendTerminal(async () => {
-          await backend.attachSession(session, { allowInterrupt });
+          await backend.attachSession(session, options);
         });
         pushToast("info", `Returned from ${session.name}'s native CLI.`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         // Never interrupt without asking — if the daemon says the session became busy after our last snapshot,
         // open the 3-choice guard right now (reviews 479 #2, 480 #2)!
-        if (!allowInterrupt && /busy|mid-turn|in progress|waiting|permission|interrupt/i.test(msg)) {
+        if (!options.nativePromptOnly && !options.allowInterrupt && /busy|mid-turn|in progress|waiting|permission|interrupt/i.test(msg)) {
           setGuardIdx(0);
           setDialog({ kind: "take-control-guard", session });
           return;
@@ -2276,7 +2281,7 @@ export function WorkspaceApp({
         return;
       }
       // Never send allowInterrupt: true unless the operator explicitly picked "Interrupt & attach" (review 480 #2)!
-      void executeTakeControl(session, false);
+      void executeTakeControl(session, { allowInterrupt: false });
     },
     [executeTakeControl, transcripts],
   );
@@ -3438,7 +3443,7 @@ export function WorkspaceApp({
         id: "team-settings",
         title: `Team settings: #${team.name}`,
         section: "Actions",
-        detail: `subagents: ${team.subagents ?? "on"} · helpers: ${team.ephemeralSubagents ?? "default"}`,
+        detail: `subagents: ${team.subagents ?? "on"} · helpers: ${team.ephemeralSubagents ?? "default"}${team.ephemeralEffort && team.ephemeralEffort !== "inherit" ? ` · effort: ${team.ephemeralEffort}` : ""}`,
         shortcut: "/team-settings",
         run: () => setDialog({ kind: "team-settings", team }),
       });
@@ -3990,24 +3995,42 @@ export function WorkspaceApp({
     [openThread],
   );
 
+  const openingNativePrompt = useRef(false);
   const activateActivityItem = useCallback(
     (item: ActivityItem) => {
       if (item.group === "for_you" && item.unread) {
         void backend.markActivityRead?.([item.id]).catch(() => {});
       }
+      if (item.notificationAuth) {
+        setDialog({ kind: "notification-auth", request: item.notificationAuth });
+        return;
+      }
+      if (item.assistantConsent) {
+        setDialog(item.assistantConsent);
+        return;
+      }
       if (item.workCleanupRequest) {
         setDialog({ kind: "work-cleanup", request: item.workCleanupRequest });
         return;
       }
+      const session = sessionsWithAssistant(snapshot.sessions, snapshot.assistant?.session)
+        .find((s) => s.id === item.sessionId);
+      if (item.kind === "native_prompt") {
+        if (!session || openingNativePrompt.current) return;
+        openingNativePrompt.current = true;
+        void executeTakeControl(session, { allowInterrupt: false, nativePromptOnly: true }).finally(() => {
+          openingNativePrompt.current = false;
+        });
+        return;
+      }
       if (item.interaction && item.sessionId) {
-        const s = snapshot.sessions.find((x) => x.id === item.sessionId);
         setDialog({
           kind: "review",
           request: {
             sessionId: item.sessionId,
-            host: s?.host ?? "local",
-            agentName: s?.kind === "work" ? item.authorLabel : (s?.name ?? item.authorLabel),
-            cwd: s?.cwd ?? "",
+            host: session?.host ?? "local",
+            agentName: session?.kind === "work" ? item.authorLabel : (session?.name ?? item.authorLabel),
+            cwd: session?.cwd ?? "",
             interaction: item.interaction,
           },
         });
@@ -4026,7 +4049,7 @@ export function WorkspaceApp({
         setFocusRegion(item.target.kind === "activity" ? "main" : "composer");
       }
     },
-    [backend, snapshot.sessions, commitThreadSeen, openThread, setFocusRegion],
+    [backend, snapshot.sessions, snapshot.assistant?.session, commitThreadSeen, openThread, setFocusRegion, executeTakeControl],
   );
 
   // Track unread-below count when scrolled up (checks native scrollbox state directly)
@@ -5459,9 +5482,9 @@ export function WorkspaceApp({
         setDialog(null);
         if (guardIdx === 0) {
           pushToast("info", `Waiting for ${s.name}'s turn to finish before taking control…`);
-          void executeTakeControl(s, false);
+          void executeTakeControl(s, { allowInterrupt: false });
         } else if (guardIdx === 1) {
-          void executeTakeControl(s, true);
+          void executeTakeControl(s, { allowInterrupt: true });
         } else {
           setFocusRegionSync("composer");
         }
@@ -7363,17 +7386,11 @@ export function WorkspaceApp({
 
       {/* Modals */}
       {dialog?.kind === "review" ? (() => {
-        const liveSession = snapshot.sessions.find((s) => s.id === dialog.request.sessionId);
-        const liveList =
-          liveSession?.pendingInteractions ??
-          transcripts.get(dialog.request.sessionId)?.pendingInteractions ??
-          [];
-        const livePending =
-          liveSession?.pendingInteraction ??
-          transcripts.get(dialog.request.sessionId)?.pendingInteraction;
-        const stillPending =
-          liveList.some((i) => i.id === dialog.request.interaction.id) ||
-          livePending?.id === dialog.request.interaction.id;
+        const liveSession = sessionsWithAssistant(snapshot.sessions, snapshot.assistant?.session)
+          .find((s) => s.id === dialog.request.sessionId);
+        const stillPending = liveSession
+          ? liveRequestList(liveSession, transcripts.get(liveSession.id)).some((i) => i.id === dialog.request.interaction.id)
+          : false;
         return (
           <RequestReviewDialog
             request={dialog.request}
@@ -7467,20 +7484,86 @@ export function WorkspaceApp({
         />
       ) : null}
 
-      {dialog?.kind === "team-settings" ? (
-        <TeamSettingsModal
-          team={snapshot.teams.find((t) => t.id === dialog.team.id) ?? dialog.team}
-          onSave={async (params) => {
-            if (!backend.updateTeamSettings) {
-              throw new Error("Updating team settings needs the updated hq2d daemon.");
-            }
-            const updated = await backend.updateTeamSettings(params);
-            pushToast(
-              "info",
-              `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}).`,
-            );
-          }}
+      {dialog?.kind === "team-settings" ? (() => {
+        const liveTeam = snapshot.teams.find((t) => t.id === dialog.team.id) ?? dialog.team;
+        const teamHarnesses = Array.from(
+          new Set(
+            snapshot.sessions
+              .filter((s) => s.teamId === liveTeam.id && s.kind !== "work" && s.kind !== "assistant")
+              .map((s) => s.harness),
+          ),
+        );
+        return (
+          <TeamSettingsModal
+            team={liveTeam}
+            teamHarnesses={teamHarnesses}
+            onSave={async (params) => {
+              if (!backend.updateTeamSettings) {
+                throw new Error("Updating team settings needs the updated hq2d daemon.");
+              }
+              const updated = await backend.updateTeamSettings(params);
+              const effPart =
+                updated.ephemeralEffort && updated.ephemeralEffort !== "inherit"
+                  ? `, effort: ${updated.ephemeralEffort}`
+                  : "";
+              pushToast(
+                "info",
+                `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}${effPart}).`,
+              );
+            }}
+            onClose={() => setDialog(null)}
+          />
+        );
+      })() : null}
+
+      {dialog?.kind === "notification-auth" ? (() => {
+        const req = dialog.request;
+        return (
+          <ConsentDialog
+            key={req.id}
+            title="Review desktop notifications"
+            details={[
+              `Allow ${req.agentLabel} to send desktop notifications permanently?`,
+              "",
+              req.title,
+              req.message,
+            ].filter((line) => line !== undefined).join("\n")}
+            choices={[{ key: "y", label: "Allow permanently" }, { key: "n", label: "Deny" }]}
+            pending={Boolean(snapshot.pendingNotificationAuthRequests?.some((r) => r.id === req.id))}
+            columns={columns}
+            rows={rows}
+            onChoose={async (key) => {
+              if (!backend.respondNotificationAuth) throw new Error("Notification review is unavailable.");
+              const decision = key === "y" ? "allow" : "deny";
+              const res = await backend.respondNotificationAuth({ requestId: req.id, decision });
+              setDialog(null);
+              if (!res.ok) {
+                pushToast("warn", "Notification request already answered or expired.");
+              } else {
+                pushToast("info", decision === "allow"
+                  ? `Permanently allowed desktop notifications for ${req.agentLabel}.`
+                  : `Denied desktop notifications for ${req.agentLabel}.`);
+              }
+            }}
+            onClose={() => setDialog(null)}
+          />
+        );
+      })() : null}
+
+      {dialog?.kind === "assistant-code-edit" || dialog?.kind === "assistant-bug-report" ? (
+        <AssistantConsentDialog
+          key={dialog.request.id}
+          consent={dialog}
+          assistant={snapshot.assistant}
+          backend={backend}
+          columns={columns}
+          rows={rows}
+          editDraft={backend.openInEditor ? (path) => app.suspendTerminal(() => backend.openInEditor!(path)) : undefined}
           onClose={() => setDialog(null)}
+          onDone={(message, level) => {
+            setDialog(null);
+            pushToast(level, message);
+          }}
         />
       ) : null}
 
@@ -7630,8 +7713,8 @@ export function WorkspaceApp({
                   onMouseDown={() => {
                     const s = dialog.session;
                     setDialog(null);
-                    if (idx === 0) void executeTakeControl(s, false);
-                    else if (idx === 1) void executeTakeControl(s, true);
+                    if (idx === 0) void executeTakeControl(s, { allowInterrupt: false });
+                    else if (idx === 1) void executeTakeControl(s, { allowInterrupt: true });
                   }}
                 >
                   <text fg={guardIdx === idx ? T.paper : T.ink}>{lbl}</text>

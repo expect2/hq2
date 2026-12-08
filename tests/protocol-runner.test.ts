@@ -94,7 +94,50 @@ function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
   };
 }
 
+function makeProtocolManager(
+  hq2Home: string,
+  spawnProcess: SpawnProcessFn,
+  adapter: ClaudeHarnessAdapter | CodexHarnessAdapter,
+) {
+  return new ProtocolSessionManager(
+    {
+      buildCommand: async (session, prompt) => ({
+        built: adapter.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
+        env: {},
+      }),
+      onSessionIdDiscovered: () => {},
+      onModelDiscovered: () => {},
+      onSessionPersisted: () => {},
+      onStatusChange: () => {},
+      onQueueChanged: () => {},
+      onTurnCompleted: () => {},
+    },
+    { hq2Home, spawnProcess },
+  );
+}
+
 describe("Protocol-first harness command builders", () => {
+  it("routes Claude permission prompts over stdio only in protocol mode", () => {
+    const claude = new ClaudeHarnessAdapter();
+    const session = makeSession({ settings: {} });
+    const ctx = { session, socketPath: "/tmp/hq2.sock", prompt: "hello" };
+    const { argv } = claude.buildProtocolCommand(ctx);
+    const toolIndex = argv.indexOf("--permission-prompt-tool");
+    expect(toolIndex).toBeGreaterThan(-1);
+    expect(argv[toolIndex + 1]).toBe("stdio");
+
+    const start = claude.buildStartCommand({
+      socketPath: ctx.socketPath,
+      hq2SessionId: session.id,
+      name: session.name,
+      cwd: session.cwd,
+      isTeamSession: false,
+      settings: session.settings,
+    });
+    expect(start.argv).not.toContain("--permission-prompt-tool");
+    expect(claude.buildResumeCommand(ctx).argv).not.toContain("--permission-prompt-tool");
+  });
+
   it("builds valid protocol commands for claude, agy, codex, and grok", () => {
     const claude = new ClaudeHarnessAdapter(join(tmpdir(), "hq2-proto-isolated-home"));
     const claudeNew = claude.buildProtocolCommand({
@@ -208,6 +251,61 @@ describe("Protocol-first harness command builders", () => {
 });
 
 describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
+  it("collects Claude AskUserQuestion answers even when tool permissions are auto-approved", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-claude-question-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const proc = new FakeChildProcess(true);
+    const manager = makeProtocolManager(hq2Home, () => proc as unknown as ChildProcess, new ClaudeHarnessAdapter(hq2Home));
+    cleanups.push(() => manager.stopAll());
+    const session = makeSession({ autoApprovePermissions: true });
+    await manager.sendMessage(session, "Draft a report");
+    const questions = [
+      {
+        question: "Which format?", header: "Format", multiSelect: false,
+        options: [{ label: "Brief", description: "One paragraph" }, { label: "Detailed", description: "Full report" }],
+      },
+      {
+        question: "Which sections?", header: "Sections", multiSelect: true,
+        options: [{ label: "Intro", description: "Background" }, { label: "Results", description: "Outcomes" }],
+      },
+    ];
+    proc.emitStdout({
+      type: "control_request", request_id: "req-questions",
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: "toolu_7", input: { questions } },
+    });
+    const request = manager.getTranscript(session).pendingInteraction;
+    expect(request?.kind).toBe("question");
+    expect(request?.questions).toHaveLength(2);
+    const [format, sections] = request!.questions!;
+    expect(format?.options).toEqual(questions[0]?.options);
+    expect(sections?.question).toContain("commas");
+    expect(manager.respondPermission(session.id, "allow")).toBe(false);
+    expect(manager.respondInteraction(session.id, { answers: { [format!.id]: ["A custom format"] } })).toBe(false);
+    expect(proc.writtenLines).toHaveLength(1);
+    expect(manager.respondInteraction(session.id, {
+      interactionId: request!.id, answers: { [format!.id]: ["A custom format"], [sections!.id]: ["Intro, Results"] },
+    })).toBe(true);
+    expect(JSON.parse(proc.writtenLines[1]!)).toMatchObject({
+      type: "control_response",
+      response: {
+        request_id: "req-questions", subtype: "success",
+        response: {
+          behavior: "allow", updatedInput: { questions, answers: {
+            "Which format?": "A custom format", "Which sections?": "Intro, Results",
+          } },
+        },
+      },
+    });
+    expect(manager.getTranscript(session).pendingInteraction).toBeNull();
+
+    proc.emitStdout({
+      type: "control_request", request_id: "single-question",
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: { questions: [questions[0]] } },
+    });
+    // The legacy request card uses the top-level options for its numbered choices.
+    expect(manager.getTranscript(session).pendingInteraction?.options.map((o) => o.label)).toEqual(["Brief", "Detailed"]);
+  });
+
   it("runs multi-turn persistent Claude stream-json, handles control_request permission approval, and drains FIFO queue", async () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-proto-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
@@ -890,8 +988,8 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       (i): i is Extract<typeof i, { kind: "error" | "notice" }> => i.kind === "error",
     );
     expect(errItems1).toHaveLength(1);
-    expect(errItems1[0]!.text).toContain("auto-denied in headless mode");
-    expect(errItems1[0]!.text).toContain("[Esc → t]");
+    expect(errItems1[0]!.text).toContain('headless CLI denied "command"');
+    expect(errItems1[0]!.text).toContain("/control to retry");
     expect(statuses.at(-1)?.status).toBe("waiting_for_input");
 
     // 3. Silent exit-0 turn with zero assistant output + stderr warning surfaces the error in the transcript
@@ -1156,23 +1254,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       return proc as unknown as ChildProcess;
     };
 
-    const codex = new CodexHarnessAdapter("/tmp/fake-home");
-    const manager = new ProtocolSessionManager(
-      {
-        buildCommand: async (session, prompt) => ({
-          built: codex.buildProtocolCommand({ session, prompt, socketPath: "/tmp/s.sock" }),
-          env: {},
-        }),
-        onSessionIdDiscovered: () => {},
-        onModelDiscovered: () => {},
-        onSessionPersisted: () => {},
-        onStatusChange: () => {},
-        onQueueChanged: () => {},
-        onTurnCompleted: () => {},
-      },
-      { hq2Home, spawnProcess },
-    );
-
+    const manager = makeProtocolManager(hq2Home, spawnProcess, new CodexHarnessAdapter(hq2Home));
     const session = makeSession({
       id: "s-codex-rpc",
       name: "coltrane",
@@ -1214,6 +1296,61 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     expect(rpcLog.some((m) => m.method === "turn/steer")).toBe(true);
 
     await manager.stopAll();
+  });
+
+  it("publishes Codex permission-profile requests and answers each with the chosen scope and grant", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-codex-permissions-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const proc = new FakeChildProcess(true);
+    const rpcLog: Array<Record<string, unknown>> = [];
+    proc.on("stdin-line", (line: string) => {
+      const msg = JSON.parse(line) as Record<string, unknown>;
+      rpcLog.push(msg);
+      if (msg.method === "initialize" || msg.method === "turn/interrupt") {
+        proc.emitStdout({ id: msg.id, result: {} });
+      } else if (msg.method === "thread/start") {
+        proc.emitStdout({ id: msg.id, result: { thread: { id: "codex-thread-7" } } });
+      } else if (msg.method === "turn/start") {
+        proc.emitStdout({ id: msg.id, result: { turn: { id: "turn-1" } } });
+      }
+    });
+    const manager = makeProtocolManager(hq2Home, () => proc as unknown as ChildProcess, new CodexHarnessAdapter(hq2Home));
+    cleanups.push(() => manager.stopAll());
+    const session = makeSession({ harness: "codex", settings: { permissions: "accept-edits" } });
+    await manager.sendMessage(session, "Read the fixtures");
+
+    // Codex 0.172.0 stable app-server schema. These requests return a grant profile,
+    // unlike the string decisions used by command and file approvals.
+    const requestedPermissions = { fileSystem: { read: ["/opt/fixtures"] } };
+    const network = { network: { enabled: true } };
+    for (const [id, permissions] of [[502, requestedPermissions], [503, network], [504, network]] as const) {
+      proc.emitStdout({
+        id,
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId: "codex-thread-7", turnId: "turn-1", itemId: `perm-${id}`,
+          cwd: "/work", startedAtMs: 1800000000000, reason: "Read test fixtures", permissions,
+        },
+      });
+    }
+    const requests = manager.getTranscript(session).pendingInteractions ?? [];
+    expect(requests).toHaveLength(3);
+    expect(requests[0]?.detail).toContain("/opt/fixtures");
+    expect(requests[0]?.detail).toContain("Read test fixtures");
+    expect(requests[0]?.options.find((o) => o.decision === "allow")?.label).toBe("Approve for this turn");
+    expect(requests[1]?.detail).toContain("network");
+    // RPC payloads can come from an out-of-date client.
+    expect(manager.respondInteraction(session.id, {
+      interactionId: requests[0]!.id, decision: "unsupported" as "allow",
+    })).toBe(false);
+    expect(rpcLog.some((m) => m.id === 502)).toBe(false);
+    expect(manager.respondInteraction(session.id, { interactionId: requests[1]!.id, decision: "deny" })).toBe(true);
+    expect(rpcLog.find((m) => m.id === 503)?.result).toEqual({ permissions: {}, scope: "turn" });
+    expect(manager.respondInteraction(session.id, { interactionId: requests[0]!.id, decision: "allow" })).toBe(true);
+    expect(rpcLog.find((m) => m.id === 502)?.result).toEqual({ permissions: requestedPermissions, scope: "turn" });
+    expect(manager.respondInteraction(session.id, { interactionId: requests[2]!.id, decision: "allow_session" })).toBe(true);
+    expect(rpcLog.find((m) => m.id === 504)?.result).toEqual({ permissions: network, scope: "session" });
+    expect(manager.getTranscript(session).pendingInteraction).toBeNull();
   });
 
   it("injects Allow always for 2-option ACP permission prompts, auto-approves subsequent prompts, and supports revoking auto-approve", async () => {
@@ -1375,7 +1512,7 @@ describe("Merged delivery of queued board traffic", () => {
       });
       await new Promise((r) => setTimeout(r, 40));
     };
-    return { prompts, spawnProcess, finishTurn };
+    return { children, prompts, spawnProcess, finishTurn };
   }
 
   function makeManager(
@@ -1564,6 +1701,150 @@ describe("Merged delivery of queued board traffic", () => {
     await daemon.start({ listenSocket: options?.listenSocket ?? false });
     return { daemon, turns };
   }
+
+  it.each(["before", "after"] as const)(
+    "keeps a background Claude request arriving %s the foreground result actionable",
+    async (order) => {
+      const { daemon, session, current, children } = await makeDaemon();
+      const proc = children[0]!;
+      await daemon.sendInputToSession(session.id, "queued work", { textOnly: true });
+      const request = {
+        type: "control_request",
+        request_id: "background",
+        request: {
+          subtype: "can_use_tool", agent_id: "worker", tool_name: "Write",
+          input: { file_path: "scratch.txt" },
+        },
+      };
+      const result = { type: "result", subtype: "success", terminal_reason: "completed", result: "done" };
+      // Both orders occur on a persistent stream, including in a single stdout read.
+      const frames = order === "before" ? [request, result] : [result, request];
+      proc.stdout.write(frames.map(f => JSON.stringify(f) + "\n").join(""));
+      await daemon.protocolManager.drainQueue(session.id);
+      expect(current()).toMatchObject({
+        status: "waiting_for_input", pendingInteraction: { id: "background" },
+      });
+      expect(await daemon.protocolManager.steerTurn(session, "late follow-up"))
+        .toEqual({ steered: false, queued: true });
+      expect((await daemon.getSessionTranscript(session.id)).queuedMessages)
+        .toEqual(["queued work", "late follow-up"]);
+      expect(proc.writtenLines).toHaveLength(1);
+      expect(await daemon.handleRpcRequest("session.respondInteraction", {
+        sessionId: session.id, interactionId: "background", decision: "allow",
+      })).toEqual({ ok: true });
+      await vi.waitFor(() => expect(proc.writtenLines).toHaveLength(3));
+      expect(proc.writtenLines.map(line => JSON.parse(line))).toMatchObject([
+        { type: "user" },
+        { type: "control_response", response: { request_id: "background", response: { behavior: "allow" } } },
+        { type: "user", message: { content: "queued work" } },
+      ]);
+      expect((await daemon.getSessionTranscript(session.id)).items.filter(i => i.kind === "permission"))
+        .toMatchObject([{ status: "approved" }]);
+    },
+  );
+
+  it("rechecks background approvals that arrive while gathering notes for a queued turn", async () => {
+    let release!: () => void;
+    const gathering = new Promise<void>(resolve => { release = resolve; });
+    const { manager, session, children, prompts, finishTurn } = makeManager(async () => {
+      await gathering;
+      return null;
+    });
+    await manager.sendMessage(session, "foreground");
+    await manager.sendMessage(session, "queued", peer);
+    await finishTurn();
+    expect(manager.isDraining(session.id)).toBe(true);
+    const proc = children[0]!;
+    proc.emitStdout({
+      type: "control_request", request_id: "bg",
+      request: { subtype: "can_use_tool", agent_id: "worker", tool_name: "Write", input: {} },
+    });
+    release();
+    await vi.waitFor(() => expect(manager.isDraining(session.id)).toBe(false));
+    expect((await manager.sendMessage(session, "also queued", { steerIfBusy: true })).queued).toBe(true);
+    expect(prompts).toEqual(["foreground"]);
+    proc.emitStdout({ type: "control_cancel_request", request_id: "other" });
+    await manager.drainQueue(session.id);
+    expect(prompts).toEqual(["foreground"]);
+    proc.emitStdout({ type: "control_cancel_request", request_id: "bg" });
+    await vi.waitFor(() => expect(prompts).toEqual(["foreground", "queued"]));
+    expect(manager.respondInteraction(session.id, { interactionId: "bg", decision: "allow" })).toBe(false);
+    expect(manager.getTranscript(session).queuedMessages).toEqual(["also queued"]);
+  });
+
+  it("steers the next Claude turn when an interrupted request receives only the final result", async () => {
+    const { daemon, session, children } = await makeDaemon();
+    const proc = children[0]!;
+    proc.emitStdout({
+      type: "control_request",
+      request_id: "old-turn",
+      request: { subtype: "can_use_tool", tool_name: "Write", input: { file_path: "example.txt" } },
+    });
+    expect(await daemon.protocolManager.interruptTurn(session.id)).toBe(true);
+    proc.emitStdout({
+      type: "result", subtype: "error_during_execution", is_error: true,
+      terminal_reason: "aborted_tools", stop_reason: "tool_use",
+    });
+    expect(await daemon.respondSessionInteraction({
+      sessionId: session.id, interactionId: "old-turn", decision: "allow",
+    })).toEqual({ ok: false });
+    await daemon.sendInputToSession(session.id, "next task", { textOnly: true });
+    expect(await daemon.protocolManager.tryNativeSteer(session, "one correction")).toBe(true);
+    expect((await daemon.getSessionTranscript(session.id)).items.filter(i => i.kind === "permission").map(i => i.status))
+      .toEqual(["withdrawn"]);
+    expect(proc.writtenLines.map(line => JSON.parse(line)).filter(f => f.request?.subtype === "interrupt")).toHaveLength(1);
+    expect(children).toHaveLength(1);
+  });
+
+  it("withdraws only the named Claude request while the same turn owns queued work", async () => {
+    const { daemon, session, current, children, prompts, finishTurn } = await makeDaemon();
+    const proc = children[0]!;
+    const snapshot = () => daemon.getSessionTranscript(session.id);
+    const withdraw = (id?: string) =>
+      proc.emitStdout({ type: "control_cancel_request", request_id: id });
+    const answer = (id: string) =>
+      daemon.respondSessionInteraction({ sessionId: session.id, interactionId: id, decision: "allow" });
+    for (const id of ["first", "second", "third"]) {
+      proc.emitStdout({
+        type: "control_request",
+        request_id: id,
+        request: { subtype: "can_use_tool", tool_name: "Write", input: { file_path: id } },
+      });
+    }
+    await daemon.sendInputToSession(session.id, "next turn", peer);
+    const started = (await snapshot()).turnStartedAt;
+    withdraw();
+    withdraw("unknown");
+    expect(current().pendingInteractions?.map(i => i.id)).toEqual(["first", "second", "third"]);
+    withdraw("third");
+    expect(current().pendingInteractions?.map(i => i.id)).toEqual(["first", "second"]);
+    expect(current().statusDetail).toBe("Write: first");
+    withdraw("second");
+    withdraw("second");
+    expect(await answer("second")).toEqual({ ok: false });
+    expect(current()).toMatchObject({
+      status: "waiting_for_input", statusDetail: "Write: first", pendingInteraction: { id: "first" },
+    });
+    expect((await snapshot()).pendingInteractions?.map(i => i.id)).toEqual(["first"]);
+    expect((await snapshot()).items.filter(i => i.kind === "permission").map(i => i.status))
+      .toEqual(["pending", "withdrawn", "withdrawn"]);
+
+    withdraw("first");
+    expect(await answer("first")).toEqual({ ok: false });
+    expect(current().status).toBe("working");
+    expect(await snapshot()).toMatchObject({
+      turnStartedAt: started, pendingInteraction: null, queuedMessages: ["next turn"],
+    });
+    expect((await snapshot()).items.filter(i => i.kind === "permission").map(i => i.status))
+      .toEqual(["withdrawn", "withdrawn", "withdrawn"]);
+    expect(proc.writtenLines.map(line => JSON.parse(line).type)).toEqual(["user"]);
+    // Claude's own driver also blocks steering as long as it holds a pending control.
+    expect(await daemon.protocolManager.tryNativeSteer(session, "continue")).toBe(true);
+    expect(prompts).toEqual(["long run", "continue"]);
+    await finishTurn();
+    expect(prompts).toEqual(["long run", "continue", "next turn"]);
+    expect(children).toHaveLength(1);
+  });
 
   const boardWakeup = (id: string, threadId: string) => ({
     id,

@@ -21,11 +21,13 @@ import {
 } from "./types.js";
 import { detectQuotaSignalFromText, parseCodexRateLimitsUpdate } from "../quota.js";
 
-interface PendingCodexServerRequest {
+type PendingCodexServerRequest = {
   rpcId: string | number;
-  kind: "command_approval" | "file_approval" | "user_input";
-  questions?: InteractionQuestion[];
-}
+} & (
+  | { kind: "command_approval" | "file_approval" }
+  | { kind: "permissions_approval"; permissions: object }
+  | { kind: "user_input"; questions: InteractionQuestion[] }
+);
 
 export interface CodexAppServerDriverOptions {
   argv: string[];
@@ -247,6 +249,22 @@ export class CodexAppServerDriver implements ProtocolDriver {
   ): boolean {
     const pending = this.pendingRequests.get(interactionId);
     if (!pending || !this.rpc) return false;
+    if (pending.kind === "permissions_approval") {
+      const { decision } = response;
+      const denied = decision === "deny";
+      if (!denied && decision !== "allow" && decision !== "allow_session" && decision !== "allow_always") {
+        return false;
+      }
+      const ok = this.rpc.respondResult(pending.rpcId, {
+        permissions: denied ? {} : pending.permissions,
+        scope: decision === "allow_session" ? "session" : "turn",
+      });
+      if (ok) {
+        this.pendingRequests.delete(interactionId);
+        this.opts.callbacks.onInteractionResolved(interactionId, denied ? "denied" : "approved", response.comment);
+      }
+      return ok;
+    }
     this.pendingRequests.delete(interactionId);
 
     if (pending.kind === "user_input") {
@@ -644,6 +662,28 @@ export class CodexAppServerDriver implements ProtocolDriver {
   private handleServerRequest(req: JsonRpcRequestMessage): void {
     const params = (req.params as Record<string, unknown> | undefined) ?? {};
     const interactionId = `codex-req-${String(req.id)}`;
+
+    if (req.method === "item/permissions/requestApproval") {
+      const { permissions, reason } = params;
+      if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) {
+        this.rpc?.respondError(req.id, -32602, "Expected a Codex permission profile");
+        return;
+      }
+      this.pendingRequests.set(interactionId, { rpcId: req.id, kind: "permissions_approval", permissions });
+      this.opts.callbacks.onInteractionRequest({
+        id: interactionId,
+        kind: "permission",
+        title: "Grant additional permissions?",
+        detail: [JSON.stringify(permissions), typeof reason === "string" && reason].filter(Boolean).join(" — "),
+        options: [
+          { id: "allow", label: "Approve for this turn", decision: "allow" },
+          { id: "allow_session", label: "Allow for this session", decision: "allow_session" },
+          { id: "deny", label: "Deny", decision: "deny" },
+        ],
+        requestedAt: new Date().toISOString(),
+      });
+      return;
+    }
 
     if (req.method === "item/commandExecution/requestApproval") {
       const cmd = typeof params.command === "string" ? params.command : "";

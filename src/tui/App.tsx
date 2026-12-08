@@ -206,9 +206,10 @@ export interface Hq2TuiBackend {
   respondAssistantCodeEdit?(
     decision: "once" | "session" | "deny",
     reason?: string,
+    requestId?: string,
   ): Promise<AssistantStateSnapshot>;
   revokeAssistantCodeEdit?(): Promise<AssistantStateSnapshot>;
-  respondAssistantBugReport?(decision: "submit" | "cancel"): Promise<{
+  respondAssistantBugReport?(decision: "submit" | "cancel", requestId?: string): Promise<{
     snapshot: AssistantStateSnapshot;
     result?: { ok: boolean; method: "gh" | "browser" | "url-only"; url: string; message: string };
   }>;
@@ -260,7 +261,7 @@ export interface Hq2TuiBackend {
   removePlugin(id: string): Promise<void>;
   installPlugin(spec: string): Promise<void>;
   invokePluginRpc(pluginId: string, method: string, params?: unknown): Promise<unknown>;
-  attachSession(session: AgentSession, options?: { allowInterrupt?: boolean }): Promise<void>;
+  attachSession(session: AgentSession, options?: { allowInterrupt?: boolean; nativePromptOnly?: boolean }): Promise<void>;
   resolveIde2Targets?(params: ResolveIde2TargetsParams): Promise<Ide2RepoCandidate[]>;
   openInIde2(target: {
     host: string;

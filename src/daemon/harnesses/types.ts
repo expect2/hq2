@@ -54,6 +54,7 @@ export interface AcpProtocolConfig {
   systemPromptAppend?: string;
   mode?: string;
   model?: string;
+  effort?: import("../../shared/protocol.js").EffortLevel;
   bypassPermissions?: boolean;
   /** Tool names unconditionally denied (e.g. `invoke_subagent`, `define_subagent` when subagents are off). */
   deniedTools?: string[];

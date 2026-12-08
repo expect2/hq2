@@ -43,6 +43,8 @@ import type {
   DaemonEvent,
   DaemonSnapshot,
   DeferredQuotaContext,
+  EffortLevel,
+  EphemeralEffortSetting,
   ExternalSessionCandidate,
   HarnessId,
   HarnessProbeResult,
@@ -129,6 +131,13 @@ import {
   normalizeChannel,
   type WorkspaceRoutingContext,
 } from "./board-router.js";
+import {
+  DEFAULT_MAX_HELPERS_PER_AGENT,
+  EFFORT_LEVELS,
+  MAX_MAX_HELPERS_PER_AGENT,
+  MIN_MAX_HELPERS_PER_AGENT,
+} from "../shared/protocol.js";
+import { extractAgyEffortFromModel, resolveAgyModelWithEffort } from "./harnesses/agy.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
@@ -223,7 +232,7 @@ export const HQ2_VERSION = "0.1.0";
 export const CRASH_LOOP_THRESHOLD = 4;
 export const CRASH_LOOP_WINDOW_MS = 120_000;
 export const WAKEUP_FLUSH_DELAY_MS = 1_500;
-export const MAX_ACTIVE_WORKS_PER_AGENT = 3;
+export const MAX_ACTIVE_WORKS_PER_AGENT = DEFAULT_MAX_HELPERS_PER_AGENT;
 
 export const WORK_SUBAGENTS_ALLOWED_LINE = "You may split this work across subagents.";
 export const WORK_SUBAGENTS_DISABLED_LINE = "Do this work yourself; subagents are not available.";
@@ -597,13 +606,21 @@ export class Hq2Daemon {
         },
         onModelDiscovered: (sessionId, model) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
-          if (!s || !model || s.model === model) return;
+          if (!s || !model) return;
+          const agyEffectiveEffort =
+            s.harness === "agy" ? extractAgyEffortFromModel(model) : undefined;
+          const effortChanged =
+            Boolean(agyEffectiveEffort) && s.settings.effort !== agyEffectiveEffort;
+          if (s.model === model && !effortChanged) return;
           const prevModel = s.model;
           s.model = model;
           // If the session was originally pinned to an older model in settings and switched mid-session,
           // keep settings.model in sync so a driver restart/reload doesn't revert the user's switch.
           if (prevModel && s.settings.model && s.settings.model === prevModel) {
             s.settings.model = model;
+          }
+          if (agyEffectiveEffort) {
+            s.settings = { ...s.settings, effort: agyEffectiveEffort };
           }
           const quotaChanged = this.reconcileSessionQuotaAfterModelChange(s);
           this.saveState();
@@ -2651,6 +2668,7 @@ export class Hq2Daemon {
 
   getAssistantSnapshot(): AssistantStateSnapshot {
     const cfg = this.config.assistant ?? {};
+    const session = this.getAssistantSession();
     return {
       config: {
         enabled: cfg.enabled ?? Boolean(cfg.harness),
@@ -2661,7 +2679,7 @@ export class Hq2Daemon {
         sourceRepoPath: cfg.sourceRepoPath,
         bugReportRepo: cfg.bugReportRepo,
       },
-      session: this.getAssistantSession(),
+      session: session && this.enrichSessionWithPending(session),
       sourceRepoPath: this.getResolvedAssistantSourceRepo(),
       bugReportRepo: this.getResolvedBugReportRepo(),
       codeEditGrant: this.assistantCodeEditGrant,
@@ -2981,9 +2999,13 @@ export class Hq2Daemon {
   }
 
   respondAssistantBugReport(params: {
+    requestId?: string;
     decision: "submit" | "cancel";
   }): { snapshot: AssistantStateSnapshot; result?: SubmitBugReportResult } {
     const pending = this.pendingAssistantBugReport;
+    if (params.requestId !== undefined && pending?.id !== params.requestId) {
+      throw new Error("This bug-report request has expired or was replaced.");
+    }
     const assistant = this.getAssistantSession();
     if (!pending) {
       return { snapshot: this.getAssistantSnapshot() };
@@ -3131,10 +3153,14 @@ export class Hq2Daemon {
   }
 
   respondAssistantCodeEdit(params: {
+    requestId?: string;
     decision: "once" | "session" | "deny";
     reason?: string;
   }): AssistantStateSnapshot {
     const pending = this.pendingAssistantCodeEditRequest;
+    if (params.requestId !== undefined && pending?.id !== params.requestId) {
+      throw new Error("This code-edit request has expired or was replaced.");
+    }
     const assistant = this.getAssistantSession();
 
     if (params.decision === "deny") {
@@ -3581,6 +3607,27 @@ export class Hq2Daemon {
         ? { subagents: params.subagents ?? template?.defaults.subagents }
         : {}),
       ...(params.ephemeralSubagents ? { ephemeralSubagents: params.ephemeralSubagents } : {}),
+      ...(params.ephemeralEffort && params.ephemeralEffort !== "inherit"
+        ? { ephemeralEffort: this.validateEffortLevel(params.ephemeralEffort, "ephemeralEffort") }
+        : {}),
+      ...(params.ephemeralModels
+        ? (() => {
+            const cleaned: Partial<Record<HarnessId, string>> = {};
+            for (const [k, v] of Object.entries(params.ephemeralModels)) {
+              const norm = this.validateOptionalModelName(v, `ephemeralModels.${k}`);
+              if (norm) cleaned[k as HarnessId] = norm;
+            }
+            return Object.keys(cleaned).length > 0 ? { ephemeralModels: cleaned } : {};
+          })()
+        : {}),
+      ...(params.ephemeralMaxPerAgent !== undefined
+        ? {
+            ephemeralMaxPerAgent: this.validateMaxHelpers(
+              params.ephemeralMaxPerAgent,
+              "ephemeralMaxPerAgent",
+            ),
+          }
+        : {}),
       boardChannel: `hq/${teamSlug}`,
       cwd: absCwd,
       repoRoot: repoInfo?.repoRoot,
@@ -4522,12 +4569,82 @@ export class Hq2Daemon {
     if (!team) {
       throw new Error(`Team "${params.target}" not found.`);
     }
+
+    // Validate the ENTIRE request up front before mutating team or member state (atomic save).
+    let nextSubagents: "inherit" | "on" | "off" | undefined;
     if (params.subagents !== undefined) {
-      team.subagents = params.subagents;
+      if (params.subagents !== "inherit" && params.subagents !== "on" && params.subagents !== "off") {
+        throw new Error(`Invalid subagents "${String(params.subagents)}". Expected on, off, or inherit.`);
+      }
+      nextSubagents = params.subagents;
+    }
+
+    let nextEphemeralSubagents: "inherit" | "on" | "off" | undefined;
+    if (params.ephemeralSubagents !== undefined) {
+      if (
+        params.ephemeralSubagents !== "inherit" &&
+        params.ephemeralSubagents !== "on" &&
+        params.ephemeralSubagents !== "off"
+      ) {
+        throw new Error(
+          `Invalid ephemeralSubagents "${String(params.ephemeralSubagents)}". Expected on, off, or inherit.`,
+        );
+      }
+      nextEphemeralSubagents = params.ephemeralSubagents;
+    }
+
+    let hasEphemeralEffortUpdate = false;
+    let nextEphemeralEffort: EffortLevel | undefined;
+    if (params.ephemeralEffort !== undefined) {
+      hasEphemeralEffortUpdate = true;
+      nextEphemeralEffort =
+        params.ephemeralEffort === "inherit"
+          ? undefined
+          : this.validateEffortLevel(params.ephemeralEffort, "ephemeralEffort");
+    }
+
+    let hasEphemeralMaxUpdate = false;
+    let nextEphemeralMax: number | undefined;
+    if (params.ephemeralMaxPerAgent !== undefined) {
+      hasEphemeralMaxUpdate = true;
+      nextEphemeralMax =
+        params.ephemeralMaxPerAgent === null
+          ? undefined
+          : this.validateMaxHelpers(params.ephemeralMaxPerAgent, "ephemeralMaxPerAgent");
+    }
+
+    let hasEphemeralModelsUpdate = false;
+    let nextEphemeralModels: Partial<Record<HarnessId, string>> | undefined;
+    if (params.ephemeralModels !== undefined) {
+      hasEphemeralModelsUpdate = true;
+      const candidate: Partial<Record<HarnessId, string>> = {
+        ...(team.ephemeralModels ?? {}),
+      };
+      for (const [rawHarness, rawModel] of Object.entries(params.ephemeralModels)) {
+        const harnessKey = rawHarness.trim() as HarnessId;
+        if (!harnessKey) continue;
+        if (
+          rawModel === null ||
+          rawModel === undefined ||
+          rawModel.trim() === "" ||
+          rawModel.trim().toLowerCase() === "inherit" ||
+          rawModel.trim().toLowerCase() === "default"
+        ) {
+          delete candidate[harnessKey];
+        } else {
+          candidate[harnessKey] = this.validateModelName(rawModel, `ephemeralModels.${harnessKey}`);
+        }
+      }
+      nextEphemeralModels = Object.keys(candidate).length > 0 ? candidate : undefined;
+    }
+
+    // All inputs valid — apply updates atomically.
+    if (nextSubagents !== undefined) {
+      team.subagents = nextSubagents;
       // Keep persistent team members' subagents setting aligned when explicitly toggled
       for (const s of this.state.sessions) {
         if (s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant") {
-          s.settings = { ...s.settings, subagents: params.subagents };
+          s.settings = { ...s.settings, subagents: nextSubagents };
           if (s.runtimeMode === "protocol" && !this.protocolManager.isBusy(s.id)) {
             await this.protocolManager.stopSession(s.id, { forAttach: true });
           }
@@ -4535,13 +4652,141 @@ export class Hq2Daemon {
         }
       }
     }
-    if (params.ephemeralSubagents !== undefined) {
-      team.ephemeralSubagents = params.ephemeralSubagents;
+    if (nextEphemeralSubagents !== undefined) {
+      team.ephemeralSubagents = nextEphemeralSubagents;
     }
+    if (hasEphemeralEffortUpdate) {
+      if (nextEphemeralEffort === undefined) {
+        delete team.ephemeralEffort;
+      } else {
+        team.ephemeralEffort = nextEphemeralEffort;
+      }
+    }
+    if (hasEphemeralMaxUpdate) {
+      if (nextEphemeralMax === undefined) {
+        delete team.ephemeralMaxPerAgent;
+      } else {
+        team.ephemeralMaxPerAgent = nextEphemeralMax;
+      }
+    }
+    if (hasEphemeralModelsUpdate) {
+      if (nextEphemeralModels === undefined) {
+        delete team.ephemeralModels;
+      } else {
+        team.ephemeralModels = nextEphemeralModels;
+      }
+    }
+
     this.saveState();
     this.broadcast({ type: "team.updated", team });
     this.broadcastSnapshot();
     return team;
+  }
+
+  private validateMaxHelpers(raw: number, fieldName: string): number {
+    if (!Number.isInteger(raw) || raw < MIN_MAX_HELPERS_PER_AGENT || raw > MAX_MAX_HELPERS_PER_AGENT) {
+      throw new Error(
+        `Invalid ${fieldName} "${String(raw)}". Expected an integer from ${MIN_MAX_HELPERS_PER_AGENT} to ${MAX_MAX_HELPERS_PER_AGENT}.`,
+      );
+    }
+    return raw;
+  }
+
+  resolveMaxWorksForSession(owner: AgentSession): number {
+    const team = owner.teamId
+      ? this.state.teams.find((t) => t.id === owner.teamId)
+      : undefined;
+    const configured = team?.ephemeralMaxPerAgent;
+    if (
+      typeof configured === "number" &&
+      Number.isInteger(configured) &&
+      configured >= MIN_MAX_HELPERS_PER_AGENT &&
+      configured <= MAX_MAX_HELPERS_PER_AGENT
+    ) {
+      return configured;
+    }
+    return DEFAULT_MAX_HELPERS_PER_AGENT;
+  }
+
+  private validateEffortLevel(raw: string, fieldName: string): EffortLevel {
+    const normalized = raw.trim().toLowerCase() as EffortLevel;
+    if (!EFFORT_LEVELS.includes(normalized)) {
+      throw new Error(
+        `Invalid ${fieldName} "${raw}". Expected one of: ${EFFORT_LEVELS.join(", ")}.`,
+      );
+    }
+    return normalized;
+  }
+
+  private validateModelName(raw: string, fieldName: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error(`Invalid ${fieldName}: model name cannot be empty.`);
+    }
+    if (trimmed.startsWith("-")) {
+      throw new Error(`Invalid ${fieldName} "${trimmed}": model name cannot start with "-".`);
+    }
+    if (/[\s\r\n\0]/.test(trimmed)) {
+      throw new Error(`Invalid ${fieldName} "${trimmed}": model name cannot contain whitespace or control characters.`);
+    }
+    return trimmed;
+  }
+
+  private validateOptionalModelName(
+    raw: string | null | undefined,
+    fieldName: string,
+  ): string | undefined {
+    if (raw === null || raw === undefined) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === "inherit" || trimmed.toLowerCase() === "default") {
+      return undefined;
+    }
+    return this.validateModelName(trimmed, fieldName);
+  }
+
+  /**
+   * Resolves effective model & effort for an ephemeral helper.
+   * Precedence per field: explicit `hq2 spawn` flag -> team helper default -> owner's setting (inherit).
+   * For Antigravity (`agy`), aligns suffixed model IDs (e.g. `gemini-4-neon-high` + `--effort medium`
+   * -> `gemini-4-neon-medium`) so display, settings, and ACP `session/set_model` stay consistent.
+   */
+  resolveEphemeralModelAndEffort(
+    owner: AgentSession,
+    team: Team | undefined,
+    overrides?: { model?: string; effort?: EffortLevel },
+  ): { model?: string; effort?: EffortLevel } {
+    const explicitEffort =
+      overrides?.effort !== undefined
+        ? this.validateEffortLevel(overrides.effort, "effort")
+        : undefined;
+    const teamEffort =
+      team?.ephemeralEffort && team.ephemeralEffort !== "inherit"
+        ? team.ephemeralEffort
+        : undefined;
+    const effort = explicitEffort ?? teamEffort ?? owner.settings.effort;
+
+    const explicitModel =
+      overrides?.model !== undefined
+        ? this.validateModelName(overrides.model, "model")
+        : undefined;
+    const teamModel = team?.ephemeralModels?.[owner.harness]?.trim() || undefined;
+    const inheritedModel = owner.settings.model ?? owner.model;
+    let model = explicitModel ?? teamModel ?? inheritedModel;
+
+    if (owner.harness === "agy" && (explicitModel || teamModel || explicitEffort || teamEffort)) {
+      const agyResolved = resolveAgyModelWithEffort({
+        requestedModel: model,
+        requestedEffort: effort,
+      });
+      if (agyResolved) {
+        model = agyResolved;
+      }
+    }
+
+    return {
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+    };
   }
 
   /**
@@ -4631,7 +4876,14 @@ export class Hq2Daemon {
       throw new Error(`Harness "${caller.harness}" does not support headless ephemeral work sessions.`);
     }
 
-    // Reserve a slot synchronously BEFORE any `await` so concurrent `hq2 spawn` calls never exceed 3!
+    // Validate optional model/effort overrides BEFORE reserving a slot or creating a worktree!
+    const validatedOverrideModel =
+      params.model !== undefined ? this.validateModelName(params.model, "model") : undefined;
+    const validatedOverrideEffort =
+      params.effort !== undefined ? this.validateEffortLevel(params.effort, "effort") : undefined;
+
+    // Reserve a slot synchronously BEFORE any `await` so concurrent `hq2 spawn` calls never exceed the configured cap!
+    const maxActiveWorks = this.resolveMaxWorksForSession(caller);
     const existingActive = this.state.sessions.filter(
       (s) =>
         s.kind === "work" &&
@@ -4639,9 +4891,9 @@ export class Hq2Daemon {
         s.work.state !== "done",
     ).length;
     const inFlight = this.reservedWorkSlotsByOwner.get(caller.id) ?? 0;
-    if (existingActive + inFlight >= MAX_ACTIVE_WORKS_PER_AGENT) {
+    if (existingActive + inFlight >= maxActiveWorks) {
       throw new Error(
-        `Helper limit reached (${MAX_ACTIVE_WORKS_PER_AGENT} per agent). Finish one with \`hq2 spawn done <id>\` to free its place; a stopped helper keeps its place, because \`hq2 spawn send\` can resume it.`,
+        `Helper limit reached (${maxActiveWorks} per agent). Finish one with \`hq2 spawn done <id>\` to free its place; a stopped helper keeps its place, because \`hq2 spawn send\` can resume it.`,
       );
     }
     this.reservedWorkSlotsByOwner.set(caller.id, inFlight + 1);
@@ -4677,10 +4929,15 @@ export class Hq2Daemon {
       const boundChannel = caller.activeBoardChannel ?? team?.boardChannel;
       const now = new Date().toISOString();
 
-      // Same powers as its owner, never more: inherit permissions, sandbox, model, effort.
+      // Same permission/sandbox ceiling as owner, never more; model & effort follow
+      // per-spawn override -> team helper default -> owner inherit.
+      const resolvedModelEffort = this.resolveEphemeralModelAndEffort(caller, team, {
+        model: validatedOverrideModel,
+        effort: validatedOverrideEffort,
+      });
       const workSettings: HarnessSettings = {
-        ...(caller.settings.model ? { model: caller.settings.model } : {}),
-        ...(caller.settings.effort ? { effort: caller.settings.effort } : {}),
+        ...(resolvedModelEffort.model ? { model: resolvedModelEffort.model } : {}),
+        ...(resolvedModelEffort.effort ? { effort: resolvedModelEffort.effort } : {}),
         ...(caller.settings.permissions ? { permissions: caller.settings.permissions } : {}),
         ...(caller.settings.sandbox ? { sandbox: caller.settings.sandbox } : {}),
         subagents: subagentsAllowed ? "on" : "off",
@@ -4697,7 +4954,7 @@ export class Hq2Daemon {
         host: "local",
         harness: caller.harness,
         settings: workSettings,
-        model: caller.model ?? caller.settings.model,
+        model: resolvedModelEffort.model ?? caller.model ?? caller.settings.model,
         repoRoot: repoInfo.repoRoot,
         repoOriginUrl: repoInfo.originUrl,
         cwd: createdWt.worktreePath,
@@ -4763,6 +5020,9 @@ export class Hq2Daemon {
         worktreePath: createdWt.worktreePath,
         ...(boundThreadId ? { threadId: boundThreadId } : {}),
         subagentsAllowed,
+        harness: workSession.harness,
+        ...(workSession.model ? { model: workSession.model } : {}),
+        ...(workSession.settings.effort ? { effort: workSession.settings.effort } : {}),
       };
     } catch (err) {
       if (createdWt && workRepoRoot && !workRegistered) {
@@ -5125,6 +5385,9 @@ export class Hq2Daemon {
       ...(w.threadId ? { threadId: w.threadId } : {}),
       ownerSessionId: w.ownerSessionId,
       ownerName: w.ownerName,
+      harness: s.harness,
+      ...(s.model ?? s.settings.model ? { model: s.model ?? s.settings.model } : {}),
+      ...(s.settings.effort ? { effort: s.settings.effort } : {}),
       subagentsAllowed: w.subagentsAllowed,
       createdAt: s.createdAt,
       lastActivityAt: s.lastActivityAt,
@@ -5149,11 +5412,12 @@ export class Hq2Daemon {
   ): Promise<void> {
     const work = workSession.work;
     if (!work) return;
+    const completedPassSeq = work.passSeq;
     // Strict once-per-pass deduplication and never deliver for already-done/interrupted works
     if (
       work.state === "done" ||
       work.state === "interrupted" ||
-      work.lastDeliveredPassSeq === work.passSeq
+      (work.lastDeliveredPassSeq ?? 0) >= completedPassSeq
     ) {
       return;
     }
@@ -5220,8 +5484,10 @@ export class Hq2Daemon {
 
     const deliveredNow = await this.deliverMessageToWorkOwner(owner, message, work);
     if (deliveredNow) {
-      work.lastDeliveredPassSeq = work.passSeq;
-      work.resultDelivered = true;
+      work.lastDeliveredPassSeq = Math.max(work.lastDeliveredPassSeq ?? 0, completedPassSeq);
+      if (work.passSeq === completedPassSeq) {
+        work.resultDelivered = true;
+      }
     }
     this.saveState();
     this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(workSession) });
@@ -5417,21 +5683,26 @@ export class Hq2Daemon {
    */
   async prepareAttachSession(
     sessionIdOrName: string,
-    options?: { allowInterrupt?: boolean },
+    options?: { allowInterrupt?: boolean; nativePromptOnly?: boolean },
   ): Promise<{ session: AgentSession; tmuxSession: string; host: string }> {
     const resolved = this.findSession(sessionIdOrName);
     if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
     if (resolved.remoteHost) {
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
-      return await proxy.call<{ session: AgentSession; tmuxSession: string; host: string }>(
-        "session.prepareAttach",
+      const prepared = await proxy.call<{ session: AgentSession; tmuxSession: string; host: string }>(
+        options?.nativePromptOnly ? "session.prepareNativePrompt" : "session.prepareAttach",
         {
           target: resolved.session.id,
-          ...(options?.allowInterrupt !== undefined
+          ...(!options?.nativePromptOnly && options?.allowInterrupt !== undefined
             ? { allowInterrupt: options.allowInterrupt }
             : {}),
         },
       );
+      return {
+        ...prepared,
+        host: resolved.remoteHost,
+        session: { ...prepared.session, host: resolved.remoteHost },
+      };
     }
 
     const session = resolved.session;
@@ -5440,8 +5711,22 @@ export class Hq2Daemon {
         `Cannot attach interactively to ephemeral work session "${session.name}". Use \`hq2 spawn send ${session.name} "..."\` or inspect its worktree at ${session.cwd}.`,
       );
     }
-    const aliveInTmux = await this.tmux.hasSession(session.tmuxSession);
+    if (options?.nativePromptOnly) {
+      const panes = await this.tmux.listSessions();
+      if (
+        !panes.some((pane) => pane.name === session.tmuxSession && !pane.paneDead) ||
+        session.runtimeMode !== "interactive" ||
+        session.desiredState !== "running" ||
+        session.status !== "waiting_for_input" ||
+        this.hasPendingNotificationAuthForSession(session.id) ||
+        (session.kind === "assistant" && (this.pendingAssistantCodeEditRequest || this.pendingAssistantBugReport))
+      ) {
+        throw new Error("The native terminal prompt is no longer waiting.");
+      }
+      return { session, host: session.host, tmuxSession: session.tmuxSession };
+    }
 
+    const aliveInTmux = await this.tmux.hasSession(session.tmuxSession);
     if (session.runtimeMode === "protocol" || !aliveInTmux) {
       const isBusyProtocol =
         session.runtimeMode === "protocol" &&
@@ -9187,14 +9472,17 @@ export class Hq2Daemon {
           const claudeBusy =
             claudeMeta?.status === "busy" || claudeMeta?.status === "working";
 
-          if (protoPendingPerm || claudeBlocked) {
+          // A generic native dialog can outlive a turn. Only a live request should
+          // displace a quota pause in the operator's waiting-for-input list.
+          const quotaPaused = this.isSessionQuotaPaused(session.id);
+          if (protoPendingPerm || (claudeBlocked && !quotaPaused)) {
             if (session.status !== "waiting_for_input") {
               session.status = "waiting_for_input";
               session.lastActivityAt = new Date(nowMs).toISOString();
               session.lastMessageAt = session.lastActivityAt;
               anyChanged = true;
             }
-          } else if (protoBusy || claudeBusy) {
+          } else if (protoBusy || (claudeBusy && !quotaPaused)) {
             if (session.status !== "working") {
               session.status = "working";
               if (!protoBusy && claudeBusy) {
@@ -9204,7 +9492,7 @@ export class Hq2Daemon {
               session.lastMessageAt = session.lastActivityAt;
               anyChanged = true;
             }
-          } else if (this.isSessionQuotaPaused(session.id)) {
+          } else if (quotaPaused) {
             const qState = this.getEffectiveSessionQuota(session);
             const detail = buildQuotaStatusDetail(qState?.resetsAt);
             if (
@@ -10130,7 +10418,7 @@ export class Hq2Daemon {
         `hq2 Identity: You are \`${handleLabel}\` (profile \`${rawProfile}\`, Board mention \`@hq2/${rawProfile}\`${roleSnippet}, ${team ? `team \`${team.name}\`${modeSnippet} in \`#${team.boardChannel}\`` : "standalone"}).${this.previewMode ? ` PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH) — e.g. \`${cli} board reply <id> "..."\`, \`${cli} artifact publish ...\`, \`${cli} peers\`.` : ""} Load the \`hq2\` skill (\`${cli} peers\`, \`${cli} send\`, \`${cli} broadcast\`, \`${cli} peek\`, \`${cli} decision\`, \`${cli} notify\`, \`${cli} artifact\`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run \`${cli} notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`${cli} notify "<msg>"\` when the event occurs.`,
         `- Threads & channel communication: Discuss all work on the channel as replies inside the originating thread (\`${cli} board reply <threadId> "..."\` or \`${cli} send <peer> --thread <threadId> "..."\`); start a new top-level thread only for a genuinely new subject. Never rely on hidden DMs for work. On Board posts/replies, always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning) — only explicitly \`@hq2/<profile>\`-mentioned agents are woken (unaddressed updates stay quiet for others to read later).`,
         `- Artifacts for human review: When asking the human to review a finished unit of work (plan, design, diff, walkthrough, report), publish an artifact into the work thread (\`${cli} artifact publish --thread <threadId> ...\`), state what feedback you need, and revise the same artifact in place (\`--revise\`) on subsequent passes. Progress updates alone need only a reply.`,
-        `- Parallel work (ephemeral agents): To hand off a scoped coding/research task in its own Git worktree while staying free on the Board, run \`${cli} spawn "<brief>"\` (it returns immediately and delivers the result back to you when done; follow up with \`${cli} spawn send <id> "<more>"\`, inspect with \`${cli} spawn list\`, stop with \`${cli} spawn stop <id>\`, and close with \`${cli} spawn done <id>\`).`,
+        `- Parallel work (ephemeral agents): To hand off a scoped coding/research task in its own Git worktree while staying free on the Board, run \`${cli} spawn "<brief>" [--title "..."] [--model <m>] [--effort low|medium|high|xhigh|max]\` (use lighter effort/model for smaller checks; it returns immediately and delivers the result back to you when done; follow up with \`${cli} spawn send <id> "<more>"\`, inspect with \`${cli} spawn list\`, stop with \`${cli} spawn stop <id>\`, and close with \`${cli} spawn done <id>\`).`,
       ].join("\n"),
     );
     if (team?.context?.trim()) {
@@ -10436,6 +10724,8 @@ export class Hq2Daemon {
           String(p.target),
           p.action === "clear" ? "clear" : "pop",
         );
+      case "session.prepareNativePrompt":
+        return this.prepareAttachSession(String(p.target), { nativePromptOnly: true });
       case "session.prepareAttach":
         return this.prepareAttachSession(String(p.target), {
           allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),
@@ -10513,6 +10803,7 @@ export class Hq2Daemon {
         );
       case "assistant.respondCodeEdit":
         return this.respondAssistantCodeEdit({
+          requestId: p.requestId === undefined ? undefined : String(p.requestId),
           decision: (p.decision as "once" | "session" | "deny") ?? "deny",
           reason: typeof p.reason === "string" ? p.reason : undefined,
         });
@@ -10550,6 +10841,7 @@ export class Hq2Daemon {
         });
       case "assistant.respondBugReport":
         return this.respondAssistantBugReport({
+          requestId: p.requestId === undefined ? undefined : String(p.requestId),
           decision: p.decision === "submit" ? "submit" : "cancel",
         });
       case "assistant.prepareAttach": {
@@ -11311,6 +11603,10 @@ export class Hq2Daemon {
   }
 
   private broadcast(event: DaemonEvent): void {
+    // Metadata and queue updates also replace the entire assistant session on clients.
+    if (event.type === "session.updated" && event.session.kind === "assistant") {
+      event = { ...event, session: this.enrichSessionWithPending(event.session) };
+    }
     for (const peer of this.clientPeers) {
       peer.emitEvent(event);
     }

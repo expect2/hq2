@@ -1,10 +1,13 @@
 import { homedir } from "node:os";
 import type {
   AgentSession,
+  AssistantCodeEditRequest,
+  AssistantBugReportRequest,
   BoardMessage,
   BoardThreadSummary,
   DaemonSnapshot,
   PendingInteraction,
+  PendingNotificationAuthRequest,
   PendingWorkCleanupRequest,
   SessionTranscriptSnapshot,
   Team,
@@ -313,7 +316,31 @@ export function resolveInitialNavTarget(
   return { kind: "assistant" };
 }
 
+/** The daemon puts its own assistant outside the ordinary agent roster. */
+export function sessionsWithAssistant(sessions: AgentSession[], assistant?: AgentSession): AgentSession[] {
+  return assistant ? [...sessions.filter((s) => s.id !== assistant.id), assistant] : sessions;
+}
+
+export function liveRequestList(session: AgentSession, transcript?: SessionTranscriptSnapshot): PendingInteraction[] {
+  if (session.pendingInteractions?.length) return session.pendingInteractions;
+  if (session.pendingInteraction) return [session.pendingInteraction];
+  // Older daemons and some incremental updates supply structured requests only via the transcript.
+  // A cached protocol transcript cannot describe an interactive terminal or a session that resumed.
+  if (session.kind === "assistant" || session.status !== "waiting_for_input" || session.runtimeMode === "interactive") return [];
+  return transcript?.pendingInteractions ?? (transcript?.pendingInteraction ? [transcript.pendingInteraction] : []);
+}
+
+function hasNativePrompt(snapshot: DaemonSnapshot, session: AgentSession): boolean {
+  if (session.runtimeMode !== "interactive" || session.status !== "waiting_for_input") return false;
+  if (session.kind === "work" || session.desiredState !== "running") return false;
+  if (session.pendingInteraction || session.pendingInteractions?.length) return false;
+  if (snapshot.pendingNotificationAuthRequests?.some((req) => req.sessionId === session.id)) return false;
+  const assistant = snapshot.assistant;
+  return !(session.kind === "assistant" && (assistant?.pendingCodeEditRequest || assistant?.pendingBugReportRequest));
+}
+
 export type ActivityItemKind =
+  | "native_prompt"
   | "permission"
   | "question"
   | "decision"
@@ -324,6 +351,10 @@ export type ActivityItemKind =
   | "mention"
   /** A thread with unread replies that are for the human. */
   | "new_replies";
+
+export type AssistantConsentRequest =
+  | { kind: "assistant-code-edit"; request: AssistantCodeEditRequest }
+  | { kind: "assistant-bug-report"; request: AssistantBugReportRequest };
 
 export interface ActivityItem {
   id: string;
@@ -348,6 +379,8 @@ export interface ActivityItem {
   threadId?: string;
   sessionId?: string;
   interaction?: PendingInteraction;
+  notificationAuth?: PendingNotificationAuthRequest;
+  assistantConsent?: AssistantConsentRequest;
   workCleanupRequest?: PendingWorkCleanupRequest;
   artifactRef?: string;
 }
@@ -492,19 +525,9 @@ export function buildActivityItems(options: {
 
   // 1. Live harness permission & question interactions across ALL sessions (including ephemeral works)
   //    Iterates every pending interaction keyed by ID so concurrent requests never overwrite each other.
-  for (const session of snapshot.sessions) {
-    const transcript = transcriptsBySession.get(session.id);
-    const pendingList: PendingInteraction[] =
-      session.pendingInteractions && session.pendingInteractions.length > 0
-        ? session.pendingInteractions
-        : session.pendingInteraction
-          ? [session.pendingInteraction]
-          : transcript?.pendingInteractions && transcript.pendingInteractions.length > 0
-            ? transcript.pendingInteractions
-            : transcript?.pendingInteraction
-              ? [transcript.pendingInteraction]
-              : [];
-    if (pendingList.length === 0) continue;
+  for (const session of sessionsWithAssistant(snapshot.sessions, snapshot.assistant?.session)) {
+    const pendingList = liveRequestList(session, transcriptsBySession.get(session.id));
+    if (pendingList.length === 0 && !hasNativePrompt(snapshot, session)) continue;
 
     const team = session.teamId ? teamsById.get(session.teamId) : undefined;
     const isWork = session.kind === "work" && Boolean(session.work);
@@ -528,6 +551,22 @@ export function buildActivityItems(options: {
           : session.kind === "assistant"
             ? "hq2"
             : session.name;
+
+    if (pendingList.length === 0) {
+      awaiting.push({
+        id: `native-prompt:${session.id}`,
+        group: "awaiting",
+        kind: "native_prompt",
+        title: "Waiting for input in the agent's terminal",
+        detail: session.statusDetail ?? "",
+        authorLabel,
+        placeLabel,
+        createdAt: session.lastActivityAt,
+        unread: true,
+        target,
+        sessionId: session.id,
+      });
+    }
 
     for (const pending of pendingList) {
       awaiting.push({
@@ -580,6 +619,7 @@ export function buildActivityItems(options: {
     const req = asst.pendingCodeEditRequest;
     awaiting.push({
       id: `asst-edit:${req.id}`,
+      assistantConsent: { kind: "assistant-code-edit", request: req },
       group: "awaiting",
       kind: "assistant_request",
       title: "Code edit request",
@@ -596,6 +636,7 @@ export function buildActivityItems(options: {
     const req = asst.pendingBugReportRequest;
     awaiting.push({
       id: `asst-bug:${req.id}`,
+      assistantConsent: { kind: "assistant-bug-report", request: req },
       group: "awaiting",
       kind: "assistant_request",
       title: `Bug report: ${req.title}`,
@@ -617,6 +658,7 @@ export function buildActivityItems(options: {
       id: `notify-auth:${req.id}`,
       group: "awaiting",
       kind: "notify_auth",
+      notificationAuth: req,
       title: "Notification permission",
       detail: req.message,
       requestText: req.message,
