@@ -6198,10 +6198,17 @@ export class Hq2Daemon {
         const conversationOnDisk = this.registry.has(session.harness)
           ? this.registry.get(session.harness).hasConversationOnDisk?.(session) === true
           : false;
+        // An id hq2 already recorded but the harness hasn't written yet: launch under that id so
+        // hq2's record and the process agree (never the fork source's id).
+        const reuseSessionId =
+          session.harnessSessionId && session.harnessSessionId !== session.importedFrom?.originalSessionId
+            ? session.harnessSessionId
+            : undefined;
         if (session.importedFrom?.forked && !session.harnessSessionPersisted && !conversationOnDisk) {
           built = await this.buildHarnessLaunch(session, "import", {
             originalSessionId: session.importedFrom.originalSessionId,
             fork: true,
+            preassignedSessionId: reuseSessionId,
           });
           launchedExisting = true;
         } else if (
@@ -6211,7 +6218,7 @@ export class Hq2Daemon {
           built = await this.buildHarnessLaunch(session, "resume");
           launchedExisting = true;
         } else {
-          built = await this.buildHarnessLaunch(session, "start");
+          built = await this.buildHarnessLaunch(session, "start", { preassignedSessionId: reuseSessionId });
         }
 
         if (built.preassignedSessionId && !session.harnessSessionId) {
@@ -10838,7 +10845,13 @@ export class Hq2Daemon {
   private async buildHarnessLaunch(
     session: AgentSession,
     mode: "start" | "resume" | "import",
-    extra?: { prompt?: string; nudgePrompt?: string; originalSessionId?: string; fork?: boolean },
+    extra?: {
+      prompt?: string;
+      nudgePrompt?: string;
+      originalSessionId?: string;
+      fork?: boolean;
+      preassignedSessionId?: string;
+    },
   ): Promise<BuiltHarnessCommand> {
     const adapter = this.registry.get(session.harness);
     const assembled = await this.assembleSessionSystemPrompt(session);
@@ -10926,6 +10939,7 @@ export class Hq2Daemon {
         hq2Bin: this.hq2Bin,
         originalSessionId: extra?.originalSessionId ?? "",
         fork: Boolean(extra?.fork),
+        ...(extra?.preassignedSessionId ? { preassignedSessionId: extra.preassignedSessionId } : {}),
       });
     }
     return adapter.buildStartCommand({
@@ -10940,6 +10954,7 @@ export class Hq2Daemon {
       isTeamSession: Boolean(session.teamId),
       socketPath: this.socketPath,
       hq2Bin: this.hq2Bin,
+      ...(extra?.preassignedSessionId ? { preassignedSessionId: extra.preassignedSessionId } : {}),
     });
   }
 

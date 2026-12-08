@@ -350,7 +350,7 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
   }
 
   buildStartCommand(ctx: HarnessBuildContext): BuiltHarnessCommand {
-    const sessionUuid = randomUUID();
+    const sessionUuid = ctx.preassignedSessionId ?? randomUUID();
     const hq2Bin = ctx.hq2Bin ?? "hq2";
     const { args, env } = buildCommonClaudeFlags(ctx.settings, {
       isTeamSession: ctx.isTeamSession,
@@ -489,7 +489,7 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
       hq2Bin,
     });
 
-    const newSessionId = ctx.fork ? randomUUID() : ctx.originalSessionId;
+    const newSessionId = ctx.fork ? (ctx.preassignedSessionId ?? randomUUID()) : ctx.originalSessionId;
     const argv = [this.binary, "--resume", ctx.originalSessionId];
     if (ctx.fork) {
       argv.push("--fork-session", "--session-id", newSessionId);
