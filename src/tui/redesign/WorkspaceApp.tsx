@@ -1451,6 +1451,7 @@ export function WorkspaceApp({
           session,
           teamId: team.id,
           awaiting: sessionAwaiting,
+          requests: liveRequestList(session, transcripts.get(session.id)),
           activeWorks: activeWorksByOwner.get(session.id) ?? 0,
           state: agentStateWord(session, { asksYou: sessionAwaiting > 0 }),
         });
@@ -1478,13 +1479,14 @@ export function WorkspaceApp({
         kind: "standalone",
         session,
         awaiting: aw,
+        requests: liveRequestList(session, transcripts.get(session.id)),
         activeWorks: activeWorksByOwner.get(session.id) ?? 0,
         state: agentStateWord(session, { asksYou: aw > 0 }),
       });
     }
     out.push({ kind: "settings", label: "Settings" });
     return out;
-  }, [snapshot.teams, snapshot.sessions, snapshot.assistant?.session, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
+  }, [snapshot.teams, snapshot.sessions, snapshot.assistant?.session, transcripts, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
 
   const activeSidebarIndex = useMemo(
     () => sidebarItems.findIndex((item) => sidebarItemMatchesTarget(item, target)),
@@ -1722,30 +1724,30 @@ export function WorkspaceApp({
 
       // Inline live permission/question requests for members of this team/group (Review/Answer button only!)
       for (const member of activeMembers) {
-        const pending = member.pendingInteraction ?? transcripts.get(member.id)?.pendingInteraction;
-        if (!pending) continue;
-        const promptText =
-          pending.kind === "question"
-            ? pending.questions?.[0]?.question || pending.detail || pending.title
-            : `Wants to run \`${pending.detail || pending.title}\``;
-        items.push({
-          id: `perm:${member.id}:${pending.id}`,
-          message: {
+        for (const pending of liveRequestList(member, transcripts.get(member.id))) {
+          const promptText =
+            pending.kind === "question"
+              ? pending.questions?.[0]?.question || pending.detail || pending.title
+              : `Wants to run \`${pending.detail || pending.title}\``;
+          items.push({
             id: `perm:${member.id}:${pending.id}`,
-            channel: chan,
-            text: promptText,
-            createdAt: pending.requestedAt,
-            by: { name: member.name, profile: member.boardProfile },
-          },
-          authorName: member.name,
-          authorRole: member.role,
-          authorSession: member,
-          replyCount: 0,
-          isOpenRequest: true,
-          requestKind: pending.kind === "question" ? "question" : "permission",
-          pendingInteraction: pending,
-          sessionId: member.id,
-        });
+            message: {
+              id: `perm:${member.id}:${pending.id}`,
+              channel: chan,
+              text: promptText,
+              createdAt: pending.requestedAt,
+              by: { name: member.name, profile: member.boardProfile },
+            },
+            authorName: member.name,
+            authorRole: member.role,
+            authorSession: member,
+            replyCount: 0,
+            isOpenRequest: true,
+            requestKind: pending.kind === "question" ? "question" : "permission",
+            pendingInteraction: pending,
+            sessionId: member.id,
+          });
+        }
       }
     } else if (activeSolo) {
       // Standalone Tier-1 conversation shows ONLY explicit conversation posts + live pending requests.
@@ -3981,14 +3983,8 @@ export function WorkspaceApp({
       setTeamSelByConv((prev) => (prev[conv] === item.id ? prev : { ...prev, [conv]: item.id }));
       if (item.kind === "request") {
         const session = sessionsRef.current.find((x) => x.id === item.sessionId);
-        const list =
-          session?.pendingInteractions ??
-          transcriptsRef.current.get(item.sessionId)?.pendingInteractions ??
-          [];
-        const pending =
-          (item.interactionId ? list.find((i) => i.id === item.interactionId) : undefined) ??
-          session?.pendingInteraction ??
-          transcriptsRef.current.get(item.sessionId)?.pendingInteraction;
+        const pending = session && liveRequestList(session, transcriptsRef.current.get(session.id))
+          .find(request => request.id === item.interactionId);
         if (!pending) return;
         setDialog({
           kind: "review",
@@ -6787,6 +6783,7 @@ export function WorkspaceApp({
               activeTarget={target}
               snapshot={snapshot}
               onSelect={selectSidebarItem}
+              onReviewPermission={handleReviewPermission}
             />
             {layout.showMain || layout.showPanel ? (
               <box width={1} height={bodyHeight} backgroundColor={T.paper}>

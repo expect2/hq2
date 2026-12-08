@@ -170,6 +170,36 @@ function permissionAgent(name = "ella", id = "s_ella"): AgentSession {
 }
 
 describe("requests are cards that say what is asked, in full and in plain words", () => {
+  it("reviews the clicked sidebar request by ID at 80 columns", async () => {
+    const agent = permissionAgent();
+    const first = agent.pendingInteraction!;
+    agent.pendingInteractions = [{ ...first, kind: "question", id: "earlier" }, first];
+    const native = makeAgent("s_native", "native", {
+      teamId: agent.teamId, runtimeMode: "interactive", status: "waiting_for_input",
+    });
+    const snap = makeSnapshot({ teams: [ALPHA], sessions: [agent, native] });
+    const respondInteraction = vi.fn(async () => ({ ok: true }));
+    const attachSession = vi.fn(async () => {});
+    const backend = makeBackend(snap, { respondInteraction, attachSession });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />, {
+      columns: 80, rows: 36,
+    });
+    await keys(tui, "\x1b[<0;3;1M", "\x1b[<0;3;1m");
+    const lines = tui.lastFrame().split("\n");
+    const y = lines.findIndex(line => line.includes("permission 2"));
+    expect(lines.join("\n")).toMatch(/ella\s+question 1/);
+    expect(lines.join("\n")).toMatch(/native\s+waiting/);
+    expect(y).toBeGreaterThanOrEqual(0);
+    const x = lines[y]!.indexOf("permission 2");
+    await keys(tui, `\x1b[<0;${x + 1};${y + 1}M`, `\x1b[<0;${x + 1};${y + 1}m`);
+    expect(tui.lastFrame()).toContain("ella asks permission");
+    await keys(tui, RIGHT, ENTER);
+    expect(respondInteraction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sessionId: agent.id, interactionId: first.id, optionId: "allow",
+    }));
+    expect(attachSession).not.toHaveBeenCalled();
+  });
+
   it("opens a waiting interactive agent's native prompt directly from its Activity row", async () => {
     const agent = makeAgent("s_echo", "echo", {
       harness: "codex",

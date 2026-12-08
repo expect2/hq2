@@ -266,7 +266,7 @@ describe("threads-first navigation", () => {
       }
       expect(side).toMatch(/ {4}monk\s+idle/);
       expect(side).toMatch(/ {4}dizzy\s+working…/);
-      expect(side).toMatch(/ {4}mingus\s+asks you/);
+      expect(side).toMatch(/ {4}mingus\s+permission/);
       expect(side).toMatch(/ {4}keith\s+idle/);
       expect(side).toMatch(/ {4}jerry\s+stopped/);
       // An agent waiting for you is counted by Activity and shown on its own row; its team's row is not doubled
