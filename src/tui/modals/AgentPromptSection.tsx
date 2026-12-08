@@ -110,6 +110,8 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
 
   const activePreview =
     selectedAgent && preview?.sessionId === selectedAgent.id ? preview : null;
+  const isRemoteAgent = Boolean(selectedAgent?.host && selectedAgent.host !== "local");
+  const remoteHostLabel = isRemoteAgent ? selectedAgent!.host : null;
   const effectiveRepoRoot = selectedAgent
     ? (activePreview?.repoRoot ?? selectedAgent.repoRoot)
     : props.repoRoot;
@@ -173,6 +175,13 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
 
   const runEdit = (scope: "user" | "repo") => {
     if (busy) return;
+    if (isRemoteAgent) {
+      setStatusMsg(null);
+      setError(
+        `Remote prompt on "${remoteHostLabel}" is read-only here — edit overrides directly on host ${remoteHostLabel}.`,
+      );
+      return;
+    }
     if (scope === "repo" && !effectiveRepoRoot) {
       setError(
         selectedAgent
@@ -206,6 +215,13 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
 
   const runReset = () => {
     if (busy) return;
+    if (isRemoteAgent) {
+      setStatusMsg(null);
+      setError(
+        `Remote prompt on "${remoteHostLabel}" is read-only here — reset overrides directly on host ${remoteHostLabel}.`,
+      );
+      return;
+    }
     if (selectedAgent && !activePreview) {
       setError("Still loading selected agent's prompt — try again in a moment.");
       return;
@@ -346,7 +362,9 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
 
   const activeSource = activePreview?.templateSource ?? promptTpl?.source ?? "builtin";
   const activePath = activePreview?.templatePath ?? promptTpl?.filePath ?? "";
-  const appliesNote = activePreview?.appliesNote ?? "Takes effect at each agent's next launch.";
+  const appliesNote = isRemoteAgent
+    ? `Read-only preview from host ${remoteHostLabel} (edit overrides directly on ${remoteHostLabel}).`
+    : (activePreview?.appliesNote ?? "Takes effect at each agent's next launch.");
 
   const selectedAgentLabel = useMemo(() => {
     if (!selectedAgent) return "";
@@ -355,7 +373,9 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
       ? `${team.name}/${selectedAgent.name}`
       : selectedAgent.title?.trim() || selectedAgent.name;
     const rolePart = selectedAgent.role ? ` (${selectedAgent.role})` : "";
-    return `${base}${rolePart} · ${selectedAgent.harness}`;
+    const hostPart =
+      selectedAgent.host && selectedAgent.host !== "local" ? ` @${selectedAgent.host}` : "";
+    return `${base}${rolePart} · ${selectedAgent.harness}${hostPart}`;
   }, [selectedAgent, teamById]);
 
   const routingWarning = activePreview
@@ -380,7 +400,7 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     <DialogFrame
       embedded
       title="Agent System Prompt"
-      embeddedAside={activeSource}
+      embeddedAside={isRemoteAgent ? `${activeSource} · ${remoteHostLabel}` : activeSource}
       width={props.width}
     >
       {/* Source + path */}
@@ -488,15 +508,24 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
         marginTop={0}
         busy={busy}
         busyLabel={busyLabel}
-        hints={[
-          { key: "e", label: "edit", priority: 7 },
-          { key: "E", label: "repo", priority: 3 },
-          { key: "x", label: "reset", priority: 4 },
-          { key: "R", label: "restart", priority: 6 },
-          { key: "←→", label: "agent", priority: 5 },
-          { key: "j/k", label: "scroll", priority: 1 },
-          { key: "esc", label: "back", priority: 2 },
-        ]}
+        hints={
+          isRemoteAgent
+            ? [
+                { key: "R", label: "restart", priority: 6 },
+                { key: "←→", label: "agent", priority: 5 },
+                { key: "j/k", label: "scroll", priority: 3 },
+                { key: "esc", label: "back", priority: 4 },
+              ]
+            : [
+                { key: "e", label: "edit", priority: 7 },
+                { key: "E", label: "repo", priority: 3 },
+                { key: "x", label: "reset", priority: 4 },
+                { key: "R", label: "restart", priority: 6 },
+                { key: "←→", label: "agent", priority: 5 },
+                { key: "j/k", label: "scroll", priority: 1 },
+                { key: "esc", label: "back", priority: 2 },
+              ]
+        }
       />
     </DialogFrame>
   );

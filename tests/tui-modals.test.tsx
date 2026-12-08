@@ -940,6 +940,66 @@ describe("SettingsModal Agent prompt & grouped TemplatesModal", () => {
 
     await tui.unmount();
   });
+
+  it("keeps remote agent previews read-only for e/E/x and identifies the remote host", async () => {
+    const remoteSession: AgentSession = {
+      ...sampleSessions[0]!,
+      id: "sess-remote-garcia",
+      name: "reader",
+      host: "secondary",
+      cwd: "/srv/secondary/repo",
+      repoRoot: "/srv/secondary/repo",
+    };
+    const remotePreview: RenderedSystemPromptPreview = {
+      ...previews["sess-neon"]!,
+      sessionId: "sess-remote-garcia",
+      sessionName: "reader",
+      repoRoot: "/srv/secondary/repo",
+      templateSource: "user",
+      templatePath: "/home/meir/.hq2/templates/system/agent-system-prompt.md",
+      sections: [
+        {
+          id: "identity",
+          label: "IDENTITY & RULES",
+          source: "user",
+          content: "secondary marker: remote prompt text.",
+        },
+      ],
+      fullText: "secondary marker: remote prompt text.",
+    };
+
+    const onEditTemplate = vi.fn(async () => {});
+    const onResetTemplate = vi.fn(async () => {});
+    const tui = await renderTui(
+      <SettingsModal
+        {...settingsProps({
+          initialSection: "agent-prompt",
+          repoRoot: "/workspace/local-hub-repo",
+          teams: [team],
+          sessions: [remoteSession],
+          loadSystemPromptPreview: vi.fn(async () => remotePreview),
+          onEditTemplate,
+          onResetTemplate,
+        })}
+      />,
+      { columns: 110, rows: 30 },
+    );
+    await tui.settle();
+    const initialFrame = tui.lastFrame();
+    expect(initialFrame).toContain("secondary marker");
+    expect(initialFrame).toContain("@secondary");
+    expect(initialFrame).toContain("Read-only preview from host secondary");
+
+    for (const key of ["e", "E", "x"]) {
+      tui.stdin.write(key);
+      await tui.settle();
+    }
+    expect(onEditTemplate).not.toHaveBeenCalled();
+    expect(onResetTemplate).not.toHaveBeenCalled();
+    expect(tui.lastFrame()).toContain('Remote prompt on "secondary" is read-only');
+
+    await tui.unmount();
+  });
 });
 
 describe("plugin client SDK", () => {
