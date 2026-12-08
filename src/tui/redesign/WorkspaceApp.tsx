@@ -253,6 +253,52 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
 
 const EMPTY_TYPING_NAMES: readonly string[] = [];
 const ASSISTANT_TYPING_NAMES: readonly string[] = ["hq2"];
+export interface PendingSessionSend {
+  id: string;
+  sessionId: string;
+  text: string;
+  baselineUserIds: ReadonlySet<string>;
+  baselineQueued: number;
+}
+
+/** True once the transcript holds this message: as a new user message, or as one more copy waiting in its queue. */
+export function sessionSendArrived(send: PendingSessionSend, tr: SessionTranscriptSnapshot | undefined): boolean {
+  if (!tr) return false;
+  const ranNow = tr.items.some((i) => i.kind === "user" && !send.baselineUserIds.has(i.id) && i.text.trim() === send.text);
+  const queuedNow = tr.queuedMessages.filter((q) => q.trim() === send.text).length > send.baselineQueued;
+  return ranNow || queuedNow;
+}
+
+/**
+ * The agent's transcript plus what the human sent that has not run yet: messages waiting in the agent's queue
+ * ("waits until fable is done") and messages the daemon has not confirmed ("sending…"). Without these a message
+ * to a busy agent looked lost until its current task ended.
+ */
+export function withWaitingMessages(
+  tr: SessionTranscriptSnapshot | null,
+  agentName: string,
+  pending: readonly PendingSessionSend[],
+): SessionTranscriptSnapshot | null {
+  const queued = tr?.queuedMessages ?? [];
+  const unsent = pending.filter((p) => !sessionSendArrived(p, tr ?? undefined));
+  if (queued.length === 0 && unsent.length === 0) return tr;
+  const base: SessionTranscriptSnapshot = tr ?? ({ items: [], queuedMessages: [] } as unknown as SessionTranscriptSnapshot);
+  return {
+    ...base,
+    items: [
+      ...base.items,
+      ...queued.map((text, i) => ({
+        id: `queued:${i}:${text.length}`,
+        kind: "user" as const,
+        text,
+        queued: true,
+        note: `waits until ${agentName} is done`,
+      })),
+      ...unsent.map((p) => ({ id: `sending:${p.id}`, kind: "user" as const, text: p.text, queued: true, note: "sending…" })),
+    ],
+  };
+}
+
 /** Key for optimistic messages in the assistant chat (it has no Board conversation id). */
 const ASSISTANT_CONV_ID = "assistant";
 /** The assistant transcript's own user messages, in the shape the optimistic matcher expects. */
@@ -448,6 +494,8 @@ export function WorkspaceApp({
   const [localSettledDecisions, setLocalSettledDecisions] = useState<Set<string>>(() => new Set());
   const [localMessagesByConv, setLocalMessagesByConv] = useState<Record<string, BoardMessage[]>>({});
   const [boardActivityTick, setBoardActivityTick] = useState(0);
+  /** Direct messages to an agent that its transcript does not show yet (neither run nor waiting in its queue). */
+  const [pendingSessionSends, setPendingSessionSends] = useState<PendingSessionSend[]>([]);
   const assistantSessionRef = useRef<AgentSession | undefined>(snapshot.assistant?.session);
   assistantSessionRef.current = snapshot.assistant?.session;
   const [transcripts, setTranscripts] = useState<Map<string, SessionTranscriptSnapshot>>(
@@ -1162,6 +1210,14 @@ export function WorkspaceApp({
   }, [threadCache, localMessagesByConv]);
 
   // The assistant chat has no Board receipt: drop its optimistic message once the transcript shows the real one.
+  useEffect(() => {
+    setPendingSessionSends((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((p) => !sessionSendArrived(p, transcripts.get(p.sessionId)));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [transcripts]);
+
   const assistantSessionId = snapshot.assistant?.session?.id;
   const assistantTranscript = assistantSessionId ? transcripts.get(assistantSessionId) : undefined;
   const lastAssistantSessionIdRef = useRef(assistantSessionId);
@@ -1456,6 +1512,17 @@ export function WorkspaceApp({
   const activeGroup = target.kind === "group" ? workspace.groups.find((g) => g.id === target.groupId) : undefined;
   const activeSolo = target.kind === "standalone" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
   const activeTier2Session = target.kind === "session" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
+  const tier2Transcript = useMemo(
+    () =>
+      activeTier2Session
+        ? withWaitingMessages(
+            transcripts.get(activeTier2Session.id) ?? null,
+            activeTier2Session.name,
+            pendingSessionSends.filter((p) => p.sessionId === activeTier2Session.id),
+          )
+        : null,
+    [activeTier2Session?.id, activeTier2Session?.name, transcripts, pendingSessionSends],
+  );
 
   const activeMembers = useMemo<AgentSession[]>(() => {
     if (activeTeam) {
@@ -2497,6 +2564,7 @@ export function WorkspaceApp({
       });
       let answerPostedNow = Boolean(answeringTarget?.postedAlready);
       let optPostTempId: string | null = null;
+      let optSessionSendId: string | null = null;
       let optAnswerTempId: string | null = null;
       const removeOptPost = (tempId: string) => {
         setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== tempId));
@@ -2539,6 +2607,21 @@ export function WorkspaceApp({
 
       try {
         if (currentTarget.kind === "session") {
+          // Show the message at once; it gives way to the transcript's own copy (run or waiting in the queue).
+          const sessionTr = transcripts.get(currentTarget.sessionId);
+          const sentText = text.trim();
+          const pendingId = nextOptimisticId();
+          optSessionSendId = pendingId;
+          setPendingSessionSends((prev) => [
+            ...prev,
+            {
+              id: pendingId,
+              sessionId: currentTarget.sessionId,
+              text: sentText,
+              baselineUserIds: new Set((sessionTr?.items ?? []).filter((i) => i.kind === "user").map((i) => i.id)),
+              baselineQueued: (sessionTr?.queuedMessages ?? []).filter((q) => q.trim() === sentText).length,
+            },
+          ]);
           // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
           const sendRes = await backend.sendInput(currentTarget.sessionId, text, {
             literal: true,
@@ -2796,6 +2879,10 @@ export function WorkspaceApp({
         }
       } catch (err) {
         if (optPostTempId) removeOptPost(optPostTempId);
+        if (optSessionSendId) {
+          const failedId = optSessionSendId;
+          setPendingSessionSends((prev) => prev.filter((p) => p.id !== failedId));
+        }
         if (optAnswerTempId && answeringTarget) removeOptReply(answeringTarget.threadId, optAnswerTempId);
         if (answeringTarget && answerPostedNow) {
           // Reply IS posted, settlement write failed -> keep retry-settle-only scoped to the original decision
@@ -2874,6 +2961,7 @@ export function WorkspaceApp({
       scrollPaneTo,
       snapshot.assistant?.session?.id,
       transcripts,
+      setPendingSessionSends,
     ],
   );
 
@@ -6534,7 +6622,7 @@ export function WorkspaceApp({
                   : "back"
               }
               previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
-              transcript={transcripts.get(activeTier2Session.id) ?? null}
+              transcript={tier2Transcript}
               focusedRegion={
                 !overlayOpen && !readerPrompt && focusRegion === "composer"
                   ? "composer"

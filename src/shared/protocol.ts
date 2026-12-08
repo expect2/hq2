@@ -1083,6 +1083,8 @@ export type ConversationItem =
       source?: UserMessageSource;
       timestamp?: string;
       queued?: boolean;
+      /** Screen-only label beside the message ("sending…", "waits until fable is done"); the daemon never sets it. */
+      note?: string;
     }
   | {
       id: string;

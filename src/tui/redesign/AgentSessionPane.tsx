@@ -85,6 +85,7 @@ const TranscriptItemRow = memo(function TranscriptItemRow(props: {
         <text fg={item.queued ? T.dim : T.ink}>
           <span fg={T.focus}>┃ </span>
           {item.text}
+          {item.note ? <span fg={T.muted}>{`  ${item.note}`}</span> : null}
         </text>
       </box>
     );
