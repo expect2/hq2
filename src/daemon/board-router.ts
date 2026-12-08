@@ -1013,6 +1013,7 @@ export class BoardRouter {
     workspace?: WorkspaceRoutingContext,
   ): Promise<{
     messages: BoardMessage[];
+    candidateMessages?: BoardMessage[];
     wakeups: WakeupDecision[];
     cursor?: string;
     lastMessageAt?: string;
@@ -1020,6 +1021,7 @@ export class BoardRouter {
     if (this.polling) {
       return {
         messages: [],
+        candidateMessages: [],
         wakeups: [],
         cursor: this.cursor,
         lastMessageAt: this.getLastMessageAt(),
@@ -1039,14 +1041,72 @@ export class BoardRouter {
       }
       args.push(...target.cliFlags);
 
-      const { stdout } = await this.runner("vercel", args, {
-        cwd: this.cwd,
-        env: target.env,
-      });
+      let fetched: BoardMessage[];
+      let nextCursor: string | undefined;
+      try {
+        const { stdout } = await this.runner("vercel", args, {
+          cwd: this.cwd,
+          env: target.env,
+        });
 
-      const cliErr = extractJsonErrorStatus(stdout);
-      if (cliErr) {
-        throw new Error(cliErr);
+        const cliErr = extractJsonErrorStatus(stdout);
+        if (cliErr) {
+          throw new Error(cliErr);
+        }
+        fetched = parseBoardMessagesJson(stdout);
+        nextCursor = extractCursorFromJson(stdout) ?? fetched.at(-1)?.id ?? this.cursor;
+      } catch (primaryErr) {
+        // On hosted team boards where channel-less `board read` is rejected, fan out across
+        // team channels, active team companion `-helpers` channels, and active group channels.
+        const fallbackChannels = new Set<string>();
+        for (const t of teams) {
+          const ch = normalizeChannel(t.boardChannel);
+          if (ch) fallbackChannels.add(ch);
+          const hasActiveHelper = sessions.some(
+            (s) => s.kind === "work" && s.teamId === t.id && s.work?.state !== "done",
+          );
+          if (hasActiveHelper && ch) {
+            fallbackChannels.add(helperChannelForTeam(t));
+          }
+        }
+        for (const s of sessions) {
+          if (s.kind === "work" && s.work?.state !== "done" && s.work?.helperChannel) {
+            const hch = normalizeChannel(s.work.helperChannel);
+            if (hch) fallbackChannels.add(hch);
+          }
+        }
+        for (const g of workspace?.groups ?? []) {
+          const ch = normalizeChannel(g.boardChannel);
+          if (ch) fallbackChannels.add(ch);
+        }
+        if (fallbackChannels.size === 0) {
+          throw primaryErr;
+        }
+        const results = await Promise.allSettled(
+          [...fallbackChannels].map(async (ch) => {
+            const { stdout } = await this.runner(
+              "vercel",
+              ["board", "read", ch, "--json", "--limit", "50", ...target.cliFlags],
+              { cwd: this.cwd, env: target.env },
+            );
+            const err = extractJsonErrorStatus(stdout);
+            if (err) throw new Error(err);
+            return parseBoardMessagesJson(stdout);
+          }),
+        );
+        const collected: BoardMessage[] = [];
+        let anySucceeded = false;
+        for (const r of results) {
+          if (r.status === "fulfilled") {
+            anySucceeded = true;
+            collected.push(...r.value);
+          }
+        }
+        if (!anySucceeded) {
+          throw primaryErr;
+        }
+        fetched = collected;
+        nextCursor = fetched.at(-1)?.id ?? this.cursor;
       }
 
       if (isFullSync) {
@@ -1054,9 +1114,6 @@ export class BoardRouter {
       } else if (this.lastFullSyncAtMs === 0) {
         this.lastFullSyncAtMs = nowMs;
       }
-
-      const fetched = parseBoardMessagesJson(stdout);
-      const nextCursor = extractCursorFromJson(stdout) ?? fetched.at(-1)?.id ?? this.cursor;
 
       // Record participation from all fetched messages first
       this.mergeCachedMessages(fetched);
@@ -1085,7 +1142,13 @@ export class BoardRouter {
       // First poll (no prior cursor) OR a full-sync when seenMessageIds wasn't seeded yet
       // only seeds the cursor/seen set without re-firing historical wakeups!
       if (!hadPriorCursor || (isFullSync && !hadSeededSeenIds)) {
-        return { messages: newlySeen, wakeups: [], cursor: this.cursor, lastMessageAt };
+        return {
+          messages: newlySeen,
+          candidateMessages: [],
+          wakeups: [],
+          cursor: this.cursor,
+          lastMessageAt,
+        };
       }
 
       // Map latest reply timestamp per thread in this batch so an old thread root returned as
@@ -1129,7 +1192,13 @@ export class BoardRouter {
       });
 
       const wakeups = this.evaluateWakeups(wakeupCandidates, sessions, teams, nowMs, workspace);
-      return { messages: newlySeen, wakeups, cursor: this.cursor, lastMessageAt };
+      return {
+        messages: newlySeen,
+        candidateMessages: wakeupCandidates,
+        wakeups,
+        cursor: this.cursor,
+        lastMessageAt,
+      };
     } finally {
       this.polling = false;
     }
@@ -1161,6 +1230,18 @@ export class BoardRouter {
     const removedChannels = new Set(
       (workspace?.removedGroupChannels ?? []).map((c) => normalizeChannel(c)),
     );
+    const helperChannels = new Set<string>();
+    for (const t of teams) {
+      const hch = helperChannelForTeam(t);
+      if (hch) helperChannels.add(hch);
+    }
+    const helperThreads = new Set<string>();
+    for (const s of sessions) {
+      if (s.kind === "work" && s.work) {
+        if (s.work.helperThreadId) helperThreads.add(s.work.helperThreadId);
+        if (s.work.helperChannel) helperChannels.add(normalizeChannel(s.work.helperChannel));
+      }
+    }
     const decisions: WakeupDecision[] = [];
     const processedIds = new Set<string>();
 
@@ -1238,18 +1319,46 @@ export class BoardRouter {
 
       const channelTeam = teamsByChannel.get(channel);
       const channelGroup = groupsByChannel.get(channel);
+      const isHelperScope = helperThreads.has(threadId) || helperChannels.has(channel);
       const boardEligibleSessions = sessions.filter((s) => s.kind !== "work");
-      const channelMembers: AgentSession[] = channelGroup
-        ? resolveGroupMemberSessions(channelGroup, boardEligibleSessions, workspace?.assistantSession)
-        : channelTeam
-          ? boardEligibleSessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
-          : [];
+      const channelMembers: AgentSession[] = isHelperScope
+        ? []
+        : channelGroup
+          ? resolveGroupMemberSessions(channelGroup, boardEligibleSessions, workspace?.assistantSession)
+          : channelTeam
+            ? boardEligibleSessions.filter((s) => s.teamId === channelTeam.id && s.kind !== "assistant")
+            : [];
       const allPool: AgentSession[] =
         workspace?.assistantSession && !boardEligibleSessions.some((s) => s.id === workspace.assistantSession!.id)
           ? [...boardEligibleSessions, workspace.assistantSession]
           : boardEligibleSessions;
       // Redesigned unified single-decision human routing (spec §§3.3–3.5)
       if (workspace && isHuman) {
+        if (isHelperScope) {
+          // Inside a helper thread/channel, unmentioned human replies route to the helper (handled by hq2d),
+          // NEVER to persistent teammates via thread participation or point-person fallback.
+          // Only explicit `@mention` of a specific persistent agent wakes that persistent agent.
+          const resolved = resolveHumanMessageRecipients({
+            text: stripQuotedAndCodeMentions(msg.text),
+            conversationKind: "other",
+            isThreadReply: false,
+            allSessions: allPool,
+            teams,
+            participants: [],
+            removedGuestProfiles: removedGuestsInThread,
+            threadParticipantProfiles: new Set(),
+          });
+          if (resolved.ambiguity) workspace.onAmbiguousMention?.(resolved.ambiguity);
+          if (resolved.mode === "mention") {
+            for (const targetSession of resolved.recipients) {
+              decisions.push({
+                sessionId: targetSession.id,
+                event: makeEvent("mention"),
+              });
+            }
+          }
+          continue;
+        }
         const convId = channelGroup
           ? groupConversationId(channelGroup.id)
           : channelTeam
@@ -1335,6 +1444,7 @@ export class BoardRouter {
         if (isRemovedGuest && !explicitMention) continue;
 
         const humanReplyInAgentThread =
+          !isHelperScope &&
           isHuman &&
           (msg.threadId !== undefined || msg.parentId !== undefined) &&
           participants.has(profileLower) &&
@@ -1401,6 +1511,7 @@ export class BoardRouter {
     },
     onResult: (result: {
       messages: BoardMessage[];
+      candidateMessages?: BoardMessage[];
       wakeups: WakeupDecision[];
       cursor?: string;
       lastMessageAt?: string;
@@ -1531,6 +1642,15 @@ export function formatWakeupPrompt(
 
 export function normalizeChannel(channel: string): string {
   return channel.trim().replace(/^#/, "");
+}
+
+/**
+ * Deterministic companion Board channel for a team's ephemeral helpers:
+ * `<normalizeChannel(team.boardChannel)>-helpers` (e.g. `hq/hq2-improve-helpers`).
+ */
+export function helperChannelForTeam(team: Pick<Team, "boardChannel">): string {
+  const base = normalizeChannel(team.boardChannel);
+  return base ? `${base}-helpers` : "";
 }
 
 export { stripQuotedAndCodeMentions };

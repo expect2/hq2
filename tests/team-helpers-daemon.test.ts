@@ -1,0 +1,1062 @@
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoardRouter, helperChannelForTeam, type CommandRunner } from "../src/daemon/board-router.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import type { AgentSession, BoardMessage } from "../src/shared/protocol.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+class FakeChildProcess extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  exitCode: number | null = null;
+  killed = false;
+  readonly writtenLines: string[] = [];
+
+  constructor() {
+    super();
+    let buf = "";
+    this.stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString();
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) {
+          this.writtenLines.push(line);
+          this.emit("stdin-line", line);
+        }
+      }
+    });
+  }
+
+  emitStdout(obj: Record<string, unknown>): void {
+    this.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  finish(code = 0): void {
+    if (this.exitCode !== null) return;
+    this.exitCode = code;
+    this.stdout.end();
+    this.stderr.end();
+    this.emit("close", code, null);
+  }
+
+  kill(): boolean {
+    this.killed = true;
+    this.finish(0);
+    return true;
+  }
+}
+
+function makeFakeTmux(): TmuxController {
+  return {
+    tmuxBin: "tmux",
+    socketName: "hq2-test",
+    listSessions: vi.fn(async () => []),
+    hasSession: vi.fn(async () => false),
+    createSession: vi.fn(async () => {}),
+    killSession: vi.fn(async () => {}),
+    sendText: vi.fn(async () => {}),
+    capturePane: vi.fn(async () => ""),
+    switchClient: vi.fn(async () => {}),
+    ensureLayoutWindow: vi.fn(async () => {}),
+    setWaitingBanner: vi.fn(async () => {}),
+  } as unknown as TmuxController;
+}
+
+function makeTempGitRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "hq2-team-helpers-repo-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  writeFileSync(join(dir, "README.md"), "# demo\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "ignore" });
+  return dir;
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+interface SpawnedRecord {
+  cmd: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  proc: FakeChildProcess;
+}
+
+function createFakeClaudeSpawner() {
+  const spawned: SpawnedRecord[] = [];
+  const spawnProcess: SpawnProcessFn = (cmd, args, opts) => {
+    const proc = new FakeChildProcess();
+    spawned.push({
+      cmd,
+      args: [...args],
+      cwd: String(opts?.cwd ?? ""),
+      env: (opts?.env ?? {}) as NodeJS.ProcessEnv,
+      proc,
+    });
+    return proc as unknown as ChildProcess;
+  };
+  return { spawned, spawnProcess };
+}
+
+/**
+ * In-memory Vercel Board server mock driven through `BoardRouter`'s CLI runner.
+ * Supports `post`, `reply`, `read` (all, by channel, by threadId, and `--after`),
+ * and optional artificial delay hooks for testing overlapping async races.
+ */
+class InMemoryBoard {
+  messages: BoardMessage[] = [];
+  private seq = 0;
+  onReplyDelayMs?: (threadId: string, text: string) => Promise<void> | void;
+
+  seed(msg: Omit<BoardMessage, "id" | "createdAt"> & { id?: string; createdAt?: string }): BoardMessage {
+    this.seq += 1;
+    const full: BoardMessage = {
+      id: msg.id ?? `msg_${this.seq}`,
+      channel: msg.channel,
+      threadId: msg.threadId,
+      parentId: msg.parentId,
+      text: msg.text,
+      createdAt: msg.createdAt ?? new Date(Date.now() + this.seq * 10).toISOString(),
+      by: msg.by,
+      labels: msg.labels ?? {},
+    };
+    this.messages.push(full);
+    return full;
+  }
+
+  getThreadReplies(threadId: string): BoardMessage[] {
+    return this.messages.filter((m) => m.id !== threadId && (m.threadId === threadId || m.parentId === threadId));
+  }
+
+  getChannelRoots(channel: string): BoardMessage[] {
+    return this.messages.filter((m) => m.channel === channel && !m.threadId && !m.parentId);
+  }
+
+  createRunner(): CommandRunner {
+    return async (_cmd, args) => {
+      if (args[0] !== "board") {
+        return { stdout: "{}", stderr: "" };
+      }
+      const sub = args[1];
+
+      if (sub === "post") {
+        const channel = args[2]!;
+        const text = args[3]!;
+        let asProfile: string | undefined;
+        const labels: Record<string, string> = {};
+        for (let i = 4; i < args.length; i++) {
+          if (args[i] === "--as" && args[i + 1]) {
+            asProfile = args[++i];
+          } else if (args[i] === "--label" && args[i + 1]) {
+            const pair = args[++i]!;
+            const eq = pair.indexOf("=");
+            if (eq > 0) labels[pair.slice(0, eq)] = pair.slice(eq + 1);
+          }
+        }
+        const created = this.seed({
+          channel,
+          text,
+          labels,
+          by: asProfile ? { profile: asProfile } : { handle: "meir" },
+        });
+        return { stdout: JSON.stringify({ message: created }), stderr: "" };
+      }
+
+      if (sub === "reply") {
+        const threadId = args[2]!;
+        const text = args[3]!;
+        let asProfile: string | undefined;
+        for (let i = 4; i < args.length; i++) {
+          if (args[i] === "--as" && args[i + 1]) {
+            asProfile = args[++i];
+          }
+        }
+        if (this.onReplyDelayMs) {
+          await this.onReplyDelayMs(threadId, text);
+        }
+        const root = this.messages.find((m) => m.id === threadId);
+        const created = this.seed({
+          channel: root?.channel ?? "general",
+          threadId,
+          parentId: threadId,
+          text,
+          by: asProfile ? { profile: asProfile } : { handle: "meir" },
+        });
+        return { stdout: JSON.stringify({ message: created }), stderr: "" };
+      }
+
+      if (sub === "read") {
+        const target = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+        const afterIdx = args.indexOf("--after");
+        const afterId = afterIdx >= 0 ? args[afterIdx + 1] : undefined;
+
+        let list = [...this.messages];
+        if (target) {
+          const isThread = this.messages.some((m) => m.id === target);
+          if (isThread) {
+            const root = this.messages.find((m) => m.id === target)!;
+            const replies = this.getThreadReplies(target);
+            return { stdout: JSON.stringify({ message: root, replies }), stderr: "" };
+          }
+          list = list.filter((m) => m.channel === target);
+        }
+        if (afterId) {
+          const idx = list.findIndex((m) => m.id === afterId);
+          if (idx >= 0) list = list.slice(idx + 1);
+        }
+        const cursor = this.messages.at(-1)?.id;
+        return { stdout: JSON.stringify({ messages: list, cursor }), stderr: "" };
+      }
+
+      return { stdout: "{}", stderr: "" };
+    };
+  }
+
+  createRouter(): BoardRouter {
+    return new BoardRouter({
+      boardConfig: { scope: "test-scope", name: "test-board" },
+      runner: this.createRunner(),
+      useDirectHttp: false,
+    });
+  }
+}
+
+function createTestDaemon(options: {
+  hq2Home: string;
+  spawnProcess: SpawnProcessFn;
+  boardRouter?: BoardRouter;
+}) {
+  const daemon = new Hq2Daemon({
+    hq2Home: options.hq2Home,
+    registry: new HarnessRegistry(options.hq2Home),
+    tmux: makeFakeTmux(),
+    boardRouter: options.boardRouter ?? new BoardRouter({ boardConfig: {} }),
+    enableBoardPolling: false,
+    enablePlugins: false,
+    installGlobalHooks: false,
+    watchdogIntervalMs: 60_000,
+    spawnProtocolProcess: options.spawnProcess,
+  });
+  cleanups.push(async () => {
+    await daemon.shutdown();
+  });
+  return daemon;
+}
+
+describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", () => {
+  it("AT1: Takeover + restart — Neon starts helper, pass 1 finishes, Neon stops, Astra sends pass 2, daemon restarts mid-pass, pass finishes with zero duplicates across re-polls", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at1-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const sp1 = createFakeClaudeSpawner();
+    const d1 = createTestDaemon({
+      hq2Home,
+      spawnProcess: sp1.spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await d1.start({ listenSocket: false });
+
+    const { team, sessions } = await d1.createTeam({
+      name: "hq2-improve",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const expectedHelperChannel = helperChannelForTeam(team);
+    expect(expectedHelperChannel).toBe("hq/hq2-improve-helpers");
+
+    // Seed an issue thread in team channel & seed Board poller cursor
+    const issueRoot = board.seed({
+      channel: team.boardChannel,
+      text: "Implement team helpers",
+      by: { handle: "meir" },
+    });
+    await d1.pollBoardOnce();
+
+    // Neon spawns helper while active in issueRoot
+    neon.status = "working";
+    neon.activeBoardThreadId = issueRoot.id;
+    neon.activeBoardThreadIds = [issueRoot.id];
+    neon.activeBoardChannel = team.boardChannel;
+    const w = await d1.spawnWork({ callerSessionId: neon.id, brief: "Implement Part 1 daemon changes" });
+    expect(w.teamId).toBe(team.id);
+    expect(w.helperChannel).toBe("hq/hq2-improve-helpers");
+    expect(w.helperThreadId).toBeTruthy();
+    expect(w.activeRequesterName).toBe("neon");
+    expect(w.activePassSeq).toBe(1);
+
+    // Helper root landed in companion `-helpers` channel, NOT in team.boardChannel
+    const helperRoots = board.getChannelRoots("hq/hq2-improve-helpers");
+    expect(helperRoots).toHaveLength(1);
+    expect(helperRoots[0]!.id).toBe(w.helperThreadId);
+    expect(helperRoots[0]!.labels).toMatchObject({
+      work: w.workId,
+      kind: "helper",
+      status: "active",
+      issue: issueRoot.id,
+    });
+    expect(board.getChannelRoots(team.boardChannel)).toHaveLength(1); // only issueRoot!
+
+    await waitFor(() => sp1.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc1 = sp1.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+    wProc1.emitStdout({ type: "system", subtype: "init", session_id: "claude-helper-at1" });
+    wProc1.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 1 completed cleanly." }] },
+    });
+    wProc1.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    // Pass 1 delivers to Neon, posts report in helperThreadId, and posts 1-line note in issueThreadId
+    await waitFor(() => d1.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+    await waitFor(() =>
+      sp1.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === neon.id &&
+          s.proc.writtenLines.some((l) => l.includes("Pass 1 completed cleanly.")),
+      ),
+    );
+    expect(
+      board.getThreadReplies(w.helperThreadId!).filter((m) => m.text.includes("Pass 1 completed cleanly.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(issueRoot.id)
+        .filter((m) => m.text.includes(`helper ${w.workId} finished pass 1`) && m.text.includes(w.helperThreadId!)),
+    ).toHaveLength(1);
+
+    // Neon goes offline/stopped
+    await d1.stopSession(neon.id);
+    expect(d1.getSnapshot().sessions.find((s) => s.id === neon.id)?.desiredState).toBe("stopped");
+
+    // Astra takes over and sends Pass 2!
+    const send2 = await d1.sendToWork({
+      callerSessionId: astra.id,
+      workId: w.workId,
+      message: "Add edge-case tests for restart dedupe",
+    });
+    expect(send2.state).toBe("running");
+
+    // Mark harnessSessionPersisted so restart resumes cleanly
+    const internalD1 = d1 as unknown as { state: { sessions: AgentSession[] }; saveState(): void };
+    const workState1 = internalD1.state.sessions.find((s) => s.id === w.sessionId)!;
+    workState1.harnessSessionPersisted = true;
+    internalD1.saveState();
+
+    // Simulate daemon restart mid-pass (reload persisted state.json into fresh Hq2Daemon!)
+    await d1.shutdown();
+
+    const sp2 = createFakeClaudeSpawner();
+    const d2 = createTestDaemon({
+      hq2Home,
+      spawnProcess: sp2.spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await d2.start({ listenSocket: false });
+
+    // On boot after mid-pass crash:
+    // - Still one helper, one worktree
+    const workSessionsAfterRestart = d2.getSnapshot().sessions.filter((s) => s.kind === "work");
+    expect(workSessionsAfterRestart).toHaveLength(1);
+    expect(workSessionsAfterRestart[0]!.work?.worktreePath).toBe(w.worktreePath);
+    expect(workSessionsAfterRestart[0]!.work?.state).toBe("interrupted");
+    // - Interruption notice went to Astra (pass 2's requester), NOT Neon!
+    await waitFor(() =>
+      sp2.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === astra.id &&
+          s.proc.writtenLines.some((l) => l.includes(`Work interrupted: ${w.workId}`)),
+      ),
+    );
+    expect(sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === neon.id)).toBe(false);
+
+    // Re-polling the Board after restart MUST NOT start a duplicate pass from pass 2's mirrored message!
+    const passSeqBeforeRepoll = workSessionsAfterRestart[0]!.work!.passSeq;
+    await d2.pollBoardOnce();
+    await d2.pollBoardOnce();
+    expect(d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(passSeqBeforeRepoll);
+    expect(sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId)).toBe(false);
+
+    // Astra resumes in the same helper & worktree via Board mention in helperThreadId!
+    const boardResumeMsg = board.seed({
+      channel: "hq/hq2-improve-helpers",
+      threadId: w.helperThreadId!,
+      parentId: w.helperThreadId!,
+      text: `@hq2/${w.workId} Continue and finish the edge-case tests`,
+      by: { profile: astra.boardProfile },
+    });
+    await d2.pollBoardOnce();
+
+    await waitFor(() => sp2.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wRec2 = sp2.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!;
+    expect(wRec2.cwd).toBe(w.worktreePath);
+    const resumedPassSeq = d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!.passSeq;
+    expect(resumedPassSeq).toBe(3);
+
+    // Replaying the exact same Board message MUST NOT start another pass!
+    await d2.handleHelperThreadMessages([boardResumeMsg]);
+    expect(d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!.passSeq).toBe(3);
+
+    // Complete Astra's interrupted-notice turn so Astra is idle and ready to receive the pass result
+    const astraProc2 = sp2.spawned.find((s) => s.env.HQ2_SESSION_ID === astra.id)!.proc;
+    astraProc2.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    // Complete Astra's pass!
+    wRec2.proc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Astra pass finished with all edge-case tests green." }] },
+    });
+    wRec2.proc.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    await waitFor(() => d2.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+    await waitFor(() =>
+      astraProc2.writtenLines.some((l) => l.includes("Astra pass finished with all edge-case tests green.")),
+    );
+
+    // Assert: one helper, one worktree, exactly 1 result to Astra, 1 result in helperThreadId, 1 note in issueThreadId
+    expect(d2.getSnapshot().sessions.filter((s) => s.kind === "work")).toHaveLength(1);
+    expect(
+      astraProc2.writtenLines.filter((l) => l.includes("Astra pass finished with all edge-case tests green.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(w.helperThreadId!)
+        .filter((m) => m.text.includes("Astra pass finished with all edge-case tests green.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(issueRoot.id)
+        .filter((m) => m.text.includes(`helper ${w.workId} finished pass 3`)),
+    ).toHaveLength(1);
+
+    // Simulate another daemon restart & re-poll -> ZERO duplicate deliveries or Board posts!
+    await d2.shutdown();
+    const sp3 = createFakeClaudeSpawner();
+    const d3 = createTestDaemon({
+      hq2Home,
+      spawnProcess: sp3.spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await d3.start({ listenSocket: false });
+    await d3.handleHelperThreadMessages([boardResumeMsg]);
+    await d3.pollBoardOnce();
+    expect(
+      board
+        .getThreadReplies(w.helperThreadId!)
+        .filter((m) => m.text.includes("Astra pass finished with all edge-case tests green.")),
+    ).toHaveLength(1);
+    expect(
+      board
+        .getThreadReplies(issueRoot.id)
+        .filter((m) => m.text.includes(`helper ${w.workId} finished pass 3`)),
+    ).toHaveLength(1);
+    expect(
+      sp3.spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === astra.id &&
+          s.proc.writtenLines.some((l) => l.includes("Astra pass finished with all edge-case tests green.")),
+      ),
+    ).toBe(false);
+  });
+
+  it("AT2: Back-to-back passes from different teammates deliver each result strictly to its own requester (even when pass 1 delivery overlaps pass 2 start)", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at2-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    // Create a controllable gate to delay pass 1's Board reply while pass 2 starts!
+    let releasePass1BoardPost!: () => void;
+    let pass1BoardPostEntered!: () => void;
+    const pass1BoardGate = new Promise<void>((r) => {
+      releasePass1BoardPost = r;
+    });
+    const pass1BoardStarted = new Promise<void>((r) => {
+      pass1BoardPostEntered = r;
+    });
+    let delayedOnce = false;
+    board.onReplyDelayMs = async (_threadId, text) => {
+      if (!delayedOnce && text.includes("Pass 1 summary for Neon")) {
+        delayedOnce = true;
+        pass1BoardPostEntered();
+        await pass1BoardGate;
+      }
+    };
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "overlap-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const issueRoot = board.seed({
+      channel: team.boardChannel,
+      text: "Back-to-back passes issue",
+      by: { handle: "meir" },
+    });
+
+    neon.status = "working";
+    neon.activeBoardThreadId = issueRoot.id;
+    neon.activeBoardThreadIds = [issueRoot.id];
+    const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "First pass work" });
+
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+
+    // Pass 1 completes -> enters delayed Board post while state is already `review`!
+    wProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 1 summary for Neon" }] },
+    });
+    wProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    await pass1BoardStarted;
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state).toBe("review");
+
+    // While pass 1 delivery is STILL IN FLIGHT, Astra starts pass 2!
+    const send2 = await daemon.sendToWork({
+      callerSessionId: astra.id,
+      workId: w.workId,
+      message: "Second pass work for Astra",
+    });
+    expect(send2.state).toBe("running");
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(2);
+
+    // Release pass 1 delivery now (pass 2 is already active with passSeq = 2!)
+    releasePass1BoardPost();
+
+    // Pass 1 result MUST still go to Neon (NOT Astra!), and helper must stay running pass 2!
+    await waitFor(() =>
+      spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === neon.id &&
+          s.proc.writtenLines.some((l) => l.includes("Pass 1 summary for Neon")),
+      ),
+    );
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state).toBe("running");
+
+    // Now finish pass 2 -> must go strictly to Astra (NOT Neon!)
+    wProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 2 summary for Astra" }] },
+    });
+    wProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+
+    await waitFor(() =>
+      spawned.some(
+        (s) =>
+          s.env.HQ2_SESSION_ID === astra.id &&
+          s.proc.writtenLines.some((l) => l.includes("Pass 2 summary for Astra")),
+      ),
+    );
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+
+    const neonLines = spawned
+      .filter((s) => s.env.HQ2_SESSION_ID === neon.id)
+      .flatMap((s) => s.proc.writtenLines);
+    const astraLines = spawned
+      .filter((s) => s.env.HQ2_SESSION_ID === astra.id)
+      .flatMap((s) => s.proc.writtenLines);
+
+    expect(neonLines.filter((l) => l.includes("Pass 1 summary for Neon"))).toHaveLength(1);
+    expect(neonLines.some((l) => l.includes("Pass 2 summary for Astra"))).toBe(false);
+    expect(astraLines.filter((l) => l.includes("Pass 2 summary for Astra"))).toHaveLength(1);
+    expect(astraLines.some((l) => l.includes("Pass 1 summary for Neon"))).toBe(false);
+
+    expect(board.getThreadReplies(issueRoot.id).filter((m) => m.text.includes("finished pass 1"))).toHaveLength(1);
+    expect(board.getThreadReplies(issueRoot.id).filter((m) => m.text.includes("finished pass 2"))).toHaveLength(1);
+  });
+
+  it("AT3: One pass at a time — running pass refuses work.send from teammate B AND Board reply posts exact refusal without starting a pass", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at3-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "guard-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const issueRoot = board.seed({
+      channel: team.boardChannel,
+      text: "Issue for guard test",
+      by: { handle: "meir" },
+    });
+
+    neon.status = "working";
+    neon.activeBoardThreadId = issueRoot.id;
+    neon.activeBoardThreadIds = [issueRoot.id];
+    const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Neon's long pass" });
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+    const writtenBefore = wProc.writtenLines.length;
+
+    // 1. Astra tries `work.send` while Neon's pass 1 is running -> REFUSED with clear error naming neon & issue!
+    await expect(
+      daemon.sendToWork({
+        callerSessionId: astra.id,
+        workId: w.workId,
+        message: "Do something else right now",
+      }),
+    ).rejects.toThrow(
+      new RegExp(`Helper ${w.workId} is currently running pass 1 for neon \\(thread ${issueRoot.id}\\)`, "i"),
+    );
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+    expect(wProc.writtenLines.length).toBe(writtenBefore);
+
+    // 2. Astra posts a reply in `helperThreadId` while Neon's pass 1 is running ->
+    //    posts `"Seen in thread · not started, neon's pass is running."`, starts NOTHING, passSeq stays 1!
+    const astraReply = await daemon.replyBoardThread(
+      w.helperThreadId!,
+      `@hq2/${w.workId} Can you also refactor foo.ts?`,
+      { asProfile: astra.boardProfile },
+    );
+    expect(astraReply).toBeTruthy();
+
+    const refusalReplies = board
+      .getThreadReplies(w.helperThreadId!)
+      .filter((m) => m.text.includes("Seen in thread · not started, neon's pass is running"));
+    expect(refusalReplies).toHaveLength(1);
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+    expect(wProc.writtenLines.length).toBe(writtenBefore);
+
+    // Replaying the same message ID MUST NOT spam a second refusal reply!
+    await daemon.handleHelperThreadMessages([astraReply!]);
+    expect(
+      board
+        .getThreadReplies(w.helperThreadId!)
+        .filter((m) => m.text.includes("Seen in thread · not started, neon's pass is running")),
+    ).toHaveLength(1);
+
+    // 3. Astra CAN stop the helper (`work.stop`) -> moves to `interrupted`, then Astra can start pass 2!
+    const stopped = await daemon.stopWork({ callerSessionId: astra.id, workId: w.workId });
+    expect(stopped.state).toBe("interrupted");
+    const send2 = await daemon.sendToWork({
+      callerSessionId: astra.id,
+      workId: w.workId,
+      message: "Take over after stop",
+    });
+    expect(send2.state).toBe("running");
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(2);
+    expect(
+      daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.activePass?.requesterSessionId,
+    ).toBe(astra.id);
+  });
+
+  it("AT4: Concurrent first use lands in one shared companion `-helpers` channel with distinct threads, and enforces atomic per-team cap of 10 across teammates", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at4-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "concurrent-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+    const expectedChannel = `${team.boardChannel}-helpers`;
+
+    // Two helpers spawned concurrently on the team's very first use
+    const [w1, w2] = await Promise.all([
+      daemon.spawnWork({ callerSessionId: neon.id, brief: "Concurrent helper 1" }),
+      daemon.spawnWork({ callerSessionId: astra.id, brief: "Concurrent helper 2" }),
+    ]);
+    expect(w1.helperChannel).toBe(expectedChannel);
+    expect(w2.helperChannel).toBe(expectedChannel);
+    expect(w1.helperThreadId).toBeTruthy();
+    expect(w2.helperThreadId).toBeTruthy();
+    expect(w1.helperThreadId).not.toBe(w2.helperThreadId);
+
+    // Zero helper threads leaked into team.boardChannel; both landed in expectedChannel
+    expect(board.getChannelRoots(team.boardChannel)).toHaveLength(0);
+    expect(board.getChannelRoots(expectedChannel)).toHaveLength(2);
+
+    // Default cap is 10 per team: spawn 8 more across neon and astra (total 10), then 11th MUST fail!
+    const more = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        daemon.spawnWork({
+          callerSessionId: idx % 2 === 0 ? neon.id : astra.id,
+          brief: `Pool helper ${idx + 3}`,
+        }),
+      ),
+    );
+    expect(more).toHaveLength(8);
+    expect(await daemon.listWorks({ callerSessionId: neon.id })).toHaveLength(10);
+    expect(await daemon.listWorks({ callerSessionId: astra.id })).toHaveLength(10);
+
+    // 11th spawn by EITHER teammate is rejected with team limit error!
+    await expect(
+      daemon.spawnWork({ callerSessionId: astra.id, brief: "11th helper must fail" }),
+    ).rejects.toThrow(/Team helper limit reached \(10 per team\)/);
+    await expect(
+      daemon.spawnWork({ callerSessionId: neon.id, brief: "11th helper by neon must fail" }),
+    ).rejects.toThrow(/Team helper limit reached \(10 per team\)/);
+
+    // Offline Board fallback: separate daemon with unconfigured Board creates a local helper thread cleanly
+    const offlineHome = mkdtempSync(join(tmpdir(), "hq2-a32-offline-"));
+    cleanups.push(() => rmSync(offlineHome, { recursive: true, force: true }));
+    const offlineDaemon = createTestDaemon({ hq2Home: offlineHome, spawnProcess });
+    await offlineDaemon.start({ listenSocket: false });
+    const offlineTeam = await offlineDaemon.createTeam({
+      name: "offline-team",
+      cwd: repoDir,
+      ephemeralMaxPerTeam: 2,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const offNeon = offlineTeam.sessions[0]!;
+    const offAstra = offlineTeam.sessions[1]!;
+    // 3 concurrent spawns with cap=2 -> exactly 2 succeed and 1 rejects atomically!
+    const settled = await Promise.allSettled([
+      offlineDaemon.spawnWork({ callerSessionId: offNeon.id, brief: "Offline 1" }),
+      offlineDaemon.spawnWork({ callerSessionId: offAstra.id, brief: "Offline 2" }),
+      offlineDaemon.spawnWork({ callerSessionId: offNeon.id, brief: "Offline 3" }),
+    ]);
+    const fulfilled = settled.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<Hq2Daemon["spawnWork"]>>> => r.status === "fulfilled");
+    const rejected = settled.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(2);
+    expect(rejected).toHaveLength(1);
+    expect(fulfilled[0]!.value.helperChannel).toBe("hq/offline-team-helpers");
+    expect(fulfilled[0]!.value.helperThreadId?.startsWith("local_")).toBe(true);
+    expect(fulfilled[1]!.value.helperThreadId?.startsWith("local_")).toBe(true);
+    expect(fulfilled[0]!.value.helperThreadId).not.toBe(fulfilled[1]!.value.helperThreadId);
+  });
+
+  it("AT5: Cross-teammate cleanup, peek, teammate removal survival, teleport survival, cross-team rejection, and @all exclusion", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at5-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const teamA = await daemon.createTeam({
+      name: "alpha",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude" },
+        { name: "astra", harness: "claude" },
+      ],
+    });
+    const teamB = await daemon.createTeam({
+      name: "beta",
+      cwd: repoDir,
+      slots: [{ name: "fable", harness: "claude" }],
+    });
+    const solo = await daemon.createSession({
+      name: "solo",
+      harness: "claude",
+      cwd: repoDir,
+    });
+
+    const neon = teamA.sessions.find((s) => s.name === "neon")!;
+    const astra = teamA.sessions.find((s) => s.name === "astra")!;
+    const fable = teamB.sessions.find((s) => s.name === "fable")!;
+
+    // Neon spawns team helper w1
+    const w1 = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Alpha team helper" });
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w1.sessionId));
+    const w1Proc = spawned.find((s) => s.env.HQ2_SESSION_ID === w1.sessionId)!.proc;
+    w1Proc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Working on alpha helper output" }] },
+    });
+
+    // Visibility & auth checks: Astra sees w1; Fable (Team B) and Solo do NOT!
+    expect((await daemon.listWorks({ callerSessionId: astra.id })).map((x) => x.workId)).toEqual([w1.workId]);
+    expect(await daemon.listWorks({ callerSessionId: fable.id })).toEqual([]);
+    expect(await daemon.listWorks({ callerSessionId: solo.id })).toEqual([]);
+
+    // Same-team teammate Astra and human CLI can peek without interrupting; cross-team Fable is rejected!
+    await waitFor(async () => {
+      const out = await daemon.captureSessionPane(w1.workId, 40, astra.id);
+      return out.includes("Working on alpha helper output");
+    });
+    const humanPeek = await daemon.captureSessionPane(w1.workId, 40);
+    expect(humanPeek).toContain("Working on alpha helper output");
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId)?.work?.state).toBe("running");
+
+    await expect(daemon.captureSessionPane(w1.workId, 40, fable.id)).rejects.toThrow(/only persistent teammates/i);
+    await expect(
+      daemon.sendToWork({ callerSessionId: fable.id, workId: w1.workId, message: "intrude" }),
+    ).rejects.toThrow(/only persistent teammates/i);
+    await expect(daemon.stopWork({ callerSessionId: fable.id, workId: w1.workId })).rejects.toThrow(
+      /only persistent teammates/i,
+    );
+    await expect(daemon.completeWork({ callerSessionId: fable.id, workId: w1.workId })).rejects.toThrow(
+      /only persistent teammates/i,
+    );
+    await expect(daemon.completeWork({ callerSessionId: solo.id, workId: w1.workId })).rejects.toThrow(
+      /only persistent teammates/i,
+    );
+
+    // `@all` in main team channel AND in companion `-helpers` channel NEVER wakes `kind === "work"`!
+    const snapBefore = daemon.getSnapshot();
+    const wakeMain = daemon.boardRouter.evaluateWakeups(
+      [
+        {
+          id: "m-all-main",
+          channel: teamA.team.boardChannel,
+          text: "@all sync up",
+          createdAt: new Date().toISOString(),
+          by: { handle: "meir" },
+        },
+      ],
+      snapBefore.sessions,
+      snapBefore.teams,
+    );
+    expect(wakeMain.some((d) => d.sessionId === w1.sessionId)).toBe(false);
+    const wakeHelpers = daemon.boardRouter.evaluateWakeups(
+      [
+        {
+          id: "m-all-helpers",
+          channel: w1.helperChannel!,
+          text: "@all sync up",
+          createdAt: new Date().toISOString(),
+          by: { handle: "meir" },
+        },
+      ],
+      snapBefore.sessions,
+      snapBefore.teams,
+    );
+    expect(wakeHelpers.some((d) => d.sessionId === w1.sessionId)).toBe(false);
+
+    // Teleport independence: exporting a persistent teammate in Team A MUST NOT fail due to team helper w1!
+    // (Verify the active-helper guard does not trip for `neon` even though neon spawned team helper w1.)
+    await expect(
+      daemon.teleportCoordinator.handleTeleportExport({
+        sessionId: neon.id,
+        moveId: "move-team-test",
+        targetHost: "remote",
+        targetHome: "/tmp/remote-home",
+        targetCwd: repoDir,
+        fromGeneration: 0,
+        nextGeneration: 1,
+        gitMode: "none",
+        interruptIfBusy: true,
+        syncMemory: false,
+        allowContextHandoffFallback: true,
+        forceDetach: true,
+      }),
+    ).resolves.toMatchObject({ session: expect.objectContaining({ id: neon.id }) });
+    // Abort that test move fence so we can remove neon cleanly
+    await daemon.teleportCoordinator.handleTeleportFinalize({
+      sessionId: neon.id,
+      moveId: "move-team-test",
+      action: "abort",
+      expectedGeneration: 1,
+      reason: "test cleanup",
+    });
+
+    // Removing Neon from Team A MUST NOT kill/stop/orphan active team helper w1!
+    await daemon.removeSession(neon.id);
+    const w1AfterNeonRemoved = daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId);
+    expect(w1AfterNeonRemoved).toBeTruthy();
+    expect(w1AfterNeonRemoved?.teamId).toBe(teamA.team.id);
+    expect(w1AfterNeonRemoved?.work?.state).toBe("running");
+
+    // Helper finishes cleanly after its spawner Neon was removed -> persists result & posts in helperThreadId without crashing!
+    w1Proc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId)?.work?.state === "review");
+    await waitFor(() =>
+      board
+        .getThreadReplies(w1.helperThreadId!)
+        .some((m) => m.text.includes("Working on alpha helper output")),
+    );
+    expect(
+      daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId)?.work?.lastResultSummary,
+    ).toContain("Working on alpha helper output");
+
+    // Make a commit in w1's worktree and merge it into main; then Astra calls `work.done` -> succeeds & removes worktree!
+    writeFileSync(join(w1.worktreePath, "alpha-done.txt"), "done\n", "utf8");
+    execFileSync("git", ["add", "alpha-done.txt"], { cwd: w1.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "alpha done"], { cwd: w1.worktreePath, stdio: "ignore" });
+    execFileSync("git", ["merge", "--ff-only", w1.branch], { cwd: repoDir, stdio: "ignore" });
+
+    const doneRes = await daemon.completeWork({ callerSessionId: astra.id, workId: w1.workId });
+    expect(doneRes.removedWorktree).toBe(true);
+    expect(existsSync(w1.worktreePath)).toBe(false);
+    expect(
+      board
+        .getThreadReplies(w1.helperThreadId!)
+        .some((m) => m.text.includes(`Helper ${w1.workId} closed by astra`) && m.text.includes("worktree removed")),
+    ).toBe(true);
+  });
+
+  it("AT6: Approvals isolation — human typing 'yes' or 'approve' in helperThreadId NEVER resolves a pending tool permission; only Activity respondInteraction approves it", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-at6-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const board = new InMemoryBoard();
+
+    const { spawned, spawnProcess } = createFakeClaudeSpawner();
+    const daemon = createTestDaemon({
+      hq2Home,
+      spawnProcess,
+      boardRouter: board.createRouter(),
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { sessions } = await daemon.createTeam({
+      name: "approval-team",
+      cwd: repoDir,
+      slots: [
+        { name: "neon", harness: "claude", settings: { permissions: "auto" } },
+        { name: "astra", harness: "claude", settings: { permissions: "auto" } },
+      ],
+    });
+    const neon = sessions.find((s) => s.name === "neon")!;
+    const astra = sessions.find((s) => s.name === "astra")!;
+
+    const w = await daemon.spawnWork({ callerSessionId: neon.id, brief: "Run tests needing tool approval" });
+    await waitFor(() => spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+    const wProc = spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+
+    // Seed Astra as a prior participant in helperThreadId to prove human replies there NEVER wake Astra either!
+    daemon.boardRouter.seedThreadParticipation(w.helperThreadId!, astra.boardProfile!);
+
+    // Helper raises a pending tool permission (`can_use_tool`)
+    wProc.emitStdout({
+      type: "control_request",
+      request_id: "req-perm-at6",
+      request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "rm -rf /tmp/demo" } },
+    });
+    await waitFor(() => daemon.protocolManager.getPendingInteraction(w.sessionId)?.id === "req-perm-at6");
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)?.kind).toBe("permission");
+
+    // Human posts "yes", "approve", and "allow" in helperThreadId via replyBoardThread AND via Board poll!
+    await daemon.replyBoardThread(w.helperThreadId!, "yes");
+    await daemon.replyBoardThread(w.helperThreadId!, "approve");
+    const polledAllow = board.seed({
+      channel: w.helperChannel!,
+      threadId: w.helperThreadId!,
+      parentId: w.helperThreadId!,
+      text: "allow",
+      by: { handle: "meir" },
+    });
+    await daemon.handleHelperThreadMessages([polledAllow]);
+
+    // CRITICAL INVARIANT: Tool permission MUST stay pending and unapproved!
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)?.id).toBe("req-perm-at6");
+    expect(daemon.protocolManager.hasPendingPermission(w.sessionId)).toBe(true);
+    expect(wProc.writtenLines.some((l) => l.includes("req-perm-at6"))).toBe(false);
+    expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(1);
+    // Persistent teammate Astra was NOT woken by human replies in helperThreadId
+    expect(spawned.some((s) => s.env.HQ2_SESSION_ID === astra.id)).toBe(false);
+
+    // ONLY resolving via Activity (`respondSessionInteraction`) approves the tool permission!
+    const approved = await daemon.respondSessionInteraction({
+      sessionId: w.sessionId,
+      interactionId: "req-perm-at6",
+      decision: "allow",
+    });
+    expect(approved.ok).toBe(true);
+    expect(daemon.protocolManager.getPendingInteraction(w.sessionId)).toBeNull();
+    expect(wProc.writtenLines.some((l) => l.includes("req-perm-at6") && l.includes("allow"))).toBe(true);
+
+    // Finish pass 1, then verify a human reply in helperThreadId starts pass 2 directly on the helper!
+    wProc.emitStdout({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Pass 1 after approval done." }] },
+    });
+    wProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state === "review");
+
+    await daemon.replyBoardThread(w.helperThreadId!, "Please also add a README note.");
+    await waitFor(() => daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq === 2);
+    const snapAfterHumanPass = daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId);
+    expect(snapAfterHumanPass?.work?.state).toBe("running");
+    expect(snapAfterHumanPass?.work?.activePass?.requesterKind).toBe("human");
+    expect(wProc.writtenLines.some((l) => l.includes("Please also add a README note."))).toBe(true);
+    // Persistent teammate Astra was STILL NOT woken by human reply in helperThreadId
+    expect(spawned.some((s) => s.env.HQ2_SESSION_ID === astra.id)).toBe(false);
+
+    // Verify persisted state.json contains team helper metadata cleanly
+    const persisted = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      sessions: AgentSession[];
+    };
+    const savedWork = persisted.sessions.find((s) => s.id === w.sessionId);
+    expect(savedWork?.work?.helperChannel).toBe("hq/approval-team-helpers");
+    expect(savedWork?.work?.helperThreadId).toBe(w.helperThreadId);
+    expect(savedWork?.work?.passes?.[1]?.requesterName).toBe("neon");
+    expect(savedWork?.work?.passes?.[2]?.requesterKind).toBe("human");
+  });
+});

@@ -552,15 +552,30 @@ export async function runCli(argv: string[]): Promise<void> {
         }
         const lines = Number.parseInt(flags.get("lines") ?? "40", 10) || 40;
         const snap = await client.snapshot();
+        const hasAgentEnv = Boolean(
+          process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim(),
+        );
         const callerId = resolveCallerSessionId(snap);
+        if (hasAgentEnv && !callerId) {
+          throw new Error(
+            `Unable to resolve calling agent session from environment ($HQ2_SESSION_ID=${process.env.HQ2_SESSION_ID ?? ""}).`,
+          );
+        }
         const caller = callerId ? snap.sessions.find((s) => s.id === callerId) : undefined;
-        const resolved = findSessionTarget(snap.sessions, snap.teams, target, { caller, includeTitles: true });
+        const resolved =
+          findSessionTarget(snap.sessions, snap.teams, target, { caller, includeTitles: true }) ??
+          snap.sessions.find(
+            (s) =>
+              s.kind === "work" &&
+              (s.work?.workId === target || s.id === target || s.name === target),
+          );
         if (!resolved) {
           throw new Error(`Peer "${target}" not found. Run \`hq2 peers\` to see active sessions.`);
         }
         const raw = await client.call<string>("session.capture", {
           target: resolved.id,
           lines,
+          ...(callerId ? { callerSessionId: callerId } : {}),
         });
         const stripped = stripAnsiCodes(raw).trimEnd();
         const team = resolved.teamId ? snap.teams.find((t) => t.id === resolved.teamId) : undefined;
@@ -1388,12 +1403,12 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
     };
     const subagents = parseToggle(subagentsRaw, "subagents");
     const ephemeralSubagents = parseToggle(ephemeralRaw, "ephemeral-subagents");
-    const ephemeralMaxPerAgent = parseMaxHelpers(maxHelpersRaw);
+    const ephemeralMaxPerTeam = parseMaxHelpers(maxHelpersRaw);
     const ephemeralEffort = parseEffortSetting(ephemeralEffortRaw);
     if (
       subagents === undefined &&
       ephemeralSubagents === undefined &&
-      ephemeralMaxPerAgent === undefined &&
+      ephemeralMaxPerTeam === undefined &&
       ephemeralEffort === undefined &&
       ephemeralModelRaws.length === 0
     ) {
@@ -1402,7 +1417,7 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
       if (!team) throw new Error(`Team "${teamTarget}" not found.`);
       const teamSub = team.subagents ?? "inherit";
       const ephSub = team.ephemeralSubagents ?? "inherit";
-      const ephMax = team.ephemeralMaxPerAgent;
+      const ephMax = team.ephemeralMaxPerTeam ?? team.ephemeralMaxPerAgent;
       const ephEff = team.ephemeralEffort ?? "inherit";
       const ephModels = team.ephemeralModels
         ? Object.entries(team.ephemeralModels)
@@ -1412,7 +1427,7 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
       console.log(`Team "${team.name}" settings:`);
       console.log(`  subagents: ${teamSub}`);
       console.log(`  ephemeral agents may use subagents: ${ephSub === "inherit" ? `default (${teamSub === "off" ? "off" : "on"})` : ephSub}`);
-      console.log(`  helpers per agent: ${ephMax ?? `default (${DEFAULT_MAX_HELPERS_PER_AGENT})`}`);
+      console.log(`  helpers per team: ${ephMax ?? `default (${DEFAULT_MAX_HELPERS_PER_AGENT})`}`);
       console.log(`  helper default effort: ${ephEff === "inherit" ? "inherit (owner)" : ephEff}`);
       console.log(`  helper default models: ${ephModels || "inherit (owner)"}`);
       return;
@@ -1464,7 +1479,7 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
       target: teamTarget,
       ...(subagents !== undefined ? { subagents } : {}),
       ...(ephemeralSubagents !== undefined ? { ephemeralSubagents } : {}),
-      ...(ephemeralMaxPerAgent !== undefined ? { ephemeralMaxPerAgent } : {}),
+      ...(ephemeralMaxPerTeam !== undefined ? { ephemeralMaxPerTeam } : {}),
       ...(ephemeralEffort !== undefined ? { ephemeralEffort } : {}),
       ...(ephemeralModels !== undefined ? { ephemeralModels } : {}),
     } satisfies UpdateTeamSettingsParams);
@@ -1473,8 +1488,9 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
           .map(([h, m]) => `${h}=${m}`)
           .join(", ")
       : "inherit";
+    const effectiveMax = updated.ephemeralMaxPerTeam ?? updated.ephemeralMaxPerAgent;
     console.log(
-      `Updated team "${updated.name}" settings: subagents=${updated.subagents ?? "inherit"}, ephemeralSubagents=${updated.ephemeralSubagents ?? "inherit"}, maxHelpers=${updated.ephemeralMaxPerAgent ?? `default(${DEFAULT_MAX_HELPERS_PER_AGENT})`}, ephemeralEffort=${updated.ephemeralEffort ?? "inherit"}, ephemeralModels=${modelsSummary}`,
+      `Updated team "${updated.name}" settings: subagents=${updated.subagents ?? "inherit"}, ephemeralSubagents=${updated.ephemeralSubagents ?? "inherit"}, maxHelpers=${effectiveMax ?? `default(${DEFAULT_MAX_HELPERS_PER_AGENT})`}, ephemeralEffort=${updated.ephemeralEffort ?? "inherit"}, ephemeralModels=${modelsSummary}`,
     );
     return;
   }
@@ -1579,10 +1595,15 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
     for (const item of items) {
       const modelEffortParts = [item.model, item.effort].filter(Boolean);
       const modelEffortTag = modelEffortParts.length > 0 ? ` · ${modelEffortParts.join(" · ")}` : "";
+      const passTag =
+        item.activeRequesterName && item.activeRequesterName !== item.ownerName
+          ? ` · pass ${item.activePassSeq ?? 1} by ${item.activeRequesterName}`
+          : "";
       const threadTag = item.threadId ? ` · thread ${item.threadId}` : "";
+      const helperThreadTag = item.helperThreadId ? ` · helper-thread ${item.helperThreadId}` : "";
       const blocked = item.cleanupBlockedReason ? ` · held: ${item.cleanupBlockedReason}` : "";
       console.log(
-        `${item.workId}  [${item.state}]  "${item.title}"  (${item.ownerName}${modelEffortTag} · ${item.branch} · ${item.worktreePath}${threadTag}${blocked})`,
+        `${item.workId}  [${item.state}]  "${item.title}"  (started by ${item.ownerName}${passTag}${modelEffortTag} · ${item.branch} · ${item.worktreePath}${threadTag}${helperThreadTag}${blocked})`,
       );
     }
     return;
@@ -1682,6 +1703,7 @@ async function handleSpawnWork(client: Hq2Client, args: string[]): Promise<void>
   if (res.effort) metaParts.push(`effort: ${res.effort}`);
   metaParts.push(res.subagentsAllowed ? "subagents: on" : "subagents: off");
   if (res.threadId) metaParts.push(`thread ${res.threadId}`);
+  if (res.helperThreadId) metaParts.push(`helper-thread ${res.helperThreadId}`);
   console.log(
     `Spawned work ${res.workId} ("${res.title}") · branch ${res.branch} · ${res.worktreePath} (${metaParts.join(" · ")})`,
   );

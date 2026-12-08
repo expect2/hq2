@@ -755,11 +755,12 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
     mkdirSync(repoDir, { recursive: true });
 
     const assistantSess = makeClaudeSession({ id: "s_asst", name: "assistant", kind: "assistant", cwd: repoDir });
-    const ownerWithHelper = makeClaudeSession({ id: "s_owner", name: "owner", cwd: repoDir, harnessSessionId: "sid-owner" });
+    const ownerWithHelper = makeClaudeSession({ id: "s_owner", name: "owner", teamId: undefined, cwd: repoDir, harnessSessionId: "sid-owner" });
     const activeHelper = makeClaudeSession({
       id: "s_work1",
       name: "w-abc123",
       kind: "work",
+      teamId: undefined,
       cwd: repoDir,
       work: {
         workId: "wabc123",
