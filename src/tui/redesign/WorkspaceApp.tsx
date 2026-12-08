@@ -2290,7 +2290,10 @@ export function WorkspaceApp({
         });
       }
     } else if (dialog?.kind === "work-cleanup") {
-      const k = `work-cleanup:${dialog.request.id}`;
+      const k =
+        dialog.request.host && dialog.request.host !== "local"
+          ? `work-cleanup:${dialog.request.host}:${dialog.request.id}`
+          : `work-cleanup:${dialog.request.id}`;
       if (!seenOpenedRequestKeysRef.current.has(k)) {
         seenOpenedRequestKeysRef.current.add(k);
         trackAnalytics({

@@ -2382,5 +2382,148 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
         unmerged: false,
       });
     });
+
+    it("12. Astra A41@2: concurrent remote+local Keep never resurrects local card, and hub forwards host: 'local' to remote daemon whose own alias is 'local'", async () => {
+      const makeCleanupFixture = () => {
+        const home = mkdtempSync(join(tmpdir(), "hq2-a41v2-"));
+        cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+        const wtPath = join(home, "worktrees", "w100001");
+        mkdirSync(wtPath, { recursive: true });
+        const session: AgentSession = {
+          id: "helper-session",
+          name: "helper",
+          kind: "work",
+          title: "Fix",
+          teamId: "team-1",
+          host: "local",
+          harness: "claude",
+          settings: {},
+          cwd: wtPath,
+          branch: "topic",
+          tmuxSession: "hq2-work-w100001",
+          runtimeMode: "protocol",
+          desiredState: "stopped",
+          status: "completed",
+          attachedClients: 0,
+          queuedWakeups: [],
+          restartCountWindow: [],
+          createdAt: "2026-12-08T09:00:00Z",
+          lastActivityAt: "2026-12-08T09:30:00Z",
+          work: {
+            workId: "w100001",
+            ownerSessionId: "starter",
+            ownerName: "starter",
+            title: "Fix",
+            brief: "Fix",
+            worktreePath: wtPath,
+            branch: "topic",
+            baseRef: "main",
+            state: "done",
+            subagentsAllowed: true,
+            passSeq: 1,
+            cleanupBlockedReason: "1 uncommitted change",
+            doneAt: "2026-12-08T09:35:00Z",
+          },
+        };
+        const req = {
+          id: "work-cleanup-w100001",
+          workId: "w100001",
+          workSessionId: session.id,
+          workTitle: "Fix",
+          ownerSessionId: "starter",
+          ownerName: "starter",
+          teamId: "team-1",
+          host: "local",
+          worktreePath: wtPath,
+          branch: "topic",
+          baseRef: "main",
+          dirty: true,
+          unmerged: false,
+          reason: "1 uncommitted change",
+          requestedAt: "2026-12-08T09:35:00Z",
+        };
+        const boot = (pending: object[]) => {
+          writeFileSync(
+            join(home, "state.json"),
+            JSON.stringify({ version: 1, sessions: [session], pendingWorkCleanups: pending, teams: [], hosts: [] }),
+            "utf8",
+          );
+          return createTestDaemon({ hq2Home: home, spawnProcess: createFakeClaudeSpawner().spawnProcess });
+        };
+        return { req, boot };
+      };
+
+      // (a) Concurrent remote Keep (deferred ack) + local Keep -> late remote ack MUST NOT resurrect local card!
+      const f1 = makeCleanupFixture();
+      const remoteCopy = {
+        ...f1.req,
+        host: "satellite",
+        workSessionId: "remote-session",
+        worktreePath: "/remote/worktrees/w100001",
+      };
+      const daemon = f1.boot([f1.req, remoteCopy]);
+      let resolveRemoteAck!: (value: { ok: boolean; removed: boolean; workId?: string }) => void;
+      const remoteReply = new Promise<{ ok: boolean; removed: boolean; workId?: string }>((r) => {
+        resolveRemoteAck = r;
+      });
+      const fakeProxy = {
+        state: { status: "connected" },
+        dispose: () => {},
+        call: (method: string) =>
+          method === "work.cleanupAnswer"
+            ? remoteReply
+            : Promise.resolve({ sessions: [], teams: [], hosts: [], pendingWorkCleanups: [] }),
+      };
+      (daemon as unknown as { remoteProxies: Map<string, typeof fakeProxy> }).remoteProxies.set(
+        "satellite",
+        fakeProxy,
+      );
+
+      const pendingRemoteCall = daemon.respondWorkCleanup({
+        host: "satellite",
+        requestId: f1.req.id,
+        action: "keep",
+      });
+      expect(
+        await daemon.respondWorkCleanup({ host: "local", requestId: f1.req.id, action: "keep" }),
+      ).toMatchObject({ ok: true, removed: false });
+      expect(daemon.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["satellite"]);
+
+      resolveRemoteAck({ ok: true, removed: false, workId: f1.req.workId });
+      expect(await pendingRemoteCall).toMatchObject({ ok: true });
+      expect(daemon.getSnapshot().pendingWorkCleanups ?? []).toEqual([]);
+
+      // (b) Hub forwards `host: "local"` to remote daemon whose own alias is `"local"`, preserving hub's local card
+      const hub = makeCleanupFixture();
+      const peer = makeCleanupFixture();
+      const destination = peer.boot([peer.req]);
+      const origin = hub.boot([hub.req, { ...peer.req, host: "satellite" }]);
+      const forwardedHosts: Array<string | undefined> = [];
+      const peerProxy = {
+        state: { status: "connected" },
+        dispose: () => {},
+        call: (method: string, params: Parameters<typeof destination.respondWorkCleanup>[0]) => {
+          if (method === "work.cleanupAnswer") {
+            forwardedHosts.push(params.host);
+            return destination.respondWorkCleanup(params);
+          }
+          return Promise.resolve(destination.getSnapshot());
+        },
+      };
+      (origin as unknown as { remoteProxies: Map<string, typeof peerProxy> }).remoteProxies.set(
+        "satellite",
+        peerProxy,
+      );
+
+      const fwdRes = await origin.respondWorkCleanup({
+        requestId: peer.req.id,
+        host: "satellite",
+        action: "keep",
+      });
+      expect(fwdRes).toMatchObject({ ok: true, removed: false });
+      expect(forwardedHosts).toEqual(["local"]);
+      expect(destination.getSnapshot().pendingWorkCleanups ?? []).toHaveLength(0);
+      expect(origin.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["local"]);
+    });
   });
 });

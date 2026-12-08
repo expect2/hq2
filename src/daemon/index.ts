@@ -6899,6 +6899,11 @@ export class Hq2Daemon {
       }
 
       try {
+        const forwardedParams: RespondWorkCleanupParams = {
+          requestId: params.requestId,
+          action: params.action,
+          host: "local",
+        };
         let remoteRes: { ok: boolean; removed: boolean; workId?: string; reason?: string };
         try {
           remoteRes = await proxy.call<{
@@ -6906,7 +6911,7 @@ export class Hq2Daemon {
             removed: boolean;
             workId?: string;
             reason?: string;
-          }>("work.cleanupAnswer", params, 15_000);
+          }>("work.cleanupAnswer", forwardedParams, 15_000);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (/unknown rpc method/i.test(msg)) {
@@ -6915,21 +6920,27 @@ export class Hq2Daemon {
               removed: boolean;
               workId?: string;
               reason?: string;
-            }>("work.respondCleanup", params, 15_000);
+            }>("work.respondCleanup", forwardedParams, 15_000);
           } else {
             throw err;
           }
         }
+        let prunedLocalCopy = false;
         if (remoteRes.ok) {
-          const pruned = list.filter(
+          const currentList = this.state.pendingWorkCleanups ?? [];
+          const pruned = currentList.filter(
             (r) => !(r.id === remoteReq!.id && r.host?.trim() === remoteAlias),
           );
-          if (pruned.length !== list.length) {
+          if (pruned.length !== currentList.length) {
             this.state.pendingWorkCleanups = pruned.length > 0 ? pruned : undefined;
             this.saveState();
+            prunedLocalCopy = true;
           }
         }
         await this.refreshRemoteSnapshot(remoteAlias);
+        if (prunedLocalCopy) {
+          this.broadcastSnapshot();
+        }
         return remoteRes;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -6980,7 +6991,8 @@ export class Hq2Daemon {
       workSession.work.cleanupBlockedReason = "Kept by operator";
     }
 
-    const next = list.filter((r) => !(r.id === req.id && this.isLocalWorkHost(r.host)));
+    const currentList = this.state.pendingWorkCleanups ?? [];
+    const next = currentList.filter((r) => !(r.id === req.id && this.isLocalWorkHost(r.host)));
     this.state.pendingWorkCleanups = next.length > 0 ? next : undefined;
     const reqMs = Date.parse(req.requestedAt);
     this.trackAnalytics({

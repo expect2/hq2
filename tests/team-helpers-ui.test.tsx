@@ -2072,5 +2072,24 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     );
     expect(quotaLineIdx).toBeGreaterThan(0);
     expect(drawerLines[quotaLineIdx - 1]).toContain("hq2  agent");
+
+    // Part C: buildActivityItems assigns distinct IDs when local and remote hosts share a cleanup request ID
+    const localSameIdCleanup: PendingWorkCleanupRequest = {
+      ...remoteCleanup,
+      host: "local",
+      workSessionId: "w905-local",
+      worktreePath: "/tmp/wt/w905",
+    };
+    const { awaiting: crossHostAwaiting } = buildActivityItems({
+      snapshot: makeSnapshot([FABLE, ASTRA, wRemote], {
+        pendingWorkCleanups: [localSameIdCleanup, remoteCleanup],
+      }),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(crossHostAwaiting.map((a) => a.id).sort()).toEqual([
+      "work-cleanup:satellite:work-cleanup-w905",
+      "work-cleanup:work-cleanup-w905",
+    ]);
   });
 });
