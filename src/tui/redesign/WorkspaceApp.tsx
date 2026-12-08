@@ -253,6 +253,14 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
 
 const EMPTY_TYPING_NAMES: readonly string[] = [];
 const ASSISTANT_TYPING_NAMES: readonly string[] = ["hq2"];
+/** Key for optimistic messages in the assistant chat (it has no Board conversation id). */
+const ASSISTANT_CONV_ID = "assistant";
+/** The assistant transcript's own user messages, in the shape the optimistic matcher expects. */
+function assistantServerLite(tr: SessionTranscriptSnapshot | undefined): ServerMessageLite[] {
+  return (tr?.items ?? [])
+    .filter((i) => i.kind === "user")
+    .map((i) => ({ id: `asst-u:${i.id}`, text: (i as { text: string }).text, isHuman: true }));
+}
 /** A deferred read-mark save is retried this long after, at most this many times in a row. */
 const READ_SAVE_RETRY_MS = 1_000;
 const READ_SAVE_MAX_RETRIES = 5;
@@ -1147,6 +1155,18 @@ export function WorkspaceApp({
     setOptimisticReplies((prev) => pruneConfirmedOptimisticReplies(prev, threadCache, localMessagesByConv));
   }, [threadCache, localMessagesByConv]);
 
+  // The assistant chat has no Board receipt: drop its optimistic message once the transcript shows the real one.
+  const assistantTranscript = snapshot.assistant?.session ? transcripts.get(snapshot.assistant.session.id) : undefined;
+  useEffect(() => {
+    setOptimisticPosts((prev) => {
+      const mine = prev.filter((p) => p.convId === ASSISTANT_CONV_ID);
+      if (mine.length === 0) return prev;
+      const keep = new Set(filterUnmatchedOptimisticEntries(mine, assistantServerLite(assistantTranscript)).map((p) => p.tempId));
+      const next = prev.filter((p) => p.convId !== ASSISTANT_CONV_ID || keep.has(p.tempId));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [assistantTranscript]);
+
   // Surface any corrupt workspace.json load warning once on boot (review 453)
   useEffect(() => {
     if (initialSnapshot.workspaceWarning) {
@@ -1677,6 +1697,18 @@ export function WorkspaceApp({
             });
           }
         }
+      }
+      for (const opt of filterUnmatchedOptimisticEntries(
+        optimisticPosts.filter((o) => o.convId === ASSISTANT_CONV_ID),
+        assistantServerLite(tr),
+      )) {
+        items.push({
+          id: opt.tempId,
+          message: opt.message,
+          authorName: "you",
+          replyCount: 0,
+          pending: opt.pending,
+        });
       }
     }
 
@@ -2513,6 +2545,23 @@ export function WorkspaceApp({
             }
           }
         } else if (currentTarget.kind === "assistant") {
+          // Show the message at once, as in every other conversation; it is replaced by the transcript's own copy.
+          const asstId = snapshot.assistant?.session?.id;
+          const asstItems = asstId ? (transcripts.get(asstId)?.items ?? []) : [];
+          const tempId = nextOptimisticId();
+          optPostTempId = tempId;
+          setOptimisticPosts((prev) => [
+            ...prev,
+            {
+              tempId,
+              convId: ASSISTANT_CONV_ID,
+              channel: ASSISTANT_CONV_ID,
+              pending: true,
+              baselineServerIds: new Set(asstItems.filter((i) => i.kind === "user").map((i) => `asst-u:${i.id}`)),
+              message: { id: tempId, channel: ASSISTANT_CONV_ID, text: text.trim(), createdAt: new Date().toISOString(), by: { name: "you" } },
+            },
+          ]);
+          scrollPaneTo("stream", "bottom");
           const assistantRes = await backend.sendAssistantMessage?.(text);
           const assistantSend = assistantRes?.send;
           if (assistantSend && !assistantSend.delivered && !assistantSend.queued && !assistantSend.steered) {
@@ -2808,6 +2857,8 @@ export function WorkspaceApp({
       localMessagesByConv,
       workspace.localConversations,
       scrollPaneTo,
+      snapshot.assistant?.session?.id,
+      transcripts,
     ],
   );
 

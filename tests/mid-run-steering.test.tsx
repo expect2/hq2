@@ -1679,6 +1679,69 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
     );
   });
 
+  it("shows a message to the hq2 assistant at once, then exactly once when the transcript has it", async () => {
+    const assistant = makeAgent("asst", "hq2-assistant", { kind: "assistant", status: "completed" });
+    const ws = createEmptyWorkspaceState();
+    ws.lastConversationId = "assistant";
+    const snap = {
+      daemonPid: 1,
+      hostAlias: "local",
+      sessions: [assistant],
+      teams: [],
+      boardConfigured: false,
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [],
+      pluginViews: [],
+      plugins: [],
+      workspace: ws,
+      artifacts: [],
+      assistant: { session: assistant },
+    } as unknown as DaemonSnapshot;
+    const items: Array<{ id: string; kind: "user"; text: string; timestamp: string }> = [];
+    let releaseSend: () => void = () => {};
+    const sendAssistantMessage = vi.fn(
+      (text: string) =>
+        new Promise((resolve) => {
+          releaseSend = () => {
+            items.push({ id: "u-1", kind: "user", text, timestamp: new Date().toISOString() });
+            resolve({ ...assistant, send: { delivered: true, steered: false, queued: false } });
+          };
+        }),
+    );
+    const backend = {
+      subscribe: () => () => {},
+      getSnapshot: async () => snap,
+      capturePane: async () => "",
+      getTranscript: async (sessionId: string) => ({ sessionId, items: [...items], queuedMessages: [] }),
+      sendAssistantMessage,
+      listBoardThreads: async () => [],
+      listTemplates: async () => [],
+      listAllTemplates: async () => ({ team: [], system: [] }),
+      setLastConversation: async () => {},
+      markActivityRead: async () => {},
+    } as unknown as WorkspaceRedesignBackend;
+    const count = (frame: string) => frame.split("optimistic hello").length - 1;
+    const tui = await renderTui(createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: "/repo" }), {
+      columns: 120,
+      rows: 30,
+    });
+    try {
+      await tui.settle();
+      tui.stdin.write("optimistic hello\r");
+      await tui.settle();
+      // The daemon has not answered yet: the message is already on screen, once.
+      expect(sendAssistantMessage).toHaveBeenCalled();
+      expect(count(tui.lastFrame())).toBe(1);
+      releaseSend();
+      // Let the 1.2 s transcript refresh pick up the real copy.
+      await new Promise((r) => setTimeout(r, 1_600));
+      await tui.settle();
+      expect(count(tui.lastFrame())).toBe(1);
+    } finally {
+      await tui.unmount();
+    }
+  });
+
   it("shows that the hq2 assistant is typing while it works, and stops when it is done", async () => {
     for (const status of ["working", "completed"] as const) {
       const assistant = makeAgent("asst", "hq2-assistant", { kind: "assistant", status });
