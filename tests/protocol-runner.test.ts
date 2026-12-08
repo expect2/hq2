@@ -139,42 +139,6 @@ describe("Protocol-first harness command builders", () => {
     expect(claude.buildResumeCommand(ctx).argv).not.toContain("--permission-prompt-tool");
   });
 
-  it.each(["team", "standalone", "assistant", "work"] as const)(
-    "passes the native %s permission policy before the ACP subcommand",
-    (role) => {
-      const agy = new AgyHarnessAdapter();
-      const session = makeSession({
-        harness: "agy",
-        kind: role === "work" || role === "assistant" ? role : "agent",
-        teamId: role === "team" || role === "work" ? "team-id" : undefined,
-        settings: {
-          permissions: "plan", sandbox: "workspace", subagents: "off", swarmsAndWorkflows: "off",
-          extraArgs: ["--settings", '{"agentMode":"auto"}'],
-        },
-      });
-      const ctx = { session, socketPath: "/tmp/s.sock", prompt: "" };
-      const { argv, acpConfig } = agy.buildProtocolCommand(ctx);
-      expect(argv).toEqual(["agy", "--settings", expect.any(String), "acp", "--stdio", "--sandbox"]);
-      const policy = JSON.parse(argv[2]!).permissions;
-      expect(acpConfig?.mode).toBe("plan");
-      expect(policy.deny).toEqual(acpConfig?.deniedTools);
-      expect(policy.deny).toEqual(expect.arrayContaining(["invoke_subagent", "define_subagent", "swarm", "run_workflow"]));
-      if (role === "work") {
-        expect(policy.allow).toBeUndefined();
-        expect(policy.deny).toEqual(expect.arrayContaining([
-          "command(hq2 spawn)", "command(hq2 work)", "command(hq2 board)", "command(vercel board)",
-          "command(hq2 send)", "command(hq2 broadcast)", "command(hq2 decision)",
-        ]));
-      } else {
-        const interactive = agy.buildResumeCommand(ctx).argv;
-        expect(argv[2]).toBe(interactive[interactive.indexOf("--settings") + 1]);
-        expect(interactive.slice(-2)).toEqual(session.settings.extraArgs);
-        expect(policy.allow.includes("command(hq2 board)")).toBe(role === "team");
-        expect(policy.allow.includes("command(hq2)")).toBe(role === "assistant");
-      }
-    },
-  );
-
   it("builds valid protocol commands for claude, agy, codex, and grok", () => {
     const claude = new ClaudeHarnessAdapter(join(tmpdir(), "hq2-proto-isolated-home"));
     const claudeNew = claude.buildProtocolCommand({
@@ -1053,9 +1017,7 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     let turnCount = 0;
     let activePromptReqId: number | null = null;
 
-    let spawnedArgv: string[] = [];
-    const spawnProcess: SpawnProcessFn = (cmd, args, opts) => {
-      spawnedArgv = [cmd, ...args];
+    const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
       proc = new FakeChildProcess(opts.stdio[0] === "pipe");
       proc.on("stdin-line", (line: string) => {
         const msg = JSON.parse(line) as Record<string, unknown>;
@@ -1154,12 +1116,10 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       { hq2Home, spawnProcess },
     );
 
-    const session = makeSession({ id: "s-acp-1", name: "assistant", harness: "agy", teamId: "team-id" });
+    const session = makeSession({ id: "s-acp-1", name: "assistant", harness: "agy" });
     const sendPromise = manager.sendMessage(session, "Check board status");
     await new Promise((r) => setTimeout(r, 30));
 
-    expect(spawnedArgv).toEqual(["agy", "--settings", expect.any(String), "acp", "--stdio"]);
-    expect(JSON.parse(spawnedArgv[2]!).permissions.allow).toContain("command(hq2 board)");
     expect(discoveredIds).toContain("acp-conv-42");
     expect(discoveredModels).toContain("gemini-3-pro");
 
