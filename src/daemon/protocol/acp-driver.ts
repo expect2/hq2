@@ -301,12 +301,18 @@ export class AcpProtocolDriver implements ProtocolDriver {
         availableModels: availableModelIds,
       });
       if (targetModel && targetModel !== currentModel) {
-        const switched = await this.rpc
-          .request("session/set_model", { sessionId: this.acpSessionId, modelId: targetModel }, 2_000)
-          .then(() => true)
-          .catch(() => false);
-        if (switched) {
+        try {
+          await this.rpc.request(
+            "session/set_model",
+            { sessionId: this.acpSessionId, modelId: targetModel },
+            2_000,
+          );
           this.opts.callbacks.onModel(targetModel);
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `Failed to switch Antigravity model to "${targetModel}" (active model remains "${currentModel ?? "unknown"}"): ${reason}`,
+          );
         }
       }
     }

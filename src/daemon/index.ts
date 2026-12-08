@@ -127,8 +127,13 @@ import {
   normalizeChannel,
   type WorkspaceRoutingContext,
 } from "./board-router.js";
-import { EFFORT_LEVELS } from "../shared/protocol.js";
-import { resolveAgyModelWithEffort } from "./harnesses/agy.js";
+import {
+  DEFAULT_MAX_HELPERS_PER_AGENT,
+  EFFORT_LEVELS,
+  MAX_MAX_HELPERS_PER_AGENT,
+  MIN_MAX_HELPERS_PER_AGENT,
+} from "../shared/protocol.js";
+import { extractAgyEffortFromModel, resolveAgyModelWithEffort } from "./harnesses/agy.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
@@ -214,7 +219,7 @@ export const HQ2_VERSION = "0.1.0";
 export const CRASH_LOOP_THRESHOLD = 4;
 export const CRASH_LOOP_WINDOW_MS = 120_000;
 export const WAKEUP_FLUSH_DELAY_MS = 1_500;
-export const MAX_ACTIVE_WORKS_PER_AGENT = 3;
+export const MAX_ACTIVE_WORKS_PER_AGENT = DEFAULT_MAX_HELPERS_PER_AGENT;
 
 export const WORK_SUBAGENTS_ALLOWED_LINE = "You may split this work across subagents.";
 export const WORK_SUBAGENTS_DISABLED_LINE = "Do this work yourself; subagents are not available.";
@@ -583,13 +588,21 @@ export class Hq2Daemon {
         },
         onModelDiscovered: (sessionId, model) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
-          if (!s || !model || s.model === model) return;
+          if (!s || !model) return;
+          const agyEffectiveEffort =
+            s.harness === "agy" ? extractAgyEffortFromModel(model) : undefined;
+          const effortChanged =
+            Boolean(agyEffectiveEffort) && s.settings.effort !== agyEffectiveEffort;
+          if (s.model === model && !effortChanged) return;
           const prevModel = s.model;
           s.model = model;
           // If the session was originally pinned to an older model in settings and switched mid-session,
           // keep settings.model in sync so a driver restart/reload doesn't revert the user's switch.
           if (prevModel && s.settings.model && s.settings.model === prevModel) {
             s.settings.model = model;
+          }
+          if (agyEffectiveEffort) {
+            s.settings = { ...s.settings, effort: agyEffectiveEffort };
           }
           const quotaChanged = this.reconcileSessionQuotaAfterModelChange(s);
           this.saveState();
@@ -3489,6 +3502,14 @@ export class Hq2Daemon {
             return Object.keys(cleaned).length > 0 ? { ephemeralModels: cleaned } : {};
           })()
         : {}),
+      ...(params.ephemeralMaxPerAgent !== undefined
+        ? {
+            ephemeralMaxPerAgent: this.validateMaxHelpers(
+              params.ephemeralMaxPerAgent,
+              "ephemeralMaxPerAgent",
+            ),
+          }
+        : {}),
       boardChannel: `hq/${teamSlug}`,
       cwd: absCwd,
       repoRoot: repoInfo?.repoRoot,
@@ -4425,34 +4446,55 @@ export class Hq2Daemon {
     if (!team) {
       throw new Error(`Team "${params.target}" not found.`);
     }
+
+    // Validate the ENTIRE request up front before mutating team or member state (atomic save).
+    let nextSubagents: "inherit" | "on" | "off" | undefined;
     if (params.subagents !== undefined) {
-      team.subagents = params.subagents;
-      // Keep persistent team members' subagents setting aligned when explicitly toggled
-      for (const s of this.state.sessions) {
-        if (s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant") {
-          s.settings = { ...s.settings, subagents: params.subagents };
-          if (s.runtimeMode === "protocol" && !this.protocolManager.isBusy(s.id)) {
-            await this.protocolManager.stopSession(s.id, { forAttach: true });
-          }
-          this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(s) });
-        }
+      if (params.subagents !== "inherit" && params.subagents !== "on" && params.subagents !== "off") {
+        throw new Error(`Invalid subagents "${String(params.subagents)}". Expected on, off, or inherit.`);
       }
+      nextSubagents = params.subagents;
     }
+
+    let nextEphemeralSubagents: "inherit" | "on" | "off" | undefined;
     if (params.ephemeralSubagents !== undefined) {
-      team.ephemeralSubagents = params.ephemeralSubagents;
-    }
-    if (params.ephemeralEffort !== undefined) {
-      if (params.ephemeralEffort === "inherit") {
-        delete team.ephemeralEffort;
-      } else {
-        team.ephemeralEffort = this.validateEffortLevel(
-          params.ephemeralEffort,
-          "ephemeralEffort",
+      if (
+        params.ephemeralSubagents !== "inherit" &&
+        params.ephemeralSubagents !== "on" &&
+        params.ephemeralSubagents !== "off"
+      ) {
+        throw new Error(
+          `Invalid ephemeralSubagents "${String(params.ephemeralSubagents)}". Expected on, off, or inherit.`,
         );
       }
+      nextEphemeralSubagents = params.ephemeralSubagents;
     }
+
+    let hasEphemeralEffortUpdate = false;
+    let nextEphemeralEffort: EffortLevel | undefined;
+    if (params.ephemeralEffort !== undefined) {
+      hasEphemeralEffortUpdate = true;
+      nextEphemeralEffort =
+        params.ephemeralEffort === "inherit"
+          ? undefined
+          : this.validateEffortLevel(params.ephemeralEffort, "ephemeralEffort");
+    }
+
+    let hasEphemeralMaxUpdate = false;
+    let nextEphemeralMax: number | undefined;
+    if (params.ephemeralMaxPerAgent !== undefined) {
+      hasEphemeralMaxUpdate = true;
+      nextEphemeralMax =
+        params.ephemeralMaxPerAgent === null
+          ? undefined
+          : this.validateMaxHelpers(params.ephemeralMaxPerAgent, "ephemeralMaxPerAgent");
+    }
+
+    let hasEphemeralModelsUpdate = false;
+    let nextEphemeralModels: Partial<Record<HarnessId, string>> | undefined;
     if (params.ephemeralModels !== undefined) {
-      const nextModels: Partial<Record<HarnessId, string>> = {
+      hasEphemeralModelsUpdate = true;
+      const candidate: Partial<Record<HarnessId, string>> = {
         ...(team.ephemeralModels ?? {}),
       };
       for (const [rawHarness, rawModel] of Object.entries(params.ephemeralModels)) {
@@ -4465,22 +4507,82 @@ export class Hq2Daemon {
           rawModel.trim().toLowerCase() === "inherit" ||
           rawModel.trim().toLowerCase() === "default"
         ) {
-          delete nextModels[harnessKey];
+          delete candidate[harnessKey];
         } else {
-          const validated = this.validateModelName(rawModel, `ephemeralModels.${harnessKey}`);
-          nextModels[harnessKey] = validated;
+          candidate[harnessKey] = this.validateModelName(rawModel, `ephemeralModels.${harnessKey}`);
         }
       }
-      if (Object.keys(nextModels).length > 0) {
-        team.ephemeralModels = nextModels;
-      } else {
-        delete team.ephemeralModels;
+      nextEphemeralModels = Object.keys(candidate).length > 0 ? candidate : undefined;
+    }
+
+    // All inputs valid — apply updates atomically.
+    if (nextSubagents !== undefined) {
+      team.subagents = nextSubagents;
+      // Keep persistent team members' subagents setting aligned when explicitly toggled
+      for (const s of this.state.sessions) {
+        if (s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant") {
+          s.settings = { ...s.settings, subagents: nextSubagents };
+          if (s.runtimeMode === "protocol" && !this.protocolManager.isBusy(s.id)) {
+            await this.protocolManager.stopSession(s.id, { forAttach: true });
+          }
+          this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(s) });
+        }
       }
     }
+    if (nextEphemeralSubagents !== undefined) {
+      team.ephemeralSubagents = nextEphemeralSubagents;
+    }
+    if (hasEphemeralEffortUpdate) {
+      if (nextEphemeralEffort === undefined) {
+        delete team.ephemeralEffort;
+      } else {
+        team.ephemeralEffort = nextEphemeralEffort;
+      }
+    }
+    if (hasEphemeralMaxUpdate) {
+      if (nextEphemeralMax === undefined) {
+        delete team.ephemeralMaxPerAgent;
+      } else {
+        team.ephemeralMaxPerAgent = nextEphemeralMax;
+      }
+    }
+    if (hasEphemeralModelsUpdate) {
+      if (nextEphemeralModels === undefined) {
+        delete team.ephemeralModels;
+      } else {
+        team.ephemeralModels = nextEphemeralModels;
+      }
+    }
+
     this.saveState();
     this.broadcast({ type: "team.updated", team });
     this.broadcastSnapshot();
     return team;
+  }
+
+  private validateMaxHelpers(raw: number, fieldName: string): number {
+    if (!Number.isInteger(raw) || raw < MIN_MAX_HELPERS_PER_AGENT || raw > MAX_MAX_HELPERS_PER_AGENT) {
+      throw new Error(
+        `Invalid ${fieldName} "${String(raw)}". Expected an integer from ${MIN_MAX_HELPERS_PER_AGENT} to ${MAX_MAX_HELPERS_PER_AGENT}.`,
+      );
+    }
+    return raw;
+  }
+
+  resolveMaxWorksForSession(owner: AgentSession): number {
+    const team = owner.teamId
+      ? this.state.teams.find((t) => t.id === owner.teamId)
+      : undefined;
+    const configured = team?.ephemeralMaxPerAgent;
+    if (
+      typeof configured === "number" &&
+      Number.isInteger(configured) &&
+      configured >= MIN_MAX_HELPERS_PER_AGENT &&
+      configured <= MAX_MAX_HELPERS_PER_AGENT
+    ) {
+      return configured;
+    }
+    return DEFAULT_MAX_HELPERS_PER_AGENT;
   }
 
   private validateEffortLevel(raw: string, fieldName: string): EffortLevel {
@@ -4657,7 +4759,8 @@ export class Hq2Daemon {
     const validatedOverrideEffort =
       params.effort !== undefined ? this.validateEffortLevel(params.effort, "effort") : undefined;
 
-    // Reserve a slot synchronously BEFORE any `await` so concurrent `hq2 spawn` calls never exceed 3!
+    // Reserve a slot synchronously BEFORE any `await` so concurrent `hq2 spawn` calls never exceed the configured cap!
+    const maxActiveWorks = this.resolveMaxWorksForSession(caller);
     const existingActive = this.state.sessions.filter(
       (s) =>
         s.kind === "work" &&
@@ -4665,9 +4768,9 @@ export class Hq2Daemon {
         s.work.state !== "done",
     ).length;
     const inFlight = this.reservedWorkSlotsByOwner.get(caller.id) ?? 0;
-    if (existingActive + inFlight >= MAX_ACTIVE_WORKS_PER_AGENT) {
+    if (existingActive + inFlight >= maxActiveWorks) {
       throw new Error(
-        `Helper limit reached (${MAX_ACTIVE_WORKS_PER_AGENT} per agent). Finish one with \`hq2 spawn done <id>\` to free its place; a stopped helper keeps its place, because \`hq2 spawn send\` can resume it.`,
+        `Helper limit reached (${maxActiveWorks} per agent). Finish one with \`hq2 spawn done <id>\` to free its place; a stopped helper keeps its place, because \`hq2 spawn send\` can resume it.`,
       );
     }
     this.reservedWorkSlotsByOwner.set(caller.id, inFlight + 1);

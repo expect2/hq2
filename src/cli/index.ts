@@ -42,7 +42,12 @@ import { TmuxController } from "../daemon/tmux.js";
 import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
 import { getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
 import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
-import { EFFORT_LEVELS } from "../shared/protocol.js";
+import {
+  DEFAULT_MAX_HELPERS_PER_AGENT,
+  EFFORT_LEVELS,
+  MAX_MAX_HELPERS_PER_AGENT,
+  MIN_MAX_HELPERS_PER_AGENT,
+} from "../shared/protocol.js";
 import type {
   AgentBroadcastParams,
   AgentBroadcastResult,
@@ -1246,11 +1251,12 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
     const teamTarget = flags.positionals[0];
     if (!teamTarget) {
       throw new Error(
-        "Usage: hq2 team settings <team> [--subagents on|off|inherit] [--ephemeral-subagents on|off|inherit] [--ephemeral-effort low|medium|high|xhigh|max|inherit] [--ephemeral-model <harness>=<model|inherit>]",
+        "Usage: hq2 team settings <team> [--subagents on|off|inherit] [--ephemeral-subagents on|off|inherit] [--max-helpers 1-20|inherit] [--ephemeral-effort low|medium|high|xhigh|max|inherit] [--ephemeral-model <harness>=<model|inherit>]",
       );
     }
     const subagentsRaw = flags.get("subagents")?.trim().toLowerCase();
     const ephemeralRaw = flags.get("ephemeral-subagents")?.trim().toLowerCase();
+    const maxHelpersRaw = flags.get("max-helpers")?.trim().toLowerCase();
     const ephemeralEffortRaw = flags.get("ephemeral-effort")?.trim().toLowerCase();
     const ephemeralModelRaws = parseMultiFlagValues(rest, "ephemeral-model");
     const parseToggle = (val: string | undefined, flagName: string): TriStateToggle | undefined => {
@@ -1267,12 +1273,30 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
         `Invalid --ephemeral-effort value "${val}". Expected one of: ${EFFORT_LEVELS.join(", ")}, inherit.`,
       );
     };
+    const parseMaxHelpers = (val: string | undefined): number | null | undefined => {
+      if (val === undefined) return undefined;
+      if (val === "inherit" || val === "default") return null;
+      if (!/^\d+$/.test(val)) {
+        throw new Error(
+          `Invalid --max-helpers value "${val}". Expected an integer from ${MIN_MAX_HELPERS_PER_AGENT} to ${MAX_MAX_HELPERS_PER_AGENT}, or inherit.`,
+        );
+      }
+      const n = Number.parseInt(val, 10);
+      if (n < MIN_MAX_HELPERS_PER_AGENT || n > MAX_MAX_HELPERS_PER_AGENT) {
+        throw new Error(
+          `Invalid --max-helpers value "${val}". Expected an integer from ${MIN_MAX_HELPERS_PER_AGENT} to ${MAX_MAX_HELPERS_PER_AGENT}, or inherit.`,
+        );
+      }
+      return n;
+    };
     const subagents = parseToggle(subagentsRaw, "subagents");
     const ephemeralSubagents = parseToggle(ephemeralRaw, "ephemeral-subagents");
+    const ephemeralMaxPerAgent = parseMaxHelpers(maxHelpersRaw);
     const ephemeralEffort = parseEffortSetting(ephemeralEffortRaw);
     if (
       subagents === undefined &&
       ephemeralSubagents === undefined &&
+      ephemeralMaxPerAgent === undefined &&
       ephemeralEffort === undefined &&
       ephemeralModelRaws.length === 0
     ) {
@@ -1281,6 +1305,7 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
       if (!team) throw new Error(`Team "${teamTarget}" not found.`);
       const teamSub = team.subagents ?? "inherit";
       const ephSub = team.ephemeralSubagents ?? "inherit";
+      const ephMax = team.ephemeralMaxPerAgent;
       const ephEff = team.ephemeralEffort ?? "inherit";
       const ephModels = team.ephemeralModels
         ? Object.entries(team.ephemeralModels)
@@ -1290,6 +1315,7 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
       console.log(`Team "${team.name}" settings:`);
       console.log(`  subagents: ${teamSub}`);
       console.log(`  ephemeral agents may use subagents: ${ephSub === "inherit" ? `default (${teamSub === "off" ? "off" : "on"})` : ephSub}`);
+      console.log(`  helpers per agent: ${ephMax ?? `default (${DEFAULT_MAX_HELPERS_PER_AGENT})`}`);
       console.log(`  helper default effort: ${ephEff === "inherit" ? "inherit (owner)" : ephEff}`);
       console.log(`  helper default models: ${ephModels || "inherit (owner)"}`);
       return;
@@ -1341,6 +1367,7 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
       target: teamTarget,
       ...(subagents !== undefined ? { subagents } : {}),
       ...(ephemeralSubagents !== undefined ? { ephemeralSubagents } : {}),
+      ...(ephemeralMaxPerAgent !== undefined ? { ephemeralMaxPerAgent } : {}),
       ...(ephemeralEffort !== undefined ? { ephemeralEffort } : {}),
       ...(ephemeralModels !== undefined ? { ephemeralModels } : {}),
     } satisfies UpdateTeamSettingsParams);
@@ -1350,7 +1377,7 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
           .join(", ")
       : "inherit";
     console.log(
-      `Updated team "${updated.name}" settings: subagents=${updated.subagents ?? "inherit"}, ephemeralSubagents=${updated.ephemeralSubagents ?? "inherit"}, ephemeralEffort=${updated.ephemeralEffort ?? "inherit"}, ephemeralModels=${modelsSummary}`,
+      `Updated team "${updated.name}" settings: subagents=${updated.subagents ?? "inherit"}, ephemeralSubagents=${updated.ephemeralSubagents ?? "inherit"}, maxHelpers=${updated.ephemeralMaxPerAgent ?? `default(${DEFAULT_MAX_HELPERS_PER_AGENT})`}, ephemeralEffort=${updated.ephemeralEffort ?? "inherit"}, ephemeralModels=${modelsSummary}`,
     );
     return;
   }
@@ -3594,7 +3621,7 @@ Usage:
   hq2 peek <target> [--lines 40]                       Read-only tail of a peer's recent output
   hq2 decision "<question>" [--context "..."]          Escalate an open decision to #decisions
   hq2 spawn "<brief>" [--title] [--model] [--effort]   Hand work to a temporary helper in its own worktree (agents only)
-  hq2 spawn list | send <id> "<more>" | done <id> | stop <id>  Manage your helpers (max 3; done frees a place)
+  hq2 spawn list | send <id> "<more>" | done <id> | stop <id>  Manage your helpers (default 10; done frees a place)
   hq2 notify request [--reason "..."]                  Pre-authorize this agent once in the TUI for future alerts
   hq2 notify "<message>" [--title] [--priority]        Send a push notification to the human (once authorized)
   hq2 notify setup | status | allow | revoke | test    Configure ntfy alerts & per-agent notification access

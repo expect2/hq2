@@ -2,7 +2,10 @@ import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { useMemo, useRef, useState } from "react";
 import {
+  DEFAULT_MAX_HELPERS_PER_AGENT,
   EFFORT_LEVELS,
+  MAX_MAX_HELPERS_PER_AGENT,
+  MIN_MAX_HELPERS_PER_AGENT,
   type EphemeralEffortSetting,
   type HarnessId,
   type Team,
@@ -31,6 +34,13 @@ export interface TeamSettingsModalProps {
 }
 
 const SUBAGENT_CYCLE: TriStateToggle[] = ["inherit", "on", "off"];
+const MAX_HELPERS_CYCLE: Array<number | null> = [
+  null,
+  ...Array.from(
+    { length: MAX_MAX_HELPERS_PER_AGENT - MIN_MAX_HELPERS_PER_AGENT + 1 },
+    (_, i) => MIN_MAX_HELPERS_PER_AGENT + i,
+  ),
+];
 const EFFORT_CYCLE: EphemeralEffortSetting[] = ["inherit", ...EFFORT_LEVELS];
 
 function formatTeamSubagentsLabel(value: TriStateToggle): string {
@@ -49,13 +59,17 @@ function formatEphemeralSubagentsLabel(
   return `default (matches team: ${resolved})`;
 }
 
+function formatMaxHelpersLabel(value: number | null): string {
+  return value === null ? `default (${DEFAULT_MAX_HELPERS_PER_AGENT})` : String(value);
+}
+
 function formatEphemeralEffortLabel(value: EphemeralEffortSetting): string {
   return value === "inherit" ? "inherit (owner)" : value;
 }
 
 /**
  * Team Settings dialog: configures team-level subagents and helper defaults
- * (subagents, reasoning effort, and optional per-harness model overrides).
+ * (subagents, per-agent limit, reasoning effort, and per-harness model overrides).
  */
 export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const { columns } = useWindowSize();
@@ -82,6 +96,10 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     0,
     SUBAGENT_CYCLE.indexOf(props.team.ephemeralSubagents ?? "inherit"),
   );
+  const initMaxIdx = Math.max(
+    0,
+    MAX_HELPERS_CYCLE.indexOf(props.team.ephemeralMaxPerAgent ?? null),
+  );
   const initEffIdx = Math.max(
     0,
     EFFORT_CYCLE.indexOf(props.team.ephemeralEffort ?? "inherit"),
@@ -97,6 +115,8 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const subIdxRef = useRef(initSubIdx);
   const [ephIdx, setEphIdx] = useState(initEphIdx);
   const ephIdxRef = useRef(initEphIdx);
+  const [maxIdx, setMaxIdx] = useState(initMaxIdx);
+  const maxIdxRef = useRef(initMaxIdx);
   const [effIdx, setEffIdx] = useState(initEffIdx);
   const effIdxRef = useRef(initEffIdx);
   const [modelValues, setModelValues] = useState<Record<string, string>>(initModels);
@@ -112,7 +132,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
-  const cyclerCount = 3;
+  const cyclerCount = 4;
   const fieldCount = cyclerCount + harnesses.length;
 
   const moveFocus = (next: number) => {
@@ -131,6 +151,12 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     const norm = ((ephIdxRef.current + delta) % SUBAGENT_CYCLE.length + SUBAGENT_CYCLE.length) % SUBAGENT_CYCLE.length;
     ephIdxRef.current = norm;
     setEphIdx(norm);
+  };
+
+  const cycleMax = (delta: number) => {
+    const norm = ((maxIdxRef.current + delta) % MAX_HELPERS_CYCLE.length + MAX_HELPERS_CYCLE.length) % MAX_HELPERS_CYCLE.length;
+    maxIdxRef.current = norm;
+    setMaxIdx(norm);
   };
 
   const cycleEff = (delta: number) => {
@@ -160,6 +186,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       key.preventDefault();
       if (focusedRef.current === 0) cycleSub(-1);
       else if (focusedRef.current === 1) cycleEph(-1);
+      else if (focusedRef.current === 2) cycleMax(-1);
       else cycleEff(-1);
       return;
     }
@@ -167,6 +194,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       key.preventDefault();
       if (focusedRef.current === 0) cycleSub(1);
       else if (focusedRef.current === 1) cycleEph(1);
+      else if (focusedRef.current === 2) cycleMax(1);
       else cycleEff(1);
       return;
     }
@@ -177,6 +205,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       setError(null);
       const subagents = SUBAGENT_CYCLE[subIdxRef.current] ?? "inherit";
       const ephemeralSubagents = SUBAGENT_CYCLE[ephIdxRef.current] ?? "inherit";
+      const ephemeralMaxPerAgent = MAX_HELPERS_CYCLE[maxIdxRef.current] ?? null;
       const ephemeralEffort = EFFORT_CYCLE[effIdxRef.current] ?? "inherit";
       const ephemeralModels: Partial<Record<HarnessId, string | null>> = {};
       for (const h of harnesses) {
@@ -188,6 +217,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           target: props.team.id,
           subagents,
           ephemeralSubagents,
+          ephemeralMaxPerAgent,
           ephemeralEffort,
           ...(harnesses.length > 0 ? { ephemeralModels } : {}),
         })
@@ -202,6 +232,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
 
   const subagents = SUBAGENT_CYCLE[subIdx] ?? "inherit";
   const ephemeralSubagents = SUBAGENT_CYCLE[ephIdx] ?? "inherit";
+  const ephemeralMaxPerAgent = MAX_HELPERS_CYCLE[maxIdx] ?? null;
   const ephemeralEffort = EFFORT_CYCLE[effIdx] ?? "inherit";
   const frameW = dialogWidth(columns, 86, 54);
   const innerW = frameW - DIALOG_CHROME_COLS;
@@ -224,35 +255,49 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           width={valueW}
         />
       </FieldRow>
-      <FieldRow label="Helper default effort" labelWidth={labelW} focused={focused === 2}>
+      <FieldRow label="Helpers per agent" labelWidth={labelW} focused={focused === 2}>
         <CycleValue
-          value={formatEphemeralEffortLabel(ephemeralEffort)}
+          value={formatMaxHelpersLabel(ephemeralMaxPerAgent)}
           focused={focused === 2}
           width={valueW}
         />
       </FieldRow>
-      {harnesses.map((h, i) => {
-        const rowIdx = cyclerCount + i;
-        return (
-          <InputFieldRow
-            key={h}
-            label={`Helper model (${h})`}
-            labelWidth={labelW}
-            focused={focused === rowIdx}
-            value={modelValues[h] ?? ""}
-            onChange={(next) => {
-              const updated = { ...modelValuesRef.current, [h]: next };
-              modelValuesRef.current = updated;
-              setModelValues(updated);
-            }}
-            placeholder="inherit (owner)"
-            inputRef={getInputRef(h)}
-          />
-        );
-      })}
+      <FieldRow label="Helper default effort" labelWidth={labelW} focused={focused === 3}>
+        <CycleValue
+          value={formatEphemeralEffortLabel(ephemeralEffort)}
+          focused={focused === 3}
+          width={valueW}
+        />
+      </FieldRow>
+      {harnesses.length > 0 ? (
+        harnesses.map((h, i) => {
+          const rowIdx = cyclerCount + i;
+          return (
+            <InputFieldRow
+              key={h}
+              label={`Helper model (${h})`}
+              labelWidth={labelW}
+              focused={focused === rowIdx}
+              value={modelValues[h] ?? ""}
+              onChange={(next) => {
+                const updated = { ...modelValuesRef.current, [h]: next };
+                modelValuesRef.current = updated;
+                setModelValues(updated);
+              }}
+              placeholder="inherit (owner)"
+              inputRef={getInputRef(h)}
+            />
+          );
+        })
+      ) : (
+        <Note
+          text="Add an agent to this team to set per-harness helper models."
+          width={innerW}
+        />
+      )}
 
       <Note
-        text="Applies to new hq2 spawn helpers unless overridden via --model / --effort. Helpers can never run hq2 spawn."
+        text="For new helpers. An agent can still pick a model or effort per helper. Helpers can't start helpers."
         width={innerW}
       />
 

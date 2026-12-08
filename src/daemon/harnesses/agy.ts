@@ -26,6 +26,14 @@ const execFileAsync = promisify(execFile);
 
 const AGY_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 
+/** Extracts the effective reasoning effort from an effort-suffixed Antigravity model ID (e.g. `gemini-4-carbon-high` -> `"high"`). */
+export function extractAgyEffortFromModel(modelId?: string): EffortLevel | undefined {
+  if (!modelId) return undefined;
+  const match = AGY_EFFORT_SUFFIX_RE.exec(modelId.trim());
+  if (!match?.[1]) return undefined;
+  return match[1].toLowerCase() as EffortLevel;
+}
+
 function effortFallbackChain(effort: EffortLevel): EffortLevel[] {
   switch (effort) {
     case "max":

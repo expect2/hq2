@@ -106,7 +106,7 @@ A helper is a short-lived agent that an agent starts to do one piece of work in 
 An agent runs:
 
 ```bash
-hq2 spawn "Fix the flaky date test in tests/billing.test.ts" --title "date test"
+hq2 spawn "Fix the flaky date test in tests/billing.test.ts" --title "date test" --effort medium
 hq2 spawn list                                  # add --all to include closed ones
 hq2 spawn send w7f2 "Also cover the leap-year case"
 hq2 spawn stop w7f2
@@ -116,13 +116,13 @@ hq2 spawn done w7f2
 **What a helper gets:**
 
 - Its own Git worktree at `~/.hq2/worktrees/<id>`, on branch `hq2-work/<id>`. It starts from the team's base branch, or the repo's default branch. Local `.env` files are never copied.
-- The same harness, model, effort, permissions and sandbox as its owner. Never more.
+- The same harness, permissions and sandbox as its owner (never more). Model and effort default to the team's helper settings, then the owner's own model and effort, and can be overridden per helper with `--model <m>` and `--effort low|medium|high|xhigh|max`.
 - No Board access. It cannot post, reply, `hq2 send`, `hq2 broadcast`, `hq2 decision`, or `hq2 spawn`.
 - Its owner's thread, if the owner was working in exactly one thread. The helper then shows under that thread.
 
 **Limits:**
 
-- At most 3 open helpers per agent. A helper counts until `hq2 spawn done`. A stopped helper still counts.
+- Up to 10 open helpers per agent by default (configurable from 1 to 20 per team via `/team-settings` or `hq2 team settings <team> --max-helpers N`). A helper counts until `hq2 spawn done`. A stopped helper still counts.
 - The hq2 assistant and helpers cannot start helpers.
 - The owner must work inside a Git repository.
 
@@ -141,10 +141,13 @@ hq2 spawn done w7f2
 
 **When the worktree is removed.** On `hq2 spawn done`, `hq2d` removes the worktree only when it is clean and its `HEAD` is merged into `main`. Otherwise it keeps the folder and asks you in NEEDS YOU: `Keep folder` or `Remove anyway`. Removing a team closes its helpers the same way.
 
-**Subagents.** The team setting "Helpers may use subagents" decides whether a helper may use its CLI's own subagents. Open it with `/team-settings`, or run:
+**Team helper settings.** Open `/team-settings` (or use `hq2 team settings`) to control helper subagents, per-agent limit, default effort, and optional per-harness models:
 
 ```bash
-hq2 team settings billing --ephemeral-subagents on   # on | off | inherit
+hq2 team settings billing --ephemeral-subagents on          # on | off | inherit
+hq2 team settings billing --max-helpers 10                  # 1–20 | inherit (default 10)
+hq2 team settings billing --ephemeral-effort medium         # low | medium | high | xhigh | max | inherit
+hq2 team settings billing --ephemeral-model claude=sonnet   # <harness>=<model|inherit>
 ```
 
 `inherit` (shown as "default") follows the team's Subagents setting, then the owner's own setting. If neither is set, helpers may use subagents.

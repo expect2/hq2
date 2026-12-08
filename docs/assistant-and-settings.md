@@ -58,6 +58,9 @@ Type `/team-settings` in a team, or pick `Team settings: #my-team` in the Ctrl+K
 
 - **Subagents** — whether the team's agents may use their harness's own subagents. `default (on)`, `on` or `off`. Idle agents pick it up right away; busy ones the next time they start.
 - **Helpers may use subagents** — the same switch for helpers the team's agents start with `hq2 spawn`. The default follows the team's Subagents value.
+- **Helpers per agent** — how many open helpers each agent in the team may keep at once (`default (10)`, configurable from `1` to `20`).
+- **Helper default effort** — default reasoning effort for new helpers (`inherit (owner)` or `low` / `medium` / `high` / `xhigh` / `max`).
+- **Helper model (`<harness>`)** — optional per-harness default model for new helpers (one row per harness in the team; leave empty to inherit the owner's model).
 
 Helpers can never run `hq2 spawn` themselves. Keys: `↑↓ move  ←→ toggle  ↵ save  esc cancel`.
 
@@ -67,6 +70,9 @@ From the command line:
 hq2 team settings my-team                                   # show
 hq2 team settings my-team --subagents off
 hq2 team settings my-team --ephemeral-subagents on          # on | off | inherit
+hq2 team settings my-team --max-helpers 10                  # 1–20 | inherit
+hq2 team settings my-team --ephemeral-effort medium         # low | medium | high | xhigh | max | inherit
+hq2 team settings my-team --ephemeral-model claude=sonnet   # <harness>=<model|inherit>
 ```
 
 ---

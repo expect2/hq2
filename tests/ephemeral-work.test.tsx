@@ -209,7 +209,12 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(w2.threadId).toBe("thread-B");
     expect(w2.worktreePath).not.toBe(w1.worktreePath);
 
-    // Fable spawns Work 3 (cap = 3) and 4th concurrent spawn is rejected!
+    // Default cap is 10 helpers per agent; setting team `ephemeralMaxPerAgent: 3` enforces 3!
+    expect(daemon.resolveMaxWorksForSession(fable)).toBe(10);
+    await daemon.updateTeamSettings({ target: fable.teamId!, ephemeralMaxPerAgent: 3 });
+    expect(daemon.resolveMaxWorksForSession(fable)).toBe(3);
+
+    // Fable spawns Work 3 (configured cap = 3) and 4th concurrent spawn is rejected!
     const w3 = await daemon.spawnWork({
       callerSessionId: fable.id,
       brief: "Audit contrast tokens",
@@ -989,6 +994,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       target: team.id,
       subagents: "on",
       ephemeralSubagents: "off",
+      ephemeralMaxPerAgent: null,
       ephemeralEffort: "inherit",
     });
   });
@@ -1682,14 +1688,37 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(itemOverride.model).toBe("claude-haiku-4-5");
     expect(itemOverride.effort).toBe("low");
 
-    // 5. Clearing team defaults back to inherit
+    // 5. Atomic settings validation (Astra A16@1 #2): combined invalid update MUST NOT mutate team state
+    await daemon.updateTeamSettings({ target: team.id, ephemeralEffort: "low", ephemeralMaxPerAgent: 5 });
+    await expect(
+      daemon.updateTeamSettings({
+        target: team.id,
+        ephemeralEffort: "high",
+        ephemeralMaxPerAgent: 12,
+        ephemeralModels: { claude: "bad name with spaces" },
+      }),
+    ).rejects.toThrow(/whitespace/i);
+    const afterFailedSave = daemon.getSnapshot().teams.find((t) => t.id === team.id)!;
+    expect(afterFailedSave.ephemeralEffort).toBe("low");
+    expect(afterFailedSave.ephemeralMaxPerAgent).toBe(5);
+    await expect(
+      daemon.updateTeamSettings({ target: team.id, ephemeralMaxPerAgent: 0 }),
+    ).rejects.toThrow(/1 to 20/i);
+    await expect(
+      daemon.updateTeamSettings({ target: team.id, ephemeralMaxPerAgent: 21 }),
+    ).rejects.toThrow(/1 to 20/i);
+
+    // 6. Clearing team defaults back to inherit / default 10
     const clearedTeam = await daemon.updateTeamSettings({
       target: team.id,
       ephemeralEffort: "inherit",
+      ephemeralMaxPerAgent: null,
       ephemeralModels: { claude: null },
     });
     expect(clearedTeam.ephemeralEffort).toBeUndefined();
+    expect(clearedTeam.ephemeralMaxPerAgent).toBeUndefined();
     expect(clearedTeam.ephemeralModels).toBeUndefined();
+    expect(daemon.resolveMaxWorksForSession(fable)).toBe(10);
   });
 
   it("12. Harness correctness: Claude/Codex/Grok pass model+effort and Agy ACP resolves suffixed model IDs via availableModels", async () => {
@@ -1863,6 +1892,75 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(setModelRequests).toEqual(["gemini-4-neon-low"]);
     expect(observedModels).toContain("gemini-4-neon-low");
     await driver.stop();
+
+    // Astra A16@1 #1: If ACP refuses `session/set_model` for an explicit model/effort request,
+    // fail BEFORE sending `session/prompt` (never silently spend a turn on the default high model)!
+    const fakeAcpReject = new FakeChildProcess();
+    let rejectedPromptCount = 0;
+    const rejectedSetModelReqs: string[] = [];
+    fakeAcpReject.stdin.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").split("\n").filter(Boolean)) {
+        const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize" && msg.id !== undefined) {
+          fakeAcpReject.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new" && msg.id !== undefined) {
+          fakeAcpReject.emitStdout({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              sessionId: "acp-me-reject",
+              models: {
+                currentModelId: "gemini-4-neon-high",
+                availableModels: ["gemini-4-neon-high", "gemini-4-neon-low"].map((modelId) => ({ modelId })),
+              },
+            },
+          });
+        } else if (msg.method === "session/set_model" && msg.id !== undefined) {
+          rejectedSetModelReqs.push(String(msg.params?.modelId ?? ""));
+          fakeAcpReject.emitStdout({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32602, message: "model unavailable" },
+          });
+        } else if (msg.method === "session/prompt" && msg.id !== undefined) {
+          rejectedPromptCount += 1;
+          fakeAcpReject.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    });
+    const rejectDriver = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd: repoDir,
+      env: {},
+      acpConfig: { effort: "low" },
+      spawnProcess: () => fakeAcpReject as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: () => {},
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest: () => {},
+        onInteractionResolved: () => {},
+        onTurnCompleted: () => {},
+        onError: () => {},
+        onNotice: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    await expect(rejectDriver.startTurn("quick check")).rejects.toThrow(/Failed to switch Antigravity model/i);
+    expect(rejectedSetModelReqs).toEqual(["gemini-4-neon-low"]);
+    expect(rejectedPromptCount).toBe(0);
+    await rejectDriver.stop();
   });
 
   it("13. TUI TeamSettingsModal saves helper effort/models and AgentSessionPane + TeamPage show helper model & effort", async () => {
@@ -1889,13 +1987,22 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     );
     cleanups.push(() => modal.unmount());
     const frame0 = modal.lastFrame();
+    expect(frame0).toContain("Helpers per agent");
+    expect(frame0).toContain("default (10)");
     expect(frame0).toContain("Helper default effort");
     expect(frame0).toContain("inherit (owner)");
     expect(frame0).toContain("Helper model (claude)");
     expect(frame0).toContain("Helper model (codex)");
+    expect(frame0).toContain("For new helpers. An agent can still pick a model or effort per helper.");
 
-    // Move down twice to "Helper default effort", cycle right twice (inherit -> low -> medium), then Enter to save
+    // Move down twice to "Helpers per agent", cycle right to 1 -> 2 -> 3 -> 4 -> 5 -> 6, then down to "Helper default effort", cycle to medium, Enter to save
     modal.stdin.write("\x1b[B");
+    await modal.settle();
+    modal.stdin.write("\x1b[B");
+    await modal.settle();
+    modal.stdin.write("\x1b[C");
+    await modal.settle();
+    modal.stdin.write("\x1b[C");
     await modal.settle();
     modal.stdin.write("\x1b[B");
     await modal.settle();
@@ -1907,8 +2014,17 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     await waitFor(() => saved !== null);
     expect(saved).toMatchObject({
       target: "t-me",
+      ephemeralMaxPerAgent: 2,
       ephemeralEffort: "medium",
     });
+
+    // Empty team clearly explains why there are no per-harness helper model rows
+    const emptyModal = await renderTui(
+      <TeamSettingsModal team={team} teamHarnesses={[]} onSave={async () => {}} onClose={() => {}} />,
+      { columns: 100, rows: 24 },
+    );
+    cleanups.push(() => emptyModal.unmount());
+    expect(emptyModal.lastFrame()).toContain("Add an agent to this team to set per-harness helper models.");
 
     // Verify AgentSessionPane & TeamPage show helper model & effort (deduping suffix on suffixed agy models)
     const now = new Date().toISOString();

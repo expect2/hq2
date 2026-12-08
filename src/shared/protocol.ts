@@ -20,6 +20,9 @@ export const EFFORT_LEVELS: readonly EffortLevel[] = [
   "max",
 ];
 export type EphemeralEffortSetting = EffortLevel | "inherit";
+export const DEFAULT_MAX_HELPERS_PER_AGENT = 10;
+export const MIN_MAX_HELPERS_PER_AGENT = 1;
+export const MAX_MAX_HELPERS_PER_AGENT = 20;
 export type PermissionMode = "inherit" | "auto" | "accept-edits" | "plan" | "bypass";
 export type SandboxMode = "inherit" | "workspace" | "read-only" | "off";
 export type TriStateToggle = "inherit" | "on" | "off";
@@ -210,6 +213,8 @@ export interface Team {
   ephemeralEffort?: EphemeralEffortSetting;
   /** Optional per-harness default model for ephemeral helpers (unset/empty = owner's model). */
   ephemeralModels?: Partial<Record<HarnessId, string>>;
+  /** Max open helpers per agent in this team (1–20; unset = default 10). */
+  ephemeralMaxPerAgent?: number;
   boardChannel: string;
   cwd?: string;
   repoRoot?: string;
@@ -805,6 +810,8 @@ export interface CreateTeamParams {
   ephemeralEffort?: EphemeralEffortSetting;
   /** Optional per-harness default model for ephemeral helpers. */
   ephemeralModels?: Partial<Record<HarnessId, string>>;
+  /** Optional max open helpers per agent (1–20; default 10). */
+  ephemeralMaxPerAgent?: number;
   cwd: string;
   baseRef?: string;
   slots: CreateTeamSlotInput[];
@@ -828,6 +835,8 @@ export interface UpdateTeamSettingsParams {
   ephemeralEffort?: EphemeralEffortSetting;
   /** Per-harness helper model overrides; pass `null`, `""`, or `"inherit"` for a key to clear it. */
   ephemeralModels?: Partial<Record<HarnessId, string | null>>;
+  /** Max open helpers per agent (1–20); pass `null` to reset to default (10). */
+  ephemeralMaxPerAgent?: number | null;
 }
 
 export interface SpawnWorkParams {
