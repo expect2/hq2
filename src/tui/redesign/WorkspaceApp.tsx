@@ -6702,7 +6702,9 @@ export function WorkspaceApp({
     : activeGroup
       ? activeGroup.name
       : activeSolo
-        ? activeSolo.name
+        ? activeSolo.host && activeSolo.host !== "local"
+          ? `${activeSolo.name} @${activeSolo.host}`
+          : activeSolo.name
         : "hq2";
 
   // Never let background composers capture keystrokes while Ctrl+K palette or any modal dialog is open!
@@ -6894,7 +6896,11 @@ export function WorkspaceApp({
               target={target}
               conversationId={activeConvId}
               title={convTitle}
-              localBadge={target.kind === "standalone" && !snapshot.boardConfigured}
+              localBadge={
+                target.kind === "standalone" &&
+                !snapshot.boardConfigured &&
+                (!activeSolo || activeSolo.host === "local")
+              }
               previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
               headerDoors={{
                 agentsCount: activeTeam ? activeMembers.length : undefined,
@@ -7489,27 +7495,52 @@ export function WorkspaceApp({
                 throw new Error("Teleport requires the updated hq2d daemon.");
               }
               const res = await backend.teleportSession(params);
-              if (!res.ok) {
+              if (!res.ok && res.moved.length === 0) {
                 const detail = res.failed?.map((f) => `${f.sessionName}: ${f.error}`).join("; ");
                 throw new Error(detail || "Teleport failed.");
               }
+              const applyMoved = (snap: DaemonSnapshot): DaemonSnapshot => {
+                if (res.moved.length === 0) return snap;
+                const movedById = new Map(res.moved.map((m) => [m.sessionId, m]));
+                return {
+                  ...snap,
+                  sessions: snap.sessions.map((s) => {
+                    const m = movedById.get(s.id);
+                    if (!m) return s;
+                    const snapGen = s.teleport?.generation ?? 0;
+                    const movedGen = m.session.teleport?.generation ?? m.generation;
+                    if (snapGen > movedGen) return s;
+                    return { ...s, ...m.session, host: m.toHost, cwd: m.toCwd };
+                  }),
+                };
+              };
+              setSnapshot((prev) => applyMoved(prev));
               const nextSnap = await backend.getSnapshot().catch(() => null);
-              if (nextSnap) setSnapshot(nextSnap);
+              if (nextSnap) setSnapshot(applyMoved(nextSnap));
+
               if (res.kind === "team") {
-                const count = res.moved.length;
-                const anyHandoff = res.moved.some((m) => m.resumeMode === "context-handoff");
-                pushToast(
-                  "info",
-                  `Teleported #${res.targetName} (${count} ${count === 1 ? "agent" : "agents"}) → ${res.toHost}${anyHandoff ? " (context handoff)" : ""}`,
-                );
+                const movedCount = res.moved.length;
+                const failedList = res.failed ?? [];
+                if (failedList.length > 0) {
+                  const names = failedList.map((f) => f.sessionName).join(", ");
+                  pushToast(
+                    "warn",
+                    `#${res.targetName}: ${movedCount} moved to ${res.toHost}, ${failedList.length} failed (${names})`,
+                  );
+                } else {
+                  pushToast(
+                    "info",
+                    `#${res.targetName} (${movedCount} ${movedCount === 1 ? "agent" : "agents"}) moved to ${res.toHost}`,
+                  );
+                }
               } else {
                 const member = res.moved[0];
-                const modeLabel =
-                  member?.resumeMode === "context-handoff" ? "context handoff" : "native resume";
-                pushToast(
-                  "info",
-                  `Teleported ${member?.sessionName ?? res.targetName} → ${res.toHost} (${modeLabel})`,
-                );
+                const name = member?.sessionName ?? res.targetName;
+                if (member?.resumeMode === "context-handoff") {
+                  pushToast("info", `${name} moved to ${res.toHost}, starting fresh with a summary`);
+                } else {
+                  pushToast("info", `${name} moved to ${res.toHost}, with its conversation`);
+                }
               }
               return res;
             }}

@@ -1,6 +1,8 @@
 import type { InputRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
+import { homedir } from "node:os";
 import { useMemo, useRef, useState } from "react";
+import { resolveTargetCwd } from "../../daemon/teleport-git.js";
 import type {
   AgentSession,
   HarnessId,
@@ -25,7 +27,6 @@ import {
   FieldRow,
   InputFieldRow,
   Note,
-  ToggleValue,
 } from "./dialog.js";
 
 export type TeleportModalTarget =
@@ -35,6 +36,8 @@ export type TeleportModalTarget =
 export interface TeleportModalProps {
   target: TeleportModalTarget;
   hosts: HostRuntimeState[];
+  /** Optional per-host pathMappings from config (`hostAlias -> { fromPrefix: toPrefix }`). */
+  hostPathMappings?: Record<string, Record<string, string>>;
   initialHost?: string;
   onSubmit: (params: TeleportSessionParams) => Promise<TeleportSessionResult>;
   onClose: () => void;
@@ -42,11 +45,11 @@ export interface TeleportModalProps {
 
 const GIT_MODES: TeleportGitMode[] = ["patch", "wip-commit", "branch", "none"];
 
-const GIT_MODE_NOTES: Record<TeleportGitMode, string> = {
-  patch: "staged/unstaged diff + untracked (no wip commit)",
-  "wip-commit": "commit dirty changes & push branch",
-  branch: "push committed branch only (clean tree)",
-  none: "session & transcript only",
+const GIT_MODE_LABELS: Record<TeleportGitMode, string> = {
+  patch: "bring them as they are",
+  "wip-commit": "commit them as WIP and push",
+  branch: "push the branch only",
+  none: "leave the repo alone",
 };
 
 type FieldId = "host" | "path" | "gitMode" | "busyPolicy" | "syncMemory" | "handoff";
@@ -83,6 +86,32 @@ function formatHostLabel(host: HostRuntimeState): string {
   return `${host.alias} · ${host.status}${rtt}`;
 }
 
+function detectSourceHome(sourceCwd: string, localHome: string): string {
+  const normCwd = sourceCwd.replace(/\\/g, "/");
+  const normLocal = localHome.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (normLocal && (normCwd === normLocal || normCwd.startsWith(`${normLocal}/`))) {
+    return normLocal;
+  }
+  const homeMatch = normCwd.match(/^(\/(?:Users|home)\/[^/]+)(?:\/|$)/);
+  if (homeMatch?.[1]) return homeMatch[1];
+  return normLocal || "/";
+}
+
+function resolvePreviewFolder(params: {
+  sourceCwd?: string;
+  pathMappings?: Record<string, string>;
+}): string {
+  const raw = params.sourceCwd?.trim();
+  if (!raw) return "";
+  const sourceHome = detectSourceHome(raw, homedir());
+  return resolveTargetCwd({
+    sourceCwd: raw,
+    sourceHome,
+    targetHome: "~",
+    pathMappings: params.pathMappings,
+  });
+}
+
 function computeHostWarning(
   selectedHost: HostRuntimeState | undefined,
   requiredHarnesses: HarnessId[],
@@ -105,6 +134,25 @@ function computeHostWarning(
   return null;
 }
 
+function buildConsequenceLine(params: {
+  target: TeleportModalTarget;
+  destHost: string;
+  isBusy: boolean;
+  interruptIfBusy: boolean;
+}): string {
+  const { target, destHost, isBusy, interruptIfBusy } = params;
+  if (target.kind === "team") {
+    const n = target.memberCount;
+    return `#${target.team.name} (${n} ${n === 1 ? "agent" : "agents"}) stop here, continue on ${destHost} with their conversations, and the copies here are retired once ${destHost} confirms.`;
+  }
+  const timing = isBusy
+    ? interruptIfBusy
+      ? " stops here right away"
+      : " stops here after this step"
+    : " stops here";
+  return `${target.session.name}${timing}, continues on ${destHost} with the same conversation, and the copy here is retired once ${destHost} confirms.`;
+}
+
 /**
  * Teleport dialog: moves a persistent agent or team between `local` and configured SSH hosts.
  * Uses pure-black / semantic `T.*` tokens exclusively and guards submission with a synchronous lock.
@@ -122,6 +170,10 @@ export function TeleportModal(props: TeleportModalProps) {
     if (props.target.kind === "session") return [props.target.session.harness];
     return [...new Set(props.target.harnesses)];
   }, [props.target]);
+
+  const sourceCwd = props.target.kind === "session" ? props.target.session.cwd : props.target.team.cwd;
+  const repoOriginUrl =
+    props.target.kind === "session" ? props.target.session.repoOriginUrl : props.target.team.repoOriginUrl;
 
   const isBusy = props.target.kind === "session" && props.target.session.status === "working";
   const hasClaude = requiredHarnesses.includes("claude");
@@ -151,14 +203,23 @@ export function TeleportModal(props: TeleportModalProps) {
     return firstConnected >= 0 ? firstConnected : 0;
   }, [candidateHosts, props.initialHost, props.target.kind]);
 
+  const defaultPathForHost = (hostAlias: string | undefined): string =>
+    resolvePreviewFolder({
+      sourceCwd,
+      pathMappings: hostAlias ? props.hostPathMappings?.[hostAlias] : undefined,
+    });
+
+  const initialDefaultPath = defaultPathForHost(candidateHosts[initialHostIdx]?.alias);
+
   const [focusedIdx, setFocusedIdx] = useState(0);
   const focusedIdxRef = useRef(0);
 
   const [hostIdx, setHostIdx] = useState(initialHostIdx);
   const hostIdxRef = useRef(initialHostIdx);
 
-  const [destPath, setDestPath] = useState("");
-  const destPathRef = useRef("");
+  const [destPath, setDestPath] = useState(initialDefaultPath);
+  const destPathRef = useRef(initialDefaultPath);
+  const pathEditedByUserRef = useRef(false);
   const pathInputRef = useRef<InputRenderable | null>(null);
 
   const [gitModeIdx, setGitModeIdx] = useState(0);
@@ -177,7 +238,10 @@ export function TeleportModal(props: TeleportModalProps) {
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
-  const updateDestPath = (next: string) => {
+  const updateDestPath = (next: string, fromUser = true) => {
+    if (fromUser && next !== destPathRef.current) {
+      pathEditedByUserRef.current = true;
+    }
     destPathRef.current = next;
     setDestPath(next);
   };
@@ -199,8 +263,9 @@ export function TeleportModal(props: TeleportModalProps) {
     if (field !== "path") return;
     const clean = sanitizePastedText(raw, { singleLine: true });
     if (!clean) return;
+    pathEditedByUserRef.current = true;
     if (!insertTextAtCursor(pathInputRef.current, clean)) {
-      updateDestPath(`${destPathRef.current}${clean}`);
+      updateDestPath(`${destPathRef.current}${clean}`, true);
     }
   };
 
@@ -222,6 +287,10 @@ export function TeleportModal(props: TeleportModalProps) {
     const next = ((hostIdxRef.current + delta) % n + n) % n;
     hostIdxRef.current = next;
     setHostIdx(next);
+    if (!pathEditedByUserRef.current) {
+      const nextDefault = defaultPathForHost(candidateHosts[next]?.alias);
+      updateDestPath(nextDefault, false);
+    }
     setError(null);
   };
 
@@ -248,12 +317,15 @@ export function TeleportModal(props: TeleportModalProps) {
     setError(null);
 
     const livePath = getLivePath().trim();
+    const defaultForLiveHost = defaultPathForHost(liveHost.alias);
+    const customPath =
+      pathEditedByUserRef.current && livePath && livePath !== defaultForLiveHost ? livePath : undefined;
     const gitMode = GIT_MODES[gitModeIdxRef.current] ?? "patch";
     const params: TeleportSessionParams = {
       target: props.target.kind === "session" ? props.target.session.id : props.target.team.id,
       targetKind: props.target.kind,
       toHost: liveHost.alias,
-      ...(livePath ? { toCwd: livePath } : {}),
+      ...(customPath ? { toCwd: customPath } : {}),
       gitMode,
       ...(isBusy ? { interruptIfBusy: interruptRef.current } : {}),
       ...(hasClaude ? { syncMemory: syncMemoryRef.current } : {}),
@@ -263,7 +335,7 @@ export function TeleportModal(props: TeleportModalProps) {
     void props
       .onSubmit(params)
       .then((res) => {
-        if (!res.ok) {
+        if (!res.ok && res.moved.length === 0) {
           const detail = res.failed?.map((f) => `${f.sessionName}: ${f.error}`).join("; ");
           submittingRef.current = false;
           setSubmitting(false);
@@ -325,10 +397,10 @@ export function TeleportModal(props: TeleportModalProps) {
       if (!pathInputRef.current?.focused) {
         if (key.name === "backspace") {
           key.preventDefault();
-          updateDestPath(destPathRef.current.slice(0, -1));
+          updateDestPath(destPathRef.current.slice(0, -1), true);
         } else if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
           key.preventDefault();
-          updateDestPath(`${destPathRef.current}${key.sequence}`);
+          updateDestPath(`${destPathRef.current}${key.sequence}`, true);
         }
       }
       return;
@@ -359,9 +431,9 @@ export function TeleportModal(props: TeleportModalProps) {
     }
   });
 
-  const frameW = dialogWidth(columns, 92, 54);
+  const frameW = dialogWidth(columns, 96, 58);
   const innerW = frameW - DIALOG_CHROME_COLS;
-  const labelW = 24;
+  const labelW = 27;
   const valueW = Math.max(12, innerW - labelW - 2);
 
   const title =
@@ -386,6 +458,14 @@ export function TeleportModal(props: TeleportModalProps) {
         ].join(" · ");
 
   const gitMode = GIT_MODES[gitModeIdx] ?? "patch";
+  const destHostLabel = selectedHost?.alias ?? "target";
+  const showCloneNote = Boolean(repoOriginUrl) && Boolean(selectedHost && selectedHost.alias !== "local");
+  const consequenceLine = buildConsequenceLine({
+    target: props.target,
+    destHost: destHostLabel,
+    isBusy,
+    interruptIfBusy,
+  });
 
   return (
     <DialogFrame title={title} width={frameW}>
@@ -416,62 +496,64 @@ export function TeleportModal(props: TeleportModalProps) {
       ) : null}
 
       <InputFieldRow
-        label="Destination path"
+        label={`Folder on ${destHostLabel}`}
         labelWidth={labelW}
         focused={!submitting && currentField === "path"}
         value={destPath}
-        onChange={updateDestPath}
-        placeholder="auto-mapped from $HOME"
+        onChange={(next) => updateDestPath(next, true)}
+        placeholder={defaultPathForHost(selectedHost?.alias) || "~/project"}
         inputRef={pathInputRef}
       />
 
-      <FieldRow label="Working tree sync" labelWidth={labelW} focused={currentField === "gitMode"}>
+      {showCloneNote ? (
+        <box flexDirection="row" height={1} flexShrink={0}>
+          <text width={labelW + 2} height={1} wrapMode="none">
+            {""}
+          </text>
+          <text fg={T.muted} height={1} wrapMode="none">
+            {truncateToWidth("(will clone from origin if missing)", valueW)}
+          </text>
+        </box>
+      ) : null}
+
+      <FieldRow label="Uncommitted changes" labelWidth={labelW} focused={currentField === "gitMode"}>
         <CycleValue
-          value={gitMode}
-          note={GIT_MODE_NOTES[gitMode]}
+          value={GIT_MODE_LABELS[gitMode]}
           focused={currentField === "gitMode"}
           width={valueW}
         />
       </FieldRow>
 
       {isBusy ? (
-        <FieldRow label="Active turn" labelWidth={labelW} focused={currentField === "busyPolicy"}>
-          <ToggleValue
-            on={interruptIfBusy}
-            onLabel="interrupt & teleport"
-            offLabel="wait for turn"
+        <FieldRow label="If it's working" labelWidth={labelW} focused={currentField === "busyPolicy"}>
+          <CycleValue
+            value={interruptIfBusy ? "interrupt it" : "wait for this step to finish"}
+            focused={currentField === "busyPolicy"}
             width={valueW}
           />
         </FieldRow>
       ) : null}
 
       {hasClaude ? (
-        <FieldRow label="Sync Claude memory" labelWidth={labelW} focused={currentField === "syncMemory"}>
-          <ToggleValue
-            on={syncMemory}
-            onLabel="on"
-            offLabel="off"
-            note="~/.claude/projects/<key>/memory/"
+        <FieldRow label="Bring Claude's memory" labelWidth={labelW} focused={currentField === "syncMemory"}>
+          <CycleValue
+            value={syncMemory ? "yes" : "no"}
+            focused={currentField === "syncMemory"}
             width={valueW}
           />
         </FieldRow>
       ) : null}
 
-      <FieldRow label="Context handoff" labelWidth={labelW} focused={currentField === "handoff"}>
-        <ToggleValue
-          on={allowHandoff}
-          onLabel="on"
-          offLabel="off"
-          note="fallback only if native state unavailable"
+      <FieldRow label="If the session can't move" labelWidth={labelW} focused={currentField === "handoff"}>
+        <CycleValue
+          value={allowHandoff ? "start fresh there with a summary" : "stop and tell me"}
+          focused={currentField === "handoff"}
           width={valueW}
         />
       </FieldRow>
 
       <box marginTop={1} flexShrink={0}>
-        <Note
-          text="Context handoff fallback is off by default and only used if native session state is unavailable — never silently starts over."
-          width={innerW}
-        />
+        <Note text={consequenceLine} width={innerW} color={T.dim} />
       </box>
 
       <ErrorLine text={error} />

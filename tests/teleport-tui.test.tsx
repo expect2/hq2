@@ -46,6 +46,7 @@ function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
     model: "claude-opus-5-5",
     settings: {},
     cwd: "/Users/alice/git/hq",
+    repoOriginUrl: "git@github.com:expect2/hq2.git",
     tmuxSession: "hq2-miles",
     runtimeMode: "protocol",
     desiredState: "running",
@@ -65,6 +66,7 @@ function makeTeam(overrides: Partial<Team> = {}): Team {
     name: "billing",
     boardChannel: "hq/billing",
     cwd: "/Users/alice/git/billing",
+    repoOriginUrl: "git@github.com:expect2/billing.git",
     createdAt: NOW,
     ...overrides,
   };
@@ -142,7 +144,7 @@ function makeBackend(
 }
 
 describe("TeleportModal", () => {
-  it("renders source summary, host status/RTT, offline & missing-harness warnings, git mode cycling, toggles, and submits exact params", async () => {
+  it("shows real resolved destination folder, clone note, plain wording for all options, consequence line, and submits exact params", async () => {
     const busySession = makeSession({ status: "working" });
     const onSubmit = vi.fn(async (params: TeleportSessionParams): Promise<TeleportSessionResult> => ({
       ok: true,
@@ -175,7 +177,7 @@ describe("TeleportModal", () => {
         onSubmit={onSubmit}
         onClose={onClose}
       />,
-      { columns: 100, rows: 28 },
+      { columns: 104, rows: 30 },
     );
     cleanups.push(() => tui.unmount());
     await tui.settle();
@@ -183,23 +185,35 @@ describe("TeleportModal", () => {
     const initialFrame = tui.lastFrame();
     expect(initialFrame).toContain("Teleport → miles");
     expect(initialFrame).toContain("miles · claude (claude-opus-5-5) · local · /Users/alice/git/hq");
-    // Current host ("local") excluded; first connected remote host selected with RTT
     expect(initialFrame).toContain("garcia · connected · 12ms");
-    expect(initialFrame).toContain("Working tree sync");
-    expect(initialFrame).toContain("patch");
-    expect(initialFrame).toContain("Active turn");
-    expect(initialFrame).toContain("wait for turn");
-    expect(initialFrame).toContain("Sync Claude memory");
-    expect(initialFrame).toContain("◉ on");
-    // Context handoff fallback defaults to OFF
-    expect(initialFrame).toContain("Context handoff");
-    expect(initialFrame).toContain("○ off");
+
+    // Item 1: real resolved destination folder + clone note (not "auto-mapped from $HOME")
+    expect(initialFrame).toContain("Folder on garcia");
+    expect(initialFrame).toContain("~/git/hq");
+    expect(initialFrame).toContain("(will clone from origin if missing)");
+    expect(initialFrame).not.toContain("auto-mapped from $HOME");
+
+    // Item 2: plain human-readable option labels and values
+    expect(initialFrame).toContain("Uncommitted changes");
+    expect(initialFrame).toContain("bring them as they are");
+    expect(initialFrame).toContain("If it's working");
+    expect(initialFrame).toContain("wait for this step to finish");
+    expect(initialFrame).toContain("Bring Claude's memory");
+    expect(initialFrame).toContain("‹ yes ›");
+    expect(initialFrame).toContain("If the session can't move");
+    expect(initialFrame).toContain("stop and tell me");
+    expect(initialFrame).not.toContain("never silently starts over");
+
+    // Item 3: consequence line above footer (busy + wait)
+    expect(initialFrame).toContain("miles stops here after this step, continues on garcia with the same conversation");
+    expect(initialFrame).toContain("retired once garcia confirms.");
 
     // Cycle host -> gpu-box (offline warning)
     tui.stdin.write("\x1b[C");
     await tui.settle();
     expect(tui.lastFrame()).toContain("gpu-box · offline");
     expect(tui.lastFrame()).toContain("Target host gpu-box is offline");
+    expect(tui.lastFrame()).toContain("Folder on gpu-box");
 
     // Cycle host -> codex-only (missing required claude harness warning)
     tui.stdin.write("\x1b[C");
@@ -212,37 +226,53 @@ describe("TeleportModal", () => {
     await tui.settle();
     expect(tui.lastFrame()).toContain("garcia · connected · 12ms");
 
-    // Move down to Destination path and type custom path
+    // Move down to Folder on garcia, edit inline by appending "-work"
     tui.stdin.write("\x1b[B");
     await tui.settle();
-    tui.stdin.write("/srv/hq");
+    tui.stdin.write("-work");
     await tui.settle();
+    expect(tui.lastFrame()).toContain("~/git/hq-work");
 
-    // Move down to Working tree sync and cycle patch -> wip-commit
+    // Move down to Uncommitted changes and verify all 4 plain-English labels via cycling
     tui.stdin.write("\x1b[B");
     await tui.settle();
     tui.stdin.write("\x1b[C");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("wip-commit");
+    expect(tui.lastFrame()).toContain("commit them as WIP and push");
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("push the branch only");
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("leave the repo alone");
+    // Cycle back left twice to "commit them as WIP and push" (wip-commit)
+    tui.stdin.write("\x1b[D");
+    await tui.settle();
+    tui.stdin.write("\x1b[D");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("commit them as WIP and push");
 
-    // Move down to Active turn and toggle wait for turn -> interrupt & teleport
+    // Move down to If it's working -> toggle to "interrupt it" and verify consequence line updates to "right away"
     tui.stdin.write("\x1b[B");
     await tui.settle();
     tui.stdin.write(" ");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("interrupt & teleport");
+    expect(tui.lastFrame()).toContain("interrupt it");
+    expect(tui.lastFrame()).toContain("miles stops here right away, continues on garcia");
 
-    // Move down to Sync Claude memory and toggle on -> off
+    // Move down to Bring Claude's memory -> toggle to "no"
     tui.stdin.write("\x1b[B");
     await tui.settle();
     tui.stdin.write(" ");
     await tui.settle();
+    expect(tui.lastFrame()).toContain("‹ no ›");
 
-    // Move down to Context handoff and toggle off -> on
+    // Move down to If the session can't move -> toggle to "start fresh there with a summary"
     tui.stdin.write("\x1b[B");
     await tui.settle();
     tui.stdin.write(" ");
     await tui.settle();
+    expect(tui.lastFrame()).toContain("start fresh there with a summary");
 
     // Submit
     tui.stdin.write("\r");
@@ -253,13 +283,39 @@ describe("TeleportModal", () => {
       target: "sess-miles",
       targetKind: "session",
       toHost: "garcia",
-      toCwd: "/srv/hq",
+      toCwd: "~/git/hq-work",
       gitMode: "wip-commit",
       interruptIfBusy: true,
       syncMemory: false,
       allowContextHandoffFallback: true,
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies per-host pathMappings in Folder preview and renders idle consequence line", async () => {
+    const idleSession = makeSession({ status: "completed", repoOriginUrl: undefined });
+    const onSubmit = vi.fn();
+    const onClose = vi.fn();
+
+    const tui = await renderTui(
+      <TeleportModal
+        target={{ kind: "session", session: idleSession }}
+        hosts={DEFAULT_HOSTS}
+        hostPathMappings={{ garcia: { "~/git": "/Volumes/work/git" } }}
+        onSubmit={onSubmit}
+        onClose={onClose}
+      />,
+      { columns: 104, rows: 26 },
+    );
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    const frame = tui.lastFrame();
+    expect(frame).toContain("Folder on garcia");
+    expect(frame).toContain("/Volumes/work/git/hq");
+    expect(frame).not.toContain("(will clone from origin if missing)");
+    expect(frame).not.toContain("If it's working");
+    expect(frame).toContain("miles stops here, continues on garcia with the same conversation");
   });
 
   it("enforces single-submit lock while Teleporting… and displays inline error without losing selections", async () => {
@@ -283,15 +339,15 @@ describe("TeleportModal", () => {
         onSubmit={onSubmit}
         onClose={onClose}
       />,
-      { columns: 100, rows: 24 },
+      { columns: 104, rows: 26 },
     );
     cleanups.push(() => tui.unmount());
     await tui.settle();
 
-    // Non-Claude harness hides Sync Claude memory row
-    expect(tui.lastFrame()).not.toContain("Sync Claude memory");
+    // Non-Claude harness hides Bring Claude's memory row
+    expect(tui.lastFrame()).not.toContain("Bring Claude's memory");
 
-    // Cycle Working tree sync to "branch" (down to path, down to gitMode, right twice)
+    // Cycle Uncommitted changes to "push the branch only" (branch)
     tui.stdin.write("\x1b[B");
     await tui.settle();
     tui.stdin.write("\x1b[B");
@@ -300,9 +356,9 @@ describe("TeleportModal", () => {
     await tui.settle();
     tui.stdin.write("\x1b[C");
     await tui.settle();
-    expect(tui.lastFrame()).toContain("branch");
+    expect(tui.lastFrame()).toContain("push the branch only");
 
-    // Press Enter 3 times rapidly while in flight -> single-submit lock must hold!
+    // Press Enter 3 times rapidly while in flight -> single-submit lock holds
     tui.stdin.write("\r");
     tui.stdin.write("\r");
     tui.stdin.write("\r");
@@ -312,13 +368,13 @@ describe("TeleportModal", () => {
     expect(tui.lastFrame()).toContain("Teleporting…");
     expect(onClose).not.toHaveBeenCalled();
 
-    // Reject first attempt -> displays inline error, stays open, preserves "branch" selection
+    // Reject first attempt -> displays inline error, stays open, preserves "push the branch only" selection
     rejectPending!(new Error("Target working tree has uncommitted changes"));
     await tui.settle();
 
     const errFrame = tui.lastFrame();
     expect(errFrame).toContain("✕ Target working tree has uncommitted changes");
-    expect(errFrame).toContain("branch");
+    expect(errFrame).toContain("push the branch only");
     expect(onClose).not.toHaveBeenCalled();
 
     // Retry submit succeeds and closes
@@ -354,7 +410,7 @@ describe("TeleportModal", () => {
         onSubmit={onSubmit}
         onClose={onClose}
       />,
-      { columns: 100, rows: 24 },
+      { columns: 100, rows: 26 },
     );
     cleanups.push(() => tui.unmount());
     await tui.settle();
@@ -367,9 +423,9 @@ describe("TeleportModal", () => {
 });
 
 describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
-  it("opens TeleportModal via /teleport <host> on standalone agent, calls backend.teleportSession, refreshes snapshot, and shows native resume toast", async () => {
+  it("immediately updates AgentSessionPane host label to garcia and shows plain native-move toast", async () => {
     const solo = makeSession({ id: "solo-1", name: "Miles", host: "local" });
-    const snapshot: DaemonSnapshot = {
+    let currentSnapshot: DaemonSnapshot = {
       daemonPid: 1,
       hostAlias: "local",
       sessions: [solo],
@@ -385,48 +441,69 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
       },
       artifacts: [],
     };
-    const movedSession: AgentSession = { ...solo, host: "garcia" };
-    const updatedSnapshot: DaemonSnapshot = { ...snapshot, sessions: [movedSession] };
 
-    const teleportSession = vi.fn(async (params: TeleportSessionParams): Promise<TeleportSessionResult> => ({
-      ok: true,
-      kind: "session",
-      targetName: solo.name,
-      toHost: params.toHost,
-      moved: [
-        {
-          sessionId: solo.id,
-          sessionName: solo.name,
-          harness: solo.harness,
+    const teleportSession = vi.fn(async (params: TeleportSessionParams): Promise<TeleportSessionResult> => {
+      const movedSession: AgentSession = {
+        ...solo,
+        host: params.toHost,
+        cwd: params.toCwd ?? "/home/alice/git/hq",
+        teleport: {
           fromHost: "local",
-          toHost: params.toHost,
           fromCwd: solo.cwd,
-          toCwd: "/home/alice/git/hq",
-          gitMode: params.gitMode ?? "patch",
-          resumeMode: "native",
+          teleportedAt: NOW,
           generation: 1,
           moveId: "mv-solo-1",
-          session: movedSession,
+          resumeMode: "native",
         },
-      ],
-    }));
-    const getSnapshot = vi.fn(async () => updatedSnapshot);
-    const backend = makeBackend(snapshot, { teleportSession, getSnapshot });
+      };
+      currentSnapshot = { ...currentSnapshot, sessions: [movedSession] };
+      return {
+        ok: true,
+        kind: "session",
+        targetName: solo.name,
+        toHost: params.toHost,
+        moved: [
+          {
+            sessionId: solo.id,
+            sessionName: solo.name,
+            harness: solo.harness,
+            fromHost: "local",
+            toHost: params.toHost,
+            fromCwd: solo.cwd,
+            toCwd: movedSession.cwd,
+            gitMode: params.gitMode ?? "patch",
+            resumeMode: "native",
+            generation: 1,
+            moveId: "mv-solo-1",
+            session: movedSession,
+          },
+        ],
+      };
+    });
+    const getSnapshot = vi.fn(async () => currentSnapshot);
+    const backend = makeBackend(currentSnapshot, { teleportSession, getSnapshot });
 
     const tui = await renderTui(
-      <WorkspaceApp initialSnapshot={snapshot} backend={backend} />,
+      <WorkspaceApp initialSnapshot={currentSnapshot} backend={backend} />,
       { columns: 130, rows: 34 },
     );
     cleanups.push(() => tui.unmount());
     await tui.settle();
 
-    // Run `/teleport garcia` from composer
+    // Open Watching view (AgentSessionPane) via /watch and verify header shows "local" before move
+    tui.stdin.write("/watch\r");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Miles");
+    expect(tui.lastFrame()).toContain("local");
+
+    // Run `/teleport garcia` from AgentSessionPane composer
     tui.stdin.write("/teleport garcia\r");
     await tui.settle();
 
     const modalFrame = tui.lastFrame();
     expect(modalFrame).toContain("Teleport → Miles");
-    expect(modalFrame).toContain("garcia · connected · 12ms");
+    expect(modalFrame).toContain("Folder on garcia");
+    expect(modalFrame).toContain("~/git/hq");
 
     // Press Enter to confirm teleport
     tui.stdin.write("\r");
@@ -442,10 +519,16 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
       allowContextHandoffFallback: false,
     });
     expect(getSnapshot).toHaveBeenCalled();
-    expect(tui.lastFrame()).toContain("Teleported Miles → garcia (native resume)");
+
+    // Item 4 & 5: AgentSessionPane header immediately updates to garcia + plain toast shown!
+    const afterFrame = tui.lastFrame();
+    expect(afterFrame).toContain("Miles moved to garcia, with its conversation");
+    expect(afterFrame).toMatch(/Miles.*garcia/);
+    expect(afterFrame).not.toContain("Miles · claude-opus-5-5 · local");
+    expect(afterFrame).not.toContain("Message Miles · local");
   });
 
-  it("opens TeleportModal for a team via Ctrl+K palette and displays team toast", async () => {
+  it("opens TeleportModal for a team via Ctrl+K palette, shows team consequence line, and displays plain team & partial-failure toasts", async () => {
     const team = makeTeam({ id: "team-billing", name: "billing" });
     const m1 = makeSession({ id: "s1", name: "fable", teamId: team.id, harness: "claude" });
     const m2 = makeSession({ id: "s2", name: "astra", teamId: team.id, harness: "codex" });
@@ -526,6 +609,11 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
     const modalFrame = tui.lastFrame();
     expect(modalFrame).toContain("Teleport → #billing");
     expect(modalFrame).toContain("#billing · 2 agents");
+    expect(modalFrame).toContain("Folder on garcia");
+    expect(modalFrame).toContain("~/git/billing");
+    expect(modalFrame).toContain(
+      "#billing (2 agents) stop here, continue on garcia with their conversations",
+    );
 
     // Submit teleport
     tui.stdin.write("\r");
@@ -540,7 +628,43 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
       syncMemory: true,
       allowContextHandoffFallback: false,
     });
-    expect(tui.lastFrame()).toContain("Teleported #billing (2 agents) → garcia");
+    expect(tui.lastFrame()).toContain("#billing (2 agents) moved to garcia");
+
+    // Partial team failure toast check
+    const partialTeleport = vi.fn(async (params: TeleportSessionParams): Promise<TeleportSessionResult> => ({
+      ok: false,
+      kind: "team",
+      targetName: team.name,
+      toHost: params.toHost,
+      moved: [
+        {
+          sessionId: m1.id,
+          sessionName: m1.name,
+          harness: m1.harness,
+          fromHost: "local",
+          toHost: params.toHost,
+          fromCwd: m1.cwd,
+          toCwd: "/home/alice/git/billing",
+          gitMode: params.gitMode ?? "patch",
+          resumeMode: "native",
+          generation: 1,
+          moveId: "mv-p1",
+          session: { ...m1, host: params.toHost },
+        },
+      ],
+      failed: [{ sessionId: m2.id, sessionName: m2.name, error: "target repo dirty" }],
+    }));
+    const partialTui = await renderTui(
+      <WorkspaceApp initialSnapshot={snapshot} backend={makeBackend(snapshot, { teleportSession: partialTeleport })} />,
+      { columns: 130, rows: 34 },
+    );
+    cleanups.push(() => partialTui.unmount());
+    await partialTui.settle();
+    partialTui.stdin.write("/teleport garcia\r");
+    await partialTui.settle();
+    partialTui.stdin.write("\r");
+    await partialTui.settle();
+    expect(partialTui.lastFrame()).toContain("#billing: 1 moved to garcia, 1 failed (astra)");
   });
 
   it("refuses /teleport with an informative toast on hq2 Assistant or when no remote hosts are configured", async () => {
@@ -579,7 +703,7 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
     expect(tui.lastFrame()).not.toContain("Teleport → Miles");
     expect(teleportSession).not.toHaveBeenCalled();
 
-    // Switch to hq2 Assistant via Ctrl+K and try /teleport -> toast refusal
+    // hq2 Assistant -> toast refusal
     const assistantSnap: DaemonSnapshot = {
       ...snapshot,
       hosts: DEFAULT_HOSTS,
@@ -600,7 +724,7 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
     expect(asstTui.lastFrame()).toContain("Assistant stays local");
     expect(teleportSession).not.toHaveBeenCalled();
 
-    // Non-agent / non-team view (Activity) -> informative toast
+    // Non-agent / non-team view (Activity) -> Ctrl+K does not offer Teleport
     const activitySnap: DaemonSnapshot = {
       ...snapshot,
       hosts: DEFAULT_HOSTS,
@@ -616,7 +740,6 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
     cleanups.push(() => actTui.unmount());
     await actTui.settle();
 
-    // Activity view has no composer, so verify Ctrl+K palette does not offer Teleport there
     actTui.stdin.write("\x0b");
     await actTui.settle();
     actTui.stdin.write("teleport");
@@ -625,9 +748,9 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
     expect(teleportSession).not.toHaveBeenCalled();
   });
 
-  it("distinguishes context handoff in the success toast when resumeMode is context-handoff", async () => {
+  it("shows plain context-handoff toast and immediately updates host label when resumeMode is context-handoff", async () => {
     const solo = makeSession({ id: "solo-grok", name: "Coltrane", harness: "grok", model: "grok-4" });
-    const snapshot: DaemonSnapshot = {
+    let snap: DaemonSnapshot = {
       daemonPid: 1,
       hostAlias: "local",
       sessions: [solo],
@@ -643,31 +766,38 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
       },
       artifacts: [],
     };
-    const teleportSession = vi.fn(async (params: TeleportSessionParams): Promise<TeleportSessionResult> => ({
-      ok: true,
-      kind: "session",
-      targetName: solo.name,
-      toHost: params.toHost,
-      moved: [
-        {
-          sessionId: solo.id,
-          sessionName: solo.name,
-          harness: solo.harness,
-          fromHost: "local",
-          toHost: params.toHost,
-          fromCwd: solo.cwd,
-          toCwd: "/home/alice/git/hq",
-          gitMode: params.gitMode ?? "patch",
-          resumeMode: "context-handoff",
-          generation: 1,
-          moveId: "mv-grok",
-          session: { ...solo, host: params.toHost },
-        },
-      ],
-    }));
+    const teleportSession = vi.fn(async (params: TeleportSessionParams): Promise<TeleportSessionResult> => {
+      const movedSession: AgentSession = { ...solo, host: params.toHost };
+      snap = { ...snap, sessions: [movedSession] };
+      return {
+        ok: true,
+        kind: "session",
+        targetName: solo.name,
+        toHost: params.toHost,
+        moved: [
+          {
+            sessionId: solo.id,
+            sessionName: solo.name,
+            harness: solo.harness,
+            fromHost: "local",
+            toHost: params.toHost,
+            fromCwd: solo.cwd,
+            toCwd: "/home/alice/git/hq",
+            gitMode: params.gitMode ?? "patch",
+            resumeMode: "context-handoff",
+            generation: 1,
+            moveId: "mv-grok",
+            session: movedSession,
+          },
+        ],
+      };
+    });
 
     const tui = await renderTui(
-      <WorkspaceApp initialSnapshot={snapshot} backend={makeBackend(snapshot, { teleportSession })} />,
+      <WorkspaceApp
+        initialSnapshot={snap}
+        backend={makeBackend(snap, { teleportSession, getSnapshot: async () => snap })}
+      />,
       { columns: 130, rows: 34 },
     );
     cleanups.push(() => tui.unmount());
@@ -678,6 +808,9 @@ describe("WorkspaceApp /teleport slash command & Ctrl+K palette", () => {
     tui.stdin.write("\r");
     await tui.settle();
 
-    expect(tui.lastFrame()).toContain("Teleported Coltrane → garcia (context handoff)");
+    const frame = tui.lastFrame();
+    expect(frame).toContain("Coltrane moved to garcia, starting fresh with a summary");
+    expect(frame).toContain("Coltrane @garcia");
+    expect(frame).not.toContain("Coltrane  local");
   });
 });
