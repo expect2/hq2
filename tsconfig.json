@@ -13,7 +13,11 @@
     "esModuleInterop": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "types": ["bun", "node"]
+    "types": ["bun", "node"],
+    "paths": {
+      "@expect2/hq2-plugin/server": ["./src/plugin-sdk/server.ts"],
+      "@expect2/hq2-plugin/client": ["./src/plugin-sdk/client.tsx"]
+    }
   },
   "include": ["src", "tests", "scripts", "bin"]
 }

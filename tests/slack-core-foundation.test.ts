@@ -1101,6 +1101,50 @@ describe("Slack Core Foundation (Part 1)", () => {
         eligible: false,
         scopeNote: "Broader scope approval — decide in hq2 Activity",
       });
+
+      // A48@2: File modification approvals without complete proposedEdit fail closed to hq2 Activity
+      const codexFileChangeReasonOnly: PendingInteraction = {
+        id: "i-codex-file-change-incomplete",
+        kind: "permission",
+        toolName: "Edit",
+        title: "Approve file changes?",
+        detail: "Adjust formatting",
+        options: [
+          { id: "accept", label: "Allow once", decision: "allow" },
+          { id: "decline", label: "Deny", decision: "deny" },
+        ],
+        requestedAt: now,
+      };
+      expect(classifySingleActionApproval(codexFileChangeReasonOnly)).toEqual({
+        eligible: false,
+        denyOptionId: "decline",
+        scopeNote: "File change details are incomplete for phone review — decide in hq2 Activity",
+      });
+
+      // Complete Edit proposedEdit (filePath + oldText + newText) and complete Write proposedEdit (filePath + newText) remain eligible
+      const completeEdit: PendingInteraction = {
+        ...codexFileChangeReasonOnly,
+        id: "i-complete-edit",
+        proposedEdit: { filePath: "example.py", oldText: "a = 1", newText: "a = 2" },
+      };
+      expect(classifySingleActionApproval(completeEdit)).toEqual({
+        eligible: true,
+        allowOnceOptionId: "accept",
+        denyOptionId: "decline",
+      });
+
+      const completeWrite: PendingInteraction = {
+        ...codexFileChangeReasonOnly,
+        id: "i-complete-write",
+        toolName: "Write",
+        title: "Write example.py",
+        proposedEdit: { filePath: "example.py", newText: "print('hi')\n" },
+      };
+      expect(classifySingleActionApproval(completeWrite)).toEqual({
+        eligible: true,
+        allowOnceOptionId: "accept",
+        denyOptionId: "decline",
+      });
     });
   });
 

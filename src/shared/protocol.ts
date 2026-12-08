@@ -1459,6 +1459,10 @@ export interface PendingInteraction {
     filePath: string;
     oldText?: string;
     newText: string;
+    /** True when the tool input requested replacing all occurrences (`replace_all` / `replaceAll`). */
+    replaceAll?: boolean;
+    /** Per-edit items preserved for batched `MultiEdit` / `edits` tool inputs so per-edit scope is never lost. */
+    edits?: Array<{ oldText?: string; newText: string; replaceAll?: boolean }>;
   };
   options: InteractionOption[];
   allowComment?: boolean;

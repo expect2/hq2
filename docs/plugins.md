@@ -88,6 +88,7 @@ Every export listed above can be imported by name (the default export also expos
 ## Authoring a Plugin
 
 - Reference daemon plugin: [`plugins/desktop-notify`](../plugins/desktop-notify) (uses `exec` permission + contributes `hq2 x notify`).
+- First-party Slack bridge & phone approvals plugin: [`plugins/slack`](../plugins/slack) — see [Slack Integration & Phone Approvals](./slack.md).
 - Full Plugin SDK reference (`@expect2/hq2-plugin/server`, `@expect2/hq2-plugin/client`, manifest schema, and TUI view API): see [`AGENTS.md`](../AGENTS.md#authoring-hq2-plugins).
 
 ---

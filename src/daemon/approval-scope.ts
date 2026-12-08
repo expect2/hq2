@@ -11,6 +11,46 @@ const BROAD_INTERACTION_TEXT_RE =
 
 export const BROADER_SCOPE_APPROVAL_NOTE =
   "Broader scope approval — decide in hq2 Activity";
+export const INCOMPLETE_FILE_CHANGE_APPROVAL_NOTE =
+  "File change details are incomplete for phone review — decide in hq2 Activity";
+
+const FILE_MODIFICATION_TOOL_RE =
+  /\b(?:file\s*change|edit|write|patch|apply_patch|multiedit|notebookedit)\b/i;
+const FILE_MODIFICATION_TITLE_RE = /approve\s+file\s+changes?/i;
+const FILE_WRITE_TOOL_RE = /\b(?:write|write_file|create_file)\b/i;
+const MULTI_EDIT_TOOL_RE = /\bmultiedit\b/i;
+
+function isFileModificationInteraction(interaction: PendingInteraction): boolean {
+  return (
+    FILE_MODIFICATION_TOOL_RE.test(interaction.toolName ?? "") ||
+    FILE_MODIFICATION_TITLE_RE.test(interaction.title ?? "")
+  );
+}
+
+function hasCompleteProposedEdit(interaction: PendingInteraction): boolean {
+  const edit = interaction.proposedEdit;
+  if (!edit || typeof edit.filePath !== "string" || !edit.filePath.trim()) {
+    return false;
+  }
+  if (edit.edits !== undefined) {
+    if (!Array.isArray(edit.edits) || edit.edits.length === 0) {
+      return false;
+    }
+    return edit.edits.every(
+      (entry) =>
+        Boolean(entry) &&
+        typeof entry.newText === "string" &&
+        typeof entry.oldText === "string",
+    );
+  }
+  if (MULTI_EDIT_TOOL_RE.test(interaction.toolName ?? "")) {
+    return false;
+  }
+  if (typeof edit.newText !== "string") {
+    return false;
+  }
+  return FILE_WRITE_TOOL_RE.test(interaction.toolName ?? "") || typeof edit.oldText === "string";
+}
 
 function isSafeOneTimeAllowOption(o: InteractionOption): boolean {
   const nativeKind = o.nativeKind?.trim().toLowerCase();
@@ -97,6 +137,14 @@ export function classifySingleActionApproval(
     return {
       eligible: false,
       ...(hasAnyDeny ? { scopeNote: BROADER_SCOPE_APPROVAL_NOTE } : {}),
+    };
+  }
+
+  if (isFileModificationInteraction(interaction) && !hasCompleteProposedEdit(interaction)) {
+    return {
+      eligible: false,
+      denyOptionId,
+      scopeNote: INCOMPLETE_FILE_CHANGE_APPROVAL_NOTE,
     };
   }
 

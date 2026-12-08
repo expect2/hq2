@@ -22,7 +22,8 @@ This file is the authoritative operational reference for contributors and coding
 - `native/macos/hq2-viewer/main.swift` — macOS hq2 viewer (one AppKit/WebKit window docked beside the terminal; JSON lines on stdin/stdout). Built on demand into `~/.hq2/bin/hq2-viewer` and driven by `src/tui/viewer/mac-viewer.ts`, which falls back to the browser on any failure. `surface` in `viewer.json` (`hq2 config viewer-surface`) selects viewer or browser.
 - `templates/` — Built-in Markdown cooperation-model templates (`jam.md`, `spotlight.md`, `red-team.md`, `delivery.md`, `investigate.md`) and system prompts (`templates/system/`).
 - `plugins/desktop-notify/` — Reference daemon plugin (`exec` permission + `hq2 x notify`).
-- `docs/` — User guides (`teams-and-cooperation.md`, `board.md`, `navigation-and-shortcuts.md`, `assistant-and-settings.md`, `remote-hosts.md`, `plugins.md`), architecture spec (`spec.md`), visual mockups (`mockups.md`), and parked feature design plans (`teleport-plan.md`).
+- `plugins/slack/` — First-party Slack bridge & phone approvals plugin (`network`, `approval-control`, `exec` + `hq2 x slack`).
+- `docs/` — User guides (`teams-and-cooperation.md`, `board.md`, `navigation-and-shortcuts.md`, `assistant-and-settings.md`, `remote-hosts.md`, `plugins.md`, `slack.md`), architecture spec (`spec.md`), visual mockups (`mockups.md`), and parked feature design plans (`teleport-plan.md`).
 
 ## Authoring `hq2` Plugins
 

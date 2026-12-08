@@ -14243,8 +14243,15 @@ export class Hq2Daemon {
         removePlugin(String(p.id), this.hq2Home);
         this.broadcastSnapshot();
         return { ok: true };
-      case "plugin.cli":
-        return this.pluginHost.invokeCli(String(p.subcommand), Array.isArray(p.args) ? (p.args as string[]) : []);
+      case "plugin.cli": {
+        const subcommand = String(p.subcommand ?? "");
+        const args = Array.isArray(p.args) ? (p.args as string[]) : [];
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined;
+        return this.pluginHost.invokeCli(subcommand, args, { callerSessionId });
+      }
       case "workspace.get":
         return this.workspaceStore.getState();
       case "workspace.getLocalMessages":

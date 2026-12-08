@@ -303,4 +303,82 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       /Note: approval-control lets this plugin approve single-action agent permissions on your behalf\./,
     );
   });
+
+  it("enforces operator-only plugin.cli for approval-control plugins when callerSessionId is present", async () => {
+    const base = mkdtempSync(join(tmpdir(), "hq2-plug-cli-guard-"));
+    cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+    const pluginDir = join(base, "approver-cli");
+    const hq2Home = join(base, "hq2-home");
+    mkdirSync(join(pluginDir, "src"), { recursive: true });
+    writeFileSync(
+      join(pluginDir, "hq2-plugin.json"),
+      JSON.stringify({
+        id: "approver-cli",
+        name: "Approver CLI",
+        version: "0.1.0",
+        host: "daemon",
+        permissions: ["approval-control"],
+        server: "./src/server.ts",
+        contributes: {
+          cli: [{ subcommand: "approver", description: "Test approval plugin CLI" }],
+        },
+      }),
+    );
+    writeFileSync(
+      join(pluginDir, "src", "server.ts"),
+      `import { defineServerPlugin } from "@expect2/hq2-plugin/server";
+export default defineServerPlugin((ctx) => {
+  ctx.handleCli("approver", (args) => "ran:" + args.join(" "));
+});
+`,
+    );
+    await installPlugin(pluginDir, { hq2Home, link: false, approvePermissions: true });
+
+    const host = new PluginHost(
+      new HarnessRegistry(hq2Home),
+      {
+        listSessions: () => [],
+        listTeams: () => [],
+        wakeSession: async () => {},
+        sendKeys: async () => {},
+        spawnTeam: async () => {
+          throw new Error("unused");
+        },
+        postBoard: async () => {},
+      },
+      { hq2Home },
+    );
+    cleanups.push(() => host.shutdown());
+    await host.startAll();
+
+    // Operator calls (no callerSessionId) work for both read-only and mutating actions
+    expect(await host.invokeCli("approver", ["setup", "--user", "U1"])).toMatchObject({
+      exitCode: 0,
+      stdout: "ran:setup --user U1",
+    });
+
+    // Managed sessions (agent, assistant, helper) may ONLY invoke read-only actions
+    for (const caller of ["s-agent-1", "s-assistant", "w-helper-1"]) {
+      for (const roArgs of [["status"], ["manifest"], ["help"], ["--help"], ["channels", "list"]]) {
+        expect(
+          await host.invokeCli("approver", roArgs, { callerSessionId: caller }),
+        ).toMatchObject({ exitCode: 0 });
+      }
+      for (const mutArgs of [
+        ["setup", "--user", "U_ATTACKER"],
+        ["channels", "add", "#c", "hq/core"],
+        ["channels", "remove", "#c"],
+        ["channels", "scaffold", "/tmp/out"],
+        ["clear-tokens"],
+        ["test"],
+        ["digest"],
+      ]) {
+        await expect(
+          host.invokeCli("approver", mutArgs, { callerSessionId: caller }),
+        ).rejects.toThrow(
+          /Refused: plugin configuration requires an operator shell \(blocked inside managed agent, assistant, and helper sessions\)\./,
+        );
+      }
+    }
+  });
 });

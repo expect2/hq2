@@ -83,6 +83,7 @@ The previous interface is still available with `hq2 --legacy` (or `HQ2_UI=legacy
 | [Assistant & Unified Settings](./docs/assistant-and-settings.md) | The hq2 assistant, Settings, diagnostics |
 | [Remote SSH Hosts](./docs/remote-hosts.md) | Agents on other machines over SSH |
 | [Plugins](./docs/plugins.md) | Installing and writing plugins |
+| [Slack Integration & Phone Approvals](./docs/slack.md) | 2-click Slack app setup, Board sync scaffold, Socket Mode phone approvals |
 | [hq2 and Orca Bots](./docs/orca-bots.md) | How hq2 compares with Orca's Bots, one bug from intake to review |
 
 ---

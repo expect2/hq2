@@ -29,10 +29,12 @@ import type {
   HarnessImportContext,
   HarnessResumeContext,
 } from "../harnesses/types.js";
-import type {
-  Hq2PluginManifest,
-  Hq2PluginPermission,
-  PluginLockEntry,
+import {
+  isReadOnlyApprovalPluginCliArgs,
+  OPERATOR_ONLY_PLUGIN_CLI_ERROR,
+  type Hq2PluginManifest,
+  type Hq2PluginPermission,
+  type PluginLockEntry,
 } from "../../shared/plugin-protocol.js";
 import { readJsonFile, writeJsonAtomic } from "../config.js";
 import { probeBinary } from "../harnesses/probe.js";
@@ -350,9 +352,20 @@ export class PluginHost {
   async invokeCli(
     subcommand: string,
     args: string[],
+    options?: { callerSessionId?: string },
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const callerSessionId = options?.callerSessionId?.trim();
+    if (callerSessionId && subcommand.trim().toLowerCase() === "slack" && !isReadOnlyApprovalPluginCliArgs(args)) {
+      throw new Error(OPERATOR_ONLY_PLUGIN_CLI_ERROR);
+    }
     for (const rec of this.records.values()) {
       if (rec.state === "active" && rec.cliSubcommands.has(subcommand)) {
+        const hasApprovalControl =
+          rec.entry.approvedPermissions.includes("approval-control") ||
+          rec.manifest.permissions.includes("approval-control");
+        if (callerSessionId && hasApprovalControl && !isReadOnlyApprovalPluginCliArgs(args)) {
+          throw new Error(OPERATOR_ONLY_PLUGIN_CLI_ERROR);
+        }
         const res = await this.callWorker(rec, "cli", { subcommand, args });
         if (typeof res === "string") {
           return { exitCode: 0, stdout: res, stderr: "" };
