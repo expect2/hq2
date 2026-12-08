@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -22,6 +22,7 @@ import type {
   TeleportGitMode,
   TeleportMemberResult,
   TeleportMoveRecord,
+  TeleportOutboxEntry,
   TeleportProbeParams,
   TeleportProbeResult,
   TeleportReconcileParams,
@@ -29,6 +30,7 @@ import type {
   TeleportResumeMode,
   TeleportSessionParams,
   TeleportSessionResult,
+  UserMessageSource,
   WakeupEvent,
 } from "../shared/protocol.js";
 import type { HarnessAdapter } from "./harnesses/types.js";
@@ -57,6 +59,7 @@ const TELEPORT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 60_000;
 const INTERRUPT_WAIT_TIMEOUT_MS = 10_000;
 const MAX_TELEPORT_BACKUPS = 20;
+export const MAX_DELIVERED_OUTBOX_IDS = 500;
 
 export interface TeleportExportParams {
   sessionId: string;
@@ -95,6 +98,8 @@ export interface TeleportExportBundle {
   handoffPrompt?: string;
   hasPriorBackup?: boolean;
   syncMemory?: boolean;
+  /** Durable delivered outbox & Board message IDs carried across generations for dedupe. */
+  deliveredOutboxIds?: string[];
 }
 
 export interface TeleportImportParams {
@@ -116,33 +121,43 @@ export interface TeleportImportResult {
 export interface TeleportFinalizeParams {
   sessionId: string;
   moveId: string;
-  action: "commit" | "abort" | "clear-late";
+  action: "commit" | "abort";
   expectedGeneration?: number;
   reason?: string;
 }
 
 export interface TeleportFinalizeResult {
   ok: boolean;
-  action: "commit" | "abort" | "clear-late";
+  action: "commit" | "abort";
   alreadyFinalized?: boolean;
   backupPath?: string;
-  lateQueuedMessages?: PersistedQueuedPrompt[];
-  lateQueuedWakeups?: WakeupEvent[];
+  outbox?: TeleportOutboxEntry[];
 }
 
-export interface TeleportDeliverLateParams {
+export interface TeleportDeliverOutboxParams {
   sessionId: string;
   moveId: string;
   expectedGeneration: number;
-  queuedMessages?: PersistedQueuedPrompt[];
-  queuedWakeups?: WakeupEvent[];
+  entries: TeleportOutboxEntry[];
 }
 
-export interface TeleportDeliverLateResult {
+export interface TeleportDeliverOutboxResult {
   ok: boolean;
-  alreadyDelivered?: boolean;
+  ackedIds: string[];
   deliveredMessages: number;
   deliveredWakeups: number;
+}
+
+export interface TeleportAckOutboxParams {
+  sessionId: string;
+  moveId: string;
+  ackedIds: string[];
+}
+
+export interface TeleportAckOutboxResult {
+  ok: boolean;
+  remaining: number;
+  cleanedUp: boolean;
 }
 
 export interface TeleportDaemonHost {
@@ -173,6 +188,11 @@ export interface TeleportDaemonHost {
   clearFlushTimer(sessionId: string): void;
   syncClaudeControlModel(session: AgentSession): void;
   hasPendingNotificationAuth(sessionId: string): boolean;
+}
+
+export function wakeupOutboxKey(wakeup: Pick<WakeupEvent, "id" | "messageId">): string {
+  const msgId = wakeup.messageId?.trim();
+  return msgId ? `board:${msgId}` : `wake:${wakeup.id}`;
 }
 
 function safeStreamFilename(sessionId: string): string {
@@ -212,7 +232,6 @@ function writeTeleportBackup(
     const outPath = backupFilePath(hq2Home, session.id);
     writeFileSync(outPath, archive);
 
-    // Prune oldest backups beyond MAX_TELEPORT_BACKUPS
     const files = readdirSync(dir)
       .filter((f) => f.endsWith(".tgz"))
       .map((f) => {
@@ -261,8 +280,6 @@ function invalidateProtocolStreamCache(
   protocolManager: ProtocolSessionManager,
   sessionId: string,
 ): void {
-  // Force ProtocolSessionManager.getStore(sessionId) to reload the freshly written .items.jsonl
-  // on round-trip imports back onto a previously visited host.
   const internal = protocolManager as unknown as { stores?: Map<string, unknown> };
   internal.stores?.delete(sessionId);
 }
@@ -300,7 +317,9 @@ function cleanupStagedHarnessTranscript(params: {
       targets.add(join(projectDir, harnessSessionId));
       targets.add(join(targetHome, ".claude", "file-history", harnessSessionId));
     } else if (harness === "agy") {
-      targets.add(join(targetHome, ".gemini", "antigravity", "conversations", `${harnessSessionId}.pb`));
+      targets.add(
+        join(targetHome, ".gemini", "antigravity", "conversations", `${harnessSessionId}.pb`),
+      );
       targets.add(join(targetHome, ".gemini", "antigravity-cli", "brain", harnessSessionId));
     } else if (harness === "grok") {
       targets.add(
@@ -328,22 +347,18 @@ export class TeleportCoordinator {
   private readonly inFlightMoves = new Map<string, string>();
   /** Sessions being orchestrated by `teleport()` on this hub (prevents overlapping moves). */
   private readonly orchestratingSessions = new Set<string>();
+  /** Sessions currently running reconcile (prevents concurrent reconcile races on the same session). */
+  private readonly reconcilingSessions = new Set<string>();
   /** Previous `desiredState` per fenced session so clean abort restores it accurately. */
   private readonly savedDesiredStates = new Map<string, "running" | "stopped">();
-  /** Move IDs whose late arrivals were already delivered on this target host (in-memory fast-path). */
-  private readonly deliveredLateMoveIds = new Set<string>();
   /** Optional fault-injection hook for deterministic crash/dropped-ack tests. */
   onBeforeImportCommit?: (bundle: TeleportExportBundle) => Promise<void> | void;
 
   constructor(private readonly host: TeleportDaemonHost) {}
 
-  isSessionFenced(sessionId: string): boolean {
-    if (this.inFlightMoves.has(sessionId) || this.orchestratingSessions.has(sessionId)) {
-      return true;
-    }
-    const s = this.host.getState().sessions.find((x) => x.id === sessionId);
-    return Boolean(s?.pendingTeleportMove);
-  }
+  // ---------------------------------------------------------------------------
+  // Unified Durable Outbox & Delivered-ID Helpers
+  // ---------------------------------------------------------------------------
 
   private isLocalHostAlias(alias: string): boolean {
     const trimmed = alias.trim();
@@ -352,6 +367,152 @@ export class TeleportCoordinator {
 
   private canonicalHostAlias(alias: string): string {
     return this.isLocalHostAlias(alias) ? this.host.hostAlias : alias.trim();
+  }
+
+  private isMoveActiveOutboxOnThisHost(moveRec: TeleportMoveRecord | undefined): boolean {
+    if (!moveRec) return false;
+    if (moveRec.phase === "aborted") return false;
+    if (
+      moveRec.phase === "preparing" ||
+      moveRec.phase === "exported" ||
+      moveRec.phase === "importing"
+    ) {
+      return true;
+    }
+    // `phase === "committed"` stays active as an outbox strictly on the retiring SOURCE host
+    return (
+      moveRec.phase === "committed" &&
+      this.canonicalHostAlias(moveRec.sourceHost) === this.host.hostAlias
+    );
+  }
+
+  isSessionFenced(sessionId: string): boolean {
+    if (this.inFlightMoves.has(sessionId) || this.orchestratingSessions.has(sessionId)) {
+      return true;
+    }
+    const state = this.host.getState();
+    const moveRec = state.teleportMoves?.[sessionId];
+    if (this.isMoveActiveOutboxOnThisHost(moveRec)) {
+      return true;
+    }
+    const s = state.sessions.find((x) => x.id === sessionId);
+    return Boolean(s?.pendingTeleportMove);
+  }
+
+  hasActiveOutboxMove(sessionId: string): boolean {
+    const moveRec = this.host.getState().teleportMoves?.[sessionId];
+    return this.isMoveActiveOutboxOnThisHost(moveRec);
+  }
+
+  findActiveOutboxMove(idOrName: string): TeleportMoveRecord | undefined {
+    const key = idOrName.trim();
+    if (!key) return undefined;
+    const moves = this.host.getState().teleportMoves;
+    if (!moves) return undefined;
+    const byId = moves[key];
+    if (this.isMoveActiveOutboxOnThisHost(byId)) return byId;
+    const lower = key.toLowerCase();
+    for (const rec of Object.values(moves)) {
+      if (
+        this.isMoveActiveOutboxOnThisHost(rec) &&
+        rec.sessionName.toLowerCase() === lower
+      ) {
+        return rec;
+      }
+    }
+    return undefined;
+  }
+
+  appendOutboxMessage(
+    sessionId: string,
+    text: string,
+    source?: UserMessageSource,
+  ): boolean {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    const state = this.host.getState();
+    const moveRec = state.teleportMoves?.[sessionId];
+    if (!this.isMoveActiveOutboxOnThisHost(moveRec) || !moveRec) return false;
+
+    const now = new Date().toISOString();
+    const entry: TeleportOutboxEntry = {
+      id: `msg-${randomUUID()}`,
+      kind: "message",
+      text: trimmed,
+      ...(source ? { source } : {}),
+      createdAt: now,
+    };
+    moveRec.outbox = [...(moveRec.outbox ?? []), entry];
+    moveRec.updatedAt = now;
+    this.host.saveState();
+    return true;
+  }
+
+  appendOutboxWakeup(
+    sessionId: string,
+    wakeup: WakeupEvent,
+  ): { queued: boolean; duplicate: boolean } {
+    const state = this.host.getState();
+    const moveRec = state.teleportMoves?.[sessionId];
+    if (!this.isMoveActiveOutboxOnThisHost(moveRec) || !moveRec) {
+      return { queued: false, duplicate: false };
+    }
+
+    const entryId = wakeupOutboxKey(wakeup);
+    if (this.hasDeliveredId(sessionId, entryId)) {
+      return { queued: false, duplicate: true };
+    }
+    const existingOutbox = moveRec.outbox ?? [];
+    if (existingOutbox.some((e) => e.id === entryId)) {
+      return { queued: false, duplicate: true };
+    }
+
+    const now = new Date().toISOString();
+    const entry: TeleportOutboxEntry = {
+      id: entryId,
+      kind: "wakeup",
+      wakeup,
+      createdAt: now,
+    };
+    moveRec.outbox = [...existingOutbox, entry];
+    moveRec.updatedAt = now;
+    this.host.saveState();
+    return { queued: true, duplicate: false };
+  }
+
+  getDeliveredIds(sessionId: string): string[] {
+    return [...(this.host.getState().teleportDeliveredIds?.[sessionId] ?? [])];
+  }
+
+  hasDeliveredId(sessionId: string, id: string): boolean {
+    const list = this.host.getState().teleportDeliveredIds?.[sessionId];
+    return Boolean(list && list.includes(id));
+  }
+
+  recordDeliveredIds(sessionId: string, ids: readonly string[]): boolean {
+    if (ids.length === 0) return false;
+    const state = this.host.getState();
+    const prev = state.teleportDeliveredIds?.[sessionId] ?? [];
+    const seen = new Set(prev);
+    let changed = false;
+    const next = [...prev];
+    for (const raw of ids) {
+      const id = raw?.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      next.push(id);
+      changed = true;
+    }
+    if (!changed) return false;
+    const capped =
+      next.length > MAX_DELIVERED_OUTBOX_IDS
+        ? next.slice(next.length - MAX_DELIVERED_OUTBOX_IDS)
+        : next;
+    state.teleportDeliveredIds = {
+      ...(state.teleportDeliveredIds ?? {}),
+      [sessionId]: capped,
+    };
+    return true;
   }
 
   private requireHostReachable(hostAlias: string): void {
@@ -385,8 +546,14 @@ export class TeleportCoordinator {
           return (await this.handleTeleportImport(params as TeleportImportParams)) as T;
         case "session.teleportFinalize":
           return (await this.handleTeleportFinalize(params as TeleportFinalizeParams)) as T;
-        case "session.teleportDeliverLate":
-          return (await this.handleTeleportDeliverLate(params as TeleportDeliverLateParams)) as T;
+        case "session.teleportListPendingMoves":
+          return this.handleTeleportListPendingMoves() as T;
+        case "session.teleportDeliverOutbox":
+          return (await this.handleTeleportDeliverOutbox(
+            params as TeleportDeliverOutboxParams,
+          )) as T;
+        case "session.teleportAckOutbox":
+          return this.handleTeleportAckOutbox(params as TeleportAckOutboxParams) as T;
         case "session.teleportReconcile":
           return this.handleTeleportReconcile(params as TeleportReconcileParams) as T;
         default:
@@ -541,7 +708,6 @@ export class TeleportCoordinator {
       throw new Error(`Session "${session.name}" is already on host "${targetHost}".`);
     }
 
-    // Fast hub-level guards before contacting remote hosts
     if (session.kind === "assistant" || session.kind === "work") {
       throw new Error(
         `Cannot teleport ${session.kind} session "${session.name}" (${session.id}). Only persistent agent sessions can be teleported.`,
@@ -647,8 +813,6 @@ export class TeleportCoordinator {
           TELEPORT_RPC_TIMEOUT_MS,
         );
       } catch (importErr) {
-        // NEVER blindly abort source without reconciling target ownership first!
-        // If transport dropped AFTER target activated generation N+1, source MUST retire instead of restarting.
         await this.tryReconcileAfterImportFailure(
           sourceHost,
           targetHost,
@@ -660,7 +824,7 @@ export class TeleportCoordinator {
         throw importErr;
       }
 
-      // Phase 5 — Finalize retirement on source host and forward any late arrivals to target
+      // Phase 5 — Finalize retirement on source host and drain outbox to target
       const finRes = await this.callHost<TeleportFinalizeResult>(
         sourceHost,
         "session.teleportFinalize",
@@ -673,17 +837,15 @@ export class TeleportCoordinator {
         TELEPORT_CONTROL_TIMEOUT_MS,
       );
 
-      await this.deliverLateArrivalsBestEffort(
+      await this.deliverOutboxLoop(
         sourceHost,
         targetHost,
         session.id,
         moveId,
         nextGeneration,
-        finRes.lateQueuedMessages,
-        finRes.lateQueuedWakeups,
+        finRes.outbox,
       );
 
-      // Refresh cached remote snapshots so hub view immediately reflects the new owner
       if (!this.isLocalHostAlias(sourceHost)) {
         await this.host.refreshRemoteSnapshot(sourceHost);
       }
@@ -744,14 +906,13 @@ export class TeleportCoordinator {
           } satisfies TeleportFinalizeParams,
           TELEPORT_CONTROL_TIMEOUT_MS,
         );
-        await this.deliverLateArrivalsBestEffort(
+        await this.deliverOutboxLoop(
           sourceHost,
           targetHost,
           sessionId,
           moveId,
           expectedGeneration,
-          finRes.lateQueuedMessages,
-          finRes.lateQueuedWakeups,
+          finRes.outbox,
         );
         if (!this.isLocalHostAlias(sourceHost)) {
           await this.host.refreshRemoteSnapshot(sourceHost);
@@ -783,7 +944,6 @@ export class TeleportCoordinator {
       }
       return "pending";
     } catch {
-      // Target unreachable — keep source fenced/paused until target reconnects and confirms ownership.
       this.host.log(
         "warn",
         `[teleport] Target "${targetHost}" unreachable after import failure for ${sessionId} (${moveId}); keeping source fenced until reconnect.`,
@@ -812,7 +972,6 @@ export class TeleportCoordinator {
     }
     const probeEntry = probes.find((p) => p.id === params.harness);
     const hasAdapter = Boolean(this.host.getHarnessAdapter(params.harness));
-    // Built-in probes report availability; if probe ran and says unavailable, fail preflight.
     const harnessAvailable = probeEntry ? probeEntry.available : hasAdapter;
 
     const collision = probeHarnessTeleportCollision({
@@ -938,7 +1097,8 @@ export class TeleportCoordinator {
       );
     }
 
-    // Persist durable move fence BEFORE quiescing/exporting
+    // Persist durable move fence & outbox BEFORE quiescing/exporting — from this point forward,
+    // ALL incoming messages & wakeups go strictly into `moveRecord.outbox`!
     const now = new Date().toISOString();
     const previousDesiredState = session.desiredState;
     this.inFlightMoves.set(session.id, params.moveId);
@@ -957,6 +1117,7 @@ export class TeleportCoordinator {
       gitMode: params.gitMode,
       startedAt: now,
       updatedAt: now,
+      outbox: [],
     };
     state.teleportMoves = { ...(state.teleportMoves ?? {}), [session.id]: moveRecord };
     session.pendingTeleportMove = {
@@ -973,7 +1134,6 @@ export class TeleportCoordinator {
     this.host.broadcastSnapshot();
 
     try {
-      // Quiesce active turn if working
       const isBusy = () =>
         session.status === "working" || this.host.protocolManager.isBusy(session.id);
 
@@ -998,7 +1158,6 @@ export class TeleportCoordinator {
         }
       }
 
-      // Re-check pending interactions in case one arrived while waiting for the turn to settle
       const currentStatus: string = session.status;
       if (
         this.host.protocolManager.getPendingInteractions(session.id).length > 0 ||
@@ -1011,7 +1170,6 @@ export class TeleportCoordinator {
         );
       }
 
-      // Stop live protocol child and/or interactive tmux pane without losing queued prompts
       this.host.clearFlushTimer(session.id);
       await this.host.protocolManager.stopSession(session.id, { forAttach: true });
       if (session.tmuxSession && (await this.host.tmux.hasSession(session.tmuxSession))) {
@@ -1019,11 +1177,9 @@ export class TeleportCoordinator {
       }
       session.attachedClients = 0;
 
-      // Final disk sync before snapshotting harness & stream files
       this.host.syncClaudeControlModel(session);
       this.host.protocolManager.syncFromDisk(session, 160);
 
-      // Export Git workspace
       const gitInspection = await inspectGitWorkspace(session.cwd);
       const effectiveGitMode: TeleportGitMode =
         params.gitMode ??
@@ -1035,10 +1191,8 @@ export class TeleportCoordinator {
         sessionId: session.id,
       });
 
-      // Read hq2 conversation stream
       const streamItemsJsonl = readStreamItemsFile(this.host.hq2Home, session.id);
 
-      // Export native harness state (or handle fallback-only strictly with opt-in)
       const harnessExport = await exportHarnessTeleportState(
         {
           session,
@@ -1074,25 +1228,29 @@ export class TeleportCoordinator {
         });
       }
 
-      // Snapshot queued messages & wakeups without draining yet (kept intact if import aborts!)
+      // Snapshot pre-move queued prompts (any prompts arriving after `preparing` are in `moveRecord.outbox`!)
       const queuedMessages: PersistedQueuedPrompt[] = this.host.protocolManager
         .getQueueSnapshot(session.id)
         .map((q) => ({
           text: q.text,
           ...(q.source ? { source: q.source } : {}),
         }));
-      const exportedWakeupIds = session.queuedWakeups.map((w) => w.id);
+
+      // Carry delivered IDs + Board keys of already-queued wakeups in the bundle so target
+      // deduplicates independent observations of the same Board message across hosts/round trips!
+      const bundleDeliveredIds = new Set(this.getDeliveredIds(session.id));
+      for (const w of session.queuedWakeups) {
+        bundleDeliveredIds.add(wakeupOutboxKey(w));
+      }
 
       const team = session.teamId
         ? state.teams.find((t) => t.id === session.teamId)
         : undefined;
 
-      // Advance durable fence to `exported` and record exact export watermarks for late-arrival delta
+      // Advance durable fence to `exported` while preserving any outbox items accumulated during preparing
       const exportedAt = new Date().toISOString();
       moveRecord.phase = "exported";
       moveRecord.gitMode = effectiveGitMode;
-      moveRecord.exportedQueueCount = queuedMessages.length;
-      moveRecord.exportedWakeupIds = exportedWakeupIds;
       moveRecord.updatedAt = exportedAt;
       state.teleportMoves = { ...(state.teleportMoves ?? {}), [session.id]: moveRecord };
       session.pendingTeleportMove = {
@@ -1135,9 +1293,10 @@ export class TeleportCoordinator {
         ...(handoffPrompt ? { handoffPrompt } : {}),
         hasPriorBackup: hasTeleportBackup(this.host.hq2Home, session.id),
         syncMemory: params.syncMemory ?? true,
+        ...(bundleDeliveredIds.size > 0 ? { deliveredOutboxIds: [...bundleDeliveredIds] } : {}),
       };
     } catch (err) {
-      // Export failed before handoff: safely unwind fence & restore desiredState!
+      // Export failed before handoff: unwind fence, drain any outbox back into source, restore desiredState!
       this.clearLocalFence(session.id, params.moveId, previousDesiredState);
       throw err;
     } finally {
@@ -1179,7 +1338,6 @@ export class TeleportCoordinator {
     this.inFlightMoves.set(sessionId, bundle.moveId);
     const now = new Date().toISOString();
     const priorMoveRec = state.teleportMoves?.[sessionId];
-    const priorDeliveredLateMoveIds = priorMoveRec?.deliveredLateMoveIds;
     const priorOrphanStaged = Boolean(
       priorMoveRec &&
         priorMoveRec.phase === "importing" &&
@@ -1198,7 +1356,7 @@ export class TeleportCoordinator {
       gitMode: bundle.gitMode,
       startedAt: now,
       updatedAt: now,
-      ...(priorDeliveredLateMoveIds?.length ? { deliveredLateMoveIds: [...priorDeliveredLateMoveIds] } : {}),
+      outbox: [],
     };
     state.teleportMoves = { ...(state.teleportMoves ?? {}), [sessionId]: moveRecord };
     this.host.saveState();
@@ -1223,7 +1381,9 @@ export class TeleportCoordinator {
           allowAutoClone: true,
         });
         if (!gitRes.ok) {
-          throw new Error(gitRes.error ?? `Failed to materialize Git workspace at "${bundle.targetCwd}".`);
+          throw new Error(
+            gitRes.error ?? `Failed to materialize Git workspace at "${bundle.targetCwd}".`,
+          );
         }
         finalTargetCwd = gitRes.targetCwd;
         finalRepoRoot = gitRes.repoRoot ?? finalTargetCwd;
@@ -1244,9 +1404,6 @@ export class TeleportCoordinator {
           targetHome: this.host.getHomeDir(),
           targetCwd: finalTargetCwd,
         });
-        // Record whether THIS teleport created/owns the staged transcript on disk BEFORE writing it,
-        // so an aborted import can cleanly unlink it (and a crashed retry can overwrite it without
-        // ever clobbering a pre-existing unrelated transcript).
         stagedByTeleport = !preCollision.collides || priorOrphanStaged;
         moveRecord.stagedByTeleport = stagedByTeleport;
         moveRecord.targetCwd = finalTargetCwd;
@@ -1306,7 +1463,16 @@ export class TeleportCoordinator {
       const noticeText = `── Teleported ${bundle.fromHost} → ${bundle.toHost} (${finalTargetCwd}${branchLabel} · ${bundle.resumeMode}) ──`;
       this.host.protocolManager.appendNotice(sessionId, noticeText);
 
-      // 5. Upsert AgentSession on target with incremented generation (ATOMIC COMMIT POINT)
+      // 5. Carry over delivered outbox & Board message IDs on target for cross-generation dedupe
+      const carriedIds = new Set(bundle.deliveredOutboxIds ?? []);
+      for (const w of bundle.session.queuedWakeups ?? []) {
+        carriedIds.add(wakeupOutboxKey(w));
+      }
+      if (carriedIds.size > 0) {
+        this.recordDeliveredIds(sessionId, [...carriedIds]);
+      }
+
+      // 6. Upsert AgentSession on target with incremented generation (ATOMIC COMMIT POINT)
       const committedAt = new Date().toISOString();
       const importedSession: AgentSession = {
         ...bundle.session,
@@ -1351,13 +1517,6 @@ export class TeleportCoordinator {
         state.sessions.push(importedSession);
       }
 
-      moveRecord.phase = "committed";
-      moveRecord.targetCwd = finalTargetCwd;
-      moveRecord.stagedByTeleport = undefined;
-      moveRecord.stagedTranscriptPath = undefined;
-      moveRecord.updatedAt = committedAt;
-      state.teleportMoves = { ...(state.teleportMoves ?? {}), [sessionId]: moveRecord };
-
       // Restore carried-over queued prompts (plus handoff prompt if context-handoff mode)
       const queuedPrompts: Parameters<ProtocolSessionManager["restoreQueue"]>[1] = [];
       if (bundle.resumeMode === "context-handoff" && bundle.handoffPrompt) {
@@ -1379,6 +1538,13 @@ export class TeleportCoordinator {
         importedSession.queuedMessagesCount = queuedPrompts.length;
       } else {
         importedSession.queuedMessagesCount = 0;
+      }
+
+      // Apply any outbox entries that arrived directly on target during `phase: "importing"`
+      const targetImportingOutbox = [...(moveRecord.outbox ?? [])];
+      this.deleteMoveRecord(sessionId);
+      if (targetImportingOutbox.length > 0) {
+        this.applyOutboxEntriesToOwnedSession(importedSession, targetImportingOutbox);
       }
 
       this.host.saveState();
@@ -1411,8 +1577,6 @@ export class TeleportCoordinator {
         extractedUntrackedCount,
       };
     } catch (err) {
-      // If THIS aborted import staged a new transcript on disk, clean it up so normal retries succeed
-      // without ever touching a pre-existing unrelated transcript.
       let leftStagedOnDisk = false;
       if (stagedByTeleport && harnessImported) {
         cleanupStagedHarnessTranscript({
@@ -1434,8 +1598,6 @@ export class TeleportCoordinator {
         }
       }
 
-      // Remove transient move record unless a staged transcript could not be unlinked (in which case
-      // keep the durable stagedByTeleport marker so a subsequent retry knows it can safely overwrite it).
       if (state.teleportMoves?.[sessionId]?.moveId === bundle.moveId && !leftStagedOnDisk) {
         const nextMoves = { ...state.teleportMoves };
         delete nextMoves[sessionId];
@@ -1454,61 +1616,42 @@ export class TeleportCoordinator {
 
   async handleTeleportFinalize(params: TeleportFinalizeParams): Promise<TeleportFinalizeResult> {
     const state = this.host.getState();
-
-    if (params.action === "clear-late") {
-      const existingMove = state.teleportMoves?.[params.sessionId];
-      if (existingMove) {
-        if (existingMove.moveId !== params.moveId) {
-          throw new Error(
-            `Refusing to clear late teleport state for "${params.sessionId}": moveId mismatch (expected ${existingMove.moveId}, got ${params.moveId}).`,
-          );
-        }
-        if (
-          params.expectedGeneration !== undefined &&
-          existingMove.toGeneration !== params.expectedGeneration
-        ) {
-          throw new Error(
-            `Refusing to clear late teleport state for "${params.sessionId}": generation mismatch (expected ${existingMove.toGeneration}, got ${params.expectedGeneration}).`,
-          );
-        }
-        this.deleteMoveRecord(params.sessionId);
-        this.host.saveState();
-      }
-      return { ok: true, action: "clear-late" };
-    }
-
-    const sessionIdx = state.sessions.findIndex((s) => s.id === params.sessionId);
-    const session = sessionIdx >= 0 ? state.sessions[sessionIdx] : undefined;
+    const session = state.sessions.find((s) => s.id === params.sessionId);
 
     if (params.action === "commit") {
       if (!session) {
         const existingMove = state.teleportMoves?.[params.sessionId];
         this.inFlightMoves.delete(params.sessionId);
         this.savedDesiredStates.delete(params.sessionId);
-        if (
-          existingMove &&
-          existingMove.moveId === params.moveId &&
-          ((existingMove.pendingLateMessages?.length ?? 0) > 0 ||
-            (existingMove.pendingLateWakeups?.length ?? 0) > 0)
-        ) {
-          return {
-            ok: true,
-            action: "commit",
-            alreadyFinalized: true,
-            ...(existingMove.pendingLateMessages?.length
-              ? { lateQueuedMessages: [...existingMove.pendingLateMessages] }
-              : {}),
-            ...(existingMove.pendingLateWakeups?.length
-              ? { lateQueuedWakeups: [...existingMove.pendingLateWakeups] }
-              : {}),
-          };
+        if (existingMove) {
+          if (existingMove.moveId !== params.moveId) {
+            throw new Error(
+              `Refusing to finalize commit for "${params.sessionId}": moveId mismatch (expected ${existingMove.moveId}, got ${params.moveId}).`,
+            );
+          }
+          if (
+            params.expectedGeneration !== undefined &&
+            existingMove.toGeneration !== params.expectedGeneration
+          ) {
+            throw new Error(
+              `Refusing to finalize commit for "${params.sessionId}": generation mismatch (expected ${existingMove.toGeneration}, got ${params.expectedGeneration}).`,
+            );
+          }
+          if ((existingMove.outbox?.length ?? 0) > 0) {
+            return {
+              ok: true,
+              action: "commit",
+              alreadyFinalized: true,
+              outbox: [...existingMove.outbox!],
+            };
+          }
+          this.deleteMoveRecord(params.sessionId);
+          this.host.saveState();
         }
-        this.deleteMoveRecord(params.sessionId);
-        this.host.saveState();
-        return { ok: true, action: "commit", alreadyFinalized: true };
+        return { ok: true, action: "commit", alreadyFinalized: true, outbox: [] };
       }
 
-      // Guard: never retire a live session unless its active pendingTeleportMove matches moveId & generation!
+      // Guard: never retire a live session unless pendingTeleportMove matches moveId & expectedGeneration!
       if (!session.pendingTeleportMove) {
         throw new Error(
           `Refusing to finalize commit for live session "${session.name}" (${session.id}): no pending teleport move is active.`,
@@ -1528,56 +1671,45 @@ export class TeleportCoordinator {
         );
       }
 
-      // Capture exact late-arrival delta that arrived on source AFTER export, BEFORE clearing queue!
-      const moveRec = state.teleportMoves?.[session.id];
-      const currentQueue = this.host.protocolManager.getQueueSnapshot(session.id);
-      const exportedQueueCount = moveRec?.exportedQueueCount ?? 0;
-      const lateQueuedMessages: PersistedQueuedPrompt[] = currentQueue
-        .slice(exportedQueueCount)
-        .filter((q) => q.text && q.text.trim().length > 0)
-        .map((q) => ({
-          text: q.text,
-          ...(q.source ? { source: q.source } : {}),
-          ...(q.queuedAt ? { queuedAt: q.queuedAt } : {}),
-        }));
-      const exportedWakeupSet = new Set(moveRec?.exportedWakeupIds ?? []);
-      const lateQueuedWakeups: WakeupEvent[] = session.queuedWakeups.filter(
-        (w) => !exportedWakeupSet.has(w.id),
-      );
-
       const streamJsonl = readStreamItemsFile(this.host.hq2Home, session.id);
       const backupPath = writeTeleportBackup(this.host.hq2Home, session, streamJsonl);
 
+      // Run async teardown WHILE `state.teleportMoves[session.id]` REMAINS ACTIVE so any
+      // message/wakeup arriving during `stopSession` / `tmux.hasSession` / `tmux.killSession`
+      // is captured directly in `moveRec.outbox`!
       this.host.clearFlushTimer(session.id);
       await this.host.protocolManager.stopSession(session.id, { clearQueue: true });
       if (session.tmuxSession && (await this.host.tmux.hasSession(session.tmuxSession))) {
         await this.host.tmux.killSession(session.tmuxSession);
       }
 
-      state.sessions.splice(sessionIdx, 1);
+      // Synchronously (ZERO awaits below) retire session & snapshot final durable outbox!
+      const currentIdx = state.sessions.findIndex((s) => s.id === params.sessionId);
+      if (currentIdx >= 0) {
+        state.sessions.splice(currentIdx, 1);
+      }
       this.inFlightMoves.delete(session.id);
       this.savedDesiredStates.delete(session.id);
 
-      const hasLateArrivals = lateQueuedMessages.length > 0 || lateQueuedWakeups.length > 0;
-      if (hasLateArrivals) {
+      const currentMoveRec = state.teleportMoves?.[session.id];
+      const outbox = [...(currentMoveRec?.outbox ?? [])];
+
+      if (outbox.length > 0) {
         const now = new Date().toISOString();
         const persistedRecord: TeleportMoveRecord = {
-          ...(moveRec ?? {
+          ...(currentMoveRec ?? {
             moveId: params.moveId,
             sessionId: session.id,
             sessionName: session.name,
             sourceHost: this.host.hostAlias,
-            targetHost: session.pendingTeleportMove?.targetHost ?? "local",
+            targetHost: session.pendingTeleportMove.targetHost,
             fromGeneration: session.teleport?.generation ?? 0,
-            toGeneration:
-              session.pendingTeleportMove?.nextGeneration ??
-              (session.teleport?.generation ?? 0) + 1,
+            toGeneration: session.pendingTeleportMove.nextGeneration,
             startedAt: now,
           }),
           phase: "committed",
           updatedAt: now,
-          ...(lateQueuedMessages.length > 0 ? { pendingLateMessages: lateQueuedMessages } : {}),
-          ...(lateQueuedWakeups.length > 0 ? { pendingLateWakeups: lateQueuedWakeups } : {}),
+          outbox,
         };
         state.teleportMoves = { ...(state.teleportMoves ?? {}), [session.id]: persistedRecord };
       } else {
@@ -1589,14 +1721,13 @@ export class TeleportCoordinator {
       this.host.broadcastSnapshot();
       this.host.log(
         "info",
-        `[teleport] Retired source session ${session.name} (${session.id}) moveId=${params.moveId}${hasLateArrivals ? ` (carrying ${lateQueuedMessages.length} late msg(s), ${lateQueuedWakeups.length} late wakeup(s))` : ""}`,
+        `[teleport] Retired source session ${session.name} (${session.id}) moveId=${params.moveId}${outbox.length > 0 ? ` (outbox=${outbox.length})` : ""}`,
       );
       return {
         ok: true,
         action: "commit",
+        outbox,
         ...(backupPath ? { backupPath } : {}),
-        ...(lateQueuedMessages.length > 0 ? { lateQueuedMessages } : {}),
-        ...(lateQueuedWakeups.length > 0 ? { lateQueuedWakeups } : {}),
       };
     }
 
@@ -1631,12 +1762,81 @@ export class TeleportCoordinator {
   }
 
   // ---------------------------------------------------------------------------
-  // Idempotent Late-Arrival Delivery on Target: `session.teleportDeliverLate`
+  // Durable Outbox RPCs: List, Deliver & Ack
   // ---------------------------------------------------------------------------
 
-  async handleTeleportDeliverLate(
-    params: TeleportDeliverLateParams,
-  ): Promise<TeleportDeliverLateResult> {
+  handleTeleportListPendingMoves(): TeleportMoveRecord[] {
+    const moves = this.host.getState().teleportMoves ?? {};
+    return Object.values(moves).map((m) => ({
+      ...m,
+      ...(m.outbox ? { outbox: [...m.outbox] } : {}),
+    }));
+  }
+
+  private applyOutboxEntriesToOwnedSession(
+    session: AgentSession,
+    entries: readonly TeleportOutboxEntry[],
+  ): { ackedIds: string[]; deliveredMessages: number; deliveredWakeups: number } {
+    const deliveredSet = new Set(this.getDeliveredIds(session.id));
+    const existingWakeupIds = new Set(session.queuedWakeups.map((w) => w.id));
+    const existingBoardMsgIds = new Set(
+      session.queuedWakeups
+        .map((w) => w.messageId?.trim())
+        .filter((x): x is string => Boolean(x)),
+    );
+
+    const ackedIds: string[] = [];
+    const newlyDeliveredIds: string[] = [];
+    let deliveredMessages = 0;
+    let deliveredWakeups = 0;
+
+    for (const entry of entries) {
+      if (!entry?.id) continue;
+      ackedIds.push(entry.id);
+      if (deliveredSet.has(entry.id)) {
+        continue;
+      }
+      if (entry.kind === "message") {
+        if (entry.text && entry.text.trim().length > 0) {
+          if (this.host.protocolManager.enqueueMessage(session, entry.text, { source: entry.source })) {
+            deliveredMessages += 1;
+          }
+        }
+        deliveredSet.add(entry.id);
+        newlyDeliveredIds.push(entry.id);
+      } else if (entry.kind === "wakeup") {
+        const w = entry.wakeup;
+        const msgId = w?.messageId?.trim();
+        const boardKey = msgId ? `board:${msgId}` : undefined;
+        const alreadyQueued =
+          existingWakeupIds.has(w.id) ||
+          Boolean(msgId && existingBoardMsgIds.has(msgId)) ||
+          Boolean(boardKey && deliveredSet.has(boardKey));
+        if (!alreadyQueued) {
+          session.queuedWakeups.push(w);
+          existingWakeupIds.add(w.id);
+          if (msgId) existingBoardMsgIds.add(msgId);
+          deliveredWakeups += 1;
+        }
+        deliveredSet.add(entry.id);
+        newlyDeliveredIds.push(entry.id);
+        if (boardKey && !deliveredSet.has(boardKey)) {
+          deliveredSet.add(boardKey);
+          newlyDeliveredIds.push(boardKey);
+        }
+      }
+    }
+
+    if (newlyDeliveredIds.length > 0) {
+      this.recordDeliveredIds(session.id, newlyDeliveredIds);
+    }
+
+    return { ackedIds, deliveredMessages, deliveredWakeups };
+  }
+
+  async handleTeleportDeliverOutbox(
+    params: TeleportDeliverOutboxParams,
+  ): Promise<TeleportDeliverOutboxResult> {
     const state = this.host.getState();
     const session = state.sessions.find((s) => s.id === params.sessionId);
     if (!session || (session.teleport?.generation ?? 0) < params.expectedGeneration) {
@@ -1645,64 +1845,8 @@ export class TeleportCoordinator {
       );
     }
 
-    const existingMoveRec = state.teleportMoves?.[session.id];
-    const alreadyDelivered =
-      this.deliveredLateMoveIds.has(params.moveId) ||
-      Boolean(existingMoveRec?.deliveredLateMoveIds?.includes(params.moveId));
-    if (alreadyDelivered) {
-      this.deliveredLateMoveIds.add(params.moveId);
-      return {
-        ok: true,
-        alreadyDelivered: true,
-        deliveredMessages: 0,
-        deliveredWakeups: 0,
-      };
-    }
-
-    let deliveredMessages = 0;
-    for (const msg of params.queuedMessages ?? []) {
-      if (msg?.text && msg.text.trim().length > 0) {
-        if (this.host.protocolManager.enqueueMessage(session, msg.text, { source: msg.source })) {
-          deliveredMessages += 1;
-        }
-      }
-    }
-
-    const existingWakeupIds = new Set(session.queuedWakeups.map((w) => w.id));
-    let deliveredWakeups = 0;
-    for (const wakeup of params.queuedWakeups ?? []) {
-      if (wakeup?.id && !existingWakeupIds.has(wakeup.id)) {
-        session.queuedWakeups.push(wakeup);
-        existingWakeupIds.add(wakeup.id);
-        deliveredWakeups += 1;
-      }
-    }
-
-    // Record idempotent delivery marker both in memory and durably in state.json
-    this.deliveredLateMoveIds.add(params.moveId);
-    const now = new Date().toISOString();
-    const prevDelivered = existingMoveRec?.deliveredLateMoveIds ?? [];
-    const nextDelivered = prevDelivered.includes(params.moveId)
-      ? prevDelivered
-      : [...prevDelivered.slice(-19), params.moveId];
-    state.teleportMoves = {
-      ...(state.teleportMoves ?? {}),
-      [session.id]: {
-        ...(existingMoveRec ?? {
-          moveId: params.moveId,
-          sessionId: session.id,
-          sessionName: session.name,
-          sourceHost: session.teleport?.fromHost ?? "remote",
-          targetHost: this.host.hostAlias,
-          fromGeneration: Math.max(0, (session.teleport?.generation ?? 1) - 1),
-          toGeneration: session.teleport?.generation ?? params.expectedGeneration,
-          phase: "committed",
-          startedAt: now,
-        }),
-        updatedAt: now,
-        deliveredLateMoveIds: nextDelivered,
-      },
-    };
+    const { ackedIds, deliveredMessages, deliveredWakeups } =
+      this.applyOutboxEntriesToOwnedSession(session, params.entries ?? []);
 
     this.host.saveState();
     this.host.broadcast({
@@ -1711,62 +1855,105 @@ export class TeleportCoordinator {
     });
     this.host.broadcastSnapshot();
 
-    if (session.desiredState === "running" && deliveredWakeups > 0 && session.queuedWakeups.length > 0) {
+    if (
+      session.desiredState === "running" &&
+      deliveredWakeups > 0 &&
+      session.queuedWakeups.length > 0
+    ) {
       this.host.scheduleWakeupFlush(session.id);
     }
 
     return {
       ok: true,
+      ackedIds,
       deliveredMessages,
       deliveredWakeups,
     };
   }
 
-  private async deliverLateArrivalsBestEffort(
+  handleTeleportAckOutbox(params: TeleportAckOutboxParams): TeleportAckOutboxResult {
+    const state = this.host.getState();
+    const moveRec = state.teleportMoves?.[params.sessionId];
+    if (!moveRec) {
+      return { ok: true, remaining: 0, cleanedUp: true };
+    }
+    if (moveRec.moveId !== params.moveId) {
+      throw new Error(
+        `Refusing to ack outbox for "${params.sessionId}": moveId mismatch (expected ${moveRec.moveId}, got ${params.moveId}).`,
+      );
+    }
+    const ackedSet = new Set(params.ackedIds ?? []);
+    const remainingEntries = (moveRec.outbox ?? []).filter((e) => !ackedSet.has(e.id));
+    const remaining = remainingEntries.length;
+    const sessionStillPresent = state.sessions.some((s) => s.id === params.sessionId);
+
+    if (moveRec.phase === "committed" && remaining === 0 && !sessionStillPresent) {
+      this.deleteMoveRecord(params.sessionId);
+      this.host.saveState();
+      return { ok: true, remaining: 0, cleanedUp: true };
+    }
+
+    moveRec.outbox = remaining > 0 ? remainingEntries : undefined;
+    moveRec.updatedAt = new Date().toISOString();
+    this.host.saveState();
+    return { ok: true, remaining, cleanedUp: false };
+  }
+
+  private async deliverOutboxLoop(
     sourceHost: string,
     targetHost: string,
     sessionId: string,
     moveId: string,
     expectedGeneration: number,
-    lateMessages?: PersistedQueuedPrompt[],
-    lateWakeups?: WakeupEvent[],
+    initialEntries?: TeleportOutboxEntry[],
   ): Promise<boolean> {
-    const msgs = lateMessages ?? [];
-    const wakeups = lateWakeups ?? [];
-    if (msgs.length === 0 && wakeups.length === 0) return true;
+    let entries = [...(initialEntries ?? [])];
+    if (entries.length === 0) return true;
 
-    try {
-      await this.callHost<TeleportDeliverLateResult>(
-        targetHost,
-        "session.teleportDeliverLate",
-        {
-          sessionId,
-          moveId,
-          expectedGeneration,
-          queuedMessages: msgs,
-          queuedWakeups: wakeups,
-        } satisfies TeleportDeliverLateParams,
-        TELEPORT_CONTROL_TIMEOUT_MS,
-      );
-      await this.callHost<TeleportFinalizeResult>(
-        sourceHost,
-        "session.teleportFinalize",
-        {
-          sessionId,
-          moveId,
-          action: "clear-late",
-          expectedGeneration,
-        } satisfies TeleportFinalizeParams,
-        TELEPORT_CONTROL_TIMEOUT_MS,
-      );
-      return true;
-    } catch (err) {
-      this.host.log(
-        "warn",
-        `[teleport] Deferred late-arrival delivery for ${sessionId} (${moveId}) to "${targetHost}": ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return false;
+    for (let pass = 0; pass < 8 && entries.length > 0; pass++) {
+      try {
+        const delRes = await this.callHost<TeleportDeliverOutboxResult>(
+          targetHost,
+          "session.teleportDeliverOutbox",
+          {
+            sessionId,
+            moveId,
+            expectedGeneration,
+            entries,
+          } satisfies TeleportDeliverOutboxParams,
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        const ackRes = await this.callHost<TeleportAckOutboxResult>(
+          sourceHost,
+          "session.teleportAckOutbox",
+          {
+            sessionId,
+            moveId,
+            ackedIds: delRes.ackedIds,
+          } satisfies TeleportAckOutboxParams,
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        if (ackRes.remaining === 0) {
+          return true;
+        }
+        // New entries arrived on source while delivering; re-fetch and continue draining!
+        const pending = await this.callHost<TeleportMoveRecord[]>(
+          sourceHost,
+          "session.teleportListPendingMoves",
+          {},
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        const updated = pending.find((m) => m.sessionId === sessionId && m.moveId === moveId);
+        entries = [...(updated?.outbox ?? [])];
+      } catch (err) {
+        this.host.log(
+          "warn",
+          `[teleport] Deferred outbox delivery for ${sessionId} (${moveId}) from "${sourceHost}" to "${targetHost}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return false;
+      }
     }
+    return entries.length === 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -1787,15 +1974,6 @@ export class TeleportCoordinator {
       };
     }
 
-    if (moveRec && moveRec.phase === "committed" && moveRec.toGeneration >= params.expectedGeneration) {
-      return {
-        owned: true,
-        generation: moveRec.toGeneration,
-        moveId: moveRec.moveId,
-        phase: "committed",
-      };
-    }
-
     if (moveRec && moveRec.moveId === params.moveId && moveRec.phase === "importing") {
       if (this.inFlightMoves.has(params.sessionId)) {
         return {
@@ -1804,14 +1982,13 @@ export class TeleportCoordinator {
           phase: "importing",
         };
       }
-      // Daemon restarted mid-import before committing: unlink any abandoned staged transcript first
       if (moveRec.stagedByTeleport && moveRec.stagedTranscriptPath) {
         try {
           if (existsSync(moveRec.stagedTranscriptPath)) {
             rmSync(moveRec.stagedTranscriptPath, { recursive: true, force: true });
           }
         } catch {
-          // ignore; if file remains, leave marker so retry knows it was staged
+          // leave marker if unable to unlink
         }
       }
       const stillPresent =
@@ -1839,172 +2016,204 @@ export class TeleportCoordinator {
   }
 
   // ---------------------------------------------------------------------------
-  // Startup & Reconnect Reconciliation (Zero Split-Brain Guarantee)
+  // Symmetric Startup & Reconnect Reconciliation (Zero Split-Brain & Zero Stranded Outboxes)
   // ---------------------------------------------------------------------------
 
-  /**
-   * Reconciles any locally fenced sessions (`pendingTeleportMove` / unresolved `teleportMoves`)
-   * against their target host. Called on daemon boot and whenever a remote host reconnects.
-   */
-  async reconcilePendingMoves(onlyTargetHost?: string): Promise<void> {
-    const state = this.host.getState();
-    const fencedSessions = state.sessions.filter((s) => Boolean(s.pendingTeleportMove));
+  private async reconcileMoveRecord(
+    holdingHost: string,
+    moveRec: TeleportMoveRecord,
+  ): Promise<void> {
+    const { sessionId, moveId, targetHost, toGeneration } = moveRec;
+    if (
+      this.inFlightMoves.has(sessionId) ||
+      this.orchestratingSessions.has(sessionId) ||
+      this.reconcilingSessions.has(sessionId)
+    ) {
+      return;
+    }
 
-    for (const session of [...fencedSessions]) {
-      const pending = session.pendingTeleportMove;
-      if (!pending) continue;
-      if (this.inFlightMoves.has(session.id) || this.orchestratingSessions.has(session.id)) {
-        continue;
-      }
-      if (
-        onlyTargetHost &&
-        this.canonicalHostAlias(pending.targetHost) !== this.canonicalHostAlias(onlyTargetHost)
-      ) {
-        continue;
+    // Only reconcile moves where `holdingHost` is the source host of the move
+    if (this.canonicalHostAlias(moveRec.sourceHost) !== this.canonicalHostAlias(holdingHost)) {
+      return;
+    }
+
+    this.reconcilingSessions.add(sessionId);
+    try {
+      if (moveRec.phase === "committed") {
+        if ((moveRec.outbox?.length ?? 0) > 0) {
+          await this.deliverOutboxLoop(
+            holdingHost,
+            targetHost,
+            sessionId,
+            moveId,
+            toGeneration,
+            moveRec.outbox,
+          );
+        } else {
+          await this.callHost<TeleportAckOutboxResult>(
+            holdingHost,
+            "session.teleportAckOutbox",
+            { sessionId, moveId, ackedIds: [] } satisfies TeleportAckOutboxParams,
+            TELEPORT_CONTROL_TIMEOUT_MS,
+          );
+        }
+        return;
       }
 
-      try {
+      if (moveRec.phase === "preparing" || moveRec.phase === "exported") {
         const res = await this.callHost<TeleportReconcileResult>(
-          pending.targetHost,
+          targetHost,
           "session.teleportReconcile",
           {
-            sessionId: session.id,
-            moveId: pending.moveId,
-            expectedGeneration: pending.nextGeneration,
+            sessionId,
+            moveId,
+            expectedGeneration: toGeneration,
           } satisfies TeleportReconcileParams,
           TELEPORT_CONTROL_TIMEOUT_MS,
         );
         if (res.owned) {
-          const finRes = await this.handleTeleportFinalize({
-            sessionId: session.id,
-            moveId: pending.moveId,
-            action: "commit",
-            expectedGeneration: pending.nextGeneration,
-          });
-          await this.deliverLateArrivalsBestEffort(
-            this.host.hostAlias,
-            pending.targetHost,
-            session.id,
-            pending.moveId,
-            pending.nextGeneration,
-            finRes.lateQueuedMessages,
-            finRes.lateQueuedWakeups,
+          const finRes = await this.callHost<TeleportFinalizeResult>(
+            holdingHost,
+            "session.teleportFinalize",
+            {
+              sessionId,
+              moveId,
+              action: "commit",
+              expectedGeneration: toGeneration,
+            } satisfies TeleportFinalizeParams,
+            TELEPORT_CONTROL_TIMEOUT_MS,
+          );
+          await this.deliverOutboxLoop(
+            holdingHost,
+            targetHost,
+            sessionId,
+            moveId,
+            toGeneration,
+            finRes.outbox,
           );
         } else if (res.phase !== "importing") {
-          await this.handleTeleportFinalize({
-            sessionId: session.id,
-            moveId: pending.moveId,
-            action: "abort",
-            expectedGeneration: pending.nextGeneration,
-            reason: `Target "${pending.targetHost}" confirmed ownership not committed`,
-          });
+          await this.callHost<TeleportFinalizeResult>(
+            holdingHost,
+            "session.teleportFinalize",
+            {
+              sessionId,
+              moveId,
+              action: "abort",
+              expectedGeneration: toGeneration,
+              reason: `Target "${targetHost}" confirmed ownership not committed`,
+            } satisfies TeleportFinalizeParams,
+            TELEPORT_CONTROL_TIMEOUT_MS,
+          );
         }
-      } catch {
-        // Target still unreachable — keep session fenced/paused until reconnect.
       }
-    }
-
-    // Retry any persisted undelivered late arrivals from already-retired source moves
-    for (const moveRec of Object.values(state.teleportMoves ?? {})) {
-      if (moveRec.phase !== "committed") continue;
-      if (this.canonicalHostAlias(moveRec.sourceHost) !== this.host.hostAlias) continue;
-      const hasPendingLate =
-        (moveRec.pendingLateMessages?.length ?? 0) > 0 ||
-        (moveRec.pendingLateWakeups?.length ?? 0) > 0;
-      if (!hasPendingLate) continue;
-      if (
-        onlyTargetHost &&
-        this.canonicalHostAlias(moveRec.targetHost) !== this.canonicalHostAlias(onlyTargetHost)
-      ) {
-        continue;
-      }
-      await this.deliverLateArrivalsBestEffort(
-        this.host.hostAlias,
-        moveRec.targetHost,
-        moveRec.sessionId,
-        moveRec.moveId,
-        moveRec.toGeneration,
-        moveRec.pendingLateMessages,
-        moveRec.pendingLateWakeups,
-      );
+    } catch {
+      // Target or source host unreachable — keep move fenced / outbox durable until reconnect.
+    } finally {
+      this.reconcilingSessions.delete(sessionId);
     }
   }
 
   /**
-   * Symmetric hub reconciliation when a remote host reconnects: inspects the remote host's
-   * snapshot for any remotely-fenced sessions (e.g. `remote -> local` or `remoteA -> remoteB`
-   * whose finalize ack was dropped), queries their target host, and drives finalize on `remoteAlias`.
+   * Reconciles all locally persisted pending teleport moves & undelivered outboxes.
    */
-  async reconcileRemoteFencedSessions(
+  async reconcilePendingMoves(onlyTargetHost?: string): Promise<void> {
+    const state = this.host.getState();
+
+    // Include any move records persisted in `state.teleportMoves`
+    const moveRecords = new Map<string, TeleportMoveRecord>();
+    for (const rec of Object.values(state.teleportMoves ?? {})) {
+      moveRecords.set(rec.sessionId, rec);
+    }
+    // Also synthesize for any fenced session whose `pendingTeleportMove` exists without a moveRecord
+    for (const session of state.sessions) {
+      if (session.pendingTeleportMove && !moveRecords.has(session.id)) {
+        const now = new Date().toISOString();
+        moveRecords.set(session.id, {
+          moveId: session.pendingTeleportMove.moveId,
+          sessionId: session.id,
+          sessionName: session.name,
+          sourceHost: this.host.hostAlias,
+          targetHost: session.pendingTeleportMove.targetHost,
+          fromGeneration: session.teleport?.generation ?? 0,
+          toGeneration: session.pendingTeleportMove.nextGeneration,
+          phase: session.pendingTeleportMove.phase,
+          startedAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+
+    for (const rec of moveRecords.values()) {
+      if (
+        onlyTargetHost &&
+        this.canonicalHostAlias(rec.targetHost) !== this.canonicalHostAlias(onlyTargetHost)
+      ) {
+        continue;
+      }
+      await this.reconcileMoveRecord(this.host.hostAlias, rec);
+    }
+  }
+
+  /**
+   * Symmetric hub discovery on remote connect/reconnect: queries `session.teleportListPendingMoves`
+   * on `remoteAlias` so even already-retired remote sessions with stranded outboxes (after a
+   * dropped finalize ack or full restart) are discovered and drained cleanly!
+   */
+  async reconcileRemotePendingMoves(
     remoteAlias: string,
     proxy?: RemoteHostProxy,
   ): Promise<void> {
     const p = proxy ?? this.host.getRemoteProxy(remoteAlias);
     if (!p || p.state.status !== "connected") return;
 
-    let remoteSnap = this.host.getRemoteSnapshot(remoteAlias);
-    if (!remoteSnap) {
-      await this.host.refreshRemoteSnapshot(remoteAlias);
-      remoteSnap = this.host.getRemoteSnapshot(remoteAlias);
-    }
-    if (!remoteSnap) return;
-
-    for (const remoteSession of remoteSnap.sessions) {
-      const pending = remoteSession.pendingTeleportMove;
-      if (!pending) continue;
-      if (this.orchestratingSessions.has(remoteSession.id)) continue;
-
-      try {
-        const res = await this.callHost<TeleportReconcileResult>(
-          pending.targetHost,
-          "session.teleportReconcile",
-          {
-            sessionId: remoteSession.id,
-            moveId: pending.moveId,
-            expectedGeneration: pending.nextGeneration,
-          } satisfies TeleportReconcileParams,
+    let remoteMoves: TeleportMoveRecord[] = [];
+    try {
+      remoteMoves =
+        (await p.call<TeleportMoveRecord[]>(
+          "session.teleportListPendingMoves",
+          {},
           TELEPORT_CONTROL_TIMEOUT_MS,
-        );
-        if (res.owned) {
-          const finRes = await p.call<TeleportFinalizeResult>(
-            "session.teleportFinalize",
-            {
-              sessionId: remoteSession.id,
-              moveId: pending.moveId,
-              action: "commit",
-              expectedGeneration: pending.nextGeneration,
-            } satisfies TeleportFinalizeParams,
-            TELEPORT_CONTROL_TIMEOUT_MS,
-          );
-          await this.deliverLateArrivalsBestEffort(
-            remoteAlias,
-            pending.targetHost,
-            remoteSession.id,
-            pending.moveId,
-            pending.nextGeneration,
-            finRes.lateQueuedMessages,
-            finRes.lateQueuedWakeups,
-          );
-          await this.host.refreshRemoteSnapshot(remoteAlias);
-        } else if (res.phase !== "importing") {
-          await p.call<TeleportFinalizeResult>(
-            "session.teleportFinalize",
-            {
-              sessionId: remoteSession.id,
-              moveId: pending.moveId,
-              action: "abort",
-              expectedGeneration: pending.nextGeneration,
-              reason: `Target "${pending.targetHost}" confirmed ownership not committed`,
-            } satisfies TeleportFinalizeParams,
-            TELEPORT_CONTROL_TIMEOUT_MS,
-          );
-          await this.host.refreshRemoteSnapshot(remoteAlias);
+        )) ?? [];
+    } catch {
+      // Fallback for older remote daemon without `session.teleportListPendingMoves`
+      const remoteSnap = this.host.getRemoteSnapshot(remoteAlias);
+      if (remoteSnap) {
+        const now = new Date().toISOString();
+        for (const s of remoteSnap.sessions) {
+          if (!s.pendingTeleportMove) continue;
+          remoteMoves.push({
+            moveId: s.pendingTeleportMove.moveId,
+            sessionId: s.id,
+            sessionName: s.name,
+            sourceHost: remoteAlias,
+            targetHost: s.pendingTeleportMove.targetHost,
+            fromGeneration: s.teleport?.generation ?? 0,
+            toGeneration: s.pendingTeleportMove.nextGeneration,
+            phase: s.pendingTeleportMove.phase,
+            startedAt: now,
+            updatedAt: now,
+          });
         }
-      } catch {
-        // Target unreachable — leave remote session fenced until target is reachable.
       }
     }
+
+    if (remoteMoves.length === 0) return;
+
+    let anyReconciled = false;
+    for (const moveRec of remoteMoves) {
+      await this.reconcileMoveRecord(remoteAlias, moveRec);
+      anyReconciled = true;
+    }
+
+    if (anyReconciled) {
+      await this.host.refreshRemoteSnapshot(remoteAlias);
+      this.host.broadcastSnapshot();
+    }
   }
+
+  // ---------------------------------------------------------------------------
+  // Internal Cleanup
+  // ---------------------------------------------------------------------------
 
   private clearLocalFence(
     sessionId: string,
@@ -2013,6 +2222,10 @@ export class TeleportCoordinator {
   ): void {
     const state = this.host.getState();
     const session = state.sessions.find((s) => s.id === sessionId);
+    const moveRec = state.teleportMoves?.[sessionId];
+    const outboxToDrain =
+      moveRec && moveRec.moveId === moveId ? [...(moveRec.outbox ?? [])] : [];
+
     if (session && (!session.pendingTeleportMove || session.pendingTeleportMove.moveId === moveId)) {
       session.pendingTeleportMove = undefined;
       if (restoreDesiredState) {
@@ -2022,6 +2235,32 @@ export class TeleportCoordinator {
     this.deleteMoveRecord(sessionId);
     this.inFlightMoves.delete(sessionId);
     this.savedDesiredStates.delete(sessionId);
+
+    // Drain any outbox entries back into the original source session in exact arrival order
+    if (session && outboxToDrain.length > 0) {
+      const existingWakeupIds = new Set(session.queuedWakeups.map((w) => w.id));
+      const existingBoardMsgIds = new Set(
+        session.queuedWakeups
+          .map((w) => w.messageId?.trim())
+          .filter((x): x is string => Boolean(x)),
+      );
+      for (const entry of outboxToDrain) {
+        if (entry.kind === "message") {
+          this.host.protocolManager.enqueueMessage(session, entry.text, {
+            source: entry.source,
+          });
+        } else if (entry.kind === "wakeup") {
+          const w = entry.wakeup;
+          const msgId = w.messageId?.trim();
+          if (!existingWakeupIds.has(w.id) && (!msgId || !existingBoardMsgIds.has(msgId))) {
+            session.queuedWakeups.push(w);
+            existingWakeupIds.add(w.id);
+            if (msgId) existingBoardMsgIds.add(msgId);
+          }
+        }
+      }
+    }
+
     this.host.saveState();
     if (session) {
       this.host.broadcast({

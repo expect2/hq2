@@ -1160,26 +1160,31 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
       (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
     ).toBeUndefined();
 
-    // Replaying teleportDeliverLate with the same moveId MUST be an idempotent no-op (no duplicates!)
-    const replay = await pair.remoteDaemon.teleportCoordinator.handleTeleportDeliverLate({
+    // Replaying teleportDeliverOutbox with the same Board key MUST be an idempotent no-op (no duplicates!)
+    const replay = await pair.remoteDaemon.teleportCoordinator.handleTeleportDeliverOutbox({
       sessionId: sess.id,
       moveId: res.moved[0]!.moveId,
       expectedGeneration: res.moved[0]!.generation,
-      queuedMessages: [{ text: "keep this correction" }],
-      queuedWakeups: [
+      entries: [
         {
-          id: "wk_late_1",
-          channel: "core-sync",
-          threadId: "th_late_1",
-          messageId: "msg_late_1",
-          reason: "mention",
-          summary: "Late board mention",
-          receivedAt: "2026-12-08T10:50:00.000Z",
-          isHuman: true,
+          id: "board:msg_late_1",
+          kind: "wakeup",
+          wakeup: {
+            id: "wk_late_replay",
+            channel: "core-sync",
+            threadId: "th_late_1",
+            messageId: "msg_late_1",
+            reason: "mention",
+            summary: "Late board mention",
+            receivedAt: "2026-12-08T10:50:00.000Z",
+            isHuman: true,
+          },
+          createdAt: "2026-12-08T10:50:00.000Z",
         },
       ],
     });
-    expect(replay.alreadyDelivered).toBe(true);
+    expect(replay.ok).toBe(true);
+    expect(replay.ackedIds).toEqual(["board:msg_late_1"]);
     expect(replay.deliveredMessages).toBe(0);
     expect(replay.deliveredWakeups).toBe(0);
     expect(
@@ -1478,5 +1483,445 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
     expect(untouched).toBeDefined();
     expect(untouched!.pendingTeleportMove?.moveId).toBe("tp_expected");
     expect(untouched!.pendingTeleportMove?.nextGeneration).toBe(2);
+  });
+
+  it("A14@6 (a): rollback on refused import preserves 3 private sends (including 2 identical) + 1 Board wakeup, and retry transfers all 4 once", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-a14a-")));
+    const localHome = join(base, "home-local");
+    const localRepo = join(localHome, "work-a14a");
+    mkdirSync(localRepo, { recursive: true });
+
+    const sess = makeClaudeSession({
+      id: "s_a14a",
+      name: "miles-a14a",
+      cwd: localRepo,
+      harnessSessionId: "sid-a14a",
+    });
+    seedClaudeTranscript(localHome, localRepo, "sid-a14a", "Initial transcript");
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [sess] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // Attempt 1: during import before commit, 3 private sends (2 identical) + 1 Board wakeup arrive, then import fails!
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = async () => {
+      const r1 = await pair.localDaemon.sendInputToSession(sess.id, "same text", { textOnly: true });
+      const r2 = await pair.localDaemon.sendInputToSession(sess.id, "same text", { textOnly: true });
+      const r3 = await pair.localDaemon.sendInputToSession(sess.id, "third distinct", { textOnly: true });
+      const rw = await pair.localDaemon.sendWakeupToSession(sess.id, {
+        id: "wk_a14a_1",
+        channel: "core-sync",
+        threadId: "th_a14a",
+        messageId: "bm_a14a_1",
+        reason: "human_reply",
+        summary: "Board reply during failed import",
+        receivedAt: "2026-12-08T11:00:00.000Z",
+        isHuman: true,
+      });
+      expect(r1).toMatchObject({ queued: true });
+      expect(r2).toMatchObject({ queued: true });
+      expect(r3).toMatchObject({ queued: true });
+      expect(rw).toMatchObject({ queued: true });
+      throw new Error("Simulated refused import before commit");
+    };
+
+    await expect(
+      pair.localDaemon.teleportSession({ target: sess.id, toHost: "remote", gitMode: "none" }),
+    ).rejects.toThrow(/Simulated refused import before commit/);
+
+    // Original source owner MUST retain all 3 private sends (both identical!) + 1 Board wakeup
+    expect(
+      pair.localDaemon.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text),
+    ).toEqual(["same text", "same text", "third distinct"]);
+    const localAfterAbort = (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === sess.id,
+    )!;
+    expect(localAfterAbort.pendingTeleportMove).toBeUndefined();
+    expect(localAfterAbort.queuedWakeups.map((w) => w.messageId)).toEqual(["bm_a14a_1"]);
+
+    // Ordinary retry transfers all 4 items strictly once to destination!
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = undefined;
+    const retryRes = await pair.localDaemon.teleportSession({
+      target: sess.id,
+      toHost: "remote",
+      gitMode: "none",
+    });
+    expect(retryRes.ok).toBe(true);
+    expect(
+      pair.remoteDaemon.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text),
+    ).toEqual(["same text", "same text", "third distinct"]);
+    const remoteAfterRetry = (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === sess.id,
+    )!;
+    expect(remoteAfterRetry.queuedWakeups.map((w) => w.messageId)).toEqual(["bm_a14a_1"]);
+  });
+
+  it("A14@6 (b): same Board messageId observed independently by both hosts across local -> remote -> local round trip yields strictly ONE wakeup", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-a14b-")));
+    const localHome = join(base, "home-local");
+    const localRepo = join(localHome, "work-a14b");
+    mkdirSync(localRepo, { recursive: true });
+
+    const sess = makeClaudeSession({
+      id: "s_a14b",
+      name: "miles-a14b",
+      cwd: localRepo,
+      harnessSessionId: "sid-a14b",
+      desiredState: "running",
+      status: "completed",
+    });
+    seedClaudeTranscript(localHome, localRepo, "sid-a14b", "Round-trip dedupe");
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [sess] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // During local -> remote, local observes Board message `bm_shared_42` with wakeup ID `wk_loc_1`
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = async () => {
+      await pair.localDaemon.sendWakeupToSession(sess.id, {
+        id: "wk_loc_1",
+        channel: "core-sync",
+        threadId: "th_shared",
+        messageId: "bm_shared_42",
+        reason: "mention",
+        summary: "Shared Board post",
+        receivedAt: "2026-12-08T11:01:00.000Z",
+        isHuman: true,
+      });
+    };
+
+    const res1 = await pair.localDaemon.teleportSession({
+      target: sess.id,
+      toHost: "remote",
+      gitMode: "none",
+    });
+    expect(res1.ok).toBe(true);
+
+    // Remote router independently observes the EXACT SAME Board message `bm_shared_42` with a brand-new wakeup ID!
+    const dupOnRemote = await pair.remoteDaemon.sendWakeupToSession(sess.id, {
+      id: "wk_rem_99",
+      channel: "core-sync",
+      threadId: "th_shared",
+      messageId: "bm_shared_42",
+      reason: "mention",
+      summary: "Shared Board post",
+      receivedAt: "2026-12-08T11:01:02.000Z",
+      isHuman: true,
+    });
+    expect(dupOnRemote.queued).toBe(false);
+    expect(dupOnRemote.delivered).toBe(false);
+
+    const remoteSess = (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === sess.id,
+    )!;
+    expect(remoteSess.queuedWakeups.map((w) => w.messageId)).toEqual(["bm_shared_42"]);
+
+    // Now teleport BACK remote -> local, and have local observe `bm_shared_42` AGAIN with yet another wakeup ID!
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = undefined;
+    const res2 = await pair.localDaemon.teleportSession({
+      target: sess.id,
+      toHost: "local",
+      gitMode: "none",
+    });
+    expect(res2.ok).toBe(true);
+
+    const dupBackOnLocal = await pair.localDaemon.sendWakeupToSession(sess.id, {
+      id: "wk_loc_again",
+      channel: "core-sync",
+      threadId: "th_shared",
+      messageId: "bm_shared_42",
+      reason: "mention",
+      summary: "Shared Board post",
+      receivedAt: "2026-12-08T11:01:05.000Z",
+      isHuman: true,
+    });
+    expect(dupBackOnLocal.queued).toBe(false);
+    expect(dupBackOnLocal.delivered).toBe(false);
+
+    const localSess = (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === sess.id,
+    )!;
+    expect(localSess.queuedWakeups).toHaveLength(1);
+    expect(localSess.queuedWakeups[0]!.messageId).toBe("bm_shared_42");
+  });
+
+  it("A14@6 (c): private correction and Board wakeup arriving while handleTeleportFinalize awaits tmux.hasSession both arrive once on destination", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-a14c-")));
+    const localHome = join(base, "home-local");
+    const localRepo = join(localHome, "work-a14c");
+    mkdirSync(localRepo, { recursive: true });
+
+    const sess = makeClaudeSession({
+      id: "s_a14c",
+      name: "miles-a14c",
+      cwd: localRepo,
+      harnessSessionId: "sid-a14c",
+    });
+    seedClaudeTranscript(localHome, localRepo, "sid-a14c", "Finalize race");
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [sess] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // Intercept `localDaemon.tmux.hasSession` during finalize (2nd call: 1st is during export, 2nd is during finalize!)
+    let hasSessionCalls = 0;
+    const origHasSession = pair.localDaemon.tmux.hasSession.bind(pair.localDaemon.tmux);
+    let midFinalizeInputReceipt: { queued: boolean } | undefined;
+    let midFinalizeWakeupReceipt: { queued: boolean } | undefined;
+
+    pair.localDaemon.tmux.hasSession = async (name: string) => {
+      hasSessionCalls += 1;
+      if (hasSessionCalls === 2) {
+        // Inject private correction + Board wakeup RIGHT INSIDE handleTeleportFinalize's await!
+        midFinalizeInputReceipt = await pair.localDaemon.sendInputToSession(
+          sess.id,
+          "arrived during tmux.hasSession",
+          { textOnly: true },
+        );
+        midFinalizeWakeupReceipt = await pair.localDaemon.sendWakeupToSession(sess.id, {
+          id: "wk_tmux_race",
+          channel: "core-sync",
+          threadId: "th_tmux",
+          messageId: "bm_tmux_race",
+          reason: "human_reply",
+          summary: "Wakeup during finalize tmux check",
+          receivedAt: "2026-12-08T11:02:00.000Z",
+          isHuman: true,
+        });
+      }
+      return origHasSession(name);
+    };
+
+    const res = await pair.localDaemon.teleportSession({
+      target: sess.id,
+      toHost: "remote",
+      gitMode: "none",
+    });
+    expect(res.ok).toBe(true);
+    expect(hasSessionCalls).toBeGreaterThanOrEqual(2);
+    expect(midFinalizeInputReceipt).toMatchObject({ queued: true });
+    expect(midFinalizeWakeupReceipt).toMatchObject({ queued: true });
+
+    // Both arrivals MUST land strictly once on destination and source outbox MUST be empty!
+    expect(
+      pair.remoteDaemon.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text),
+    ).toEqual(["arrived during tmux.hasSession"]);
+    const remoteSess = (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === sess.id,
+    )!;
+    expect(remoteSess.queuedWakeups.map((w) => w.messageId)).toEqual(["bm_tmux_race"]);
+    expect(
+      (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+    ).toBeUndefined();
+  });
+
+  it("A14@6 (d): remote -> local return trip with pass, drop-before, and drop-after (including full daemon pair restart from disk) delivers 'bring this home' strictly once and drains remote outbox", async () => {
+    for (const mode of ["pass", "drop-before", "drop-after"] as const) {
+      const base = realpathSync(mkdtempSync(join("/tmp", `hq2-tp-a14d-${mode}-`)));
+      const localHome = join(base, "home-local");
+      const remoteHome = join(base, "home-remote");
+      const remoteRepo = join(remoteHome, "work-return");
+      mkdirSync(remoteRepo, { recursive: true });
+
+      const sess = makeClaudeSession({
+        id: `s_ret_${mode}`,
+        name: `miles-ret-${mode}`,
+        host: "remote",
+        cwd: remoteRepo,
+        harnessSessionId: `sid-ret-${mode}`,
+        teleport: {
+          fromHost: "local",
+          fromCwd: join(localHome, "work-return"),
+          teleportedAt: "2026-12-08T10:00:00.000Z",
+          generation: 1,
+          moveId: "tp_initial",
+          resumeMode: "native",
+        },
+      });
+      seedClaudeTranscript(remoteHome, remoteRepo, `sid-ret-${mode}`, "On remote host");
+
+      let faultFired = false;
+      const pair = await createDaemonPair(base, {
+        remoteState: { sessions: [sess] },
+        onRpc: (method) => {
+          if (method === "session.teleportFinalize" && mode !== "pass" && !faultFired) {
+            faultFired = true;
+            if (mode === "drop-before") {
+              pair.loopback.setOffline(true);
+            }
+            return mode;
+          }
+          return "pass";
+        },
+      });
+
+      const registerCleanup = (
+        dLocal: Hq2Daemon,
+        dRemote: Hq2Daemon,
+        removeDir: boolean,
+      ) => {
+        cleanups.push(async () => {
+          await dLocal.shutdown({ stopSessions: true });
+          await dRemote.shutdown({ stopSessions: true });
+          if (removeDir) rmSync(base, { recursive: true, force: true });
+        });
+      };
+
+      // Inject "bring this home" on REMOTE source while LOCAL target is in onBeforeImportCommit!
+      pair.localDaemon.teleportCoordinator.onBeforeImportCommit = async () => {
+        const rec = await pair.remoteDaemon.sendInputToSession(sess.id, "bring this home", {
+          textOnly: true,
+        });
+        expect(rec).toMatchObject({ queued: true });
+      };
+
+      if (mode === "pass") {
+        registerCleanup(pair.localDaemon, pair.remoteDaemon, true);
+        const res = await pair.localDaemon.teleportSession({
+          target: sess.id,
+          toHost: "local",
+          gitMode: "none",
+        });
+        expect(res.ok).toBe(true);
+        expect(
+          pair.localDaemon.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text),
+        ).toEqual(["bring this home"]);
+        expect(
+          (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.some(
+            (s) => s.id === sess.id,
+          ),
+        ).toBe(false);
+        expect(
+          (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+        ).toBeUndefined();
+      } else if (mode === "drop-before") {
+        registerCleanup(pair.localDaemon, pair.remoteDaemon, true);
+        await expect(
+          pair.localDaemon.teleportSession({
+            target: sess.id,
+            toHost: "local",
+            gitMode: "none",
+          }),
+        ).rejects.toThrow();
+
+        // Local already owns gen 2; remote never ran finalize yet -> reconnect + reconcile drains it!
+        pair.loopback.setOffline(false);
+        await pair.localDaemon["remoteProxies"].get("remote")!.connect();
+        await pair.localDaemon.reconcileTeleportMoves("remote");
+
+        expect(
+          pair.localDaemon.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text),
+        ).toEqual(["bring this home"]);
+        expect(
+          (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.some(
+            (s) => s.id === sess.id,
+          ),
+        ).toBe(false);
+        expect(
+          (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+        ).toBeUndefined();
+      } else {
+        // mode === "drop-after": remote ALREADY ran finalize, spliced session out, persisted committed outbox,
+        // then ack dropped! Now perform a FULL DAEMON PAIR RESTART FROM DISK before reconnecting!
+        await expect(
+          pair.localDaemon.teleportSession({
+            target: sess.id,
+            toHost: "local",
+            gitMode: "none",
+          }),
+        ).rejects.toThrow();
+
+        // Verify remote retired the session AND persisted the outbox on disk before shutdown!
+        expect(
+          (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.some(
+            (s) => s.id === sess.id,
+          ),
+        ).toBe(false);
+        expect(
+          (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id]?.outbox?.length,
+        ).toBe(1);
+
+        // Shut down BOTH daemons cleanly and restart brand-new daemon instances from the same disk state!
+        await pair.localDaemon.shutdown({ stopSessions: true });
+        await pair.remoteDaemon.shutdown({ stopSessions: true });
+
+        const restartedRemote = new Hq2Daemon({
+          hq2Home: pair.remoteHq2Home,
+          homeDir: remoteHome,
+          hostAlias: "remote",
+          registry: createFakeRegistry(),
+          tmux: new TmuxController({
+            socketName: `hq2-tp-rem-r2-${process.pid}-${Date.now()}`,
+            hq2Home: pair.remoteHq2Home,
+          }),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          wakeupFlushDelayMs: 60_000,
+        });
+        const restartedLoopback = createLoopbackTransport(restartedRemote);
+        const restartedLocal = new Hq2Daemon({
+          hq2Home: pair.localHq2Home,
+          homeDir: localHome,
+          hostAlias: "local",
+          registry: createFakeRegistry(),
+          tmux: new TmuxController({
+            socketName: `hq2-tp-loc-r2-${process.pid}-${Date.now()}`,
+            hq2Home: pair.localHq2Home,
+          }),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          wakeupFlushDelayMs: 60_000,
+          spawnRemoteTransport: restartedLoopback.spawnTransport,
+        });
+        registerCleanup(restartedLocal, restartedRemote, true);
+
+        await restartedRemote.start({ listenSocket: false });
+        await restartedLocal.start({ listenSocket: false });
+
+        // Wait for auto-connect triggered by `restartedLocal.start()` (or connect if still offline)
+        const proxy = restartedLocal["remoteProxies"].get("remote")!;
+        const connectDeadline = Date.now() + 5_000;
+        while (proxy.state.status !== "connected" && Date.now() < connectDeadline) {
+          if (proxy.state.status === "offline" || proxy.state.status === "error") {
+            await proxy.connect();
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await restartedLocal.reconcileTeleportMoves("remote");
+
+        expect(
+          restartedLocal.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text),
+        ).toEqual(["bring this home"]);
+        expect(
+          (restartedRemote as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+        ).toBeUndefined();
+
+        // Repeated reconcile is strictly idempotent (zero duplicate delivery)
+        await restartedLocal.reconcileTeleportMoves("remote");
+        expect(
+          restartedLocal.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text),
+        ).toEqual(["bring this home"]);
+      }
+    }
   });
 });

@@ -147,6 +147,23 @@ export type TeleportMovePhase =
   | "committed"
   | "aborted";
 
+export type TeleportOutboxEntry =
+  | {
+      /** Unique per-ingress ID (e.g. `msg-<uuid>`) so identical private sends remain distinct. */
+      id: string;
+      kind: "message";
+      text: string;
+      source?: UserMessageSource;
+      createdAt: string;
+    }
+  | {
+      /** Stable `board:<messageId>` when `wakeup.messageId` is set, else `wake:<wakeup.id>`. */
+      id: string;
+      kind: "wakeup";
+      wakeup: WakeupEvent;
+      createdAt: string;
+    };
+
 export interface TeleportMoveRecord {
   moveId: string;
   sessionId: string;
@@ -161,16 +178,8 @@ export interface TeleportMoveRecord {
   startedAt: string;
   updatedAt: string;
   error?: string;
-  /** Number of queued protocol prompts already captured in the exported bundle (for late-arrival delta). */
-  exportedQueueCount?: number;
-  /** Wakeup IDs already captured in the exported bundle (for late-arrival delta). */
-  exportedWakeupIds?: string[];
-  /** Late protocol prompts that arrived on source after export, persisted until delivered to target. */
-  pendingLateMessages?: PersistedQueuedPrompt[];
-  /** Late Board wakeups that arrived on source after export, persisted until delivered to target. */
-  pendingLateWakeups?: WakeupEvent[];
-  /** Move IDs whose late arrivals were already delivered on target (idempotent dedupe across restarts). */
-  deliveredLateMoveIds?: string[];
+  /** Durable per-move outbox capturing all messages/wakeups arriving while this move is active or finalizing. */
+  outbox?: TeleportOutboxEntry[];
   /** True when the target transcript on disk was staged by this in-flight import (safe to clean up or overwrite on retry). */
   stagedByTeleport?: boolean;
   /** Target transcript path staged during this in-flight import attempt. */
@@ -797,6 +806,8 @@ export interface Hq2DaemonState {
   pendingWorkCleanups?: PendingWorkCleanupRequest[];
   /** Durable teleport move records keyed by sessionId for crash-safe owner/generation reconciliation. */
   teleportMoves?: Record<string, TeleportMoveRecord>;
+  /** Durable per-session delivered outbox & Board message IDs (capped to 500 per session) for cross-host dedupe. */
+  teleportDeliveredIds?: Record<string, string[]>;
 }
 
 export interface PersistedQueuedPrompt {

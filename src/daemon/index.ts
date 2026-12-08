@@ -199,10 +199,12 @@ import {
 } from "./ssh-host.js";
 import {
   TeleportCoordinator,
-  type TeleportDeliverLateParams,
+  type TeleportAckOutboxParams,
+  type TeleportDeliverOutboxParams,
   type TeleportExportParams,
   type TeleportFinalizeParams,
   type TeleportImportParams,
+  wakeupOutboxKey,
 } from "./teleport-coordinator.js";
 import { formatShellCommand, TmuxController } from "./tmux.js";
 import {
@@ -751,6 +753,15 @@ export class Hq2Daemon {
 
   async reconcileTeleportMoves(targetHost?: string): Promise<void> {
     await this.teleportCoordinator.reconcilePendingMoves(targetHost);
+    if (targetHost && targetHost !== "local" && targetHost !== this.hostAlias) {
+      await this.teleportCoordinator.reconcileRemotePendingMoves(targetHost);
+    } else if (!targetHost) {
+      for (const [alias, proxy] of this.remoteProxies.entries()) {
+        if (proxy.state.status === "connected") {
+          await this.teleportCoordinator.reconcileRemotePendingMoves(alias, proxy);
+        }
+      }
+    }
   }
 
   private supportsProtocol(harness: HarnessId): boolean {
@@ -5549,7 +5560,29 @@ export class Hq2Daemon {
     },
   ): Promise<import("../shared/protocol.js").SendInputResult> {
     const resolved = this.findSession(sessionIdOrName);
-    if (!resolved) throw new Error(`Session "${sessionIdOrName}" not found.`);
+    if (!resolved) {
+      // Single choke point: even after session was spliced out on source during `phase === "committed"`,
+      // capture incoming messages directly into the active move outbox!
+      const activeMove = this.teleportCoordinator.findActiveOutboxMove(sessionIdOrName);
+      if (activeMove) {
+        if (options?.literal !== false && input.trim().length > 0) {
+          this.teleportCoordinator.appendOutboxMessage(
+            activeMove.sessionId,
+            input,
+            options?.source,
+          );
+          return { delivered: false, steered: false, queued: true };
+        }
+        return {
+          delivered: false,
+          steered: false,
+          queued: false,
+          rejected: true,
+          error: `Session "${activeMove.sessionName}" is currently teleporting.`,
+        };
+      }
+      throw new Error(`Session "${sessionIdOrName}" not found.`);
+    }
     if (resolved.remoteHost) {
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
       const remoteRes = await proxy.call<
@@ -5570,8 +5603,22 @@ export class Hq2Daemon {
 
     const session = resolved.session;
 
-    // 0. Teleport fence: hold ordinary incoming messages in the queue while a move is in flight
-    //    or unresolved (never start a turn on a fenced source!).
+    // 0. Single durable outbox choke point: whenever this host holds an active teleport move record
+    //    (preparing | exported | importing | committed), append straight to `moveRec.outbox` + saveState
+    //    without touching `protocolManager` queue!
+    if (this.teleportCoordinator.hasActiveOutboxMove(session.id)) {
+      if (options?.literal !== false && input.trim().length > 0) {
+        this.teleportCoordinator.appendOutboxMessage(session.id, input, options?.source);
+        return { delivered: false, steered: false, queued: true };
+      }
+      return {
+        delivered: false,
+        steered: false,
+        queued: false,
+        rejected: true,
+        error: `Session "${session.name}" is currently teleporting.`,
+      };
+    }
     if (this.isSessionTeleportFenced(session)) {
       if (options?.literal !== false && input.trim().length > 0) {
         this.protocolManager.enqueueMessage(session, input, { source: options?.source });
@@ -6075,6 +6122,16 @@ export class Hq2Daemon {
 
     const resolved = this.findSession(sessionId);
     if (!resolved) {
+      // Single choke point: even after session was spliced out on source during `phase === "committed"`,
+      // capture incoming Board wakeups directly into the active move outbox!
+      const activeMove = this.teleportCoordinator.findActiveOutboxMove(sessionId);
+      if (activeMove) {
+        const res = this.teleportCoordinator.appendOutboxWakeup(activeMove.sessionId, event);
+        if (res.duplicate) {
+          return { delivered: false, queued: false, alreadyClaimed: "delivered" };
+        }
+        return { delivered: false, queued: res.queued };
+      }
       return { delivered: false, queued: false };
     }
     if (!resolved.remoteHost && resolved.session.desiredState !== "running") {
@@ -6127,12 +6184,49 @@ export class Hq2Daemon {
     }
 
     const session = resolved.session;
+
+    // Single durable outbox choke point: route wakeups straight into `moveRec.outbox` whenever
+    // this host holds an active teleport move record (preparing | exported | importing | committed).
+    if (this.teleportCoordinator.hasActiveOutboxMove(session.id)) {
+      const res = this.teleportCoordinator.appendOutboxWakeup(session.id, effectiveEvent);
+      if (res.duplicate) {
+        this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        return { delivered: false, queued: false, alreadyClaimed: "delivered" };
+      }
+      this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
+      return { delivered: false, queued: res.queued };
+    }
     if (this.isSessionTeleportFenced(session)) {
       session.queuedWakeups.push(effectiveEvent);
       this.saveState();
       this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
       return { delivered: false, queued: true };
     }
+
+    // Cross-host / cross-generation Board messageId dedupe: never queue or deliver the same
+    // Board message twice when observed independently by both hosts across a teleport round trip.
+    const incomingBoardMsgId = effectiveEvent.messageId?.trim();
+    if (incomingBoardMsgId) {
+      const boardKey = `board:${incomingBoardMsgId}`;
+      const alreadyInQueue = session.queuedWakeups.some(
+        (w) =>
+          w.messageId?.trim() === incomingBoardMsgId ||
+          w.messages?.some((m) => m.id === incomingBoardMsgId),
+      );
+      if (alreadyInQueue || this.teleportCoordinator.hasDeliveredId(session.id, boardKey)) {
+        this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        return { delivered: false, queued: false, alreadyClaimed: "delivered" };
+      }
+    }
+
+    const recordBoardWakeupObserved = () => {
+      const ids: string[] = [wakeupOutboxKey(effectiveEvent)];
+      for (const m of effectiveEvent.messages ?? []) {
+        if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+      }
+      this.teleportCoordinator.recordDeliveredIds(session.id, ids);
+    };
+
     try {
       const inProtocol = session.runtimeMode === "protocol";
       this.syncClaudeControlModel(session);
@@ -6187,7 +6281,9 @@ export class Hq2Daemon {
                 },
               );
               if (steerOutcome.status === "steered") {
+                recordBoardWakeupObserved();
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+                this.saveState();
                 return { delivered: true, steered: true, queued: false };
               }
               if (steerOutcome.status === "rejected") {
@@ -6204,6 +6300,7 @@ export class Hq2Daemon {
               }
             }
             coalesceWakeup(session.queuedWakeups, effectiveEvent);
+            recordBoardWakeupObserved();
             this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
             this.saveState();
             this.broadcast({ type: "session.updated", session });
@@ -6225,6 +6322,7 @@ export class Hq2Daemon {
           }
         }
         coalesceWakeup(session.queuedWakeups, effectiveEvent);
+        recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         this.saveState();
         this.broadcast({ type: "session.updated", session });
@@ -6252,7 +6350,9 @@ export class Hq2Daemon {
         await this.protocolManager.sendMessage(session, promptText, {
           source: { kind: "board", channel: ch, label: effectiveEvent.reason },
         });
+        recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        this.saveState();
         return { delivered: true, queued: false };
       }
 
@@ -6268,7 +6368,9 @@ export class Hq2Daemon {
         await this.protocolManager.sendMessage(session, promptText, {
           source: { kind: "board", channel: ch, label: effectiveEvent.reason },
         });
+        recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        this.saveState();
         return { delivered: true, queued: false };
       }
 
@@ -6279,6 +6381,7 @@ export class Hq2Daemon {
       session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = cleanChannel;
       session.lastActivityAt = new Date().toISOString();
+      recordBoardWakeupObserved();
       this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
       this.saveState();
       this.broadcast({ type: "session.updated", session });
@@ -10285,10 +10388,14 @@ export class Hq2Daemon {
         return this.teleportCoordinator.handleTeleportImport(params as TeleportImportParams);
       case "session.teleportFinalize":
         return this.teleportCoordinator.handleTeleportFinalize(params as TeleportFinalizeParams);
-      case "session.teleportDeliverLate":
-        return this.teleportCoordinator.handleTeleportDeliverLate(
-          params as TeleportDeliverLateParams,
+      case "session.teleportListPendingMoves":
+        return this.teleportCoordinator.handleTeleportListPendingMoves();
+      case "session.teleportDeliverOutbox":
+        return this.teleportCoordinator.handleTeleportDeliverOutbox(
+          params as TeleportDeliverOutboxParams,
         );
+      case "session.teleportAckOutbox":
+        return this.teleportCoordinator.handleTeleportAckOutbox(params as TeleportAckOutboxParams);
       case "session.teleportReconcile":
         return this.teleportCoordinator.handleTeleportReconcile(params as TeleportReconcileParams);
       case "session.capture":
@@ -11029,9 +11136,9 @@ export class Hq2Daemon {
       // Older remote daemon without workspace.getAllLocalConversations
     }
 
-    // Reconcile any unresolved teleport moves (both outbound local -> alias and remote -> target)
+    // Reconcile any unresolved teleport moves & stranded outboxes on BOTH local and remote host
     await this.teleportCoordinator.reconcilePendingMoves(alias).catch(() => {});
-    await this.teleportCoordinator.reconcileRemoteFencedSessions(alias, p).catch(() => {});
+    await this.teleportCoordinator.reconcileRemotePendingMoves(alias, p).catch(() => {});
   }
 
   private requireRemoteProxy(alias: string): RemoteHostProxy {
@@ -11258,6 +11365,10 @@ export class Hq2Daemon {
         teleportMoves:
           parsed.teleportMoves && typeof parsed.teleportMoves === "object"
             ? parsed.teleportMoves
+            : undefined,
+        teleportDeliveredIds:
+          parsed.teleportDeliveredIds && typeof parsed.teleportDeliveredIds === "object"
+            ? parsed.teleportDeliveredIds
             : undefined,
       };
     }
