@@ -406,6 +406,13 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
     if (session.harnessSessionPersisted || session.importedFrom) {
       return this.hasPersistedTranscript(sessionId, session.cwd);
     }
+    return this.hasConversationOnDisk(session);
+  }
+
+  /** `<harnessSessionId>.jsonl` exists, whether or not hq2 recorded a finished turn. */
+  hasConversationOnDisk(session: AgentSession): boolean {
+    const sessionId = session.harnessSessionId;
+    if (!sessionId) return false;
     return this.findTranscriptFile(sessionId, session.cwd) !== null;
   }
 
@@ -533,7 +540,9 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
     ];
 
     let preassignedSessionId = session.harnessSessionId;
-    if (session.importedFrom?.forked && !session.harnessSessionPersisted) {
+    // Fork from the original only until the fork has its own conversation; after that (even if a
+    // restart interrupted its first turn) resume the fork itself: forking again collides with its id.
+    if (session.importedFrom?.forked && !session.harnessSessionPersisted && !this.hasConversationOnDisk(session)) {
       preassignedSessionId = session.harnessSessionId ?? randomUUID();
       argv.push(
         "--resume",

@@ -6193,7 +6193,12 @@ export class Hq2Daemon {
 
         let built: BuiltHarnessCommand;
         let launchedExisting = false;
-        if (session.importedFrom?.forked && !session.harnessSessionPersisted) {
+        // The harness may have saved the conversation even though hq2 never recorded a finished
+        // turn (a restart during the first turn): resume it rather than starting or re-forking.
+        const conversationOnDisk = this.registry.has(session.harness)
+          ? this.registry.get(session.harness).hasConversationOnDisk?.(session) === true
+          : false;
+        if (session.importedFrom?.forked && !session.harnessSessionPersisted && !conversationOnDisk) {
           built = await this.buildHarnessLaunch(session, "import", {
             originalSessionId: session.importedFrom.originalSessionId,
             fork: true,
@@ -6201,7 +6206,7 @@ export class Hq2Daemon {
           launchedExisting = true;
         } else if (
           session.harnessSessionId &&
-          (session.harnessSessionPersisted || session.importedFrom)
+          (session.harnessSessionPersisted || session.importedFrom || conversationOnDisk)
         ) {
           built = await this.buildHarnessLaunch(session, "resume");
           launchedExisting = true;
