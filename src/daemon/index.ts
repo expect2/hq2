@@ -10041,15 +10041,23 @@ export class Hq2Daemon {
           session.queuedMessagesCount = 0;
           continue;
         }
-        if (
-          session.desiredState !== "running" ||
-          !Array.isArray(items) ||
-          !this.supportsProtocol(session.harness)
-        ) {
+        if (!Array.isArray(items) || !this.supportsProtocol(session.harness)) {
           session.queuedMessagesCount = 0;
           continue;
         }
-        this.protocolManager.restoreQueue(session, items);
+        // Running sessions restore their full queue; stopped sessions drop ordinary stale
+        // prompts but retain explicitly marked durable receipts (e.g. teleported outbox items)
+        // without starting the stopped agent.
+        const toRestore =
+          session.desiredState === "running"
+            ? items
+            : items.filter((item) => item?.preserveAcrossRestart === true);
+        if (toRestore.length === 0) {
+          session.queuedMessagesCount = 0;
+          continue;
+        }
+        this.protocolManager.restoreQueue(session, toRestore);
+        session.queuedMessagesCount = toRestore.length;
         restoredIds.push(sessionId);
       }
     } finally {

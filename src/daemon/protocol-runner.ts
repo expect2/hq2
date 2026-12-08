@@ -475,11 +475,14 @@ export class ProtocolSessionManager {
 
   /** Copy of a session's queue, for persisting across daemon restarts. */
   getQueueSnapshot(sessionId: string): QueuedPrompt[] {
-    return (this.entries.get(sessionId)?.queue ?? []).map(({ text, source, queuedAt }) => ({
-      text,
-      source,
-      queuedAt,
-    }));
+    return (this.entries.get(sessionId)?.queue ?? []).map(
+      ({ text, source, queuedAt, preserveAcrossRestart }) => ({
+        text,
+        source,
+        queuedAt,
+        ...(preserveAcrossRestart ? { preserveAcrossRestart: true } : {}),
+      }),
+    );
   }
 
   /** Appends previously persisted prompts to a session's queue without starting a turn. */
@@ -530,7 +533,7 @@ export class ProtocolSessionManager {
   enqueueMessage(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource },
+    options?: { source?: UserMessageSource; preserveAcrossRestart?: boolean },
   ): boolean {
     const trimmed = prompt.trim();
     if (!trimmed) return false;
@@ -539,6 +542,7 @@ export class ProtocolSessionManager {
       text: trimmed,
       source: options?.source,
       queuedAt: new Date().toISOString(),
+      ...(options?.preserveAcrossRestart ? { preserveAcrossRestart: true } : {}),
     });
     this.hooks.onQueueChanged(session.id, entry.queue.length);
     return true;

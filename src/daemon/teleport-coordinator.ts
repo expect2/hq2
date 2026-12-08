@@ -818,6 +818,7 @@ export class TeleportCoordinator {
           targetHost,
           session.id,
           moveId,
+          fromGeneration,
           nextGeneration,
           importErr instanceof Error ? importErr.message : String(importErr),
         );
@@ -880,6 +881,7 @@ export class TeleportCoordinator {
     targetHost: string,
     sessionId: string,
     moveId: string,
+    fromGeneration: number,
     expectedGeneration: number,
     reason: string,
   ): Promise<"committed" | "aborted" | "pending"> {
@@ -936,8 +938,21 @@ export class TeleportCoordinator {
           } satisfies TeleportFinalizeParams,
           TELEPORT_CONTROL_TIMEOUT_MS,
         );
+        if (rec.outbox && rec.outbox.length > 0) {
+          await this.deliverOutboxLoop(
+            targetHost,
+            sourceHost,
+            sessionId,
+            moveId,
+            fromGeneration,
+            rec.outbox,
+          );
+        }
         if (!this.isLocalHostAlias(sourceHost)) {
           await this.host.refreshRemoteSnapshot(sourceHost);
+        }
+        if (!this.isLocalHostAlias(targetHost)) {
+          await this.host.refreshRemoteSnapshot(targetHost);
         }
         this.host.broadcastSnapshot();
         return "aborted";
@@ -1234,6 +1249,7 @@ export class TeleportCoordinator {
         .map((q) => ({
           text: q.text,
           ...(q.source ? { source: q.source } : {}),
+          preserveAcrossRestart: true,
         }));
 
       // Carry delivered IDs + Board keys of already-queued wakeups in the bundle so target
@@ -1523,6 +1539,7 @@ export class TeleportCoordinator {
         queuedPrompts.push({
           text: bundle.handoffPrompt,
           source: { kind: "system", label: "teleport-handoff" },
+          preserveAcrossRestart: true,
         });
       }
       for (const q of bundle.queuedMessages ?? []) {
@@ -1530,6 +1547,7 @@ export class TeleportCoordinator {
           queuedPrompts.push({
             text: q.text,
             ...(q.source ? { source: q.source } : {}),
+            preserveAcrossRestart: true,
           });
         }
       }
@@ -1598,11 +1616,21 @@ export class TeleportCoordinator {
         }
       }
 
-      if (state.teleportMoves?.[sessionId]?.moveId === bundle.moveId && !leftStagedOnDisk) {
-        const nextMoves = { ...state.teleportMoves };
-        delete nextMoves[sessionId];
-        state.teleportMoves = Object.keys(nextMoves).length > 0 ? nextMoves : undefined;
-        this.host.saveState();
+      const hasTargetOutbox = (moveRecord.outbox?.length ?? 0) > 0;
+      if (state.teleportMoves?.[sessionId]?.moveId === bundle.moveId) {
+        if (hasTargetOutbox) {
+          // Preserve accepted target-side inputs in a durable `aborted` outbox so the
+          // coordinator or reconnect reconciliation delivers them back to `sourceHost`!
+          moveRecord.phase = "aborted";
+          moveRecord.updatedAt = new Date().toISOString();
+          state.teleportMoves = { ...(state.teleportMoves ?? {}), [sessionId]: moveRecord };
+          this.host.saveState();
+        } else if (!leftStagedOnDisk) {
+          const nextMoves = { ...state.teleportMoves };
+          delete nextMoves[sessionId];
+          state.teleportMoves = Object.keys(nextMoves).length > 0 ? nextMoves : undefined;
+          this.host.saveState();
+        }
       }
       throw err;
     } finally {
@@ -1798,7 +1826,12 @@ export class TeleportCoordinator {
       }
       if (entry.kind === "message") {
         if (entry.text && entry.text.trim().length > 0) {
-          if (this.host.protocolManager.enqueueMessage(session, entry.text, { source: entry.source })) {
+          if (
+            this.host.protocolManager.enqueueMessage(session, entry.text, {
+              source: entry.source,
+              preserveAcrossRestart: true,
+            })
+          ) {
             deliveredMessages += 1;
           }
         }
@@ -1839,9 +1872,13 @@ export class TeleportCoordinator {
   ): Promise<TeleportDeliverOutboxResult> {
     const state = this.host.getState();
     const session = state.sessions.find((s) => s.id === params.sessionId);
-    if (!session || (session.teleport?.generation ?? 0) < params.expectedGeneration) {
+    if (
+      !session ||
+      session.pendingTeleportMove ||
+      (session.teleport?.generation ?? 0) < params.expectedGeneration
+    ) {
       throw new Error(
-        `Target host "${this.host.hostAlias}" does not own session "${params.sessionId}" at generation >= ${params.expectedGeneration}.`,
+        `Target host "${this.host.hostAlias}" does not own unfenced session "${params.sessionId}" at generation >= ${params.expectedGeneration}.`,
       );
     }
 
@@ -1887,7 +1924,16 @@ export class TeleportCoordinator {
     const remaining = remainingEntries.length;
     const sessionStillPresent = state.sessions.some((s) => s.id === params.sessionId);
 
-    if (moveRec.phase === "committed" && remaining === 0 && !sessionStillPresent) {
+    const leftStagedOnDisk =
+      Boolean(moveRec.stagedByTeleport && moveRec.stagedTranscriptPath) &&
+      existsSync(moveRec.stagedTranscriptPath!);
+
+    if (
+      (moveRec.phase === "committed" || moveRec.phase === "aborted") &&
+      remaining === 0 &&
+      !sessionStillPresent &&
+      !leftStagedOnDisk
+    ) {
       this.deleteMoveRecord(params.sessionId);
       this.host.saveState();
       return { ok: true, remaining: 0, cleanedUp: true };
@@ -1994,7 +2040,12 @@ export class TeleportCoordinator {
       const stillPresent =
         Boolean(moveRec.stagedByTeleport && moveRec.stagedTranscriptPath) &&
         existsSync(moveRec.stagedTranscriptPath!);
-      if (!stillPresent) {
+      const outbox = [...(moveRec.outbox ?? [])];
+      if (outbox.length > 0) {
+        moveRec.phase = "aborted";
+        moveRec.updatedAt = new Date().toISOString();
+        this.host.saveState();
+      } else if (!stillPresent) {
         this.deleteMoveRecord(params.sessionId);
         this.host.saveState();
       }
@@ -2002,8 +2053,17 @@ export class TeleportCoordinator {
         owned: false,
         moveId: moveRec.moveId,
         phase: "aborted",
+        ...(outbox.length > 0 ? { outbox } : {}),
       };
     }
+
+    const abortedOutbox =
+      moveRec &&
+      moveRec.moveId === params.moveId &&
+      moveRec.phase === "aborted" &&
+      (moveRec.outbox?.length ?? 0) > 0
+        ? [...moveRec.outbox!]
+        : undefined;
 
     return {
       owned: false,
@@ -2012,6 +2072,7 @@ export class TeleportCoordinator {
         : {}),
       ...(moveRec?.moveId ? { moveId: moveRec.moveId } : {}),
       ...(moveRec?.phase ? { phase: moveRec.phase } : {}),
+      ...(abortedOutbox ? { outbox: abortedOutbox } : {}),
     };
   }
 
@@ -2032,13 +2093,39 @@ export class TeleportCoordinator {
       return;
     }
 
-    // Only reconcile moves where `holdingHost` is the source host of the move
-    if (this.canonicalHostAlias(moveRec.sourceHost) !== this.canonicalHostAlias(holdingHost)) {
+    const isSource =
+      this.canonicalHostAlias(moveRec.sourceHost) === this.canonicalHostAlias(holdingHost);
+    const isAbortedTarget =
+      moveRec.phase === "aborted" &&
+      this.canonicalHostAlias(moveRec.targetHost) === this.canonicalHostAlias(holdingHost);
+
+    if (!isSource && !isAbortedTarget) {
       return;
     }
 
     this.reconcilingSessions.add(sessionId);
     try {
+      if (isAbortedTarget) {
+        if ((moveRec.outbox?.length ?? 0) > 0) {
+          await this.deliverOutboxLoop(
+            holdingHost,
+            moveRec.sourceHost,
+            sessionId,
+            moveId,
+            moveRec.fromGeneration,
+            moveRec.outbox,
+          );
+        } else {
+          await this.callHost<TeleportAckOutboxResult>(
+            holdingHost,
+            "session.teleportAckOutbox",
+            { sessionId, moveId, ackedIds: [] } satisfies TeleportAckOutboxParams,
+            TELEPORT_CONTROL_TIMEOUT_MS,
+          );
+        }
+        return;
+      }
+
       if (moveRec.phase === "committed") {
         if ((moveRec.outbox?.length ?? 0) > 0) {
           await this.deliverOutboxLoop(
@@ -2104,6 +2191,16 @@ export class TeleportCoordinator {
             } satisfies TeleportFinalizeParams,
             TELEPORT_CONTROL_TIMEOUT_MS,
           );
+          if (res.outbox && res.outbox.length > 0) {
+            await this.deliverOutboxLoop(
+              targetHost,
+              holdingHost,
+              sessionId,
+              moveId,
+              moveRec.fromGeneration,
+              res.outbox,
+            );
+          }
         }
       }
     } catch {
@@ -2144,11 +2241,15 @@ export class TeleportCoordinator {
     }
 
     for (const rec of moveRecords.values()) {
-      if (
-        onlyTargetHost &&
-        this.canonicalHostAlias(rec.targetHost) !== this.canonicalHostAlias(onlyTargetHost)
-      ) {
-        continue;
+      if (onlyTargetHost) {
+        const peerMatchesTarget =
+          this.canonicalHostAlias(rec.targetHost) === this.canonicalHostAlias(onlyTargetHost);
+        const peerMatchesAbortedSource =
+          rec.phase === "aborted" &&
+          this.canonicalHostAlias(rec.sourceHost) === this.canonicalHostAlias(onlyTargetHost);
+        if (!peerMatchesTarget && !peerMatchesAbortedSource) {
+          continue;
+        }
       }
       await this.reconcileMoveRecord(this.host.hostAlias, rec);
     }
@@ -2248,6 +2349,7 @@ export class TeleportCoordinator {
         if (entry.kind === "message") {
           this.host.protocolManager.enqueueMessage(session, entry.text, {
             source: entry.source,
+            preserveAcrossRestart: true,
           });
         } else if (entry.kind === "wakeup") {
           const w = entry.wakeup;

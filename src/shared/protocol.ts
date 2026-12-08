@@ -282,6 +282,8 @@ export interface TeleportReconcileResult {
   generation?: number;
   moveId?: string;
   phase?: TeleportMovePhase;
+  /** Outbox entries still held on the queried host (e.g. target-side aborted import outbox). */
+  outbox?: TeleportOutboxEntry[];
 }
 
 export interface AgentSession {
@@ -831,6 +833,8 @@ export interface PersistedQueuedPrompt {
   text: string;
   source?: UserMessageSource;
   queuedAt?: string;
+  /** Keep queued across daemon restarts even when `desiredState === "stopped"` (e.g. teleported receipts). */
+  preserveAcrossRestart?: boolean;
 }
 
 export interface DaemonSnapshot {

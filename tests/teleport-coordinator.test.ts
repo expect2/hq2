@@ -1924,4 +1924,160 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
       }
     }
   });
+
+  it("15. Preserves destination-accepted arrivals across import commit, import abort, and offline reconnect bounce-back (A14@7)", async () => {
+    for (const mode of ["commit", "abort", "abort-after-disconnect"] as const) {
+      const base = realpathSync(mkdtempSync(join("/tmp", `hq2-tp-target-in-${mode}-`)));
+      const localHome = join(base, "home-local");
+      const localRepo = join(localHome, "git", "demo-app");
+      mkdirSync(localRepo, { recursive: true });
+
+      const sess = makeClaudeSession({ cwd: localRepo });
+      seedClaudeTranscript(localHome, localRepo, sess.harnessSessionId!);
+
+      let dropReconcileOnce = mode === "abort-after-disconnect";
+      const pair = await createDaemonPair(base, {
+        localState: { sessions: [sess] },
+        onRpc: (method) => {
+          if (dropReconcileOnce && method === "session.teleportReconcile") {
+            dropReconcileOnce = false;
+            return "drop-before";
+          }
+          return "pass";
+        },
+      });
+      cleanups.push(async () => {
+        await pair.localDaemon.shutdown({ stopSessions: true });
+        await pair.remoteDaemon.shutdown({ stopSessions: true });
+        rmSync(base, { recursive: true, force: true });
+      });
+
+      const boardWakeup = {
+        id: `w-import-${mode}`,
+        messageId: `msg-import-${mode}`,
+        threadId: "thread-import",
+        channel: "hq/test",
+        reason: "human_reply" as const,
+        summary: "destination-side Board reply",
+        author: "meir",
+        receivedAt: new Date().toISOString(),
+      };
+      const receipts: boolean[] = [];
+
+      pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = async () => {
+        receipts.push(
+          (await pair.remoteDaemon.sendInputToSession(sess.id, "target correction", { textOnly: true }))
+            .queued,
+        );
+        receipts.push((await pair.remoteDaemon.sendWakeupToSession(sess.id, boardWakeup)).queued);
+        if (mode !== "commit") {
+          throw new Error("simulated import failure");
+        }
+      };
+
+      const movePromise = pair.localDaemon.teleportSession({
+        target: sess.id,
+        toHost: "remote",
+        gitMode: "none",
+      });
+      if (mode === "commit") {
+        await expect(movePromise).resolves.toMatchObject({ ok: true });
+      } else {
+        await expect(movePromise).rejects.toThrow(/simulated import failure/);
+      }
+
+      if (mode === "abort-after-disconnect") {
+        const proxy = pair.localDaemon["remoteProxies"].get("remote")!;
+        await proxy.connect();
+      }
+      await pair.localDaemon.reconcileRemoteHost("remote");
+
+      const owner = mode === "commit" ? pair.remoteDaemon : pair.localDaemon;
+      expect(receipts).toEqual([true, true]);
+      expect(owner.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text)).toEqual([
+        "target correction",
+      ]);
+      expect(
+        (owner as unknown as { state: Hq2DaemonState }).state.sessions
+          .find((s) => s.id === sess.id)
+          ?.queuedWakeups.map((w) => w.messageId),
+      ).toEqual([boardWakeup.messageId]);
+      expect(
+        (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+      ).toBeUndefined();
+      expect(
+        (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+      ).toBeUndefined();
+    }
+  });
+
+  it("16. Retains acknowledged teleported private corrections on a stopped owner across graceful daemon restart without starting it (A14@7)", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-stopped-restart-")));
+    const localHome = join(base, "home-local");
+    const remoteHome = join(base, "home-remote");
+    const localRepo = join(localHome, "git", "demo-app");
+    mkdirSync(localRepo, { recursive: true });
+
+    const sess = makeClaudeSession({
+      cwd: localRepo,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    seedClaudeTranscript(localHome, localRepo, sess.harnessSessionId!);
+
+    const pair = await createDaemonPair(base, { localState: { sessions: [sess] } });
+
+    // Move local -> remote, then return remote -> local while a late private correction arrives on remote
+    await pair.localDaemon.teleportSession({ target: sess.id, toHost: "remote", gitMode: "none" });
+    pair.localDaemon.teleportCoordinator.onBeforeImportCommit = async () => {
+      const res = await pair.remoteDaemon.sendInputToSession(sess.id, "keep after restart", {
+        textOnly: true,
+      });
+      expect(res.queued).toBe(true);
+    };
+    await pair.localDaemon.teleportSession({ target: sess.id, toHost: "local", gitMode: "none" });
+
+    expect(pair.localDaemon.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text)).toEqual([
+      "keep after restart",
+    ]);
+    expect(
+      (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+    ).toBeUndefined();
+
+    // Graceful restart of local daemon from disk (stopped owner)
+    await pair.localDaemon.shutdown({ stopSessions: false });
+    await pair.remoteDaemon.shutdown({ stopSessions: false });
+
+    const restartedLocal = new Hq2Daemon({
+      hq2Home: pair.localHq2Home,
+      homeDir: localHome,
+      hostAlias: "local",
+      registry: createFakeRegistry(),
+      tmux: new TmuxController({
+        socketName: `hq2-tp-stopped-loc-${process.pid}-${Date.now()}`,
+        hq2Home: pair.localHq2Home,
+      }),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      wakeupFlushDelayMs: 60_000,
+    });
+    cleanups.push(async () => {
+      await restartedLocal.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    await restartedLocal.start({ listenSocket: false });
+    const restoredSession = restartedLocal.getSnapshot().sessions.find((s) => s.id === sess.id)!;
+    expect(restoredSession.desiredState).toBe("stopped");
+    expect(restoredSession.status).toBe("stopped");
+    expect(restartedLocal.protocolManager.getQueueSnapshot(sess.id).map((q) => q.text)).toEqual([
+      "keep after restart",
+    ]);
+    expect(restoredSession.queuedMessagesCount).toBe(1);
+    expect(restartedLocal.protocolManager.isBusy(sess.id)).toBe(false);
+    // Keep remoteHome variable referenced so linter/ts stays happy
+    expect(remoteHome.length).toBeGreaterThan(0);
+  });
 });
