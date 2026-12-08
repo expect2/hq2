@@ -2212,5 +2212,125 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
         "D_NEW_FRESH",
       ]);
     });
+
+    it("renders distinct per-edit scope for MultiEdit batches and fails closed on incomplete MultiEdit batches (A48@4)", () => {
+      const renderBatch = (firstAppliesToAll: boolean) => {
+        const requests: PendingInteraction[] = [];
+        const driver = new ClaudeStreamDriver({
+          callbacks: { onInteractionRequest: (req: PendingInteraction) => requests.push(req) },
+        } as unknown as ClaudeStreamDriverOptions);
+        driver["handleLine"](
+          JSON.stringify({
+            type: "control_request",
+            request_id: "batch-review",
+            request: {
+              subtype: "can_use_tool",
+              tool_name: "MultiEdit",
+              input: {
+                file_path: "schedule.md",
+                edits: [
+                  { old_string: "Monday", new_string: "Tuesday", replace_all: firstAppliesToAll },
+                  { old_string: "Friday", new_string: "Saturday", replace_all: !firstAppliesToAll },
+                ],
+              },
+            },
+          }),
+        );
+        expect(requests).toHaveLength(1);
+        const interaction = requests[0]!;
+        const scope = classifySingleActionApproval(interaction);
+        expect(scope.eligible).toBe(true);
+        return buildApprovalCard({
+          agentName: "Writer",
+          host: "local",
+          sessionId: "writer",
+          interaction,
+          singleActionEligible: scope.eligible,
+          scopeNote: scope.scopeNote,
+        });
+      };
+
+      const allMondays = renderBatch(true);
+      const allFridays = renderBatch(false);
+      expect(allMondays.blocks.some((b) => b.type === "actions")).toBe(true);
+      expect(allFridays.blocks.some((b) => b.type === "actions")).toBe(true);
+
+      const visibleA = allMondays.blocks.filter((b) => b.type !== "actions");
+      const visibleB = allFridays.blocks.filter((b) => b.type !== "actions");
+      expect(visibleA).not.toEqual(visibleB);
+
+      const textA = JSON.stringify(visibleA);
+      expect(textA).toContain("Edit 1 of 2* _(replaces all occurrences)_");
+      expect(textA).toContain("Edit 2 of 2* _(single occurrence)_");
+      const textB = JSON.stringify(visibleB);
+      expect(textB).toContain("Edit 1 of 2* _(single occurrence)_");
+      expect(textB).toContain("Edit 2 of 2* _(replaces all occurrences)_");
+
+      // Incomplete / malformed MultiEdit batches fail closed to hq2 Activity (ZERO action buttons)
+      expect(
+        extractProposedEditFromToolInput("MultiEdit", {
+          file_path: "schedule.md",
+          edits: [
+            { old_string: "Monday", new_string: "Tuesday" },
+            { old_string: "Friday" }, // missing new_string
+          ],
+        }),
+      ).toBeUndefined();
+
+      expect(
+        extractProposedEditFromToolInput("MultiEdit", {
+          file_path: "schedule.md",
+          edits: [{ old_string: "Monday", new_string: "Tuesday" }, null],
+        }),
+      ).toBeUndefined();
+
+      const missingOldBatch = extractProposedEditFromToolInput("MultiEdit", {
+        file_path: "schedule.md",
+        edits: [
+          { old_string: "Monday", new_string: "Tuesday" },
+          { new_string: "Saturday" }, // missing old_string
+        ],
+      });
+      const missingOldInteraction: PendingInteraction = {
+        id: "i-multi-missing-old",
+        kind: "permission",
+        toolName: "MultiEdit",
+        title: "Edit schedule.md",
+        detail: "schedule.md",
+        proposedEdit: missingOldBatch,
+        options: [
+          { id: "allow", label: "Allow once", decision: "allow" },
+          { id: "deny", label: "Deny", decision: "deny" },
+        ],
+        requestedAt: "2026-12-08T10:00:00.000Z",
+      };
+      expect(classifySingleActionApproval(missingOldInteraction).eligible).toBe(false);
+      expect(
+        buildApprovalCard({
+          agentName: "Writer",
+          host: "local",
+          sessionId: "writer",
+          interaction: missingOldInteraction,
+          singleActionEligible: true,
+        }).blocks.some((b) => b.type === "actions"),
+      ).toBe(false);
+
+      // Flattened MultiEdit lacking per-edit `edits[]` array also fails closed
+      const flattenedMultiEdit: PendingInteraction = {
+        ...missingOldInteraction,
+        id: "i-multi-flattened",
+        proposedEdit: { filePath: "schedule.md", oldText: "Monday", newText: "Tuesday" },
+      };
+      expect(classifySingleActionApproval(flattenedMultiEdit).eligible).toBe(false);
+      expect(
+        buildApprovalCard({
+          agentName: "Writer",
+          host: "local",
+          sessionId: "writer",
+          interaction: flattenedMultiEdit,
+          singleActionEligible: true,
+        }).blocks.some((b) => b.type === "actions"),
+      ).toBe(false);
+    });
   });
 });

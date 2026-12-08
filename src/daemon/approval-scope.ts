@@ -18,6 +18,7 @@ const FILE_MODIFICATION_TOOL_RE =
   /\b(?:file\s*change|edit|write|patch|apply_patch|multiedit|notebookedit)\b/i;
 const FILE_MODIFICATION_TITLE_RE = /approve\s+file\s+changes?/i;
 const FILE_WRITE_TOOL_RE = /\b(?:write|write_file|create_file)\b/i;
+const MULTI_EDIT_TOOL_RE = /\bmultiedit\b/i;
 
 function isFileModificationInteraction(interaction: PendingInteraction): boolean {
   return (
@@ -29,6 +30,20 @@ function isFileModificationInteraction(interaction: PendingInteraction): boolean
 function hasCompleteProposedEdit(interaction: PendingInteraction): boolean {
   const edit = interaction.proposedEdit;
   if (!edit || typeof edit.filePath !== "string" || !edit.filePath.trim()) {
+    return false;
+  }
+  if (edit.edits !== undefined) {
+    if (!Array.isArray(edit.edits) || edit.edits.length === 0) {
+      return false;
+    }
+    return edit.edits.every(
+      (entry) =>
+        Boolean(entry) &&
+        typeof entry.newText === "string" &&
+        typeof entry.oldText === "string",
+    );
+  }
+  if (MULTI_EDIT_TOOL_RE.test(interaction.toolName ?? "")) {
     return false;
   }
   if (typeof edit.newText !== "string") {

@@ -12,11 +12,18 @@ export interface SlackInteractionOption {
   nativeKind?: string;
 }
 
+export interface SlackProposedEditItem {
+  oldText?: string;
+  newText: string;
+  replaceAll?: boolean;
+}
+
 export interface SlackProposedEdit {
   filePath?: string;
   oldText?: string;
   newText?: string;
   replaceAll?: boolean;
+  edits?: SlackProposedEditItem[];
 }
 
 export interface SlackPendingInteraction {

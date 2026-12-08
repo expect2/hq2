@@ -342,36 +342,53 @@ export function extractProposedEditFromToolInput(
   if (edits && edits.length > 0) {
     const oldParts: string[] = [];
     const newParts: string[] = [];
+    const parsedEdits: Array<{ oldText?: string; newText: string; replaceAll?: boolean }> = [];
     let anyReplaceAll = topReplaceAll;
     for (const item of edits) {
-      if (!item || typeof item !== "object") continue;
-      const e = item as Record<string, unknown>;
-      if (e.replace_all === true || e.replaceAll === true) {
-        anyReplaceAll = true;
+      if (!item || typeof item !== "object") {
+        // Fail closed — never silently drop an entry from a batched edit
+        return undefined;
       }
+      const e = item as Record<string, unknown>;
       const o =
         typeof e.old_string === "string"
           ? e.old_string
-          : typeof e.Target === "string"
-            ? e.Target
-            : "";
+          : typeof e.oldText === "string"
+            ? e.oldText
+            : typeof e.Target === "string"
+              ? e.Target
+              : undefined;
       const n =
         typeof e.new_string === "string"
           ? e.new_string
-          : typeof e.Replacement === "string"
-            ? e.Replacement
-            : undefined;
-      if (n !== undefined) {
-        oldParts.push(o);
-        newParts.push(n);
+          : typeof e.newText === "string"
+            ? e.newText
+            : typeof e.Replacement === "string"
+              ? e.Replacement
+              : undefined;
+      if (n === undefined) {
+        // Fail closed — never silently drop an incomplete entry from a batched edit
+        return undefined;
       }
+      const itemReplaceAll = topReplaceAll || e.replace_all === true || e.replaceAll === true;
+      if (itemReplaceAll) {
+        anyReplaceAll = true;
+      }
+      parsedEdits.push({
+        ...(o !== undefined ? { oldText: o } : {}),
+        newText: n,
+        ...(itemReplaceAll ? { replaceAll: true } : {}),
+      });
+      oldParts.push(o ?? "");
+      newParts.push(n);
     }
-    if (newParts.length > 0) {
+    if (parsedEdits.length > 0) {
       return {
         filePath,
         oldText: oldParts.join("\n...\n"),
         newText: newParts.join("\n...\n"),
         ...(anyReplaceAll ? { replaceAll: true } : {}),
+        edits: parsedEdits,
       };
     }
   }

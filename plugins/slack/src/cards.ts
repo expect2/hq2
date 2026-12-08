@@ -11,6 +11,7 @@ const FILE_MODIFICATION_TOOL_RE =
   /\b(?:file\s*change|edit|write|patch|apply_patch|multiedit|notebookedit)\b/i;
 const FILE_MODIFICATION_TITLE_RE = /approve\s+file\s+changes?/i;
 const FILE_WRITE_TOOL_RE = /\b(?:write|write_file|create_file)\b/i;
+const MULTI_EDIT_TOOL_RE = /\bmultiedit\b/i;
 const INCOMPLETE_FILE_CHANGE_NOTE =
   "File change details are incomplete for phone review — decide in hq2 Activity";
 
@@ -26,6 +27,20 @@ function hasCompleteProposedEditSummary(
 ): boolean {
   const edit = summary.proposedEdit;
   if (!edit || typeof edit.filePath !== "string" || !edit.filePath.trim()) {
+    return false;
+  }
+  if (edit.edits !== undefined) {
+    if (!Array.isArray(edit.edits) || edit.edits.length === 0) {
+      return false;
+    }
+    return edit.edits.every(
+      (entry) =>
+        Boolean(entry) &&
+        typeof entry.newText === "string" &&
+        typeof entry.oldText === "string",
+    );
+  }
+  if (MULTI_EDIT_TOOL_RE.test(summary.toolName ?? "")) {
     return false;
   }
   if (typeof edit.newText !== "string") {
@@ -92,6 +107,26 @@ function escapeFenceRaw(input: string): string {
 
 function formatFullProposedEdit(edit: NonNullable<ApprovalCardSummary["proposedEdit"]>): string {
   const parts: string[] = [];
+  if (Array.isArray(edit.edits) && edit.edits.length > 0) {
+    const countLabel = `${edit.edits.length} ${edit.edits.length === 1 ? "edit" : "edits"}`;
+    if (edit.filePath?.trim()) {
+      parts.push(`*Proposed edit:* \`${sanitizeSlackMrkdwn(edit.filePath.trim(), 200)}\` _(${countLabel})_`);
+    } else {
+      parts.push(`*Proposed edit:* _(${countLabel})_`);
+    }
+    for (let i = 0; i < edit.edits.length; i++) {
+      const item = edit.edits[i]!;
+      const itemScope =
+        item.replaceAll === true ? "replaces all occurrences" : "single occurrence";
+      parts.push(`*Edit ${i + 1} of ${edit.edits.length}* _(${itemScope})_`);
+      if (item.oldText !== undefined) {
+        parts.push(`*Before:*\n\`\`\`\n${escapeFenceRaw(item.oldText)}\n\`\`\``);
+      }
+      parts.push(`*After:*\n\`\`\`\n${escapeFenceRaw(item.newText)}\n\`\`\``);
+    }
+    return parts.join("\n");
+  }
+
   const scopeNote = edit.replaceAll === true ? " _(replaces all occurrences)_" : "";
   if (edit.filePath?.trim()) {
     parts.push(`*Proposed edit:* \`${sanitizeSlackMrkdwn(edit.filePath.trim(), 200)}\`${scopeNote}`);
@@ -142,6 +177,15 @@ export function extractApprovalCardSummary(item: SlackPendingInteractionItem): A
           ...(edit.oldText !== undefined ? { oldText: edit.oldText } : {}),
           ...(edit.newText !== undefined ? { newText: edit.newText } : {}),
           ...(edit.replaceAll === true ? { replaceAll: true } : {}),
+          ...(Array.isArray(edit.edits)
+            ? {
+                edits: edit.edits.map((e) => ({
+                  ...(e.oldText !== undefined ? { oldText: e.oldText } : {}),
+                  newText: e.newText,
+                  ...(e.replaceAll === true ? { replaceAll: true } : {}),
+                })),
+              }
+            : {}),
         }
       : undefined,
     proposedEditPath: edit?.filePath,
@@ -226,23 +270,38 @@ function buildSummaryBlocks(summary: ApprovalCardSummary): {
       });
     } else {
       actionTruncated = true;
-      const scopeLabel =
-        summary.proposedEdit.replaceAll === true
+      const hasBatchEdits =
+        Array.isArray(summary.proposedEdit.edits) && summary.proposedEdit.edits.length > 0;
+      const scopeLabel = hasBatchEdits
+        ? `${summary.proposedEdit.edits!.length} edits; too large for full Slack preview`
+        : summary.proposedEdit.replaceAll === true
           ? "replaces all occurrences; too large for full Slack preview"
           : "too large for full Slack preview";
       const previewHeader = summary.proposedEdit.filePath?.trim()
         ? `*Proposed edit:* \`${sanitizeSlackMrkdwn(summary.proposedEdit.filePath.trim(), 200)}\` _(${scopeLabel})_`
         : `*Proposed edit:* _(${scopeLabel})_`;
       const previewBudget = Math.max(200, SLACK_SECTION_TEXT_LIMIT - previewHeader.length - 32);
-      const previewBody = sanitizeCodeBlock(
-        [
-          summary.proposedEdit.oldText ? `--- before\n${summary.proposedEdit.oldText}` : "",
-          summary.proposedEdit.newText !== undefined ? `+++ after\n${summary.proposedEdit.newText}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-        previewBudget,
-      );
+      const rawPreviewBody = hasBatchEdits
+        ? summary.proposedEdit.edits!
+            .map((e, idx) =>
+              [
+                `# Edit ${idx + 1} (${e.replaceAll === true ? "replaces all occurrences" : "single occurrence"})`,
+                e.oldText !== undefined ? `--- before\n${e.oldText}` : "",
+                `+++ after\n${e.newText}`,
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            )
+            .join("\n\n")
+        : [
+            summary.proposedEdit.oldText ? `--- before\n${summary.proposedEdit.oldText}` : "",
+            summary.proposedEdit.newText !== undefined
+              ? `+++ after\n${summary.proposedEdit.newText}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+      const previewBody = sanitizeCodeBlock(rawPreviewBody, previewBudget);
       blocks.push({
         type: "section",
         text: { type: "mrkdwn", text: `${previewHeader}\n${previewBody}` },
