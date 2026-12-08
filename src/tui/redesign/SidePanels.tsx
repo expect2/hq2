@@ -174,6 +174,8 @@ export interface ThreadDrawerProps {
   onFocusComposer: () => void;
   onRemoveGuest: (profile: string) => void;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
+  /** Optional clickable door on the right of the header (e.g., narrow-mode toggle to the helper's live session). */
+  headerAction?: { label: string; onClick: () => void };
   onClose: () => void;
   /** First line of the thread's first post, shown in the header next to the team's name. */
   threadTitle?: string;
@@ -780,7 +782,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
       >
         <text wrapMode="none" onMouseDown={props.onClose}>
           <span fg={T.focus}>{narrowMode ? "‹ " : ""}</span>
-          <span fg={T.dim}>{truncateToWidth(channelTitle, Math.max(8, Math.floor(width * 0.3)))}</span>
+          <span fg={T.dim}>{truncateToWidth(channelTitle, Math.max(8, Math.floor(width * 0.36)))}</span>
           <span fg={T.muted}>{"  /  "}</span>
           <span fg={T.ink}>
             <b>
@@ -789,7 +791,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
                 Math.max(
                   10,
                   width -
-                    Math.min(displayWidth(channelTitle), Math.floor(width * 0.3)) -
+                    Math.min(displayWidth(channelTitle), Math.floor(width * 0.36)) -
                     28 -
                     (props.previewBadge ? 9 : 0),
                 ),
@@ -798,9 +800,16 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
           </span>
           {props.previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
         </text>
-        <text wrapMode="none" fg={T.muted}>
-          {thread ? `${thread.replies.length} ${thread.replies.length === 1 ? "reply" : "replies"}` : ""}
-        </text>
+        <box flexDirection="row" flexShrink={0} gap={2}>
+          {props.headerAction ? (
+            <text wrapMode="none" fg={T.focus} onMouseDown={props.headerAction.onClick}>
+              {props.headerAction.label}
+            </text>
+          ) : null}
+          <text wrapMode="none" fg={T.muted}>
+            {thread ? `${thread.replies.length} ${thread.replies.length === 1 ? "reply" : "replies"}` : ""}
+          </text>
+        </box>
       </box>
       <box height={1} flexShrink={0} width={width}>
         <text fg={T.border}>{"─".repeat(width)}</text>
@@ -984,6 +993,8 @@ export interface AgentsDrawerProps {
   title: string;
   channelTitle: string;
   members: readonly AgentSession[];
+  /** Active team helpers shown in a quiet HELPERS subsection below persistent members. */
+  helpers?: readonly AgentSession[];
   pointPersonId?: string;
   selectedIndex: number;
   selectedActionIndex?: number;
@@ -997,8 +1008,9 @@ export interface AgentsDrawerProps {
 }
 
 export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps) {
-  const { width, height, title, channelTitle, members, pointPersonId, selectedIndex, focused, narrowMode } = props;
+  const { width, height, title, channelTitle, members, helpers = [], pointPersonId, selectedIndex, focused, narrowMode } = props;
   const innerW = Math.max(20, width - 4);
+  const visibleHelpers = helpers.filter((h) => h.kind === "work" && Boolean(h.work));
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.pane}>
@@ -1149,6 +1161,77 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
             );
           })
         )}
+        {visibleHelpers.length > 0 ? (
+          <box flexDirection="column" marginTop={1}>
+            <box height={1} paddingLeft={2} marginBottom={1}>
+              <text fg={T.muted} wrapMode="none">
+                HELPERS ({visibleHelpers.length})
+              </text>
+            </box>
+            {visibleHelpers.map((h, hIdx) => {
+              const work = h.work!;
+              const rowIdx = 1 + members.length + hIdx;
+              const isSel = focused && selectedIndex === rowIdx;
+              const hPending = h.pendingInteraction ?? h.pendingInteractions?.[0] ?? null;
+              const needsYou = Boolean(hPending || work.cleanupBlockedReason);
+              const statusLabel = hPending
+                ? hPending.kind
+                : work.cleanupBlockedReason
+                  ? "needs you"
+                  : work.state === "running" || h.status === "working"
+                    ? "working…"
+                    : work.state === "review"
+                      ? "review"
+                      : "stopped";
+              const statusColor = needsYou
+                ? T.warn
+                : work.state === "running" || h.status === "working"
+                  ? T.working
+                  : T.muted;
+              const detailLine = [
+                `started by ${work.ownerName}`,
+                work.activePass?.requesterName ? `for ${work.activePass.requesterName}` : "",
+                work.branch,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <box
+                  key={h.id}
+                  flexDirection="column"
+                  width={width - 2}
+                  marginLeft={1}
+                  marginBottom={1}
+                  paddingLeft={1}
+                  paddingRight={1}
+                  backgroundColor={isSel ? T.selection : T.elevated}
+                  onMouseDown={() => props.onOpenSession(h.id)}
+                >
+                  <box height={1} flexDirection="row" justifyContent="space-between">
+                    <text wrapMode="none">
+                      <span fg={isSel ? T.focus : T.muted}>◇ </span>
+                      <span fg={isSel || needsYou ? T.ink : T.dim}>
+                        {isSel || needsYou ? (
+                          <b>{truncateToWidth(work.title, Math.max(10, innerW - displayWidth(statusLabel) - 5))}</b>
+                        ) : (
+                          truncateToWidth(work.title, Math.max(10, innerW - displayWidth(statusLabel) - 5))
+                        )}
+                      </span>
+                    </text>
+                    <text fg={statusColor} wrapMode="none">
+                      {statusLabel}
+                    </text>
+                  </box>
+                  <box height={1} paddingLeft={2}>
+                    <text fg={T.muted} wrapMode="none">
+                      {truncateToWidth(detailLine, Math.max(12, innerW - 4))}
+                    </text>
+                  </box>
+                </box>
+              );
+            })}
+          </box>
+        ) : null}
       </scrollbox>
     </box>
   );

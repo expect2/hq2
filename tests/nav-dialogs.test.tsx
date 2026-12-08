@@ -602,7 +602,7 @@ describe("Settings → Teams opens Team Settings", () => {
       await keys(tui, "\x1b", DOWN, DOWN);
       expect(tui.lastFrame()).toContain("hq2 Settings · Teams");
       expect(tui.lastFrame()).toContain("#alpha");
-      expect(tui.lastFrame()).toContain("Helpers per agent 3 · ");
+      expect(tui.lastFrame()).toContain("Helpers 0 of 3 active · ");
       await keys(tui, ENTER, ENTER);
       const frame = tui.lastFrame();
       expect(frame).not.toContain("hq2 Settings");

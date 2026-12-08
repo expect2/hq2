@@ -1832,6 +1832,43 @@ export class Hq2Daemon {
     let channel = convId;
     let pointPersonOverrideId: string | undefined;
 
+    const teamHelpersMatch = /^team:(.+):helpers$/.exec(convId);
+    if (teamHelpersMatch) {
+      const tid = teamHelpersMatch[1]!;
+      const team = allTeams.find((t) => t.id === tid);
+      if (!team) {
+        throw new Error(`Team "${tid}" not found.`);
+      }
+      const rootThreadId = params.threadId?.trim();
+      const foundThread = rootThreadId ? this.workspaceStore.findLocalThread(rootThreadId) : null;
+      if (!rootThreadId || !foundThread || foundThread.conversationId !== convId) {
+        throw new Error(`Helper thread "${rootThreadId ?? ""}" not found.`);
+      }
+      const helperChannel = foundThread.thread.root.channel || helperChannelForTeam(team);
+      const msg = this.workspaceStore.appendLocalMessage(convId, {
+        channel: helperChannel,
+        threadId: rootThreadId,
+        parentId: rootThreadId,
+        text,
+        by: { name: "you" },
+      });
+      this.broadcast({ type: "local.reply", conversationId: convId, message: msg });
+      this.broadcast({ type: "board.activity", channel: helperChannel, threadId: rootThreadId });
+      await this.handleSingleHelperThreadMessage(msg);
+      this.broadcastSnapshot();
+      const activeWork = this.state.sessions.find(
+        (s) => s.kind === "work" && s.work?.helperThreadId === rootThreadId && s.work.state !== "done",
+      );
+      const accepted = Boolean(activeWork?.work && this.hasAcceptedBoardMessageId(activeWork.work, msg.id));
+      return {
+        message: msg,
+        deliveredSessionIds: accepted && activeWork ? [activeWork.id] : [],
+        steeredSessionIds: [],
+        queuedSessionIds: [],
+        stoppedTargetNames: [],
+      };
+    }
+
     if (convId.startsWith("standalone:")) {
       const sessionId = convId.slice("standalone:".length);
       const solo = allSessions.find((s) => s.id === sessionId);
@@ -11208,6 +11245,7 @@ export class Hq2Daemon {
         sessionId: authorSession?.id,
       });
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
+      await this.handleSingleHelperThreadMessage(msg);
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
         isHuman: !cleanProfile,
         authorSession,
@@ -11230,6 +11268,7 @@ export class Hq2Daemon {
     });
     if (msg) {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
+      await this.handleSingleHelperThreadMessage(msg);
       const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
       const authorSession = cleanProfile
         ? this.getMergedSessions().find(

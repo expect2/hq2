@@ -9,7 +9,7 @@ import type {
 
 type TranscriptItem = SessionTranscriptSnapshot["items"][number];
 import { getActiveThemeName, statusGlyph, T } from "../tokens.js";
-import { truncateToWidth } from "../text-wrap.js";
+import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { canInterruptSession, formatHumanStatus, type ComposerAudiencePreview } from "./model.js";
 import {
   nativeScrollbarOptions,
@@ -30,8 +30,16 @@ export interface AgentSessionPaneProps {
   width: number;
   height: number;
   session: AgentSession;
-  /** Ephemeral works owned by this persistent agent (active + any with pending cleanup). */
+  /** Ephemeral works owned by this persistent standalone agent (active + any with pending cleanup). */
   works?: readonly AgentSession[];
+  /** Team name (without `#`) when rendering a team agent or team helper. */
+  teamName?: string;
+  /** Resolved title for the helper's bound issue thread (`work.threadId`). */
+  issueTitle?: string;
+  /** Optional clickable door in the header (e.g., narrow-mode toggle to the helper's companion thread). */
+  headerAction?: { label: string; onClick: () => void };
+  /** Hide the bottom composer when paired side-by-side with the helper's companion thread drawer. */
+  hideComposer?: boolean;
   returnLabel: string;
   previewBadge?: boolean;
   transcript: SessionTranscriptSnapshot | null;
@@ -172,6 +180,8 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   width: number;
   sessionId: string;
   sessionName: string;
+  isWork?: boolean;
+  hasHelperThread?: boolean;
   transcript: SessionTranscriptSnapshot | null;
   focused: boolean;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
@@ -241,7 +251,11 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
         <FilteredLinesList filterView={filterView} itemPrefix="titem-" ground={T.paper} padX={0} />
       ) : visibleItems.length === 0 ? (
         <text fg={T.muted}>
-          What {sessionName} does appears here. Write below to tell it something privately; /control opens its own terminal.
+          {props.isWork
+            ? props.hasHelperThread
+              ? "What this helper does appears here. Reply in its thread to direct it; /control opens its terminal."
+              : "What this helper does appears here. Write below to message it directly; /control opens its terminal."
+            : `What ${sessionName} does appears here. Write below to tell it something privately; /control opens its own terminal.`}
         </text>
       ) : (
         <box flexDirection="column" paddingBottom={1}>
@@ -292,13 +306,131 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
  * - Uncontrolled `PromptBox` sends strictly to session input (NEVER mirrored to Board).
  */
 export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessionPaneProps) {
-  const { width, height, session, works, returnLabel, previewBadge, transcript, focusedRegion } = props;
-  const innerW = Math.max(24, width - 4);
+  const { width, height, session, works, teamName, issueTitle, headerAction, hideComposer, returnLabel, previewBadge, transcript, focusedRegion } = props;
+  const innerW = Math.max(20, width - 4);
   const g = statusGlyph(session.status);
 
   const meta = `${session.model ?? session.harness} · ${session.host}`;
   const livePending = session.pendingInteraction ?? transcript?.pendingInteraction ?? null;
-  const visibleWorks = (works ?? []).filter((w) => w.kind === "work" && Boolean(w.work));
+  const isWork = session.kind === "work" && Boolean(session.work);
+  const work = isWork ? session.work! : null;
+  // Per-agent Helpers (N) panel is shown ONLY for standalone persistent agents (never for team members or helpers).
+  const visibleWorks =
+    session.teamId || isWork
+      ? []
+      : (works ?? []).filter((w) => w.kind === "work" && Boolean(w.work));
+
+  const helperTeamBadge = teamName ? `#${teamName}` : returnLabel.startsWith("#") ? returnLabel : "";
+  const helperNeedsYou = Boolean(livePending || work?.cleanupBlockedReason);
+  const helperStatusLabel = helperNeedsYou
+    ? "needs you"
+    : work?.state === "running" || session.status === "working"
+      ? "working"
+      : work?.state === "review"
+        ? "review"
+        : work?.state === "interrupted" || session.desiredState !== "running" || session.status === "stopped"
+          ? "stopped"
+          : formatHumanStatus(session.status);
+  const helperStatusColor = helperNeedsYou
+    ? T.warn
+    : work?.state === "running" || session.status === "working"
+      ? T.working
+      : T.muted;
+
+  const workModel = session.model ?? session.settings?.model;
+  const workEffort = session.settings?.effort;
+  const workModelBits = [
+    ...(workModel ? [workModel] : []),
+    ...(workEffort && !(workModel && workModel.toLowerCase().endsWith(`-${workEffort.toLowerCase()}`))
+      ? [workEffort]
+      : []),
+  ];
+  const helperPassText = work?.activePass?.requesterName
+    ? `pass ${work.activePass.passSeq} · for ${work.activePass.requesterName}`
+    : work && work.passSeq > 0
+      ? `pass ${work.passSeq}`
+      : "";
+  const helperDetailsLine1 = work
+    ? [`started by ${work.ownerName}`, helperPassText, ...workModelBits].filter(Boolean).join(" · ")
+    : "";
+  const helperBranchMeta = work ? [work.workId, work.branch].filter(Boolean).join(" · ") : "";
+  const activeIssueId = work ? (work.activePass?.issueThreadId ?? work.threadId) : undefined;
+  const helperIssueText = activeIssueId
+    ? issueTitle
+      ? `issue "${issueTitle}"`
+      : `issue ${activeIssueId}`
+    : "";
+
+  // Exact 1-line header budgeting: status word MUST NEVER clip mid-word.
+  // Progressively drop right-hand hints first: full -> compact -> interrupt-only -> none.
+  const canInterrupt = canInterruptSession(session, transcript ?? undefined);
+  const headerTitleRaw = work ? work.title : session.name;
+  const headerStatusWord = work ? helperStatusLabel : formatHumanStatus(session.status);
+  const headerStatusColor = work ? helperStatusColor : g.color;
+  const headerStatusSeg = ` · ${headerStatusWord}`;
+  const headerGlyphW = work ? 2 : 0;
+  const headerPreviewSeg = previewBadge ? "  PREVIEW" : "";
+  const headerTeamSeg = work
+    ? helperTeamBadge
+      ? ` · ${helperTeamBadge}`
+      : ""
+    : returnLabel.startsWith("#")
+      ? ` · in ${returnLabel}`
+      : "";
+  const minTitleW = Math.min(displayWidth(headerTitleRaw), work ? 14 : 12);
+  const fixedLeftMinW =
+    headerGlyphW + minTitleW + displayWidth(headerPreviewSeg) + displayWidth(headerStatusSeg);
+
+  type RightHintTier = { showInterrupt: boolean; controlMode: "full" | "short" | "none" };
+  const rightTiers: RightHintTier[] = [
+    { showInterrupt: canInterrupt, controlMode: "full" },
+    { showInterrupt: canInterrupt, controlMode: "short" },
+    ...(canInterrupt ? [{ showInterrupt: true, controlMode: "none" as const }] : []),
+    { showInterrupt: false, controlMode: "none" },
+  ];
+  const measureRightTier = (tier: RightHintTier): number => {
+    const parts: string[] = [];
+    if (headerAction) parts.push(headerAction.label);
+    if (tier.showInterrupt) parts.push("/interrupt");
+    if (tier.controlMode === "full") parts.push("/control its terminal");
+    else if (tier.controlMode === "short") parts.push("/control");
+    if (parts.length === 0) return 0;
+    return parts.reduce((sum, p) => sum + displayWidth(p), 0) + (parts.length - 1) * 2;
+  };
+  let chosenTier: RightHintTier = rightTiers[rightTiers.length - 1]!;
+  for (const tier of rightTiers) {
+    const rw = measureRightTier(tier);
+    const gapW = rw > 0 ? 2 : 0;
+    if (fixedLeftMinW + gapW + rw <= innerW) {
+      chosenTier = tier;
+      break;
+    }
+  }
+  const chosenRightW = measureRightTier(chosenTier);
+  const leftBudget = Math.max(
+    headerGlyphW + displayWidth(headerStatusSeg) + 4,
+    innerW - chosenRightW - (chosenRightW > 0 ? 2 : 0),
+  );
+  const availAfterFixed = Math.max(
+    4,
+    leftBudget - headerGlyphW - displayWidth(headerPreviewSeg) - displayWidth(headerStatusSeg),
+  );
+  const showTeamSeg =
+    Boolean(headerTeamSeg) &&
+    availAfterFixed - displayWidth(headerTeamSeg) >= minTitleW;
+  const titleBudget = Math.max(
+    4,
+    availAfterFixed - (showTeamSeg ? displayWidth(headerTeamSeg) : 0),
+  );
+  const headerTitleText = truncateToWidth(headerTitleRaw, titleBudget);
+  const usedLeftW =
+    headerGlyphW +
+    displayWidth(headerTitleText) +
+    displayWidth(headerPreviewSeg) +
+    (showTeamSeg ? displayWidth(headerTeamSeg) : 0) +
+    displayWidth(headerStatusSeg);
+  const metaBudget = !work ? leftBudget - usedLeftW - 3 : 0;
+  const headerMetaText = !work && metaBudget >= 10 ? truncateToWidth(meta, metaBudget) : "";
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -311,30 +443,80 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         paddingRight={2}
         flexDirection="row"
         justifyContent="space-between"
+        gap={2}
       >
         <text flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" onMouseDown={props.onBack}>
+          {work ? <span fg={T.muted}>◇ </span> : null}
           <span fg={T.ink}>
-            <b>{session.name}</b>
+            <b>{headerTitleText}</b>
           </span>
           {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
-          {returnLabel.startsWith("#") ? <span fg={T.muted}>  ·  in {returnLabel}</span> : null}
-          <span fg={g.color}>  ·  {formatHumanStatus(session.status)}</span>
-          <span fg={T.muted}>  ·  {truncateToWidth(meta, Math.max(12, Math.floor(innerW * 0.36)))}</span>
+          {showTeamSeg ? <span fg={T.muted}>{headerTeamSeg}</span> : null}
+          <span fg={headerStatusColor}>{headerStatusSeg}</span>
+          {headerMetaText ? <span fg={T.muted}>{` · ${headerMetaText}`}</span> : null}
         </text>
-        <box flexDirection="row" flexShrink={0} gap={2}>
-          {canInterruptSession(session, transcript ?? undefined) ? (
-            <text fg={T.dim} onMouseDown={props.onInterrupt}>
-              /interrupt
-            </text>
-          ) : null}
-          <text fg={T.dim} onMouseDown={props.onTakeControl}>
-            <span fg={T.muted}>/control</span> its terminal
-          </text>
-        </box>
+        {chosenRightW > 0 ? (
+          <box flexDirection="row" flexShrink={0} gap={2}>
+            {headerAction ? (
+              <text fg={T.focus} wrapMode="none" onMouseDown={headerAction.onClick}>
+                {headerAction.label}
+              </text>
+            ) : null}
+            {chosenTier.showInterrupt ? (
+              <text fg={T.dim} wrapMode="none" onMouseDown={props.onInterrupt}>
+                /interrupt
+              </text>
+            ) : null}
+            {chosenTier.controlMode !== "none" ? (
+              <text fg={T.dim} wrapMode="none" onMouseDown={props.onTakeControl}>
+                <span fg={T.muted}>/control</span>
+                {chosenTier.controlMode === "full" ? " its terminal" : ""}
+              </text>
+            ) : null}
+          </box>
+        ) : null}
       </box>
       <box height={1} flexShrink={0} width={width}>
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
+
+      {/* Helper metadata & provenance bar */}
+      {work ? (
+        <box
+          flexDirection="column"
+          flexShrink={0}
+          width={width}
+          paddingLeft={2}
+          paddingRight={2}
+          backgroundColor={T.pane}
+        >
+          <text fg={T.dim} wrapMode="none">
+            {truncateToWidth(helperDetailsLine1, innerW)}
+          </text>
+          <text wrapMode="none">
+            {helperIssueText ? (
+              <>
+                <span fg={T.dim}>
+                  {truncateToWidth(
+                    helperIssueText,
+                    Math.max(12, innerW - displayWidth(helperBranchMeta) - (helperBranchMeta ? 3 : 0)),
+                  )}
+                </span>
+                {helperBranchMeta ? (
+                  <span fg={T.muted}>
+                    {` · ${truncateToWidth(helperBranchMeta, Math.max(8, innerW - 15))}`}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <span fg={T.muted}>{truncateToWidth(helperBranchMeta, innerW)}</span>
+            )}
+          </text>
+          <box height={1} width={Math.max(1, width - 4)}>
+            <text fg={T.border}>{"─".repeat(Math.max(1, width - 4))}</text>
+          </box>
+        </box>
+      ) : null}
 
       {/* Pending permission/question banner inside Watching view */}
       {livePending ? (
@@ -436,7 +618,9 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
       <AgentSessionStreamBody
         width={width}
         sessionId={session.id}
-        sessionName={session.name}
+        sessionName={work ? work.title : session.name}
+        isWork={Boolean(work)}
+        hasHelperThread={Boolean(work?.helperThreadId)}
         transcript={transcript}
         focused={focusedRegion === "main"}
         scrollboxRef={props.scrollboxRef}
@@ -449,20 +633,22 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
 
       {props.readerStatusSlot ?? null}
 
-      {/* Direct private session composer (uncontrolled native textarea) */}
-      <PromptBox
-        width={width}
-        draftKey={props.draftKey}
-        draftsRef={props.draftsRef}
-        focused={focusedRegion === "composer"}
-        resolveAudience={props.resolveAudience}
-        onSubmit={props.onSubmitDraft}
-        sending={props.sending}
-        maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
-        textareaRef={props.textareaRef}
-        controlRef={props.promptControlRef}
-        onFocusClick={props.onFocusComposer}
-      />
+      {/* Direct private session composer (hidden when paired side-by-side with helper thread drawer) */}
+      {!hideComposer ? (
+        <PromptBox
+          width={width}
+          draftKey={props.draftKey}
+          draftsRef={props.draftsRef}
+          focused={focusedRegion === "composer"}
+          resolveAudience={props.resolveAudience}
+          onSubmit={props.onSubmitDraft}
+          sending={props.sending}
+          maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
+          textareaRef={props.textareaRef}
+          controlRef={props.promptControlRef}
+          onFocusClick={props.onFocusComposer}
+        />
+      ) : null}
     </box>
   );
 });

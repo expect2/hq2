@@ -838,7 +838,14 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       artifacts: [],
     };
 
-    // 7a. Sidebar shows "working · 2 works" on fable and counts only persistent agents as live
+    // 7a. Sidebar shows Helpers (2) under #hq2-improve (no `· N helpers` suffix on team members),
+    // keeps `· 1 helper` on standalone agents, and counts only persistent agents as live
+    const soloAgent: AgentSession = {
+      ...fable,
+      id: "solo-1",
+      name: "solo",
+      teamId: undefined,
+    };
     const sbItems: SidebarItem[] = [
       { kind: "activity", label: "Activity", awaiting: 1, unread: 0 },
       { kind: "team", team, awaiting: 0, unread: 0 },
@@ -847,14 +854,38 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
         session: fable,
         teamId: team.id,
         awaiting: 0,
-        activeWorks: 2,
+        state: { word: "working…", tone: "working" },
+      },
+      { kind: "team-helpers-header", teamId: team.id, count: 2, collapsed: false, awaiting: 1 },
+      {
+        kind: "helper",
+        session: work1,
+        teamId: team.id,
+        title: work1.work!.title,
+        awaiting: 1,
+        requests: [workPending],
+        state: { word: "permission", tone: "warn" },
+      },
+      {
+        kind: "helper",
+        session: work2,
+        teamId: team.id,
+        title: work2.work!.title,
+        awaiting: 0,
+        state: { word: "review", tone: "muted" },
+      },
+      {
+        kind: "standalone",
+        session: soloAgent,
+        awaiting: 0,
+        activeWorks: 1,
         state: { word: "working…", tone: "working" },
       },
     ];
     const sbTui = await renderTui(
       <Sidebar
         width={34}
-        height={16}
+        height={20}
         focused={true}
         items={sbItems}
         selectedIndex={2}
@@ -862,21 +893,29 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
         snapshot={snapshot}
         onSelect={() => {}}
       />,
-      { columns: 36, rows: 18 },
+      { columns: 36, rows: 22 },
     );
     cleanups.push(() => sbTui.unmount());
-    expect(sbTui.lastFrame()).toContain("working · 2 helpers");
+    expect(sbTui.lastFrame()).toContain("Helpers (2)");
+    expect(sbTui.lastFrame()).toContain("model picker");
+    expect(sbTui.lastFrame()).toContain("unit tests");
+    expect(sbTui.lastFrame()).toContain("working · 1 helper");
     expect(sbTui.lastFrame()).toContain("1 live");
 
-    // 7b. Activity shows `fable's helper "model picker fix"` + shortened `~/.hq2/worktrees/w7f2`
+    // 7b. Activity shows `#hq2-improve · helper "model picker fix"` + shortened `~/.hq2/worktrees/w7f2`
     const { awaiting } = buildActivityItems({
       snapshot,
       threads: [],
       transcriptsBySession: new Map(),
     });
     expect(awaiting).toHaveLength(1);
-    expect(awaiting[0]!.authorLabel).toBe('fable\'s helper "model picker fix"');
+    expect(awaiting[0]!.authorLabel).toBe('#hq2-improve · helper "model picker fix"');
     expect(awaiting[0]!.placeLabel).toBe("~/.hq2/worktrees/w7f2");
+    expect(awaiting[0]!.target).toEqual({
+      kind: "session",
+      sessionId: work1.id,
+      returnTo: { kind: "team", teamId: team.id },
+    });
     const actTui = await renderTui(
       <ActivityPane
         width={100}
@@ -891,11 +930,11 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       { columns: 100, rows: 20 },
     );
     cleanups.push(() => actTui.unmount());
-    expect(actTui.lastFrame()).toContain('fable\'s helper "model picker fix"');
+    expect(actTui.lastFrame()).toContain('#hq2-improve · helper "model picker fix"');
     expect(actTui.lastFrame()).toContain("~/.hq2/worktrees/w7f2");
     expect(actTui.lastFrame()).toContain("bun test");
 
-    // 7c. TeamPage renders bound helpers on their thread row
+    // 7c. TeamPage renders bound helpers on their thread row with team-scoped wording
     const threads: BoardThreadSummary[] = [
       {
         id: "th-1",
@@ -938,22 +977,22 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       { columns: 110, rows: 24 },
     );
     cleanups.push(() => tpTui.unmount());
-    expect(tpTui.lastFrame()).toContain('fable\'s helper "model picker fix" (asks you)');
-    expect(tpTui.lastFrame()).toContain('fable\'s helper "unit tests" (review)');
+    expect(tpTui.lastFrame()).toContain('helper "model picker fix" (asks you)');
+    expect(tpTui.lastFrame()).toContain('helper "unit tests" (review)');
 
-    // 7d. AgentSessionPane lists the agent's helpers leading with title + state, id/branch dim on right
+    // 7d. Standalone AgentSessionPane lists personal helpers leading with title + state, id/branch dim on right
     const aspTui = await renderTui(
       <AgentSessionPane
         width={110}
         height={24}
-        session={fable}
+        session={soloAgent}
         works={[work1, work2]}
-        returnLabel="#hq2-improve"
+        returnLabel="back"
         transcript={null}
         focusedRegion="main"
-        draftKey="sess:fable"
+        draftKey="sess:solo"
         draftsRef={{ current: {} }}
-        resolveAudience={() => ({ label: "Message fable", compactLabel: "fable", guestInvites: [], tone: "default" })}
+        resolveAudience={() => ({ label: "Message solo", compactLabel: "solo", guestInvites: [], tone: "default" })}
         onSubmitDraft={() => {}}
         onFocusComposer={() => {}}
         onBack={() => {}}
@@ -974,12 +1013,14 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     const onSave = vi.fn(async () => {});
     const onClose = vi.fn();
     const tsTui = await renderTui(
-      <TeamSettingsModal team={team} onSave={onSave} onClose={onClose} />,
+      <TeamSettingsModal team={team} activeHelpersCount={2} onSave={onSave} onClose={onClose} />,
       { columns: 100, rows: 24 },
     );
     cleanups.push(() => tsTui.unmount());
     expect(tsTui.lastFrame()).toContain("Subagents");
     expect(tsTui.lastFrame()).toContain("Helpers may use subagents");
+    expect(tsTui.lastFrame()).toContain("Helpers per team");
+    expect(tsTui.lastFrame()).toContain("2 of 10 active");
     expect(tsTui.lastFrame()).toContain("default (matches team: on)");
 
     // Move down to Ephemeral switch, toggle to "off" (2 right presses: inherit -> on -> off), press Enter
@@ -996,7 +1037,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       target: team.id,
       subagents: "on",
       ephemeralSubagents: "off",
-      ephemeralMaxPerAgent: null,
+      ephemeralMaxPerTeam: null,
       ephemeralEffort: "inherit",
     });
   });
@@ -1156,7 +1197,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       attachSession: async () => {},
     };
 
-    // Starts on #hq2-improve (shows sidebar "working · 1 work", "Activity 2 need you", and TeamPage NEEDS YOU request!)
+    // Starts on #hq2-improve (shows sidebar "Helpers (1)" without per-agent suffix, "Activity 2 need you", and TeamPage NEEDS YOU request!)
     const tui = await renderTui(
       <WorkspaceApp initialSnapshot={snapshot} backend={backend} />,
       { columns: 140, rows: 36 },
@@ -1164,16 +1205,17 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     cleanups.push(() => tui.unmount());
     await tui.settle();
     const frameTeam = tui.lastFrame();
-    expect(frameTeam).toContain("working · 1 helper");
+    expect(frameTeam).toContain("Helpers (1)");
+    expect(frameTeam).not.toContain("working · 1 helper");
     expect(frameTeam).toContain("2 need you");
-    expect(frameTeam).toContain('fable\'s helper "fix sidebar badge"');
+    expect(frameTeam).toContain('helper "fix sidebar badge"');
 
-    // Jump to /activity to verify BOTH work approval & dirty worktree cleanup appear, then approve w100
+    // Jump to /activity to verify BOTH work approval & dirty worktree cleanup appear with #team attribution, then approve w100
     tui.stdin.write("/activity\r");
     await tui.settle();
     const frameActivity = tui.lastFrame();
-    expect(frameActivity).toContain('fable\'s helper "fix sidebar badge"');
-    expect(frameActivity).toContain('fable\'s helper "unmerged refactor"');
+    expect(frameActivity).toContain('#hq2-improve · helper "fix sidebar badge"');
+    expect(frameActivity).toContain('#hq2-improve · helper "unmerged refactor"');
 
     // Open first awaiting item (w100 permission), move right to Approve once, press Enter
     tui.stdin.write("\r");
@@ -1990,15 +2032,16 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     );
     cleanups.push(() => modal.unmount());
     const frame0 = modal.lastFrame();
-    expect(frame0).toContain("Helpers per agent");
+    expect(frame0).toContain("Helpers per team");
     expect(frame0).toContain("default (10)");
+    expect(frame0).toContain("0 of 10 active");
     expect(frame0).toContain("Helper default effort");
-    expect(frame0).toContain("inherit (owner)");
+    expect(frame0).toContain("inherit (starter)");
     expect(frame0).toContain("Helper model (claude)");
     expect(frame0).toContain("Helper model (codex)");
     expect(frame0).toContain("For new helpers. An agent can still pick a model or effort per helper.");
 
-    // Move down twice to "Helpers per agent", cycle right to 1 -> 2 -> 3 -> 4 -> 5 -> 6, then down to "Helper default effort", cycle to medium, Enter to save
+    // Move down twice to "Helpers per team", cycle right to 1 -> 2, then down to "Helper default effort", cycle to medium, Enter to save
     modal.stdin.write("\x1b[B");
     await modal.settle();
     modal.stdin.write("\x1b[B");
@@ -2017,7 +2060,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     await waitFor(() => saved !== null);
     expect(saved).toMatchObject({
       target: "t-me",
-      ephemeralMaxPerAgent: 2,
+      ephemeralMaxPerTeam: 2,
       ephemeralEffort: "medium",
     });
 
@@ -2029,12 +2072,11 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     cleanups.push(() => emptyModal.unmount());
     expect(emptyModal.lastFrame()).toContain("Add an agent to this team to set per-harness helper models.");
 
-    // Verify AgentSessionPane & TeamPage show helper model & effort (deduping suffix on suffixed agy models)
+    // Verify standalone AgentSessionPane & TeamPage show helper model & effort (deduping suffix on suffixed agy models)
     const now = new Date().toISOString();
-    const owner: AgentSession = {
+    const standaloneOwner: AgentSession = {
       id: "s-astra",
       name: "astra",
-      teamId: "t-me",
       host: "local",
       harness: "codex",
       settings: { model: "gpt-6.2-astra", effort: "xhigh" },
@@ -2048,6 +2090,10 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       restartCountWindow: [],
       createdAt: now,
       lastActivityAt: now,
+    };
+    const owner: AgentSession = {
+      ...standaloneOwner,
+      teamId: "t-me",
     };
     const codexHelper: AgentSession = {
       id: "w-m1",
@@ -2105,9 +2151,9 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
       <AgentSessionPane
         width={120}
         height={24}
-        session={owner}
+        session={standaloneOwner}
         works={[codexHelper, agyHelper]}
-        returnLabel="#hq2-improve"
+        returnLabel="back"
         transcript={null}
         focusedRegion="main"
         draftKey="sess:astra"

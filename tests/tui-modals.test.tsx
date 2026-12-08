@@ -653,13 +653,13 @@ describe("Settings → Teams", () => {
     expect(lines[boardRow + 1]).toMatch(/Teams\s+│/);
     expect(frame).toContain("#payments");
     expect(frame).toContain("#hq2-improve");
-    // Defaults: 10 helpers per agent, effort inherit, helpers' subagents follow the team (on).
+    // Defaults: 10 helpers per team (0 active), effort inherit, helpers' subagents follow the team (on).
     if (columns === 80) {
-      expect(frame).toContain("Helpers per agent 10 · effort inherit · subagents on");
-      expect(frame).toContain("Helpers per agent 4 · effort high · subagents off");
+      expect(frame).toContain("Helpers 0 of 10 active · effort inherit · subagents on");
+      expect(frame).toContain("Helpers 0 of 4 active · effort high · subagents off");
     } else {
-      expect(frame).toContain("Helpers per agent 10 · helper effort inherit · helpers may use subagents: on");
-      expect(frame).toContain("Helpers per agent 4 · helper effort high · helpers may use subagents: off");
+      expect(frame).toContain("Helpers 0 of 10 active · helper effort inherit · helpers may use subagents: on");
+      expect(frame).toContain("Helpers 0 of 4 active · helper effort high · helpers may use subagents: off");
     }
     expect(frame).toMatch(/↵ team settings/);
 
