@@ -43,6 +43,16 @@ afterEach(async () => {
   }
 });
 
+async function waitFor(predicate: () => boolean, timeoutMs = 3_000, intervalMs = 10): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 class FakeChildProcess extends EventEmitter {
   readonly stdin: PassThrough | null;
   readonly stdout = new PassThrough();
@@ -327,7 +337,7 @@ describe("Protocol driver & runner quota integration", () => {
 
     const session = makeSession({ id: "agy-1", harness: "agy" });
     await mgr.sendMessage(session, "Run the e2e suite");
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => signals.length >= 1 && statuses.at(-1) === "quota_limited");
 
     expect(signals.length).toBe(1);
     expect(signals[0]?.severity).toBe("exhausted");
@@ -336,7 +346,7 @@ describe("Protocol driver & runner quota integration", () => {
 
     // Next message while quota-paused must be parked without hammering the harness
     await mgr.sendMessage(session, "Follow-up task while paused");
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => mgr.getQueuedCount(session.id) === 1);
     expect(promptCalls).toBe(1);
     expect(mgr.getQueuedCount(session.id)).toBe(1);
 
@@ -392,7 +402,7 @@ describe("Protocol driver & runner quota integration", () => {
 
     const session = makeSession({ id: "claude-1", harness: "claude" });
     await mgr.sendMessage(session, "Check status");
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => signals.length >= 1);
 
     expect(signals.length).toBe(1);
     expect(signals[0]?.severity).toBe("warning");
@@ -657,9 +667,7 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
       },
       { activeTurnPrompt: "Review the Playwright login spec and run scoped tests." },
     );
-    for (let i = 0; i < 30 && (sentPromptsBySession.get(monk.id)?.length ?? 0) === 0; i++) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    await waitFor(() => (sentPromptsBySession.get(monk.id)?.length ?? 0) >= 1);
 
     // Both agy sessions (mingus and sibling trane) are marked quota_limited
     expect(mingus.status).toBe("quota_limited");
@@ -690,14 +698,9 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
     const clearRes = (await daemon.handleRpcRequest("quota.clear", {
       harness: "agy",
     })) as { cleared: boolean; resumedSessionIds: string[] };
-    for (
-      let i = 0;
-      i < 40 &&
-      (mingus.status !== "completed" || (sentPromptsBySession.get(mingus.id)?.length ?? 0) === 0);
-      i++
-    ) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    await waitFor(
+      () => mingus.status === "completed" && (sentPromptsBySession.get(mingus.id)?.length ?? 0) >= 1,
+    );
 
     expect(clearRes.cleared).toBe(true);
     expect(clearRes.resumedSessionIds).toEqual([mingus.id]);
@@ -782,7 +785,7 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
     (daemon as unknown as { dispatchImmediateBoardWakeups(m: BoardMessage): void }).dispatchImmediateBoardWakeups(
       multiMsg,
     );
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => mingus.queuedWakeups.length === 1 && monk.status === "completed");
 
     // Exhausted mingus holds the wakeup, and NO redundant reroute notice was posted!
     expect(mingus.queuedWakeups.length).toBe(1);
@@ -798,7 +801,7 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
     (daemon as unknown as { dispatchImmediateBoardWakeups(m: BoardMessage): void }).dispatchImmediateBoardWakeups(
       soloMsg,
     );
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => posted.length >= 1);
 
     expect(posted.length).toBe(1);
     expect(posted[0]?.text).toContain("@hq2/e2e-monk");
@@ -1092,7 +1095,12 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
 
     // User runs `/model opus` directly in composer — local `/model` bypasses quota pause automatically!
     await daemon.protocolManager.sendMessage(bobby, "/model opus");
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(
+      () =>
+        bobby.model === "claude-opus-5-5" &&
+        bobby.status === "completed" &&
+        updatedEvents.some((s) => s.id === bobby.id && s.model === "claude-opus-5-5"),
+    );
 
     expect(bobby.model).toBe("claude-opus-5-5");
     expect(bobby.settings.model).toBe("claude-opus-5-5");
@@ -1201,7 +1209,13 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
 
     // 2. hq2-assistant completes a healthy turn on the upgraded agy subscription -> auto-clears local:agy and resumes mingus!
     await daemon.protocolManager.sendMessage(assistant, "I upgraded my subscription, try again");
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(
+      () =>
+        !daemon.quotaManager.isExhausted("local", "agy") &&
+        mingus.status !== "quota_limited" &&
+        donna.status !== "quota_limited" &&
+        (promptsBySession.get(mingus.id)?.length ?? 0) >= 1,
+    );
 
     expect(daemon.quotaManager.isExhausted("local", "agy")).toBe(false);
     expect(mingus.status).not.toBe("quota_limited");
@@ -1229,7 +1243,12 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
       source: { kind: "human" },
     });
     expect(probeRes.queued).toBe(false);
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(
+      () =>
+        !daemon.quotaManager.isExhausted("local", "agy") &&
+        donna.status === "completed" &&
+        mingus.status === "completed",
+    );
 
     expect(daemon.quotaManager.isExhausted("local", "agy")).toBe(false);
     expect(donna.status).toBe("completed");
@@ -1298,7 +1317,7 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
     });
 
     await daemon.protocolManager.sendMessage(jerry, "Check status");
-    await new Promise((r) => setTimeout(r, 60));
+    await waitFor(() => jerry.status === "completed");
 
     // Opus succeeding MUST NOT clear the separate Fable exhaustion!
     expect(daemon.quotaManager.isExhausted("local", "claude", "claude-fable-5-2")).toBe(true);
