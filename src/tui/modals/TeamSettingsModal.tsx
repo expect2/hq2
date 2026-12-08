@@ -68,7 +68,7 @@ function formatMaxHelpersLabel(value: number | null): string {
 }
 
 function formatEphemeralEffortLabel(value: EphemeralEffortSetting): string {
-  return value === "inherit" ? "inherit (owner)" : value;
+  return value === "inherit" ? "inherit (starter)" : value;
 }
 
 function formatAgyAutoApproveLabel(
@@ -334,7 +334,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
                 modelValuesRef.current = updated;
                 setModelValues(updated);
               }}
-              placeholder="inherit (owner)"
+              placeholder="inherit (starter)"
               inputRef={getInputRef(h)}
             />
           );

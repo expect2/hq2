@@ -320,8 +320,18 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     expect(frameExpanded).toContain("Helpers (2)");
     expect(frameExpanded).toContain("fix auth");
     expect(frameExpanded).toContain("audit docs");
-    expect(frameExpanded).toContain("permission");
-    expect(frameExpanded).toContain("review");
+    // Helper sidebar row uses consistent "needs you" in T.warn (never "permission" / "question" badges)
+    const sidebarCol = frameExpanded
+      .split("\n")
+      .map((line) => line.split("│")[0] ?? "")
+      .join("\n");
+    expect(sidebarCol).toContain("needs you");
+    expect(sidebarCol).not.toContain("permission");
+    expect(sidebarCol).toContain("review");
+    const helperRowSpans = tui
+      .spans()
+      .find((line) => line.map((s) => s.text).join("").includes("fix aut"));
+    expect(helperRowSpans?.find((s) => s.text.includes("needs you"))?.fg).toBe("warn");
     // No per-agent `· N helpers` suffix on team members
     expect(frameExpanded).not.toContain("working · 1 helper");
     expect(frameExpanded).not.toContain("working · 2 helpers");
@@ -489,27 +499,29 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     await tui120.settle();
 
     const splitFrame = tui120.lastFrame();
-    // Companion thread pane content
+    // Companion thread pane content & single reply box (no duplicate composer on AgentSessionPane)
     expect(splitFrame).toContain("Pass 2 in progress for astra.");
     expect(splitFrame).toContain("#hq2-improve-helpers");
-    // Live session pane content + metadata bar
+    expect(splitFrame).toContain("Reply in helper thread");
+    expect(splitFrame).not.toContain("Message helper");
+    // Live session pane content + metadata bar: status intact, issue title shown instead of raw ID
     expect(splitFrame).toContain("Running live helper transcript check.");
     expect(splitFrame).toContain("started by fable");
     expect(splitFrame).toContain("pass 2 · for astra");
+    expect(splitFrame).toContain('issue "A32 Helpers as a team');
+    expect(splitFrame).not.toContain("issue th-issue-1");
     expect(splitFrame).toContain("hq2-work/w201");
+    // Status word must NEVER be truncated mid-word on the paired 120x36 header
+    const splitHeaderLine = splitFrame.split("\n")[0] ?? "";
+    expect(splitHeaderLine).toContain("· working");
+    expect(splitHeaderLine).not.toMatch(/·\s+work(?!ing\b)/);
     expect(splitFrame).not.toContain("#hq2-improve/interrupt");
 
-    // Human can reply directly in helper thread without mentioning anyone
+    // Human replies from helper view -> posts into helperThreadId, NEVER sendInput privately!
     tui120.stdin.write("check narrow width too\r");
     await tui120.settle();
     expect(replied).toEqual([{ threadId: "th-helper-w201", text: "check narrow width too" }]);
-
-    // Toggle focus to live session composer with Ctrl+\ and message helper directly
-    tui120.stdin.write("\x1c");
-    await tui120.settle();
-    tui120.stdin.write("also run typecheck\r");
-    await tui120.settle();
-    expect(directInputs).toEqual([{ sessionId: "w201", text: "also run typecheck" }]);
+    expect(directInputs).toEqual([]);
 
     // Narrow 80x24: one pane at a time with explicit door + Ctrl+\ toggle between thread and live session
     const tui80 = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
@@ -535,14 +547,27 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     const narrowThreadFrame = tui80.lastFrame();
     expect(narrowThreadFrame).toContain("Pass 2 in progress for astra.");
     expect(narrowThreadFrame).toContain("Live session →");
+    expect(narrowThreadFrame).toContain("Reply in helper thread · #hq2-improve-helpers");
 
-    // Toggle to live session at 80x24 via Ctrl+\
+    // Toggle to live session at 80x24 via Ctrl+\ — its composer STILL posts to helperThreadId, NEVER sendInput!
     tui80.stdin.write("\x1c");
     await tui80.settle();
     const narrowSessionFrame = tui80.lastFrame();
     expect(narrowSessionFrame).toContain("Running live helper transcript check.");
     expect(narrowSessionFrame).toContain("started by fable");
     expect(narrowSessionFrame).toContain("← Helper thread");
+    expect(narrowSessionFrame).toContain("Reply in helper thread · #hq2-improve-helpers");
+    expect(narrowSessionFrame).not.toContain("Message helper");
+    const narrowSessionHeader = narrowSessionFrame.split("\n")[0] ?? "";
+    expect(narrowSessionHeader).toContain("· working");
+
+    tui80.stdin.write("also run typecheck\r");
+    await tui80.settle();
+    expect(replied).toEqual([
+      { threadId: "th-helper-w201", text: "check narrow width too" },
+      { threadId: "th-helper-w201", text: "also run typecheck" },
+    ]);
+    expect(directInputs).toEqual([]);
 
     // Esc -> Esc returns to sidebar cleanly
     tui80.stdin.write("\x1b");
@@ -550,6 +575,46 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     tui80.stdin.write("\x1b");
     await tui80.settle();
     expect(tui80.lastFrame()).toContain("Helpers (1)");
+
+    // 90-column AgentSessionPane header budgeting: status word MUST NEVER clip mid-word
+    const longTitleHelper = makeTeamHelper(
+      "w299",
+      "investigate websocket reconnection timeout across remote hosts",
+    );
+    const pane90 = await renderTui(
+      <AgentSessionPane
+        width={90}
+        height={24}
+        session={longTitleHelper}
+        teamName={TEAM.name}
+        issueTitle="A32 Helpers as a team resource"
+        returnLabel={`#${TEAM.name}`}
+        transcript={null}
+        focusedRegion="main"
+        draftKey="thread:w299:th-helper-w299"
+        draftsRef={{ current: {} }}
+        resolveAudience={() => ({
+          label: "Reply in helper thread · #hq2-improve-helpers",
+          compactLabel: "Reply in helper thread",
+          guestInvites: [],
+          tone: "default",
+        })}
+        onSubmitDraft={() => {}}
+        onFocusComposer={() => {}}
+        onBack={() => {}}
+        onInterrupt={() => {}}
+        onTakeControl={() => {}}
+        onReviewPermission={() => {}}
+      />,
+      { columns: 90, rows: 24 },
+    );
+    cleanups.push(() => pane90.unmount());
+    const pane90Frame = pane90.lastFrame();
+    const pane90Header = pane90Frame.split("\n")[0] ?? "";
+    expect(pane90Header).toContain("· working");
+    expect(pane90Header).not.toMatch(/·\s+work(?!ing\b)/);
+    expect(pane90Frame).toContain('issue "A32 Helpers as a team resource"');
+    expect(pane90Frame).not.toContain("issue th-issue-1");
 
     // Persistent team member AgentSessionPane MUST NOT render per-agent Helpers panel
     const teamMemberPane = await renderTui(
@@ -760,6 +825,8 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
       const tsFrame = tsModal.lastFrame();
       expect(tsFrame).toContain("Helpers per team");
       expect(tsFrame).toContain("4 of 10 active");
+      expect(tsFrame).toContain("inherit (starter)");
+      expect(tsFrame).not.toContain("inherit (owner)");
 
       // Move down twice to "Helpers per team", press right 3 times (null -> 1 -> 2 -> 3), Enter to save
       tsModal.stdin.write("\x1b[B");
@@ -884,5 +951,100 @@ describe("A32 Part 2: Helpers as a team resource (UI)", () => {
     expect(helperFrame).toContain("Drawer helper thread reply.");
     expect(helperFrame).toContain("Live drawer helper output.");
     expect(helperFrame).toContain("started by fable");
+  });
+
+  it("8. Resolves local issue thread titles in helper details and preserves direct sendInput only for unbound helpers without helperThreadId", async () => {
+    const localIssueId = "local_issue_42";
+    const wLocalIssue = makeTeamHelper(
+      "w601",
+      "fix local thread title",
+      {},
+      { threadId: localIssueId },
+    );
+    const wUnbound = makeTeamHelper(
+      "w602",
+      "unbound legacy helper",
+      {},
+      { helperThreadId: undefined, helperChannel: undefined, threadId: undefined },
+    );
+    const ws = createEmptyWorkspaceState();
+    ws.lastConversationId = `team:${TEAM.id}`;
+    ws.localConversations[`team:${TEAM.id}`] = {
+      conversationId: `team:${TEAM.id}`,
+      updatedAt: "2026-12-08T09:55:00Z",
+      messages: [
+        {
+          id: localIssueId,
+          channel: `team:${TEAM.id}`,
+          text: "Improve local issue lookup\nMore context here",
+          createdAt: "2026-12-08T09:50:00Z",
+          by: { name: "you" },
+          localOnly: true,
+        },
+        {
+          id: "local_issue_43",
+          channel: `team:${TEAM.id}`,
+          text: "Second local thread",
+          createdAt: "2026-12-08T09:55:00Z",
+          by: { name: "you" },
+          localOnly: true,
+        },
+      ],
+    };
+    const helperThread: BoardThread = {
+      root: {
+        id: "th-helper-w601",
+        channel: "hq/hq2-improve-helpers",
+        text: "Helper brief: fix local thread title",
+        createdAt: "2026-12-08T10:00:00Z",
+        by: { profile: "hq2", name: "hq2" },
+      },
+      replies: [],
+    };
+    const directInputs: Array<{ sessionId: string; text: string }> = [];
+    const snap = makeSnapshot([FABLE, wLocalIssue, wUnbound], { workspace: ws });
+    const backend = makeBackend(snap, {
+      threadsById: { "th-helper-w601": helperThread },
+      onSendInput: (sessionId, text) => directInputs.push({ sessionId, text }),
+    });
+
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} />, {
+      columns: 120,
+      rows: 36,
+    });
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    // Open w601 from sidebar (Esc -> Esc, down: fable -> Helpers (2) -> w601 -> Enter)
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    for (let i = 0; i < 3; i++) {
+      tui.stdin.write("\x1b[B");
+      await tui.settle();
+    }
+    tui.stdin.write("\r");
+    await tui.settle();
+    await tui.settle();
+
+    const localIssueFrame = tui.lastFrame();
+    expect(localIssueFrame).toContain('issue "Improve local issue');
+    expect(localIssueFrame).not.toContain("issue local_issue_42");
+
+    // Go back to sidebar (Esc -> Esc), move down 1 to unbound w602 -> Enter -> sendInput still works for unbound helper!
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    tui.stdin.write("\x1b[B");
+    await tui.settle();
+    tui.stdin.write("\r");
+    await tui.settle();
+
+    expect(tui.lastFrame()).toContain('Message helper "unbound legacy helper" directly');
+    tui.stdin.write("ping unbound\r");
+    await tui.settle();
+    expect(directInputs).toEqual([{ sessionId: "w602", text: "ping unbound" }]);
   });
 });

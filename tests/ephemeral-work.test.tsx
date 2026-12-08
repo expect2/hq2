@@ -2036,7 +2036,7 @@ describe("A6@4 Ephemeral Work Lifecycle & Acceptance Tests", () => {
     expect(frame0).toContain("default (10)");
     expect(frame0).toContain("0 of 10 active");
     expect(frame0).toContain("Helper default effort");
-    expect(frame0).toContain("inherit (owner)");
+    expect(frame0).toContain("inherit (starter)");
     expect(frame0).toContain("Helper model (claude)");
     expect(frame0).toContain("Helper model (codex)");
     expect(frame0).toContain("For new helpers. An agent can still pick a model or effort per helper.");

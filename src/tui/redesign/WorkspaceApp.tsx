@@ -1680,8 +1680,7 @@ export function WorkspaceApp({
       helperAwaiting: number,
       hasCleanup: boolean,
     ): SidebarItem extends never ? never : { word: string; tone: "working" | "warn" | "danger" | "muted" } => {
-      if (requests.length > 0) return { word: requests[0]!.kind, tone: "warn" };
-      if (hasCleanup || helperAwaiting > 0 || w.status === "waiting_for_input") {
+      if (requests.length > 0 || hasCleanup || helperAwaiting > 0 || w.status === "waiting_for_input") {
         return { word: "needs you", tone: "warn" };
       }
       if (w.work?.state === "running" || w.status === "working") {
@@ -2561,9 +2560,11 @@ export function WorkspaceApp({
   // the original destination and NEVER overwrites a different channel/thread composer!)
   const mainDraftKey = answeringRequest
     ? `answer:${answeringRequest.threadId}`
-    : target.kind === "session"
-      ? `session:${target.sessionId}`
-      : `conv:${activeConvId}`;
+    : isHelperWithThread && activeTier2Session && helperThreadId
+      ? `thread:${activeTier2Session.id}:${helperThreadId}`
+      : target.kind === "session"
+        ? `session:${target.sessionId}`
+        : `conv:${activeConvId}`;
   const threadDraftKey =
     sidePanel?.kind === "thread"
       ? `thread:${isHelperWithThread && activeTier2Session ? activeTier2Session.id : activeConvId}:${sidePanel.threadId}`
@@ -3740,6 +3741,9 @@ export function WorkspaceApp({
       if (!settleRetry) {
         draftsRef.current[submittedKey] = "";
         panelPromptRef.current?.setText("");
+        if (activeMainDraftKeyRef.current === submittedKey) {
+          mainPromptRef.current?.setText("");
+        }
       }
 
       inFlightSendKeysRef.current.add(submittedKey);
@@ -3922,6 +3926,9 @@ export function WorkspaceApp({
               if (activeThreadDraftKeyRef.current === submittedKey) {
                 panelPromptRef.current?.setText(restored);
               }
+              if (activeMainDraftKeyRef.current === submittedKey) {
+                mainPromptRef.current?.setText(restored);
+              }
               pushToast("warn", "Delivery unconfirmed — draft restored; check before resending.");
               threadSlowSendRecorded = true;
               trackAnalytics({
@@ -3971,6 +3978,9 @@ export function WorkspaceApp({
         const stillOnSubmitted = activeThreadDraftKeyRef.current === submittedKey;
         if (stillOnSubmitted) {
           panelPromptRef.current?.setText(restored);
+        }
+        if (activeMainDraftKeyRef.current === submittedKey) {
+          mainPromptRef.current?.setText(restored);
         }
         pushToast(
           "error",
@@ -4516,9 +4526,10 @@ export function WorkspaceApp({
     } else {
       const cur = focusRegionRef.current;
       if (cur === "panel" || cur === "panel-composer") {
-        setFocusRegion(cur === "panel" ? "main" : "composer");
+        // Side-by-side AgentSessionPane hides the duplicate composer, so focus its transcript reader.
+        setFocusRegion("main");
       } else {
-        setFocusRegion(cur === "main" ? "panel" : "panel-composer");
+        setFocusRegion("panel-composer");
       }
     }
   }, [isHelperWithThread, columns, setFocusRegion]);
@@ -6808,7 +6819,9 @@ export function WorkspaceApp({
           key.preventDefault();
           key.stopPropagation();
           consumeCount();
-          setFocusRegionSync(which === "thread" ? "panel-composer" : "composer");
+          const usePanelComposer =
+            which === "thread" || Boolean(isHelperWithThread && layout.showPanel && layout.showMain);
+          setFocusRegionSync(usePanelComposer ? "panel-composer" : "composer");
           return true;
         }
         case "reader.leave": {
@@ -7078,7 +7091,9 @@ export function WorkspaceApp({
         if (key.name === "right") {
           key.preventDefault();
           key.stopPropagation();
-          setFocusRegionSync("composer");
+          setFocusRegionSync(
+            isHelperWithThread && layout.showPanel && layout.showMain ? "panel-composer" : "composer",
+          );
         } else if (key.name === "left") {
           key.preventDefault();
           if (readerZoom === "main") setReaderZoom(null);
@@ -7573,11 +7588,34 @@ export function WorkspaceApp({
 
   const helperSessionTeam =
     activeTier2Session?.teamId ? snapshot.teams.find((t) => t.id === activeTier2Session.teamId) : undefined;
-  const helperBoundIssueTitle =
+  const helperIssueTitle =
     activeTier2Session?.kind === "work" && activeTier2Session.work?.threadId
       ? (() => {
-          const found = threads.find((th) => th.id === activeTier2Session.work?.threadId);
-          return found ? stripInlineMarkdown(found.title).slice(0, 80) : undefined;
+          const issueTid = activeTier2Session.work!.threadId!;
+          const fromThreads = threads.find((th) => th.id === issueTid);
+          if (fromThreads?.title) {
+            return stripInlineMarkdown(fromThreads.title).slice(0, 80);
+          }
+          const cachedRoot = threadCache[issueTid]?.root.text;
+          if (cachedRoot) {
+            const firstLine = cachedRoot.split(/\r?\n/).find((l) => l.trim());
+            if (firstLine) return stripInlineMarkdown(firstLine).slice(0, 80);
+          }
+          for (const msgs of Object.values(localMessagesByConv)) {
+            const hit = msgs.find((m) => m.id === issueTid);
+            if (hit?.text) {
+              const firstLine = hit.text.split(/\r?\n/).find((l) => l.trim());
+              if (firstLine) return stripInlineMarkdown(firstLine).slice(0, 80);
+            }
+          }
+          for (const conv of Object.values(workspace.localConversations)) {
+            const hit = conv.messages.find((m) => m.id === issueTid);
+            if (hit?.text) {
+              const firstLine = hit.text.split(/\r?\n/).find((l) => l.trim());
+              if (firstLine) return stripInlineMarkdown(firstLine).slice(0, 80);
+            }
+          }
+          return undefined;
         })()
       : undefined;
   const helperThreadChannelTitle =
@@ -7814,7 +7852,8 @@ export function WorkspaceApp({
               height={bodyHeight}
               session={activeTier2Session}
               teamName={helperSessionTeam?.name}
-              boundIssueTitle={helperBoundIssueTitle}
+              issueTitle={helperIssueTitle}
+              hideComposer={Boolean(isHelperWithThread && layout.showPanel && layout.showMain)}
               headerAction={
                 isHelperWithThread && layout.narrowMode
                   ? { label: "← Helper thread", onClick: toggleHelperView }
@@ -7892,11 +7931,15 @@ export function WorkspaceApp({
               draftKey={mainDraftKey}
               draftsRef={draftsRef}
               resolveAudience={resolveMainAudience}
-              onSubmitDraft={submitMainDraft}
+              onSubmitDraft={isHelperWithThread ? submitThreadDraft : submitMainDraft}
               sending={sendingKeys.has(mainDraftKey)}
               textareaRef={mainComposerRef}
               promptControlRef={mainPromptRef}
-              onFocusComposer={() => setFocusRegion("composer")}
+              onFocusComposer={() =>
+                setFocusRegion(
+                  isHelperWithThread && layout.showPanel && layout.showMain ? "panel-composer" : "composer",
+                )
+              }
               onBack={() => {
                 setTarget(target.returnTo);
                 setFocusRegion(target.returnTo.kind === "activity" ? "main" : "composer");

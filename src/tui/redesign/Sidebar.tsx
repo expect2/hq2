@@ -181,10 +181,12 @@ export const Sidebar = memo(function Sidebar({
       prefixGlyph = "◇ ";
       prefixColor = T.muted;
       leftText = item.title;
-      const state = item.state;
-      rightText = state.word;
-      rightColor = toneColor(state.tone);
-      if (state.tone === "warn") {
+      const helperNeedsYou = Boolean(
+        (item.requests && item.requests.length > 0) || item.awaiting > 0 || item.state.tone === "warn",
+      );
+      rightText = helperNeedsYou ? "needs you" : item.state.word;
+      rightColor = helperNeedsYou ? T.warn : toneColor(item.state.tone);
+      if (helperNeedsYou) {
         leftColor = T.ink;
         leftBold = true;
       }
@@ -213,7 +215,8 @@ export const Sidebar = memo(function Sidebar({
     }
 
     const requestOwner =
-      item.kind === "agent" || item.kind === "standalone" || item.kind === "helper" ? item : undefined;
+      item.kind === "agent" || item.kind === "standalone" ? item : undefined;
+    const helperPrimaryRequest = item.kind === "helper" ? item.requests?.[0] : undefined;
     const requests = requestOwner?.requests ?? [];
     const badges = requests.map((request, index) => requests.length === 1 ? request.kind : `${request.kind} ${index + 1}`);
     const rightW = badges.length ? Math.max(...badges.map(displayWidth)) + 1 : rightText ? displayWidth(rightText) + 1 : 0;
@@ -249,7 +252,18 @@ export const Sidebar = memo(function Sidebar({
             ))}
           </box>
         ) : rightText ? (
-          <text wrapMode="none" fg={rightColor}>
+          <text
+            wrapMode="none"
+            fg={rightColor}
+            onMouseDown={
+              item.kind === "helper" && helperPrimaryRequest
+                ? (event) => {
+                    event.stopPropagation();
+                    onReviewPermission?.(item.session.id, helperPrimaryRequest);
+                  }
+                : undefined
+            }
+          >
             {rightText}
           </text>
         ) : null}

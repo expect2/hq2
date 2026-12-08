@@ -1089,19 +1089,21 @@ export function resolveComposerAudience(options: {
     const s = snapshot.sessions.find((x) => x.id === target.sessionId);
     const busy = s ? isSessionBusyOrHeld(s) : false;
     if (s?.kind === "work" && s.work) {
-      const title = s.work.title || s.name;
-      if (isThread) {
-        const runningPass = s.work.state === "running" || busy;
-        const label = runningPass
-          ? `Reply in helper thread · "${title}" · pass running`
-          : `Reply in helper thread · goes to "${title}"`;
+      if (s.work.helperThreadId) {
+        const helperTeam = s.teamId ? snapshot.teams.find((t) => t.id === s.teamId) : undefined;
+        const helperChan = helperTeam
+          ? `#${helperTeam.name}-helpers`
+          : s.work.helperChannel
+            ? `#${s.work.helperChannel.replace(/^#/, "").replace(/^hq\//, "")}`
+            : "#helpers";
         return {
-          label,
-          compactLabel: runningPass ? `Reply to helper (busy)` : `Reply to helper`,
+          label: `Reply in helper thread · ${helperChan}`,
+          compactLabel: "Reply in helper thread",
           guestInvites: [],
           tone: "default",
         };
       }
+      const title = s.work.title || s.name;
       const waitsForYou =
         Boolean(s.pendingInteraction) || s.status === "waiting_for_input" || (s.status as string) === "needs_permission";
       const label = waitsForYou
