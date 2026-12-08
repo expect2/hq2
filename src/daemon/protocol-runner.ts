@@ -97,6 +97,7 @@ interface ProtocolRuntimeEntry {
   sessionId: string;
   session: AgentSession;
   driver: ProtocolDriver | null;
+  driverCleanup?: () => void;
   busy: boolean;
   /** Monotonic counter incremented on every dispatched turn so delayed steers never cross into a later run. */
   runSeq: number;
@@ -1043,11 +1044,14 @@ export class ProtocolSessionManager {
     entry.activeTurnAnalyticsIds.length = 0;
     entry.busy = false;
 
+    const cleanup = entry.driverCleanup;
+    entry.driverCleanup = undefined;
     const driver = entry.driver;
     entry.driver = null;
     if (driver) {
       await driver.stop(false);
     }
+    cleanup?.();
   }
 
   async stopAll(): Promise<void> {
@@ -1101,8 +1105,11 @@ export class ProtocolSessionManager {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.hooks.onLog?.("warn", `Persistent driver write failed (${msg}); respawning driver`);
+        const prevCleanup = entry.driverCleanup;
+        entry.driverCleanup = undefined;
         await entry.driver.stop(true).catch(() => {});
         entry.driver = null;
+        prevCleanup?.();
       }
     }
 
@@ -1138,12 +1145,24 @@ export class ProtocolSessionManager {
       ...built.env,
     };
 
-    const driver = this.createDriver(entry, built, mergedEnv);
+    let driverRetired = false;
+    const retireDriver = () => {
+      if (driverRetired) return;
+      driverRetired = true;
+      built.acpConfig?.onDriverRetired?.();
+    };
+    const driver = this.createDriver(entry, built, mergedEnv, retireDriver);
     entry.driver = driver;
+    entry.driverCleanup = retireDriver;
 
     try {
       await driver.startTurn(prompt);
     } catch (err) {
+      if (entry.driver === driver) {
+        entry.driver = null;
+        entry.driverCleanup = undefined;
+      }
+      retireDriver();
       const msg = err instanceof Error ? err.message : String(err);
       entry.busy = false;
       entry.activeAction = undefined;
@@ -1170,8 +1189,9 @@ export class ProtocolSessionManager {
     entry: ProtocolRuntimeEntry,
     built: BuiltProtocolCommand,
     env: NodeJS.ProcessEnv,
+    onDriverRetired?: () => void,
   ): ProtocolDriver {
-    const callbacks = this.buildDriverCallbacks(entry);
+    const callbacks = this.buildDriverCallbacks(entry, onDriverRetired);
 
     if (built.transport === "persistent-claude-stream-json") {
       return new ClaudeStreamDriver({
@@ -1225,7 +1245,10 @@ export class ProtocolSessionManager {
     });
   }
 
-  private buildDriverCallbacks(entry: ProtocolRuntimeEntry): ProtocolDriverCallbacks {
+  private buildDriverCallbacks(
+    entry: ProtocolRuntimeEntry,
+    onDriverRetired?: () => void,
+  ): ProtocolDriverCallbacks {
     const store = this.getStore(entry.sessionId);
 
     return {
@@ -1587,6 +1610,10 @@ export class ProtocolSessionManager {
       },
 
       onProcessExit: (code, signal, stderrLines) => {
+        onDriverRetired?.();
+        if (entry.driverCleanup === onDriverRetired) {
+          entry.driverCleanup = undefined;
+        }
         const wasPersistent = entry.driver?.persistent ?? false;
         entry.driver = null;
         if (entry.closingForAttach || entry.closingForStop) {

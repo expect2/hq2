@@ -65,7 +65,13 @@ export interface AcpProtocolConfig {
   /** Exact tool names on `hq2McpServerName` eligible for selective auto-approval. */
   autoApproveMcpTools?: readonly string[];
   /** Live policy + verified-token gate checked before selectively auto-approving an MCP tool call. */
-  shouldAutoApproveMcpTool?: (req: { serverName: string; toolName: string }) => boolean;
+  shouldAutoApproveMcpTool?: (req: {
+    serverName: string;
+    toolName: string;
+    arguments?: unknown;
+  }) => boolean;
+  /** Invoked when this specific ACP driver generation retires (exit, stop, /control attach, or failed startup). */
+  onDriverRetired?: () => void;
 }
 
 export interface CodexAppServerProtocolConfig {
@@ -104,7 +110,12 @@ export interface HarnessProtocolContext {
     mcpServers: Array<Record<string, unknown>>;
     hq2McpServerName?: string;
     autoApproveMcpTools?: readonly string[];
-    shouldAutoApproveMcpTool?: (req: { serverName: string; toolName: string }) => boolean;
+    shouldAutoApproveMcpTool?: (req: {
+      serverName: string;
+      toolName: string;
+      arguments?: unknown;
+    }) => boolean;
+    onDriverRetired?: () => void;
   };
 }
 

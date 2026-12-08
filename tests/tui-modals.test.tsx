@@ -530,12 +530,12 @@ describe("Settings → Appearance", () => {
   it.each([
     [80, 24],
     [140, 36],
-  ])("renders and toggles Antigravity: approve hq2 tools cleanly in SettingsModal at %ix%i", async (columns, rows) => {
+  ])("renders and toggles Antigravity: post & message without asking in Settings → Assistant & General Settings at %ix%i", async (columns, rows) => {
     const onUpdateConfig = vi.fn(async () => {});
     const tui = await renderTui(
       <SettingsModal
         {...settingsProps({
-          initialSection: "appearance",
+          initialSection: "assistant",
           agyAutoApproveHq2Tools: true,
           onUpdateConfig,
         })}
@@ -546,20 +546,23 @@ describe("Settings → Appearance", () => {
     const frame = tui.lastFrame();
     expectSingleClosedFrame(frame, columns);
     expect(bracketedKeyHints(frame)).toEqual([]);
-    expect(frame).toContain("Antigravity: approve hq2 tools");
+    expect(frame).toContain("Antigravity: post & message without asking");
     if (columns >= 140) {
-      expect(frame).toContain("auto-approve coordination MCP tools");
+      expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity agents.");
     }
 
-    // Move down 4 fields (Theme -> Mouse -> Reduced motion -> Local analytics -> Antigravity: approve hq2 tools) and press Space
-    tui.stdin.write("\x1b[B");
-    tui.stdin.write("\x1b[B");
-    tui.stdin.write("\x1b[B");
-    tui.stdin.write("\x1b[B");
+    // Move down 7 fields (0..6 -> 7 Antigravity toggle), press Space to toggle off, Enter to save
+    for (let i = 0; i < 7; i++) {
+      tui.stdin.write("\x1b[B");
+    }
     tui.stdin.write(" ");
     await tui.settle();
+    tui.stdin.write("\r");
     await tui.settle();
-    expect(onUpdateConfig).toHaveBeenCalledWith({ agyAutoApproveHq2Tools: false });
+    await tui.settle();
+    expect(onUpdateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ agyAutoApproveHq2Tools: false }),
+    );
     await tui.unmount();
   });
 });
@@ -568,7 +571,7 @@ describe("TeamSettingsModal → Antigravity hq2 tools override", () => {
   it.each([
     [80, 24],
     [140, 36],
-  ])("renders and saves Antigravity: approve hq2 tools override cleanly at %ix%i", async (columns, rows) => {
+  ])("renders and saves Antigravity: post & message without asking override cleanly at %ix%i", async (columns, rows) => {
     const onSave = vi.fn(async () => {});
     const onClose = vi.fn();
     const tui = await renderTui(
@@ -585,8 +588,11 @@ describe("TeamSettingsModal → Antigravity hq2 tools override", () => {
     const frame = tui.lastFrame();
     expectSingleClosedFrame(frame, columns);
     expect(bracketedKeyHints(frame)).toEqual([]);
-    expect(frame).toContain("Antigravity: approve hq2 tools");
-    expect(frame).toContain("default (matches global: on)");
+    expect(frame).toContain("Antigravity: post & message without asking");
+    expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity agents.");
+    if (columns >= 140) {
+      expect(frame).toContain("default (matches global: on)");
+    }
 
     // Move down 4 rows (Subagents -> Helpers subagents -> Helpers per agent -> Effort -> Antigravity)
     // Cycle twice right: inherit -> on -> off, then press Enter to save

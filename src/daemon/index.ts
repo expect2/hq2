@@ -160,7 +160,6 @@ import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-ser
 import {
   buildAcpHttpMcpServerEntry,
   HQ2_MCP_COORDINATION_TOOLS,
-  HQ2_MCP_SERVER_NAME,
   Hq2McpServer,
 } from "./mcp-server.js";
 import {
@@ -186,7 +185,7 @@ import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Confi
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
 import { HarnessRegistry } from "./harnesses/registry.js";
-import type { BuiltHarnessCommand } from "./harnesses/types.js";
+import type { BuiltHarnessCommand, BuiltProtocolCommand } from "./harnesses/types.js";
 import {
   applyHookEventToSession,
   inferModelFromPane,
@@ -659,42 +658,73 @@ export class Hq2Daemon {
                 mcpServers: Array<Record<string, unknown>>;
                 hq2McpServerName: string;
                 autoApproveMcpTools: readonly string[];
-                shouldAutoApproveMcpTool: (req: { serverName: string; toolName: string }) => boolean;
+                shouldAutoApproveMcpTool: (req: {
+                  serverName: string;
+                  toolName: string;
+                  arguments?: unknown;
+                }) => boolean;
+                onDriverRetired: () => void;
               }
             | undefined;
+          let issuedMcpGrantGeneration: number | undefined;
           if (session.harness === "agy" && session.kind !== "work") {
             await this.mcpServer.ensureStarted();
             const grant = this.mcpServer.issueTokenForSession(session.id);
+            issuedMcpGrantGeneration = grant.generation;
             acpMcp = {
               mcpServers: [buildAcpHttpMcpServerEntry(grant)],
-              hq2McpServerName: HQ2_MCP_SERVER_NAME,
+              hq2McpServerName: grant.serverName,
               autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
-              shouldAutoApproveMcpTool: ({ serverName, toolName }) => {
-                if (serverName !== HQ2_MCP_SERVER_NAME) return false;
+              shouldAutoApproveMcpTool: ({ serverName, toolName, arguments: rawArgs }) => {
+                if (serverName !== grant.serverName) return false;
                 if (!(HQ2_MCP_COORDINATION_TOOLS as readonly string[]).includes(toolName)) {
                   return false;
+                }
+                // File-backed artifact_publish reads caller-selected files on the daemon;
+                // route file-backed publishing to Activity while keeping inline publishing automatic.
+                if (toolName === "artifact_publish") {
+                  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+                    return false;
+                  }
+                  const argRec = rawArgs as Record<string, unknown>;
+                  if (argRec.files !== undefined) {
+                    if (!Array.isArray(argRec.files) || argRec.files.length > 0) {
+                      return false;
+                    }
+                  }
                 }
                 const liveSession = this.state.sessions.find((s) => s.id === session.id);
                 if (!liveSession || liveSession.kind === "work") return false;
                 if (this.isSessionTeleportFenced(liveSession)) return false;
                 if (!this.isAgyAutoApproveHq2ToolsEnabled(liveSession)) return false;
-                return (
-                  this.mcpServer.hasActiveTokenForSession(liveSession.id) &&
-                  this.mcpServer.hasVerifiedSessionHandshake(liveSession.id)
-                );
+                return this.mcpServer.hasVerifiedSessionHandshake(liveSession.id, {
+                  expectedGeneration: grant.generation,
+                  expectedServerName: grant.serverName,
+                });
+              },
+              onDriverRetired: () => {
+                this.mcpServer.revokeTokenForSession(session.id, grant.generation);
               },
             };
           }
-          const built = adapter.buildProtocolCommand({
-            session,
-            prompt,
-            persistentRules: effectivePersistentRules,
-            teamBoardRule: codexTeamRule,
-            socketPath: this.socketPath,
-            hq2Bin: this.hq2Bin,
-            ...(acpMcp ? { acpMcp } : {}),
-          });
-          await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+          let built: BuiltProtocolCommand;
+          try {
+            built = adapter.buildProtocolCommand({
+              session,
+              prompt,
+              persistentRules: effectivePersistentRules,
+              teamBoardRule: codexTeamRule,
+              socketPath: this.socketPath,
+              hq2Bin: this.hq2Bin,
+              ...(acpMcp ? { acpMcp } : {}),
+            });
+            await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
+          } catch (err) {
+            if (issuedMcpGrantGeneration !== undefined) {
+              this.mcpServer.revokeTokenForSession(session.id, issuedMcpGrantGeneration);
+            }
+            throw err;
+          }
           const boardTarget = this.boardRouter.getResolvedTarget();
           const env: Record<string, string> = {
             ...(session.kind === "work" ? {} : boardTarget.env),

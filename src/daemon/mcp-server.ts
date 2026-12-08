@@ -10,7 +10,7 @@ import type {
   Team,
 } from "../shared/protocol.js";
 
-export const HQ2_MCP_SERVER_NAME = "hq2" as const;
+export const HQ2_MCP_SERVER_NAME_PREFIX = "hq2_" as const;
 
 export const HQ2_MCP_COORDINATION_TOOLS = [
   "whoami",
@@ -31,7 +31,8 @@ const DEFAULT_MCP_PROTOCOL_VERSION = "2025-11-25";
 export interface Hq2McpTokenGrant {
   token: string;
   url: string;
-  serverName: typeof HQ2_MCP_SERVER_NAME;
+  serverName: string;
+  generation: number;
 }
 
 export function buildAcpHttpMcpServerEntry(grant: Hq2McpTokenGrant): Record<string, unknown> {
@@ -101,9 +102,17 @@ export interface Hq2McpServerHost {
 
 interface SessionTokenRecord {
   sessionId: string;
+  generation: number;
+  serverName: string;
   token: string;
   tokenBuf: Buffer;
   issuedAt: number;
+  handshakeVerified: boolean;
+}
+
+interface McpToolExecResult {
+  text: string;
+  isError?: boolean;
 }
 
 interface McpToolDefinition {
@@ -283,7 +292,7 @@ export class Hq2McpServer {
   private port: number | null = null;
   private readonly openSockets = new Set<Socket>();
   private readonly tokensBySession = new Map<string, SessionTokenRecord>();
-  private readonly verifiedHandshakes = new Set<string>();
+  private nextGeneration = 0;
 
   constructor(private readonly host: Hq2McpServerHost) {}
 
@@ -336,7 +345,6 @@ export class Hq2McpServer {
 
   async close(): Promise<void> {
     this.tokensBySession.clear();
-    this.verifiedHandshakes.clear();
     this.startPromise = null;
     const srv = this.server;
     this.server = null;
@@ -356,7 +364,8 @@ export class Hq2McpServer {
   }
 
   /**
-   * Issues a fresh per-session Bearer token, revoking any prior token & handshake for `sessionId`.
+   * Issues a fresh per-session Bearer token & unguessable server name (`hq2_<8 hex>`),
+   * revoking any prior generation for `sessionId`.
    * Call `await ensureStarted()` before calling this method.
    */
   issueTokenForSession(sessionId: string): Hq2McpTokenGrant {
@@ -369,27 +378,43 @@ export class Hq2McpServer {
       throw new Error("Refused to issue hq2 MCP token for ephemeral work session.");
     }
     this.revokeTokenForSession(sessionId);
+    const generation = ++this.nextGeneration;
     const token = randomBytes(32).toString("hex");
+    const serverName = `${HQ2_MCP_SERVER_NAME_PREFIX}${randomBytes(4).toString("hex")}`;
     this.tokensBySession.set(sessionId, {
       sessionId,
+      generation,
+      serverName,
       token,
       tokenBuf: Buffer.from(token, "utf8"),
       issuedAt: Date.now(),
+      handshakeVerified: false,
     });
     return {
       token,
       url,
-      serverName: HQ2_MCP_SERVER_NAME,
+      serverName,
+      generation,
     };
   }
 
-  revokeTokenForSession(sessionId: string): void {
+  /**
+   * Revokes the active credential for `sessionId`.
+   * When `expectedGeneration` is supplied, only revokes if that exact generation is still active
+   * so late retirement callbacks from an older driver never invalidate a replacement driver's grant.
+   */
+  revokeTokenForSession(sessionId: string, expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined) {
+      const current = this.tokensBySession.get(sessionId);
+      if (!current || current.generation !== expectedGeneration) return;
+    }
     this.tokensBySession.delete(sessionId);
-    this.verifiedHandshakes.delete(sessionId);
   }
 
-  hasActiveTokenForSession(sessionId: string): boolean {
-    if (!this.tokensBySession.has(sessionId)) return false;
+  hasActiveTokenForSession(sessionId: string, expectedGeneration?: number): boolean {
+    const rec = this.tokensBySession.get(sessionId);
+    if (!rec) return false;
+    if (expectedGeneration !== undefined && rec.generation !== expectedGeneration) return false;
     const session = this.host.getLocalSession(sessionId);
     if (!session || session.kind === "work" || this.host.isSessionTeleportFenced(sessionId)) {
       return false;
@@ -397,33 +422,48 @@ export class Hq2McpServer {
     return true;
   }
 
-  hasVerifiedSessionHandshake(sessionId: string): boolean {
-    return this.hasActiveTokenForSession(sessionId) && this.verifiedHandshakes.has(sessionId);
+  hasVerifiedSessionHandshake(
+    sessionId: string,
+    options?: { expectedGeneration?: number; expectedServerName?: string },
+  ): boolean {
+    const rec = this.tokensBySession.get(sessionId);
+    if (!rec || !rec.handshakeVerified) return false;
+    if (options?.expectedGeneration !== undefined && rec.generation !== options.expectedGeneration) {
+      return false;
+    }
+    if (options?.expectedServerName !== undefined && rec.serverName !== options.expectedServerName) {
+      return false;
+    }
+    return this.hasActiveTokenForSession(sessionId, rec.generation);
   }
 
   /**
    * Constant-time token lookup & local session eligibility check.
    * Returns `null` if unknown, revoked, non-local, ephemeral (`kind === "work"`), or teleport-fenced.
    */
-  resolveSessionForToken(token: string): string | null {
+  private resolveRecordForToken(token: string): SessionTokenRecord | null {
     if (!token || typeof token !== "string") return null;
     const presentedBuf = Buffer.from(token, "utf8");
-    let matchedSessionId: string | null = null;
+    let matched: SessionTokenRecord | null = null;
     for (const rec of this.tokensBySession.values()) {
       if (
         presentedBuf.length === rec.tokenBuf.length &&
         timingSafeEqual(presentedBuf, rec.tokenBuf)
       ) {
-        matchedSessionId = rec.sessionId;
+        matched = rec;
       }
     }
-    if (!matchedSessionId) return null;
+    if (!matched) return null;
 
-    const session = this.host.getLocalSession(matchedSessionId);
-    if (!session || session.kind === "work" || this.host.isSessionTeleportFenced(matchedSessionId)) {
+    const session = this.host.getLocalSession(matched.sessionId);
+    if (!session || session.kind === "work" || this.host.isSessionTeleportFenced(matched.sessionId)) {
       return null;
     }
-    return matchedSessionId;
+    return matched;
+  }
+
+  resolveSessionForToken(token: string): string | null {
+    return this.resolveRecordForToken(token)?.sessionId ?? null;
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -450,8 +490,8 @@ export class Hq2McpServer {
     }
 
     const token = extractBearerToken(req.headers.authorization);
-    const sessionId = token ? this.resolveSessionForToken(token) : null;
-    if (!sessionId) {
+    const tokenRecord = token ? this.resolveRecordForToken(token) : null;
+    if (!tokenRecord) {
       res.writeHead(401, {
         "WWW-Authenticate": 'Bearer realm="hq2"',
         "Cache-Control": "no-store",
@@ -459,6 +499,7 @@ export class Hq2McpServer {
       res.end();
       return;
     }
+    const { sessionId, generation, serverName } = tokenRecord;
 
     let rawBody: string;
     try {
@@ -528,7 +569,15 @@ export class Hq2McpServer {
       }
 
       case "initialize": {
-        this.verifiedHandshakes.add(sessionId);
+        if (!this.hasActiveTokenForSession(sessionId, generation)) {
+          res.writeHead(401, {
+            "WWW-Authenticate": 'Bearer realm="hq2"',
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+        tokenRecord.handshakeVerified = true;
         const requestedVersion =
           typeof params.protocolVersion === "string" && params.protocolVersion.trim()
             ? params.protocolVersion.trim()
@@ -539,14 +588,22 @@ export class Hq2McpServer {
           result: {
             protocolVersion: requestedVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: HQ2_MCP_SERVER_NAME, version: "0.1.0" },
+            serverInfo: { name: serverName, version: "0.1.0" },
           },
         });
         return;
       }
 
       case "tools/list": {
-        this.verifiedHandshakes.add(sessionId);
+        if (!this.hasActiveTokenForSession(sessionId, generation)) {
+          res.writeHead(401, {
+            "WWW-Authenticate": 'Bearer realm="hq2"',
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+        tokenRecord.handshakeVerified = true;
         sendJson(res, 200, {
           jsonrpc: "2.0",
           id,
@@ -574,6 +631,16 @@ export class Hq2McpServer {
           return;
         }
 
+        // Recheck that this exact token generation is STILL active immediately before dispatch
+        if (!this.hasActiveTokenForSession(sessionId, generation)) {
+          res.writeHead(401, {
+            "WWW-Authenticate": 'Bearer realm="hq2"',
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+
         const session = this.host.getLocalSession(sessionId);
         if (!session || session.kind === "work" || this.host.isSessionTeleportFenced(sessionId)) {
           res.writeHead(401, {
@@ -585,12 +652,13 @@ export class Hq2McpServer {
         }
 
         try {
-          const text = await this.executeTool(toolName as Hq2McpToolName, toolArgs, session);
+          const execRes = await this.executeTool(toolName as Hq2McpToolName, toolArgs, session);
           sendJson(res, 200, {
             jsonrpc: "2.0",
             id,
             result: {
-              content: [{ type: "text", text }],
+              content: [{ type: "text", text: execRes.text }],
+              ...(execRes.isError ? { isError: true } : {}),
             },
           });
         } catch (err) {
@@ -622,7 +690,7 @@ export class Hq2McpServer {
     toolName: Hq2McpToolName,
     args: Record<string, unknown>,
     session: AgentSession,
-  ): Promise<string> {
+  ): Promise<McpToolExecResult> {
     if (session.kind === "work") {
       throw new Error("Ephemeral work sessions are not permitted to call hq2 coordination tools.");
     }
@@ -644,12 +712,12 @@ export class Hq2McpServer {
           boardChannel: team ? `#${team.boardChannel}` : null,
           role: session.role ?? null,
         };
-        return JSON.stringify(payload, null, 2);
+        return { text: JSON.stringify(payload, null, 2) };
       }
 
       case "peers": {
         const data = this.host.getPeersData(session.id);
-        return JSON.stringify(data, null, 2);
+        return { text: JSON.stringify(data, null, 2) };
       }
 
       case "board_read": {
@@ -665,14 +733,14 @@ export class Hq2McpServer {
           if (!thread) {
             throw new Error(`Thread "${threadId}" not found.`);
           }
-          return JSON.stringify(thread, null, 2);
+          return { text: JSON.stringify(thread, null, 2) };
         }
 
         const rawChannel = typeof args.channel === "string" ? args.channel.trim().replace(/^#/, "") : "";
         const channel = rawChannel || (!all && team?.boardChannel ? team.boardChannel : undefined);
         const threads = await this.host.boardListThreads(channel);
         const result = tail !== undefined ? threads.slice(0, tail) : threads;
-        return JSON.stringify(result, null, 2);
+        return { text: JSON.stringify(result, null, 2) };
       }
 
       case "board_reply": {
@@ -682,7 +750,22 @@ export class Hq2McpServer {
         if (!text) throw new Error("board_reply requires a non-empty `text`.");
         // Strictly ignore any caller-supplied profile/identity; always use token-bound `session`.
         const msg = await this.host.boardReplyAs(session, { threadId, text });
-        return JSON.stringify(msg ?? { ok: true, threadId }, null, 2);
+        if (!msg) {
+          return {
+            isError: true,
+            text: JSON.stringify(
+              {
+                status: "unconfirmed",
+                threadId,
+                message:
+                  "Board reply is unconfirmed (no receipt returned). Check the thread with board_read before retrying to avoid duplicate replies.",
+              },
+              null,
+              2,
+            ),
+          };
+        }
+        return { text: JSON.stringify(msg, null, 2) };
       }
 
       case "board_post": {
@@ -696,7 +779,22 @@ export class Hq2McpServer {
           );
         }
         const msg = await this.host.boardPostAs(session, { channel, text });
-        return JSON.stringify(msg ?? { ok: true, channel }, null, 2);
+        if (!msg) {
+          return {
+            isError: true,
+            text: JSON.stringify(
+              {
+                status: "unconfirmed",
+                channel,
+                message:
+                  "Board post is unconfirmed (no receipt returned). Check the channel with board_read before retrying to avoid duplicate posts.",
+              },
+              null,
+              2,
+            ),
+          };
+        }
+        return { text: JSON.stringify(msg, null, 2) };
       }
 
       case "send": {
@@ -713,7 +811,7 @@ export class Hq2McpServer {
           message: text,
           ...(threadId ? { threadId } : {}),
         });
-        return JSON.stringify(res, null, 2);
+        return { text: JSON.stringify(res, null, 2) };
       }
 
       case "artifact_publish": {
@@ -747,7 +845,7 @@ export class Hq2McpServer {
           ...(revise ? { revise } : {}),
           ...(texts ? { texts } : {}),
         });
-        return JSON.stringify(published, null, 2);
+        return { text: JSON.stringify(published, null, 2) };
       }
     }
   }

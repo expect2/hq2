@@ -270,6 +270,8 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const innerW = frameW - DIALOG_CHROME_COLS;
   const labelW = Math.min(31, Math.max(20, Math.floor(innerW * 0.5)));
   const valueW = Math.max(12, innerW - labelW - 2);
+  const agyLabelW = Math.min(43, Math.max(labelW, innerW - 24));
+  const agyValueW = Math.max(10, innerW - agyLabelW - 2);
 
   return (
     <DialogFrame title={`Team Settings → #${props.team.name}`} width={frameW}>
@@ -301,11 +303,15 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           width={valueW}
         />
       </FieldRow>
-      <FieldRow label="Antigravity: approve hq2 tools" labelWidth={labelW} focused={focused === 4}>
+      <FieldRow
+        label="Antigravity: post & message without asking"
+        labelWidth={agyLabelW}
+        focused={focused === 4}
+      >
         <CycleValue
           value={formatAgyAutoApproveLabel(agyAutoApproveHq2Tools, globalAgyAutoApprove)}
           focused={focused === 4}
-          width={valueW}
+          width={agyValueW}
         />
       </FieldRow>
       {harnesses.length > 0 ? (
@@ -335,6 +341,10 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
         />
       )}
 
+      <Note
+        text="Board replies, posts, messages and artifacts by Antigravity agents. Everything else still asks."
+        width={innerW}
+      />
       <Note
         text="For new helpers. An agent can still pick a model or effort per helper. Helpers can't start helpers."
         width={innerW}

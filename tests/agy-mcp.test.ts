@@ -11,7 +11,9 @@ import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import {
   HQ2_MCP_COORDINATION_TOOLS,
-  HQ2_MCP_SERVER_NAME,
+  HQ2_MCP_SERVER_NAME_PREFIX,
+  Hq2McpServer,
+  type Hq2McpServerHost,
 } from "../src/daemon/mcp-server.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
@@ -507,7 +509,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     expect(startCall.method).toBe("session/new");
     const mcp = extractMcpEntry(startCall.params);
     expect(mcp.type).toBe("http");
-    expect(mcp.name).toBe(HQ2_MCP_SERVER_NAME);
+    expect(mcp.name).toMatch(new RegExp(`^${HQ2_MCP_SERVER_NAME_PREFIX}[0-9a-f]{8}$`));
     expect(mcp.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
 
     // Verify prompt guidance appended for persistent agy sessions
@@ -579,7 +581,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       result: {
         protocolVersion: "2025-11-25",
         capabilities: { tools: {} },
-        serverInfo: { name: "hq2", version: "0.1.0" },
+        serverInfo: { name: mcp.name, version: "0.1.0" },
       },
     });
 
@@ -788,14 +790,14 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     const cwd = makeTempDir("hq2-agy-approve-cwd-");
 
     let activeChild: FakeAcpChild | null = null;
-    let grant: { url: string; token: string } | null = null;
+    let grant: { name: string; url: string; token: string } | null = null;
 
     const spawnProtocolProcess: SpawnProcessFn = () => {
       const child = new FakeAcpChild({
         autoCompletePrompts: false,
         onSessionStart: (_method, params) => {
           const entry = extractMcpEntry(params);
-          grant = { url: entry.url, token: entry.token };
+          grant = { name: entry.name, url: entry.url, token: entry.token };
         },
       });
       activeChild = child;
@@ -824,10 +826,13 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     await vi.waitFor(() => expect(grant).not.toBeNull());
     expect(activeChild).not.toBeNull();
 
-    // 4a. BEFORE completing authenticated HTTP MCP handshake, ServerName:"hq2" MUST NOT auto-approve!
+    const serverName = grant!.name;
+    expect(serverName).toMatch(new RegExp(`^${HQ2_MCP_SERVER_NAME_PREFIX}[0-9a-f]{8}$`));
+
+    // 4a. BEFORE completing authenticated HTTP MCP handshake, even the exact server name MUST NOT auto-approve!
     const preHandshakePromise = activeChild!.requestPermission({
       title: "MCP Tool whoami",
-      rawInput: { ServerName: "hq2", ToolName: "whoami", Arguments: {} },
+      rawInput: { ServerName: serverName, ToolName: "whoami", Arguments: {} },
     });
     await vi.waitFor(() => {
       const p = daemon.protocolManager.getPendingInteraction(miles.id);
@@ -855,18 +860,59 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     );
     expect(listResp.status).toBe(200);
 
-    // 4b. AFTER handshake: exact ServerName:"hq2" + allowed ToolName auto-approves with allow_once (NOT allow_always!)
+    // 4b. AFTER handshake: exact per-session ServerName + allowed ToolName auto-approves with allow_once (NOT allow_always!)
     const allowedResp = await activeChild!.requestPermission({
       title: "MCP Tool board_reply",
-      rawInput: { ServerName: "hq2", ToolName: "board_reply", Arguments: { threadId: "t1", text: "hi" } },
+      rawInput: { ServerName: serverName, ToolName: "board_reply", Arguments: { threadId: "t1", text: "hi" } },
     });
     expect(allowedResp.result).toEqual({
       outcome: { outcome: "selected", optionId: "opt_allow_once" },
     });
     expect(daemon.protocolManager.getPendingInteraction(miles.id)).toBeNull();
 
-    // 5a. Same-named tool from another server ("evil", "hq2-fake", "HQ2") MUST prompt in Activity!
-    for (const badServer of ["evil", "hq2-fake", "HQ2"]) {
+    // 4c. Inline-only artifact_publish auto-approves; file-backed or missing-Arguments artifact_publish MUST go to Activity!
+    const inlineArtifactResp = await activeChild!.requestPermission({
+      title: "MCP Tool artifact_publish",
+      rawInput: {
+        ServerName: serverName,
+        ToolName: "artifact_publish",
+        Arguments: { threadId: "t1", title: "Note", content: "# Inline review" },
+      },
+    });
+    expect(inlineArtifactResp.result).toEqual({
+      outcome: { outcome: "selected", optionId: "opt_allow_once" },
+    });
+    expect(daemon.protocolManager.getPendingInteraction(miles.id)).toBeNull();
+
+    for (const badArtifactInput of [
+      {
+        ServerName: serverName,
+        ToolName: "artifact_publish",
+        Arguments: { threadId: "t1", title: "Files", files: ["/etc/passwd"] },
+      },
+      {
+        ServerName: serverName,
+        ToolName: "artifact_publish",
+      },
+    ]) {
+      const fileArtifactPromise = activeChild!.requestPermission({
+        title: "MCP Tool artifact_publish",
+        rawInput: badArtifactInput,
+      });
+      await vi.waitFor(() => {
+        expect(daemon.protocolManager.getPendingInteraction(miles.id)).not.toBeNull();
+      });
+      const pending = daemon.protocolManager.getPendingInteraction(miles.id)!;
+      await daemon.respondSessionInteraction({
+        sessionId: miles.id,
+        interactionId: pending.id,
+        decision: "deny",
+      });
+      await fileArtifactPromise;
+    }
+
+    // 5a. Same-named tool from another server (including literal "hq2"!) MUST prompt in Activity!
+    for (const badServer of ["hq2", "evil", "hq2-fake", "HQ2"]) {
       const pPromise = activeChild!.requestPermission({
         title: "MCP Tool board_reply",
         rawInput: { ServerName: badServer, ToolName: "board_reply", Arguments: {} },
@@ -884,10 +930,10 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       expect(res.result).toEqual({ outcome: { outcome: "selected", optionId: "opt_reject_once" } });
     }
 
-    // 5b. Disallowed tool on ServerName:"hq2" MUST prompt in Activity!
+    // 5b. Disallowed tool on exact ServerName MUST prompt in Activity!
     const disallowedPromise = activeChild!.requestPermission({
       title: "MCP Tool config_update",
-      rawInput: { ServerName: "hq2", ToolName: "config_update", Arguments: {} },
+      rawInput: { ServerName: serverName, ToolName: "config_update", Arguments: {} },
     });
     await vi.waitFor(() => {
       expect(daemon.protocolManager.getPendingInteraction(miles.id)).not.toBeNull();
@@ -924,7 +970,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       env: process.env,
       acpConfig: {
         deniedTools: ["MCP Tool whoami"],
-        hq2McpServerName: "hq2",
+        hq2McpServerName: serverName,
         autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
         shouldAutoApproveMcpTool: () => true,
       },
@@ -955,7 +1001,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     await deniedDriver.startTurn("test deny");
     const deniedRes = await deniedChild.requestPermission({
       title: "MCP Tool whoami",
-      rawInput: { ServerName: "hq2", ToolName: "whoami", Arguments: {} },
+      rawInput: { ServerName: serverName, ToolName: "whoami", Arguments: {} },
     });
     expect(deniedRes.result).toEqual({
       outcome: { outcome: "selected", optionId: "opt_reject_once" },
@@ -968,7 +1014,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
 
     const globalOffPromise = activeChild!.requestPermission({
       title: "MCP Tool whoami",
-      rawInput: { ServerName: "hq2", ToolName: "whoami", Arguments: {} },
+      rawInput: { ServerName: serverName, ToolName: "whoami", Arguments: {} },
     });
     await vi.waitFor(() => {
       expect(daemon.protocolManager.getPendingInteraction(miles.id)).not.toBeNull();
@@ -985,7 +1031,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     await daemon.updateTeamSettings({ target: team.id, agyAutoApproveHq2Tools: "on" });
     const teamOnResp = await activeChild!.requestPermission({
       title: "MCP Tool peers",
-      rawInput: { ServerName: "hq2", ToolName: "peers", Arguments: {} },
+      rawInput: { ServerName: serverName, ToolName: "peers", Arguments: {} },
     });
     expect(teamOnResp.result).toEqual({
       outcome: { outcome: "selected", optionId: "opt_allow_once" },
@@ -997,7 +1043,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     await daemon.updateTeamSettings({ target: team.id, agyAutoApproveHq2Tools: "off" });
     const teamOffPromise = activeChild!.requestPermission({
       title: "MCP Tool send",
-      rawInput: { ServerName: "hq2", ToolName: "send", Arguments: {} },
+      rawInput: { ServerName: serverName, ToolName: "send", Arguments: {} },
     });
     await vi.waitFor(() => {
       expect(daemon.protocolManager.getPendingInteraction(miles.id)).not.toBeNull();
@@ -1236,5 +1282,210 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       `Bearer ${targetGrant.token}`,
     );
     expect(newOnSource.status).toBe(401);
+  });
+
+  it("retires the MCP credential on normal ACP exit and /control attach handoff without revoking replacement generations", async () => {
+    for (const mode of ["exit", "attach"] as const) {
+      const home = makeTempDir(`hq2-mcp-retire-${mode}-`);
+      const cwd = makeTempDir(`hq2-mcp-retire-cwd-${mode}-`);
+      const children: FakeAcpChild[] = [];
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        registry: makeFakeRegistry(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        spawnProtocolProcess: () => {
+          const c = new FakeAcpChild({});
+          children.push(c);
+          return c as unknown as ChildProcess;
+        },
+      });
+      cleanups.push(() => daemon.shutdown());
+
+      const { sessions } = await daemon.createTeam({
+        name: "review",
+        cwd,
+        slots: [{ name: "reader", harness: "agy" }],
+      });
+      const session = sessions[0]!;
+      await daemon.sendInputToSession(session.id, "hello");
+      await vi.waitFor(() => expect(daemon.mcpServer.hasActiveTokenForSession(session.id)).toBe(true));
+      await vi.waitFor(() => expect(children[0]!.receivedRpc.some((r) => r.method === "session/prompt")).toBe(true));
+
+      if (mode === "exit") {
+        children[0]!.kill();
+        await vi.waitFor(() => expect(daemon.mcpServer.hasActiveTokenForSession(session.id)).toBe(false));
+      } else {
+        vi.spyOn(daemon as unknown as { spawnInTmux: () => Promise<void> }, "spawnInTmux").mockResolvedValue(undefined);
+        const attached = await daemon.prepareAttachSession(session.id);
+        expect(attached.session.runtimeMode).toBe("interactive");
+        expect(daemon.mcpServer.hasActiveTokenForSession(session.id)).toBe(false);
+      }
+    }
+
+    // Generation-scoped revocation: revoking gen #1 after gen #2 is issued leaves gen #2 active!
+    const home = makeTempDir("hq2-mcp-gen-");
+    const cwd = makeTempDir("hq2-mcp-gen-cwd-");
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      tmux: makeFakeTmux(),
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown());
+    const s = await daemon.createSession({ name: "gen-check", harness: "agy", cwd });
+    await daemon.mcpServer.ensureStarted();
+    const g1 = daemon.mcpServer.issueTokenForSession(s.id);
+    const g2 = daemon.mcpServer.issueTokenForSession(s.id);
+    expect(g2.generation).toBeGreaterThan(g1.generation);
+    expect(g2.serverName).not.toBe(g1.serverName);
+    daemon.mcpServer.revokeTokenForSession(s.id, g1.generation);
+    expect(daemon.mcpServer.hasActiveTokenForSession(s.id, g2.generation)).toBe(true);
+    daemon.mcpServer.revokeTokenForSession(s.id, g2.generation);
+    expect(daemon.mcpServer.hasActiveTokenForSession(s.id)).toBe(false);
+  });
+
+  it("requires an affirmative verifier callback and exact native allow_once option for selective MCP approval", async () => {
+    const cwd = makeTempDir("hq2-mcp-strict-");
+
+    // 1. Missing verifier callback -> MUST go to Activity (never auto-approve)
+    const noVerifierChild = new FakeAcpChild({ autoCompletePrompts: false });
+    let noVerifierInteractions = 0;
+    const noVerifierDriver = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd,
+      env: process.env,
+      acpConfig: {
+        hq2McpServerName: "hq2_12345678",
+        autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
+        // shouldAutoApproveMcpTool intentionally omitted!
+      },
+      spawnProcess: () => noVerifierChild as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: () => {},
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest: (req) => {
+          noVerifierInteractions += 1;
+          noVerifierDriver.respondInteraction(req.id, { decision: "deny" });
+        },
+        onInteractionResolved: () => {},
+        onNotice: () => {},
+        onError: () => {},
+        onTurnCompleted: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    await noVerifierDriver.startTurn("hi");
+    await noVerifierChild.requestPermission({
+      title: "MCP Tool whoami",
+      rawInput: { ServerName: "hq2_12345678", ToolName: "whoami", Arguments: {} },
+    });
+    expect(noVerifierInteractions).toBe(1);
+    await noVerifierDriver.stop(true);
+
+    // 2. Provider offers only non-allow_once options (allow_project / allow_session) -> MUST go to Activity!
+    const broadScopeChild = new FakeAcpChild({ autoCompletePrompts: false });
+    let broadInteractions = 0;
+    const broadDriver = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd,
+      env: process.env,
+      acpConfig: {
+        hq2McpServerName: "hq2_12345678",
+        autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
+        shouldAutoApproveMcpTool: () => true,
+      },
+      spawnProcess: () => broadScopeChild as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: () => {},
+        onModel: () => {},
+        onActiveAction: () => {},
+        onThinkingDelta: () => {},
+        onThinkingComplete: () => {},
+        onAssistantDelta: () => {},
+        onAssistantMessage: () => {},
+        onToolStart: () => {},
+        onToolOutputDelta: () => {},
+        onToolResult: () => {},
+        onPlanUpdate: () => {},
+        onContextUsage: () => {},
+        onCompaction: () => {},
+        onCommandsDiscovered: () => {},
+        onInteractionRequest: (req) => {
+          broadInteractions += 1;
+          broadDriver.respondInteraction(req.id, { decision: "deny" });
+        },
+        onInteractionResolved: () => {},
+        onNotice: () => {},
+        onError: () => {},
+        onTurnCompleted: () => {},
+        onProcessExit: () => {},
+      },
+    });
+    await broadDriver.startTurn("hi");
+    await broadScopeChild.requestPermission({
+      title: "MCP Tool whoami",
+      rawInput: { ServerName: "hq2_12345678", ToolName: "whoami", Arguments: {} },
+      options: [
+        { optionId: "opt_project", name: "Allow project", kind: "allow_project" },
+        { optionId: "opt_session", name: "Allow session", kind: "allow_session" },
+        { optionId: "opt_deny", name: "Deny", kind: "reject_once" },
+      ],
+    });
+    expect(broadInteractions).toBe(1);
+    await broadDriver.stop(true);
+  });
+
+  it("marks absent Board write receipts as unconfirmed for board_reply and board_post", async () => {
+    const session = { id: "test-reader", kind: "agent", teamId: "test" } as unknown as Parameters<
+      Hq2McpServerHost["boardReplyAs"]
+    >[0];
+    const host = {
+      getLocalSession: () => session,
+      getTeamById: () => undefined,
+      isSessionTeleportFenced: () => false,
+      boardReplyAs: async () => null,
+      boardPostAs: async () => null,
+    } as unknown as Hq2McpServerHost;
+    const server = new Hq2McpServer(host);
+    cleanups.push(() => server.close());
+    await server.ensureStarted();
+    const { url, token } = server.issueTokenForSession(session.id);
+
+    const init = await postMcp(url, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, `Bearer ${token}`);
+    expect(init.status).toBe(200);
+
+    for (const toolName of ["board_reply", "board_post"] as const) {
+      const resp = await postMcp(
+        url,
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: toolName, arguments: { text: "status", threadId: "t-1", channel: "eng" } },
+        },
+        `Bearer ${token}`,
+      );
+      expect(resp.status).toBe(200);
+      const res = resp.json?.result as { content: Array<{ text: string }>; isError?: boolean };
+      expect(res.isError).toBe(true);
+      expect(res.content[0]?.text).toMatch(/unconfirmed/i);
+    }
   });
 });
