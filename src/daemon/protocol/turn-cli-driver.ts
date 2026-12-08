@@ -162,7 +162,7 @@ export class TurnCliDriver implements ProtocolDriver {
     if (permDeniedMatch?.[1]) {
       const deniedPerm = permDeniedMatch[1].trim();
       this.opts.callbacks.onError(
-        `Tool required "${deniedPerm}" permission which was auto-denied in headless mode — press [Esc → t] to approve in native CLI.`,
+        `The headless CLI denied "${deniedPerm}". After this run ends, use /control to retry in the native CLI.`,
         { headlessPermissionDenied: deniedPerm },
       );
       return;

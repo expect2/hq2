@@ -1518,7 +1518,7 @@ export class ProtocolSessionManager {
         if (entry.headlessPermissionDenied) {
           store.markRunningToolsFinished("error");
           const denied = entry.headlessPermissionDenied;
-          const detail = `Blocked by "${denied}" permission — press [Esc → t] to approve in native CLI`;
+          const detail = `Run ended after "${denied}" was denied. Use /control to retry in the native CLI.`;
           this.hooks.onSessionPersisted(entry.sessionId);
           this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", detail);
           this.hooks.onTurnCompleted(entry.sessionId);

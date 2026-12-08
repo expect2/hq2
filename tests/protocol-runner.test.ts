@@ -988,8 +988,8 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       (i): i is Extract<typeof i, { kind: "error" | "notice" }> => i.kind === "error",
     );
     expect(errItems1).toHaveLength(1);
-    expect(errItems1[0]!.text).toContain("auto-denied in headless mode");
-    expect(errItems1[0]!.text).toContain("[Esc → t]");
+    expect(errItems1[0]!.text).toContain('headless CLI denied "command"');
+    expect(errItems1[0]!.text).toContain("/control to retry");
     expect(statuses.at(-1)?.status).toBe("waiting_for_input");
 
     // 3. Silent exit-0 turn with zero assistant output + stderr warning surfaces the error in the transcript
