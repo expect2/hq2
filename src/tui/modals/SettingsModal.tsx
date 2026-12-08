@@ -95,7 +95,7 @@ export function teamHelperSummary(team: Team, width: number): string {
   const subagents = eph === "inherit" ? (team.subagents === "off" ? "off" : "on") : eph;
   const agyPart =
     team.agyAutoApproveHq2Tools === "on" || team.agyAutoApproveHq2Tools === "off"
-      ? ` · agy hq2 tools ${team.agyAutoApproveHq2Tools}`
+      ? ` · agy & grok hq2 tools ${team.agyAutoApproveHq2Tools}`
       : "";
   const long = `Helpers per agent ${perAgent} · helper effort ${effort} · helpers may use subagents: ${subagents}${agyPart}`;
   if (displayWidth(long) <= width) return long;
@@ -835,7 +835,7 @@ export function SettingsModal(props: SettingsModalProps) {
               </FieldRow>
               <FieldRow
                 focused={contentFocused && assistantField === 7}
-                label="Antigravity: post & message without asking"
+                label="Antigravity & Grok: post without asking"
                 labelWidth={agyLabelW}
               >
                 <ToggleValue on={agyAutoApproveOn} width={agyValueW} />
@@ -844,7 +844,7 @@ export function SettingsModal(props: SettingsModalProps) {
               <box marginTop={1} flexDirection="column" flexShrink={0}>
                 <Note
                   width={contentW}
-                  text="Board replies, posts, messages and artifacts by Antigravity agents. Everything else still asks."
+                  text="Board replies, posts, messages and artifacts by Antigravity & Grok. Everything else still asks."
                 />
                 <Note width={contentW} text="Changing the harness starts a fresh Assistant conversation (linked to the prior transcript)." />
               </box>

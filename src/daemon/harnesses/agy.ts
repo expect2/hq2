@@ -391,6 +391,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       preassignedSessionId: session.harnessSessionId,
       preLaunchFiles,
       acpConfig: {
+        harness: "agy",
         systemPromptAppend,
         mode,
         model: resolveAgyModelWithEffort({

@@ -530,7 +530,7 @@ describe("Settings → Appearance", () => {
   it.each([
     [80, 24],
     [140, 36],
-  ])("renders and toggles Antigravity: post & message without asking in Settings → Assistant & General Settings at %ix%i", async (columns, rows) => {
+  ])("renders and toggles Antigravity & Grok: post without asking in Settings → Assistant & General Settings at %ix%i", async (columns, rows) => {
     const onUpdateConfig = vi.fn(async () => {});
     const tui = await renderTui(
       <SettingsModal
@@ -546,9 +546,9 @@ describe("Settings → Appearance", () => {
     const frame = tui.lastFrame();
     expectSingleClosedFrame(frame, columns);
     expect(bracketedKeyHints(frame)).toEqual([]);
-    expect(frame).toContain("Antigravity: post & message without asking");
+    expect(frame).toContain("Antigravity & Grok: post without asking");
     if (columns >= 140) {
-      expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity agents.");
+      expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity & Grok.");
     }
 
     // Move down 7 fields (0..6 -> 7 Antigravity toggle), press Space to toggle off, Enter to save
@@ -571,7 +571,7 @@ describe("TeamSettingsModal → Antigravity hq2 tools override", () => {
   it.each([
     [80, 24],
     [140, 36],
-  ])("renders and saves Antigravity: post & message without asking override cleanly at %ix%i", async (columns, rows) => {
+  ])("renders and saves Antigravity & Grok: post without asking override cleanly at %ix%i", async (columns, rows) => {
     const onSave = vi.fn(async () => {});
     const onClose = vi.fn();
     const tui = await renderTui(
@@ -588,8 +588,8 @@ describe("TeamSettingsModal → Antigravity hq2 tools override", () => {
     const frame = tui.lastFrame();
     expectSingleClosedFrame(frame, columns);
     expect(bracketedKeyHints(frame)).toEqual([]);
-    expect(frame).toContain("Antigravity: post & message without asking");
-    expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity agents.");
+    expect(frame).toContain("Antigravity & Grok: post without asking");
+    expect(frame).toContain("Board replies, posts, messages and artifacts by Antigravity & Grok.");
     if (columns >= 140) {
       expect(frame).toContain("default (matches global: on)");
     }
