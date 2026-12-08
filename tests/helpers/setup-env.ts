@@ -17,6 +17,6 @@ delete process.env.HQ2_SOCKET;
 // Agents run this suite inside hq2 sessions, which export their own identity and Board target
 // (BOARD_URL, BOARD_PROFILE, HQ2_SESSION_ID, …). Tests must see a clean environment, or results
 // depend on which agent runs them.
-for (const key of ["BOARD_URL", "BOARD_PROFILE", "HQ2_BOARD_PROFILE", "HQ2_SESSION_ID", "HQ2_SESSION_KIND"]) {
+for (const key of ["BOARD_URL", "BOARD_PROFILE", "HQ2_BOARD_PROFILE", "HQ2_SESSION_ID", "HQ2_SESSION_KIND", "HQ2_WORK_ID"]) {
   delete process.env[key];
 }
