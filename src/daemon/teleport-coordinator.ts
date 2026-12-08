@@ -1,0 +1,1533 @@
+import { randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import type {
+  AgentSession,
+  DaemonEvent,
+  DaemonSnapshot,
+  HarnessId,
+  HarnessProbeResult,
+  HostConfig,
+  Hq2DaemonState,
+  PersistedQueuedPrompt,
+  Team,
+  TeleportGitMode,
+  TeleportMemberResult,
+  TeleportMoveRecord,
+  TeleportProbeParams,
+  TeleportProbeResult,
+  TeleportReconcileParams,
+  TeleportReconcileResult,
+  TeleportResumeMode,
+  TeleportSessionParams,
+  TeleportSessionResult,
+} from "../shared/protocol.js";
+import type { HarnessAdapter } from "./harnesses/types.js";
+import type { ProtocolSessionManager } from "./protocol-runner.js";
+import type { RemoteHostProxy } from "./ssh-host.js";
+import {
+  exportGitWorkspace,
+  inspectGitWorkspace,
+  materializeGitWorkspace,
+  resolveTargetCwd,
+  type TeleportGitPayload,
+} from "./teleport-git.js";
+import {
+  buildContextHandoffPrompt,
+  createTarGz,
+  exportHarnessTeleportState,
+  importHarnessTeleportState,
+  probeHarnessTeleportCollision,
+} from "./teleport-harnesses.js";
+import type { TmuxController } from "./tmux.js";
+
+/** Timeout for heavy host-to-host teleport export/import RPCs (3 minutes). */
+export const TELEPORT_RPC_TIMEOUT_MS = 180_000;
+const TELEPORT_CONTROL_TIMEOUT_MS = 30_000;
+const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 60_000;
+const INTERRUPT_WAIT_TIMEOUT_MS = 10_000;
+const MAX_TELEPORT_BACKUPS = 20;
+
+export interface TeleportExportParams {
+  sessionId: string;
+  moveId: string;
+  targetHost: string;
+  targetHome: string;
+  targetCwd: string;
+  fromGeneration: number;
+  nextGeneration: number;
+  gitMode?: TeleportGitMode;
+  interruptIfBusy?: boolean;
+  syncMemory?: boolean;
+  allowContextHandoffFallback?: boolean;
+  forceDetach?: boolean;
+  busyWaitTimeoutMs?: number;
+}
+
+export interface TeleportExportBundle {
+  moveId: string;
+  fromHost: string;
+  toHost: string;
+  fromGeneration: number;
+  nextGeneration: number;
+  sourceHome: string;
+  sourceCwd: string;
+  targetCwd: string;
+  session: AgentSession;
+  team?: Team;
+  queuedMessages: PersistedQueuedPrompt[];
+  streamItemsJsonl: string;
+  gitMode: TeleportGitMode;
+  gitPayload: TeleportGitPayload;
+  resumeMode: TeleportResumeMode;
+  harnessArchiveTarGzBase64?: string;
+  harnessFormatVersion?: number;
+  handoffPrompt?: string;
+  hasPriorBackup?: boolean;
+  syncMemory?: boolean;
+}
+
+export interface TeleportImportParams {
+  bundle: TeleportExportBundle;
+  forceOverwrite?: boolean;
+}
+
+export interface TeleportImportResult {
+  ok: boolean;
+  session: AgentSession;
+  targetCwd: string;
+  branch?: string;
+  headSha?: string;
+  autoCloned?: boolean;
+  appliedPatch?: boolean;
+  extractedUntrackedCount?: number;
+}
+
+export interface TeleportFinalizeParams {
+  sessionId: string;
+  moveId: string;
+  action: "commit" | "abort";
+  reason?: string;
+}
+
+export interface TeleportFinalizeResult {
+  ok: boolean;
+  action: "commit" | "abort";
+  alreadyFinalized?: boolean;
+  backupPath?: string;
+}
+
+export interface TeleportDaemonHost {
+  readonly hq2Home: string;
+  readonly hostAlias: string;
+  getHomeDir(): string;
+  getState(): Hq2DaemonState;
+  saveState(): void;
+  broadcast(event: DaemonEvent): void;
+  broadcastSnapshot(): void;
+  log(level: "info" | "warn" | "error", msg: string): void;
+  enrichSession(session: AgentSession): AgentSession;
+  findSession(idOrName: string): { session: AgentSession; remoteHost?: string } | null;
+  getMergedSessions(): AgentSession[];
+  getMergedTeams(): Team[];
+  getHostConfig(alias: string): HostConfig | undefined;
+  getRemoteProxy(alias: string): RemoteHostProxy | undefined;
+  getRemoteSnapshot(alias: string): DaemonSnapshot | undefined;
+  refreshRemoteSnapshot(alias: string): Promise<void>;
+  getCachedProbes(): HarnessProbeResult[];
+  refreshProbes(): Promise<HarnessProbeResult[]>;
+  getHarnessAdapter(harness: HarnessId): HarnessAdapter | undefined;
+  supportsProtocol(harness: HarnessId): boolean;
+  readonly protocolManager: ProtocolSessionManager;
+  readonly tmux: TmuxController;
+  interruptSession(sessionId: string): Promise<{ interrupted: boolean }>;
+  scheduleWakeupFlush(sessionId: string): void;
+  clearFlushTimer(sessionId: string): void;
+  syncClaudeControlModel(session: AgentSession): void;
+  hasPendingNotificationAuth(sessionId: string): boolean;
+}
+
+function safeStreamFilename(sessionId: string): string {
+  return `${sessionId.replace(/[^a-zA-Z0-9._-]/g, "_")}.items.jsonl`;
+}
+
+function backupFilePath(hq2Home: string, sessionId: string): string {
+  const safeId = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return join(hq2Home, "teleport-backups", `${safeId}.tgz`);
+}
+
+function hasTeleportBackup(hq2Home: string, sessionId: string): boolean {
+  return existsSync(backupFilePath(hq2Home, sessionId));
+}
+
+function writeTeleportBackup(
+  hq2Home: string,
+  session: AgentSession,
+  streamItemsJsonl: string,
+): string | undefined {
+  try {
+    const dir = join(hq2Home, "teleport-backups");
+    mkdirSync(dir, { recursive: true });
+    const entries = [
+      {
+        name: "session.json",
+        content: Buffer.from(`${JSON.stringify(session, null, 2)}\n`, "utf8"),
+      },
+    ];
+    if (streamItemsJsonl.length > 0) {
+      entries.push({
+        name: "stream.items.jsonl",
+        content: Buffer.from(streamItemsJsonl, "utf8"),
+      });
+    }
+    const archive = createTarGz(entries);
+    const outPath = backupFilePath(hq2Home, session.id);
+    writeFileSync(outPath, archive);
+
+    // Prune oldest backups beyond MAX_TELEPORT_BACKUPS
+    const files = readdirSync(dir)
+      .filter((f) => f.endsWith(".tgz"))
+      .map((f) => {
+        const full = join(dir, f);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = statSync(full).mtimeMs;
+        } catch {
+          // ignore
+        }
+        return { full, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const stale of files.slice(MAX_TELEPORT_BACKUPS)) {
+      try {
+        rmSync(stale.full, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    return outPath;
+  } catch {
+    return undefined;
+  }
+}
+
+function readStreamItemsFile(hq2Home: string, sessionId: string): string {
+  const path = join(hq2Home, "streams", safeStreamFilename(sessionId));
+  if (!existsSync(path)) return "";
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function writeStreamItemsFile(hq2Home: string, sessionId: string, content: string): void {
+  const dir = join(hq2Home, "streams");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, safeStreamFilename(sessionId));
+  const normalized = content.length > 0 && !content.endsWith("\n") ? `${content}\n` : content;
+  writeFileSync(path, normalized, "utf8");
+}
+
+function invalidateProtocolStreamCache(
+  protocolManager: ProtocolSessionManager,
+  sessionId: string,
+): void {
+  // Force ProtocolSessionManager.getStore(sessionId) to reload the freshly written .items.jsonl
+  // on round-trip imports back onto a previously visited host.
+  const internal = protocolManager as unknown as { stores?: Map<string, unknown> };
+  internal.stores?.delete(sessionId);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class TeleportCoordinator {
+  /** Local sessions currently executing export/import on this host. */
+  private readonly inFlightMoves = new Map<string, string>();
+  /** Sessions being orchestrated by `teleport()` on this hub (prevents overlapping moves). */
+  private readonly orchestratingSessions = new Set<string>();
+  /** Previous `desiredState` per fenced session so clean abort restores it accurately. */
+  private readonly savedDesiredStates = new Map<string, "running" | "stopped">();
+  /** Optional fault-injection hook for deterministic crash/dropped-ack tests. */
+  onBeforeImportCommit?: (bundle: TeleportExportBundle) => Promise<void> | void;
+
+  constructor(private readonly host: TeleportDaemonHost) {}
+
+  isSessionFenced(sessionId: string): boolean {
+    if (this.inFlightMoves.has(sessionId) || this.orchestratingSessions.has(sessionId)) {
+      return true;
+    }
+    const s = this.host.getState().sessions.find((x) => x.id === sessionId);
+    return Boolean(s?.pendingTeleportMove);
+  }
+
+  private isLocalHostAlias(alias: string): boolean {
+    const trimmed = alias.trim();
+    return trimmed === "local" || trimmed === this.host.hostAlias;
+  }
+
+  private canonicalHostAlias(alias: string): string {
+    return this.isLocalHostAlias(alias) ? this.host.hostAlias : alias.trim();
+  }
+
+  private requireHostReachable(hostAlias: string): void {
+    if (this.isLocalHostAlias(hostAlias)) return;
+    const proxy = this.host.getRemoteProxy(hostAlias);
+    if (!proxy) {
+      throw new Error(
+        `SSH host "${hostAlias}" is not configured. Run \`hq2 host add ${hostAlias} <user@host>\` first.`,
+      );
+    }
+    if (proxy.state.status !== "connected") {
+      throw new Error(
+        `SSH host "${hostAlias}" is currently ${proxy.state.status}${proxy.state.lastError ? ` (${proxy.state.lastError})` : ""}. Connect it before teleporting.`,
+      );
+    }
+  }
+
+  private async callHost<T>(
+    hostAlias: string,
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<T> {
+    if (this.isLocalHostAlias(hostAlias)) {
+      switch (method) {
+        case "session.teleportProbe":
+          return (await this.handleTeleportProbe(params as TeleportProbeParams)) as T;
+        case "session.teleportExport":
+          return (await this.handleTeleportExport(params as TeleportExportParams)) as T;
+        case "session.teleportImport":
+          return (await this.handleTeleportImport(params as TeleportImportParams)) as T;
+        case "session.teleportFinalize":
+          return (await this.handleTeleportFinalize(params as TeleportFinalizeParams)) as T;
+        case "session.teleportReconcile":
+          return this.handleTeleportReconcile(params as TeleportReconcileParams) as T;
+        default:
+          throw new Error(`Unsupported local teleport RPC "${method}"`);
+      }
+    }
+    const proxy = this.host.getRemoteProxy(hostAlias);
+    if (!proxy) {
+      throw new Error(`SSH host "${hostAlias}" is not configured.`);
+    }
+    if (proxy.state.status !== "connected") {
+      throw new Error(`SSH host "${hostAlias}" is not connected (${proxy.state.status}).`);
+    }
+    return proxy.call<T>(method, params, timeoutMs);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hub Orchestrator: `session.teleport`
+  // ---------------------------------------------------------------------------
+
+  async teleport(params: TeleportSessionParams): Promise<TeleportSessionResult> {
+    const rawTarget = params.target?.trim();
+    if (!rawTarget) {
+      throw new Error("Teleport target session or team is required.");
+    }
+    const toHostRaw = params.toHost?.trim();
+    if (!toHostRaw) {
+      throw new Error("Destination host (`toHost`) is required.");
+    }
+    const toHost = this.isLocalHostAlias(toHostRaw) ? "local" : toHostRaw;
+    this.requireHostReachable(toHost);
+
+    const teams = this.host.getMergedTeams();
+    const findTeam = (): Team | undefined =>
+      teams.find(
+        (t) =>
+          t.id === rawTarget ||
+          t.name.toLowerCase() === rawTarget.toLowerCase(),
+      );
+
+    if (params.targetKind === "team") {
+      const team = findTeam();
+      if (!team) {
+        throw new Error(`Team "${rawTarget}" not found.`);
+      }
+      return this.teleportTeam(team, toHost, params);
+    }
+
+    const resolvedSession = this.host.findSession(rawTarget);
+    if (params.targetKind === "session") {
+      if (!resolvedSession) {
+        throw new Error(`Session "${rawTarget}" not found.`);
+      }
+      const moved = await this.teleportSingleSession(
+        resolvedSession.session,
+        resolvedSession.remoteHost ?? this.host.hostAlias,
+        toHost,
+        params,
+      );
+      return {
+        ok: true,
+        kind: "session",
+        targetName: resolvedSession.session.name,
+        toHost,
+        moved: [moved],
+      };
+    }
+
+    if (resolvedSession) {
+      const moved = await this.teleportSingleSession(
+        resolvedSession.session,
+        resolvedSession.remoteHost ?? this.host.hostAlias,
+        toHost,
+        params,
+      );
+      return {
+        ok: true,
+        kind: "session",
+        targetName: resolvedSession.session.name,
+        toHost,
+        moved: [moved],
+      };
+    }
+
+    const team = findTeam();
+    if (team) {
+      return this.teleportTeam(team, toHost, params);
+    }
+
+    throw new Error(`Session or team "${rawTarget}" not found.`);
+  }
+
+  private async teleportTeam(
+    team: Team,
+    toHost: string,
+    params: TeleportSessionParams,
+  ): Promise<TeleportSessionResult> {
+    const mergedSessions = this.host.getMergedSessions();
+    const members = mergedSessions.filter(
+      (s) => s.teamId === team.id && s.kind !== "assistant" && s.kind !== "work",
+    );
+    if (members.length === 0) {
+      throw new Error(`Team "${team.name}" has no persistent agent sessions to teleport.`);
+    }
+
+    const eligible = members.filter((s) => {
+      const memberHost = this.canonicalHostAlias(s.host);
+      const destHost = this.canonicalHostAlias(toHost);
+      return memberHost !== destHost;
+    });
+    if (eligible.length === 0) {
+      throw new Error(`All members of team "${team.name}" are already on host "${toHost}".`);
+    }
+
+    const moved: TeleportMemberResult[] = [];
+    const failed: Array<{ sessionId: string; sessionName: string; error: string }> = [];
+
+    for (const member of eligible) {
+      const sourceHost = this.isLocalHostAlias(member.host) ? this.host.hostAlias : member.host;
+      try {
+        const res = await this.teleportSingleSession(member, sourceHost, toHost, params);
+        moved.push(res);
+      } catch (err) {
+        failed.push({
+          sessionId: member.id,
+          sessionName: member.name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return {
+      ok: failed.length === 0,
+      kind: "team",
+      targetName: team.name,
+      toHost,
+      moved,
+      ...(failed.length > 0 ? { failed } : {}),
+    };
+  }
+
+  private async teleportSingleSession(
+    session: AgentSession,
+    sourceHostRaw: string,
+    targetHostRaw: string,
+    params: TeleportSessionParams,
+  ): Promise<TeleportMemberResult> {
+    const sourceHost = this.isLocalHostAlias(sourceHostRaw) ? "local" : sourceHostRaw;
+    const targetHost = this.isLocalHostAlias(targetHostRaw) ? "local" : targetHostRaw;
+
+    if (this.canonicalHostAlias(sourceHost) === this.canonicalHostAlias(targetHost)) {
+      throw new Error(`Session "${session.name}" is already on host "${targetHost}".`);
+    }
+
+    // Fast hub-level guards before contacting remote hosts
+    if (session.kind === "assistant" || session.kind === "work") {
+      throw new Error(
+        `Cannot teleport ${session.kind} session "${session.name}" (${session.id}). Only persistent agent sessions can be teleported.`,
+      );
+    }
+
+    if (
+      this.orchestratingSessions.has(session.id) ||
+      this.inFlightMoves.has(session.id) ||
+      session.pendingTeleportMove
+    ) {
+      throw new Error(
+        `Teleport already in progress for session "${session.name}" (${session.id}). Wait for it to finish or reconcile.`,
+      );
+    }
+
+    this.requireHostReachable(sourceHost);
+    this.requireHostReachable(targetHost);
+
+    this.orchestratingSessions.add(session.id);
+    const moveId = `tp_${randomBytes(6).toString("hex")}`;
+    const fromGeneration = session.teleport?.generation ?? 0;
+    const nextGeneration = fromGeneration + 1;
+
+    try {
+      // Resolve sourceHome cleanly (local directly, or via zero-side-effect probe on remote source)
+      let sourceHome: string;
+      if (this.isLocalHostAlias(sourceHost)) {
+        sourceHome = this.host.getHomeDir();
+      } else {
+        const srcProbe = await this.callHost<TeleportProbeResult>(
+          sourceHost,
+          "session.teleportProbe",
+          {
+            sessionId: session.id,
+            harness: session.harness,
+            sourceHome: "/",
+            sourceCwd: session.cwd,
+            gitMode: "none",
+          } satisfies TeleportProbeParams,
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        sourceHome = srcProbe.targetHome;
+      }
+
+      // Phase 1 — Preflight probe on target host
+      const targetHostConfig = !this.isLocalHostAlias(targetHost)
+        ? this.host.getHostConfig(targetHost)
+        : undefined;
+      const probe = await this.callHost<TeleportProbeResult>(
+        targetHost,
+        "session.teleportProbe",
+        {
+          sessionId: session.id,
+          harness: session.harness,
+          harnessSessionId: session.harnessSessionId,
+          sourceHome,
+          sourceCwd: session.cwd,
+          toCwd: params.toCwd,
+          gitMode: params.gitMode ?? "patch",
+          originUrl: session.repoOriginUrl,
+          allowKnownRoundTrip: fromGeneration > 0,
+          forceOverwrite: params.forceOverwrite,
+          pathMappings: targetHostConfig?.pathMappings,
+        } satisfies TeleportProbeParams,
+        TELEPORT_CONTROL_TIMEOUT_MS,
+      );
+      if (!probe.ok) {
+        throw new Error(probe.error ?? `Teleport preflight probe failed on "${targetHost}".`);
+      }
+
+      // Phase 2 & 3 — Fence, quiesce, and export bundle on source host
+      const bundle = await this.callHost<TeleportExportBundle>(
+        sourceHost,
+        "session.teleportExport",
+        {
+          sessionId: session.id,
+          moveId,
+          targetHost,
+          targetHome: probe.targetHome,
+          targetCwd: probe.targetCwd,
+          fromGeneration,
+          nextGeneration,
+          gitMode: params.gitMode,
+          interruptIfBusy: params.interruptIfBusy,
+          syncMemory: params.syncMemory ?? true,
+          allowContextHandoffFallback: params.allowContextHandoffFallback,
+          forceDetach: params.forceDetach,
+        } satisfies TeleportExportParams,
+        TELEPORT_RPC_TIMEOUT_MS,
+      );
+
+      // Phase 4 — Stage, materialize, and commit on target host
+      let importRes: TeleportImportResult;
+      try {
+        importRes = await this.callHost<TeleportImportResult>(
+          targetHost,
+          "session.teleportImport",
+          {
+            bundle,
+            forceOverwrite: params.forceOverwrite,
+          } satisfies TeleportImportParams,
+          TELEPORT_RPC_TIMEOUT_MS,
+        );
+      } catch (importErr) {
+        // NEVER blindly abort source without reconciling target ownership first!
+        // If transport dropped AFTER target activated generation N+1, source MUST retire instead of restarting.
+        await this.tryReconcileAfterImportFailure(
+          sourceHost,
+          targetHost,
+          session.id,
+          moveId,
+          nextGeneration,
+          importErr instanceof Error ? importErr.message : String(importErr),
+        );
+        throw importErr;
+      }
+
+      // Phase 5 — Finalize retirement on source host
+      await this.callHost<TeleportFinalizeResult>(
+        sourceHost,
+        "session.teleportFinalize",
+        {
+          sessionId: session.id,
+          moveId,
+          action: "commit",
+        } satisfies TeleportFinalizeParams,
+        TELEPORT_CONTROL_TIMEOUT_MS,
+      );
+
+      // Refresh cached remote snapshots so hub view immediately reflects the new owner
+      if (!this.isLocalHostAlias(sourceHost)) {
+        await this.host.refreshRemoteSnapshot(sourceHost);
+      }
+      if (!this.isLocalHostAlias(targetHost)) {
+        await this.host.refreshRemoteSnapshot(targetHost);
+      }
+      this.host.broadcastSnapshot();
+
+      return {
+        sessionId: session.id,
+        sessionName: session.name,
+        harness: session.harness,
+        fromHost: sourceHost,
+        toHost: targetHost,
+        fromCwd: bundle.sourceCwd,
+        toCwd: importRes.targetCwd,
+        branch: importRes.branch ?? bundle.gitPayload.branch,
+        headSha: importRes.headSha ?? bundle.gitPayload.headSha,
+        gitMode: bundle.gitMode,
+        resumeMode: bundle.resumeMode,
+        generation: nextGeneration,
+        moveId,
+        session: importRes.session,
+      };
+    } finally {
+      this.orchestratingSessions.delete(session.id);
+    }
+  }
+
+  private async tryReconcileAfterImportFailure(
+    sourceHost: string,
+    targetHost: string,
+    sessionId: string,
+    moveId: string,
+    expectedGeneration: number,
+    reason: string,
+  ): Promise<"committed" | "aborted" | "pending"> {
+    try {
+      const rec = await this.callHost<TeleportReconcileResult>(
+        targetHost,
+        "session.teleportReconcile",
+        {
+          sessionId,
+          moveId,
+          expectedGeneration,
+        } satisfies TeleportReconcileParams,
+        TELEPORT_CONTROL_TIMEOUT_MS,
+      );
+      if (rec.owned) {
+        await this.callHost<TeleportFinalizeResult>(
+          sourceHost,
+          "session.teleportFinalize",
+          {
+            sessionId,
+            moveId,
+            action: "commit",
+          } satisfies TeleportFinalizeParams,
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        if (!this.isLocalHostAlias(sourceHost)) {
+          await this.host.refreshRemoteSnapshot(sourceHost);
+        }
+        if (!this.isLocalHostAlias(targetHost)) {
+          await this.host.refreshRemoteSnapshot(targetHost);
+        }
+        this.host.broadcastSnapshot();
+        return "committed";
+      }
+      if (rec.phase !== "importing") {
+        await this.callHost<TeleportFinalizeResult>(
+          sourceHost,
+          "session.teleportFinalize",
+          {
+            sessionId,
+            moveId,
+            action: "abort",
+            reason,
+          } satisfies TeleportFinalizeParams,
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        if (!this.isLocalHostAlias(sourceHost)) {
+          await this.host.refreshRemoteSnapshot(sourceHost);
+        }
+        this.host.broadcastSnapshot();
+        return "aborted";
+      }
+      return "pending";
+    } catch {
+      // Target unreachable — keep source fenced/paused until target reconnects and confirms ownership.
+      this.host.log(
+        "warn",
+        `[teleport] Target "${targetHost}" unreachable after import failure for ${sessionId} (${moveId}); keeping source fenced until reconnect.`,
+      );
+      return "pending";
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Target Preflight: `session.teleportProbe`
+  // ---------------------------------------------------------------------------
+
+  async handleTeleportProbe(params: TeleportProbeParams): Promise<TeleportProbeResult> {
+    const targetHome = this.host.getHomeDir();
+    const targetCwd = resolveTargetCwd({
+      sourceCwd: params.sourceCwd,
+      sourceHome: params.sourceHome,
+      targetHome,
+      toCwd: params.toCwd,
+      pathMappings: params.pathMappings,
+    });
+
+    let probes = this.host.getCachedProbes();
+    if (probes.length === 0) {
+      probes = await this.host.refreshProbes().catch(() => []);
+    }
+    const probeEntry = probes.find((p) => p.id === params.harness);
+    const hasAdapter = Boolean(this.host.getHarnessAdapter(params.harness));
+    // Built-in probes report availability; if probe ran and says unavailable, fail preflight.
+    const harnessAvailable = probeEntry ? probeEntry.available : hasAdapter;
+
+    const collision = probeHarnessTeleportCollision({
+      harness: params.harness,
+      harnessSessionId: params.harnessSessionId,
+      targetHome,
+      targetCwd,
+    });
+
+    const allowRoundTrip =
+      Boolean(params.allowKnownRoundTrip) ||
+      hasTeleportBackup(this.host.hq2Home, params.sessionId);
+
+    if (!harnessAvailable) {
+      return {
+        ok: false,
+        targetHome,
+        targetCwd,
+        harnessAvailable: false,
+        collides: collision.collides,
+        existingTranscriptPath: collision.existingPath,
+        error: `Harness "${params.harness}" is not installed or available on host "${this.host.hostAlias}".`,
+      };
+    }
+
+    if (collision.collides && !allowRoundTrip && !params.forceOverwrite) {
+      return {
+        ok: false,
+        targetHome,
+        targetCwd,
+        harnessAvailable: true,
+        collides: true,
+        existingTranscriptPath: collision.existingPath,
+        error:
+          collision.reason ??
+          `Unrelated existing ${params.harness} transcript found at ${collision.existingPath}. Pass forceOverwrite: true to overwrite.`,
+      };
+    }
+
+    return {
+      ok: true,
+      targetHome,
+      targetCwd,
+      harnessAvailable: true,
+      collides: collision.collides,
+      existingTranscriptPath: collision.existingPath,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Source Quiesce, Fence & Export: `session.teleportExport`
+  // ---------------------------------------------------------------------------
+
+  async handleTeleportExport(params: TeleportExportParams): Promise<TeleportExportBundle> {
+    const state = this.host.getState();
+    const session = state.sessions.find((s) => s.id === params.sessionId);
+    if (!session) {
+      throw new Error(`Session "${params.sessionId}" not found on host "${this.host.hostAlias}".`);
+    }
+
+    // 1. Concurrent move guard
+    const existingInFlight = this.inFlightMoves.get(session.id);
+    if (existingInFlight && existingInFlight !== params.moveId) {
+      throw new Error(
+        `Teleport already in progress for session "${session.name}" (moveId=${existingInFlight}).`,
+      );
+    }
+    if (session.pendingTeleportMove && session.pendingTeleportMove.moveId !== params.moveId) {
+      throw new Error(
+        `Session "${session.name}" already has an unresolved teleport move (${session.pendingTeleportMove.moveId}, phase=${session.pendingTeleportMove.phase}).`,
+      );
+    }
+
+    // 2. Session kind guard
+    if (session.kind === "assistant" || session.kind === "work") {
+      throw new Error(
+        `Cannot teleport ${session.kind} session "${session.name}". Only persistent agent sessions can be teleported.`,
+      );
+    }
+
+    // 3. Active ephemeral helper guard
+    const openHelpers = state.sessions.filter(
+      (s) =>
+        s.kind === "work" &&
+        s.work &&
+        s.work.ownerSessionId === session.id &&
+        s.work.state !== "done",
+    );
+    if (openHelpers.length > 0) {
+      const names = openHelpers
+        .map((h) => `${h.work!.workId} ("${h.work!.title}", ${h.work!.state})`)
+        .join(", ");
+      throw new Error(
+        `Cannot teleport "${session.name}": active ephemeral helper(s) still open: ${names}. Finish or stop them before teleporting.`,
+      );
+    }
+
+    // 4. Pending interaction / approval guard
+    if (
+      this.host.protocolManager.getPendingInteractions(session.id).length > 0 ||
+      this.host.protocolManager.hasPendingPermission(session.id) ||
+      this.host.hasPendingNotificationAuth(session.id) ||
+      session.status === "waiting_for_input"
+    ) {
+      throw new Error(
+        `Cannot teleport "${session.name}": unresolved pending permission/interaction request(s). Answer or deny them before teleporting.`,
+      );
+    }
+
+    // 5. Attached terminal guard
+    if (session.attachedClients > 0 && !params.forceDetach) {
+      throw new Error(
+        `Cannot teleport "${session.name}": ${session.attachedClients} terminal client(s) currently attached. Detach first or pass forceDetach: true.`,
+      );
+    }
+
+    // Persist durable move fence BEFORE quiescing/exporting
+    const now = new Date().toISOString();
+    const previousDesiredState = session.desiredState;
+    this.inFlightMoves.set(session.id, params.moveId);
+    this.savedDesiredStates.set(session.id, previousDesiredState);
+
+    const moveRecord: TeleportMoveRecord = {
+      moveId: params.moveId,
+      sessionId: session.id,
+      sessionName: session.name,
+      sourceHost: this.host.hostAlias,
+      targetHost: params.targetHost,
+      fromGeneration: params.fromGeneration,
+      toGeneration: params.nextGeneration,
+      phase: "preparing",
+      targetCwd: params.targetCwd,
+      gitMode: params.gitMode,
+      startedAt: now,
+      updatedAt: now,
+    };
+    state.teleportMoves = { ...(state.teleportMoves ?? {}), [session.id]: moveRecord };
+    session.pendingTeleportMove = {
+      moveId: params.moveId,
+      targetHost: params.targetHost,
+      nextGeneration: params.nextGeneration,
+      phase: "preparing",
+    };
+    this.host.saveState();
+    this.host.broadcast({
+      type: "session.updated",
+      session: this.host.enrichSession(session),
+    });
+    this.host.broadcastSnapshot();
+
+    try {
+      // Quiesce active turn if working
+      const isBusy = () =>
+        session.status === "working" || this.host.protocolManager.isBusy(session.id);
+
+      if (isBusy()) {
+        if (params.interruptIfBusy) {
+          await this.host.interruptSession(session.id);
+          const deadline = Date.now() + INTERRUPT_WAIT_TIMEOUT_MS;
+          while (isBusy() && Date.now() < deadline) {
+            await delay(40);
+          }
+        } else {
+          const waitTimeout = params.busyWaitTimeoutMs ?? DEFAULT_BUSY_WAIT_TIMEOUT_MS;
+          const deadline = Date.now() + waitTimeout;
+          while (isBusy() && Date.now() < deadline) {
+            await delay(50);
+          }
+          if (isBusy()) {
+            throw new Error(
+              `Timed out waiting for active turn on "${session.name}" to finish. Retry with interruptIfBusy: true (--interrupt).`,
+            );
+          }
+        }
+      }
+
+      // Re-check pending interactions in case one arrived while waiting for the turn to settle
+      const currentStatus: string = session.status;
+      if (
+        this.host.protocolManager.getPendingInteractions(session.id).length > 0 ||
+        this.host.protocolManager.hasPendingPermission(session.id) ||
+        this.host.hasPendingNotificationAuth(session.id) ||
+        currentStatus === "waiting_for_input"
+      ) {
+        throw new Error(
+          `Cannot teleport "${session.name}": pending permission/interaction request appeared while quiescing.`,
+        );
+      }
+
+      // Stop live protocol child and/or interactive tmux pane without losing queued prompts
+      this.host.clearFlushTimer(session.id);
+      await this.host.protocolManager.stopSession(session.id, { forAttach: true });
+      if (session.tmuxSession && (await this.host.tmux.hasSession(session.tmuxSession))) {
+        await this.host.tmux.killSession(session.tmuxSession);
+      }
+      session.attachedClients = 0;
+
+      // Final disk sync before snapshotting harness & stream files
+      this.host.syncClaudeControlModel(session);
+      this.host.protocolManager.syncFromDisk(session, 160);
+
+      // Export Git workspace
+      const gitInspection = await inspectGitWorkspace(session.cwd);
+      const effectiveGitMode: TeleportGitMode =
+        params.gitMode ??
+        (!gitInspection.isGitRepo ? "none" : gitInspection.isDirty ? "patch" : "branch");
+      const gitPayload = await exportGitWorkspace({
+        cwd: session.cwd,
+        gitMode: effectiveGitMode,
+        sessionName: session.name,
+        sessionId: session.id,
+      });
+
+      // Read hq2 conversation stream
+      const streamItemsJsonl = readStreamItemsFile(this.host.hq2Home, session.id);
+
+      // Export native harness state (or handle fallback-only strictly with opt-in)
+      const harnessExport = await exportHarnessTeleportState(
+        {
+          session,
+          homeDir: this.host.getHomeDir(),
+          syncMemory: params.syncMemory ?? true,
+        },
+        this.host.getHarnessAdapter(session.harness),
+      );
+
+      let resumeMode: TeleportResumeMode;
+      let harnessArchiveTarGzBase64: string | undefined;
+      let harnessFormatVersion: number | undefined;
+      let handoffPrompt: string | undefined;
+
+      if (harnessExport.kind === "archive") {
+        resumeMode = "native";
+        harnessArchiveTarGzBase64 = harnessExport.archiveTarGz.toString("base64");
+        harnessFormatVersion = harnessExport.formatVersion;
+      } else {
+        if (!params.allowContextHandoffFallback) {
+          throw new Error(
+            `Cannot natively teleport ${session.harness} session "${session.name}": ${harnessExport.reason} Pass --handoff (allowContextHandoffFallback: true) to migrate with a structured context-handoff prompt instead.`,
+          );
+        }
+        resumeMode = "context-handoff";
+        handoffPrompt = buildContextHandoffPrompt(streamItemsJsonl, session, {
+          sourceHost: this.host.hostAlias,
+          targetHost: params.targetHost,
+          sourceCwd: session.cwd,
+          targetCwd: params.targetCwd,
+          branch: gitPayload.branch ?? session.branch,
+          reason: harnessExport.reason,
+        });
+      }
+
+      // Snapshot queued messages without draining yet (kept intact if import aborts!)
+      const queuedMessages: PersistedQueuedPrompt[] = this.host.protocolManager
+        .getQueueSnapshot(session.id)
+        .map((q) => ({
+          text: q.text,
+          ...(q.source ? { source: q.source } : {}),
+        }));
+
+      const team = session.teamId
+        ? state.teams.find((t) => t.id === session.teamId)
+        : undefined;
+
+      // Advance durable fence to `exported`
+      const exportedAt = new Date().toISOString();
+      moveRecord.phase = "exported";
+      moveRecord.gitMode = effectiveGitMode;
+      moveRecord.updatedAt = exportedAt;
+      state.teleportMoves = { ...(state.teleportMoves ?? {}), [session.id]: moveRecord };
+      session.pendingTeleportMove = {
+        moveId: params.moveId,
+        targetHost: params.targetHost,
+        nextGeneration: params.nextGeneration,
+        phase: "exported",
+      };
+      this.host.saveState();
+      this.host.broadcast({
+        type: "session.updated",
+        session: this.host.enrichSession(session),
+      });
+
+      const sessionClone: AgentSession = {
+        ...session,
+        pendingTeleportMove: undefined,
+        queuedWakeups: [...session.queuedWakeups],
+        settings: { ...session.settings },
+      };
+
+      return {
+        moveId: params.moveId,
+        fromHost: this.host.hostAlias,
+        toHost: params.targetHost,
+        fromGeneration: params.fromGeneration,
+        nextGeneration: params.nextGeneration,
+        sourceHome: this.host.getHomeDir(),
+        sourceCwd: session.cwd,
+        targetCwd: params.targetCwd,
+        session: sessionClone,
+        ...(team ? { team: { ...team } } : {}),
+        queuedMessages,
+        streamItemsJsonl,
+        gitMode: effectiveGitMode,
+        gitPayload,
+        resumeMode,
+        ...(harnessArchiveTarGzBase64 ? { harnessArchiveTarGzBase64 } : {}),
+        ...(harnessFormatVersion !== undefined ? { harnessFormatVersion } : {}),
+        ...(handoffPrompt ? { handoffPrompt } : {}),
+        hasPriorBackup: hasTeleportBackup(this.host.hq2Home, session.id),
+        syncMemory: params.syncMemory ?? true,
+      };
+    } catch (err) {
+      // Export failed before handoff: safely unwind fence & restore desiredState!
+      this.clearLocalFence(session.id, params.moveId, previousDesiredState);
+      throw err;
+    } finally {
+      this.inFlightMoves.delete(session.id);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Target Stage, Materialize & Commit: `session.teleportImport`
+  // ---------------------------------------------------------------------------
+
+  async handleTeleportImport(params: TeleportImportParams): Promise<TeleportImportResult> {
+    const { bundle } = params;
+    const state = this.host.getState();
+    const sessionId = bundle.session.id;
+
+    // Idempotent retry if this exact move already committed on target
+    const existing = state.sessions.find((s) => s.id === sessionId);
+    if (
+      existing &&
+      (existing.teleport?.generation ?? 0) >= bundle.nextGeneration &&
+      existing.teleport?.moveId === bundle.moveId
+    ) {
+      return {
+        ok: true,
+        session: this.host.enrichSession(existing),
+        targetCwd: existing.cwd,
+        branch: existing.branch,
+        headSha: bundle.gitPayload.headSha,
+      };
+    }
+
+    if (this.inFlightMoves.has(sessionId)) {
+      throw new Error(
+        `Teleport import already in progress for session "${sessionId}" on host "${this.host.hostAlias}".`,
+      );
+    }
+
+    this.inFlightMoves.set(sessionId, bundle.moveId);
+    const now = new Date().toISOString();
+    const moveRecord: TeleportMoveRecord = {
+      moveId: bundle.moveId,
+      sessionId,
+      sessionName: bundle.session.name,
+      sourceHost: bundle.fromHost,
+      targetHost: this.host.hostAlias,
+      fromGeneration: bundle.fromGeneration,
+      toGeneration: bundle.nextGeneration,
+      phase: "importing",
+      targetCwd: bundle.targetCwd,
+      gitMode: bundle.gitMode,
+      startedAt: now,
+      updatedAt: now,
+    };
+    state.teleportMoves = { ...(state.teleportMoves ?? {}), [sessionId]: moveRecord };
+    this.host.saveState();
+
+    try {
+      // 1. Materialize Git workspace (or ensure target directory exists when gitMode === "none")
+      let finalTargetCwd = bundle.targetCwd;
+      let finalRepoRoot: string | undefined = bundle.session.repoRoot;
+      let finalBranch: string | undefined = bundle.gitPayload.branch ?? bundle.session.branch;
+      let finalHeadSha: string | undefined = bundle.gitPayload.headSha;
+      let autoCloned: boolean | undefined;
+      let appliedPatch: boolean | undefined;
+      let extractedUntrackedCount: number | undefined;
+
+      if (bundle.gitMode !== "none") {
+        const gitRes = await materializeGitWorkspace({
+          targetCwd: bundle.targetCwd,
+          payload: bundle.gitPayload,
+          allowAutoClone: true,
+        });
+        if (!gitRes.ok) {
+          throw new Error(gitRes.error ?? `Failed to materialize Git workspace at "${bundle.targetCwd}".`);
+        }
+        finalTargetCwd = gitRes.targetCwd;
+        finalRepoRoot = gitRes.repoRoot ?? finalTargetCwd;
+        finalBranch = gitRes.branch ?? finalBranch;
+        finalHeadSha = gitRes.headSha ?? finalHeadSha;
+        autoCloned = gitRes.autoCloned;
+        appliedPatch = gitRes.appliedPatch;
+        extractedUntrackedCount = gitRes.extractedUntrackedCount;
+      } else {
+        mkdirSync(finalTargetCwd, { recursive: true });
+      }
+
+      // 2. Import native harness transcript archive (if native mode)
+      if (bundle.resumeMode === "native" && bundle.harnessArchiveTarGzBase64) {
+        const allowKnownRoundTrip =
+          (bundle.session.teleport?.generation ?? 0) > 0 ||
+          Boolean(bundle.hasPriorBackup) ||
+          hasTeleportBackup(this.host.hq2Home, sessionId);
+        await importHarnessTeleportState(
+          {
+            session: bundle.session,
+            archiveTarGz: Buffer.from(bundle.harnessArchiveTarGzBase64, "base64"),
+            sourceHome: bundle.sourceHome,
+            sourceCwd: bundle.sourceCwd,
+            targetHome: this.host.getHomeDir(),
+            targetCwd: finalTargetCwd,
+            forceOverwrite: params.forceOverwrite,
+            allowKnownRoundTrip,
+          },
+          this.host.getHarnessAdapter(bundle.session.harness),
+        );
+      }
+
+      // Fault injection hook (after staging/import, right before durable commit)
+      if (this.onBeforeImportCommit) {
+        await this.onBeforeImportCommit(bundle);
+      }
+
+      // 3. Upsert Team metadata on target if session belongs to a team
+      if (bundle.team && !state.teams.some((t) => t.id === bundle.team!.id)) {
+        state.teams.push({ ...bundle.team });
+      }
+
+      // 4. Write hq2 conversation stream and append teleport notice
+      writeStreamItemsFile(this.host.hq2Home, sessionId, bundle.streamItemsJsonl);
+      invalidateProtocolStreamCache(this.host.protocolManager, sessionId);
+      const branchLabel = finalBranch ? ` · ${finalBranch}` : "";
+      const noticeText = `── Teleported ${bundle.fromHost} → ${bundle.toHost} (${finalTargetCwd}${branchLabel} · ${bundle.resumeMode}) ──`;
+      this.host.protocolManager.appendNotice(sessionId, noticeText);
+
+      // 5. Upsert AgentSession on target with incremented generation (ATOMIC COMMIT POINT)
+      const committedAt = new Date().toISOString();
+      const importedSession: AgentSession = {
+        ...bundle.session,
+        host: this.host.hostAlias,
+        cwd: finalTargetCwd,
+        repoRoot: finalRepoRoot,
+        repoOriginUrl: bundle.gitPayload.originUrl ?? bundle.session.repoOriginUrl,
+        branch: finalBranch,
+        harnessSessionId:
+          bundle.resumeMode === "native" ? bundle.session.harnessSessionId : undefined,
+        harnessSessionPersisted:
+          bundle.resumeMode === "native" ? Boolean(bundle.session.harnessSessionId) : false,
+        runtimeMode: this.host.supportsProtocol(bundle.session.harness)
+          ? "protocol"
+          : (bundle.session.runtimeMode ?? "interactive"),
+        desiredState: bundle.session.desiredState,
+        status: bundle.session.desiredState === "running" ? "completed" : "stopped",
+        statusDetail: undefined,
+        attachedClients: 0,
+        activeBoardThreadId: undefined,
+        activeBoardThreadIds: undefined,
+        activeBoardChannel: undefined,
+        pendingTeleportMove: undefined,
+        queuedWakeups: [...(bundle.session.queuedWakeups ?? [])],
+        settings: { ...bundle.session.settings },
+        teleport: {
+          fromHost: bundle.fromHost,
+          fromCwd: bundle.sourceCwd,
+          teleportedAt: committedAt,
+          generation: bundle.nextGeneration,
+          moveId: bundle.moveId,
+          resumeMode: bundle.resumeMode,
+        },
+        lastActivityAt: committedAt,
+        lastMessageAt: committedAt,
+      };
+
+      const existingIdx = state.sessions.findIndex((s) => s.id === sessionId);
+      if (existingIdx >= 0) {
+        state.sessions[existingIdx] = importedSession;
+      } else {
+        state.sessions.push(importedSession);
+      }
+
+      moveRecord.phase = "committed";
+      moveRecord.targetCwd = finalTargetCwd;
+      moveRecord.updatedAt = committedAt;
+      state.teleportMoves = { ...(state.teleportMoves ?? {}), [sessionId]: moveRecord };
+
+      // Restore carried-over queued prompts (plus handoff prompt if context-handoff mode)
+      const queuedPrompts: Parameters<ProtocolSessionManager["restoreQueue"]>[1] = [];
+      if (bundle.resumeMode === "context-handoff" && bundle.handoffPrompt) {
+        queuedPrompts.push({
+          text: bundle.handoffPrompt,
+          source: { kind: "system", label: "teleport-handoff" },
+        });
+      }
+      for (const q of bundle.queuedMessages ?? []) {
+        if (q.text && q.text.trim().length > 0) {
+          queuedPrompts.push({
+            text: q.text,
+            ...(q.source ? { source: q.source } : {}),
+          });
+        }
+      }
+      if (queuedPrompts.length > 0 && this.host.supportsProtocol(importedSession.harness)) {
+        this.host.protocolManager.restoreQueue(importedSession, queuedPrompts);
+        importedSession.queuedMessagesCount = queuedPrompts.length;
+      } else {
+        importedSession.queuedMessagesCount = 0;
+      }
+
+      this.host.saveState();
+      this.host.broadcast({
+        type: "session.updated",
+        session: this.host.enrichSession(importedSession),
+      });
+      this.host.broadcastSnapshot();
+
+      if (
+        importedSession.desiredState === "running" &&
+        importedSession.queuedWakeups.length > 0
+      ) {
+        this.host.scheduleWakeupFlush(importedSession.id);
+      }
+
+      this.host.log(
+        "info",
+        `[teleport] Committed ${importedSession.name} (${sessionId}) gen=${bundle.nextGeneration} from ${bundle.fromHost} at ${finalTargetCwd} (${bundle.resumeMode})`,
+      );
+
+      return {
+        ok: true,
+        session: this.host.enrichSession(importedSession),
+        targetCwd: finalTargetCwd,
+        branch: finalBranch,
+        headSha: finalHeadSha,
+        autoCloned,
+        appliedPatch,
+        extractedUntrackedCount,
+      };
+    } catch (err) {
+      // Mark aborted & remove transient move record if we never committed the session
+      if (state.teleportMoves?.[sessionId]?.moveId === bundle.moveId) {
+        const nextMoves = { ...state.teleportMoves };
+        delete nextMoves[sessionId];
+        state.teleportMoves = Object.keys(nextMoves).length > 0 ? nextMoves : undefined;
+        this.host.saveState();
+      }
+      throw err;
+    } finally {
+      this.inFlightMoves.delete(sessionId);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Source Finalization (Commit Retirement or Clean Abort): `session.teleportFinalize`
+  // ---------------------------------------------------------------------------
+
+  async handleTeleportFinalize(params: TeleportFinalizeParams): Promise<TeleportFinalizeResult> {
+    const state = this.host.getState();
+    const sessionIdx = state.sessions.findIndex((s) => s.id === params.sessionId);
+    const session = sessionIdx >= 0 ? state.sessions[sessionIdx] : undefined;
+
+    if (params.action === "commit") {
+      if (!session) {
+        this.deleteMoveRecord(params.sessionId);
+        this.inFlightMoves.delete(params.sessionId);
+        this.savedDesiredStates.delete(params.sessionId);
+        this.host.saveState();
+        return { ok: true, action: "commit", alreadyFinalized: true };
+      }
+
+      const streamJsonl = readStreamItemsFile(this.host.hq2Home, session.id);
+      const backupPath = writeTeleportBackup(this.host.hq2Home, session, streamJsonl);
+
+      this.host.clearFlushTimer(session.id);
+      await this.host.protocolManager.stopSession(session.id, { clearQueue: true });
+      if (session.tmuxSession && (await this.host.tmux.hasSession(session.tmuxSession))) {
+        await this.host.tmux.killSession(session.tmuxSession);
+      }
+
+      state.sessions.splice(sessionIdx, 1);
+      this.deleteMoveRecord(session.id);
+      this.inFlightMoves.delete(session.id);
+      this.savedDesiredStates.delete(session.id);
+
+      this.host.saveState();
+      this.host.broadcast({ type: "session.removed", sessionId: session.id });
+      this.host.broadcastSnapshot();
+      this.host.log(
+        "info",
+        `[teleport] Retired source session ${session.name} (${session.id}) moveId=${params.moveId}`,
+      );
+      return { ok: true, action: "commit", ...(backupPath ? { backupPath } : {}) };
+    }
+
+    // action === "abort"
+    const restoreDesired = this.savedDesiredStates.get(params.sessionId);
+    this.clearLocalFence(params.sessionId, params.moveId, restoreDesired);
+    this.host.log(
+      "warn",
+      `[teleport] Aborted teleport move ${params.moveId} for ${params.sessionId}${params.reason ? `: ${params.reason}` : ""}`,
+    );
+    return { ok: true, action: "abort" };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Ownership Query: `session.teleportReconcile`
+  // ---------------------------------------------------------------------------
+
+  handleTeleportReconcile(params: TeleportReconcileParams): TeleportReconcileResult {
+    const state = this.host.getState();
+    const session = state.sessions.find((s) => s.id === params.sessionId);
+    const moveRec = state.teleportMoves?.[params.sessionId];
+
+    if (session && (session.teleport?.generation ?? 0) >= params.expectedGeneration) {
+      return {
+        owned: true,
+        generation: session.teleport?.generation,
+        moveId: session.teleport?.moveId,
+        phase: "committed",
+      };
+    }
+
+    if (moveRec && moveRec.phase === "committed" && moveRec.toGeneration >= params.expectedGeneration) {
+      return {
+        owned: true,
+        generation: moveRec.toGeneration,
+        moveId: moveRec.moveId,
+        phase: "committed",
+      };
+    }
+
+    if (moveRec && moveRec.moveId === params.moveId && moveRec.phase === "importing") {
+      if (this.inFlightMoves.has(params.sessionId)) {
+        return {
+          owned: false,
+          moveId: moveRec.moveId,
+          phase: "importing",
+        };
+      }
+      // Daemon restarted mid-import before committing: clear orphaned importing record
+      this.deleteMoveRecord(params.sessionId);
+      this.host.saveState();
+      return {
+        owned: false,
+        moveId: moveRec.moveId,
+        phase: "aborted",
+      };
+    }
+
+    return {
+      owned: false,
+      ...(session?.teleport?.generation !== undefined
+        ? { generation: session.teleport.generation }
+        : {}),
+      ...(moveRec?.moveId ? { moveId: moveRec.moveId } : {}),
+      ...(moveRec?.phase ? { phase: moveRec.phase } : {}),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Startup & Reconnect Reconciliation (Zero Split-Brain Guarantee)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Reconciles any locally fenced sessions (`pendingTeleportMove` / unresolved `teleportMoves`)
+   * against their target host. Called on daemon boot and whenever a remote host reconnects.
+   */
+  async reconcilePendingMoves(onlyTargetHost?: string): Promise<void> {
+    const state = this.host.getState();
+    const fencedSessions = state.sessions.filter((s) => Boolean(s.pendingTeleportMove));
+
+    for (const session of [...fencedSessions]) {
+      const pending = session.pendingTeleportMove;
+      if (!pending) continue;
+      if (this.inFlightMoves.has(session.id) || this.orchestratingSessions.has(session.id)) {
+        continue;
+      }
+      if (
+        onlyTargetHost &&
+        this.canonicalHostAlias(pending.targetHost) !== this.canonicalHostAlias(onlyTargetHost)
+      ) {
+        continue;
+      }
+
+      try {
+        const res = await this.callHost<TeleportReconcileResult>(
+          pending.targetHost,
+          "session.teleportReconcile",
+          {
+            sessionId: session.id,
+            moveId: pending.moveId,
+            expectedGeneration: pending.nextGeneration,
+          } satisfies TeleportReconcileParams,
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        if (res.owned) {
+          await this.handleTeleportFinalize({
+            sessionId: session.id,
+            moveId: pending.moveId,
+            action: "commit",
+          });
+        } else if (res.phase !== "importing") {
+          await this.handleTeleportFinalize({
+            sessionId: session.id,
+            moveId: pending.moveId,
+            action: "abort",
+            reason: `Target "${pending.targetHost}" confirmed ownership not committed`,
+          });
+        }
+      } catch {
+        // Target still unreachable — keep session fenced/paused until reconnect.
+      }
+    }
+  }
+
+  /**
+   * Symmetric hub reconciliation when a remote host reconnects: inspects the remote host's
+   * snapshot for any remotely-fenced sessions (e.g. `remote -> local` or `remoteA -> remoteB`
+   * whose finalize ack was dropped), queries their target host, and drives finalize on `remoteAlias`.
+   */
+  async reconcileRemoteFencedSessions(
+    remoteAlias: string,
+    proxy?: RemoteHostProxy,
+  ): Promise<void> {
+    const p = proxy ?? this.host.getRemoteProxy(remoteAlias);
+    if (!p || p.state.status !== "connected") return;
+
+    let remoteSnap = this.host.getRemoteSnapshot(remoteAlias);
+    if (!remoteSnap) {
+      await this.host.refreshRemoteSnapshot(remoteAlias);
+      remoteSnap = this.host.getRemoteSnapshot(remoteAlias);
+    }
+    if (!remoteSnap) return;
+
+    for (const remoteSession of remoteSnap.sessions) {
+      const pending = remoteSession.pendingTeleportMove;
+      if (!pending) continue;
+      if (this.orchestratingSessions.has(remoteSession.id)) continue;
+
+      try {
+        const res = await this.callHost<TeleportReconcileResult>(
+          pending.targetHost,
+          "session.teleportReconcile",
+          {
+            sessionId: remoteSession.id,
+            moveId: pending.moveId,
+            expectedGeneration: pending.nextGeneration,
+          } satisfies TeleportReconcileParams,
+          TELEPORT_CONTROL_TIMEOUT_MS,
+        );
+        if (res.owned) {
+          await p.call<TeleportFinalizeResult>(
+            "session.teleportFinalize",
+            {
+              sessionId: remoteSession.id,
+              moveId: pending.moveId,
+              action: "commit",
+            } satisfies TeleportFinalizeParams,
+            TELEPORT_CONTROL_TIMEOUT_MS,
+          );
+          await this.host.refreshRemoteSnapshot(remoteAlias);
+        } else if (res.phase !== "importing") {
+          await p.call<TeleportFinalizeResult>(
+            "session.teleportFinalize",
+            {
+              sessionId: remoteSession.id,
+              moveId: pending.moveId,
+              action: "abort",
+              reason: `Target "${pending.targetHost}" confirmed ownership not committed`,
+            } satisfies TeleportFinalizeParams,
+            TELEPORT_CONTROL_TIMEOUT_MS,
+          );
+          await this.host.refreshRemoteSnapshot(remoteAlias);
+        }
+      } catch {
+        // Target unreachable — leave remote session fenced until target is reachable.
+      }
+    }
+  }
+
+  private clearLocalFence(
+    sessionId: string,
+    moveId: string,
+    restoreDesiredState?: "running" | "stopped",
+  ): void {
+    const state = this.host.getState();
+    const session = state.sessions.find((s) => s.id === sessionId);
+    if (session && (!session.pendingTeleportMove || session.pendingTeleportMove.moveId === moveId)) {
+      session.pendingTeleportMove = undefined;
+      if (restoreDesiredState) {
+        session.desiredState = restoreDesiredState;
+      }
+    }
+    this.deleteMoveRecord(sessionId);
+    this.inFlightMoves.delete(sessionId);
+    this.savedDesiredStates.delete(sessionId);
+    this.host.saveState();
+    if (session) {
+      this.host.broadcast({
+        type: "session.updated",
+        session: this.host.enrichSession(session),
+      });
+    }
+    this.host.broadcastSnapshot();
+  }
+
+  private deleteMoveRecord(sessionId: string): void {
+    const state = this.host.getState();
+    if (!state.teleportMoves || !(sessionId in state.teleportMoves)) return;
+    const next = { ...state.teleportMoves };
+    delete next[sessionId];
+    state.teleportMoves = Object.keys(next).length > 0 ? next : undefined;
+  }
+}

@@ -1,0 +1,1091 @@
+import { execFileSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import { encodeClaudeProjectKey } from "../src/daemon/teleport-harnesses.js";
+import { TmuxController } from "../src/daemon/tmux.js";
+import type {
+  AgentSession,
+  HarnessProbeResult,
+  Hq2DaemonState,
+  PendingWorkCleanupRequest,
+  Team,
+} from "../src/shared/protocol.js";
+import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
+
+function runGit(cwd: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "hq2-test",
+      GIT_AUTHOR_EMAIL: "test@hq2.local",
+      GIT_COMMITTER_NAME: "hq2-test",
+      GIT_COMMITTER_EMAIL: "test@hq2.local",
+    },
+  }).trim();
+}
+
+function makeFakeProbes(): HarnessProbeResult[] {
+  return [
+    { id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" },
+    { id: "codex", name: "Codex CLI", available: true, binary: "codex", source: "builtin" },
+    { id: "agy", name: "Antigravity", available: true, binary: "agy", source: "builtin" },
+    { id: "grok", name: "Grok Build", available: true, binary: "grok", source: "builtin" },
+  ];
+}
+
+function createFakeRegistry(): HarnessRegistry {
+  const reg = new HarnessRegistry();
+  reg.probeAll = async () => makeFakeProbes();
+  return reg;
+}
+
+type FaultAction = "pass" | "drop-before" | "drop-after";
+
+function createLoopbackTransport(
+  targetDaemon: Hq2Daemon,
+  options?: {
+    onRpc?: (
+      method: string,
+      params: unknown,
+      disconnect: () => void,
+    ) => Promise<FaultAction> | FaultAction;
+  },
+): {
+  spawnTransport: () => ChildProcess;
+  disconnectAll: () => void;
+  setOffline: (offline: boolean) => void;
+} {
+  let offline = false;
+  const activeDisconnects = new Set<() => void>();
+
+  const spawnTransport = (): ChildProcess => {
+    const c2s = new PassThrough();
+    const s2c = new PassThrough();
+    const stderr = new PassThrough();
+
+    if (offline) {
+      setImmediate(() => {
+        stderr.write("ssh: connect to host remote port 22: Connection refused\n");
+        stderr.end();
+        s2c.end();
+        c2s.end();
+      });
+      return Object.assign(new PassThrough(), {
+        stdin: c2s,
+        stdout: s2c,
+        stderr,
+        kill: () => true,
+      }) as unknown as ChildProcess;
+    }
+
+    let closed = false;
+    const disconnect = () => {
+      if (closed) return;
+      closed = true;
+      activeDisconnects.delete(disconnect);
+      serverPeer.dispose(new Error("Simulated SSH transport disconnect"));
+      s2c.end();
+      c2s.end();
+      stderr.end();
+    };
+    activeDisconnects.add(disconnect);
+
+    const serverPeer = new NdjsonRpcPeer(c2s, s2c, {
+      role: "server",
+      onRequest: async (method, params) => {
+        const action = options?.onRpc ? await options.onRpc(method, params, disconnect) : "pass";
+        if (action === "drop-before") {
+          disconnect();
+          throw new Error("Simulated transport drop before execution");
+        }
+        const res = await (
+          targetDaemon as unknown as {
+            handleRpcRequest: (m: string, p: unknown) => Promise<unknown>;
+          }
+        ).handleRpcRequest(method, params);
+        if (action === "drop-after") {
+          // Target already committed — sever transport before writing the ack frame!
+          disconnect();
+          throw new Error("Simulated transport drop after commit before ack");
+        }
+        return res;
+      },
+    });
+
+    setImmediate(() => {
+      if (!closed) {
+        serverPeer.sendHandshake({
+          version: "0.1.0",
+          protocolVersion: 1,
+          pid: process.pid,
+          platform: process.platform,
+          hostAlias: targetDaemon.hostAlias,
+          capabilities: ["stdio-socket-bridge", "teleport-v1"],
+        });
+      }
+    });
+
+    return Object.assign(new PassThrough(), {
+      stdin: c2s,
+      stdout: s2c,
+      stderr,
+      kill: () => {
+        disconnect();
+        return true;
+      },
+    }) as unknown as ChildProcess;
+  };
+
+  return {
+    spawnTransport,
+    disconnectAll: () => {
+      for (const fn of [...activeDisconnects]) fn();
+    },
+    setOffline: (next: boolean) => {
+      offline = next;
+      if (next) {
+        for (const fn of [...activeDisconnects]) fn();
+      }
+    },
+  };
+}
+
+function makeClaudeSession(overrides: Partial<AgentSession> = {}): AgentSession {
+  const now = new Date().toISOString();
+  return {
+    id: "s_miles",
+    name: "miles",
+    kind: "agent",
+    title: "Teleport Feature",
+    role: "driver",
+    teamId: "t_core",
+    boardProfile: "miles",
+    host: "local",
+    harness: "claude",
+    settings: {},
+    model: "claude-opus-4-6",
+    cwd: "/tmp/repo",
+    branch: "main",
+    tmuxSession: "hq2-miles",
+    harnessSessionId: "claude-sid-001",
+    runtimeMode: "protocol",
+    harnessSessionPersisted: true,
+    autoApprovePermissions: true,
+    desiredState: "running",
+    status: "completed",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: now,
+    lastActivityAt: now,
+    lastMessageAt: now,
+    ...overrides,
+  };
+}
+
+function seedClaudeTranscript(homeDir: string, cwd: string, sid: string, body = "hello from claude"): string {
+  const projectKey = encodeClaudeProjectKey(cwd);
+  const projectDir = join(homeDir, ".claude", "projects", projectKey);
+  mkdirSync(join(projectDir, "memory"), { recursive: true });
+  const jsonlPath = join(projectDir, `${sid}.jsonl`);
+  const lines = [
+    JSON.stringify({
+      type: "user",
+      sessionId: sid,
+      cwd,
+      message: { role: "user", content: body },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      sessionId: sid,
+      cwd,
+      message: { role: "assistant", content: [{ type: "text", text: `Working in ${cwd}` }] },
+    }),
+  ];
+  writeFileSync(jsonlPath, `${lines.join("\n")}\n`, "utf8");
+  writeFileSync(join(projectDir, "memory", "MEMORY.md"), "# Project Memory\nRemember teleport.\n", "utf8");
+  return jsonlPath;
+}
+
+function seedStreamItems(hq2Home: string, sessionId: string, text: string): string {
+  const streamsDir = join(hq2Home, "streams");
+  mkdirSync(streamsDir, { recursive: true });
+  const filePath = join(streamsDir, `${sessionId}.items.jsonl`);
+  const items = [
+    {
+      id: "u-1",
+      kind: "user",
+      text,
+      timestamp: "2026-12-08T10:00:00.000Z",
+    },
+    {
+      id: "a-1",
+      kind: "assistant",
+      text: "Acknowledged, implementing now.",
+      timestamp: "2026-12-08T10:00:05.000Z",
+    },
+  ];
+  writeFileSync(filePath, `${items.map((i) => JSON.stringify(i)).join("\n")}\n`, "utf8");
+  return filePath;
+}
+
+function seedDaemonState(hq2Home: string, partial: Partial<Hq2DaemonState>): void {
+  mkdirSync(hq2Home, { recursive: true });
+  const state: Hq2DaemonState = {
+    version: 1,
+    sessions: [],
+    teams: [],
+    hosts: [],
+    ...partial,
+  };
+  writeFileSync(join(hq2Home, "state.json"), `${JSON.stringify(state, null, 2)}\n`, "utf8");
+}
+
+function createTestRepoPair(base: string, localHome: string): {
+  originBare: string;
+  localRepo: string;
+} {
+  const originBare = join(base, "origin.git");
+  const localRepo = join(localHome, "git", "demo-app");
+  mkdirSync(originBare, { recursive: true });
+  mkdirSync(localRepo, { recursive: true });
+  runGit(originBare, ["init", "--bare", "-b", "main"]);
+  runGit(localRepo, ["init", "-b", "main"]);
+  writeFileSync(join(localRepo, "README.md"), "# Demo App\n", "utf8");
+  writeFileSync(join(localRepo, "app.ts"), "export const v = 1;\n", "utf8");
+  runGit(localRepo, ["add", "."]);
+  runGit(localRepo, ["commit", "-m", "initial commit"]);
+  runGit(localRepo, ["remote", "add", "origin", originBare]);
+  runGit(localRepo, ["push", "-u", "origin", "main"]);
+  return { originBare, localRepo };
+}
+
+async function createDaemonPair(
+  base: string,
+  options?: {
+    localState?: Partial<Hq2DaemonState>;
+    remoteState?: Partial<Hq2DaemonState>;
+    onRpc?: (
+      method: string,
+      params: unknown,
+      disconnect: () => void,
+    ) => Promise<FaultAction> | FaultAction;
+  },
+) {
+  const localHome = join(base, "home-local");
+  const remoteHome = join(base, "home-remote");
+  const localHq2Home = join(localHome, ".hq2");
+  const remoteHq2Home = join(remoteHome, ".hq2");
+  mkdirSync(localHq2Home, { recursive: true });
+  mkdirSync(remoteHq2Home, { recursive: true });
+
+  if (options?.localState) seedDaemonState(localHq2Home, options.localState);
+  if (options?.remoteState) seedDaemonState(remoteHq2Home, options.remoteState);
+
+  const remoteDaemon = new Hq2Daemon({
+    hq2Home: remoteHq2Home,
+    homeDir: remoteHome,
+    hostAlias: "remote",
+    registry: createFakeRegistry(),
+    tmux: new TmuxController({ socketName: `hq2-tp-rem-${process.pid}-${Date.now()}`, hq2Home: remoteHq2Home }),
+    enableBoardPolling: false,
+    enablePlugins: false,
+    installGlobalHooks: false,
+    watchdogIntervalMs: 60_000,
+    wakeupFlushDelayMs: 60_000,
+  });
+
+  const loopback = createLoopbackTransport(remoteDaemon, { onRpc: options?.onRpc });
+
+  const localDaemon = new Hq2Daemon({
+    hq2Home: localHq2Home,
+    homeDir: localHome,
+    hostAlias: "local",
+    registry: createFakeRegistry(),
+    tmux: new TmuxController({ socketName: `hq2-tp-loc-${process.pid}-${Date.now()}`, hq2Home: localHq2Home }),
+    enableBoardPolling: false,
+    enablePlugins: false,
+    installGlobalHooks: false,
+    watchdogIntervalMs: 60_000,
+    wakeupFlushDelayMs: 60_000,
+    spawnRemoteTransport: loopback.spawnTransport,
+  });
+
+  await remoteDaemon.start({ listenSocket: false });
+  await localDaemon.start({ listenSocket: false });
+  await localDaemon.addHost(
+    { alias: "remote", target: "ops@remote.tailnet", addedAt: new Date().toISOString() },
+    { skipBootstrap: true },
+  );
+
+  return {
+    localHome,
+    remoteHome,
+    localHq2Home,
+    remoteHq2Home,
+    localDaemon,
+    remoteDaemon,
+    loopback,
+  };
+}
+
+describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Helper Hub Sync", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) {
+        try {
+          await fn();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  });
+
+  it("completes full local -> remote -> local round-trip preserving state, streams, queued messages, git diff, and rewritten native transcript", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-rt-")));
+    const localHome = join(base, "home-local");
+    const remoteHome = join(base, "home-remote");
+    const localHq2Home = join(localHome, ".hq2");
+    mkdirSync(localHq2Home, { recursive: true });
+
+    const { originBare, localRepo } = createTestRepoPair(base, localHome);
+    // Dirty tracked edit + untracked file so default gitMode picks "patch"
+    writeFileSync(join(localRepo, "app.ts"), "export const v = 2;\n", "utf8");
+    writeFileSync(join(localRepo, "notes.txt"), "untracked teleport note\n", "utf8");
+
+    const team: Team = {
+      id: "t_core",
+      name: "core-sync",
+      templateName: "jam",
+      cwd: localRepo,
+      boardChannel: "core-sync",
+      createdAt: "2026-12-08T09:00:00.000Z",
+    };
+    const session = makeClaudeSession({
+      id: "s_miles",
+      name: "miles",
+      teamId: team.id,
+      boardProfile: "miles",
+      model: "claude-opus-4-6",
+      cwd: localRepo,
+      repoRoot: localRepo,
+      repoOriginUrl: originBare,
+      branch: "main",
+      harnessSessionId: "claude-sid-rt",
+    });
+
+    seedClaudeTranscript(localHome, localRepo, "claude-sid-rt", "Build teleport coordinator");
+    seedStreamItems(localHq2Home, session.id, "Build teleport coordinator");
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [session], teams: [team] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // Queue a follow-up message on source before teleporting
+    pair.localDaemon.protocolManager.restoreQueue(session, [
+      { text: "Follow-up task after teleport", source: { kind: "human", label: "meir" } },
+    ]);
+
+    // 1. Teleport local -> remote
+    const res1 = await pair.localDaemon.teleportSession({
+      target: "miles",
+      toHost: "remote",
+    });
+
+    expect(res1.ok).toBe(true);
+    expect(res1.kind).toBe("session");
+    expect(res1.moved).toHaveLength(1);
+    const m1 = res1.moved[0]!;
+    const expectedRemoteRepo = join(remoteHome, "git", "demo-app");
+    expect(m1.fromHost).toBe("local");
+    expect(m1.toHost).toBe("remote");
+    expect(m1.toCwd).toBe(expectedRemoteRepo);
+    expect(m1.gitMode).toBe("patch");
+    expect(m1.resumeMode).toBe("native");
+    expect(m1.generation).toBe(1);
+
+    // Verify source retired cleanly and wrote safety backup
+    expect(pair.localDaemon.getSnapshot().sessions.filter((s) => s.id === "s_miles")).toHaveLength(1);
+    expect(pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_miles")?.host).toBe("remote");
+    expect(existsSync(join(pair.localHq2Home, "teleport-backups", "s_miles.tgz"))).toBe(true);
+
+    // Verify target session identity, metadata, team, queued messages, stream, and rewritten transcript
+    const remoteSnap = pair.remoteDaemon.getSnapshot();
+    const remoteSess = remoteSnap.sessions.find((s) => s.id === "s_miles")!;
+    expect(remoteSess).toBeDefined();
+    expect(remoteSess.name).toBe("miles");
+    expect(remoteSess.teamId).toBe("t_core");
+    expect(remoteSess.boardProfile).toBe("miles");
+    expect(remoteSess.model).toBe("claude-opus-4-6");
+    expect(remoteSess.harnessSessionId).toBe("claude-sid-rt");
+    expect(remoteSess.autoApprovePermissions).toBe(true);
+    expect(remoteSess.teleport?.generation).toBe(1);
+    expect(remoteSess.teleport?.resumeMode).toBe("native");
+    expect(remoteSnap.teams.some((t) => t.id === "t_core")).toBe(true);
+
+    // Queued message carried over
+    const remoteQueue = pair.remoteDaemon.protocolManager.getQueueSnapshot("s_miles");
+    expect(remoteQueue.map((q) => q.text)).toEqual(["Follow-up task after teleport"]);
+
+    // .items.jsonl preserved + teleport notice appended
+    const remoteStream = readFileSync(join(pair.remoteHq2Home, "streams", "s_miles.items.jsonl"), "utf8");
+    expect(remoteStream).toContain("Build teleport coordinator");
+    expect(remoteStream).toContain("── Teleported local → remote");
+    expect(remoteStream).toContain("native");
+
+    // Native Claude transcript & memory rewritten to remote path
+    const remoteClaudeKey = encodeClaudeProjectKey(expectedRemoteRepo);
+    const remoteTranscriptPath = join(
+      remoteHome,
+      ".claude",
+      "projects",
+      remoteClaudeKey,
+      "claude-sid-rt.jsonl",
+    );
+    expect(existsSync(remoteTranscriptPath)).toBe(true);
+    const remoteTranscript = readFileSync(remoteTranscriptPath, "utf8");
+    expect(remoteTranscript).toContain(`"cwd":"${expectedRemoteRepo}"`);
+    expect(remoteTranscript).not.toContain(`"cwd":"${localRepo}"`);
+    expect(
+      existsSync(join(remoteHome, ".claude", "projects", remoteClaudeKey, "memory", "MEMORY.md")),
+    ).toBe(true);
+
+    // Git working tree materialized with dirty edit + untracked file
+    expect(readFileSync(join(expectedRemoteRepo, "app.ts"), "utf8")).toBe("export const v = 2;\n");
+    expect(readFileSync(join(expectedRemoteRepo, "notes.txt"), "utf8")).toBe("untracked teleport note\n");
+
+    // 2. Clean localRepo so round-trip back can cleanly materialize updated remote edits
+    runGit(localRepo, ["checkout", "--", "."]);
+    rmSync(join(localRepo, "notes.txt"), { force: true });
+    // Make an additional edit on remote before pulling back to local
+    writeFileSync(join(expectedRemoteRepo, "app.ts"), "export const v = 3;\n", "utf8");
+
+    const res2 = await pair.localDaemon.teleportSession({
+      target: "miles",
+      toHost: "local",
+    });
+    expect(res2.ok).toBe(true);
+    expect(res2.moved[0]!.fromHost).toBe("remote");
+    expect(res2.moved[0]!.toHost).toBe("local");
+    expect(res2.moved[0]!.generation).toBe(2);
+    expect(res2.moved[0]!.toCwd).toBe(localRepo);
+
+    // Verify local owns gen 2, remote retired, transcript rewritten back, queued message preserved
+    expect(pair.remoteDaemon.getSnapshot().sessions.some((s) => s.id === "s_miles")).toBe(false);
+    const localSess = pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_miles")!;
+    expect(localSess.host).toBe("local");
+    expect(localSess.teleport?.generation).toBe(2);
+    expect(readFileSync(join(localRepo, "app.ts"), "utf8")).toBe("export const v = 3;\n");
+    expect(pair.localDaemon.protocolManager.getQueueSnapshot("s_miles").map((q) => q.text)).toEqual([
+      "Follow-up task after teleport",
+    ]);
+    const localStream = readFileSync(join(pair.localHq2Home, "streams", "s_miles.items.jsonl"), "utf8");
+    expect(localStream).toContain("── Teleported remote → local");
+    const localTranscriptPath = join(
+      localHome,
+      ".claude",
+      "projects",
+      encodeClaudeProjectKey(localRepo),
+      "claude-sid-rt.jsonl",
+    );
+    expect(readFileSync(localTranscriptPath, "utf8")).toContain(`"cwd":"${localRepo}"`);
+  });
+
+  it("converges cleanly with zero split-brain on dropped-ack faults: (a) before staging, (b) after staging before commit, and (c) after target activation before ack", async () => {
+    // --- Case (a): Drop transport BEFORE target stages/imports ---
+    {
+      const base = mkdtempSync(join("/tmp", "hq2-tp-fa-"));
+      const localHome = join(base, "home-local");
+      const localRepo = join(localHome, "work-a");
+      mkdirSync(localRepo, { recursive: true });
+      const sess = makeClaudeSession({
+        id: "s_fa",
+        name: "miles-a",
+        cwd: localRepo,
+        harnessSessionId: "sid-fa",
+      });
+      seedClaudeTranscript(localHome, localRepo, "sid-fa");
+
+      let dropOnce = true;
+      const pair = await createDaemonPair(base, {
+        localState: { sessions: [sess] },
+        onRpc: (method) => {
+          if (method === "session.teleportImport" && dropOnce) {
+            dropOnce = false;
+            pair.loopback.setOffline(true);
+            return "drop-before";
+          }
+          return "pass";
+        },
+      });
+      cleanups.push(async () => {
+        await pair.localDaemon.shutdown({ stopSessions: true });
+        await pair.remoteDaemon.shutdown({ stopSessions: true });
+        rmSync(base, { recursive: true, force: true });
+      });
+
+      await expect(
+        pair.localDaemon.teleportSession({ target: "s_fa", toHost: "remote", gitMode: "none" }),
+      ).rejects.toThrow();
+
+      // While remote is offline, source stays fenced and boot reconcile does NOT restart it
+      const fenced = pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_fa")!;
+      expect(fenced.pendingTeleportMove?.phase).toBe("exported");
+      await pair.localDaemon.reconcileTmuxAndRecover({ isBoot: true });
+      expect(pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_fa")?.pendingTeleportMove).toBeDefined();
+
+      // Reconnect remote + reconcile -> target confirms owned: false -> source cleanly aborts & clears fence!
+      pair.loopback.setOffline(false);
+      await pair.localDaemon["remoteProxies"].get("remote")!.connect();
+      await pair.localDaemon.reconcileTeleportMoves("remote");
+
+      const recovered = pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_fa")!;
+      expect(recovered.pendingTeleportMove).toBeUndefined();
+      expect(recovered.desiredState).toBe("running");
+      expect(pair.remoteDaemon.getSnapshot().sessions.some((s) => s.id === "s_fa")).toBe(false);
+    }
+
+    // --- Case (b): Crash/interrupt AFTER staging BEFORE target commits state.json ---
+    {
+      const base = mkdtempSync(join("/tmp", "hq2-tp-fb-"));
+      const localHome = join(base, "home-local");
+      const localRepo = join(localHome, "work-b");
+      mkdirSync(localRepo, { recursive: true });
+      const sess = makeClaudeSession({
+        id: "s_fb",
+        name: "miles-b",
+        cwd: localRepo,
+        harnessSessionId: "sid-fb",
+      });
+      seedClaudeTranscript(localHome, localRepo, "sid-fb");
+
+      const pair = await createDaemonPair(base, {
+        localState: { sessions: [sess] },
+      });
+      cleanups.push(async () => {
+        await pair.localDaemon.shutdown({ stopSessions: true });
+        await pair.remoteDaemon.shutdown({ stopSessions: true });
+        rmSync(base, { recursive: true, force: true });
+      });
+
+      pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = () => {
+        pair.loopback.setOffline(true);
+        throw new Error("Simulated crash after staging before commit");
+      };
+
+      await expect(
+        pair.localDaemon.teleportSession({ target: "s_fb", toHost: "remote", gitMode: "none" }),
+      ).rejects.toThrow();
+
+      // Target never committed
+      expect(pair.remoteDaemon.getSnapshot().sessions.some((s) => s.id === "s_fb")).toBe(false);
+      // Source stays fenced while offline
+      expect(pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_fb")?.pendingTeleportMove).toBeDefined();
+
+      // Reconnect + reconcile -> source aborts cleanly and remains sole owner
+      pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = undefined;
+      pair.loopback.setOffline(false);
+      await pair.localDaemon["remoteProxies"].get("remote")!.connect();
+      await pair.localDaemon.reconcileTeleportMoves("remote");
+
+      expect(pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_fb")?.pendingTeleportMove).toBeUndefined();
+      expect(pair.remoteDaemon.getSnapshot().sessions.some((s) => s.id === "s_fb")).toBe(false);
+    }
+
+    // --- Case (c): Dropped ack AFTER target activates generation N+1 BEFORE ack returns to source ---
+    {
+      const base = mkdtempSync(join("/tmp", "hq2-tp-fc-"));
+      const localHome = join(base, "home-local");
+      const localRepo = join(localHome, "work-c");
+      mkdirSync(localRepo, { recursive: true });
+      const sess = makeClaudeSession({
+        id: "s_fc",
+        name: "miles-c",
+        cwd: localRepo,
+        harnessSessionId: "sid-fc",
+      });
+      seedClaudeTranscript(localHome, localRepo, "sid-fc");
+
+      let dropAfterCommitOnce = true;
+      const pair = await createDaemonPair(base, {
+        localState: { sessions: [sess] },
+        onRpc: (method) => {
+          if (method === "session.teleportImport" && dropAfterCommitOnce) {
+            dropAfterCommitOnce = false;
+            return "drop-after";
+          }
+          return "pass";
+        },
+      });
+      cleanups.push(async () => {
+        await pair.localDaemon.shutdown({ stopSessions: true });
+        await pair.remoteDaemon.shutdown({ stopSessions: true });
+        rmSync(base, { recursive: true, force: true });
+      });
+
+      // Keep remote offline right after the dropped ack to simulate prolonged network partition
+      pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = () => {
+        // After commit finishes and drop-after fires, reject reconnects until we flip offline=false
+      };
+      const origOnRpc = pair.loopback;
+
+      // Trigger move — target WILL commit gen 1, then transport drops before ack returns!
+      const movePromise = pair.localDaemon.teleportSession({
+        target: "s_fc",
+        toHost: "remote",
+        gitMode: "none",
+      });
+      await expect(movePromise).rejects.toThrow();
+
+      // Immediately take remote offline to verify source stays fenced and refuses start/delivery
+      origOnRpc.setOffline(true);
+
+      // Target ALREADY owns generation 1!
+      const remoteOwned = pair.remoteDaemon.getSnapshot().sessions.find((s) => s.id === "s_fc");
+      expect(remoteOwned).toBeDefined();
+      expect(remoteOwned!.teleport?.generation).toBe(1);
+
+      // Source MUST NOT start or deliver messages while fenced (zero duplicate delivery)
+      const localBeforeReconcile = (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+        (s) => s.id === "s_fc",
+      );
+      if (localBeforeReconcile) {
+        expect(localBeforeReconcile.pendingTeleportMove?.nextGeneration).toBe(1);
+        await expect(pair.localDaemon.startSession("s_fc")).rejects.toThrow(/unresolved teleport move/i);
+        // Boot reconcile must NOT restart fenced source
+        await pair.localDaemon.reconcileTmuxAndRecover({ isBoot: true });
+        expect(localBeforeReconcile.status).not.toBe("working");
+      }
+
+      // Now reconnect remote & run reconciliation -> source MUST retire cleanly WITHOUT restarting!
+      origOnRpc.setOffline(false);
+      await pair.localDaemon["remoteProxies"].get("remote")!.connect();
+      await pair.localDaemon.reconcileTeleportMoves("remote");
+
+      const localSessionsAfter = (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions;
+      const remoteSessionsAfter = (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions;
+
+      // EXACTLY ONE OWNER across both daemons: remote owns generation 1, source retired!
+      expect(localSessionsAfter.some((s) => s.id === "s_fc")).toBe(false);
+      expect(remoteSessionsAfter.filter((s) => s.id === "s_fc")).toHaveLength(1);
+      expect(remoteSessionsAfter.find((s) => s.id === "s_fc")?.teleport?.generation).toBe(1);
+      expect(existsSync(join(pair.localHq2Home, "teleport-backups", "s_fc.tgz"))).toBe(true);
+    }
+  });
+
+  it("rejects overlapping concurrent teleport calls for the same session without corrupting state", async () => {
+    const base = mkdtempSync(join("/tmp", "hq2-tp-conc-"));
+    const localHome = join(base, "home-local");
+    const localRepo = join(localHome, "work-conc");
+    mkdirSync(localRepo, { recursive: true });
+    const sess = makeClaudeSession({
+      id: "s_conc",
+      name: "miles-conc",
+      cwd: localRepo,
+      harnessSessionId: "sid-conc",
+    });
+    seedClaudeTranscript(localHome, localRepo, "sid-conc");
+
+    let releaseImport!: () => void;
+    const importGate = new Promise<void>((r) => {
+      releaseImport = r;
+    });
+    let reachedImport!: () => void;
+    const importReached = new Promise<void>((r) => {
+      reachedImport = r;
+    });
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [sess] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = async () => {
+      reachedImport();
+      await importGate;
+    };
+
+    const first = pair.localDaemon.teleportSession({
+      target: "s_conc",
+      toHost: "remote",
+      gitMode: "none",
+    });
+    await importReached;
+
+    // Second overlapping move MUST fail cleanly while first is still in flight
+    await expect(
+      pair.localDaemon.teleportSession({
+        target: "s_conc",
+        toHost: "remote",
+        gitMode: "none",
+      }),
+    ).rejects.toThrow(/already in progress/i);
+
+    releaseImport();
+    const res = await first;
+    expect(res.ok).toBe(true);
+    expect(res.moved[0]!.generation).toBe(1);
+    expect((pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.some((s) => s.id === "s_conc")).toBe(false);
+    expect((pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.some((s) => s.id === "s_conc")).toBe(true);
+  });
+
+  it("enforces guards: assistant/work refusal, active helper refusal, pending approval refusal, attached terminal refusal, and fallback-only opt-in", async () => {
+    const base = mkdtempSync(join("/tmp", "hq2-tp-guards-"));
+    const localHome = join(base, "home-local");
+    const repoDir = join(localHome, "work-g");
+    mkdirSync(repoDir, { recursive: true });
+
+    const assistantSess = makeClaudeSession({ id: "s_asst", name: "assistant", kind: "assistant", cwd: repoDir });
+    const ownerWithHelper = makeClaudeSession({ id: "s_owner", name: "owner", cwd: repoDir, harnessSessionId: "sid-owner" });
+    const activeHelper = makeClaudeSession({
+      id: "s_work1",
+      name: "w-abc123",
+      kind: "work",
+      cwd: repoDir,
+      work: {
+        workId: "wabc123",
+        ownerSessionId: "s_owner",
+        ownerName: "owner",
+        title: "Fix flaky test",
+        brief: "Fix flaky test",
+        worktreePath: join(base, "wt-abc123"),
+        branch: "hq2-work/wabc123",
+        baseRef: "main",
+        state: "running",
+        subagentsAllowed: true,
+        passSeq: 1,
+      },
+    });
+    const pendingPermSess = makeClaudeSession({
+      id: "s_perm",
+      name: "perm-agent",
+      cwd: repoDir,
+      status: "waiting_for_input",
+      harnessSessionId: "sid-perm",
+    });
+    const attachedSess = makeClaudeSession({
+      id: "s_att",
+      name: "att-agent",
+      cwd: repoDir,
+      attachedClients: 1,
+      harnessSessionId: "sid-att",
+    });
+    // Fallback-only: no native transcript file on disk for this session
+    const fallbackSess = makeClaudeSession({
+      id: "s_fb_only",
+      name: "fallback-agent",
+      cwd: repoDir,
+      harnessSessionId: undefined,
+    });
+    seedClaudeTranscript(localHome, repoDir, "sid-att");
+
+    const pair = await createDaemonPair(base, {
+      localState: {
+        sessions: [assistantSess, ownerWithHelper, activeHelper, pendingPermSess, attachedSess, fallbackSess],
+      },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    seedStreamItems(pair.localHq2Home, "s_fb_only", "Investigate memory leak in worker");
+
+    // 1. Assistant & work sessions refused
+    await expect(
+      pair.localDaemon.teleportSession({ target: "s_asst", toHost: "remote", gitMode: "none" }),
+    ).rejects.toThrow(/cannot teleport assistant/i);
+    await expect(
+      pair.localDaemon.teleportSession({ target: "s_work1", toHost: "remote", gitMode: "none" }),
+    ).rejects.toThrow(/cannot teleport work/i);
+
+    // 2. Active ephemeral helper refusal names the open helper
+    await expect(
+      pair.localDaemon.teleportSession({ target: "s_owner", toHost: "remote", gitMode: "none" }),
+    ).rejects.toThrow(/wabc123.*Fix flaky test/i);
+
+    // 3. Pending interaction / approval refusal preserves request intact
+    const livePermSess = (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === "s_perm",
+    )!;
+    livePermSess.status = "waiting_for_input";
+    await expect(
+      pair.localDaemon.teleportSession({ target: "s_perm", toHost: "remote", gitMode: "none" }),
+    ).rejects.toThrow(/pending permission\/interaction/i);
+    expect(pair.localDaemon.getSnapshot().sessions.find((s) => s.id === "s_perm")?.status).toBe("waiting_for_input");
+
+    // 4. Attached terminal refusal unless forceDetach: true
+    await expect(
+      pair.localDaemon.teleportSession({ target: "s_att", toHost: "remote", gitMode: "none" }),
+    ).rejects.toThrow(/attached/i);
+    const forcedRes = await pair.localDaemon.teleportSession({
+      target: "s_att",
+      toHost: "remote",
+      gitMode: "none",
+      forceDetach: true,
+    });
+    expect(forcedRes.ok).toBe(true);
+    expect(forcedRes.moved[0]!.resumeMode).toBe("native");
+
+    // 5. Fallback-only refusal without allowContextHandoffFallback, then labeled "context-handoff" with opt-in
+    await expect(
+      pair.localDaemon.teleportSession({ target: "s_fb_only", toHost: "remote", gitMode: "none" }),
+    ).rejects.toThrow(/--handoff|allowContextHandoffFallback/i);
+
+    const handoffRes = await pair.localDaemon.teleportSession({
+      target: "s_fb_only",
+      toHost: "remote",
+      gitMode: "none",
+      allowContextHandoffFallback: true,
+    });
+    expect(handoffRes.ok).toBe(true);
+    expect(handoffRes.moved[0]!.resumeMode).toBe("context-handoff");
+    expect(handoffRes.moved[0]!.session.harnessSessionId).toBeUndefined();
+    expect(handoffRes.moved[0]!.session.teleport?.resumeMode).toBe("context-handoff");
+    const targetQueue = pair.remoteDaemon.protocolManager.getQueueSnapshot("s_fb_only");
+    expect(targetQueue).toHaveLength(1);
+    expect(targetQueue[0]!.text).toContain("Teleported Session Context Handoff");
+    expect(targetQueue[0]!.text).toContain("Investigate memory leak in worker");
+  });
+
+  it("teleports an entire team moving all persistent members cleanly", async () => {
+    const base = mkdtempSync(join("/tmp", "hq2-tp-team-"));
+    const localHome = join(base, "home-local");
+    const repoDir = join(localHome, "work-team");
+    mkdirSync(repoDir, { recursive: true });
+
+    const team: Team = {
+      id: "t_alpha",
+      name: "alpha-squad",
+      templateName: "jam",
+      cwd: repoDir,
+      boardChannel: "alpha-squad",
+      createdAt: "2026-12-08T09:00:00.000Z",
+    };
+    const m1 = makeClaudeSession({
+      id: "s_m1",
+      name: "miles",
+      teamId: team.id,
+      cwd: repoDir,
+      harnessSessionId: "sid-m1",
+    });
+    const m2 = makeClaudeSession({
+      id: "s_m2",
+      name: "evans",
+      teamId: team.id,
+      cwd: repoDir,
+      harnessSessionId: "sid-m2",
+    });
+    seedClaudeTranscript(localHome, repoDir, "sid-m1");
+    seedClaudeTranscript(localHome, repoDir, "sid-m2");
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [m1, m2], teams: [team] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    const teamRes = await pair.localDaemon.teleportSession({
+      target: "alpha-squad",
+      targetKind: "team",
+      toHost: "remote",
+      gitMode: "none",
+    });
+
+    expect(teamRes.ok).toBe(true);
+    expect(teamRes.kind).toBe("team");
+    expect(teamRes.targetName).toBe("alpha-squad");
+    expect(teamRes.moved).toHaveLength(2);
+    expect(teamRes.moved.map((m) => m.sessionId).sort()).toEqual(["s_m1", "s_m2"]);
+    expect((pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions).toHaveLength(0);
+    expect((pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions).toHaveLength(2);
+    expect(pair.remoteDaemon.getSnapshot().teams.some((t) => t.id === "t_alpha")).toBe(true);
+  });
+
+  it("syncs remote helper works & pendingWorkCleanups into hub, forwards cleanup answers, and preserves cleanup when remote is offline", async () => {
+    const base = mkdtempSync(join("/tmp", "hq2-tp-work-sync-"));
+    const now = new Date().toISOString();
+
+    const localWork = makeClaudeSession({
+      id: "s_w_local",
+      name: "w-loc1",
+      kind: "work",
+      host: "local",
+      work: {
+        workId: "wloc1",
+        ownerSessionId: "s_owner_l",
+        ownerName: "miles",
+        title: "Local helper task",
+        brief: "Local helper task",
+        worktreePath: join(base, "wt-loc"),
+        branch: "hq2-work/wloc1",
+        baseRef: "main",
+        state: "running",
+        subagentsAllowed: true,
+        passSeq: 1,
+      },
+    });
+    const remoteWork = makeClaudeSession({
+      id: "s_w_remote",
+      name: "w-rem1",
+      kind: "work",
+      host: "remote",
+      work: {
+        workId: "wrem1",
+        ownerSessionId: "s_owner_r",
+        ownerName: "evans",
+        title: "Remote helper task",
+        brief: "Remote helper task",
+        worktreePath: join(base, "wt-rem"),
+        branch: "hq2-work/wrem1",
+        baseRef: "main",
+        state: "done",
+        subagentsAllowed: true,
+        passSeq: 1,
+        cleanupBlockedReason: "uncommitted changes",
+      },
+    });
+    const remoteWorkActive = makeClaudeSession({
+      id: "s_w_remote_active",
+      name: "w-rem2",
+      kind: "work",
+      host: "remote",
+      work: {
+        workId: "wrem2",
+        ownerSessionId: "s_owner_r",
+        ownerName: "evans",
+        title: "Remote active helper",
+        brief: "Remote active helper",
+        worktreePath: join(base, "wt-rem2"),
+        branch: "hq2-work/wrem2",
+        baseRef: "main",
+        state: "running",
+        subagentsAllowed: true,
+        passSeq: 1,
+      },
+    });
+    const remoteCleanup1: PendingWorkCleanupRequest = {
+      id: "work-cleanup-wrem1",
+      workId: "wrem1",
+      workSessionId: "s_w_remote",
+      workTitle: "Remote helper task",
+      ownerSessionId: "s_owner_r",
+      ownerName: "evans",
+      worktreePath: join(base, "wt-rem"),
+      branch: "hq2-work/wrem1",
+      baseRef: "main",
+      dirty: true,
+      unmerged: false,
+      reason: "uncommitted changes",
+      requestedAt: now,
+    };
+    const remoteCleanup2: PendingWorkCleanupRequest = {
+      id: "work-cleanup-wrem2",
+      workId: "wrem2",
+      workSessionId: "s_w_remote_active",
+      workTitle: "Remote active helper",
+      ownerSessionId: "s_owner_r",
+      ownerName: "evans",
+      worktreePath: join(base, "wt-rem2"),
+      branch: "hq2-work/wrem2",
+      baseRef: "main",
+      dirty: false,
+      unmerged: true,
+      reason: "unmerged commits",
+      requestedAt: now,
+    };
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [localWork] },
+      remoteState: {
+        sessions: [remoteWork, remoteWorkActive],
+        pendingWorkCleanups: [remoteCleanup1, remoteCleanup2],
+      },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // 1. Hub getSnapshot() surfaces remote pendingWorkCleanups tagged with host: "remote"
+    const hubSnap = pair.localDaemon.getSnapshot();
+    const mergedCleanups = hubSnap.pendingWorkCleanups ?? [];
+    expect(mergedCleanups.some((c) => c.id === "work-cleanup-wrem1" && c.host === "remote")).toBe(true);
+    expect(mergedCleanups.some((c) => c.id === "work-cleanup-wrem2" && c.host === "remote")).toBe(true);
+
+    // 2. Hub listWorks() merges local + remote active works preserving host
+    const works = await pair.localDaemon.listWorks();
+    expect(works.some((w) => w.workId === "wloc1" && w.host === "local")).toBe(true);
+    expect(works.some((w) => w.workId === "wrem2" && w.host === "remote")).toBe(true);
+
+    // 3. Forwarding respondWorkCleanup("keep") resolves on remote host and updates hub snapshot
+    const fwdRes = await pair.localDaemon.respondWorkCleanup({
+      requestId: "work-cleanup-wrem1",
+      action: "keep",
+    });
+    expect(fwdRes.ok).toBe(true);
+    expect(fwdRes.workId).toBe("wrem1");
+    expect(
+      (pair.remoteDaemon.getSnapshot().pendingWorkCleanups ?? []).some(
+        (c) => c.id === "work-cleanup-wrem1",
+      ),
+    ).toBe(false);
+    expect(
+      (pair.localDaemon.getSnapshot().pendingWorkCleanups ?? []).some(
+        (c) => c.id === "work-cleanup-wrem1",
+      ),
+    ).toBe(false);
+
+    // 4. When remote host goes offline: listWorks skips gracefully, and respondWorkCleanup returns
+    //    explicit error while NEVER dropping the cleanup request!
+    pair.loopback.setOffline(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const worksOffline = await pair.localDaemon.listWorks();
+    expect(worksOffline.some((w) => w.workId === "wloc1")).toBe(true);
+    expect(worksOffline.some((w) => w.workId === "wrem2")).toBe(false);
+
+    const offlineAnswer = await pair.localDaemon.respondWorkCleanup({
+      requestId: "work-cleanup-wrem2",
+      action: "remove",
+    });
+    expect(offlineAnswer.ok).toBe(false);
+    expect(offlineAnswer.removed).toBe(false);
+    expect(offlineAnswer.reason).toMatch(/offline|preserved/i);
+    // Cleanup request MUST still be preserved on BOTH hub snapshot and remote daemon!
+    expect(
+      (pair.localDaemon.getSnapshot().pendingWorkCleanups ?? []).some(
+        (c) => c.id === "work-cleanup-wrem2",
+      ),
+    ).toBe(true);
+    expect(
+      (pair.remoteDaemon.getSnapshot().pendingWorkCleanups ?? []).some(
+        (c) => c.id === "work-cleanup-wrem2",
+      ),
+    ).toBe(true);
+  });
+});

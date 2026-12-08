@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { HQ2_BUILD_ID } from "../shared/build-info.js";
 import { allocateCallsign, sanitizeAgentName, sanitizeSlug } from "../shared/callsigns.js";
 import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
-import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
+import { getEffectiveHomeDir, getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
 import type {
   AgentBroadcastParams,
   AgentBroadcastResult,
@@ -68,6 +68,10 @@ import type {
   SpawnWorkResult,
   Team,
   TeamAddMemberParams,
+  TeleportProbeParams,
+  TeleportReconcileParams,
+  TeleportSessionParams,
+  TeleportSessionResult,
   UpdateHq2ConfigParams,
   UpdateTeamContextParams,
   UpdateTeamSettingsParams,
@@ -193,6 +197,12 @@ import {
   resolveRemoteHq2Cli,
   type RemoteHostConnectionOptions,
 } from "./ssh-host.js";
+import {
+  TeleportCoordinator,
+  type TeleportExportParams,
+  type TeleportFinalizeParams,
+  type TeleportImportParams,
+} from "./teleport-coordinator.js";
 import { formatShellCommand, TmuxController } from "./tmux.js";
 import {
   createManagedWorktree,
@@ -217,6 +227,8 @@ export const WORK_SUBAGENTS_DISABLED_LINE = "Do this work yourself; subagents ar
 
 export interface Hq2DaemonOptions {
   hq2Home?: string;
+  /** Override effective home directory (defaults to `getEffectiveHomeDir()`). Useful for isolated tests. */
+  homeDir?: string;
   hostAlias?: string;
   tmux?: TmuxController;
   registry?: HarnessRegistry;
@@ -256,7 +268,9 @@ export class Hq2Daemon {
   readonly artifactStore: ArtifactStore;
   readonly artifactServer: ArtifactBrowserServer;
   readonly ide2Bridge: Ide2BridgeManager;
+  readonly teleportCoordinator: TeleportCoordinator;
 
+  private readonly homeDirOverride?: string;
   private readonly hq2Bin: string;
   /** Immutable operator-provided `ide2` path from daemon launch args (never read from agent-writable `~/.hq2/config.json`). */
   private readonly launchIde2Bin?: string;
@@ -333,6 +347,7 @@ export class Hq2Daemon {
 
   constructor(options?: Hq2DaemonOptions) {
     this.hq2Home = getHq2Paths(options?.hq2Home).home;
+    this.homeDirOverride = options?.homeDir;
     this.hostAlias = options?.hostAlias ?? "local";
     this.hq2Bin = options?.hq2Bin ?? resolveDefaultHq2Bin();
     if (options?.ide2Bin?.trim()) {
@@ -677,8 +692,64 @@ export class Hq2Daemon {
         },
         onLog: (level, message) => this.log(level, message),
       },
-      { hq2Home: this.hq2Home, spawnProcess: options?.spawnProtocolProcess },
+      {
+        hq2Home: this.hq2Home,
+        homeDir: options?.homeDir,
+        spawnProcess: options?.spawnProtocolProcess,
+      },
     );
+
+    this.teleportCoordinator = new TeleportCoordinator({
+      hq2Home: this.hq2Home,
+      hostAlias: this.hostAlias,
+      getHomeDir: () => this.homeDirOverride ?? getEffectiveHomeDir(),
+      getState: () => this.state,
+      saveState: () => this.saveState(),
+      broadcast: (event) => this.broadcast(event),
+      broadcastSnapshot: () => this.broadcastSnapshot(),
+      log: (level, msg) => this.log(level, msg),
+      enrichSession: (session) => this.enrichSessionWithPending(session),
+      findSession: (idOrName) => this.findSession(idOrName),
+      getMergedSessions: () => this.getMergedSessions(),
+      getMergedTeams: () => this.getMergedTeams(),
+      getHostConfig: (alias) => this.state.hosts.find((h) => h.alias === alias),
+      getRemoteProxy: (alias) => this.remoteProxies.get(alias),
+      getRemoteSnapshot: (alias) => this.remoteSnapshots.get(alias),
+      refreshRemoteSnapshot: (alias) => this.refreshRemoteSnapshot(alias),
+      getCachedProbes: () => this.cachedProbes,
+      refreshProbes: async () => {
+        await this.refreshProbes();
+        return this.cachedProbes;
+      },
+      getHarnessAdapter: (harness) =>
+        this.registry.has(harness) ? this.registry.get(harness) : undefined,
+      supportsProtocol: (harness) => this.supportsProtocol(harness),
+      protocolManager: this.protocolManager,
+      tmux: this.tmux,
+      interruptSession: (sessionId) => this.interruptSession(sessionId),
+      scheduleWakeupFlush: (sessionId) => this.scheduleWakeupFlush(sessionId),
+      clearFlushTimer: (sessionId) => {
+        const t = this.flushTimers.get(sessionId);
+        if (t) {
+          clearTimeout(t);
+          this.flushTimers.delete(sessionId);
+        }
+      },
+      syncClaudeControlModel: (session) => this.syncClaudeControlModel(session),
+      hasPendingNotificationAuth: (sessionId) => this.hasPendingNotificationAuthForSession(sessionId),
+    });
+  }
+
+  private isSessionTeleportFenced(session: AgentSession): boolean {
+    return Boolean(session.pendingTeleportMove) || this.teleportCoordinator.isSessionFenced(session.id);
+  }
+
+  async teleportSession(params: TeleportSessionParams): Promise<TeleportSessionResult> {
+    return this.teleportCoordinator.teleport(params);
+  }
+
+  async reconcileTeleportMoves(targetHost?: string): Promise<void> {
+    await this.teleportCoordinator.reconcilePendingMoves(targetHost);
   }
 
   private supportsProtocol(harness: HarnessId): boolean {
@@ -781,6 +852,9 @@ export class Hq2Daemon {
     for (const host of this.state.hosts) {
       this.ensureRemoteProxy(host);
     }
+
+    // Reconcile any unresolved teleport moves persisted before restart
+    void this.teleportCoordinator.reconcilePendingMoves().catch(() => {});
 
     if (options?.listenSocket !== false) {
       await this.startUnixSocketServer();
@@ -1028,7 +1102,7 @@ export class Hq2Daemon {
         : undefined,
       boardAuth: this.cachedBoardAuth,
       pendingNotificationAuthRequests: [...this.pendingNotificationAuth.values()],
-      pendingWorkCleanups: [...(this.state.pendingWorkCleanups ?? [])],
+      pendingWorkCleanups: this.getMergedPendingWorkCleanups(),
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.quotaManager.getAllStates(),
@@ -1037,6 +1111,28 @@ export class Hq2Daemon {
       previewMode: this.previewMode || undefined,
       workspaceWarning: this.workspaceStore.loadWarning,
     };
+  }
+
+  private getMergedPendingWorkCleanups(): PendingWorkCleanupRequest[] {
+    const seen = new Set<string>();
+    const out: PendingWorkCleanupRequest[] = [];
+    for (const req of this.state.pendingWorkCleanups ?? []) {
+      const host = req.host?.trim() || this.hostAlias;
+      const key = `${host}:${req.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ...req, host });
+    }
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      for (const req of snap.pendingWorkCleanups ?? []) {
+        const host = req.host && req.host !== "local" ? req.host : alias;
+        const key = `${host}:${req.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ ...req, host });
+      }
+    }
+    return out.sort((a, b) => Date.parse(b.requestedAt) - Date.parse(a.requestedAt));
   }
 
   getMergedArtifacts(): import("../shared/artifacts.js").ArtifactSummary[] {
@@ -3992,6 +4088,11 @@ export class Hq2Daemon {
     }
 
     const session = resolved.session;
+    if (this.isSessionTeleportFenced(session)) {
+      throw new Error(
+        `Session "${session.name}" has an unresolved teleport move (${session.pendingTeleportMove?.phase ?? "fenced"}) and cannot be started until reconciled.`,
+      );
+    }
     session.desiredState = "running";
     session.restartCountWindow = [];
     session.status = nudgePrompt ? "working" : "completed";
@@ -4827,6 +4928,7 @@ export class Hq2Daemon {
       ownerSessionId: workSession.work.ownerSessionId,
       ownerName: workSession.work.ownerName,
       teamId: workSession.teamId,
+      host: this.hostAlias,
       worktreePath: workSession.work.worktreePath,
       branch: workSession.work.branch,
       baseRef: workSession.work.baseRef,
@@ -4856,10 +4958,79 @@ export class Hq2Daemon {
     params: RespondWorkCleanupParams,
   ): Promise<{ ok: boolean; removed: boolean; workId?: string; reason?: string }> {
     const list = this.state.pendingWorkCleanups ?? [];
-    const req = list.find((r) => r.id === params.requestId || r.workId === params.requestId);
-    if (!req) {
-      return { ok: false, removed: false, reason: "Cleanup request not found." };
+    const localReq = list.find((r) => r.id === params.requestId || r.workId === params.requestId);
+    const localReqIsRemote =
+      Boolean(localReq?.host) && localReq!.host !== "local" && localReq!.host !== this.hostAlias;
+
+    if (!localReq || localReqIsRemote) {
+      // Look up originating remote host from either localReq.host or cached remote snapshots
+      let remoteAlias: string | undefined = localReqIsRemote ? localReq!.host : undefined;
+      let remoteReq: PendingWorkCleanupRequest | undefined = localReqIsRemote ? localReq : undefined;
+
+      if (!remoteAlias) {
+        for (const [alias, snap] of this.remoteSnapshots.entries()) {
+          const found = (snap.pendingWorkCleanups ?? []).find(
+            (r) => r.id === params.requestId || r.workId === params.requestId,
+          );
+          if (found) {
+            remoteAlias = found.host && found.host !== "local" ? found.host : alias;
+            remoteReq = found;
+            break;
+          }
+        }
+      }
+
+      if (!remoteAlias || !remoteReq) {
+        return { ok: false, removed: false, reason: "Cleanup request not found." };
+      }
+
+      const proxy = this.remoteProxies.get(remoteAlias);
+      if (!proxy || proxy.state.status !== "connected") {
+        // NEVER drop the cleanup request or touch remote files when the originating host is offline!
+        return {
+          ok: false,
+          removed: false,
+          workId: remoteReq.workId,
+          reason: `Remote host "${remoteAlias}" is ${proxy?.state.status ?? "offline"}; cleanup request "${remoteReq.id}" was preserved untouched.`,
+        };
+      }
+
+      try {
+        let remoteRes: { ok: boolean; removed: boolean; workId?: string; reason?: string };
+        try {
+          remoteRes = await proxy.call<{
+            ok: boolean;
+            removed: boolean;
+            workId?: string;
+            reason?: string;
+          }>("work.cleanupAnswer", params, 15_000);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/unknown rpc method/i.test(msg)) {
+            remoteRes = await proxy.call<{
+              ok: boolean;
+              removed: boolean;
+              workId?: string;
+              reason?: string;
+            }>("work.respondCleanup", params, 15_000);
+          } else {
+            throw err;
+          }
+        }
+        await this.refreshRemoteSnapshot(remoteAlias);
+        return remoteRes;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          removed: false,
+          workId: remoteReq.workId,
+          reason: `Failed to forward cleanup decision to remote host "${remoteAlias}": ${msg}. Cleanup request "${remoteReq.id}" was preserved untouched.`,
+        };
+      }
     }
+
+    const req = localReq;
     const workSession = this.findWorkSession(req.workId);
     let removed = false;
     let reason: string | undefined;
@@ -4891,18 +5062,42 @@ export class Hq2Daemon {
     return { ok: true, removed, workId: req.workId, ...(reason ? { reason } : {}) };
   }
 
-  listWorks(params: WorkListParams = {}): WorkListItem[] {
+  async listWorks(params: WorkListParams = {}): Promise<Array<WorkListItem & { host?: string }>> {
     const callerId = params.callerSessionId?.trim();
     const includeDone = Boolean(params.includeDone);
-    return this.state.sessions
+    const localItems: Array<WorkListItem & { host?: string }> = this.state.sessions
       .filter((s) => {
         if (s.kind !== "work" || !s.work) return false;
         if (callerId && s.work.ownerSessionId !== callerId) return false;
         if (!includeDone && s.work.state === "done") return false;
         return true;
       })
-      .map((s) => this.toWorkListItem(s))
-      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+      .map((s) => ({ ...this.toWorkListItem(s), host: this.hostAlias }));
+
+    const merged: Array<WorkListItem & { host?: string }> = [...localItems];
+    const seen = new Set(localItems.map((it) => `${it.host ?? this.hostAlias}:${it.workId}`));
+
+    for (const [alias, proxy] of this.remoteProxies.entries()) {
+      if (proxy.state.status !== "connected") continue;
+      try {
+        const remoteItems = await proxy.call<Array<WorkListItem & { host?: string }>>(
+          "work.list",
+          params,
+          10_000,
+        );
+        for (const item of remoteItems ?? []) {
+          const host = item.host && item.host !== "local" ? item.host : alias;
+          const key = `${host}:${item.workId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push({ ...item, host });
+        }
+      } catch {
+        // Gracefully skip unreachable or errored remote hosts
+      }
+    }
+
+    return merged.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
   }
 
   private toWorkListItem(s: AgentSession): WorkListItem {
@@ -5373,6 +5568,22 @@ export class Hq2Daemon {
     }
 
     const session = resolved.session;
+
+    // 0. Teleport fence: hold ordinary incoming messages in the queue while a move is in flight
+    //    or unresolved (never start a turn on a fenced source!).
+    if (this.isSessionTeleportFenced(session)) {
+      if (options?.literal !== false && input.trim().length > 0) {
+        this.protocolManager.enqueueMessage(session, input, { source: options?.source });
+        return { delivered: false, steered: false, queued: true };
+      }
+      return {
+        delivered: false,
+        steered: false,
+        queued: false,
+        rejected: true,
+        error: `Session "${session.name}" is currently teleporting.`,
+      };
+    }
 
     // 1. Structured permission approval/denial ONLY on explicit key-passthrough (`literal === false`
     //    and NOT `textOnly`). Ordinary composer text (`y`, `1`, `a`, `n`, `escape`) NEVER settles a
@@ -5915,6 +6126,12 @@ export class Hq2Daemon {
     }
 
     const session = resolved.session;
+    if (this.isSessionTeleportFenced(session)) {
+      session.queuedWakeups.push(effectiveEvent);
+      this.saveState();
+      this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
+      return { delivered: false, queued: true };
+    }
     try {
       const inProtocol = session.runtimeMode === "protocol";
       this.syncClaudeControlModel(session);
@@ -8777,6 +8994,10 @@ export class Hq2Daemon {
       if (this.attachingSessions.has(session.id)) {
         continue;
       }
+      // Never auto-start, resume, or drain a session with an unresolved teleport move fence!
+      if (this.isSessionTeleportFenced(session)) {
+        continue;
+      }
 
       // Ephemeral `hq2 spawn` work sessions: on daemon boot, never auto-rerun side effects!
       // Any work that was `running` when hq2d stopped becomes `interrupted`, and its owner is
@@ -9529,6 +9750,7 @@ export class Hq2Daemon {
   async flushQueuedWakeups(sessionId: string): Promise<boolean> {
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session) return false;
+    if (this.isSessionTeleportFenced(session)) return false;
     const inProtocol = session.runtimeMode === "protocol";
     const hasQueuedWakeups = session.queuedWakeups.length > 0;
     const hasQueuedInteractiveDms =
@@ -10052,6 +10274,18 @@ export class Hq2Daemon {
         return { ok: true };
       case "session.move":
         return this.moveSession(params as MoveSessionParams);
+      case "session.teleport":
+        return this.teleportCoordinator.teleport(params as TeleportSessionParams);
+      case "session.teleportProbe":
+        return this.teleportCoordinator.handleTeleportProbe(params as TeleportProbeParams);
+      case "session.teleportExport":
+        return this.teleportCoordinator.handleTeleportExport(params as TeleportExportParams);
+      case "session.teleportImport":
+        return this.teleportCoordinator.handleTeleportImport(params as TeleportImportParams);
+      case "session.teleportFinalize":
+        return this.teleportCoordinator.handleTeleportFinalize(params as TeleportFinalizeParams);
+      case "session.teleportReconcile":
+        return this.teleportCoordinator.handleTeleportReconcile(params as TeleportReconcileParams);
       case "session.capture":
         return this.captureSessionPane(String(p.target), typeof p.lines === "number" ? p.lines : 80);
       case "session.getTranscript":
@@ -10132,6 +10366,7 @@ export class Hq2Daemon {
       case "work.list":
         return this.listWorks((params ?? {}) as WorkListParams);
       case "work.respondCleanup":
+      case "work.cleanupAnswer":
         return this.respondWorkCleanup(params as RespondWorkCleanupParams);
       case "config.update": {
         // Security invariant (reviews 681.1, 683, 688): viewer selection is operator-owned
@@ -10788,6 +11023,10 @@ export class Hq2Daemon {
     } catch {
       // Older remote daemon without workspace.getAllLocalConversations
     }
+
+    // Reconcile any unresolved teleport moves (both outbound local -> alias and remote -> target)
+    await this.teleportCoordinator.reconcilePendingMoves(alias).catch(() => {});
+    await this.teleportCoordinator.reconcileRemoteFencedSessions(alias, p).catch(() => {});
   }
 
   private requireRemoteProxy(alias: string): RemoteHostProxy {
@@ -10811,17 +11050,37 @@ export class Hq2Daemon {
   }
 
   private getMergedSessions(): AgentSession[] {
-    const merged: AgentSession[] = this.state.sessions
-      .filter((s) => s.kind !== "assistant")
-      .map((s) => this.enrichSessionWithPending(s));
+    const byId = new Map<string, AgentSession>();
+    const upsert = (candidate: AgentSession) => {
+      const prev = byId.get(candidate.id);
+      if (!prev) {
+        byId.set(candidate.id, candidate);
+        return;
+      }
+      const prevGen = prev.teleport?.generation ?? 0;
+      const nextGen = candidate.teleport?.generation ?? 0;
+      if (nextGen > prevGen) {
+        byId.set(candidate.id, candidate);
+        return;
+      }
+      if (nextGen === prevGen && prev.pendingTeleportMove && !candidate.pendingTeleportMove) {
+        byId.set(candidate.id, candidate);
+      }
+    };
+
+    for (const s of this.state.sessions) {
+      if (s.kind !== "assistant") {
+        upsert(this.enrichSessionWithPending(s));
+      }
+    }
     for (const [alias, snap] of this.remoteSnapshots.entries()) {
       for (const s of snap.sessions) {
         if (s.kind !== "assistant") {
-          merged.push({ ...s, host: alias });
+          upsert({ ...s, host: alias });
         }
       }
     }
-    return merged;
+    return [...byId.values()];
   }
 
   private getMergedTeams(): Team[] {
@@ -10987,6 +11246,13 @@ export class Hq2Daemon {
         deferredQuotaContext:
           parsed.deferredQuotaContext && typeof parsed.deferredQuotaContext === "object"
             ? parsed.deferredQuotaContext
+            : undefined,
+        pendingWorkCleanups: Array.isArray(parsed.pendingWorkCleanups)
+          ? parsed.pendingWorkCleanups
+          : undefined,
+        teleportMoves:
+          parsed.teleportMoves && typeof parsed.teleportMoves === "object"
+            ? parsed.teleportMoves
             : undefined,
       };
     }
