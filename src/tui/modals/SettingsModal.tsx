@@ -80,9 +80,13 @@ export function teamHelperSummary(team: Team, width: number): string {
   const effort = team.ephemeralEffort ?? "inherit";
   const eph = team.ephemeralSubagents ?? "inherit";
   const subagents = eph === "inherit" ? (team.subagents === "off" ? "off" : "on") : eph;
-  const long = `Helpers per agent ${perAgent} · helper effort ${effort} · helpers may use subagents: ${subagents}`;
+  const agyPart =
+    team.agyAutoApproveHq2Tools === "on" || team.agyAutoApproveHq2Tools === "off"
+      ? ` · agy hq2 tools ${team.agyAutoApproveHq2Tools}`
+      : "";
+  const long = `Helpers per agent ${perAgent} · helper effort ${effort} · helpers may use subagents: ${subagents}${agyPart}`;
   if (displayWidth(long) <= width) return long;
-  const short = `Helpers per agent ${perAgent} · effort ${effort} · subagents ${subagents}`;
+  const short = `Helpers per agent ${perAgent} · effort ${effort} · subagents ${subagents}${agyPart}`;
   return truncateToWidth(short, Math.max(1, width));
 }
 
@@ -120,6 +124,8 @@ export interface SettingsModalProps {
   analyticsEnabled?: boolean;
   /** True when the running daemon's analytics state is pinned by HQ2_ANALYTICS. */
   analyticsEnvPinned?: boolean;
+  /** Global Antigravity auto-approve built-in hq2 coordination MCP tools setting (default: true). */
+  agyAutoApproveHq2Tools?: boolean;
   /** Teams listed in the Teams section (`snapshot.teams`). */
   teams?: Team[];
   /**
@@ -137,7 +143,7 @@ const THEME_NOTES: Record<ThemeName, string> = {
   soft: "gentler surfaces & ink",
 };
 
-const APPEARANCE_FIELD_COUNT = 4;
+const APPEARANCE_FIELD_COUNT = 5;
 
 function envFlagSet(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -323,6 +329,9 @@ export function SettingsModal(props: SettingsModalProps) {
   );
   const [analyticsOn, setAnalyticsOn] = useState(initialAnalyticsEnabled);
   const analyticsOnRef = useRef(initialAnalyticsEnabled);
+  const initialAgyAutoApprove = props.agyAutoApproveHq2Tools !== false;
+  const [agyAutoApproveOn, setAgyAutoApproveOn] = useState(initialAgyAutoApprove);
+  const agyAutoApproveOnRef = useRef(initialAgyAutoApprove);
   const [appearanceField, setAppearanceField] = useState(0);
   const appearanceFieldRef = useRef(0);
 
@@ -390,7 +399,7 @@ export function SettingsModal(props: SettingsModalProps) {
       reducedOnRef.current = next;
       setReducedOn(next);
       commitAppearance({ reducedMotion: next });
-    } else {
+    } else if (field === 3) {
       if (analyticsPinnedBy) {
         setStatusMsg(null);
         setError(`Local analytics is pinned by ${analyticsPinnedBy} — unset it to change it here.`);
@@ -410,6 +419,23 @@ export function SettingsModal(props: SettingsModalProps) {
         .catch((err) => {
           analyticsOnRef.current = prev;
           setAnalyticsOn(prev);
+          setError(err instanceof Error ? err.message : String(err));
+        });
+    } else {
+      const prev = agyAutoApproveOnRef.current;
+      const next = !prev;
+      agyAutoApproveOnRef.current = next;
+      setAgyAutoApproveOn(next);
+      setError(null);
+      setStatusMsg(null);
+      void props
+        .onUpdateConfig({ agyAutoApproveHq2Tools: next })
+        .then(() => {
+          setStatusMsg(`Saved Antigravity hq2 tools ${next ? "on" : "off"}`);
+        })
+        .catch((err) => {
+          agyAutoApproveOnRef.current = prev;
+          setAgyAutoApproveOn(prev);
           setError(err instanceof Error ? err.message : String(err));
         });
     }
@@ -660,6 +686,8 @@ export function SettingsModal(props: SettingsModalProps) {
   const contentW = Math.max(20, innerW - navW - 2);
   const labelW = Math.min(18, Math.max(12, Math.floor(contentW / 3)));
   const valueW = Math.max(8, contentW - labelW - 2);
+  const agyLabelW = Math.min(31, Math.max(labelW, contentW - 14));
+  const agyValueW = Math.max(8, contentW - agyLabelW - 2);
 
   const selectedHarnessId = harnessOptions[assistantHarnessIdx] ?? null;
   const selectedHarnessProbe = selectedHarnessId
@@ -885,6 +913,13 @@ export function SettingsModal(props: SettingsModalProps) {
                   on={analyticsOn}
                   note={analyticsPinnedBy ? `pinned by ${analyticsPinnedBy}` : "local-only, no message text"}
                   width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && appearanceField === 4} label="Antigravity: approve hq2 tools" labelWidth={agyLabelW}>
+                <ToggleValue
+                  on={agyAutoApproveOn}
+                  note="auto-approve coordination MCP tools"
+                  width={agyValueW}
                 />
               </FieldRow>
 

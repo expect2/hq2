@@ -211,6 +211,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
 
     const cfg = this.opts.acpConfig;
+    const mcpServers = cfg?.mcpServers ?? [];
     const metaPayload = cfg?.systemPromptAppend
       ? {
           antigravity: {
@@ -229,7 +230,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
           {
             sessionId: this.opts.resumeSessionId,
             cwd: this.opts.cwd,
-            mcpServers: [],
+            mcpServers,
             ...(metaPayload ? { _meta: metaPayload } : {}),
           },
           20_000,
@@ -245,7 +246,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
             {
               sessionId: this.opts.resumeSessionId,
               cwd: this.opts.cwd,
-              mcpServers: [],
+              mcpServers,
+              ...(metaPayload ? { _meta: metaPayload } : {}),
             },
             20_000,
           );
@@ -266,7 +268,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
         "session/new",
         {
           cwd: this.opts.cwd,
-          mcpServers: [],
+          mcpServers,
           ...(metaPayload ? { _meta: metaPayload } : {}),
         },
         20_000,
@@ -956,6 +958,39 @@ export class AcpProtocolDriver implements ProtocolDriver {
           outcome: { outcome: "selected", optionId: allowOpt.optionId },
         });
         return;
+      }
+    }
+
+    // Selective auto-approval strictly for built-in hq2 coordination MCP tools (exact ServerName + ToolName match)
+    const acpCfg = this.opts.acpConfig;
+    if (
+      acpCfg?.hq2McpServerName &&
+      acpCfg.autoApproveMcpTools &&
+      acpCfg.autoApproveMcpTools.length > 0 &&
+      toolCall.rawInput &&
+      typeof toolCall.rawInput === "object" &&
+      !Array.isArray(toolCall.rawInput)
+    ) {
+      const rawRec = toolCall.rawInput as Record<string, unknown>;
+      const serverName = typeof rawRec.ServerName === "string" ? rawRec.ServerName : undefined;
+      const toolArgName = typeof rawRec.ToolName === "string" ? rawRec.ToolName : undefined;
+      if (
+        serverName !== undefined &&
+        toolArgName !== undefined &&
+        serverName === acpCfg.hq2McpServerName &&
+        acpCfg.autoApproveMcpTools.includes(toolArgName) &&
+        (!acpCfg.shouldAutoApproveMcpTool ||
+          acpCfg.shouldAutoApproveMcpTool({ serverName, toolName: toolArgName }))
+      ) {
+        const allowOnceOpt =
+          acpOptions.find((o) => o.kind.toLowerCase() === "allow_once") ??
+          acpOptions.find((o) => mapAcpOptionKind(o.kind) === "allow");
+        if (allowOnceOpt) {
+          this.rpc?.respondResult(req.id, {
+            outcome: { outcome: "selected", optionId: allowOnceOpt.optionId },
+          });
+          return;
+        }
       }
     }
 

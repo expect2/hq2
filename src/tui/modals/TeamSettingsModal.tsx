@@ -29,6 +29,8 @@ export interface TeamSettingsModalProps {
   team: Team;
   /** Distinct harnesses of persistent members in this team (enables per-harness helper model rows). */
   teamHarnesses?: HarnessId[];
+  /** Effective global setting for Antigravity hq2 MCP tool auto-approval (default: true). */
+  globalAgyAutoApproveHq2Tools?: boolean;
   onSave(params: UpdateTeamSettingsParams): Promise<void>;
   onClose(): void;
 }
@@ -65,6 +67,15 @@ function formatMaxHelpersLabel(value: number | null): string {
 
 function formatEphemeralEffortLabel(value: EphemeralEffortSetting): string {
   return value === "inherit" ? "inherit (owner)" : value;
+}
+
+function formatAgyAutoApproveLabel(
+  value: TriStateToggle,
+  globalEnabled: boolean,
+): string {
+  if (value === "on") return "on";
+  if (value === "off") return "off";
+  return `default (matches global: ${globalEnabled ? "on" : "off"})`;
 }
 
 /**
@@ -104,6 +115,10 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     0,
     EFFORT_CYCLE.indexOf(props.team.ephemeralEffort ?? "inherit"),
   );
+  const initAgyIdx = Math.max(
+    0,
+    SUBAGENT_CYCLE.indexOf(props.team.agyAutoApproveHq2Tools ?? "inherit"),
+  );
   const initModels: Record<string, string> = {};
   for (const h of harnesses) {
     initModels[h] = props.team.ephemeralModels?.[h] ?? "";
@@ -119,6 +134,8 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const maxIdxRef = useRef(initMaxIdx);
   const [effIdx, setEffIdx] = useState(initEffIdx);
   const effIdxRef = useRef(initEffIdx);
+  const [agyIdx, setAgyIdx] = useState(initAgyIdx);
+  const agyIdxRef = useRef(initAgyIdx);
   const [modelValues, setModelValues] = useState<Record<string, string>>(initModels);
   const modelValuesRef = useRef<Record<string, string>>(initModels);
   const inputRefs = useRef<Record<string, { current: InputRenderable | null }>>({});
@@ -132,7 +149,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
-  const cyclerCount = 4;
+  const cyclerCount = 5;
   const fieldCount = cyclerCount + harnesses.length;
 
   const moveFocus = (next: number) => {
@@ -165,6 +182,12 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     setEffIdx(norm);
   };
 
+  const cycleAgy = (delta: number) => {
+    const norm = ((agyIdxRef.current + delta) % SUBAGENT_CYCLE.length + SUBAGENT_CYCLE.length) % SUBAGENT_CYCLE.length;
+    agyIdxRef.current = norm;
+    setAgyIdx(norm);
+  };
+
   useKeyboard((key) => {
     const onTextRow = focusedRef.current >= cyclerCount;
     if (key.name === "escape") {
@@ -187,7 +210,8 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       if (focusedRef.current === 0) cycleSub(-1);
       else if (focusedRef.current === 1) cycleEph(-1);
       else if (focusedRef.current === 2) cycleMax(-1);
-      else cycleEff(-1);
+      else if (focusedRef.current === 3) cycleEff(-1);
+      else cycleAgy(-1);
       return;
     }
     if (!onTextRow && (key.name === "right" || key.name === "space")) {
@@ -195,7 +219,8 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       if (focusedRef.current === 0) cycleSub(1);
       else if (focusedRef.current === 1) cycleEph(1);
       else if (focusedRef.current === 2) cycleMax(1);
-      else cycleEff(1);
+      else if (focusedRef.current === 3) cycleEff(1);
+      else cycleAgy(1);
       return;
     }
     if ((key.name === "return" || key.name === "kpenter") && !submittingRef.current) {
@@ -207,6 +232,10 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       const ephemeralSubagents = SUBAGENT_CYCLE[ephIdxRef.current] ?? "inherit";
       const ephemeralMaxPerAgent = MAX_HELPERS_CYCLE[maxIdxRef.current] ?? null;
       const ephemeralEffort = EFFORT_CYCLE[effIdxRef.current] ?? "inherit";
+      const agyAutoApproveHq2Tools = SUBAGENT_CYCLE[agyIdxRef.current] ?? "inherit";
+      const initialAgy = props.team.agyAutoApproveHq2Tools ?? "inherit";
+      const includeAgy =
+        agyAutoApproveHq2Tools !== initialAgy || props.team.agyAutoApproveHq2Tools !== undefined;
       const ephemeralModels: Partial<Record<HarnessId, string | null>> = {};
       for (const h of harnesses) {
         const raw = (modelValuesRef.current[h] ?? "").trim();
@@ -219,6 +248,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           ephemeralSubagents,
           ephemeralMaxPerAgent,
           ephemeralEffort,
+          ...(includeAgy ? { agyAutoApproveHq2Tools } : {}),
           ...(harnesses.length > 0 ? { ephemeralModels } : {}),
         })
         .then(() => props.onClose())
@@ -234,9 +264,11 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const ephemeralSubagents = SUBAGENT_CYCLE[ephIdx] ?? "inherit";
   const ephemeralMaxPerAgent = MAX_HELPERS_CYCLE[maxIdx] ?? null;
   const ephemeralEffort = EFFORT_CYCLE[effIdx] ?? "inherit";
+  const agyAutoApproveHq2Tools = SUBAGENT_CYCLE[agyIdx] ?? "inherit";
+  const globalAgyAutoApprove = props.globalAgyAutoApproveHq2Tools !== false;
   const frameW = dialogWidth(columns, 86, 54);
   const innerW = frameW - DIALOG_CHROME_COLS;
-  const labelW = 28;
+  const labelW = Math.min(31, Math.max(20, Math.floor(innerW * 0.5)));
   const valueW = Math.max(12, innerW - labelW - 2);
 
   return (
@@ -266,6 +298,13 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
         <CycleValue
           value={formatEphemeralEffortLabel(ephemeralEffort)}
           focused={focused === 3}
+          width={valueW}
+        />
+      </FieldRow>
+      <FieldRow label="Antigravity: approve hq2 tools" labelWidth={labelW} focused={focused === 4}>
+        <CycleValue
+          value={formatAgyAutoApproveLabel(agyAutoApproveHq2Tools, globalAgyAutoApprove)}
+          focused={focused === 4}
           width={valueW}
         />
       </FieldRow>

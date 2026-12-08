@@ -365,6 +365,17 @@ export class AgyHarnessAdapter implements HarnessAdapter {
             ? "plan"
             : undefined;
 
+    const isWorkSession = session.kind === "work";
+    const attachMcp = !isWorkSession && Boolean(ctx.acpMcp && ctx.acpMcp.mcpServers.length > 0);
+    const baseSystemPrompt = ctx.persistentRules ?? session.persistentRules;
+    const mcpGuidance =
+      "Built-in hq2 MCP tools: Prefer the `hq2` MCP tools (`board_reply`, `board_post`, `board_read`, `send`, `peers`, `whoami`, `artifact_publish`) over shelling out to `hq2 board …` or `hq2 send …` — they are pre-authenticated and auto-approved.";
+    const systemPromptAppend = attachMcp
+      ? baseSystemPrompt?.trim()
+        ? `${baseSystemPrompt.trim()}\n\n${mcpGuidance}`
+        : mcpGuidance
+      : baseSystemPrompt;
+
     return {
       transport: "persistent-acp",
       argv,
@@ -376,7 +387,7 @@ export class AgyHarnessAdapter implements HarnessAdapter {
       preassignedSessionId: session.harnessSessionId,
       preLaunchFiles,
       acpConfig: {
-        systemPromptAppend: ctx.persistentRules ?? session.persistentRules,
+        systemPromptAppend,
         mode,
         model: resolveAgyModelWithEffort({
           requestedModel: settings.model,
@@ -385,6 +396,16 @@ export class AgyHarnessAdapter implements HarnessAdapter {
         ...(settings.effort ? { effort: settings.effort } : {}),
         bypassPermissions: settings.permissions === "bypass",
         ...(deniedTools.length > 0 ? { deniedTools } : {}),
+        ...(attachMcp && ctx.acpMcp
+          ? {
+              mcpServers: ctx.acpMcp.mcpServers,
+              ...(ctx.acpMcp.hq2McpServerName ? { hq2McpServerName: ctx.acpMcp.hq2McpServerName } : {}),
+              ...(ctx.acpMcp.autoApproveMcpTools ? { autoApproveMcpTools: ctx.acpMcp.autoApproveMcpTools } : {}),
+              ...(ctx.acpMcp.shouldAutoApproveMcpTool
+                ? { shouldAutoApproveMcpTool: ctx.acpMcp.shouldAutoApproveMcpTool }
+                : {}),
+            }
+          : {}),
       },
     };
   }

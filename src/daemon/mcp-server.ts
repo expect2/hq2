@@ -1,0 +1,739 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import type {
+  AgentSendResult,
+  AgentSession,
+  BoardMessage,
+  BoardThread,
+  BoardThreadSummary,
+  Team,
+} from "../shared/protocol.js";
+
+export const HQ2_MCP_SERVER_NAME = "hq2" as const;
+
+export const HQ2_MCP_COORDINATION_TOOLS = [
+  "whoami",
+  "peers",
+  "board_read",
+  "board_reply",
+  "board_post",
+  "send",
+  "artifact_publish",
+] as const;
+
+export type Hq2McpToolName = (typeof HQ2_MCP_COORDINATION_TOOLS)[number];
+
+const ALLOWED_TOOL_SET: ReadonlySet<string> = new Set<string>(HQ2_MCP_COORDINATION_TOOLS);
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+const DEFAULT_MCP_PROTOCOL_VERSION = "2025-11-25";
+
+export interface Hq2McpTokenGrant {
+  token: string;
+  url: string;
+  serverName: typeof HQ2_MCP_SERVER_NAME;
+}
+
+export function buildAcpHttpMcpServerEntry(grant: Hq2McpTokenGrant): Record<string, unknown> {
+  return {
+    type: "http",
+    name: grant.serverName,
+    url: grant.url,
+    headers: [{ name: "Authorization", value: `Bearer ${grant.token}` }],
+  };
+}
+
+export interface Hq2McpPublishArtifactParams {
+  threadId?: string;
+  title?: string;
+  summary: string;
+  files?: string[];
+  revise?: string;
+  texts?: Array<{ name?: string; content: string }>;
+}
+
+export interface Hq2McpPublishArtifactResult {
+  ref: string;
+  revisionRef: string;
+  title: string;
+  summary: string;
+  threadId: string | null;
+  url: string;
+  deduplicated: boolean;
+}
+
+export interface Hq2McpServerHost {
+  /** Looks up a session owned locally by THIS daemon (never remote-only proxy sessions). */
+  getLocalSession(sessionId: string): AgentSession | undefined;
+  /** Returns true while a local session is fenced by an in-flight or committed teleport move. */
+  isSessionTeleportFenced(sessionId: string): boolean;
+  /** Looks up a team by ID across merged local + federated teams. */
+  getTeamById(teamId: string): Team | undefined;
+  /** Returns the org-chart payload (teams, teammates, standalone agents) matching `hq2 peers`. */
+  getPeersData(callerSessionId: string): Record<string, unknown>;
+  /** Reads a Board or local thread by ID. */
+  boardReadThread(threadId: string, options?: { tail?: number }): Promise<BoardThread | null>;
+  /** Lists Board threads optionally filtered by channel. */
+  boardListThreads(channel?: string): Promise<BoardThreadSummary[]>;
+  /** Replies to a thread strictly as the token-bound session's boardProfile. */
+  boardReplyAs(
+    session: AgentSession,
+    params: { threadId: string; text: string },
+  ): Promise<BoardMessage | null | undefined>;
+  /** Posts a new thread strictly as the token-bound session's boardProfile. */
+  boardPostAs(
+    session: AgentSession,
+    params: { channel: string; text: string },
+  ): Promise<BoardMessage | null | undefined>;
+  /** Sends a peer or team message strictly from the token-bound session. */
+  agentSend(
+    session: AgentSession,
+    params: { target: string; message: string; threadId?: string },
+  ): Promise<AgentSendResult>;
+  /** Publishes or revises an artifact strictly authored by the token-bound session. */
+  publishArtifact(
+    session: AgentSession,
+    params: Hq2McpPublishArtifactParams,
+  ): Promise<Hq2McpPublishArtifactResult>;
+  /** Optional daemon logger (never pass tokens to this). */
+  log?(level: "info" | "warn" | "error", msg: string): void;
+}
+
+interface SessionTokenRecord {
+  sessionId: string;
+  token: string;
+  tokenBuf: Buffer;
+  issuedAt: number;
+}
+
+interface McpToolDefinition {
+  name: Hq2McpToolName;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
+  {
+    name: "whoami",
+    description: "Return this agent's hq2 identity (sessionId, name, handle, board profile, team, role, host, cwd).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "peers",
+    description: "List active hq2 teams, teammates, and standalone agents (same org chart as `hq2 peers`).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "board_read",
+    description: "Read a Board/local thread by threadId, or list recent threads in a channel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "Thread ID to read." },
+        channel: { type: "string", description: "Channel name (without #) when listing threads." },
+        tail: { type: "number", description: "Limit number of replies (or threads when listing)." },
+        all: { type: "boolean", description: "Return all replies (or list across all channels)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "board_reply",
+    description: "Reply to a Board or local thread as this agent's hq2 profile.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "Target thread ID to reply in." },
+        text: { type: "string", description: "Reply text (Markdown supported)." },
+      },
+      required: ["threadId", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "board_post",
+    description: "Post a new message/thread to a Board channel (defaults to this agent's team channel).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Target channel (defaults to team boardChannel)." },
+        text: { type: "string", description: "Post text (Markdown supported)." },
+      },
+      required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "send",
+    description: "Send a message to a peer agent or team (equivalent to `hq2 send`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Recipient peer name/handle/profile or team name." },
+        text: { type: "string", description: "Message text to send." },
+        threadId: { type: "string", description: "Optional Board/local thread ID to reply in." },
+      },
+      required: ["target", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "artifact_publish",
+    description: "Publish or revise a review artifact into a thread as this agent.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "Thread ID to publish the artifact into." },
+        title: { type: "string", description: "Artifact title (required for new artifacts)." },
+        summary: { type: "string", description: "Plain-text summary of the artifact or revision." },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description: "Local file paths (relative to session cwd or absolute) to snapshot.",
+        },
+        revise: { type: "string", description: "Existing artifact ref to revise (e.g. `A17@1`)." },
+        content: { type: "string", description: "Inline text/Markdown content to attach as a part." },
+        filename: { type: "string", description: "Filename for inline `content` (defaults to `note.md`)." },
+      },
+      required: ["threadId"],
+      additionalProperties: false,
+    },
+  },
+];
+
+function extractBearerToken(authHeader: string | string[] | undefined): string | null {
+  const raw = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  if (typeof raw !== "string") return null;
+  if (!raw.startsWith("Bearer ")) return null;
+  const token = raw.slice("Bearer ".length);
+  if (!token || /\s/.test(token)) return null;
+  return token;
+}
+
+function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        fail(new Error("PAYLOAD_TOO_LARGE"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (err) => fail(err));
+  });
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(payload, "utf8"),
+    "Cache-Control": "no-store",
+  });
+  res.end(payload);
+}
+
+/**
+ * Loopback-only HTTP MCP server hosted inside `hq2d`.
+ *
+ * Implements the live-verified `agy` ACP HTTP MCP wire contract:
+ * - Binds strictly to `127.0.0.1:0`
+ * - Per-session in-memory Bearer token auth with `crypto.timingSafeEqual`
+ * - Exposes strictly the 7 persistent-agent coordination tools
+ * - Enforces token-bound server-side session identity (never trusts caller-supplied identity)
+ */
+export class Hq2McpServer {
+  private server: Server | null = null;
+  private startPromise: Promise<{ port: number; url: string }> | null = null;
+  private port: number | null = null;
+  private readonly openSockets = new Set<Socket>();
+  private readonly tokensBySession = new Map<string, SessionTokenRecord>();
+  private readonly verifiedHandshakes = new Set<string>();
+
+  constructor(private readonly host: Hq2McpServerHost) {}
+
+  getPort(): number | null {
+    return this.port;
+  }
+
+  getUrl(): string | null {
+    return this.port !== null ? `http://127.0.0.1:${this.port}/mcp` : null;
+  }
+
+  async ensureStarted(): Promise<{ port: number; url: string }> {
+    if (this.server && this.port !== null) {
+      return { port: this.port, url: this.getUrl()! };
+    }
+    if (this.startPromise) return this.startPromise;
+
+    this.startPromise = new Promise<{ port: number; url: string }>((resolve, reject) => {
+      const srv = createServer((req, res) => {
+        void this.handleHttpRequest(req, res);
+      });
+      srv.on("connection", (socket) => {
+        this.openSockets.add(socket);
+        socket.on("close", () => {
+          this.openSockets.delete(socket);
+        });
+      });
+      srv.once("error", (err) => {
+        this.startPromise = null;
+        reject(err);
+      });
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address() as AddressInfo | null;
+        if (!addr || typeof addr.port !== "number") {
+          this.startPromise = null;
+          srv.close();
+          reject(new Error("Hq2McpServer failed to resolve bound loopback port."));
+          return;
+        }
+        this.server = srv;
+        this.port = addr.port;
+        const url = `http://127.0.0.1:${addr.port}/mcp`;
+        this.host.log?.("info", `hq2 MCP server listening on 127.0.0.1:${addr.port}`);
+        resolve({ port: addr.port, url });
+      });
+    });
+
+    return this.startPromise;
+  }
+
+  async close(): Promise<void> {
+    this.tokensBySession.clear();
+    this.verifiedHandshakes.clear();
+    this.startPromise = null;
+    const srv = this.server;
+    this.server = null;
+    this.port = null;
+    for (const sock of this.openSockets) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    this.openSockets.clear();
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+    });
+  }
+
+  /**
+   * Issues a fresh per-session Bearer token, revoking any prior token & handshake for `sessionId`.
+   * Call `await ensureStarted()` before calling this method.
+   */
+  issueTokenForSession(sessionId: string): Hq2McpTokenGrant {
+    const url = this.getUrl();
+    if (!url) {
+      throw new Error("Hq2McpServer is not started; call ensureStarted() before issuing tokens.");
+    }
+    const session = this.host.getLocalSession(sessionId);
+    if (session?.kind === "work") {
+      throw new Error("Refused to issue hq2 MCP token for ephemeral work session.");
+    }
+    this.revokeTokenForSession(sessionId);
+    const token = randomBytes(32).toString("hex");
+    this.tokensBySession.set(sessionId, {
+      sessionId,
+      token,
+      tokenBuf: Buffer.from(token, "utf8"),
+      issuedAt: Date.now(),
+    });
+    return {
+      token,
+      url,
+      serverName: HQ2_MCP_SERVER_NAME,
+    };
+  }
+
+  revokeTokenForSession(sessionId: string): void {
+    this.tokensBySession.delete(sessionId);
+    this.verifiedHandshakes.delete(sessionId);
+  }
+
+  hasActiveTokenForSession(sessionId: string): boolean {
+    if (!this.tokensBySession.has(sessionId)) return false;
+    const session = this.host.getLocalSession(sessionId);
+    if (!session || session.kind === "work" || this.host.isSessionTeleportFenced(sessionId)) {
+      return false;
+    }
+    return true;
+  }
+
+  hasVerifiedSessionHandshake(sessionId: string): boolean {
+    return this.hasActiveTokenForSession(sessionId) && this.verifiedHandshakes.has(sessionId);
+  }
+
+  /**
+   * Constant-time token lookup & local session eligibility check.
+   * Returns `null` if unknown, revoked, non-local, ephemeral (`kind === "work"`), or teleport-fenced.
+   */
+  resolveSessionForToken(token: string): string | null {
+    if (!token || typeof token !== "string") return null;
+    const presentedBuf = Buffer.from(token, "utf8");
+    let matchedSessionId: string | null = null;
+    for (const rec of this.tokensBySession.values()) {
+      if (
+        presentedBuf.length === rec.tokenBuf.length &&
+        timingSafeEqual(presentedBuf, rec.tokenBuf)
+      ) {
+        matchedSessionId = rec.sessionId;
+      }
+    }
+    if (!matchedSessionId) return null;
+
+    const session = this.host.getLocalSession(matchedSessionId);
+    if (!session || session.kind === "work" || this.host.isSessionTeleportFenced(matchedSessionId)) {
+      return null;
+    }
+    return matchedSessionId;
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "POST") {
+      res.writeHead(405, {
+        Allow: "POST",
+        "Cache-Control": "no-store",
+      });
+      res.end();
+      return;
+    }
+
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (reqUrl.pathname !== "/mcp" && reqUrl.pathname !== "/mcp/") {
+      res.writeHead(404, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+
+    const token = extractBearerToken(req.headers.authorization);
+    const sessionId = token ? this.resolveSessionForToken(token) : null;
+    if (!sessionId) {
+      res.writeHead(401, {
+        "WWW-Authenticate": 'Bearer realm="hq2"',
+        "Cache-Control": "no-store",
+      });
+      res.end();
+      return;
+    }
+
+    let rawBody: string;
+    try {
+      rawBody = await readRequestBody(req, MAX_BODY_BYTES);
+    } catch (err) {
+      const code = err instanceof Error && err.message === "PAYLOAD_TOO_LARGE" ? 413 : 400;
+      res.writeHead(code, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      sendJson(res, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      });
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      sendJson(res, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" },
+      });
+      return;
+    }
+
+    const msg = parsed as Record<string, unknown>;
+    const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    const params =
+      msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)
+        ? (msg.params as Record<string, unknown>)
+        : {};
+
+    // Any JSON-RPC notification (no `id`) -> HTTP 202 empty body
+    if (!hasId) {
+      res.writeHead(202, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+
+    const id = msg.id as string | number | null;
+    if (!method) {
+      sendJson(res, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32600, message: "Invalid Request: missing method" },
+      });
+      return;
+    }
+
+    switch (method) {
+      case "server/discover": {
+        sendJson(res, 200, { jsonrpc: "2.0", id, result: {} });
+        return;
+      }
+
+      case "ping": {
+        sendJson(res, 200, { jsonrpc: "2.0", id, result: {} });
+        return;
+      }
+
+      case "initialize": {
+        this.verifiedHandshakes.add(sessionId);
+        const requestedVersion =
+          typeof params.protocolVersion === "string" && params.protocolVersion.trim()
+            ? params.protocolVersion.trim()
+            : DEFAULT_MCP_PROTOCOL_VERSION;
+        sendJson(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: requestedVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: HQ2_MCP_SERVER_NAME, version: "0.1.0" },
+          },
+        });
+        return;
+      }
+
+      case "tools/list": {
+        this.verifiedHandshakes.add(sessionId);
+        sendJson(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: { tools: MCP_TOOL_DEFINITIONS },
+        });
+        return;
+      }
+
+      case "tools/call": {
+        const toolName = typeof params.name === "string" ? params.name : "";
+        const toolArgs =
+          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : {};
+
+        if (!ALLOWED_TOOL_SET.has(toolName)) {
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: `Unknown or disallowed hq2 MCP tool: ${toolName}` }],
+              isError: true,
+            },
+          });
+          return;
+        }
+
+        const session = this.host.getLocalSession(sessionId);
+        if (!session || session.kind === "work" || this.host.isSessionTeleportFenced(sessionId)) {
+          res.writeHead(401, {
+            "WWW-Authenticate": 'Bearer realm="hq2"',
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+
+        try {
+          const text = await this.executeTool(toolName as Hq2McpToolName, toolArgs, session);
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text }],
+            },
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: message }],
+              isError: true,
+            },
+          });
+        }
+        return;
+      }
+
+      default: {
+        sendJson(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        });
+        return;
+      }
+    }
+  }
+
+  private async executeTool(
+    toolName: Hq2McpToolName,
+    args: Record<string, unknown>,
+    session: AgentSession,
+  ): Promise<string> {
+    if (session.kind === "work") {
+      throw new Error("Ephemeral work sessions are not permitted to call hq2 coordination tools.");
+    }
+
+    const team = session.teamId ? this.host.getTeamById(session.teamId) : undefined;
+
+    switch (toolName) {
+      case "whoami": {
+        const payload = {
+          sessionId: session.id,
+          name: session.name,
+          handle: team ? `${team.name}/${session.name}` : (session.title || session.name),
+          profile: session.boardProfile ?? null,
+          mention: session.boardProfile ? `@${session.boardProfile}` : null,
+          harness: session.harness,
+          host: session.host,
+          cwd: session.cwd,
+          team: team?.name ?? null,
+          boardChannel: team ? `#${team.boardChannel}` : null,
+          role: session.role ?? null,
+        };
+        return JSON.stringify(payload, null, 2);
+      }
+
+      case "peers": {
+        const data = this.host.getPeersData(session.id);
+        return JSON.stringify(data, null, 2);
+      }
+
+      case "board_read": {
+        const threadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
+        const all = args.all === true;
+        const tail =
+          !all && typeof args.tail === "number" && Number.isFinite(args.tail) && args.tail > 0
+            ? Math.floor(args.tail)
+            : undefined;
+
+        if (threadId) {
+          const thread = await this.host.boardReadThread(threadId, tail !== undefined ? { tail } : {});
+          if (!thread) {
+            throw new Error(`Thread "${threadId}" not found.`);
+          }
+          return JSON.stringify(thread, null, 2);
+        }
+
+        const rawChannel = typeof args.channel === "string" ? args.channel.trim().replace(/^#/, "") : "";
+        const channel = rawChannel || (!all && team?.boardChannel ? team.boardChannel : undefined);
+        const threads = await this.host.boardListThreads(channel);
+        const result = tail !== undefined ? threads.slice(0, tail) : threads;
+        return JSON.stringify(result, null, 2);
+      }
+
+      case "board_reply": {
+        const threadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        if (!threadId) throw new Error("board_reply requires a non-empty `threadId`.");
+        if (!text) throw new Error("board_reply requires a non-empty `text`.");
+        // Strictly ignore any caller-supplied profile/identity; always use token-bound `session`.
+        const msg = await this.host.boardReplyAs(session, { threadId, text });
+        return JSON.stringify(msg ?? { ok: true, threadId }, null, 2);
+      }
+
+      case "board_post": {
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        if (!text) throw new Error("board_post requires a non-empty `text`.");
+        const rawChannel = typeof args.channel === "string" ? args.channel.trim().replace(/^#/, "") : "";
+        const channel = rawChannel || team?.boardChannel || "";
+        if (!channel) {
+          throw new Error(
+            "board_post requires `channel` when called from a standalone session without a team channel.",
+          );
+        }
+        const msg = await this.host.boardPostAs(session, { channel, text });
+        return JSON.stringify(msg ?? { ok: true, channel }, null, 2);
+      }
+
+      case "send": {
+        const target = typeof args.target === "string" ? args.target.trim() : "";
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        const threadId =
+          typeof args.threadId === "string" && args.threadId.trim()
+            ? args.threadId.trim()
+            : undefined;
+        if (!target) throw new Error("send requires a non-empty `target`.");
+        if (!text) throw new Error("send requires a non-empty `text`.");
+        const res = await this.host.agentSend(session, {
+          target,
+          message: text,
+          ...(threadId ? { threadId } : {}),
+        });
+        return JSON.stringify(res, null, 2);
+      }
+
+      case "artifact_publish": {
+        const threadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
+        const revise = typeof args.revise === "string" && args.revise.trim() ? args.revise.trim() : undefined;
+        if (!threadId && !revise) {
+          throw new Error("artifact_publish requires a non-empty `threadId`.");
+        }
+        const rawTitle = typeof args.title === "string" && args.title.trim() ? args.title.trim() : undefined;
+        const rawSummary =
+          typeof args.summary === "string" && args.summary.trim() ? args.summary.trim() : undefined;
+        const files = Array.isArray(args.files)
+          ? args.files.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+          : undefined;
+        const content = typeof args.content === "string" ? args.content : undefined;
+        const filename =
+          typeof args.filename === "string" && args.filename.trim() ? args.filename.trim() : undefined;
+        const texts =
+          content !== undefined
+            ? [{ ...(filename ? { name: filename } : {}), content }]
+            : undefined;
+
+        const summary = rawSummary ?? rawTitle ?? (revise ? "Revised artifact" : "Artifact update");
+        const title = rawTitle ?? (!revise ? summary.slice(0, 80) : undefined);
+
+        const published = await this.host.publishArtifact(session, {
+          ...(threadId ? { threadId } : {}),
+          ...(title ? { title } : {}),
+          summary,
+          ...(files && files.length > 0 ? { files } : {}),
+          ...(revise ? { revise } : {}),
+          ...(texts ? { texts } : {}),
+        });
+        return JSON.stringify(published, null, 2);
+      }
+    }
+  }
+}
