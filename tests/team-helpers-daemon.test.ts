@@ -1,9 +1,19 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { promisify } from "node:util";
 import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter, helperChannelForTeam, type CommandRunner } from "../src/daemon/board-router.js";
@@ -11,7 +21,14 @@ import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
+import {
+  createManagedWorktree,
+  removeManagedWorktree,
+  withRepoWorktreeLock,
+} from "../src/daemon/worktree.js";
 import type { AgentSession, BoardMessage } from "../src/shared/protocol.js";
+
+const execFileAsync = promisify(execFile);
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -726,31 +743,37 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
     const astra = sessions.find((s) => s.name === "astra")!;
     const expectedChannel = `${team.boardChannel}-helpers`;
 
-    // Two helpers spawned concurrently on the team's very first use
-    const [w1, w2] = await Promise.all([
-      daemon.spawnWork({ callerSessionId: neon.id, brief: "Concurrent helper 1" }),
-      daemon.spawnWork({ callerSessionId: astra.id, brief: "Concurrent helper 2" }),
-    ]);
-    expect(w1.helperChannel).toBe(expectedChannel);
-    expect(w2.helperChannel).toBe(expectedChannel);
-    expect(w1.helperThreadId).toBeTruthy();
-    expect(w2.helperThreadId).toBeTruthy();
-    expect(w1.helperThreadId).not.toBe(w2.helperThreadId);
+    // All 10 helpers spawned concurrently on the team's very first use while external git
+    // operations run concurrently in the same repo (serialized via per-repo worktree lock).
+    const concurrentGitNoise = (async () => {
+      for (let i = 0; i < 4; i++) {
+        await execFileAsync("git", ["status", "--porcelain"], { cwd: repoDir }).catch(() => {});
+        await execFileAsync("git", ["pack-refs", "--all"], { cwd: repoDir }).catch(() => {});
+      }
+    })();
 
-    // Zero helper threads leaked into team.boardChannel; both landed in expectedChannel
-    expect(board.getChannelRoots(team.boardChannel)).toHaveLength(0);
-    expect(board.getChannelRoots(expectedChannel)).toHaveLength(2);
-
-    // Default cap is 10 per team: spawn 8 more across neon and astra (total 10), then 11th MUST fail!
-    const more = await Promise.all(
-      Array.from({ length: 8 }, (_, idx) =>
+    const spawned10 = await Promise.all([
+      ...Array.from({ length: 10 }, (_, idx) =>
         daemon.spawnWork({
           callerSessionId: idx % 2 === 0 ? neon.id : astra.id,
-          brief: `Pool helper ${idx + 3}`,
+          brief: `Concurrent pool helper ${idx + 1}`,
         }),
       ),
-    );
-    expect(more).toHaveLength(8);
+    ]);
+    await concurrentGitNoise;
+
+    expect(spawned10).toHaveLength(10);
+    for (const w of spawned10) {
+      expect(w.helperChannel).toBe(expectedChannel);
+      expect(w.helperThreadId).toBeTruthy();
+      expect(existsSync(w.worktreePath)).toBe(true);
+    }
+    expect(new Set(spawned10.map((w) => w.helperThreadId)).size).toBe(10);
+    expect(new Set(spawned10.map((w) => w.worktreePath)).size).toBe(10);
+
+    // Zero helper threads leaked into team.boardChannel; all 10 landed in expectedChannel
+    expect(board.getChannelRoots(team.boardChannel)).toHaveLength(0);
+    expect(board.getChannelRoots(expectedChannel)).toHaveLength(10);
     expect(await daemon.listWorks({ callerSessionId: neon.id })).toHaveLength(10);
     expect(await daemon.listWorks({ callerSessionId: astra.id })).toHaveLength(10);
 
@@ -1099,5 +1122,97 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
     expect(savedWork?.work?.helperThreadId).toBe(w.helperThreadId);
     expect(savedWork?.work?.passes?.[1]?.requesterName).toBe("neon");
     expect(savedWork?.work?.passes?.[2]?.requesterKind).toBe("human");
+  });
+
+  it("AT4b: Worktree per-repo queue serializes symlinked paths and retries transient external Git locks with backoff", async () => {
+    const repoDir = makeTempGitRepo();
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-a32-wtlock-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    // 1. Transient external Git lock (.git/index.lock + ref lock) -> retries with backoff and succeeds!
+    const indexLockPath = join(repoDir, ".git", "index.lock");
+    const refLockDir = join(repoDir, ".git", "refs", "heads", "hq2-work");
+    const refLockPath = join(refLockDir, "wlockretry.lock");
+    mkdirSync(refLockDir, { recursive: true });
+    writeFileSync(indexLockPath, "external-lock\n", "utf8");
+    writeFileSync(refLockPath, "external-ref-lock\n", "utf8");
+
+    const releaseTimer = setTimeout(() => {
+      try {
+        unlinkSync(indexLockPath);
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(refLockPath);
+      } catch {
+        // ignore
+      }
+    }, 120);
+    cleanups.push(() => {
+      clearTimeout(releaseTimer);
+      for (const p of [indexLockPath, refLockPath]) {
+        if (existsSync(p)) {
+          try {
+            unlinkSync(p);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    });
+
+    const startedAt = Date.now();
+    const created = await createManagedWorktree({
+      repoRoot: repoDir,
+      workId: "wlockretry",
+      hq2Home,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(created.branch).toBe("hq2-work/wlockretry");
+    expect(existsSync(created.worktreePath)).toBe(true);
+    // Must have waited through at least one lock retry backoff instead of failing immediately
+    expect(elapsedMs).toBeGreaterThanOrEqual(90);
+
+    // 2. Non-lock Git errors fail promptly (never sleeping through 1.55s of lock retries)
+    const nonLockStart = Date.now();
+    await expect(
+      createManagedWorktree({
+        repoRoot: repoDir,
+        workId: "wlockretry",
+        hq2Home,
+      }),
+    ).rejects.toThrow(/already exists/i);
+    expect(Date.now() - nonLockStart).toBeLessThan(500);
+
+    // 3. Per-repo lock serializes across canonical & symlinked repo paths and recovers after errors
+    const symlinkRepo = join(hq2Home, "repo-symlink");
+    symlinkSync(repoDir, symlinkRepo, "dir");
+    const order: string[] = [];
+    const p1 = withRepoWorktreeLock(repoDir, async () => {
+      order.push("start-1");
+      await new Promise((r) => setTimeout(r, 60));
+      order.push("end-1");
+      throw new Error("intentional task 1 error");
+    });
+    const p2 = withRepoWorktreeLock(symlinkRepo, async () => {
+      order.push("start-2");
+      order.push("end-2");
+      return "ok-2";
+    });
+    await expect(p1).rejects.toThrow("intentional task 1 error");
+    expect(await p2).toBe("ok-2");
+    expect(order).toEqual(["start-1", "end-1", "start-2", "end-2"]);
+
+    // 4. Clean removal through per-repo queue + lock retry
+    const rmRes = await removeManagedWorktree({
+      repoRoot: repoDir,
+      worktreePath: created.worktreePath,
+      branch: created.branch,
+      force: true,
+      hq2Home,
+    });
+    expect(rmRes.removed).toBe(true);
+    expect(existsSync(created.worktreePath)).toBe(false);
   });
 });
