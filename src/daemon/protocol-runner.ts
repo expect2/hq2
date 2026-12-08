@@ -135,6 +135,12 @@ interface ProtocolRuntimeEntry {
   turnFailedError: string | null;
   turnQuotaExhaustedSignal: QuotaSignal | null;
   headlessPermissionDenied: string | null;
+  /**
+   * Set when the last turn ended needing the human (an unexpected cancel, a refusal, a turn limit,
+   * a headless permission denial): the plain reason shown as the session's status detail. Cleared
+   * when the next turn starts or the session stops, so reconciliation keeps needs-you until then.
+   */
+  needsAttention: string | null;
 }
 
 const MAX_MEMORY_ITEMS = 240;
@@ -333,6 +339,7 @@ export class ProtocolSessionManager {
         turnFailedError: null,
         turnQuotaExhaustedSignal: null,
         headlessPermissionDenied: null,
+        needsAttention: null,
       };
       this.entries.set(session.id, entry);
     } else {
@@ -475,6 +482,11 @@ export class ProtocolSessionManager {
    */
   isDraining(sessionId: string): boolean {
     return Boolean(this.entries.get(sessionId)?.draining);
+  }
+
+  /** The reason the session's last turn needs the human, until the next turn starts or it stops. */
+  getNeedsAttention(sessionId: string): string | undefined {
+    return this.entries.get(sessionId)?.needsAttention ?? undefined;
   }
 
   hasPendingPermission(sessionId: string): boolean {
@@ -1030,6 +1042,7 @@ export class ProtocolSessionManager {
   ): Promise<void> {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
+    entry.needsAttention = null;
 
     if (options?.forAttach) {
       entry.closingForAttach = true;
@@ -1098,6 +1111,7 @@ export class ProtocolSessionManager {
     entry.turnFailedError = null;
     entry.turnQuotaExhaustedSignal = null;
     entry.headlessPermissionDenied = null;
+    entry.needsAttention = null;
     this.hooks.onStatusChange(entry.sessionId, "working");
 
     // Reuse an already-alive persistent driver!
@@ -1559,6 +1573,7 @@ export class ProtocolSessionManager {
         } else if (hadError) {
           this.hooks.onStatusChange(entry.sessionId, "crashed", errDetail);
         } else if (needsAttention && !meta?.interrupted) {
+          entry.needsAttention = needsAttention;
           this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", needsAttention);
         } else {
           this.hooks.onStatusChange(entry.sessionId, "completed", errDetail);
@@ -1704,6 +1719,7 @@ export class ProtocolSessionManager {
           store.markRunningToolsFinished("error");
           const denied = entry.headlessPermissionDenied;
           const detail = `Run ended after "${denied}" was denied. Use /control to retry in the native CLI.`;
+          entry.needsAttention = detail;
           this.hooks.onSessionPersisted(entry.sessionId);
           this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", detail);
           this.hooks.onTurnCompleted(entry.sessionId, {

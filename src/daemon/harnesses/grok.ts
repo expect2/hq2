@@ -19,20 +19,13 @@ import type {
   HarnessResumeContext,
 } from "./types.js";
 
-/** Commands hq2 agents may run without asking (helpers get none of them). */
-const GROK_SAFE_HQ2_COMMANDS = [
-  "hq2 whoami",
-  "hq2 peers",
-  "hq2 send",
-  "hq2 broadcast",
-  "hq2 peek",
-  "hq2 decision",
-  "hq2 board",
-  "hq2 artifact",
-  "hq2 spawn",
-  "hq2 work",
-  "hq2 x",
-];
+/**
+ * Coordination commands hq2 approves for a grok agent without asking (helpers and plan mode get
+ * none). Only commands that can't read arbitrary files or run plugins: `hq2 artifact` (publish
+ * --file), `hq2 x` (plugins), `hq2 spawn`/`work` and `vercel board` go to Activity. The ACP driver
+ * also refuses file-reading flags (`--file`, `--edit`), `$` expansion and chaining.
+ */
+const GROK_AUTO_ALLOWED_HQ2_COMMANDS = ["hq2 board", "hq2 send", "hq2 peers", "hq2 whoami", "hq2 peek"];
 
 /** Commands an ephemeral helper must never run (the daemon also refuses most of them). */
 const GROK_WORK_DENIED_COMMANDS = [
@@ -114,7 +107,6 @@ function buildGrokCommonFlags(
       "Bash(hq2 peek*)",
       "Bash(hq2 decision*)",
       "Bash(hq2 board *)",
-      "Bash(hq2 artifact *)",
       "Bash(hq2 spawn*)",
       "Bash(hq2 work*)",
       "Bash(hq2 x *)",
@@ -283,7 +275,6 @@ export class GrokHarnessAdapter implements HarnessAdapter {
     const session = ctx.session;
     const settings = session.settings;
     const isWorkSession = session.kind === "work";
-    const isTeamSession = Boolean(session.teamId) && !isWorkSession;
     const rules = ctx.persistentRules ?? session.persistentRules;
 
     const env: Record<string, string> = { ...(settings.env ?? {}) };
@@ -302,12 +293,10 @@ export class GrokHarnessAdapter implements HarnessAdapter {
     if (isWorkSession) {
       deniedTools.push(...GROK_WORK_DENIED_COMMANDS.map((c) => `command(${c})`));
     }
-    const autoAllowedTools = isWorkSession
-      ? []
-      : [
-          ...GROK_SAFE_HQ2_COMMANDS.map((c) => `command(${c})`),
-          ...(isTeamSession ? ["command(vercel board)"] : []),
-        ];
+    const autoAllowedTools =
+      isWorkSession || settings.permissions === "plan"
+        ? []
+        : GROK_AUTO_ALLOWED_HQ2_COMMANDS.map((c) => `command(${c})`);
 
     env.GROK_AUTO_PERMISSION_MODE = settings.permissions === "auto" ? "1" : "0";
     const sandbox =

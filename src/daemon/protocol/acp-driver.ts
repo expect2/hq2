@@ -108,8 +108,17 @@ function findConfigOption(options: AcpConfigOption[], id: string, category: stri
   );
 }
 
-/** Shell metacharacters that could smuggle a second command past a prefix auto-approval. */
-const SHELL_CHAINING_RE = /[;&|`<>\n\r]|\$\(/;
+/**
+ * Shell metacharacters that could smuggle a second command past a prefix auto-approval, or expand
+ * a variable (`$TOKEN`) into a message.
+ */
+const SHELL_CHAINING_RE = /[;&|`<>$\n\r]/;
+
+/** Flags that make an hq2 command read a file or open an editor (`hq2 board post --file <path>`). */
+const FILE_READING_FLAG_RE = /(^|\s)--?(file|edit|context-file|attach[\w-]*)(=|\s|$)/i;
+
+/** Shell-exec tools: the only ones whose command a prefix rule may auto-approve. */
+const SHELL_EXEC_TOOL_NAMES = new Set(["run_terminal_command", "bash", "run_command", "shell", "shell_command"]);
 
 function commandMatchesPrefix(command: string, prefix: string): boolean {
   return command === prefix || command.startsWith(`${prefix} `);
@@ -1242,11 +1251,17 @@ export class AcpProtocolDriver implements ProtocolDriver {
     // hq2's own safe commands (e.g. `hq2 board`), approved only when the request is exactly that
     // command: no chaining, pipes, redirects or substitutions that could smuggle another command.
     const autoAllowed = this.opts.acpConfig?.autoAllowedTools;
-    if (autoAllowed && autoAllowed.length > 0) {
+    // Only a shell-exec tool qualifies: when grok names the tool it must be a shell tool, otherwise
+    // the ACP kind must be `execute`. A non-shell tool with a `command` field never matches.
+    const isShellExec = nativeToolName
+      ? SHELL_EXEC_TOOL_NAMES.has(nativeToolName.toLowerCase())
+      : toolKind === "execute";
+    if (autoAllowed && autoAllowed.length > 0 && isShellExec) {
       const cmd = rawCmdForDeny.trim();
       const matched =
         cmd.length > 0 &&
         !SHELL_CHAINING_RE.test(cmd) &&
+        !FILE_READING_FLAG_RE.test(cmd) &&
         autoAllowed.some((rule) => {
           const m = /^command\((.+)\)$/.exec(rule.trim());
           return Boolean(m?.[1] && commandMatchesPrefix(cmd, m[1].trim()));

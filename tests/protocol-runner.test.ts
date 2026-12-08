@@ -262,7 +262,6 @@ describe("Protocol-first harness command builders", () => {
           "grok-1",
           "--allow",
           "Bash(hq2 board *)",
-          "Bash(hq2 artifact *)",
           "-p",
           "Summarize diff",
         ]),

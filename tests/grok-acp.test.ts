@@ -6,8 +6,11 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
-import type { AgentSession, SessionRuntimeStatus } from "../src/shared/protocol.js";
+import type { AgentSession, HarnessProbeResult, SessionRuntimeStatus } from "../src/shared/protocol.js";
 
 /**
  * A fake `grok agent stdio`: answers the ACP handshake like grok 1.0.106 does (configOptions for
@@ -488,6 +491,82 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
     expect(team.agent().responseTo(7)).toBeUndefined();
   });
 
+  it("keeps file-reading, plugin and non-coordination hq2 commands in Activity", async () => {
+    const t = setup();
+    const session = makeSession();
+    await t.manager.sendMessage(session, "go");
+    await t.promptRequest();
+    const ask = [
+      "hq2 artifact publish --file /etc/passwd",
+      "hq2 artifact list",
+      "hq2 x anything",
+      "hq2 spawn reviewer",
+      "hq2 board post general --file /etc/passwd",
+      "hq2 board reply th-1 --file=/home/me/.ssh/id_rsa",
+      'hq2 send miles "$VERCEL_TOKEN"',
+      "vercel board post general hi",
+    ];
+    ask.forEach((cmd, i) => t.agent().send(permissionRequest(20 + i, cmd)));
+    await vi.waitFor(() => expect(t.manager.getPendingInteractions(session.id)).toHaveLength(ask.length));
+    for (let i = 0; i < ask.length; i++) expect(t.agent().responseTo(20 + i)).toBeUndefined();
+    expect(t.manager.getPendingInteractions(session.id).map((p) => p.detail)).toEqual(ask);
+
+    for (const [i, cmd] of ["hq2 send miles 'done'", "hq2 peers", "hq2 whoami", "hq2 peek miles"].entries()) {
+      t.agent().send(permissionRequest(40 + i, cmd));
+      await vi.waitFor(() => expect(t.agent().responseTo(40 + i)).toBeDefined());
+      expect(t.agent().responseTo(40 + i)?.result).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+    }
+  });
+
+  it("auto-approves an hq2 command only from a shell-exec tool", async () => {
+    const t = setup();
+    const session = makeSession();
+    await t.manager.sendMessage(session, "go");
+    await t.promptRequest();
+    // A non-shell grok tool whose input happens to carry a matching `command`.
+    t.agent().send({
+      id: 60,
+      method: "session/request_permission",
+      params: {
+        sessionId: "01grok-new",
+        toolCall: {
+          toolCallId: "call-60",
+          kind: "other",
+          title: "workflow",
+          rawInput: { command: "hq2 board post general hi" },
+          _meta: { "x.ai/tool": { name: "workflow", kind: "other" } },
+        },
+        options: permissionRequest(0, "x").params.options,
+      },
+    });
+    // No x.ai/tool name and a non-execute kind.
+    t.agent().send({
+      id: 61,
+      method: "session/request_permission",
+      params: {
+        sessionId: "01grok-new",
+        toolCall: { toolCallId: "call-61", kind: "edit", title: "Edit", rawInput: { command: "hq2 whoami" } },
+        options: permissionRequest(0, "x").params.options,
+      },
+    });
+    await vi.waitFor(() => expect(t.manager.getPendingInteractions(session.id)).toHaveLength(2));
+    expect(t.agent().responseTo(60)).toBeUndefined();
+    expect(t.agent().responseTo(61)).toBeUndefined();
+  });
+
+  it("never auto-approves hq2 commands in plan mode", async () => {
+    const t = setup();
+    const session = makeSession({ settings: { permissions: "plan" } });
+    expect(
+      t.adapter.buildProtocolCommand({ session, prompt: "x", socketPath: "/s" }).acpConfig?.autoAllowedTools,
+    ).toBeUndefined();
+    await t.manager.sendMessage(session, "plan it");
+    await t.promptRequest();
+    t.agent().send(permissionRequest(70, "hq2 board post general hi"));
+    await vi.waitFor(() => expect(t.manager.getPendingInteractions(session.id)).toHaveLength(1));
+    expect(t.agent().responseTo(70)).toBeUndefined();
+  });
+
   it("stops a grok child whose session startup failed, and ignores its late exit once a newer driver runs", async () => {
     const t = setup({
       behaviourFor: (i) => (i === 0 ? { failSessionNew: true, deferExit: true } : {}),
@@ -599,5 +678,85 @@ describe("grok -p fallback (TurnCliDriver)", () => {
     const last = r.statuses[r.statuses.length - 1]!;
     expect(last.status).toBe("waiting_for_input");
     expect(last.detail).toContain("needed approval");
+  });
+});
+
+describe("needs-you survives daemon reconciliation", () => {
+  function fakeTmux(): TmuxController {
+    return {
+      hasSession: async () => false,
+      newSession: async () => {},
+      killSession: async () => {},
+      sendKeys: async () => {},
+      capturePane: async () => "",
+      listSessions: async () => [],
+      listAttachedClients: async () => 0,
+      setStatusBanner: async () => {},
+      setWaitingBanner: async () => {},
+      switchClient: async () => {},
+    } as unknown as TmuxController;
+  }
+  function fakeRegistry(): HarnessRegistry {
+    const reg = new HarnessRegistry();
+    const probes: HarnessProbeResult[] = [
+      { id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" },
+      { id: "grok", name: "Grok Build", available: true, binary: "grok", source: "builtin" },
+    ];
+    reg.probeAll = async () => probes;
+    return reg;
+  }
+
+  it("keeps waiting_for_input and the reason after an unexpected cancel until the next turn", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-grok-reconcile-"));
+    const cwd = mkdtempSync(join(tmpdir(), "hq2-grok-reconcile-cwd-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+    const agents: FakeGrokAgent[] = [];
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: fakeTmux(),
+      registry: fakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: ((cmd: string, args: string[]) => {
+        const agent = new FakeGrokAgent([cmd, ...args]);
+        agents.push(agent);
+        return agent as unknown as ChildProcess;
+      }) as SpawnProcessFn,
+    });
+    cleanups.push(() => daemon.shutdown());
+    const { sessions } = await daemon.createTeam({ name: "alpha", cwd, slots: [{ name: "evans", harness: "grok" }] });
+    const evans = sessions[0]!;
+    const current = () => daemon.getSnapshot().sessions.find((s) => s.id === evans.id)!;
+    const prompts = () => agents.flatMap((a) => a.requests("session/prompt"));
+
+    await daemon.sendInputToSession(evans.id, "check the build");
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+    agents[agents.length - 1]!.send({
+      id: prompts()[0]!.id,
+      result: {
+        stopReason: "cancelled",
+        _meta: { cancellationCategory: "PermissionCancelled", cancellationContext: { tool_name: "run_terminal_command" } },
+      },
+    });
+    const reason = "Grok stopped: the approval for run_terminal_command was cancelled before anyone answered it.";
+    await vi.waitFor(() => expect(current().status).toBe("waiting_for_input"));
+    expect(current().statusDetail).toBe(reason);
+
+    await daemon.reconcileTmuxAndRecover({ isBoot: false });
+    await daemon.reconcileTmuxAndRecover({ isBoot: false });
+    expect(current().status).toBe("waiting_for_input");
+    expect(current().statusDetail).toBe(reason);
+
+    // The next turn clears it; once that turn completes, reconciliation leaves it completed.
+    await daemon.sendInputToSession(evans.id, "try again");
+    await vi.waitFor(() => expect(prompts()).toHaveLength(2));
+    expect(daemon.protocolManager.getNeedsAttention(evans.id)).toBeUndefined();
+    agents[agents.length - 1]!.send({ id: prompts()[1]!.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(current().status).toBe("completed"));
+    await daemon.reconcileTmuxAndRecover({ isBoot: false });
+    expect(current().status).toBe("completed");
+    expect(current().statusDetail).toBeUndefined();
   });
 });
