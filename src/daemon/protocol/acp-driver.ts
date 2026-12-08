@@ -185,12 +185,18 @@ function extractGrokMcpToolCall(toolCall: Record<string, unknown>): AcpMcpToolCa
   return { serverName, toolName, arguments: rawRec.tool_input };
 }
 
-/** The structured MCP call identity for this harness's permission-request shape, or `null`. */
+/**
+ * The structured MCP call identity for this harness's permission-request shape, or `null`.
+ * Fails closed: only `agy` and `grok` have a captured shape; any other harness (e.g. a plugin
+ * ACP harness) gets `null`, so its MCP calls always go to Activity.
+ */
 export function extractAcpMcpToolCall(
   harness: HarnessId,
   toolCall: Record<string, unknown>,
 ): AcpMcpToolCallIdentity | null {
-  return harness === "grok" ? extractGrokMcpToolCall(toolCall) : extractAgyMcpToolCall(toolCall);
+  if (harness === "agy") return extractAgyMcpToolCall(toolCall);
+  if (harness === "grok") return extractGrokMcpToolCall(toolCall);
+  return null;
 }
 
 function extractAcpContentText(content: unknown): string {
@@ -1343,7 +1349,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
       acpCfg.autoApproveMcpTools &&
       acpCfg.autoApproveMcpTools.length > 0 &&
       typeof acpCfg.shouldAutoApproveMcpTool === "function"
-        ? extractAcpMcpToolCall(this.harness, toolCall)
+        ? // The declared harness only, not the getter's `agy` default: an ACP harness that doesn't
+          // say which one it is never inherits a captured shape.
+          extractAcpMcpToolCall(acpCfg.harness ?? "", toolCall)
         : null;
     if (acpCfg?.hq2McpServerName && acpCfg.autoApproveMcpTools && acpCfg.shouldAutoApproveMcpTool && mcpCall) {
       const { serverName, toolName: toolArgName, arguments: rawArgs } = mcpCall;

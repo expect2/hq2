@@ -16,7 +16,7 @@ import {
   type Hq2McpServerHost,
 } from "../src/daemon/mcp-server.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
-import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
+import { AcpProtocolDriver, extractAcpMcpToolCall } from "../src/daemon/protocol/acp-driver.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type { BoardMessage, BoardThread, BoardThreadSummary, HarnessProbeResult } from "../src/shared/protocol.js";
 import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
@@ -1020,6 +1020,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       cwd,
       env: process.env,
       acpConfig: {
+        harness: "agy",
         deniedTools: ["MCP Tool whoami"],
         hq2McpServerName: serverName,
         autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
@@ -1411,6 +1412,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       cwd,
       env: process.env,
       acpConfig: {
+        harness: "agy",
         hq2McpServerName: "hq2_12345678",
         autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
         // shouldAutoApproveMcpTool intentionally omitted!
@@ -1458,6 +1460,7 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       cwd,
       env: process.env,
       acpConfig: {
+        harness: "agy",
         hq2McpServerName: "hq2_12345678",
         autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
         shouldAutoApproveMcpTool: () => true,
@@ -1929,6 +1932,69 @@ describe("Grok built-in hq2 MCP coordination tools (use_tool permission shape)",
     expect((await postMcp(targetGrant.url, { jsonrpc: "2.0", id: 4, method: "tools/list" }, `Bearer ${targetGrant.token}`)).status).toBe(200);
   });
 
+  it("reads each shape only for its own harness and fails closed for any other harness id", () => {
+    const agyCall = {
+      title: "MCP Tool whoami",
+      kind: "execute",
+      rawInput: { ServerName: "hq2_12345678", ToolName: "whoami", Arguments: {} },
+    };
+    const grokCall = {
+      kind: "other",
+      title: "hq2_12345678__whoami",
+      rawInput: grokUseTool("hq2_12345678__whoami"),
+      _meta: { "x.ai/tool": { version: 1, name: "use_tool", kind: "use_tool", namespace: "grok_build" } },
+    };
+    const expected = { serverName: "hq2_12345678", toolName: "whoami", arguments: {} };
+    expect(extractAcpMcpToolCall("agy", agyCall)).toEqual(expected);
+    expect(extractAcpMcpToolCall("grok", grokCall)).toEqual(expected);
+    expect(extractAcpMcpToolCall("agy", grokCall)).toBeNull();
+    expect(extractAcpMcpToolCall("grok", agyCall)).toBeNull();
+    for (const harness of ["pi", "my-plugin-acp", "claude", "codex", "AGY", ""]) {
+      expect(extractAcpMcpToolCall(harness, agyCall)).toBeNull();
+      expect(extractAcpMcpToolCall(harness, grokCall)).toBeNull();
+    }
+  });
+
+  it("sends both shapes to Activity on an ACP driver with no declared harness (e.g. a plugin harness)", async () => {
+    const cwd = makeTempDir("hq2-mcp-plugin-");
+    for (const acpHarness of [undefined, "pi"] as const) {
+      const child = new FakeAcpChild({ autoCompletePrompts: false });
+      let interactions = 0;
+      const noop = () => {};
+      const driver: AcpProtocolDriver = new AcpProtocolDriver({
+        argv: ["pi", "acp"],
+        cwd,
+        env: process.env,
+        acpConfig: {
+          ...(acpHarness ? { harness: acpHarness } : {}),
+          hq2McpServerName: "hq2_12345678",
+          autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
+          shouldAutoApproveMcpTool: () => true,
+        },
+        spawnProcess: () => child as unknown as ChildProcess,
+        callbacks: {
+          onSessionId: noop, onModel: noop, onActiveAction: noop, onThinkingDelta: noop, onThinkingComplete: noop,
+          onAssistantDelta: noop, onAssistantMessage: noop, onToolStart: noop, onToolOutputDelta: noop,
+          onToolResult: noop, onPlanUpdate: noop, onContextUsage: noop, onCompaction: noop,
+          onCommandsDiscovered: noop,
+          onInteractionRequest: (req) => {
+            interactions += 1;
+            driver.respondInteraction(req.id, { decision: "deny" });
+          },
+          onInteractionResolved: noop, onNotice: noop, onError: noop, onTurnCompleted: noop, onProcessExit: noop,
+        },
+      });
+      await driver.startTurn("hi");
+      await child.requestPermission({
+        title: "MCP Tool whoami",
+        rawInput: { ServerName: "hq2_12345678", ToolName: "whoami", Arguments: {} },
+      });
+      await child.requestGrokUseToolPermission({ rawInput: grokUseTool("hq2_12345678__whoami") });
+      expect(interactions).toBe(2);
+      await driver.stop(true);
+    }
+  });
+
   it("keeps the shapes apart: an Antigravity driver ignores grok's use_tool frame", async () => {
     const cwd = makeTempDir("hq2-mcp-shape-");
     const child = new FakeAcpChild({ autoCompletePrompts: false });
@@ -1939,6 +2005,7 @@ describe("Grok built-in hq2 MCP coordination tools (use_tool permission shape)",
       cwd,
       env: process.env,
       acpConfig: {
+        harness: "agy",
         hq2McpServerName: "hq2_12345678",
         autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
         shouldAutoApproveMcpTool: () => true,

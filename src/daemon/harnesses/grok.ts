@@ -26,7 +26,16 @@ import type {
  * text names the prefix, not the current name.
  */
 export const GROK_MCP_TOOLS_GUIDANCE =
-  "Built-in hq2 MCP tools: hq2 connects an MCP server whose name starts with `hq2_` (for example `hq2_1a2b3c4d`). Prefer its tools (`board_reply`, `board_post`, `board_read`, `send`, `peers`, `whoami`, `artifact_publish`) over shelling out to `hq2 board …` or `hq2 send …`: they are pre-authenticated and run without asking. Call them with `use_tool` and the full name, such as `hq2_1a2b3c4d__board_reply`; `search_tool` with the query `hq2` lists the exact names. Give `artifact_publish` inline content, not `files`, or it waits for the human. The `hq2` shell commands stay available as a fallback.";
+  "Built-in hq2 MCP tools: hq2 connects an MCP server whose name starts with `hq2_` (for example `hq2_1a2b3c4d`). Prefer its tools (`board_reply`, `board_post`, `board_read`, `send`, `peers`, `whoami`, `artifact_publish`) over shelling out to `hq2 board …` or `hq2 send …`: they are pre-authenticated and usually run without asking you; if the team has turned that off, they ask like any other tool. Call them with `use_tool` and the full name, such as `hq2_1a2b3c4d__board_reply`; `search_tool` with the query `hq2` lists the exact names. Give `artifact_publish` inline content, not `files`, or it waits for the human. The `hq2` shell commands stay available as a fallback.";
+
+/**
+ * Whether grok sessions run on persistent ACP (`grok agent stdio`), the default. The
+ * `HQ2_GROK_TRANSPORT=print` fallback runs one-shot `grok -p` turns, which take no MCP servers,
+ * so hq2's MCP listener, session grant and tool guidance apply only when this is true.
+ */
+export function grokUsesPersistentAcp(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.HQ2_GROK_TRANSPORT !== "print";
+}
 
 /** Commands an ephemeral helper must never run (the daemon also refuses most of them). */
 const GROK_WORK_DENIED_COMMANDS = [
@@ -272,7 +281,7 @@ export class GrokHarnessAdapter implements HarnessAdapter {
    *   subagents-off still hold).
    */
   buildProtocolCommand(ctx: HarnessProtocolContext): BuiltProtocolCommand {
-    if (process.env.HQ2_GROK_TRANSPORT === "print") return this.buildPrintProtocolCommand(ctx);
+    if (!grokUsesPersistentAcp()) return this.buildPrintProtocolCommand(ctx);
     const session = ctx.session;
     const settings = session.settings;
     const isWorkSession = session.kind === "work";

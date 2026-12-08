@@ -155,7 +155,7 @@ import {
   extractAgyEffortFromModel,
   resolveAgyModelWithEffort,
 } from "./harnesses/agy.js";
-import { GROK_MCP_TOOLS_GUIDANCE } from "./harnesses/grok.js";
+import { GROK_MCP_TOOLS_GUIDANCE, grokUsesPersistentAcp } from "./harnesses/grok.js";
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
@@ -669,8 +669,8 @@ export class Hq2Daemon {
               }
             | undefined;
           let issuedMcpGrantGeneration: number | undefined;
-          // Antigravity and Grok get the built-in hq2 MCP server (never helpers).
-          if ((session.harness === "agy" || session.harness === "grok") && session.kind !== "work") {
+          // Antigravity and Grok on persistent ACP get the built-in hq2 MCP server (never helpers).
+          if (this.sessionGetsHq2McpTools(session)) {
             await this.mcpServer.ensureStarted();
             const grant = this.mcpServer.issueTokenForSession(session.id);
             issuedMcpGrantGeneration = grant.generation;
@@ -957,6 +957,17 @@ export class Hq2Daemon {
       hasPendingNotificationAuth: (sessionId) => this.hasPendingNotificationAuthForSession(sessionId),
       revokeMcpToken: (sessionId) => this.mcpServer.revokeTokenForSession(sessionId),
     });
+  }
+
+  /**
+   * Whether a protocol launch of `session` gets hq2's loopback MCP server: a persistent (non-helper)
+   * Antigravity session, or Grok on its persistent ACP transport (not the `print` fallback, which
+   * attaches no MCP servers). Gates the listener, the session grant and the prompt's tool guidance.
+   */
+  private sessionGetsHq2McpTools(session: AgentSession): boolean {
+    if (session.kind === "work") return false;
+    if (session.harness === "agy") return true;
+    return session.harness === "grok" && grokUsesPersistentAcp();
   }
 
   /**
@@ -11596,7 +11607,7 @@ export class Hq2Daemon {
         source: "builtin",
         content: AGY_MCP_TOOLS_GUIDANCE,
       });
-    } else if (session.harness === "grok" && session.kind !== "work") {
+    } else if (session.harness === "grok" && this.sessionGetsHq2McpTools(session)) {
       sections.push({
         id: "harness-grok-mcp",
         label: "HARNESS EXTRAS (grok)",
@@ -11616,7 +11627,7 @@ export class Hq2Daemon {
     if (persistentRules) fullTextParts.push(persistentRules);
     if (session.harness === "agy") {
       fullTextParts.push(AGY_MCP_TOOLS_GUIDANCE);
-    } else if (session.harness === "grok" && session.kind !== "work") {
+    } else if (session.harness === "grok" && this.sessionGetsHq2McpTools(session)) {
       fullTextParts.push(GROK_MCP_TOOLS_GUIDANCE);
     }
 
