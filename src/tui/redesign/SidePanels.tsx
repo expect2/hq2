@@ -10,6 +10,7 @@ import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import {
   formatHumanStatus,
   formatSpecTimestamp,
+  isAgentMessage,
   messageAuthorName,
   resolveArtifactCardForMessage,
   resolveDisplayAuthorName,
@@ -27,7 +28,24 @@ import {
   type NativeSearchController,
 } from "./native-search.js";
 import { FilteredLinesList, restoreTopPassage, type PaneFilterView } from "./less-reader.js";
-import { buildMineThreadView, hiddenRepliesLabel, mineToggleAnchor } from "./nav-model.js";
+import {
+  buildMineThreadView,
+  calendarDayKey,
+  canGroupSpeakerTurn,
+  formatDayBreakLabel,
+  formatMessageClockTime,
+  hiddenRepliesLabel,
+  isWrittenByMe,
+  mineToggleAnchor,
+  speakerTurnKey,
+} from "./nav-model.js";
+import {
+  BOTTOM_ANCHOR_CONTENT_OPTIONS,
+  DayBreakDivider,
+  TOP_ALIGN_CONTENT_OPTIONS,
+  YOUR_BAND_BORDER,
+  yourBandBackground,
+} from "./ConversationParts.js";
 import { PromptBox, type PromptBoxHandle, type PromptCompletionItem } from "./PromptBox.js";
 import { decisionAsksYouLine } from "./request-wording.js";
 import { TypingIndicatorBar } from "./TypingIndicatorBar.js";
@@ -177,8 +195,10 @@ export interface ThreadDrawerProps {
   mineIds?: ReadonlySet<string> | null;
   /** Set on each switch of "only mine" (a new object each time): the reply that was at the top, null for the end. */
   mineSwitch?: { top: { id: string; offset: number } | null } | null;
-  /** The signed-in human's Board account id (none while unknown): messages carrying it read "you". */
+  /** The signed-in human's Board account id (none while unknown): messages carrying it read "You". */
   myAccountIds?: readonly string[];
+  /** Optional clock override for deterministic timestamp & day-break rendering in tests. */
+  nowMs?: number;
   /** All artifacts in the active conversation so replies publishing/revising artifacts render inline `ArtifactCard`s. */
   artifacts?: readonly ArtifactSummary[];
   /** Lit action on an inline reply artifact card, if any. */
@@ -190,6 +210,12 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
   msg: BoardMessage;
   isRoot: boolean;
   author: string;
+  isMe: boolean;
+  isAgent: boolean;
+  groupedWithPrev: boolean;
+  marginTop: number;
+  width: number;
+  nowMs?: number;
   passage: ArtifactPassageLink | null;
   isPassageSelected: boolean;
   syntaxStyle: SyntaxStyle;
@@ -198,49 +224,75 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
   ground: string;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
 }) {
-  const { msg, isRoot, author, passage, isPassageSelected, syntaxStyle, renderBlock, searchController, ground, onOpenArtifactPassage } = props;
+  const {
+    msg,
+    isRoot,
+    author,
+    isMe,
+    isAgent,
+    groupedWithPrev,
+    marginTop,
+    width,
+    nowMs,
+    passage,
+    isPassageSelected,
+    syntaxStyle,
+    renderBlock,
+    searchController,
+    ground,
+    onOpenArtifactPassage,
+  } = props;
   const inlineHook = useMemo(
     () => makeSearchInlineHook(searchController, msg.id),
     [searchController, msg.id],
   );
-  const time = formatSpecTimestamp(msg.createdAt);
+  const time = formatMessageClockTime(msg.createdAt, nowMs);
   const isPending = msg.id.startsWith(OPTIMISTIC_ID_PREFIX);
+  const rowBg = isMe ? yourBandBackground(ground) : ground;
+  const rowWidth = Math.max(20, width - 1);
 
   return (
     <box
       id={`tmsg-${msg.id}`}
       flexDirection="column"
-      paddingLeft={2}
+      width={rowWidth}
+      border={isMe ? ["left"] : undefined}
+      customBorderChars={isMe ? YOUR_BAND_BORDER : undefined}
+      borderColor={isMe ? T.borderStrong : undefined}
+      paddingLeft={isMe ? 1 : 2}
       paddingRight={2}
-      marginBottom={1}
-      backgroundColor={ground}
+      marginTop={marginTop}
+      backgroundColor={rowBg}
     >
-      <box height={1} flexDirection="row" justifyContent="space-between">
-        <text wrapMode="none">
-          <span fg={T.ink}>
-            <b>{author}</b>
-          </span>
-          <span fg={T.muted}>  {time}</span>
-          {isPending ? <span fg={T.muted}>  sending…</span> : null}
-        </text>
-        {passage && onOpenArtifactPassage ? (
-          <text
-            wrapMode="none"
-            fg={isPassageSelected ? T.paper : T.dim}
-            bg={isPassageSelected ? T.focus : undefined}
-            onMouseDown={() => onOpenArtifactPassage(passage)}
-          >
-            {isPassageSelected ? " ↵ Open passage ↗ " : "Esc → ↵ passage"}
+      {!groupedWithPrev ? (
+        <box height={1} flexDirection="row" justifyContent="space-between">
+          <text wrapMode="none">
+            <span fg={T.ink}>
+              <b>{author}</b>
+            </span>
+            {isAgent ? <span fg={T.muted}>{"  agent"}</span> : null}
+            {time ? <span fg={T.muted}>{`  ${time}`}</span> : null}
+            {isPending ? <span fg={T.muted}>{"  sending…"}</span> : null}
           </text>
-        ) : null}
-      </box>
+          {passage && onOpenArtifactPassage ? (
+            <text
+              wrapMode="none"
+              fg={isPassageSelected ? T.paper : T.dim}
+              bg={isPassageSelected ? T.focus : undefined}
+              onMouseDown={() => onOpenArtifactPassage(passage)}
+            >
+              {isPassageSelected ? " ↵ Open passage ↗ " : "Esc → ↵ passage"}
+            </text>
+          ) : null}
+        </box>
+      ) : null}
       <markdown
         content={msg.text}
         syntaxStyle={syntaxStyle}
         renderBlock={renderBlock}
         inlineHook={inlineHook}
         fg={isRoot ? T.ink : T.dim}
-        bg={ground}
+        bg={rowBg}
         conceal={true}
       />
     </box>
@@ -250,6 +302,7 @@ const ThreadMessageRow = memo(function ThreadMessageRow(props: {
 const ThreadStreamBody = memo(function ThreadStreamBody(props: {
   width: number;
   ground: string;
+  nowMs?: number;
   newMarker?: { afterCount: number; count: number } | null;
   rootArtifact?: ArtifactSummary;
   rootArtifactAuthor?: string;
@@ -289,6 +342,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     rebuildingFilterView,
     onOpenArtifactPassage,
     ground,
+    nowMs,
     newMarker: fullNewMarker,
     mineIds,
     mineSwitch,
@@ -381,9 +435,20 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     if (scrollboxRef) scrollboxRef.current = el;
   };
 
-  const renderMsg = (msg: BoardMessage, isRoot: boolean) => {
-    // The signed-in human reads "you"; another person keeps their name; an account id is never shown.
-    const author = messageAuthorName(msg.by, sessions ?? [], myAccountIds);
+  const rowWidth = Math.max(20, width - 1);
+  const effectiveSessions = sessions ?? [];
+  const effectiveAccountIds = myAccountIds ?? [];
+  const rootDayKey = thread ? calendarDayKey(thread.root.createdAt) : null;
+
+  const renderMsg = (
+    msg: BoardMessage,
+    isRoot: boolean,
+    opts: { groupedWithPrev: boolean; marginTop: number },
+  ) => {
+    // The signed-in human reads "You"; another person keeps their name; an account id is never shown.
+    const isMe = isWrittenByMe(msg.by, effectiveAccountIds);
+    const isAgent = isAgentMessage(msg.by, effectiveAccountIds);
+    const author = messageAuthorName(msg.by, effectiveSessions, effectiveAccountIds);
     const passage = extractArtifactPassageRef(msg);
     const isPassageSelected = Boolean(passage && msg.id === activePassageMsgId);
     return (
@@ -392,6 +457,12 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
         msg={msg}
         isRoot={isRoot}
         author={author}
+        isMe={isMe}
+        isAgent={isAgent}
+        groupedWithPrev={opts.groupedWithPrev}
+        marginTop={opts.marginTop}
+        width={width}
+        nowMs={nowMs}
         passage={passage}
         isPassageSelected={isPassageSelected}
         syntaxStyle={syntaxStyle}
@@ -403,6 +474,88 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
     );
   };
 
+  const replyEntries = useMemo(() => {
+    const out: Array<{
+      reply: BoardMessage;
+      absIdx: number;
+      showDayBreak: boolean;
+      dayLabel: string;
+      hasNewMarkerBefore: boolean;
+      groupedWithPrev: boolean;
+      marginTop: number;
+      replyCard: ReturnType<typeof resolveArtifactCardForMessage>;
+      hiddenAfter: number;
+    }> = [];
+    let prevDayKey: string | null =
+      history.startIndex === 0
+        ? rootDayKey
+        : calendarDayKey(replies[history.startIndex - 1]?.createdAt);
+    let prevTurnMeta: {
+      speakerKey: string | null;
+      createdAt: string;
+      pending: boolean;
+      breaksAfter: boolean;
+    } | null = null;
+
+    for (let i = 0; i < visibleReplies.length; i++) {
+      const r = visibleReplies[i]!;
+      const absIdx = history.startIndex + i;
+      const dayKey = calendarDayKey(r.createdAt);
+      const showDayBreak = Boolean(dayKey && dayKey !== prevDayKey);
+      const hasNewMarkerBefore = Boolean(newMarker && absIdx === newMarker.afterCount);
+      const replyCard = props.artifacts?.length
+        ? resolveArtifactCardForMessage(r, props.artifacts)
+        : undefined;
+      const hiddenAfter = mine?.shown[absIdx]?.hiddenAfter ?? 0;
+      const isMe = isWrittenByMe(r.by, effectiveAccountIds);
+      const speakerKey = speakerTurnKey({ isMe, by: r.by });
+      const isPending = r.id.startsWith(OPTIMISTIC_ID_PREFIX);
+      const hasPassage = Boolean(extractArtifactPassageRef(r));
+      const breaksBefore = showDayBreak || hasNewMarkerBefore || Boolean(replyCard) || hasPassage;
+      const groupedWithPrev =
+        prevTurnMeta !== null &&
+        canGroupSpeakerTurn(prevTurnMeta, {
+          speakerKey,
+          createdAt: r.createdAt,
+          pending: isPending,
+          breaksBefore,
+        });
+      const marginTop = groupedWithPrev || showDayBreak || hasNewMarkerBefore || i === 0 ? 0 : 1;
+
+      out.push({
+        reply: r,
+        absIdx,
+        showDayBreak,
+        dayLabel: showDayBreak ? formatDayBreakLabel(r.createdAt, nowMs) : "",
+        hasNewMarkerBefore,
+        groupedWithPrev,
+        marginTop,
+        replyCard,
+        hiddenAfter,
+      });
+
+      prevDayKey = dayKey ?? prevDayKey;
+      prevTurnMeta = {
+        speakerKey,
+        createdAt: r.createdAt,
+        pending: isPending,
+        breaksAfter: Boolean(replyCard) || hiddenAfter > 0,
+      };
+    }
+    return out;
+  }, [
+    visibleReplies,
+    history.startIndex,
+    replies,
+    rootDayKey,
+    newMarker,
+    props.artifacts,
+    mine,
+    effectiveAccountIds,
+    effectiveSessions,
+    nowMs,
+  ]);
+
   // "new since you left": one line before the first reply the human had not seen when the thread was opened.
   const markerLabel = newMarker
     ? newMarker.afterCount === 0
@@ -410,15 +563,15 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       : ` new since you left (${newMarker.count}) `
     : "";
   const markerSide = Math.max(3, Math.floor((innerW - markerLabel.length) / 2));
-  const renderHidden = (key: string, n: number) => (
-    <box key={key} id={key} height={1} paddingLeft={2} marginBottom={1}>
+  const renderHidden = (key: string, n: number, marginTop = 0, marginBottom = 1) => (
+    <box key={key} id={key} height={1} paddingLeft={2} marginTop={marginTop} marginBottom={marginBottom}>
       <text wrapMode="none" fg={T.muted}>
         {truncateToWidth(hiddenRepliesLabel(n), innerW)}
       </text>
     </box>
   );
-  const renderMarker = () => (
-    <box key="tmsg-new-marker" id="tmsg-new-marker" height={1} paddingLeft={2} marginBottom={1}>
+  const renderMarker = (marginTop: number) => (
+    <box key="tmsg-new-marker" id="tmsg-new-marker" height={1} paddingLeft={2} marginTop={marginTop} marginBottom={1}>
       <text wrapMode="none">
         <span fg={T.focus}>{"─".repeat(markerSide)}</span>
         <span fg={T.focus}>
@@ -428,6 +581,10 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       </text>
     </box>
   );
+
+  const repliesRuleLabel = thread
+    ? `${thread.replies.length} ${thread.replies.length === 1 ? "reply" : "replies"} `
+    : "";
 
   return (
     <box
@@ -451,23 +608,32 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
       stickyStart="bottom"
       viewportCulling={true}
       verticalScrollbarOptions={nativeScrollbarOptions(ground)}
-      paddingTop={1}
+      contentOptions={thread && !loadingError && !filterView ? BOTTOM_ANCHOR_CONTENT_OPTIONS : TOP_ALIGN_CONTENT_OPTIONS}
+      paddingTop={0}
     >
       {loadingError ? (
-        <box paddingLeft={2} paddingRight={2}>
+        <box paddingLeft={2} paddingRight={2} paddingTop={1}>
           <text fg={T.danger}>Failed to load thread: {loadingError}</text>
         </box>
       ) : !thread ? (
-        <box paddingLeft={2}>
+        <box paddingLeft={2} paddingTop={1}>
           <text fg={T.muted}>Loading thread…</text>
         </box>
       ) : filterView ? (
         <FilteredLinesList filterView={filterView} itemPrefix="tmsg-" ground={ground} padX={2} />
       ) : (
-        <box flexDirection="column" paddingBottom={1}>
-          {renderMsg(thread.root, true)}
+        <box flexDirection="column" paddingBottom={0}>
+          {rootDayKey ? (
+            <DayBreakDivider
+              key={`day-root-${rootDayKey}`}
+              label={formatDayBreakLabel(thread.root.createdAt, nowMs)}
+              width={rowWidth}
+              ground={ground}
+            />
+          ) : null}
+          {renderMsg(thread.root, true, { groupedWithPrev: false, marginTop: 0 })}
           {props.rootArtifact ? (
-            <box paddingLeft={2} marginBottom={1}>
+            <box paddingLeft={2} marginTop={1}>
               <ArtifactCard
                 id={THREAD_ARTIFACT_CARD_ID}
                 artifact={props.rootArtifact}
@@ -480,10 +646,12 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
               />
             </box>
           ) : null}
-          <box height={1} paddingLeft={2} marginBottom={1}>
-            <text fg={T.border} wrapMode="none">
-              {`${thread.replies.length} ${thread.replies.length === 1 ? "reply" : "replies"} `}
-              {"─".repeat(Math.max(4, innerW - 14))}
+          <box height={1} width={rowWidth} paddingLeft={2} paddingRight={2} marginTop={1} marginBottom={1}>
+            <text wrapMode="none">
+              <span fg={T.muted}>{repliesRuleLabel}</span>
+              <span fg={T.border}>
+                {"─".repeat(Math.max(4, rowWidth - 4 - displayWidth(repliesRuleLabel)))}
+              </span>
             </text>
           </box>
           {history.hiddenAboveCount > 0 ? (
@@ -494,21 +662,33 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
             </box>
           ) : null}
           {mine && mine.hiddenBefore > 0 && history.startIndex === 0
-            ? renderHidden("tgap-first", mine.hiddenBefore)
+            ? renderHidden("tgap-first", mine.hiddenBefore, 0, 1)
             : null}
-          {visibleReplies.flatMap((r, i) => {
-            const row = renderMsg(r, false);
-            const replyCard = props.artifacts?.length
-              ? resolveArtifactCardForMessage(r, props.artifacts)
-              : undefined;
-            const out = newMarker && history.startIndex + i === newMarker.afterCount ? [renderMarker(), row] : [row];
+          {replyEntries.flatMap((entry, i) => {
+            const { reply: r, showDayBreak, dayLabel, hasNewMarkerBefore, groupedWithPrev, marginTop, replyCard, hiddenAfter } = entry;
+            const out: ReactNode[] = [];
+            if (showDayBreak) {
+              out.push(
+                <DayBreakDivider
+                  key={`day-${r.id}`}
+                  label={dayLabel}
+                  width={rowWidth}
+                  ground={ground}
+                  marginTop={i === 0 ? 0 : 1}
+                />,
+              );
+            }
+            if (hasNewMarkerBefore) {
+              out.push(renderMarker(i === 0 || showDayBreak ? 0 : 1));
+            }
+            out.push(renderMsg(r, false, { groupedWithPrev, marginTop }));
             if (replyCard) {
               out.push(
-                <box key={`tcard-${r.id}`} paddingLeft={2} marginBottom={1}>
+                <box key={`tcard-${r.id}`} paddingLeft={2} marginTop={1}>
                   <ArtifactCard
                     id={replyArtifactCardId(r.id)}
                     artifact={replyCard.artifact}
-                    author={resolveDisplayAuthorName(replyCard.artifact.author, sessions ?? [])}
+                    author={resolveDisplayAuthorName(replyCard.artifact.author, effectiveSessions)}
                     innerW={innerW}
                     activeIndex={
                       panelFocused && props.selectedReplyCardAction?.messageId === r.id
@@ -528,8 +708,7 @@ const ThreadStreamBody = memo(function ThreadStreamBody(props: {
                 </box>,
               );
             }
-            const hiddenAfter = mine?.shown[history.startIndex + i]?.hiddenAfter ?? 0;
-            if (hiddenAfter > 0) out.push(renderHidden(`tgap-${r.id}`, hiddenAfter));
+            if (hiddenAfter > 0) out.push(renderHidden(`tgap-${r.id}`, hiddenAfter, 1, 0));
             return out;
           })}
         </box>
@@ -746,6 +925,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         rebuildingFilterView={props.rebuildingFilterView}
         onOpenArtifactPassage={props.onOpenArtifactPassage}
         ground={ground}
+        nowMs={props.nowMs}
         newMarker={props.newMarker}
         rootArtifact={props.rootArtifact}
         rootArtifactAuthor={props.rootArtifactAuthor}

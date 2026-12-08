@@ -315,31 +315,32 @@ describe("buildTeamPage", () => {
     post({ id: "other", channel: "hq/elsewhere", isHuman: true, rootText: "not this team" }),
   ];
 
-  it("lists threads by latest activity and folds agent messages and notices into one line", () => {
+  it("lists threads by start time ascending and folds agent messages and notices above them", () => {
     let rs = emptyReadState(BASE);
     rs = markThreadSeen(rs, "main", 376, BASE);
     const page = buildTeamPage({ threads, channel: "#hq/web", readState: rs, sessions: [] });
-    expect(page.rows.map((r) => r.id)).toEqual(["dec", "main", "second", "fold"]);
+    // All 3 threads share the default createdAt, so tie-breaker is id ascending: dec, main, second, with fold above.
+    expect(page.rows.map((r) => r.id)).toEqual(["fold", "dec", "main", "second"]);
     expect(page.threadCount).toBe(3);
-    const main = page.rows[1] as TeamThreadRow;
-    expect(main.newCount).toBe(12);
-    expect(main.latestText).toBe("consensus recorded");
-    expect((page.rows[0] as TeamThreadRow).asksYou).toBe(true);
-    const fold = page.rows[3] as TeamFoldRow;
+    const fold = page.rows[0] as TeamFoldRow;
     expect(fold).toMatchObject({ agentMessages: 2, notices: 1, expanded: false });
     expect(foldLabel(fold)).toBe("2 single posts between agents and 1 notice from hq2");
+    expect((page.rows[1] as TeamThreadRow).asksYou).toBe(true);
+    const main = page.rows[2] as TeamThreadRow;
+    expect(main.newCount).toBe(12);
+    expect(main.latestText).toBe("consensus recorded");
     // "second" and "dec" predate tracking, were never opened and changed since: each is flagged, not counted
-    expect((page.rows[2] as TeamThreadRow)).toMatchObject({ newCount: 1, newExact: false });
+    expect((page.rows[3] as TeamThreadRow)).toMatchObject({ newCount: 1, newExact: false });
     expect(main.newExact).toBe(true);
     expect(page.newTotal).toBe(14);
     expect(channelNewCount(threads, "hq/web", rs)).toBe(14);
   });
 
-  it("shows the folded posts newest first when unfolded, and never counts them as new", () => {
+  it("shows the folded posts newest first above threads when unfolded, and never counts them as new", () => {
     const rs = emptyReadState("2026-12-01T00:00:00.000Z");
     const page = buildTeamPage({ threads, channel: "hq/web", readState: rs, sessions: [], foldExpanded: true });
-    expect(page.rows.map((r) => r.id)).toEqual(["dec", "main", "second", "fold", "m2", "m1", "n1"]);
-    const m2 = page.rows[4]!;
+    expect(page.rows.map((r) => r.id)).toEqual(["fold", "m2", "m1", "n1", "dec", "main", "second"]);
+    const m2 = page.rows[1]!;
     expect(m2).toMatchObject({ kind: "agent-message", to: "web-mingus", text: "checked", replyCount: 1 });
     // every thread here was created after this baseline; the 3 folded posts add nothing
     expect(page.newTotal).toBe(1 + 388 + 6);

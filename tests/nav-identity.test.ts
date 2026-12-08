@@ -61,8 +61,8 @@ describe("the reviewer's cases (astra-board-account), ported", () => {
 
   it("gives a colleague a different author label once the current account id is known", () => {
     const { ids } = meFor("reader-a", ID_A);
-    expect(messageAuthorName(readerA, [], ids)).toBe("you");
-    expect(messageAuthorName(readerB, [], ids)).not.toBe("you");
+    expect(messageAuthorName(readerA, [], ids)).toBe("You");
+    expect(messageAuthorName(readerB, [], ids)).not.toBe("You");
     expect(messageAuthorName(readerB, [], ids)).toBe("someone");
   });
 
@@ -117,7 +117,7 @@ describe("written by me is exact", () => {
       const { ids, me } = meFor("samlopez", accountId);
       for (const by of cases) {
         const msg: BoardMessage = { ...question, by };
-        expect(messageAuthorName(by, [], ids) === "you").toBe(isByMe(msg, me));
+        expect(messageAuthorName(by, [], ids) === "You").toBe(isByMe(msg, me));
       }
     }
   });
@@ -200,7 +200,7 @@ describe("with the account id known and two human accounts on the Board", () => 
   }
 
   it("lists only my question's answer under NEW FOR YOU, started by me", () => {
-    expect(newForYou(ID_A)).toEqual([["ta", "you", 1]]);
+    expect(newForYou(ID_A)).toEqual([["ta", "You", 1]]);
   });
 
   it("names the colleague's thread as started by 'someone' when a reply in it is addressed to me", () => {
@@ -232,7 +232,7 @@ describe("with the account id known and two human accounts on the Board", () => 
     const startedBy = Object.fromEntries(
       page.rows.flatMap((r) => (r.kind === "thread" ? [[r.id, r.startedBy]] : [])),
     );
-    expect(startedBy).toEqual({ ta: "you", tb: "someone" });
+    expect(startedBy).toEqual({ ta: "You", tb: "someone" });
   });
 
   it("never offers the account id as a name someone could be addressed by", () => {
@@ -289,8 +289,8 @@ describe("the reviewer's wire-shape cases (astra-account-wire), ported", () => {
     // My message under a former user name is still mine; another account under my current user name is not, and
     // is shown by the display name the reader kept for it (never as "you", never by its id).
     const labels = thread!.replies.map((m) => messageAuthorName(m.by, [], [ID_A]));
-    expect(labels[0]).toBe("you");
-    expect(labels[1]).not.toBe("you");
+    expect(labels[0]).toBe("You");
+    expect(labels[1]).not.toBe("You");
     expect(labels[1]).not.toBe(ID_B);
     expect(thread!.replies.map((m) => m.by?.handle)).toEqual([ID_A, ID_B]);
     expect([...mineReplyIds(thread!, boardMe([userName], ID_A))]).toEqual(["r1"]);

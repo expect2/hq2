@@ -166,12 +166,14 @@ async function openApp(): Promise<RenderedTui> {
       id: "th_main",
       rootText: "Main thread",
       replyCount: 60,
+      createdAt: "2026-12-06T11:00:00.000Z",
       updatedAt: "2026-12-06T12:00:00.000Z",
     });
     const second = summary({
       id: "th_second",
       rootText: "Second thread",
       replyCount: 1,
+      createdAt: "2026-12-05T11:00:00.000Z",
       updatedAt: "2026-12-05T12:00:00.000Z",
     });
     const secondThread: BoardThread = {
@@ -292,12 +294,12 @@ describe("only mine in a thread", () => {
       await keys(tui, "m");
       await tui.settle();
       expect(tui.lastFrame()).toContain("showing 16 of 60");
-      await keys(tui, ESC, DOWN, ENTER);
+      await keys(tui, ESC, UP, ENTER);
       await tui.settle();
       expect(tui.lastFrame()).toContain("#web  /  Second thread");
       expect(tui.lastFrame()).toContain("second agent talk");
       expect(tui.lastFrame()).not.toContain("showing");
-      await keys(tui, ESC, ESC, UP, ENTER);
+      await keys(tui, ESC, ESC, DOWN, ENTER);
       await tui.settle();
       expect(tui.lastFrame()).toContain("#web  /  Main thread");
       expect(tui.lastFrame()).not.toContain("showing 16 of 60");

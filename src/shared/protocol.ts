@@ -829,6 +829,10 @@ export interface BoardThreadSummary {
   rootText?: string;
   preview: string;
   authorLabel: string;
+  /** Author label of the latest reply (when `replyCount > 0`), for `name: text` previews. */
+  latestAuthorLabel?: string;
+  /** Structured actor of the latest reply (when available), so `You` vs agent vs colleague resolves accurately. */
+  latestAuthorBy?: BoardActor;
   isHuman: boolean;
   labels: Record<string, string>;
   replyCount: number;

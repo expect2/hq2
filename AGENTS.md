@@ -52,12 +52,14 @@ Plugins are GitHub repositories or local directories containing an `hq2-plugin.j
 
 ### Permissions Model
 
-- Plugins default to read-only observation (`permissions: []`).
-- Elevated capabilities must be declared and explicitly approved (`--yes` or confirmation):
+- **Plugins are not sandboxed.** An installed plugin runs as trusted code with the user's access: its server code runs in a `hq2d` worker thread and its client views in the TUI process, and either can import Node built-ins (`node:fs`, `node:child_process`, `fetch`, …). Install only plugins you trust.
+- **Declared permissions are what `hq2` does on the plugin's behalf.** They must be declared in the manifest and explicitly approved (`--yes` or confirmation), and are recorded in `~/.hq2/plugins/lock.json`:
   - `"exec"` — `ctx.exec(cmd, args)`
   - `"network"` — outbound network access
   - `"session-control"` — `ctx.wakeSession()`, `ctx.sendKeys()`, `ctx.spawnTeam()`
   - `"board"` — `ctx.postBoard()`
+- **The host enforces them.** `PluginHost.handleWorkerCall` (`src/daemon/plugins/plugin-host.ts`) checks every worker call against `WORKER_CALL_PERMISSIONS` and the plugin's *current* approved permissions, refuses unknown methods, and refuses everything from disabled, removed or stale workers. The SDK's in-worker check (`runner.ts`) only gives early errors. `exec` and network never go through the host, so for those the approval records intent rather than a boundary. Any new host method must be added to `WORKER_CALL_PERMISSIONS`.
+- Plugin storage (`~/.hq2/plugins/storage/<id>.json`) is written `0600` in a `0700` directory.
 
 ### Server Entrypoint (`src/server.ts`)
 

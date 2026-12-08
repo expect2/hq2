@@ -178,6 +178,7 @@ function twoThreads() {
     rootText: "Main thread",
     replyCount: 3,
     preview: "th_main reply 003",
+    createdAt: "2026-12-06T11:00:00.000Z",
     updatedAt: "2026-12-06T12:00:00.000Z",
   });
   const second = summary({
@@ -187,6 +188,7 @@ function twoThreads() {
     rootText: "Second thread",
     replyCount: 1,
     preview: "th_second reply 001",
+    createdAt: "2026-12-05T11:00:00.000Z",
     updatedAt: "2026-12-05T12:00:00.000Z",
   });
   return { main, second };
@@ -357,28 +359,27 @@ describe("threads-first navigation", () => {
       await tui.settle();
       await tui.settle();
       const page = tui.lastFrame();
-      // Threads, newest activity first
-      const iHuman = page.indexOf("Good morning, what did you get done?");
-      const iKick = page.indexOf("Kickoff plan for the week");
-      expect(iHuman).toBeGreaterThan(0);
-      expect(iKick).toBeGreaterThan(iHuman);
-      expect(page).toContain("latest answer to the morning question");
-      expect(page).toContain("started by you");
-      expect(page).toContain("started by monk");
-      // One folded line under them, with the right counts, and none of the folded posts on screen
+      // Threads sorted by start time ascending (kickoff 05:00 above human 06:00), with folded agent posts above them
       const iFold = page.indexOf("30 single posts between agents and 1 notice from hq2");
-      expect(iFold).toBeGreaterThan(iKick);
+      const iKick = page.indexOf("Kickoff plan for the week");
+      const iHuman = page.indexOf("Good morning, what did you get done?");
+      expect(iFold).toBeGreaterThan(0);
+      expect(iKick).toBeGreaterThan(iFold);
+      expect(iHuman).toBeGreaterThan(iKick);
+      expect(page).toContain("latest answer to the morning question");
+      expect(page).toMatch(/You · \S+.* · 5 replies/);
+      expect(page).toMatch(/monk · \S+.* · 2 replies/);
       expect(page).toContain("Enter to read them");
       expect(page).not.toContain("AGENT_NOTE_");
       expect(page).not.toContain("[quota warning]");
       // New counts: 5 replies to the human's thread, and the kickoff with its 2 replies (3). The 31 folded posts,
-      // all just as recent, add nothing: on the rows and next to the team in the list.
-      expect(page).toContain("5 replies · 5 new");
-      expect(page).toContain("2 replies · 3 new");
+      // all just as recent, add nothing: on the rows (`● new`) and next to the team in the list.
+      expect(page).toContain("● new");
       expect(page).toMatch(/#web\s+8 new/);
 
-      // Down, Down from the box reaches the folded line; Enter unfolds it, newest first, saying who wrote to whom
-      await keys(tui, DOWN, DOWN);
+      // Starting on the latest-started thread (human), Up, Up from the box reaches the folded line; Enter unfolds it,
+      // newest first, saying who wrote to whom
+      await keys(tui, UP, UP);
       expect(tui.lastFrame()).toContain("▸ 30 single posts between agents");
       await keys(tui, ENTER);
       const open = tui.lastFrame();
@@ -429,12 +430,12 @@ describe("threads-first navigation", () => {
     try {
       await tui.settle();
       await tui.settle();
-      // Two threads: the page is shown (a single thread would have opened), the newest is lit, the box is ready
+      // Two threads: the page is shown (a single thread would have opened), the latest-started is lit at the bottom
       expect(tui.lastFrame()).toContain("TYPING");
       expect(tui.lastFrame()).toContain("▸ Main thread");
       expect(tui.lastFrame()).toContain("New thread in #web");
 
-      await keys(tui, DOWN);
+      await keys(tui, UP);
       expect(tui.lastFrame()).toContain("▸ Second thread");
       expect(tui.lastFrame()).toContain("TYPING");
       await keys(tui, ENTER);
@@ -447,7 +448,7 @@ describe("threads-first navigation", () => {
       // Back with ← (empty box); → opens the lit thread just like Enter
       await keys(tui, LEFT);
       expect(tui.lastFrame()).toContain("▸ Second thread");
-      await keys(tui, UP, RIGHT);
+      await keys(tui, DOWN, RIGHT);
       await tui.settle();
       expect(tui.lastFrame()).toContain("#web  /  Main thread");
       await keys(tui, LEFT);
@@ -470,7 +471,17 @@ describe("threads-first navigation", () => {
     const snap = webSnapshot();
     const backend = makeBackend(snap, {
       listBoardThreads: async () => [main, second],
-      readBoardThread: async (id: string) => threadOf(id === "th_main" ? main : second),
+      readBoardThread: async (id: string) => {
+        const th = threadOf(id === "th_main" ? main : second);
+        if (id === "th_main") {
+          // Alternate speakers across replies so the 12 unseen replies span multiple speaker turns and exceed one viewport.
+          th.replies = th.replies.map((r, i) => ({
+            ...r,
+            by: { profile: i % 2 === 0 ? "web-monk" : "web-dizzy" },
+          }));
+        }
+        return th;
+      },
     });
     const tui = await renderTui(
       <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
@@ -520,7 +531,7 @@ describe("threads-first navigation", () => {
       expect(tui.lastFrame()).toContain("#web  /  Main thread");
 
       // The other thread has an empty box: ← there is one step back, to the team's page with that thread lit
-      await keys(tui, ESC, ESC, DOWN, ENTER);
+      await keys(tui, ESC, ESC, UP, ENTER);
       await tui.settle();
       expect(tui.lastFrame()).toContain("#web  /  Second thread");
       expect(boxText(tui)).toBe("");
@@ -586,7 +597,7 @@ describe("threads-first navigation", () => {
       rootText: "Main thread",
       replyCount: 392,
       preview: "th_main reply 392",
-      createdAt: "2026-12-04T06:00:00.000Z",
+      createdAt: "2026-12-06T06:00:00.000Z",
       updatedAt: "2026-12-06T23:00:00.000Z",
     });
     const second = twoThreads().second;
@@ -597,7 +608,17 @@ describe("threads-first navigation", () => {
     const snap = makeSnapshot({ teams: [RED, WEB], sessions: [keith, monk], workspace: ws });
     const backend = makeBackend(snap, {
       listBoardThreads: async () => [main, second],
-      readBoardThread: async (id: string) => threadOf(id === "th_main" ? main : second),
+      readBoardThread: async (id: string) => {
+        const th = threadOf(id === "th_main" ? main : second);
+        if (id === "th_main") {
+          // Alternate speakers across replies so the 12 unseen replies span multiple speaker turns and exceed one viewport.
+          th.replies = th.replies.map((r, i) => ({
+            ...r,
+            by: { profile: i % 2 === 0 ? "web-monk" : "web-dizzy" },
+          }));
+        }
+        return th;
+      },
     });
     let seeded = emptyReadState(LONG_AGO);
     seeded = markThreadSeen(seeded, "th_main", 380, "2026-12-06T12:00:00.000Z");
@@ -615,11 +636,12 @@ describe("threads-first navigation", () => {
       expect(tui.lastFrame()).toMatch(/#web\s+12 new/);
       expect(tui.lastFrame()).not.toMatch(/#red\s+\d+ new/);
 
-      // The list: #red, keith, #web. Open #web: its page, the busy thread first with its count.
+      // The list: #red, keith, #web. Open #web: its page, latest-started thread lit with ● new.
       await keys(tui, LEFT, DOWN, DOWN, ENTER);
       await tui.settle();
       expect(tui.lastFrame()).toContain("New thread in #web");
-      expect(tui.lastFrame()).toContain("392 replies · 12 new");
+      expect(tui.lastFrame()).toContain("392 replies");
+      expect(tui.lastFrame()).toContain("● new");
       expect(tui.lastFrame()).toContain("▸ Main thread");
 
       // Opening it lands on the line before the first unseen reply (381), with the last seen one (380) above it
@@ -660,7 +682,7 @@ describe("threads-first navigation", () => {
       // The line stays where it was while the thread is open
       await keys(tui, ESC, ESC);
       expect(tui.lastFrame()).toContain("▸ Main thread");
-      expect(tui.lastFrame()).not.toContain("12 new");
+      expect(tui.lastFrame()).not.toContain("● new");
       expect(tui.lastFrame()).toContain("392 replies");
     } finally {
       tui.unmount();
@@ -771,6 +793,7 @@ describe("threads-first navigation", () => {
       id: "th_dec",
       rootText: "Ship the canary today?",
       labels: { status: "open", request: "decision" },
+      createdAt: "2026-12-06T13:00:00.000Z",
       updatedAt: "2026-12-06T13:00:00.000Z",
     });
     const snap = webSnapshot();
@@ -802,9 +825,11 @@ describe("threads-first navigation", () => {
     try {
       await tui.settle();
       await tui.settle();
-      // The decision is the newest thread: lit, marked "asks you"; the list counts it for Activity and the team
-      const row = tui.lastFrame().split("\n").find((l) => l.includes("▸ Ship the canary today?"));
-      expect(row).toContain("asks you");
+      // The decision is the latest-started thread: lit at bottom, marked "asks you" on its meta line; the list counts it
+      const frameLines = tui.lastFrame().split("\n");
+      const titleIdx = frameLines.findIndex((l) => l.includes("▸ Ship the canary today?"));
+      expect(titleIdx).toBeGreaterThan(-1);
+      expect(frameLines[titleIdx + 1]).toContain("asks you");
       expect(tui.lastFrame()).toMatch(/Activity\s+1 needs you/);
       expect(tui.lastFrame()).toMatch(/#web\s+asks you/);
 
@@ -830,7 +855,7 @@ describe("threads-first navigation", () => {
       expect(tui.lastFrame()).not.toContain("asks you");
 
       // A reply in an ordinary thread settles nothing
-      await keys(tui, DOWN, ENTER);
+      await keys(tui, UP, ENTER);
       await tui.settle();
       expect(tui.lastFrame()).toContain("#web  /  Main thread");
       for (const ch of "ok") await keys(tui, ch);

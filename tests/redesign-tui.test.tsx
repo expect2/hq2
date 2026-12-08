@@ -1029,15 +1029,15 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(replyAuthor).toBeGreaterThan(rule);
       expect(at("MUST NOT appear under ella's root post")).toBeGreaterThan(replyAuthor);
 
-      // Back on the team's page, the thread's row is titled by the first post's first line only; the latest reply
-      // is its own line under it and is never appended to the title.
+      // Back on the team's page, the thread's row is titled by the first post's first line only; the meta line carries
+      // author + reply count, and the latest reply sits on its own dim line under it (never appended to the title).
       await keys(tui, ESC, ESC);
       const page = tui.lastFrame().split("\n");
-      const titleRow = page.find((l) => l.includes("▸ Root proposal line one."));
-      expect(titleRow).toBeDefined();
-      expect(titleRow).not.toContain("MUST NOT");
-      expect(titleRow).toContain("1 reply");
-      expect(page.some((l) => l.includes("started by ella"))).toBe(true);
+      const titleIdx = page.findIndex((l) => l.includes("▸ Root proposal line one."));
+      expect(titleIdx).toBeGreaterThan(-1);
+      expect(page[titleIdx]).not.toContain("MUST NOT");
+      expect(page[titleIdx + 1]).toContain("ella ·");
+      expect(page[titleIdx + 1]).toContain("1 reply");
     } finally {
       tui.unmount();
     }
@@ -2331,10 +2331,13 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
       expect(postBoardMessage).toHaveBeenCalledWith("hq/alpha", "main0-quick green train");
 
-      // The team's page lists its 80 threads, newest activity first, so the 700-reply thread (#80) is the lit row.
-      // With the box empty again, Enter opens it (no mode switch, no 79 Down presses).
-      expect(tui.lastFrame()).toContain("▸ Channel post 80");
+      // Slack-style order: the newly started thread appears at the bottom right above the box (lit),
+      // with the 700-reply thread (#80) directly above it. Up + Enter opens #80 (no mode switch, no 79 presses).
+      expect(tui.lastFrame()).toContain("▸ main0-quick green train");
+      expect(tui.lastFrame()).toContain("Channel post 80");
       expect(tui.lastFrame()).toContain("700 replies");
+      await keys(tui, "\x1b[A");
+      expect(tui.lastFrame()).toContain("▸ Channel post 80");
       await keys(tui, "\r");
       await tui.settle();
       await tui.settle();
@@ -2437,23 +2440,23 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     );
     try {
       await tui.settle();
-      // The team's page lists the newest thread first: StreamMsg-60 on top and lit, StreamMsg-01 far below
+      // Slack-style order: latest-started StreamMsg-60 is at the bottom and lit, StreamMsg-01 far above
       expect(tui.lastFrame()).toContain("▸ StreamMsg-60");
       expect(tui.lastFrame()).not.toContain("StreamMsg-01");
 
-      // (a) PgDn while TYPING scrolls the list of threads and DOES NOT snap back!
-      await keys(tui, PGDN, PGDN);
+      // (a) PgUp while TYPING scrolls the list of threads up and DOES NOT snap back!
+      await keys(tui, PGUP, PGUP);
       await tui.settle();
       expect(tui.lastFrame()).not.toContain("StreamMsg-60");
       expect(tui.lastFrame()).toContain("TYPING");
 
-      // Esc stops typing (`READING` pill); `G` goes to the last thread, `g` back to the first
+      // Esc stops typing (`READING` pill); `g` goes to the first thread (oldest), `G` back to the last (latest-started)
       await keys(tui, ESC);
       expect(tui.lastFrame()).toContain("READING");
-      await keys(tui, "G");
+      await keys(tui, "g");
       expect(tui.lastFrame()).toContain("▸ StreamMsg-01");
       expect(tui.lastFrame()).not.toContain("StreamMsg-60");
-      await keys(tui, "g");
+      await keys(tui, "G");
       expect(tui.lastFrame()).toContain("▸ StreamMsg-60");
       expect(tui.lastFrame()).not.toContain("StreamMsg-01");
 
@@ -5027,12 +5030,12 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       const typingRows = channelFrame.split("\n").filter((l) => l.includes("someone is typing…"));
       expect(typingRows).toHaveLength(2);
       expect(channelFrame).toMatch(/#atlas\s+typing…/);
-      // Newest activity first: "Open thread" (08:00) above "Other thread" (07:55)
-      expect(channelFrame.indexOf("▸ Open thread")).toBeGreaterThan(0);
-      expect(channelFrame.indexOf("Other thread")).toBeGreaterThan(channelFrame.indexOf("▸ Open thread"));
+      // Start-time ascending: "Other thread" (07:55) above "Open thread" (08:00, latest-started & lit at bottom)
+      expect(channelFrame.indexOf("Other thread")).toBeGreaterThan(0);
+      expect(channelFrame.indexOf("▸ Open thread")).toBeGreaterThan(channelFrame.indexOf("Other thread"));
 
-      // 2. Open th_other (second row: Down, Enter from the box) -> its thread MUST attribute ONLY wayne (not ella, who is on th_open!)
-      await keys(tui, DOWN, "\r");
+      // 2. Open th_other (row above: Up, Enter from the box) -> its thread MUST attribute ONLY wayne (not ella, who is on th_open!)
+      await keys(tui, "\x1b[A", "\r");
       await tui.settle();
       await tui.settle();
       expect(tui.lastFrame()).toContain("#atlas  /  Other thread where wayne is working");
@@ -5045,8 +5048,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(splitRight()).toContain("wayne is typing…");
       expect(splitRight()).not.toContain("ella is typing…");
 
-      // 3. ← from the empty box goes back to the team's threads; Up, Enter opens th_open -> its thread MUST attribute ONLY ella (not wayne!)
-      await keys(tui, "\x1b[D", "\x1b[A", "\r");
+      // 3. ← from the empty box goes back to the team's threads; Down, Enter opens th_open -> its thread MUST attribute ONLY ella (not wayne!)
+      await keys(tui, "\x1b[D", DOWN, "\r");
       await tui.settle();
       await tui.settle();
       expect(tui.lastFrame()).toContain("#atlas  /  Open thread for typing test");
@@ -5293,19 +5296,19 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).toContain("New thread in #atlas");
       expect(tui.lastFrame()).toContain("▸ Existing kickoff post");
 
-      // 1. A new thread started from the page's box appears IMMEDIATELY as the top row, marked sending…, while the RPC is still held
+      // 1. A new thread started from the page's box appears IMMEDIATELY at the bottom right above the box (lit), marked sending…, while the RPC is still held
       tui.stdin.write("OPTIMISTIC_CHANNEL_POST\r");
       await tui.settle();
       const pendingPostFrame = tui.lastFrame();
       const pendingLines = pendingPostFrame.split("\n");
       const pendingRow = pendingLines.findIndex((l) => l.includes("OPTIMISTIC_CHANNEL_POST"));
       expect(pendingRow).toBeGreaterThan(0);
-      expect(pendingRow).toBeLessThan(pendingLines.findIndex((l) => l.includes("Existing kickoff post")));
+      expect(pendingRow).toBeGreaterThan(pendingLines.findIndex((l) => l.includes("Existing kickoff post")));
       expect(pendingLines[pendingRow + 1]).toContain("sending…");
 
-      // Trying to open the still-sending thread (Up to its row, Enter) says so calmly & never reads a thread
+      // Trying to open the still-sending thread (already lit, Enter) says so calmly & never reads a thread
       const readsBefore = readBoardThread.mock.calls.length;
-      await keys(tui, "\x1b[A", "\r");
+      await keys(tui, "\r");
       await tui.settle();
       expect(tui.lastFrame()).toContain("That message is still being sent");
       expect(tui.lastFrame()).toContain("New thread in #atlas");
@@ -5490,9 +5493,9 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       const afterThreadWheel = tui.lastFrame();
       expect(afterThreadWheel).toContain("Follow mode stopped");
       expect(afterThreadWheel).not.toContain("THREAD_REP_34");
-      expect(afterThreadWheel).toContain("THREAD_REP_22");
+      expect(afterThreadWheel).toContain("THREAD_REP_05");
 
-      // Esc: back to the team's threads (reading), then wheel DOWN over that list (col 60, row 10) scrolls it
+      // Esc: back to the team's threads (reading, latest-started CHAN_MSG_34 at bottom), then wheel UP over that list (col 60, row 10) scrolls up
       await keys(tui, ESC);
       await tui.settle();
       const visibleThreads = () =>
@@ -5500,14 +5503,14 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tui.lastFrame()).toContain("▸ CHAN_MSG_34");
       expect(Math.min(...visibleThreads())).toBeGreaterThan(20);
       for (let i = 0; i < 35; i++) {
-        tui.stdin.write("\x1b[<65;60;10M");
+        tui.stdin.write("\x1b[<64;60;10M");
       }
       await tui.settle();
       expect(tui.lastFrame()).not.toContain("CHAN_MSG_34");
       expect(Math.min(...visibleThreads())).toBeLessThan(20);
-      // and wheel UP brings the newest thread back
+      // and wheel DOWN brings the latest-started thread back
       for (let i = 0; i < 60; i++) {
-        tui.stdin.write("\x1b[<64;60;10M");
+        tui.stdin.write("\x1b[<65;60;10M");
       }
       await tui.settle();
       expect(tui.lastFrame()).toContain("CHAN_MSG_34");

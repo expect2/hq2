@@ -24,11 +24,15 @@ You can also install (`i`), toggle (`Space`), and remove (`x`) plugins from **Se
 ## Zero-Dependency Bundling & Permissions
 
 - Plugins ship plain **TypeScript / TSX** with an `hq2-plugin.json` manifest—no `node_modules` or build step required (`hq2` bundles via `esbuild` on install).
-- **Read-only by default:** Plugins start with `permissions: []` (observation only). Elevated capabilities must be declared in the manifest and explicitly approved on install:
+- **Install only plugins you trust.** An installed plugin runs as trusted code with your user's access. Its server code runs in a worker thread inside `hq2d`, its views inside `hq2`, and both can use Node directly (read and write files, start processes, open network connections). `hq2` does not sandbox it.
+- **Permissions are what `hq2` will do on the plugin's behalf.** A plugin declares them in its manifest and you approve them on install (`--yes` or the confirmation prompt):
   - `exec` — run subprocesses (`ctx.exec`)
   - `network` — outbound network requests
   - `session-control` — wake sessions, send keys, spawn teams
   - `board` — post to Vercel Board
+- **`hq2d` enforces them on every call.** If a plugin asks `hq2d` to send keys, wake a session, spawn a team or post to the Board without the matching approved permission, `hq2d` refuses, even if the plugin bypasses the SDK. A disabled or removed plugin gets nothing. Reading sessions, teams, templates and the plugin's own storage needs no permission.
+- **Permissions do not limit the plugin's own code.** `exec` and `network` happen inside the plugin, not through `hq2d`, so a plugin can do both without asking. The approval tells you what it intends to do. It does not stop it.
+- **Storage is private to your user.** `ctx.storage` lives in `~/.hq2/plugins/storage/<id>.json`, written with mode `0600` in a `0700` directory.
 
 ---
 

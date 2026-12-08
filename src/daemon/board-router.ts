@@ -1899,6 +1899,12 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
     const authorLabel = root.by?.profile
       ? `@${root.by.profile}`
       : root.by?.handle ?? root.by?.name ?? "human";
+    const latestReply = replies.at(-1);
+    const latestAuthorLabel = latestReply
+      ? latestReply.by?.profile
+        ? `@${latestReply.by.profile}`
+        : latestReply.by?.handle ?? latestReply.by?.name ?? "human"
+      : undefined;
 
     summaries.push({
       id: root.id,
@@ -1907,6 +1913,8 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
       rootText: root.text,
       preview: latest.text.replace(/\s+/g, " ").trim().slice(0, 140),
       authorLabel,
+      ...(latestAuthorLabel ? { latestAuthorLabel } : {}),
+      ...(latestReply?.by ? { latestAuthorBy: latestReply.by } : {}),
       isHuman: !root.by?.profile,
       labels: root.labels ?? {},
       replyCount: Math.max(replies.length, root.replyCount ?? 0),
