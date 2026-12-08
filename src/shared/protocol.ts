@@ -161,6 +161,20 @@ export interface TeleportMoveRecord {
   startedAt: string;
   updatedAt: string;
   error?: string;
+  /** Number of queued protocol prompts already captured in the exported bundle (for late-arrival delta). */
+  exportedQueueCount?: number;
+  /** Wakeup IDs already captured in the exported bundle (for late-arrival delta). */
+  exportedWakeupIds?: string[];
+  /** Late protocol prompts that arrived on source after export, persisted until delivered to target. */
+  pendingLateMessages?: PersistedQueuedPrompt[];
+  /** Late Board wakeups that arrived on source after export, persisted until delivered to target. */
+  pendingLateWakeups?: WakeupEvent[];
+  /** Move IDs whose late arrivals were already delivered on target (idempotent dedupe across restarts). */
+  deliveredLateMoveIds?: string[];
+  /** True when the target transcript on disk was staged by this in-flight import (safe to clean up or overwrite on retry). */
+  stagedByTeleport?: boolean;
+  /** Target transcript path staged during this in-flight import attempt. */
+  stagedTranscriptPath?: string;
 }
 
 export interface TeleportSessionParams {

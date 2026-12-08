@@ -199,6 +199,7 @@ import {
 } from "./ssh-host.js";
 import {
   TeleportCoordinator,
+  type TeleportDeliverLateParams,
   type TeleportExportParams,
   type TeleportFinalizeParams,
   type TeleportImportParams,
@@ -10284,6 +10285,10 @@ export class Hq2Daemon {
         return this.teleportCoordinator.handleTeleportImport(params as TeleportImportParams);
       case "session.teleportFinalize":
         return this.teleportCoordinator.handleTeleportFinalize(params as TeleportFinalizeParams);
+      case "session.teleportDeliverLate":
+        return this.teleportCoordinator.handleTeleportDeliverLate(
+          params as TeleportDeliverLateParams,
+        );
       case "session.teleportReconcile":
         return this.teleportCoordinator.handleTeleportReconcile(params as TeleportReconcileParams);
       case "session.capture":

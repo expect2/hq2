@@ -1088,4 +1088,395 @@ describe("Wave 2A: Daemon Teleport Coordinator, Crash-Safe Cutover & Remote Help
       ),
     ).toBe(true);
   });
+
+  it("delivers late human messages and Board wakeups arriving during import commit exactly once without loss (Astra _26)", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-late-")));
+    const localHome = join(base, "home-local");
+    const repoDir = join(localHome, "work-late");
+    mkdirSync(repoDir, { recursive: true });
+
+    const sess = makeClaudeSession({
+      id: "s_late",
+      name: "miles-late",
+      cwd: repoDir,
+      harnessSessionId: "sid-late",
+    });
+    seedClaudeTranscript(localHome, repoDir, "sid-late");
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [sess] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    let humanReceipt: { delivered: boolean; queued: boolean } | undefined;
+    let wakeupReceipt: { delivered: boolean; queued: boolean } | undefined;
+
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = async () => {
+      // Exact Astra _26 race: human correction + Board wakeup arrive on source AFTER export,
+      // while destination is inside handleTeleportImport before committing!
+      humanReceipt = await pair.localDaemon.sendInputToSession(
+        sess.id,
+        "keep this correction",
+        { textOnly: true },
+      );
+      wakeupReceipt = await pair.localDaemon.sendWakeupToSession(sess.id, {
+        id: "wk_late_1",
+        channel: "core-sync",
+        threadId: "th_late_1",
+        messageId: "msg_late_1",
+        reason: "mention",
+        summary: "Late board mention",
+        receivedAt: "2026-12-08T10:50:00.000Z",
+        isHuman: true,
+      });
+    };
+
+    const res = await pair.localDaemon.teleportSession({
+      target: sess.id,
+      toHost: "remote",
+      gitMode: "none",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(humanReceipt).toMatchObject({ queued: true });
+    expect(wakeupReceipt).toMatchObject({ queued: true });
+
+    // Destination MUST have received the late human correction and late Board wakeup ONCE!
+    expect(
+      pair.remoteDaemon.protocolManager.getQueueSnapshot(sess.id).map((m) => m.text),
+    ).toEqual(["keep this correction"]);
+
+    const remoteSess = (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === sess.id,
+    )!;
+    expect(remoteSess.queuedWakeups.map((w) => w.id)).toEqual(["wk_late_1"]);
+
+    // Source move record is cleaned up after confirmed late delivery
+    expect(
+      (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.teleportMoves?.[sess.id],
+    ).toBeUndefined();
+
+    // Replaying teleportDeliverLate with the same moveId MUST be an idempotent no-op (no duplicates!)
+    const replay = await pair.remoteDaemon.teleportCoordinator.handleTeleportDeliverLate({
+      sessionId: sess.id,
+      moveId: res.moved[0]!.moveId,
+      expectedGeneration: res.moved[0]!.generation,
+      queuedMessages: [{ text: "keep this correction" }],
+      queuedWakeups: [
+        {
+          id: "wk_late_1",
+          channel: "core-sync",
+          threadId: "th_late_1",
+          messageId: "msg_late_1",
+          reason: "mention",
+          summary: "Late board mention",
+          receivedAt: "2026-12-08T10:50:00.000Z",
+          isHuman: true,
+        },
+      ],
+    });
+    expect(replay.alreadyDelivered).toBe(true);
+    expect(replay.deliveredMessages).toBe(0);
+    expect(replay.deliveredWakeups).toBe(0);
+    expect(
+      pair.remoteDaemon.protocolManager.getQueueSnapshot(sess.id).map((m) => m.text),
+    ).toEqual(["keep this correction"]);
+    expect(remoteSess.queuedWakeups.map((w) => w.id)).toEqual(["wk_late_1"]);
+  });
+
+  it("delivers late messages arriving after a dropped-ack crash exactly once on reconnect/reconcile without duplicating on replay", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-late-drop-")));
+    const localHome = join(base, "home-local");
+    const repoDir = join(localHome, "work-late-drop");
+    mkdirSync(repoDir, { recursive: true });
+
+    const sess = makeClaudeSession({
+      id: "s_late_drop",
+      name: "miles-late-drop",
+      cwd: repoDir,
+      harnessSessionId: "sid-late-drop",
+    });
+    seedClaudeTranscript(localHome, repoDir, "sid-late-drop");
+
+    let dropAfterOnce = true;
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [sess] },
+      onRpc: (method) => {
+        if (method === "session.teleportImport" && dropAfterOnce) {
+          dropAfterOnce = false;
+          return "drop-after";
+        }
+        return "pass";
+      },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // Seed one pre-export queued message so we also prove pre-export items are NOT duplicated
+    pair.localDaemon.protocolManager.restoreQueue(sess, [
+      { text: "pre-export prompt", source: { kind: "human", label: "meir" } },
+    ]);
+
+    // Trigger teleport: target commits gen 1, then transport drops before ack returns!
+    await expect(
+      pair.localDaemon.teleportSession({
+        target: sess.id,
+        toHost: "remote",
+        gitMode: "none",
+      }),
+    ).rejects.toThrow();
+
+    // Keep remote partitioned while a late human correction arrives on fenced source!
+    pair.loopback.setOffline(true);
+    const lateReceipt = await pair.localDaemon.sendInputToSession(
+      sess.id,
+      "late correction during partition",
+      { textOnly: true },
+    );
+    expect(lateReceipt).toMatchObject({ queued: true });
+
+    // Reconnect and reconcile -> source retires AND forwards ONLY the late correction to destination!
+    pair.loopback.setOffline(false);
+    await pair.localDaemon["remoteProxies"].get("remote")!.connect();
+    await pair.localDaemon.reconcileTeleportMoves("remote");
+
+    expect(
+      (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.some(
+        (s) => s.id === sess.id,
+      ),
+    ).toBe(false);
+    expect(
+      pair.remoteDaemon.protocolManager.getQueueSnapshot(sess.id).map((m) => m.text),
+    ).toEqual(["pre-export prompt", "late correction during partition"]);
+
+    // Replaying reconcile MUST NOT duplicate either message!
+    await pair.localDaemon.reconcileTeleportMoves("remote");
+    expect(
+      pair.remoteDaemon.protocolManager.getQueueSnapshot(sess.id).map((m) => m.text),
+    ).toEqual(["pre-export prompt", "late correction during partition"]);
+  });
+
+  it("recovers cleanly on retry after an abandoned import staged a Claude transcript while still refusing unrelated pre-existing transcripts (Astra _28)", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-abandoned-")));
+    const localHome = join(base, "home-local");
+    const remoteHome = join(base, "home-remote");
+    const localRepo = join(localHome, "work-retry");
+    const remoteRepo = join(remoteHome, "work-retry");
+    mkdirSync(localRepo, { recursive: true });
+
+    const sess = makeClaudeSession({
+      id: "s_retry",
+      name: "miles-retry",
+      cwd: localRepo,
+      harnessSessionId: "sid-retry",
+    });
+    const unrelatedSess = makeClaudeSession({
+      id: "s_unrelated",
+      name: "miles-unrelated",
+      cwd: localRepo,
+      harnessSessionId: "sid-unrelated",
+    });
+    seedClaudeTranscript(localHome, localRepo, "sid-retry", "Retryable transcript");
+    seedClaudeTranscript(localHome, localRepo, "sid-unrelated", "Source transcript");
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [sess, unrelatedSess] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // 1. Interrupt import at onBeforeImportCommit AFTER Claude transcript has been written on target
+    const remoteStagedPath = join(
+      remoteHome,
+      ".claude",
+      "projects",
+      encodeClaudeProjectKey(remoteRepo),
+      "sid-retry.jsonl",
+    );
+    let sawStagedFileDuringAttempt1 = false;
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = () => {
+      sawStagedFileDuringAttempt1 = existsSync(remoteStagedPath);
+      throw new Error("Simulated interruption after staging transcript");
+    };
+
+    await expect(
+      pair.localDaemon.teleportSession({
+        target: sess.id,
+        toHost: "remote",
+        gitMode: "none",
+      }),
+    ).rejects.toThrow(/Simulated interruption after staging transcript/);
+    expect(sawStagedFileDuringAttempt1).toBe(true);
+    // Catch block cleaned up the staged transcript so it doesn't collide on retry!
+    expect(existsSync(remoteStagedPath)).toBe(false);
+
+    // 2. Also simulate a hard-crash orphan where the staged file remained on disk with stagedByTeleport: true
+    seedClaudeTranscript(remoteHome, remoteRepo, "sid-retry", "Orphaned staged file");
+    const remoteState = (pair.remoteDaemon as unknown as { state: Hq2DaemonState }).state;
+    remoteState.teleportMoves = {
+      ...(remoteState.teleportMoves ?? {}),
+      [sess.id]: {
+        moveId: "tp_orphan",
+        sessionId: sess.id,
+        sessionName: sess.name,
+        sourceHost: "local",
+        targetHost: "remote",
+        fromGeneration: 0,
+        toGeneration: 1,
+        phase: "importing",
+        stagedByTeleport: true,
+        stagedTranscriptPath: remoteStagedPath,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    };
+
+    // Normal retry (NO forceOverwrite!) MUST succeed cleanly over the orphaned staged file!
+    pair.remoteDaemon.teleportCoordinator.onBeforeImportCommit = undefined;
+    const retryRes = await pair.localDaemon.teleportSession({
+      target: sess.id,
+      toHost: "remote",
+      gitMode: "none",
+    });
+    expect(retryRes.ok).toBe(true);
+    expect(retryRes.moved[0]!.resumeMode).toBe("native");
+    expect(readFileSync(remoteStagedPath, "utf8")).toContain("Retryable transcript");
+
+    // 3. Unrelated pre-existing transcript on target MUST still be refused without forceOverwrite and left intact!
+    const unrelatedRemotePath = seedClaudeTranscript(
+      remoteHome,
+      remoteRepo,
+      "sid-unrelated",
+      "PRE-EXISTING UNRELATED DATA",
+    );
+    await expect(
+      pair.localDaemon.teleportSession({
+        target: unrelatedSess.id,
+        toHost: "remote",
+        gitMode: "none",
+      }),
+    ).rejects.toThrow(/Existing Claude transcript found/i);
+    expect(readFileSync(unrelatedRemotePath, "utf8")).toContain("PRE-EXISTING UNRELATED DATA");
+  });
+
+  it("refuses handleTeleportFinalize with mismatched moveId, mismatched expectedGeneration, or missing pendingTeleportMove (Astra _28)", async () => {
+    const base = realpathSync(mkdtempSync(join("/tmp", "hq2-tp-guard-fin-")));
+    const localHome = join(base, "home-local");
+    const localRepo = join(localHome, "work-fin");
+    mkdirSync(localRepo, { recursive: true });
+
+    const liveSess = makeClaudeSession({
+      id: "s_fin_live",
+      name: "miles-fin",
+      cwd: localRepo,
+      harnessSessionId: "sid-fin",
+    });
+    const fencedSess = makeClaudeSession({
+      id: "s_fin_fenced",
+      name: "evans-fin",
+      cwd: localRepo,
+      harnessSessionId: "sid-fin-2",
+      pendingTeleportMove: {
+        moveId: "tp_expected",
+        targetHost: "remote",
+        nextGeneration: 2,
+        phase: "exported",
+      },
+    });
+
+    const pair = await createDaemonPair(base, {
+      localState: { sessions: [liveSess, fencedSess] },
+    });
+    cleanups.push(async () => {
+      await pair.localDaemon.shutdown({ stopSessions: true });
+      await pair.remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // 1. Live session with NO pendingTeleportMove refuses both commit and abort
+    await expect(
+      pair.localDaemon.teleportCoordinator.handleTeleportFinalize({
+        sessionId: liveSess.id,
+        moveId: "tp_bogus",
+        action: "commit",
+        expectedGeneration: 1,
+      }),
+    ).rejects.toThrow(/no pending teleport move/i);
+    await expect(
+      pair.localDaemon.teleportCoordinator.handleTeleportFinalize({
+        sessionId: liveSess.id,
+        moveId: "tp_bogus",
+        action: "abort",
+      }),
+    ).rejects.toThrow(/no pending teleport move/i);
+    expect(
+      (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.some(
+        (s) => s.id === liveSess.id,
+      ),
+    ).toBe(true);
+
+    // 2. Fenced session refuses mismatched moveId (install active fence after initial connect)
+    const liveFenced = (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === fencedSess.id,
+    )!;
+    liveFenced.pendingTeleportMove = {
+      moveId: "tp_expected",
+      targetHost: "remote",
+      nextGeneration: 2,
+      phase: "exported",
+    };
+
+    await expect(
+      pair.localDaemon.teleportCoordinator.handleTeleportFinalize({
+        sessionId: fencedSess.id,
+        moveId: "tp_wrong_id",
+        action: "commit",
+        expectedGeneration: 2,
+      }),
+    ).rejects.toThrow(/moveId mismatch/i);
+    await expect(
+      pair.localDaemon.teleportCoordinator.handleTeleportFinalize({
+        sessionId: fencedSess.id,
+        moveId: "tp_wrong_id",
+        action: "abort",
+        expectedGeneration: 2,
+      }),
+    ).rejects.toThrow(/moveId mismatch/i);
+
+    // 3. Fenced session refuses mismatched expectedGeneration
+    await expect(
+      pair.localDaemon.teleportCoordinator.handleTeleportFinalize({
+        sessionId: fencedSess.id,
+        moveId: "tp_expected",
+        action: "commit",
+        expectedGeneration: 99,
+      }),
+    ).rejects.toThrow(/generation mismatch/i);
+    await expect(
+      pair.localDaemon.teleportCoordinator.handleTeleportFinalize({
+        sessionId: fencedSess.id,
+        moveId: "tp_expected",
+        action: "abort",
+        expectedGeneration: 99,
+      }),
+    ).rejects.toThrow(/generation mismatch/i);
+
+    // Fenced session MUST remain completely untouched after all rejected calls!
+    const untouched = (pair.localDaemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+      (s) => s.id === fencedSess.id,
+    );
+    expect(untouched).toBeDefined();
+    expect(untouched!.pendingTeleportMove?.moveId).toBe("tp_expected");
+    expect(untouched!.pendingTeleportMove?.nextGeneration).toBe(2);
+  });
 });
