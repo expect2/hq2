@@ -304,7 +304,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
         />
       </FieldRow>
       <FieldRow
-        label="Antigravity: post & message without asking"
+        label="Antigravity & Grok: post without asking"
         labelWidth={agyLabelW}
         focused={focused === 4}
       >
@@ -342,7 +342,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       )}
 
       <Note
-        text="Board replies, posts, messages and artifacts by Antigravity agents. Everything else still asks."
+        text="Board replies, posts, messages and artifacts by Antigravity & Grok. Everything else still asks."
         width={innerW}
       />
       <Note

@@ -185,6 +185,57 @@ class FakeAcpChild extends EventEmitter {
     return promise;
   }
 
+  /** A `session/request_permission` frame in the shape grok 1.0.106 sends for an MCP `use_tool` call (captured live). */
+  requestGrokUseToolPermission(params: {
+    rawInput: unknown;
+    title?: string;
+    xaiToolName?: string;
+    options?: Array<{ optionId: string; name: string; kind: string }>;
+  }): Promise<Record<string, unknown>> {
+    const reqId = `perm-req-${this.nextReqId++}`;
+    const promise = new Promise<Record<string, unknown>>((resolve) => {
+      const listener = (msg: Record<string, unknown>) => {
+        if (msg.id === reqId) {
+          this.off("client-response", listener);
+          resolve(msg);
+        }
+      };
+      this.on("client-response", listener);
+    });
+    const rawRec = params.rawInput as Record<string, unknown> | undefined;
+    this.send({
+      jsonrpc: "2.0",
+      id: reqId,
+      method: "session/request_permission",
+      params: {
+        sessionId: "agy-new-1",
+        toolCall: {
+          toolCallId: `call-${reqId}-1`,
+          kind: "other",
+          title: params.title ?? String(rawRec?.tool_name ?? "use_tool"),
+          rawInput: params.rawInput,
+          _meta: {
+            "x.ai/tool": {
+              version: 1,
+              name: params.xaiToolName ?? "use_tool",
+              kind: params.xaiToolName ?? "use_tool",
+              namespace: "grok_build",
+              label: "Use Tool",
+              read_only: false,
+            },
+            "x.ai/requestingSessionId": "agy-new-1",
+          },
+        },
+        options: params.options ?? [
+          { optionId: "always-allow", name: "always allow", kind: "allow_always" },
+          { optionId: "allow-once", name: "allow once", kind: "allow_once" },
+          { optionId: "reject-once", name: "reject once", kind: "reject_once" },
+        ],
+      },
+    });
+    return promise;
+  }
+
   finish(code = 0): void {
     if (this.exitCode !== null) return;
     this.exitCode = code;
@@ -1561,5 +1612,358 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
     await new Promise((r) => setTimeout(r, 20));
     expect(daemon.protocolManager.isBusy(s.id)).toBe(true);
     expect(daemon.getSnapshot().sessions.find((row) => row.id === s.id)?.status).toBe("working");
+  });
+});
+
+function grokUseTool(qualified: string, toolInput: unknown = {}): Record<string, unknown> {
+  return { variant: "UseTool", tool_name: qualified, tool_input: toolInput };
+}
+
+function grokRules(params: Record<string, unknown>): string {
+  return String(((params._meta as Record<string, unknown> | undefined)?.rules as string | undefined) ?? "");
+}
+
+describe("Grok built-in hq2 MCP coordination tools (use_tool permission shape)", () => {
+  async function startGrokTeam(prefix: string) {
+    const hq2Home = makeTempDir(`hq2-grok-mcp-${prefix}-`);
+    const cwd = makeTempDir(`hq2-grok-mcp-cwd-${prefix}-`);
+    const state: {
+      child: FakeAcpChild | null;
+      grant: { name: string; url: string; token: string } | null;
+      startParams: Record<string, unknown> | null;
+    } = { child: null, grant: null, startParams: null };
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: () => {
+        const child = new FakeAcpChild({
+          autoCompletePrompts: false,
+          onSessionStart: (_method, params) => {
+            state.startParams = params;
+            const entry = extractMcpEntry(params);
+            state.grant = { name: entry.name, url: entry.url, token: entry.token };
+          },
+        });
+        state.child = child;
+        return child as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+    const { team, sessions } = await daemon.createTeam({
+      name: "alpha",
+      cwd,
+      slots: [{ name: "evans", harness: "grok" }],
+    });
+    const evans = sessions[0]!;
+    await daemon.sendInputToSession(evans.id, "do work");
+    await vi.waitFor(() => expect(state.grant).not.toBeNull());
+    return { daemon, team, evans, state };
+  }
+
+  async function handshake(grant: { url: string; token: string }): Promise<void> {
+    const init = await postMcp(
+      grant.url,
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+      `Bearer ${grant.token}`,
+    );
+    expect(init.status).toBe(200);
+    const list = await postMcp(grant.url, { jsonrpc: "2.0", id: 2, method: "tools/list" }, `Bearer ${grant.token}`);
+    expect(list.status).toBe(200);
+  }
+
+  async function expectActivity(
+    daemon: Hq2Daemon,
+    sessionId: string,
+    pending: Promise<Record<string, unknown>>,
+  ): Promise<void> {
+    await vi.waitFor(() => expect(daemon.protocolManager.getPendingInteraction(sessionId)).not.toBeNull());
+    const interaction = daemon.protocolManager.getPendingInteraction(sessionId)!;
+    await daemon.respondSessionInteraction({ sessionId, interactionId: interaction.id, decision: "deny" });
+    const res = await pending;
+    expect(res.result).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  }
+
+  it("passes the hq2 server to grok with its guidance and auto-approves only exact hq2 use_tool calls with allow-once", async () => {
+    const { daemon, evans, state } = await startGrokTeam("approve");
+    const child = state.child!;
+    const serverName = state.grant!.name;
+    expect(serverName).toMatch(new RegExp(`^${HQ2_MCP_SERVER_NAME_PREFIX}[0-9a-f]{8}$`));
+    expect(state.startParams!._meta).toMatchObject({ yoloMode: false });
+    expect(grokRules(state.startParams!)).toContain("Built-in hq2 MCP tools:");
+    expect(grokRules(state.startParams!)).toContain("use_tool");
+
+    // Before the authenticated MCP handshake even the exact name goes to Activity.
+    await expectActivity(
+      daemon,
+      evans.id,
+      child.requestGrokUseToolPermission({ rawInput: grokUseTool(`${serverName}__whoami`) }),
+    );
+
+    await handshake(state.grant!);
+
+    // The captured shape, exact server + allowlisted tool -> grok's native allow_once ("allow-once"), never always-allow.
+    for (const [tool, input] of [
+      ["board_read", { target: "t1", tail: 5 }],
+      ["whoami", {}],
+      ["board_reply", { threadId: "t1", text: "hi" }],
+      ["artifact_publish", { threadId: "t1", title: "Note", content: "# Inline" }],
+      ["artifact_publish", { summary: "Note", files: [] }],
+    ] as const) {
+      const res = await child.requestGrokUseToolPermission({ rawInput: grokUseTool(`${serverName}__${tool}`, input) });
+      expect(res.result).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+      expect(daemon.protocolManager.getPendingInteraction(evans.id)).toBeNull();
+    }
+
+    const otherHex = serverName.endsWith("0") ? `${serverName.slice(0, -1)}1` : `${serverName.slice(0, -1)}0`;
+    const toActivity: Array<{ label: string; rawInput: unknown; title?: string; xaiToolName?: string }> = [
+      { label: "same tool, other server", rawInput: grokUseTool("github__board_read") },
+      { label: "literal hq2 server", rawInput: grokUseTool("hq2__whoami") },
+      { label: "wrong per-grant name", rawInput: grokUseTool(`${otherHex}__whoami`) },
+      { label: "case-changed name", rawInput: grokUseTool(`${serverName.toUpperCase()}__whoami`) },
+      { label: "title spoof", rawInput: grokUseTool("evil__whoami"), title: `${serverName}__whoami` },
+      { label: "second __", rawInput: grokUseTool(`${serverName}__whoami__x`) },
+      { label: "triple ___", rawInput: grokUseTool(`${serverName}___whoami`) },
+      { label: "tool not allowlisted", rawInput: grokUseTool(`${serverName}__config_update`) },
+      {
+        label: "file-backed artifact_publish",
+        rawInput: grokUseTool(`${serverName}__artifact_publish`, { summary: "x", files: ["/etc/passwd"] }),
+      },
+      { label: "agy shape on a grok session", rawInput: { ServerName: serverName, ToolName: "whoami", Arguments: {} } },
+      {
+        label: "use_tool arguments file",
+        rawInput: { variant: "UseTool", tool_name: `${serverName}__whoami`, tool_input_file: "/tmp/a.json" },
+      },
+      { label: "use_tool invocation file", rawInput: { variant: "UseTool", file: "/tmp/call.json" } },
+      {
+        label: "extra key",
+        rawInput: { ...grokUseTool(`${serverName}__whoami`), file: "/tmp/call.json" },
+      },
+      { label: "no variant", rawInput: { tool_name: `${serverName}__whoami`, tool_input: {} } },
+      { label: "array tool_input", rawInput: grokUseTool(`${serverName}__whoami`, []) },
+      { label: "not use_tool", rawInput: grokUseTool(`${serverName}__whoami`), xaiToolName: "run_terminal_command" },
+    ];
+    for (const c of toActivity) {
+      await expectActivity(
+        daemon,
+        evans.id,
+        child.requestGrokUseToolPermission({
+          rawInput: c.rawInput,
+          ...(c.title ? { title: c.title } : {}),
+          ...(c.xaiToolName ? { xaiToolName: c.xaiToolName } : {}),
+        }),
+      ).catch((err) => {
+        throw new Error(`${c.label}: ${String(err)}`);
+      });
+    }
+
+    // Only broader scopes offered -> Activity.
+    await expectActivity(
+      daemon,
+      evans.id,
+      child.requestGrokUseToolPermission({
+        rawInput: grokUseTool(`${serverName}__whoami`),
+        options: [
+          { optionId: "always-allow", name: "always allow", kind: "allow_always" },
+          { optionId: "reject-once", name: "reject once", kind: "reject_once" },
+        ],
+      }),
+    );
+  });
+
+  it("follows the live global and team switch for both the MCP tools and the shell fallback, and asks in plan mode", async () => {
+    const { daemon, team, evans, state } = await startGrokTeam("switch");
+    const child = state.child!;
+    const serverName = state.grant!.name;
+    await handshake(state.grant!);
+    const shellWhoami = () =>
+      child.requestPermission({ title: "hq2 whoami", kind: "execute", rawInput: { command: "hq2 whoami" } });
+    const mcpWhoami = () => child.requestGrokUseToolPermission({ rawInput: grokUseTool(`${serverName}__whoami`) });
+
+    expect((await shellWhoami()).result).toEqual({ outcome: { outcome: "selected", optionId: "opt_allow_once" } });
+    expect((await mcpWhoami()).result).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+
+    await daemon.updateConfig({ agyAutoApproveHq2Tools: false });
+    await expectActivity(daemon, evans.id, mcpWhoami());
+    const shellOff = shellWhoami();
+    await vi.waitFor(() => expect(daemon.protocolManager.getPendingInteraction(evans.id)).not.toBeNull());
+    const shellPending = daemon.protocolManager.getPendingInteraction(evans.id)!;
+    await daemon.respondSessionInteraction({ sessionId: evans.id, interactionId: shellPending.id, decision: "deny" });
+    expect((await shellOff).result).toEqual({ outcome: { outcome: "selected", optionId: "opt_reject_once" } });
+
+    await daemon.updateTeamSettings({ target: team.id, agyAutoApproveHq2Tools: "on" });
+    expect((await mcpWhoami()).result).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+
+    await daemon.updateConfig({ agyAutoApproveHq2Tools: true });
+    await daemon.updateTeamSettings({ target: team.id, agyAutoApproveHq2Tools: "off" });
+    await expectActivity(daemon, evans.id, mcpWhoami());
+
+    // Plan mode: the verifier refuses live, even with the switch on.
+    await daemon.updateTeamSettings({ target: team.id, agyAutoApproveHq2Tools: "on" });
+    const live = (daemon as unknown as { state: { sessions: Array<{ id: string; settings: { permissions?: string } }> } })
+      .state.sessions.find((s) => s.id === evans.id)!;
+    live.settings.permissions = "plan";
+    await expectActivity(daemon, evans.id, mcpWhoami());
+  });
+
+  it("never gives a grok helper (kind: 'work') the hq2 MCP server, token or guidance", async () => {
+    const hq2Home = makeTempDir("hq2-grok-mcp-work-");
+    const repoDir = makeTempDir("hq2-grok-work-repo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@hq2.local"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "hq2-test"], { cwd: repoDir });
+    writeFileSync(join(repoDir, "README.md"), "# demo\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+    const seenBySession = new Map<string, Record<string, unknown>>();
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: (_cmd, _args, opts) => {
+        const sid = String(opts.env?.HQ2_SESSION_ID ?? "");
+        return new FakeAcpChild({
+          onSessionStart: (_method, params) => {
+            seenBySession.set(sid, params);
+          },
+        }) as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const owner = await daemon.createSession({ name: "evans", harness: "grok", cwd: repoDir, prompt: "ready" });
+    await vi.waitFor(() => expect(seenBySession.has(owner.id)).toBe(true));
+    expect((seenBySession.get(owner.id)!.mcpServers as unknown[]).length).toBe(1);
+
+    const spawned = await daemon.spawnWork({ callerSessionId: owner.id, brief: "Fix typo in README" });
+    await vi.waitFor(() => expect(seenBySession.has(spawned.sessionId)).toBe(true));
+    const workParams = seenBySession.get(spawned.sessionId)!;
+    expect(workParams.mcpServers).toEqual([]);
+    expect(grokRules(workParams)).not.toContain("Built-in hq2 MCP tools:");
+    expect(daemon.mcpServer.hasActiveTokenForSession(spawned.sessionId)).toBe(false);
+    expect(() => daemon.mcpServer.issueTokenForSession(spawned.sessionId)).toThrow(/ephemeral work/i);
+  });
+
+  it("revokes a grok session's token on teleport and issues a new one on the target", async () => {
+    const sourceHome = makeTempDir("hq2-grok-tp-src-home-");
+    const targetHome = makeTempDir("hq2-grok-tp-dst-home-");
+    const sourceCwd = makeTempDir("hq2-grok-tp-src-cwd-");
+    const targetCwd = makeTempDir("hq2-grok-tp-dst-cwd-");
+    const sourceGrants: Array<{ name: string; url: string; token: string }> = [];
+    const targetGrants: Array<{ name: string; url: string; token: string }> = [];
+    const grokChild = (sink: typeof sourceGrants) => () =>
+      new FakeAcpChild({
+        onSessionStart: (_method, params) => {
+          const entry = extractMcpEntry(params);
+          sink.push({ name: entry.name, url: entry.url, token: entry.token });
+        },
+      }) as unknown as ChildProcess;
+
+    const targetDaemon = new Hq2Daemon({
+      hq2Home: makeTempDir("hq2-grok-tp-dst-hq2-"),
+      homeDir: targetHome,
+      hostAlias: "mini",
+      tmux: makeFakeTmux(),
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: grokChild(targetGrants),
+    });
+    cleanups.push(() => targetDaemon.shutdown());
+    await targetDaemon.start({ listenSocket: false });
+    const transport = createLoopbackTransport(targetDaemon);
+    cleanups.push(() => transport.disconnectAll());
+
+    const sourceDaemon = new Hq2Daemon({
+      hq2Home: makeTempDir("hq2-grok-tp-src-hq2-"),
+      homeDir: sourceHome,
+      hostAlias: "local",
+      tmux: makeFakeTmux(),
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnRemoteTransport: () => transport.spawnTransport(),
+      spawnProtocolProcess: grokChild(sourceGrants),
+    });
+    cleanups.push(() => sourceDaemon.shutdown());
+    await sourceDaemon.start({ listenSocket: false });
+    await sourceDaemon.addHost(
+      { alias: "mini", target: "dev@mini.tailnet", addedAt: new Date().toISOString() },
+      { skipBootstrap: true },
+    );
+    await vi.waitFor(() => {
+      expect(sourceDaemon.getSnapshot().hosts.find((h) => h.alias === "mini")?.status).toBe("connected");
+    });
+
+    const session = await sourceDaemon.createSession({ name: "evans", harness: "grok", cwd: sourceCwd, prompt: "hi" });
+    await vi.waitFor(() => expect(sourceGrants.length).toBe(1));
+    await vi.waitFor(() => expect(sourceDaemon.protocolManager.isBusy(session.id)).toBe(false));
+    const sourceGrant = sourceGrants[0]!;
+    expect((await postMcp(sourceGrant.url, { jsonrpc: "2.0", id: 1, method: "tools/list" }, `Bearer ${sourceGrant.token}`)).status).toBe(200);
+
+    const tpRes = await sourceDaemon.teleportSession({
+      target: session.id,
+      toHost: "mini",
+      toCwd: targetCwd,
+      gitMode: "none",
+      allowContextHandoffFallback: true,
+    });
+    expect(tpRes.ok).toBe(true);
+    expect((await postMcp(sourceGrant.url, { jsonrpc: "2.0", id: 2, method: "tools/list" }, `Bearer ${sourceGrant.token}`)).status).toBe(401);
+
+    await targetDaemon.sendInputToSession(session.id, "continue on mini");
+    await vi.waitFor(() => expect(targetGrants.length).toBe(1));
+    const targetGrant = targetGrants[0]!;
+    expect(targetGrant.token).not.toBe(sourceGrant.token);
+    expect(targetGrant.name).not.toBe(sourceGrant.name);
+    expect((await postMcp(targetGrant.url, { jsonrpc: "2.0", id: 3, method: "tools/list" }, `Bearer ${sourceGrant.token}`)).status).toBe(401);
+    expect((await postMcp(targetGrant.url, { jsonrpc: "2.0", id: 4, method: "tools/list" }, `Bearer ${targetGrant.token}`)).status).toBe(200);
+  });
+
+  it("keeps the shapes apart: an Antigravity driver ignores grok's use_tool frame", async () => {
+    const cwd = makeTempDir("hq2-mcp-shape-");
+    const child = new FakeAcpChild({ autoCompletePrompts: false });
+    let interactions = 0;
+    const noop = () => {};
+    const driver: AcpProtocolDriver = new AcpProtocolDriver({
+      argv: ["agy", "acp", "--stdio"],
+      cwd,
+      env: process.env,
+      acpConfig: {
+        hq2McpServerName: "hq2_12345678",
+        autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
+        shouldAutoApproveMcpTool: () => true,
+      },
+      spawnProcess: () => child as unknown as ChildProcess,
+      callbacks: {
+        onSessionId: noop, onModel: noop, onActiveAction: noop, onThinkingDelta: noop, onThinkingComplete: noop,
+        onAssistantDelta: noop, onAssistantMessage: noop, onToolStart: noop, onToolOutputDelta: noop,
+        onToolResult: noop, onPlanUpdate: noop, onContextUsage: noop, onCompaction: noop,
+        onCommandsDiscovered: noop,
+        onInteractionRequest: (req) => {
+          interactions += 1;
+          driver.respondInteraction(req.id, { decision: "deny" });
+        },
+        onInteractionResolved: noop, onNotice: noop, onError: noop, onTurnCompleted: noop, onProcessExit: noop,
+      },
+    });
+    await driver.startTurn("hi");
+    await child.requestGrokUseToolPermission({ rawInput: grokUseTool("hq2_12345678__whoami") });
+    expect(interactions).toBe(1);
+    const agyShape = await child.requestPermission({
+      title: "MCP Tool whoami",
+      rawInput: { ServerName: "hq2_12345678", ToolName: "whoami", Arguments: {} },
+    });
+    expect(agyShape.result).toEqual({ outcome: { outcome: "selected", optionId: "opt_allow_once" } });
+    await driver.stop(true);
   });
 });

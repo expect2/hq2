@@ -20,6 +20,14 @@ import type {
 } from "./types.js";
 
 
+/**
+ * Appended to a persistent grok session's rules when hq2's MCP server is attached. The server name
+ * changes with every grant (`hq2_<8 hex>`), and grok keeps the rules it was created with, so the
+ * text names the prefix, not the current name.
+ */
+export const GROK_MCP_TOOLS_GUIDANCE =
+  "Built-in hq2 MCP tools: hq2 connects an MCP server whose name starts with `hq2_` (for example `hq2_1a2b3c4d`). Prefer its tools (`board_reply`, `board_post`, `board_read`, `send`, `peers`, `whoami`, `artifact_publish`) over shelling out to `hq2 board …` or `hq2 send …`: they are pre-authenticated and run without asking. Call them with `use_tool` and the full name, such as `hq2_1a2b3c4d__board_reply`; `search_tool` with the query `hq2` lists the exact names. Give `artifact_publish` inline content, not `files`, or it waits for the human. The `hq2` shell commands stay available as a fallback.";
+
 /** Commands an ephemeral helper must never run (the daemon also refuses most of them). */
 const GROK_WORK_DENIED_COMMANDS = [
   "hq2 spawn",
@@ -268,7 +276,16 @@ export class GrokHarnessAdapter implements HarnessAdapter {
     const session = ctx.session;
     const settings = session.settings;
     const isWorkSession = session.kind === "work";
-    const rules = ctx.persistentRules ?? session.persistentRules;
+    // hq2's loopback MCP server (per-session token, per-grant server name); never for helpers.
+    const acpMcp = !isWorkSession && ctx.acpMcp && ctx.acpMcp.mcpServers.length > 0 ? ctx.acpMcp : undefined;
+    const baseRules = ctx.persistentRules ?? session.persistentRules;
+    const rules = acpMcp
+      ? baseRules?.trim()
+        ? baseRules.includes(GROK_MCP_TOOLS_GUIDANCE)
+          ? baseRules.trim()
+          : `${baseRules.trim()}\n\n${GROK_MCP_TOOLS_GUIDANCE}`
+        : GROK_MCP_TOOLS_GUIDANCE
+      : baseRules;
 
     const env: Record<string, string> = { ...(settings.env ?? {}) };
     if (settings.swarmsAndWorkflows === "on") {
@@ -286,8 +303,9 @@ export class GrokHarnessAdapter implements HarnessAdapter {
     if (isWorkSession) {
       deniedTools.push(...GROK_WORK_DENIED_COMMANDS.map((c) => `command(${c})`));
     }
-    // hq2 board reply|post|read, send, peers, whoami and peek in exact shapes are approved without
-    // asking (never for helpers or in plan mode); see protocol/hq2-command-allowlist.ts.
+    // Fallback to the MCP tools: hq2 board reply|post|read, send, peers, whoami and peek in exact
+    // shapes are approved without asking (never for helpers or in plan mode, and only while the live
+    // "post & message without asking" switch is on); see protocol/hq2-command-allowlist.ts.
     const autoApproveHq2Commands = !isWorkSession && settings.permissions !== "plan";
 
     env.GROK_AUTO_PERMISSION_MODE = settings.permissions === "auto" ? "1" : "0";
@@ -337,6 +355,20 @@ export class GrokHarnessAdapter implements HarnessAdapter {
         bypassPermissions: settings.permissions === "bypass",
         ...(deniedTools.length > 0 ? { deniedTools } : {}),
         ...(autoApproveHq2Commands ? { autoApproveHq2Commands } : {}),
+        ...(autoApproveHq2Commands && acpMcp?.isHq2AutoApproveEnabled
+          ? { isHq2AutoApproveEnabled: acpMcp.isHq2AutoApproveEnabled }
+          : {}),
+        ...(acpMcp
+          ? {
+              mcpServers: acpMcp.mcpServers,
+              ...(acpMcp.hq2McpServerName ? { hq2McpServerName: acpMcp.hq2McpServerName } : {}),
+              ...(acpMcp.autoApproveMcpTools ? { autoApproveMcpTools: acpMcp.autoApproveMcpTools } : {}),
+              ...(acpMcp.shouldAutoApproveMcpTool
+                ? { shouldAutoApproveMcpTool: acpMcp.shouldAutoApproveMcpTool }
+                : {}),
+              ...(acpMcp.onDriverRetired ? { onDriverRetired: acpMcp.onDriverRetired } : {}),
+            }
+          : {}),
         ...(resumeSessionId ? { resumeSessionId } : {}),
         ...(forkFrom ? { forkFromSessionId: forkFrom } : {}),
         ...(resumePromptPreamble ? { resumePromptPreamble } : {}),
