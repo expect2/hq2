@@ -3482,6 +3482,17 @@ export function WorkspaceApp({
         openTeleportForCurrentView(requestedHost || undefined);
         return;
       }
+      // Other known slash commands run here too (the completion list offers them in this box).
+      // Text that merely starts with "/" (e.g. a path) is still posted as a reply.
+      if (!settleRetry && text.startsWith("/")) {
+        const first = text.split(/\s+/)[0]!.toLowerCase();
+        if (SLASH_COMMANDS.some((c) => c.label === first)) {
+          draftsRef.current[submittedKey] = "";
+          panelPromptRef.current?.setText("");
+          await runSlashCommand(text);
+          return;
+        }
+      }
       if (!settleRetry && hasAmbiguousRecipient(text, true)) return;
 
       const currentConvId = activeConvId;
@@ -3752,6 +3763,7 @@ export function WorkspaceApp({
       updateReadState,
       scrollPaneTo,
       openTeleportForCurrentView,
+      runSlashCommand,
     ],
   );
 

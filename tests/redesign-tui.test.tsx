@@ -1124,6 +1124,87 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
+  it("runs known slash commands typed in a thread reply box instead of posting them; other /text still posts", async () => {
+    const ella = makeAgent("s_ella", "ella", { teamId: "t1", boardProfile: "alpha-ella" });
+    const decThread: BoardThreadSummary = {
+      id: "th_dec_42",
+      channel: "hq/alpha",
+      title: "Ship canary today?",
+      rootText: "Ship canary today?",
+      preview: "Ship canary today?",
+      authorLabel: "@alpha-ella",
+      isHuman: false,
+      labels: { status: "open", request: "decision" },
+      replyCount: 0,
+      createdAt: "2026-12-06T10:00:00Z",
+      updatedAt: "2026-12-06T10:00:00Z",
+    };
+    const snap = makeSnapshot({
+      teams: [{ id: "t1", name: "alpha", boardChannel: "hq/alpha", createdAt: "2026-12-06T10:00:00Z" }],
+      sessions: [ella],
+    });
+    const markDecisionSettled = vi.fn(async () => {});
+    const replyBoardThread = vi.fn(async (threadId: string, text: string) => ({
+      id: "rep_dec_42",
+      channel: "hq/alpha",
+      threadId,
+      text,
+      createdAt: "2026-12-06T10:05:00Z",
+      by: { handle: "meir" },
+    }));
+    const replies: BoardMessage[] = [];
+    const { backend } = makeBackend(snap, {
+      listBoardThreads: async () => [decThread],
+      readBoardThread: async () => ({
+        root: {
+          id: "th_dec_42",
+          channel: "hq/alpha",
+          text: "Ship canary today?",
+          createdAt: "2026-12-06T10:00:00Z",
+          by: { profile: "alpha-ella" },
+          labels: { status: "open", request: "decision" },
+        },
+        replies,
+      }),
+      replyBoardThread: (async (threadId: string, text: string) => {
+        const posted = await replyBoardThread(threadId, text);
+        replies.push(posted);
+        return posted;
+      }) as WorkspaceRedesignBackend["replyBoardThread"],
+      markDecisionSettled,
+    });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      await tui.settle();
+      // The list says in words that something needs you; the team's only thread (the decision) is already open
+      expect(tui.lastFrame()).toMatch(/Activity\s+1 needs you/);
+      expect(tui.lastFrame()).toContain("#alpha  /  Ship canary today?");
+      expect(tui.lastFrame()).toContain("Reply in this thread · #alpha");
+
+      // Text that only starts with "/" (a path) is a normal reply
+      for (const ch of "/tmp/build.log has the trace") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      await tui.settle();
+      expect(replyBoardThread).toHaveBeenCalledWith("th_dec_42", "/tmp/build.log has the trace");
+      expect(replyBoardThread).toHaveBeenCalledTimes(1);
+
+      // A known command typed in the thread's box runs; it is not posted to the Board
+      for (const ch of "/artifacts") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      await tui.settle();
+      expect(replyBoardThread).toHaveBeenCalledTimes(1);
+      expect(tui.lastFrame()).toContain("Artifacts (");
+    } finally {
+      tui.unmount();
+    }
+  });
+
   it("never leaks private Tier-2 session transcript items into Standalone Tier-1 conversation (review 469 #3)", async () => {
     const solo = makeAgent("s_solo", "miles", { title: "Long raw prompt title that should not appear in sidebar" });
     const ws = createEmptyWorkspaceState();
