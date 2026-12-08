@@ -16,6 +16,7 @@ import {
   type Team,
   type UpdateHq2ConfigParams,
 } from "../../shared/protocol.js";
+import { getAnalyticsStatus, parseAnalyticsEnvOverride } from "../../shared/analytics.js";
 import type { AllTemplatesResult } from "../../shared/templates.js";
 import { setReducedMotion } from "../animations.js";
 import { sanitizePastedText } from "../clipboard.js";
@@ -115,6 +116,8 @@ export interface SettingsModalProps {
    * (`applyTheme` / `setReducedMotion`) with the persisted `tui.json` prefs, so the host can re-render.
    */
   onAppearanceChange?: (prefs: TuiPrefs) => void;
+  /** Effective local analytics state from daemon snapshot (default true). */
+  analyticsEnabled?: boolean;
   /** Teams listed in the Teams section (`snapshot.teams`). */
   teams?: Team[];
   /**
@@ -132,7 +135,7 @@ const THEME_NOTES: Record<ThemeName, string> = {
   soft: "gentler surfaces & ink",
 };
 
-const APPEARANCE_FIELD_COUNT = 3;
+const APPEARANCE_FIELD_COUNT = 4;
 
 function envFlagSet(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -145,11 +148,13 @@ export function appearanceEnvPins(env: NodeJS.ProcessEnv = process.env): {
   theme?: string;
   mouse?: string;
   reducedMotion?: string;
+  analytics?: string;
 } {
-  const out: { theme?: string; mouse?: string; reducedMotion?: string } = {};
+  const out: { theme?: string; mouse?: string; reducedMotion?: string; analytics?: string } = {};
   if (env.HQ2_THEME?.trim()) out.theme = "HQ2_THEME";
   if (envFlagSet(env.HQ2_MOUSE)) out.mouse = "HQ2_MOUSE";
   if (envFlagSet(env.HQ2_REDUCED_MOTION)) out.reducedMotion = "HQ2_REDUCED_MOTION";
+  if (parseAnalyticsEnvOverride(env).set) out.analytics = "HQ2_ANALYTICS";
   return out;
 }
 
@@ -306,6 +311,9 @@ export function SettingsModal(props: SettingsModalProps) {
   const mouseOnRef = useRef(appearance.mouse);
   const [reducedOn, setReducedOn] = useState(appearance.reducedMotion);
   const reducedOnRef = useRef(appearance.reducedMotion);
+  const initialAnalyticsEnabled = getAnalyticsStatus({ configEnabled: props.analyticsEnabled }).enabled;
+  const [analyticsOn, setAnalyticsOn] = useState(initialAnalyticsEnabled);
+  const analyticsOnRef = useRef(initialAnalyticsEnabled);
   const [appearanceField, setAppearanceField] = useState(0);
   const appearanceFieldRef = useRef(0);
 
@@ -363,7 +371,7 @@ export function SettingsModal(props: SettingsModalProps) {
       mouseOnRef.current = next;
       setMouseOn(next);
       commitAppearance({ mouse: next });
-    } else {
+    } else if (field === 2) {
       if (envPins.reducedMotion) {
         setStatusMsg(null);
         setError(`Reduced motion is pinned by ${envPins.reducedMotion} — unset it to change it here.`);
@@ -373,6 +381,28 @@ export function SettingsModal(props: SettingsModalProps) {
       reducedOnRef.current = next;
       setReducedOn(next);
       commitAppearance({ reducedMotion: next });
+    } else {
+      if (envPins.analytics) {
+        setStatusMsg(null);
+        setError(`Local analytics is pinned by ${envPins.analytics} — unset it to change it here.`);
+        return;
+      }
+      const prev = analyticsOnRef.current;
+      const next = !prev;
+      analyticsOnRef.current = next;
+      setAnalyticsOn(next);
+      setError(null);
+      setStatusMsg(null);
+      void props
+        .onUpdateConfig({ analytics: { enabled: next } })
+        .then(() => {
+          setStatusMsg(`Saved local analytics ${next ? "on" : "off"}`);
+        })
+        .catch((err) => {
+          analyticsOnRef.current = prev;
+          setAnalyticsOn(prev);
+          setError(err instanceof Error ? err.message : String(err));
+        });
     }
   };
 
@@ -841,11 +871,18 @@ export function SettingsModal(props: SettingsModalProps) {
                   width={valueW}
                 />
               </FieldRow>
+              <FieldRow focused={contentFocused && appearanceField === 3} label="Local analytics" labelWidth={labelW}>
+                <ToggleValue
+                  on={analyticsOn}
+                  note={envPins.analytics ? `pinned by ${envPins.analytics}` : "local-only, no message text"}
+                  width={valueW}
+                />
+              </FieldRow>
 
               <box marginTop={1} flexDirection="column" flexShrink={0}>
                 <Note width={contentW} text="Drag across text and release to copy it." />
                 <Note width={contentW} text="For terminal selection, hold Shift or Option while dragging." />
-                <Note width={contentW} text="Environment overrides (HQ2_THEME, HQ2_MOUSE, HQ2_REDUCED_MOTION) always win." />
+                <Note width={contentW} text="Environment overrides (HQ2_THEME, HQ2_MOUSE, HQ2_REDUCED_MOTION, HQ2_ANALYTICS) always win." />
               </box>
 
               <StatusLine text={statusMsg} width={contentW} />

@@ -545,12 +545,18 @@ export interface NotificationStatusSnapshot {
   recent: NotificationLogEntry[];
 }
 
+export interface AnalyticsConfig {
+  /** Local-only privacy-strict analytics toggle (default: true; overridden by HQ2_ANALYTICS env var). */
+  enabled?: boolean;
+}
+
 export interface Hq2Config {
   board?: BoardConfig;
   defaultHarness?: HarnessId;
   assistant?: AssistantConfig;
   quota?: QuotaConfig;
   notifications?: NotificationsConfig;
+  analytics?: AnalyticsConfig;
   callsigns?: string[];
   hosts?: HostConfig[];
   chatterLimit?: {
@@ -562,6 +568,7 @@ export interface Hq2Config {
 export interface UpdateHq2ConfigParams {
   defaultHarness?: HarnessId | null;
   assistant?: Partial<AssistantConfig> | null;
+  analytics?: Partial<AnalyticsConfig> | null;
 }
 
 export interface RosterPresetMember {
@@ -702,6 +709,8 @@ export interface DaemonSnapshot {
   previewMode?: boolean;
   /** Non-null warning if workspace.json was corrupt and backed up on load. */
   workspaceWarning?: string | null;
+  /** Effective local analytics enabled state (after HQ2_ANALYTICS env override and config). */
+  analyticsEnabled?: boolean;
 }
 
 export interface PluginViewRegistration {

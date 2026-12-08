@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { recordAnalyticsEvent, type AnalyticsUiMode } from "../../shared/analytics.js";
 import type { AgentSession, BoardThreadSummary, DaemonSnapshot, Team } from "../../shared/protocol.js";
 import type { AllTemplatesResult, TeamTemplate } from "../../shared/templates.js";
 import type { Hq2TuiBackend } from "../App.js";
@@ -58,6 +59,8 @@ export interface ModalHostProps {
   onMemberAdded?: (session: AgentSession) => void;
   /** Opens Team Settings for a team from Settings → Teams. When absent, Settings hides the Teams section. */
   onOpenTeamSettings?: (team: Team) => void;
+  /** UI mode tag for local analytics attribution ("redesign" | "classic"). */
+  analyticsUi?: AnalyticsUiMode;
 }
 
 /** Appearance prefs reported by Settings (the persisted `TuiPrefs`; all fields optional). */
@@ -89,8 +92,34 @@ export function ModalHost(props: ModalHostProps) {
     onTeamCreated,
     onMemberAdded,
     onOpenTeamSettings,
+    analyticsUi,
   } = props;
   const app = useApp();
+  const openedAtRef = useRef<number>(Date.now());
+  const actedRef = useRef<boolean>(false);
+  useEffect(() => {
+    openedAtRef.current = Date.now();
+    actedRef.current = false;
+  }, [modal.kind]);
+
+  const markActed = () => {
+    actedRef.current = true;
+  };
+  const handleClose = () => {
+    if (!actedRef.current && modal.kind !== "help") {
+      recordAnalyticsEvent(
+        {
+          type: "friction.dialog_abandoned",
+          src: "tui",
+          ui: analyticsUi,
+          dialog: modal.kind === "new" ? (modal.initialMode === "solo" ? "new_session" : "new_team") : modal.kind === "add-member" ? "add_teammate" : modal.kind === "team-mode" ? "team_mode" : modal.kind === "ide2-picker" ? "ide2_picker" : modal.kind,
+          dwellMs: Math.max(0, Date.now() - openedAtRef.current),
+        },
+        { configEnabled: snapshot.analyticsEnabled },
+      );
+    }
+    onClose();
+  };
   const availableHarnesses = useMemo(
     () => snapshot.harnesses.filter((h) => h.available).map((h) => h.id),
     [snapshot.harnesses],
@@ -107,10 +136,12 @@ export function ModalHost(props: ModalHostProps) {
           availableHarnesses={availableHarnesses}
           withAgents={newTeamWithAgents}
           onCreateTeam={async (p) => {
+            markActed();
             const created = await backend.createTeam(p);
             if (created?.team) onTeamCreated?.(created);
           }}
           onCreateSession={async (p) => {
+            markActed();
             await backend.createSession(p);
           }}
           onEditTemplate={
@@ -143,7 +174,7 @@ export function ModalHost(props: ModalHostProps) {
                 }
               : undefined
           }
-          onClose={onClose}
+          onClose={handleClose}
         />
       ) : modal.kind === "import" ? (
         <ImportSessionModal
@@ -157,9 +188,10 @@ export function ModalHost(props: ModalHostProps) {
           }
           loadCandidates={() => backend.discoverExternalSessions()}
           onImport={async (p) => {
+            markActed();
             await backend.importSession(p);
           }}
-          onClose={onClose}
+          onClose={handleClose}
         />
       ) : modal.kind === "add-member" ? (
         <AddTeammateModal
@@ -172,16 +204,18 @@ export function ModalHost(props: ModalHostProps) {
           hosts={snapshot.hosts}
           availableHarnesses={availableHarnesses}
           onAdd={async (p) => {
+            markActed();
             const session = await backend.addTeamMember(p);
             if (session) onMemberAdded?.(session);
           }}
-          onClose={onClose}
+          onClose={handleClose}
         />
       ) : modal.kind === "team-mode" ? (
         <TeamModeModal
           team={modal.team}
           templates={templates}
           onSelect={async (templateName) => {
+            markActed();
             if (!backend.updateTeamTemplate) {
               throw new Error("Switching cooperation model is unavailable in this backend.");
             }
@@ -194,7 +228,7 @@ export function ModalHost(props: ModalHostProps) {
               text: `Team "${updated.name}" cooperation model → ${updated.templateName ?? "none"}`,
             });
           }}
-          onClose={onClose}
+          onClose={handleClose}
         />
       ) : modal.kind === "settings" ? (
         <SettingsModal
@@ -216,7 +250,9 @@ export function ModalHost(props: ModalHostProps) {
           templates={allTemplates}
           plugins={snapshot.plugins}
           hosts={snapshot.hosts}
+          analyticsEnabled={snapshot.analyticsEnabled}
           onUpdateConfig={async (p) => {
+            markActed();
             if (!backend.updateConfig) {
               throw new Error("Settings updates are unavailable in this backend.");
             }
@@ -240,6 +276,7 @@ export function ModalHost(props: ModalHostProps) {
             backend.runVercelLogin ? backend.runVercelLogin() : Promise.resolve()
           }
           onConfigureBoard={async (p) => {
+            markActed();
             if (!backend.configureBoard) {
               throw new Error("Board configuration is unavailable in this backend.");
             }
@@ -290,23 +327,46 @@ export function ModalHost(props: ModalHostProps) {
             return refreshTemplates(activeRepo);
           }}
           onTogglePlugin={async (id, enabled) => {
+            markActed();
             await backend.togglePlugin(id, enabled);
             await refreshTemplates().catch(() => {});
           }}
           onRemovePlugin={async (id) => {
+            markActed();
             await backend.removePlugin(id);
             await refreshTemplates().catch(() => {});
           }}
           onInstallPlugin={async (spec) => {
+            markActed();
             await backend.installPlugin(spec);
             await refreshTemplates().catch(() => {});
           }}
-          onAddHost={(h) => backend.addHost(h)}
-          onRemoveHost={(alias) => backend.removeHost(alias)}
+          onAddHost={(h) => {
+            markActed();
+            return backend.addHost(h);
+          }}
+          onRemoveHost={(alias) => {
+            markActed();
+            return backend.removeHost(alias);
+          }}
           teams={snapshot.teams}
-          onOpenTeamSettings={onOpenTeamSettings}
-          onClose={onClose}
-          onAppearanceChange={onAppearanceChange}
+          onOpenTeamSettings={
+            onOpenTeamSettings
+              ? (team) => {
+                  markActed();
+                  onOpenTeamSettings(team);
+                }
+              : undefined
+          }
+          onClose={handleClose}
+          onAppearanceChange={
+            onAppearanceChange
+              ? (prefs) => {
+                  markActed();
+                  onAppearanceChange(prefs);
+                }
+              : undefined
+          }
         />
       ) : modal.kind === "ide2-picker" ? (
         <Ide2RepoPickerModal
@@ -314,6 +374,7 @@ export function ModalHost(props: ModalHostProps) {
           repos={modal.repos}
           height={Math.max(16, rows - headerRows - 1)}
           onOpen={async (repo, opts) => {
+            markActed();
             await backend.openInIde2({
               host: repo.host,
               cwd: repo.path,
@@ -326,6 +387,7 @@ export function ModalHost(props: ModalHostProps) {
             });
           }}
           onOpenMany={async (repos) => {
+            markActed();
             for (const repo of repos) {
               await backend.openInIde2({
                 host: repo.host,
@@ -338,7 +400,7 @@ export function ModalHost(props: ModalHostProps) {
               text: `Opened ${repos.length} repos in ide2`,
             });
           }}
-          onClose={onClose}
+          onClose={handleClose}
         />
       ) : (
         <HelpModal onClose={onClose} />

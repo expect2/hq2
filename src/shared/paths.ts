@@ -48,6 +48,8 @@ export function getHq2Paths(home = getHq2Home()) {
     pluginStorageDir: join(home, "plugins", "storage"),
     hooksDir: join(home, "hooks"),
     runtimeDir: join(home, "runtime"),
+    analyticsDir: join(home, "analytics"),
+    analyticsEventsPath: join(home, "analytics", "events.jsonl"),
   } as const;
 }
 

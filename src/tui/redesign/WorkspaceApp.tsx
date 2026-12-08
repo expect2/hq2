@@ -32,6 +32,11 @@ import {
   type WorkspaceState,
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
+import {
+  categorizeToastMessage,
+  recordAnalyticsEvent,
+  type AnalyticsEventInput,
+} from "../../shared/analytics.js";
 import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
 import { findNextMatch, type SearchDirection } from "../less-pager.js";
 import { loadTuiPrefs } from "../prefs.js";
@@ -438,6 +443,39 @@ export function WorkspaceApp({
   const app = useApp();
 
   const [snapshot, setSnapshot] = useState<DaemonSnapshot>(initialSnapshot);
+  const analyticsEnabledRef = useRef<boolean | undefined>(initialSnapshot.analyticsEnabled);
+  analyticsEnabledRef.current = snapshot.analyticsEnabled;
+  const columnsRef = useRef(columns);
+  const rowsRef = useRef(rows);
+  columnsRef.current = columns;
+  rowsRef.current = rows;
+  const trackAnalytics = useCallback((input: Omit<AnalyticsEventInput, "src" | "ui">) => {
+    recordAnalyticsEvent(
+      { ...input, src: "tui", ui: "redesign" },
+      { configEnabled: analyticsEnabledRef.current },
+    );
+  }, []);
+
+  // UI session lifecycle (start on mount, end with dwellMs on unmount)
+  useEffect(() => {
+    const startedAt = Date.now();
+    trackAnalytics({
+      type: "ui.session",
+      action: "start",
+      cols: columnsRef.current,
+      rows: rowsRef.current,
+    });
+    return () => {
+      trackAnalytics({
+        type: "ui.session",
+        action: "end",
+        dwellMs: Math.max(0, Date.now() - startedAt),
+        cols: columnsRef.current,
+        rows: rowsRef.current,
+      });
+    };
+  }, [trackAnalytics]);
+
   const workspace: WorkspaceState = snapshot.workspace ?? createEmptyWorkspaceState();
   const artifacts = snapshot.artifacts ?? [];
 
@@ -755,6 +793,99 @@ export function WorkspaceApp({
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [guardIdx, setGuardIdx] = useState(0);
 
+  // Analytics tracking refs for views, dialogs, palette, requests, and repeated no-op keys
+  const analyticsView = sidePanel ? `${target.kind}:${sidePanel.kind}` : target.kind;
+  const analyticsViewRef = useRef<string>(analyticsView);
+  analyticsViewRef.current = analyticsView;
+  useEffect(() => {
+    const enteredAt = Date.now();
+    const viewName = analyticsView;
+    return () => {
+      trackAnalytics({
+        type: "nav.view",
+        view: viewName,
+        dwellMs: Math.max(0, Date.now() - enteredAt),
+      });
+    };
+  }, [analyticsView, trackAnalytics]);
+
+  const paletteOpenedAtRef = useRef<number>(0);
+  useEffect(() => {
+    if (paletteOpen) paletteOpenedAtRef.current = Date.now();
+  }, [paletteOpen]);
+
+  const dialogOpenedAtRef = useRef<number>(0);
+  const dialogActedRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (dialog) {
+      dialogOpenedAtRef.current = Date.now();
+      dialogActedRef.current = false;
+    }
+  }, [dialog?.kind]);
+
+  const closeDialogTracked = useCallback(
+    (kind: Exclude<ActiveDialog, null>["kind"], acted = false) => {
+      if (acted) {
+        dialogActedRef.current = true;
+      } else if (!dialogActedRef.current && kind !== "help") {
+        trackAnalytics({
+          type: "friction.dialog_abandoned",
+          dialog: kind,
+          dwellMs: Math.max(0, Date.now() - dialogOpenedAtRef.current),
+        });
+      }
+      setDialog(null);
+    },
+    [trackAnalytics],
+  );
+
+  const openedRequestAtRef = useRef<Map<string, number>>(new Map());
+  const seenOpenedRequestKeysRef = useRef<Set<string>>(new Set());
+
+  const noopKeyRef = useRef<{ key: string; view: string; count: number; timer: ReturnType<typeof setTimeout> | null }>({
+    key: "",
+    view: "",
+    count: 0,
+    timer: null,
+  });
+  const flushNoopKey = useCallback(() => {
+    const cur = noopKeyRef.current;
+    if (cur.timer) {
+      clearTimeout(cur.timer);
+      cur.timer = null;
+    }
+    if (cur.count >= 2 && cur.key) {
+      trackAnalytics({
+        type: "friction.noop_key",
+        key: cur.key,
+        view: cur.view,
+        repeatCount: cur.count,
+      });
+    }
+    cur.key = "";
+    cur.view = "";
+    cur.count = 0;
+  }, [trackAnalytics]);
+  const noteNoopKey = useCallback(
+    (keyToken: string) => {
+      const cur = noopKeyRef.current;
+      const curView = analyticsViewRef.current;
+      if (cur.key === keyToken && cur.view === curView) {
+        cur.count += 1;
+      } else {
+        flushNoopKey();
+        cur.key = keyToken;
+        cur.view = curView;
+        cur.count = 1;
+      }
+      if (cur.timer) clearTimeout(cur.timer);
+      cur.timer = setTimeout(() => flushNoopKey(), 1_500);
+      cur.timer.unref?.();
+    },
+    [flushNoopKey],
+  );
+  useEffect(() => () => flushNoopKey(), [flushNoopKey]);
+
   overlayOpenRef.current = Boolean(paletteOpen || legacyModal || dialog || readerPrompt);
   const mainComposerRef = useRef<TextareaRenderable | null>(null);
   const panelComposerRef = useRef<TextareaRenderable | null>(null);
@@ -1013,12 +1144,19 @@ export function WorkspaceApp({
   }, [refreshTemplates, cwd]);
 
   const pushToast = useCallback((level: Toast["level"], text: string) => {
+    if (level === "warn" || level === "error") {
+      trackAnalytics({
+        type: "friction.toast",
+        tone: level,
+        category: categorizeToastMessage(text),
+      });
+    }
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-3), { id, level, text }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, level === "error" ? 7_000 : 4_000);
-  }, []);
+  }, [trackAnalytics]);
 
   const copySelection = useCallback((text: string) => {
     if (app.copyText(text)) pushToast("info", "Copied selection");
@@ -1878,6 +2016,71 @@ export function WorkspaceApp({
   }, [threads, settledIdSet]);
   const openRequestIdsRef = useRef(openRequestIds);
   openRequestIdsRef.current = openRequestIds;
+  useEffect(() => {
+    if (dialog?.kind === "review") {
+      const k = `review:${dialog.request.interaction.id}`;
+      if (!seenOpenedRequestKeysRef.current.has(k)) {
+        seenOpenedRequestKeysRef.current.add(k);
+        trackAnalytics({
+          type: "request.lifecycle",
+          stage: "opened",
+          requestKind: dialog.request.interaction.kind,
+          sessionId: dialog.request.sessionId,
+        });
+      }
+    } else if (dialog?.kind === "work-cleanup") {
+      const k = `work-cleanup:${dialog.request.id}`;
+      if (!seenOpenedRequestKeysRef.current.has(k)) {
+        seenOpenedRequestKeysRef.current.add(k);
+        trackAnalytics({
+          type: "request.lifecycle",
+          stage: "opened",
+          requestKind: "work_cleanup",
+          sessionId: dialog.request.workSessionId,
+          teamId: dialog.request.teamId,
+        });
+      }
+    } else if (dialog?.kind === "assistant-code-edit") {
+      const k = `assistant-edit:${dialog.request.id}`;
+      if (!seenOpenedRequestKeysRef.current.has(k)) {
+        seenOpenedRequestKeysRef.current.add(k);
+        trackAnalytics({
+          type: "request.lifecycle",
+          stage: "opened",
+          requestKind: "assistant_edit",
+        });
+      }
+    } else if (dialog?.kind === "notification-auth") {
+      const k = `notify-auth:${dialog.request.id}`;
+      if (!seenOpenedRequestKeysRef.current.has(k)) {
+        seenOpenedRequestKeysRef.current.add(k);
+        trackAnalytics({
+          type: "request.lifecycle",
+          stage: "opened",
+          requestKind: "notify_auth",
+          sessionId: dialog.request.sessionId,
+        });
+      }
+    }
+    const decisionTid =
+      answeringRequest?.threadId ??
+      (sidePanel?.kind === "thread" && openRequestIdsRef.current.has(sidePanel.threadId)
+        ? sidePanel.threadId
+        : null);
+    if (decisionTid) {
+      const k = `decision:${decisionTid}`;
+      if (!seenOpenedRequestKeysRef.current.has(k)) {
+        seenOpenedRequestKeysRef.current.add(k);
+        openedRequestAtRef.current.set(decisionTid, Date.now());
+        trackAnalytics({
+          type: "request.lifecycle",
+          stage: "opened",
+          requestKind: "decision",
+          threadId: decisionTid,
+        });
+      }
+    }
+  }, [dialog, answeringRequest?.threadId, sidePanel, trackAnalytics]);
   const settleAnsweredThread = useCallback(
     async (
       threadId: string,
@@ -1911,6 +2114,19 @@ export function WorkspaceApp({
         if (opts?.isRetry) {
           pushToast("info", "Decision settled.");
         }
+        const openedAt = openedRequestAtRef.current.get(threadId);
+        openedRequestAtRef.current.delete(threadId);
+        const cachedCreatedAt = threadCache[threadId]?.root.createdAt;
+        const createdMs = cachedCreatedAt ? Date.parse(cachedCreatedAt) : NaN;
+        trackAnalytics({
+          type: "request.lifecycle",
+          stage: "answered",
+          requestKind: "decision",
+          outcome: "answered",
+          threadId,
+          waitMs: Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : undefined,
+          openToAnswerMs: openedAt !== undefined ? Math.max(0, Date.now() - openedAt) : undefined,
+        });
         return true;
       } catch {
         setLocalSettledDecisions((prev) => {
@@ -2300,6 +2516,13 @@ export function WorkspaceApp({
   const runSlashCommand = useCallback(
     async (raw: string): Promise<boolean> => {
       const cmd = raw.trim().split(/\s+/)[0]?.toLowerCase();
+      if (cmd) {
+        trackAnalytics({
+          type: "nav.command",
+          kind: "slash",
+          command: cmd,
+        });
+      }
       if (cmd === "/agents" || cmd === "/participants") {
         setSidePanel({ kind: "agents" });
         setPanelIdx(0);
@@ -2628,6 +2851,14 @@ export function WorkspaceApp({
       if (answeringTarget) setAnsweringRequest(null);
 
       inFlightSendKeysRef.current.add(submittedKey);
+      const sendStartedAt = Date.now();
+      const sendChannel: "direct" | "thread" =
+        currentTarget.kind === "session" ||
+        currentTarget.kind === "assistant" ||
+        currentTarget.kind === "standalone"
+          ? "direct"
+          : "thread";
+      let slowSendRecorded = false;
       setSendingKeys((prev) => {
         const next = new Set(prev);
         next.add(submittedKey);
@@ -2812,6 +3043,21 @@ export function WorkspaceApp({
             next.add(answeringTarget.threadId);
             return next;
           });
+          {
+            const openedAt = openedRequestAtRef.current.get(answeringTarget.threadId);
+            openedRequestAtRef.current.delete(answeringTarget.threadId);
+            const cachedCreatedAt = threadCache[answeringTarget.threadId]?.root.createdAt;
+            const createdMs = cachedCreatedAt ? Date.parse(cachedCreatedAt) : NaN;
+            trackAnalytics({
+              type: "request.lifecycle",
+              stage: "answered",
+              requestKind: "decision",
+              outcome: "answered",
+              threadId: answeringTarget.threadId,
+              waitMs: Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : undefined,
+              openToAnswerMs: openedAt !== undefined ? Math.max(0, Date.now() - openedAt) : undefined,
+            });
+          }
           pushToast("info", "Answer sent and decision settled.");
         } else if ((currentTeam || currentGroup) && snapshot.boardConfigured && backend.postBoardMessage) {
           const channel = currentTeam ? currentTeam.boardChannel : currentGroup!.boardChannel;
@@ -2884,6 +3130,13 @@ export function WorkspaceApp({
                 mainPromptRef.current?.setText(restored);
               }
               pushToast("warn", "Delivery unconfirmed — draft restored; check before resending.");
+              slowSendRecorded = true;
+              trackAnalytics({
+                type: "friction.slow_send",
+                channel: sendChannel,
+                waitMs: Math.max(0, Date.now() - sendStartedAt),
+                failed: true,
+              });
             }
           }
         } else if (backend.sendLocalConversationPost) {
@@ -2949,7 +3202,28 @@ export function WorkspaceApp({
             pushToast("info", busyDeliveryText([currentSolo.name], "queued"));
           }
         }
+        if (!slowSendRecorded) {
+          const elapsed = Date.now() - sendStartedAt;
+          if (elapsed > 3_000) {
+            slowSendRecorded = true;
+            trackAnalytics({
+              type: "friction.slow_send",
+              channel: sendChannel,
+              waitMs: elapsed,
+              failed: false,
+            });
+          }
+        }
       } catch (err) {
+        if (!slowSendRecorded) {
+          slowSendRecorded = true;
+          trackAnalytics({
+            type: "friction.slow_send",
+            channel: sendChannel,
+            waitMs: Math.max(0, Date.now() - sendStartedAt),
+            failed: true,
+          });
+        }
         if (optPostTempId) removeOptPost(optPostTempId);
         if (optSessionSendId) {
           const failedId = optSessionSendId;
@@ -3071,6 +3345,8 @@ export function WorkspaceApp({
       }
 
       inFlightSendKeysRef.current.add(submittedKey);
+      const threadSendStartedAt = Date.now();
+      let threadSlowSendRecorded = false;
       setSendingKeys((prev) => {
         const next = new Set(prev);
         next.add(submittedKey);
@@ -3245,6 +3521,13 @@ export function WorkspaceApp({
                 panelPromptRef.current?.setText(restored);
               }
               pushToast("warn", "Delivery unconfirmed — draft restored; check before resending.");
+              threadSlowSendRecorded = true;
+              trackAnalytics({
+                type: "friction.slow_send",
+                channel: "thread",
+                waitMs: Math.max(0, Date.now() - threadSendStartedAt),
+                failed: true,
+              });
               return;
             }
             knownReceiptIdsRef.current.add(echo.id);
@@ -3256,7 +3539,28 @@ export function WorkspaceApp({
             }
           }
         }
+        if (!threadSlowSendRecorded) {
+          const elapsed = Date.now() - threadSendStartedAt;
+          if (elapsed > 3_000) {
+            threadSlowSendRecorded = true;
+            trackAnalytics({
+              type: "friction.slow_send",
+              channel: "thread",
+              waitMs: elapsed,
+              failed: false,
+            });
+          }
+        }
       } catch (err) {
+        if (!threadSlowSendRecorded) {
+          threadSlowSendRecorded = true;
+          trackAnalytics({
+            type: "friction.slow_send",
+            channel: "thread",
+            waitMs: Math.max(0, Date.now() - threadSendStartedAt),
+            failed: true,
+          });
+        }
         if (replyTempId) removeOptReply(replyTempId);
         const errMsg = err instanceof Error ? err.message : String(err);
         const newer = draftsRef.current[submittedKey] ?? "";
@@ -5385,7 +5689,7 @@ export function WorkspaceApp({
     if (dialog?.kind === "take-control-guard") {
       if (key.name === "escape") {
         key.preventDefault();
-        setDialog(null);
+        closeDialogTracked("take-control-guard", false);
         return;
       }
       if (key.name === "left" || key.name === "up" || key.name === "right" || key.name === "down" || key.name === "tab") {
@@ -5396,7 +5700,7 @@ export function WorkspaceApp({
       if (key.name === "return" || key.name === "kpenter") {
         key.preventDefault();
         const s = dialog.session;
-        setDialog(null);
+        closeDialogTracked("take-control-guard", guardIdx !== 2);
         if (guardIdx === 0) {
           pushToast("info", `Waiting for ${s.name}'s turn to finish before taking control…`);
           void executeTakeControl(s, { allowInterrupt: false });
@@ -6112,7 +6416,12 @@ export function WorkspaceApp({
         } else {
           app.exit();
         }
+      } else if (!key.defaultPrevented) {
+        const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
+        if (keyToken) noteNoopKey(keyToken);
+        return;
       }
+      flushNoopKey();
       return;
     }
 
@@ -6394,6 +6703,12 @@ export function WorkspaceApp({
           }
         }
       }
+      if (!key.defaultPrevented) {
+        const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
+        if (keyToken) noteNoopKey(keyToken);
+      } else {
+        flushNoopKey();
+      }
       return;
     }
 
@@ -6611,6 +6926,12 @@ export function WorkspaceApp({
             setFocusRegionSync("panel-composer");
           }
         }
+      }
+      if (!key.defaultPrevented) {
+        const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
+        if (keyToken) noteNoopKey(keyToken);
+      } else {
+        flushNoopKey();
       }
     }
   });
@@ -7287,9 +7608,21 @@ export function WorkspaceApp({
           commands={paletteCommands}
           columns={columns}
           rows={rows}
-          onClose={() => setPaletteOpen(false)}
+          onClose={() => {
+            setPaletteOpen(false);
+            trackAnalytics({
+              type: "friction.dialog_abandoned",
+              dialog: "palette",
+              dwellMs: Math.max(0, Date.now() - paletteOpenedAtRef.current),
+            });
+          }}
           onRun={(cmd) => {
             setPaletteOpen(false);
+            trackAnalytics({
+              type: "nav.command",
+              kind: "palette",
+              command: cmd.id,
+            });
             cmd.run();
           }}
         />
@@ -7310,6 +7643,7 @@ export function WorkspaceApp({
             columns={columns}
             rows={rows}
             onRespond={async (choice) => {
+              dialogActedRef.current = true;
               const res = await backend.respondInteraction?.({
                 sessionId: dialog.request.sessionId,
                 interactionId: dialog.request.interaction.id,
@@ -7355,7 +7689,7 @@ export function WorkspaceApp({
                   }
                 : undefined
             }
-            onLeavePending={() => setDialog(null)}
+            onLeavePending={() => closeDialogTracked("review", false)}
           />
         );
       })() : null}
@@ -7366,6 +7700,7 @@ export function WorkspaceApp({
           columns={columns}
           rows={rows}
           onCreate={async (params) => {
+            dialogActedRef.current = true;
             const created = await backend.createGroup?.(params);
             setDialog(null);
             if (created) {
@@ -7375,7 +7710,7 @@ export function WorkspaceApp({
               pushToast("info", `Created group "${created.name}".`);
             }
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialogTracked("new-group", false)}
         />
       ) : null}
 
@@ -7385,13 +7720,14 @@ export function WorkspaceApp({
           columns={columns}
           rows={rows}
           onConfirm={async () => {
+            dialogActedRef.current = true;
             await backend.removeGroup?.(dialog.groupId);
             setDialog(null);
             setSidePanel(null);
             setTarget(resolveInitialNavTarget(snapshot, workspace, awaiting.length));
             pushToast("info", `Removed group "${dialog.groupName}".`);
           }}
-          onCancel={() => setDialog(null)}
+          onCancel={() => closeDialogTracked("remove-group", false)}
         />
       ) : null}
 
@@ -7410,6 +7746,7 @@ export function WorkspaceApp({
               team={liveTeam}
               teamHarnesses={teamHarnesses}
               onSave={async (params) => {
+                dialogActedRef.current = true;
                 if (!backend.updateTeamSettings) {
                   throw new Error("Updating team settings needs the updated hq2d daemon.");
                 }
@@ -7423,7 +7760,7 @@ export function WorkspaceApp({
                   `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}${effPart}).`,
                 );
               }}
-              onClose={() => setDialog(null)}
+              onClose={() => closeDialogTracked("team-settings", false)}
             />
           </Backdrop>
         );
@@ -7446,6 +7783,7 @@ export function WorkspaceApp({
             columns={columns}
             rows={rows}
             onChoose={async (key) => {
+              dialogActedRef.current = true;
               if (!backend.respondNotificationAuth) throw new Error("Notification review is unavailable.");
               const decision = key === "y" ? "allow" : "deny";
               const res = await backend.respondNotificationAuth({ requestId: req.id, decision });
@@ -7458,7 +7796,7 @@ export function WorkspaceApp({
                   : `Denied desktop notifications for ${req.agentLabel}.`);
               }
             }}
-            onClose={() => setDialog(null)}
+            onClose={() => closeDialogTracked("notification-auth", false)}
           />
         );
       })() : null}
@@ -7472,8 +7810,9 @@ export function WorkspaceApp({
           columns={columns}
           rows={rows}
           editDraft={backend.openInEditor ? (path) => app.suspendTerminal(() => backend.openInEditor!(path)) : undefined}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialogTracked(dialog.kind, false)}
           onDone={(message, level) => {
+            dialogActedRef.current = true;
             setDialog(null);
             pushToast(level, message);
           }}
@@ -7507,6 +7846,7 @@ export function WorkspaceApp({
             columns={columns}
             rows={rows}
             onRespond={async (choice) => {
+              dialogActedRef.current = true;
               const action = choice.optionId === "remove" || choice.decision === "allow" ? "remove" : "keep";
               const res = await backend.respondWorkCleanup?.({ requestId: req.id, action });
               setDialog(null);
@@ -7521,7 +7861,7 @@ export function WorkspaceApp({
                   : `Kept worktree at ${req.worktreePath}.`,
               );
             }}
-            onLeavePending={() => setDialog(null)}
+            onLeavePending={() => closeDialogTracked("work-cleanup", false)}
           />
         );
       })() : null}
@@ -7533,11 +7873,12 @@ export function WorkspaceApp({
           columns={columns}
           rows={rows}
           onSave={async (next) => {
+            dialogActedRef.current = true;
             await backend.updatePointPersonRanking?.(next);
             setDialog(null);
             pushToast("info", `Point person ranking updated (${next.criteriaOrder.join(" → ")}).`);
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialogTracked("ranking", false)}
         />
       ) : null}
 
@@ -7560,7 +7901,7 @@ export function WorkspaceApp({
                   backgroundColor={guardIdx === idx ? T.focus : T.selection}
                   onMouseDown={() => {
                     const s = dialog.session;
-                    setDialog(null);
+                    closeDialogTracked("take-control-guard", idx !== 2);
                     if (idx === 0) void executeTakeControl(s, { allowInterrupt: false });
                     else if (idx === 1) void executeTakeControl(s, { allowInterrupt: true });
                   }}
@@ -7673,6 +8014,7 @@ export function WorkspaceApp({
             setLegacyModal(null);
             setDialog({ kind: "team-settings", team });
           }}
+          analyticsUi="redesign"
         />
       ) : null}
     </box>

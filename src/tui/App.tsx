@@ -3,6 +3,11 @@ import { useKeyboard } from "@opentui/react";
 import { type ComponentType, createElement, Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { PluginViewProps } from "../plugin-sdk/client.js";
 import { resolveEffectiveQuotaForSession } from "../daemon/quota.js";
+import {
+  categorizeToastMessage,
+  recordAnalyticsEvent,
+  type AnalyticsEventInput,
+} from "../shared/analytics.js";
 import type {
   AgentSession,
   AssistantStateSnapshot,
@@ -358,6 +363,36 @@ export function Hq2App(props: Hq2AppProps) {
       plugins: [],
     },
   );
+  const analyticsEnabledRef = useRef<boolean | undefined>(props.initialSnapshot?.analyticsEnabled);
+  analyticsEnabledRef.current = snapshot.analyticsEnabled;
+  const columnsRef = useRef(columns);
+  const rowsRef = useRef(rows);
+  columnsRef.current = columns;
+  rowsRef.current = rows;
+  const trackAnalytics = (input: Omit<AnalyticsEventInput, "src" | "ui">) => {
+    recordAnalyticsEvent(
+      { ...input, src: "tui", ui: "classic" },
+      { configEnabled: analyticsEnabledRef.current },
+    );
+  };
+  useEffect(() => {
+    const startedAt = Date.now();
+    trackAnalytics({
+      type: "ui.session",
+      action: "start",
+      cols: columnsRef.current,
+      rows: rowsRef.current,
+    });
+    return () => {
+      trackAnalytics({
+        type: "ui.session",
+        action: "end",
+        dwellMs: Math.max(0, Date.now() - startedAt),
+        cols: columnsRef.current,
+        rows: rowsRef.current,
+      });
+    };
+  }, []);
   const [templates, setTemplates] = useState<TeamTemplate[]>([]);
   const [allTemplates, setAllTemplates] = useState<AllTemplatesResult>({ team: [], system: [] });
   const [activeTab, setActiveTab] = useState<ActiveTab>("agents");
@@ -680,6 +715,13 @@ export function Hq2App(props: Hq2AppProps) {
   const toastSeqRef = useRef(0);
   const notice: NoticeState | null = toasts.at(-1) ?? null;
   const setNotice = (next: NoticeState | null) => {
+    if (next && (next.level === "warn" || next.level === "error")) {
+      trackAnalytics({
+        type: "friction.toast",
+        tone: next.level,
+        category: categorizeToastMessage(next.text),
+      });
+    }
     const timers = toastTimersRef.current;
     if (!next) {
       for (const t of timers.values()) clearTimeout(t);
@@ -1595,6 +1637,108 @@ export function Hq2App(props: Hq2AppProps) {
   const displayedRequest = resolveDisplayedRequest(activeRequestInput);
   const activeRequest = resolveActiveRequest(activeRequestInput);
 
+  // Analytics: view transitions, request opened, overlay abandonment, and repeated no-op keys
+  const classicView =
+    typeof activeTab === "string"
+      ? activeTab === "agents" && focusedSessionId
+        ? "session"
+        : activeTab === "board" && boardThreadOpen
+          ? "board:thread"
+          : activeTab
+      : "plugin";
+  const classicViewRef = useRef(classicView);
+  classicViewRef.current = classicView;
+  useEffect(() => {
+    const enteredAt = Date.now();
+    const viewName = classicView;
+    return () => {
+      trackAnalytics({
+        type: "nav.view",
+        view: viewName,
+        dwellMs: Math.max(0, Date.now() - enteredAt),
+      });
+    };
+  }, [classicView]);
+
+  const seenClassicOpenedReqsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!displayedRequest) return;
+    if (seenClassicOpenedReqsRef.current.has(displayedRequest.key)) return;
+    seenClassicOpenedReqsRef.current.add(displayedRequest.key);
+    const requestKind =
+      displayedRequest.kind === "assistant-code-edit"
+        ? "assistant_edit"
+        : displayedRequest.kind === "notification-auth"
+          ? "notify_auth"
+          : displayedRequest.kind === "interaction"
+            ? displayedRequest.interaction.kind
+            : null;
+    if (requestKind) {
+      trackAnalytics({
+        type: "request.lifecycle",
+        stage: "opened",
+        requestKind,
+        sessionId: "sessionId" in displayedRequest ? displayedRequest.sessionId : undefined,
+      });
+    }
+  }, [displayedRequest?.key]);
+
+  const classicPaletteOpenedAtRef = useRef(0);
+  useEffect(() => {
+    if (paletteOpen) classicPaletteOpenedAtRef.current = Date.now();
+  }, [paletteOpen]);
+
+  const confirmDeleteOpenedAtRef = useRef(0);
+  useEffect(() => {
+    if (confirmDelete) confirmDeleteOpenedAtRef.current = Date.now();
+  }, [confirmDelete]);
+
+  const handoffOpenedAtRef = useRef(0);
+  useEffect(() => {
+    if (handoffConfirm) handoffOpenedAtRef.current = Date.now();
+  }, [handoffConfirm]);
+
+  const classicNoopKeyRef = useRef<{ key: string; view: string; count: number; timer: ReturnType<typeof setTimeout> | null }>({
+    key: "",
+    view: "",
+    count: 0,
+    timer: null,
+  });
+  const flushClassicNoopKey = () => {
+    const cur = classicNoopKeyRef.current;
+    if (cur.timer) {
+      clearTimeout(cur.timer);
+      cur.timer = null;
+    }
+    if (cur.count >= 2 && cur.key) {
+      trackAnalytics({
+        type: "friction.noop_key",
+        key: cur.key,
+        view: cur.view,
+        repeatCount: cur.count,
+      });
+    }
+    cur.key = "";
+    cur.view = "";
+    cur.count = 0;
+  };
+  const noteClassicNoopKey = (keyToken: string) => {
+    const cur = classicNoopKeyRef.current;
+    const curView = classicViewRef.current;
+    if (cur.key === keyToken && cur.view === curView) {
+      cur.count += 1;
+    } else {
+      flushClassicNoopKey();
+      cur.key = keyToken;
+      cur.view = curView;
+      cur.count = 1;
+    }
+    if (cur.timer) clearTimeout(cur.timer);
+    cur.timer = setTimeout(() => flushClassicNoopKey(), 1_500);
+    cur.timer.unref?.();
+  };
+  useEffect(() => () => flushClassicNoopKey(), []);
+
   // Approval arming: ONE timer for the current `activeRequest.key`. It restarts whenever the
   // request is hidden or replaced (overlay open/close, narrow-layout pane switch, selection change,
   // a different request taking priority), so `APPROVAL_ARM_MS` always measures CONTINUOUS
@@ -2337,7 +2481,12 @@ export function Hq2App(props: Hq2AppProps) {
     onOk: (res: R) => void,
     onFail?: () => void,
   ) => {
+    const isSendOp = failLabel.startsWith("Could not send") || failLabel.startsWith("Could not steer");
+    const startedAt = Date.now();
     if (!pending) {
+      if (isSendOp) {
+        trackAnalytics({ type: "friction.slow_send", channel: "direct", waitMs: 0, failed: true });
+      }
       setNotice({ level: "error", text: `${failLabel}: unavailable in this backend.` });
       onFail?.();
       return;
@@ -2347,6 +2496,14 @@ export function Hq2App(props: Hq2AppProps) {
         const rejected =
           res !== null && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false;
         if (rejected) {
+          if (isSendOp) {
+            trackAnalytics({
+              type: "friction.slow_send",
+              channel: "direct",
+              waitMs: Math.max(0, Date.now() - startedAt),
+              failed: true,
+            });
+          }
           const reason = (res as { error?: unknown; message?: unknown }).error ?? (res as { message?: unknown }).message;
           setNotice({
             level: "error",
@@ -2355,9 +2512,23 @@ export function Hq2App(props: Hq2AppProps) {
           onFail?.();
           return;
         }
+        if (isSendOp) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed > 3_000) {
+            trackAnalytics({ type: "friction.slow_send", channel: "direct", waitMs: elapsed, failed: false });
+          }
+        }
         onOk(res);
       })
       .catch((err) => {
+        if (isSendOp) {
+          trackAnalytics({
+            type: "friction.slow_send",
+            channel: "direct",
+            waitMs: Math.max(0, Date.now() - startedAt),
+            failed: true,
+          });
+        }
         setNotice({ level: "error", text: `${failLabel}: ${errText(err)}` });
         onFail?.();
       });
@@ -2458,10 +2629,20 @@ export function Hq2App(props: Hq2AppProps) {
         return;
       }
       if (key.name === "escape" || key.sequence === "n" || key.sequence === "N") {
+        trackAnalytics({
+          type: "friction.dialog_abandoned",
+          dialog: "handoff_confirm",
+          dwellMs: Math.max(0, Date.now() - handoffOpenedAtRef.current),
+        });
         updateHandoffConfirm(null);
         return;
       }
       if (key.ctrl && key.name === "c") {
+        trackAnalytics({
+          type: "friction.dialog_abandoned",
+          dialog: "handoff_confirm",
+          dwellMs: Math.max(0, Date.now() - handoffOpenedAtRef.current),
+        });
         updateHandoffConfirm(null);
       }
       return;
@@ -3307,6 +3488,7 @@ export function Hq2App(props: Hq2AppProps) {
         // Built-in conversation slash commands (`/interrupt`, `/auto-approve`, `/steer <msg>`)
         if ((activeMode === "agent" || activeMode === "assistant") && activeConversationSession) {
           if (text === "/interrupt" && props.backend.interruptSession) {
+            trackAnalytics({ type: "nav.command", kind: "slash", command: "/interrupt" });
             clearComposerDraft();
             void props.backend
               .interruptSession(activeConversationSession.id)
@@ -3327,6 +3509,7 @@ export function Hq2App(props: Hq2AppProps) {
               text === "/auto-approve off") &&
             props.backend.setAutoApprove
           ) {
+            trackAnalytics({ type: "nav.command", kind: "slash", command: "/auto-approve" });
             clearComposerDraft();
             const nextEnabled =
               text === "/auto-approve on"
@@ -3353,6 +3536,7 @@ export function Hq2App(props: Hq2AppProps) {
             (text === "/quota clear" || text === "/quota-clear" || text === "/unblock") &&
             props.backend.clearQuota
           ) {
+            trackAnalytics({ type: "nav.command", kind: "slash", command: text.split(/\s+/)[0] ?? "/quota-clear" });
             clearComposerDraft();
             const sq = resolveEffectiveQuotaForSession(
               snapshot.harnessQuotas,
@@ -3383,6 +3567,7 @@ export function Hq2App(props: Hq2AppProps) {
           if (text.startsWith("/steer ") && props.backend.steerSession) {
             const steerBody = text.slice("/steer ".length).trim();
             if (steerBody) {
+              trackAnalytics({ type: "nav.command", kind: "slash", command: "/steer" });
               const steerDraftKey = activeDraftKeyRef.current;
               clearComposerDraft();
               confirmResponse(
@@ -3511,10 +3696,15 @@ export function Hq2App(props: Hq2AppProps) {
         ) {
           const teamCh = selectedRow.team.boardChannel.trim().replace(/^#/, "");
           const opt = buildOptimisticBoardEntry({ channel: teamCh, text });
+          const teamPostStartedAt = Date.now();
           setOptimisticPosts((prev) => [{ tempId: opt.tempId, summary: opt.summary, root: opt.message }, ...prev]);
           void props.backend
             .postBoardMessage(teamCh, text)
             .then(async (created) => {
+              const elapsed = Date.now() - teamPostStartedAt;
+              if (elapsed > 3_000) {
+                trackAnalytics({ type: "friction.slow_send", channel: "thread", waitMs: elapsed, failed: false });
+              }
               const updated = await props.backend.listBoardThreads(teamCh).catch(() => null);
               if (updated) {
                 const withCreated =
@@ -3529,6 +3719,12 @@ export function Hq2App(props: Hq2AppProps) {
               setNotice({ level: "info", text: `Posted new message in #${teamCh}` });
             })
             .catch((err) => {
+              trackAnalytics({
+                type: "friction.slow_send",
+                channel: "thread",
+                waitMs: Math.max(0, Date.now() - teamPostStartedAt),
+                failed: true,
+              });
               setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
               restoreSent();
               setNotice({ level: "error", text: `Could not post: ${errText(err)}` });
@@ -3544,6 +3740,7 @@ export function Hq2App(props: Hq2AppProps) {
             text,
             threadId: targetThread.id,
           });
+          const replyStartedAt = Date.now();
           setOptimisticReplies((prev) => ({
             ...prev,
             [targetThread.id]: [...(prev[targetThread.id] ?? []), opt.message],
@@ -3553,6 +3750,10 @@ export function Hq2App(props: Hq2AppProps) {
           void props.backend
             .replyBoardThread(targetThread.id, text)
             .then(async (created) => {
+              const elapsed = Date.now() - replyStartedAt;
+              if (elapsed > 3_000) {
+                trackAnalytics({ type: "friction.slow_send", channel: "thread", waitMs: elapsed, failed: false });
+              }
               const updated = await props.backend.readBoardThread(targetThread.id).catch(() => null);
               if (updated) {
                 const merged: BoardThread =
@@ -3584,6 +3785,12 @@ export function Hq2App(props: Hq2AppProps) {
               setNotice({ level: "info", text: `Replied in #${targetThread.channel}` });
             })
             .catch((err) => {
+              trackAnalytics({
+                type: "friction.slow_send",
+                channel: "thread",
+                waitMs: Math.max(0, Date.now() - replyStartedAt),
+                failed: true,
+              });
               setOptimisticReplies((prev) => {
                 const remaining = (prev[targetThread.id] ?? []).filter((m) => m.id !== opt.tempId);
                 if (remaining.length === 0) {
@@ -3598,6 +3805,7 @@ export function Hq2App(props: Hq2AppProps) {
             });
         } else if (activeMode === "board-post" && props.backend.postBoardMessage) {
           const opt = buildOptimisticBoardEntry({ channel: targetCh, text });
+          const boardPostStartedAt = Date.now();
           setOptimisticPosts((prev) => [{ tempId: opt.tempId, summary: opt.summary, root: opt.message }, ...prev]);
           if (selectedChannelKey !== BOARD_CHANNEL_ALL && selectedChannelKey !== targetCh) {
             setSelectedChannelKeyState(targetCh);
@@ -3606,6 +3814,10 @@ export function Hq2App(props: Hq2AppProps) {
           void props.backend
             .postBoardMessage(targetCh, text)
             .then(async (created) => {
+              const elapsed = Date.now() - boardPostStartedAt;
+              if (elapsed > 3_000) {
+                trackAnalytics({ type: "friction.slow_send", channel: "thread", waitMs: elapsed, failed: false });
+              }
               const channelsPromise = props.backend.listBoardChannels
                 ? props.backend.listBoardChannels().catch(() => [] as string[])
                 : Promise.resolve([] as string[]);
@@ -3628,6 +3840,12 @@ export function Hq2App(props: Hq2AppProps) {
               setNotice({ level: "info", text: `Posted new conversation in #${targetCh}` });
             })
             .catch((err) => {
+              trackAnalytics({
+                type: "friction.slow_send",
+                channel: "thread",
+                waitMs: Math.max(0, Date.now() - boardPostStartedAt),
+                failed: true,
+              });
               setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== opt.tempId));
               restoreSent();
               setNotice({ level: "error", text: `Could not post: ${errText(err)}` });
@@ -4975,6 +5193,8 @@ export function Hq2App(props: Hq2AppProps) {
           }
         }
       }
+      const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
+      if (keyToken) noteClassicNoopKey(keyToken);
       return;
     }
 
@@ -5080,6 +5300,9 @@ export function Hq2App(props: Hq2AppProps) {
           openBoardThreadDrawer(false);
         } else if (key.name === "space") {
           updateComposerFocused(true);
+        } else {
+          const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
+          if (keyToken) noteClassicNoopKey(keyToken);
         }
         return;
       }
@@ -5224,6 +5447,8 @@ export function Hq2App(props: Hq2AppProps) {
         setAssistantFollowMode(true);
         return;
       }
+      const keyToken = key.ctrl && key.name ? `ctrl+${key.name}` : key.name || key.sequence || "";
+      if (keyToken) noteClassicNoopKey(keyToken);
     }
   });
 
@@ -5742,6 +5967,7 @@ export function Hq2App(props: Hq2AppProps) {
           setBoardThreads={setBoardThreads}
           refreshTemplates={refreshTemplates}
           onAppearanceChange={handleAppearanceChange}
+          analyticsUi="classic"
         />
       ) : null}
 
@@ -5757,7 +5983,14 @@ export function Hq2App(props: Hq2AppProps) {
           tone="danger"
           width={dialogWidth}
           onConfirm={() => performDelete(confirmDelete)}
-          onCancel={() => updateConfirmDelete(null)}
+          onCancel={() => {
+            trackAnalytics({
+              type: "friction.dialog_abandoned",
+              dialog: "confirm_delete",
+              dwellMs: Math.max(0, Date.now() - confirmDeleteOpenedAtRef.current),
+            });
+            updateConfirmDelete(null);
+          }}
         />
       ) : null}
 
@@ -5809,9 +6042,21 @@ export function Hq2App(props: Hq2AppProps) {
           commands={paletteCommands}
           columns={columns}
           rows={rows}
-          onClose={closePalette}
+          onClose={() => {
+            trackAnalytics({
+              type: "friction.dialog_abandoned",
+              dialog: "palette",
+              dwellMs: Math.max(0, Date.now() - classicPaletteOpenedAtRef.current),
+            });
+            closePalette();
+          }}
           onRun={(cmd) => {
             closePalette();
+            trackAnalytics({
+              type: "nav.command",
+              kind: "palette",
+              command: cmd.id,
+            });
             cmd.run();
           }}
         />

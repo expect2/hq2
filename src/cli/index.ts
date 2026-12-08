@@ -7,7 +7,14 @@ import { createElement } from "react";
 import { parseBoardMessagesJson } from "../daemon/board-router.js";
 import { installBootPersistence } from "../daemon/boot.js";
 import { Hq2Client } from "../daemon/client.js";
-import { loadHq2Config, loadRosterPresets } from "../daemon/config.js";
+import { loadHq2Config, loadRosterPresets, readGlobalConfigStrict, saveGlobalHq2Config } from "../daemon/config.js";
+import {
+  clearAnalyticsData,
+  formatAnalyticsReport,
+  generateAnalyticsReport,
+  getAnalyticsStatus,
+  readAnalyticsEvents,
+} from "../shared/analytics.js";
 import { runDaemonCli } from "../daemon/entry.js";
 import {
   probeIde2SupportsReview,
@@ -215,6 +222,11 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (cmd === "config") {
     await handleConfig(rest);
+    return;
+  }
+
+  if (cmd === "analytics") {
+    await handleAnalytics(rest);
     return;
   }
 
@@ -3617,6 +3629,7 @@ Usage:
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
   hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
   hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned viewer preference (~/.config/hq2/viewer.json)
+  hq2 analytics report|status|on|off|clear [--days N]  Inspect or manage local-only privacy-strict analytics
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
   hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
@@ -3805,6 +3818,116 @@ async function handleConfig(args: string[]): Promise<void> {
 
   throw new Error(
     "Usage: hq2 config [show [--json] | ide2-bin [<path> | --clear]]",
+  );
+}
+
+async function handleAnalytics(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const subArgs = sub && !sub.startsWith("-") ? rest : args;
+  const flags = parseFlags(subArgs);
+  const paths = getHq2Paths();
+
+  if (!sub || sub === "help" || flags.has("help") || args.includes("-h")) {
+    console.log(
+      [
+        "hq2 analytics — local-only privacy-strict usage & friction analytics",
+        "",
+        "Usage:",
+        "  hq2 analytics report [--days <N>] [--json]  Print local usage & friction summary (default 7 days)",
+        "  hq2 analytics status [--json]               Show effective analytics status & storage path",
+        "  hq2 analytics on                            Enable local analytics in ~/.hq2/config.json",
+        "  hq2 analytics off                           Disable local analytics in ~/.hq2/config.json",
+        "  hq2 analytics clear --yes                   Delete local analytics logs and salt",
+        "",
+        "Environment override: HQ2_ANALYTICS=0|false|off|no disables; HQ2_ANALYTICS=1|true|on|yes enables.",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  if (sub === "status") {
+    const status = getAnalyticsStatus({ hq2Home: paths.home });
+    const eventCount = readAnalyticsEvents(paths.home).length;
+    const payload = { ...status, eventCount };
+    if (flags.has("json")) {
+      console.log(JSON.stringify(payload, null, 2));
+      return;
+    }
+    console.log(`analytics:    ${status.enabled ? "on" : "off"} (source: ${status.source})`);
+    if (status.envOverride) {
+      console.log(`env override: HQ2_ANALYTICS=${status.envValue}`);
+    }
+    if (typeof status.configEnabled === "boolean") {
+      console.log(`config:       ${status.configEnabled ? "on" : "off"}`);
+    }
+    console.log(`events path:  ${status.eventsPath}`);
+    console.log(`stored events:${String(eventCount).padStart(2)}`);
+    return;
+  }
+
+  if (sub === "report") {
+    const daysRaw = flags.get("days");
+    let days = 7;
+    if (daysRaw !== undefined) {
+      const parsed = Number.parseInt(daysRaw, 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        throw new Error(`Invalid --days value "${daysRaw}". Expected a positive integer.`);
+      }
+      days = parsed;
+    }
+    const report = generateAnalyticsReport(paths.home, { days });
+    if (flags.has("json")) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(formatAnalyticsReport(report));
+    return;
+  }
+
+  if (sub === "on" || sub === "off") {
+    const enabled = sub === "on";
+    const existing = readGlobalConfigStrict(paths.home);
+    const nextConfig = {
+      ...existing,
+      analytics: {
+        ...(existing.analytics ?? {}),
+        enabled,
+      },
+    };
+    saveGlobalHq2Config(nextConfig, paths.home);
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home: paths.home, autoStart: false });
+      try {
+        await client.call("config.update", { analytics: { enabled } });
+      } catch {
+        // Daemon offline or older daemon; config.json already persisted
+      } finally {
+        client.close();
+      }
+    }
+    const status = getAnalyticsStatus({ hq2Home: paths.home, configEnabled: enabled });
+    console.log(`Local analytics ${enabled ? "enabled" : "disabled"} in ${paths.configPath}.`);
+    if (status.envOverride && status.enabled !== enabled) {
+      console.log(`Note: HQ2_ANALYTICS=${status.envValue} currently overrides this setting in your shell.`);
+    }
+    return;
+  }
+
+  if (sub === "clear") {
+    if (!flags.has("yes") && !subArgs.includes("-y")) {
+      throw new Error("Refusing to clear local analytics data without --yes.");
+    }
+    const { removedFiles } = clearAnalyticsData(paths.home);
+    console.log(
+      removedFiles > 0
+        ? `Cleared local analytics data (${removedFiles} file${removedFiles === 1 ? "" : "s"} removed).`
+        : "No local analytics files found to clear.",
+    );
+    return;
+  }
+
+  throw new Error(
+    "Usage: hq2 analytics report [--days <N>] [--json] | status [--json] | on | off | clear --yes",
   );
 }
 

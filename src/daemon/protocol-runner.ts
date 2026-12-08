@@ -81,6 +81,12 @@ export interface ProtocolRunnerHooks {
   ): void;
   isQuotaPaused?(sessionId: string): boolean;
   onAutoApproveChanged?(sessionId: string, enabled: boolean): void;
+  onInteractionAppeared?(sessionId: string, interaction: PendingInteraction): void;
+  onInteractionAnswered?(
+    sessionId: string,
+    interaction: PendingInteraction,
+    outcome: "allow" | "allow_session" | "allow_always" | "deny" | "answered" | "withdrawn",
+  ): void;
   onLog?(level: "info" | "warn" | "error", message: string): void;
 }
 
@@ -861,6 +867,18 @@ export class ProtocolSessionManager {
     entry.pendingInteractions.delete(interaction.id);
     entry.pendingPermissionItemIds.delete(interaction.id);
 
+    const outcome =
+      interaction.kind === "question"
+        ? "answered"
+        : isDeny
+          ? "deny"
+          : isAllowAlways
+            ? "allow_always"
+            : isAllowSession
+              ? "allow_session"
+              : "allow";
+    this.hooks.onInteractionAnswered?.(sessionId, interaction, outcome);
+
     const store = this.getStore(sessionId);
     if (permItemId) {
       const permItem = store.findById(permItemId);
@@ -1311,6 +1329,7 @@ export class ProtocolSessionManager {
           return;
         }
         entry.pendingInteractions.set(interaction.id, interaction);
+        this.hooks.onInteractionAppeared?.(entry.sessionId, interaction);
         const permItem = store.push({
           id: store.nextId("perm"),
           kind: "permission",
@@ -1336,7 +1355,11 @@ export class ProtocolSessionManager {
       },
 
       onInteractionResolved: (id, status, comment) => {
+        const resolvedInteraction = entry.pendingInteractions.get(id);
         if (!entry.pendingInteractions.delete(id)) return;
+        if (resolvedInteraction && status === "withdrawn") {
+          this.hooks.onInteractionAnswered?.(entry.sessionId, resolvedInteraction, "withdrawn");
+        }
         const permItemId = entry.pendingPermissionItemIds.get(id);
         if (permItemId) {
           const permItem = store.findById(permItemId);
