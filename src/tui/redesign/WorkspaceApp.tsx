@@ -649,6 +649,11 @@ export function WorkspaceApp({
   );
   const [sidePanel, setSidePanel] = useState<SidePanelState>(null);
   const [sidebarRevealed, setSidebarRevealed] = useState(false);
+  const [collapsedTeamHelpers, setCollapsedTeamHelpers] = useState<Record<string, boolean>>({});
+  const [helperNarrowPane, setHelperNarrowPane] = useState<"thread" | "session">("thread");
+  const toggleTeamHelpers = useCallback((teamId: string) => {
+    setCollapsedTeamHelpers((prev) => ({ ...prev, [teamId]: !prev[teamId] }));
+  }, []);
   const [focusRegion, setFocusRegionState] = useState<FocusRegion>("composer");
   // The key handler reads the region from this ref, written at the moment of the switch. React state arrives one
   // render later, and keys typed in the same burst (r, then text) were being read against the old region.
@@ -1639,8 +1644,13 @@ export function WorkspaceApp({
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
 
-  // The list on the left, in fixed order: Activity, the assistant, each team with its agents under it, groups,
-  // agents without a team, Settings.
+  const pendingCleanupSessionIds = useMemo(
+    () => new Set((snapshot.pendingWorkCleanups ?? []).map((r) => r.workSessionId)),
+    [snapshot.pendingWorkCleanups],
+  );
+
+  // The list on the left, in fixed order: Activity, the assistant, each team with its agents and collapsible
+  // Helpers (N) section under it, groups, agents without a team, Settings.
   const sidebarItems = useMemo<SidebarItem[]>(() => {
     const out: SidebarItem[] = [
       { kind: "activity", label: "Activity", awaiting: awaiting.length, unread: forYouUnread },
@@ -1654,15 +1664,38 @@ export function WorkspaceApp({
     ];
     const awaitingForSession = (sessionId: string) =>
       awaiting.filter((a) => a.sessionId === sessionId).length;
-    const activeWorksByOwner = new Map<string, number>();
+    // Per-agent `· N helpers` suffix is kept ONLY for standalone agents without a teamId.
+    const activeStandaloneWorksByOwner = new Map<string, number>();
     for (const s of snapshot.sessions) {
-      if (s.kind === "work" && s.work && s.work.state !== "done") {
-        activeWorksByOwner.set(
+      if (s.kind === "work" && s.work && !s.teamId && s.work.state !== "done") {
+        activeStandaloneWorksByOwner.set(
           s.work.ownerSessionId,
-          (activeWorksByOwner.get(s.work.ownerSessionId) ?? 0) + 1,
+          (activeStandaloneWorksByOwner.get(s.work.ownerSessionId) ?? 0) + 1,
         );
       }
     }
+    const helperSidebarState = (
+      w: AgentSession,
+      requests: PendingInteraction[],
+      helperAwaiting: number,
+      hasCleanup: boolean,
+    ): SidebarItem extends never ? never : { word: string; tone: "working" | "warn" | "danger" | "muted" } => {
+      if (requests.length > 0) return { word: requests[0]!.kind, tone: "warn" };
+      if (hasCleanup || helperAwaiting > 0 || w.status === "waiting_for_input") {
+        return { word: "needs you", tone: "warn" };
+      }
+      if (w.work?.state === "running" || w.status === "working") {
+        return { word: "working…", tone: "working" };
+      }
+      if (w.work?.state === "review") return { word: "review", tone: "muted" };
+      if (w.work?.state === "interrupted" || w.desiredState !== "running" || w.status === "stopped") {
+        return { word: "stopped", tone: "muted" };
+      }
+      if (w.status === "crashed") return { word: "crashed", tone: "danger" };
+      if (w.status === "quota_limited") return { word: "out of quota", tone: "warn" };
+      return { word: w.work?.state ?? "idle", tone: "muted" };
+    };
+
     for (const team of snapshot.teams) {
       // An agent waiting for the human is shown on the agent's own row; the team's row counts only requests made
       // in its threads, and otherwise what is new there.
@@ -1686,9 +1719,43 @@ export function WorkspaceApp({
           teamId: team.id,
           awaiting: sessionAwaiting,
           requests: liveRequestList(session, transcripts.get(session.id)),
-          activeWorks: activeWorksByOwner.get(session.id) ?? 0,
           state: agentStateWord(session, { asksYou: sessionAwaiting > 0 }),
         });
+      }
+      const teamHelpers = snapshot.sessions.filter(
+        (s) =>
+          s.kind === "work" &&
+          Boolean(s.work) &&
+          s.teamId === team.id &&
+          (s.work!.state !== "done" || Boolean(s.work!.cleanupBlockedReason) || pendingCleanupSessionIds.has(s.id)),
+      );
+      if (teamHelpers.length > 0) {
+        const collapsed = Boolean(collapsedTeamHelpers[team.id]);
+        const helperEntries = teamHelpers.map((w) => {
+          const requests = liveRequestList(w, transcripts.get(w.id));
+          const hasCleanup = Boolean(w.work!.cleanupBlockedReason || pendingCleanupSessionIds.has(w.id));
+          const helperAwaiting = Math.max(awaitingForSession(w.id), requests.length, hasCleanup ? 1 : 0);
+          return {
+            kind: "helper" as const,
+            session: w,
+            teamId: team.id,
+            title: w.work!.title || w.name,
+            awaiting: helperAwaiting,
+            requests,
+            state: helperSidebarState(w, requests, helperAwaiting, hasCleanup),
+          };
+        });
+        const totalHelperAwaiting = helperEntries.reduce((sum, h) => sum + h.awaiting, 0);
+        out.push({
+          kind: "team-helpers-header",
+          teamId: team.id,
+          count: teamHelpers.length,
+          collapsed,
+          awaiting: totalHelperAwaiting,
+        });
+        if (!collapsed) {
+          for (const entry of helperEntries) out.push(entry);
+        }
       }
     }
     for (const group of workspace.groups) {
@@ -1714,13 +1781,30 @@ export function WorkspaceApp({
         session,
         awaiting: aw,
         requests: liveRequestList(session, transcripts.get(session.id)),
-        activeWorks: activeWorksByOwner.get(session.id) ?? 0,
+        activeWorks: activeStandaloneWorksByOwner.get(session.id) ?? 0,
         state: agentStateWord(session, { asksYou: aw > 0 }),
       });
     }
     out.push({ kind: "settings", label: "Settings" });
     return out;
-  }, [snapshot.teams, snapshot.sessions, snapshot.assistant?.session, transcripts, workspace.groups, awaiting, forYouUnread, threads, readState, humanHandles]);
+  }, [
+    snapshot.teams,
+    snapshot.sessions,
+    snapshot.assistant?.session,
+    transcripts,
+    workspace.groups,
+    awaiting,
+    forYouUnread,
+    threads,
+    readState,
+    humanHandles,
+    collapsedTeamHelpers,
+    pendingCleanupSessionIds,
+  ]);
+
+  useEffect(() => {
+    setSidebarIdx((cur) => (sidebarItems.length === 0 ? 0 : Math.min(cur, sidebarItems.length - 1)));
+  }, [sidebarItems.length]);
 
   const activeSidebarIndex = useMemo(
     () => sidebarItems.findIndex((item) => sidebarItemMatchesTarget(item, target)),
@@ -1739,8 +1823,26 @@ export function WorkspaceApp({
     }
   }, [activeSidebarIndex, focusRegion]);
 
+  const activeTier2Session =
+    target.kind === "session" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
+  const activeTier2SessionRef = useRef(activeTier2Session);
+  activeTier2SessionRef.current = activeTier2Session;
+  const isHelperWithThread = Boolean(
+    activeTier2Session?.kind === "work" && activeTier2Session.work?.helperThreadId,
+  );
+  const helperThreadId = isHelperWithThread ? activeTier2Session!.work!.helperThreadId! : null;
+  const helperLocalConvId =
+    isHelperWithThread && activeTier2Session?.teamId ? `team:${activeTier2Session.teamId}:helpers` : null;
+
   // Responsive layout (check full terminal dimensions so 80x24 fits without triggering tooSmall)
-  const hasPanel = sidePanel !== null && target.kind !== "activity" && target.kind !== "session";
+  const isNarrowCols = columns < 120;
+  const helperWantsPanel =
+    isHelperWithThread && sidePanel?.kind === "thread" && (!isNarrowCols || helperNarrowPane === "thread");
+  const hasPanel =
+    sidePanel !== null &&
+    target.kind !== "activity" &&
+    (target.kind !== "session" ? true : helperWantsPanel);
+  const splitThreadWithMain = Boolean(isHelperWithThread && sidePanel?.kind === "thread" && !isNarrowCols);
   const layout = computeResponsiveLayout(
     columns,
     rows,
@@ -1748,7 +1850,10 @@ export function WorkspaceApp({
     sidebarRevealed,
     sidePanel?.kind,
     readerZoom,
+    splitThreadWithMain,
   );
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
 
   const activeThreadPanelId = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
   useEffect(() => {
@@ -1792,24 +1897,42 @@ export function WorkspaceApp({
   // Fetch local conversation messages on demand (keeps DaemonSnapshot lean; review 453/454)
   useEffect(() => {
     if (!backend.getLocalMessages) return;
-    if (activeConvId === "activity" || activeConvId === "assistant") return;
+    const convsToFetch: string[] = [];
+    if (activeConvId !== "activity" && activeConvId !== "assistant") {
+      convsToFetch.push(activeConvId);
+    }
+    if (helperLocalConvId && helperThreadId?.startsWith("local_") && !convsToFetch.includes(helperLocalConvId)) {
+      convsToFetch.push(helperLocalConvId);
+    }
+    if (convsToFetch.length === 0) return;
     let alive = true;
-    void backend
-      .getLocalMessages(activeConvId)
-      .then((msgs) => {
-        if (alive) {
-          setLocalMessagesByConv((prev) => ({ ...prev, [activeConvId]: msgs }));
-        }
-      })
-      .catch(() => {});
+    for (const convId of convsToFetch) {
+      void backend
+        .getLocalMessages(convId)
+        .then((msgs) => {
+          if (alive) {
+            setLocalMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       alive = false;
     };
-  }, [activeConvId, backend, boardActivityTick]);
+  }, [activeConvId, helperLocalConvId, helperThreadId, backend, boardActivityTick]);
   const activeTeam = target.kind === "team" ? snapshot.teams.find((t) => t.id === target.teamId) : undefined;
   const activeGroup = target.kind === "group" ? workspace.groups.find((g) => g.id === target.groupId) : undefined;
   const activeSolo = target.kind === "standalone" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
-  const activeTier2Session = target.kind === "session" ? snapshot.sessions.find((s) => s.id === target.sessionId) : undefined;
+  const activeTeamHelpers = useMemo<AgentSession[]>(() => {
+    if (!activeTeam) return [];
+    return snapshot.sessions.filter(
+      (s) =>
+        s.kind === "work" &&
+        Boolean(s.work) &&
+        s.teamId === activeTeam.id &&
+        (s.work!.state !== "done" || Boolean(s.work!.cleanupBlockedReason) || pendingCleanupSessionIds.has(s.id)),
+    );
+  }, [activeTeam, snapshot.sessions, pendingCleanupSessionIds]);
   const tier2Transcript = useMemo(
     () =>
       activeTier2Session
@@ -1844,11 +1967,13 @@ export function WorkspaceApp({
     });
   }, [activeTeam, activeGroup, activeConvId, activeMembers, workspace]);
 
-  /** The team a row of the list belongs to: the team's own row or one of its agents. */
+  /** The team a row of the list belongs to: the team's own row, one of its agents, or its helpers. */
   const sidebarItemTeam = useCallback(
     (item: SidebarItem | undefined): Team | undefined => {
       if (item?.kind === "team") return item.team;
-      if (item?.kind === "agent") return snapshot.teams.find((t) => t.id === item.teamId);
+      if (item?.kind === "agent" || item?.kind === "team-helpers-header" || item?.kind === "helper") {
+        return snapshot.teams.find((t) => t.id === item.teamId);
+      }
       return undefined;
     },
     [snapshot.teams],
@@ -2366,7 +2491,7 @@ export function WorkspaceApp({
             id: `work-req:${s.id}:${pending.id}`,
             sessionId: s.id,
             interactionId: pending.id,
-            agentName: `${s.work.ownerName}'s helper "${s.work.title}"`,
+            agentName: `helper "${s.work.title}"`,
             requestKind: pending.kind === "question" ? "question" : "permission",
             text:
               pending.kind === "question"
@@ -2440,7 +2565,9 @@ export function WorkspaceApp({
       ? `session:${target.sessionId}`
       : `conv:${activeConvId}`;
   const threadDraftKey =
-    sidePanel?.kind === "thread" ? `thread:${activeConvId}:${sidePanel.threadId}` : "";
+    sidePanel?.kind === "thread"
+      ? `thread:${isHelperWithThread && activeTier2Session ? activeTier2Session.id : activeConvId}:${sidePanel.threadId}`
+      : "";
   const activeMainDraftKeyRef = useRef(mainDraftKey);
   activeMainDraftKeyRef.current = mainDraftKey;
   const activeThreadDraftKeyRef = useRef(threadDraftKey);
@@ -3576,10 +3703,22 @@ export function WorkspaceApp({
       }
       const tid = sidePanel.threadId;
       const isLocalThread = tid.startsWith("local_");
+      const targetLocalConvId =
+        isLocalThread &&
+        helperLocalConvId &&
+        (
+          localMessagesByConv[helperLocalConvId] ??
+          workspace.localConversations[helperLocalConvId]?.messages ??
+          []
+        ).some((m) => m.id === tid)
+          ? helperLocalConvId
+          : activeConvId;
       const hasLoadedThread = isLocalThread
-        ? (localMessagesByConv[activeConvId] ?? workspace.localConversations[activeConvId]?.messages ?? []).some(
-            (m) => m.id === tid,
-          )
+        ? (
+            localMessagesByConv[targetLocalConvId] ??
+            workspace.localConversations[targetLocalConvId]?.messages ??
+            []
+          ).some((m) => m.id === tid)
         : Boolean(threadCache[tid]);
       // Block sending while thread is still loading or failed to load (review 469 #9)
       if (!hasLoadedThread || threadLoadErrors[tid]) {
@@ -3640,7 +3779,11 @@ export function WorkspaceApp({
 
       const threadChannel =
         threadCache[tid]?.root.channel ??
-        (currentTeam ? currentTeam.boardChannel : currentGroup?.boardChannel ?? currentConvId);
+        (isHelperWithThread && activeTier2Session?.work?.helperChannel
+          ? activeTier2Session.work.helperChannel
+          : currentTeam
+            ? currentTeam.boardChannel
+            : currentGroup?.boardChannel ?? currentConvId);
 
       try {
         if (settleRetry) {
@@ -3648,8 +3791,8 @@ export function WorkspaceApp({
           await settleAnsweredThread(tid, { convId: settleRetry.convId, isRetry: true });
         } else if (isLocalThread && backend.sendLocalConversationPost) {
           const curLocal =
-            localMessagesByConv[currentConvId] ??
-            workspace.localConversations[currentConvId]?.messages ??
+            localMessagesByConv[targetLocalConvId] ??
+            workspace.localConversations[targetLocalConvId]?.messages ??
             [];
           const baselineReplyIds = new Set(
             curLocal.filter((m) => m.threadId === tid).map((m) => m.id),
@@ -3663,13 +3806,13 @@ export function WorkspaceApp({
               {
                 tempId,
                 threadId: tid,
-                channel: currentConvId,
+                channel: targetLocalConvId,
                 pending: true,
                 baselineServerIds: baselineReplyIds,
                 message: {
                   id: tempId,
                   threadId: tid,
-                  channel: currentConvId,
+                  channel: targetLocalConvId,
                   text,
                   createdAt: new Date().toISOString(),
                   by: { name: "you" },
@@ -3679,7 +3822,7 @@ export function WorkspaceApp({
           }));
           scrollPaneTo("thread", "bottom");
           const localRes = await backend.sendLocalConversationPost({
-            conversationId: currentConvId,
+            conversationId: targetLocalConvId,
             threadId: tid,
             text,
           });
@@ -3694,9 +3837,9 @@ export function WorkspaceApp({
             snapshot.sessions,
           );
           if (localReplyToast) pushToast("info", localReplyToast);
-          const refreshed = await backend.getLocalMessages?.(currentConvId).catch(() => null);
+          const refreshed = await backend.getLocalMessages?.(targetLocalConvId).catch(() => null);
           if (refreshed) {
-            setLocalMessagesByConv((prev) => ({ ...prev, [currentConvId]: refreshed }));
+            setLocalMessagesByConv((prev) => ({ ...prev, [targetLocalConvId]: refreshed }));
           }
           if (!createdLocal) {
             removeOptReply(tempId);
@@ -3847,6 +3990,9 @@ export function WorkspaceApp({
       sidePanel,
       backend,
       activeConvId,
+      helperLocalConvId,
+      isHelperWithThread,
+      activeTier2Session,
       activeTeam,
       activeGroup,
       pushToast,
@@ -4311,12 +4457,20 @@ export function WorkspaceApp({
     [commitThreadSeen, pushToast, setFocusRegion, updateReadState],
   );
 
-  /** One step back from a thread: the team's threads, with the thread just left still lit. */
+  /** One step back from a thread: the team's threads (or sidebar when viewing a helper's companion thread). */
   const closeThread = useCallback(() => {
     const conv = activeConvIdRef.current;
     const panel = sidePanelRef.current;
     if (panel?.kind === "thread") {
       commitThreadSeen(panel.threadId);
+    }
+    if (targetRef.current.kind === "session" && activeTier2SessionRef.current?.kind === "work") {
+      setReaderZoom((z) => (z === "panel" ? null : z));
+      if (!layoutRef.current.showSidebar) setSidebarRevealed(true);
+      setFocusRegion("sidebar");
+      return;
+    }
+    if (panel?.kind === "thread") {
       const leftId = panel.threadId;
       setTeamSelByConv((prev) => (prev[conv] === leftId ? prev : { ...prev, [conv]: leftId }));
     }
@@ -4330,6 +4484,54 @@ export function WorkspaceApp({
     const wasReading = focusRegionRef.current === "panel";
     setFocusRegion(targetRef.current.kind === "activity" || wasReading ? "main" : "composer");
   }, [commitThreadSeen, setFocusRegion, updateReadState]);
+
+  /** Opens an agent or helper session; for a helper with a companion thread, also opens its ThreadDrawer. */
+  const openSessionTarget = useCallback(
+    (sessionId: string, returnTo: WorkspaceNavTarget) => {
+      const sess = sessionsRef.current.find((s) => s.id === sessionId);
+      const hTid = sess?.kind === "work" ? sess.work?.helperThreadId : undefined;
+      setAnsweringRequest(null);
+      setTarget({ kind: "session", sessionId, returnTo });
+      if (hTid) {
+        setHelperNarrowPane("thread");
+        setSidePanel({ kind: "thread", threadId: hTid });
+        setFocusRegion("panel-composer");
+      } else {
+        setSidePanel(null);
+        setFocusRegion("composer");
+      }
+    },
+    [setFocusRegion],
+  );
+
+  /** Switches between a helper's companion thread and its live session (pane toggle at 80–119, focus switch at 120+). */
+  const toggleHelperView = useCallback(() => {
+    if (!isHelperWithThread) return;
+    if (columns < 120) {
+      setHelperNarrowPane((prev) => {
+        const next = prev === "thread" ? "session" : "thread";
+        setFocusRegion(next === "thread" ? "panel-composer" : "composer");
+        return next;
+      });
+    } else {
+      const cur = focusRegionRef.current;
+      if (cur === "panel" || cur === "panel-composer") {
+        setFocusRegion(cur === "panel" ? "main" : "composer");
+      } else {
+        setFocusRegion(cur === "main" ? "panel" : "panel-composer");
+      }
+    }
+  }, [isHelperWithThread, columns, setFocusRegion]);
+
+  // If a helper's companion thread ID appears while viewing that helper, attach it automatically.
+  useEffect(() => {
+    if (!isHelperWithThread || !helperThreadId) return;
+    if (sidePanelRef.current?.kind === "thread" && sidePanelRef.current.threadId === helperThreadId) return;
+    if (sidePanelRef.current === null) {
+      setHelperNarrowPane("thread");
+      setSidePanel({ kind: "thread", threadId: helperThreadId });
+    }
+  }, [isHelperWithThread, helperThreadId]);
 
   /** Where focus rests when a screen is opened: the message box, or the list on Activity (it has no box). */
   const focusContent = useCallback(() => {
@@ -4397,6 +4599,10 @@ export function WorkspaceApp({
   const selectSidebarItem = useCallback(
     (item: SidebarItem, idx: number) => {
       setSidebarIdx(idx);
+      if (item.kind === "team-helpers-header") {
+        toggleTeamHelpers(item.teamId);
+        return;
+      }
       setSidebarRevealed(false);
       if (item.kind === "settings") {
         setLegacyModal({ kind: "settings", section: "appearance" });
@@ -4423,21 +4629,15 @@ export function WorkspaceApp({
         openConversationPage({ kind: "team", teamId: item.team.id }, item.team.boardChannel);
       } else if (item.kind === "group") {
         openConversationPage({ kind: "group", groupId: item.group.id }, item.group.boardChannel);
-      } else if (item.kind === "agent") {
-        setSidePanel(null);
-        setTarget({
-          kind: "session",
-          sessionId: item.session.id,
-          returnTo: { kind: "team", teamId: item.teamId },
-        });
-        setFocusRegion("composer");
+      } else if (item.kind === "agent" || item.kind === "helper") {
+        openSessionTarget(item.session.id, { kind: "team", teamId: item.teamId });
       } else if (item.kind === "standalone") {
         setSidePanel(null);
         setTarget({ kind: "standalone", sessionId: item.session.id });
         setFocusRegion("composer");
       }
     },
-    [commitThreadSeen, focusContent, openConversationPage, setFocusRegion],
+    [commitThreadSeen, focusContent, openConversationPage, openSessionTarget, setFocusRegion, toggleTeamHelpers],
   );
 
   /** Jumps selection & scroll up to the nearest unread thread above the viewport (or above the current selection). */
@@ -4520,7 +4720,12 @@ export function WorkspaceApp({
           request: {
             sessionId: item.sessionId,
             host: session?.host ?? "local",
-            agentName: session?.kind === "work" ? item.agentName : (session?.name ?? item.agentName),
+            agentName:
+              session?.kind === "work" && session.work
+                ? activeTeam
+                  ? `#${activeTeam.name} · helper "${session.work.title}"`
+                  : item.agentName
+                : (session?.name ?? item.agentName),
             cwd: session?.cwd ?? "",
             interaction: pending,
           },
@@ -4549,6 +4754,10 @@ export function WorkspaceApp({
         return;
       }
       if (item.workCleanupRequest) {
+        const cleanupTarget = item.target;
+        if (cleanupTarget.kind === "session" && snapshot.sessions.some((s) => s.id === cleanupTarget.sessionId)) {
+          openSessionTarget(cleanupTarget.sessionId, cleanupTarget.returnTo);
+        }
         setDialog({ kind: "work-cleanup", request: item.workCleanupRequest });
         return;
       }
@@ -4563,6 +4772,9 @@ export function WorkspaceApp({
         return;
       }
       if (item.interaction && item.sessionId) {
+        if (session?.kind === "work" && item.target.kind === "session") {
+          openSessionTarget(item.target.sessionId, item.target.returnTo);
+        }
         setDialog({
           kind: "review",
           request: {
@@ -4577,6 +4789,15 @@ export function WorkspaceApp({
       }
       const leaving = sidePanelRef.current;
       if (leaving?.kind === "thread") commitThreadSeen(leaving.threadId);
+      if (item.target.kind === "session") {
+        openSessionTarget(item.target.sessionId, item.target.returnTo);
+        if (item.threadId && session?.work?.helperThreadId !== item.threadId) {
+          setHelperNarrowPane("thread");
+          setSidePanel({ kind: "thread", threadId: item.threadId });
+          setFocusRegion("panel-composer");
+        }
+        return;
+      }
       setTarget(item.target);
       if (item.threadId && item.target.kind !== "activity") {
         openThread(item.threadId, navTargetToConversationId(item.target));
@@ -4588,7 +4809,7 @@ export function WorkspaceApp({
         setFocusRegion(item.target.kind === "activity" ? "main" : "composer");
       }
     },
-    [backend, snapshot.sessions, snapshot.assistant?.session, commitThreadSeen, openThread, setFocusRegion, executeTakeControl],
+    [backend, snapshot.sessions, snapshot.assistant?.session, commitThreadSeen, openThread, openSessionTarget, setFocusRegion, executeTakeControl],
   );
 
   // Track unread-below count when scrolled up (checks native scrollbox state directly)
@@ -4667,11 +4888,12 @@ export function WorkspaceApp({
     setPanelIdx(0);
     setFocusRegion("panel");
   }, []);
-  const handleOpenSession = useCallback((sessionId: string) => {
-    setSidePanel(null);
-    setTarget({ kind: "session", sessionId, returnTo: targetRef.current });
-    setFocusRegion("composer");
-  }, []);
+  const handleOpenSession = useCallback(
+    (sessionId: string) => {
+      openSessionTarget(sessionId, targetRef.current);
+    },
+    [openSessionTarget],
+  );
   const handleOpenThread = useCallback((threadId: string) => openThread(threadId), [openThread]);
   const handleOpenArtifactBrowserCallback = useCallback(
     (ref: string, revision?: number, opts?: { view?: ArtifactCardAction["kind"]; target?: string }) => {
@@ -4770,10 +4992,16 @@ export function WorkspaceApp({
     if (threadCache[sidePanel.threadId]) {
       base = threadCache[sidePanel.threadId]!;
     } else if (sidePanel.threadId.startsWith("local_")) {
-      const msgs =
+      const convMsgs =
         localMessagesByConv[activeConvId] ??
         workspace.localConversations[activeConvId]?.messages ??
         [];
+      const helperMsgs = helperLocalConvId
+        ? (localMessagesByConv[helperLocalConvId] ??
+            workspace.localConversations[helperLocalConvId]?.messages ??
+            [])
+        : [];
+      const msgs = convMsgs.some((m) => m.id === sidePanel.threadId) ? convMsgs : helperMsgs;
       const root = msgs.find((m) => m.id === sidePanel.threadId);
       if (root) {
         base = { root, replies: msgs.filter((m) => m.threadId === root.id) };
@@ -4804,6 +5032,7 @@ export function WorkspaceApp({
     localMessagesByConv,
     workspace.localConversations,
     activeConvId,
+    helperLocalConvId,
     threadCache,
     optimisticReplies,
     verifiedBoardAuthor,
@@ -6113,6 +6342,14 @@ export function WorkspaceApp({
       return;
     }
 
+    // Ctrl+\: toggle between a helper's companion thread and its live session (works from typing & reading!)
+    if (isHelperWithThread && key.ctrl && (key.name === "\\" || key.sequence === "\x1c")) {
+      key.preventDefault();
+      key.stopPropagation();
+      toggleHelperView();
+      return;
+    }
+
     // Ctrl+K (or Ctrl+O alias): ALWAYS opens Quick Switcher, even from composer!
     if (key.ctrl && (key.name === "k" || key.name === "o")) {
       key.preventDefault();
@@ -6714,7 +6951,17 @@ export function WorkspaceApp({
         key.preventDefault();
         const item = sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)];
         if (item) selectSidebarItem(item, sidebarIdx);
-      } else if (!key.ctrl && !key.meta && (key.sequence === " " || key.name === "space" || key.sequence === "r" || key.sequence === "i")) {
+      } else if (!key.ctrl && !key.meta && (key.sequence === " " || key.name === "space")) {
+        key.preventDefault();
+        key.stopPropagation();
+        const item = sidebarItems[Math.min(sidebarIdx, sidebarItems.length - 1)];
+        if (item?.kind === "team-helpers-header") {
+          toggleTeamHelpers(item.teamId);
+        } else {
+          setSidebarRevealed(false);
+          setFocusRegionSync(target.kind === "activity" ? "main" : "composer");
+        }
+      } else if (!key.ctrl && !key.meta && (key.sequence === "r" || key.sequence === "i")) {
         key.preventDefault();
         key.stopPropagation();
         setSidebarRevealed(false);
@@ -6821,6 +7068,12 @@ export function WorkspaceApp({
         const livePending =
           activeTier2Session.pendingInteraction ??
           transcripts.get(activeTier2Session.id)?.pendingInteraction;
+        if (isHelperWithThread && !key.ctrl && !key.meta && key.sequence === "v") {
+          key.preventDefault();
+          key.stopPropagation();
+          toggleHelperView();
+          return;
+        }
         if (handleLessScrollKey("stream", { arrowsSelectItems: false, enterOpensItem: Boolean(livePending) })) return;
         if (key.name === "right") {
           key.preventDefault();
@@ -7069,8 +7322,10 @@ export function WorkspaceApp({
       }
 
       if (sidePanel.kind === "agents") {
-        const count = activeMembers.length + 1;
-        const selectedMember = panelIdx > 0 ? activeMembers[panelIdx - 1] : undefined;
+        const count = 1 + activeMembers.length + activeTeamHelpers.length;
+        const selectedMember = panelIdx > 0 && panelIdx <= activeMembers.length ? activeMembers[panelIdx - 1] : undefined;
+        const selectedHelper =
+          panelIdx > activeMembers.length ? activeTeamHelpers[panelIdx - 1 - activeMembers.length] : undefined;
         const memberActions: Array<"session" | "workspace" | "point"> = selectedMember
           ? [
               "session",
@@ -7100,14 +7355,14 @@ export function WorkspaceApp({
           key.preventDefault();
           if (panelIdx === 0) {
             void handleOpenPanes();
+          } else if (selectedHelper) {
+            handleOpenSession(selectedHelper.id);
           } else if (selectedMember) {
             const chosenAction =
               memberActions[Math.max(0, Math.min(agentActionIdx, memberActions.length - 1))] ??
               "session";
             if (chosenAction === "session") {
-              setSidePanel(null);
-              setTarget({ kind: "session", sessionId: selectedMember.id, returnTo: target });
-              setFocusRegion("composer");
+              handleOpenSession(selectedMember.id);
             } else if (chosenAction === "workspace") {
               if (!backend.openIde2Workspace) {
                 pushToast("warn", "Workspace browser view requires the updated hq2d daemon.");
@@ -7193,6 +7448,12 @@ export function WorkspaceApp({
           } else {
             setPendingGuestRemoval(g.profile);
           }
+          return;
+        }
+        if (isHelperWithThread && !key.ctrl && !key.meta && key.sequence === "v") {
+          key.preventDefault();
+          key.stopPropagation();
+          toggleHelperView();
           return;
         }
         if (
@@ -7310,6 +7571,179 @@ export function WorkspaceApp({
     clientBuildId !== "dev" && snapshot.daemonBuildId !== clientBuildId;
   const bodyHeight = Math.max(10, rows - 1 - (daemonBuildMismatch ? 1 : 0));
 
+  const helperSessionTeam =
+    activeTier2Session?.teamId ? snapshot.teams.find((t) => t.id === activeTier2Session.teamId) : undefined;
+  const helperBoundIssueTitle =
+    activeTier2Session?.kind === "work" && activeTier2Session.work?.threadId
+      ? (() => {
+          const found = threads.find((th) => th.id === activeTier2Session.work?.threadId);
+          return found ? stripInlineMarkdown(found.title).slice(0, 80) : undefined;
+        })()
+      : undefined;
+  const helperThreadChannelTitle =
+    isHelperWithThread && activeTier2Session?.work
+      ? helperSessionTeam
+        ? `#${helperSessionTeam.name}-helpers`
+        : activeTier2Session.work.helperChannel
+          ? `#${activeTier2Session.work.helperChannel.replace(/^#/, "").replace(/^hq\//, "")}`
+          : convTitle
+      : convTitle;
+  const helperThreadTitle =
+    isHelperWithThread && activeTier2Session?.work?.title
+      ? activeTier2Session.work.title
+      : activeThreadObj
+        ? stripInlineMarkdown(
+            activeThreadObj.root.text.split(/\r?\n/).find((l) => l.trim()) ?? "",
+          ).slice(0, 160)
+        : undefined;
+
+  const threadDrawerNode =
+    layout.showPanel && sidePanel?.kind === "thread" ? (
+      <ThreadDrawer
+        asksYou={
+          activeThreadObj && openRequestIds.has(sidePanel.threadId)
+            ? { author: resolveDisplayAuthorName(activeThreadObj.root.by?.name ?? activeThreadObj.root.by?.profile, snapshot.sessions) }
+            : null
+        }
+        width={layout.panelWidth}
+        height={bodyHeight}
+        channelTitle={helperThreadChannelTitle}
+        threadTitle={helperThreadTitle}
+        headerAction={
+          isHelperWithThread && layout.narrowMode
+            ? { label: "Live session →", onClick: toggleHelperView }
+            : undefined
+        }
+        ground={T.paper}
+        previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
+        newMarker={threadNewMarker}
+        rootArtifact={threadRootArtifact}
+        rootArtifactAuthor={
+          threadRootArtifact ? resolveDisplayAuthorName(threadRootArtifact.author, snapshot.sessions) : undefined
+        }
+        selectedCardActionIndex={threadPassageIdx < threadCardActions.length ? threadPassageIdx : -1}
+        onOpenArtifactAction={(act) => {
+          if (!threadRootArtifact) return;
+          void handleOpenArtifactBrowser(threadRootArtifact.ref, threadRootArtifact.latestRevisionNumber, {
+            view: act.kind,
+            target: act.partName ?? act.url,
+          });
+        }}
+        artifacts={activeArtifacts}
+        selectedReplyCardAction={
+          threadPassageIdx >= threadCardActions.length &&
+          threadPassageIdx < threadCardActions.length + threadReplyCardSlots.length
+            ? {
+                messageId: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.messageId,
+                actionIndex: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.actionIndex,
+              }
+            : null
+        }
+        onOpenReplyArtifactAction={(ref, revisionNumber, act) => {
+          void handleOpenArtifactBrowser(ref, revisionNumber, {
+            view: act.kind,
+            target: act.partName ?? act.url,
+          });
+        }}
+        thread={activeThreadObj}
+        loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
+        sessions={snapshot.sessions}
+        guests={activeThreadGuests}
+        guestsExpanded={threadGuestsExpanded}
+        onToggleGuests={() => setThreadGuestsExpanded((v) => !v)}
+        selectedGuestIndex={
+          threadGuestsExpanded && focusRegion === "panel"
+            ? Math.min(threadGuestIdx, Math.max(0, activeThreadGuests.length - 1))
+            : -1
+        }
+        pendingGuestRemoval={pendingGuestRemoval}
+        narrowMode={layout.narrowMode}
+        focusedRegion={
+          !overlayOpen && !readerPrompt && focusRegion === "panel-composer"
+            ? "panel-composer"
+            : !overlayOpen && !readerPrompt && focusRegion === "panel"
+              ? "panel"
+              : "other"
+        }
+        selectedPassageIndex={threadPassageIdx - threadCardActions.length - threadReplyCardSlots.length}
+        scrollboxRef={threadScrollRef}
+        expandHistoryRef={threadExpandRef}
+        historyBridgeRef={threadHistoryBridgeRef}
+        searchController={threadSearchCtrl}
+        filterView={threadFilterView}
+        rebuildingFilterView={threadRebuildingFilterView}
+        mineIds={threadMineIds}
+        mineSwitch={threadMine.switched}
+        myAccountIds={myAccountIds}
+        readerStatusSlot={
+          <ReaderStatusBar
+            width={layout.panelWidth}
+            itemNoun="reply"
+            readerActive={!overlayOpen && focusRegion === "panel"}
+            followMode={threadFollowMode}
+            zoomed={readerZoom === "panel"}
+            countPrefix={focusRegion === "panel" ? readerCountPrefix : ""}
+            promptMode={readerPrompt?.pane === "thread" ? readerPrompt.mode : "none"}
+            promptText={readerPrompt?.pane === "thread" ? readerPrompt.text : ""}
+            promptSyncKey={readerPrompt?.pane === "thread" ? readerPrompt.syncKey : 0}
+            promptInputRef={readerPrompt?.pane === "thread" ? readerPromptInputRef : undefined}
+            onPromptChange={(val) => {
+              const cur = readerPromptRef.current;
+              if (cur && cur.pane === "thread") {
+                readerPromptRef.current = { ...cur, text: val };
+              }
+            }}
+            filterInfo={
+              threadFilter
+                ? {
+                    pattern: threadFilter.pattern,
+                    matchedLines: threadFilter.matchedRows.length,
+                    totalLines: threadFilter.totalNonBlankLines,
+                  }
+                : null
+            }
+            statusMessage={(() => {
+              const msg = focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null;
+              if (threadMine.byFilter && threadFilter) {
+                const note = "the filter reads the whole thread · m shows only yours";
+                return msg ? `${msg} · ${note}` : note;
+              }
+              if (!threadMineIds || !activeThreadObj) return msg;
+              const mineText = `showing ${threadMineIds.size} of ${activeThreadObj.replies.length} replies: by you or to you · m shows all`;
+              return msg ? `${msg} · ${mineText}` : mineText;
+            })()}
+            scrollboxRef={threadScrollRef}
+            measurePosition={measureThreadPosition}
+            layoutRevision={
+              readerLayoutRev +
+              (activeThreadObj?.replies.length ?? 0) +
+              layout.panelWidth +
+              (threadFilter ? threadFilter.matchedRows.length + 1 : 0)
+            }
+            ground={T.paper}
+          />
+        }
+        draftKey={threadDraftKey}
+        draftsRef={draftsRef}
+        resolveAudience={resolveThreadAudience}
+        computeCompletions={computeCompletions}
+        onSubmitDraft={submitThreadDraft}
+        sending={sendingKeys.has(threadDraftKey)}
+        typingNames={threadTypingNames}
+        reducedMotion={reducedMotion}
+        textareaRef={panelComposerRef}
+        promptControlRef={panelPromptRef}
+        onFocusComposer={() => setFocusRegion("panel-composer")}
+        onRemoveGuest={(profile) => {
+          void backend.removeThreadGuest?.(sidePanel.threadId, profile).then(() => {
+            pushToast("info", `Removed ${profile} from this thread.`);
+          });
+        }}
+        onOpenArtifactPassage={handleOpenArtifactPassageCallback}
+        onClose={handleClosePanel}
+      />
+    ) : null;
+
   return (
     <box flexDirection="column" width={columns} height={rows} backgroundColor={T.paper}>
       {daemonBuildMismatch ? (
@@ -7347,6 +7781,17 @@ export function WorkspaceApp({
           </>
         ) : null}
 
+        {splitThreadWithMain && threadDrawerNode ? (
+          <>
+            {threadDrawerNode}
+            {layout.showMain ? (
+              <box width={1} height={bodyHeight} backgroundColor={T.paper}>
+                <text fg={T.border}>{"│\n".repeat(bodyHeight)}</text>
+              </box>
+            ) : null}
+          </>
+        ) : null}
+
         {layout.showMain ? (
           target.kind === "activity" ? (
             <ActivityPane
@@ -7368,12 +7813,23 @@ export function WorkspaceApp({
               width={layout.mainWidth}
               height={bodyHeight}
               session={activeTier2Session}
-              works={snapshot.sessions.filter(
-                (s) =>
-                  s.kind === "work" &&
-                  s.work?.ownerSessionId === activeTier2Session.id &&
-                  (s.work.state !== "done" || Boolean(s.work.cleanupBlockedReason)),
-              )}
+              teamName={helperSessionTeam?.name}
+              boundIssueTitle={helperBoundIssueTitle}
+              headerAction={
+                isHelperWithThread && layout.narrowMode
+                  ? { label: "← Helper thread", onClick: toggleHelperView }
+                  : undefined
+              }
+              works={
+                activeTier2Session.teamId || activeTier2Session.kind === "work"
+                  ? undefined
+                  : snapshot.sessions.filter(
+                      (s) =>
+                        s.kind === "work" &&
+                        s.work?.ownerSessionId === activeTier2Session.id &&
+                        (s.work.state !== "done" || Boolean(s.work.cleanupBlockedReason)),
+                    )
+              }
               returnLabel={
                 target.returnTo.kind === "team"
                   ? `#${snapshot.teams.find((t) => t.id === (target.returnTo as { teamId: string }).teamId)?.name ?? "team"}`
@@ -7620,7 +8076,7 @@ export function WorkspaceApp({
         ) : null}
 
         {/* Single-column right side panel (Thread, Agents, or Artifacts) */}
-        {layout.showPanel && sidePanel ? (
+        {!splitThreadWithMain && layout.showPanel && sidePanel ? (
           <>
             {layout.showMain ? (
               <box width={1} height={bodyHeight} backgroundColor={T.paper}>
@@ -7628,150 +8084,7 @@ export function WorkspaceApp({
               </box>
             ) : null}
             {sidePanel.kind === "thread" ? (
-              <ThreadDrawer
-                asksYou={
-                  activeThreadObj && openRequestIds.has(sidePanel.threadId)
-                    ? { author: resolveDisplayAuthorName(activeThreadObj.root.by?.name ?? activeThreadObj.root.by?.profile, snapshot.sessions) }
-                    : null
-                }
-                width={layout.panelWidth}
-                height={bodyHeight}
-                channelTitle={convTitle}
-                threadTitle={
-                  activeThreadObj
-                    ? stripInlineMarkdown(
-                        activeThreadObj.root.text.split(/\r?\n/).find((l) => l.trim()) ?? "",
-                      ).slice(0, 160)
-                    : undefined
-                }
-                ground={T.paper}
-                previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
-                newMarker={threadNewMarker}
-                rootArtifact={threadRootArtifact}
-                rootArtifactAuthor={
-                  threadRootArtifact ? resolveDisplayAuthorName(threadRootArtifact.author, snapshot.sessions) : undefined
-                }
-                selectedCardActionIndex={threadPassageIdx < threadCardActions.length ? threadPassageIdx : -1}
-                onOpenArtifactAction={(act) => {
-                  if (!threadRootArtifact) return;
-                  void handleOpenArtifactBrowser(threadRootArtifact.ref, threadRootArtifact.latestRevisionNumber, {
-                    view: act.kind,
-                    target: act.partName ?? act.url,
-                  });
-                }}
-                artifacts={activeArtifacts}
-                selectedReplyCardAction={
-                  threadPassageIdx >= threadCardActions.length &&
-                  threadPassageIdx < threadCardActions.length + threadReplyCardSlots.length
-                    ? {
-                        messageId: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.messageId,
-                        actionIndex: threadReplyCardSlots[threadPassageIdx - threadCardActions.length]!.actionIndex,
-                      }
-                    : null
-                }
-                onOpenReplyArtifactAction={(ref, revisionNumber, act) => {
-                  void handleOpenArtifactBrowser(ref, revisionNumber, {
-                    view: act.kind,
-                    target: act.partName ?? act.url,
-                  });
-                }}
-                thread={activeThreadObj}
-                loadingError={threadLoadErrors[sidePanel.threadId] ?? null}
-                sessions={snapshot.sessions}
-                guests={activeThreadGuests}
-                guestsExpanded={threadGuestsExpanded}
-                onToggleGuests={() => setThreadGuestsExpanded((v) => !v)}
-                selectedGuestIndex={
-                  threadGuestsExpanded && focusRegion === "panel"
-                    ? Math.min(threadGuestIdx, Math.max(0, activeThreadGuests.length - 1))
-                    : -1
-                }
-                pendingGuestRemoval={pendingGuestRemoval}
-                narrowMode={layout.narrowMode}
-                focusedRegion={
-                  !overlayOpen && !readerPrompt && focusRegion === "panel-composer"
-                    ? "panel-composer"
-                    : !overlayOpen && !readerPrompt && focusRegion === "panel"
-                      ? "panel"
-                      : "other"
-                }
-                selectedPassageIndex={threadPassageIdx - threadCardActions.length - threadReplyCardSlots.length}
-                scrollboxRef={threadScrollRef}
-                expandHistoryRef={threadExpandRef}
-                historyBridgeRef={threadHistoryBridgeRef}
-                searchController={threadSearchCtrl}
-                filterView={threadFilterView}
-                rebuildingFilterView={threadRebuildingFilterView}
-                mineIds={threadMineIds}
-                mineSwitch={threadMine.switched}
-                myAccountIds={myAccountIds}
-                readerStatusSlot={
-                  <ReaderStatusBar
-                    width={layout.panelWidth}
-                    itemNoun="reply"
-                    readerActive={!overlayOpen && focusRegion === "panel"}
-                    followMode={threadFollowMode}
-                    zoomed={readerZoom === "panel"}
-                    countPrefix={focusRegion === "panel" ? readerCountPrefix : ""}
-                    promptMode={readerPrompt?.pane === "thread" ? readerPrompt.mode : "none"}
-                    promptText={readerPrompt?.pane === "thread" ? readerPrompt.text : ""}
-                    promptSyncKey={readerPrompt?.pane === "thread" ? readerPrompt.syncKey : 0}
-                    promptInputRef={readerPrompt?.pane === "thread" ? readerPromptInputRef : undefined}
-                    onPromptChange={(val) => {
-                      const cur = readerPromptRef.current;
-                      if (cur && cur.pane === "thread") {
-                        readerPromptRef.current = { ...cur, text: val };
-                      }
-                    }}
-                    filterInfo={
-                      threadFilter
-                        ? {
-                            pattern: threadFilter.pattern,
-                            matchedLines: threadFilter.matchedRows.length,
-                            totalLines: threadFilter.totalNonBlankLines,
-                          }
-                        : null
-                    }
-                    statusMessage={(() => {
-                      const msg = focusRegion === "panel" || threadFollowMode ? readerStatusMsg : null;
-                      if (threadMine.byFilter && threadFilter) {
-                        const note = "the filter reads the whole thread · m shows only yours";
-                        return msg ? `${msg} · ${note}` : note;
-                      }
-                      if (!threadMineIds || !activeThreadObj) return msg;
-                      const mineText = `showing ${threadMineIds.size} of ${activeThreadObj.replies.length} replies: by you or to you · m shows all`;
-                      return msg ? `${msg} · ${mineText}` : mineText;
-                    })()}
-                    scrollboxRef={threadScrollRef}
-                    measurePosition={measureThreadPosition}
-                    layoutRevision={
-                      readerLayoutRev +
-                      (activeThreadObj?.replies.length ?? 0) +
-                      layout.panelWidth +
-                      (threadFilter ? threadFilter.matchedRows.length + 1 : 0)
-                    }
-                    ground={T.paper}
-                  />
-                }
-                draftKey={threadDraftKey}
-                draftsRef={draftsRef}
-                resolveAudience={resolveThreadAudience}
-                computeCompletions={computeCompletions}
-                onSubmitDraft={submitThreadDraft}
-                sending={sendingKeys.has(threadDraftKey)}
-                typingNames={threadTypingNames}
-                reducedMotion={reducedMotion}
-                textareaRef={panelComposerRef}
-                promptControlRef={panelPromptRef}
-                onFocusComposer={() => setFocusRegion("panel-composer")}
-                onRemoveGuest={(profile) => {
-                  void backend.removeThreadGuest?.(sidePanel.threadId, profile).then(() => {
-                    pushToast("info", `Removed ${profile} from this thread.`);
-                  });
-                }}
-                onOpenArtifactPassage={handleOpenArtifactPassageCallback}
-                onClose={handleClosePanel}
-              />
+              threadDrawerNode
             ) : sidePanel.kind === "agents" ? (
               <AgentsDrawer
                 width={layout.panelWidth}
@@ -7779,6 +8092,7 @@ export function WorkspaceApp({
                 title={activeGroup ? `Participants (${activeMembers.length})` : `Agents (${activeMembers.length})`}
                 channelTitle={convTitle}
                 members={activeMembers}
+                helpers={activeTeamHelpers}
                 pointPersonId={activePointPerson?.id}
                 selectedIndex={panelIdx}
                 selectedActionIndex={agentActionIdx}
@@ -8088,11 +8402,15 @@ export function WorkspaceApp({
               .map((s) => s.harness),
           ),
         );
+        const activeHelpersCount = snapshot.sessions.filter(
+          (s) => s.kind === "work" && Boolean(s.work) && s.teamId === liveTeam.id && s.work!.state !== "done",
+        ).length;
         return (
           <Backdrop>
             <TeamSettingsModal
               team={liveTeam}
               teamHarnesses={teamHarnesses}
+              activeHelpersCount={activeHelpersCount}
               globalAgyAutoApproveHq2Tools={snapshot.agyAutoApproveHq2Tools}
               onSave={async (params) => {
                 dialogActedRef.current = true;
@@ -8236,12 +8554,15 @@ export function WorkspaceApp({
       {dialog?.kind === "work-cleanup" ? (() => {
         const req = dialog.request;
         const stillPending = (snapshot.pendingWorkCleanups ?? []).some((r) => r.id === req.id);
+        const cleanupTeam = req.teamId ? snapshot.teams.find((t) => t.id === req.teamId) : undefined;
         return (
           <RequestReviewDialog
             request={{
               sessionId: req.workSessionId,
               host: "local",
-              agentName: `${req.ownerName}'s helper "${req.workTitle}"`,
+              agentName: cleanupTeam
+                ? `#${cleanupTeam.name} · helper "${req.workTitle}"`
+                : `${req.ownerName}'s helper "${req.workTitle}"`,
               cwd: req.worktreePath,
               interaction: {
                 id: req.id,

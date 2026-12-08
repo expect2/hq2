@@ -272,7 +272,7 @@ const TeamPageRowView = memo(function TeamPageRowView(props: {
                   ...(w.model ? [w.model] : []),
                   ...(w.effort && !(w.model && w.model.toLowerCase().endsWith(`-${w.effort.toLowerCase()}`)) ? [w.effort] : []),
                 ];
-                return `${w.ownerName}'s helper "${w.title}" (${statusBits.join(" · ")})`;
+                return `helper "${w.title}" (${statusBits.join(" · ")})`;
               })
               .join(" · "),
             innerW - 2,

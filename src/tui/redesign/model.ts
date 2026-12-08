@@ -88,6 +88,7 @@ export function computeResponsiveLayout(
   sidebarRevealed: boolean,
   panelKind?: "thread" | "agents" | "artifacts",
   zoomedPane?: "main" | "panel" | null,
+  splitThreadWithMain = false,
 ): ResponsiveLayout {
   if (columns < 80 || rows < 24) {
     return {
@@ -129,8 +130,8 @@ export function computeResponsiveLayout(
   }
 
   // A thread is the one thing being read: it takes the whole right side, next to the list. Only the agents and
-  // artifacts drawers still sit beside the conversation.
-  if (columns >= 120 && hasPanel && panelKind === "thread") {
+  // artifacts drawers — or a helper's companion thread paired with its live session — sit beside the main pane.
+  if (columns >= 120 && hasPanel && panelKind === "thread" && !splitThreadWithMain) {
     const sidebarWidth = columns >= 160 ? SIDEBAR_WIDTH_WIDE : SIDEBAR_WIDTH_MEDIUM;
     return {
       tooSmall: false,
@@ -603,18 +604,23 @@ export function buildActivityItems(options: {
 
     const team = session.teamId ? teamsById.get(session.teamId) : undefined;
     const isWork = session.kind === "work" && Boolean(session.work);
+    const isTeamWork = isWork && Boolean(team);
     const target: WorkspaceNavTarget =
       session.kind === "assistant"
         ? { kind: "assistant" }
-        : team
-          ? { kind: "team", teamId: team.id }
-          : isWork && session.work?.ownerSessionId
-            ? { kind: "standalone", sessionId: session.work.ownerSessionId }
-            : { kind: "standalone", sessionId: session.id };
+        : isTeamWork && team
+          ? { kind: "session", sessionId: session.id, returnTo: { kind: "team", teamId: team.id } }
+          : team
+            ? { kind: "team", teamId: team.id }
+            : isWork && session.work?.ownerSessionId
+              ? { kind: "standalone", sessionId: session.work.ownerSessionId }
+              : { kind: "standalone", sessionId: session.id };
     const authorLabel =
-      isWork && session.work
-        ? `${session.work.ownerName}'s helper "${session.work.title}"`
-        : session.name;
+      isTeamWork && session.work && team
+        ? `#${team.name} · helper "${session.work.title}"`
+        : isWork && session.work
+          ? `${session.work.ownerName}'s helper "${session.work.title}"`
+          : session.name;
     const placeLabel =
       isWork && session.work
         ? shortenHome(session.work.worktreePath)
@@ -673,12 +679,14 @@ export function buildActivityItems(options: {
       title: `Worktree cleanup: ${req.workId}`,
       detail: `${shortPath} · ${req.reason}`,
       requestText: `Worktree kept at ${shortPath} (${req.reason}). Keep folder or remove anyway?`,
-      authorLabel: `${req.ownerName}'s helper "${req.workTitle}"`,
+      authorLabel: team
+        ? `#${team.name} · helper "${req.workTitle}"`
+        : `${req.ownerName}'s helper "${req.workTitle}"`,
       placeLabel: shortPath,
       createdAt: req.requestedAt,
       unread: true,
       target: team
-        ? { kind: "team", teamId: team.id }
+        ? { kind: "session", sessionId: req.workSessionId, returnTo: { kind: "team", teamId: team.id } }
         : { kind: "standalone", sessionId: req.ownerSessionId },
       sessionId: req.workSessionId,
       workCleanupRequest: req,
@@ -756,18 +764,37 @@ export function buildActivityItems(options: {
       .filter(([, mark]) => mark.joined)
       .map(([id]) => id),
   );
+  const helperByThreadId = new Map<string, AgentSession>();
+  for (const s of snapshot.sessions) {
+    if (s.kind === "work" && s.work?.helperThreadId) {
+      helperByThreadId.set(s.work.helperThreadId, s);
+    }
+  }
   for (const th of threads) {
     const chan = normalizeChannel(th.channel);
     if (removedChannels.has(chan)) continue;
+    const helperSession = helperByThreadId.get(th.id);
+    const helperTeam = helperSession?.teamId ? teamsById.get(helperSession.teamId) : undefined;
     const team = teamsByChannel.get(chan);
     const group = groupsByChannel.get(chan);
     // Never silently open an unmapped channel as the first team (review 456 #3)
-    const target: WorkspaceNavTarget = team
-      ? { kind: "team", teamId: team.id }
-      : group
-        ? { kind: "group", groupId: group.id }
-        : { kind: "activity" };
-    const placeLabel = team ? `#${team.name}` : group ? group.name : `#${chan}`;
+    const target: WorkspaceNavTarget =
+      helperSession && helperSession.work && helperTeam
+        ? { kind: "session", sessionId: helperSession.id, returnTo: { kind: "team", teamId: helperTeam.id } }
+        : team
+          ? { kind: "team", teamId: team.id }
+          : group
+            ? { kind: "group", groupId: group.id }
+            : { kind: "activity" };
+    const placeLabel =
+      helperSession && helperSession.work && helperTeam
+        ? `#${helperTeam.name} · helper "${helperSession.work.title}"`
+        : team
+          ? `#${team.name}`
+          : group
+            ? group.name
+            : `#${chan}`;
+    const helperSessionId = helperSession?.id;
 
     const isOpenDecision =
       th.labels?.status === "open" &&
@@ -787,6 +814,7 @@ export function buildActivityItems(options: {
         unread: true,
         target,
         threadId: th.id,
+        ...(helperSessionId ? { sessionId: helperSessionId } : {}),
       });
       continue;
     }
@@ -811,6 +839,7 @@ export function buildActivityItems(options: {
             unread: true,
             target,
             threadId: th.id,
+            ...(helperSessionId ? { sessionId: helperSessionId } : {}),
             artifactRef: th.labels?.artifact,
           });
           continue;
@@ -842,6 +871,7 @@ export function buildActivityItems(options: {
         forMeCount: forMe,
         target,
         threadId: th.id,
+        ...(helperSessionId ? { sessionId: helperSessionId } : {}),
       });
       continue;
     }
@@ -875,6 +905,7 @@ export function buildActivityItems(options: {
           unread: !readSet.has(itemId),
           target,
           threadId: th.id,
+          ...(helperSessionId ? { sessionId: helperSessionId } : {}),
           artifactRef: th.labels?.artifact,
         });
       }
@@ -1056,8 +1087,36 @@ export function resolveComposerAudience(options: {
 
   if (target.kind === "session") {
     const s = snapshot.sessions.find((x) => x.id === target.sessionId);
-    const name = s?.name ?? target.sessionId;
     const busy = s ? isSessionBusyOrHeld(s) : false;
+    if (s?.kind === "work" && s.work) {
+      const title = s.work.title || s.name;
+      if (isThread) {
+        const runningPass = s.work.state === "running" || busy;
+        const label = runningPass
+          ? `Reply in helper thread · "${title}" · pass running`
+          : `Reply in helper thread · goes to "${title}"`;
+        return {
+          label,
+          compactLabel: runningPass ? `Reply to helper (busy)` : `Reply to helper`,
+          guestInvites: [],
+          tone: "default",
+        };
+      }
+      const waitsForYou =
+        Boolean(s.pendingInteraction) || s.status === "waiting_for_input" || (s.status as string) === "needs_permission";
+      const label = waitsForYou
+        ? `Message helper "${title}" directly · tool approvals go through Activity`
+        : busy
+          ? `Message helper "${title}" directly · it reads it after its current step`
+          : `Message helper "${title}" directly`;
+      return {
+        label,
+        compactLabel: busy ? `Message helper · busy` : `Message helper`,
+        guestInvites: [],
+        tone: "default",
+      };
+    }
+    const name = s?.name ?? target.sessionId;
     let label = `Message ${name} privately · only ${name} sees this`;
     if (s && busy) {
       const waitsForYou =

@@ -29,6 +29,8 @@ export interface TeamSettingsModalProps {
   team: Team;
   /** Distinct harnesses of persistent members in this team (enables per-harness helper model rows). */
   teamHarnesses?: HarnessId[];
+  /** Number of currently active (`state !== "done"`) helpers in this team pool. */
+  activeHelpersCount?: number;
   /** Effective global setting for Antigravity hq2 MCP tool auto-approval (default: true). */
   globalAgyAutoApproveHq2Tools?: boolean;
   onSave(params: UpdateTeamSettingsParams): Promise<void>;
@@ -80,7 +82,7 @@ function formatAgyAutoApproveLabel(
 
 /**
  * Team Settings dialog: configures team-level subagents and helper defaults
- * (subagents, per-agent limit, reasoning effort, and per-harness model overrides).
+ * (subagents, per-team limit, reasoning effort, and per-harness model overrides).
  */
 export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const { columns } = useWindowSize();
@@ -109,7 +111,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   );
   const initMaxIdx = Math.max(
     0,
-    MAX_HELPERS_CYCLE.indexOf(props.team.ephemeralMaxPerAgent ?? null),
+    MAX_HELPERS_CYCLE.indexOf(props.team.ephemeralMaxPerTeam ?? props.team.ephemeralMaxPerAgent ?? null),
   );
   const initEffIdx = Math.max(
     0,
@@ -230,7 +232,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
       setError(null);
       const subagents = SUBAGENT_CYCLE[subIdxRef.current] ?? "inherit";
       const ephemeralSubagents = SUBAGENT_CYCLE[ephIdxRef.current] ?? "inherit";
-      const ephemeralMaxPerAgent = MAX_HELPERS_CYCLE[maxIdxRef.current] ?? null;
+      const ephemeralMaxPerTeam = MAX_HELPERS_CYCLE[maxIdxRef.current] ?? null;
       const ephemeralEffort = EFFORT_CYCLE[effIdxRef.current] ?? "inherit";
       const agyAutoApproveHq2Tools = SUBAGENT_CYCLE[agyIdxRef.current] ?? "inherit";
       const initialAgy = props.team.agyAutoApproveHq2Tools ?? "inherit";
@@ -246,7 +248,7 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           target: props.team.id,
           subagents,
           ephemeralSubagents,
-          ephemeralMaxPerAgent,
+          ephemeralMaxPerTeam,
           ephemeralEffort,
           ...(includeAgy ? { agyAutoApproveHq2Tools } : {}),
           ...(harnesses.length > 0 ? { ephemeralModels } : {}),
@@ -262,7 +264,9 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
 
   const subagents = SUBAGENT_CYCLE[subIdx] ?? "inherit";
   const ephemeralSubagents = SUBAGENT_CYCLE[ephIdx] ?? "inherit";
-  const ephemeralMaxPerAgent = MAX_HELPERS_CYCLE[maxIdx] ?? null;
+  const ephemeralMaxPerTeam = MAX_HELPERS_CYCLE[maxIdx] ?? null;
+  const effectiveMaxHelpers = ephemeralMaxPerTeam ?? DEFAULT_MAX_HELPERS_PER_AGENT;
+  const activeHelpers = Math.max(0, Math.floor(props.activeHelpersCount ?? 0));
   const ephemeralEffort = EFFORT_CYCLE[effIdx] ?? "inherit";
   const agyAutoApproveHq2Tools = SUBAGENT_CYCLE[agyIdx] ?? "inherit";
   const globalAgyAutoApprove = props.globalAgyAutoApproveHq2Tools !== false;
@@ -289,9 +293,10 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           width={valueW}
         />
       </FieldRow>
-      <FieldRow label="Helpers per agent" labelWidth={labelW} focused={focused === 2}>
+      <FieldRow label="Helpers per team" labelWidth={labelW} focused={focused === 2}>
         <CycleValue
-          value={formatMaxHelpersLabel(ephemeralMaxPerAgent)}
+          value={formatMaxHelpersLabel(ephemeralMaxPerTeam)}
+          note={`· ${activeHelpers} of ${effectiveMaxHelpers} active`}
           focused={focused === 2}
           width={valueW}
         />

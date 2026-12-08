@@ -30,8 +30,14 @@ export interface AgentSessionPaneProps {
   width: number;
   height: number;
   session: AgentSession;
-  /** Ephemeral works owned by this persistent agent (active + any with pending cleanup). */
+  /** Ephemeral works owned by this persistent standalone agent (active + any with pending cleanup). */
   works?: readonly AgentSession[];
+  /** Team name (without `#`) when rendering a team agent or team helper. */
+  teamName?: string;
+  /** Optional title for the helper's bound issue thread (`work.threadId`). */
+  boundIssueTitle?: string;
+  /** Optional clickable door in the header (e.g., narrow-mode toggle to the helper's companion thread). */
+  headerAction?: { label: string; onClick: () => void };
   returnLabel: string;
   previewBadge?: boolean;
   transcript: SessionTranscriptSnapshot | null;
@@ -172,6 +178,7 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   width: number;
   sessionId: string;
   sessionName: string;
+  isWork?: boolean;
   transcript: SessionTranscriptSnapshot | null;
   focused: boolean;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
@@ -241,7 +248,9 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
         <FilteredLinesList filterView={filterView} itemPrefix="titem-" ground={T.paper} padX={0} />
       ) : visibleItems.length === 0 ? (
         <text fg={T.muted}>
-          What {sessionName} does appears here. Write below to tell it something privately; /control opens its own terminal.
+          {props.isWork
+            ? "What this helper does appears here. Write below to message it directly; /control opens its terminal."
+            : `What ${sessionName} does appears here. Write below to tell it something privately; /control opens its own terminal.`}
         </text>
       ) : (
         <box flexDirection="column" paddingBottom={1}>
@@ -292,13 +301,66 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
  * - Uncontrolled `PromptBox` sends strictly to session input (NEVER mirrored to Board).
  */
 export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessionPaneProps) {
-  const { width, height, session, works, returnLabel, previewBadge, transcript, focusedRegion } = props;
+  const { width, height, session, works, teamName, boundIssueTitle, headerAction, returnLabel, previewBadge, transcript, focusedRegion } = props;
   const innerW = Math.max(24, width - 4);
   const g = statusGlyph(session.status);
 
   const meta = `${session.model ?? session.harness} · ${session.host}`;
   const livePending = session.pendingInteraction ?? transcript?.pendingInteraction ?? null;
-  const visibleWorks = (works ?? []).filter((w) => w.kind === "work" && Boolean(w.work));
+  const isWork = session.kind === "work" && Boolean(session.work);
+  const work = isWork ? session.work! : null;
+  // Per-agent Helpers (N) panel is shown ONLY for standalone persistent agents (never for team members or helpers).
+  const visibleWorks =
+    session.teamId || isWork
+      ? []
+      : (works ?? []).filter((w) => w.kind === "work" && Boolean(w.work));
+
+  const helperTeamBadge = teamName ? `#${teamName}` : returnLabel.startsWith("#") ? returnLabel : "";
+  const helperNeedsYou = Boolean(livePending || work?.cleanupBlockedReason);
+  const helperStatusLabel = livePending
+    ? livePending.kind === "question"
+      ? "question"
+      : "permission"
+    : work?.cleanupBlockedReason
+      ? "needs you"
+      : work?.state === "running" || session.status === "working"
+        ? "working…"
+        : work?.state === "review"
+          ? "review"
+          : work?.state === "interrupted" || session.desiredState !== "running" || session.status === "stopped"
+            ? "stopped"
+            : formatHumanStatus(session.status);
+  const helperStatusColor = helperNeedsYou
+    ? T.warn
+    : work?.state === "running" || session.status === "working"
+      ? T.working
+      : T.muted;
+
+  const workModel = session.model ?? session.settings?.model;
+  const workEffort = session.settings?.effort;
+  const workModelBits = [
+    ...(workModel ? [workModel] : []),
+    ...(workEffort && !(workModel && workModel.toLowerCase().endsWith(`-${workEffort.toLowerCase()}`))
+      ? [workEffort]
+      : []),
+  ];
+  const helperPassText = work?.activePass?.requesterName
+    ? `pass ${work.activePass.passSeq} · for ${work.activePass.requesterName}`
+    : work && work.passSeq > 0
+      ? `pass ${work.passSeq}`
+      : "";
+  const helperDetailsLine1 = work
+    ? [`started by ${work.ownerName}`, helperPassText, ...workModelBits].filter(Boolean).join(" · ")
+    : "";
+  const helperIssueText = work?.threadId
+    ? boundIssueTitle
+      ? `issue "${boundIssueTitle}"`
+      : `issue ${work.threadId}`
+    : "";
+  const helperDetailsLine2 = work
+    ? [work.workId, work.branch, helperIssueText].filter(Boolean).join(" · ")
+    : "";
+  const compactControls = width < 72 || Boolean(headerAction);
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.paper}>
@@ -311,30 +373,71 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
         paddingRight={2}
         flexDirection="row"
         justifyContent="space-between"
+        gap={2}
       >
-        <text flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" onMouseDown={props.onBack}>
-          <span fg={T.ink}>
-            <b>{session.name}</b>
-          </span>
-          {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
-          {returnLabel.startsWith("#") ? <span fg={T.muted}>  ·  in {returnLabel}</span> : null}
-          <span fg={g.color}>  ·  {formatHumanStatus(session.status)}</span>
-          <span fg={T.muted}>  ·  {truncateToWidth(meta, Math.max(12, Math.floor(innerW * 0.36)))}</span>
-        </text>
+        {work ? (
+          <text flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" onMouseDown={props.onBack}>
+            <span fg={T.muted}>◇ </span>
+            <span fg={T.ink}>
+              <b>{truncateToWidth(work.title, Math.max(10, Math.floor(innerW * 0.34)))}</b>
+            </span>
+            {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
+            {helperTeamBadge && innerW >= 54 ? <span fg={T.muted}>{` · ${helperTeamBadge}`}</span> : null}
+            <span fg={helperStatusColor}>{` · ${helperStatusLabel}`}</span>
+          </text>
+        ) : (
+          <text flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" onMouseDown={props.onBack}>
+            <span fg={T.ink}>
+              <b>{session.name}</b>
+            </span>
+            {previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
+            {returnLabel.startsWith("#") ? <span fg={T.muted}>  ·  in {returnLabel}</span> : null}
+            <span fg={g.color}>  ·  {formatHumanStatus(session.status)}</span>
+            <span fg={T.muted}>  ·  {truncateToWidth(meta, Math.max(12, Math.floor(innerW * 0.36)))}</span>
+          </text>
+        )}
         <box flexDirection="row" flexShrink={0} gap={2}>
+          {headerAction ? (
+            <text fg={T.focus} wrapMode="none" onMouseDown={headerAction.onClick}>
+              {headerAction.label}
+            </text>
+          ) : null}
           {canInterruptSession(session, transcript ?? undefined) ? (
-            <text fg={T.dim} onMouseDown={props.onInterrupt}>
+            <text fg={T.dim} wrapMode="none" onMouseDown={props.onInterrupt}>
               /interrupt
             </text>
           ) : null}
-          <text fg={T.dim} onMouseDown={props.onTakeControl}>
-            <span fg={T.muted}>/control</span> its terminal
+          <text fg={T.dim} wrapMode="none" onMouseDown={props.onTakeControl}>
+            <span fg={T.muted}>/control</span>
+            {compactControls ? "" : " its terminal"}
           </text>
         </box>
       </box>
       <box height={1} flexShrink={0} width={width}>
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
+
+      {/* Helper metadata & provenance bar */}
+      {work ? (
+        <box
+          flexDirection="column"
+          flexShrink={0}
+          width={width}
+          paddingLeft={2}
+          paddingRight={2}
+          backgroundColor={T.pane}
+        >
+          <text fg={T.dim} wrapMode="none">
+            {truncateToWidth(helperDetailsLine1, innerW)}
+          </text>
+          <text fg={T.muted} wrapMode="none">
+            {truncateToWidth(helperDetailsLine2, innerW)}
+          </text>
+          <box height={1} width={Math.max(1, width - 4)}>
+            <text fg={T.border}>{"─".repeat(Math.max(1, width - 4))}</text>
+          </box>
+        </box>
+      ) : null}
 
       {/* Pending permission/question banner inside Watching view */}
       {livePending ? (
@@ -436,7 +539,8 @@ export const AgentSessionPane = memo(function AgentSessionPane(props: AgentSessi
       <AgentSessionStreamBody
         width={width}
         sessionId={session.id}
-        sessionName={session.name}
+        sessionName={work ? work.title : session.name}
+        isWork={Boolean(work)}
         transcript={transcript}
         focused={focusedRegion === "main"}
         scrollboxRef={props.scrollboxRef}

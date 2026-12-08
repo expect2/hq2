@@ -19,7 +19,11 @@ export type SidebarItem =
   | { kind: "assistant"; label: string; awaiting: number; typing?: boolean }
   | { kind: "team"; team: Team; awaiting: number; unread: number; typing?: boolean }
   /** A member of the team listed just above it. */
-  | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; requests?: PendingInteraction[]; activeWorks?: number; state: SidebarAgentState }
+  | { kind: "agent"; session: AgentSession; teamId: string; awaiting: number; requests?: PendingInteraction[]; state: SidebarAgentState }
+  /** Collapsible "Helpers (N)" heading under a team's persistent members. */
+  | { kind: "team-helpers-header"; teamId: string; count: number; collapsed: boolean; awaiting: number }
+  /** An active (or pending-cleanup) team helper nested under its team's Helpers (N) heading. */
+  | { kind: "helper"; session: AgentSession; teamId: string; title: string; awaiting: number; requests?: PendingInteraction[]; state: SidebarAgentState }
   | { kind: "group"; group: GroupChat; awaiting: number; unread: number; typing?: boolean }
   | { kind: "standalone"; session: AgentSession; awaiting: number; requests?: PendingInteraction[]; activeWorks?: number; state?: SidebarAgentState }
   | { kind: "settings"; label: string };
@@ -39,8 +43,10 @@ export interface SidebarProps {
 /** True for the one row that stands for what the right side is showing. */
 export function sidebarItemMatchesTarget(item: SidebarItem, target: WorkspaceNavTarget): boolean {
   if (target.kind === "session") {
-    // An agent's own view lights the agent's row, not its team's.
-    if (item.kind === "agent" || item.kind === "standalone") return item.session.id === target.sessionId;
+    // An agent's or helper's own view lights its own row, not its team's.
+    if (item.kind === "agent" || item.kind === "standalone" || item.kind === "helper") {
+      return item.session.id === target.sessionId;
+    }
     return false;
   }
   if (item.kind === "activity") return target.kind === "activity";
@@ -102,6 +108,8 @@ export const Sidebar = memo(function Sidebar({
     const markerColor = isCursor || isActive ? T.focus : T.faint;
 
     let indent = "";
+    let prefixGlyph = "";
+    let prefixColor = T.muted;
     let leftText = "";
     let leftColor = isActive || isCursor ? T.ink : T.dim;
     let leftBold = isActive || isCursor;
@@ -145,7 +153,42 @@ export const Sidebar = memo(function Sidebar({
         rightText = "typing…";
         rightColor = T.working;
       }
-    } else if (item.kind === "agent" || item.kind === "standalone") {
+    } else if (item.kind === "agent") {
+      indent = "  ";
+      leftText = item.session.name;
+      const state = item.state;
+      rightText = state.word;
+      rightColor = toneColor(state.tone);
+      if (state.tone === "warn") {
+        leftColor = T.ink;
+        leftBold = true;
+      }
+    } else if (item.kind === "team-helpers-header") {
+      const hasCollapsedAlert = item.collapsed && item.awaiting > 0;
+      const tightAlert = hasCollapsedAlert && innerW < 30;
+      indent = tightAlert ? "" : "  ";
+      prefixGlyph = item.collapsed ? (tightAlert ? "›" : "› ") : "▾ ";
+      prefixColor = isCursor ? T.focus : T.muted;
+      leftText = `Helpers (${item.count})`;
+      leftColor = isCursor || hasCollapsedAlert ? T.ink : T.muted;
+      leftBold = isCursor || hasCollapsedAlert;
+      if (hasCollapsedAlert) {
+        rightText = needsYou(item.awaiting);
+        rightColor = T.warn;
+      }
+    } else if (item.kind === "helper") {
+      indent = "    ";
+      prefixGlyph = "◇ ";
+      prefixColor = T.muted;
+      leftText = item.title;
+      const state = item.state;
+      rightText = state.word;
+      rightColor = toneColor(state.tone);
+      if (state.tone === "warn") {
+        leftColor = T.ink;
+        leftBold = true;
+      }
+    } else if (item.kind === "standalone") {
       indent = "  ";
       leftText = item.session.name;
       const state = item.state;
@@ -169,11 +212,12 @@ export const Sidebar = memo(function Sidebar({
       leftColor = isCursor ? T.ink : T.muted;
     }
 
-    const agent = item.kind === "agent" || item.kind === "standalone" ? item : undefined;
-    const requests = agent?.requests ?? [];
+    const requestOwner =
+      item.kind === "agent" || item.kind === "standalone" || item.kind === "helper" ? item : undefined;
+    const requests = requestOwner?.requests ?? [];
     const badges = requests.map((request, index) => requests.length === 1 ? request.kind : `${request.kind} ${index + 1}`);
     const rightW = badges.length ? Math.max(...badges.map(displayWidth)) + 1 : rightText ? displayWidth(rightText) + 1 : 0;
-    const availW = Math.max(4, innerW - 2 - indent.length - rightW);
+    const availW = Math.max(4, innerW - 2 - indent.length - displayWidth(prefixGlyph) - rightW);
     const labelStr = truncateToWidth(leftText, availW);
 
     return (
@@ -192,14 +236,15 @@ export const Sidebar = memo(function Sidebar({
         <text wrapMode="none">
           <span fg={markerColor}>{marker} </span>
           {indent}
+          {prefixGlyph ? <span fg={prefixColor}>{prefixGlyph}</span> : null}
           <span fg={leftColor}>{leftBold ? <b>{labelStr}</b> : labelStr}</span>
         </text>
-        {agent && requests.length ? (
+        {requestOwner && requests.length ? (
           <box flexDirection="column" alignItems="flex-end">
             {requests.map((request, index) => (
               <text key={request.id} fg={T.warn} wrapMode="none" onMouseDown={(event) => {
                 event.stopPropagation();
-                onReviewPermission?.(agent.session.id, request);
+                onReviewPermission?.(requestOwner.session.id, request);
               }}>{badges[index]}</text>
             ))}
           </box>
@@ -231,7 +276,13 @@ export const Sidebar = memo(function Sidebar({
       settingsIdx = idx;
       return;
     }
-    if ((item.kind === "team" || item.kind === "agent") && !seenTeams) {
+    if (
+      (item.kind === "team" ||
+        item.kind === "agent" ||
+        item.kind === "team-helpers-header" ||
+        item.kind === "helper") &&
+      !seenTeams
+    ) {
       seenTeams = true;
       body.push(sectionLabel("h-teams", "TEAMS"));
     } else if (item.kind === "group" && !seenGroups) {

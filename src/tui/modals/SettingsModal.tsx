@@ -88,8 +88,9 @@ const POLICY_CYCLE: AssistantCodeEditPolicy[] = ["ask", "read-only"];
  * One-line summary of a team's helper settings, in Team Settings' words. Uses the long form when it
  * fits `width`, else a compact form, else truncates.
  */
-export function teamHelperSummary(team: Team, width: number): string {
-  const perAgent = team.ephemeralMaxPerAgent ?? DEFAULT_MAX_HELPERS_PER_AGENT;
+export function teamHelperSummary(team: Team, width: number, activeHelpersCount?: number): string {
+  const perTeam = team.ephemeralMaxPerTeam ?? team.ephemeralMaxPerAgent ?? DEFAULT_MAX_HELPERS_PER_AGENT;
+  const active = Math.max(0, Math.floor(activeHelpersCount ?? 0));
   const effort = team.ephemeralEffort ?? "inherit";
   const eph = team.ephemeralSubagents ?? "inherit";
   const subagents = eph === "inherit" ? (team.subagents === "off" ? "off" : "on") : eph;
@@ -97,9 +98,9 @@ export function teamHelperSummary(team: Team, width: number): string {
     team.agyAutoApproveHq2Tools === "on" || team.agyAutoApproveHq2Tools === "off"
       ? ` · agy & grok hq2 tools ${team.agyAutoApproveHq2Tools}`
       : "";
-  const long = `Helpers per agent ${perAgent} · helper effort ${effort} · helpers may use subagents: ${subagents}${agyPart}`;
+  const long = `Helpers ${active} of ${perTeam} active · helper effort ${effort} · helpers may use subagents: ${subagents}${agyPart}`;
   if (displayWidth(long) <= width) return long;
-  const short = `Helpers per agent ${perAgent} · effort ${effort} · subagents ${subagents}${agyPart}`;
+  const short = `Helpers ${active} of ${perTeam} active · effort ${effort} · subagents ${subagents}${agyPart}`;
   return truncateToWidth(short, Math.max(1, width));
 }
 
@@ -190,6 +191,15 @@ export function SettingsModal(props: SettingsModalProps) {
   const { columns, rows } = useWindowSize();
   const sections = props.onOpenTeamSettings ? ALL_SECTIONS : ALL_SECTIONS.filter((s) => s.id !== "teams");
   const teams = props.teams ?? [];
+  const activeHelpersByTeam = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of props.sessions ?? []) {
+      if (s.kind === "work" && s.work && s.work.state !== "done" && s.teamId) {
+        counts.set(s.teamId, (counts.get(s.teamId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [props.sessions]);
   const initialIdx = Math.max(
     0,
     sections.findIndex((s) => s.id === (props.initialSection ?? "assistant")),
@@ -990,7 +1000,7 @@ export function SettingsModal(props: SettingsModalProps) {
                         {sel ? <b>{truncateToWidth(`#${team.name}`, contentW - 2)}</b> : truncateToWidth(`#${team.name}`, contentW - 2)}
                       </text>
                       <text wrapMode="none" height={1} fg={T.muted}>
-                        {teamHelperSummary(team, contentW - 2)}
+                        {teamHelperSummary(team, contentW - 2, activeHelpersByTeam.get(team.id) ?? 0)}
                       </text>
                     </ListRow>
                   );
