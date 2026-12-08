@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentSession, SessionTranscriptSnapshot } from "../src/shared/protocol.js";
 import { AgentSessionPane } from "../src/tui/redesign/AgentSessionPane.js";
 import {
-  sessionSendArrived,
+  classifySessionSends,
   withWaitingMessages,
   type PendingSessionSend,
 } from "../src/tui/redesign/WorkspaceApp.js";
@@ -30,27 +30,31 @@ const send = (over: Partial<PendingSessionSend> = {}): PendingSessionSend => ({
   sessionId: fable.id,
   text: "use staging",
   baselineUserIds: new Set(["u-old"]),
-  baselineQueued: 0,
+  sentAt: Date.now(),
   ...over,
 });
 
 describe("a direct message to an agent is visible right away", () => {
-  it("counts as arrived only when it runs or waits in the agent's queue, never because of an older copy", () => {
-    const older = tr([{ id: "u-old", kind: "user", text: "use staging" }]);
-    expect(sessionSendArrived(send(), older)).toBe(false);
-    expect(sessionSendArrived(send(), tr([{ id: "u-new", kind: "user", text: "use staging" }]))).toBe(true);
-    expect(sessionSendArrived(send(), tr([], ["use staging"]))).toBe(true);
-    expect(sessionSendArrived(send({ baselineQueued: 1 }), tr([], ["use staging"]))).toBe(false);
+  it("tracks each message as sending, queued or ran, never confusing it with an older copy", () => {
+    expect(classifySessionSends([send()], tr([{ id: "u-old", kind: "user", text: "use staging" }])).get("p1")).toBe("sending");
+    expect(classifySessionSends([send()], tr([], ["use staging"])).get("p1")).toBe("queued");
+    expect(classifySessionSends([send()], tr([{ id: "u-new", kind: "user", text: "use staging" }])).get("p1")).toBe("ran");
   });
 
-  it("shows 'sending…' before the daemon confirms, then 'waits until fable is done' while queued", () => {
-    const sending = withWaitingMessages(tr([]), "fable", [send()]);
-    expect(sending?.items.at(-1)).toMatchObject({ kind: "user", text: "use staging", note: "sending…" });
-    const queued = withWaitingMessages(tr([], ["use staging"]), "fable", [send()]);
-    const notes = queued?.items.filter((i) => i.kind === "user").map((i) => (i as { note?: string }).note);
-    expect(notes).toEqual(["waits until fable is done"]);
-    // Nothing waiting: the transcript is passed through unchanged (no re-render churn).
-    const plain = tr([{ id: "u1", kind: "user", text: "hi" }]);
+  it("keeps the same text sent twice as two messages", () => {
+    const states = classifySessionSends(
+      [send({ id: "a" }), send({ id: "b" })],
+      tr([{ id: "u-new", kind: "user", text: "use staging" }], ["use staging"]),
+    );
+    expect([states.get("a"), states.get("b")]).toEqual(["ran", "queued"]);
+  });
+
+  it("shows 'sending…', then 'waits until fable is done', and never shows other agents' queued input as the human's", () => {
+    expect(withWaitingMessages(tr([]), "fable", [send()])?.items.at(-1)).toMatchObject({ text: "use staging", note: "sending…" });
+    const queued = withWaitingMessages(tr([], ["New activity on Vercel Board…", "use staging"]), "fable", [send()]);
+    const userRows = queued?.items.filter((i) => i.kind === "user") ?? [];
+    expect(userRows.map((i) => [i.text, (i as { note?: string }).note])).toEqual([["use staging", "waits until fable is done"]]);
+    const plain = tr([{ id: "u1", kind: "user", text: "hi" }], ["a peer wakeup"]);
     expect(withWaitingMessages(plain, "fable", [])).toBe(plain);
   });
 
@@ -61,7 +65,7 @@ describe("a direct message to an agent is visible right away", () => {
         height={20}
         session={fable}
         returnLabel="#core"
-        transcript={withWaitingMessages(tr([], ["use staging"]), "fable", [])}
+        transcript={withWaitingMessages(tr([], ["use staging"]), "fable", [send()])}
         focusedRegion="main"
         draftKey="sess:fable"
         draftsRef={{ current: {} }}

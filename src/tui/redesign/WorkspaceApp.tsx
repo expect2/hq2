@@ -258,43 +258,71 @@ export interface PendingSessionSend {
   sessionId: string;
   text: string;
   baselineUserIds: ReadonlySet<string>;
-  baselineQueued: number;
+  sentAt: number;
 }
 
-/** True once the transcript holds this message: as a new user message, or as one more copy waiting in its queue. */
-export function sessionSendArrived(send: PendingSessionSend, tr: SessionTranscriptSnapshot | undefined): boolean {
-  if (!tr) return false;
-  const ranNow = tr.items.some((i) => i.kind === "user" && !send.baselineUserIds.has(i.id) && i.text.trim() === send.text);
-  const queuedNow = tr.queuedMessages.filter((q) => q.trim() === send.text).length > send.baselineQueued;
-  return ranNow || queuedNow;
+/** How long a message may show "sending…" without the daemon queuing or running it (e.g. typed into a tmux pane). */
+export const SESSION_SEND_TIMEOUT_MS = 30_000;
+
+/**
+ * Where each of the human's direct messages is, oldest first: "ran" (a new user message in the transcript),
+ * "queued" (a copy waits in the agent's queue) or "sending" (neither yet). Each transcript message and queued copy
+ * is claimed once, so the same text sent twice stays two messages.
+ */
+export function classifySessionSends(
+  sends: readonly PendingSessionSend[],
+  tr: SessionTranscriptSnapshot | null | undefined,
+): Map<string, "ran" | "queued" | "sending"> {
+  const out = new Map<string, "ran" | "queued" | "sending">();
+  const claimed = new Set<string>();
+  const queuedLeft = new Map<string, number>();
+  for (const q of tr?.queuedMessages ?? []) queuedLeft.set(q.trim(), (queuedLeft.get(q.trim()) ?? 0) + 1);
+  for (const send of sends) {
+    const ran = tr?.items.find(
+      (i) => i.kind === "user" && !send.baselineUserIds.has(i.id) && !claimed.has(i.id) && i.text.trim() === send.text,
+    );
+    if (ran) {
+      claimed.add(ran.id);
+      out.set(send.id, "ran");
+      continue;
+    }
+    const left = queuedLeft.get(send.text) ?? 0;
+    if (left > 0) {
+      queuedLeft.set(send.text, left - 1);
+      out.set(send.id, "queued");
+      continue;
+    }
+    out.set(send.id, "sending");
+  }
+  return out;
 }
 
 /**
- * The agent's transcript plus what the human sent that has not run yet: messages waiting in the agent's queue
- * ("waits until fable is done") and messages the daemon has not confirmed ("sending…"). Without these a message
- * to a busy agent looked lost until its current task ended.
+ * The agent's transcript plus the human's own direct messages that have not run yet: "sending…" until the daemon
+ * queues them, then "waits until fable is done". Other queued input (Board wakeups, peer messages) is not shown
+ * here: it is not the human's. Without this, a message to a busy agent looked lost until its current task ended.
  */
 export function withWaitingMessages(
   tr: SessionTranscriptSnapshot | null,
   agentName: string,
   pending: readonly PendingSessionSend[],
 ): SessionTranscriptSnapshot | null {
-  const queued = tr?.queuedMessages ?? [];
-  const unsent = pending.filter((p) => !sessionSendArrived(p, tr ?? undefined));
-  if (queued.length === 0 && unsent.length === 0) return tr;
+  if (pending.length === 0) return tr;
+  const states = classifySessionSends(pending, tr);
+  const waiting = pending.filter((p) => states.get(p.id) !== "ran");
+  if (waiting.length === 0) return tr;
   const base: SessionTranscriptSnapshot = tr ?? ({ items: [], queuedMessages: [] } as unknown as SessionTranscriptSnapshot);
   return {
     ...base,
     items: [
       ...base.items,
-      ...queued.map((text, i) => ({
-        id: `queued:${i}:${text.length}`,
+      ...waiting.map((p) => ({
+        id: `pending:${p.id}`,
         kind: "user" as const,
-        text,
+        text: p.text,
         queued: true,
-        note: `waits until ${agentName} is done`,
+        note: states.get(p.id) === "queued" ? `waits until ${agentName} is done` : "sending…",
       })),
-      ...unsent.map((p) => ({ id: `sending:${p.id}`, kind: "user" as const, text: p.text, queued: true, note: "sending…" })),
     ],
   };
 }
@@ -1209,15 +1237,26 @@ export function WorkspaceApp({
     setOptimisticReplies((prev) => pruneConfirmedOptimisticReplies(prev, threadCache, localMessagesByConv));
   }, [threadCache, localMessagesByConv]);
 
-  // The assistant chat has no Board receipt: drop its optimistic message once the transcript shows the real one.
+  // Direct messages leave the pending list once they ran, or after a while if nothing ever queued or ran them.
   useEffect(() => {
-    setPendingSessionSends((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev.filter((p) => !sessionSendArrived(p, transcripts.get(p.sessionId)));
-      return next.length === prev.length ? prev : next;
-    });
+    const prune = () =>
+      setPendingSessionSends((prev) => {
+        if (prev.length === 0) return prev;
+        const now = Date.now();
+        const next = prev.filter((p) => {
+          const bySession = prev.filter((q) => q.sessionId === p.sessionId);
+          const state = classifySessionSends(bySession, transcripts.get(p.sessionId)).get(p.id);
+          if (state === "ran") return false;
+          return !(state === "sending" && now - p.sentAt > SESSION_SEND_TIMEOUT_MS);
+        });
+        return next.length === prev.length ? prev : next;
+      });
+    prune();
+    const timer = setInterval(prune, 5_000);
+    return () => clearInterval(timer);
   }, [transcripts]);
 
+  // The assistant chat has no Board receipt: drop its optimistic message once the transcript shows the real one.
   const assistantSessionId = snapshot.assistant?.session?.id;
   const assistantTranscript = assistantSessionId ? transcripts.get(assistantSessionId) : undefined;
   const lastAssistantSessionIdRef = useRef(assistantSessionId);
@@ -2619,9 +2658,10 @@ export function WorkspaceApp({
               sessionId: currentTarget.sessionId,
               text: sentText,
               baselineUserIds: new Set((sessionTr?.items ?? []).filter((i) => i.kind === "user").map((i) => i.id)),
-              baselineQueued: (sessionTr?.queuedMessages ?? []).filter((q) => q.trim() === sentText).length,
+              sentAt: Date.now(),
             },
           ]);
+          scrollPaneTo("stream", "bottom");
           // Direct private session input — NEVER mirrors to Board and NEVER settles pending permissions (reviews 457, 458)!
           const sendRes = await backend.sendInput(currentTarget.sessionId, text, {
             literal: true,
