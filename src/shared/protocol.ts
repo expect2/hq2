@@ -1459,6 +1459,8 @@ export interface PendingInteraction {
     filePath: string;
     oldText?: string;
     newText: string;
+    /** True when the tool input requested replacing all occurrences (`replace_all` / `replaceAll`). */
+    replaceAll?: boolean;
   };
   options: InteractionOption[];
   allowComment?: boolean;

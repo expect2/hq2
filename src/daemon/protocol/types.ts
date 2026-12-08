@@ -322,11 +322,14 @@ export function extractProposedEditFromToolInput(
             ? rec.original
             : undefined;
 
+  const topReplaceAll = rec.replace_all === true || rec.replaceAll === true;
+
   if (directNew !== undefined) {
     return {
       filePath,
       ...(directOld !== undefined ? { oldText: directOld } : {}),
       newText: directNew,
+      ...(topReplaceAll ? { replaceAll: true } : {}),
     };
   }
 
@@ -339,9 +342,13 @@ export function extractProposedEditFromToolInput(
   if (edits && edits.length > 0) {
     const oldParts: string[] = [];
     const newParts: string[] = [];
+    let anyReplaceAll = topReplaceAll;
     for (const item of edits) {
       if (!item || typeof item !== "object") continue;
       const e = item as Record<string, unknown>;
+      if (e.replace_all === true || e.replaceAll === true) {
+        anyReplaceAll = true;
+      }
       const o =
         typeof e.old_string === "string"
           ? e.old_string
@@ -364,6 +371,7 @@ export function extractProposedEditFromToolInput(
         filePath,
         oldText: oldParts.join("\n...\n"),
         newText: newParts.join("\n...\n"),
+        ...(anyReplaceAll ? { replaceAll: true } : {}),
       };
     }
   }

@@ -92,10 +92,11 @@ function escapeFenceRaw(input: string): string {
 
 function formatFullProposedEdit(edit: NonNullable<ApprovalCardSummary["proposedEdit"]>): string {
   const parts: string[] = [];
+  const scopeNote = edit.replaceAll === true ? " _(replaces all occurrences)_" : "";
   if (edit.filePath?.trim()) {
-    parts.push(`*Proposed edit:* \`${sanitizeSlackMrkdwn(edit.filePath.trim(), 200)}\``);
+    parts.push(`*Proposed edit:* \`${sanitizeSlackMrkdwn(edit.filePath.trim(), 200)}\`${scopeNote}`);
   } else {
-    parts.push("*Proposed edit:*");
+    parts.push(`*Proposed edit:*${scopeNote}`);
   }
   if (edit.oldText !== undefined && edit.oldText.length > 0) {
     parts.push(`*Before:*\n\`\`\`\n${escapeFenceRaw(edit.oldText)}\n\`\`\``);
@@ -140,6 +141,7 @@ export function extractApprovalCardSummary(item: SlackPendingInteractionItem): A
           ...(edit.filePath !== undefined ? { filePath: edit.filePath } : {}),
           ...(edit.oldText !== undefined ? { oldText: edit.oldText } : {}),
           ...(edit.newText !== undefined ? { newText: edit.newText } : {}),
+          ...(edit.replaceAll === true ? { replaceAll: true } : {}),
         }
       : undefined,
     proposedEditPath: edit?.filePath,
@@ -224,9 +226,13 @@ function buildSummaryBlocks(summary: ApprovalCardSummary): {
       });
     } else {
       actionTruncated = true;
+      const scopeLabel =
+        summary.proposedEdit.replaceAll === true
+          ? "replaces all occurrences; too large for full Slack preview"
+          : "too large for full Slack preview";
       const previewHeader = summary.proposedEdit.filePath?.trim()
-        ? `*Proposed edit:* \`${sanitizeSlackMrkdwn(summary.proposedEdit.filePath.trim(), 200)}\` _(too large for full Slack preview)_`
-        : "*Proposed edit:* _(too large for full Slack preview)_";
+        ? `*Proposed edit:* \`${sanitizeSlackMrkdwn(summary.proposedEdit.filePath.trim(), 200)}\` _(${scopeLabel})_`
+        : `*Proposed edit:* _(${scopeLabel})_`;
       const previewBudget = Math.max(200, SLACK_SECTION_TEXT_LIMIT - previewHeader.length - 32);
       const previewBody = sanitizeCodeBlock(
         [

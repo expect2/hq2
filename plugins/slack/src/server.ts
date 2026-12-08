@@ -129,9 +129,26 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
       recentSettledCards[k] = v as string;
     }
   }
+  const slackUserId =
+    typeof obj.slackUserId === "string" && obj.slackUserId.trim()
+      ? obj.slackUserId.trim()
+      : undefined;
+  const rawDmChannelId =
+    typeof obj.dmChannelId === "string" && obj.dmChannelId.trim()
+      ? obj.dmChannelId.trim()
+      : undefined;
+  const rawDmChannelUserId =
+    typeof obj.dmChannelUserId === "string" && obj.dmChannelUserId.trim()
+      ? obj.dmChannelUserId.trim()
+      : undefined;
+  const dmMatchesUser =
+    Boolean(rawDmChannelId) &&
+    (rawDmChannelUserId ? Boolean(slackUserId) && rawDmChannelUserId === slackUserId : true);
+
   return {
-    slackUserId: typeof obj.slackUserId === "string" && obj.slackUserId.trim() ? obj.slackUserId.trim() : undefined,
-    dmChannelId: typeof obj.dmChannelId === "string" && obj.dmChannelId.trim() ? obj.dmChannelId.trim() : undefined,
+    slackUserId,
+    dmChannelId: dmMatchesUser ? rawDmChannelId : undefined,
+    dmChannelUserId: dmMatchesUser ? rawDmChannelUserId ?? slackUserId : undefined,
     connector: typeof obj.connector === "string" && obj.connector.trim() ? obj.connector.trim() : undefined,
     boardName: typeof obj.boardName === "string" && obj.boardName.trim() ? obj.boardName.trim() : undefined,
     boardScope: typeof obj.boardScope === "string" && obj.boardScope.trim() ? obj.boardScope.trim() : undefined,
@@ -310,14 +327,32 @@ export function createSlackPluginRuntime(
     await ctx.storage.set(CONFIG_STORAGE_KEY, config);
   }
 
-  async function ensureDmChannel(botToken: string): Promise<string> {
-    if (config.dmChannelId) return config.dmChannelId;
-    if (!config.slackUserId) {
+  async function ensureDmChannel(
+    botToken: string,
+    expectedUserId?: string,
+    expectedGen?: number,
+  ): Promise<string | null> {
+    const targetUser = expectedUserId ?? config.slackUserId;
+    const targetGen = expectedGen ?? recipientGeneration;
+    if (!targetUser) {
       throw new Error("Slack user ID is not configured. Run `hq2 x slack setup --user <U...>` first.");
     }
-    const channelId = await api.openDmChannel(botToken, config.slackUserId);
+    if (recipientGeneration !== targetGen || config.slackUserId !== targetUser) {
+      return null;
+    }
+    if (config.dmChannelId && (!config.dmChannelUserId || config.dmChannelUserId === targetUser)) {
+      return config.dmChannelId;
+    }
+    const channelId = await api.openDmChannel(botToken, targetUser);
+    if (recipientGeneration !== targetGen || config.slackUserId !== targetUser) {
+      return null;
+    }
     config.dmChannelId = channelId;
+    config.dmChannelUserId = targetUser;
     await saveConfig();
+    if (recipientGeneration !== targetGen || config.slackUserId !== targetUser) {
+      return null;
+    }
     return channelId;
   }
 
@@ -467,93 +502,136 @@ export function createSlackPluginRuntime(
       const actionable = card.blocks.some((b) => b.type === "actions");
       const summary = extractApprovalCardSummary(item);
 
+      const retireForRecipientChange = async (
+        targetCard: ActiveApprovalCard,
+        deleteIfStored: boolean,
+      ): Promise<void> => {
+        if (
+          deleteIfStored &&
+          config.activeCards[key]?.channel === targetCard.channel &&
+          config.activeCards[key]?.ts === targetCard.ts
+        ) {
+          delete config.activeCards[key];
+          await saveConfig();
+        }
+        await updateCardInPlace(
+          tokens.botToken!,
+          targetCard.channel,
+          targetCard.ts,
+          buildSettledApprovalCard(summary, "Recipient changed — moved to updated DM"),
+        );
+        triggerReconcileAfterGenChange = true;
+      };
+
+      const persistAndDrain = async (
+        initialCard: ActiveApprovalCard,
+        initialPolicy: SlackPluginApprovalConfig,
+        cardCurrentlyShowsButtons: boolean,
+      ): Promise<void> => {
+        let currentCard: ActiveApprovalCard = { ...initialCard };
+        let showsButtons = cardCurrentlyShowsButtons;
+        let policy = initialPolicy;
+
+        for (let pass = 0; pass < 4; pass++) {
+          if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
+            await retireForRecipientChange(currentCard, pass > 0);
+            return;
+          }
+
+          if (entry.terminalStatus !== undefined) {
+            const terminalLine = entry.terminalStatus;
+            entry.terminalStatus = undefined;
+            await retireCard(key, currentCard, terminalLine, tokens.botToken);
+            return;
+          }
+
+          const shouldPause = entry.paused === true || !isTeamPermitted(policy, item.teamId);
+          if (shouldPause && (!currentCard.paused || showsButtons)) {
+            await updateCardInPlace(
+              tokens.botToken!,
+              currentCard.channel,
+              currentCard.ts,
+              buildPausedApprovalCard(summary),
+            );
+            showsButtons = false;
+            currentCard = { ...currentCard, paused: true };
+            if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
+              await retireForRecipientChange(currentCard, pass > 0);
+              return;
+            }
+            if (entry.terminalStatus !== undefined) {
+              const terminalLine = entry.terminalStatus;
+              entry.terminalStatus = undefined;
+              await retireCard(key, currentCard, terminalLine, tokens.botToken);
+              return;
+            }
+          }
+
+          config.activeCards[key] = currentCard;
+          await saveConfig();
+
+          // Re-check transitions that arrived while `saveConfig()` was awaiting storage!
+          if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
+            await retireForRecipientChange(currentCard, true);
+            return;
+          }
+          if (entry.terminalStatus !== undefined) {
+            const terminalLine = entry.terminalStatus;
+            entry.terminalStatus = undefined;
+            await retireCard(key, currentCard, terminalLine, tokens.botToken);
+            return;
+          }
+          if (!currentCard.paused && entry.paused === true) {
+            policy = { ...policy, enabled: false };
+            continue;
+          }
+          return;
+        }
+      };
+
       if (existing && existing.paused) {
         // Restore previously paused card in place without posting a duplicate DM
         const restored = await updateCardInPlace(tokens.botToken, existing.channel, existing.ts, card);
+        const restoredCard: ActiveApprovalCard = {
+          ...existing,
+          teamId: item.teamId,
+          summary,
+          actionable,
+          paused: !restored,
+        };
 
         if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
-          await updateCardInPlace(
-            tokens.botToken,
-            existing.channel,
-            existing.ts,
-            buildSettledApprovalCard(summary, "Recipient changed — moved to updated DM"),
-          );
-          triggerReconcileAfterGenChange = true;
+          await retireForRecipientChange(restoredCard, false);
           return;
         }
 
         if (entry.terminalStatus !== undefined) {
           const terminalLine = entry.terminalStatus;
           entry.terminalStatus = undefined;
-          await retireCard(
-            key,
-            { ...existing, teamId: item.teamId, summary, actionable },
-            terminalLine,
-            tokens.botToken,
-          );
+          await retireCard(key, restoredCard, terminalLine, tokens.botToken);
           return;
         }
 
         const latestApprovalCfg = await ctx.getPluginApprovalConfig();
-
-        if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
-          await updateCardInPlace(
-            tokens.botToken,
-            existing.channel,
-            existing.ts,
-            buildSettledApprovalCard(summary, "Recipient changed — moved to updated DM"),
-          );
-          triggerReconcileAfterGenChange = true;
+        if (!restored) {
+          if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
+            await retireForRecipientChange(restoredCard, false);
+            return;
+          }
+          if (entry.terminalStatus !== undefined) {
+            const terminalLine = entry.terminalStatus;
+            entry.terminalStatus = undefined;
+            await retireCard(key, restoredCard, terminalLine, tokens.botToken);
+          }
           return;
         }
 
-        if (entry.terminalStatus !== undefined) {
-          const terminalLine = entry.terminalStatus;
-          entry.terminalStatus = undefined;
-          await retireCard(
-            key,
-            { ...existing, teamId: item.teamId, summary, actionable },
-            terminalLine,
-            tokens.botToken,
-          );
-          return;
-        }
-
-        const pausedWhilePosting =
-          entry.paused === true || !isTeamPermitted(latestApprovalCfg, item.teamId);
-        if (pausedWhilePosting) {
-          await updateCardInPlace(
-            tokens.botToken,
-            existing.channel,
-            existing.ts,
-            buildPausedApprovalCard(summary),
-          );
-          config.activeCards[key] = {
-            ...existing,
-            teamId: item.teamId,
-            summary,
-            actionable,
-            paused: true,
-          };
-          await saveConfig();
-          return;
-        }
-
-        if (restored) {
-          config.activeCards[key] = {
-            ...existing,
-            teamId: item.teamId,
-            summary,
-            actionable,
-            paused: false,
-          };
-          await saveConfig();
-        }
+        await persistAndDrain(restoredCard, latestApprovalCfg, true);
         return;
       }
 
-      const dmChannel = await ensureDmChannel(tokens.botToken);
-      if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
+      const dmChannel = await ensureDmChannel(tokens.botToken, startedUser, startedGen);
+      if (!dmChannel || recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
         triggerReconcileAfterGenChange = true;
         return;
       }
@@ -563,18 +641,6 @@ export function createSlackPluginRuntime(
         text: card.text,
         blocks: card.blocks,
       });
-
-      // Recipient changed while postMessage was in flight: retire old-DM card and do NOT store under new recipient
-      if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
-        await updateCardInPlace(
-          tokens.botToken,
-          posted.channel,
-          posted.ts,
-          buildSettledApprovalCard(summary, "Recipient changed — moved to updated DM"),
-        );
-        triggerReconcileAfterGenChange = true;
-        return;
-      }
 
       const baseCard: ActiveApprovalCard = {
         key,
@@ -590,6 +656,12 @@ export function createSlackPluginRuntime(
         createdAt: new Date(now()).toISOString(),
       };
 
+      // Recipient changed while postMessage was in flight: retire old-DM card and do NOT store under new recipient
+      if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
+        await retireForRecipientChange(baseCard, false);
+        return;
+      }
+
       // Check if interaction resolved/withdrawn while postMessage was in flight
       if (entry.terminalStatus !== undefined) {
         const terminalLine = entry.terminalStatus;
@@ -600,43 +672,7 @@ export function createSlackPluginRuntime(
 
       // Check if approvals were paused or team removed from allowlist while postMessage was in flight
       const latestApprovalCfg = await ctx.getPluginApprovalConfig();
-
-      // Re-check recipient generation AFTER final policy lookup
-      if (recipientGeneration !== startedGen || config.slackUserId !== startedUser) {
-        await updateCardInPlace(
-          tokens.botToken,
-          posted.channel,
-          posted.ts,
-          buildSettledApprovalCard(summary, "Recipient changed — moved to updated DM"),
-        );
-        triggerReconcileAfterGenChange = true;
-        return;
-      }
-
-      // Re-check terminal status AFTER final policy lookup (before storing active card!)
-      if (entry.terminalStatus !== undefined) {
-        const terminalLine = entry.terminalStatus;
-        entry.terminalStatus = undefined;
-        await retireCard(key, baseCard, terminalLine, tokens.botToken);
-        return;
-      }
-
-      const pausedWhilePosting =
-        entry.paused === true || !isTeamPermitted(latestApprovalCfg, item.teamId);
-      if (pausedWhilePosting) {
-        await updateCardInPlace(
-          tokens.botToken,
-          posted.channel,
-          posted.ts,
-          buildPausedApprovalCard(summary),
-        );
-        config.activeCards[key] = { ...baseCard, paused: true };
-        await saveConfig();
-        return;
-      }
-
-      config.activeCards[key] = baseCard;
-      await saveConfig();
+      await persistAndDrain(baseCard, latestApprovalCfg, true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       ctx.log(`Failed to post Slack approval card: ${redactSecretsInText(msg)}`);
@@ -975,7 +1011,12 @@ export function createSlackPluginRuntime(
       return false;
     }
 
-    const dmChannel = await ensureDmChannel(tokens.botToken);
+    const targetUser = config.slackUserId;
+    const targetGen = recipientGeneration;
+    const dmChannel = await ensureDmChannel(tokens.botToken, targetUser, targetGen);
+    if (!dmChannel) {
+      return false;
+    }
     const digest = buildNeedsYouDigestCard(pending, nowMs);
     await api.postMessage(tokens.botToken, {
       channel: dmChannel,
@@ -1156,6 +1197,7 @@ export function createSlackPluginRuntime(
       config.activeCards = {};
       config.recentSettledCards = {};
       config.dmChannelId = undefined;
+      config.dmChannelUserId = undefined;
       config.slackUserId = userId;
       const existingTokens = await secretStore.load().catch(() => ({} as SlackTokens));
       const botForRetire = existingTokens.botToken ?? tokenPatch.botToken;
@@ -1172,6 +1214,7 @@ export function createSlackPluginRuntime(
     } else if (userId) {
       if (config.slackUserId !== userId) {
         config.dmChannelId = undefined;
+        config.dmChannelUserId = undefined;
       }
       config.slackUserId = userId;
     }
@@ -1425,7 +1468,12 @@ export function createSlackPluginRuntime(
     if (!tokens.botToken) {
       throw new Error("Slack bot token is not configured. Run `hq2 x slack setup` first.");
     }
-    const dmChannel = await ensureDmChannel(tokens.botToken);
+    const targetUser = config.slackUserId;
+    const targetGen = recipientGeneration;
+    const dmChannel = await ensureDmChannel(tokens.botToken, targetUser, targetGen);
+    if (!dmChannel) {
+      throw new Error("Slack recipient changed while opening DM channel; please retry.");
+    }
     await api.postMessage(tokens.botToken, {
       channel: dmChannel,
       text: card.text,
@@ -1445,8 +1493,13 @@ export function createSlackPluginRuntime(
     if (!config.slackUserId) {
       throw new Error("Paired Slack user ID is not configured. Run `hq2 x slack setup --user <U...>` first.");
     }
+    const targetUser = config.slackUserId;
+    const targetGen = recipientGeneration;
     const auth = await api.authTest(tokens.botToken);
-    const dmChannel = await ensureDmChannel(tokens.botToken);
+    const dmChannel = await ensureDmChannel(tokens.botToken, targetUser, targetGen);
+    if (!dmChannel) {
+      throw new Error("Slack recipient changed while opening DM channel; please retry.");
+    }
     await api.postMessage(tokens.botToken, {
       channel: dmChannel,
       text: "hq2 Slack test: connection verified. Single-action phone approvals will appear here.",

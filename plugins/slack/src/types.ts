@@ -16,6 +16,7 @@ export interface SlackProposedEdit {
   filePath?: string;
   oldText?: string;
   newText?: string;
+  replaceAll?: boolean;
 }
 
 export interface SlackPendingInteraction {
@@ -103,6 +104,8 @@ export interface ActiveApprovalCard {
 export interface SlackPluginConfig {
   slackUserId?: string;
   dmChannelId?: string;
+  /** Slack user ID that `dmChannelId` was opened for, preventing stale cache writes across re-pairing. */
+  dmChannelUserId?: string;
   connector?: string;
   boardName?: string;
   boardScope?: string;

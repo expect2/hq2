@@ -3,12 +3,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.js";
+import { classifySingleActionApproval } from "../src/daemon/approval-scope.js";
 import { parseBoardMessagesJson } from "../src/daemon/board-router.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { bundlePluginDirectory } from "../src/daemon/plugins/bundler.js";
 import { installPlugin, readPluginManifest } from "../src/daemon/plugins/installer.js";
 import { PluginHost } from "../src/daemon/plugins/plugin-host.js";
+import {
+  ClaudeStreamDriver,
+  type ClaudeStreamDriverOptions,
+} from "../src/daemon/protocol/claude-stream-driver.js";
+import { extractProposedEditFromToolInput } from "../src/daemon/protocol/types.js";
 import { validatePluginManifest } from "../src/shared/plugin-protocol.js";
+import type { PendingInteraction } from "../src/shared/protocol.js";
 import { isWrittenByMe } from "../src/tui/redesign/nav-model.js";
 import {
   ACTION_APPROVAL_ALLOW_ONCE,
@@ -1973,6 +1980,237 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
         Object.values(rt2.getConfig().activeCards).filter((c) => !c.pendingTerminalStatus),
       ).toHaveLength(0);
       expect(slack2.updatedMessages.some((u) => u.text.includes("Withdrawn"))).toBe(true);
+    });
+
+    it("propagates replace_all scope on Edit/MultiEdit, drains terminal events during saveConfig (post & restore), and binds ensureDmChannel across re-pairing (A48@3)", async () => {
+      // 1. Claude Edit replace_all: true vs false renders distinct Slack cards showing replacement scope
+      const renderClaudeEdit = (replaceAll: boolean) => {
+        const requests: PendingInteraction[] = [];
+        const driver = new ClaudeStreamDriver({
+          callbacks: { onInteractionRequest: (req: PendingInteraction) => requests.push(req) },
+        } as unknown as ClaudeStreamDriverOptions);
+        driver["handleLine"](
+          JSON.stringify({
+            type: "control_request",
+            request_id: "copy-review",
+            request: {
+              subtype: "can_use_tool",
+              tool_name: "Edit",
+              input: {
+                file_path: "handbook.md",
+                old_string: "Monday",
+                new_string: "Tuesday",
+                replace_all: replaceAll,
+              },
+            },
+          }),
+        );
+        expect(requests).toHaveLength(1);
+        const interaction = requests[0]!;
+        const scope = classifySingleActionApproval(interaction);
+        return buildApprovalCard({
+          agentName: "Writer",
+          host: "local",
+          sessionId: "writer",
+          interaction,
+          singleActionEligible: scope.eligible,
+          scopeNote: scope.scopeNote,
+        });
+      };
+
+      const singleEditCard = renderClaudeEdit(false);
+      const replaceAllCard = renderClaudeEdit(true);
+      expect(replaceAllCard.blocks).not.toEqual(singleEditCard.blocks);
+      expect(JSON.stringify(replaceAllCard.blocks)).toMatch(
+        /(?:all|every) occurrences?|replace[_ ]all/i,
+      );
+
+      // MultiEdit with nested replace_all: true also preserves replaceAll: true
+      const multiEdit = extractProposedEditFromToolInput("MultiEdit", {
+        file_path: "handbook.md",
+        edits: [
+          { old_string: "foo", new_string: "bar" },
+          { old_string: "Monday", new_string: "Tuesday", replace_all: true },
+        ],
+      });
+      expect(multiEdit?.replaceAll).toBe(true);
+
+      // 2a. Withdrawal arriving while ctx.storage.set is suspended during normal postApprovalForItem
+      const slackPost = createFakeSlackHarness();
+      const secretsPost = new MemorySecretStore({ botToken: "xoxb-test-bot", appToken: "xapp-test-app" });
+      const hostPost = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U11111111",
+            dmChannelId: "D_PAIR_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+      });
+      const rtPost = createSlackPluginRuntime(hostPost.ctx, {
+        secretStore: secretsPost,
+        api: slackPost.api,
+        webSocketFactory: slackPost.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => rtPost.dispose());
+      await rtPost.activate();
+
+      const savingPost = Promise.withResolvers<void>();
+      const releasePostStorage = Promise.withResolvers<void>();
+      const origSetPost = hostPost.ctx.storage.set.bind(hostPost.ctx.storage);
+      vi.spyOn(hostPost.ctx.storage, "set").mockImplementationOnce(async (k, v) => {
+        await origSetPost(k, v);
+        savingPost.resolve();
+        await releasePostStorage.promise;
+      });
+
+      const postItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-save-race-post" },
+      });
+      const postFlight = rtPost.handleEvent({ type: "interaction.requested", ...postItem });
+      await Promise.race([postFlight, savingPost.promise]);
+      const wdFlight = rtPost.handleEvent({
+        type: "interaction.withdrawn",
+        host: postItem.host,
+        sessionId: postItem.sessionId,
+        interactionId: postItem.interaction.id,
+      });
+      releasePostStorage.resolve();
+      await Promise.all([wdFlight, postFlight]);
+      expect(Object.keys(rtPost.getConfig().activeCards)).toHaveLength(0);
+      expect(slackPost.updatedMessages.some((u) => u.text.includes("Withdrawn"))).toBe(true);
+
+      // 2b. Resolution arriving while ctx.storage.set is suspended during paused-card restore path
+      const slackRestore = createFakeSlackHarness();
+      const secretsRestore = new MemorySecretStore({ botToken: "xoxb-test-bot", appToken: "xapp-test-app" });
+      const restoreItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-save-race-restore" },
+      });
+      const hostRestore = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U11111111",
+            dmChannelId: "D_PAIR_1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {
+              "local:s-nova:int-save-race-restore": {
+                key: "local:s-nova:int-save-race-restore",
+                channel: "D_PAIR_1",
+                ts: "1700000000.000099",
+                sessionId: restoreItem.sessionId,
+                interactionId: restoreItem.interaction.id,
+                host: "local",
+                teamId: restoreItem.teamId,
+                paused: true,
+                summary: {
+                  agentName: "nova",
+                  teamName: "core",
+                  host: "local",
+                  toolName: "Bash",
+                  kind: "permission",
+                  title: "Run unit tests?",
+                  detail: "bun run test",
+                  singleActionEligible: true,
+                },
+                createdAt: "2026-12-08T10:00:00.000Z",
+              },
+            },
+          },
+        },
+        approvalConfig: { enabled: false },
+        pendingInteractions: [restoreItem],
+      });
+      const rtRestore = createSlackPluginRuntime(hostRestore.ctx, {
+        secretStore: secretsRestore,
+        api: slackRestore.api,
+        webSocketFactory: slackRestore.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => rtRestore.dispose());
+      await rtRestore.activate();
+
+      hostRestore.setApprovalConfig({ enabled: true });
+      const savingRestore = Promise.withResolvers<void>();
+      const releaseRestoreStorage = Promise.withResolvers<void>();
+      const origSetRestore = hostRestore.ctx.storage.set.bind(hostRestore.ctx.storage);
+      vi.spyOn(hostRestore.ctx.storage, "set").mockImplementationOnce(async (k, v) => {
+        await origSetRestore(k, v);
+        savingRestore.resolve();
+        await releaseRestoreStorage.promise;
+      });
+
+      const restoreFlight = rtRestore.reconcilePendingInteractions();
+      await Promise.race([restoreFlight, savingRestore.promise]);
+      const resFlight = rtRestore.handleEvent({
+        type: "interaction.resolved",
+        host: restoreItem.host,
+        sessionId: restoreItem.sessionId,
+        interactionId: restoreItem.interaction.id,
+        outcome: "allow",
+        source: "activity",
+      });
+      releaseRestoreStorage.resolve();
+      await Promise.all([resFlight, restoreFlight]);
+      expect(Object.keys(rtRestore.getConfig().activeCards)).toHaveLength(0);
+      expect(
+        slackRestore.updatedMessages.some((u) => u.text.includes("Answered in hq2 Activity")),
+      ).toBe(true);
+
+      // 3. Re-pairing while api.openDmChannel is suspended discards stale DM lookup without overwriting new dmChannelId
+      const slackDm = createFakeSlackHarness();
+      const secretsDm = new MemorySecretStore({ botToken: "xoxb-test-bot", appToken: "xapp-test-app" });
+      const dmItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-dm-race" },
+      });
+      const hostDm = createFakeHostContext({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U11111111",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+      });
+      const openingOldDm = Promise.withResolvers<void>();
+      const releaseOldDm = Promise.withResolvers<void>();
+      vi.spyOn(slackDm.api, "openDmChannel").mockImplementation(async (_token, uid) => {
+        if (uid === "U11111111") {
+          openingOldDm.resolve();
+          await releaseOldDm.promise;
+          return "D_OLD_STALE";
+        }
+        return "D_NEW_FRESH";
+      });
+
+      const rtDm = createSlackPluginRuntime(hostDm.ctx, {
+        secretStore: secretsDm,
+        api: slackDm.api,
+        webSocketFactory: slackDm.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => rtDm.dispose());
+      await rtDm.activate();
+      hostDm.setPendingInteractions([dmItem]);
+
+      const oldPostAttempt = rtDm.handleEvent({ type: "interaction.requested", ...dmItem });
+      await openingOldDm.promise;
+      const reparent = rtDm.handleCli(["setup", "--user", "U22222222"]);
+      await reparent;
+      releaseOldDm.resolve();
+      await oldPostAttempt;
+
+      expect(rtDm.getConfig().slackUserId).toBe("U22222222");
+      expect(rtDm.getConfig().dmChannelId).toBe("D_NEW_FRESH");
+      expect(rtDm.getConfig().dmChannelUserId).toBe("U22222222");
+      expect(slackDm.postedMessages.some((m) => m.channel === "D_OLD_STALE")).toBe(false);
+      expect(Object.values(rtDm.getConfig().activeCards).map((c) => c.channel)).toEqual([
+        "D_NEW_FRESH",
+      ]);
     });
   });
 });
