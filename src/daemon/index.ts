@@ -849,6 +849,7 @@ export class Hq2Daemon {
       pid: process.pid,
       platform: process.platform,
       hostAlias: this.hostAlias,
+      capabilities: ["stdio-socket-bridge", "teleport-v1"],
     });
     return peer;
   }
@@ -9980,6 +9981,7 @@ export class Hq2Daemon {
         pid: process.pid,
         platform: process.platform,
         hostAlias: this.hostAlias,
+        capabilities: ["stdio-socket-bridge", "teleport-v1"],
         ...(this.previewMode
           ? {
               previewMode: true,
