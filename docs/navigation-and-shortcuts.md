@@ -48,6 +48,8 @@ Agents invited from other teams show as guests under the header. `p` lists them.
 
 ### Activity
 
+![hq2 Activity view showing NEEDS YOU permission and decision requests alongside NEW FOR YOU thread updates](./assets/screenshot-activity.png)
+
 Activity has two lists:
 
 - **NEEDS YOU**: an agent waiting for your permission or answer, an open decision, an assistant request, or a helper cleanup. A row stays until you answer it. Opening it does not answer it.
@@ -226,6 +228,8 @@ Type these in a message box. `/help` shows the keys.
 ---
 
 ## An agent's own view
+
+![hq2 Agent Session view showing an active ephemeral helper, tool steps, diff preview, and private composer](./assets/screenshot-agents.png)
 
 Choose an agent under its team in the list, or in `/agents` or `Ctrl+K`. This is **Watching**: its tool steps and replies, live.
 

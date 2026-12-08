@@ -6,6 +6,8 @@ hq2 has a built-in **assistant** for questions about hq2 itself, and one **Setti
 
 ## The hq2 assistant
 
+![hq2 built-in Assistant view showing daemon diagnostics and code-edit planning](./assets/screenshot-assistant.png)
+
 Select **hq2** in the sidebar (just under Activity), or pick `hq2 (assistant)` in the Ctrl+K palette. Type in the message box and press `↵ send`.
 
 - Your message shows at once. The reply appears in the chat as it arrives; you don't need to leave and come back.

@@ -4,9 +4,7 @@
 
 `hq2` runs your real coding CLIs (Claude Code, Codex, Antigravity and Grok) under a background daemon, `hq2d`, locally and over SSH. Agents are persistent: they keep learning your codebase instead of starting from zero on every task. You group them into standing teams that talk in threads, much like Slack. An agent that needs extra hands passes work to a short-lived helper. You read the threads, answer what needs you, and review the work.
 
-![hq2 demo showing multi-model teams, live conversation diffs, remote SSH permission approvals, Slack-like Board threads with @mentions, and the built-in self-editable Assistant](./docs/assets/hq2-demo.gif)
-
-*Note: this recording predates the current screen; the ideas it shows still apply.*
+![hq2 demo showing Activity permission approvals on remote SSH, multi-model teams and threads with @mentions, inline review artifacts, active ephemeral helpers, live agent diffs with non-interrupting steering, Command Palette, Unified Settings, and the built-in Assistant](./docs/assets/hq2-demo.gif)
 
 ---
 
