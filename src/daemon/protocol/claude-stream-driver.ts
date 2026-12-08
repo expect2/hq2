@@ -553,10 +553,15 @@ export class ClaudeStreamDriver implements ProtocolDriver {
     }
 
     if (type === "result") {
-      // An interrupted turn may end without a separate cancel frame for every request.
-      for (const requestId of this.pendingControls.keys()) {
-        this.pendingControls.delete(requestId);
-        this.opts.callbacks.onInteractionResolved(requestId, "withdrawn");
+      // Background agents can still be waiting on host approval after a foreground result.
+      // An interrupted query, however, may omit the individual cancellation frames.
+      const interrupted = obj.terminal_reason === "aborted_tools" ||
+        obj.terminal_reason === "aborted_streaming" || obj.interrupted_by_shutdown === true;
+      if (interrupted) {
+        for (const requestId of this.pendingControls.keys()) {
+          this.pendingControls.delete(requestId);
+          this.opts.callbacks.onInteractionResolved(requestId, "withdrawn");
+        }
       }
       const isError = obj.is_error === true || obj.subtype === "error";
       const resultText = typeof obj.result === "string" ? obj.result.trim() : "";
@@ -614,6 +619,7 @@ export class ClaudeStreamDriver implements ProtocolDriver {
       this.streamedTextInTurn = false;
       this.renderedToolIds.clear();
       this.opts.callbacks.onTurnCompleted({
+        interrupted,
         durationMs,
         inputTokens,
         outputTokens,

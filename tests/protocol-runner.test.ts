@@ -1702,8 +1702,78 @@ describe("Merged delivery of queued board traffic", () => {
     return { daemon, turns };
   }
 
+  it.each(["before", "after"] as const)(
+    "keeps a background Claude request arriving %s the foreground result actionable",
+    async (order) => {
+      const { daemon, session, current, children } = await makeDaemon();
+      const proc = children[0]!;
+      await daemon.sendInputToSession(session.id, "queued work", { textOnly: true });
+      const request = {
+        type: "control_request",
+        request_id: "background",
+        request: {
+          subtype: "can_use_tool", agent_id: "worker", tool_name: "Write",
+          input: { file_path: "scratch.txt" },
+        },
+      };
+      const result = { type: "result", subtype: "success", terminal_reason: "completed", result: "done" };
+      // Both orders occur on a persistent stream, including in a single stdout read.
+      const frames = order === "before" ? [request, result] : [result, request];
+      proc.stdout.write(frames.map(f => JSON.stringify(f) + "\n").join(""));
+      await daemon.protocolManager.drainQueue(session.id);
+      expect(current()).toMatchObject({
+        status: "waiting_for_input", pendingInteraction: { id: "background" },
+      });
+      expect(await daemon.protocolManager.steerTurn(session, "late follow-up"))
+        .toEqual({ steered: false, queued: true });
+      expect((await daemon.getSessionTranscript(session.id)).queuedMessages)
+        .toEqual(["queued work", "late follow-up"]);
+      expect(proc.writtenLines).toHaveLength(1);
+      expect(await daemon.handleRpcRequest("session.respondInteraction", {
+        sessionId: session.id, interactionId: "background", decision: "allow",
+      })).toEqual({ ok: true });
+      await vi.waitFor(() => expect(proc.writtenLines).toHaveLength(3));
+      expect(proc.writtenLines.map(line => JSON.parse(line))).toMatchObject([
+        { type: "user" },
+        { type: "control_response", response: { request_id: "background", response: { behavior: "allow" } } },
+        { type: "user", message: { content: "queued work" } },
+      ]);
+      expect((await daemon.getSessionTranscript(session.id)).items.filter(i => i.kind === "permission"))
+        .toMatchObject([{ status: "approved" }]);
+    },
+  );
+
+  it("rechecks background approvals that arrive while gathering notes for a queued turn", async () => {
+    let release!: () => void;
+    const gathering = new Promise<void>(resolve => { release = resolve; });
+    const { manager, session, children, prompts, finishTurn } = makeManager(async () => {
+      await gathering;
+      return null;
+    });
+    await manager.sendMessage(session, "foreground");
+    await manager.sendMessage(session, "queued", peer);
+    await finishTurn();
+    expect(manager.isDraining(session.id)).toBe(true);
+    const proc = children[0]!;
+    proc.emitStdout({
+      type: "control_request", request_id: "bg",
+      request: { subtype: "can_use_tool", agent_id: "worker", tool_name: "Write", input: {} },
+    });
+    release();
+    await vi.waitFor(() => expect(manager.isDraining(session.id)).toBe(false));
+    expect((await manager.sendMessage(session, "also queued", { steerIfBusy: true })).queued).toBe(true);
+    expect(prompts).toEqual(["foreground"]);
+    proc.emitStdout({ type: "control_cancel_request", request_id: "other" });
+    await manager.drainQueue(session.id);
+    expect(prompts).toEqual(["foreground"]);
+    proc.emitStdout({ type: "control_cancel_request", request_id: "bg" });
+    await vi.waitFor(() => expect(prompts).toEqual(["foreground", "queued"]));
+    expect(manager.respondInteraction(session.id, { interactionId: "bg", decision: "allow" })).toBe(false);
+    expect(manager.getTranscript(session).queuedMessages).toEqual(["also queued"]);
+  });
+
   it("steers the next Claude turn when an interrupted request receives only the final result", async () => {
-    const { daemon, session, children, finishTurn } = await makeDaemon();
+    const { daemon, session, children } = await makeDaemon();
     const proc = children[0]!;
     proc.emitStdout({
       type: "control_request",
@@ -1711,7 +1781,10 @@ describe("Merged delivery of queued board traffic", () => {
       request: { subtype: "can_use_tool", tool_name: "Write", input: { file_path: "example.txt" } },
     });
     expect(await daemon.protocolManager.interruptTurn(session.id)).toBe(true);
-    await finishTurn();
+    proc.emitStdout({
+      type: "result", subtype: "error_during_execution", is_error: true,
+      terminal_reason: "aborted_tools", stop_reason: "tool_use",
+    });
     expect(await daemon.respondSessionInteraction({
       sessionId: session.id, interactionId: "old-turn", decision: "allow",
     })).toEqual({ ok: false });

@@ -382,8 +382,10 @@ export class ProtocolSessionManager {
 
     const items = store.getItems(maxItems);
     const queuedMessages = entry?.queue.map((q) => q.text) ?? [];
-    const activeAction = entry?.busy ? (entry.activeAction ?? "Working") : undefined;
     const pendingList = entry ? [...entry.pendingInteractions.values()] : [];
+    const activeAction = entry && (entry.busy || pendingList.length > 0)
+      ? entry.activeAction ?? "Working"
+      : undefined;
 
     return {
       sessionId: session.id,
@@ -424,7 +426,8 @@ export class ProtocolSessionManager {
   }
 
   isBusy(sessionId: string): boolean {
-    return Boolean(this.entries.get(sessionId)?.busy);
+    const entry = this.entries.get(sessionId);
+    return Boolean(entry && (entry.busy || entry.pendingInteractions.size > 0));
   }
 
   /**
@@ -699,6 +702,7 @@ export class ProtocolSessionManager {
 
     if (
       entry.busy ||
+      entry.pendingInteractions.size > 0 ||
       entry.draining ||
       (!options?.bypassQuotaPause &&
         !isLocalModelSwitch &&
@@ -723,7 +727,7 @@ export class ProtocolSessionManager {
    */
   async interruptTurn(sessionId: string): Promise<boolean> {
     const entry = this.entries.get(sessionId);
-    if (!entry || !entry.busy || !entry.driver?.interruptTurn) return false;
+    if (!entry?.driver?.interruptTurn || !this.isBusy(sessionId)) return false;
     entry.activeAction = "Interrupting…";
     const ok = await entry.driver.interruptTurn();
     if (ok) {
@@ -757,11 +761,6 @@ export class ProtocolSessionManager {
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { steered: false, queued: true };
     }
-    if (!entry.busy) {
-      await this.dispatchTurn(entry, trimmed, options?.source);
-      return { steered: true, queued: false };
-    }
-
     if (entry.pendingInteractions.size > 0) {
       entry.queue.push({
         text: trimmed,
@@ -771,6 +770,11 @@ export class ProtocolSessionManager {
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { steered: false, queued: true };
     }
+    if (!entry.busy) {
+      await this.dispatchTurn(entry, trimmed, options?.source);
+      return { steered: true, queued: false };
+    }
+
     if (entry.driver?.supportsSteer && entry.driver.steerTurn) {
       const ok = await this.tryNativeSteer(session, trimmed, { source: options?.source });
       if (ok) {
@@ -893,9 +897,19 @@ export class ProtocolSessionManager {
           ? `${pending.toolName ?? pending.title}: ${truncateSingleLine(pending.detail, 80)}`
           : pending.title,
       );
-    } else {
+    } else if (entry.busy) {
       entry.activeAction = continuingAction;
       this.hooks.onStatusChange(entry.sessionId, "working");
+    } else {
+      // The foreground result can precede the final background answer or withdrawal.
+      entry.activeAction = undefined;
+      if (this.hooks.isQuotaPaused?.(entry.sessionId)) {
+        this.hooks.onStatusChange(entry.sessionId, "quota_limited");
+      } else {
+        this.hooks.onStatusChange(entry.sessionId, entry.turnFailedError ? "crashed" : "completed",
+          entry.turnFailedError ?? undefined);
+      }
+      queueMicrotask(() => void this.drainNextQueued(entry));
     }
   }
 
@@ -1150,7 +1164,7 @@ export class ProtocolSessionManager {
       },
 
       onActiveAction: (label) => {
-        if (entry.busy) {
+        if (entry.busy && entry.pendingInteractions.size === 0) {
           entry.activeAction = label;
           if (label && /waiting for .*background task/i.test(label)) {
             store.markRunningToolsFinished("ok");
@@ -1328,7 +1342,7 @@ export class ProtocolSessionManager {
           }
           entry.pendingPermissionItemIds.delete(id);
         }
-        if (status === "withdrawn" && entry.busy) {
+        if (status === "withdrawn") {
           this.refreshInteractionStatus(entry, "Working");
         }
       },
@@ -1375,8 +1389,11 @@ export class ProtocolSessionManager {
         const hadApiActivity = hasTokens || (!promptWasSlash && entry.turnHadModelActivity);
         const succeeded = !quotaSig && !hadError && !meta?.interrupted;
         entry.busy = false;
-        entry.pendingInteractions.clear();
-        entry.pendingPermissionItemIds.clear();
+        const claudeStream = entry.driver?.transport === "persistent-claude-stream-json";
+        if (!claudeStream) {
+          entry.pendingInteractions.clear();
+          entry.pendingPermissionItemIds.clear();
+        }
         entry.activeAction = undefined;
         entry.turnStartedAt = undefined;
         entry.activeTurnPrompt = undefined;
@@ -1388,7 +1405,8 @@ export class ProtocolSessionManager {
           const detail = quotaSig.resetsAt
             ? `Quota resets in ${formatQuotaCountdown(quotaSig.resetsAt)}`
             : "Quota reached";
-          this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
+          if (entry.pendingInteractions.size > 0) this.refreshInteractionStatus(entry, "Working");
+          else this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
           this.hooks.onTurnCompleted(entry.sessionId, {
             succeeded: false,
             hitQuota: true,
@@ -1398,11 +1416,11 @@ export class ProtocolSessionManager {
           });
           return;
         }
-        this.hooks.onStatusChange(
-          entry.sessionId,
-          hadError ? "crashed" : "completed",
-          errDetail,
-        );
+        if (entry.pendingInteractions.size > 0) {
+          this.refreshInteractionStatus(entry, "Working");
+        } else {
+          this.hooks.onStatusChange(entry.sessionId, hadError ? "crashed" : "completed", errDetail);
+        }
         this.hooks.onTurnCompleted(entry.sessionId, {
           succeeded,
           hitQuota: false,
@@ -1410,7 +1428,9 @@ export class ProtocolSessionManager {
           interrupted: Boolean(meta?.interrupted),
           hadApiActivity,
         });
-        void this.drainNextQueued(entry);
+        // Read any background requests following this result in the same stdout batch first.
+        if (claudeStream) queueMicrotask(() => void this.drainNextQueued(entry));
+        else void this.drainNextQueued(entry);
       },
 
       onQuotaSignal: (signal) => {
@@ -1588,8 +1608,10 @@ export class ProtocolSessionManager {
     entry.turnHadModelActivity = false;
     entry.turnCompletedInRun = false;
     entry.turnStartedAt = new Date().toISOString();
-    entry.activeAction = action;
-    this.hooks.onStatusChange(entry.sessionId, "working");
+    if (entry.pendingInteractions.size === 0) {
+      entry.activeAction = action;
+      this.hooks.onStatusChange(entry.sessionId, "working");
+    }
   }
 
   private appendThinkingDelta(entry: ProtocolRuntimeEntry, delta: string): void {
@@ -1681,6 +1703,7 @@ export class ProtocolSessionManager {
   private async drainNextQueued(entry: ProtocolRuntimeEntry): Promise<void> {
     if (
       entry.busy ||
+      entry.pendingInteractions.size > 0 ||
       entry.draining ||
       entry.closingForAttach ||
       entry.closingForStop ||
@@ -1712,7 +1735,8 @@ export class ProtocolSessionManager {
       entry.draining = false;
     }
     // Uncommitted notes stay pending; whatever is queued drains when that turn ends.
-    if (entry.busy || entry.closingForAttach || entry.closingForStop) return;
+    if (entry.busy || entry.pendingInteractions.size > 0 ||
+        entry.closingForAttach || entry.closingForStop) return;
 
     const { turn, rest } = splitQueueForDrain(entry.queue);
     const messages = turn.filter(isBoardTraffic);
