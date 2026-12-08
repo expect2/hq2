@@ -3458,6 +3458,25 @@ export function WorkspaceApp({
   const submitThreadDraft = useCallback(
     async (livePlainText: string) => {
       if (sidePanel?.kind !== "thread" || !activeThreadDraftKeyRef.current) return;
+      // Known slash commands typed here run, as in the main composer (the completion list offers
+      // them in this box), even while the thread is loading or failed to load, so e.g. /activity
+      // still gets you out. Text that merely starts with "/" (a path) is posted as a reply.
+      // /teleport is handled below; /queue targets an agent session, so it stays a reply here.
+      {
+        const commandText = livePlainText.trim();
+        const first = commandText.startsWith("/") ? commandText.split(/\s+/)[0]!.toLowerCase() : "";
+        if (
+          first &&
+          first !== "/teleport" &&
+          first !== "/queue" &&
+          SLASH_COMMANDS.some((c) => c.label === first)
+        ) {
+          draftsRef.current[activeThreadDraftKeyRef.current] = "";
+          panelPromptRef.current?.setText("");
+          await runSlashCommand(commandText);
+          return;
+        }
+      }
       const tid = sidePanel.threadId;
       const isLocalThread = tid.startsWith("local_");
       const hasLoadedThread = isLocalThread
@@ -3752,6 +3771,7 @@ export function WorkspaceApp({
       updateReadState,
       scrollPaneTo,
       openTeleportForCurrentView,
+      runSlashCommand,
     ],
   );
 
