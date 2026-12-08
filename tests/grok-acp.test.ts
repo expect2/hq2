@@ -41,7 +41,11 @@ class FakeGrokAgent extends EventEmitter {
     },
   ];
 
-  constructor(argv: string[], private readonly newSessionId = "01grok-new") {
+  constructor(
+    argv: string[],
+    private readonly newSessionId = "01grok-new",
+    private readonly behaviour: { failSessionNew?: boolean; deferExit?: boolean } = {},
+  ) {
     super();
     this.argv = argv;
     let buf = "";
@@ -66,6 +70,10 @@ class FakeGrokAgent extends EventEmitter {
         this.send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
         return;
       case "session/new":
+        if (this.behaviour.failSessionNew) {
+          this.send({ id, error: { code: -32603, message: "Internal error: auth handshake failed" } });
+          return;
+        }
         this.send({ id, result: { sessionId: this.newSessionId, models: { currentModelId: "grok-4.7" }, configOptions: this.configOptions } });
         return;
       case "session/resume":
@@ -104,14 +112,19 @@ class FakeGrokAgent extends EventEmitter {
 
   kill(): boolean {
     this.killed = true;
+    // `deferExit`: the OS reports the exit later, after hq2 may already run a newer driver.
+    if (!this.behaviour.deferExit) this.exit(0);
+    return true;
+  }
+
+  exit(code: number): void {
     if (this.exitCode === null) {
-      this.exitCode = 0;
       this.stdout.end();
       this.stderr.end();
-      this.emit("close", 0, null);
-      this.emit("exit", 0, null);
+      this.exitCode = code;
+      this.emit("close", code, null);
+      this.emit("exit", code, null);
     }
-    return true;
   }
 }
 
@@ -141,7 +154,12 @@ function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
   } as AgentSession;
 }
 
-function setup(options: { newSessionId?: string } = {}) {
+function setup(
+  options: {
+    newSessionId?: string;
+    behaviourFor?: (spawnIndex: number) => { failSessionNew?: boolean; deferExit?: boolean };
+  } = {},
+) {
   const home = mkdtempSync(join(tmpdir(), "hq2-grok-acp-"));
   cleanups.push(() => rmSync(home, { recursive: true, force: true }));
   const adapter = new GrokHarnessAdapter(home);
@@ -150,7 +168,7 @@ function setup(options: { newSessionId?: string } = {}) {
   const models: string[] = [];
   const harnessIds: string[] = [];
   const spawnProcess: SpawnProcessFn = (cmd, args) => {
-    const agent = new FakeGrokAgent([cmd, ...args], options.newSessionId);
+    const agent = new FakeGrokAgent([cmd, ...args], options.newSessionId, options.behaviourFor?.(agents.length));
     agents.push(agent);
     return agent as unknown as ChildProcess;
   };
@@ -468,6 +486,38 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
     team.agent().send(permissionRequest(7, "hq2 board post x && rm -rf ~"));
     await vi.waitFor(() => expect(team.manager.getPendingInteractions(member.id)).toHaveLength(1));
     expect(team.agent().responseTo(7)).toBeUndefined();
+  });
+
+  it("stops a grok child whose session startup failed, and ignores its late exit once a newer driver runs", async () => {
+    const t = setup({
+      behaviourFor: (i) => (i === 0 ? { failSessionNew: true, deferExit: true } : {}),
+    });
+    const session = makeSession();
+    await t.manager.sendMessage(session, "first try");
+    await vi.waitFor(() => expect(t.statuses.some((s) => s.status === "crashed")).toBe(true));
+    const failed = t.agents[0]!;
+    expect(failed.killed).toBe(true);
+    expect(failed.exitCode).toBeNull(); // still "running" as far as the OS has reported
+
+    await t.manager.sendMessage(session, "second try");
+    const p = await t.promptRequest();
+    expect(t.agents).toHaveLength(2);
+    expect(t.manager.isBusy(session.id)).toBe(true);
+    const statusCount = t.statuses.length;
+
+    // The old child's exit lands now, while the new driver's turn is running.
+    failed.exit(1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.manager.isBusy(session.id)).toBe(true);
+    expect(t.statuses.slice(statusCount).some((s) => s.status === "crashed")).toBe(false);
+
+    t.agent().send({ id: p.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(t.manager.isBusy(session.id)).toBe(false));
+    expect(t.statuses[t.statuses.length - 1]!.status).toBe("completed");
+    // The new driver is still alive and takes the next turn without respawning.
+    await t.manager.sendMessage(session, "third");
+    await t.promptRequest(2);
+    expect(t.agents).toHaveLength(2);
   });
 
   it("shows a finished plan and holds the agent as needs-you instead of completing", async () => {

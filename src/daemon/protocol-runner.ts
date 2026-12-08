@@ -133,6 +133,8 @@ interface ProtocolRuntimeEntry {
   turnFailedError: string | null;
   turnQuotaExhaustedSignal: QuotaSignal | null;
   headlessPermissionDenied: string | null;
+  /** Bumped per created driver; exit callbacks from an older driver's process are ignored. */
+  driverGeneration: number;
 }
 
 const MAX_MEMORY_ITEMS = 240;
@@ -330,6 +332,7 @@ export class ProtocolSessionManager {
         turnFailedError: null,
         turnQuotaExhaustedSignal: null,
         headlessPermissionDenied: null,
+        driverGeneration: 0,
       };
       this.entries.set(session.id, entry);
     } else {
@@ -1145,6 +1148,9 @@ export class ProtocolSessionManager {
       await driver.startTurn(prompt);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      // Retire the driver that failed to start so the next turn spawns a fresh one.
+      await driver.stop(true).catch(() => {});
+      if (entry.driver === driver) entry.driver = null;
       entry.busy = false;
       entry.activeAction = undefined;
       entry.turnStartedAt = undefined;
@@ -1171,7 +1177,8 @@ export class ProtocolSessionManager {
     built: BuiltProtocolCommand,
     env: NodeJS.ProcessEnv,
   ): ProtocolDriver {
-    const callbacks = this.buildDriverCallbacks(entry);
+    const generation = ++entry.driverGeneration;
+    const callbacks = this.buildDriverCallbacks(entry, generation);
 
     if (built.transport === "persistent-claude-stream-json") {
       return new ClaudeStreamDriver({
@@ -1226,7 +1233,7 @@ export class ProtocolSessionManager {
     });
   }
 
-  private buildDriverCallbacks(entry: ProtocolRuntimeEntry): ProtocolDriverCallbacks {
+  private buildDriverCallbacks(entry: ProtocolRuntimeEntry, generation: number): ProtocolDriverCallbacks {
     const store = this.getStore(entry.sessionId);
 
     return {
@@ -1603,6 +1610,8 @@ export class ProtocolSessionManager {
       },
 
       onProcessExit: (code, signal, stderrLines) => {
+        // A late exit from a retired driver's process must not clear a newer driver or fail its turn.
+        if (generation !== entry.driverGeneration) return;
         const wasPersistent = entry.driver?.persistent ?? false;
         entry.driver = null;
         if (entry.closingForAttach || entry.closingForStop) {

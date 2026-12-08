@@ -263,6 +263,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
       onNotification: (msg) => this.handleNotification(msg),
       onServerRequest: (msg) => this.handleServerRequest(msg),
       onExit: (code, signal, stderrLines) => {
+        // A late exit from a child this driver already replaced must not tear down the new one.
+        if (this.child !== child) return;
         this.turnActive = false;
         this.activePromptCount = 0;
         this.hadPriorResolvedInTurn = false;
@@ -552,7 +554,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
   }
 
   async startTurn(prompt: string): Promise<void> {
-    const sessionId = await this.ensureSession();
+    let sessionId: string;
+    try {
+      sessionId = await this.ensureSession();
+    } catch (err) {
+      // Session startup failed: stop this child rather than leave it running unowned.
+      await this.stop(true);
+      throw err;
+    }
     if (!this.rpc) throw new Error("ACP transport closed");
 
     this.turnActive = true;
