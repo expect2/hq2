@@ -46,6 +46,7 @@ Press `S` in the sidebar, pick **Settings** at the bottom of the sidebar, or typ
 | **Assistant** | Assistant harness, model and effort; hq2 Code Edits; hq2 Source Repo; Bug Report Repo; Default Harness for new agents |
 | **Appearance** | Theme, mouse support, reduced motion |
 | **Board** | Vercel login, team scope, board name or URL, global or repo config |
+| **Teams** | Every team with its helper settings; `↵` opens that team's [Team settings](#team-settings) |
 | **Templates** | Cooperation models and system prompts |
 | **Plugins** | Installed plugins |
 | **Hosts** | Remote SSH hosts ([Remote SSH Hosts](./remote-hosts.md)) |
@@ -54,7 +55,9 @@ Use `↑↓` and `↵` to open a section, `esc` to go back to the list, and `esc
 
 ### Team settings
 
-Type `/team-settings` in a team, or pick `Team settings: #my-team` in the Ctrl+K palette.
+Open Settings → Teams, pick the team and press `↵`. Or type `/team-settings` in a team, or pick `Team settings: #my-team` in the Ctrl+K palette.
+
+Each row in Settings → Teams shows the team's helpers per agent, helper effort and whether helpers may use subagents. With no teams it says `No teams yet. Create one with /team.`
 
 - **Subagents** — whether the team's agents may use their harness's own subagents. `default (on)`, `on` or `off`. Idle agents pick it up right away; busy ones the next time they start.
 - **Helpers may use subagents** — the same switch for helpers the team's agents start with `hq2 spawn`. The default follows the team's Subagents value.

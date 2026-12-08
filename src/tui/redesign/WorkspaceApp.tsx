@@ -51,7 +51,7 @@ import { T } from "../tokens.js";
 import { ToastStack, type Toast } from "../ui/Feedback.js";
 import { KeyHints } from "../ui/KeyHints.js";
 import { ModePill, type Tone } from "../ui/ModePill.js";
-import { ModalOverlay } from "../ui/ModalOverlay.js";
+import { Backdrop, ModalOverlay } from "../ui/ModalOverlay.js";
 import { ActivityPane } from "./ActivityPane.js";
 import { AgentSessionPane } from "./AgentSessionPane.js";
 import { ConversationPane, type StreamPostItem } from "./ConversationPane.js";
@@ -7382,25 +7382,27 @@ export function WorkspaceApp({
           ),
         );
         return (
-          <TeamSettingsModal
-            team={liveTeam}
-            teamHarnesses={teamHarnesses}
-            onSave={async (params) => {
-              if (!backend.updateTeamSettings) {
-                throw new Error("Updating team settings needs the updated hq2d daemon.");
-              }
-              const updated = await backend.updateTeamSettings(params);
-              const effPart =
-                updated.ephemeralEffort && updated.ephemeralEffort !== "inherit"
-                  ? `, effort: ${updated.ephemeralEffort}`
-                  : "";
-              pushToast(
-                "info",
-                `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}${effPart}).`,
-              );
-            }}
-            onClose={() => setDialog(null)}
-          />
+          <Backdrop>
+            <TeamSettingsModal
+              team={liveTeam}
+              teamHarnesses={teamHarnesses}
+              onSave={async (params) => {
+                if (!backend.updateTeamSettings) {
+                  throw new Error("Updating team settings needs the updated hq2d daemon.");
+                }
+                const updated = await backend.updateTeamSettings(params);
+                const effPart =
+                  updated.ephemeralEffort && updated.ephemeralEffort !== "inherit"
+                    ? `, effort: ${updated.ephemeralEffort}`
+                    : "";
+                pushToast(
+                  "info",
+                  `Updated #${updated.name} settings (helpers subagents: ${updated.ephemeralSubagents ?? "default"}${effPart}).`,
+                );
+              }}
+              onClose={() => setDialog(null)}
+            />
+          </Backdrop>
         );
       })() : null}
 
@@ -7644,6 +7646,10 @@ export function WorkspaceApp({
           newTeamWithAgents
           onTeamCreated={handleTeamCreated}
           onMemberAdded={(session) => setSnapshot((prev) => mergeAddedSession(prev, session))}
+          onOpenTeamSettings={(team) => {
+            setLegacyModal(null);
+            setDialog({ kind: "team-settings", team });
+          }}
         />
       ) : null}
     </box>

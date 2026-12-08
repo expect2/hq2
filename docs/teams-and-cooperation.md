@@ -122,7 +122,7 @@ hq2 spawn done w7f2
 
 **Limits:**
 
-- Up to 10 open helpers per agent by default (configurable from 1 to 20 per team via `/team-settings` or `hq2 team settings <team> --max-helpers N`). A helper counts until `hq2 spawn done`. A stopped helper still counts.
+- Up to 10 open helpers per agent by default (configurable from 1 to 20 per team in Settings → Teams, or `/team-settings`, or `hq2 team settings <team> --max-helpers N`). A helper counts until `hq2 spawn done`. A stopped helper still counts.
 - The hq2 assistant and helpers cannot start helpers.
 - The owner must work inside a Git repository.
 
@@ -141,7 +141,7 @@ hq2 spawn done w7f2
 
 **When the worktree is removed.** On `hq2 spawn done`, `hq2d` removes the worktree only when it is clean and its `HEAD` is merged into `main`. Otherwise it keeps the folder and asks you in NEEDS YOU: `Keep folder` or `Remove anyway`. Removing a team closes its helpers the same way.
 
-**Team helper settings.** Open `/team-settings` (or use `hq2 team settings`) to control helper subagents, per-agent limit, default effort, and optional per-harness models:
+**Team helper settings.** Open Settings → Teams, or `/team-settings` (or use `hq2 team settings`), to control helper subagents, per-agent limit, default effort, and optional per-harness models:
 
 ```bash
 hq2 team settings billing --ephemeral-subagents on          # on | off | inherit
