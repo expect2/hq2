@@ -2470,6 +2470,7 @@ export function WorkspaceApp({
         rootText: post.message.text,
         preview: (latest?.text ?? post.message.text).replace(/\s+/g, " ").trim().slice(0, 140),
         authorLabel: profile ? `@${profile}` : (post.message.by?.handle ?? post.message.by?.name ?? "human"),
+        ...(post.message.by ? { authorBy: post.message.by } : {}),
         ...(latestAuthorLabel ? { latestAuthorLabel } : {}),
         ...(latest?.by ? { latestAuthorBy: latest.by } : {}),
         isHuman: !profile && (post.isMe ?? post.authorName.toLowerCase() === "you"),

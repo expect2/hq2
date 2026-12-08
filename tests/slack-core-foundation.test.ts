@@ -9,6 +9,7 @@ import { runCli } from "../src/cli/index.js";
 import { classifySingleActionApproval } from "../src/daemon/approval-scope.js";
 import {
   BoardRouter,
+  buildThreadSummaries,
   isAuthorizedHumanMessage,
   parseBoardMessagesJson,
   type CommandRunner,
@@ -30,7 +31,7 @@ import {
   type Team,
 } from "../src/shared/protocol.js";
 import { createEmptyWorkspaceState, DEFAULT_POINT_PERSON_RANKING } from "../src/shared/workspace.js";
-import { buildActivityItems, isAgentMessage, messageAuthorName } from "../src/tui/redesign/model.js";
+import { buildActivityItems, isAgentMessage, messageAuthorName, threadStarterName } from "../src/tui/redesign/model.js";
 import { boardMe, isByMe, isWrittenByMe } from "../src/tui/redesign/nav-model.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -454,6 +455,25 @@ describe("Slack Core Foundation (Part 1)", () => {
       expect(recordedCalls).toHaveLength(2);
       expect(recordedCalls[0]!.attachFiles).toHaveLength(1);
       expect(recordedCalls[1]!.attachFiles).toBeUndefined();
+
+      // 5. A44@2: Oversized main document (>4 MiB) + small appendix -> attaches [] (NEVER substitutes appendix!)
+      failWithAttachments = false;
+      recordedCalls.length = 0;
+      const oversizedMain = join(filesDir, "oversized-report.md");
+      const smallAppendix = join(filesDir, "appendix.txt");
+      writeFileSync(oversizedMain, "x".repeat(4 * 1024 * 1024 + 1));
+      writeFileSync(smallAppendix, "small supporting notes");
+      const pubOversized = await daemon.publishArtifact({
+        title: "Oversized Main Doc",
+        summary: "Main doc exceeds 4 MB limit",
+        author: "nova",
+        conversationId: `team:${team.id}`,
+        channel: team.boardChannel,
+        files: [oversizedMain, smallAppendix],
+      });
+      expect(pubOversized.revision.cardPosted).toBe(true);
+      expect(recordedCalls).toHaveLength(1);
+      expect(recordedCalls[0]!.attachFiles).toBeUndefined();
     });
   });
 
@@ -882,9 +902,13 @@ describe("Slack Core Foundation (Part 1)", () => {
       expect(isAgentMessage(hostedUnpairedMsg!.by, myAccountIds)).toBe(false);
       expect(messageAuthorName(hostedUnpairedMsg!.by, [nova], myAccountIds)).toBe("Mallory");
 
-      // Scoped principal::actor matching in TUI
+      // Scoped principal::actor matching in TUI (both open thread AND thread list via authorBy; A44@2)
       expect(isWrittenByMe(hostedPairedMsg!.by, ["prj_trusted::slack:U0456"])).toBe(true);
       expect(isWrittenByMe(wrongPrincipalMsg!.by, ["prj_trusted::slack:U0456"])).toBe(false);
+      const [pairedRow, unpairedRow] = buildThreadSummaries([hostedPairedMsg!, hostedUnpairedMsg!]);
+      expect(pairedRow!.authorBy).toMatchObject({ principal: "prj_trusted", profile: "slack:U0456" });
+      expect(threadStarterName(pairedRow!, [nova], ["prj_trusted::slack:U0456"])).toBe("You");
+      expect(threadStarterName(unpairedRow!, [nova], ["prj_trusted::slack:U0456"])).toBe("Mallory");
 
       // Daemon routing with trustedSyncPrincipals: only trusted principal + paired stable actor wakes!
       const daemon = new Hq2Daemon({
@@ -1058,6 +1082,22 @@ describe("Slack Core Foundation (Part 1)", () => {
         requestedAt: now,
       };
       expect(classifySingleActionApproval(acpPersistentDenyOnly)).toEqual({
+        eligible: false,
+        scopeNote: "Broader scope approval — decide in hq2 Activity",
+      });
+
+      // A44@2: Defensive native denial allowlist — unknown future nativeKind fails closed to Activity
+      const acpUnknownNativeDeny: PendingInteraction = {
+        id: "i-acp-deny-unknown-kind",
+        kind: "permission",
+        title: "Read sample file?",
+        options: [
+          { id: "deny-custom", label: "Reject", decision: "deny", nativeKind: "reject_project" },
+          { id: "allow-once", label: "Allow once", decision: "allow", nativeKind: "allow_once" },
+        ],
+        requestedAt: now,
+      };
+      expect(classifySingleActionApproval(acpUnknownNativeDeny)).toEqual({
         eligible: false,
         scopeNote: "Broader scope approval — decide in hq2 Activity",
       });
@@ -1668,7 +1708,10 @@ export default defineServerPlugin((ctx) => {
       );
       const emitRemote = (evt: DaemonEvent) => proxy.options.onRemoteEvent?.("builder", evt);
 
-      // 1. Live remote `interaction.requested` -> delivered to hub plugin with `host: "builder"`
+      // Seed remote snapshot first with empty pendingInteractions (simulating connected remote host)
+      emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([]) });
+
+      // 1. Live remote `interaction.requested` -> updates hub pending state BEFORE broadcasting so plugins can immediately list & answer it (A44@2)!
       emitRemote({
         type: "interaction.requested",
         sessionId: remoteSessionBase.id,
@@ -1679,6 +1722,21 @@ export default defineServerPlugin((ctx) => {
         interaction: perm1,
         singleActionEligible: true,
       });
+      // Immediately visible in listPendingInteractions() BEFORE any follow-up snapshot arrives!
+      expect(
+        daemon.listPendingInteractions().map((item) => [item.host, item.sessionId, item.interaction.id]),
+      ).toEqual([["builder", remoteSessionBase.id, "rem_i1"]]);
+
+      // Live session.updated carrying the same interaction updates cached session without duplicating interaction.requested
+      emitRemote({
+        type: "session.updated",
+        session: {
+          ...remoteSessionBase,
+          status: "waiting_for_input",
+          pendingInteraction: perm1,
+          pendingInteractions: [perm1],
+        },
+      });
       await waitFor(async () =>
         (await getEvents()).some(
           (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i1",
@@ -1688,6 +1746,23 @@ export default defineServerPlugin((ctx) => {
         (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i1",
       );
       expect(firstReq).toMatchObject({ host: "builder", sessionId: remoteSessionBase.id });
+      expect(
+        (await getEvents()).filter(
+          (e) => e.type === "interaction.requested" && e.interaction.id === "rem_i1",
+        ),
+      ).toHaveLength(1);
+
+      // Plugin can answer the live remote prompt immediately via respondApprovalOnceFromPlugin
+      const forwardSpy = vi.spyOn(daemon, "respondSessionInteraction").mockResolvedValue({ ok: true });
+      const remoteAns = await daemon.respondApprovalOnceFromPlugin({
+        sessionId: remoteSessionBase.id,
+        interactionId: "rem_i1",
+        decision: "deny",
+        actorLabel: "slack:U_OWNER",
+      });
+      expect(remoteAns).toEqual({ status: "answered" });
+      expect(forwardSpy).toHaveBeenCalledTimes(1);
+      forwardSpy.mockRestore();
 
       // Follow-up snapshot still containing rem_i1 MUST NOT emit a duplicate interaction.requested
       emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([perm1]) });
@@ -1698,17 +1773,22 @@ export default defineServerPlugin((ctx) => {
         ),
       ).toHaveLength(1);
 
-      // 2. Live remote `interaction.resolved` -> delivered to hub plugin; subsequent empty snapshot does NOT falsely emit withdrawn
+      // 2. Live remote `interaction.resolved` -> retires hub pending state immediately & forwards host-qualified event; subsequent session.updated/snapshot does NOT falsely emit withdrawn
       emitRemote({
         type: "interaction.resolved",
         sessionId: remoteSessionBase.id,
         interactionId: "rem_i1",
-        outcome: "allow",
+        outcome: "deny",
         source: "activity",
+      });
+      expect(daemon.listPendingInteractions()).toHaveLength(0);
+      emitRemote({
+        type: "session.updated",
+        session: { ...remoteSessionBase, status: "working", pendingInteraction: null, pendingInteractions: [] },
       });
       await waitFor(async () =>
         (await getEvents()).some(
-          (e) => e.type === "interaction.resolved" && e.interactionId === "rem_i1",
+          (e) => e.type === "interaction.resolved" && e.interactionId === "rem_i1" && e.host === "builder",
         ),
       );
       emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([]) });
@@ -1719,7 +1799,7 @@ export default defineServerPlugin((ctx) => {
         ),
       ).toBe(false);
 
-      // 3. Reconnect snapshot diff: new prompt rem_i2 appears -> interaction.requested; disappears -> interaction.withdrawn
+      // 3. Reconnect snapshot diff: new prompt rem_i2 appears -> interaction.requested; disappears -> interaction.withdrawn (with host: "builder")
       emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([perm2]) });
       await waitFor(async () =>
         (await getEvents()).some(
@@ -1735,7 +1815,7 @@ export default defineServerPlugin((ctx) => {
       emitRemote({ type: "snapshot", snapshot: makeRemoteSnap([]) });
       await waitFor(async () =>
         (await getEvents()).some(
-          (e) => e.type === "interaction.withdrawn" && e.interactionId === "rem_i2",
+          (e) => e.type === "interaction.withdrawn" && e.interactionId === "rem_i2" && e.host === "builder",
         ),
       );
     });
@@ -1756,27 +1836,43 @@ export default defineServerPlugin((ctx) => {
         delete process.env.HQ2_BOARD_PROFILE;
         delete process.env.HQ2_SESSION_KIND;
 
+        // Scoped pairing (`--principal`) stores exact `"<prj>::<actor>"` ONLY in pairedHumanActorIds
+        // without adding bare `<actor>` or mutating global `trustedSyncPrincipals` (A44@2)
         await runCli(["config", "pair-human", "add", "slack:U01234567", "--principal", "prj_sync_1"]);
+        await runCli(["config", "pair-human", "add", "slack:U99999999", "--principal", "prj_sync_1"]);
         await runCli(["config", "pair-human", "add", "@alice-slack"]);
-        expect(loadHq2Config({ hq2Home }).pairedHumanActorIds).toEqual(["slack:U01234567"]);
+        expect(loadHq2Config({ hq2Home }).pairedHumanActorIds).toEqual([
+          "prj_sync_1::slack:U01234567",
+          "prj_sync_1::slack:U99999999",
+        ]);
         expect(loadHq2Config({ hq2Home }).pairedHumanHandles).toEqual(["alice-slack"]);
-        expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1"]);
+        expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toBeUndefined();
 
+        // Global trustedSyncPrincipals managed strictly via `pair-human principal`
+        await runCli(["config", "pair-human", "principal", "add", "prj_sync_1"]);
         await runCli(["config", "pair-human", "principal", "add", "prj_sync_2"]);
         expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1", "prj_sync_2"]);
         await runCli(["config", "pair-human", "principal", "remove", "prj_sync_2"]);
         expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1"]);
 
+        // Removing one scoped pair leaves other pairs AND global trustedSyncPrincipals untouched!
+        await runCli(["config", "pair-human", "remove", "slack:U01234567", "--principal", "prj_sync_1"]);
+        expect(loadHq2Config({ hq2Home }).pairedHumanActorIds).toEqual([
+          "prj_sync_1::slack:U99999999",
+        ]);
+        expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1"]);
+
         logs.length = 0;
         await runCli(["config", "pair-human", "list", "--json"]);
         expect(JSON.parse(logs.join("\n"))).toEqual({
-          pairedHumanActorIds: ["slack:U01234567"],
+          pairedHumanActorIds: ["prj_sync_1::slack:U99999999"],
           pairedHumanHandles: ["alice-slack"],
           trustedSyncPrincipals: ["prj_sync_1"],
         });
 
-        await runCli(["config", "pair-human", "remove", "slack:U01234567"]);
+        await runCli(["config", "pair-human", "remove", "slack:U99999999", "--principal", "prj_sync_1"]);
         expect(loadHq2Config({ hq2Home }).pairedHumanActorIds).toBeUndefined();
+        expect(loadHq2Config({ hq2Home }).trustedSyncPrincipals).toEqual(["prj_sync_1"]);
 
         await runCli(["config", "slack-channels", "add", "#hq/core"]);
         expect(loadHq2Config({ hq2Home }).slackSyncedChannels).toEqual(["hq/core"]);

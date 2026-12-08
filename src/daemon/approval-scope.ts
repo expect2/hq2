@@ -6,7 +6,6 @@ import type {
 
 const BROAD_OPTION_SCOPE_RE =
   /session|turn|always|forever|workspace|all\s+future|permanent|persistently/i;
-const BROAD_NATIVE_DENY_KIND_RE = /always|session|turn|forever|permanent/i;
 const BROAD_INTERACTION_TEXT_RE =
   /\b(?:for\s+this\s+(?:turn|session)|this\s+(?:turn|session)|turn[- ]wide|session[- ]wide|all\s+future|always\s+allow|allow\s+always|grant\s+additional\s+permissions|entire\s+workspace|workspace[- ]wide)\b/i;
 
@@ -29,7 +28,7 @@ function isSafeOneTimeAllowOption(o: InteractionOption): boolean {
 function isSafeOneTimeDenyOption(o: InteractionOption): boolean {
   if (o.decision !== "deny") return false;
   const nativeKind = o.nativeKind?.trim().toLowerCase();
-  if (nativeKind && BROAD_NATIVE_DENY_KIND_RE.test(nativeKind)) {
+  if (nativeKind && nativeKind !== "reject_once" && nativeKind !== "deny_once") {
     return false;
   }
   const optionText = `${o.id} ${o.label} ${o.description ?? ""}`;

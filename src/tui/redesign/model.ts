@@ -516,10 +516,13 @@ export function isAgentMessage(
  * in this client's own message box.
  */
 export function threadStarterName(
-  th: Pick<BoardThreadSummary, "authorLabel" | "isHuman">,
+  th: Pick<BoardThreadSummary, "authorLabel" | "authorBy" | "isHuman">,
   sessions: readonly AgentSession[],
   myAccountIds: readonly string[] = [],
 ): string {
+  if (th.authorBy) {
+    return messageAuthorName(th.authorBy, sessions, myAccountIds);
+  }
   if (!th.isHuman) {
     const shown = resolveDisplayAuthorName(th.authorLabel, sessions);
     return shown === "you" ? "You" : shown;

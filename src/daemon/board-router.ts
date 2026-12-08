@@ -2172,6 +2172,7 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
       rootText: root.text,
       preview: latest.text.replace(/\s+/g, " ").trim().slice(0, 140),
       authorLabel,
+      ...(root.by ? { authorBy: root.by } : {}),
       ...(latestAuthorLabel ? { latestAuthorLabel } : {}),
       ...(latestReply?.by ? { latestAuthorBy: latestReply.by } : {}),
       isHuman: !root.by?.profile || rootExternal,

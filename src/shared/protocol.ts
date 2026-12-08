@@ -938,6 +938,8 @@ export interface BoardThreadSummary {
   rootText?: string;
   preview: string;
   authorLabel: string;
+  /** Structured actor of the thread starter (root post), so `You` vs agent vs external person matches the open thread. */
+  authorBy?: BoardActor;
   /** Author label of the latest reply (when `replyCount > 0`), for `name: text` previews. */
   latestAuthorLabel?: string;
   /** Structured actor of the latest reply (when available), so `You` vs agent vs colleague resolves accurately. */
@@ -1639,12 +1641,14 @@ export type DaemonEvent =
       interactionId: string;
       outcome: string;
       source?: string;
+      host?: string;
     }
   | {
       type: "interaction.withdrawn";
       sessionId: string;
       interactionId: string;
       reason?: string;
+      host?: string;
     }
   | {
       type: "plugin.approvals_toggled";

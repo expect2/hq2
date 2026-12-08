@@ -959,6 +959,7 @@ export class Hq2Daemon {
             interactionId: interaction.id,
             outcome,
             ...(source ? { source } : {}),
+            host: s?.host ?? this.hostAlias,
           });
         },
         onInteractionWithdrawn: (sessionId, interaction) => {
@@ -978,6 +979,7 @@ export class Hq2Daemon {
             type: "interaction.withdrawn",
             sessionId,
             interactionId: interaction.id,
+            host: s?.host ?? this.hostAlias,
           });
         },
         onLog: (level, message) => this.log(level, message),
@@ -2247,37 +2249,31 @@ export class Hq2Daemon {
     artifactRef: string,
     revision: import("../shared/artifacts.js").ArtifactRevision,
   ): string[] {
-    // Only attach the single main document (first readable .md/.markdown/.txt part <= 4 MB; A35@3 / A44@1).
-    const MAX_FILES = 1;
+    // Identify the single main text/markdown document FIRST (first matching part in revision order).
+    // If it is missing, unreadable, or exceeds 4 MB, return [] immediately rather than substituting a smaller appendix (A44@2).
     const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
     const ALLOWED_EXTS = new Set([".md", ".markdown", ".txt"]);
-    const selected: string[] = [];
-    const seen = new Set<string>();
-    let totalBytes = 0;
 
-    for (const part of revision.parts) {
-      if (selected.length >= MAX_FILES) break;
-      if (!part.storedRelPath) continue;
-      const fullPath = this.artifactStore.resolveStoredFilePath(
-        artifactRef,
-        revision.number,
-        part.storedRelPath,
-      );
-      if (!fullPath || seen.has(fullPath)) continue;
-      const ext = extname(fullPath).toLowerCase();
-      if (!ALLOWED_EXTS.has(ext)) continue;
-      try {
-        const st = statSync(fullPath);
-        if (!st.isFile()) continue;
-        if (totalBytes + st.size > MAX_TOTAL_BYTES) continue;
-        seen.add(fullPath);
-        selected.push(fullPath);
-        totalBytes += st.size;
-      } catch {
-        // Skip unreadable files
-      }
+    const mainPart = revision.parts.find((part) => {
+      if (!part.storedRelPath) return false;
+      const ext = extname(part.storedRelPath).toLowerCase();
+      return ALLOWED_EXTS.has(ext);
+    });
+    if (!mainPart?.storedRelPath) return [];
+
+    const fullPath = this.artifactStore.resolveStoredFilePath(
+      artifactRef,
+      revision.number,
+      mainPart.storedRelPath,
+    );
+    if (!fullPath) return [];
+    try {
+      const st = statSync(fullPath);
+      if (!st.isFile() || st.size > MAX_TOTAL_BYTES) return [];
+      return [fullPath];
+    } catch {
+      return [];
     }
-    return selected;
   }
 
   async publishArtifact(
@@ -14463,6 +14459,147 @@ export class Hq2Daemon {
   // --- Helpers ---
 
   /**
+   * Upserts a live pending interaction into BOTH `this.remoteSnapshots.get(alias)` and
+   * `this.remoteKnownInteractions.get(alias)` so hub plugins querying `listPendingInteractions()`
+   * or `respondApprovalOnce()` immediately upon receiving `interaction.requested` see the live prompt.
+   * Returns `true` if this interaction was newly added to `remoteKnownInteractions`.
+   */
+  private upsertRemotePendingInteraction(
+    alias: string,
+    sessionId: string,
+    interaction: import("../shared/protocol.js").PendingInteraction,
+  ): boolean {
+    const snap = this.remoteSnapshots.get(alias);
+    if (snap) {
+      let updated = false;
+      const nextSessions = snap.sessions.map((s) => {
+        if (s.id !== sessionId) return s;
+        updated = true;
+        const current = s.pendingInteractions ?? (s.pendingInteraction ? [s.pendingInteraction] : []);
+        const filtered = current.filter((p) => p.id !== interaction.id);
+        const nextPending = [...filtered, interaction];
+        return {
+          ...s,
+          pendingInteraction: nextPending[0] ?? null,
+          pendingInteractions: nextPending,
+        };
+      });
+      if (updated) {
+        this.remoteSnapshots.set(alias, { ...snap, sessions: nextSessions });
+      }
+    }
+
+    const key = `${sessionId}:${interaction.id}`;
+    let known = this.remoteKnownInteractions.get(alias);
+    if (!known) {
+      known = new Map();
+      this.remoteKnownInteractions.set(alias, known);
+    }
+    const isNew = !known.has(key);
+    known.set(key, { sessionId, interactionId: interaction.id });
+    return isNew;
+  }
+
+  /**
+   * Removes a pending interaction from BOTH `this.remoteSnapshots.get(alias)` and
+   * `this.remoteKnownInteractions.get(alias)`. Returns `true` if it was tracked as known.
+   */
+  private removeRemotePendingInteraction(
+    alias: string,
+    sessionId: string,
+    interactionId: string,
+  ): boolean {
+    const snap = this.remoteSnapshots.get(alias);
+    if (snap) {
+      let updated = false;
+      const nextSessions = snap.sessions.map((s) => {
+        if (s.id !== sessionId) return s;
+        const current = s.pendingInteractions ?? (s.pendingInteraction ? [s.pendingInteraction] : []);
+        const nextPending = current.filter((p) => p.id !== interactionId);
+        if (nextPending.length === current.length && s.pendingInteraction?.id !== interactionId) {
+          return s;
+        }
+        updated = true;
+        return {
+          ...s,
+          pendingInteraction: nextPending[0] ?? null,
+          pendingInteractions: nextPending,
+        };
+      });
+      if (updated) {
+        this.remoteSnapshots.set(alias, { ...snap, sessions: nextSessions });
+      }
+    }
+
+    const key = `${sessionId}:${interactionId}`;
+    return this.remoteKnownInteractions.get(alias)?.delete(key) ?? false;
+  }
+
+  /**
+   * Merges a live remote `session.updated` delta into `this.remoteSnapshots.get(alias)` and
+   * reconciles that session's pending interactions against `this.remoteKnownInteractions.get(alias)`.
+   */
+  private applyRemoteSessionUpdate(alias: string, session: AgentSession): void {
+    const qualified: AgentSession = { ...session, host: alias };
+    const snap = this.remoteSnapshots.get(alias);
+    if (snap) {
+      const idx = snap.sessions.findIndex((s) => s.id === qualified.id);
+      const nextSessions =
+        idx >= 0
+          ? snap.sessions.map((s, i) => (i === idx ? qualified : s))
+          : [...snap.sessions, qualified];
+      this.remoteSnapshots.set(alias, { ...snap, sessions: nextSessions });
+    }
+
+    let known = this.remoteKnownInteractions.get(alias);
+    if (!known) {
+      known = new Map();
+      this.remoteKnownInteractions.set(alias, known);
+    }
+
+    const pending =
+      qualified.pendingInteractions ?? (qualified.pendingInteraction ? [qualified.pendingInteraction] : []);
+    const liveKeys = new Set<string>();
+    const teamsById = new Map((snap?.teams ?? []).map((t) => [t.id, t]));
+
+    for (const interaction of pending) {
+      const key = `${qualified.id}:${interaction.id}`;
+      liveKeys.add(key);
+      if (!known.has(key)) {
+        known.set(key, { sessionId: qualified.id, interactionId: interaction.id });
+        const scope = classifySingleActionApproval(interaction);
+        const team = qualified.teamId
+          ? (teamsById.get(qualified.teamId) ?? this.state.teams.find((t) => t.id === qualified.teamId))
+          : undefined;
+        this.broadcast({
+          type: "interaction.requested",
+          sessionId: qualified.id,
+          agentName: qualified.name,
+          ...(qualified.teamId ? { teamId: qualified.teamId } : {}),
+          ...(team?.name ? { teamName: team.name } : {}),
+          host: alias,
+          interaction,
+          singleActionEligible: scope.eligible,
+          ...(scope.scopeNote ? { scopeNote: scope.scopeNote } : {}),
+        });
+      }
+    }
+
+    for (const [key, info] of [...known.entries()]) {
+      if (info.sessionId === qualified.id && !liveKeys.has(key)) {
+        known.delete(key);
+        this.recordInteractionOutcome(info.sessionId, info.interactionId, "withdrawn");
+        this.broadcast({
+          type: "interaction.withdrawn",
+          sessionId: info.sessionId,
+          interactionId: info.interactionId,
+          host: alias,
+        });
+      }
+    }
+  }
+
+  /**
    * Stores a remote host snapshot and diffs its live pending interactions against `remoteKnownInteractions`
    * so newly appearing remote prompts emit `interaction.requested` and disappeared prompts emit
    * `interaction.withdrawn` on reconnect or snapshot refresh.
@@ -14481,6 +14618,16 @@ export class Hq2Daemon {
       for (const interaction of pending) {
         const key = `${session.id}:${interaction.id}`;
         next.set(key, { sessionId: session.id, interactionId: interaction.id });
+      }
+    }
+    // Commit new tracking map BEFORE broadcasting so listeners see reconciled state immediately
+    this.remoteKnownInteractions.set(alias, next);
+
+    for (const session of snap.sessions ?? []) {
+      const pending =
+        session.pendingInteractions ?? (session.pendingInteraction ? [session.pendingInteraction] : []);
+      for (const interaction of pending) {
+        const key = `${session.id}:${interaction.id}`;
         if (!prev.has(key)) {
           const scope = classifySingleActionApproval(interaction);
           const team = session.teamId
@@ -14508,11 +14655,10 @@ export class Hq2Daemon {
           type: "interaction.withdrawn",
           sessionId: info.sessionId,
           interactionId: info.interactionId,
+          host: alias,
         });
       }
     }
-
-    this.remoteKnownInteractions.set(alias, next);
   }
 
   private ensureRemoteProxy(host: HostConfig, autoConnect = true): RemoteHostProxy {
@@ -14532,29 +14678,25 @@ export class Hq2Daemon {
       onRemoteEvent: (alias, evt) => {
         if (evt.type === "snapshot") {
           this.applyRemoteSnapshot(alias, evt.snapshot);
+        } else if (evt.type === "session.updated") {
+          this.applyRemoteSessionUpdate(alias, evt.session);
         } else if (evt.type === "interaction.requested") {
-          const key = `${evt.sessionId}:${evt.interaction.id}`;
-          let known = this.remoteKnownInteractions.get(alias);
-          if (!known) {
-            known = new Map();
-            this.remoteKnownInteractions.set(alias, known);
-          }
-          if (!known.has(key)) {
-            known.set(key, { sessionId: evt.sessionId, interactionId: evt.interaction.id });
+          // Update cached remote session pending state BEFORE broadcasting so plugins can immediately list/answer it!
+          const isNew = this.upsertRemotePendingInteraction(alias, evt.sessionId, evt.interaction);
+          if (isNew) {
             this.broadcast({ ...evt, host: alias });
           }
         } else if (evt.type === "interaction.resolved") {
-          const key = `${evt.sessionId}:${evt.interactionId}`;
-          this.remoteKnownInteractions.get(alias)?.delete(key);
+          this.removeRemotePendingInteraction(alias, evt.sessionId, evt.interactionId);
           this.recordInteractionOutcome(evt.sessionId, evt.interactionId, "answered");
-          this.broadcast(evt);
+          this.broadcast({ ...evt, host: alias });
         } else if (evt.type === "interaction.withdrawn") {
           const key = `${evt.sessionId}:${evt.interactionId}`;
-          const existed = this.remoteKnownInteractions.get(alias)?.delete(key) ?? false;
+          const existed = this.removeRemotePendingInteraction(alias, evt.sessionId, evt.interactionId);
           const alreadyWithdrawn = this.recentInteractionOutcomes.get(key) === "withdrawn";
           this.recordInteractionOutcome(evt.sessionId, evt.interactionId, "withdrawn");
           if (existed || !alreadyWithdrawn) {
-            this.broadcast(evt);
+            this.broadcast({ ...evt, host: alias });
           }
         } else if (evt.type === "local.reply") {
           // Enforce removed-group tombstone on inbound cross-host replies (review 484 #2)!

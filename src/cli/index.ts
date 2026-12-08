@@ -4171,21 +4171,23 @@ async function handleConfig(args: string[]): Promise<void> {
       throw new Error("Paired human ID or handle cannot be empty.");
     }
     const principalFlag = flags.get("principal")?.trim();
+    const scopedActorId = principalFlag ? `${principalFlag}::${cleaned}` : undefined;
     const isActorId =
+      Boolean(scopedActorId) ||
       flags.has("id") ||
       (!flags.has("handle") && (cleaned.includes(":") || /^user_[A-Za-z0-9]+$/.test(cleaned)));
 
-    const rpcParams =
-      action === "add"
-        ? {
-            ...(isActorId ? { addActorIds: [cleaned] } : { addHandles: [cleaned] }),
-            ...(principalFlag ? { addPrincipals: [principalFlag] } : {}),
-          }
-        : {
-            removeActorIds: [cleaned],
-            removeHandles: [cleaned],
-            ...(principalFlag ? { removePrincipals: [principalFlag] } : {}),
-          };
+    // When `--principal <prj>` is passed, pair/unpair ONLY the exact scoped `"<prj>::<actor>"` entry
+    // in `pairedHumanActorIds` without pushing bare `<actor>` or mutating global `trustedSyncPrincipals` (A44@2).
+    const rpcParams = scopedActorId
+      ? action === "add"
+        ? { addActorIds: [scopedActorId] }
+        : { removeActorIds: [scopedActorId] }
+      : action === "add"
+        ? isActorId
+          ? { addActorIds: [cleaned] }
+          : { addHandles: [cleaned] }
+        : { removeActorIds: [cleaned], removeHandles: [cleaned] };
 
     let updatedLive = false;
     if (existsSync(paths.socketPath)) {
@@ -4204,31 +4206,29 @@ async function handleConfig(args: string[]): Promise<void> {
       const existingGlobal = readGlobalConfigStrict(paths.home);
       let actorIds = [...(existingGlobal.pairedHumanActorIds ?? [])];
       let handles = [...(existingGlobal.pairedHumanHandles ?? [])];
-      let principals = [...(existingGlobal.trustedSyncPrincipals ?? [])];
-      if (action === "add") {
+      if (scopedActorId) {
+        if (action === "add") {
+          if (!actorIds.includes(scopedActorId)) actorIds.push(scopedActorId);
+        } else {
+          const lower = scopedActorId.toLowerCase();
+          actorIds = actorIds.filter((x) => x.toLowerCase() !== lower);
+        }
+      } else if (action === "add") {
         if (isActorId) {
           if (!actorIds.includes(cleaned)) actorIds.push(cleaned);
         } else if (!handles.some((h) => h.toLowerCase() === cleaned.toLowerCase())) {
           handles.push(cleaned);
         }
-        if (principalFlag && !principals.some((p) => p.toLowerCase() === principalFlag.toLowerCase())) {
-          principals.push(principalFlag);
-        }
       } else {
         const lower = cleaned.toLowerCase();
         actorIds = actorIds.filter((x) => x.toLowerCase() !== lower);
         handles = handles.filter((x) => x.toLowerCase() !== lower);
-        if (principalFlag) {
-          principals = principals.filter((x) => x.toLowerCase() !== principalFlag.toLowerCase());
-        }
       }
       const nextCfg = { ...existingGlobal };
       if (actorIds.length > 0) nextCfg.pairedHumanActorIds = actorIds;
       else delete nextCfg.pairedHumanActorIds;
       if (handles.length > 0) nextCfg.pairedHumanHandles = handles;
       else delete nextCfg.pairedHumanHandles;
-      if (principals.length > 0) nextCfg.trustedSyncPrincipals = principals;
-      else delete nextCfg.trustedSyncPrincipals;
       saveGlobalHq2Config(nextCfg, paths.home);
     }
 
@@ -4251,10 +4251,8 @@ async function handleConfig(args: string[]): Promise<void> {
     }
     console.log(
       action === "add"
-        ? `Paired human ${isActorId ? "actor ID" : "handle"}: ${cleaned}${
-            principalFlag ? ` (trusted principal: ${principalFlag})` : ""
-          }`
-        : `Removed paired human identity: ${cleaned}`,
+        ? `Paired human ${isActorId ? "actor ID" : "handle"}: ${scopedActorId ?? cleaned}`
+        : `Removed paired human identity: ${scopedActorId ?? cleaned}`,
     );
     return;
   }
