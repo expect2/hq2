@@ -10986,6 +10986,7 @@ export class Hq2Daemon {
           kind: "work",
           teamName: team?.name,
           role: session.role,
+          repoRoot: session.repoRoot,
           templateSource: "builtin",
           appliesNote,
           sections,
@@ -11065,6 +11066,7 @@ export class Hq2Daemon {
           sessionName: session.name,
           harness: session.harness,
           kind: "assistant",
+          repoRoot: sourceRepo,
           templateSource: assistantTpl?.source ?? "builtin",
           templatePath: assistantTpl?.filePath,
           appliesNote,
@@ -11145,19 +11147,77 @@ export class Hq2Daemon {
       "team.mode": team?.templateName ?? "",
     };
 
-    const fullVars: Record<string, string> = {
-      ...baseVars,
-      "team.context": teamContextText,
-      "agent.teamRules": teamRulesText,
-      "standalone.boardRules": standaloneBoardRulesText,
-      "harness.codexTeamRules": codexTeamRule,
-    };
+    const teamTpl = team?.templateName
+      ? this.listTemplates(session.repoRoot).find((t) => t.name === team.templateName)
+      : undefined;
+
+    const slotDefs: Array<{
+      slotKey: "team.context" | "agent.teamRules" | "standalone.boardRules" | "harness.codexTeamRules";
+      id: string;
+      label: string;
+      source: string;
+      filePath?: string;
+      value: string;
+    }> = [
+      {
+        slotKey: "team.context",
+        id: "team-context",
+        label: "SHARED TEAM CONTEXT",
+        source: team ? `team:${team.name}` : "team",
+        value: teamContextText,
+      },
+      {
+        slotKey: "agent.teamRules",
+        id: "team-rules",
+        label: "TEAM COOPERATION & ROLE",
+        source: teamTpl ? `${teamTpl.source}:${teamTpl.name}` : "team",
+        filePath: teamTpl?.filePath,
+        value: teamRulesText,
+      },
+      {
+        slotKey: "standalone.boardRules",
+        id: "standalone-board-rules",
+        label: "STANDALONE BOARD RULES",
+        source: standaloneTpl?.source ?? "builtin",
+        filePath: standaloneTpl?.filePath,
+        value: standaloneBoardRulesText,
+      },
+      {
+        slotKey: "harness.codexTeamRules",
+        id: "codex-team-rules",
+        label: "HARNESS EXTRAS (codex-team-rules)",
+        source: codexTpl?.source ?? "builtin",
+        filePath: codexTpl?.filePath,
+        value: codexTeamRule,
+      },
+    ];
+    const slotById = new Map(slotDefs.map((s) => [s.id, s]));
+
+    // Wrap non-empty composed slots with per-call non-colliding sentinels so the labelled
+    // preview is sliced directly from the single final rendered text (preserving all custom
+    // conditional text and user-defined section ordering verbatim).
+    const markerNonce = randomUUID().replace(/-/g, "");
+    const makeStartMarker = (id: string) => `\u001eHQ2_SLOT_S_${markerNonce}_${id}\u001e`;
+    const makeEndMarker = (id: string) => `\u001eHQ2_SLOT_E_${markerNonce}_${id}\u001e`;
+    const stripMarkersRe = new RegExp(`\u001eHQ2_SLOT_[SE]_${markerNonce}_[a-z0-9-]+\u001e`, "g");
+    const slotSpanRe = new RegExp(
+      `\u001eHQ2_SLOT_S_${markerNonce}_([a-z0-9-]+)\u001e([\\s\\S]*?)\u001eHQ2_SLOT_E_${markerNonce}_\\1\u001e`,
+      "g",
+    );
+
+    const markedVars: Record<string, string> = { ...baseVars };
+    for (const slot of slotDefs) {
+      markedVars[slot.slotKey] = slot.value
+        ? `${makeStartMarker(slot.id)}${slot.value}${makeEndMarker(slot.id)}`
+        : "";
+    }
 
     const promptTpl = this.getSystemPromptTemplate("agent-system-prompt", session.repoRoot);
-    let rendered = await this.renderSystemPrompt("agent-system-prompt", fullVars, {
+    const renderedMarked = await this.renderSystemPrompt("agent-system-prompt", markedVars, {
       repoRoot: session.repoRoot,
       fallback: DEFAULT_AGENT_SYSTEM_PROMPT_BODY,
     });
+    let rendered = renderedMarked.replace(stripMarkersRe, "");
 
     const codexTeamRuleIncluded = Boolean(codexTeamRule && rendered.includes(codexTeamRule));
 
@@ -11184,70 +11244,8 @@ export class Hq2Daemon {
       rendered = rendered ? `${rendered}\n\n${safeguardBlock}` : safeguardBlock;
     }
 
-    // Build structured preview sections matching the assembled prompt
-    const identityOnly = await this.renderSystemPrompt(
-      "agent-system-prompt",
-      {
-        ...baseVars,
-        "team.context": "",
-        "agent.teamRules": "",
-        "standalone.boardRules": "",
-        "harness.codexTeamRules": "",
-      },
-      {
-        repoRoot: session.repoRoot,
-        fallback: DEFAULT_AGENT_SYSTEM_PROMPT_BODY,
-      },
-    );
-
+    // Slice structured preview sections directly from the single rendered text in exact order
     const sections: SystemPromptSection[] = [];
-    if (identityOnly) {
-      sections.push({
-        id: "identity",
-        label: "IDENTITY & RULES",
-        source: promptTpl?.source ?? "builtin",
-        filePath: promptTpl?.filePath,
-        content: identityOnly,
-      });
-    }
-    if (teamContextText && rendered.includes(teamContextText)) {
-      sections.push({
-        id: "team-context",
-        label: "SHARED TEAM CONTEXT",
-        source: team ? `team:${team.name}` : "team",
-        content: teamContextText,
-      });
-    }
-    if (teamRulesText && rendered.includes(teamRulesText)) {
-      const teamTpl = team?.templateName
-        ? this.listTemplates(session.repoRoot).find((t) => t.name === team.templateName)
-        : undefined;
-      sections.push({
-        id: "team-rules",
-        label: "TEAM COOPERATION & ROLE",
-        source: teamTpl ? `${teamTpl.source}:${teamTpl.name}` : "team",
-        filePath: teamTpl?.filePath,
-        content: teamRulesText,
-      });
-    }
-    if (standaloneBoardRulesText && rendered.includes(standaloneBoardRulesText)) {
-      sections.push({
-        id: "standalone-board-rules",
-        label: "STANDALONE BOARD RULES",
-        source: standaloneTpl?.source ?? "builtin",
-        filePath: standaloneTpl?.filePath,
-        content: standaloneBoardRulesText,
-      });
-    }
-    if (codexTeamRule) {
-      sections.push({
-        id: "codex-team-rules",
-        label: "HARNESS EXTRAS (codex-team-rules)",
-        source: codexTpl?.source ?? "builtin",
-        filePath: codexTpl?.filePath,
-        content: codexTeamRule,
-      });
-    }
     if (session.harness === "codex") {
       sections.push({
         id: "harness-codex",
@@ -11255,7 +11253,58 @@ export class Hq2Daemon {
         source: "builtin",
         content: CODEX_SAFE_COMMANDS_RULE,
       });
+      if (codexTeamRule && !codexTeamRuleIncluded) {
+        sections.push({
+          id: "codex-team-rules",
+          label: "HARNESS EXTRAS (codex-team-rules)",
+          source: codexTpl?.source ?? "builtin",
+          filePath: codexTpl?.filePath,
+          content: codexTeamRule,
+        });
+      }
     }
+
+    let cursor = 0;
+    let templateChunkIdx = 0;
+    const pushTemplateChunk = (rawChunk: string) => {
+      const cleaned = rawChunk.replace(stripMarkersRe, "").replace(/^\n+/, "").replace(/\n+$/, "");
+      if (!cleaned.trim()) return;
+      sections.push({
+        id: templateChunkIdx === 0 ? "identity" : `identity-${templateChunkIdx}`,
+        label: "IDENTITY & RULES",
+        source: promptTpl?.source ?? "builtin",
+        filePath: promptTpl?.filePath,
+        content: cleaned,
+      });
+      templateChunkIdx += 1;
+    };
+
+    for (const match of renderedMarked.matchAll(slotSpanRe)) {
+      const matchStart = match.index ?? 0;
+      if (matchStart > cursor) {
+        pushTemplateChunk(renderedMarked.slice(cursor, matchStart));
+      }
+      const slotId = match[1]!;
+      const slotContent = (match[2] ?? "")
+        .replace(stripMarkersRe, "")
+        .replace(/^\n+/, "")
+        .replace(/\n+$/, "");
+      const meta = slotById.get(slotId);
+      if (meta && slotContent.trim()) {
+        sections.push({
+          id: meta.id,
+          label: meta.label,
+          source: meta.source,
+          filePath: meta.filePath,
+          content: slotContent,
+        });
+      }
+      cursor = matchStart + match[0].length;
+    }
+    if (cursor < renderedMarked.length) {
+      pushTemplateChunk(renderedMarked.slice(cursor));
+    }
+
     if (routingSafeguardApplied && safeguardBlock) {
       sections.push({
         id: "routing-safeguard",
@@ -11286,6 +11335,7 @@ export class Hq2Daemon {
         kind,
         teamName: team?.name,
         role: session.role,
+        repoRoot: session.repoRoot,
         templateSource: promptTpl?.source ?? "builtin",
         templatePath: promptTpl?.filePath,
         appliesNote,
@@ -11320,49 +11370,46 @@ export class Hq2Daemon {
     return assembled.preview;
   }
 
-  async restartAllSessionsForPrompt(): Promise<RestartAgentsForPromptResult> {
-    const targets: Array<{ session: AgentSession; isRemote: boolean }> = [
-      ...this.state.sessions
-        .filter((s) => s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant")
-        .map((session) => ({ session, isRemote: false })),
-    ];
-    for (const [host, snap] of this.remoteSnapshots) {
-      for (const s of snap.sessions) {
-        if (s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant") {
-          targets.push({ session: { ...s, host }, isRemote: true });
-        }
-      }
-    }
+  async restartAllSessionsForPrompt(options?: {
+    localOnly?: boolean;
+  }): Promise<RestartAgentsForPromptResult> {
+    const localTargets = this.state.sessions.filter(
+      (s) => s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant",
+    );
 
     const restarted: string[] = [];
     const skipped: Array<{ name: string; reason: string }> = [];
     const failed: Array<{ name: string; error: string }> = [];
-    for (const { session, isRemote } of targets) {
-      // Never interrupt busy turns, wipe pending permission/input requests, kick attached /control clients, or touch teleport-fenced sessions!
+
+    for (const session of localTargets) {
+      // Never interrupt busy turns, wipe pending permission/input requests, drop accepted
+      // queued messages/wakeups, kick attached /control clients, or touch teleport-fenced sessions!
       if (session.attachedClients > 0) {
         skipped.push({ name: session.name, reason: "attached terminal client" });
         continue;
       }
       if (
         session.status === "waiting_for_input" ||
-        (!isRemote &&
-          (this.protocolManager.hasPendingPermission(session.id) ||
-            this.protocolManager.getPendingInteractions(session.id).length > 0))
+        this.protocolManager.hasPendingPermission(session.id) ||
+        this.protocolManager.getPendingInteractions(session.id).length > 0
       ) {
         skipped.push({ name: session.name, reason: "waiting for approval or input" });
         continue;
       }
-      if (
-        session.status === "working" ||
-        (!isRemote && this.protocolManager.isBusy(session.id))
-      ) {
+      if (session.status === "working" || this.protocolManager.isBusy(session.id)) {
         skipped.push({ name: session.name, reason: "currently working" });
         continue;
       }
       if (
-        Boolean(session.pendingTeleportMove) ||
-        (!isRemote && this.isSessionTeleportFenced(session))
+        this.protocolManager.getQueuedCount(session.id) > 0 ||
+        (session.queuedMessagesCount ?? 0) > 0 ||
+        session.queuedWakeups.length > 0 ||
+        this.flushTimers.has(session.id)
       ) {
+        skipped.push({ name: session.name, reason: "queued messages pending delivery" });
+        continue;
+      }
+      if (Boolean(session.pendingTeleportMove) || this.isSessionTeleportFenced(session)) {
         skipped.push({ name: session.name, reason: "teleport in progress" });
         continue;
       }
@@ -11377,6 +11424,47 @@ export class Hq2Daemon {
         });
       }
     }
+
+    // Delegate remote prompt-restarts to each owning daemon so eligibility is checked
+    // against the owner's live state (never stale hub snapshots + raw stop/start).
+    if (!options?.localOnly) {
+      const remoteHosts = new Set<string>([
+        ...this.remoteProxies.keys(),
+        ...this.remoteSnapshots.keys(),
+      ]);
+      for (const host of remoteHosts) {
+        const proxy = this.remoteProxies.get(host);
+        if (!proxy) {
+          const snap = this.remoteSnapshots.get(host);
+          const remoteRunning = (snap?.sessions ?? []).filter(
+            (s) => s.desiredState === "running" && s.kind !== "work" && s.kind !== "assistant",
+          );
+          for (const s of remoteRunning) {
+            failed.push({
+              name: `${host}:${s.name}`,
+              error: `Remote host "${host}" is disconnected.`,
+            });
+          }
+          continue;
+        }
+        try {
+          const remoteRes = await proxy.call<RestartAgentsForPromptResult>(
+            "session.restartAllForPrompt",
+            { localOnly: true },
+          );
+          restarted.push(...(remoteRes.restarted ?? []));
+          if (remoteRes.skipped) skipped.push(...remoteRes.skipped);
+          if (remoteRes.failed) failed.push(...remoteRes.failed);
+          await this.refreshRemoteSnapshot(host).catch(() => {});
+        } catch (err) {
+          failed.push({
+            name: host,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
     return { restarted, ...(skipped.length > 0 ? { skipped } : {}), failed };
   }
 
@@ -11661,7 +11749,7 @@ export class Hq2Daemon {
             `Refused to run \`session.restartAllForPrompt\` from an agent session (${caller}). Restarting agents is reserved for the human operator.`,
           );
         }
-        return this.restartAllSessionsForPrompt();
+        return this.restartAllSessionsForPrompt({ localOnly: Boolean(p.localOnly) });
       }
       case "session.sendInput": {
         const res = await this.sendInputToSession(

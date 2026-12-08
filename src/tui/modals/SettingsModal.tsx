@@ -116,8 +116,8 @@ export interface SettingsModalProps {
   loadBoardStatus(): Promise<BoardAuthStatus>;
   onRunVercelLogin(): Promise<void>;
   onConfigureBoard(params: ConfigureBoardParams): Promise<BoardAuthStatus>;
-  onEditTemplate(params: { kind: "team" | "system"; name: string; scope: "user" | "repo" }): Promise<void>;
-  onResetTemplate(params: { kind: "team" | "system"; name: string; scope: "user" | "repo" }): Promise<void>;
+  onEditTemplate(params: { kind: "team" | "system"; name: string; scope: "user" | "repo"; repoRoot?: string }): Promise<void>;
+  onResetTemplate(params: { kind: "team" | "system"; name: string; scope: "user" | "repo"; repoRoot?: string }): Promise<void>;
   onRefreshTemplates(): Promise<void>;
   onTogglePlugin(id: string, enabled: boolean): Promise<void>;
   onRemovePlugin(id: string): Promise<void>;

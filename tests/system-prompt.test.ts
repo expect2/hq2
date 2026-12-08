@@ -8,11 +8,12 @@ import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatSystemPromptPreview } from "../src/cli/index.js";
 import { AgyHarnessAdapter } from "../src/daemon/harnesses/agy.js";
 import { CODEX_SAFE_COMMANDS_RULE } from "../src/daemon/harnesses/codex.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { AcpProtocolDriver } from "../src/daemon/protocol/acp-driver.js";
 import { buildHq2SkillMarkdown } from "../src/daemon/skill-install.js";
 import type { RenderedSystemPromptPreview, RestartAgentsForPromptResult } from "../src/shared/protocol.js";
 import {
@@ -602,5 +603,260 @@ describe("CLI hq2 prompt show / edit / reset", () => {
     expect(restartRes.restarted).toEqual(["nova"]);
     expect(restartRes.skipped?.map((s) => s.name).sort()).toEqual(["lyra", "orion", "vega"]);
     expect(restartRes.failed).toEqual([]);
+  });
+
+  it("matches the legacy hard-coded persistent prompt verbatim line-by-line except for the upgraded delegation line", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hq2-legacy-parity-"));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const hq2Home = join(tmp, ".hq2");
+    const repoDir = join(tmp, "repo");
+    const nonGitDir = join(tmp, "plain");
+    initTempGitRepo(repoDir);
+    mkdirSync(nonGitDir, { recursive: true });
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    const cli = daemon.getAgentCliCommand();
+    const previewMode = Boolean((daemon as unknown as { previewMode?: boolean }).previewMode);
+    const previewSnippet = previewMode
+      ? ` PREVIEW MODE: Always run hq2 commands using the bound command \`${cli}\` (NEVER bare \`hq2\` from PATH) — e.g. \`${cli} board reply <id> "..."\`, \`${cli} artifact publish ...\`, \`${cli} peers\`.`
+      : "";
+
+    const { team } = await daemon.createTeam({
+      name: "parity",
+      cwd: repoDir,
+      templateName: "jam",
+      context: "Keep shipping clean diffs.",
+      slots: [],
+    });
+    const gitAgent = await daemon.addTeamMember({
+      teamId: team.id,
+      name: "fable",
+      harness: "claude",
+      role: "lead",
+    });
+
+    const gitPreview = await daemon.getSessionSystemPromptPreview(gitAgent.id);
+    const expectedIdentityBlock = [
+      `hq2 Identity: You are \`parity/fable\` (profile \`${gitAgent.boardProfile}\`, Board mention \`@hq2/${gitAgent.boardProfile}\`, role \`lead\`, team \`parity\`, mode \`jam\` in \`#${team.boardChannel}\`).${previewSnippet} Load the \`hq2\` skill (\`${cli} peers\`, \`${cli} send\`, \`${cli} broadcast\`, \`${cli} peek\`, \`${cli} decision\`, \`${cli} notify\`, \`${cli} artifact\`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run \`${cli} notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`${cli} notify "<msg>"\` when the event occurs.`,
+      `- Threads & channel communication: Discuss all work on the channel as replies inside the originating thread (\`${cli} board reply <threadId> "..."\` or \`${cli} send <peer> --thread <threadId> "..."\`); start a new top-level thread only for a genuinely new subject. Never rely on hidden DMs for work. On Board posts/replies, always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning) — only explicitly \`@hq2/<profile>\`-mentioned agents are woken (unaddressed updates stay quiet for others to read later).`,
+      `- Artifacts for human review: When asking the human to review a finished unit of work (plan, design, diff, walkthrough, report), publish an artifact into the work thread (\`${cli} artifact publish --thread <threadId> ...\`), state what feedback you need, and revise the same artifact in place (\`--revise\`) on subsequent passes. Progress updates alone need only a reply.`,
+      `- Prefer delegating implementation (ephemeral helpers): When work can be handed off in this Git repo, prefer handing implementation work (writing or changing code, long builds or test runs) to an hq2 helper via \`${cli} spawn "<brief>" [--title "..."] [--model <m>] [--effort low|medium|high|xhigh|max]\` (use lighter effort/model for smaller checks; give each helper a clear goal, scope/files, and acceptance check). Stay free to think, coordinate, and review; verify returned changes before merging, and close helpers with \`${cli} spawn done <id>\` when finished (follow up with \`${cli} spawn send <id> "<more>"\`, inspect with \`${cli} spawn list\`, stop with \`${cli} spawn stop <id>\`). Do small few-line edits, quick read-only checks, or work that needs your live session yourself.`,
+    ].join("\n");
+
+    const expectedFull = [
+      expectedIdentityBlock,
+      `## Shared Team Context (parity)\n\nKeep shipping clean diffs.`,
+      gitAgent.persistentRules!.trim(),
+    ].join("\n\n");
+
+    expect(gitPreview.fullText).toBe(expectedFull);
+    // Labelled preview preserves every single line of fullText in order
+    const formatted = formatSystemPromptPreview(gitPreview);
+    for (const line of gitPreview.fullText.split("\n")) {
+      if (line.trim()) expect(formatted).toContain(line);
+    }
+
+    // Non-Git standalone agent matches lines 1-3 verbatim and omits the delegation line
+    const plainAgent = await daemon.createSession({
+      name: "solo-plain",
+      harness: "claude",
+      cwd: nonGitDir,
+    });
+    const plainPreview = await daemon.getSessionSystemPromptPreview(plainAgent.id);
+    const expectedPlain = [
+      `hq2 Identity: You are \`solo-plain\` (profile \`${plainAgent.boardProfile}\`, Board mention \`@hq2/${plainAgent.boardProfile}\`, standalone).${previewSnippet} Load the \`hq2\` skill (\`${cli} peers\`, \`${cli} send\`, \`${cli} broadcast\`, \`${cli} peek\`, \`${cli} decision\`, \`${cli} notify\`, \`${cli} artifact\`) whenever you need to inspect the org chart, publish artifacts, or message other agents. If the user asks you to notify them later about specific events, run \`${cli} notify request --reason "<what you will notify about>"\` immediately in that turn so they can approve notification access once while at the terminal, then run \`${cli} notify "<msg>"\` when the event occurs.`,
+      `- Threads & channel communication: Discuss all work on the channel as replies inside the originating thread (\`${cli} board reply <threadId> "..."\` or \`${cli} send <peer> --thread <threadId> "..."\`); start a new top-level thread only for a genuinely new subject. Never rely on hidden DMs for work. On Board posts/replies, always mention hq2 agents as \`@hq2/<profile>\` (never \`@<vercel-user>/<profile>\` or bare \`@<profile>\`, and ignore Vercel CLI's "names no one here" warning) — only explicitly \`@hq2/<profile>\`-mentioned agents are woken (unaddressed updates stay quiet for others to read later).`,
+      `- Artifacts for human review: When asking the human to review a finished unit of work (plan, design, diff, walkthrough, report), publish an artifact into the work thread (\`${cli} artifact publish --thread <threadId> ...\`), state what feedback you need, and revise the same artifact in place (\`--revise\`) on subsequent passes. Progress updates alone need only a reply.`,
+    ].join("\n");
+    expect(plainPreview.fullText).toBe(expectedPlain);
+  });
+
+  it("preserves acknowledged queued human DMs and queued wakeups through idle prompt refresh", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hq2-queue-refresh-"));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const d = new Hq2Daemon({
+      hq2Home: tmp,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    const s = await d.createSession({ name: "test-reader", harness: "claude", cwd: tmp });
+    const daemon = d as unknown as {
+      state: { sessions: Array<Record<string, unknown>> };
+      tmux: { killSession: () => Promise<void>; hasSession: () => Promise<boolean> };
+      protocolManager: { getQueuedCount: (id: string) => number };
+    };
+    const session = daemon.state.sessions.find((x) => x.id === s.id)!;
+    Object.assign(session, {
+      runtimeMode: "interactive",
+      attachedClients: 0,
+      status: "completed",
+      desiredState: "running",
+    });
+    vi.spyOn(daemon.tmux, "killSession").mockResolvedValue(undefined);
+    vi.spyOn(daemon.tmux, "hasSession").mockResolvedValue(false);
+
+    const receipt = await d.sendInputToSession(s.id, "Please check the acceptance test", {
+      delivery: "queue",
+      textOnly: true,
+      source: { kind: "human" },
+    });
+    expect(receipt.queued).toBe(true);
+    expect(daemon.protocolManager.getQueuedCount(s.id)).toBe(1);
+
+    const result = await d.restartAllSessionsForPrompt();
+    expect(result.restarted).not.toContain(s.name);
+    expect(result.skipped).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: s.name, reason: "queued messages pending delivery" }),
+      ]),
+    );
+    expect(daemon.protocolManager.getQueuedCount(s.id)).toBe(1);
+  });
+
+  it("preserves custom conditional text and section ordering identically in raw and labelled previews", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hq2-custom-cond-"));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const sys = join(tmp, "templates", "system");
+    mkdirSync(sys, { recursive: true });
+    writeFileSync(
+      join(sys, "agent-system-prompt.md"),
+      [
+        "---",
+        "name: agent-system-prompt",
+        "kind: system",
+        "---",
+        "@hq2/{{agent.profile}}. Address others with @hq2/<profile>. Use {{hq2.cli}}.",
+        "{{#if team.context}}Council instruction: verify in staging first.",
+        "{{team.context}}",
+        "Post-context closing note.",
+        "{{/if}}",
+      ].join("\n"),
+    );
+
+    const d = new Hq2Daemon({
+      hq2Home: tmp,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    const { team } = await d.createTeam({
+      name: "test-team",
+      cwd: tmp,
+      context: "Support both versions.",
+      slots: [],
+    });
+    const s = await d.addTeamMember({ teamId: team.id, name: "reader", harness: "claude" });
+    const preview = await d.getSessionSystemPromptPreview(s.id);
+    const formatted = formatSystemPromptPreview(preview);
+
+    const beforePhrase = "Council instruction: verify in staging first.";
+    const contextPhrase = "Support both versions.";
+    const afterPhrase = "Post-context closing note.";
+
+    expect(preview.fullText).toContain(beforePhrase);
+    expect(preview.fullText).toContain(afterPhrase);
+    expect(formatted).toContain(beforePhrase);
+    expect(formatted).toContain(contextPhrase);
+    expect(formatted).toContain(afterPhrase);
+    expect(formatted.indexOf(beforePhrase)).toBeLessThan(formatted.indexOf(contextPhrase));
+    expect(formatted.indexOf(contextPhrase)).toBeLessThan(formatted.indexOf(afterPhrase));
+  });
+
+  it("supplies the edited systemPromptAppend metadata on ACP session/resume fallback", async () => {
+    const append = "Use the reviewed acceptance checklist.";
+    const driver = new AcpProtocolDriver({
+      cwd: "/tmp",
+      resumeSessionId: "prior",
+      acpConfig: { systemPromptAppend: append },
+      callbacks: { onSessionId: () => {}, onModel: () => {} },
+    } as unknown as ConstructorParameters<typeof AcpProtocolDriver>[0]) as unknown as {
+      rpc: { request: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>> };
+      runHandshake: () => Promise<void>;
+    };
+    const seen = new Map<string, Record<string, unknown>>();
+    driver.rpc = {
+      request: async (method, params) => {
+        seen.set(method, params);
+        if (method === "session/load") throw new Error("load unsupported");
+        return { sessionId: "prior" };
+      },
+    };
+    await driver.runHandshake();
+    const loadMeta = seen.get("session/load")?._meta as
+      | { antigravity?: { systemPrompt?: { append?: string } } }
+      | undefined;
+    const resumeMeta = seen.get("session/resume")?._meta as
+      | { antigravity?: { systemPrompt?: { append?: string } } }
+      | undefined;
+    expect(loadMeta?.antigravity?.systemPrompt?.append).toBe(append);
+    expect(resumeMeta?.antigravity?.systemPrompt?.append).toBe(append);
+  });
+
+  it("checks live eligibility on the owning remote daemon before restarting remote sessions", async () => {
+    const hubDir = mkdtempSync(join(tmpdir(), "hq2-remote-hub-"));
+    const hostDir = mkdtempSync(join(tmpdir(), "hq2-remote-host-"));
+    cleanups.push(() => rmSync(hubDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(hostDir, { recursive: true, force: true }));
+
+    const hub = new Hq2Daemon({
+      hq2Home: hubDir,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    const host = new Hq2Daemon({
+      hq2Home: hostDir,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+
+    const s = await host.createSession({ name: "remote-reader", harness: "claude", cwd: hostDir });
+    const remote = host as unknown as {
+      state: { sessions: Array<Record<string, unknown>> };
+      tmux: { hasSession: () => Promise<boolean>; killSession: () => Promise<void> };
+    };
+    const local = hub as unknown as {
+      remoteSnapshots: Map<string, unknown>;
+      remoteProxies: Map<string, { call: (method: string, args?: Record<string, unknown>) => Promise<unknown> }>;
+    };
+    const live = remote.state.sessions.find((x) => x.id === s.id)!;
+    Object.assign(live, {
+      desiredState: "running",
+      status: "completed",
+      runtimeMode: "protocol",
+      attachedClients: 0,
+    });
+
+    // Hub caches a stale snapshot showing completed, then remote transitions to waiting_for_input
+    local.remoteSnapshots.set("test-host", structuredClone(host.getSnapshot()));
+    live.status = "waiting_for_input";
+    vi.spyOn(remote.tmux, "hasSession").mockResolvedValue(false);
+    vi.spyOn(remote.tmux, "killSession").mockResolvedValue(undefined);
+
+    const methods: string[] = [];
+    local.remoteProxies.set("test-host", {
+      call: async (method, args) => {
+        methods.push(method);
+        return host.handleRpcRequest(method, args ?? {});
+      },
+    });
+
+    const result = await hub.restartAllSessionsForPrompt();
+    expect(methods).toContain("session.restartAllForPrompt");
+    expect(methods).not.toContain("session.stop");
+    expect(live.status).toBe("waiting_for_input");
+    expect(result.restarted).toHaveLength(0);
+    expect(result.skipped).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "remote-reader", reason: "waiting for approval or input" }),
+      ]),
+    );
   });
 });

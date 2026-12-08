@@ -24,8 +24,8 @@ export interface AgentPromptSectionProps {
   sessions: AgentSession[];
   teams: Team[];
   loadPreview?: (sessionId: string) => Promise<RenderedSystemPromptPreview>;
-  onEdit(params: { kind: "team" | "system"; name: string; scope: "user" | "repo" }): Promise<void>;
-  onReset(params: { kind: "team" | "system"; name: string; scope: "user" | "repo" }): Promise<void>;
+  onEdit(params: { kind: "team" | "system"; name: string; scope: "user" | "repo"; repoRoot?: string }): Promise<void>;
+  onReset(params: { kind: "team" | "system"; name: string; scope: "user" | "repo"; repoRoot?: string }): Promise<void>;
   onRefreshTemplates(): Promise<void>;
   onRestartAgents?: () => Promise<RestartAgentsForPromptResult>;
   onClose(): void;
@@ -108,6 +108,12 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     };
   }, [selectedAgent?.id, props.loadPreview, reloadTick, promptTpl?.rawContent]);
 
+  const activePreview =
+    selectedAgent && preview?.sessionId === selectedAgent.id ? preview : null;
+  const effectiveRepoRoot = selectedAgent
+    ? (activePreview?.repoRoot ?? selectedAgent.repoRoot)
+    : props.repoRoot;
+
   // Row budget inside embedded DialogFrame (height = innerH):
   // title + marginBottom (2) + source row (1) + applies note (1) + agent selector (1)
   // + preview marginTop (1) + previewViewport + status/warning row (1) + footer (1) = height
@@ -116,11 +122,11 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
 
   const previewLines = useMemo<PreviewDisplayLine[]>(() => {
     const out: PreviewDisplayLine[] = [];
-    if (loadingPreview && !preview) {
+    if (loadingPreview && !activePreview) {
       return [{ kind: "body", text: "Loading rendered system prompt…" }];
     }
-    if (preview && preview.sections.length > 0) {
-      preview.sections.forEach((sec, idx) => {
+    if (activePreview && activePreview.sections.length > 0) {
+      activePreview.sections.forEach((sec, idx) => {
         if (idx > 0) out.push({ kind: "blank", text: "" });
         const isSafeguard = sec.id === "routing-safeguard";
         const header = `── ${sec.label} (${sec.source}) ──`;
@@ -148,7 +154,7 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
       return out;
     }
     return [{ kind: "body", text: "No agent-system-prompt template loaded." }];
-  }, [loadingPreview, preview, promptTpl, previewTextW]);
+  }, [loadingPreview, activePreview, promptTpl, previewTextW]);
 
   const maxScroll = Math.max(0, previewLines.length - previewViewport);
   const clampedScroll = Math.min(scrollOffset, maxScroll);
@@ -162,12 +168,17 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     setAgentIdx(next);
     setScrollOffset(0);
     setError(null);
+    setStatusMsg(null);
   };
 
   const runEdit = (scope: "user" | "repo") => {
     if (busy) return;
-    if (scope === "repo" && !props.repoRoot) {
-      setError("Not inside a git repository — press e to edit the user override.");
+    if (scope === "repo" && !effectiveRepoRoot) {
+      setError(
+        selectedAgent
+          ? "Selected agent is not in a git repository — press e to edit the user override."
+          : "Not inside a git repository — press e to edit the user override.",
+      );
       return;
     }
     setBusy(true);
@@ -175,7 +186,12 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     setError(null);
     setStatusMsg(null);
     void props
-      .onEdit({ kind: "system", name: "agent-system-prompt", scope })
+      .onEdit({
+        kind: "system",
+        name: "agent-system-prompt",
+        scope,
+        repoRoot: scope === "repo" ? effectiveRepoRoot : undefined,
+      })
       .then(() => props.onRefreshTemplates())
       .then(() => {
         setReloadTick((t) => t + 1);
@@ -190,10 +206,18 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
 
   const runReset = () => {
     if (busy) return;
-    const src = promptTpl?.source;
+    if (selectedAgent && !activePreview) {
+      setError("Still loading selected agent's prompt — try again in a moment.");
+      return;
+    }
+    const src = selectedAgent ? activePreview?.templateSource : promptTpl?.source;
     if (src !== "user" && src !== "repo") {
       setStatusMsg(`Already using ${src ?? "builtin"} default.`);
       setError(null);
+      return;
+    }
+    if (src === "repo" && !effectiveRepoRoot) {
+      setError("Cannot reset repo override: selected agent is not in a git repository.");
       return;
     }
     setBusy(true);
@@ -201,7 +225,12 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     setError(null);
     setStatusMsg(null);
     void props
-      .onReset({ kind: "system", name: "agent-system-prompt", scope: src })
+      .onReset({
+        kind: "system",
+        name: "agent-system-prompt",
+        scope: src,
+        repoRoot: src === "repo" ? effectiveRepoRoot : undefined,
+      })
       .then(() => props.onRefreshTemplates())
       .then(() => {
         setReloadTick((t) => t + 1);
@@ -230,7 +259,7 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
         const skippedCount = res.skipped?.length ?? 0;
         const skippedNote =
           skippedCount > 0
-            ? `; skipped ${skippedCount} busy/waiting/attached (will apply on next launch)`
+            ? `; skipped ${skippedCount} busy/queued/attached (will apply on next launch)`
             : "";
         if (res.restarted.length === 0 && skippedCount === 0 && res.failed.length === 0) {
           setStatusMsg("No running persistent agents to restart.");
@@ -240,7 +269,7 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
           );
         } else if (res.restarted.length === 0 && skippedCount > 0) {
           setStatusMsg(
-            `Skipped ${skippedCount} busy/waiting/attached agent${skippedCount === 1 ? "" : "s"} (will apply on next launch).`,
+            `Skipped ${skippedCount} busy/queued/attached agent${skippedCount === 1 ? "" : "s"} (will apply on next launch).`,
           );
         } else {
           setStatusMsg(
@@ -315,9 +344,9 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     }
   });
 
-  const activeSource = preview?.templateSource ?? promptTpl?.source ?? "builtin";
-  const activePath = preview?.templatePath ?? promptTpl?.filePath ?? "";
-  const appliesNote = preview?.appliesNote ?? "Takes effect at each agent's next launch.";
+  const activeSource = activePreview?.templateSource ?? promptTpl?.source ?? "builtin";
+  const activePath = activePreview?.templatePath ?? promptTpl?.filePath ?? "";
+  const appliesNote = activePreview?.appliesNote ?? "Takes effect at each agent's next launch.";
 
   const selectedAgentLabel = useMemo(() => {
     if (!selectedAgent) return "";
@@ -329,12 +358,13 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
     return `${base}${rolePart} · ${selectedAgent.harness}`;
   }, [selectedAgent, teamById]);
 
-  const routingWarning =
-    preview?.routingSafeguardApplied
+  const routingWarning = activePreview
+    ? activePreview.routingSafeguardApplied
       ? "Routing safeguard auto-appended: restore @hq2/<profile> & {{agent.profile}}."
-      : templateValidation && !templateValidation.valid
-        ? `Missing required routing: ${templateValidation.missing.join(", ")} (runtime safeguard active).`
-        : null;
+      : null
+    : templateValidation && !templateValidation.valid
+      ? `Missing required routing: ${templateValidation.missing.join(", ")} (runtime safeguard active).`
+      : null;
 
   const feedbackText = error ?? routingWarning ?? statusMsg;
   const feedbackColor = error ? T.danger : routingWarning ? T.warn : T.working;
@@ -459,13 +489,13 @@ export function AgentPromptSection(props: AgentPromptSectionProps) {
         busy={busy}
         busyLabel={busyLabel}
         hints={[
-          { key: "e", label: "edit user", priority: 6 },
+          { key: "e", label: "edit", priority: 7 },
           { key: "E", label: "repo", priority: 3 },
           { key: "x", label: "reset", priority: 4 },
-          { key: "R", label: "restart agents", priority: 2 },
+          { key: "R", label: "restart", priority: 6 },
           { key: "←→", label: "agent", priority: 5 },
           { key: "j/k", label: "scroll", priority: 1 },
-          { key: "esc", label: "sections", priority: 7 },
+          { key: "esc", label: "back", priority: 2 },
         ]}
       />
     </DialogFrame>

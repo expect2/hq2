@@ -306,7 +306,7 @@ export function ModalHost(props: ModalHostProps) {
                   : undefined) ?? cwd;
             const prepared = await backend.prepareTemplateForEdit({
               ...p,
-              repoRoot: activeRepo,
+              repoRoot: p.repoRoot ?? activeRepo,
             });
             await app.suspendTerminal(() => backend.openInEditor!(prepared.filePath));
           }}
@@ -322,7 +322,7 @@ export function ModalHost(props: ModalHostProps) {
                   : undefined) ?? cwd;
             await backend.resetTemplateOverride({
               ...p,
-              repoRoot: activeRepo,
+              repoRoot: p.repoRoot ?? activeRepo,
             });
           }}
           onRefreshTemplates={() => {

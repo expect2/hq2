@@ -746,6 +746,9 @@ describe("SettingsModal Agent prompt & grouped TemplatesModal", () => {
       expect(firstFrame).toContain("Takes effect at each agent's next launch.");
       expect(firstFrame).toContain("payments/neon");
       expect(firstFrame).toContain("IDENTITY & RULES");
+      // Even at 80 columns, `R restart` stays visible in the key row
+      expect(firstFrame).toContain("R");
+      expect(firstFrame).toContain("restart");
 
       // Scroll down through the preview to reveal later sections
       for (let i = 0; i < 12; i++) {
@@ -814,6 +817,129 @@ describe("SettingsModal Agent prompt & grouped TemplatesModal", () => {
       await tui.unmount();
     });
   }
+
+  it("binds repo edit and reset actions to the selected agent's actual repo and override source", async () => {
+    const repoASession: AgentSession = {
+      ...sampleSessions[0]!,
+      id: "sess-repo-a",
+      name: "alpha",
+      cwd: "/workspace/repo-a",
+      repoRoot: "/workspace/repo-a",
+    };
+    const repoBSession: AgentSession = {
+      ...sampleSessions[1]!,
+      id: "sess-repo-b",
+      name: "beta",
+      cwd: "/workspace/repo-b",
+      repoRoot: "/workspace/repo-b",
+    };
+    const noGitSession: AgentSession = {
+      ...sampleSessions[1]!,
+      id: "sess-no-git",
+      name: "gamma",
+      cwd: "/Users/operator",
+      repoRoot: undefined,
+    };
+
+    const perAgentPreviews: Record<string, RenderedSystemPromptPreview> = {
+      "sess-repo-a": {
+        ...previews["sess-neon"]!,
+        sessionId: "sess-repo-a",
+        sessionName: "payments/alpha",
+        repoRoot: "/workspace/repo-a",
+        templateSource: "repo",
+        templatePath: "/workspace/repo-a/.hq2/templates/system/agent-system-prompt.md",
+      },
+      "sess-repo-b": {
+        ...previews["sess-miles"]!,
+        sessionId: "sess-repo-b",
+        sessionName: "beta",
+        repoRoot: "/workspace/repo-b",
+        templateSource: "user",
+        templatePath: "~/.hq2/templates/system/agent-system-prompt.md",
+      },
+      "sess-no-git": {
+        ...previews["sess-miles"]!,
+        sessionId: "sess-no-git",
+        sessionName: "gamma",
+        repoRoot: undefined,
+        templateSource: "builtin",
+        templatePath: "/hq2/templates/system/agent-system-prompt.md",
+      },
+    };
+
+    const onEditTemplate = vi.fn(async () => {});
+    const onResetTemplate = vi.fn(async () => {});
+    const tui = await renderTui(
+      <SettingsModal
+        {...settingsProps({
+          initialSection: "agent-prompt",
+          repoRoot: "/workspace/outer-sidebar-repo",
+          teams: [team],
+          sessions: [repoASession, repoBSession, noGitSession],
+          loadSystemPromptPreview: vi.fn(async (id: string) => perAgentPreviews[id]!),
+          onEditTemplate,
+          onResetTemplate,
+        })}
+      />,
+      { columns: 120, rows: 32 },
+    );
+    await tui.settle();
+
+    // Agent A has a repo override in /workspace/repo-a (different from outer sidebar repo)
+    expect(tui.lastFrame()).toContain("Source: repo");
+    tui.stdin.write("E");
+    await tui.settle();
+    expect(onEditTemplate).toHaveBeenLastCalledWith({
+      kind: "system",
+      name: "agent-system-prompt",
+      scope: "repo",
+      repoRoot: "/workspace/repo-a",
+    });
+
+    tui.stdin.write("x");
+    await tui.settle();
+    expect(onResetTemplate).toHaveBeenLastCalledWith({
+      kind: "system",
+      name: "agent-system-prompt",
+      scope: "repo",
+      repoRoot: "/workspace/repo-a",
+    });
+
+    // Switch to Agent B (/workspace/repo-b, user override)
+    tui.stdin.write("]");
+    await tui.settle();
+    expect(tui.lastFrame()).toContain("Source: user");
+
+    tui.stdin.write("E");
+    await tui.settle();
+    expect(onEditTemplate).toHaveBeenLastCalledWith({
+      kind: "system",
+      name: "agent-system-prompt",
+      scope: "repo",
+      repoRoot: "/workspace/repo-b",
+    });
+
+    tui.stdin.write("x");
+    await tui.settle();
+    expect(onResetTemplate).toHaveBeenLastCalledWith({
+      kind: "system",
+      name: "agent-system-prompt",
+      scope: "user",
+      repoRoot: undefined,
+    });
+
+    // Switch to Agent C (not in a git repo) -> pressing E must NOT edit outer-sidebar-repo
+    const editCallsBeforeC = onEditTemplate.mock.calls.length;
+    tui.stdin.write("]");
+    await tui.settle();
+    tui.stdin.write("E");
+    await tui.settle();
+    expect(onEditTemplate.mock.calls.length).toBe(editCallsBeforeC);
+    expect(tui.lastFrame()).toContain("not in a git repository");
+
+    await tui.unmount();
+  });
 });
 
 describe("plugin client SDK", () => {

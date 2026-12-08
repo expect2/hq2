@@ -1409,6 +1409,8 @@ export interface RenderedSystemPromptPreview {
   kind: "agent" | "assistant" | "work";
   teamName?: string;
   role?: string;
+  /** Resolved git repository root for this session (when inside a git repo). */
+  repoRoot?: string;
   templateSource: "builtin" | "user" | "repo" | "plugin";
   templatePath?: string;
   appliesNote: string;
