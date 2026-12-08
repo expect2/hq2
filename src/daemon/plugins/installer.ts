@@ -339,8 +339,11 @@ async function verifyPermissions(
     if (ok) return [...manifest.permissions];
   }
 
+  const approvalNote = missing.includes("approval-control")
+    ? " Note: approval-control lets this plugin approve single-action agent permissions on your behalf."
+    : "";
   throw new Error(
-    `Plugin "${manifest.id}" requests elevated permission(s): ${missing.join(", ")}. Re-run with --yes to approve.`,
+    `Plugin "${manifest.id}" requests elevated permission(s): ${missing.join(", ")}.${approvalNote} Re-run with --yes to approve.`,
   );
 }
 

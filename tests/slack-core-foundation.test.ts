@@ -1178,6 +1178,133 @@ export default defineServerPlugin((ctx) => {
       expect(proc2.writtenLines.some((l) => l.includes("denied via slack:U_OWNER"))).toBe(true);
     });
 
+    it("guards concurrent double-taps with inFlightPluginApprovals and refuses built-in assistant sessions fail-closed", async () => {
+      const hq2Home = makeTempDir("hq2-approval-hardening-");
+      const now = new Date().toISOString();
+      const team: Team = {
+        id: "t-race",
+        name: "race",
+        boardChannel: "hq/race",
+        createdAt: now,
+      };
+      const pendingPerm: PendingInteraction = {
+        id: "i-race-1",
+        kind: "permission",
+        toolName: "Bash",
+        title: "Allow Bash?",
+        detail: "echo ok",
+        options: [
+          { id: "allow", label: "Allow once", decision: "allow" },
+          { id: "deny", label: "Deny", decision: "deny" },
+        ],
+        requestedAt: now,
+      };
+      const remoteSession: AgentSession = {
+        id: "s-remote",
+        name: "nova",
+        teamId: team.id,
+        boardProfile: "race-nova",
+        host: "builder",
+        harness: "claude",
+        settings: {},
+        cwd: hq2Home,
+        tmuxSession: "tmux-remote",
+        desiredState: "running",
+        status: "waiting_for_input",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: now,
+        lastActivityAt: now,
+        pendingInteraction: pendingPerm,
+        pendingInteractions: [pendingPerm],
+      };
+      const assistantSession: AgentSession = {
+        id: "s-assistant",
+        name: "assistant",
+        kind: "assistant",
+        host: "local",
+        harness: "claude",
+        settings: {},
+        cwd: hq2Home,
+        tmuxSession: "tmux-assistant",
+        desiredState: "running",
+        status: "waiting_for_input",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: now,
+        lastActivityAt: now,
+        pendingInteraction: pendingPerm,
+        pendingInteractions: [pendingPerm],
+      };
+      writeFileSync(
+        join(hq2Home, "state.json"),
+        JSON.stringify({ version: 1, sessions: [assistantSession], teams: [team], hosts: [] }),
+      );
+
+      const daemon = new Hq2Daemon({
+        hq2Home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({ boardConfig: {} }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+      });
+
+      // Inject remote snapshot with pending interaction so we simulate a slow remote SSH RPC
+      (
+        daemon as unknown as {
+          remoteSnapshots: Map<string, { sessions: AgentSession[]; teams: Team[] }>;
+        }
+      ).remoteSnapshots.set("builder", { sessions: [remoteSession], teams: [] });
+
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+      const respondSpy = vi
+        .spyOn(daemon, "respondSessionInteraction")
+        .mockImplementation(async () => {
+          await firstGate;
+          return { ok: true };
+        });
+
+      // 1. Assistant session is ALWAYS refused fail-closed
+      const assistantRes = await daemon.respondApprovalOnceFromPlugin({
+        sessionId: assistantSession.id,
+        interactionId: pendingPerm.id,
+        decision: "allow_once",
+        actorLabel: "slack:U_OWNER",
+      });
+      expect(assistantRes).toEqual({
+        status: "not_allowed",
+        reason: "Assistant approvals must be decided in hq2 Activity",
+      });
+      expect(respondSpy).not.toHaveBeenCalled();
+
+      // 2. Two concurrent taps on the same interactionId -> second returns "already_answered" synchronously, only 1 RPC sent
+      const p1 = daemon.respondApprovalOnceFromPlugin({
+        sessionId: remoteSession.id,
+        interactionId: pendingPerm.id,
+        decision: "allow_once",
+        actorLabel: "slack:U_OWNER",
+      });
+      const p2 = daemon.respondApprovalOnceFromPlugin({
+        sessionId: remoteSession.id,
+        interactionId: pendingPerm.id,
+        decision: "allow_once",
+        actorLabel: "slack:U_OWNER",
+      });
+
+      await expect(p2).resolves.toEqual({ status: "already_answered" });
+      expect(respondSpy).toHaveBeenCalledTimes(1);
+
+      releaseFirst();
+      await expect(p1).resolves.toEqual({ status: "answered" });
+      expect(respondSpy).toHaveBeenCalledTimes(1);
+    });
+
     it("supports CLI hq2 config pair-human and hq2 config plugin-approvals subcommands", async () => {
       const hq2Home = makeTempDir("hq2-cli-cfg-");
       const prevHome = process.env.HQ2_HOME;

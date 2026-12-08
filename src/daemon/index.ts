@@ -363,6 +363,8 @@ export class Hq2Daemon {
   private readonly recentInteractionOutcomes = new Map<string, "answered" | "withdrawn">();
   /** Tracks transient answer source (e.g. plugin actor label) while `respondApprovalOnce` answers an interaction. */
   private readonly pendingInteractionAnswerSources = new Map<string, string>();
+  /** Synchronous concurrency guard preventing double-taps from racing two `respondSessionInteraction` RPCs. */
+  private readonly inFlightPluginApprovals = new Set<string>();
   private readonly remoteProxies = new Map<string, RemoteHostProxy>();
   private readonly remoteSnapshots = new Map<string, DaemonSnapshot>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -8335,6 +8337,13 @@ export class Hq2Daemon {
     }
     const session = resolved.session;
 
+    if (session.kind === "assistant") {
+      return {
+        status: "not_allowed",
+        reason: "Assistant approvals must be decided in hq2 Activity",
+      };
+    }
+
     if (
       this.config.pluginApprovalTeamIds !== undefined &&
       (!session.teamId || !this.config.pluginApprovalTeamIds.includes(session.teamId))
@@ -8342,11 +8351,15 @@ export class Hq2Daemon {
       return { status: "not_allowed", reason: "Team is not enabled for plugin approvals" };
     }
 
+    const key = `${session.id}:${interactionId}`;
+    if (this.inFlightPluginApprovals.has(key)) {
+      return { status: "already_answered" };
+    }
+
     const liveInteractions = resolved.remoteHost
       ? (session.pendingInteractions ?? (session.pendingInteraction ? [session.pendingInteraction] : []))
       : this.protocolManager.getPendingInteractions(session.id);
     const interaction = liveInteractions.find((i) => i.id === interactionId);
-    const key = `${session.id}:${interactionId}`;
     if (!interaction) {
       const prior = this.recentInteractionOutcomes.get(key);
       if (prior === "answered") return { status: "already_answered" };
@@ -8362,11 +8375,15 @@ export class Hq2Daemon {
           reason: scope.scopeNote ?? "Broader scope approval — decide in hq2 Activity",
         };
       }
-    } else if (interaction.kind !== "permission" || !scope.denyOptionId) {
-      return {
-        status: "scope_too_broad",
-        reason: scope.scopeNote ?? "Not a permission request — decide in hq2 Activity",
-      };
+    } else if (params.decision === "deny") {
+      if (interaction.kind !== "permission" || !scope.denyOptionId) {
+        return {
+          status: "scope_too_broad",
+          reason: scope.scopeNote ?? "Not a permission request — decide in hq2 Activity",
+        };
+      }
+    } else {
+      return { status: "not_allowed", reason: "Invalid approval decision" };
     }
 
     const optionId =
@@ -8376,6 +8393,7 @@ export class Hq2Daemon {
         ? `approved once via ${actorLabel}`
         : `denied via ${actorLabel}`;
 
+    this.inFlightPluginApprovals.add(key);
     this.pendingInteractionAnswerSources.set(key, actorLabel);
     let result: import("../shared/protocol.js").RespondInteractionResult;
     try {
@@ -8388,6 +8406,7 @@ export class Hq2Daemon {
       });
     } finally {
       this.pendingInteractionAnswerSources.delete(key);
+      this.inFlightPluginApprovals.delete(key);
     }
 
     if (!result.ok) {

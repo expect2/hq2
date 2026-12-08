@@ -260,4 +260,47 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
     expect((await raw("storage.delete", { key: "token" })).ok).toBe(true);
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
+
+  it("rejects invalid respondApprovalOnce decisions fail-closed without coercing to deny, and warns on approval-control install", async () => {
+    const { calls, raw } = await setup(["approval-control"]);
+
+    for (const badDecision of ["allow_always", "allow_session", "allow", "", undefined, 123]) {
+      const res = await raw("respondApprovalOnce", {
+        sessionId: "s1",
+        interactionId: "i1",
+        decision: badDecision,
+        actorLabel: "slack:U1",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.result).toEqual({
+        status: "not_allowed",
+        reason: "Invalid approval decision",
+      });
+    }
+    expect(calls.respondApprovalOnce).toBe(0);
+
+    // Unapproved install of an approval-control plugin surfaces the explicit warning
+    const base = mkdtempSync(join(tmpdir(), "hq2-plug-approval-warn-"));
+    cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+    const pluginDir = join(base, "approver");
+    const hq2Home = join(base, "hq2-home");
+    mkdirSync(join(pluginDir, "src"), { recursive: true });
+    writeFileSync(
+      join(pluginDir, "hq2-plugin.json"),
+      JSON.stringify({
+        id: "approver",
+        name: "Approver",
+        version: "0.1.0",
+        host: "daemon",
+        permissions: ["approval-control"],
+        server: "./src/server.ts",
+      }),
+    );
+    writeFileSync(join(pluginDir, "src", "server.ts"), "export default () => {};\n");
+    await expect(
+      installPlugin(pluginDir, { hq2Home, link: false, approvePermissions: false }),
+    ).rejects.toThrow(
+      /Note: approval-control lets this plugin approve single-action agent permissions on your behalf\./,
+    );
+  });
 });

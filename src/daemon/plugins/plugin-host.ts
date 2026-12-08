@@ -732,14 +732,20 @@ export class PluginHost {
         const p = params as {
           sessionId: string;
           interactionId: string;
-          decision: "allow_once" | "deny";
+          decision: unknown;
           actorLabel: string;
         };
+        if (p?.decision !== "allow_once" && p?.decision !== "deny") {
+          return {
+            status: "not_allowed",
+            reason: "Invalid approval decision",
+          } satisfies PluginApprovalResponse;
+        }
         return await this.bridge.respondApprovalOnce({
-          sessionId: String(p?.sessionId ?? ""),
-          interactionId: String(p?.interactionId ?? ""),
-          decision: p?.decision === "allow_once" ? "allow_once" : "deny",
-          actorLabel: String(p?.actorLabel ?? pluginId),
+          sessionId: String(p.sessionId ?? ""),
+          interactionId: String(p.interactionId ?? ""),
+          decision: p.decision,
+          actorLabel: String(p.actorLabel ?? pluginId),
         });
       }
       case "getPluginApprovalConfig": {
