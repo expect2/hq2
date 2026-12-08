@@ -1488,4 +1488,78 @@ describe("Antigravity (agy) built-in loopback HTTP MCP coordination server", () 
       expect(res.content[0]?.text).toMatch(/unconfirmed/i);
     }
   });
+
+  it("stops a failed ACP startup child and isolates its late exit from a healthy replacement driver", async () => {
+    const home = makeTempDir("hq2-mcp-retry-home-");
+    const cwd = makeTempDir("hq2-mcp-retry-cwd-");
+
+    let firstChildRef: FakeAcpChild | null = null;
+    class RefusingFirstChild extends FakeAcpChild {
+      constructor() {
+        super({ autoCompletePrompts: false });
+      }
+    }
+    const failed = new RefusingFirstChild();
+    firstChildRef = failed;
+    // Override stdin handler on `failed` to reject `session/new` cleanly
+    failed.stdin.removeAllListeners("data");
+    let buf = "";
+    failed.stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString();
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        failed.receivedRpc.push(msg);
+        if (msg.method === "initialize") {
+          failed.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (msg.method === "session/new") {
+          failed.send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32000, message: "unavailable on first launch" },
+          });
+        }
+      }
+    });
+
+    const good = new FakeAcpChild({ autoCompletePrompts: false });
+    const children: FakeAcpChild[] = [failed, good];
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      tmux: makeFakeTmux(),
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: () => {
+        const next = children.shift();
+        if (!next) throw new Error("unexpected third launch");
+        return next as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const { sessions } = await daemon.createTeam({
+      name: "review",
+      cwd,
+      slots: [{ name: "reader", harness: "agy" }],
+    });
+    const s = sessions[0]!;
+    await daemon.sendInputToSession(s.id, "first");
+    await vi.waitFor(() => expect(firstChildRef!.receivedRpc.some((r) => r.method === "session/new")).toBe(true));
+    await vi.waitFor(() => expect(daemon.mcpServer.hasActiveTokenForSession(s.id)).toBe(false));
+    expect(failed.killed || failed.exitCode !== null).toBe(true);
+
+    // Retry spawns replacement driver which reaches session/prompt
+    await daemon.sendInputToSession(s.id, "retry");
+    await vi.waitFor(() => expect(good.receivedRpc.some((r) => r.method === "session/prompt")).toBe(true));
+
+    // Even if the old failed child emits a late exit, replacement driver stays busy and working!
+    failed.emit("close", 1, null);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(daemon.protocolManager.isBusy(s.id)).toBe(true);
+    expect(daemon.getSnapshot().sessions.find((row) => row.id === s.id)?.status).toBe("working");
+  });
 });
