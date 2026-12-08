@@ -6072,12 +6072,12 @@ export class Hq2Daemon {
 
   async respondSessionInteraction(
     params: import("../shared/protocol.js").RespondInteractionParams,
-  ): Promise<{ ok: boolean }> {
+  ): Promise<import("../shared/protocol.js").RespondInteractionResult> {
     const resolved = this.findSession(params.sessionId);
     if (!resolved) throw new Error(`Session "${params.sessionId}" not found.`);
     if (resolved.remoteHost) {
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
-      return await proxy.call<{ ok: boolean }>("session.respondInteraction", {
+      return await proxy.call<import("../shared/protocol.js").RespondInteractionResult>("session.respondInteraction", {
         ...params,
         sessionId: resolved.session.id,
       });
@@ -6089,6 +6089,9 @@ export class Hq2Daemon {
       comment: params.comment,
       answers: params.answers,
     });
+    if (!ok && this.protocolManager.getPendingInteractions(resolved.session.id).some(
+      (pending) => pending.id === params.interactionId,
+    )) return { ok, stillPending: true };
     return { ok };
   }
 
@@ -11635,8 +11638,11 @@ export class Hq2Daemon {
   }
 
   private broadcast(event: DaemonEvent): void {
-    // Metadata and queue updates also replace the entire assistant session on clients.
-    if (event.type === "session.updated" && event.session.kind === "assistant") {
+    // Clients replace the session on every update, including queue and metadata changes.
+    if (
+      event.type === "session.updated" &&
+      (event.session.host === this.hostAlias || event.session.host === "local")
+    ) {
       event = { ...event, session: this.enrichSessionWithPending(event.session) };
     }
     for (const peer of this.clientPeers) {

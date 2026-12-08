@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import type {
   InteractionOption,
@@ -27,6 +28,7 @@ import { detectQuotaSignalFromText } from "../quota.js";
 
 interface PendingAcpPermission {
   rpcId: string | number;
+  alwaysOptionId?: string;
   options: Array<{ optionId: string; name: string; kind: string }>;
 }
 
@@ -117,6 +119,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private pendingSessionResp: Record<string, unknown> | null = null;
   private initPromise: Promise<void> | null = null;
   private turnActive = false;
+  private cancellingTurn = false;
   private activePromptCount = 0;
   private hadPriorResolvedInTurn = false;
   private lastPriorResolvedResult: Record<string, unknown> | null = null;
@@ -360,6 +363,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     if (!this.rpc) throw new Error("ACP transport closed");
 
     this.turnActive = true;
+    this.cancellingTurn = false;
     this.hadPriorResolvedInTurn = false;
     this.lastPriorResolvedResult = null;
     this.turnStartedMs = Date.now();
@@ -462,6 +466,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
   private emitPromptCompletion(res: Record<string, unknown>): void {
     const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
+    if (stopReason === "cancelled") this.cancelPendingPermissions();
     if (this.turnToolCount === 0 && this.turnAssistantText.trim()) {
       const quotaSignal = detectQuotaSignalFromText("agy", this.turnAssistantText, {
         fromAssistantText: true,
@@ -585,7 +590,19 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
   async interruptTurn(): Promise<boolean> {
     if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
-    return this.rpc.notify("session/cancel", { sessionId: this.acpSessionId });
+    if (!this.rpc.notify("session/cancel", { sessionId: this.acpSessionId })) return false;
+    this.cancellingTurn = true;
+    this.cancelPendingPermissions();
+    return true;
+  }
+
+  private cancelPendingPermissions(): void {
+    for (const [id, pending] of this.pendingPermissions) {
+      if (this.rpc?.respondResult(pending.rpcId, { outcome: { outcome: "cancelled" } })) {
+        this.pendingPermissions.delete(id);
+        this.opts.callbacks.onInteractionResolved(id, "withdrawn");
+      }
+    }
   }
 
   respondInteraction(
@@ -594,28 +611,28 @@ export class AcpProtocolDriver implements ProtocolDriver {
   ): boolean {
     const pending = this.pendingPermissions.get(interactionId);
     if (!pending || !this.rpc) return false;
-    this.pendingPermissions.delete(interactionId);
+    const nativeOption = pending.options.find((o) => o.optionId === response.optionId);
+    const syntheticAlways = response.optionId !== undefined && response.optionId === pending.alwaysOptionId;
+    if (response.optionId !== undefined && !nativeOption && !syntheticAlways) return false;
+    if (nativeOption && response.decision && response.decision !== mapAcpOptionKind(nativeOption.kind)) return false;
+    if (syntheticAlways && response.decision && response.decision !== "allow_always") return false;
 
-    const isAlways =
-      response.optionId === "hq2_allow_always" || response.decision === "allow_always";
-    let chosenOptionId =
-      response.optionId && pending.options.some((o) => o.optionId === response.optionId)
-        ? response.optionId
-        : undefined;
+    let chosenOptionId = nativeOption?.optionId;
     if (!chosenOptionId) {
-      if (isAlways || response.decision === "allow_session") {
-        chosenOptionId =
-          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow_session")?.optionId ??
-          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow")?.optionId;
+      const allowOnce = pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow");
+      const scoped = pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow_session");
+      if (syntheticAlways || response.decision === "allow_always") {
+        chosenOptionId = (allowOnce ?? scoped)?.optionId;
+      } else if (response.decision === "allow_session") {
+        chosenOptionId = (scoped ?? allowOnce)?.optionId;
       } else if (response.decision === "allow") {
-        chosenOptionId =
-          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow")?.optionId ??
-          pending.options.find((o) => mapAcpOptionKind(o.kind) === "allow_session")?.optionId;
+        chosenOptionId = allowOnce?.optionId;
       } else if (response.decision === "deny") {
-        chosenOptionId = pending.options.find((o) => mapAcpOptionKind(o.kind) === "deny")?.optionId;
+        chosenOptionId = pending.options.find((o) => o.kind === "reject_once")?.optionId;
       }
     }
 
+    if (!chosenOptionId && response.decision !== "deny") return false;
     const ok = chosenOptionId
       ? this.rpc.respondResult(pending.rpcId, {
           outcome: {
@@ -628,6 +645,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
           outcome: { outcome: "cancelled" },
         });
 
+    if (!ok) return false;
+    this.pendingPermissions.delete(interactionId);
     const chosenOpt = pending.options.find((o) => o.optionId === chosenOptionId);
     const approved = chosenOpt ? mapAcpOptionKind(chosenOpt.kind) !== "deny" : false;
     this.opts.callbacks.onInteractionResolved(
@@ -635,11 +654,13 @@ export class AcpProtocolDriver implements ProtocolDriver {
       approved ? "approved" : "denied",
       response.comment,
     );
-    return ok;
+    return true;
   }
 
   async stop(force = false): Promise<void> {
     this.stopping = true;
+    this.cancellingTurn = true;
+    this.cancelPendingPermissions();
     if (this.turnActive && this.rpc && this.acpSessionId && !force) {
       this.rpc.notify("session/cancel", { sessionId: this.acpSessionId });
     }
@@ -862,12 +883,14 @@ export class AcpProtocolDriver implements ProtocolDriver {
     const toolCall = (params.toolCall as Record<string, unknown> | undefined) ?? {};
     const rawOptions = Array.isArray(params.options) ? params.options : [];
     const acpOptions = rawOptions
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-      .map((o, idx) => ({
-        optionId: typeof o.optionId === "string" ? o.optionId : `opt-${idx + 1}`,
-        name: typeof o.name === "string" ? o.name : `Option ${idx + 1}`,
-        kind: typeof o.kind === "string" ? o.kind : "allow_once",
-      }));
+      .filter((o): o is { optionId: string; name: string; kind: string } =>
+        typeof o?.optionId === "string" && o.optionId.length > 0 &&
+        typeof o.name === "string" && typeof o.kind === "string")
+      .map(({ optionId, name, kind }) => ({ optionId, name, kind }));
+    if (this.cancellingTurn || acpOptions.length === 0) {
+      this.rpc?.respondResult(req.id, { outcome: { outcome: "cancelled" } });
+      return;
+    }
 
     const toolName =
       (typeof toolCall.title === "string" && toolCall.title.trim()) ||
@@ -934,11 +957,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
       }
     }
 
-    const interactionId = `acp-perm-${String(req.id)}`;
-    this.pendingPermissions.set(interactionId, {
-      rpcId: req.id,
-      options: acpOptions,
-    });
+    // A JSON-RPC id is scoped to a single outstanding request on this connection.
+    // Activity clients may reconnect and submit an older request after agy reuses its id.
+    const interactionId = `acp-perm-${randomUUID()}`;
+
     const rawInput = toolCall.rawInput;
     const detail =
       typeof rawInput === "string"
@@ -958,33 +980,23 @@ export class AcpProtocolDriver implements ProtocolDriver {
             })()
           : undefined;
 
-    const options: InteractionOption[] = (() => {
-      if (acpOptions.length === 0) {
-        return [
-          { id: "allow", label: "Allow once", decision: "allow" },
-          { id: "hq2_allow_always", label: "Allow always", decision: "allow_always" },
-          { id: "deny", label: "Deny", decision: "deny" },
-        ];
-      }
-      const mapped: InteractionOption[] = acpOptions.map((o) => ({
-        id: o.optionId,
-        label: o.name,
-        decision: mapAcpOptionKind(o.kind),
-      }));
-      const hasNativeSession = mapped.some((o) => o.decision === "allow_session");
-      const alwaysOpt: InteractionOption = {
-        id: "hq2_allow_always",
-        label: hasNativeSession ? "Allow always (all)" : "Allow always",
+    const options: InteractionOption[] = acpOptions.map((o) => ({
+      id: o.optionId,
+      label: o.name,
+      decision: mapAcpOptionKind(o.kind),
+    }));
+    let alwaysOptionId: string | undefined;
+    if (options.some((o) => o.decision !== "deny")) {
+      alwaysOptionId = options.some((o) => o.id === "hq2_allow_always")
+        ? `hq2_allow_always-${interactionId}` : "hq2_allow_always";
+      const firstDeny = options.findIndex((o) => o.decision === "deny");
+      options.splice(firstDeny < 0 ? options.length : firstDeny, 0, {
+        id: alwaysOptionId,
+        label: options.some((o) => o.decision === "allow_session") ? "Allow always (all)" : "Allow always",
         decision: "allow_always",
-      };
-      const firstDenyIdx = mapped.findIndex((o) => o.decision === "deny");
-      if (firstDenyIdx >= 0) {
-        mapped.splice(firstDenyIdx, 0, alwaysOpt);
-      } else {
-        mapped.push(alwaysOpt);
-      }
-      return mapped;
-    })();
+      });
+    }
+    this.pendingPermissions.set(interactionId, { rpcId: req.id, options: acpOptions, alwaysOptionId });
 
     const proposedEdit = extractProposedEditFromToolInput(toolName, rawInput);
     const interaction: PendingInteraction = {

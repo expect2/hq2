@@ -105,6 +105,7 @@ export interface RequestReviewDialogProps {
  */
 export function RequestReviewDialog({
   request,
+  liveSession,
   stillPending,
   columns,
   rows,
@@ -178,7 +179,8 @@ export function RequestReviewDialog({
     rawOptions.length > 0
       ? rawOptions.map((o) => ({
           id: o.id,
-          label: permissionChoiceLabel(o.decision, o.label),
+          // ACP options can differ in scope even when they map to the same hq2 decision.
+          label: liveSession?.harness === "agy" ? o.label : permissionChoiceLabel(o.decision, o.label),
           tone:
             o.decision === "deny"
               ? ("danger" as const)
@@ -409,7 +411,7 @@ export function RequestReviewDialog({
   const toolName = interaction.toolName?.trim();
   const rawDetail = interaction.detail?.trim();
   const runText = rawDetail
-    ? toolName && !/^(bash|shell|exec|command)$/i.test(toolName)
+    ? toolName && toolName !== rawDetail && !/^(bash|shell|exec|command)$/i.test(toolName)
       ? `${toolName} ${rawDetail}`
       : rawDetail
     : null;

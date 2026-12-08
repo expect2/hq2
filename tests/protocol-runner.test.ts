@@ -11,6 +11,7 @@ import { CodexHarnessAdapter } from "../src/daemon/harnesses/codex.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { Hq2Client } from "../src/daemon/client.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import {
   parseAgyDiskTranscript,
@@ -97,7 +98,7 @@ function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
 function makeProtocolManager(
   hq2Home: string,
   spawnProcess: SpawnProcessFn,
-  adapter: ClaudeHarnessAdapter | CodexHarnessAdapter,
+  adapter: ClaudeHarnessAdapter | CodexHarnessAdapter | AgyHarnessAdapter,
 ) {
   return new ProtocolSessionManager(
     {
@@ -137,6 +138,42 @@ describe("Protocol-first harness command builders", () => {
     expect(start.argv).not.toContain("--permission-prompt-tool");
     expect(claude.buildResumeCommand(ctx).argv).not.toContain("--permission-prompt-tool");
   });
+
+  it.each(["team", "standalone", "assistant", "work"] as const)(
+    "passes the native %s permission policy before the ACP subcommand",
+    (role) => {
+      const agy = new AgyHarnessAdapter();
+      const session = makeSession({
+        harness: "agy",
+        kind: role === "work" || role === "assistant" ? role : "agent",
+        teamId: role === "team" || role === "work" ? "team-id" : undefined,
+        settings: {
+          permissions: "plan", sandbox: "workspace", subagents: "off", swarmsAndWorkflows: "off",
+          extraArgs: ["--settings", '{"agentMode":"auto"}'],
+        },
+      });
+      const ctx = { session, socketPath: "/tmp/s.sock", prompt: "" };
+      const { argv, acpConfig } = agy.buildProtocolCommand(ctx);
+      expect(argv).toEqual(["agy", "--settings", expect.any(String), "acp", "--stdio", "--sandbox"]);
+      const policy = JSON.parse(argv[2]!).permissions;
+      expect(acpConfig?.mode).toBe("plan");
+      expect(policy.deny).toEqual(acpConfig?.deniedTools);
+      expect(policy.deny).toEqual(expect.arrayContaining(["invoke_subagent", "define_subagent", "swarm", "run_workflow"]));
+      if (role === "work") {
+        expect(policy.allow).toBeUndefined();
+        expect(policy.deny).toEqual(expect.arrayContaining([
+          "command(hq2 spawn)", "command(hq2 work)", "command(hq2 board)", "command(vercel board)",
+          "command(hq2 send)", "command(hq2 broadcast)", "command(hq2 decision)",
+        ]));
+      } else {
+        const interactive = agy.buildResumeCommand(ctx).argv;
+        expect(argv[2]).toBe(interactive[interactive.indexOf("--settings") + 1]);
+        expect(interactive.slice(-2)).toEqual(session.settings.extraArgs);
+        expect(policy.allow.includes("command(hq2 board)")).toBe(role === "team");
+        expect(policy.allow.includes("command(hq2)")).toBe(role === "assistant");
+      }
+    },
+  );
 
   it("builds valid protocol commands for claude, agy, codex, and grok", () => {
     const claude = new ClaudeHarnessAdapter(join(tmpdir(), "hq2-proto-isolated-home"));
@@ -1016,7 +1053,9 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     let turnCount = 0;
     let activePromptReqId: number | null = null;
 
-    const spawnProcess: SpawnProcessFn = (_cmd, _args, opts) => {
+    let spawnedArgv: string[] = [];
+    const spawnProcess: SpawnProcessFn = (cmd, args, opts) => {
+      spawnedArgv = [cmd, ...args];
       proc = new FakeChildProcess(opts.stdio[0] === "pipe");
       proc.on("stdin-line", (line: string) => {
         const msg = JSON.parse(line) as Record<string, unknown>;
@@ -1115,10 +1154,12 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
       { hq2Home, spawnProcess },
     );
 
-    const session = makeSession({ id: "s-acp-1", name: "assistant", harness: "agy" });
+    const session = makeSession({ id: "s-acp-1", name: "assistant", harness: "agy", teamId: "team-id" });
     const sendPromise = manager.sendMessage(session, "Check board status");
     await new Promise((r) => setTimeout(r, 30));
 
+    expect(spawnedArgv).toEqual(["agy", "--settings", expect.any(String), "acp", "--stdio"]);
+    expect(JSON.parse(spawnedArgv[2]!).permissions.allow).toContain("command(hq2 board)");
     expect(discoveredIds).toContain("acp-conv-42");
     expect(discoveredModels).toContain("gemini-3-pro");
 
@@ -1149,6 +1190,97 @@ describe("ProtocolSessionManager (Paseo-style stdio engine)", () => {
     });
 
     await manager.stopAll();
+  });
+
+  it("routes each ACP permission to its original typed RPC and native option, including reused IDs", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-acp-routing-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const proc = new FakeChildProcess(true);
+    const rpcLog: Array<Record<string, unknown>> = [];
+    proc.on("stdin-line", (line: string) => {
+      const msg = JSON.parse(line);
+      rpcLog.push(msg);
+      if (msg.method === "initialize") proc.emitStdout({ id: msg.id, result: { protocolVersion: 1 } });
+      if (msg.method === "session/new") proc.emitStdout({ id: msg.id, result: { sessionId: "scratch" } });
+    });
+    const manager = makeProtocolManager(hq2Home, () => proc as unknown as ChildProcess, new AgyHarnessAdapter(hq2Home));
+    cleanups.push(() => manager.stopAll());
+    const session = makeSession({ harness: "agy", settings: {} });
+    await manager.sendMessage(session, "Inspect scratch.txt");
+    const toolCall = { toolCallId: "read-1", title: "Read scratch.txt", kind: "read", status: "pending" };
+    proc.emitStdout({ method: "session/update", params: { sessionId: "scratch", update: { sessionUpdate: "tool_call", ...toolCall } } });
+    expect(manager.getTranscript(session).pendingInteraction).toBeNull();
+
+    function request(id: number | string) {
+      proc.emitStdout({ id, method: "session/request_permission", params: { sessionId: "scratch", toolCall, options: [
+        { optionId: "yes-7", name: "Approve", kind: "allow_once" },
+        { optionId: "no-9", name: "Deny", kind: "reject_once" },
+      ] } });
+    }
+    request(90);
+    request("90");
+    const pending = manager.getTranscript(session).pendingInteractions!;
+    expect(pending).toHaveLength(2);
+    const [first, second] = pending;
+    const answer = (interactionId: string, optionId: string) => manager.respondInteraction(session.id, { interactionId, optionId });
+    expect(answer(second!.id, "removed-option")).toBe(false);
+    expect(answer(second!.id, "no-9")).toBe(true);
+    expect(answer(first!.id, "yes-7")).toBe(true);
+    expect(rpcLog.filter(m => m.id === "90" || m.id === 90)).toEqual([
+      { jsonrpc: "2.0", id: "90", result: { outcome: { outcome: "selected", optionId: "no-9" } } },
+      { jsonrpc: "2.0", id: 90, result: { outcome: { outcome: "selected", optionId: "yes-7" } } },
+    ]);
+
+    proc.emitStdout({
+      id: "reserved", method: "session/request_permission",
+      params: { sessionId: "scratch", toolCall, options: [
+        { optionId: "allow_always", name: "Approve once", kind: "allow_once" },
+      ] },
+    });
+    expect(answer(manager.getTranscript(session).pendingInteraction!.id, "allow_always")).toBe(true);
+    for (const id of ["scope-1", "scope-2"]) {
+      proc.emitStdout({
+        id, method: "session/request_permission",
+        params: { sessionId: "scratch", toolCall: { ...toolCall, title: "Read" }, options: [
+          { optionId: "hq2_allow_always", name: "Approve this directory", kind: "allow_always" },
+        ] },
+      });
+      const scoped = manager.getTranscript(session).pendingInteraction!;
+      expect(scoped?.options.map(o => o.id)).toHaveLength(2);
+      expect(new Set(scoped.options.map(o => o.id)).size).toBe(2);
+      expect(manager.respondInteraction(session.id, { interactionId: scoped.id, decision: "allow" })).toBe(false);
+      expect(rpcLog.some(m => m.id === id)).toBe(false);
+      expect(answer(scoped.id, "hq2_allow_always")).toBe(true);
+    }
+
+    proc.emitStdout({
+      id: "empty", method: "session/request_permission", params: { sessionId: "scratch", toolCall, options: [] },
+    });
+    expect(rpcLog.find(m => m.id === "empty")?.result).toEqual({ outcome: { outcome: "cancelled" } });
+    request(84);
+    expect(await manager.interruptTurn(session.id)).toBe(true);
+    expect(rpcLog.find(m => m.id === 84)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(manager.getTranscript(session).pendingInteraction).toBeNull();
+    request(85);
+    expect(rpcLog.find(m => m.id === 85)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+    proc.emitStdout({ id: rpcLog.find(m => m.method === "session/prompt")!.id, result: { stopReason: "cancelled" } });
+    await vi.waitFor(() => expect(manager.isBusy(session.id)).toBe(false));
+    await manager.sendMessage(session, "Inspect scratch again");
+
+    request(90);
+    expect(manager.getTranscript(session).pendingInteraction).toBeTruthy();
+    expect(answer(first!.id, "no-9")).toBe(false);
+    const current = manager.getTranscript(session).pendingInteraction!;
+    const write = vi.spyOn(proc.stdin!, "write").mockImplementationOnce(() => {
+      throw new Error("fixture write refused");
+    });
+    expect(answer(current.id, "yes-7")).toBe(false);
+    expect(manager.getTranscript(session).pendingInteraction?.id).toBe(current.id);
+    expect(answer(current.id, "yes-7")).toBe(true);
+    write.mockRestore();
+    expect(rpcLog.filter(m => m.id === 90)).toHaveLength(2);
+    expect(rpcLog.at(-1)).toEqual({ jsonrpc: "2.0", id: 90, result: { outcome: { outcome: "selected", optionId: "yes-7" } } });
+    expect(manager.getTranscript(session).pendingInteraction).toBeNull();
   });
 
   it("drives persistent Codex app-server (JSON-RPC 2.0) with approvals, questions, steer, interrupt, diffs, plan, context %, and compaction", async () => {
@@ -1671,7 +1803,7 @@ describe("Merged delivery of queued board traffic", () => {
     return { hq2Home, daemon, session, current, ...turns };
   }
 
-  async function startDaemon(hq2Home: string, options?: { listenSocket?: boolean }) {
+  async function startDaemon(hq2Home: string, options?: { listenSocket?: boolean; spawnProcess?: SpawnProcessFn }) {
     const fakeTmux = {
       ensureConfig: () => join(hq2Home, "tmux.conf"),
       listSessions: async () => [],
@@ -1695,12 +1827,92 @@ describe("Merged delivery of queued board traffic", () => {
       installGlobalHooks: false,
       watchdogIntervalMs: 60_000,
       wakeupFlushDelayMs: 10,
-      spawnProtocolProcess: turns.spawnProcess,
+      spawnProtocolProcess: options?.spawnProcess ?? turns.spawnProcess,
     });
     cleanups.push(() => daemon.shutdown({ stopSessions: true }));
     await daemon.start({ listenSocket: options?.listenSocket ?? false });
     return { daemon, turns };
   }
+
+  it("withdraws a persisted unanswered permission when its process was lost on restart", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-acp-restart-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const { daemon } = await startDaemon(hq2Home);
+    const session = makeSession({ harness: "agy", status: "completed" });
+    const historyPath = join(hq2Home, "streams", session.id + ".items.jsonl");
+    writeFileSync(historyPath, JSON.stringify({
+      id: "perm-1", kind: "permission", toolName: "Read scratch", summary: "Read scratch",
+      status: "pending", timestamp: session.createdAt,
+    }) + "\n");
+    const snap = daemon.protocolManager.getTranscript(session);
+    expect(snap.pendingInteraction).toBeNull();
+    expect(snap.items).toMatchObject([{ status: "withdrawn" }]);
+    expect(JSON.parse(readFileSync(historyPath, "utf8")).status).toBe("withdrawn");
+  });
+
+  it("keeps ACP controls actionable across queue broadcasts and a foreground result until the transport closes", async () => {
+    const hq2Home = mkdtempSync(join("/tmp", "hq2-acp-controls-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const proc = new FakeChildProcess(true);
+    let promptId: number | undefined;
+    proc.on("stdin-line", (line: string) => {
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+      } else if (msg.method === "session/new") {
+        proc.emitStdout({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "scratch" } });
+      } else if (msg.method === "session/prompt") {
+        promptId = msg.id;
+      }
+    });
+    const { daemon } = await startDaemon(hq2Home, {
+      listenSocket: true,
+      spawnProcess: () => proc as unknown as ChildProcess,
+    });
+    const client = new Hq2Client({ hq2Home, autoStart: false });
+    cleanups.push(() => client.close());
+    await client.connect();
+    const updates: AgentSession[] = [];
+    client.onEvent(event => {
+      if (event.type === "session.updated") updates.push(event.session);
+    });
+    const session = await daemon.createSession({ name: "scratch", harness: "agy", cwd: hq2Home, prompt: "Inspect scratch" });
+    await vi.waitFor(() => expect(promptId).toBeDefined());
+    const current = () => daemon.getSnapshot().sessions.find(s => s.id === session.id)!;
+    for (const id of ["req-A", "req-B"]) {
+      proc.emitStdout({
+        jsonrpc: "2.0", id, method: "session/request_permission",
+        params: {
+          sessionId: "scratch", toolCall: { toolCallId: id, title: "Read scratch" },
+          options: [{ optionId: "read-once", name: "Allow read", kind: "allow_once" }],
+        },
+      });
+    }
+    const ids = current().pendingInteractions!.map(interaction => interaction.id);
+    expect(ids).toHaveLength(2);
+    await daemon.sendInputToSession(session.id, "queued work", { textOnly: true });
+    await vi.waitFor(() => expect(updates.find(s => s.id === session.id && s.queuedMessagesCount === 1))
+      .toMatchObject({ pendingInteractions: ids.map(id => ({ id })) }));
+    proc.emitStdout({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(daemon.protocolManager.getTranscript(session).turnStartedAt).toBeUndefined());
+    client.close();
+    const restored = (await client.snapshot()).sessions.find(s => s.id === session.id);
+    expect(restored).toMatchObject({
+      status: "waiting_for_input", pendingInteractions: ids.map(id => ({ id })),
+    });
+    expect(await client.call("session.respondInteraction", {
+      sessionId: session.id, interactionId: ids[1], optionId: "read-once",
+    })).toEqual({ ok: true });
+    expect(proc.writtenLines.map(line => JSON.parse(line))).toContainEqual({
+      jsonrpc: "2.0", id: "req-B", result: { outcome: { outcome: "selected", optionId: "read-once" } },
+    });
+    expect(daemon.protocolManager.popQueuedMessage(session.id)).toBe("queued work");
+    proc.finish();
+    expect(current().pendingInteraction).toBeFalsy();
+    expect(current().status).toBe("completed");
+    expect((await daemon.getSessionTranscript(session.id)).items.filter(i => i.kind === "permission"))
+      .toMatchObject([{ status: "withdrawn" }, { status: "approved" }]);
+  });
 
   it.each(["before", "after"] as const)(
     "keeps a background Claude request arriving %s the foreground result actionable",
