@@ -4,6 +4,9 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { Hq2Client } from "../src/daemon/client.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import { TmuxController } from "../src/daemon/tmux.js";
 import {
   buildSshAttachArgs,
   buildSshBootstrapCommand,
@@ -18,7 +21,13 @@ import {
   wrapRemoteLoginShell,
 } from "../src/daemon/ssh-host.js";
 import { shellQuote } from "../src/daemon/tmux.js";
-import type { DaemonSnapshot, HostConfig } from "../src/shared/protocol.js";
+import type {
+  AgentSession,
+  DaemonSnapshot,
+  HostConfig,
+  Hq2DaemonState,
+  PendingWorkCleanupRequest,
+} from "../src/shared/protocol.js";
 import {
   HQ2_DAEMON_HANDSHAKE_PREFIX,
   type Hq2HandshakePayload,
@@ -226,7 +235,9 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     expect(client1.handshake.pid).toBe(daemonPid);
     expect(client2.handshake.pid).toBe(daemonPid);
     expect(client1.handshake.capabilities).toContain("stdio-socket-bridge");
+    expect(client1.handshake.capabilities).toContain("teleport-v1");
     expect(client2.handshake.capabilities).toContain("stdio-socket-bridge");
+    expect(client2.handshake.capabilities).toContain("teleport-v1");
 
     // Mutate daemon state through client 1 so we can verify state persists across reconnects
     await client1.peer.call("workspace.setLastConversation", {
@@ -658,7 +669,217 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
     expect(snap.hostAlias).toBe("prev-box");
     expect(proxy.handshake?.previewMode).toBe(true);
     expect(proxy.hasCapability("stdio-socket-bridge")).toBe(true);
+    expect(proxy.hasCapability("teleport-v1")).toBe(true);
     expect(proxy.state.status).toBe("connected");
     expect(proxy.state.lastError).toBeUndefined();
+  }, 20_000);
+
+  it("merges remote work.list and forwards work.cleanupAnswer while preserving requests when remote is offline", async () => {
+    const base = mkdtempSync(join("/tmp", "hq2-remote-helper-hub-"));
+    const localHome = join(base, "local-hq2");
+    const remoteHome = join(base, "remote-hq2");
+    mkdirSync(localHome, { recursive: true });
+    mkdirSync(remoteHome, { recursive: true });
+
+    const now = new Date().toISOString();
+    const remoteWorkSession: AgentSession = {
+      id: "s_remote_work",
+      name: "work-r1",
+      kind: "work",
+      title: "Remote helper task",
+      host: "remote",
+      harness: "claude",
+      settings: {},
+      cwd: join(base, "wt-r1"),
+      repoRoot: base,
+      tmuxSession: "hq2-work-r1",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: now,
+      lastActivityAt: now,
+      lastMessageAt: now,
+      work: {
+        workId: "w_rem01",
+        title: "Remote helper task",
+        brief: "Run checks on remote host",
+        ownerSessionId: "s_owner",
+        ownerName: "miles",
+        worktreePath: join(base, "wt-r1"),
+        branch: "hq2-work/w_rem01",
+        baseRef: "main",
+        state: "review",
+        subagentsAllowed: false,
+        passSeq: 1,
+      },
+    };
+    const cleanupReq: PendingWorkCleanupRequest = {
+      id: "work-cleanup-w_rem01",
+      workId: "w_rem01",
+      workSessionId: remoteWorkSession.id,
+      workTitle: "Remote helper task",
+      ownerSessionId: "s_owner",
+      ownerName: "miles",
+      host: "remote",
+      worktreePath: join(base, "wt-r1"),
+      branch: "hq2-work/w_rem01",
+      baseRef: "main",
+      dirty: true,
+      unmerged: true,
+      reason: "Uncommitted changes",
+      requestedAt: now,
+    };
+    const remoteSeed: Hq2DaemonState = {
+      version: 1,
+      sessions: [remoteWorkSession],
+      teams: [],
+      hosts: [],
+      pendingWorkCleanups: [cleanupReq],
+    };
+    writeFileSync(join(remoteHome, "state.json"), `${JSON.stringify(remoteSeed, null, 2)}\n`, "utf8");
+
+    const makeFakeReg = () => {
+      const r = new HarnessRegistry();
+      r.probeAll = async () => [];
+      return r;
+    };
+
+    const remoteDaemon = new Hq2Daemon({
+      hq2Home: remoteHome,
+      hostAlias: "remote",
+      registry: makeFakeReg(),
+      tmux: new TmuxController({ socketName: `hq2-rh-rem-${process.pid}-${Date.now()}`, hq2Home: remoteHome }),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+
+    let offline = false;
+    const disconnects = new Set<() => void>();
+    const spawnTransport = (): ChildProcess => {
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      const stderr = new PassThrough();
+      if (offline) {
+        setImmediate(() => {
+          stderr.write("ssh: connection refused\n");
+          stderr.end();
+          s2c.end();
+          c2s.end();
+        });
+        return Object.assign(new PassThrough(), {
+          stdin: c2s,
+          stdout: s2c,
+          stderr,
+          kill: () => true,
+        }) as unknown as ChildProcess;
+      }
+      let closed = false;
+      const disconnect = () => {
+        if (closed) return;
+        closed = true;
+        disconnects.delete(disconnect);
+        serverPeer.dispose(new Error("disconnected"));
+        s2c.end();
+        c2s.end();
+        stderr.end();
+      };
+      disconnects.add(disconnect);
+      const serverPeer = new NdjsonRpcPeer(c2s, s2c, {
+        role: "server",
+        onRequest: (m, p) =>
+          (
+            remoteDaemon as unknown as {
+              handleRpcRequest: (method: string, params: unknown) => Promise<unknown>;
+            }
+          ).handleRpcRequest(m, p),
+      });
+      setImmediate(() => {
+        if (!closed) {
+          serverPeer.sendHandshake({
+            version: "0.1.0",
+            protocolVersion: 1,
+            pid: process.pid,
+            platform: process.platform,
+            hostAlias: "remote",
+            capabilities: ["stdio-socket-bridge"],
+          });
+        }
+      });
+      return Object.assign(new PassThrough(), {
+        stdin: c2s,
+        stdout: s2c,
+        stderr,
+        kill: () => {
+          disconnect();
+          return true;
+        },
+      }) as unknown as ChildProcess;
+    };
+
+    const localDaemon = new Hq2Daemon({
+      hq2Home: localHome,
+      hostAlias: "local",
+      registry: makeFakeReg(),
+      tmux: new TmuxController({ socketName: `hq2-rh-loc-${process.pid}-${Date.now()}`, hq2Home: localHome }),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnRemoteTransport: spawnTransport,
+    });
+
+    cleanups.push(async () => {
+      await localDaemon.shutdown({ stopSessions: true });
+      await remoteDaemon.shutdown({ stopSessions: true });
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    await remoteDaemon.start({ listenSocket: false });
+    await localDaemon.start({ listenSocket: false });
+    await localDaemon.addHost(
+      { alias: "remote", target: "ops@remote.tailnet", addedAt: now },
+      { skipBootstrap: true },
+    );
+
+    // 1. Hub work.list includes remote helper tagged with host: "remote"
+    const works = await localDaemon.listWorks({ includeDone: true });
+    expect(works.map((w) => ({ workId: w.workId, host: w.host }))).toContainEqual({
+      workId: "w_rem01",
+      host: "remote",
+    });
+
+    // 2. Hub snapshot merges remote pendingWorkCleanups
+    expect(localDaemon.getSnapshot().pendingWorkCleanups?.map((c) => c.id)).toContain(
+      "work-cleanup-w_rem01",
+    );
+
+    // 3. Offline remote: answering cleanup fails safely & preserves remote cleanup untouched
+    offline = true;
+    for (const d of [...disconnects]) d();
+    await new Promise((r) => setTimeout(r, 30));
+    const offlineRes = await localDaemon.respondWorkCleanup({
+      requestId: "work-cleanup-w_rem01",
+      action: "keep",
+    });
+    expect(offlineRes.ok).toBe(false);
+    expect(remoteDaemon.getSnapshot().pendingWorkCleanups?.map((c) => c.id)).toEqual([
+      "work-cleanup-w_rem01",
+    ]);
+
+    // 4. Reconnect remote: answering cleanup forwards to remote and resolves it cleanly
+    offline = false;
+    await localDaemon["remoteProxies"].get("remote")!.connect();
+    const okRes = await localDaemon.respondWorkCleanup({
+      requestId: "work-cleanup-w_rem01",
+      action: "keep",
+    });
+    expect(okRes.ok).toBe(true);
+    expect(remoteDaemon.getSnapshot().pendingWorkCleanups ?? []).toHaveLength(0);
+    expect(localDaemon.getSnapshot().pendingWorkCleanups ?? []).toHaveLength(0);
   }, 20_000);
 });
