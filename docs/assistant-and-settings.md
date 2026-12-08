@@ -1,76 +1,140 @@
-# `hq2` Assistant & Unified Settings
+# hq2 Assistant & Settings
 
-`hq2` ships with an isolated, built-in **Assistant (`s`)** and a single **Settings modal (`S`)** so you can inspect logs, tune configuration, file bug reports, or modify `hq2` itself without leaving the cockpit.
-
-![hq2 Assistant diagnosing daemon logs and presenting a redacted GitHub bug report for human review](./assets/screenshot-assistant.png)
-
-*Note: this screenshot predates the current interface; the text below describes current behaviour.*
+hq2 has a built-in **assistant** for questions about hq2 itself, and one **Settings** dialog for configuration. This page also covers appearance preferences, quota handling and push notifications.
 
 ---
 
-## Built-in `hq2` Assistant (`s`)
+## The hq2 assistant
 
-Press **`s`** to open the dedicated Assistant tab.
+Select **hq2** in the sidebar (just under Activity), or pick `hq2 (assistant)` in the Ctrl+K palette. Type in the message box and press `↵ send`.
 
-- **Pick any installed CLI:** Choose `claude`, `codex`, `agy`, or `grok` during first-time setup (or change it anytime in `S → Assistant`). The Assistant is isolated from your project teams and `hq2 peers`.
-- **Logs & diagnostics:** Knows `hq2`'s architecture, configuration, and log commands:
-  ```bash
-  hq2 diag
-  hq2 logs --daemon
-  hq2 logs --tui
-  hq2 logs --stream <session-id>
-  hq2 logs --grep <pattern>
-  ```
-- **Guarded self-edits:** The Assistant can read `hq2`'s source freely, and asks for explicit interactive approval (**`y`** once · **`a`** for session · **`n`** deny) before modifying `hq2` source files or reloading `hq2d`. Revoke session authorization anytime with **`g`**.
-- **Redacted GitHub bug reports (`hq2 bug-report`):** Drafts structured reports with environment details and log excerpts, automatically redacts secrets, API keys, home paths, emails, SSH targets, and private Board/repo identifiers, saves a local draft in `~/.hq2/bug-reports/`, and prompts for your review (**`y`** Submit · **`e`** Edit · **`n`** Cancel) before creating an issue on [`expect2/hq2`](https://github.com/expect2/hq2/issues) via `gh` (with browser fallback).
+- Your message shows at once. The reply appears in the chat as it arrives; you don't need to leave and come back.
+- While the assistant works, `hq2 is typing…` shows above the message box, and the sidebar row says `typing…`.
+- If it's busy, a note says what happens to your message: `hq2 assistant is busy · reads this after this step`, or `… reads this when done`.
+- The assistant runs your choice of `claude`, `codex`, `agy` or `grok` (Settings → Assistant).
 
----
+It knows hq2's commands, config and logs:
 
-## Making `hq2` Change Itself
+```bash
+hq2 diag                     # daemon, harness, Board and log health
+hq2 logs                     # daemon log (--tui, --stream <session-id>, --grep <pattern>, -n N)
+hq2 assistant status         # also: set-harness <h> | send | reset
+```
 
-Inspired by DHH's [Omarchy](https://omarchy.org), `hq2` is designed to stay open and malleable—not just via Markdown templates (`T`) and GitHub plugins (`P`), but by letting you reshape `hq2` directly from inside the app:
+### Making hq2 change itself
 
-1. Press **`s`** to open the **hq2 Assistant** (or configure your local checkout path under **`S` Settings → Assistant → hq2 Source Repo** if not auto-detected).
-2. Describe the tweak you want (a new shortcut, different sidebar sorting, custom TUI layout, or daemon behavior).
-3. The Assistant explores the repo in read-only mode, proposes its plan, and raises an inline **Code Edit Authorization** banner before touching any file:
-   - **`y`** — approve once (auto-relocks when the task finishes)
-   - **`a`** — approve for the current session (press **`g`** anytime to revoke)
-   - **`n`** — deny (or switch `hq2 Code Edits` to `read-only` in `S → Assistant` to lock edits permanently)
-4. Once approved, it edits the TypeScript/TSX source, runs typecheck/tests/build (`dist/cli.mjs` updates immediately for new TUI windows), and reloads `hq2d` only if daemon code changed.
+The assistant can read hq2's source at any time. Before it edits hq2's files it asks first, and the request shows in **Activity → NEEDS YOU** as `Code edit request`. To lock edits for good, set **hq2 Code Edits** to `read-only` in Settings → Assistant.
 
----
+### Bug reports
 
-## Unified Settings (`S`)
+```bash
+hq2 bug-report --title "..." [--summary "..."]
+```
 
-Press **`S`** (or jump directly with a shortcut) to manage everything from one 2-pane Settings modal:
+The assistant drafts a report with environment details and log excerpts. It removes secrets, API keys, home paths, emails, SSH targets and private Board or repo names, and saves the draft in `~/.hq2/bug-reports/`. Nothing is filed until you approve it.
 
-| Section | Direct Key | Manages |
-| --- | --- | --- |
-| **Assistant** | `S` | Assistant harness, model, effort, `hq2` code-edit policy, source repo path, bug-report repo, default harness |
-| **Appearance** | — | Theme (`obsidian` · `high-contrast` · `soft`) with a live preview, mouse support (on by default), reduced motion |
-| **Board** | `B` | Vercel CLI auth (`L` to login), team `--scope`, board name/URL, auto-create (`Ctrl+N`), global vs. repo config |
-| **Templates** | `T` | Preview, edit (`e` user / `E` repo), create (`n`), or reset (`r`) cooperation models and system prompts |
-| **Plugins** | `P` | Install (`i`), enable/disable (`Space`), and remove (`x`) GitHub or local plugins |
-| **Hosts** | `H` | Add (`a`), inspect RTT/available harnesses, and remove (`x`) remote SSH hosts |
-
-In the section list use `↑`/`↓` and `Enter` (or `→`) to open a section; `Esc` goes back to the list, and `Esc` again closes Settings. Form fields show a focus rail (`▎`) on the active row; cyclers read `‹ value ›` and change with `←`/`→` (or `Space`).
-
-### Appearance
-
-Appearance preferences are client-local: they are saved to `~/.hq2/tui.json` (under `HQ2_HOME` if set) and never sent to `hq2d`. Changes apply immediately — no save step.
-
-- **Theme** — `obsidian` (default), `high-contrast` (brighter text and rules) or `soft` (gentler ink, slightly lifted panels). Every theme keeps the same pure-black `#0a0a0c` ground and the brand accents; only the neutral surfaces and text greys change. A preview row shows the theme's surfaces and accents.
-- **Mouse support** — off by default. When on, the terminal stops doing plain drag-to-select inside `hq2`: hold `Shift` (or `Option`, depending on your terminal) while dragging to select text. Takes effect the next time you launch `hq2`.
-- **Reduced motion** — freezes spinners, shimmer and pulse bars into static glyphs.
-
-Environment overrides always win over `tui.json`: `HQ2_THEME=<name>`, `HQ2_MOUSE=1|0` and `HQ2_REDUCED_MOTION=1|0`. While one is set, Settings shows the setting as *pinned by* that variable and won't change it.
+> Answering code-edit and bug-report requests (`y` once · `a` for the session · `n` deny; `e` to edit a bug report) currently works on the classic screen: `hq2 --legacy`.
 
 ---
 
-## Persistence & Boot Recovery
+## Settings
 
-- **`hq2d` background daemon:** Closing the TUI (`q`) never stops your agents. You can attach multiple `hq2` windows at once.
-- **Reboot persistence:** `hq2` installs a user service (`LaunchAgent` on macOS, `systemd --user` on Linux) so running sessions resume automatically after a reboot, protected by a crash circuit breaker.
+Press `S` in the sidebar, pick **Settings** at the bottom of the sidebar, or type `/settings`. Settings opens on Appearance.
+
+| Section | What it holds |
+| --- | --- |
+| **Assistant** | Assistant harness, model and effort; hq2 Code Edits; hq2 Source Repo; Bug Report Repo; Default Harness for new agents |
+| **Appearance** | Theme, mouse support, reduced motion |
+| **Board** | Vercel login, team scope, board name or URL, global or repo config |
+| **Templates** | Cooperation models and system prompts |
+| **Plugins** | Installed plugins |
+| **Hosts** | Remote SSH hosts ([Remote SSH Hosts](./remote-hosts.md)) |
+
+Use `↑↓` and `↵` to open a section, `esc` to go back to the list, and `esc` again to close. Values that cycle change with `←→` (or `space` for on/off).
+
+### Team settings
+
+Type `/team-settings` in a team, or pick `Team settings: #my-team` in the Ctrl+K palette.
+
+- **Subagents** — whether the team's agents may use their harness's own subagents. `default (on)`, `on` or `off`. Idle agents pick it up right away; busy ones the next time they start.
+- **Helpers may use subagents** — the same switch for helpers the team's agents start with `hq2 spawn`. The default follows the team's Subagents value.
+
+Helpers can never run `hq2 spawn` themselves. Keys: `↑↓ move  ←→ toggle  ↵ save  esc cancel`.
+
+From the command line:
+
+```bash
+hq2 team settings my-team                                   # show
+hq2 team settings my-team --subagents off
+hq2 team settings my-team --ephemeral-subagents on          # on | off | inherit
+```
+
+---
+
+## Appearance and `tui.json`
+
+Appearance changes apply at once. They are saved in `~/.hq2/tui.json` (under `HQ2_HOME` if set), stay on this machine, and are never sent to hq2d.
+
+- **Theme** — `obsidian` (default), `high-contrast` or `soft`. Every theme keeps the pure-black ground and the brand colours; only the grey surfaces and text change.
+- **Mouse support** — on by default: wheel scrolling and clicking. While it's on, hold `Shift` (or `Option`, depending on your terminal) to drag-select text. Applies on the next launch.
+- **Reduced motion** — stops spinners and animated bars.
+
+Environment variables always win over `tui.json`:
+
+```bash
+HQ2_THEME=high-contrast hq2
+HQ2_MOUSE=0 hq2              # 1 or 0
+HQ2_REDUCED_MOTION=1 hq2     # 1 or 0
+```
+
+While one is set, Settings shows that value as `pinned by HQ2_…` and won't change it.
+
+---
+
+## Quota
+
+When a harness nears or hits its usage limit, hq2 tells the team instead of letting the agent stall.
+
+- At 90% use, hq2 posts a `[quota warning]` notice in the team.
+- When the limit is hit, the agent shows as `out of quota`. hq2 posts a `[quota]` notice with the reset time and suggests teammates who can take over. After the reset, hq2 wakes the agent again.
+
+```bash
+hq2 quota                        # current limits, reset times and waiting agents
+hq2 quota clear claude           # clear a limit now and resume its agents (--no-resume to skip)
+```
+
+The `quota` block in `~/.hq2/config.json` can turn this off or change it: `enabled`, `warningThresholdPct`, `resetBufferSeconds`, `notifyTeamChannel`, `autoResumeOnReset`.
+
+---
+
+## Push notifications (`hq2 notify`)
+
+Agents can send you a push notification through [ntfy](https://ntfy.sh), plus an optional macOS banner.
+
+```bash
+hq2 notify setup                 # creates a topic; prints what to subscribe to
+hq2 notify test                  # check delivery on your phone and Mac
+hq2 notify allow my-team         # let an agent or a whole team notify you
+```
+
+Then install the ntfy app on your phone and subscribe to the printed topic.
+
+Setup options: `--topic`, `--server`, `--token`, `--no-macos`, `--max-per-hour N` (default 5 per agent). Other commands: `hq2 notify status`, `hq2 notify revoke <agent-or-team>`.
+
+An agent sends with:
+
+```bash
+hq2 notify "Deploy finished" --title "my-team" --priority high   # low | normal | high | urgent
+```
+
+If the agent isn't allowed yet, it waits for you, and the request shows in **Activity → NEEDS YOU** as `Notification permission`. `hq2 notify allow` approves it. An agent can also ask ahead of time with `hq2 notify request --reason "..."`. Agents can't run `setup`, `status`, `allow`, `revoke` or `test`.
+
+---
+
+## Persistence
+
+- Closing hq2 (`/quit`) never stops your agents. They run in hq2d, and you can open several hq2 windows at once.
+- hq2 installs a user service (a LaunchAgent on macOS, `systemd --user` on Linux), so hq2d and its agents come back after a reboot.
 
 ---
 

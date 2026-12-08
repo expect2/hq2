@@ -360,6 +360,8 @@ hq2 plugin list | update [id] | disable <id> | remove <id>
 
 ## 9. TUI Design & Keyboard Ergonomics
 
+> **Historical:** sections 9.1–9.2 describe the original tabbed screen, still available with `hq2 --legacy`. The default screen (sidebar of teams and agents, team pages of threads, Activity) is described in [navigation-and-shortcuts.md](./navigation-and-shortcuts.md).
+
 ### 9.1 Layout & Visual Tokens (Pure Black)
 - **Palette (`src/tui/theme.ts`, read live via `T.x` from `src/tui/tokens.ts`):** pure-black ground `paper: "#0a0a0c"` in every theme; neutral surfaces and borders from the active theme (default `obsidian`: pane `#101014`, elevated `#19191f`, selection `#27272f`, border `#2e2e38`, borderStrong `#444452`; ink `#ededf0`, dim `#a4a4b0`, muted `#90909c`, faint `#5c5c68`). Brand trail accents are identical in every theme: mint `working` (live / success), gold `warn` (needs-you / warning only), coral `danger` (error / destructive), `focus` / `link` `#6c92ff`, cobalt `#3d6bff` (brand trail only).
 - **Chrome:** a one-row header (wordmark, tabs `a Agents · b Board · s Assistant` plus plugin views, attention count), hairline-separated panes, rounded borders only for floating elements (composers, dialogs, toasts), and one global footer hint strip with two-tone `key label` hints (never `[k]` brackets) that adapts to the current mode: **TYPING** (composer focused), **READER** (less-style reading) or **KEYS** (single-key shortcuts).

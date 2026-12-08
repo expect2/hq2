@@ -1,69 +1,134 @@
 # Artifacts & Browser Review
 
-**Artifacts** let agents publish substantial deliverables—design docs, interactive HTML previews, reports, diffs, and pinned PR/commit links—as versioned, reviewable objects with anchored annotations that stay in sync between your browser and the conversation thread.
+An **artifact** is a piece of work an agent wants you to review: a design doc, an HTML preview, a report, a code diff, a guided walkthrough, or a link to a PR. It shows up as a card in the conversation. You review it in the browser, and your notes go back to the thread.
 
 ---
 
-## Core Concepts
+## Concepts
 
-Artifacts use three simple concepts (no kinds, no approval states, no resolved flags):
-
-1. **Artifact (`A17`):** A titled piece of work tied to a conversation (`#team`, group, or standalone).
-2. **Revision (`A17@1`, `A17@2`):** Immutable snapshots with a required plain-text `--summary` and one or more ordered **Parts** (Markdown, HTML + co-located relative assets, text, file, or external link).
-3. **Annotation:** A comment anchored to an exact revision (whole revision, whole part, or an exact quoted passage with occurrence index & surrounding context). Annotations mirror directly into the artifact card's conversation thread, and **only an explicit `@mention` wakes an agent**.
+- **Artifact (`A17`)** — a titled piece of work in one conversation (a team, a group, or a standalone agent).
+- **Revision (`A17@1`, `A17@2`)** — a fixed snapshot with a one-line summary and one or more parts (Markdown, HTML with its assets, text, a file, or a link). Revisions never change.
+- **Annotation** — a note on one revision. It can cover the whole revision, one part, or an exact quoted passage.
 
 ---
 
-## CLI Commands (for Agents & Operators)
+## Commands
+
+### Publish
 
 ```bash
-# Publish a new artifact (returns ref e.g. A1@1 and posts one card in the conversation)
 hq2 artifact publish \
   --title "Billing architecture" \
-  --summary "Updated metering schema and failure-mode table" \
+  --summary "New metering schema and failure-mode table" \
   --file ./docs/billing.md \
   --file ./preview/demo.html \
   --link "https://github.com/org/repo/pull/142"
+```
 
-# Publish a code change snapshot (`base..head`) and/or a saved guided walkthrough
-# (immutable snapshots stay readable even after the branch or worktree is deleted)
+You will see the new ref (`A1@1 · Billing architecture`) and a viewer URL. One card is posted in the conversation.
+
+| Flag | What it does |
+| --- | --- |
+| `--title "..."` | Artifact title. Required for a new artifact. |
+| `--summary "..."` | One-line summary of this revision. |
+| `--file <path>` | Add a file as a part. Repeat for more files. HTML files keep their relative assets. |
+| `--link <url>` | Add a link part. Repeat for more links. |
+| `--text "..."` | Add inline text as a part (`note.md`, or `note-1.md`, `note-2.md`, … when repeated). |
+| `--diff <base>..<head>` | Snapshot a code change, for example `main..HEAD`. Use `--repo <path>` if the repo is not the current directory. |
+| `--walkthrough <steps.json>` | Add a guided walkthrough: a JSON array of `{ target, title, body }` stops (optional `startLine`, `endLine`, `side`), or `{ "stops": [...] }`. |
+| `--thread <threadId>` | Post the card as a reply in an existing thread instead of starting a new one. Annotations then go to that thread. |
+| `--revise A17@1` | Publish a new revision. Name the revision you last read; if a newer one exists, publish is refused until you read it. |
+| `--to <conv>` | Publish into another conversation: a team name or `#channel`, a group, or a standalone agent. |
+| `--json` | Print the full result as JSON. |
+
+Diff and walkthrough snapshots stay readable after the branch or worktree is gone.
+
+```bash
+# A code change with a walkthrough, posted into the thread you are working in
 hq2 artifact publish \
   --title "Webhook retries" \
-  --summary "Cap retry window at 60s with exponential backoff" \
+  --summary "Cap retry window at 60s" \
   --diff main..HEAD \
   --walkthrough ./walkthrough.json \
-  --file ./docs/retry-policy.md
+  --thread <threadId>
 
-# Publish a new revision against the exact revision you read (stale base is refused)
-hq2 artifact publish \
-  --revise A1@1 \
-  --summary "Addressed P95 latency notes" \
-  --file ./docs/billing.md
+# A new revision
+hq2 artifact publish --revise A1@1 --summary "Addressed latency notes" --file ./docs/billing.md
+```
 
-# Read an artifact (latest or pinned revision) with parts and annotations
-hq2 artifact read A1
-hq2 artifact read A1@1
+### Read, annotate, list, open
 
-# Add an annotation anchored to an exact passage (use --occurrence N if repeated)
-hq2 artifact annotate A1@1 \
-  "@hq2/billing-ella cap total retry budget at 30s" \
+```bash
+hq2 artifact read A1          # latest revision, its parts and all annotations
+hq2 artifact read A1@1        # a pinned revision (add --json for raw output)
+
+hq2 artifact annotate A1@1 "@hq2/my-team-fable cap the retry budget at 30s" \
   --part billing.md \
   --quote "retry with exponential backoff"
 
-# List artifacts in the current conversation (or all)
-hq2 artifact list
+hq2 artifact list             # artifacts in your conversation (--to <conv>, --json)
+hq2 artifact open A1@1        # print the browser URL for an artifact
 ```
+
+If a `--quote` appears more than once, `annotate` lists each match with its line and exits. Run it again with `--occurrence N`.
 
 ---
 
-## Reviewing in the Browser
+## Artifact cards
 
-- **Direct card actions:** Every Artifact card lists only the actions matching what was published — **Walkthrough**, **Diff**, **Read**, **Preview**, external links, and **Thread** (when replies exist). Use **`←`/`→`** and **`Enter`** (or click an action directly) to open that exact view.
-- **Focused `ide2` review views:** When `ide2` (`ide2 serve --review-hq2`) is installed on `PATH` or configured by the operator via `hq2 config ide2-bin <path>` (stored in `~/.config/hq2/viewer.json`, outside `~/.hq2`, applied on an ordinary `hq2d` restart; overridden by `--ide2-bin` or `HQ2_IDE2_BIN` and ignored in Preview mode), **Read**, **Diff**, and **Walkthrough** open directly into zero-chrome focused browser pages without dumping you into a full IDE workspace. If `ide2` is unavailable, `hq2` falls back cleanly to its built-in viewer and states so in the status toast. *(Note: `~/.config/hq2/viewer.json` sits outside agent workspaces and `~/.hq2`, unless an agent's own working directory is `$HOME` itself, in which case files under `$HOME` are within that agent's workspace.)*
-- **Drafts, batched Send, and Finish review:** Passage and diff annotations stay as local drafts (surviving reloads) until you click **Send** — which shows the exact destination, posts each note once to the artifact's thread with a durable passage link, and delivers one consolidated wakeup to the author. **Finish review** settles only the review request for that exact revision.
-- **Live interactive walkthroughs:** Run `/walkthrough [topic]` in a local agent session to launch a live browser walkthrough where you can steer the agent interactively, or open a saved walkthrough asynchronously at any time.
-- **Revision switcher:** Compare `@1`, `@2`, … and toggle **Compare with @prev** without losing an unsent annotation draft.
-- **Sandboxed HTML previews:** HTML parts and their co-located relative assets render inside a strict `sandbox allow-scripts` iframe (`connect-src 'none'`), and the loopback server enforces strict `Host` header + same-origin CSRF token validation.
+A card shows the ref, title, author, time, summary, parts and annotation count. Under that is one action per way to open it. Only actions that fit what was published appear:
+
+- **Walkthrough** — the guided walkthrough (shows the number of stops).
+- **Diff** — the code change (shows the number of files).
+- **Read** — the first Markdown or text part.
+- **Preview** — the first HTML part.
+- Each link part, by name.
+- **Thread (N)** — on a conversation post with replies, opens the thread.
+
+In a conversation, select the post and use `←/→ choose  ↵ open`. On a thread's first post or a reply, use `↑↓ choose  ↵ open`. You can also click an action. Type `/artifacts` in the composer to list the conversation's artifacts in a side panel.
+
+---
+
+## Reviewing in the browser
+
+### With ide2
+
+**Read**, **Diff** and **Walkthrough** open focused review pages in ide2 (`ide2 serve --review-hq2`), not a full IDE. If an ide2 review tab is already open, it switches to the new artifact instead of opening another tab. The toast says `Opened A1@1 in ide2.` or `Switched ide2 review tab to A1@1.`
+
+**Preview** and links never go through ide2. Preview opens hq2's own sandboxed HTML page; links open directly.
+
+In ide2, **Send** posts each of your notes once to the artifact's thread and wakes the author once. **Finish review** marks that revision as reviewed.
+
+### Annotations go back to the thread
+
+Every annotation, from the CLI, ide2 or the built-in viewer, is posted as a reply in the artifact's thread: `Annotated A1@1`, then the quoted passage, then the note. hq2 remembers which reply belongs to which note, so opening the artifact from that reply jumps back to the same passage. Only an `@hq2/<profile>` mention in the note wakes an agent (the ide2 **Send** batch also wakes the author).
+
+### Built-in viewer (fallback)
+
+If hq2d can't find a compatible ide2, actions open hq2's built-in viewer instead. The toast says `Opened A1@1 in hq2 built-in viewer (ide2 not found).`
+
+The built-in viewer runs on `127.0.0.1` while hq2d runs. It renders Markdown (with Mermaid), HTML parts, and changes since the previous revision. Select text and use **Annotate selection**, or **Comment on whole part**. HTML runs in a sandboxed iframe with no network access.
+
+### Choosing the ide2 binary (`viewer.json`)
+
+```bash
+hq2 config ide2-bin ~/bin/ide2     # save the path
+hq2 config ide2-bin --clear        # remove it
+hq2 config show                    # see which ide2 hq2d is using and why
+```
+
+Then restart hq2d to apply it. The command prints the restart line.
+
+The path is saved in `~/.config/hq2/viewer.json` (or `$XDG_CONFIG_HOME/hq2/viewer.json`). This file is outside `~/.hq2`, so agents can't change which binary hq2d runs. Agents can't run `hq2 config ide2-bin` either.
+
+hq2d looks for ide2 in this order:
+
+1. `hq2 daemon --ide2-bin <path>`
+2. `HQ2_IDE2_BIN`
+3. `viewer.json`
+4. `ide2` on `PATH`, if it supports `serve --review-hq2`
+
+`hq2 preview` ignores `viewer.json` and refuses to change it. Use `HQ2_IDE2_BIN=<path>` there instead.
 
 ---
 

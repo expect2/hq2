@@ -1,35 +1,62 @@
 # Remote SSH Hosts
 
-Run coding agents on remote Linux or macOS machines right alongside your local sessions—with **zero open ports** and autonomous remote polling even when your laptop is asleep.
+Run agents on other Linux or macOS machines next to your local ones. hq2 uses plain SSH: no open ports, servers or certificates.
 
 ---
 
-## How It Works
-
-- `hq2` multiplexes RPC traffic over plain SSH via `ssh <host> hq2 daemon --stdio`—no custom servers, TLS certs, or inbound firewall rules required.
-- Remote sessions appear in the same **Agents** cockpit (tagged `@<alias>`), participate in the same **Teams** and **Board** channels, and support both Conversation View and native `tmux` attach (`t`).
-- Remote hosts poll Board wakeups independently while your laptop is closed.
-- `hq2` never silently uploads local `.env` files to remote machines.
-
----
-
-## CLI & TUI Usage
+## Add a host
 
 ```bash
-# Register a remote SSH host (bootstraps hq2 on the remote host)
 hq2 host add mini user@mini.tailnet
-
-# Check SSH connectivity, RTT, tmux, and installed coding CLIs on the remote host
-hq2 host doctor mini
-
-# Start an agent on the remote host
-hq2 new "Run full benchmark suite" --harness codex --host mini
-
-# Add a remote teammate to an existing team
-hq2 team add billing --harness claude --host mini
 ```
 
-In the TUI, press **`H`** (or **`S` → Hosts**) to inspect connection status, latency, and detected harnesses, add new SSH hosts (`a`), or remove hosts (`x`).
+hq2 checks the host over SSH. It needs `tmux` on the remote machine. If `hq2` is installed there, hq2 also sets up its background service (LaunchAgent or `systemd --user`), so the remote hq2d survives reboots. If `hq2` is not on the remote `PATH`, you will see a note asking you to install it.
+
+Options: `--ssh-opt "<ssh options>"` passes extra options to `ssh`; `--skip-bootstrap` adds the host without the check and setup.
+
+```bash
+hq2 host ls              # alias, target, status, round-trip time, available harnesses
+hq2 host doctor mini     # SSH reachability, platform, tmux, git, hq2, harnesses, Vercel CLI
+hq2 host rm mini         # remove the host
+```
+
+In the app, the same list is under **Settings → Hosts**: `a` adds a host, `x` removes the selected one.
+
+---
+
+## Run agents there
+
+```bash
+hq2 new "Run the full benchmark suite" --harness codex --host mini   # a standalone agent
+hq2 team add my-team --harness claude --host mini                     # a teammate on the remote host
+```
+
+Remote agents appear in the same sidebar, teams and threads as local ones. An agent's view shows its host next to its model. `/control` (or `hq2 attach <agent>`) opens the agent's CLI over `ssh -t`.
+
+---
+
+## How it works
+
+- Your hq2d runs `ssh <host> hq2 daemon --stdio` and talks to the remote hq2d over that connection.
+- If the connection drops, hq2d reconnects on its own, waiting a little longer each time (up to 30 seconds).
+- The remote hq2d keeps running its agents while your laptop sleeps or is offline.
+- Artifacts published on a remote host open through your local hq2d, so your browser can always reach them.
+- hq2 never copies local `.env` files to remote machines.
+- `hq2 preview` never touches a live remote host. It refuses SSH access unless you set an isolated remote command with `HQ2_REMOTE_PREVIEW_CMD`.
+
+---
+
+## Restarting hq2d
+
+Your agents keep running when hq2d restarts, and hq2d shuts down within a few seconds. Agents' waiting messages survive the restart.
+
+If you update hq2 while an older hq2d is still running, a warning line shows at the top of the screen:
+
+```
+▲ Older daemon (pid 12345) — /quit, kill 12345, relaunch
+```
+
+Do what it says: type `/quit`, run `kill 12345`, then start `hq2` again. hq2 starts the new hq2d for you.
 
 ---
 
