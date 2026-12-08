@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as claudeHarness from "../src/daemon/harnesses/claude.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import {
   ClaudeHarnessAdapter,
@@ -880,6 +881,34 @@ describe("Hq2Daemon channel handoff & post-reset resume", () => {
     });
     expect(clearRec.clearedWarning).toBe(true);
     expect(qm.getState("local", "claude", "fable")).toBeUndefined();
+  });
+
+  it("keeps a quota-paused protocol agent out of waiting_for_input when Claude reports a dialog without a request", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-quota-dialog-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const nativeSessions = join(hq2Home, ".claude", "sessions");
+    mkdirSync(nativeSessions, { recursive: true });
+    writeFileSync(join(nativeSessions, "fixture.json"), JSON.stringify({
+      pid: process.pid, sessionId: "native-id", status: "waiting", waitingFor: "dialog open",
+    }));
+    const nativeState = claudeHarness.readClaudeLiveSessionStates(hq2Home);
+    expect(nativeState.bySessionId.get("native-id")?.status).toBe("waiting");
+    const readLive = vi.spyOn(claudeHarness, "readClaudeLiveSessionStates").mockReturnValue(nativeState);
+    cleanups.push(() => { readLive.mockRestore(); });
+    const daemon = new Hq2Daemon({
+      hq2Home, tmux: makeFakeTmux(), enableBoardPolling: false, enablePlugins: false, installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown());
+    const session = makeSession({ harness: "claude", harnessSessionId: "native-id", model: "claude-fable-5-2" });
+    (daemon as unknown as { state: { sessions: AgentSession[] } }).state.sessions.push(session);
+    await daemon.handleSessionQuotaSignal(session.id, {
+      severity: "exhausted", harness: "claude", bucket: "fable",
+      resetsAt: new Date(Date.now() + 3_600_000).toISOString(), message: "Usage limit reached",
+    }, {});
+    expect(session.status).toBe("quota_limited");
+
+    await daemon.reconcileTmuxAndRecover({ isBoot: false });
+    expect(daemon.getSnapshot().sessions[0]?.status).toBe("quota_limited");
   });
 
   it("pauses only fable sessions on fable exhaustion and treats opus teammates as healthy for handoff", async () => {

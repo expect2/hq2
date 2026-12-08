@@ -24,6 +24,8 @@ export interface ActivityPaneProps {
 /** The kind of request, in words, shown on the right of a "needs you" row. */
 export function requestKindWord(kind: ActivityItem["kind"]): string {
   switch (kind) {
+    case "native_prompt":
+      return "terminal prompt";
     case "permission":
     case "notify_auth":
       return "permission";
@@ -156,7 +158,7 @@ export const ActivityPane = memo(function ActivityPane({
         {isSel ? (
           <box height={1} paddingLeft={2}>
             <text fg={T.muted} wrapMode="none">
-              {truncateToWidth(LIT_HELP, lineW)}
+              {truncateToWidth(item.kind === "native_prompt" ? "Enter opens the agent's terminal to answer." : LIT_HELP, lineW)}
             </text>
           </box>
         ) : null}

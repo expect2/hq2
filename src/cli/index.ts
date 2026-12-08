@@ -623,7 +623,9 @@ export async function runCli(argv: string[]): Promise<void> {
         break;
       }
 
+      case "attach-native-prompt":
       case "attach": {
+        const nativePromptOnly = cmd === "attach-native-prompt";
         assertNotBlockedInAgentSession("attach");
         const flags = parseFlags(rest);
         const target = flags.positionals[0];
@@ -664,11 +666,11 @@ export async function runCli(argv: string[]): Promise<void> {
           session: AgentSession;
           tmuxSession: string;
           host: string;
-        }>("session.prepareAttach", {
+        }>(nativePromptOnly ? "session.prepareNativePrompt" : "session.prepareAttach", {
           target: session.id,
           allowInterrupt: flags.has("force"),
         });
-        await runInteractiveAttach(snap, prepared.session);
+        await runInteractiveAttach(snap, prepared.session, nativePromptOnly);
         break;
       }
 
@@ -873,15 +875,15 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         "assistant.getTranscript",
         { maxItems },
       ),
-    respondAssistantCodeEdit: (decision, reason) =>
-      client.call<AssistantStateSnapshot>("assistant.respondCodeEdit", { decision, reason }),
+    respondAssistantCodeEdit: (decision, reason, requestId) =>
+      client.call<AssistantStateSnapshot>("assistant.respondCodeEdit", { decision, reason, requestId }),
     revokeAssistantCodeEdit: () =>
       client.call<AssistantStateSnapshot>("assistant.revokeCodeEdit"),
-    respondAssistantBugReport: (decision) =>
+    respondAssistantBugReport: (decision, requestId) =>
       client.call<{
         snapshot: AssistantStateSnapshot;
         result?: { ok: boolean; method: "gh" | "browser" | "url-only"; url: string; message: string };
-      }>("assistant.respondBugReport", { decision }),
+      }>("assistant.respondBugReport", { decision, requestId }),
     attachAssistant: async (options) => {
       const prepared = await client.call<{
         session: AgentSession;
@@ -987,12 +989,12 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         session: AgentSession;
         tmuxSession: string;
         host: string;
-      }>("session.prepareAttach", {
+      }>(options?.nativePromptOnly ? "session.prepareNativePrompt" : "session.prepareAttach", {
         target: session.id,
         allowInterrupt: options?.allowInterrupt ?? false,
       });
       const snap = await client.snapshot();
-      await runInteractiveAttach(snap, prepared.session);
+      await runInteractiveAttach(snap, prepared.session, options?.nativePromptOnly);
     },
     resolveIde2Targets: (params) =>
       client.call<Ide2RepoCandidate[]>("ide2.resolveTargets", params),
@@ -2296,12 +2298,14 @@ async function handleInternal(args: string[]): Promise<void> {
   throw new Error(`Unknown internal command "${sub ?? ""}"`);
 }
 
-async function runInteractiveAttach(snap: DaemonSnapshot, session: AgentSession): Promise<void> {
+async function runInteractiveAttach(snap: DaemonSnapshot, session: AgentSession, nativePromptOnly = false): Promise<void> {
   if (session.host === "local" || session.host === snap.hostAlias) {
     const tmux = new TmuxController();
-    spawnSync(tmux.tmuxBin, tmux.buildAttachArgs(session.tmuxSession), {
-      stdio: "inherit",
-    });
+    const target = nativePromptOnly ? `=${session.tmuxSession}` : session.tmuxSession;
+    const attached = spawnSync(tmux.tmuxBin, tmux.buildAttachArgs(target), { stdio: "inherit" });
+    if (nativePromptOnly && attached.status !== 0) {
+      throw attached.error ?? new Error("Could not open the existing native terminal.");
+    }
     return;
   }
 
@@ -2310,9 +2314,12 @@ async function runInteractiveAttach(snap: DaemonSnapshot, session: AgentSession)
   const sshArgs = buildSshAttachArgs(
     { alias: session.host, target, addedAt: "" },
     session.id,
-    { previewMode: Boolean(snap.previewMode || process.env.HQ2_PREVIEW === "1") },
+    { previewMode: Boolean(snap.previewMode || process.env.HQ2_PREVIEW === "1"), nativePromptOnly },
   );
-  spawnSync("ssh", sshArgs, { stdio: "inherit" });
+  const attached = spawnSync("ssh", sshArgs, { stdio: "inherit" });
+  if (nativePromptOnly && attached.status !== 0) {
+    throw attached.error ?? new Error("Could not open the remote native terminal.");
+  }
 }
 
 const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([

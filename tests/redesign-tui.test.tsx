@@ -541,6 +541,139 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     }
   });
 
+  const consentSnapshot = () => {
+    const requestedAt = "2026-12-06T10:00:00Z";
+    return makeSnapshot({ assistant: {
+      config: { harness: "claude" }, bugReportRepo: "test/issues",
+      pendingCodeEditRequest: { id: "edit-1", requestedAt, reason: "Fix navigation", sourceRepoPath: "/src/hq2" },
+      pendingBugReportRequest: {
+        id: "bug-1", requestedAt, repo: "test/issues", title: "Navigation freezes",
+        body: "Steps to reproduce", filePath: "/draft/bug.md", labels: ["bug"],
+      },
+    } });
+  };
+
+  it.each([
+    ["code edit", "y", "once"], ["code edit", "a", "session"], ["code edit", "n", "deny"],
+    ["bug report", "y", "submit"], ["bug report", "n", "cancel"],
+  ])("reviews the assistant %s in Activity and routes %s only to %s", async (kind, key, decision) => {
+    const snap = consentSnapshot();
+    const assistant = snap.assistant!;
+    const codeEdit = vi.fn(async () => assistant);
+    const bugReport = vi.fn(async () => ({ snapshot: assistant, result: {
+      ok: true, method: "browser" as const, url: "", message: "Opened GitHub issue form",
+    } }));
+    const openInEditor = vi.fn(async () => {});
+    const { backend, respondInteraction } = makeBackend(snap, {
+      respondAssistantCodeEdit: codeEdit, respondAssistantBugReport: bugReport, openInEditor,
+    });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />);
+    try {
+      await keys(tui, CTRL_K, ..."Activity", "\r");
+      if (kind === "bug report") await keys(tui, DOWN);
+      await keys(tui, "\r", "\r");
+      expect(tui.lastFrame()).toContain(`Review assistant ${kind}`);
+      expect(codeEdit).not.toHaveBeenCalled();
+      expect(bugReport).not.toHaveBeenCalled();
+      if (kind === "code edit") {
+        expect(tui.lastFrame()).toContain("/src/hq2");
+        expect(tui.lastFrame()).toContain("Approve for session");
+        await keys(tui, key);
+        expect(codeEdit.mock.calls).toEqual([[decision, undefined, "edit-1"]]);
+        expect(bugReport).not.toHaveBeenCalled();
+      } else {
+        expect(tui.lastFrame()).toContain("test/issues");
+        expect(tui.lastFrame()).toContain("Steps to reproduce");
+        await keys(tui, "e");
+        expect(openInEditor).toHaveBeenCalledWith("/draft/bug.md");
+        expect(bugReport).not.toHaveBeenCalled();
+        await keys(tui, key);
+        expect(bugReport.mock.calls).toEqual([[decision, "bug-1"]]);
+        expect(codeEdit).not.toHaveBeenCalled();
+      }
+      expect(respondInteraction).not.toHaveBeenCalled();
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it.each(["code edit", "bug report"])("leaves a replacement assistant %s pending", async (kind) => {
+    const snap = consentSnapshot();
+    const assistant = snap.assistant!;
+    const codeEdit = vi.fn(async () => assistant);
+    const bugReport = vi.fn(async () => ({ snapshot: assistant }));
+    const { backend } = makeBackend(snap, { respondAssistantCodeEdit: codeEdit, respondAssistantBugReport: bugReport });
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />);
+    try {
+      await keys(tui, CTRL_K, ..."Activity", "\r");
+      if (kind === "bug report") await keys(tui, DOWN);
+      await keys(tui, "\r");
+      backend.emit({ type: "snapshot", snapshot: { ...snap, assistant: {
+        ...assistant,
+        pendingCodeEditRequest: { ...assistant.pendingCodeEditRequest!, id: "new-edit" },
+        pendingBugReportRequest: { ...assistant.pendingBugReportRequest!, id: "new-report" },
+      } } });
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("expired or was replaced");
+      await keys(tui, "y", ESC);
+      expect(codeEdit).not.toHaveBeenCalled();
+      expect(bugReport).not.toHaveBeenCalled();
+    } finally {
+      tui.unmount();
+    }
+  });
+
+  it("reviews concurrent assistant harness requests from Activity and expires the exact open request", async () => {
+    const permission: PendingInteraction = {
+      id: "p1", kind: "permission", title: "Run command", detail: "git status",
+      options: [{ id: "allow", label: "Allow once", decision: "allow" }],
+      requestedAt: "2026-12-06T10:00:00Z",
+    };
+    const question: PendingInteraction = {
+      id: "q2", kind: "question", title: "Which branch?",
+      options: [{ id: "main", label: "main" }],
+      requestedAt: "2026-12-06T10:01:00Z",
+    };
+    const session = makeAgent("asst", "hq2-assistant", {
+      kind: "assistant", harness: "codex", status: "waiting_for_input", pendingInteraction: permission,
+      pendingInteractions: [permission, question],
+    });
+    const snap = makeSnapshot({ assistant: { config: { harness: "codex" }, bugReportRepo: "a/b", session } });
+    const { backend, respondInteraction } = makeBackend(snap);
+    const tui = await renderTui(<WorkspaceApp initialSnapshot={snap} backend={backend} cwd="/repo" />,
+      { columns: 120, rows: 32 });
+    try {
+      await keys(tui, CTRL_K, ..."Activity", "\r");
+      expect(tui.lastFrame()).toContain("Which branch?");
+      expect(tui.lastFrame()).toContain("git status");
+
+      // The newest row is the question, even though the permission is first in the harness queue.
+      await keys(tui, "\r", TAB, "\r");
+      expect(respondInteraction).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: session.id, interactionId: question.id, optionId: "main",
+      }));
+      backend.emit({ type: "session.updated", session: { ...session, pendingInteractions: [permission] } });
+      await tui.settle();
+      expect(tui.lastFrame()).not.toContain("Which branch?");
+      await keys(tui, "\r");
+      expect(tui.lastFrame()).toContain("hq2-assistant asks permission");
+
+      const replacement = { ...permission, id: "p3", detail: "git diff" };
+      backend.emit({ type: "session.updated", session: { ...session, pendingInteraction: replacement, pendingInteractions: [replacement] } });
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("already answered or withdrawn");
+      await keys(tui, TAB, "\r");
+      expect(respondInteraction).toHaveBeenCalledTimes(1);
+
+      await keys(tui, "\r", TAB, "\r");
+      expect(respondInteraction).toHaveBeenLastCalledWith(expect.objectContaining({
+        sessionId: session.id, interactionId: replacement.id, decision: "allow",
+      }));
+    } finally {
+      tui.unmount();
+    }
+  });
+
   it("opens RequestReviewDialog with NO button pre-focused so stray Enter cannot approve", async () => {
     const ella = makeAgent("s_ella", "ella", {
       teamId: "t1",

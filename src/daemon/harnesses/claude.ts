@@ -514,6 +514,9 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
       "--include-partial-messages",
       "--permission-prompts",
       "host",
+      // The host also needs a transport to receive can_use_tool requests.
+      "--permission-prompt-tool",
+      "stdio",
     ];
 
     let preassignedSessionId = session.harnessSessionId;

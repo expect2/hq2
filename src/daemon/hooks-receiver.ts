@@ -202,6 +202,16 @@ export function detectPermissionPromptFromPane(paneOutput: string): {
     return { detected: false };
   }
 
+  // Codex's approval picker also contains "esc to cancel", a working-state
+  // signal on its own. Check the numbered choices and active picker footer first.
+  if (
+    /^Press enter to confirm or esc to cancel\b/i.test(bottom.at(-1) ?? "") &&
+    bottom.some((line) => /^(?:›\s*)?\d+\.\s+Yes,\s/i.test(line))
+  ) {
+    const detail = bottom.slice().reverse().find((line) => /^\$\s+|^(?:Would you like|Do you want)\b/i.test(line));
+    return { detected: true, summary: detail?.slice(0, 120) ?? "Waiting for approval" };
+  }
+
   for (const re of WAITING_INPUT_DIALOG_PATTERNS) {
     if (re.test(bottomJoined)) {
       const cmdLine =

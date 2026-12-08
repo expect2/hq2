@@ -517,6 +517,31 @@ describe("Non-Claude hook installers & pane state inference", () => {
     expect(inferSessionStateFromPane(trustDialog).status).toBe("waiting_for_input");
   });
 
+  // Codex TUI approval_overlay snapshots (command, network, and additional permissions).
+  it.each([
+    {
+      title: "Would you like to run the following command?",
+      body: "$ cat /tmp/readme.txt",
+      choices: ["› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)"],
+      detail: "$ cat /tmp/readme.txt",
+    },
+    {
+      title: 'Do you want to approve network access to "example.com"?',
+      body: "Reason: network request blocked",
+      choices: ["  1. Yes, just this once (y)", "› 2. Yes, and allow this host for this conversation (a)"],
+      detail: 'Do you want to approve network access to "example.com"?',
+    },
+    {
+      title: "Would you like to grant these permissions?",
+      body: "Reason: need workspace access",
+      choices: ["› 1. Yes, grant these permissions for this turn (y)", "  2. No, continue without permissions (d)"],
+      detail: "Would you like to grant these permissions?",
+    },
+  ])("keeps a native Codex approval waiting: $title", ({ title, body, choices, detail }) => {
+    const pane = ["$ echo previous", title, body, ...choices, "Press enter to confirm or esc to cancel"].join("\n");
+    expect(inferSessionStateFromPane(pane)).toEqual({ status: "waiting_for_input", detail });
+  });
+
   it("falls back to --session-id when Claude transcript .jsonl does not exist on disk yet", () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "hq2-claude-unpersisted-"));
     tempDirs.push(fakeHome);

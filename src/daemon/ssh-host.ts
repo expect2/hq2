@@ -62,10 +62,12 @@ export function resolveRemoteHq2Cli(host: HostConfig, previewMode?: boolean): st
 export function buildSshAttachArgs(
   host: HostConfig,
   sessionIdOrName: string,
-  options?: { previewMode?: boolean },
+  options?: { previewMode?: boolean; nativePromptOnly?: boolean },
 ): string[] {
   const cli = resolveRemoteHq2Cli(host, options?.previewMode);
-  const remoteCmd = `${cli} attach ${shellQuote(sessionIdOrName)}`;
+  // A remote CLI predating the strict handoff must fail before an ordinary attach can launch a runner.
+  const command = options?.nativePromptOnly ? "attach-native-prompt" : "attach";
+  const remoteCmd = `${cli} ${command} ${shellQuote(sessionIdOrName)}`;
   return [
     "-t",
     ...(host.sshOptions ?? []),
