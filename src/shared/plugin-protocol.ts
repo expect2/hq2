@@ -247,3 +247,22 @@ function splitHashRef(input: string): [string, string | undefined] {
   const ref = input.slice(idx + 1).trim();
   return [base, ref || undefined];
 }
+
+const READ_ONLY_APPROVAL_PLUGIN_ACTIONS = new Set(["status", "manifest", "help", "--help", "-h"]);
+
+/**
+ * Returns true only for explicitly read-only subcommands of approval-capable plugins
+ * (e.g. `hq2 x slack status|manifest|help|channels list`).
+ */
+export function isReadOnlyApprovalPluginCliArgs(args: readonly string[]): boolean {
+  const action = (args[0] ?? "help").trim().toLowerCase();
+  if (READ_ONLY_APPROVAL_PLUGIN_ACTIONS.has(action)) return true;
+  if (action === "channels") {
+    const subAction = (args[1] ?? "list").trim().toLowerCase();
+    return subAction === "list";
+  }
+  return false;
+}
+
+export const OPERATOR_ONLY_PLUGIN_CLI_ERROR =
+  "Refused: plugin configuration requires an operator shell (blocked inside managed agent, assistant, and helper sessions).";

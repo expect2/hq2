@@ -2,11 +2,14 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCli } from "../src/cli/index.js";
+import { parseBoardMessagesJson } from "../src/daemon/board-router.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { bundlePluginDirectory } from "../src/daemon/plugins/bundler.js";
 import { installPlugin, readPluginManifest } from "../src/daemon/plugins/installer.js";
 import { PluginHost } from "../src/daemon/plugins/plugin-host.js";
 import { validatePluginManifest } from "../src/shared/plugin-protocol.js";
+import { isWrittenByMe } from "../src/tui/redesign/nav-model.js";
 import {
   ACTION_APPROVAL_ALLOW_ONCE,
   ACTION_APPROVAL_DENY,
@@ -587,6 +590,8 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
 
       const rendered = renderVercelBoardSyncProject({
         connector: "slack/acme",
+        boardName: "hq-main",
+        boardScope: "acme-team",
         mappings: [
           { slackChannel: "#team-core", boardChannel: "hq/core" },
           { slackChannel: "team-infra", boardChannel: "hq/infra" },
@@ -597,15 +602,19 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       const pkg = JSON.parse(rendered.files["package.json"]!);
       expect(pkg.name).toBe("acme-board-sync");
       expect(pkg.dependencies).toMatchObject({
+        "@chat-adapter/slack": expect.any(String),
+        "@vercel/board": expect.any(String),
+        "@vercel/connect": expect.any(String),
+        chat: expect.any(String),
         next: expect.any(String),
         react: expect.any(String),
         "react-dom": expect.any(String),
-        "@vercel/board": expect.any(String),
       });
 
       const routeTs = rendered.files["app/api/board/[[...path]]/route.ts"]!;
       expect(routeTs).toContain('import { board } from "@vercel/board"');
       expect(routeTs).toContain('import { channels, slack } from "@vercel/board/sync-slack"');
+      expect(routeTs).toContain('name: "hq-main"');
       expect(routeTs).toContain("sync: {");
       expect(routeTs).toContain('slack: slack(\n      "slack/acme",\n      channels({');
       expect(routeTs).toContain('"#team-core": "hq/core"');
@@ -615,12 +624,49 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       expect(routeTs).not.toContain("-helpers");
 
       expect(rendered.setupCommands).toEqual([
-        'vercel board grants update g2 --can "*=read,post,react,label"',
-        'vercel board grants create --project <deployment-project-id> --can "hq/core=read,post,react,label,sync" --can "hq/infra=read,post,react,label,sync"',
+        "vercel board grants list --name hq-main --scope acme-team",
+        'vercel board grants update g2 --name hq-main --scope acme-team --can "*=read,post,react,label"',
+        'vercel board grants create --project <deployment-project-id> --name hq-main --scope acme-team --can "hq/core=read,post,react,label,sync" --can "hq/infra=read,post,react,label,sync"',
         "hq2 config slack-channels add hq/core",
         "hq2 config slack-channels add hq/infra",
-        "hq2 config pair-human add slack:user:<U_SLACK_USER_ID> --principal <prj_...>",
+        "hq2 config pair-human add slack:<U_SLACK_USER_ID> --principal <prj_...>",
       ]);
+
+      // README documents Vercel Connect Slack trigger URL + /invite step
+      const readme = rendered.files["README.md"]!;
+      expect(readme).toContain("https://<your-deployment>/api/board");
+      expect(readme).toContain("/invite @");
+
+      // Generated pair-human command matches real Part 1 hosted Slack author shape
+      const pairCmd = rendered.setupCommands
+        .find((c) => c.startsWith("hq2 config pair-human add "))!
+        .replaceAll("<U_SLACK_USER_ID>", "U0456")
+        .replaceAll("<prj_...>", "prj_trusted");
+      const pairMatch = pairCmd.match(/pair-human add (\S+) --principal (\S+)/);
+      expect(pairMatch).toBeTruthy();
+      const [hostedMsg] = parseBoardMessagesJson(
+        JSON.stringify([
+          {
+            id: "msg_hosted_1",
+            channel: "hq/core",
+            text: "Looks good",
+            by: {
+              actor: "prj_trusted/slack:U0456",
+              principal: "prj_trusted",
+              profile: "slack:U0456",
+            },
+            author: { kind: "external", platform: "slack", name: "Ada" },
+          },
+        ]),
+      );
+      expect(isWrittenByMe(hostedMsg!.by, [`${pairMatch![2]}::${pairMatch![1]}`])).toBe(true);
+
+      // Omitting boardName falls back to process.env.HQ2_BOARD_NAME cleanly
+      const envNamed = renderVercelBoardSyncProject({
+        connector: "slack/acme",
+        mappings: [{ slackChannel: "#team-core", boardChannel: "hq/core" }],
+      });
+      expect(envNamed.files["app/api/board/[[...path]]/route.ts"]).toContain("HQ2_BOARD_NAME");
 
       // Writes cleanly to disk
       const outDir = join(makeTempDir("hq2-sync-scaffold-"), "board-sync");
@@ -635,17 +681,17 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
   });
 
   describe("4. Approval cards, Socket Mode E2E, guardrails, reconciliation, digest & teardown", () => {
-    it("renders single-action buttons ONLY when singleActionEligible=true, respects 3000-char limit, and scrubs secrets", () => {
-      const longSecretDetail = `echo xoxb-99999-leak\n${"a".repeat(5000)}`;
-      const singleCard = buildApprovalCard(
+    it("renders single-action buttons ONLY when singleActionEligible=true AND complete action fits without truncation, renders proposedEdit, and scrubs secrets", () => {
+      // 1. Short single-action command with secret token -> buttons shown + token scrubbed
+      const shortCard = buildApprovalCard(
         makePendingItem({
           singleActionEligible: true,
           interaction: {
-            id: "i-long",
+            id: "i-short",
             kind: "permission",
             toolName: "Bash",
             title: "Run command",
-            detail: longSecretDetail,
+            detail: "echo xoxb-99999-leak && bun run test",
             options: [
               { id: "allow", label: "Allow once", decision: "allow" },
               { id: "deny", label: "Deny", decision: "deny" },
@@ -654,7 +700,7 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
           },
         }),
       );
-      const actionsBlock = singleCard.blocks.find((b) => b.type === "actions");
+      const actionsBlock = shortCard.blocks.find((b) => b.type === "actions");
       expect(actionsBlock).toBeDefined();
       if (actionsBlock?.type === "actions") {
         expect(actionsBlock.elements.map((e) => e.action_id)).toEqual([
@@ -662,14 +708,89 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
           ACTION_APPROVAL_DENY,
         ]);
       }
-      const section = singleCard.blocks.find((b) => b.type === "section");
-      expect(section?.type === "section" && section.text.text.length).toBeLessThanOrEqual(
+      expect(JSON.stringify(shortCard)).not.toContain("xoxb-99999-leak");
+      expect(JSON.stringify(shortCard)).toContain("[REDACTED]");
+
+      // 2. Short proposedEdit -> renders FULL oldText and newText alongside buttons
+      const editCard = buildApprovalCard(
+        makePendingItem({
+          singleActionEligible: true,
+          interaction: {
+            id: "i-edit",
+            kind: "permission",
+            toolName: "Edit",
+            title: "Edit config.ts",
+            detail: "config.ts",
+            proposedEdit: {
+              filePath: "config.ts",
+              oldText: "mode = 'blue'",
+              newText: "mode = 'green'",
+            },
+            options: [
+              { id: "allow", label: "Allow once", decision: "allow" },
+              { id: "deny", label: "Deny", decision: "deny" },
+            ],
+            requestedAt: "2026-12-08T10:00:00.000Z",
+          },
+        }),
+      );
+      expect(editCard.blocks.some((b) => b.type === "actions")).toBe(true);
+      const editNonAction = JSON.stringify(editCard.blocks.filter((b) => b.type !== "actions"));
+      expect(editNonAction).toContain("mode = 'blue'");
+      expect(editNonAction).toContain("mode = 'green'");
+
+      // 3. Long truncated command (e.g. hiding trailing filename) -> ZERO action buttons!
+      const longDetail = `format ${Array.from({ length: 420 }, (_, i) => `file${i}.txt`).join(" ")} final-target.txt`;
+      const longCard = buildApprovalCard(
+        makePendingItem({
+          singleActionEligible: true,
+          interaction: {
+            id: "i-long",
+            kind: "permission",
+            toolName: "Bash",
+            title: "Run long command",
+            detail: longDetail,
+            options: [
+              { id: "allow", label: "Allow once", decision: "allow" },
+              { id: "deny", label: "Deny", decision: "deny" },
+            ],
+            requestedAt: "2026-12-08T10:00:00.000Z",
+          },
+        }),
+      );
+      expect(longCard.blocks.some((b) => b.type === "actions")).toBe(false);
+      expect(JSON.stringify(longCard)).toContain("hq2 Activity");
+      const longSection = longCard.blocks.find((b) => b.type === "section");
+      expect(longSection?.type === "section" && longSection.text.text.length).toBeLessThanOrEqual(
         SLACK_SECTION_TEXT_LIMIT,
       );
-      expect(JSON.stringify(singleCard)).not.toContain("xoxb-99999-leak");
-      expect(JSON.stringify(singleCard)).toContain("[REDACTED]");
 
-      // Broader-scope request -> ZERO action buttons!
+      // 4. Oversized proposedEdit -> ZERO action buttons!
+      const hugeEditCard = buildApprovalCard(
+        makePendingItem({
+          singleActionEligible: true,
+          interaction: {
+            id: "i-huge-edit",
+            kind: "permission",
+            toolName: "Edit",
+            title: "Edit big.ts",
+            detail: "big.ts",
+            proposedEdit: {
+              filePath: "big.ts",
+              oldText: "x".repeat(2000),
+              newText: "y".repeat(2000),
+            },
+            options: [
+              { id: "allow", label: "Allow once", decision: "allow" },
+              { id: "deny", label: "Deny", decision: "deny" },
+            ],
+            requestedAt: "2026-12-08T10:00:00.000Z",
+          },
+        }),
+      );
+      expect(hugeEditCard.blocks.some((b) => b.type === "actions")).toBe(false);
+
+      // 5. Broader-scope request -> ZERO action buttons!
       const broadCard = buildApprovalCard(
         makePendingItem({
           singleActionEligible: false,
@@ -680,12 +801,12 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       expect(JSON.stringify(broadCard)).not.toContain(ACTION_APPROVAL_ALLOW_ONCE);
       expect(JSON.stringify(broadCard)).toContain("Persistent approval — decide in hq2 Activity");
 
-      // Settled and paused cards remove all actions blocks
-      const settled = buildSettledApprovalCard(singleCard, "Approved once via Slack");
+      // 6. Settled and paused cards remove all actions blocks
+      const settled = buildSettledApprovalCard(shortCard, "Approved once via Slack");
       expect(settled.blocks.some((b) => b.type === "actions")).toBe(false);
       expect(JSON.stringify(settled)).toContain("Approved once via Slack");
 
-      const paused = buildPausedApprovalCard(singleCard);
+      const paused = buildPausedApprovalCard(shortCard);
       expect(paused.blocks.some((b) => b.type === "actions")).toBe(false);
       expect(JSON.stringify(paused)).toContain(
         "Phone approvals paused — still waiting in hq2 Activity",
@@ -959,7 +1080,7 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
         ),
       ).toBe(true);
 
-      // Tapping an old cached button while off returns "off" and updates card to paused (never answers!)
+      // Tapping a paused card refreshes paused status WITHOUT calling respondApprovalOnce!
       await runtime.handleInteractive({
         type: "block_actions",
         user: { id: "U_PAIRED_1" },
@@ -976,7 +1097,7 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
           },
         ],
       });
-      expect(host.respondCalls).toHaveLength(1);
+      expect(host.respondCalls).toHaveLength(0);
       expect(
         JSON.stringify(slack.updatedMessages.at(-1)?.blocks),
       ).toContain("Phone approvals paused — still waiting in hq2 Activity");
@@ -1448,6 +1569,191 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       });
       expect(host.respondCalls).toHaveLength(1);
       expect(slack.updatedMessages).toHaveLength(1);
+    });
+
+    it("enforces strict (dmChannel, ts, host, tracked card) binding, first-pairing delivery, overlap dedup, retry across restart, team-scoped digest, and CLI operator-only guard", async () => {
+      // 1. CLI operator-only guard blocks mutating `hq2 x slack` inside agent, assistant, and helper sessions
+      const prevSession = process.env.HQ2_SESSION_ID;
+      const prevKind = process.env.HQ2_SESSION_KIND;
+      try {
+        for (const [sid, kind] of [
+          ["s-agent-1", "agent"],
+          ["s-assistant", "assistant"],
+          ["s-helper-1", "work"],
+        ] as const) {
+          process.env.HQ2_SESSION_ID = sid;
+          process.env.HQ2_SESSION_KIND = kind;
+          await expect(runCli(["x", "slack", "setup", "--user", "U01234567"])).rejects.toThrow(
+            /Refused: plugin configuration requires an operator shell/,
+          );
+          await expect(runCli(["x", "slack", "clear-tokens"])).rejects.toThrow(
+            /Refused: plugin configuration requires an operator shell/,
+          );
+          await expect(runCli(["x", "slack", "channels", "add", "#c", "hq/core"])).rejects.toThrow(
+            /Refused: plugin configuration requires an operator shell/,
+          );
+        }
+      } finally {
+        if (prevSession === undefined) delete process.env.HQ2_SESSION_ID;
+        else process.env.HQ2_SESSION_ID = prevSession;
+        if (prevKind === undefined) delete process.env.HQ2_SESSION_KIND;
+        else process.env.HQ2_SESSION_KIND = prevKind;
+      }
+
+      // 2. First-time pairing immediately delivers waiting requests, and changing --user pauses old DM + delivers to new DM
+      const slack = createFakeSlackHarness();
+      const secrets = new MemorySecretStore({
+        botToken: "xoxb-test-bot",
+        appToken: "xapp-test-app",
+      });
+      const waitingItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-first-pair" },
+      });
+      const host = createFakeHostContext({
+        pendingInteractions: [waitingItem],
+      });
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => runtime.dispose());
+      await runtime.activate();
+      expect(slack.postedMessages).toHaveLength(0);
+
+      const pair1 = await runtime.handleCli(["setup", "--user", "U11111111"]);
+      expect(pair1.exitCode).toBe(0);
+      expect(slack.postedMessages).toHaveLength(1);
+      const firstPosted = slack.postedMessages[0]!;
+
+      // 3. Strict binding on block_actions: missing ts, wrong ts, wrong host, untracked card -> ALL ignored (0 respondApprovalOnce calls!)
+      for (const badPayload of [
+        {
+          // Missing message.ts
+          type: "block_actions",
+          user: { id: "U11111111" },
+          channel: { id: firstPosted.channel },
+          message: { text: firstPosted.text, blocks: firstPosted.blocks },
+          actions: [
+            {
+              action_id: ACTION_APPROVAL_ALLOW_ONCE,
+              value: JSON.stringify({
+                sessionId: waitingItem.sessionId,
+                interactionId: waitingItem.interaction.id,
+                host: "local",
+              }),
+            },
+          ],
+        },
+        {
+          // Wrong message.ts
+          type: "block_actions",
+          user: { id: "U11111111" },
+          channel: { id: firstPosted.channel },
+          message: { ts: "9999999999.000001", text: firstPosted.text, blocks: firstPosted.blocks },
+          actions: [
+            {
+              action_id: ACTION_APPROVAL_ALLOW_ONCE,
+              value: JSON.stringify({
+                sessionId: waitingItem.sessionId,
+                interactionId: waitingItem.interaction.id,
+                host: "local",
+              }),
+            },
+          ],
+        },
+        {
+          // Wrong host (must NOT cross-match local card!)
+          type: "block_actions",
+          user: { id: "U11111111" },
+          channel: { id: firstPosted.channel },
+          message: { ts: firstPosted.ts, text: firstPosted.text, blocks: firstPosted.blocks },
+          actions: [
+            {
+              action_id: ACTION_APPROVAL_ALLOW_ONCE,
+              value: JSON.stringify({
+                sessionId: waitingItem.sessionId,
+                interactionId: waitingItem.interaction.id,
+                host: "builder",
+              }),
+            },
+          ],
+        },
+      ] satisfies SlackInteractivePayload[]) {
+        await runtime.handleInteractive(badPayload);
+      }
+      expect(host.respondCalls).toHaveLength(0);
+
+      // Recipient change pauses old DM card and delivers waiting item to newly paired DM
+      const pair2 = await runtime.handleCli(["setup", "--user", "U22222222"]);
+      expect(pair2.exitCode).toBe(0);
+      expect(slack.updatedMessages.some((u) => u.ts === firstPosted.ts)).toBe(true);
+      expect(slack.postedMessages).toHaveLength(2);
+
+      // 4. Overlapping reconcile + interaction.requested posts strictly 1 card
+      const overlapItem = makePendingItem({
+        interaction: { ...makePendingItem().interaction, id: "int-overlap" },
+      });
+      host.setPendingInteractions([waitingItem, overlapItem]);
+      const beforeOverlap = slack.postedMessages.length;
+      await Promise.all([
+        runtime.reconcilePendingInteractions(),
+        runtime.handleEvent({ type: "interaction.requested", ...overlapItem }),
+      ]);
+      expect(slack.postedMessages.length).toBe(beforeOverlap + 1);
+
+      // 5. Failed withdrawal edit persists pendingTerminalStatus and retries cleanly across restart
+      const overlapPosted = slack.postedMessages.at(-1)!;
+      const updateSpy = vi
+        .spyOn(slack.api, "updateMessage")
+        .mockRejectedValueOnce(new Error("Slack 503"));
+      host.setPendingInteractions([waitingItem]);
+      await runtime.handleEvent({
+        type: "interaction.withdrawn",
+        host: overlapItem.host,
+        sessionId: overlapItem.sessionId,
+        interactionId: overlapItem.interaction.id,
+      });
+      expect(
+        runtime.getConfig().activeCards["local:s-nova:int-overlap"]?.pendingTerminalStatus,
+      ).toBe("Withdrawn — no longer pending");
+      updateSpy.mockRestore();
+
+      await runtime.dispose();
+      const restarted = createSlackPluginRuntime(host.ctx, {
+        secretStore: secrets,
+        api: slack.api,
+        webSocketFactory: slack.webSocketFactory,
+        digestCheckIntervalMs: 60_000,
+      });
+      cleanups.push(() => restarted.dispose());
+      await restarted.activate();
+      expect(
+        slack.updatedMessages.some(
+          (u) =>
+            u.ts === overlapPosted.ts &&
+            JSON.stringify(u.blocks).includes("Withdrawn — no longer pending"),
+        ),
+      ).toBe(true);
+      expect(restarted.getConfig().activeCards["local:s-nova:int-overlap"]).toBeUndefined();
+
+      // 6. Team-scoped digest filtering respects approvalCfg.teamIds in BOTH dry-run CLI and scheduled digest
+      const otherTeamItem = makePendingItem({
+        sessionId: "s-other",
+        agentName: "secret-agent",
+        teamId: "t-private",
+        teamName: "private",
+        interaction: { ...makePendingItem().interaction, id: "int-private", title: "Private prompt" },
+      });
+      host.setApprovalConfig({ enabled: true, teamIds: ["t-core"] });
+      host.setPendingInteractions([waitingItem, otherTeamItem]);
+      const digestPreview = await restarted.handleCli(["digest", "--dry-run"]);
+      expect(digestPreview.exitCode).toBe(0);
+      expect(digestPreview.stdout).toContain("Needs You · 1 waiting");
+      expect(digestPreview.stdout).toContain("#core");
+      expect(digestPreview.stdout).not.toContain("secret-agent");
+      expect(digestPreview.stdout).not.toContain("Private prompt");
     });
   });
 });

@@ -54,6 +54,10 @@ import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
 import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
 import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
 import {
+  isReadOnlyApprovalPluginCliArgs,
+  OPERATOR_ONLY_PLUGIN_CLI_ERROR,
+} from "../shared/plugin-protocol.js";
+import {
   DEFAULT_MAX_HELPERS_PER_AGENT,
   EFFORT_LEVELS,
   MAX_MAX_HELPERS_PER_AGENT,
@@ -839,9 +843,26 @@ export async function runCli(argv: string[]): Promise<void> {
       case "x": {
         const [subcommand, ...subArgs] = rest;
         if (!subcommand) throw new Error("Usage: hq2 x <subcommand> [args...]");
+        const callerSessionId =
+          process.env.HQ2_SESSION_ID?.trim() ||
+          process.env.HQ2_BOARD_PROFILE?.trim() ||
+          (process.env.HQ2_SESSION_KIND?.trim()
+            ? `kind:${process.env.HQ2_SESSION_KIND.trim().toLowerCase()}`
+            : undefined);
+        if (
+          callerSessionId &&
+          subcommand.trim().toLowerCase() === "slack" &&
+          !isReadOnlyApprovalPluginCliArgs(subArgs)
+        ) {
+          throw new Error(OPERATOR_ONLY_PLUGIN_CLI_ERROR);
+        }
         const res = await client.call<{ exitCode: number; stdout: string; stderr: string }>(
           "plugin.cli",
-          { subcommand, args: subArgs },
+          {
+            subcommand,
+            args: subArgs,
+            ...(callerSessionId ? { callerSessionId } : {}),
+          },
         );
         if (res.stdout) process.stdout.write(`${res.stdout}${res.stdout.endsWith("\n") ? "" : "\n"}`);
         if (res.stderr) process.stderr.write(`${res.stderr}${res.stderr.endsWith("\n") ? "" : "\n"}`);

@@ -59,6 +59,26 @@ function sanitizeCodeBlock(input: string, maxLen = DETAIL_CODE_BUDGET): string {
   return `\`\`\`\n${cleaned}\n\`\`\``;
 }
 
+function escapeFenceRaw(input: string): string {
+  return redactSecretsInText(input).replace(/\r\n/g, "\n").trim().replace(/```/g, "`\u200b``");
+}
+
+function formatFullProposedEdit(edit: NonNullable<ApprovalCardSummary["proposedEdit"]>): string {
+  const parts: string[] = [];
+  if (edit.filePath?.trim()) {
+    parts.push(`*Proposed edit:* \`${sanitizeSlackMrkdwn(edit.filePath.trim(), 200)}\``);
+  } else {
+    parts.push("*Proposed edit:*");
+  }
+  if (edit.oldText !== undefined && edit.oldText.length > 0) {
+    parts.push(`*Before:*\n\`\`\`\n${escapeFenceRaw(edit.oldText)}\n\`\`\``);
+  }
+  if (edit.newText !== undefined) {
+    parts.push(`*After:*\n\`\`\`\n${escapeFenceRaw(edit.newText)}\n\`\`\``);
+  }
+  return parts.join("\n");
+}
+
 export function formatWaitDuration(requestedAt: string | undefined, nowMs = Date.now()): string {
   if (!requestedAt) return "just now";
   const parsed = Date.parse(requestedAt);
@@ -79,6 +99,7 @@ export function formatWaitDuration(requestedAt: string | undefined, nowMs = Date
 }
 
 export function extractApprovalCardSummary(item: SlackPendingInteractionItem): ApprovalCardSummary {
+  const edit = item.interaction.proposedEdit;
   return {
     agentName: item.agentName,
     teamName: item.teamName,
@@ -87,14 +108,26 @@ export function extractApprovalCardSummary(item: SlackPendingInteractionItem): A
     kind: item.interaction.kind,
     title: item.interaction.title,
     detail: item.interaction.detail,
-    proposedEditPath: item.interaction.proposedEdit?.filePath,
+    proposedEdit: edit
+      ? {
+          ...(edit.filePath !== undefined ? { filePath: edit.filePath } : {}),
+          ...(edit.oldText !== undefined ? { oldText: edit.oldText } : {}),
+          ...(edit.newText !== undefined ? { newText: edit.newText } : {}),
+        }
+      : undefined,
+    proposedEditPath: edit?.filePath,
     singleActionEligible: item.singleActionEligible,
     scopeNote: item.scopeNote,
     requestedAt: item.interaction.requestedAt,
   };
 }
 
-function buildSummaryBlocks(summary: ApprovalCardSummary): SlackBlock[] {
+function buildSummaryBlocks(summary: ApprovalCardSummary): {
+  blocks: SlackBlock[];
+  actionTruncated: boolean;
+} {
+  let actionTruncated = false;
+
   const metaParts = [
     `*${sanitizeSlackMrkdwn(summary.agentName, 80)}*`,
     summary.teamName ? `#${sanitizeSlackMrkdwn(summary.teamName, 80)}` : undefined,
@@ -109,21 +142,38 @@ function buildSummaryBlocks(summary: ApprovalCardSummary): SlackBlock[] {
     150,
   );
 
-  const titleLine = `*${sanitizeSlackMrkdwn(summary.title || "Approval requested", 300)}*`;
+  const rawTitle = redactSecretsInText(summary.title || "Approval requested").replace(/\r\n/g, "\n").trim();
+  if (rawTitle.length > 300) {
+    actionTruncated = true;
+  }
+  const titleLine = `*${sanitizeSlackMrkdwn(rawTitle, 300)}*`;
   const detailSource =
     summary.detail?.trim() ||
-    (summary.proposedEditPath ? `File: ${summary.proposedEditPath}` : undefined);
+    (!summary.proposedEdit && summary.proposedEditPath
+      ? `File: ${summary.proposedEditPath}`
+      : undefined);
 
   let sectionText = titleLine;
   if (detailSource) {
-    const budget = Math.max(200, Math.min(DETAIL_CODE_BUDGET, SLACK_SECTION_TEXT_LIMIT - titleLine.length - 16));
-    sectionText = `${titleLine}\n${sanitizeCodeBlock(detailSource, budget)}`;
+    const fullDetailEscaped = escapeFenceRaw(detailSource);
+    const fullDetailSection = `${titleLine}\n\`\`\`\n${fullDetailEscaped}\n\`\`\``;
+    if (fullDetailSection.length <= SLACK_SECTION_TEXT_LIMIT) {
+      sectionText = fullDetailSection;
+    } else {
+      actionTruncated = true;
+      const budget = Math.max(
+        200,
+        Math.min(DETAIL_CODE_BUDGET, SLACK_SECTION_TEXT_LIMIT - titleLine.length - 16),
+      );
+      sectionText = `${titleLine}\n${sanitizeCodeBlock(detailSource, budget)}`;
+    }
   }
   if (sectionText.length > SLACK_SECTION_TEXT_LIMIT) {
+    actionTruncated = true;
     sectionText = `${sectionText.slice(0, SLACK_SECTION_TEXT_LIMIT - 1)}…`;
   }
 
-  return [
+  const blocks: SlackBlock[] = [
     {
       type: "header",
       text: { type: "plain_text", text: headerText, emoji: true },
@@ -137,23 +187,55 @@ function buildSummaryBlocks(summary: ApprovalCardSummary): SlackBlock[] {
       text: { type: "mrkdwn", text: sectionText },
     },
   ];
+
+  if (summary.proposedEdit) {
+    const fullEditSection = formatFullProposedEdit(summary.proposedEdit);
+    if (fullEditSection.length <= SLACK_SECTION_TEXT_LIMIT) {
+      blocks.push({
+        type: "section",
+        text: { type: "mrkdwn", text: fullEditSection },
+      });
+    } else {
+      actionTruncated = true;
+      const previewHeader = summary.proposedEdit.filePath?.trim()
+        ? `*Proposed edit:* \`${sanitizeSlackMrkdwn(summary.proposedEdit.filePath.trim(), 200)}\` _(too large for full Slack preview)_`
+        : "*Proposed edit:* _(too large for full Slack preview)_";
+      const previewBudget = Math.max(200, SLACK_SECTION_TEXT_LIMIT - previewHeader.length - 32);
+      const previewBody = sanitizeCodeBlock(
+        [
+          summary.proposedEdit.oldText ? `--- before\n${summary.proposedEdit.oldText}` : "",
+          summary.proposedEdit.newText !== undefined ? `+++ after\n${summary.proposedEdit.newText}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        previewBudget,
+      );
+      blocks.push({
+        type: "section",
+        text: { type: "mrkdwn", text: `${previewHeader}\n${previewBody}` },
+      });
+    }
+  }
+
+  return { blocks, actionTruncated };
 }
 
 /**
  * Builds a Block Kit DM card for a live pending interaction.
  * Strict A35@3 single-action gate: ONLY includes Allow once / Deny buttons when
- * `item.singleActionEligible === true`. Otherwise renders ZERO action buttons.
+ * `item.singleActionEligible === true` AND the complete reviewable action (including
+ * full `detail` and full `proposedEdit` before/after text) fits without truncation.
  */
 export function buildApprovalCard(item: SlackPendingInteractionItem): SlackCardPayload {
   const summary = extractApprovalCardSummary(item);
-  const blocks = buildSummaryBlocks(summary);
+  const { blocks, actionTruncated } = buildSummaryBlocks(summary);
 
   const fallback = sanitizeSlackMrkdwn(
     `Approval needed: ${item.agentName}${item.teamName ? ` (#${item.teamName})` : ""} · ${item.interaction.toolName ?? item.interaction.kind} — ${item.interaction.title}`,
     300,
   );
 
-  if (item.singleActionEligible === true) {
+  if (item.singleActionEligible === true && !actionTruncated) {
     const buttonValue = JSON.stringify({
       sessionId: item.sessionId,
       interactionId: item.interaction.id,
@@ -179,7 +261,7 @@ export function buildApprovalCard(item: SlackPendingInteractionItem): SlackCardP
         },
       ],
     });
-  } else {
+  } else if (item.singleActionEligible !== true) {
     const note = sanitizeSlackMrkdwn(
       item.scopeNote ?? "Broader scope approval — decide in hq2 Activity",
       500,
@@ -187,6 +269,16 @@ export function buildApprovalCard(item: SlackPendingInteractionItem): SlackCardP
     blocks.push({
       type: "context",
       elements: [{ type: "mrkdwn", text: `:warning: ${note}` }],
+    });
+  } else {
+    blocks.push({
+      type: "context",
+      elements: [
+        {
+          type: "mrkdwn",
+          text: ":warning: Full action detail is too large to display completely in Slack — review and decide in hq2 Activity",
+        },
+      ],
     });
   }
 
@@ -217,7 +309,7 @@ export function buildSettledApprovalCard(
     };
   }
 
-  const blocks = buildSummaryBlocks(card);
+  const { blocks } = buildSummaryBlocks(card);
   blocks.push({
     type: "context",
     elements: [{ type: "mrkdwn", text: `*Status:* ${cleanStatus}` }],

@@ -12,17 +12,19 @@ export interface SlackInteractionOption {
   nativeKind?: string;
 }
 
+export interface SlackProposedEdit {
+  filePath?: string;
+  oldText?: string;
+  newText?: string;
+}
+
 export interface SlackPendingInteraction {
   id: string;
   kind: "permission" | "question";
   toolName?: string;
   title: string;
   detail?: string;
-  proposedEdit?: {
-    filePath: string;
-    oldText?: string;
-    newText: string;
-  };
+  proposedEdit?: SlackProposedEdit;
   options: SlackInteractionOption[];
   allowComment?: boolean;
   requestedAt: string;
@@ -74,6 +76,7 @@ export interface ApprovalCardSummary {
   kind: "permission" | "question";
   title: string;
   detail?: string;
+  proposedEdit?: SlackProposedEdit;
   proposedEditPath?: string;
   singleActionEligible: boolean;
   scopeNote?: string;
@@ -90,6 +93,8 @@ export interface ActiveApprovalCard {
   teamId?: string;
   summary: ApprovalCardSummary;
   paused?: boolean;
+  /** Terminal status waiting to be persisted to Slack after a transient `chat.update` failure. */
+  pendingTerminalStatus?: string;
   createdAt: string;
 }
 
@@ -97,11 +102,15 @@ export interface SlackPluginConfig {
   slackUserId?: string;
   dmChannelId?: string;
   connector?: string;
+  boardName?: string;
+  boardScope?: string;
   channelMappings: SlackChannelMapping[];
   digestEnabled: boolean;
   digestTime?: string; // "HH:MM" (24-hour local time)
   lastDigestDate?: string; // "YYYY-MM-DD"
   activeCards: Record<string, ActiveApprovalCard>;
+  /** Bounded `${channel}:${ts} -> statusLine` map so duplicate/stale button taps settle cleanly without dispatching approvals. */
+  recentSettledCards?: Record<string, string>;
 }
 
 export type SlackDaemonEvent =
