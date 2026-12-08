@@ -145,6 +145,12 @@ export interface HarnessAdapter {
   buildImportCommand(ctx: HarnessImportContext): BuiltHarnessCommand;
   /** Optional Paseo-style structured stdio protocol command builder for reliable headless turns. */
   buildProtocolCommand?(ctx: HarnessProtocolContext): BuiltProtocolCommand;
+  /**
+   * Optional: true when the harness has this session's conversation saved on disk, even if hq2
+   * never recorded a finished turn (e.g. the daemon restarted during the first turn). Launch paths
+   * use it to resume that conversation instead of starting or forking it again.
+   */
+  hasConversationOnDisk?(session: AgentSession): boolean;
   /** Optional disk-based inspection of a session's latest active model & last message timestamp. */
   detectSessionMetadata?(session: AgentSession): { model?: string; modelExplicitlySelected?: boolean; lastMessageAt?: string } | null;
   /** Optional native harness state exporter for session teleportation. */
