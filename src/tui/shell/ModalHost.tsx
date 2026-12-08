@@ -259,6 +259,7 @@ export function ModalHost(props: ModalHostProps) {
           hosts={snapshot.hosts}
           analyticsEnabled={snapshot.analyticsEnabled}
           analyticsEnvPinned={snapshot.analyticsEnvPinned}
+          agyAutoApproveHq2Tools={snapshot.agyAutoApproveHq2Tools}
           onUpdateConfig={async (p) => {
             markActed();
             if (!backend.updateConfig) {

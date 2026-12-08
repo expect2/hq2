@@ -63,9 +63,10 @@ export function loadHq2Config(options?: { hq2Home?: string; repoRoot?: string })
     ...repoCfg,
     board: mergeBoardConfig(globalCfg.board, repoCfg.board),
     assistant: mergeAssistantConfig(globalCfg.assistant, repoCfg.assistant),
-    // Keep notification secrets and analytics preference strictly in global ~/.hq2/config.json (never repo config)
+    // Keep notification secrets, analytics preference, and agy MCP auto-approval strictly in global ~/.hq2/config.json (never repo config)
     notifications: globalCfg.notifications,
     analytics: globalCfg.analytics,
+    agyAutoApproveHq2Tools: globalCfg.agyAutoApproveHq2Tools,
     chatterLimit: repoCfg.chatterLimit ?? globalCfg.chatterLimit,
   };
 }

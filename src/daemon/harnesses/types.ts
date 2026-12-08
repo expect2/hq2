@@ -86,6 +86,20 @@ export interface AcpProtocolConfig {
   bypassPermissions?: boolean;
   /** Tool names unconditionally denied (e.g. `invoke_subagent`, `define_subagent` when subagents are off). */
   deniedTools?: string[];
+  /** ACP `mcpServers` entries passed on `session/new`, `session/load`, and `session/resume`. */
+  mcpServers?: Array<Record<string, unknown>>;
+  /** Exact MCP server name eligible for selective hq2 coordination tool auto-approval (e.g. `"hq2"`). */
+  hq2McpServerName?: string;
+  /** Exact tool names on `hq2McpServerName` eligible for selective auto-approval. */
+  autoApproveMcpTools?: readonly string[];
+  /** Live policy + verified-token gate checked before selectively auto-approving an MCP tool call. */
+  shouldAutoApproveMcpTool?: (req: {
+    serverName: string;
+    toolName: string;
+    arguments?: unknown;
+  }) => boolean;
+  /** Invoked when this specific ACP driver generation retires (exit, stop, /control attach, or failed startup). */
+  onDriverRetired?: () => void;
 }
 
 export interface CodexAppServerProtocolConfig {
@@ -119,6 +133,18 @@ export interface HarnessProtocolContext {
   teamBoardRule?: string;
   socketPath: string;
   hq2Bin?: string;
+  /** Optional ACP MCP server configuration attached by hq2d for persistent sessions. */
+  acpMcp?: {
+    mcpServers: Array<Record<string, unknown>>;
+    hq2McpServerName?: string;
+    autoApproveMcpTools?: readonly string[];
+    shouldAutoApproveMcpTool?: (req: {
+      serverName: string;
+      toolName: string;
+      arguments?: unknown;
+    }) => boolean;
+    onDriverRetired?: () => void;
+  };
 }
 
 export interface TeleportHarnessExportContext {

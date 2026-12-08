@@ -374,6 +374,8 @@ export interface Team {
   ephemeralModels?: Partial<Record<HarnessId, string>>;
   /** Max open helpers per agent in this team (1–20; unset = default 10). */
   ephemeralMaxPerAgent?: number;
+  /** Team-level override for Antigravity (`agy`) auto-approval of built-in hq2 coordination MCP tools. */
+  agyAutoApproveHq2Tools?: TriStateToggle;
   boardChannel: string;
   cwd?: string;
   repoRoot?: string;
@@ -716,6 +718,8 @@ export interface Hq2Config {
   quota?: QuotaConfig;
   notifications?: NotificationsConfig;
   analytics?: AnalyticsConfig;
+  /** Auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true; global config only). */
+  agyAutoApproveHq2Tools?: boolean;
   callsigns?: string[];
   hosts?: HostConfig[];
   chatterLimit?: {
@@ -728,6 +732,7 @@ export interface UpdateHq2ConfigParams {
   defaultHarness?: HarnessId | null;
   assistant?: Partial<AssistantConfig> | null;
   analytics?: Partial<AnalyticsConfig> | null;
+  agyAutoApproveHq2Tools?: boolean | null;
 }
 
 export interface RosterPresetMember {
@@ -880,6 +885,8 @@ export interface DaemonSnapshot {
   analyticsSource?: "env" | "config" | "default";
   /** True when the daemon's analytics state is pinned by the HQ2_ANALYTICS environment variable. */
   analyticsEnvPinned?: boolean;
+  /** Global setting: auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true). */
+  agyAutoApproveHq2Tools?: boolean;
 }
 
 export interface PluginViewRegistration {
@@ -1017,6 +1024,8 @@ export interface UpdateTeamSettingsParams {
   ephemeralModels?: Partial<Record<HarnessId, string | null>>;
   /** Max open helpers per agent (1–20); pass `null` to reset to default (10). */
   ephemeralMaxPerAgent?: number | null;
+  /** Team-level override for Antigravity (`agy`) auto-approval of built-in hq2 coordination MCP tools. */
+  agyAutoApproveHq2Tools?: TriStateToggle;
 }
 
 export interface SpawnWorkParams {

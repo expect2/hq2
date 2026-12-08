@@ -97,6 +97,8 @@ interface ProtocolRuntimeEntry {
   sessionId: string;
   session: AgentSession;
   driver: ProtocolDriver | null;
+  driverGen: number;
+  driverCleanup?: () => void;
   busy: boolean;
   /** Monotonic counter incremented on every dispatched turn so delayed steers never cross into a later run. */
   runSeq: number;
@@ -133,8 +135,6 @@ interface ProtocolRuntimeEntry {
   turnFailedError: string | null;
   turnQuotaExhaustedSignal: QuotaSignal | null;
   headlessPermissionDenied: string | null;
-  /** Bumped per created driver; exit callbacks from an older driver's process are ignored. */
-  driverGeneration: number;
 }
 
 const MAX_MEMORY_ITEMS = 240;
@@ -306,6 +306,7 @@ export class ProtocolSessionManager {
         sessionId: session.id,
         session,
         driver: null,
+        driverGen: 0,
         busy: false,
         runSeq: 0,
         nextSteerSeq: 0,
@@ -332,7 +333,6 @@ export class ProtocolSessionManager {
         turnFailedError: null,
         turnQuotaExhaustedSignal: null,
         headlessPermissionDenied: null,
-        driverGeneration: 0,
       };
       this.entries.set(session.id, entry);
     } else {
@@ -1046,11 +1046,15 @@ export class ProtocolSessionManager {
     entry.activeTurnAnalyticsIds.length = 0;
     entry.busy = false;
 
+    entry.driverGen += 1;
+    const cleanup = entry.driverCleanup;
+    entry.driverCleanup = undefined;
     const driver = entry.driver;
     entry.driver = null;
     if (driver) {
       await driver.stop(false);
     }
+    cleanup?.();
   }
 
   async stopAll(): Promise<void> {
@@ -1104,8 +1108,12 @@ export class ProtocolSessionManager {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.hooks.onLog?.("warn", `Persistent driver write failed (${msg}); respawning driver`);
+        entry.driverGen += 1;
+        const prevCleanup = entry.driverCleanup;
+        entry.driverCleanup = undefined;
         await entry.driver.stop(true).catch(() => {});
         entry.driver = null;
+        prevCleanup?.();
       }
     }
 
@@ -1141,16 +1149,30 @@ export class ProtocolSessionManager {
       ...built.env,
     };
 
-    const driver = this.createDriver(entry, built, mergedEnv);
+    const driverGen = (entry.driverGen += 1);
+    let driverRetired = false;
+    const retireDriver = () => {
+      if (driverRetired) return;
+      driverRetired = true;
+      built.acpConfig?.onDriverRetired?.();
+    };
+    const driver = this.createDriver(entry, built, mergedEnv, retireDriver, driverGen);
     entry.driver = driver;
+    entry.driverCleanup = retireDriver;
 
     try {
       await driver.startTurn(prompt);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      // Retire the driver that failed to start so the next turn spawns a fresh one.
+      const isCurrent = entry.driverGen === driverGen && entry.driver === driver;
+      if (isCurrent) {
+        entry.driverGen += 1;
+        entry.driver = null;
+        entry.driverCleanup = undefined;
+      }
       await driver.stop(true).catch(() => {});
-      if (entry.driver === driver) entry.driver = null;
+      retireDriver();
+      if (!isCurrent) return;
+      const msg = err instanceof Error ? err.message : String(err);
       entry.busy = false;
       entry.activeAction = undefined;
       entry.turnStartedAt = undefined;
@@ -1176,9 +1198,10 @@ export class ProtocolSessionManager {
     entry: ProtocolRuntimeEntry,
     built: BuiltProtocolCommand,
     env: NodeJS.ProcessEnv,
+    onDriverRetired?: () => void,
+    driverGen = entry.driverGen,
   ): ProtocolDriver {
-    const generation = ++entry.driverGeneration;
-    const callbacks = this.buildDriverCallbacks(entry, generation);
+    const callbacks = this.buildDriverCallbacks(entry, onDriverRetired, driverGen);
 
     if (built.transport === "persistent-claude-stream-json") {
       return new ClaudeStreamDriver({
@@ -1233,11 +1256,17 @@ export class ProtocolSessionManager {
     });
   }
 
-  private buildDriverCallbacks(entry: ProtocolRuntimeEntry, generation: number): ProtocolDriverCallbacks {
+  private buildDriverCallbacks(
+    entry: ProtocolRuntimeEntry,
+    onDriverRetired?: () => void,
+    driverGen = entry.driverGen,
+  ): ProtocolDriverCallbacks {
     const store = this.getStore(entry.sessionId);
+    const isCurrentDriver = () => entry.driverGen === driverGen;
 
     return {
       onSessionId: (hid) => {
+        if (!isCurrentDriver()) return;
         if (hid) {
           this.hooks.onSessionIdDiscovered(entry.sessionId, hid);
           if (hid !== entry.session.harnessSessionId) {
@@ -1386,6 +1415,7 @@ export class ProtocolSessionManager {
       },
 
       onInteractionRequest: (interaction) => {
+        if (!isCurrentDriver()) return;
         if (
           interaction.kind === "permission" &&
           entry.driver &&
@@ -1442,6 +1472,7 @@ export class ProtocolSessionManager {
       },
 
       onTurnCompleted: (meta) => {
+        if (!isCurrentDriver()) return;
         entry.turnCompletedInRun = true;
         this.finishActiveThinking(entry);
         this.finishActiveAssistant(entry);
@@ -1547,6 +1578,7 @@ export class ProtocolSessionManager {
       },
 
       onQuotaSignal: (signal) => {
+        if (!isCurrentDriver()) return;
         if (signal.severity === "exhausted") {
           entry.turnQuotaExhaustedSignal = signal;
           store.markRunningToolsFinished("error");
@@ -1567,6 +1599,7 @@ export class ProtocolSessionManager {
       },
 
       onError: (message, options) => {
+        if (!isCurrentDriver()) return;
         if (!options?.steerFailure) {
           entry.turnFailedError = message;
           if (options?.headlessPermissionDenied) {
@@ -1610,8 +1643,13 @@ export class ProtocolSessionManager {
       },
 
       onProcessExit: (code, signal, stderrLines) => {
-        // A late exit from a retired driver's process must not clear a newer driver or fail its turn.
-        if (generation !== entry.driverGeneration) return;
+        onDriverRetired?.();
+        if (entry.driverCleanup === onDriverRetired) {
+          entry.driverCleanup = undefined;
+        }
+        if (!isCurrentDriver()) {
+          return;
+        }
         const wasPersistent = entry.driver?.persistent ?? false;
         entry.driver = null;
         if (entry.closingForAttach || entry.closingForStop) {

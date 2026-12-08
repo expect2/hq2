@@ -93,9 +93,13 @@ export function teamHelperSummary(team: Team, width: number): string {
   const effort = team.ephemeralEffort ?? "inherit";
   const eph = team.ephemeralSubagents ?? "inherit";
   const subagents = eph === "inherit" ? (team.subagents === "off" ? "off" : "on") : eph;
-  const long = `Helpers per agent ${perAgent} · helper effort ${effort} · helpers may use subagents: ${subagents}`;
+  const agyPart =
+    team.agyAutoApproveHq2Tools === "on" || team.agyAutoApproveHq2Tools === "off"
+      ? ` · agy hq2 tools ${team.agyAutoApproveHq2Tools}`
+      : "";
+  const long = `Helpers per agent ${perAgent} · helper effort ${effort} · helpers may use subagents: ${subagents}${agyPart}`;
   if (displayWidth(long) <= width) return long;
-  const short = `Helpers per agent ${perAgent} · effort ${effort} · subagents ${subagents}`;
+  const short = `Helpers per agent ${perAgent} · effort ${effort} · subagents ${subagents}${agyPart}`;
   return truncateToWidth(short, Math.max(1, width));
 }
 
@@ -133,6 +137,8 @@ export interface SettingsModalProps {
   analyticsEnabled?: boolean;
   /** True when the running daemon's analytics state is pinned by HQ2_ANALYTICS. */
   analyticsEnvPinned?: boolean;
+  /** Global Antigravity auto-approve built-in hq2 coordination MCP tools setting (default: true). */
+  agyAutoApproveHq2Tools?: boolean;
   /** Teams listed in the Teams section (`snapshot.teams`). */
   teams?: Team[];
   /** Sessions for live preview in the Agent prompt section (`snapshot.sessions`). */
@@ -248,7 +254,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const ASSISTANT_FIELD_COUNT = 7;
+  const ASSISTANT_FIELD_COUNT = 8;
   const activeSection = sections[sectionIdx]?.id ?? "assistant";
 
   const updateSectionIdx = (next: number) => {
@@ -298,6 +304,7 @@ export function SettingsModal(props: SettingsModalProps) {
     void props
       .onUpdateConfig({
         defaultHarness: chosenDefaultHarness,
+        agyAutoApproveHq2Tools: agyAutoApproveOnRef.current,
         assistant: {
           enabled: chosenHarness !== null,
           harness: chosenHarness ?? ("" as HarnessId),
@@ -342,6 +349,9 @@ export function SettingsModal(props: SettingsModalProps) {
   );
   const [analyticsOn, setAnalyticsOn] = useState(initialAnalyticsEnabled);
   const analyticsOnRef = useRef(initialAnalyticsEnabled);
+  const initialAgyAutoApprove = props.agyAutoApproveHq2Tools !== false;
+  const [agyAutoApproveOn, setAgyAutoApproveOn] = useState(initialAgyAutoApprove);
+  const agyAutoApproveOnRef = useRef(initialAgyAutoApprove);
   const [appearanceField, setAppearanceField] = useState(0);
   const appearanceFieldRef = useRef(0);
 
@@ -668,6 +678,12 @@ export function SettingsModal(props: SettingsModalProps) {
         defaultHarnessIdxRef.current = next;
         setDefaultHarnessIdx(next);
       }
+    } else if (f === 7) {
+      if (key.name === "left" || key.name === "right" || key.name === "space") {
+        const next = !agyAutoApproveOnRef.current;
+        agyAutoApproveOnRef.current = next;
+        setAgyAutoApproveOn(next);
+      }
     }
   });
 
@@ -679,6 +695,8 @@ export function SettingsModal(props: SettingsModalProps) {
   const contentW = Math.max(20, innerW - navW - 2);
   const labelW = Math.min(18, Math.max(12, Math.floor(contentW / 3)));
   const valueW = Math.max(8, contentW - labelW - 2);
+  const agyLabelW = Math.min(43, Math.max(labelW, contentW - 8));
+  const agyValueW = Math.max(6, contentW - agyLabelW - 2);
 
   const selectedHarnessId = harnessOptions[assistantHarnessIdx] ?? null;
   const selectedHarnessProbe = selectedHarnessId
@@ -815,10 +833,20 @@ export function SettingsModal(props: SettingsModalProps) {
               <FieldRow focused={contentFocused && assistantField === 6} label="Default Harness" labelWidth={labelW}>
                 <CycleValue value={defaultHarnessValue} focused={contentFocused && assistantField === 6} width={valueW} />
               </FieldRow>
+              <FieldRow
+                focused={contentFocused && assistantField === 7}
+                label="Antigravity: post & message without asking"
+                labelWidth={agyLabelW}
+              >
+                <ToggleValue on={agyAutoApproveOn} width={agyValueW} />
+              </FieldRow>
 
               <box marginTop={1} flexDirection="column" flexShrink={0}>
+                <Note
+                  width={contentW}
+                  text="Board replies, posts, messages and artifacts by Antigravity agents. Everything else still asks."
+                />
                 <Note width={contentW} text="Changing the harness starts a fresh Assistant conversation (linked to the prior transcript)." />
-                <Note width={contentW} text="Edit the Assistant system prompt under Templates → system/assistant." />
               </box>
 
               <StatusLine text={statusMsg} width={contentW} />
