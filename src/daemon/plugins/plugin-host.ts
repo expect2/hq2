@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, watch, type FSWatcher } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
@@ -26,7 +26,11 @@ import type {
   HarnessImportContext,
   HarnessResumeContext,
 } from "../harnesses/types.js";
-import type { Hq2PluginManifest, PluginLockEntry } from "../../shared/plugin-protocol.js";
+import type {
+  Hq2PluginManifest,
+  Hq2PluginPermission,
+  PluginLockEntry,
+} from "../../shared/plugin-protocol.js";
 import { readJsonFile, writeJsonAtomic } from "../config.js";
 import { probeBinary } from "../harnesses/probe.js";
 import type { HarnessRegistry } from "../harnesses/registry.js";
@@ -48,6 +52,34 @@ export interface PluginHostBridge {
   onPluginsChanged?: () => void;
 }
 
+/**
+ * Every host method a plugin worker may call, and the approved permission
+ * `hq2d` requires before doing it on the plugin's behalf (`null` = none).
+ *
+ * The worker runtime (`runner.ts`) checks the same permissions, but plugin code
+ * shares that worker and can post raw `worker-call` messages, so the host
+ * re-checks here on every call. Methods missing from this table are refused.
+ * `exec` and outbound network access never go through the host: plugin code
+ * runs them itself, inside the worker, with the user's own access.
+ */
+export const WORKER_CALL_PERMISSIONS: Readonly<Record<string, Hq2PluginPermission | null>> =
+  Object.freeze({
+    listSessions: null,
+    listTeams: null,
+    "templates.list": null,
+    "templates.renderSystemPrompt": null,
+    "storage.get": null,
+    "storage.set": null,
+    "storage.delete": null,
+    wakeSession: "session-control",
+    sendKeys: "session-control",
+    spawnTeam: "session-control",
+    postBoard: "board",
+  });
+
+const STORAGE_FILE_MODE = 0o600;
+const STORAGE_DIR_MODE = 0o700;
+
 interface ActivePluginRecord {
   entry: PluginLockEntry;
   manifest: Hq2PluginManifest;
@@ -68,7 +100,7 @@ interface ActivePluginRecord {
 
 /**
  * Supervises all installed `hq2` plugins inside `hq2d`:
- * - Spawns isolated `worker_threads` workers for `"daemon"` plugins
+ * - Spawns a `worker_threads` worker (not a sandbox) for `"daemon"` plugins
  * - Watches `--link` plugins for live hot-reload (auto re-bundle + worker restart)
  * - Registers plugin-contributed harnesses into `HarnessRegistry`
  * - Exposes plugin views, templates, and `hq2 x <subcommand>` handlers
@@ -450,7 +482,7 @@ export class PluginHost {
         }
         if (msg.kind === "worker-call" && typeof msg.id === "string" && typeof msg.method === "string") {
           try {
-            const result = await this.handleWorkerCall(rec.manifest.id, msg.method, msg.params);
+            const result = await this.handleWorkerCall(rec, msg.method, msg.params, worker);
             worker.postMessage({ kind: "host-res", id: msg.id, ok: true, result });
           } catch (err) {
             worker.postMessage({
@@ -559,7 +591,40 @@ export class PluginHost {
     };
   }
 
-  private async handleWorkerCall(pluginId: string, method: string, params: unknown): Promise<unknown> {
+  /**
+   * Refuses a worker call unless the plugin is still the live, enabled record
+   * (the call comes from its current worker) and its approved permissions,
+   * read fresh from `rec.entry` on every call, cover the method.
+   */
+  private authorizeWorkerCall(rec: ActivePluginRecord, method: string, source?: Worker): void {
+    const pluginId = rec.manifest.id;
+    if (
+      this.records.get(pluginId) !== rec ||
+      rec.state !== "active" ||
+      !rec.entry.enabled ||
+      (source !== undefined && rec.worker !== source)
+    ) {
+      throw new Error(`Plugin "${pluginId}" is not active; host call "${method}" refused.`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(WORKER_CALL_PERMISSIONS, method)) {
+      throw new Error(`Plugin "${pluginId}" called unknown host method "${method}"; refused.`);
+    }
+    const required = WORKER_CALL_PERMISSIONS[method];
+    if (required && !rec.entry.approvedPermissions.includes(required)) {
+      throw new Error(
+        `Plugin "${pluginId}" called ${method}() without approved "${required}" permission.`,
+      );
+    }
+  }
+
+  private async handleWorkerCall(
+    rec: ActivePluginRecord,
+    method: string,
+    params: unknown,
+    source?: Worker,
+  ): Promise<unknown> {
+    this.authorizeWorkerCall(rec, method, source);
+    const pluginId = rec.manifest.id;
     switch (method) {
       case "listSessions":
         return this.bridge.listSessions();
@@ -655,10 +720,13 @@ export class PluginHost {
     return readJsonFile<Record<string, unknown>>(file) ?? {};
   }
 
+  /** Plugin storage is private to the user: directory 0o700, files 0o600 (existing ones are tightened on write). */
   private writePluginStorage(pluginId: string, data: Record<string, unknown>): void {
-    const paths = getHq2Paths(this.hq2Home);
-    mkdirSync(paths.pluginStorageDir, { recursive: true });
-    writeJsonAtomic(join(paths.pluginStorageDir, `${pluginId}.json`), data);
+    const dir = getHq2Paths(this.hq2Home).pluginStorageDir;
+    mkdirSync(dirname(dir), { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: STORAGE_DIR_MODE });
+    chmodSync(dir, STORAGE_DIR_MODE);
+    writeJsonAtomic(join(dir, `${pluginId}.json`), data, { mode: STORAGE_FILE_MODE });
   }
 
   private callWorker(rec: ActivePluginRecord, method: string, params?: unknown): Promise<unknown> {

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { getHq2Paths } from "../shared/paths.js";
 import type { AssistantConfig, BoardConfig, Hq2Config, RosterPreset } from "../shared/protocol.js";
@@ -44,10 +44,16 @@ export function readGlobalConfigStrict(hq2Home?: string): Hq2Config {
   return parsed as Hq2Config;
 }
 
-export function writeJsonAtomic(filePath: string, data: unknown): void {
+export function writeJsonAtomic(filePath: string, data: unknown, options?: { mode?: number }): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+    encoding: "utf8",
+    ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+  });
+  // The mode option only applies at creation and is masked by umask; set it
+  // explicitly so the renamed file replaces (and tightens) any older copy.
+  if (options?.mode !== undefined) chmodSync(tmpPath, options.mode);
   renameSync(tmpPath, filePath);
 }
 
