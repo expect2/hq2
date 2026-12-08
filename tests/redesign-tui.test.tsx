@@ -1200,6 +1200,15 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       await tui.settle();
       expect(replyBoardThread).toHaveBeenCalledTimes(1);
       expect(tui.lastFrame()).toContain("Artifacts (");
+
+      // An alias the completion menu doesn't list (/settings) is a command too: never posted
+      await keys(tui, ESC);
+      await tui.settle();
+      for (const ch of "/settings") await keys(tui, ch);
+      await keys(tui, "\r");
+      await tui.settle();
+      await tui.settle();
+      expect(replyBoardThread).toHaveBeenCalledTimes(1);
     } finally {
       tui.unmount();
     }
