@@ -171,6 +171,11 @@ html, body {
   color: var(--lp-working);
 }
 
+.lp-btn--warn {
+  border-color: var(--lp-warn);
+  color: var(--lp-warn);
+}
+
 .lp-btn--danger {
   border-color: var(--lp-danger);
   color: var(--lp-danger);
@@ -400,12 +405,12 @@ html, body {
   color: var(--lp-ink);
 }
 
-.lp-callout {
+.lp-callout-card {
   border-left: 3px solid var(--lp-focus);
 }
-.lp-callout--warn { border-left-color: var(--lp-warn); }
-.lp-callout--success { border-left-color: var(--lp-working); }
-.lp-callout--danger { border-left-color: var(--lp-danger); }
+.lp-callout-card.lp-callout--warn { border-left-color: var(--lp-warn); }
+.lp-callout-card.lp-callout--success { border-left-color: var(--lp-working); }
+.lp-callout-card.lp-callout--danger { border-left-color: var(--lp-danger); }
 
 .lp-image-preview {
   max-width: 100%;
@@ -424,6 +429,9 @@ html, body {
 }
 
 .lp-table-filter {
+  width: auto;
+  flex: 1 1 150px;
+  min-width: 120px;
   max-width: 220px;
 }
 
@@ -493,6 +501,10 @@ html, body {
   border-radius: 4px;
 }
 
+select.lp-cell-input {
+  min-width: 112px;
+}
+
 .lp-cell-input:focus {
   outline: none;
   background: var(--lp-elevated);
@@ -536,9 +548,9 @@ html, body {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  max-height: calc(100vh - 49px);
+  max-height: calc(100vh - var(--lp-topbar-h, 49px));
   position: sticky;
-  top: 49px;
+  top: var(--lp-topbar-h, 49px);
 }
 
 .lp-rail-tabs {
@@ -653,11 +665,11 @@ html, body {
   }
   .lp-rail {
     position: fixed;
-    inset: 49px 0 0 0;
+    inset: var(--lp-topbar-h, 49px) 0 0 0;
     z-index: 30;
     border-left: none;
     border-top: 1px solid var(--lp-border);
-    max-height: calc(100vh - 49px);
+    max-height: calc(100vh - var(--lp-topbar-h, 49px));
     display: none;
   }
   .lp-rail.is-drawer-open {

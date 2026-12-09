@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { flexRender, tableFeatures, useTable, type ColumnDef } from "@tanstack/react-table";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { tableFeatures, useTable, type ColumnDef } from "@tanstack/react-table";
 import type * as Y from "yjs";
-import type { TableBlock, TableColumn, TableRow } from "../types.js";
+import type { TableBlock, TableCell, TableColumn, TableRow } from "../types.js";
 import { pageApi } from "./api.js";
 import {
   buildSpreadsheetPastePlan,
@@ -24,12 +24,261 @@ interface TableBlockViewProps {
   actorId: string;
   canEdit: boolean;
   onAskRows: (tableId: string, rowIds: string[]) => void;
+  onCellDraftDirtyChange?: (cellKey: string, dirty: boolean) => void;
   onRefreshPage: () => Promise<void>;
 }
 
 interface TableRowItem {
   rowId: string;
   row: TableRow;
+}
+
+interface CellCommitMeta {
+  baseVersion?: number;
+  baseUpdatedBy?: string;
+}
+
+interface EditableCellInputProps {
+  tableId: string;
+  col: TableColumn;
+  rowId: string;
+  rowPosition: number;
+  colIdx: number;
+  cell: TableCell | undefined;
+  canEdit: boolean;
+  onCommit: (rowId: string, col: TableColumn, value: unknown, meta?: CellCommitMeta) => void;
+  onPaste: (e: React.ClipboardEvent<HTMLElement>, rowId: string, colIdx: number) => void;
+  onCellDraftDirtyChange?: (cellKey: string, dirty: boolean) => void;
+}
+
+/**
+ * Stable focus-preserving table cell input:
+ * - Never unmounts on unrelated room events.
+ * - Tracks explicit `isDirtyRef` (only set inside `onChange`), so blurring an untouched cell sends
+ *   ZERO writes and remote edits appear immediately while untouched.
+ * - Captures `baseVersion` / `baseUpdatedBy` at edit start so concurrent edits preserve 3-way
+ *   conflicts at the authority instead of overwriting teammates' saved edits.
+ * - Reports active uncommitted drafts synchronously via `onCellDraftDirtyChange` so
+ *   `window.__hq2Dirty()` and the macOS viewer guard protect in-progress typing.
+ */
+function EditableCellInput({
+  tableId,
+  col,
+  rowId,
+  rowPosition,
+  colIdx,
+  cell,
+  canEdit,
+  onCommit,
+  onPaste,
+  onCellDraftDirtyChange,
+}: EditableCellInputProps): React.ReactElement {
+  const value = cell?.value;
+  const cellVersion = cell?.version ?? 0;
+  const cellUpdatedBy = cell?.updatedBy;
+  const cellKey = `${tableId}:${rowId}:${col.colId}`;
+
+  const stringVal =
+    col.type === "number"
+      ? typeof value === "number"
+        ? String(value)
+        : ""
+      : value === null || value === undefined
+        ? ""
+        : String(value);
+
+  const [draft, setDraft] = useState(stringVal);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const isFocusedRef = useRef(false);
+  const selectionRef = useRef<{ start: number | null; end: number | null }>({ start: null, end: null });
+  const isDirtyRef = useRef(false);
+  const baseVersionRef = useRef<number>(cellVersion);
+  const baseUpdatedByRef = useRef<string | undefined>(cellUpdatedBy);
+  const dirtyCallbackRef = useRef(onCellDraftDirtyChange);
+  dirtyCallbackRef.current = onCellDraftDirtyChange;
+
+  // Keep draft and causal base synced with incoming room updates ONLY while the user hasn't typed.
+  useEffect(() => {
+    if (!isDirtyRef.current) {
+      setDraft(stringVal);
+      baseVersionRef.current = cellVersion;
+      baseUpdatedByRef.current = cellUpdatedBy;
+    }
+  }, [cellUpdatedBy, cellVersion, stringVal]);
+
+  // If a peer's shared row reorder moves this <tr> in the DOM via insertBefore, browsers can drop
+  // focus on the moved descendant. Re-attach focus + cursor selection synchronously after commit.
+  useLayoutEffect(() => {
+    if (isFocusedRef.current && inputRef.current && document.activeElement !== inputRef.current) {
+      inputRef.current.focus({ preventScroll: true });
+      if (col.type !== "number" && selectionRef.current.start !== null && selectionRef.current.end !== null) {
+        try {
+          inputRef.current.setSelectionRange(selectionRef.current.start, selectionRef.current.end);
+        } catch {
+          // Ignore selection restoration errors on unsupported input types.
+        }
+      }
+    }
+  }, [col.type, rowPosition]);
+
+  // Ensure unmounting an edited cell clears its dirty registration.
+  useEffect(() => {
+    return () => {
+      if (isDirtyRef.current) {
+        isDirtyRef.current = false;
+        dirtyCallbackRef.current?.(cellKey, false);
+      }
+    };
+  }, [cellKey]);
+
+  return (
+    <input
+      ref={inputRef}
+      type={col.type === "number" ? "number" : col.type === "link" ? "url" : "text"}
+      className="lp-cell-input"
+      value={draft}
+      disabled={!canEdit}
+      onFocus={() => {
+        isFocusedRef.current = true;
+        if (!isDirtyRef.current) {
+          baseVersionRef.current = cellVersion;
+          baseUpdatedByRef.current = cellUpdatedBy;
+        }
+      }}
+      onChange={(e) => {
+        if (!isDirtyRef.current) {
+          isDirtyRef.current = true;
+          dirtyCallbackRef.current?.(cellKey, true);
+        }
+        if (col.type !== "number") {
+          selectionRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
+        }
+        setDraft(e.target.value);
+      }}
+      onSelect={(e) => {
+        if (col.type !== "number") {
+          const el = e.currentTarget;
+          selectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && isDirtyRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          isDirtyRef.current = false;
+          dirtyCallbackRef.current?.(cellKey, false);
+          setDraft(stringVal);
+          baseVersionRef.current = cellVersion;
+          baseUpdatedByRef.current = cellUpdatedBy;
+        }
+      }}
+      onPaste={(e) => onPaste(e, rowId, colIdx)}
+      onBlur={(e) => {
+        isFocusedRef.current = false;
+        if (!isDirtyRef.current) return;
+        const commitMeta: CellCommitMeta = {
+          baseVersion: baseVersionRef.current,
+          baseUpdatedBy: baseUpdatedByRef.current,
+        };
+        if (col.type === "number") {
+          const next = e.target.value.trim() === "" ? null : Number(e.target.value);
+          if (next === null || Number.isFinite(next)) {
+            onCommit(rowId, col, next, commitMeta);
+          }
+        } else {
+          onCommit(rowId, col, e.target.value, commitMeta);
+        }
+        isDirtyRef.current = false;
+        dirtyCallbackRef.current?.(cellKey, false);
+      }}
+    />
+  );
+}
+
+interface TableDataCellViewProps {
+  tableId: string;
+  col: TableColumn;
+  colIdx: number;
+  rowId: string;
+  rowPosition: number;
+  cell: TableCell | undefined;
+  canEdit: boolean;
+  onCommit: (rowId: string, col: TableColumn, value: unknown, meta?: CellCommitMeta) => void;
+  onPaste: (e: React.ClipboardEvent<HTMLElement>, rowId: string, colIdx: number) => void;
+  onCellDraftDirtyChange?: (cellKey: string, dirty: boolean) => void;
+}
+
+function TableDataCellView({
+  tableId,
+  col,
+  colIdx,
+  rowId,
+  rowPosition,
+  cell,
+  canEdit,
+  onCommit,
+  onPaste,
+  onCellDraftDirtyChange,
+}: TableDataCellViewProps): React.ReactElement {
+  const val = cell?.value;
+  const conflicts = cell?.conflicts;
+  const commitMeta: CellCommitMeta = {
+    baseVersion: cell?.version ?? 0,
+    baseUpdatedBy: cell?.updatedBy,
+  };
+
+  let control: React.ReactNode;
+  if (col.type === "checkbox") {
+    control = (
+      <input
+        type="checkbox"
+        checked={Boolean(val)}
+        disabled={!canEdit}
+        onChange={(e) => onCommit(rowId, col, e.target.checked, commitMeta)}
+      />
+    );
+  } else if (col.type === "status" && col.options && col.options.length > 0) {
+    control = (
+      <select
+        className="lp-cell-input"
+        value={typeof val === "string" ? val : ""}
+        disabled={!canEdit}
+        onChange={(e) => onCommit(rowId, col, e.target.value, commitMeta)}
+      >
+        {col.options.map((opt) => (
+          <option key={opt} value={opt}>
+            {opt}
+          </option>
+        ))}
+      </select>
+    );
+  } else {
+    control = (
+      <EditableCellInput
+        tableId={tableId}
+        col={col}
+        rowId={rowId}
+        rowPosition={rowPosition}
+        colIdx={colIdx}
+        cell={cell}
+        canEdit={canEdit}
+        onCommit={onCommit}
+        onPaste={onPaste}
+        onCellDraftDirtyChange={onCellDraftDirtyChange}
+      />
+    );
+  }
+
+  return (
+    <div>
+      {control}
+      {conflicts && conflicts.length > 0 ? (
+        <div className="lp-cell-conflict">
+          Conflict: {conflicts.map((c) => `${c.authorHandle}=${String(c.value)}`).join(" vs ")}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function TableBlockView({
@@ -39,6 +288,7 @@ export function TableBlockView({
   actorId,
   canEdit,
   onAskRows,
+  onCellDraftDirtyChange,
   onRefreshPage,
 }: TableBlockViewProps): React.ReactElement {
   const { table } = block;
@@ -90,7 +340,7 @@ export function TableBlockView({
   }, [visibleRowIds]);
 
   const commitCellEdit = useCallback(
-    (rowId: string, col: TableColumn, value: unknown) => {
+    (rowId: string, col: TableColumn, value: unknown, meta?: CellCommitMeta) => {
       if (!canEdit) return;
       applyBrowserYjsTableCellEdit(ydoc, {
         tableId: table.tableId,
@@ -98,6 +348,8 @@ export function TableBlockView({
         colId: col.colId,
         value,
         authorId: actorId,
+        ...(typeof meta?.baseVersion === "number" ? { baseVersion: meta.baseVersion } : {}),
+        ...(meta?.baseUpdatedBy !== undefined ? { baseUpdatedBy: meta.baseUpdatedBy } : {}),
       });
     },
     [actorId, canEdit, table.tableId, ydoc],
@@ -106,7 +358,7 @@ export function TableBlockView({
   const handleCellPaste = useCallback(
     (
       e: React.ClipboardEvent<HTMLElement>,
-      rowIdx: number,
+      rowId: string,
       colIdx: number,
     ) => {
       if (!canEdit) return;
@@ -117,22 +369,61 @@ export function TableBlockView({
       if (!isRectangular) return;
       const matrix = parseSpreadsheetPaste(rawText, rawHtml);
       if (matrix.length === 0 || (matrix.length === 1 && (matrix[0]?.length ?? 0) <= 1)) return;
+      const visibleStartIdx = visibleRowIds.indexOf(rowId);
+      if (visibleStartIdx < 0) return;
       e.preventDefault();
-      const plan = buildSpreadsheetPastePlan(table, rowIdx, colIdx, matrix);
+      // Bind paste strictly to currently visible rowIds + freeze each target cell's expectedVersion!
+      const plan = buildSpreadsheetPastePlan(
+        table,
+        visibleStartIdx,
+        colIdx,
+        matrix,
+        undefined,
+        visibleRowIds,
+      );
       setPastePlan(plan);
     },
-    [canEdit, table],
+    [canEdit, table, visibleRowIds],
   );
+
+  const stalePreviewTargets = useMemo(() => {
+    if (!pastePlan) return [];
+    return pastePlan.applyPatch.updateCells.filter((u) => {
+      if (u.expectedVersion === undefined) return false;
+      const curVer = table.rows[u.rowId]?.cells[u.colId]?.version ?? 0;
+      return curVer !== u.expectedVersion;
+    });
+  }, [pastePlan, table.rows]);
 
   const applyPastePlan = useCallback(async () => {
     if (!pastePlan || busy) return;
     setBusy(true);
     try {
       const res = await pageApi.batchTablePatch(pageId, table.tableId, pastePlan.applyPatch);
-      const versionedUndo = buildVersionedPasteUndoPatch(pastePlan, res.table, res.insertedRowIds);
-      setLastPasteUndo(versionedUndo);
+      const versionedUndo = buildVersionedPasteUndoPatch(
+        pastePlan,
+        res.table,
+        res.insertedRowIds,
+        res.appliedCellVersions,
+      );
+      const hasAppliedChanges =
+        versionedUndo.updateCells.length > 0 || (versionedUndo.deleteRowsIfUnmodified?.length ?? 0) > 0;
+      setLastPasteUndo(hasAppliedChanges ? versionedUndo : null);
       setPastePlan(null);
-      setStatusNote("Paste applied. Press Cmd/Ctrl+Z to undo.");
+      if (res.skippedCells.length > 0) {
+        const preserved = res.skippedCells
+          .map((c) => `${c.rowId}.${c.colId} (now ${JSON.stringify(c.currentValue)})`)
+          .join(", ");
+        setStatusNote(
+          `Preserved ${res.skippedCells.length} cell(s) changed while preview was open: ${preserved}.${
+            res.updatedCells > 0 || res.insertedRowIds.length > 0
+              ? ` Applied ${res.updatedCells} cell(s) and ${res.insertedRowIds.length} row(s).`
+              : ""
+          }`,
+        );
+      } else {
+        setStatusNote("Paste applied. Press Cmd/Ctrl+Z to undo.");
+      }
       await onRefreshPage();
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : "Failed to apply paste.");
@@ -241,169 +532,35 @@ export function TableBlockView({
     [busy, canEdit, onRefreshPage, pageId, table.tableId],
   );
 
+  const colSignature = useMemo(
+    () => table.columns.map((c) => `${c.colId}:${c.type}`).join("|"),
+    [table.columns],
+  );
+  const colIndexById = useMemo(() => {
+    const map = new Map<string, { col: TableColumn; colIdx: number }>();
+    table.columns.forEach((col, colIdx) => map.set(col.colId, { col, colIdx }));
+    return map;
+  }, [table.columns]);
+
+  // Keep TanStack ColumnDefs purely declarative (zero inline component identities!) so React never
+  // unmounts focused table cell inputs when unrelated proposals/comments/edits arrive via WebSocket.
   const columns = useMemo<Array<ColumnDef<typeof features, TableRowItem>>>(
     () => [
-      {
-        id: "__select",
-        header: () => (
-          <input
-            type="checkbox"
-            aria-label="Select all rows"
-            checked={visibleRowIds.length > 0 && visibleRowIds.every((id) => selectedRowIds.has(id))}
-            onChange={toggleAllVisible}
-          />
-        ),
-        cell: ({ row }) => (
-          <input
-            type="checkbox"
-            aria-label={`Select row ${row.original.rowId}`}
-            checked={selectedRowIds.has(row.original.rowId)}
-            onChange={() => toggleRowSelection(row.original.rowId)}
-          />
-        ),
-      },
-      ...table.columns.map(
-        (col, colIdx): ColumnDef<typeof features, TableRowItem> => ({
-          id: col.colId,
-          header: () => {
-            const isSorted = sortBy?.colId === col.colId;
-            const arrow = isSorted ? (sortBy.desc ? " ↓" : " ↑") : "";
-            return (
-              <button
-                type="button"
-                className="lp-sort-btn"
-                onClick={() =>
-                  setSortBy((prev) =>
-                    prev?.colId === col.colId
-                      ? prev.desc
-                        ? null
-                        : { colId: col.colId, desc: true }
-                      : { colId: col.colId, desc: false },
-                  )
-                }
-                title="Personal sort (does not change shared row order)"
-              >
-                <span>{col.name}</span>
-                <span className="lp-muted">{arrow}</span>
-              </button>
-            );
-          },
-          cell: ({ row }) => {
-          const cell = row.original.row.cells[col.colId];
-          const val = cell?.value;
-          const conflicts = cell?.conflicts;
-          const rowId = row.original.rowId;
-
-          let control: React.ReactNode;
-          if (col.type === "checkbox") {
-            control = (
-              <input
-                type="checkbox"
-                checked={Boolean(val)}
-                disabled={!canEdit}
-                onChange={(e) => commitCellEdit(rowId, col, e.target.checked)}
-              />
-            );
-          } else if (col.type === "status" && col.options && col.options.length > 0) {
-            control = (
-              <select
-                className="lp-cell-input"
-                value={typeof val === "string" ? val : ""}
-                disabled={!canEdit}
-                onChange={(e) => commitCellEdit(rowId, col, e.target.value)}
-              >
-                {col.options.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </select>
-            );
-          } else if (col.type === "number") {
-            control = (
-              <input
-                type="number"
-                className="lp-cell-input"
-                defaultValue={typeof val === "number" ? String(val) : ""}
-                key={`${rowId}:${col.colId}:${String(val ?? "")}`}
-                disabled={!canEdit}
-                onPaste={(e) => handleCellPaste(e, row.index, colIdx)}
-                onBlur={(e) => {
-                  const next = e.target.value.trim() === "" ? null : Number(e.target.value);
-                  if (next !== val && (next === null || Number.isFinite(next))) {
-                    commitCellEdit(rowId, col, next);
-                  }
-                }}
-              />
-            );
-          } else {
-            control = (
-              <input
-                type={col.type === "link" ? "url" : "text"}
-                className="lp-cell-input"
-                defaultValue={val === null || val === undefined ? "" : String(val)}
-                key={`${rowId}:${col.colId}:${String(val ?? "")}`}
-                disabled={!canEdit}
-                onPaste={(e) => handleCellPaste(e, row.index, colIdx)}
-                onBlur={(e) => {
-                  if (e.target.value !== String(val ?? "")) {
-                    commitCellEdit(rowId, col, e.target.value);
-                  }
-                }}
-              />
-            );
-          }
-
-          return (
-            <div>
-              {control}
-              {conflicts && conflicts.length > 0 ? (
-                <div className="lp-cell-conflict">
-                  Conflict: {conflicts.map((c) => `${c.authorHandle}=${String(c.value)}`).join(" vs ")}
-                </div>
-              ) : null}
-            </div>
-          );
-        },
-        }),
-      ),
-      ...(canEdit
-        ? [
-            {
-              id: "__actions",
-              header: () => <span className="lp-muted">Row</span>,
-              cell: ({ row }: { row: { original: TableRowItem } }) => (
-                <button
-                  type="button"
-                  className="lp-btn lp-btn--ghost"
-                  onClick={() => void handleDeleteRow(row.original.rowId)}
-                  title="Delete row"
-                >
-                  ×
-                </button>
-              ),
-            } satisfies ColumnDef<typeof features, TableRowItem>,
-          ]
-        : []),
+      { id: "__select" },
+      ...table.columns.map((col): ColumnDef<typeof features, TableRowItem> => ({
+        id: col.colId,
+      })),
+      ...(canEdit ? [{ id: "__actions" } satisfies ColumnDef<typeof features, TableRowItem>] : []),
     ],
-    [
-      canEdit,
-      commitCellEdit,
-      handleCellPaste,
-      handleDeleteRow,
-      selectedRowIds,
-      sortBy,
-      table.columns,
-      toggleAllVisible,
-      toggleRowSelection,
-      visibleRowIds,
-    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [canEdit, colSignature],
   );
 
   const tanstackTable = useTable<typeof features, TableRowItem>({
     features,
     data: rowItems,
     columns,
+    getRowId: (item) => item.rowId,
   });
 
   const selectedVisibleIds = useMemo(
@@ -471,6 +628,13 @@ export function TableBlockView({
               Coercion notes: {pastePlan.warnings.slice(0, 3).join(" · ")}
             </div>
           ) : null}
+          {stalePreviewTargets.length > 0 ? (
+            <div className="lp-cell-conflict">
+              Changed since preview opened ({stalePreviewTargets.length} cell
+              {stalePreviewTargets.length === 1 ? "" : "s"} will be preserved):{" "}
+              {stalePreviewTargets.map((u) => `${u.rowId}.${u.colId}`).join(", ")}
+            </div>
+          ) : null}
           <div className="lp-card-actions">
             <button
               type="button"
@@ -497,27 +661,113 @@ export function TableBlockView({
           <thead>
             {tanstackTable.getHeaderGroups().map((hg) => (
               <tr key={hg.id}>
-                {hg.headers.map((header) => (
-                  <th key={header.id}>
-                    {header.isPlaceholder
-                      ? null
-                      : flexRender(header.column.columnDef.header, header.getContext())}
-                  </th>
-                ))}
+                {hg.headers.map((header) => {
+                  const colId = header.column.id;
+                  if (colId === "__select") {
+                    return (
+                      <th key={header.id}>
+                        <input
+                          type="checkbox"
+                          aria-label="Select all rows"
+                          checked={
+                            visibleRowIds.length > 0 && visibleRowIds.every((id) => selectedRowIds.has(id))
+                          }
+                          onChange={toggleAllVisible}
+                        />
+                      </th>
+                    );
+                  }
+                  if (colId === "__actions") {
+                    return (
+                      <th key={header.id}>
+                        <span className="lp-muted">Row</span>
+                      </th>
+                    );
+                  }
+                  const entry = colIndexById.get(colId);
+                  if (!entry) return <th key={header.id} />;
+                  const { col } = entry;
+                  const isSorted = sortBy?.colId === col.colId;
+                  const arrow = isSorted ? (sortBy.desc ? " ↓" : " ↑") : "";
+                  return (
+                    <th key={header.id}>
+                      <button
+                        type="button"
+                        className="lp-sort-btn"
+                        onClick={() =>
+                          setSortBy((prev) =>
+                            prev?.colId === col.colId
+                              ? prev.desc
+                                ? null
+                                : { colId: col.colId, desc: true }
+                              : { colId: col.colId, desc: false },
+                          )
+                        }
+                        title="Personal sort (does not change shared row order)"
+                      >
+                        <span>{col.name}</span>
+                        <span className="lp-muted">{arrow}</span>
+                      </button>
+                    </th>
+                  );
+                })}
               </tr>
             ))}
           </thead>
           <tbody>
-            {tanstackTable.getRowModel().rows.map((row) => (
+            {tanstackTable.getRowModel().rows.map((row, rowPosition) => (
               <tr
                 key={row.original.rowId}
                 className={selectedRowIds.has(row.original.rowId) ? "is-selected" : undefined}
               >
-                {row.getAllCells().map((cell) => (
-                  <td key={cell.id}>
-                    {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                  </td>
-                ))}
+                {row.getAllCells().map((cell) => {
+                  const colId = cell.column.id;
+                  const cellDomKey = `${row.original.rowId}:${colId}`;
+                  if (colId === "__select") {
+                    return (
+                      <td key={cellDomKey}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select row ${row.original.rowId}`}
+                          checked={selectedRowIds.has(row.original.rowId)}
+                          onChange={() => toggleRowSelection(row.original.rowId)}
+                        />
+                      </td>
+                    );
+                  }
+                  if (colId === "__actions") {
+                    return (
+                      <td key={cellDomKey}>
+                        <button
+                          type="button"
+                          className="lp-btn lp-btn--ghost"
+                          onClick={() => void handleDeleteRow(row.original.rowId)}
+                          title="Delete row"
+                        >
+                          ×
+                        </button>
+                      </td>
+                    );
+                  }
+                  const entry = colIndexById.get(colId);
+                  if (!entry) return <td key={cellDomKey} />;
+                  return (
+                    <td key={cellDomKey}>
+                      <TableDataCellView
+                        tableId={table.tableId}
+                        col={entry.col}
+                        colIdx={entry.colIdx}
+                        rowId={row.original.rowId}
+                        rowPosition={rowPosition}
+                        cell={row.original.row.cells[entry.col.colId]}
+                        canEdit={canEdit}
+                        onCommit={commitCellEdit}
+                        onPaste={handleCellPaste}
+                        onCellDraftDirtyChange={onCellDraftDirtyChange}
+                      />
+                    </td>
+                  );
+                })}
               </tr>
             ))}
           </tbody>

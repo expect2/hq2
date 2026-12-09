@@ -13,6 +13,10 @@ export function applyBrowserYjsTableCellEdit(
     colId: string;
     value: unknown;
     authorId: string;
+    /** Explicit cell version observed when the user started editing (preserves 3-way conflict detection). */
+    baseVersion?: number;
+    /** Explicit author of the cell version observed when editing started. */
+    baseUpdatedBy?: string;
     updatedAt?: string;
   },
 ): { key: string; version: number } {
@@ -41,6 +45,10 @@ export function applyBrowserYjsTableCellEdit(
     } catch {
       // ignore malformed cell
     }
+  }
+  if (typeof params.baseVersion === "number") {
+    baseVersion = params.baseVersion;
+    baseUpdatedBy = params.baseUpdatedBy;
   }
   const version = prevVersion + 1;
   const payload = {
