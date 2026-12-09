@@ -1942,4 +1942,194 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
       expect(liveState.roleMessageAssignments?.[`${convId}::${second.message.id}`]?.status).toBe("dispatched");
     },
   );
+
+  it.each([
+    ["flush", "fail"],
+    ["drain", "fail"],
+    ["flush", "ready"],
+    ["drain", "ready"],
+  ] as const)(
+    "Regression A50@9#1: ACP pre-prompt session/new failure keeps role post retryable and ready path dispatches once (%s, %s)",
+    async (consumer, mode) => {
+      const home = makeTempHome("hq2-acp-accept-");
+      const { team, fable, neon } = makeTrio();
+      const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited", cwd: home };
+      const busyNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "working", cwd: home };
+      seedState(home, { teams: [team], sessions: [pausedFable, busyNeon] });
+
+      const acpPeerScript = [
+        'const fs = require("node:fs");',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const [wirePath, peerMode] = process.argv.slice(2);',
+        'rl.on("line", (line) => {',
+        '  const req = JSON.parse(line);',
+        '  fs.appendFileSync(wirePath, req.method + "\\n");',
+        '  const response = { jsonrpc: "2.0", id: req.id };',
+        '  if (req.method === "initialize") response.result = { protocolVersion: 1, agentCapabilities: {} };',
+        '  else if (req.method === "session/new" && peerMode === "fail") response.error = { code: -32001, message: "Authentication required" };',
+        '  else if (req.method === "session/new") response.result = { sessionId: "fixture-session" };',
+        '  else if (req.method === "session/prompt") return;',
+        '  else response.result = {};',
+        '  process.stdout.write(JSON.stringify(response) + "\\n");',
+        '});',
+      ].join("\n");
+
+      const wirePath = join(home, "methods.log");
+      const peerPath = join(home, "fixture.cjs");
+      writeFileSync(peerPath, acpPeerScript);
+      writeFileSync(wirePath, "");
+
+      const { daemon } = createTestDaemon(home);
+      const convId = teamConversationId(team.id);
+      daemon.workspaceStore.setPointPerson(convId, pausedFable.id);
+      const liveState = (daemon as unknown as { state: Hq2DaemonState }).state;
+      const liveCover = liveState.sessions.find((s) => s.id === busyNeon.id)!;
+
+      const manager = daemon.protocolManager;
+      const hooks = (manager as unknown as { hooks: { buildCommand: (...args: unknown[]) => Promise<unknown> } }).hooks;
+      vi.spyOn(hooks, "buildCommand").mockResolvedValue({
+        built: { argv: [process.execPath, peerPath, wirePath, mode], transport: "persistent-acp" },
+        env: {},
+      });
+
+      const post = await daemon.sendLocalConversationPost({
+        conversationId: convId,
+        text: "Verify native ACP acceptance",
+      });
+      expect(post.queuedSessionIds).toEqual([liveCover.id]);
+
+      liveCover.status = "completed";
+      if (consumer === "drain") {
+        manager.enqueueMessage(liveCover, "Peer update", { source: { kind: "board", label: "test" } });
+        await manager.drainQueue(liveCover.id);
+      } else {
+        await daemon.flushQueuedWakeups(liveCover.id);
+      }
+
+      if (mode === "ready") {
+        await vi.waitFor(() => expect(readFileSync(wirePath, "utf8")).toContain("session/prompt"));
+      }
+      const methods = readFileSync(wirePath, "utf8").trim().split("\n");
+      const persisted = JSON.parse(readFileSync(join(home, "state.json"), "utf8")) as Hq2DaemonState;
+      const status = persisted.roleMessageAssignments?.[`${convId}::${post.message.id}`]?.status;
+      const stillQueued = persisted.sessions.some((s) =>
+        s.queuedWakeups.some(
+          (w) => w.messageId === post.message.id || w.messages?.some((m) => m.id === post.message.id),
+        ),
+      );
+      const marker = daemon.workspaceStore.getLocalMessages(convId).find((m) => m.id === post.message.id)?.roleDelivery;
+
+      expect(methods).toContain("session/new");
+      expect(methods.filter((m) => m === "session/prompt")).toHaveLength(mode === "fail" ? 0 : 1);
+      if (mode === "fail") {
+        expect(status).not.toBe("dispatched");
+        expect(stillQueued || Boolean(marker)).toBe(true);
+      } else {
+        expect(status).toBe("dispatched");
+        expect(stillQueued).toBe(false);
+        expect(marker).toBeUndefined();
+      }
+    },
+  );
+
+  it("Regression A50@9#2: cover hitting quota mid-takePendingThreadNotes discards stale batch and hands role post to exactly one agent", async () => {
+    const home = makeTempHome("hq2-drain-quota-handoff-");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited", cwd: home };
+    const busyNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "working", cwd: home };
+    seedState(home, { teams: [team], sessions: [pausedFable, busyNeon] });
+
+    const acpRecordScript = [
+      'const fs = require("node:fs");',
+      'const rl = require("node:readline").createInterface({ input: process.stdin });',
+      'const [wirePath] = process.argv.slice(2);',
+      'rl.on("line", (line) => {',
+      '  const req = JSON.parse(line);',
+      '  if (req.method === "session/prompt") fs.writeFileSync(wirePath + ".prompt", req.params.prompt[0].text);',
+      '  const response = { jsonrpc: "2.0", id: req.id };',
+      '  if (req.method === "initialize") response.result = { protocolVersion: 1, agentCapabilities: {} };',
+      '  else if (req.method === "session/new") response.result = { sessionId: "fixture-session" };',
+      '  else if (req.method === "session/prompt") return;',
+      '  else response.result = {};',
+      '  process.stdout.write(JSON.stringify(response) + "\\n");',
+      '});',
+    ].join("\n");
+    const peerPath = join(home, "record-peer.cjs");
+    writeFileSync(peerPath, acpRecordScript);
+
+    const { daemon } = createTestDaemon(home);
+    const convId = teamConversationId(team.id);
+    daemon.workspaceStore.setPointPerson(convId, pausedFable.id);
+    const liveState = (daemon as unknown as { state: Hq2DaemonState }).state;
+    const livePrimary = liveState.sessions.find((s) => s.id === pausedFable.id)!;
+    const liveCover = liveState.sessions.find((s) => s.id === busyNeon.id)!;
+
+    const manager = daemon.protocolManager;
+    const hooks = (manager as unknown as { hooks: { buildCommand: (s: AgentSession) => Promise<unknown> } }).hooks;
+    vi.spyOn(hooks, "buildCommand").mockImplementation(async (s) => ({
+      built: { argv: [process.execPath, peerPath, join(home, s.id)], transport: "persistent-acp" },
+      env: {},
+    }));
+
+    const question = "Hand this to exactly one agent when cover exhausts quota mid-drain";
+    const post = await daemon.sendLocalConversationPost({ conversationId: convId, text: question });
+    expect(post.queuedSessionIds).toEqual([liveCover.id]);
+
+    manager.enqueueMessage(liveCover, "Peer update", { source: { kind: "board", label: "test" } });
+    liveCover.status = "completed";
+
+    type NotesRenderer = { renderThreadNotes: (s: AgentSession, e: AgentSession["queuedWakeups"]) => Promise<string> };
+    const renderer = daemon as unknown as NotesRenderer;
+    const origRender = renderer.renderThreadNotes.bind(daemon);
+    let startedResolve!: () => void;
+    let releaseResolve!: () => void;
+    const started = new Promise<void>((r) => {
+      startedResolve = r;
+    });
+    const release = new Promise<void>((r) => {
+      releaseResolve = r;
+    });
+    vi.spyOn(renderer, "renderThreadNotes").mockImplementation(async (s, e) => {
+      const rendered = await origRender(s, e);
+      if (s.id === liveCover.id) {
+        startedResolve();
+        await release;
+      }
+      return rendered;
+    });
+
+    const drain = manager.drainQueue(liveCover.id);
+    await started;
+
+    liveCover.status = "quota_limited";
+    livePrimary.status = "completed";
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+
+    releaseResolve();
+    await drain;
+
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    await daemon.flushQueuedWakeups(livePrimary.id);
+
+    const received = () =>
+      liveState.sessions
+        .filter((s) => {
+          try {
+            return readFileSync(join(home, `${s.id}.prompt`), "utf8").includes(question);
+          } catch {
+            return false;
+          }
+        })
+        .map((s) => s.id);
+
+    await vi.waitFor(() => expect(received().length).toBeGreaterThan(0));
+    await vi.waitFor(() => {
+      for (const s of liveState.sessions) {
+        if (manager.isBusy(s.id)) {
+          expect(readFileSync(join(home, `${s.id}.prompt`), "utf8")).toBeTruthy();
+        }
+      }
+    });
+    expect(received()).toEqual([livePrimary.id]);
+  });
 });

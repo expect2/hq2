@@ -70,12 +70,14 @@ export interface ProtocolRunnerHooks {
     },
   ): void;
   /**
-   * Pending board thread notes to append to the next merged turn. `commit` is called once
-   * the turn carrying `text` has been dispatched, so the notes are never delivered twice.
+   * Pending board thread notes to append to the next merged turn. `commit` is called only once
+   * the turn carrying `text` has been accepted by the driver, so the notes are never lost on
+   * pre-prompt failure or delivered twice. `release` (if provided) always runs in `finally`
+   * when the drain finishes or aborts so the host can release its in-flight flush claim.
    */
   takePendingThreadNotes?(
     sessionId: string,
-  ): Promise<{ text: string; commit(): void } | null>;
+  ): Promise<{ text: string; commit(): void; release?(): void } | null>;
   onQuotaSignal?(
     sessionId: string,
     signal: QuotaSignal,
@@ -712,9 +714,15 @@ export class ProtocolSessionManager {
       steerIfBusy?: boolean;
       analyticsId?: string;
     },
-  ): Promise<{ queued: boolean; steered: boolean; rejected?: boolean; error?: string }> {
+  ): Promise<{
+    queued: boolean;
+    steered: boolean;
+    accepted?: boolean;
+    rejected?: boolean;
+    error?: string;
+  }> {
     const trimmed = prompt.trim();
-    if (!trimmed) return { queued: false, steered: false };
+    if (!trimmed) return { queued: false, steered: false, accepted: false };
 
     const entry = this.getOrCreateEntry(session);
     entry.closingForAttach = false;
@@ -741,7 +749,7 @@ export class ProtocolSessionManager {
         analyticsId: options?.analyticsId,
       });
       if (outcome.status === "steered") {
-        return { queued: false, steered: true };
+        return { queued: false, steered: true, accepted: true };
       }
       if (outcome.status === "rejected") {
         // Correction was explicitly rejected with a non-overlap error (already surfaced in transcript):
@@ -749,6 +757,7 @@ export class ProtocolSessionManager {
         return {
           queued: false,
           steered: false,
+          accepted: false,
           rejected: true,
           ...(outcome.error ? { error: outcome.error } : {}),
         };
@@ -771,16 +780,16 @@ export class ProtocolSessionManager {
         steerOrder: attemptedSteerSeq,
         ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
       });
-      return { queued: true, steered: false };
+      return { queued: true, steered: false, accepted: true };
     }
 
-    await this.dispatchTurn(
+    const accepted = await this.dispatchTurn(
       entry,
       trimmed,
       options?.source,
       options?.analyticsId ? [options.analyticsId] : [],
     );
-    return { queued: false, steered: false };
+    return { queued: false, steered: false, accepted };
   }
 
   /**
@@ -1085,7 +1094,7 @@ export class ProtocolSessionManager {
     prompt: string,
     source?: UserMessageSource,
     analyticsIds: string[] = [],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const store = this.getStore(entry.sessionId);
     store.push({
       id: store.nextId("u"),
@@ -1119,7 +1128,7 @@ export class ProtocolSessionManager {
     if (entry.driver && entry.driver.persistent && entry.driver.isAlive()) {
       try {
         await entry.driver.startTurn(prompt);
-        return;
+        return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.hooks.onLog?.("warn", `Persistent driver write failed (${msg}); respawning driver`);
@@ -1150,7 +1159,7 @@ export class ProtocolSessionManager {
         timestamp: new Date().toISOString(),
       });
       this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-      return;
+      return false;
     }
 
     if (built.preassignedSessionId && !entry.session.harnessSessionId) {
@@ -1177,6 +1186,10 @@ export class ProtocolSessionManager {
 
     try {
       await driver.startTurn(prompt);
+      if (driverRetired || entry.driverGen !== driverGen || entry.driver !== driver) {
+        return false;
+      }
+      return true;
     } catch (err) {
       const isCurrent = entry.driverGen === driverGen && entry.driver === driver;
       if (isCurrent) {
@@ -1186,7 +1199,7 @@ export class ProtocolSessionManager {
       }
       await driver.stop(true).catch(() => {});
       retireDriver();
-      if (!isCurrent) return;
+      if (!isCurrent) return false;
       const msg = err instanceof Error ? err.message : String(err);
       entry.busy = false;
       entry.activeAction = undefined;
@@ -1206,6 +1219,7 @@ export class ProtocolSessionManager {
         hadAssistantReply: false,
         completedAnalyticsIds,
       });
+      return false;
     }
   }
 
@@ -1928,7 +1942,7 @@ export class ProtocolSessionManager {
     // meantime queues instead of starting a competing turn. `busy` is left alone: no turn
     // is running yet, and attach/steer/status readers must not see one.
     entry.draining = true;
-    let notes: { text: string; commit(): void } | null = null;
+    let notes: { text: string; commit(): void; release?(): void } | null = null;
     try {
       notes = (await this.hooks.takePendingThreadNotes?.(entry.sessionId)) ?? null;
     } catch (err) {
@@ -1937,33 +1951,53 @@ export class ProtocolSessionManager {
     } finally {
       entry.draining = false;
     }
-    // Uncommitted notes stay pending; whatever is queued drains when that turn ends.
-    if (entry.busy || entry.pendingInteractions.size > 0 ||
-        entry.closingForAttach || entry.closingForStop) return;
 
-    const { turn, rest } = splitQueueForDrain(entry.queue);
-    const messages = turn.filter(isBoardTraffic);
-    if (messages.length === 0 && !notes?.text) {
-      // Nothing mergeable; an operator message may have arrived while collecting.
-      if (entry.queue.length > 0) await this.drainNextQueued(entry);
-      return;
-    }
-    if (messages.length > 0) {
-      entry.queue = rest;
-      this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
-    }
+    try {
+      // Uncommitted notes stay pending; whatever is queued drains when that turn ends.
+      if (
+        entry.busy ||
+        entry.pendingInteractions.size > 0 ||
+        entry.closingForAttach ||
+        entry.closingForStop ||
+        this.hooks.isQuotaPaused?.(entry.sessionId)
+      ) {
+        return;
+      }
 
-    const text = buildMergedTurnText(messages, notes?.text || null);
-    const itemCount = messages.length + (notes?.text ? 1 : 0);
-    const source: UserMessageSource | undefined =
-      itemCount > 1 || messages.length === 0
-        ? { kind: "board", label: "merged" }
-        : messages[0]!.source;
-    const batchAnalyticsIds = messages
-      .map((m) => m.analyticsId)
-      .filter((id): id is string => Boolean(id));
-    const dispatched = this.dispatchTurn(entry, text, source, batchAnalyticsIds);
-    if (notes?.text) notes.commit();
-    await dispatched;
+      const { turn, rest } = splitQueueForDrain(entry.queue);
+      const messages = turn.filter(isBoardTraffic);
+      if (messages.length === 0 && !notes?.text) {
+        // Nothing mergeable; an operator message may have arrived while collecting.
+        notes?.release?.();
+        notes = null;
+        if (entry.queue.length > 0) await this.drainNextQueued(entry);
+        return;
+      }
+      if (messages.length > 0) {
+        entry.queue = rest;
+        this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+      }
+
+      const text = buildMergedTurnText(messages, notes?.text || null);
+      const itemCount = messages.length + (notes?.text ? 1 : 0);
+      const source: UserMessageSource | undefined =
+        itemCount > 1 || messages.length === 0
+          ? { kind: "board", label: "merged" }
+          : messages[0]!.source;
+      const batchAnalyticsIds = messages
+        .map((m) => m.analyticsId)
+        .filter((id): id is string => Boolean(id));
+      const ok = await this.dispatchTurn(entry, text, source, batchAnalyticsIds);
+      if (ok && notes?.text) {
+        notes.commit();
+      } else if (!ok && messages.length > 0) {
+        // Pre-prompt startup failure (e.g. ACP `session/new` rejected): restore dequeued board
+        // messages to the front of `entry.queue` without committing `notes` so both stay retryable.
+        entry.queue.unshift(...messages);
+        this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+      }
+    } finally {
+      notes?.release?.();
+    }
   }
 }

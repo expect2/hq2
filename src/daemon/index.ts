@@ -10316,13 +10316,27 @@ export class Hq2Daemon {
       const activeThreadIds = cleanThreadId ? [cleanThreadId] : undefined;
 
       if (inProtocol) {
+        const prevDetail = session.statusDetail;
+        const prevThreadId = session.activeBoardThreadId;
+        const prevThreadIds = session.activeBoardThreadIds;
+        const prevChannel = session.activeBoardChannel;
         session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
         session.activeBoardThreadId = cleanThreadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
-        await this.protocolManager.sendMessage(session, promptText, {
+        const sendRes = await this.protocolManager.sendMessage(session, promptText, {
           source: { kind: "board", channel: ch, label: effectiveEvent.reason },
         });
+        if (sendRes?.accepted === false && !sendRes.queued && !sendRes.steered) {
+          session.statusDetail = prevDetail;
+          session.activeBoardThreadId = prevThreadId;
+          session.activeBoardThreadIds = prevThreadIds;
+          session.activeBoardChannel = prevChannel;
+          this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+          this.saveState();
+          return { delivered: false, steered: false, queued: false };
+        }
         this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -10339,9 +10353,15 @@ export class Hq2Daemon {
         session.activeBoardChannel = cleanChannel;
         this.saveState();
         this.broadcast({ type: "session.updated", session });
-        await this.protocolManager.sendMessage(session, promptText, {
+        const sendRes = await this.protocolManager.sendMessage(session, promptText, {
           source: { kind: "board", channel: ch, label: effectiveEvent.reason },
         });
+        if (sendRes?.accepted === false && !sendRes.queued && !sendRes.steered) {
+          this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+          this.saveState();
+          return { delivered: false, steered: false, queued: false };
+        }
         this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -14063,44 +14083,117 @@ export class Hq2Daemon {
 
   private async takePendingThreadNotes(
     sessionId: string,
-  ): Promise<{ text: string; commit(): void } | null> {
+  ): Promise<{ text: string; commit(): void; release(): void } | null> {
     if (this.inFlightQueuedWakeupFlushes.has(sessionId)) return null;
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session || session.desiredState !== "running") return null;
     if (session.runtimeMode !== "protocol" || session.queuedWakeups.length === 0) return null;
+    if (
+      session.status === "quota_limited" ||
+      session.status === "crashed" ||
+      session.status === "stopped" ||
+      this.isSessionQuotaPaused(sessionId)
+    ) {
+      return null;
+    }
+
+    // Claim in-flight flush ownership BEFORE awaiting `renderThreadNotes` so concurrent
+    // `reconcileRoleAssignmentsAndHeldQueue()` / `flushQueuedWakeups()` cannot steal or
+    // double-send this session's `queuedWakeups` while notes are being prepared (A50@9).
+    this.inFlightQueuedWakeupFlushes.add(sessionId);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.inFlightQueuedWakeupFlushes.delete(sessionId);
+    };
 
     const batch = this.cloneWakeupBatch(session.queuedWakeups);
     const lastTaken = batch[batch.length - 1];
-    const text = await this.renderThreadNotes(session, batch);
-    if (!text) return null;
+    let text: string;
+    try {
+      text = await this.renderThreadNotes(session, batch);
+    } catch (err) {
+      release();
+      throw err;
+    }
+
+    if (!text) {
+      release();
+      return null;
+    }
+
+    // Re-check live session eligibility AFTER `await renderThreadNotes` so if the session hit
+    // quota or crashed mid-render, we discard the stale frozen batch and release ownership
+    // instead of dispatching it to an unavailable cover (A50@9).
+    const liveSession = this.state.sessions.find((s) => s.id === sessionId);
+    const liveUnavailable =
+      !liveSession ||
+      liveSession.desiredState !== "running" ||
+      liveSession.status === "stopped" ||
+      liveSession.status === "quota_limited" ||
+      liveSession.status === "crashed" ||
+      this.isSessionQuotaPaused(sessionId) ||
+      isSessionUnavailableForPointPerson(liveSession, {
+        harnessQuotas: this.getMergedHarnessQuotas(),
+        probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+        disconnectedHosts: this.getDisconnectedHostAliases(),
+      }).unavailable;
+    if (liveUnavailable) {
+      release();
+      return null;
+    }
+
+    // Also ensure every role-addressed item in the frozen batch is still owned/present on this
+    // session (not already dispatched elsewhere).
+    const hasStaleRoleOwnership = batch.some((w) => {
+      if (!w.addressedToRole || !w.roleConversationId) return false;
+      const ids = this.extractRoleWakeupMessageIds(w);
+      return ids.some((msgId) => {
+        const key = this.roleAssignmentKey(w.roleConversationId!, msgId);
+        const existing = this.state.roleMessageAssignments?.[key];
+        if (existing?.status === "dispatched") return true;
+        if (existing?.status === "reserved" && existing.sessionId !== sessionId) return true;
+        return !this.hasQueuedRoleMessageOnSession(sessionId, msgId);
+      });
+    });
+    if (hasStaleRoleOwnership) {
+      release();
+      return null;
+    }
 
     return {
       text,
       commit: () => {
-        this.retireFlushedWakeupBatch(session, batch);
-        for (const w of batch) {
-          this.markRoleWakeupDispatched(session.id, w);
-          if (w.addressedToRole) {
-            const ids: string[] = [wakeupOutboxKey(w)];
-            for (const m of w.messages ?? []) {
-              if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+        try {
+          this.retireFlushedWakeupBatch(session, batch);
+          for (const w of batch) {
+            this.markRoleWakeupDispatched(session.id, w);
+            if (w.addressedToRole) {
+              const ids: string[] = [wakeupOutboxKey(w)];
+              for (const m of w.messages ?? []) {
+                if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+              }
+              this.teleportCoordinator.recordDeliveredIds(session.id, ids);
             }
-            this.teleportCoordinator.recordDeliveredIds(session.id, ids);
           }
+          session.statusDetail = `Wakeup (${batch.length})`;
+          const distinctThreadIds = [
+            ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
+          ];
+          if (lastTaken) {
+            session.activeBoardThreadId = lastTaken.threadId;
+            session.activeBoardThreadIds =
+              distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
+            session.activeBoardChannel = lastTaken.channel.trim().replace(/^#/, "") || undefined;
+          }
+          this.saveState();
+          this.broadcast({ type: "session.updated", session });
+        } finally {
+          release();
         }
-        session.statusDetail = `Wakeup (${batch.length})`;
-        const distinctThreadIds = [
-          ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
-        ];
-        if (lastTaken) {
-          session.activeBoardThreadId = lastTaken.threadId;
-          session.activeBoardThreadIds =
-            distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
-          session.activeBoardChannel = lastTaken.channel.trim().replace(/^#/, "") || undefined;
-        }
-        this.saveState();
-        this.broadcast({ type: "session.updated", session });
       },
+      release,
     };
   }
 
@@ -14199,8 +14292,9 @@ export class Hq2Daemon {
         session.activeBoardThreadId = lastBatch?.threadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = lastChannel;
+        let sendRes: { queued: boolean; steered: boolean; accepted?: boolean } | undefined;
         try {
-          await this.protocolManager.sendMessage(session, promptText);
+          sendRes = await this.protocolManager.sendMessage(session, promptText);
         } catch (err) {
           session.statusDetail = prevDetail;
           session.activeBoardThreadId = prevThreadId;
@@ -14208,6 +14302,14 @@ export class Hq2Daemon {
           session.activeBoardChannel = prevChannel;
           this.saveState();
           throw err;
+        }
+        if (sendRes?.accepted === false) {
+          session.statusDetail = prevDetail;
+          session.activeBoardThreadId = prevThreadId;
+          session.activeBoardThreadIds = prevThreadIds;
+          session.activeBoardChannel = prevChannel;
+          this.saveState();
+          return false;
         }
         commitFlushedBatch();
         return true;
@@ -14222,11 +14324,16 @@ export class Hq2Daemon {
         session.activeBoardChannel = lastChannel;
         this.saveState();
         this.broadcast({ type: "session.updated", session });
+        let sendRes: { queued: boolean; steered: boolean; accepted?: boolean } | undefined;
         try {
-          await this.protocolManager.sendMessage(session, promptText);
+          sendRes = await this.protocolManager.sendMessage(session, promptText);
         } catch (err) {
           this.saveState();
           throw err;
+        }
+        if (sendRes?.accepted === false) {
+          this.saveState();
+          return false;
         }
         commitFlushedBatch();
         return true;
