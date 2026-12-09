@@ -1677,11 +1677,9 @@ export function createSlackPluginRuntime(
               .join(", ")
           : "none"
       }`,
-      ...(summary.teamLinks.some((l) => l.lastCoverageGap)
-        ? [
-            `  Catch-up note: ${summary.teamLinks.find((l) => l.lastCoverageGap)?.lastCoverageGap}`,
-          ]
-        : []),
+      ...summary.teamLinks
+        .filter((l) => Boolean(l.lastCoverageGap))
+        .map((l) => `  Catch-up note: ${l.lastCoverageGap}`),
       `  Teammates:     ${
         summary.agentIdentities.length > 0
           ? summary.agentIdentities.map((a) => `@${a.agentName} (${a.status})`).join(", ")
@@ -2040,6 +2038,32 @@ export function createSlackPluginRuntime(
     };
   }
 
+  async function handleThreadCli(args: string[]): Promise<SlackCliResult> {
+    const action = (args[0] ?? "").trim().toLowerCase();
+    if (action === "link") {
+      const slackChannelId = args[1]?.trim();
+      const rootThreadTs = args[2]?.trim();
+      const hq2ThreadId = args[3]?.trim();
+      if (!slackChannelId || !rootThreadTs || !hq2ThreadId) {
+        throw new Error(
+          "Usage: hq2 slack thread link <slackChannelId> <rootThreadTs> <boardThreadId>",
+        );
+      }
+      const { binding, drainedCount } = await bridge.bindExistingThread({
+        slackChannelId,
+        rootThreadTs,
+        hq2ThreadId,
+      });
+      return {
+        exitCode: 0,
+        stdout: `Linked Slack thread ${binding.slackChannelId}:${binding.rootThreadTs} -> Board thread ${binding.hq2ThreadId} (drained ${drainedCount} pending ${drainedCount === 1 ? "reply" : "replies"}).\n`,
+      };
+    }
+    throw new Error(
+      "Usage: hq2 slack thread link <slackChannelId> <rootThreadTs> <boardThreadId>",
+    );
+  }
+
   async function handleCli(args: string[]): Promise<SlackCliResult> {
     const sub = args[0] ?? "help";
     const rest = args.slice(1);
@@ -2053,6 +2077,8 @@ export function createSlackPluginRuntime(
           return await handleLinkCli(rest);
         case "unlink":
           return await handleUnlinkCli(rest);
+        case "thread":
+          return await handleThreadCli(rest);
         case "personas":
           return await handlePersonasCli(rest);
         case "transport":
@@ -2080,6 +2106,7 @@ export function createSlackPluginRuntime(
               "  status [--json]        Show Slack pairing, linked teams, teammates, Socket Mode, digest & approval status",
               "  link <team> <chId>     Link an hq2 team to a Slack channel",
               "  unlink <team>          Unlink an hq2 team from Slack",
+              "  thread link <chId> <rootTs> <boardId>  Bind a pre-cutover Slack thread to its existing Board root & drain pending replies",
               "  personas [list|sync|delete]  Manage per-agent Slack Identity Apps",
               "  channels <subcommand>  Legacy Vercel Board <-> Slack sync mappings (add, remove, list, scaffold)",
               "  digest [--dry-run]     Preview or send the Needs-You digest DM now",
@@ -2395,6 +2422,15 @@ export function createSlackPluginRuntime(
 
     ctx.registerRpc("slack.sendTestDm", async () => {
       return await handleTestCli();
+    });
+
+    ctx.registerRpc("slack.bindThread", async (raw) => {
+      const p = raw as { slackChannelId: string; rootThreadTs: string; hq2ThreadId: string };
+      return await bridge.bindExistingThread({
+        slackChannelId: String(p?.slackChannelId ?? ""),
+        rootThreadTs: String(p?.rootThreadTs ?? ""),
+        hq2ThreadId: String(p?.hq2ThreadId ?? ""),
+      });
     });
 
     ctx.registerRpc("slack.catchUp", async () => {

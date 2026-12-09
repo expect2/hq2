@@ -190,6 +190,7 @@ interface FakeHostOptions {
   }) => Promise<SlackBoardMessage | null> | SlackBoardMessage | null;
   pendingInteractions?: import("../plugins/slack/src/types.js").SlackPendingInteractionItem[];
   threadsById?: Record<string, { root: SlackBoardMessage; replies: SlackBoardMessage[] }>;
+  boardListThreads?: (channel: string) => Promise<SlackBoardMessage[]>;
 }
 
 function createFakeHost(options?: FakeHostOptions) {
@@ -237,6 +238,7 @@ function createFakeHost(options?: FakeHostOptions) {
     async boardReadThread(threadId) {
       return options?.threadsById?.[threadId] ?? null;
     },
+    ...(options?.boardListThreads ? { boardListThreads: options.boardListThreads } : {}),
     async boardPost(params) {
       boardPosts.push(params);
       if (options?.onBoardPost) {
@@ -5764,6 +5766,368 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
         event: { type: "message", channel: "C_CIF", user: "U_OP", ts: "21.000001", text: "Post-confirm message 21" },
       });
       expect(host.boardPosts).toHaveLength(1);
+    });
+  });
+
+  describe("Pass 8 — A61@7 Post-Cutover Replies in Pre-Cutover Cloud-Synced Slack Threads", () => {
+    it("1. bound=true: post-cutover clarification on a bound cloud-era root lands ONCE on cloudRootId across restart, catch-up, and redelivery", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-cp1",
+        appToken: "xapp-1-hub-cp1",
+      });
+      const cloudRootId = "msg_cloud_root_100";
+      const cloudRootTs = "10.000001";
+
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL) => {
+          const method = String(input).split("/").pop() ?? "";
+          if (method === "conversations.replies") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                messages: [
+                  { ts: cloudRootTs, user: "U_OP", text: "Pre-cutover cloud root" },
+                  { ts: "19.000001", thread_ts: cloudRootTs, user: "U_OP", text: "Pre-cutover cloud reply" },
+                  { ts: "21.000001", thread_ts: cloudRootTs, user: "U_OP", text: "Post-cutover clarification" },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cp1", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_CP1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-cp1": {
+                teamId: "t-cp1",
+                teamName: "cp1",
+                boardChannel: "hq/cp1",
+                slackChannelId: "C_CP1",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                cutoverAfterTs: "20.000000",
+                lastHistoryTs: "20.000000",
+              },
+            },
+            threadBindings: {
+              [`C_CP1:${cloudRootTs}`]: {
+                slackChannelId: "C_CP1",
+                rootThreadTs: cloudRootTs,
+                hq2ThreadId: cloudRootId,
+                teamId: "t-cp1",
+                boardChannel: "hq/cp1",
+                lastSeenReplyTs: cloudRootTs,
+                updatedAt: "2026-12-09T09:00:00.000Z",
+              },
+            },
+          },
+        },
+        threadsById: {
+          [cloudRootId]: {
+            root: {
+              id: cloudRootId,
+              channel: "hq/cp1",
+              text: "Pre-cutover cloud root",
+              createdAt: "2026-12-09T08:00:00.000Z",
+            },
+            replies: [],
+          },
+        },
+      });
+
+      const run1 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await run1.activate();
+
+      // Post-cutover clarification lands ONCE on cloudRootId (pre-cutover 19.000001 excluded!)
+      expect(host.boardPosts).toHaveLength(0);
+      expect(host.boardReplies).toHaveLength(1);
+      expect(host.boardReplies[0]).toMatchObject({
+        threadId: cloudRootId,
+        text: "Post-cutover clarification",
+        idempotencyKey: "slack:C_CP1:21.000001",
+      });
+      await run1.dispose();
+
+      // Restart + catch-up + live redelivery -> STILL strictly 1 reply on cloudRootId!
+      const run2 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await run2.activate();
+      cleanups.push(() => run2.dispose());
+
+      await run2.bridge.catchUpLinkedChannels();
+      await run2.handleEventsApi({
+        team_id: "T_CP1",
+        event_id: "EvCp1Redeliver",
+        event: {
+          type: "message",
+          channel: "C_CP1",
+          user: "U_OP",
+          ts: "21.000001",
+          thread_ts: cloudRootTs,
+          text: "Post-cutover clarification",
+        },
+      });
+
+      expect(host.boardPosts).toHaveLength(0);
+      expect(host.boardReplies).toHaveLength(1);
+    });
+
+    it("2. bound=false: holds post-cutover reply + app_mention with 0 extra roots, records actionable lastCoverageGap, and drains ONCE after hq2 slack thread link", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-cp2",
+        appToken: "xapp-1-hub-cp2",
+      });
+      const cloudRootId = "msg_cloud_root_200";
+      const cloudRootTs = "10.000001";
+
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cp2", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_CP2",
+            hubBotUserId: "U_HUB",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-cp2": {
+                teamId: "t-cp2",
+                teamName: "cp2",
+                boardChannel: "hq/cp2",
+                slackChannelId: "C_CP2",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                cutoverAfterTs: "20.000000",
+                lastHistoryTs: "20.000000",
+              },
+            },
+          },
+        },
+        threadsById: {
+          [cloudRootId]: {
+            root: {
+              id: cloudRootId,
+              channel: "hq/cp2",
+              text: "Pre-cutover cloud root 200",
+              createdAt: "2026-12-09T08:00:00.000Z",
+            },
+            replies: [],
+          },
+        },
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      // 1. Post-cutover clarification arrives on unbound pre-cutover root -> 0 extra Board roots!
+      await runtime.handleEventsApi({
+        team_id: "T_CP2",
+        event_id: "EvCp2Clarify",
+        event: {
+          type: "message",
+          channel: "C_CP2",
+          user: "U_OP",
+          ts: "21.000001",
+          thread_ts: cloudRootTs,
+          text: "Post-cutover clarification on unbound cloud thread",
+        },
+      });
+
+      expect(host.boardPosts).toHaveLength(0);
+      expect(host.boardReplies).toHaveLength(0);
+      expect(runtime.getConfig().inboundDeliveries?.["C_CP2:21.000001"]).toMatchObject({
+        status: "awaiting_parent",
+        text: "Post-cutover clarification on unbound cloud thread",
+        threadTs: cloudRootTs,
+      });
+
+      // Actionable coverage gap identifies rootTs & exact CLI command (NOT generic re-mention advice!)
+      const gap1 = runtime.getConfig().teamLinks?.["t-cp2"]?.lastCoverageGap ?? "";
+      expect(gap1).toContain(`C_CP2:${cloudRootTs}`);
+      expect(gap1).toContain(`hq2 slack thread link C_CP2 ${cloudRootTs}`);
+
+      // 2. Follow-up `app_mention` on the same unbound pre-cutover root -> STILL 0 extra roots & preserves actionable gap!
+      await runtime.handleEventsApi({
+        team_id: "T_CP2",
+        event_id: "EvCp2Mention",
+        event: {
+          type: "app_mention",
+          channel: "C_CP2",
+          user: "U_OP",
+          ts: "22.000001",
+          thread_ts: cloudRootTs,
+          text: "<@U_HUB> please pick this up",
+        },
+      });
+      // Duplicate message event for same ts=22.000001 deduplicates cleanly
+      await runtime.handleEventsApi({
+        team_id: "T_CP2",
+        event_id: "EvCp2MentionMsgDup",
+        event: {
+          type: "message",
+          channel: "C_CP2",
+          user: "U_OP",
+          ts: "22.000001",
+          thread_ts: cloudRootTs,
+          text: "<@U_HUB> please pick this up",
+        },
+      });
+
+      expect(host.boardPosts).toHaveLength(0);
+      expect(host.boardReplies).toHaveLength(0);
+
+      // Catch-up MUST NOT overwrite the actionable pre-cutover notice with generic re-mention advice!
+      await runtime.bridge.catchUpLinkedChannels();
+      const statusOut = await runtime.handleCli(["status"]);
+      expect(statusOut.stdout).toContain(`C_CP2:${cloudRootTs}`);
+      expect(statusOut.stdout).toContain(`hq2 slack thread link C_CP2 ${cloudRootTs}`);
+
+      // 3. Binding a nonexistent Board thread fails closed!
+      const badBind = await runtime.handleCli(["thread", "link", "C_CP2", cloudRootTs, "msg_does_not_exist"]);
+      expect(badBind.exitCode).toBe(1);
+      expect(badBind.stderr).toContain("not found");
+
+      // 4. Operator runs `hq2 slack thread link C_CP2 10.000001 msg_cloud_root_200` -> drains BOTH pending replies ONCE and clears gap!
+      const linkRes = await runtime.handleCli(["thread", "link", "C_CP2", cloudRootTs, cloudRootId]);
+      expect(linkRes.exitCode).toBe(0);
+      expect(linkRes.stdout).toContain("drained 2 pending replies");
+      expect(host.boardPosts).toHaveLength(0);
+      expect(host.boardReplies).toHaveLength(2);
+      expect(host.boardReplies[0]).toMatchObject({
+        threadId: cloudRootId,
+        text: "Post-cutover clarification on unbound cloud thread",
+      });
+      expect(host.boardReplies[1]).toMatchObject({
+        threadId: cloudRootId,
+        text: "please pick this up",
+      });
+      expect(runtime.getConfig().teamLinks?.["t-cp2"]?.lastCoverageGap).toBeUndefined();
+
+      // Re-calling via RPC `slack.bindThread` is idempotent (0 duplicate replies!)
+      const rpcRes = (await host.rpcHandlers.get("slack.bindThread")?.({
+        slackChannelId: "C_CP2",
+        rootThreadTs: cloudRootTs,
+        hq2ThreadId: cloudRootId,
+      })) as { drainedCount: number };
+      expect(rpcRes.drainedCount).toBe(0);
+      expect(host.boardReplies).toHaveLength(2);
+    });
+
+    it("3. bound=false with authoritative boardListThreads: auto-binds exact slack_source root (never loose text match) and drains pending reply ONCE", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-cp3",
+        appToken: "xapp-1-hub-cp3",
+      });
+      const cloudRootId = "msg_cloud_root_300";
+      const cloudRootTs = "10.000001";
+
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cp3", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_CP3",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-cp3": {
+                teamId: "t-cp3",
+                teamName: "cp3",
+                boardChannel: "hq/cp3",
+                slackChannelId: "C_CP3",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                cutoverAfterTs: "20.000000",
+                lastHistoryTs: "20.000000",
+              },
+            },
+          },
+        },
+        boardListThreads: async () => [
+          {
+            id: "msg_unrelated_same_text",
+            channel: "hq/cp3",
+            text: "Cloud root 300",
+            createdAt: "2026-12-09T07:00:00.000Z",
+          },
+          {
+            id: cloudRootId,
+            channel: "hq/cp3",
+            text: "Cloud root 300",
+            createdAt: "2026-12-09T08:00:00.000Z",
+            labels: { slack_source: `C_CP3:${cloudRootTs}` },
+          },
+        ],
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      await runtime.handleEventsApi({
+        team_id: "T_CP3",
+        event_id: "EvCp3Auto",
+        event: {
+          type: "message",
+          channel: "C_CP3",
+          user: "U_OP",
+          ts: "21.000001",
+          thread_ts: cloudRootTs,
+          text: "Auto-recovered clarification",
+        },
+      });
+
+      expect(host.boardPosts).toHaveLength(0);
+      expect(host.boardReplies).toHaveLength(1);
+      expect(host.boardReplies[0]).toMatchObject({
+        threadId: cloudRootId,
+        text: "Auto-recovered clarification",
+      });
+      expect(runtime.getConfig().threadBindings?.[`C_CP3:${cloudRootTs}`]?.hq2ThreadId).toBe(cloudRootId);
+      expect(runtime.getConfig().teamLinks?.["t-cp3"]?.lastCoverageGap ?? "").not.toContain(
+        "Unbound pre-cutover",
+      );
     });
   });
 });
