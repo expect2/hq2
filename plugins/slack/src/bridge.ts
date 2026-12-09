@@ -2465,6 +2465,16 @@ export class SlackChannelBridge {
           `Board thread "${hq2ThreadId}" resolved to mismatched root ID "${thread.root.id}".`,
         );
       }
+      const rootParentId = thread.root.parentId?.trim();
+      const rootThreadId = thread.root.threadId?.trim();
+      if (
+        (rootParentId && rootParentId !== thread.root.id) ||
+        (rootThreadId && rootThreadId !== thread.root.id)
+      ) {
+        throw new Error(
+          `Board message "${hq2ThreadId}" is a reply (parent "${rootParentId || rootThreadId}"), not a root thread. Pass the canonical root thread ID instead.`,
+        );
+      }
       const rootChannel = thread.root.channel?.trim();
       if (rootChannel) {
         const normRoot = rootChannel.replace(/^#+/, "").toLowerCase();

@@ -6661,5 +6661,116 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
         "confirmed-first",
       );
     });
+
+    it("refuses binding a cached Board reply (parentId/threadId !== root.id) and allows linking the canonical root afterward (A61@10)", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-cr",
+        appToken: "xapp-cr",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cr", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            workspaceTeamId: "T_CR",
+            slackUserId: "U_OP",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-cr": {
+                teamId: "t-cr",
+                teamName: "cr",
+                boardChannel: "hq/cr",
+                slackChannelId: "C_CR",
+                linkedAt: "2026-12-09T08:00:00.000Z",
+                transport: "local_socket",
+                cutoverAfterTs: "20.100000",
+              },
+            },
+            inboundDeliveries: {
+              "C_CR:21.000000": {
+                slackChannelId: "C_CR",
+                ts: "21.000000",
+                threadTs: "10.100000",
+                teamId: "T_CR",
+                teamIdRef: "t-cr",
+                userId: "U_OP",
+                boardChannel: "hq/cr",
+                text: "held clarification",
+                status: "awaiting_parent",
+                updatedAt: "2026-12-09T09:00:00.000Z",
+              },
+            },
+          },
+        },
+      });
+      host.ctx.boardReadThread = async (id: string) => {
+        if (id === "msg_reply_2") {
+          // Simulates BoardRouter returning a cached reply inside thread.root when online reads fail
+          return {
+            root: {
+              id: "msg_reply_2",
+              threadId: "msg_root_1",
+              parentId: "msg_root_1",
+              channel: "hq/cr",
+              text: "earlier reply",
+              createdAt: "2026-12-09T08:01:00.000Z",
+            },
+            replies: [],
+          };
+        }
+        if (id === "msg_root_1") {
+          return {
+            root: {
+              id: "msg_root_1",
+              channel: "hq/cr",
+              text: "canonical root",
+              createdAt: "2026-12-09T08:00:00.000Z",
+            },
+            replies: [],
+          };
+        }
+        return null;
+      };
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      // Attempting to link the cached reply ID MUST fail and leave no binding
+      await expect(
+        runtime.bridge.bindExistingThread({
+          slackChannelId: "C_CR",
+          rootThreadTs: "10.100000",
+          hq2ThreadId: "msg_reply_2",
+        }),
+      ).rejects.toThrow(/is a reply/i);
+      expect(runtime.getConfig().threadBindings?.["C_CR:10.100000"]).toBeUndefined();
+      expect(runtime.getConfig().inboundDeliveries?.["C_CR:21.000000"]?.status).toBe(
+        "awaiting_parent",
+      );
+
+      // Linking the canonical root afterward MUST succeed and drain the held clarification once
+      const res = await runtime.bridge.bindExistingThread({
+        slackChannelId: "C_CR",
+        rootThreadTs: "10.100000",
+        hq2ThreadId: "msg_root_1",
+      });
+      expect(res.binding.hq2ThreadId).toBe("msg_root_1");
+      expect(res.drainedCount).toBe(1);
+      expect(host.boardReplies.map((r) => r.threadId)).toEqual(["msg_root_1"]);
+      expect(runtime.getConfig().inboundDeliveries?.["C_CR:21.000000"]?.status).toBe(
+        "delivered",
+      );
+    });
   });
 });
