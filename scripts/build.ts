@@ -50,6 +50,17 @@ await esbuild.build({
   target: "node20",
 });
 
+// 2b. Build disposable Living Pages Code Mode QuickJS WASM worker bundle
+await esbuild.build({
+  entryPoints: [resolve(rootDir, "src/pages/codemode-worker.ts")],
+  outfile: resolve(distDir, "page-codemode-worker.mjs"),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node20",
+  external: ["quickjs-emscripten"],
+});
+
 // 3. Build CLI/TUI entry bundle (externals for native OpenTUI/React/esbuild)
 await esbuild.build({
   entryPoints: [resolve(rootDir, "src/cli/index.ts")],
@@ -82,4 +93,4 @@ try {
   // ignore
 }
 
-console.log("Built dist/hq2d.mjs, dist/plugin-runner.mjs, dist/cli.mjs");
+console.log("Built dist/hq2d.mjs, dist/plugin-runner.mjs, dist/page-codemode-worker.mjs, dist/cli.mjs");

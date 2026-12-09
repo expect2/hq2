@@ -94,6 +94,16 @@ export interface ProtocolRunnerHooks {
   ): void;
   isQuotaPaused?(sessionId: string): boolean;
   onAutoApproveChanged?(sessionId: string, enabled: boolean): void;
+  /**
+   * Optional per-call live policy check (e.g., hq2 MCP coordination tools honoring the live
+   * global/team auto-approve toggle, teleport fence, plan mode, and file-backed artifact_publish guard).
+   * Returns `true` to auto-approve THIS call once (`decision: "allow"`, without caching a session-wide rule).
+   */
+  shouldAutoApprovePermission?(
+    sessionId: string,
+    interaction: PendingInteraction,
+    toolInput?: Record<string, unknown>,
+  ): boolean;
   onInteractionAppeared?(sessionId: string, interaction: PendingInteraction): void;
   onInteractionAnswered?(
     sessionId: string,
@@ -124,6 +134,7 @@ interface ProtocolRuntimeEntry {
   closingForStop: boolean;
   /** Active pending interactions strictly keyed by `interaction.id` (never overwritten by concurrent requests). */
   pendingInteractions: Map<string, PendingInteraction>;
+  pendingInteractionInputs: Map<string, Record<string, unknown> | undefined>;
   pendingPermissionItemIds: Map<string, string>;
   autoApprovePermissions: boolean;
   allowedTools: Set<string>;
@@ -333,6 +344,7 @@ export class ProtocolSessionManager {
         closingForAttach: false,
         closingForStop: false,
         pendingInteractions: new Map(),
+        pendingInteractionInputs: new Map(),
         pendingPermissionItemIds: new Map(),
         autoApprovePermissions: Boolean(session.autoApprovePermissions),
         allowedTools: new Set(),
@@ -979,13 +991,16 @@ export class ProtocolSessionManager {
     const isAllowSession =
       interaction.kind === "permission" && effectiveDecision === "allow_session";
 
+    const toolInput = entry.pendingInteractionInputs.get(interaction.id);
+    const fileBackedArtifactPublish = isFileBackedArtifactPublishCall(interaction.toolName, toolInput);
     const prevAutoApprove = entry.autoApprovePermissions;
     const addedTool =
       isAllowSession &&
       entry.driver.transport !== "persistent-acp" &&
       interaction.toolName &&
       !/\s/.test(interaction.toolName.trim()) &&
-      interaction.toolName.trim().length <= 40
+      interaction.toolName.trim().length <= 40 &&
+      !fileBackedArtifactPublish
         ? interaction.toolName.trim()
         : null;
     if (isAllowAlways) {
@@ -1009,6 +1024,7 @@ export class ProtocolSessionManager {
     }
 
     entry.pendingInteractions.delete(interaction.id);
+    entry.pendingInteractionInputs.delete(interaction.id);
     entry.pendingPermissionItemIds.delete(interaction.id);
 
     const outcome =
@@ -1117,6 +1133,7 @@ export class ProtocolSessionManager {
     }
     this.getStore(entry.sessionId).withdrawPendingPermissions();
     entry.pendingInteractions.clear();
+    entry.pendingInteractionInputs.clear();
     entry.pendingPermissionItemIds.clear();
   }
 
@@ -1291,6 +1308,7 @@ export class ProtocolSessionManager {
       if (driverRetired) return;
       driverRetired = true;
       built.acpConfig?.onDriverRetired?.();
+      built.onDriverRetired?.();
     };
     const driver = this.createDriver(entry, built, mergedEnv, retireDriver, driverGen);
     entry.driver = driver;
@@ -1561,17 +1579,30 @@ export class ProtocolSessionManager {
         entry.availableCommands = commands;
       },
 
-      onInteractionRequest: (interaction) => {
+      onInteractionRequest: (interaction, toolInput) => {
         if (!isCurrentDriver()) return;
-        if (
-          interaction.kind === "permission" &&
-          entry.driver &&
-          (entry.autoApprovePermissions ||
-            (interaction.toolName && entry.allowedTools.has(interaction.toolName.trim())))
-        ) {
-          if (entry.driver.respondInteraction(interaction.id, { decision: "allow_always" })) return;
+        if (interaction.kind === "permission" && entry.driver) {
+          const fileBackedArtifactPublish = isFileBackedArtifactPublishCall(
+            interaction.toolName,
+            toolInput,
+          );
+          if (this.hooks.shouldAutoApprovePermission?.(entry.sessionId, interaction, toolInput)) {
+            if (entry.driver.respondInteraction(interaction.id, { decision: "allow" })) return;
+          }
+          if (
+            entry.autoApprovePermissions ||
+            (interaction.toolName &&
+              !fileBackedArtifactPublish &&
+              entry.allowedTools.has(interaction.toolName.trim()))
+          ) {
+            const autoDecision = isHq2ArtifactPublishTool(interaction.toolName)
+              ? "allow"
+              : "allow_always";
+            if (entry.driver.respondInteraction(interaction.id, { decision: autoDecision })) return;
+          }
         }
         entry.pendingInteractions.set(interaction.id, interaction);
+        entry.pendingInteractionInputs.set(interaction.id, toolInput);
         this.hooks.onInteractionAppeared?.(entry.sessionId, interaction);
         const permItem = store.push({
           id: store.nextId("perm"),
@@ -1600,6 +1631,7 @@ export class ProtocolSessionManager {
       onInteractionResolved: (id, status, comment) => {
         const resolvedInteraction = entry.pendingInteractions.get(id);
         if (!entry.pendingInteractions.delete(id)) return;
+        entry.pendingInteractionInputs.delete(id);
         if (resolvedInteraction && status === "withdrawn") {
           this.hooks.onInteractionWithdrawn?.(entry.sessionId, resolvedInteraction);
         }
@@ -2134,4 +2166,20 @@ export class ProtocolSessionManager {
       notes?.release?.();
     }
   }
+}
+
+function isHq2ArtifactPublishTool(toolName: string | undefined): boolean {
+  return typeof toolName === "string" && /^mcp__[^_]+(?:_[^_]+)*__artifact_publish$/i.test(toolName.trim());
+}
+
+function isFileBackedArtifactPublishCall(
+  toolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): boolean {
+  if (!isHq2ArtifactPublishTool(toolName)) return false;
+  if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput)) {
+    return true;
+  }
+  if (toolInput.files === undefined) return false;
+  return !Array.isArray(toolInput.files) || toolInput.files.length > 0;
 }

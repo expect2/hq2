@@ -285,12 +285,14 @@ function buildCommonClaudeFlags(
       "Bash(hq2 send*)",
       "Bash(hq2 broadcast*)",
       "Bash(hq2 decision*)",
+      "Bash(hq2 page*)",
       "Bash(vercel board*)",
     ];
     for (const rule of disallowedForWork) {
       args.push("--disallowedTools", rule);
     }
   } else {
+    const isPlanMode = settings.permissions === "plan";
     const safeHq2Rules = [
       "Bash(hq2 whoami*)",
       "Bash(hq2 peers*)",
@@ -301,6 +303,9 @@ function buildCommonClaudeFlags(
       "Bash(hq2 board *)",
       "Bash(hq2 spawn*)",
       "Bash(hq2 work*)",
+      "Bash(hq2 page read *)",
+      ...(!isPlanMode ? ["Bash(hq2 page apply *)", "Bash(hq2 page run *)"] : []),
+      "Bash(hq2 page list *)",
       "Bash(hq2 x *)",
     ];
     for (const rule of safeHq2Rules) {
@@ -562,6 +567,27 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
 
     argv.push(...args);
 
+    // Incremental native hq2 HTTP MCP wiring for persistent Claude sessions (never work helpers).
+    // Never pass static `--allowedTools mcp__<srv>__*` flags at launch: let ALL hq2 MCP tool calls
+    // flow through Claude's native `can_use_tool` callback so `ProtocolSessionManager` evaluates the
+    // LIVE `agyAutoApproveHq2Tools` toggle, teleport fence, plan mode, verified handshake, and
+    // file-backed `artifact_publish` guard on every call (including toggling ON -> OFF mid-session!).
+    const attachMcp = session.kind !== "work" && Boolean(ctx.hq2Mcp);
+    if (attachMcp && ctx.hq2Mcp) {
+      const mcpConfig = {
+        mcpServers: {
+          [ctx.hq2Mcp.serverName]: {
+            type: "http",
+            url: ctx.hq2Mcp.url,
+            headers: {
+              Authorization: `Bearer ${ctx.hq2Mcp.token}`,
+            },
+          },
+        },
+      };
+      argv.push("--mcp-config", JSON.stringify(mcpConfig));
+    }
+
     return {
       transport: "persistent-claude-stream-json",
       argv,
@@ -571,6 +597,9 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
         HQ2_SOCKET: ctx.socketPath,
       },
       preassignedSessionId,
+      ...(attachMcp && ctx.hq2Mcp?.onDriverRetired
+        ? { onDriverRetired: ctx.hq2Mcp.onDriverRetired }
+        : {}),
     };
   }
 

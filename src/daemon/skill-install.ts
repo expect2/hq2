@@ -134,6 +134,31 @@ hq2 artifact annotate A17@1 "Does this cover restart mid-retry?" --part walkthro
 
 - An annotation appears in the browser viewer and in the artifact card's thread as one record. Only an \`@hq2/<profile>\` mention in an annotation wakes an agent (code-quoted mentions do not wake anyone).
 
+### 5e. Collaborating on Living Pages (\`page_read\`, \`page_apply\`, \`page_run\`, \`hq2 page\`)
+Each thread has a 1:1 Living Page for collaborative prose, declarative diagrams, and typed tables. Use the MCP tools (\`page_read\`, \`page_apply\`, \`page_run\`) or thin CLI parity (\`hq2 page read|apply|run --json-stdin\`) with a caller-chosen \`opId\` (safe to retry across transports):
+
+\`\`\`json
+// 1. Start a draft table and ask an admitted peer to verify a row in one atomic batch (page_apply):
+{
+  "threadBinding": { "workspaceId": "ws1", "source": "board", "threadId": "<thread-id>", "teamId": "<team-id>" },
+  "opId": "op-restart-table-1",
+  "ops": [
+    { "key": "draft", "op": "propose_block", "draftBlocks": [{ "type": "table", "table": { "tableId": "tbl-restart", "columns": [{ "colId": "c1", "name": "Scenario", "type": "text" }, { "colId": "c2", "name": "Status", "type": "status" }], "rows": {}, "rowOrder": [] } }] },
+    { "key": "ask", "op": "ask_peer", "dependsOn": ["draft"], "refOpKey": "draft", "recipientIds": ["<peer-actor-id>"], "instruction": "Verify the rolling-upgrade row." }
+  ]
+}
+\`\`\`
+
+For multi-row mechanical filtering/transforms in a single model turn, use \`page_run\` (Level 2 Code Mode in a disposable QuickJS WASM sandbox with \`page.read\`, \`page.readTable\`, \`page.changes\`, and at most one \`page.apply\`):
+
+\`\`\`js
+const tbl = await page.readTable("tbl-restart");
+const ops = tbl.table.rowOrder
+  .filter((rid) => tbl.table.rows[rid].cells.c2?.value === "pending")
+  .map((rid, i) => ({ key: "r" + i, op: "propose_edit", tableId: "tbl-restart", cells: [{ rowId: rid, colId: "c2", expectedValue: "pending", expectedType: "status", proposedValue: "verified" }] }));
+return ops.length ? await page.apply(ops) : { skipped: true };
+\`\`\`
+
 ### 5b. Send a Push Notification to the Human (\`hq2 notify\`)
 Only use \`hq2 notify\` when the user has explicitly asked you to notify them for specific events (e.g. a long run finishing, a critical failure, or a milestone reached).
 
