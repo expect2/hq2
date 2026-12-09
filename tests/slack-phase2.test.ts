@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,16 +7,18 @@ import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runSlackAgentDmEnableWizard, type SlackWizardDaemonClient } from "../src/cli/slack-wizard.js";
 import { coalesceWakeup } from "../src/daemon/board-merge.js";
+import { ClaudeHarnessAdapter } from "../src/daemon/harnesses/claude.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { installPlugin } from "../src/daemon/plugins/installer.js";
-import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
   AgentSession,
   DaemonEvent,
   DaemonSnapshot,
   LocalSlackAssignmentSummary,
+  PendingInteraction,
   WakeupEvent,
 } from "../src/shared/protocol.js";
 import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
@@ -2299,5 +2301,492 @@ describe("Slack Phase 2 — Pass 2 Hardening (Astra A67@1 + Hydrogen _185)", () 
     expect(res.dmEnabled).toBe(false);
     expect(res.needsReinstall).toBe(true);
     expect(res.reason).toContain("missing_scope");
+  });
+
+  it("persists queued private prompts in a 0600 sidecar across cold daemon restarts and retires only after isolated acceptance", async () => {
+    const home = makeTempDir();
+    const opts = {
+      hq2Home: home,
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+    };
+    const nowIso = new Date().toISOString();
+    const assignmentId = "priv_review_agenda";
+    const instruction = "Please check the meeting agenda for Friday.";
+    const session: AgentSession = {
+      id: "agenda-reviewer",
+      name: "reviewer",
+      host: "local",
+      harness: "codex",
+      settings: {},
+      cwd: home,
+      tmuxSession: "review-fixture",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    };
+
+    const original = new Hq2Daemon(opts);
+    const before = original as unknown as {
+      state: { sessions: AgentSession[] };
+      pluginHost: {
+        bridge: {
+          wakeSession(
+            id: string,
+            message: string,
+            options: {
+              threadId: string;
+              channel: string;
+              assignmentId: string;
+              isHuman: boolean;
+              sourceMessageId: string;
+            },
+          ): Promise<void>;
+        };
+      };
+    };
+    before.state.sessions.push(session);
+    await before.pluginHost.bridge.wakeSession(session.id, instruction, {
+      threadId: `slack-private:${assignmentId}`,
+      channel: "slack-private",
+      assignmentId,
+      isHuman: true,
+      sourceMessageId: "slack-private:G_REVIEW:1700001000.000001",
+    });
+
+    // Public snapshot and state.json must NEVER contain the private instruction
+    expect(JSON.stringify(original.getSnapshot())).not.toContain(instruction);
+    expect(readFileSync(join(home, "state.json"), "utf8")).not.toContain(instruction);
+
+    // Sidecar file exists with strict 0600 mode inside 0700 directory
+    const sidecarPath = join(home, "private-assignments", "pending-prompts.json");
+    expect(statSync(sidecarPath).mode & 0o777).toBe(0o600);
+    expect(statSync(join(home, "private-assignments")).mode & 0o777).toBe(0o700);
+
+    // Cold restart loads persisted sidecar automatically in constructor
+    const restarted = new Hq2Daemon(opts);
+    const after = restarted as unknown as {
+      state: { sessions: AgentSession[] };
+      protocolManager: ProtocolSessionManager;
+    };
+    const target = after.state.sessions.find((s) => s.id === session.id)!;
+    target.status = "completed";
+
+    // Pre-prompt failure must NOT retire the queued entry or sidecar!
+    const spy = vi
+      .spyOn(after.protocolManager, "sendPrivateAssignmentMessage")
+      .mockResolvedValueOnce({
+        queued: false,
+        steered: false,
+        accepted: false,
+        dispatchOutcome: "pre_prompt_failed",
+      })
+      .mockResolvedValueOnce({
+        queued: false,
+        steered: false,
+        accepted: true,
+        dispatchOutcome: "accepted",
+      });
+
+    const failedFlush = await restarted.flushQueuedWakeups(session.id);
+    expect(failedFlush).toBe(false);
+    expect(target.queuedWakeups).toHaveLength(1);
+
+    const okFlush = await restarted.flushQueuedWakeups(session.id);
+    const secondFlush = await restarted.flushQueuedWakeups(session.id);
+    expect(okFlush).toBe(true);
+    expect(secondFlush).toBe(false);
+    expect(target.queuedWakeups).toHaveLength(0);
+    expect(spy.mock.calls.map(([, id, prompt]) => ({ id, prompt }))).toEqual([
+      { id: assignmentId, prompt: instruction },
+      { id: assignmentId, prompt: instruction },
+    ]);
+  });
+
+  it("persists a second private instruction queued inside a busy private runner across cold daemon restart", async () => {
+    const home = makeTempDir();
+    const spawnProcess: SpawnProcessFn = () => {
+      const emitter = new EventEmitter();
+      const child = Object.assign(emitter, {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        killed: false,
+        kill() {
+          this.killed = true;
+          emitter.emit("close", 0, null);
+          return true;
+        },
+      });
+      return child as unknown as ChildProcess;
+    };
+    const opts = {
+      hq2Home: home,
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: spawnProcess,
+    };
+    const nowIso = new Date().toISOString();
+    const assignmentId = "priv_busy_followup";
+    const firstInstruction = "First private task keeping isolated runner busy.";
+    const secondInstruction = "Second private follow-up queued while isolated runner is busy.";
+    const session: AgentSession = {
+      id: "busy-priv-agent",
+      name: "neon",
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: home,
+      tmuxSession: "busy-priv-fixture",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    };
+
+    const daemon1 = new Hq2Daemon(opts);
+    const d1 = daemon1 as unknown as {
+      state: { sessions: AgentSession[] };
+      protocolManager: ProtocolSessionManager;
+      saveState(): void;
+      pluginHost: {
+        bridge: {
+          wakeSession(
+            id: string,
+            message: string,
+            options: {
+              threadId: string;
+              channel: string;
+              assignmentId: string;
+              isHuman: boolean;
+              sourceMessageId: string;
+            },
+          ): Promise<void>;
+        };
+      };
+    };
+    d1.state.sessions.push(session);
+    d1.saveState();
+    cleanups.push(() => d1.protocolManager.stopAll());
+
+    // First private wake starts the isolated Claude driver (keeps private runtime busy)
+    await d1.pluginHost.bridge.wakeSession(session.id, firstInstruction, {
+      threadId: `slack-private:${assignmentId}`,
+      channel: "slack-private",
+      assignmentId,
+      isHuman: true,
+      sourceMessageId: "slack-private:G_BUSY:1700002000.000001",
+    });
+    // Second private wake queues inside the busy isolated private runner
+    await d1.pluginHost.bridge.wakeSession(session.id, secondInstruction, {
+      threadId: `slack-private:${assignmentId}`,
+      channel: "slack-private",
+      assignmentId,
+      isHuman: true,
+      sourceMessageId: "slack-private:G_BUSY:1700002000.000002",
+    });
+
+    // Private runner queue sidecar is 0600 and NOT leaked into state.json or DaemonSnapshot
+    const privQueueFile = join(home, "streams", "private-assignments", "pending-queues.json");
+    expect(statSync(privQueueFile).mode & 0o777).toBe(0o600);
+    expect(JSON.stringify(daemon1.getSnapshot())).not.toContain(secondInstruction);
+    expect(readFileSync(join(home, "state.json"), "utf8")).not.toContain(secondInstruction);
+
+    // Cold restart without finishing Turn 1: second instruction must survive and flush once
+    const daemon2 = new Hq2Daemon(opts);
+    const d2 = daemon2 as unknown as {
+      protocolManager: ProtocolSessionManager;
+    };
+    cleanups.push(() => d2.protocolManager.stopAll());
+    const spy = vi
+      .spyOn(d2.protocolManager, "sendPrivateAssignmentMessage")
+      .mockResolvedValue({ queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" });
+
+    const flushed1 = await daemon2.flushQueuedWakeups(session.id);
+    const flushed2 = await daemon2.flushQueuedWakeups(session.id);
+    expect(flushed1).toBe(true);
+    expect(flushed2).toBe(false);
+    expect(spy.mock.calls.map(([, id, prompt]) => ({ id, prompt }))).toEqual([
+      { id: assignmentId, prompt: secondInstruction },
+    ]);
+  });
+
+  it("disambiguates simultaneous private assignments emitting identical native request_id and routes each answer strictly to its originating driver", async () => {
+    const home = makeTempDir();
+    const children: Array<{
+      stdinText: string;
+      stdout: PassThrough;
+      kill: () => boolean;
+    }> = [];
+    const spawnProcess: SpawnProcessFn = () => {
+      const emitter = new EventEmitter();
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const record = {
+        stdinText: "",
+        stdout,
+        kill() {
+          child.killed = true;
+          emitter.emit("close", 0, null);
+          return true;
+        },
+      };
+      stdin.on("data", (chunk) => {
+        record.stdinText += chunk.toString("utf8");
+      });
+      const child = Object.assign(emitter, {
+        stdin,
+        stdout,
+        stderr,
+        killed: false,
+        kill: record.kill,
+      });
+      children.push(record);
+      return child as unknown as ChildProcess;
+    };
+
+    const appeared: Array<{ sessionId: string; interaction: PendingInteraction }> = [];
+    const adapter = new ClaudeHarnessAdapter(home);
+    const manager = new ProtocolSessionManager(
+      {
+        buildCommand: async (session, prompt) => ({
+          built: adapter.buildProtocolCommand({
+            session,
+            prompt,
+            socketPath: join(home, "test.sock"),
+          }),
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onModelDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: () => {},
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+        onInteractionAppeared: (sessionId, interaction) => appeared.push({ sessionId, interaction }),
+      },
+      { hq2Home: home, spawnProcess },
+    );
+    cleanups.push(() => manager.stopAll());
+
+    const nowIso = new Date().toISOString();
+    const session: AgentSession = {
+      id: "multi-priv-agent",
+      name: "reviewer",
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: home,
+      tmuxSession: "multi-priv-fixture",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    };
+
+    await manager.sendPrivateAssignmentMessage(session, "priv_alpha", "Draft alpha memo.");
+    await manager.sendPrivateAssignmentMessage(session, "priv_beta", "Draft beta memo.");
+    expect(children).toHaveLength(2);
+
+    const questionPayload = (header: string) =>
+      JSON.stringify({
+        type: "control_request",
+        request_id: "q-format",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "AskUserQuestion",
+          input: {
+            questions: [
+              {
+                question: `Format for ${header}?`,
+                header,
+                multiSelect: false,
+                options: [
+                  { label: "Bullets", description: "Bullet list" },
+                  { label: "Table", description: "A table" },
+                ],
+              },
+            ],
+          },
+        },
+      }) + "\n";
+
+    children[0]!.stdout.write(questionPayload("Alpha"));
+    children[1]!.stdout.write(questionPayload("Beta"));
+
+    await vi.waitFor(() => expect(appeared).toHaveLength(2));
+    const [alphaEvt, betaEvt] = appeared;
+    expect(alphaEvt!.interaction.id).not.toBe(betaEvt!.interaction.id);
+    expect(manager.hasPendingPermission(session.id)).toBe(true);
+    expect(manager.getPendingInteractions(session.id).map((i) => i.id)).toEqual([
+      alphaEvt!.interaction.id,
+      betaEvt!.interaction.id,
+    ]);
+    expect(manager.getPendingInteraction(session.id, betaEvt!.interaction.id)?.id).toBe(
+      betaEvt!.interaction.id,
+    );
+
+    // Answer Beta first: ONLY child[1] receives control_response with native request_id "q-format"!
+    const betaOk = manager.respondInteraction(session.id, {
+      interactionId: betaEvt!.interaction.id,
+      answers: { [betaEvt!.interaction.questions![0]!.id]: ["Table"] },
+    });
+    expect(betaOk).toBe(true);
+    expect(children[1]!.stdinText).toContain('"request_id":"q-format"');
+    expect(children[1]!.stdinText).toContain("Table");
+    expect(children[0]!.stdinText).not.toContain('"control_response"');
+    // Alpha remains pending until explicitly answered
+    expect(manager.getPendingInteractions(session.id).map((i) => i.id)).toEqual([
+      alphaEvt!.interaction.id,
+    ]);
+
+    const alphaOk = manager.respondInteraction(session.id, {
+      interactionId: alphaEvt!.interaction.id,
+      answers: { [alphaEvt!.interaction.questions![0]!.id]: ["Bullets"] },
+    });
+    expect(alphaOk).toBe(true);
+    expect(children[0]!.stdinText).toContain('"request_id":"q-format"');
+    expect(children[0]!.stdinText).toContain("Bullets");
+    expect(manager.getPendingInteractions(session.id)).toEqual([]);
+    expect(manager.hasPendingPermission(session.id)).toBe(false);
+  });
+
+  it("blocks tmux fallback for private assignments on unsupported/tmux-only harnesses (both direct and queued flush)", async () => {
+    const home = makeTempDir();
+    const tmuxSendCalls: Array<{ session: string; text: string }> = [];
+    const fakeTmux = {
+      socketName: "hq2-test",
+      hasSession: vi.fn(async () => true),
+      sendText: vi.fn(async (session: string, text: string) => {
+        tmuxSendCalls.push({ session, text });
+      }),
+      killSession: vi.fn(async () => {}),
+    } as unknown as TmuxController;
+
+    const registry = new HarnessRegistry();
+    registry.register({
+      id: "custom-tmux-cli",
+      name: "Custom Tmux CLI",
+      binary: "custom-tmux-cli",
+      source: "plugin",
+      async probe() {
+        return {
+          id: "custom-tmux-cli",
+          name: "Custom Tmux CLI",
+          binary: "custom-tmux-cli",
+          available: true,
+          source: "plugin",
+        };
+      },
+      buildStartCommand() {
+        return { argv: ["custom-tmux-cli"], env: {} };
+      },
+      buildResumeCommand() {
+        return { argv: ["custom-tmux-cli", "--resume"], env: {} };
+      },
+      buildImportCommand() {
+        return { argv: ["custom-tmux-cli", "--import"], env: {} };
+      },
+      async discoverExternalSessions() {
+        return [];
+      },
+    });
+
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      tmux: fakeTmux,
+      registry,
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+    });
+    const d = daemon as unknown as {
+      state: { sessions: AgentSession[] };
+      privateWakeupPrompts: Map<string, string>;
+      pluginHost: {
+        bridge: {
+          wakeSession(
+            id: string,
+            message: string,
+            options: {
+              threadId: string;
+              channel: string;
+              assignmentId: string;
+              isHuman: boolean;
+              sourceMessageId: string;
+            },
+          ): Promise<void>;
+        };
+      };
+    };
+
+    const nowIso = new Date().toISOString();
+    // `custom-tmux-cli` has no `buildProtocolCommand` (tmux-only harness)
+    const tmuxOnlySession: AgentSession = {
+      id: "tmux-only-agent",
+      name: "tmux-agent",
+      host: "local",
+      harness: "custom-tmux-cli",
+      settings: {},
+      cwd: home,
+      tmuxSession: "custom-public-tty",
+      runtimeMode: "interactive",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    };
+    d.state.sessions.push(tmuxOnlySession);
+
+    // 1. Direct private wake MUST reject and write ZERO bytes to public tmux terminal!
+    await expect(
+      d.pluginHost.bridge.wakeSession(tmuxOnlySession.id, "TOP_SECRET_PRIVATE_BODY", {
+        threadId: "slack-private:priv_tmux_1",
+        channel: "slack-private",
+        assignmentId: "priv_tmux_1",
+        isHuman: true,
+        sourceMessageId: "slack-private:G_TMUX:1700003000.000001",
+      }),
+    ).rejects.toThrow(/protocol-capable harness|refusing tmux fallback/i);
+    expect(tmuxSendCalls).toHaveLength(0);
+    expect(tmuxOnlySession.queuedWakeups).toHaveLength(0);
+
+    // 2. Even if a private wakeup is pre-populated in queuedWakeups (e.g. from disk),
+    //    flushQueuedWakeups MUST refuse tmux fallback with 0 tmux.sendText calls!
+    const msgId = "slack-private:G_TMUX:1700003000.000002";
+    d.privateWakeupPrompts.set(`${tmuxOnlySession.id}\0${msgId}`, "TOP_SECRET_QUEUED_BODY");
+    tmuxOnlySession.queuedWakeups.push({
+      id: "w_priv_tmux",
+      threadId: "slack-private:priv_tmux_2",
+      channel: "slack-private",
+      reason: "plugin",
+      summary: "[Private Slack assignment priv_tmux_2]",
+      messageId: msgId,
+      assignmentId: "priv_tmux_2",
+      noBoardCoalesce: true,
+      receivedAt: nowIso,
+    });
+    const flushed = await daemon.flushQueuedWakeups(tmuxOnlySession.id);
+    expect(flushed).toBe(false);
+    expect(tmuxSendCalls).toHaveLength(0);
   });
 });
