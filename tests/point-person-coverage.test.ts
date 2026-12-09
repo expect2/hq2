@@ -2941,4 +2941,252 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(hubDelivered).toEqual([]);
     expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
   });
+
+  it.each([
+    "ordinary restart",
+    "legacy peer without capability",
+    "aged out",
+    "overlapping retry",
+    "uncertain native result",
+  ] as const)(
+    "Regression A50@14#1: remote receipt proof survives %s",
+    async (mode) => {
+      const root = makeTempHome(`hq2-remote-proof-${mode.replace(/\s+/g, "-")}-`);
+      const hubHome = join(root, "hub");
+      const remoteHome = join(root, "remote");
+      mkdirSync(hubHome, { recursive: true });
+      mkdirSync(remoteHome, { recursive: true });
+
+      const { team, fable, neon } = makeTrio();
+      const primary: AgentSession = {
+        ...fable,
+        id: "primary",
+        name: "primary",
+        harness: "claude",
+        runtimeMode: "protocol",
+        status: "quota_limited",
+      };
+      const cover: AgentSession = {
+        ...neon,
+        id: "cover",
+        name: "cover",
+        harness: "claude",
+        runtimeMode: "protocol",
+        status: "completed",
+      };
+      seedState(hubHome, {
+        teams: [team],
+        sessions: [primary],
+        hosts: [{ alias: "builder", target: "fixture", addedAt: team.createdAt }],
+      });
+      seedState(remoteHome, { teams: [team], sessions: [cover] });
+
+      const { daemon: hub } = createTestDaemon(hubHome);
+      let { daemon: remote } = createTestDaemon(remoteHome);
+      const hubState = (hub as unknown as { state: Hq2DaemonState }).state;
+      const hubTransport = hub as unknown as {
+        remoteProxies: Map<string, unknown>;
+        applyRemoteSnapshot: (alias: string, snap: DaemonSnapshot) => void;
+      };
+
+      const instruction = "Verify the handoff.";
+      const seen: string[] = [];
+      let resolveFirstStarted!: () => void;
+      const firstStarted = new Promise<void>((r) => {
+        resolveFirstStarted = r;
+      });
+      let resolveFinishFirst!: () => void;
+      const finishFirst = new Promise<void>((r) => {
+        resolveFinishFirst = r;
+      });
+      let firstNative = true;
+      let detached: Promise<unknown> | undefined;
+      let intercepted: { sessionId: string; event: AgentSession["queuedWakeups"][number] } | undefined;
+      const rpcCallsAfterReconnect: string[] = [];
+      let reconnected = false;
+
+      const instrument = (d: Hq2Daemon) => {
+        vi.spyOn(
+          d as unknown as { renderThreadNotes: () => Promise<string> },
+          "renderThreadNotes",
+        ).mockResolvedValue(instruction);
+        vi.spyOn(d.protocolManager, "sendMessage").mockImplementation(async (_s, prompt, opts) => {
+          if (firstNative && mode === "overlapping retry") {
+            firstNative = false;
+            resolveFirstStarted();
+            await finishFirst;
+            return { queued: false, steered: false, accepted: false, dispatchOutcome: "pre_prompt_failed" };
+          }
+          opts?.onBeforePromptWrite?.();
+          if (firstNative && mode === "uncertain native result") {
+            firstNative = false;
+            return { queued: false, steered: false, dispatchOutcome: "uncertain" };
+          }
+          if (prompt === instruction) seen.push("cover");
+          firstNative = false;
+          return { queued: false, steered: false };
+        });
+      };
+
+      instrument(remote);
+      const proxy = {
+        state: { alias: "builder", target: "fixture", status: "connected", harnesses: [] },
+        hasCapability: (cap: string) =>
+          mode === "legacy peer without capability" ? false : cap === "role.reconcileRemoteWakeup",
+        dispose() {},
+        call: async (name: string, params: unknown) => {
+          if (reconnected) rpcCallsAfterReconnect.push(name);
+          if (name === "session.wakeup" && !intercepted) {
+            intercepted = params as { sessionId: string; event: AgentSession["queuedWakeups"][number] };
+            if (mode === "overlapping retry") {
+              detached = remote.handleRpcRequest(name, params);
+              await firstStarted;
+            } else {
+              await remote.handleRpcRequest(name, params);
+            }
+            proxy.state.status = "offline";
+            throw new Error("reply not received");
+          }
+          return remote.handleRpcRequest(name, params);
+        },
+      };
+
+      hubTransport.remoteProxies.set("builder", proxy);
+      hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+
+      const convId = teamConversationId(team.id);
+      hub.workspaceStore.setPointPerson(convId, primary.id);
+
+      const post = await hub.sendLocalConversationPost({
+        conversationId: convId,
+        text: instruction,
+      });
+      expect(intercepted).toBeDefined();
+      const sourceId = post.message.id;
+      const key = `${convId}::${sourceId}`;
+
+      if (mode === "aged out") {
+        for (let i = 0; i < 502; i++) {
+          const id = `later-${i}`;
+          await remote.handleRpcRequest("session.wakeup", {
+            sessionId: "cover",
+            customPromptText: "other",
+            event: { ...intercepted!.event, id, messageId: id, messages: undefined },
+          });
+        }
+      }
+
+      if (mode === "aged out" || mode === "ordinary restart") {
+        await remote.shutdown();
+        const reopened = createTestDaemon(remoteHome);
+        remote = reopened.daemon;
+        const restoredCover = (
+          remote as unknown as { state: Hq2DaemonState }
+        ).state.sessions.find((s) => s.id === "cover")!;
+        restoredCover.status = "completed";
+        instrument(remote);
+      }
+
+      reconnected = true;
+      proxy.state.status = "connected";
+      hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+      const reconciliation = hub.reconcileRemoteHost("builder", proxy as never);
+      if (mode === "overlapping retry") {
+        await new Promise<void>((r) => setImmediate(r));
+        resolveFinishFirst();
+        await detached;
+      }
+      await reconciliation;
+      await hub.reconcileRoleAssignmentsAndHeldQueue();
+
+      if (mode === "uncertain native result") {
+        expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+        expect(seen).toHaveLength(0);
+      } else if (mode === "legacy peer without capability") {
+        expect(seen).toHaveLength(1);
+        expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+        expect(rpcCallsAfterReconnect).not.toContain("session.wakeup");
+        expect(rpcCallsAfterReconnect).not.toContain("role.reconcileRemoteWakeup");
+      } else {
+        expect(seen).toHaveLength(1);
+        expect(hubState.roleMessageAssignments?.[key]?.status).toBe("dispatched");
+        expect(hubState.roleMessageAssignments?.[key]?.pendingRemoteHandoff).toBeUndefined();
+      }
+    },
+  );
+
+  it("Regression A50@14#2: watermark & expiry safety refuse late replay after eviction", async () => {
+    const remoteHome = makeTempHome("hq2-remote-watermark-");
+    const { team, neon } = makeTrio();
+    const cover: AgentSession = {
+      ...neon,
+      id: "cover",
+      name: "cover",
+      runtimeMode: "protocol",
+      status: "completed",
+    };
+    const nowMs = Date.now();
+    seedState(remoteHome, {
+      teams: [team],
+      sessions: [cover],
+      remoteWakeupReceiptWatermarkMs: nowMs - 10_000,
+    });
+
+    const { daemon: remote } = createTestDaemon(remoteHome);
+    const sendSpy = vi.spyOn(remote.protocolManager, "sendMessage").mockResolvedValue({
+      queued: false,
+      steered: false,
+    });
+
+    // Case 1: handoff createdAtMs <= watermark -> refused as uncertain, zero replay!
+    const resWatermark = (await remote.handleRpcRequest("role.reconcileRemoteWakeup", {
+      handoffId: "h-old",
+      sessionId: "cover",
+      event: {
+        id: "ev-old",
+        threadId: "t-old",
+        channel: team.boardChannel,
+        reason: "human_reply",
+        summary: "Old post",
+        messageId: "msg_evicted",
+        receivedAt: new Date(nowMs - 20_000).toISOString(),
+        addressedToRole: true,
+        roleConversationId: teamConversationId(team.id),
+      },
+      createdAtMs: nowMs - 20_000,
+      expiresAtMs: nowMs + 60_000,
+    })) as { ok: boolean; outcome: string; reason?: string };
+
+    expect(resWatermark).toEqual({
+      ok: true,
+      outcome: "uncertain",
+      reason: "receipt_window_expired",
+    });
+
+    // Case 2: handoff past expiresAtMs -> refused as uncertain, zero replay!
+    const resExpired = (await remote.handleRpcRequest("role.reconcileRemoteWakeup", {
+      handoffId: "h-exp",
+      sessionId: "cover",
+      event: {
+        id: "ev-exp",
+        threadId: "t-exp",
+        channel: team.boardChannel,
+        reason: "human_reply",
+        summary: "Expired post",
+        messageId: "msg_expired",
+        receivedAt: new Date(nowMs - 5_000).toISOString(),
+        addressedToRole: true,
+        roleConversationId: teamConversationId(team.id),
+      },
+      createdAtMs: nowMs - 5_000,
+      expiresAtMs: nowMs - 1_000,
+    })) as { ok: boolean; outcome: string; reason?: string };
+
+    expect(resExpired).toEqual({
+      ok: true,
+      outcome: "uncertain",
+      reason: "receipt_window_expired",
+    });
+    expect(sendSpy).not.toHaveBeenCalled();
+  });
 });

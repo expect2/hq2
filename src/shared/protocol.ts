@@ -84,7 +84,10 @@ export interface HeldRoleMessage {
   isHuman: boolean;
 }
 
+export const REMOTE_ROLE_HANDOFF_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface PendingRemoteRoleHandoff {
+  handoffId: string;
   host: string;
   sessionId: string;
   event: WakeupEvent;
@@ -94,6 +97,8 @@ export interface PendingRemoteRoleHandoff {
     rootMessage: BoardMessage;
     messages?: BoardMessage[];
   };
+  createdAtMs: number;
+  expiresAtMs: number;
 }
 
 export interface RoleMessageAssignment {
@@ -104,12 +109,22 @@ export interface RoleMessageAssignment {
   pendingRemoteHandoff?: PendingRemoteRoleHandoff;
 }
 
+export type RemoteWakeupReceiptStatus =
+  | "submitting"
+  | "accepted"
+  | "pre_prompt_failed"
+  | "uncertain";
+
 export interface RemoteWakeupReceipt {
   sessionId: string;
   messageId: string;
   threadId: string;
-  status: "accepted";
+  handoffId?: string;
+  status: RemoteWakeupReceiptStatus;
+  createdAtMs: number;
+  expiresAtMs: number;
   updatedAt: string;
+  acked?: boolean;
 }
 
 export interface ImportedSessionProvenance {
@@ -1054,8 +1069,10 @@ export interface Hq2DaemonState {
   unassignedRoleQueue?: Record<string, HeldRoleMessage[]>;
   /** Single-assignee reservation/dispatch ledger keyed by `${conversationId}::${sourceMessageId}` (bounded to 500 entries). */
   roleMessageAssignments?: Record<string, RoleMessageAssignment>;
-  /** Durable idempotent receipts on a remote daemon keyed by `${sessionId}::${messageId}` (bounded to 500 entries). */
+  /** Durable 4-state remote wakeup receipts keyed by `${sessionId}::${messageId}` (retained across the replay window). */
   remoteWakeupReceipts?: Record<string, RemoteWakeupReceipt>;
+  /** Monotonic epoch-ms watermark of the newest evicted/expired remote wakeup receipt (blocks late replay). */
+  remoteWakeupReceiptWatermarkMs?: number;
 }
 
 export interface PersistedQueuedPrompt {
