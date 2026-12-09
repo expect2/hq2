@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { buildIdentityAppManifest } from "./manifest.js";
 import { clearAgentTokenFromStore, redactSecretsInText, type SlackSecretStore } from "./secrets.js";
 import {
   SlackApiClient,
@@ -15,9 +16,13 @@ import type {
   SlackBridgeTransport,
   SlackInboundDelivery,
   SlackInboundDeliveryStatus,
+  SlackLocalAssignmentSummary,
   SlackOutboundDelivery,
+  SlackPendingOutboundVerdict,
   SlackPluginConfig,
   SlackPluginHostContext,
+  SlackPrivateAssignment,
+  SlackPrivateAssignmentStatus,
   SlackTeamLink,
   SlackThreadBinding,
   SlackTokens,
@@ -27,6 +32,8 @@ export const MAX_THREAD_BINDINGS = 500;
 export const MAX_PROCESSED_SLACK_EVENTS = 1_000;
 export const MAX_INBOUND_DELIVERIES = 1_000;
 export const MAX_OUTBOUND_DELIVERIES = 1_000;
+export const MAX_PRIVATE_ASSIGNMENTS = 500;
+export const MAX_PENDING_OUTBOUND_VERDICTS = 500;
 export const PAIRING_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const MAX_CATCHUP_PAGES = 25;
 
@@ -74,6 +81,7 @@ const DEFINITE_DELIVERY_UNAVAILABLE_ERRORS = new Set([
   "invalid_auth",
   "token_revoked",
   "not_authed",
+  "missing_scope",
 ]);
 
 const IGNORED_MESSAGE_SUBTYPES = new Set([
@@ -97,6 +105,330 @@ export function makeAgentIdentityKey(teamId: string, agentName: string): string 
 
 export function makeThreadBindingKey(slackChannelId: string, rootThreadTs: string): string {
   return `${slackChannelId.trim()}:${rootThreadTs.trim()}`;
+}
+
+export function makePrivateAssignmentId(
+  workspaceTeamId: string,
+  slackChannelId: string,
+  rootThreadTs: string,
+): string {
+  const key = `${workspaceTeamId.trim()}:${slackChannelId.trim()}:${rootThreadTs.trim()}`;
+  const hash = createHash("sha256").update(key).digest("hex").slice(0, 12);
+  return `priv_${hash}`;
+}
+
+export function buildSlackAssignmentDeepLink(
+  workspaceTeamId: string,
+  slackChannelId: string,
+): string {
+  const params = new URLSearchParams();
+  params.set("channel", slackChannelId.trim());
+  if (workspaceTeamId.trim()) {
+    params.set("team", workspaceTeamId.trim());
+  }
+  return `https://slack.com/app_redirect?${params.toString()}`;
+}
+
+export function normalizeVerdictText(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+export function hashVerdictText(text: string): string {
+  return createHash("sha256").update(normalizeVerdictText(text)).digest("hex").slice(0, 24);
+}
+
+const PRIVATE_ASIDE_PREFIX_RE = /^\s*!aside(?:\s|$)/i;
+const PRIVATE_MUTE_COMMAND_RE =
+  /^(?:please\s+)?(?:leave\s+this\s+thread|leave\s+thread|mute(?:\s+this\s+thread)?|stand\s+down|stop\s+listening)[.!]?$/i;
+
+export interface PrivateAddressingDecision {
+  action: "wake" | "mute" | "ignore";
+  reason: string;
+  targetIdentity?: SlackAgentIdentity;
+  targetSession?: SlackAgentSessionInfo;
+  resumed?: boolean;
+  /** Non-paired human who spoke in an active private thread (tracked for multi-human quiet side-chatter). */
+  recordHumanUserId?: string;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Pure pre-reaction addressing gate evaluated BEFORE adding any 👀 reaction or waking an agent.
+ * Enforces:
+ * - Zero wakes and zero reactions on `!aside`, `<@U_OTHER>`, multi-human side chatter, and muted threads.
+ * - Explicit mute (`"@agent leave this thread"`, `"leave this thread"`, `"mute"`, `"stand down"`) persists muted state.
+ * - Explicit agent mention (`<@U_AGENT>` or `@agentName`) always wakes and resumes muted threads in place.
+ * - Plain follow-ups in an active 1-human thread wake the assigned agent.
+ */
+export function evaluatePrivateAddressingGate(params: {
+  text: string;
+  userId: string;
+  pairedUserId?: string;
+  assignment?: SlackPrivateAssignment;
+  hubBotUserId?: string;
+  agentIdentities: Record<string, SlackAgentIdentity>;
+  sessions: SlackAgentSessionInfo[];
+  isDm?: boolean;
+  dmAgentIdentity?: SlackAgentIdentity;
+}): PrivateAddressingDecision {
+  const text = params.text.trim();
+  const isPairedOperator = Boolean(params.pairedUserId && params.userId === params.pairedUserId);
+
+  // 1. `!aside` prefix is ALWAYS ignored (zero wakes, zero reactions)
+  if (PRIVATE_ASIDE_PREFIX_RE.test(text)) {
+    return { action: "ignore", reason: "aside" };
+  }
+
+  // Index known agent identities by botUserId and normalized name/profile
+  const identities = Object.values(params.agentIdentities).filter((id) => id.status !== "deleting");
+  const identityByBotUserId = new Map<string, SlackAgentIdentity>();
+  for (const id of identities) {
+    if (id.botUserId?.trim()) {
+      identityByBotUserId.set(id.botUserId.trim(), id);
+    }
+  }
+  const activeSessions = params.sessions.filter(
+    (s) => s.kind !== "assistant" && s.kind !== "work",
+  );
+
+  // Scan Slack `<@U...>` user mentions
+  const mentionedIdentities: SlackAgentIdentity[] = [];
+  let hasOtherUserMention = false;
+  const userMentionRe = /<@([UW][A-Z0-9_]+)(?:\|[^>]+)?>/g;
+  let m: RegExpExecArray | null;
+  while ((m = userMentionRe.exec(text)) !== null) {
+    const uid = m[1]!;
+    if (params.hubBotUserId && uid === params.hubBotUserId) continue;
+    const matchedId = identityByBotUserId.get(uid);
+    if (matchedId) {
+      if (!mentionedIdentities.some((x) => x.agentKey === matchedId.agentKey)) {
+        mentionedIdentities.push(matchedId);
+      }
+    } else {
+      hasOtherUserMention = true;
+    }
+  }
+
+  // Scan plain `@name` mentions (for unlinked channels where Identity App may not be invited yet)
+  const mentionedSessionsByName: SlackAgentSessionInfo[] = [];
+  const plainMentionRe = /(?:^|[\s(])@([a-z0-9][a-z0-9_-]{0,48})\b/gi;
+  while ((m = plainMentionRe.exec(text)) !== null) {
+    const handle = m[1]!.toLowerCase();
+    if (handle === "hq2" || handle === "here" || handle === "channel" || handle === "everyone") {
+      continue;
+    }
+    const idMatch = identities.find(
+      (id) =>
+        id.agentName.trim().toLowerCase() === handle ||
+        id.boardProfile?.trim().toLowerCase() === handle,
+    );
+    if (idMatch) {
+      if (!mentionedIdentities.some((x) => x.agentKey === idMatch.agentKey)) {
+        mentionedIdentities.push(idMatch);
+      }
+      continue;
+    }
+    const sessMatch = activeSessions.find(
+      (s) =>
+        s.name.trim().toLowerCase() === handle ||
+        s.boardProfile?.trim().toLowerCase() === handle,
+    );
+    if (sessMatch) {
+      if (!mentionedSessionsByName.some((x) => x.id === sessMatch.id)) {
+        mentionedSessionsByName.push(sessMatch);
+      }
+    }
+  }
+
+  const resolveSessionForIdentity = (
+    identity?: SlackAgentIdentity,
+  ): SlackAgentSessionInfo | undefined => {
+    if (!identity) return undefined;
+    if (identity.sessionId) {
+      const exact = activeSessions.find((s) => s.id === identity.sessionId);
+      if (exact) return exact;
+    }
+    return (
+      activeSessions.find(
+        (s) =>
+          s.teamId === identity.teamId &&
+          s.name.trim().toLowerCase() === identity.agentName.trim().toLowerCase(),
+      ) ??
+      activeSessions.find(
+        (s) => s.name.trim().toLowerCase() === identity.agentName.trim().toLowerCase(),
+      )
+    );
+  };
+
+  const assignment = params.assignment;
+  const assignedIdentity = assignment?.agentKey
+    ? params.agentIdentities[assignment.agentKey]
+    : params.dmAgentIdentity;
+  const assignedSession = assignment
+    ? activeSessions.find((s) => s.id === assignment.targetSessionId) ??
+      resolveSessionForIdentity(assignedIdentity)
+    : resolveSessionForIdentity(params.dmAgentIdentity);
+
+  const explicitlyMentionsAssignedAgent = Boolean(
+    (assignedIdentity &&
+      mentionedIdentities.some((id) => id.agentKey === assignedIdentity.agentKey)) ||
+      (assignment &&
+        mentionedIdentities.some(
+          (id) =>
+            (id.sessionId && id.sessionId === assignment.targetSessionId) ||
+            id.agentName.trim().toLowerCase() === assignment.agentName.trim().toLowerCase(),
+        )) ||
+      (assignment &&
+        mentionedSessionsByName.some(
+          (s) =>
+            s.id === assignment.targetSessionId ||
+            s.name.trim().toLowerCase() === assignment.agentName.trim().toLowerCase(),
+        )) ||
+      (params.dmAgentIdentity &&
+        mentionedIdentities.some((id) => id.agentKey === params.dmAgentIdentity!.agentKey)),
+  );
+
+  // Strip mentions of hub + assigned agent to test explicit mute commands
+  const stripAgentMentionsForMute = (raw: string): string => {
+    let cleaned = raw;
+    if (params.hubBotUserId) {
+      cleaned = cleaned.replace(
+        new RegExp(`<@${escapeRegExp(params.hubBotUserId)}(?:\\|[^>]+)?>`, "g"),
+        "",
+      );
+    }
+    const botIds = new Set<string>();
+    const names = new Set<string>();
+    if (assignedIdentity?.botUserId) botIds.add(assignedIdentity.botUserId);
+    if (assignedIdentity?.agentName) names.add(assignedIdentity.agentName);
+    if (assignedIdentity?.boardProfile) names.add(assignedIdentity.boardProfile);
+    if (assignment?.agentName) names.add(assignment.agentName);
+    if (params.dmAgentIdentity?.botUserId) botIds.add(params.dmAgentIdentity.botUserId);
+    if (params.dmAgentIdentity?.agentName) names.add(params.dmAgentIdentity.agentName);
+    for (const bid of botIds) {
+      cleaned = cleaned.replace(new RegExp(`<@${escapeRegExp(bid)}(?:\\|[^>]+)?>`, "g"), "");
+    }
+    for (const nm of names) {
+      cleaned = cleaned.replace(
+        new RegExp(`(?:^|[\\s(])@${escapeRegExp(nm.trim())}\\b`, "gi"),
+        " ",
+      );
+    }
+    return cleaned.replace(/^[\s,:;-]+|[\s,:;-]+$/g, "").replace(/\s+/g, " ").trim();
+  };
+
+  // 2. Explicit mute command check BEFORE wake/resume
+  if (assignment && isPairedOperator) {
+    const muteBody = stripAgentMentionsForMute(text);
+    const canPlainMute =
+      assignment.status === "active" &&
+      !hasOtherUserMention &&
+      assignment.activeHumanUserIds.length <= 1;
+    if (
+      muteBody &&
+      PRIVATE_MUTE_COMMAND_RE.test(muteBody) &&
+      (explicitlyMentionsAssignedAgent || canPlainMute || params.isDm)
+    ) {
+      return {
+        action: "mute",
+        reason: "explicit_mute",
+        targetIdentity: assignedIdentity,
+        targetSession: assignedSession,
+      };
+    }
+  }
+
+  // 3. Per-agent 1:1 DM inbox
+  if (params.isDm) {
+    if (!isPairedOperator) {
+      return { action: "ignore", reason: "unpaired_user" };
+    }
+    if (!params.dmAgentIdentity) {
+      return { action: "ignore", reason: "unknown_dm_agent" };
+    }
+    if (assignment?.status === "muted") {
+      if (explicitlyMentionsAssignedAgent) {
+        return {
+          action: "wake",
+          reason: "dm_resume",
+          targetIdentity: params.dmAgentIdentity,
+          targetSession: assignedSession,
+          resumed: true,
+        };
+      }
+      return { action: "ignore", reason: "muted" };
+    }
+    return {
+      action: "wake",
+      reason: "dm_direct",
+      targetIdentity: params.dmAgentIdentity,
+      targetSession: assignedSession,
+      resumed: false,
+    };
+  }
+
+  // 4. Unlinked private channel thread without an existing assignment
+  if (!assignment) {
+    if (!isPairedOperator) {
+      return { action: "ignore", reason: "unpaired_user" };
+    }
+    const chosenIdentity = mentionedIdentities[0];
+    const chosenSession =
+      resolveSessionForIdentity(chosenIdentity) ?? mentionedSessionsByName[0];
+    if (!chosenIdentity && !chosenSession) {
+      return { action: "ignore", reason: "unaddressed" };
+    }
+    return {
+      action: "wake",
+      reason: "explicit_mention",
+      targetIdentity: chosenIdentity,
+      targetSession: chosenSession,
+      resumed: false,
+    };
+  }
+
+  // 5. Existing unlinked private channel assignment
+  if (!isPairedOperator) {
+    // Another human spoke in this thread -> record participant for multi-human detection, ZERO wakes/reactions
+    return {
+      action: "ignore",
+      reason: "other_human_side_chatter",
+      recordHumanUserId: params.userId,
+    };
+  }
+
+  if (explicitlyMentionsAssignedAgent) {
+    return {
+      action: "wake",
+      reason: assignment.status === "muted" ? "explicit_resume" : "explicit_mention",
+      targetIdentity: assignedIdentity,
+      targetSession: assignedSession,
+      resumed: assignment.status === "muted",
+    };
+  }
+
+  if (assignment.status === "muted") {
+    return { action: "ignore", reason: "muted" };
+  }
+
+  if (hasOtherUserMention) {
+    return { action: "ignore", reason: "addressed_other_user" };
+  }
+
+  if (assignment.activeHumanUserIds.length > 1) {
+    return { action: "ignore", reason: "multi_human_side_chatter" };
+  }
+
+  return {
+    action: "wake",
+    reason: "single_human_followup",
+    targetIdentity: assignedIdentity,
+    targetSession: assignedSession,
+    resumed: false,
+  };
 }
 
 /**
@@ -271,6 +603,7 @@ export class SlackChannelBridge {
   private readonly inFlightThreadBinds = new Map<string, Promise<void>>();
   private readonly inFlightOutboundMessages = new Map<string, Promise<boolean>>();
   private readonly inFlightOutboundThreads = new Map<string, Promise<void>>();
+  private readonly inFlightPrivateVerdicts = new Map<string, Promise<void>>();
   private catchUpPromise: Promise<void> | null = null;
 
   constructor(deps: SlackBridgeDeps) {
@@ -290,6 +623,8 @@ export class SlackChannelBridge {
     processedSlackEvents: Record<string, string>;
     inboundDeliveries: Record<string, SlackInboundDelivery>;
     outboundDeliveries: Record<string, SlackOutboundDelivery>;
+    privateAssignments: Record<string, SlackPrivateAssignment>;
+    pendingOutboundVerdicts: Record<string, SlackPendingOutboundVerdict>;
   } {
     const cfg = this.getConfig();
     if (!cfg.teamLinks) cfg.teamLinks = {};
@@ -298,6 +633,8 @@ export class SlackChannelBridge {
     if (!cfg.processedSlackEvents) cfg.processedSlackEvents = {};
     if (!cfg.inboundDeliveries) cfg.inboundDeliveries = {};
     if (!cfg.outboundDeliveries) cfg.outboundDeliveries = {};
+    if (!cfg.privateAssignments) cfg.privateAssignments = {};
+    if (!cfg.pendingOutboundVerdicts) cfg.pendingOutboundVerdicts = {};
     return {
       teamLinks: cfg.teamLinks,
       agentIdentities: cfg.agentIdentities,
@@ -305,6 +642,8 @@ export class SlackChannelBridge {
       processedSlackEvents: cfg.processedSlackEvents,
       inboundDeliveries: cfg.inboundDeliveries,
       outboundDeliveries: cfg.outboundDeliveries,
+      privateAssignments: cfg.privateAssignments,
+      pendingOutboundVerdicts: cfg.pendingOutboundVerdicts,
     };
   }
 
@@ -511,6 +850,32 @@ export class SlackChannelBridge {
     if (!ev || typeof ev.type !== "string") return;
 
     if (ev.type === "channel_left" || ev.type === "group_left") {
+      const removedChannelId = ev.channel?.trim();
+      if (removedChannelId) {
+        await this.handleChannelOrIdentityRemoved({
+          channelId: removedChannelId,
+          removedHub: true,
+          reason: `Hub removed from channel (${ev.type})`,
+        });
+      }
+      return;
+    }
+
+    if (ev.type === "member_left_channel") {
+      const removedChannelId = ev.channel?.trim();
+      const removedUserId = ev.user?.trim();
+      if (removedChannelId && removedUserId) {
+        const cfg = this.getConfig();
+        const removedHub = Boolean(cfg.hubBotUserId && removedUserId === cfg.hubBotUserId);
+        await this.handleChannelOrIdentityRemoved({
+          channelId: removedChannelId,
+          removedUserId,
+          removedHub,
+          reason: removedHub
+            ? "Hub bot removed from channel"
+            : `Identity ${removedUserId} removed from channel`,
+        });
+      }
       return;
     }
 
@@ -541,7 +906,21 @@ export class SlackChannelBridge {
       return;
     }
 
-    // 2. Linked team channel message:
+    // 2. Unlinked private/non-team channel -> isolated private assignment path (NEVER touches Board!)
+    if (!this.findTeamLinkBySlackChannel(channelId)) {
+      await this.handleUnlinkedChannelEvent({
+        channelId,
+        ts,
+        threadTs: ev.thread_ts?.trim(),
+        userId: user,
+        teamId: payload.team_id?.trim() || this.getConfig().workspaceTeamId || "",
+        text,
+        eventId: payload.event_id,
+      });
+      return;
+    }
+
+    // 3. Linked team channel message:
     //    If cutover confirmation is in flight: drop strictly pre-cutover events immediately,
     //    but AWAIT post-confirmation live events until cutover commits so they are never silently dropped!
     await this.awaitInFlightCutoverIfNeeded(channelId, ts);
@@ -933,6 +1312,10 @@ export class SlackChannelBridge {
         // Never drain an entry whose initial inbox saveConfig() is still uncommitted in flight!
         if (this.inFlightInboxPersist.has(msgKey)) return false;
         if (this.hasProcessedSlackEvent(msgKey, item.eventId)) return false;
+        if (item.kind === "private_assignment" || item.kind === "dm_assignment") {
+          if (item.status === "uncertain" && !includeUncertain) return false;
+          return Boolean(item.assignmentId && item.text !== undefined);
+        }
         if (item.status === "uncertain") {
           if (!includeUncertain || !item.idempotencyKey || !this.ctx.boardReadThread || item.text === undefined) {
             return false;
@@ -1106,6 +1489,10 @@ export class SlackChannelBridge {
     if (this.inFlightInboxPersist.has(msgKey)) return false;
     if (this.hasProcessedSlackEvent(msgKey, item.eventId)) return false;
     if (item.status === "uncertain" && !options.includeUncertain) return false;
+
+    if (item.kind === "private_assignment" || item.kind === "dm_assignment") {
+      return await this.executeDrainPrivateAssignmentItem(msgKey, item, options.rethrowOnError);
+    }
 
     const link =
       (item.teamIdRef ? cfg.teamLinks?.[item.teamIdRef] : undefined) ??
@@ -1923,6 +2310,9 @@ export class SlackChannelBridge {
 
     // 4. Replay any unexported shareable outbound messages in bound threads
     await this.replayOutboundBoundThreads();
+
+    // 5. Reconcile any submitting / uncertain private assignment outbound verdicts via conversations.replies
+    await this.reconcileUncertainVerdicts();
   }
 
   /**
@@ -2623,6 +3013,8 @@ export class SlackChannelBridge {
       botId: existing?.botId,
       status: "pending_oauth",
       joinedChannelIds: existing?.joinedChannelIds ?? [],
+      ...(existing?.dmEnabled ? { dmEnabled: existing.dmEnabled } : {}),
+      ...(existing?.dmEnabledAt ? { dmEnabledAt: existing.dmEnabledAt } : {}),
       lastError: undefined,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
@@ -2686,6 +3078,8 @@ export class SlackChannelBridge {
       botId: params.botId?.trim() ?? existing?.botId,
       status: params.status ?? "active",
       joinedChannelIds: [...joinedSet],
+      ...(existing?.dmEnabled ? { dmEnabled: existing.dmEnabled } : {}),
+      ...(existing?.dmEnabledAt ? { dmEnabledAt: existing.dmEnabledAt } : {}),
       lastError: undefined,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
@@ -2781,5 +3175,1417 @@ export class SlackChannelBridge {
       cfg.dmChannelUserId = cfg.slackUserId;
     }
     await this.saveConfig();
+  }
+
+  // =========================================================================
+  // Phase 2: Unlinked Private Channel Assignments, Pre-Reaction Gate,
+  //          Outbound Verdict Reconciliation & Per-Agent 1:1 DM Inbox
+  // =========================================================================
+
+  /**
+   * Returns privacy-safe operator-local summaries of all private assignments
+   * (ZERO private message body or verdict text — strictly channel label, agent, status, and deep link).
+   */
+  listLocalAssignmentSummaries(): SlackLocalAssignmentSummary[] {
+    const cfg = this.getConfig();
+    const list = Object.values(cfg.privateAssignments ?? {}).map((a): SlackLocalAssignmentSummary => ({
+      assignmentId: a.assignmentId,
+      kind: a.kind,
+      workspaceTeamId: a.workspaceTeamId,
+      slackChannelId: a.slackChannelId,
+      ...(a.slackChannelLabel ? { slackChannelLabel: a.slackChannelLabel } : {}),
+      rootThreadTs: a.rootThreadTs,
+      targetSessionId: a.targetSessionId,
+      ...(a.agentKey ? { agentKey: a.agentKey } : {}),
+      agentName: a.agentName,
+      status: a.status,
+      deepLink: buildSlackAssignmentDeepLink(a.workspaceTeamId, a.slackChannelId),
+      updatedAt: a.updatedAt,
+      ...(a.lastDeliveryReceipt?.lastError
+        ? { lastError: redactSecretsInText(a.lastDeliveryReceipt.lastError) }
+        : a.lastUndeliveredVerdict?.reason
+          ? { lastError: redactSecretsInText(a.lastUndeliveredVerdict.reason) }
+          : {}),
+    }));
+    list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return list;
+  }
+
+  async syncLocalAssignmentsToHost(): Promise<void> {
+    if (!this.ctx.publishLocalAssignments) return;
+    try {
+      await this.ctx.publishLocalAssignments(this.listLocalAssignmentSummaries());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ctx.log(`Failed to publish local Slack assignments: ${redactSecretsInText(msg)}`);
+    }
+  }
+
+  /**
+   * Handles incoming events on an UNLINKED Slack channel (typically a private channel).
+   * - Evaluates pre-reaction addressing gate BEFORE adding any 👀 reaction or waking the agent.
+   * - Durably persists accepted messages into `inboundDeliveries` BEFORE returning (pre-ACK durability).
+   * - NEVER calls `boardPost` / `boardReply` / `conversations.history`!
+   */
+  async handleUnlinkedChannelEvent(params: {
+    channelId: string;
+    ts: string;
+    threadTs?: string;
+    userId: string;
+    teamId: string;
+    text: string;
+    eventId?: string;
+    channelLabel?: string;
+  }): Promise<{ action: "wake" | "mute" | "ignore"; reason: string; assignmentId?: string }> {
+    const cfg = this.getConfig();
+    const workspaceTeamId = params.teamId.trim() || cfg.workspaceTeamId || "";
+
+    // Strict workspace check (fail-closed)
+    if (cfg.workspaceTeamId && workspaceTeamId && workspaceTeamId !== cfg.workspaceTeamId) {
+      return { action: "ignore", reason: "mismatched_workspace" };
+    }
+
+    const msgKey = `${params.channelId}:${params.ts}`;
+    if (this.hasProcessedSlackEvent(msgKey, params.eventId)) {
+      return { action: "ignore", reason: "duplicate_event" };
+    }
+
+    const rootThreadTs = params.threadTs || params.ts;
+    const assignmentId = makePrivateAssignmentId(workspaceTeamId, params.channelId, rootThreadTs);
+    const { agentIdentities, privateAssignments } = this.ensureMaps();
+    const existingAssignment = privateAssignments[assignmentId];
+    const sessions = this.ctx.listSessions ? await this.ctx.listSessions().catch(() => []) : [];
+
+    const decision = evaluatePrivateAddressingGate({
+      text: params.text,
+      userId: params.userId,
+      pairedUserId: cfg.slackUserId,
+      assignment: existingAssignment,
+      hubBotUserId: cfg.hubBotUserId,
+      agentIdentities,
+      sessions,
+      isDm: false,
+    });
+
+    if (decision.action === "ignore") {
+      // If another human spoke in an active private thread, durably record their userId
+      // so subsequent plain messages in this thread are recognized as multi-human side chatter!
+      if (decision.recordHumanUserId && existingAssignment) {
+        if (!existingAssignment.activeHumanUserIds.includes(decision.recordHumanUserId)) {
+          existingAssignment.activeHumanUserIds = [
+            ...existingAssignment.activeHumanUserIds,
+            decision.recordHumanUserId,
+          ];
+          existingAssignment.updatedAt = new Date(this.now()).toISOString();
+          await this.saveConfig();
+        }
+      }
+      return { action: "ignore", reason: decision.reason, assignmentId: existingAssignment?.assignmentId };
+    }
+
+    if (decision.action === "mute") {
+      if (existingAssignment) {
+        existingAssignment.status = "muted";
+        existingAssignment.lastSlackTs = maxSlackTs(existingAssignment.lastSlackTs, params.ts);
+        existingAssignment.updatedAt = new Date(this.now()).toISOString();
+        this.markProcessedSlackEvent(msgKey, params.eventId);
+        await this.saveConfig();
+        await this.syncLocalAssignmentsToHost();
+        return { action: "mute", reason: decision.reason, assignmentId: existingAssignment.assignmentId };
+      }
+      return { action: "ignore", reason: "no_assignment_to_mute" };
+    }
+
+    // decision.action === "wake"
+    const resolvedSessionId =
+      existingAssignment?.targetSessionId ??
+      decision.targetSession?.id ??
+      decision.targetIdentity?.sessionId;
+    const resolvedAgentName =
+      existingAssignment?.agentName ??
+      decision.targetSession?.name ??
+      decision.targetIdentity?.agentName;
+    const resolvedAgentKey = existingAssignment?.agentKey ?? decision.targetIdentity?.agentKey;
+
+    if (!resolvedSessionId || !resolvedAgentName) {
+      this.ctx.log(
+        `Ignored private Slack mention in ${params.channelId}:${rootThreadTs}: target agent session not found.`,
+      );
+      return { action: "ignore", reason: "target_session_not_found" };
+    }
+
+    const persisted = await this.persistPrivateInboundEvent({
+      kind: "private_assignment",
+      assignmentId,
+      workspaceTeamId,
+      channelId: params.channelId,
+      channelLabel: params.channelLabel,
+      rootThreadTs,
+      ts: params.ts,
+      threadTs: params.threadTs,
+      userId: params.userId,
+      text: params.text,
+      eventId: params.eventId,
+      targetSessionId: resolvedSessionId,
+      agentKey: resolvedAgentKey,
+      agentName: resolvedAgentName,
+      resumed: Boolean(decision.resumed),
+    });
+
+    if (!persisted || persisted.status === "delivered") {
+      return { action: "wake", reason: decision.reason, assignmentId };
+    }
+
+    const drainPromise = this.drainInboundItem(msgKey, {
+      includeUncertain: persisted.status === "uncertain",
+      rethrowOnError: false,
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ctx.log(`Private Slack assignment drain deferred: ${redactSecretsInText(msg)}`);
+    });
+    await this.raceWithAckBudget(drainPromise);
+
+    return { action: "wake", reason: decision.reason, assignmentId };
+  }
+
+  /**
+   * Handles incoming 1:1 DM events delivered on a DM-enabled agent Identity App's Socket Mode socket.
+   * - Strictly routes ONLY to that agent as an isolated private DM assignment (`slack-dm:<assignmentId>`).
+   * - ZERO Board leakage, ZERO approval card handling!
+   */
+  async handleAgentDmEventsApi(
+    agentKey: string,
+    payload: SlackEventsApiPayload,
+  ): Promise<{ action: "wake" | "mute" | "ignore"; reason: string; assignmentId?: string }> {
+    const ev = payload.event;
+    if (!ev || (ev.type !== "message" && ev.type !== "app_mention")) {
+      return { action: "ignore", reason: "unsupported_event_type" };
+    }
+    if (this.isBotOrSelfEvent(ev)) {
+      return { action: "ignore", reason: "bot_or_self" };
+    }
+
+    const channelId = ev.channel?.trim();
+    const ts = ev.ts?.trim();
+    const user = ev.user?.trim();
+    const text = (ev.text ?? "").trim();
+    if (!channelId || !ts || !user) {
+      return { action: "ignore", reason: "missing_fields" };
+    }
+    // Agent DM socket strictly processes 1:1 DM (`im`) messages only!
+    if (ev.channel_type !== "im" && !channelId.startsWith("D")) {
+      return { action: "ignore", reason: "non_dm_channel" };
+    }
+
+    const cfg = this.getConfig();
+    const workspaceTeamId = payload.team_id?.trim() || cfg.workspaceTeamId || "";
+    if (cfg.workspaceTeamId && workspaceTeamId && workspaceTeamId !== cfg.workspaceTeamId) {
+      return { action: "ignore", reason: "mismatched_workspace" };
+    }
+
+    const { agentIdentities, privateAssignments } = this.ensureMaps();
+    const identity = agentIdentities[agentKey];
+    if (!identity || !identity.dmEnabled) {
+      return { action: "ignore", reason: "dm_disabled" };
+    }
+
+    const msgKey = `${channelId}:${ts}`;
+    if (this.hasProcessedSlackEvent(msgKey, payload.event_id)) {
+      return { action: "ignore", reason: "duplicate_event" };
+    }
+
+    const rootThreadTs = ev.thread_ts?.trim() || ts;
+    const assignmentId = makePrivateAssignmentId(workspaceTeamId, channelId, rootThreadTs);
+    const existingAssignment = privateAssignments[assignmentId];
+    const sessions = this.ctx.listSessions ? await this.ctx.listSessions().catch(() => []) : [];
+
+    const decision = evaluatePrivateAddressingGate({
+      text,
+      userId: user,
+      pairedUserId: cfg.slackUserId,
+      assignment: existingAssignment,
+      hubBotUserId: cfg.hubBotUserId,
+      agentIdentities,
+      sessions,
+      isDm: true,
+      dmAgentIdentity: identity,
+    });
+
+    if (decision.action === "ignore") {
+      return { action: "ignore", reason: decision.reason, assignmentId: existingAssignment?.assignmentId };
+    }
+
+    if (decision.action === "mute") {
+      if (existingAssignment) {
+        existingAssignment.status = "muted";
+        existingAssignment.lastSlackTs = maxSlackTs(existingAssignment.lastSlackTs, ts);
+        existingAssignment.updatedAt = new Date(this.now()).toISOString();
+        this.markProcessedSlackEvent(msgKey, payload.event_id);
+        await this.saveConfig();
+        await this.syncLocalAssignmentsToHost();
+        return { action: "mute", reason: decision.reason, assignmentId: existingAssignment.assignmentId };
+      }
+      return { action: "ignore", reason: "no_assignment_to_mute" };
+    }
+
+    const resolvedSessionId =
+      existingAssignment?.targetSessionId ??
+      decision.targetSession?.id ??
+      identity.sessionId;
+    if (!resolvedSessionId) {
+      this.ctx.log(`Ignored 1:1 Slack DM for ${identity.agentName}: no active sessionId bound.`);
+      return { action: "ignore", reason: "target_session_not_found" };
+    }
+
+    const persisted = await this.persistPrivateInboundEvent({
+      kind: "dm_assignment",
+      assignmentId,
+      workspaceTeamId,
+      channelId,
+      channelLabel: `DM @${identity.agentName}`,
+      rootThreadTs,
+      ts,
+      threadTs: ev.thread_ts?.trim(),
+      userId: user,
+      text,
+      eventId: payload.event_id,
+      targetSessionId: resolvedSessionId,
+      agentKey: identity.agentKey,
+      agentName: identity.agentName,
+      resumed: Boolean(decision.resumed),
+    });
+
+    if (!persisted || persisted.status === "delivered") {
+      return { action: "wake", reason: decision.reason, assignmentId };
+    }
+
+    const drainPromise = this.drainInboundItem(msgKey, {
+      includeUncertain: persisted.status === "uncertain",
+      rethrowOnError: false,
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ctx.log(`Private Slack DM assignment drain deferred: ${redactSecretsInText(msg)}`);
+    });
+    await this.raceWithAckBudget(drainPromise);
+
+    return { action: "wake", reason: decision.reason, assignmentId };
+  }
+
+  private async persistPrivateInboundEvent(params: {
+    kind: "private_assignment" | "dm_assignment";
+    assignmentId: string;
+    workspaceTeamId: string;
+    channelId: string;
+    channelLabel?: string;
+    rootThreadTs: string;
+    ts: string;
+    threadTs?: string;
+    userId: string;
+    text: string;
+    eventId?: string;
+    targetSessionId: string;
+    agentKey?: string;
+    agentName: string;
+    resumed: boolean;
+  }): Promise<SlackInboundDelivery | null> {
+    const msgKey = `${params.channelId}:${params.ts}`;
+    const evtKey = params.eventId ? `event:${params.eventId}` : undefined;
+
+    const existingPersist =
+      this.inFlightInboxPersist.get(msgKey) ??
+      (evtKey ? this.inFlightInboxPersist.get(evtKey) : undefined);
+    if (existingPersist) {
+      return await existingPersist;
+    }
+
+    const persistPromise = (async (): Promise<SlackInboundDelivery | null> => {
+      const cfg = this.getConfig();
+      if (this.hasProcessedSlackEvent(msgKey, params.eventId)) {
+        return cfg.inboundDeliveries?.[msgKey] ?? null;
+      }
+
+      const { inboundDeliveries, privateAssignments } = this.ensureMaps();
+      const existingInbound = inboundDeliveries[msgKey];
+      if (existingInbound?.status === "delivered") {
+        return existingInbound;
+      }
+
+      // Backpressure guard (same as linked channels)
+      const pendingCount = Object.values(inboundDeliveries).filter(
+        (entry) => entry && entry.status !== "delivered",
+      ).length;
+      if (!existingInbound && pendingCount >= MAX_INBOUND_DELIVERIES) {
+        throw new Error("Slack inbound inbox full; deferring ACK until pending backlog drains");
+      }
+
+      const nowIso = new Date(this.now()).toISOString();
+      const prevAssignment = privateAssignments[params.assignmentId];
+      const hadPrevAssignment = Boolean(prevAssignment);
+      const prevAssignmentSnapshot = prevAssignment
+        ? { ...prevAssignment, activeHumanUserIds: [...prevAssignment.activeHumanUserIds] }
+        : undefined;
+
+      const humanIds = new Set<string>(prevAssignment?.activeHumanUserIds ?? []);
+      humanIds.add(params.userId);
+
+      const nextAssignment: SlackPrivateAssignment = {
+        assignmentId: params.assignmentId,
+        kind: params.kind === "dm_assignment" ? "dm" : "channel",
+        targetSessionId: params.targetSessionId,
+        ...(params.agentKey ? { agentKey: params.agentKey } : prevAssignment?.agentKey ? { agentKey: prevAssignment.agentKey } : {}),
+        agentName: params.agentName,
+        workspaceTeamId: params.workspaceTeamId,
+        slackChannelId: params.channelId,
+        ...(params.channelLabel
+          ? { slackChannelLabel: params.channelLabel }
+          : prevAssignment?.slackChannelLabel
+            ? { slackChannelLabel: prevAssignment.slackChannelLabel }
+            : {}),
+        rootThreadTs: params.rootThreadTs,
+        status: "active",
+        activeHumanUserIds: [...humanIds],
+        createdAt: prevAssignment?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        lastSlackTs: maxSlackTs(prevAssignment?.lastSlackTs, params.ts),
+        lastTurnId: prevAssignment?.lastTurnId,
+        lastDeliveryReceipt: prevAssignment?.lastDeliveryReceipt,
+        lastUndeliveredVerdict: prevAssignment?.lastUndeliveredVerdict,
+      };
+
+      const hadPrevInbound = Object.prototype.hasOwnProperty.call(inboundDeliveries, msgKey);
+      const prevInboundEntry = hadPrevInbound ? inboundDeliveries[msgKey] : undefined;
+
+      const record: SlackInboundDelivery = existingInbound
+        ? {
+            ...existingInbound,
+            kind: params.kind,
+            assignmentId: params.assignmentId,
+            targetSessionId: params.targetSessionId,
+            text: params.text,
+            userId: params.userId,
+            teamId: params.workspaceTeamId,
+            threadTs: params.rootThreadTs,
+            updatedAt: nowIso,
+          }
+        : {
+            slackChannelId: params.channelId,
+            ts: params.ts,
+            threadTs: params.rootThreadTs,
+            ...(params.eventId ? { eventId: params.eventId } : {}),
+            userId: params.userId,
+            teamId: params.workspaceTeamId,
+            text: params.text,
+            kind: params.kind,
+            assignmentId: params.assignmentId,
+            targetSessionId: params.targetSessionId,
+            idempotencyKey: `slack-priv:${msgKey}`,
+            status: "queued",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+      privateAssignments[params.assignmentId] = nextAssignment;
+      cfg.privateAssignments = trimBoundedRecord(privateAssignments, MAX_PRIVATE_ASSIGNMENTS);
+      inboundDeliveries[msgKey] = record;
+      cfg.inboundDeliveries = trimInboundDeliveries(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+
+      try {
+        await this.saveConfig();
+      } catch (err) {
+        // Per-key rollback on both maps so concurrent writes are never clobbered!
+        const curInbound = cfg.inboundDeliveries;
+        if (curInbound) {
+          if (hadPrevInbound && prevInboundEntry !== undefined) {
+            curInbound[msgKey] = prevInboundEntry;
+          } else {
+            delete curInbound[msgKey];
+          }
+        }
+        const curAssign = cfg.privateAssignments;
+        if (curAssign) {
+          if (hadPrevAssignment && prevAssignmentSnapshot) {
+            curAssign[params.assignmentId] = prevAssignmentSnapshot;
+          } else {
+            delete curAssign[params.assignmentId];
+          }
+        }
+        throw err;
+      }
+
+      await this.syncLocalAssignmentsToHost();
+      return record;
+    })();
+
+    this.inFlightInboxPersist.set(msgKey, persistPromise);
+    if (evtKey) this.inFlightInboxPersist.set(evtKey, persistPromise);
+
+    try {
+      return await persistPromise;
+    } finally {
+      if (this.inFlightInboxPersist.get(msgKey) === persistPromise) {
+        this.inFlightInboxPersist.delete(msgKey);
+      }
+      if (evtKey && this.inFlightInboxPersist.get(evtKey) === persistPromise) {
+        this.inFlightInboxPersist.delete(evtKey);
+      }
+    }
+  }
+
+  private async executeDrainPrivateAssignmentItem(
+    msgKey: string,
+    item: SlackInboundDelivery,
+    rethrowOnError: boolean,
+  ): Promise<boolean> {
+    const cfg = this.getConfig();
+    const { privateAssignments, inboundDeliveries } = this.ensureMaps();
+    const assignmentId = item.assignmentId;
+    if (!assignmentId) return false;
+    const assignment = privateAssignments[assignmentId];
+    if (!assignment) return false;
+
+    const tokens = await this.secretStore.load().catch(() => ({} as SlackTokens));
+    const agentBotToken = assignment.agentKey
+      ? tokens.agentTokens?.[assignment.agentKey]?.botToken
+      : undefined;
+    const isDm = assignment.kind === "dm";
+
+    // Pre-reaction gate ALREADY passed and inbox is ALREADY durable on disk!
+    // Now add 👀 reaction (best-effort; never blocks agent wake).
+    const reactionToken = isDm ? agentBotToken : tokens.botToken ?? agentBotToken;
+    if (reactionToken) {
+      await this.api.addReaction(reactionToken, item.slackChannelId, item.ts, "eyes").catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.ctx.log(`Slack 👀 reaction skipped for ${msgKey}: ${redactSecretsInText(msg)}`);
+      });
+    }
+
+    // Strict thread-only context read via conversations.replies ONLY (NEVER conversations.history!)
+    const readToken = isDm ? agentBotToken : tokens.botToken ?? agentBotToken;
+    let threadLines: string[] = [];
+    if (readToken) {
+      try {
+        const repliesRes = await this.api.getThreadReplies(
+          readToken,
+          assignment.slackChannelId,
+          assignment.rootThreadTs,
+          { limit: 50 },
+        );
+        const sorted = [...repliesRes.messages].sort((a, b) => compareSlackTs(a.ts, b.ts));
+        let participantsChanged = false;
+        for (const msg of sorted) {
+          if (!msg.text?.trim()) continue;
+          const isBot = this.isBotOrSelfEvent(msg);
+          if (!isBot && msg.user?.trim() && !assignment.activeHumanUserIds.includes(msg.user.trim())) {
+            assignment.activeHumanUserIds.push(msg.user.trim());
+            participantsChanged = true;
+          }
+          const speaker = isBot ? `@${assignment.agentName}` : msg.user ?? "human";
+          threadLines.push(`[${speaker} · ${msg.ts}] ${msg.text.trim()}`);
+        }
+        if (participantsChanged) {
+          assignment.updatedAt = new Date(this.now()).toISOString();
+        }
+      } catch (err) {
+        if (err instanceof SlackApiError && DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)) {
+          assignment.status = "delivery_unavailable";
+          assignment.updatedAt = new Date(this.now()).toISOString();
+          await this.saveConfig();
+          await this.syncLocalAssignmentsToHost();
+        }
+        // Fall back to triggering message text only if thread read unavailable
+      }
+    }
+
+    const turnId = `turn_${randomBytes(6).toString("hex")}`;
+    const threadKey = isDm ? `slack-dm:${assignmentId}` : `slack-private:${assignmentId}`;
+    const scopeLabel = isDm
+      ? `Private 1:1 Slack DM with @${assignment.agentName} (channel ${assignment.slackChannelId}, thread ${assignment.rootThreadTs})`
+      : `Unlinked Private Slack Thread (channel ${assignment.slackChannelLabel ?? assignment.slackChannelId}, thread ${assignment.rootThreadTs})`;
+
+    const contextBlock =
+      threadLines.length > 0
+        ? `Thread context (strictly this thread only):\n${threadLines.join("\n")}\n\n`
+        : "";
+
+    const promptText = [
+      `[Private Slack Assignment: ${assignmentId}]`,
+      `Scope: ${scopeLabel}`,
+      `Turn: ${turnId}`,
+      "",
+      contextBlock + `Latest message (${item.userId ?? "operator"} · ${item.ts}):\n${item.text ?? ""}`,
+      "",
+      "STRICT PRIVACY STAY-PUT RULES:",
+      "- NEVER post, quote, summarize, or reference any content from this private Slack assignment on Vercel Board, team channels, or other conversations.",
+      `- Reply EXCLUSIVELY to this private assignment via \`hq2 assignment reply ${assignmentId} "<your response>"\` (or MCP tool \`assignment_reply\` with \`assignmentId: "${assignmentId}"\`).`,
+    ].join("\n");
+
+    // Write-ahead persist `submitting` before waking the target session
+    item.status = "submitting";
+    item.updatedAt = new Date(this.now()).toISOString();
+    await this.saveConfig();
+
+    try {
+      if (!this.ctx.wakeSession) {
+        throw new Error("Host context does not provide wakeSession().");
+      }
+      await this.ctx.wakeSession(assignment.targetSessionId, promptText, {
+        threadId: threadKey,
+        channel: isDm ? "slack-dm" : "slack-private",
+        assignmentId,
+        isHuman: true,
+      });
+
+      const doneIso = new Date(this.now()).toISOString();
+      assignment.lastTurnId = turnId;
+      assignment.lastSlackTs = maxSlackTs(assignment.lastSlackTs, item.ts);
+      assignment.updatedAt = doneIso;
+
+      inboundDeliveries[msgKey] = {
+        ...item,
+        status: "delivered",
+        updatedAt: doneIso,
+      };
+      this.markProcessedSlackEvent(msgKey, item.eventId);
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return true;
+    } catch (err) {
+      const failIso = new Date(this.now()).toISOString();
+      inboundDeliveries[msgKey] = {
+        ...item,
+        status: "uncertain",
+        updatedAt: failIso,
+      };
+      await this.saveConfig();
+      if (rethrowOnError) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ctx.log(
+        `Private Slack assignment wake for ${assignmentId} failed: ${redactSecretsInText(msg)}`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Handles mid-task channel/identity removal (`channel_left`, `group_left`, `member_left_channel`).
+   * Transitions affected private assignments to `"delivery_unavailable"` locally with ZERO destination spill.
+   */
+  async handleChannelOrIdentityRemoved(params: {
+    channelId: string;
+    removedUserId?: string;
+    removedHub?: boolean;
+    reason?: string;
+  }): Promise<string[]> {
+    const channelId = params.channelId.trim();
+    if (!channelId) return [];
+    const { agentIdentities, privateAssignments } = this.ensureMaps();
+    const nowIso = new Date(this.now()).toISOString();
+    const affected: string[] = [];
+
+    // Also update joinedChannelIds if a registered agent identity left the channel
+    const removedAgentKeys = new Set<string>();
+    if (params.removedUserId) {
+      for (const identity of Object.values(agentIdentities)) {
+        if (identity.botUserId && identity.botUserId === params.removedUserId) {
+          removedAgentKeys.add(identity.agentKey);
+          if (identity.joinedChannelIds?.includes(channelId)) {
+            identity.joinedChannelIds = identity.joinedChannelIds.filter((c) => c !== channelId);
+            identity.updatedAt = nowIso;
+          }
+        }
+      }
+    }
+
+    for (const assignment of Object.values(privateAssignments)) {
+      if (assignment.kind !== "channel" || assignment.slackChannelId !== channelId) continue;
+      const matchesAgent = Boolean(assignment.agentKey && removedAgentKeys.has(assignment.agentKey));
+      if (!params.removedHub && !matchesAgent) continue;
+      assignment.status = "delivery_unavailable";
+      assignment.updatedAt = nowIso;
+      if (assignment.lastDeliveryReceipt) {
+        assignment.lastDeliveryReceipt = {
+          ...assignment.lastDeliveryReceipt,
+          lastError: params.reason ?? "Channel or identity removed",
+          updatedAt: nowIso,
+        };
+      } else {
+        assignment.lastUndeliveredVerdict = assignment.lastUndeliveredVerdict ?? {
+          deliveryId: "",
+          text: "",
+          createdAt: nowIso,
+          reason: params.reason ?? "Channel or identity removed",
+        };
+      }
+      affected.push(assignment.assignmentId);
+    }
+
+    if (affected.length > 0 || removedAgentKeys.size > 0) {
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+    }
+    return affected;
+  }
+
+  /**
+   * Delivers an agent's final verdict strictly to its assigned private Slack thread/DM:
+   * - Verifies strict `(sessionId, assignmentId)` ownership when `sessionId` is supplied.
+   * - Persists write-ahead `pendingOutboundVerdicts[deliveryId]` BEFORE `chat.postMessage`.
+   * - Tags `chat.postMessage` with `metadata: { event_type: "hq2_verdict", event_payload: { assignmentId, deliveryId } }`.
+   * - On lost Slack ACK / network error: reconciles via `conversations.replies` BEFORE retrying!
+   *   - Found in thread -> settles `delivered` with ZERO duplicate Slack posts!
+   *   - Cannot confirm -> settles `uncertain_delivery` with ZERO duplicates and ZERO destination spill!
+   *   - Conclusively absent -> performs one bounded retry!
+   * - On channel/identity removal (`not_in_channel`, `channel_not_found`, `account_inactive`, `invalid_auth`, `missing_scope`, or prior `channel_left` event):
+   *   - Settles `delivery_unavailable` locally, keeping verdict accessible locally with ZERO spill to Board, other channels, or DM!
+   */
+  async deliverPrivateAssignmentVerdict(params: {
+    assignmentId: string;
+    sessionId?: string;
+    text: string;
+    deliveryId?: string;
+  }): Promise<{
+    status: "delivered" | "uncertain_delivery" | "delivery_unavailable";
+    deliveryId: string;
+    assignmentId: string;
+    slackTs?: string;
+    reconciled?: boolean;
+    error?: string;
+  }> {
+    const assignmentId = params.assignmentId.trim();
+    const text = params.text.trim();
+    if (!assignmentId) {
+      throw new Error("deliverPrivateAssignmentVerdict requires a non-empty assignmentId.");
+    }
+    if (!text) {
+      throw new Error("deliverPrivateAssignmentVerdict requires non-empty verdict text.");
+    }
+
+    const prevTail = this.inFlightPrivateVerdicts.get(assignmentId) ?? Promise.resolve();
+    let result!: {
+      status: "delivered" | "uncertain_delivery" | "delivery_unavailable";
+      deliveryId: string;
+      assignmentId: string;
+      slackTs?: string;
+      reconciled?: boolean;
+      error?: string;
+    };
+
+    const run = prevTail
+      .catch(() => {})
+      .then(async () => {
+        result = await this.executeDeliverPrivateAssignmentVerdict({
+          assignmentId,
+          sessionId: params.sessionId?.trim(),
+          text,
+          deliveryId: params.deliveryId?.trim(),
+        });
+      });
+
+    this.inFlightPrivateVerdicts.set(assignmentId, run);
+    try {
+      await run;
+      return result;
+    } finally {
+      if (this.inFlightPrivateVerdicts.get(assignmentId) === run) {
+        this.inFlightPrivateVerdicts.delete(assignmentId);
+      }
+    }
+  }
+
+  private async executeDeliverPrivateAssignmentVerdict(params: {
+    assignmentId: string;
+    sessionId?: string;
+    text: string;
+    deliveryId?: string;
+  }): Promise<{
+    status: "delivered" | "uncertain_delivery" | "delivery_unavailable";
+    deliveryId: string;
+    assignmentId: string;
+    slackTs?: string;
+    reconciled?: boolean;
+    error?: string;
+  }> {
+    const cfg = this.getConfig();
+    const { agentIdentities, privateAssignments, pendingOutboundVerdicts } = this.ensureMaps();
+    const assignment = privateAssignments[params.assignmentId];
+    if (!assignment) {
+      throw new Error(`Private Slack assignment "${params.assignmentId}" not found.`);
+    }
+    if (params.sessionId && assignment.targetSessionId !== params.sessionId) {
+      throw new Error(
+        `Refused: session "${params.sessionId}" does not own private assignment "${params.assignmentId}".`,
+      );
+    }
+
+    const deliveryId = params.deliveryId || `verdict_${randomBytes(6).toString("hex")}`;
+    const textHash = hashVerdictText(params.text);
+    const nowIso = new Date(this.now()).toISOString();
+
+    // If this deliveryId was already recorded, reconcile or return idempotently (NEVER blindly duplicate!)
+    const existingPending = pendingOutboundVerdicts[deliveryId];
+    if (existingPending) {
+      if (existingPending.status === "delivered") {
+        return {
+          status: "delivered",
+          deliveryId,
+          assignmentId: assignment.assignmentId,
+          slackTs: existingPending.slackTs,
+          reconciled: true,
+        };
+      }
+      if (existingPending.status === "submitting" || existingPending.status === "uncertain_delivery") {
+        return await this.reconcilePendingVerdict(deliveryId, { allowRetryIfAbsent: true });
+      }
+    }
+
+    // If channel/identity was already removed mid-task, fail closed locally with ZERO spill!
+    if (assignment.status === "delivery_unavailable") {
+      const reason =
+        assignment.lastDeliveryReceipt?.lastError ??
+        assignment.lastUndeliveredVerdict?.reason ??
+        "Channel or identity was removed before delivery";
+      assignment.lastUndeliveredVerdict = {
+        deliveryId,
+        text: params.text,
+        createdAt: nowIso,
+        reason,
+      };
+      assignment.lastDeliveryReceipt = {
+        deliveryId,
+        status: "delivery_unavailable",
+        textHash,
+        lastError: reason,
+        updatedAt: nowIso,
+      };
+      pendingOutboundVerdicts[deliveryId] = {
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        workspaceTeamId: assignment.workspaceTeamId,
+        slackChannelId: assignment.slackChannelId,
+        rootThreadTs: assignment.rootThreadTs,
+        agentKey: assignment.agentKey,
+        text: params.text,
+        textHash,
+        status: "delivery_unavailable",
+        lastError: reason,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      cfg.pendingOutboundVerdicts = trimBoundedRecord(
+        pendingOutboundVerdicts,
+        MAX_PENDING_OUTBOUND_VERDICTS,
+      );
+      assignment.updatedAt = nowIso;
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return {
+        status: "delivery_unavailable",
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        error: reason,
+      };
+    }
+
+    const tokens = await this.secretStore.load();
+    const identity = assignment.agentKey ? agentIdentities[assignment.agentKey] : undefined;
+    const agentBotToken =
+      identity && identity.status !== "deleting"
+        ? tokens.agentTokens?.[identity.agentKey]?.botToken
+        : undefined;
+    // Strictly same destination: DM uses agent token ONLY; channel uses agent token or Hub fallback (NEVER changes channel/thread!)
+    const senderToken = assignment.kind === "dm" ? agentBotToken : agentBotToken ?? tokens.botToken;
+    if (!senderToken) {
+      const reason =
+        assignment.kind === "dm"
+          ? `Agent DM bot token unavailable for @${assignment.agentName}`
+          : "No Slack bot token available for private assignment delivery";
+      assignment.status = "delivery_unavailable";
+      assignment.lastUndeliveredVerdict = {
+        deliveryId,
+        text: params.text,
+        createdAt: nowIso,
+        reason,
+      };
+      assignment.lastDeliveryReceipt = {
+        deliveryId,
+        status: "delivery_unavailable",
+        textHash,
+        lastError: reason,
+        updatedAt: nowIso,
+      };
+      pendingOutboundVerdicts[deliveryId] = {
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        workspaceTeamId: assignment.workspaceTeamId,
+        slackChannelId: assignment.slackChannelId,
+        rootThreadTs: assignment.rootThreadTs,
+        agentKey: assignment.agentKey,
+        botUserId: identity?.botUserId ?? cfg.hubBotUserId,
+        botId: identity?.botId ?? cfg.hubBotId,
+        text: params.text,
+        textHash,
+        status: "delivery_unavailable",
+        lastError: reason,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      cfg.pendingOutboundVerdicts = trimBoundedRecord(
+        pendingOutboundVerdicts,
+        MAX_PENDING_OUTBOUND_VERDICTS,
+      );
+      assignment.updatedAt = nowIso;
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return {
+        status: "delivery_unavailable",
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        error: reason,
+      };
+    }
+
+    const useCustomizeFallback = assignment.kind === "channel" && !agentBotToken;
+    const expectedBotUserId = agentBotToken ? identity?.botUserId : cfg.hubBotUserId;
+    const expectedBotId = agentBotToken ? identity?.botId : cfg.hubBotId;
+
+    // Write-ahead persist `status: "submitting"` BEFORE calling `chat.postMessage`!
+    pendingOutboundVerdicts[deliveryId] = {
+      deliveryId,
+      assignmentId: assignment.assignmentId,
+      workspaceTeamId: assignment.workspaceTeamId,
+      slackChannelId: assignment.slackChannelId,
+      rootThreadTs: assignment.rootThreadTs,
+      agentKey: assignment.agentKey,
+      botUserId: expectedBotUserId,
+      botId: expectedBotId,
+      text: params.text,
+      textHash,
+      status: "submitting",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    cfg.pendingOutboundVerdicts = trimBoundedRecord(
+      pendingOutboundVerdicts,
+      MAX_PENDING_OUTBOUND_VERDICTS,
+    );
+    assignment.lastDeliveryReceipt = {
+      deliveryId,
+      status: "submitting",
+      textHash,
+      updatedAt: nowIso,
+    };
+    assignment.updatedAt = nowIso;
+    await this.saveConfig();
+
+    try {
+      const posted = await this.api.postMessage(senderToken, {
+        channel: assignment.slackChannelId,
+        threadTs: assignment.rootThreadTs,
+        text: params.text,
+        ...(useCustomizeFallback ? { username: assignment.agentName } : {}),
+        metadata: {
+          event_type: "hq2_verdict",
+          event_payload: {
+            assignmentId: assignment.assignmentId,
+            deliveryId,
+          },
+        },
+      });
+
+      const doneIso = new Date(this.now()).toISOString();
+      pendingOutboundVerdicts[deliveryId] = {
+        ...pendingOutboundVerdicts[deliveryId]!,
+        status: "delivered",
+        slackTs: posted.ts,
+        lastError: undefined,
+        updatedAt: doneIso,
+      };
+      assignment.lastDeliveryReceipt = {
+        deliveryId,
+        status: "delivered",
+        slackTs: posted.ts,
+        textHash,
+        updatedAt: doneIso,
+      };
+      assignment.lastUndeliveredVerdict = undefined;
+      assignment.lastSlackTs = maxSlackTs(assignment.lastSlackTs, posted.ts);
+      if (assignment.status === "uncertain_delivery") {
+        assignment.status = "active";
+      }
+      assignment.updatedAt = doneIso;
+      this.markProcessedSlackEvent(`${assignment.slackChannelId}:${posted.ts}`);
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return {
+        status: "delivered",
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        slackTs: posted.ts,
+        reconciled: false,
+      };
+    } catch (err) {
+      if (err instanceof SlackApiError && DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)) {
+        const failIso = new Date(this.now()).toISOString();
+        const errMsg = redactSecretsInText(err.message);
+        pendingOutboundVerdicts[deliveryId] = {
+          ...pendingOutboundVerdicts[deliveryId]!,
+          status: "delivery_unavailable",
+          lastError: errMsg,
+          updatedAt: failIso,
+        };
+        assignment.status = "delivery_unavailable";
+        assignment.lastDeliveryReceipt = {
+          deliveryId,
+          status: "delivery_unavailable",
+          textHash,
+          lastError: errMsg,
+          updatedAt: failIso,
+        };
+        assignment.lastUndeliveredVerdict = {
+          deliveryId,
+          text: params.text,
+          createdAt: failIso,
+          reason: errMsg,
+        };
+        assignment.updatedAt = failIso;
+        await this.saveConfig();
+        await this.syncLocalAssignmentsToHost();
+        return {
+          status: "delivery_unavailable",
+          deliveryId,
+          assignmentId: assignment.assignmentId,
+          error: errMsg,
+        };
+      }
+
+      // Network/timeout/lost-ACK failure: NEVER blindly duplicate-post!
+      // Reconcile via `conversations.replies` first!
+      const rawErr = err instanceof Error ? redactSecretsInText(err.message) : String(err);
+      pendingOutboundVerdicts[deliveryId] = {
+        ...pendingOutboundVerdicts[deliveryId]!,
+        lastError: rawErr,
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      await this.saveConfig();
+      return await this.reconcilePendingVerdict(deliveryId, { allowRetryIfAbsent: true });
+    }
+  }
+
+  /**
+   * Reconciles a `"submitting"` or `"uncertain_delivery"` outbound verdict via `conversations.replies`:
+   * - If matching verdict is found in thread -> settles `"delivered"` with ZERO duplicate posts.
+   * - If `conversations.replies` fails with definite removal error -> settles `"delivery_unavailable"`.
+   * - If `conversations.replies` fails transiently or truncates -> settles `"uncertain_delivery"`.
+   * - Only if `conversations.replies` succeeds completely (`!hasMore`) AND confirms verdict is absent
+   *   AND `allowRetryIfAbsent` is true -> retries `chat.postMessage` once!
+   */
+  async reconcilePendingVerdict(
+    deliveryId: string,
+    options?: { allowRetryIfAbsent?: boolean },
+  ): Promise<{
+    status: "delivered" | "uncertain_delivery" | "delivery_unavailable";
+    deliveryId: string;
+    assignmentId: string;
+    slackTs?: string;
+    reconciled?: boolean;
+    error?: string;
+  }> {
+    const cfg = this.getConfig();
+    const { agentIdentities, privateAssignments, pendingOutboundVerdicts } = this.ensureMaps();
+    const pending = pendingOutboundVerdicts[deliveryId];
+    if (!pending) {
+      throw new Error(`Pending outbound verdict "${deliveryId}" not found.`);
+    }
+    const assignment = privateAssignments[pending.assignmentId];
+    if (!assignment) {
+      throw new Error(`Private Slack assignment "${pending.assignmentId}" not found.`);
+    }
+    if (pending.status === "delivered") {
+      return {
+        status: "delivered",
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        slackTs: pending.slackTs,
+        reconciled: true,
+      };
+    }
+
+    const tokens = await this.secretStore.load();
+    const identity = assignment.agentKey ? agentIdentities[assignment.agentKey] : undefined;
+    const agentBotToken =
+      identity && identity.status !== "deleting"
+        ? tokens.agentTokens?.[identity.agentKey]?.botToken
+        : undefined;
+    // Channel reconciliation prefers Hub token (which holds groups:history/channels:history),
+    // falling back to agent token; DM reconciliation uses agent token (im:history).
+    const readToken =
+      assignment.kind === "dm" ? agentBotToken : tokens.botToken ?? agentBotToken;
+
+    const markUncertain = async (reason: string) => {
+      const failIso = new Date(this.now()).toISOString();
+      pending.status = "uncertain_delivery";
+      pending.lastError = reason;
+      pending.updatedAt = failIso;
+      assignment.status = "uncertain_delivery";
+      assignment.lastDeliveryReceipt = {
+        deliveryId,
+        status: "uncertain_delivery",
+        textHash: pending.textHash,
+        lastError: reason,
+        updatedAt: failIso,
+      };
+      assignment.lastUndeliveredVerdict = {
+        deliveryId,
+        text: pending.text,
+        createdAt: pending.createdAt,
+        reason,
+      };
+      assignment.updatedAt = failIso;
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return {
+        status: "uncertain_delivery" as const,
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        error: reason,
+      };
+    };
+
+    const markUnavailable = async (reason: string) => {
+      const failIso = new Date(this.now()).toISOString();
+      pending.status = "delivery_unavailable";
+      pending.lastError = reason;
+      pending.updatedAt = failIso;
+      assignment.status = "delivery_unavailable";
+      assignment.lastDeliveryReceipt = {
+        deliveryId,
+        status: "delivery_unavailable",
+        textHash: pending.textHash,
+        lastError: reason,
+        updatedAt: failIso,
+      };
+      assignment.lastUndeliveredVerdict = {
+        deliveryId,
+        text: pending.text,
+        createdAt: pending.createdAt,
+        reason,
+      };
+      assignment.updatedAt = failIso;
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return {
+        status: "delivery_unavailable" as const,
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        error: reason,
+      };
+    };
+
+    if (!readToken) {
+      return await markUncertain("Cannot reconcile verdict: Slack read token unavailable");
+    }
+
+    const allReplies: SlackHistoryMessage[] = [];
+    let cursor: string | undefined;
+    let exhausted = false;
+    try {
+      for (let page = 0; page < MAX_CATCHUP_PAGES; page++) {
+        const res = await this.api.getThreadReplies(
+          readToken,
+          assignment.slackChannelId,
+          assignment.rootThreadTs,
+          { cursor, includeAllMetadata: true },
+        );
+        allReplies.push(...res.messages);
+        if (!res.nextCursor && !res.hasMore) {
+          exhausted = true;
+          break;
+        }
+        if (!res.nextCursor) {
+          break;
+        }
+        cursor = res.nextCursor;
+      }
+    } catch (err) {
+      if (err instanceof SlackApiError && DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)) {
+        return await markUnavailable(redactSecretsInText(err.message));
+      }
+      const msg = err instanceof Error ? redactSecretsInText(err.message) : String(err);
+      return await markUncertain(`Reconciliation failed: ${msg}`);
+    }
+
+    const normalizedExpected = normalizeVerdictText(pending.text);
+    const matched = allReplies.find((msg) => {
+      const metaPayload = msg.metadata?.event_payload;
+      if (
+        msg.metadata?.event_type === "hq2_verdict" &&
+        metaPayload &&
+        metaPayload.deliveryId === deliveryId
+      ) {
+        return true;
+      }
+      if (!msg.text) return false;
+      if (normalizeVerdictText(msg.text) !== normalizedExpected) return false;
+      // Require bot author match so a human quoting the text never falsely settles delivery
+      const msgBotId = msg.bot_id?.trim();
+      const msgUser = msg.user?.trim();
+      if (pending.botId && msgBotId && msgBotId === pending.botId) return true;
+      if (pending.botUserId && msgUser && msgUser === pending.botUserId) return true;
+      if (!pending.botId && !pending.botUserId && Boolean(msgBotId)) return true;
+      return false;
+    });
+
+    if (matched?.ts) {
+      const doneIso = new Date(this.now()).toISOString();
+      pending.status = "delivered";
+      pending.slackTs = matched.ts;
+      pending.lastError = undefined;
+      pending.updatedAt = doneIso;
+      assignment.lastDeliveryReceipt = {
+        deliveryId,
+        status: "delivered",
+        slackTs: matched.ts,
+        textHash: pending.textHash,
+        updatedAt: doneIso,
+      };
+      assignment.lastUndeliveredVerdict = undefined;
+      assignment.lastSlackTs = maxSlackTs(assignment.lastSlackTs, matched.ts);
+      if (assignment.status === "uncertain_delivery") {
+        assignment.status = "active";
+      }
+      assignment.updatedAt = doneIso;
+      this.markProcessedSlackEvent(`${assignment.slackChannelId}:${matched.ts}`);
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return {
+        status: "delivered",
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        slackTs: matched.ts,
+        reconciled: true,
+      };
+    }
+
+    if (!exhausted) {
+      return await markUncertain(
+        "Reconciliation incomplete (thread replies exceeded page limit); delivery status uncertain",
+      );
+    }
+
+    if (!options?.allowRetryIfAbsent) {
+      return await markUncertain("Verdict not confirmed in thread; awaiting operator retry");
+    }
+
+    // Conclusively absent from thread -> perform ONE bounded retry with exact same deliveryId!
+    const senderToken = assignment.kind === "dm" ? agentBotToken : agentBotToken ?? tokens.botToken;
+    if (!senderToken) {
+      return await markUnavailable("Slack bot token unavailable for retry");
+    }
+    const useCustomizeFallback = assignment.kind === "channel" && !agentBotToken;
+    try {
+      const posted = await this.api.postMessage(senderToken, {
+        channel: assignment.slackChannelId,
+        threadTs: assignment.rootThreadTs,
+        text: pending.text,
+        ...(useCustomizeFallback ? { username: assignment.agentName } : {}),
+        metadata: {
+          event_type: "hq2_verdict",
+          event_payload: {
+            assignmentId: assignment.assignmentId,
+            deliveryId,
+          },
+        },
+      });
+      const doneIso = new Date(this.now()).toISOString();
+      pending.status = "delivered";
+      pending.slackTs = posted.ts;
+      pending.lastError = undefined;
+      pending.updatedAt = doneIso;
+      assignment.lastDeliveryReceipt = {
+        deliveryId,
+        status: "delivered",
+        slackTs: posted.ts,
+        textHash: pending.textHash,
+        updatedAt: doneIso,
+      };
+      assignment.lastUndeliveredVerdict = undefined;
+      assignment.lastSlackTs = maxSlackTs(assignment.lastSlackTs, posted.ts);
+      if (assignment.status === "uncertain_delivery") {
+        assignment.status = "active";
+      }
+      assignment.updatedAt = doneIso;
+      this.markProcessedSlackEvent(`${assignment.slackChannelId}:${posted.ts}`);
+      await this.saveConfig();
+      await this.syncLocalAssignmentsToHost();
+      return {
+        status: "delivered",
+        deliveryId,
+        assignmentId: assignment.assignmentId,
+        slackTs: posted.ts,
+        reconciled: true,
+      };
+    } catch (retryErr) {
+      if (
+        retryErr instanceof SlackApiError &&
+        DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(retryErr.slackError)
+      ) {
+        return await markUnavailable(redactSecretsInText(retryErr.message));
+      }
+      const msg = retryErr instanceof Error ? redactSecretsInText(retryErr.message) : String(retryErr);
+      return await markUncertain(`Retry failed after reconciliation: ${msg}`);
+    }
+  }
+
+  async reconcileUncertainVerdicts(): Promise<void> {
+    const cfg = this.getConfig();
+    const pendingList = Object.values(cfg.pendingOutboundVerdicts ?? {}).filter(
+      (v) => v.status === "submitting" || v.status === "uncertain_delivery",
+    );
+    for (const v of pendingList) {
+      await this.reconcilePendingVerdict(v.deliveryId, { allowRetryIfAbsent: false }).catch(
+        (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.ctx.log(
+            `Failed to reconcile pending verdict ${v.deliveryId}: ${redactSecretsInText(msg)}`,
+          );
+        },
+      );
+    }
+  }
+
+  /**
+   * Resolves a registered agent Identity App by agentKey, sessionId, agentName, or boardProfile.
+   */
+  resolveAgentIdentity(agentRef: string): SlackAgentIdentity | undefined {
+    const clean = agentRef.trim().replace(/^@/, "");
+    if (!clean) return undefined;
+    const { agentIdentities } = this.ensureMaps();
+    if (agentIdentities[clean]) return agentIdentities[clean];
+    const lower = clean.toLowerCase();
+    return Object.values(agentIdentities).find(
+      (id) =>
+        id.status !== "deleting" &&
+        (id.agentKey.toLowerCase() === lower ||
+          id.sessionId?.toLowerCase() === lower ||
+          id.agentName.trim().toLowerCase() === lower ||
+          id.boardProfile?.trim().toLowerCase() === lower),
+    );
+  }
+
+  /**
+   * Enables optional per-agent 1:1 DM inbox by REUSING the agent's already-installed Identity App:
+   * - Updates its manifest via `apps.manifest.update` (auto-rotating config token & persisting refresh token first!)
+   *   to add `im:read`, `im:history`, `im:write`, `message.im`, and `socket_mode_enabled: true`
+   *   while keeping `interactivity.is_enabled: false` (phone approvals stay strictly on Hub DM!).
+   * - Saves the agent's Socket Mode `appToken` (`xapp-...`) and optional refreshed `botToken` (`xoxb-...`)
+   *   into `secretStore` under `agentTokens[agentKey]`.
+   */
+  async enableAgentDm(params: {
+    agentRef: string;
+    appToken: string;
+    botToken?: string;
+    redirectUrls?: string[];
+    skipManifestUpdate?: boolean;
+  }): Promise<SlackAgentIdentity> {
+    const identity = this.resolveAgentIdentity(params.agentRef);
+    if (!identity) {
+      throw new Error(
+        `No installed Slack Identity App found for "${params.agentRef}". Link the team and authorize the agent identity first with \`hq2 slack setup\` or \`hq2 slack personas sync\`.`,
+      );
+    }
+    if (!identity.appId) {
+      throw new Error(
+        `Agent "${identity.agentName}" does not have a registered Slack Identity App ID yet. Run \`hq2 slack personas sync\` first.`,
+      );
+    }
+
+    if (!params.skipManifestUpdate) {
+      const configToken = await this.getValidConfigAccessToken();
+      if (!configToken) {
+        throw new Error(
+          "Slack App Configuration token is required to update the agent's Identity App manifest for DM scopes.",
+        );
+      }
+      const dmManifest = buildIdentityAppManifest({
+        agentName: identity.agentName,
+        teamName: identity.teamName,
+        redirectUrls: params.redirectUrls,
+        enableDmSocketMode: true,
+      });
+      await this.api.updateAppManifest(configToken, identity.appId, dmManifest);
+    }
+
+    await this.secretStore.save({
+      agentTokens: {
+        [identity.agentKey]: {
+          appToken: params.appToken,
+          ...(params.botToken ? { botToken: params.botToken } : {}),
+        },
+      },
+    });
+
+    const nowIso = new Date(this.now()).toISOString();
+    identity.dmEnabled = true;
+    identity.dmEnabledAt = nowIso;
+    identity.updatedAt = nowIso;
+    await this.saveConfig();
+    return identity;
+  }
+
+  /**
+   * Disables an agent's optional 1:1 DM inbox while preserving its channel Identity App (`botToken`).
+   */
+  async disableAgentDm(
+    agentRef: string,
+    options?: { updateManifest?: boolean },
+  ): Promise<SlackAgentIdentity> {
+    const identity = this.resolveAgentIdentity(agentRef);
+    if (!identity) {
+      throw new Error(`No Slack Identity App found for "${agentRef}".`);
+    }
+
+    if (options?.updateManifest !== false && identity.appId) {
+      try {
+        const configToken = await this.getValidConfigAccessToken();
+        if (configToken) {
+          const channelOnlyManifest = buildIdentityAppManifest({
+            agentName: identity.agentName,
+            teamName: identity.teamName,
+            enableDmSocketMode: false,
+          });
+          await this.api.updateAppManifest(configToken, identity.appId, channelOnlyManifest);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.ctx.log(
+          `Best-effort manifest downgrade for @${identity.agentName} DM disable skipped: ${redactSecretsInText(msg)}`,
+        );
+      }
+    }
+
+    // Clear ONLY appToken while preserving botToken & clientSecret!
+    const tokens = await this.secretStore.load().catch(() => ({} as SlackTokens));
+    const existingEntry = tokens.agentTokens?.[identity.agentKey];
+    if (existingEntry?.appToken) {
+      if (existingEntry.botToken || existingEntry.clientSecret) {
+        await this.secretStore.save({
+          agentTokens: {
+            [identity.agentKey]: {
+              ...(existingEntry.botToken ? { botToken: existingEntry.botToken } : {}),
+              ...(existingEntry.clientSecret ? { clientSecret: existingEntry.clientSecret } : {}),
+              appToken: "",
+            },
+          },
+        });
+      } else {
+        await clearAgentTokenFromStore(this.secretStore, identity.agentKey);
+      }
+    }
+
+    const nowIso = new Date(this.now()).toISOString();
+    identity.dmEnabled = false;
+    identity.updatedAt = nowIso;
+    await this.saveConfig();
+    return identity;
   }
 }

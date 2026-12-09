@@ -12,6 +12,7 @@ import type {
   DaemonEvent,
   ExternalSessionCandidate,
   InstalledPluginStatus,
+  LocalSlackAssignmentSummary,
   PendingInteractionSnapshotItem,
   PluginApprovalConfig,
   PluginApprovalResponse,
@@ -48,7 +49,20 @@ import { loadPluginLockfile, readPluginManifest } from "./installer.js";
 export interface PluginHostBridge {
   listSessions(): AgentSession[];
   listTeams(): Team[];
-  wakeSession(sessionId: string, message: string): Promise<void>;
+  wakeSession(
+    sessionId: string,
+    message: string,
+    options?: {
+      threadId?: string;
+      channel?: string;
+      assignmentId?: string;
+      isHuman?: boolean;
+    },
+  ): Promise<void>;
+  publishLocalAssignments?: (
+    pluginId: string,
+    assignments: LocalSlackAssignmentSummary[],
+  ) => void;
   sendKeys(
     sessionId: string,
     keys: string,
@@ -107,6 +121,7 @@ export const WORKER_CALL_PERMISSIONS: Readonly<Record<string, Hq2PluginPermissio
     "storage.set": null,
     "storage.delete": null,
     wakeSession: "session-control",
+    publishLocalAssignments: "session-control",
     sendKeys: "session-control",
     spawnTeam: "session-control",
     postBoard: "board",
@@ -212,6 +227,7 @@ export class PluginHost {
     if (isCurrent) {
       this.records.delete(pluginId);
       this.registry.unregisterPluginHarnesses(pluginId);
+      this.bridge.publishLocalAssignments?.(pluginId, []);
     }
     for (const [, p] of rec.pendingCalls) {
       p.reject(new Error(`Plugin "${pluginId}" stopped`));
@@ -244,6 +260,18 @@ export class PluginHost {
           // ignore
         }
       }
+    }
+  }
+
+  /** Sends a scoped DaemonEvent strictly to one active plugin worker (never other plugins). */
+  deliverEventToPlugin(pluginId: string, event: DaemonEvent): boolean {
+    const rec = this.records.get(pluginId);
+    if (!rec || rec.state !== "active" || !rec.worker) return false;
+    try {
+      rec.worker.postMessage({ kind: "event", event });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -756,9 +784,73 @@ export class PluginHost {
       case "listTeams":
         return this.bridge.listTeams();
       case "wakeSession": {
-        const p = params as { sessionId: string; message: string };
-        await this.bridge.wakeSession(p.sessionId, p.message);
+        const p = params as {
+          sessionId: string;
+          message: string;
+          options?: {
+            threadId?: string;
+            channel?: string;
+            assignmentId?: string;
+            isHuman?: boolean;
+          };
+        };
+        await this.bridge.wakeSession(p.sessionId, p.message, p.options);
         return { ok: true };
+      }
+      case "publishLocalAssignments": {
+        const p = (params ?? {}) as { assignments?: unknown };
+        const rawList = Array.isArray(p.assignments) ? p.assignments : [];
+        const sanitized: LocalSlackAssignmentSummary[] = [];
+        const validStatuses = new Set([
+          "active",
+          "muted",
+          "delivery_unavailable",
+          "uncertain_delivery",
+        ]);
+        for (const item of rawList) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const recItem = item as Record<string, unknown>;
+          if (
+            typeof recItem.assignmentId !== "string" ||
+            typeof recItem.slackChannelId !== "string" ||
+            typeof recItem.rootThreadTs !== "string" ||
+            typeof recItem.targetSessionId !== "string" ||
+            typeof recItem.agentName !== "string" ||
+            typeof recItem.deepLink !== "string" ||
+            typeof recItem.status !== "string" ||
+            !validStatuses.has(recItem.status)
+          ) {
+            continue;
+          }
+          // Privacy sanitizer: copy ONLY safe metadata fields (NEVER message bodies/text!)
+          sanitized.push({
+            assignmentId: recItem.assignmentId.trim(),
+            kind: recItem.kind === "dm" ? "dm" : "channel",
+            workspaceTeamId:
+              typeof recItem.workspaceTeamId === "string" ? recItem.workspaceTeamId.trim() : "",
+            slackChannelId: recItem.slackChannelId.trim(),
+            ...(typeof recItem.slackChannelLabel === "string" && recItem.slackChannelLabel.trim()
+              ? { slackChannelLabel: recItem.slackChannelLabel.trim() }
+              : {}),
+            rootThreadTs: recItem.rootThreadTs.trim(),
+            targetSessionId: recItem.targetSessionId.trim(),
+            ...(typeof recItem.agentKey === "string" && recItem.agentKey.trim()
+              ? { agentKey: recItem.agentKey.trim() }
+              : {}),
+            agentName: recItem.agentName.trim(),
+            status: recItem.status as LocalSlackAssignmentSummary["status"],
+            deepLink: recItem.deepLink.trim(),
+            updatedAt:
+              typeof recItem.updatedAt === "string"
+                ? recItem.updatedAt
+                : new Date().toISOString(),
+            ...(typeof recItem.lastError === "string" && recItem.lastError.trim()
+              ? { lastError: recItem.lastError.trim().slice(0, 200) }
+              : {}),
+          });
+        }
+        this.bridge.publishLocalAssignments?.(pluginId, sanitized);
+        return { ok: true, count: sanitized.length };
       }
       case "sendKeys": {
         const p = params as {

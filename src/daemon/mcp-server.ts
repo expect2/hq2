@@ -20,6 +20,7 @@ export const HQ2_MCP_COORDINATION_TOOLS = [
   "board_post",
   "send",
   "artifact_publish",
+  "assignment_reply",
 ] as const;
 
 export type Hq2McpToolName = (typeof HQ2_MCP_COORDINATION_TOOLS)[number];
@@ -96,6 +97,11 @@ export interface Hq2McpServerHost {
     session: AgentSession,
     params: Hq2McpPublishArtifactParams,
   ): Promise<Hq2McpPublishArtifactResult>;
+  /** Delivers a private assignment verdict strictly bound to `(session.id, assignmentId)` with zero Board leakage. */
+  replyToPrivateAssignment?(
+    session: AgentSession,
+    params: { assignmentId: string; text: string; deliveryId?: string },
+  ): Promise<Record<string, unknown>>;
   /** Optional daemon logger (never pass tokens to this). */
   log?(level: "info" | "warn" | "error", msg: string): void;
 }
@@ -213,6 +219,24 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         filename: { type: "string", description: "Filename for inline `content` (defaults to `note.md`)." },
       },
       required: ["threadId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "assignment_reply",
+    description:
+      "Reply directly to an isolated private Slack assignment owned by this agent (stays strictly in the assigned Slack thread/DM — never posts to Vercel Board or shared channels).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignmentId: { type: "string", description: "Private assignment ID (e.g. `priv_...`)." },
+        text: { type: "string", description: "Verdict/reply text for this private assignment." },
+        deliveryId: {
+          type: "string",
+          description: "Optional idempotent delivery correlation ID.",
+        },
+      },
+      required: ["assignmentId", "text"],
       additionalProperties: false,
     },
   },
@@ -846,6 +870,26 @@ export class Hq2McpServer {
           ...(texts ? { texts } : {}),
         });
         return { text: JSON.stringify(published, null, 2) };
+      }
+
+      case "assignment_reply": {
+        const assignmentId = typeof args.assignmentId === "string" ? args.assignmentId.trim() : "";
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        const deliveryId =
+          typeof args.deliveryId === "string" && args.deliveryId.trim()
+            ? args.deliveryId.trim()
+            : undefined;
+        if (!assignmentId) throw new Error("assignment_reply requires a non-empty `assignmentId`.");
+        if (!text) throw new Error("assignment_reply requires a non-empty `text`.");
+        if (!this.host.replyToPrivateAssignment) {
+          throw new Error("Private assignment replies are not enabled on this daemon.");
+        }
+        const res = await this.host.replyToPrivateAssignment(session, {
+          assignmentId,
+          text,
+          ...(deliveryId ? { deliveryId } : {}),
+        });
+        return { text: JSON.stringify(res, null, 2) };
       }
     }
   }

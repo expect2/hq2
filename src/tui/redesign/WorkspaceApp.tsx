@@ -4879,6 +4879,11 @@ export function WorkspaceApp({
         setDialog({ kind: "work-cleanup", request: item.workCleanupRequest });
         return;
       }
+      if (item.kind === "slack_assignment" && item.externalUrl) {
+        backend.openUrlInBrowser?.(item.externalUrl);
+        pushToast("info", `Opened ${item.placeLabel} in Slack.`);
+        return;
+      }
       const session = sessionsWithAssistant(snapshot.sessions, snapshot.assistant?.session)
         .find((s) => s.id === item.sessionId);
       if (item.kind === "native_prompt") {
@@ -8280,6 +8285,11 @@ export function WorkspaceApp({
                 helpers={activeTeamHelpers}
                 pendingWorkCleanups={snapshot.pendingWorkCleanups}
                 onReviewWorkCleanup={handleReviewWorkCleanup}
+                slackAssignments={snapshot.localSlackAssignments}
+                onOpenSlackLink={(url) => {
+                  backend.openUrlInBrowser?.(url);
+                  pushToast("info", "Opened private Slack assignment in browser.");
+                }}
                 pointPersonId={activePointPerson?.id}
                 pointPersonDetails={activePointPersonDetails}
                 selectedIndex={panelIdx}

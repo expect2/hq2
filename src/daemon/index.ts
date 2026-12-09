@@ -60,6 +60,7 @@ import type {
   HarnessQuotaState,
   HarnessSettings,
   HeldRoleMessage,
+  LocalSlackAssignmentSummary,
   PendingInteractionSnapshotItem,
   PendingRemoteRoleHandoff,
   PluginApprovalConfig,
@@ -440,6 +441,8 @@ export class Hq2Daemon {
   >();
   private previousAssistantTranscriptPath: string | undefined;
   private readonly standingThreadCreation = new Map<string, Promise<string>>();
+  /** Operator-local privacy-safe private Slack assignment summaries keyed by owning pluginId (never leaked to Board/remotes). */
+  private readonly localPluginAssignments = new Map<string, LocalSlackAssignmentSummary[]>();
   /**
    * Delivery claims keyed by `${sessionId}\0${boardMessageId}` so concurrent Board polling
    * (`dispatchBoardWakeupBatch`) and direct send receipt delivery (`deliverAgentChannelReply`)
@@ -635,6 +638,13 @@ export class Hq2Daemon {
           deduplicated: res.deduplicated,
         };
       },
+      replyToPrivateAssignment: (session, params) =>
+        this.replyToPrivateAssignment({
+          assignmentId: params.assignmentId,
+          callerSessionId: session.id,
+          text: params.text,
+          deliveryId: params.deliveryId,
+        }),
       log: (level, msg) => this.log(level, msg),
     });
     this.quotaManager = new QuotaManager({
@@ -682,15 +692,36 @@ export class Hq2Daemon {
       {
         listSessions: () => this.getMergedSessions(),
         listTeams: () => this.getMergedTeams(),
-        wakeSession: async (sessionId, message) => {
-          await this.sendWakeupToSession(sessionId, {
-            id: randomUUID(),
-            threadId: "plugin",
-            channel: "plugin",
-            reason: "plugin",
-            summary: message,
-            receivedAt: new Date().toISOString(),
-          }, message);
+        wakeSession: async (sessionId, message, options) => {
+          const assignmentId = options?.assignmentId?.trim() || undefined;
+          const threadId =
+            options?.threadId?.trim() ||
+            (assignmentId ? `slack-private:${assignmentId}` : "plugin");
+          const channel =
+            options?.channel?.trim() ||
+            (assignmentId ? "slack-private" : "plugin");
+          await this.sendWakeupToSession(
+            sessionId,
+            {
+              id: randomUUID(),
+              threadId,
+              channel,
+              reason: "plugin",
+              summary: message,
+              ...(options?.isHuman ? { isHuman: true } : {}),
+              ...(assignmentId ? { assignmentId, noBoardCoalesce: true } : {}),
+              receivedAt: new Date().toISOString(),
+            },
+            message,
+          );
+        },
+        publishLocalAssignments: (pluginId, assignments) => {
+          if (assignments.length === 0) {
+            this.localPluginAssignments.delete(pluginId);
+          } else {
+            this.localPluginAssignments.set(pluginId, assignments);
+          }
+          this.broadcastSnapshot();
         },
         sendKeys: async (sessionId, keys, opts) => {
           await this.sendInputToSession(sessionId, keys, opts);
@@ -1807,7 +1838,76 @@ export class Hq2Daemon {
       ...(this.config.pluginApprovalTeamIds !== undefined
         ? { pluginApprovalTeamIds: [...this.config.pluginApprovalTeamIds] }
         : {}),
+      ...(this.getMergedLocalSlackAssignments().length > 0
+        ? { localSlackAssignments: this.getMergedLocalSlackAssignments() }
+        : {}),
     };
+  }
+
+  private getMergedLocalSlackAssignments(): LocalSlackAssignmentSummary[] {
+    const out: LocalSlackAssignmentSummary[] = [];
+    for (const list of this.localPluginAssignments.values()) {
+      out.push(...list);
+    }
+    out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return out;
+  }
+
+  /**
+   * Routes a private assignment verdict strictly from its owning `callerSessionId` to the owning plugin
+   * (never writing to Board, workspaceStore, or TUI clientPeers).
+   */
+  async replyToPrivateAssignment(params: {
+    assignmentId: string;
+    callerSessionId: string;
+    text: string;
+    deliveryId?: string;
+  }): Promise<Record<string, unknown>> {
+    const assignmentId = params.assignmentId.trim();
+    const callerSessionId = params.callerSessionId.trim();
+    const text = params.text.trim();
+    if (!assignmentId) {
+      throw new Error("assignment.reply requires a non-empty assignmentId.");
+    }
+    if (!callerSessionId) {
+      throw new Error("assignment.reply requires a callerSessionId bound to an active session.");
+    }
+    if (!text) {
+      throw new Error("assignment.reply requires non-empty reply text.");
+    }
+
+    let ownerPluginId: string | undefined;
+    let found: LocalSlackAssignmentSummary | undefined;
+    for (const [pluginId, list] of this.localPluginAssignments.entries()) {
+      const match = list.find((a) => a.assignmentId === assignmentId);
+      if (match) {
+        ownerPluginId = pluginId;
+        found = match;
+        break;
+      }
+    }
+    if (!found || !ownerPluginId) {
+      throw new Error(`Private assignment "${assignmentId}" not found.`);
+    }
+    if (found.targetSessionId !== callerSessionId) {
+      throw new Error(
+        `Refused: session "${callerSessionId}" does not own private assignment "${assignmentId}".`,
+      );
+    }
+
+    const deliveryId = params.deliveryId?.trim() || `verdict_${randomUUID().slice(0, 12)}`;
+    // Strictly invoke owning plugin RPC (never touches Board, workspaceStore, or TUI broadcasts!)
+    const res = await this.pluginHost.invokePluginRpc(
+      ownerPluginId,
+      "slack.deliverAssignmentVerdict",
+      {
+        assignmentId,
+        sessionId: callerSessionId,
+        text,
+        deliveryId,
+      },
+    );
+    return (res && typeof res === "object" ? (res as Record<string, unknown>) : { ok: true, deliveryId });
   }
 
   private getMergedPendingWorkCleanups(): PendingWorkCleanupRequest[] {
@@ -15044,6 +15144,9 @@ export class Hq2Daemon {
     const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
     const hashed = (channel: string) => (channel.startsWith("#") ? channel : `#${channel}`);
     const only = wakeups[0]!;
+    if (wakeups.length === 1 && (only.assignmentId || only.noBoardCoalesce)) {
+      return only.summary;
+    }
     if (wakeups.length === 1 && (only.count ?? 1) === 1) {
       if (only.threadId.startsWith("local_")) {
         const inline = formatInlineWakeupMessages(only);
@@ -15240,6 +15343,15 @@ export class Hq2Daemon {
     };
   }
 
+  private selectIsolatedWakeupBatch(wakeups: readonly WakeupEvent[]): WakeupEvent[] {
+    if (wakeups.length === 0) return [];
+    const head = wakeups[0]!;
+    if (head.assignmentId || head.noBoardCoalesce) {
+      return [head];
+    }
+    return wakeups.filter((w) => !w.assignmentId && !w.noBoardCoalesce);
+  }
+
   private cloneWakeupBatch(wakeups: readonly WakeupEvent[]): WakeupEvent[] {
     return wakeups.map((w) => this.cloneWakeupEvent(w));
   }
@@ -15326,7 +15438,7 @@ export class Hq2Daemon {
       this.inFlightQueuedWakeupFlushes.delete(sessionId);
     };
 
-    const batch = this.cloneWakeupBatch(session.queuedWakeups);
+    const batch = this.cloneWakeupBatch(this.selectIsolatedWakeupBatch(session.queuedWakeups));
     const lastTaken = batch[batch.length - 1];
     let text: string;
     try {
@@ -15479,7 +15591,7 @@ export class Hq2Daemon {
       // acceptance so (a) pre-acceptance transport errors stay retryable and (b) same-thread or
       // different-thread replies coalesced into `session.queuedWakeups` while in flight are NEVER
       // mutated into this batch or prematurely marked `"dispatched"` (A50@7, A50@8).
-      const batch = this.cloneWakeupBatch(session.queuedWakeups);
+      const batch = this.cloneWakeupBatch(this.selectIsolatedWakeupBatch(session.queuedWakeups));
       const distinctThreadIds = [
         ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
       ];
@@ -17256,6 +17368,20 @@ export class Hq2Daemon {
             : undefined;
         return this.pluginHost.invokePluginRpc(String(p.pluginId), String(p.method), p.params, {
           callerSessionId,
+        });
+      }
+      case "assignment.reply": {
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : "";
+        return this.replyToPrivateAssignment({
+          assignmentId: String(p.assignmentId ?? ""),
+          callerSessionId,
+          text: String(p.text ?? ""),
+          ...(typeof p.deliveryId === "string" && p.deliveryId.trim()
+            ? { deliveryId: p.deliveryId.trim() }
+            : {}),
         });
       }
       case "daemon.down":

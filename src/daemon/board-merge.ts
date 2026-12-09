@@ -46,13 +46,19 @@ function authorsOf(event: WakeupEvent): string[] {
  * A wakeup is only a pointer to a thread, so repeats bump a count instead of queueing.
  */
 export function coalesceWakeup(list: WakeupEvent[], event: WakeupEvent): void {
+  // Never coalesce isolated private assignment wakeups (`noBoardCoalesce` / `assignmentId`) with
+  // Board threads or sibling assignments (only coalesce exact same assignmentId if repeated).
   const existing = list.find(
     (w) =>
       w.threadId === event.threadId &&
       Boolean(w.addressedToRole) === Boolean(event.addressedToRole) &&
-      w.roleConversationId === event.roleConversationId,
+      w.roleConversationId === event.roleConversationId &&
+      (w.assignmentId ?? "") === (event.assignmentId ?? "") &&
+      Boolean(w.noBoardCoalesce) === Boolean(event.noBoardCoalesce),
   );
-  if (!existing) {
+  if (!existing || event.noBoardCoalesce) {
+    // Keep isolated noBoardCoalesce entries as separate ordered turns so distinct messages in a
+    // private assignment never overwrite each other's isolated prompt context.
     list.push({
       ...event,
       messages: event.messages ? event.messages.slice(-MAX_COALESCED_MESSAGES) : undefined,

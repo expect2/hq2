@@ -160,8 +160,8 @@ function validateAgentTokensEntry(entry: SlackAgentTokens): SlackAgentTokens {
   if (entry.clientSecret !== undefined && entry.clientSecret.trim()) {
     out.clientSecret = validateClientSecret(entry.clientSecret);
   }
-  if (!out.botToken && !out.clientSecret) {
-    throw new Error("Slack agent token entry must include botToken or clientSecret.");
+  if (!out.botToken && !out.clientSecret && !out.appToken) {
+    throw new Error("Slack agent token entry must include botToken, appToken, or clientSecret.");
   }
   return out;
 }
@@ -182,7 +182,7 @@ function parseAgentTokensMap(raw: unknown): Record<string, SlackAgentTokens> | u
     if (typeof rec.clientSecret === "string" && rec.clientSecret.trim()) {
       entry.clientSecret = rec.clientSecret.trim();
     }
-    if (entry.botToken || entry.clientSecret) {
+    if (entry.botToken || entry.clientSecret || entry.appToken) {
       out[key.trim()] = entry;
     }
   }
@@ -386,7 +386,17 @@ export class MacKeychainSecretStore implements SlackSecretStore {
       }
       for (const [k, v] of Object.entries(tokens.agentTokens)) {
         const cleanKey = validateAgentKey(k);
-        merged[cleanKey] = validateAgentTokensEntry(v);
+        const prevEntry = merged[cleanKey] ?? {};
+        const combined: SlackAgentTokens = {
+          ...(prevEntry.botToken ? { botToken: prevEntry.botToken } : {}),
+          ...(prevEntry.appToken ? { appToken: prevEntry.appToken } : {}),
+          ...(prevEntry.clientSecret ? { clientSecret: prevEntry.clientSecret } : {}),
+          ...v,
+        };
+        if (v.appToken === "") {
+          delete combined.appToken;
+        }
+        merged[cleanKey] = validateAgentTokensEntry(combined);
       }
       const encoded = JSON.stringify(merged);
       lines.push(
@@ -539,7 +549,17 @@ export class FileSecretStore implements SlackSecretStore {
       const merged: Record<string, SlackAgentTokens> = { ...(existing.agentTokens ?? {}) };
       for (const [k, v] of Object.entries(tokens.agentTokens)) {
         const cleanKey = validateAgentKey(k);
-        merged[cleanKey] = validateAgentTokensEntry(v);
+        const prevEntry = merged[cleanKey] ?? {};
+        const combined: SlackAgentTokens = {
+          ...(prevEntry.botToken ? { botToken: prevEntry.botToken } : {}),
+          ...(prevEntry.appToken ? { appToken: prevEntry.appToken } : {}),
+          ...(prevEntry.clientSecret ? { clientSecret: prevEntry.clientSecret } : {}),
+          ...v,
+        };
+        if (v.appToken === "") {
+          delete combined.appToken;
+        }
+        merged[cleanKey] = validateAgentTokensEntry(combined);
       }
       next.agentTokens = merged;
     }
