@@ -55,21 +55,54 @@ export function LivingPageApp({
   const [hasUnsavedComposerDraft, setHasUnsavedComposerDraft] = useState(false);
   const [syncReady, setSyncReady] = useState(false);
 
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const topbarRef = useRef<HTMLElement | null>(null);
+  const composerDirtyRef = useRef(false);
+  const handleComposerDirtyChange = useCallback((dirty: boolean) => {
+    composerDirtyRef.current = dirty;
+    setHasUnsavedComposerDraft(dirty);
+  }, []);
+
+  // Keep --lp-topbar-h in sync with actual wrapped topbar height (critical at 420px Mac viewer width)
+  useEffect(() => {
+    const topbar = topbarRef.current;
+    const shell = shellRef.current;
+    if (!topbar || !shell) return;
+    const syncHeight = () => {
+      const h = Math.ceil(topbar.getBoundingClientRect().height);
+      if (h > 0) shell.style.setProperty("--lp-topbar-h", `${h}px`);
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(topbar);
+    return () => ro.disconnect();
+  }, []);
+
   const [railTab, setRailTab] = useState<RailTab>("proposals");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [askTarget, setAskTarget] = useState<AskDraftTarget | null>(null);
   const [arrivalNotice, setArrivalNotice] = useState<{ label: string; tab: RailTab } | null>(null);
 
+  const pendingLocalRef = useRef(pendingLocalUpdates);
+  pendingLocalRef.current = pendingLocalUpdates;
+  const connectionStateRef = useRef(connectionState);
+  connectionStateRef.current = connectionState;
   const dirtyRef = useRef(false);
   dirtyRef.current = computePageDirtyState({
     pendingLocalUpdates,
-    hasUnsavedComposerDraft,
+    hasUnsavedComposerDraft: composerDirtyRef.current || hasUnsavedComposerDraft,
     connectionState,
   });
 
   // Explicit dirty hook read by native/macos/hq2-viewer/main.swift
   useEffect(() => {
-    window.__hq2Dirty = () => dirtyRef.current;
+    window.__hq2Dirty = () =>
+      computePageDirtyState({
+        pendingLocalUpdates: pendingLocalRef.current,
+        hasUnsavedComposerDraft: composerDirtyRef.current,
+        connectionState: connectionStateRef.current,
+      });
     return () => {
       delete window.__hq2Dirty;
     };
@@ -312,8 +345,8 @@ export function LivingPageApp({
   const badge = connectionBadge(connectionState);
 
   return (
-    <div className="lp-shell">
-      <header className="lp-topbar">
+    <div ref={shellRef} className="lp-shell">
+      <header ref={topbarRef} className="lp-topbar">
         <div className="lp-topbar-left">
           <span className="lp-wordmark">hq2 · Living Page</span>
           <span className={`lp-pill ${badge.cls}`} data-connection-state={connectionState}>
@@ -439,7 +472,7 @@ export function LivingPageApp({
             onSelectTab={setRailTab}
             onCloseDrawer={() => setDrawerOpen(false)}
             onClearAskTarget={() => setAskTarget(null)}
-            onComposerDirtyChange={setHasUnsavedComposerDraft}
+            onComposerDirtyChange={handleComposerDirtyChange}
             onRefreshPage={refreshPage}
           />
         ) : null}

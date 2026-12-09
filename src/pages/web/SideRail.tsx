@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import type {
   PageAsk,
   PageAskTask,
@@ -89,8 +89,8 @@ export function SideRail({
     }
   }, [admittedAgents, selectedAgentId]);
 
-  // Keep window.__hq2Dirty accurate for any non-empty open composer draft
-  useEffect(() => {
+  // Keep window.__hq2Dirty synchronously accurate for any non-empty open composer draft
+  useLayoutEffect(() => {
     const hasReplyDraft = Object.values(replyDrafts).some((v) => v.trim().length > 0);
     const dirty =
       askInstruction.trim().length > 0 ||

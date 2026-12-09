@@ -84,7 +84,7 @@ function StructuredBlockNodeView(props: NodeViewProps): React.ReactElement {
     return (
       <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "12px 0" }}>
         <section
-          className={`lp-block-card ${blk.tone ? `lp-callout--${blk.tone}` : ""}`}
+          className={`lp-block-card lp-callout ${blk.tone ? `lp-callout--${blk.tone}` : ""}`}
           style={{
             borderLeft: `3px solid ${
               blk.tone === "warn"
@@ -206,6 +206,7 @@ const Hq2StructuredBlockNode = Node.create({
             target.closest("input, select, textarea, button, a, .lp-table, .lp-paste-preview, .lp-row-ask-bar"),
         );
       },
+      ignoreMutation: () => true,
     });
   },
 });
@@ -391,7 +392,18 @@ export function ProseEditor({
   return (
     <div>
       {canEdit && editor ? (
-        <div className="lp-toolbar" role="toolbar" aria-label="Document formatting">
+        <div
+          className="lp-toolbar"
+          role="toolbar"
+          aria-label="Document formatting"
+          onMouseDown={(e) => {
+            // Keep browser focus and text selection inside .ProseMirror when clicking toolbar buttons
+            // so rapid typing after toggling marks (Bold/Italic/etc.) never drops keystrokes.
+            if ((e.target as HTMLElement | null)?.closest(".lp-toolbar-btn")) {
+              e.preventDefault();
+            }
+          }}
+        >
           <button
             type="button"
             className={`lp-toolbar-btn ${editor.isActive("heading", { level: 1 }) ? "is-active" : ""}`}

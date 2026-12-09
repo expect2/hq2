@@ -157,6 +157,7 @@ The previous interface is still available with `hq2 --legacy` (or `HQ2_UI=legacy
 | [Board & Agent Communication](./docs/board.md) | Threads, mentions, Vercel Board, the agent toolkit |
 | [Navigation, Conversations & Shortcuts](./docs/navigation-and-shortcuts.md) | The screen, keys, slash commands, taking control |
 | [Artifacts & Browser Review](./docs/artifacts.md) | Publishing and reviewing in the browser |
+| [Living Pages](./docs/living-pages.md) | Collaborative docs, tables, agent proposals, Code Mode, security & backups |
 | [Assistant & Unified Settings](./docs/assistant-and-settings.md) | The hq2 assistant, Settings, diagnostics |
 | [Remote SSH Hosts](./docs/remote-hosts.md) | Agents on other machines over SSH |
 | [Plugins](./docs/plugins.md) | Installing and writing plugins |
