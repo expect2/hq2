@@ -11,6 +11,7 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import * as Y from "yjs";
@@ -876,6 +877,16 @@ export class PageAuthorityStore {
     });
   }
 
+  private isProcessAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "EPERM";
+    }
+  }
+
   /** Acquires a short cross-process lockfile around disk refresh+commit for multi-instance safety. */
   private withCrossProcessLock<T>(fn: () => T): T {
     mkdirSync(this.dataDir, { recursive: true });
@@ -884,15 +895,39 @@ export class PageAuthorityStore {
     while (fd === null) {
       try {
         fd = openSync(this.commitLockPath, "wx", 0o600);
+        try {
+          writeSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }));
+        } catch {
+          // best-effort metadata write; lock is still exclusively held by fd
+        }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== "EEXIST") throw err;
-        // Reclaim stale lock older than 5s
+        // Only reclaim a lock if its owning PID is dead, or if an uninitialized lockfile is >5s stale.
         try {
-          const st = statSync(this.commitLockPath);
-          if (Date.now() - st.mtimeMs > 5_000) {
-            unlinkSync(this.commitLockPath);
-            continue;
+          let ownerPid: number | null = null;
+          try {
+            const raw = readFileSync(this.commitLockPath, "utf8").trim();
+            if (raw) {
+              const parsed = JSON.parse(raw) as { pid?: unknown };
+              if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+                ownerPid = parsed.pid;
+              }
+            }
+          } catch {
+            // unreadable or partially written lockfile; fall back to mtime check below
+          }
+          if (ownerPid !== null) {
+            if (!this.isProcessAlive(ownerPid)) {
+              unlinkSync(this.commitLockPath);
+              continue;
+            }
+          } else {
+            const st = statSync(this.commitLockPath);
+            if (Date.now() - st.mtimeMs > 5_000) {
+              unlinkSync(this.commitLockPath);
+              continue;
+            }
           }
         } catch {
           continue;

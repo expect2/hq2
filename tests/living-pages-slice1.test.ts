@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -2602,15 +2602,37 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     const valid = store.createBackup();
     expect(valid.assets[asset.hash]).toBeTruthy();
 
-    // 2. restoreBackup rejects a bundle missing referenced asset bytes
+    // 2. restoreBackup rejects a bundle missing referenced asset bytes AND preserves existing page + asset
     const incomplete = structuredClone(valid);
     delete incomplete.assets[asset.hash];
     const targetDir = makeTempDir("pages-a66-v6-target-");
     const targetStore = new PageAuthorityStore({ dataDir: targetDir });
+    const existing = await targetStore.createPrivatePage(owner, { workspaceId: "ws-b", title: "Existing Intact" });
+    const existingImgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.from("Existing Intact")]);
+    const existingAsset = await targetStore.storeAsset(owner, existing.pageId, {
+      bytes: existingImgBytes,
+      mimeType: "image/png",
+    });
     expect(() => targetStore.restoreBackup(incomplete)).toThrow(/without asset bytes/i);
+    const reloadedTarget = new PageAuthorityStore({ dataDir: targetDir });
+    expect(reloadedTarget.listPages(owner).map((p) => p.title)).toEqual(["Existing Intact"]);
+    expect(reloadedTarget.readAsset(owner, existing.pageId, existingAsset.hash).bytes.equals(existingImgBytes)).toBe(true);
 
-    // 3. createBackup refuses to return a partial backup if a referenced asset file is missing on disk
+    // 3. withCrossProcessLock never steals an old lock owned by a live PID, and reclaims a dead-PID lock
+    const lockPath = join(targetDir, ".commit.lock");
+    const oldTime = new Date(Date.now() - 20_000);
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAt: oldTime.getTime() }), { mode: 0o600 });
+    utimesSync(lockPath, oldTime, oldTime);
+    expect(() => reloadedTarget.createBackup()).toThrow(/lock_timeout|Timed out acquiring page store commit lock/i);
+    expect(existsSync(lockPath)).toBe(true);
+
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, acquiredAt: oldTime.getTime() }), { mode: 0o600 });
+    utimesSync(lockPath, oldTime, oldTime);
+    const afterDeadReclaim = reloadedTarget.createBackup();
+    expect(afterDeadReclaim.assets[existingAsset.hash]).toBeTruthy();
+
+    // 4. createBackup refuses to return a partial backup if a referenced asset file is missing on disk
     rmSync(join(dir, "assets", asset.hash), { force: true });
     expect(() => store.createBackup()).toThrow(/missing from storage/i);
-  });
+  }, 15_000);
 });
