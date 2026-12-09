@@ -257,7 +257,7 @@ const READ_ONLY_APPROVAL_PLUGIN_ACTIONS = new Set(["status", "manifest", "help",
 export function isReadOnlyApprovalPluginCliArgs(args: readonly string[]): boolean {
   const action = (args[0] ?? "help").trim().toLowerCase();
   if (READ_ONLY_APPROVAL_PLUGIN_ACTIONS.has(action)) return true;
-  if (action === "channels") {
+  if (action === "channels" || action === "personas") {
     const subAction = (args[1] ?? "list").trim().toLowerCase();
     return subAction === "list";
   }

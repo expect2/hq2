@@ -1,110 +1,54 @@
 # Slack Integration & Phone Approvals
 
-Connect `hq2` to Slack in ~3 minutes to:
+Connect `hq2` to Slack with a single command — **no public webhook server, no ngrok, and no Vercel deployment required**:
 
-- Mirror selected team Board channels into Slack threads via a minimal `@vercel/board/sync-slack` deployment.
-- Approve or deny **single-action** agent permission prompts directly from a Slack DM (Socket Mode — no public webhook port on your laptop).
-- Receive a daily **Needs-You** digest DM summarizing waiting requests and wait durations.
+- **Linked Team Channels (local Socket Mode):** Talk to any `hq2` team directly from a Slack channel with full thread sync and reconnect catch-up.
+- **Native `@agent` Autocomplete & Real Teammate Identities:** Each teammate gets a lightweight Slack Identity App (`socket_mode_enabled: false` — zero extra `xapp-` tokens!) so `@neon`, `@astra`, and `@fable` appear as real Slack users with native `@`-autocomplete, while untagged messages route to your active point person with automatic quota failover.
+- **Single-Action Phone Approvals:** Approve or deny eligible single-action permission prompts right from a Slack DM.
+- **Daily Needs-You Digest:** Receive a daily summary DM of pending requests and wait times.
 
 ---
 
-## 3-Minute Setup
+## 1-Command Setup (Recommended)
 
-### 1. Install the first-party Slack plugin
-
-```bash
-hq2 plugin install ./plugins/slack
-# Or from GitHub:
-# hq2 plugin install expect2/hq2/plugins/slack
-```
-
-Review and confirm the `network`, `approval-control`, and `exec` permission prompt on install. No `node_modules` or manual build step is required.
-
-### 2. Create & install the Slack app (2 clicks)
-
-Print the 2-click Slack App Manifest URL:
+Run from your operator shell:
 
 ```bash
-hq2 x slack setup
-# Or just the URL:
-# hq2 x slack manifest --url-only
+hq2 slack setup
 ```
 
-1. Open the printed URL in your browser and choose an existing or new Slack workspace.
-2. Click **Create**, then **Install to Workspace**, and copy the **Bot User OAuth Token** (`xoxb-...`).
-3. Under **Basic Information → App-Level Tokens**, click **Generate Token and Scopes**, add `connections:write`, and copy the **App-Level Token** (`xapp-...`).
-4. In Slack, open your own profile → `⋮` → **Copy member ID** (e.g. `U01234567`).
+The interactive wizard handles everything end to end:
 
-### 3. Store tokens in Keychain & verify DM connectivity
+1. **Auto-installs & enables** the bundled `plugins/slack` plugin after your confirmation (permissions: `network`, `approval-control`, `exec`, `board`, `session-control`).
+2. **Provisions `@hq2` Hub App** using your Slack App Configuration Refresh Token (`xoxe-...` from `https://api.slack.com/apps`) and a temporary `127.0.0.1` OAuth callback server — or falls back cleanly to manual token paste if your workspace requires Admin Approval.
+3. **Verifies Operator Pairing** via OAuth (`authed_user.id` + local confirmation) or a single-use 5-minute DM challenge code. Unauthenticated random DMs are always rejected and never auto-paired.
+4. **Links a Team Channel & Provisions Teammate Identities:** Pick an existing Slack channel or create a private `#<team>` channel, authorize each teammate's Identity App in 1 click (no `xapp-` tokens needed), auto-invite them into the channel, enable phone approvals, and send a live test DM.
 
-Read tokens silently into a unique `0600` temp file and ingest them with `--tokens-file ... --delete-tokens-file` so they never enter shell history or process arguments and work cleanly with the background `hq2d` daemon:
+### Common Commands
 
 ```bash
-TMP=$(mktemp -t hq2-slack.XXXXXX) && chmod 600 "$TMP"
-read -rsp "Bot token (xoxb-...): " BOT && echo
-read -rsp "App token (xapp-...): " APP && echo
-printf 'BOT_TOKEN=%s\nAPP_TOKEN=%s\n' "$BOT" "$APP" > "$TMP" && unset BOT APP
-
-hq2 x slack setup --user U01234567 --tokens-file "$TMP" --delete-tokens-file
-hq2 x slack test
+hq2 slack status [--json]              # Pairing, linked teams, teammates, Socket Mode & approval status
+hq2 slack link <team> <channelId>      # Link an hq2 team to a Slack channel
+hq2 slack unlink <team> [--delete-apps] # Unlink a team (optionally deleting teammate Identity Apps)
+hq2 slack personas list                # List per-agent Slack Identity Apps
+hq2 slack personas sync                # Authorize any newly added teammates with 1 click
+hq2 slack digest [--dry-run]           # Preview or send the Needs-You digest DM
+hq2 slack test                         # Verify tokens via auth.test and send a test DM
+hq2 slack clear-tokens                 # Wipe stored tokens from Keychain / 0600 file and disconnect
 ```
 
-- On **macOS**, tokens are stored in your login **Keychain** via `security -i` over stdin (never passed in CLI `argv`).
-- On **Linux / WSL2**, tokens are written to an owner-only `0600` file inside a `0700` directory (`~/.hq2/plugins/storage/slack-secrets.json`).
-- Non-secret settings live in `ctx.storage` (`~/.hq2/plugins/storage/slack.json`). Run `hq2 x slack clear-tokens` anytime to wipe stored tokens and disconnect Socket Mode.
-- Mutating `hq2 x slack` commands (`setup`, `channels add|remove|scaffold`, `clear-tokens`, `test`, `digest`) are reserved for an operator shell and refused inside managed agent, assistant, and helper sessions.
+> All existing `hq2 x slack ...` commands remain 100% backwards compatible. Mutating `hq2 slack` / `hq2 x slack` commands and Slack plugin RPCs are strictly operator-only and refused inside managed agent, assistant, and helper sessions.
 
-### 4. Scaffold Vercel Board ↔ Slack channel sync (optional)
+---
 
-Map only the team channels you want mirrored to Slack (always quote `#channel` in your shell; helper companion channels `*-helpers` and internal `hq/messages` are always refused):
+## Secret Storage & Security
 
-```bash
-hq2 x slack channels add '#team-core' hq/core
-hq2 x slack channels scaffold ./board-slack-sync \
-  --connector slack/<workspace> \
-  --board-name <board-name> \
-  --board-scope <vercel-team-scope>
-```
-
-The generated Next.js project includes all `@vercel/board` Slack connector dependencies (`@vercel/board`, `@vercel/connect`, `@chat-adapter/slack`, `chat`, `next`, `react`, `react-dom`) and targets your chosen named Board via `board({ name, sync: { slack: slack(connector, channels({ ... })) } }).fetch`.
-
-1. Deploy the generated folder to Vercel:
-
-   ```bash
-   cd ./board-slack-sync && npm install && vercel deploy --prod
-   ```
-
-2. Configure your **Vercel Connect Slack trigger** to forward Slack events to `https://<your-deployment>/api/board/webhooks/slack`.
-3. Invite the Slack bot into each mapped private Slack channel (`/invite @<your-slack-bot>`).
-4. Grab your deployment's Vercel project ID (`prj_...` from `.vercel/project.json`), inspect existing grants first, then lock down grants, enable single-document attachments, and pair your hosted Slack identity:
-
-   ```bash
-   # 1. Inspect existing Board grants before modifying g2
-   vercel board grants list --name <board-name> --scope <vercel-team-scope>
-
-   # 2. Remove broad sync rights from the default global grant
-   vercel board grants update g2 --name <board-name> --scope <vercel-team-scope> --can "*=read,post,react,label"
-
-   # 3. Grant sync strictly to your sync deployment on ONLY the mapped channels (repeat --can per channel)
-   vercel board grants create --project <prj_...> --name <board-name> --scope <vercel-team-scope> --can "hq/core=read,post,react,label,sync"
-
-   # 4. Enable single-main-document .md artifact attachments on synced channels
-   hq2 config slack-channels add hq/core
-
-   # 5. Pair your hosted Slack identity scoped strictly to your sync deployment principal
-   hq2 config pair-human add slack:<U01234567> --principal <prj_...>
-   ```
-
-### 5. Optional: Daily Needs-You digest
-
-```bash
-hq2 x slack setup --digest 09:00    # Send once per day when pending items exist
-hq2 x slack digest --dry-run        # Preview the digest locally
-hq2 x slack digest                  # Send a digest DM immediately
-hq2 x slack setup --digest off      # Disable scheduled digest
-```
-
-Both scheduled and manual digests respect the `hq2 config plugin-approvals --teams` allowlist so non-enabled teams are never exported to Slack.
+- On **macOS**, all Hub, App Configuration (`xoxe-...`), and per-agent (`xoxb-...`) tokens are stored in your login **Keychain** via `security -i` over stdin (never passed in process `argv`).
+- On **Linux / WSL2**, tokens are stored in an owner-only `0600` file inside a `0700` directory (`~/.hq2/plugins/storage/slack-secrets.json`).
+- All Slack token prefixes (`xoxe.xoxp-...`, `xoxe-...`, `xoxb-...`, `xapp-...`, `xoxp-...`) are redacted in logs, errors, and CLI output.
+- **Socket Mode durability:** Incoming envelopes are durably persisted before acknowledging `{ envelope_id }`; reconnect catch-up replays unseen channel history and replies on tracked threads idempotently.
+- **Outbound write-ahead durability:** Agent replies record a write-ahead delivery entry before calling `chat.postMessage`; lost ACKs transition to `uncertain` instead of blindly double-posting, and Slack-originated messages carry `slack_source` labels for zero echo loops.
+- **Teammate lifecycle:** Removing a teammate or team automatically deletes its Identity App via `apps.manifest.delete` (auto-rotating expired App Configuration tokens via `tooling.tokens.rotate`) and clears its secret.
 
 ---
 
@@ -114,8 +58,7 @@ Phone approvals are deliberately narrow and fail-closed:
 
 - **Single-action only (`allow_once` / `deny`) with complete reviewable action:** Buttons appear **only** when the permission prompt has an explicit single-action allow/deny option (`singleActionEligible === true`) **and** the full action detail (including full `proposedEdit` before/after text when present) fits completely in Slack without truncation. Broader-scope prompts (`allow_session`, `allow_always`, persistent denies, questions) and truncated/oversized actions render **zero buttons** and direct you to `hq2` Activity.
 - **Built-in assistant never approvable from Slack:** Assistant permission prompts are always refused fail-closed in `hq2d`.
-- **Strict caller, private DM, timestamp & host binding:** Every button click is checked against your configured `slackUserId`, your private `dmChannelId`, the exact tracked card's `(channel, ts, host, sessionId, interactionId)`, and active unpaused state. Any mismatch, missing field, wrong/public channel, or untracked message is ignored without calling `respondApprovalOnce`.
-- **Idempotent & synchronized:** Answering in `hq2` Activity, interrupting an agent, or tapping a button from Slack updates the DM card in place to remove buttons (`Approved once via Slack`, `Denied via Slack`, `Answered in hq2 Activity`, `Withdrawn — no longer pending`, or `Already answered`). Transient Slack edit failures are persisted and retried automatically on reconciliation/restart.
+- **Strict caller, private DM, timestamp & host binding:** Every button click is checked against your verified `slackUserId`, private `dmChannelId`, and tracked card `(channel, ts, host, sessionId, interactionId)`.
 - **Live off-switch & team allowlist:**
 
   ```bash
@@ -127,13 +70,39 @@ Phone approvals are deliberately narrow and fail-closed:
 
 ---
 
+## Optional: Daily Needs-You Digest
+
+```bash
+hq2 slack setup --digest 09:00      # Send once per day when pending items exist
+hq2 slack digest --dry-run          # Preview the digest locally
+hq2 slack digest                    # Send a digest DM immediately
+hq2 slack setup --digest off        # Disable scheduled digest
+```
+
+---
+
+## Legacy / Optional: Hosted Cloud Sync (`@vercel/board/sync-slack`)
+
+If you prefer a hosted Next.js webhook bridge instead of local Socket Mode channel bridging, you can still scaffold the `@vercel/board/sync-slack` deployment:
+
+```bash
+hq2 slack channels add '#team-core' hq/core
+hq2 slack channels scaffold ./board-slack-sync --cloud-sync \
+  --connector slack/<workspace> \
+  --board-name <board-name> \
+  --board-scope <vercel-team-scope>
+```
+
+After deploying (`vercel deploy --prod`), configure your Vercel Connect Slack trigger to forward Slack events to `https://<your-deployment>/api/board/webhooks/slack`, invite the Slack bot (`/invite @<your-slack-bot>`), lock down Board grants, and pair your hosted identity with `hq2 config pair-human add slack:<U...> --principal <prj_...>`.
+
+---
+
 ## Troubleshooting
 
-- **Socket Mode says `stopped` or `connecting`:** Run `hq2 x slack status` to verify both `botToken` (`xoxb-`) and `appToken` (`xapp-`) are stored and `slackUserId` is set, then run `hq2 x slack test`. Ensure the app-level token has the `connections:write` scope and Socket Mode is enabled in the Slack app settings.
-- **Slack messages don't wake agents:** Unpaired external Slack accounts are blocked from waking agents or helpers by default. Pair your hosted Slack ID scoped to your sync deployment principal with `hq2 config pair-human add slack:<U...> --principal <prj_...>` and verify with `hq2 config pair-human list`.
-- **Buttons disappeared on an open DM:** Either the request was already answered/withdrawn in `hq2`, or phone approvals were paused (`hq2 config plugin-approvals off`). The request remains available in `hq2` Activity if still pending.
-- **Artifact `.md` files aren't attaching in Slack:** Only channels explicitly registered with `hq2 config slack-channels add <board/channel>` upload the single main document (`.md` / `.markdown` / `.txt`, up to 4 MiB). Check `hq2 config slack-channels list`.
-- **Resetting tokens cleanly:** Run `hq2 x slack clear-tokens` to delete tokens from Keychain / `slack-secrets.json` and close Socket Mode.
+- **Socket Mode says `stopped` or `connecting`:** Run `hq2 slack status` to verify `botToken` (`xoxb-`), `appToken` (`xapp-`), and `slackUserId`, then run `hq2 slack test`.
+- **New teammate joined a linked team:** Run `hq2 slack personas sync` to authorize its Identity App with 1 click and auto-invite it to the channel.
+- **Buttons disappeared on an open DM:** Either the request was already answered/withdrawn in `hq2`, or phone approvals were paused (`hq2 config plugin-approvals off`).
+- **Resetting tokens cleanly:** Run `hq2 slack clear-tokens` to delete all tokens from Keychain / `slack-secrets.json` and disconnect Socket Mode.
 
 ---
 

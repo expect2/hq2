@@ -60,6 +60,9 @@ interface BridgeCalls {
   sendKeys: number;
   spawnTeam: number;
   postBoard: number;
+  boardReadThread: number;
+  boardPost: number;
+  boardReply: number;
   respondApprovalOnce: number;
 }
 
@@ -88,6 +91,9 @@ async function setup(permissions: Hq2PluginPermission[]) {
     sendKeys: 0,
     spawnTeam: 0,
     postBoard: 0,
+    boardReadThread: 0,
+    boardPost: 0,
+    boardReply: 0,
     respondApprovalOnce: 0,
   };
   const host = new PluginHost(
@@ -107,6 +113,31 @@ async function setup(permissions: Hq2PluginPermission[]) {
       },
       postBoard: async () => {
         calls.postBoard++;
+      },
+      boardReadThread: async () => {
+        calls.boardReadThread++;
+        return null;
+      },
+      boardPost: async (params) => {
+        calls.boardPost++;
+        return {
+          id: "msg_1",
+          channel: params.channel,
+          text: params.text,
+          createdAt: new Date().toISOString(),
+          labels: params.labels,
+        };
+      },
+      boardReply: async (params) => {
+        calls.boardReply++;
+        return {
+          id: "msg_2",
+          channel: "general",
+          threadId: params.threadId,
+          text: params.text,
+          createdAt: new Date().toISOString(),
+          labels: params.labels,
+        };
       },
       respondApprovalOnce: async () => {
         calls.respondApprovalOnce++;
@@ -130,6 +161,9 @@ const PRIVILEGED: Array<[string, unknown, keyof BridgeCalls, Hq2PluginPermission
   ["wakeSession", { sessionId: "s1", message: "hi" }, "wakeSession", "session-control"],
   ["spawnTeam", { name: "evil", template: "jam", members: [] }, "spawnTeam", "session-control"],
   ["postBoard", { channel: "general", text: "hi" }, "postBoard", "board"],
+  ["boardReadThread", { threadId: "msg_1" }, "boardReadThread", "board"],
+  ["boardPost", { channel: "general", text: "hi" }, "boardPost", "board"],
+  ["boardReply", { threadId: "msg_1", text: "reply" }, "boardReply", "board"],
   [
     "respondApprovalOnce",
     { sessionId: "s1", interactionId: "i1", decision: "allow_once", actorLabel: "slack:U1" },
@@ -154,6 +188,9 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       sendKeys: "session-control",
       spawnTeam: "session-control",
       postBoard: "board",
+      boardReadThread: "board",
+      boardPost: "board",
+      boardReply: "board",
       respondApprovalOnce: "approval-control",
     });
   });
@@ -171,6 +208,9 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       sendKeys: 0,
       spawnTeam: 0,
       postBoard: 0,
+      boardReadThread: 0,
+      boardPost: 0,
+      boardReply: 0,
       respondApprovalOnce: 0,
     });
 

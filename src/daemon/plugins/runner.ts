@@ -133,6 +133,21 @@ const ctx: ServerPluginContext = {
     return callHost("postBoard", { channel, text, labels });
   },
 
+  boardReadThread(threadId, options) {
+    assertPermission("board", "boardReadThread");
+    return callHost("boardReadThread", { threadId, options });
+  },
+
+  boardPost(params) {
+    assertPermission("board", "boardPost");
+    return callHost("boardPost", params);
+  },
+
+  boardReply(params) {
+    assertPermission("board", "boardReply");
+    return callHost("boardReply", params);
+  },
+
   respondApprovalOnce(params) {
     assertPermission("approval-control", "respondApprovalOnce");
     return callHost("respondApprovalOnce", params);
