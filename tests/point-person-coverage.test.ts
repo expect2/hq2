@@ -1811,4 +1811,135 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(recState.roleMessageAssignments?.[`${convId}::${post.message.id}`]?.status).toBe("dispatched");
     expect(recovered.workspaceStore.getLocalMessages(convId)[0]?.roleDelivery).toBeUndefined();
   });
+
+  it("Regression A50@8#1: two overlapping flushQueuedWakeups calls dispatch a queued role post at most once", async () => {
+    const home = makeTempHome("hq2-overlap-flush-");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const busyNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "working" };
+    seedState(home, { teams: [team], sessions: [pausedFable, busyNeon] });
+
+    const convId = teamConversationId(team.id);
+    const firstText = "Verify opening receipt once across overlapping flushes";
+    const { daemon } = createTestDaemon(home);
+    daemon.workspaceStore.setPointPerson(convId, pausedFable.id);
+
+    const post = await daemon.sendLocalConversationPost({ conversationId: convId, text: firstText });
+    expect(post.queuedSessionIds).toEqual([busyNeon.id]);
+
+    const liveState = (daemon as unknown as { state: Hq2DaemonState }).state;
+    const liveCover = liveState.sessions.find((s) => s.id === busyNeon.id)!;
+    liveCover.status = "completed";
+
+    let startedResolve!: () => void;
+    let releaseResolve!: () => void;
+    const started = new Promise<void>((r) => {
+      startedResolve = r;
+    });
+    const release = new Promise<void>((r) => {
+      releaseResolve = r;
+    });
+
+    type Renderer = {
+      renderThreadNotes(s: AgentSession, w: AgentSession["queuedWakeups"]): Promise<string>;
+    };
+    const renderer = daemon as unknown as Renderer;
+    const origRender = renderer.renderThreadNotes.bind(daemon);
+    vi.spyOn(renderer, "renderThreadNotes").mockImplementation(async (s, w) => {
+      const rendered = await origRender(s, w);
+      startedResolve();
+      await release;
+      return rendered;
+    });
+
+    const sentTexts: string[] = [];
+    vi.spyOn(daemon.protocolManager, "sendMessage").mockImplementation(async (_s, text) => {
+      sentTexts.push(text);
+      return { queued: false, steered: false };
+    });
+
+    const p1 = daemon.flushQueuedWakeups(busyNeon.id);
+    await started;
+    const p2 = daemon.flushQueuedWakeups(busyNeon.id);
+    releaseResolve();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    expect(r1).toBe(true);
+    expect(r2).toBe(false);
+    expect(sentTexts.filter((t) => t.includes(firstText))).toHaveLength(1);
+    expect(liveCover.queuedWakeups).toHaveLength(0);
+  });
+
+  it.each([true, false])(
+    "Regression A50@8#2: reply arriving during native flush stays reserved and delivers once on next flush (sameThread=%s)",
+    async (sameThread) => {
+      const home = makeTempHome("hq2-inflight-arrival-");
+      const { team, fable, neon } = makeTrio();
+      const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+      const busyNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "working" };
+      seedState(home, { teams: [team], sessions: [pausedFable, busyNeon] });
+
+      const convId = teamConversationId(team.id);
+      const firstText = "First queued role post before flush";
+      const laterText = "Second role post arriving mid-send";
+      const { daemon } = createTestDaemon(home);
+      daemon.workspaceStore.setPointPerson(convId, pausedFable.id);
+
+      const first = await daemon.sendLocalConversationPost({ conversationId: convId, text: firstText });
+      expect(first.queuedSessionIds).toEqual([busyNeon.id]);
+
+      const liveState = (daemon as unknown as { state: Hq2DaemonState }).state;
+      const liveCover = liveState.sessions.find((s) => s.id === busyNeon.id)!;
+      liveCover.status = "completed";
+
+      let enteredResolve!: () => void;
+      let releaseResolve!: () => void;
+      const entered = new Promise<void>((r) => {
+        enteredResolve = r;
+      });
+      const release = new Promise<void>((r) => {
+        releaseResolve = r;
+      });
+
+      const sentTexts: string[] = [];
+      vi.spyOn(daemon.protocolManager, "sendMessage").mockImplementation(async (_s, text) => {
+        sentTexts.push(text);
+        if (sentTexts.length === 1) {
+          liveCover.status = "working";
+          enteredResolve();
+          await release;
+        }
+        return { queued: false, steered: false };
+      });
+
+      const flush = daemon.flushQueuedWakeups(busyNeon.id);
+      await entered;
+
+      const second = await daemon.sendLocalConversationPost({
+        conversationId: convId,
+        threadId: sameThread ? first.message.id : undefined,
+        text: laterText,
+      });
+      expect(second.queuedSessionIds).toEqual([busyNeon.id]);
+
+      releaseResolve();
+      await flush;
+
+      // Original post must be retired & dispatched; newly arrived post must still be queued & reserved!
+      const outstandingIds = liveCover.queuedWakeups.flatMap((w) => w.messages?.map((m) => m.id) ?? []);
+      expect(outstandingIds).not.toContain(first.message.id);
+      expect(outstandingIds).toContain(second.message.id);
+      expect(liveState.roleMessageAssignments?.[`${convId}::${first.message.id}`]?.status).toBe("dispatched");
+      expect(liveState.roleMessageAssignments?.[`${convId}::${second.message.id}`]?.status).toBe("reserved");
+
+      liveCover.status = "completed";
+      await daemon.reconcileRoleAssignmentsAndHeldQueue();
+      await daemon.flushQueuedWakeups(busyNeon.id);
+
+      expect(sentTexts.filter((t) => t.includes(firstText))).toHaveLength(1);
+      expect(sentTexts.filter((t) => t.includes(laterText))).toHaveLength(1);
+      expect(liveCover.queuedWakeups).toHaveLength(0);
+      expect(liveState.roleMessageAssignments?.[`${convId}::${second.message.id}`]?.status).toBe("dispatched");
+    },
+  );
 });

@@ -392,6 +392,7 @@ export class Hq2Daemon {
   private readonly lastEffectivePointPersonByConv = new Map<string, string>();
   /** Prevents overlapping reconcile passes from double-sending a held role message while delivery is awaiting ack. */
   private readonly inFlightHeldMessageKeys = new Set<string>();
+  private readonly inFlightQueuedWakeupFlushes = new Set<string>();
   private roleReconcileInFlight = false;
   private roleReconcilePending = false;
   private readonly preToolUseSince = new Map<string, number>();
@@ -2354,6 +2355,7 @@ export class Hq2Daemon {
 
     for (const session of this.state.sessions) {
       if (onlySessionIds && !onlySessionIds.has(session.id)) continue;
+      if (this.inFlightQueuedWakeupFlushes.has(session.id)) continue;
       if (session.queuedWakeups.length === 0) continue;
 
       const unavailable =
@@ -13999,60 +14001,96 @@ export class Hq2Daemon {
    * its next merged turn. Nothing is removed until `commit`, and wakeups that arrive in
    * between stay pending.
    */
+  private cloneWakeupEvent(w: WakeupEvent): WakeupEvent {
+    return {
+      ...w,
+      ...(w.messages ? { messages: w.messages.map((m) => ({ ...m })) } : {}),
+    };
+  }
+
+  private cloneWakeupBatch(wakeups: readonly WakeupEvent[]): WakeupEvent[] {
+    return wakeups.map((w) => this.cloneWakeupEvent(w));
+  }
+
+  /**
+   * Retires ONLY the frozen source-message IDs (and wakeup IDs without message arrays) that were
+   * captured before render/send from the live `session.queuedWakeups`, preserving any same-thread
+   * or different-thread replies coalesced into `session.queuedWakeups` while a flush was in flight (A50@8).
+   */
+  private retireFlushedWakeupBatch(session: AgentSession, frozenBatch: readonly WakeupEvent[]): void {
+    const sentWakeupIds = new Set<string>();
+    const sentMessageIds = new Set<string>();
+    for (const w of frozenBatch) {
+      sentWakeupIds.add(w.id);
+      if (w.messageId?.trim()) sentMessageIds.add(w.messageId.trim());
+      for (const m of w.messages ?? []) {
+        if (m.id?.trim()) sentMessageIds.add(m.id.trim());
+      }
+    }
+
+    const nextQueue: WakeupEvent[] = [];
+    for (const q of session.queuedWakeups) {
+      if (q.messages && q.messages.length > 0) {
+        const unsent = q.messages.filter((m) => {
+          const mid = m.id?.trim();
+          return mid ? !sentMessageIds.has(mid) : !sentWakeupIds.has(q.id);
+        });
+        if (unsent.length === 0) continue;
+        if (unsent.length === q.messages.length) {
+          nextQueue.push(q);
+        } else {
+          const last = unsent[unsent.length - 1]!;
+          nextQueue.push({
+            ...q,
+            messages: unsent.map((m) => ({ ...m })),
+            count: unsent.length,
+            messageId: last.id,
+            author: last.author || q.author,
+            summary: last.text.replace(/\s+/g, " ").trim().slice(0, 140) || q.summary,
+            receivedAt: last.createdAt || q.receivedAt,
+          });
+        }
+      } else {
+        const qMsgId = q.messageId?.trim();
+        if (sentWakeupIds.has(q.id) || (qMsgId && sentMessageIds.has(qMsgId))) {
+          continue;
+        }
+        nextQueue.push(q);
+      }
+    }
+    session.queuedWakeups = nextQueue;
+  }
+
   private async takePendingThreadNotes(
     sessionId: string,
   ): Promise<{ text: string; commit(): void } | null> {
+    if (this.inFlightQueuedWakeupFlushes.has(sessionId)) return null;
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session || session.desiredState !== "running") return null;
     if (session.runtimeMode !== "protocol" || session.queuedWakeups.length === 0) return null;
 
-    const takenAt = new Date().toISOString();
-    const taken = session.queuedWakeups.map((w) => ({
-      threadId: w.threadId,
-      channel: w.channel,
-      count: w.count ?? 1,
-      addressedToRole: Boolean(w.addressedToRole),
-      roleConversationId: w.roleConversationId,
-      event: {
-        ...w,
-        messages: w.messages ? [...w.messages] : undefined,
-      },
-    }));
-    const lastTaken = taken[taken.length - 1];
-    const text = await this.renderThreadNotes(session, session.queuedWakeups);
+    const batch = this.cloneWakeupBatch(session.queuedWakeups);
+    const lastTaken = batch[batch.length - 1];
+    const text = await this.renderThreadNotes(session, batch);
     if (!text) return null;
 
     return {
       text,
       commit: () => {
-        for (const t of taken) {
-          this.markRoleWakeupDispatched(session.id, t.event);
-          if (t.event.addressedToRole) {
-            const ids: string[] = [wakeupOutboxKey(t.event)];
-            for (const m of t.event.messages ?? []) {
+        this.retireFlushedWakeupBatch(session, batch);
+        for (const w of batch) {
+          this.markRoleWakeupDispatched(session.id, w);
+          if (w.addressedToRole) {
+            const ids: string[] = [wakeupOutboxKey(w)];
+            for (const m of w.messages ?? []) {
               if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
             }
             this.teleportCoordinator.recordDeliveredIds(session.id, ids);
           }
-          const idx = session.queuedWakeups.findIndex(
-            (w) =>
-              w.threadId === t.threadId &&
-              Boolean(w.addressedToRole) === t.addressedToRole &&
-              w.roleConversationId === t.roleConversationId,
-          );
-          if (idx < 0) continue;
-          const current = session.queuedWakeups[idx]!;
-          const remaining = (current.count ?? 1) - t.count;
-          if (remaining <= 0) {
-            session.queuedWakeups.splice(idx, 1);
-          } else {
-            current.count = remaining;
-            current.receivedAt = takenAt;
-          }
         }
-        session.statusDetail = `Wakeup (${taken.length})`;
+        session.statusDetail = `Wakeup (${batch.length})`;
         const distinctThreadIds = [
-          ...new Set(taken.map((t) => t.threadId.trim()).filter(Boolean)),
+          ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
         ];
         if (lastTaken) {
           session.activeBoardThreadId = lastTaken.threadId;
@@ -14069,142 +14107,148 @@ export class Hq2Daemon {
   async flushQueuedWakeups(sessionId: string): Promise<boolean> {
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session) return false;
-    if (this.isSessionTeleportFenced(session)) return false;
-    const inProtocol = session.runtimeMode === "protocol";
-    const hasQueuedWakeups = session.queuedWakeups.length > 0;
-    const hasQueuedInteractiveDms =
-      !inProtocol && this.protocolManager.getQueuedCount(session.id) > 0;
-    if (!hasQueuedWakeups && !hasQueuedInteractiveDms) return false;
-    this.syncClaudeControlModel(session);
-    if (this.isSessionQuotaPaused(session.id)) return false;
-    if (inProtocol) {
-      if (
-        session.status !== "completed" ||
-        this.protocolManager.isBusy(session.id) ||
-        this.protocolManager.isDraining(session.id)
-      ) {
+    if (this.inFlightQueuedWakeupFlushes.has(sessionId)) return false;
+    this.inFlightQueuedWakeupFlushes.add(sessionId);
+    try {
+      if (this.isSessionTeleportFenced(session)) return false;
+      const inProtocol = session.runtimeMode === "protocol";
+      const hasQueuedWakeups = session.queuedWakeups.length > 0;
+      const hasQueuedInteractiveDms =
+        !inProtocol && this.protocolManager.getQueuedCount(session.id) > 0;
+      if (!hasQueuedWakeups && !hasQueuedInteractiveDms) return false;
+      this.syncClaudeControlModel(session);
+      if (this.isSessionQuotaPaused(session.id)) return false;
+      if (inProtocol) {
+        if (
+          session.status !== "completed" ||
+          this.protocolManager.isBusy(session.id) ||
+          this.protocolManager.isDraining(session.id)
+        ) {
+          return false;
+        }
+      } else {
+        if (session.status !== "completed" || session.attachedClients > 0) return false;
+        if (!(await this.tmux.hasSession(session.tmuxSession))) return false;
+        if (hasQueuedInteractiveDms) {
+          if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+            this.protocolManager.syncFromDisk(session, 160);
+            await this.tmux.killSession(session.tmuxSession);
+            session.runtimeMode = "protocol";
+            this.saveState();
+            this.broadcast({ type: "session.updated", session });
+            await this.protocolManager.drainQueue(session.id);
+            return true;
+          }
+          const queuedPrompts = this.protocolManager.takeQueuedPrompts(session.id);
+          if (queuedPrompts.length > 0) {
+            const combined = queuedPrompts.map((q) => q.text).join("\n\n");
+            await this.tmux.sendText(session.tmuxSession, combined, true);
+            session.status = "working";
+            session.lastActivityAt = new Date().toISOString();
+            this.saveState();
+            this.broadcast({ type: "session.updated", session });
+            return true;
+          }
+        }
+      }
+
+      // Deep-clone queued batch WITHOUT splicing or marking `"dispatched"` before native transport
+      // acceptance so (a) pre-acceptance transport errors stay retryable and (b) same-thread or
+      // different-thread replies coalesced into `session.queuedWakeups` while in flight are NEVER
+      // mutated into this batch or prematurely marked `"dispatched"` (A50@7, A50@8).
+      const batch = this.cloneWakeupBatch(session.queuedWakeups);
+      const distinctThreadIds = [
+        ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
+      ];
+      const activeThreadIds = distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
+      const lastBatch = batch[batch.length - 1];
+      const lastChannel = lastBatch?.channel.trim().replace(/^#/, "") || undefined;
+      const promptText = await this.renderThreadNotes(session, batch);
+
+      if (!promptText) {
+        this.retireFlushedWakeupBatch(session, batch);
+        this.saveState();
         return false;
       }
-    } else {
-      if (session.status !== "completed" || session.attachedClients > 0) return false;
-      if (!(await this.tmux.hasSession(session.tmuxSession))) return false;
-      if (hasQueuedInteractiveDms) {
-        if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
-          this.protocolManager.syncFromDisk(session, 160);
-          await this.tmux.killSession(session.tmuxSession);
-          session.runtimeMode = "protocol";
-          this.saveState();
-          this.broadcast({ type: "session.updated", session });
-          await this.protocolManager.drainQueue(session.id);
-          return true;
-        }
-        const queuedPrompts = this.protocolManager.takeQueuedPrompts(session.id);
-        if (queuedPrompts.length > 0) {
-          const combined = queuedPrompts.map((q) => q.text).join("\n\n");
-          await this.tmux.sendText(session.tmuxSession, combined, true);
-          session.status = "working";
-          session.lastActivityAt = new Date().toISOString();
-          this.saveState();
-          this.broadcast({ type: "session.updated", session });
-          return true;
-        }
-      }
-    }
 
-    // Snapshot queued batch WITHOUT splicing or marking `"dispatched"` before native transport
-    // acceptance so pre-acceptance transport errors keep the payload durably retryable across
-    // subsequent flushes and daemon restarts (A50@7).
-    const batch = [...session.queuedWakeups];
-    const batchIds = new Set(batch.map((w) => w.id));
-    const distinctThreadIds = [
-      ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
-    ];
-    const activeThreadIds = distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
-    const lastBatch = batch[batch.length - 1];
-    const lastChannel = lastBatch?.channel.trim().replace(/^#/, "") || undefined;
-    const promptText = await this.renderThreadNotes(session, batch);
-
-    if (!promptText) {
-      session.queuedWakeups = session.queuedWakeups.filter((w) => !batchIds.has(w.id));
-      this.saveState();
-      return false;
-    }
-
-    const commitFlushedBatch = () => {
-      // Remove ONLY the accepted batch items from the live queue (preserving any newly arrived
-      // wakeups appended while awaiting transport acceptance), then persist `"dispatched"` in
-      // `state.json` BEFORE clearing `workspace.json` `roleDelivery` markers.
-      session.queuedWakeups = session.queuedWakeups.filter((w) => !batchIds.has(w.id));
-      for (const w of batch) {
-        this.markRoleWakeupDispatched(session.id, w);
-        if (w.addressedToRole) {
-          const ids: string[] = [wakeupOutboxKey(w)];
-          for (const m of w.messages ?? []) {
-            if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+      const commitFlushedBatch = () => {
+        // Retire ONLY the frozen sent message IDs from the live queue (preserving any newly arrived
+        // same-thread or different-thread wakeups), then persist `"dispatched"` in `state.json`
+        // BEFORE clearing `workspace.json` `roleDelivery` markers.
+        this.retireFlushedWakeupBatch(session, batch);
+        for (const w of batch) {
+          this.markRoleWakeupDispatched(session.id, w);
+          if (w.addressedToRole) {
+            const ids: string[] = [wakeupOutboxKey(w)];
+            for (const m of w.messages ?? []) {
+              if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+            }
+            this.teleportCoordinator.recordDeliveredIds(session.id, ids);
           }
-          this.teleportCoordinator.recordDeliveredIds(session.id, ids);
         }
-      }
-      this.saveState();
-      this.broadcast({ type: "session.updated", session });
-    };
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+      };
 
-    if (inProtocol) {
-      const prevDetail = session.statusDetail;
-      const prevThreadId = session.activeBoardThreadId;
-      const prevThreadIds = session.activeBoardThreadIds;
-      const prevChannel = session.activeBoardChannel;
+      if (inProtocol) {
+        const prevDetail = session.statusDetail;
+        const prevThreadId = session.activeBoardThreadId;
+        const prevThreadIds = session.activeBoardThreadIds;
+        const prevChannel = session.activeBoardChannel;
+        session.statusDetail = `Wakeup (${batch.length})`;
+        session.activeBoardThreadId = lastBatch?.threadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = lastChannel;
+        try {
+          await this.protocolManager.sendMessage(session, promptText);
+        } catch (err) {
+          session.statusDetail = prevDetail;
+          session.activeBoardThreadId = prevThreadId;
+          session.activeBoardThreadIds = prevThreadIds;
+          session.activeBoardChannel = prevChannel;
+          this.saveState();
+          throw err;
+        }
+        commitFlushedBatch();
+        return true;
+      }
+
+      if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+        await this.tmux.killSession(session.tmuxSession);
+        session.runtimeMode = "protocol";
+        session.statusDetail = `Wakeup (${batch.length})`;
+        session.activeBoardThreadId = lastBatch?.threadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = lastChannel;
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        try {
+          await this.protocolManager.sendMessage(session, promptText);
+        } catch (err) {
+          this.saveState();
+          throw err;
+        }
+        commitFlushedBatch();
+        return true;
+      }
+
+      try {
+        await this.tmux.sendText(session.tmuxSession, promptText, true);
+      } catch (err) {
+        this.saveState();
+        throw err;
+      }
+      session.status = "working";
       session.statusDetail = `Wakeup (${batch.length})`;
       session.activeBoardThreadId = lastBatch?.threadId;
       session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = lastChannel;
-      try {
-        await this.protocolManager.sendMessage(session, promptText);
-      } catch (err) {
-        session.statusDetail = prevDetail;
-        session.activeBoardThreadId = prevThreadId;
-        session.activeBoardThreadIds = prevThreadIds;
-        session.activeBoardChannel = prevChannel;
-        this.saveState();
-        throw err;
-      }
+      session.lastActivityAt = new Date().toISOString();
       commitFlushedBatch();
       return true;
+    } finally {
+      this.inFlightQueuedWakeupFlushes.delete(sessionId);
     }
-
-    if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
-      await this.tmux.killSession(session.tmuxSession);
-      session.runtimeMode = "protocol";
-      session.statusDetail = `Wakeup (${batch.length})`;
-      session.activeBoardThreadId = lastBatch?.threadId;
-      session.activeBoardThreadIds = activeThreadIds;
-      session.activeBoardChannel = lastChannel;
-      this.saveState();
-      this.broadcast({ type: "session.updated", session });
-      try {
-        await this.protocolManager.sendMessage(session, promptText);
-      } catch (err) {
-        this.saveState();
-        throw err;
-      }
-      commitFlushedBatch();
-      return true;
-    }
-
-    try {
-      await this.tmux.sendText(session.tmuxSession, promptText, true);
-    } catch (err) {
-      this.saveState();
-      throw err;
-    }
-    session.status = "working";
-    session.statusDetail = `Wakeup (${batch.length})`;
-    session.activeBoardThreadId = lastBatch?.threadId;
-    session.activeBoardThreadIds = activeThreadIds;
-    session.activeBoardChannel = lastChannel;
-    session.lastActivityAt = new Date().toISOString();
-    commitFlushedBatch();
-    return true;
   }
 
   private async buildHarnessLaunch(
