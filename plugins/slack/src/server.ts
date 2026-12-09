@@ -13,6 +13,7 @@ import {
   type SlackCardPayload,
 } from "./cards.js";
 import {
+  MAX_INBOUND_DELIVERIES,
   MAX_OUTBOUND_DELIVERIES,
   MAX_PROCESSED_SLACK_EVENTS,
   MAX_THREAD_BINDINGS,
@@ -45,6 +46,7 @@ import type {
   SlackAgentIdentityStatus,
   SlackBridgeTransport,
   SlackDaemonEvent,
+  SlackInboundDelivery,
   SlackOutboundDelivery,
   SlackPairingChallenge,
   SlackPendingInteractionItem,
@@ -104,6 +106,7 @@ function defaultConfig(): SlackPluginConfig {
     agentIdentities: {},
     threadBindings: {},
     processedSlackEvents: {},
+    inboundDeliveries: {},
     outboundDeliveries: {},
   };
 }
@@ -196,6 +199,7 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
             item.transport === "cloud_sync" || item.transport === "local_socket"
               ? item.transport
               : "local_socket",
+          pausedAwaitingCloudDisable: item.pausedAwaitingCloudDisable === true,
           readiness: item.readiness === "ready" || item.readiness === "partial" ? item.readiness : undefined,
           pendingAgentNames: Array.isArray(item.pendingAgentNames)
             ? item.pendingAgentNames.filter((n): n is string => typeof n === "string")
@@ -290,6 +294,35 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
   }
   const processedSlackEvents = trimBoundedRecord(rawProcessed, MAX_PROCESSED_SLACK_EVENTS);
 
+  const rawInbound: Record<string, SlackInboundDelivery> = {};
+  if (
+    obj.inboundDeliveries &&
+    typeof obj.inboundDeliveries === "object" &&
+    !Array.isArray(obj.inboundDeliveries)
+  ) {
+    for (const [k, v] of Object.entries(obj.inboundDeliveries as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.slackChannelId === "string" &&
+        typeof item.ts === "string" &&
+        (item.status === "submitting" || item.status === "delivered" || item.status === "uncertain")
+      ) {
+        rawInbound[k] = {
+          slackChannelId: item.slackChannelId,
+          ts: item.ts,
+          threadTs: typeof item.threadTs === "string" ? item.threadTs : undefined,
+          eventId: typeof item.eventId === "string" ? item.eventId : undefined,
+          status: item.status,
+          hq2MessageId: typeof item.hq2MessageId === "string" ? item.hq2MessageId : undefined,
+          hq2ThreadId: typeof item.hq2ThreadId === "string" ? item.hq2ThreadId : undefined,
+          updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+  }
+  const inboundDeliveries = trimBoundedRecord(rawInbound, MAX_INBOUND_DELIVERIES);
+
   const rawOutbound: Record<string, SlackOutboundDelivery> = {};
   if (
     obj.outboundDeliveries &&
@@ -376,6 +409,7 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
     agentIdentities,
     threadBindings,
     processedSlackEvents,
+    inboundDeliveries,
     outboundDeliveries,
     ...(pairingChallenge ? { pairingChallenge } : {}),
   };
@@ -1625,7 +1659,7 @@ export function createSlackPluginRuntime(
           ? summary.teamLinks
               .map(
                 (l) =>
-                  `${l.teamName} <-> ${l.slackChannelName ? `#${l.slackChannelName.replace(/^#/, "")}` : l.slackChannelId} [${l.transport ?? "local_socket"}${l.readiness ? `, ${l.readiness}` : ""}${l.pendingAgentNames && l.pendingAgentNames.length > 0 ? `: pending ${l.pendingAgentNames.join(", ")}` : ""}]`,
+                  `${l.teamName} <-> ${l.slackChannelName ? `#${l.slackChannelName.replace(/^#/, "")}` : l.slackChannelId} [${l.transport ?? "local_socket"}${l.pausedAwaitingCloudDisable ? ", paused: awaiting cloud disable" : ""}${l.readiness ? `, ${l.readiness}` : ""}${l.pendingAgentNames && l.pendingAgentNames.length > 0 ? `: pending ${l.pendingAgentNames.join(", ")}` : ""}]`,
               )
               .join(", ")
           : "none"
@@ -1652,6 +1686,37 @@ export function createSlackPluginRuntime(
       }`,
     ];
     return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+  }
+
+  function normalizeTransportArg(raw?: string): SlackBridgeTransport | null {
+    const clean = raw?.trim().toLowerCase();
+    if (clean === "local" || clean === "local_socket") return "local_socket";
+    if (clean === "cloud" || clean === "cloud_sync") return "cloud_sync";
+    return null;
+  }
+
+  async function handleTransportCli(args: string[]): Promise<SlackCliResult> {
+    const boardCh = args[0]?.trim();
+    const transport = normalizeTransportArg(args[1]);
+    const confirmCloudDisabled = args.includes("--confirm-cloud-disabled");
+    if (!boardCh || !transport) {
+      throw new Error(
+        "Usage: hq2 slack transport <board/channel> <local|local_socket|cloud|cloud_sync> [--confirm-cloud-disabled]",
+      );
+    }
+    const res = await bridge.setChannelTransport(boardCh, transport, { confirmCloudDisabled });
+    if (res.transport === "local_socket" && !res.pausedAwaitingCloudDisable) {
+      await bridge.replayOutboundBoundThreads();
+    }
+    const pauseNote = res.pausedAwaitingCloudDisable
+      ? " (paused awaiting cloud disable; disable your Vercel cloud sync deployment, then run `hq2 slack transport " +
+        res.boardChannel +
+        " local --confirm-cloud-disabled`)"
+      : "";
+    return {
+      exitCode: 0,
+      stdout: `Set transport for ${res.boardChannel} to ${res.transport}${pauseNote}.\n`,
+    };
   }
 
   async function handleChannelsCli(args: string[]): Promise<SlackCliResult> {
@@ -1703,21 +1768,7 @@ export function createSlackPluginRuntime(
     }
 
     if (action === "transport") {
-      const boardCh = args[1]?.trim();
-      const rawTransport = args[2]?.trim();
-      if (
-        !boardCh ||
-        (rawTransport !== "local_socket" && rawTransport !== "cloud_sync")
-      ) {
-        throw new Error(
-          "Usage: hq2 slack channels transport <board/channel> <local_socket|cloud_sync>",
-        );
-      }
-      const res = await bridge.setChannelTransport(boardCh, rawTransport);
-      return {
-        exitCode: 0,
-        stdout: `Set transport for ${res.boardChannel} to ${res.transport}.\n`,
-      };
+      return await handleTransportCli(args.slice(1));
     }
 
     if (action === "scaffold") {
@@ -1991,6 +2042,8 @@ export function createSlackPluginRuntime(
           return await handleUnlinkCli(rest);
         case "personas":
           return await handlePersonasCli(rest);
+        case "transport":
+          return await handleTransportCli(rest);
         case "channels":
           return await handleChannelsCli(rest);
         case "digest":
@@ -2060,6 +2113,7 @@ export function createSlackPluginRuntime(
         hasAppToken: Boolean(tokens.appToken),
         hasConfigToken: Boolean(tokens.configRefreshToken || tokens.configAccessToken),
         configTokenExpiresAt: tokens.configTokenExpiresAt ?? null,
+        connector: config.connector ?? null,
         channelMappings: config.channelMappings,
         teamLinks: Object.values(config.teamLinks ?? {}),
         agentIdentities: Object.values(config.agentIdentities ?? {}),
@@ -2129,13 +2183,39 @@ export function createSlackPluginRuntime(
     ctx.registerRpc("slack.confirmPairing", async (raw) => {
       const p = (raw ?? {}) as
         | { mode: "oauth"; userId: string; teamId?: string }
-        | { mode: "challenge" };
+        | {
+            mode: "challenge";
+            expectedCode?: string;
+            expectedUserId?: string;
+            expectedTeamId?: string;
+          };
+      const oldCards = Object.values(config.activeCards);
       const prevUser = config.slackUserId;
       const result = await bridge.confirmPairing(p);
       if (prevUser !== result.slackUserId) {
         recipientGeneration++;
       }
+      if (result.recipientChanged) {
+        config.activeCards = {};
+        config.recentSettledCards = {};
+        await saveConfig();
+        const existingTokens = await secretStore.load().catch(() => ({} as SlackTokens));
+        if (existingTokens.botToken && oldCards.length > 0) {
+          for (const card of oldCards) {
+            await updateCardInPlace(
+              existingTokens.botToken,
+              card.channel,
+              card.ts,
+              buildPausedApprovalCard(card.summary),
+            );
+          }
+        }
+      }
       await syncSocketConnection();
+      const activeTokens = await secretStore.load().catch(() => ({} as SlackTokens));
+      if (config.slackUserId && activeTokens.botToken) {
+        await reconcilePendingInteractions();
+      }
       return result;
     });
 
@@ -2147,6 +2227,8 @@ export function createSlackPluginRuntime(
         slackChannelId: string;
         slackChannelName?: string;
         transport?: SlackBridgeTransport;
+        pausedAwaitingCloudDisable?: boolean;
+        confirmCloudDisabled?: boolean;
       };
       const link = await bridge.linkTeam(p);
       await syncSocketConnection();
@@ -2154,8 +2236,18 @@ export function createSlackPluginRuntime(
     });
 
     ctx.registerRpc("slack.setChannelTransport", async (raw) => {
-      const p = raw as { boardChannel: string; transport: SlackBridgeTransport };
-      return await bridge.setChannelTransport(String(p?.boardChannel ?? ""), p.transport);
+      const p = raw as {
+        boardChannel: string;
+        transport: SlackBridgeTransport;
+        confirmCloudDisabled?: boolean;
+      };
+      const res = await bridge.setChannelTransport(String(p?.boardChannel ?? ""), p.transport, {
+        confirmCloudDisabled: Boolean(p?.confirmCloudDisabled),
+      });
+      if (res.transport === "local_socket" && !res.pausedAwaitingCloudDisable) {
+        await bridge.replayOutboundBoundThreads();
+      }
+      return res;
     });
 
     ctx.registerRpc("slack.unlinkTeam", async (raw) => {

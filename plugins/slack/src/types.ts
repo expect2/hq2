@@ -97,6 +97,8 @@ export interface SlackTeamLink {
   linkedAt: string;
   lastHistoryTs?: string;
   transport?: SlackBridgeTransport;
+  /** True when migrating an existing deployed cloud-sync mapping until the operator confirms cloud sync is disabled. */
+  pausedAwaitingCloudDisable?: boolean;
   readiness?: "ready" | "partial";
   pendingAgentNames?: string[];
   lastCoverageGap?: string;
@@ -135,6 +137,17 @@ export interface SlackThreadBinding {
   teamId: string;
   boardChannel: string;
   lastSeenReplyTs?: string;
+  updatedAt: string;
+}
+
+export interface SlackInboundDelivery {
+  slackChannelId: string;
+  ts: string;
+  threadTs?: string;
+  eventId?: string;
+  status: "submitting" | "delivered" | "uncertain";
+  hq2MessageId?: string;
+  hq2ThreadId?: string;
   updatedAt: string;
 }
 
@@ -217,6 +230,8 @@ export interface SlackPluginConfig {
   threadBindings?: Record<string, SlackThreadBinding>;
   /** Bounded dedupe map of processed Slack event keys (`${channel}:${ts}` and `event:${eventId}`) -> ISO timestamp. */
   processedSlackEvents?: Record<string, string>;
+  /** Write-ahead inbound delivery ledger keyed by `${slackChannelId}:${ts}` preventing duplicate Board roots on lost responses. */
+  inboundDeliveries?: Record<string, SlackInboundDelivery>;
   /** Write-ahead outbound delivery ledger keyed by `hq2MessageId`. */
   outboundDeliveries?: Record<string, SlackOutboundDelivery>;
   /** Short-lived operator pairing challenge. */

@@ -74,6 +74,7 @@ interface SlackPluginRpcState {
   hasBotToken?: boolean;
   hasAppToken?: boolean;
   hasConfigToken?: boolean;
+  connector?: string | null;
   channelMappings?: SlackChannelMapping[];
   teamLinks?: SlackTeamLink[];
   agentIdentities?: SlackAgentIdentity[];
@@ -359,78 +360,7 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
         await promptSecret("App Configuration Refresh Token (xoxe-..., or Enter for manual): ")
       ).trim();
 
-      if (rawRefresh && oauthServer) {
-        const validatedRefresh = validateConfigRefreshToken(rawRefresh);
-        const rotated = await api.rotateConfigToken(validatedRefresh);
-        configAccessToken = rotated.token;
-        configRefreshToken = rotated.refreshToken;
-        configTokenExpiresAt = rotated.expiresAt;
-        const expectedHubTeamId = rotated.teamId || workspaceTeamId;
-        if (expectedHubTeamId) workspaceTeamId = expectedHubTeamId;
-
-        const hubManifest = buildSlackAppManifest({
-          redirectUrls: [oauthServer.redirectUri],
-        });
-        const created = await api.createAppFromManifest(configAccessToken, hubManifest);
-        hubAppId = created.appId;
-
-        const flow = oauthServer.createFlow({
-          expectedAppId: created.appId,
-          expectedWorkspaceTeamId: expectedHubTeamId,
-        });
-        const authorizeUrl = buildSlackOAuthAuthorizeUrl({
-          clientId: created.credentials.clientId,
-          scopes: hubManifest.oauth_config.scopes.bot,
-          redirectUri: oauthServer.redirectUri,
-          state: flow.state,
-        });
-
-        out("");
-        out(`Created @hq2 app (${hubAppId}). Click Allow in your browser to install it:`);
-        out(`  ${authorizeUrl}`);
-        await openUrl(authorizeUrl);
-
-        try {
-          const { code, metadata } = await flow.waitForCode(oauthTimeoutMs);
-          const exchanged = await api.exchangeOAuthCode({
-            clientId: created.credentials.clientId,
-            clientSecret: created.credentials.clientSecret,
-            code,
-            redirectUri: oauthServer.redirectUri,
-          });
-          if (
-            metadata.expectedWorkspaceTeamId &&
-            exchanged.teamId &&
-            exchanged.teamId !== metadata.expectedWorkspaceTeamId
-          ) {
-            throw new CrossWorkspaceOAuthError(metadata.expectedWorkspaceTeamId, exchanged.teamId);
-          }
-          hubBotToken = validateBotToken(exchanged.accessToken);
-          hubBotUserId = exchanged.botUserId;
-          workspaceTeamId = exchanged.teamId || workspaceTeamId;
-          workspaceTeamName = exchanged.teamName;
-          oauthAuthedUserId = exchanged.authedUserId;
-          mode = "oauth";
-          out(`Authorized @hq2 in workspace ${workspaceTeamName ?? workspaceTeamId ?? "(unknown)"}.`);
-        } catch (oauthErr) {
-          // Cross-workspace mismatch MUST abort fail-closed and preserve existing paired recipient!
-          if (oauthErr instanceof CrossWorkspaceOAuthError) {
-            throw oauthErr;
-          }
-          const msg = oauthErr instanceof Error ? oauthErr.message : String(oauthErr);
-          out(`Localhost OAuth did not complete (${redactSecretsInText(msg)}). Falling back to manual bot token paste.`);
-          const manualBot = await promptSecret("Paste @hq2 Bot User OAuth Token (xoxb-...): ");
-          hubBotToken = validateBotToken(manualBot);
-          mode = "manual";
-        }
-
-        out("");
-        out(`Now create @hq2's single Socket Mode App-Level Token (scope: connections:write):`);
-        out(`  https://api.slack.com/apps/${hubAppId}/general`);
-        out("  Basic Information -> App-Level Tokens -> Generate Token and Scopes -> connections:write");
-        const rawAppToken = await promptSecret("App-Level Token (xapp-...): ");
-        hubAppToken = validateAppToken(rawAppToken);
-      } else {
+      const runManualHubTokenEntry = async (): Promise<void> => {
         mode = "manual";
         const manifest = buildSlackAppManifest(
           oauthServer ? { redirectUrls: [oauthServer.redirectUri] } : undefined,
@@ -446,6 +376,113 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
         hubBotToken = validateBotToken(rawBot);
         const rawApp = await promptSecret("App-Level Token (xapp-...): ");
         hubAppToken = validateAppToken(rawApp);
+      };
+
+      if (rawRefresh && oauthServer) {
+        const validatedRefresh = validateConfigRefreshToken(rawRefresh);
+        const rotated = await api.rotateConfigToken(validatedRefresh);
+        configAccessToken = rotated.token;
+        configRefreshToken = rotated.refreshToken;
+        configTokenExpiresAt = rotated.expiresAt;
+        const expectedHubTeamId = rotated.teamId || workspaceTeamId;
+        if (expectedHubTeamId) workspaceTeamId = expectedHubTeamId;
+
+        // IMMEDIATELY persist rotated config refresh + access tokens BEFORE calling apps.manifest.create
+        // so rotated single-use refresh tokens are NEVER lost if manifest creation fails!
+        await deps.client.call("plugin.rpc", {
+          pluginId: "slack",
+          method: "slack.saveHubSetup",
+          params: {
+            configAccessToken,
+            configRefreshToken,
+            configTokenExpiresAt,
+            ...(!priorState.workspaceTeamId && rotated.teamId
+              ? { workspaceTeamId: rotated.teamId }
+              : {}),
+          },
+        });
+
+        const hubManifest = buildSlackAppManifest({
+          redirectUrls: [oauthServer.redirectUri],
+        });
+        let created: { appId: string; credentials: { clientId: string; clientSecret: string } } | null =
+          null;
+        try {
+          created = await api.createAppFromManifest(configAccessToken, hubManifest);
+        } catch (manifestErr) {
+          const msg = manifestErr instanceof Error ? manifestErr.message : String(manifestErr);
+          out(
+            `Automated @hq2 app creation was refused (${redactSecretsInText(msg)}). Rotated config token was saved; falling back to manual token entry (existing pairing preserved).`,
+          );
+          await runManualHubTokenEntry();
+        }
+
+        if (created) {
+          hubAppId = created.appId;
+
+          const flow = oauthServer.createFlow({
+            expectedAppId: created.appId,
+            expectedWorkspaceTeamId: expectedHubTeamId,
+          });
+          const authorizeUrl = buildSlackOAuthAuthorizeUrl({
+            clientId: created.credentials.clientId,
+            scopes: hubManifest.oauth_config.scopes.bot,
+            redirectUri: oauthServer.redirectUri,
+            state: flow.state,
+          });
+
+          out("");
+          out(`Created @hq2 app (${hubAppId}). Click Allow in your browser to install it:`);
+          out(`  ${authorizeUrl}`);
+          await openUrl(authorizeUrl);
+
+          try {
+            const { code, metadata } = await flow.waitForCode(oauthTimeoutMs);
+            const exchanged = await api.exchangeOAuthCode({
+              clientId: created.credentials.clientId,
+              clientSecret: created.credentials.clientSecret,
+              code,
+              redirectUri: oauthServer.redirectUri,
+            });
+            if (
+              metadata.expectedWorkspaceTeamId &&
+              exchanged.teamId &&
+              exchanged.teamId !== metadata.expectedWorkspaceTeamId
+            ) {
+              throw new CrossWorkspaceOAuthError(metadata.expectedWorkspaceTeamId, exchanged.teamId);
+            }
+            hubBotToken = validateBotToken(exchanged.accessToken);
+            hubBotUserId = exchanged.botUserId;
+            workspaceTeamId = exchanged.teamId || workspaceTeamId;
+            workspaceTeamName = exchanged.teamName;
+            oauthAuthedUserId = exchanged.authedUserId;
+            mode = "oauth";
+            out(`Authorized @hq2 in workspace ${workspaceTeamName ?? workspaceTeamId ?? "(unknown)"}.`);
+          } catch (oauthErr) {
+            // Cross-workspace mismatch MUST abort fail-closed and preserve existing paired recipient!
+            if (oauthErr instanceof CrossWorkspaceOAuthError) {
+              throw oauthErr;
+            }
+            const msg = oauthErr instanceof Error ? oauthErr.message : String(oauthErr);
+            out(`Localhost OAuth did not complete (${redactSecretsInText(msg)}). Falling back to manual bot token paste.`);
+            const manualBot = await promptSecret("Paste @hq2 Bot User OAuth Token (xoxb-...): ");
+            hubBotToken = validateBotToken(manualBot);
+            mode = "manual";
+          }
+
+          out("");
+          out(`Now create @hq2's single Socket Mode App-Level Token (scope: connections:write):`);
+          out(`  https://api.slack.com/apps/${hubAppId}/general`);
+          out("  Basic Information -> App-Level Tokens -> Generate Token and Scopes -> connections:write");
+          const rawAppToken = await promptSecret("App-Level Token (xapp-...): ");
+          hubAppToken = validateAppToken(rawAppToken);
+        }
+      } else {
+        await runManualHubTokenEntry();
+      }
+
+      if (!hubBotToken || !hubAppToken) {
+        throw new Error("Hub bot token and app token are required.");
       }
 
       // Verify hub bot token with auth.test (also check cross-workspace if prior workspace pinned)
@@ -541,7 +578,12 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
           const res = await deps.client.call<{ slackUserId: string }>("plugin.rpc", {
             pluginId: "slack",
             method: "slack.confirmPairing",
-            params: { mode: "challenge" },
+            params: {
+              mode: "challenge",
+              expectedCode: challenge.code,
+              expectedUserId: candidate.userId,
+              expectedTeamId: candidate.teamId,
+            },
           });
           newlyPairedUserId = res.slackUserId;
           out(`Verified operator pairing via challenge code: ${newlyPairedUserId}.`);
@@ -633,13 +675,28 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
           }
         }
 
-        // Check legacy cloud-sync conflict and switch cleanly to local_socket (single-bridge mutual exclusion)
+        // Check legacy deployed cloud-sync conflict: pause local bridge until operator confirms cloud deployment is disabled!
         const legacyCloudMapping = (freshState.channelMappings ?? []).find(
           (m) =>
             m.boardChannel.toLowerCase() === selectedTeam.boardChannel.toLowerCase() &&
             m.transport !== "local_socket",
         );
-        if (legacyCloudMapping) {
+        const hasDeployedCloud = Boolean(legacyCloudMapping && freshState.connector);
+        let confirmCloudDisabled = false;
+        if (hasDeployedCloud) {
+          out(
+            `Detected existing deployed cloud-sync mapping for ${selectedTeam.boardChannel} (connector: ${freshState.connector}).`,
+          );
+          confirmCloudDisabled = await promptConfirm(
+            `Have you already disabled/removed the deployed Vercel cloud sync for ${selectedTeam.boardChannel}?`,
+            false,
+          );
+          if (!confirmCloudDisabled) {
+            out(
+              `Local Slack delivery will start PAUSED until you disable the Vercel cloud deployment and run: hq2 slack transport ${selectedTeam.boardChannel} local --confirm-cloud-disabled`,
+            );
+          }
+        } else if (legacyCloudMapping) {
           out(
             `Migrating ${selectedTeam.boardChannel} from legacy cloud_sync to local_socket (disabling cloud_sync ownership so only one bridge posts).`,
           );
@@ -655,6 +712,7 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
             slackChannelId: chosenChannel.id,
             slackChannelName: chosenChannel.name,
             transport: "local_socket",
+            ...(hasDeployedCloud ? { confirmCloudDisabled } : {}),
           },
         });
         out(`Linked team "${selectedTeam.name}" <-> #${chosenChannel.name}.`);

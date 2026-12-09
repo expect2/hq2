@@ -13,6 +13,7 @@ import type {
   SlackAgentSessionInfo,
   SlackBoardMessage,
   SlackBridgeTransport,
+  SlackInboundDelivery,
   SlackOutboundDelivery,
   SlackPluginConfig,
   SlackPluginHostContext,
@@ -23,6 +24,7 @@ import type {
 
 export const MAX_THREAD_BINDINGS = 500;
 export const MAX_PROCESSED_SLACK_EVENTS = 1_000;
+export const MAX_INBOUND_DELIVERIES = 1_000;
 export const MAX_OUTBOUND_DELIVERIES = 1_000;
 export const PAIRING_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const MAX_CATCHUP_PAGES = 25;
@@ -196,8 +198,10 @@ export class SlackChannelBridge {
   private readonly getConfig: () => SlackPluginConfig;
   private readonly saveConfig: () => Promise<void>;
 
-  private readonly inFlightIngressKeys = new Set<string>();
-  private readonly inFlightOutboundIds = new Set<string>();
+  private readonly inFlightInboundEvents = new Map<string, Promise<boolean>>();
+  private readonly inFlightSlackThreads = new Map<string, Promise<void>>();
+  private readonly inFlightOutboundMessages = new Map<string, Promise<boolean>>();
+  private readonly inFlightOutboundThreads = new Map<string, Promise<void>>();
   private catchUpPromise: Promise<void> | null = null;
 
   constructor(deps: SlackBridgeDeps) {
@@ -214,6 +218,7 @@ export class SlackChannelBridge {
     agentIdentities: Record<string, SlackAgentIdentity>;
     threadBindings: Record<string, SlackThreadBinding>;
     processedSlackEvents: Record<string, string>;
+    inboundDeliveries: Record<string, SlackInboundDelivery>;
     outboundDeliveries: Record<string, SlackOutboundDelivery>;
   } {
     const cfg = this.getConfig();
@@ -221,12 +226,14 @@ export class SlackChannelBridge {
     if (!cfg.agentIdentities) cfg.agentIdentities = {};
     if (!cfg.threadBindings) cfg.threadBindings = {};
     if (!cfg.processedSlackEvents) cfg.processedSlackEvents = {};
+    if (!cfg.inboundDeliveries) cfg.inboundDeliveries = {};
     if (!cfg.outboundDeliveries) cfg.outboundDeliveries = {};
     return {
       teamLinks: cfg.teamLinks,
       agentIdentities: cfg.agentIdentities,
       threadBindings: cfg.threadBindings,
       processedSlackEvents: cfg.processedSlackEvents,
+      inboundDeliveries: cfg.inboundDeliveries,
       outboundDeliveries: cfg.outboundDeliveries,
     };
   }
@@ -258,6 +265,28 @@ export class SlackChannelBridge {
   private findTeamLinkBySlackChannel(slackChannelId: string): SlackTeamLink | undefined {
     const cfg = this.getConfig();
     return Object.values(cfg.teamLinks ?? {}).find((l) => l.slackChannelId === slackChannelId);
+  }
+
+  private findTeamLinkByBoardChannel(channel: string): SlackTeamLink | undefined {
+    const cfg = this.getConfig();
+    const clean = channel.trim().replace(/^#+/, "").toLowerCase();
+    if (!clean) return undefined;
+    return Object.values(cfg.teamLinks ?? {}).find(
+      (l) =>
+        l.boardChannel.trim().replace(/^#+/, "").toLowerCase() === clean ||
+        `team:${l.teamId}`.toLowerCase() === clean,
+    );
+  }
+
+  hasDeployedCloudMapping(boardChannel: string): boolean {
+    const cfg = this.getConfig();
+    if (!cfg.connector?.trim()) return false;
+    const clean = boardChannel.trim().replace(/^#+/, "").toLowerCase();
+    return cfg.channelMappings.some(
+      (m) =>
+        m.boardChannel.trim().replace(/^#+/, "").toLowerCase() === clean &&
+        m.transport !== "local_socket",
+    );
   }
 
   private findBindingByHq2ThreadId(hq2ThreadId: string): SlackThreadBinding | undefined {
@@ -302,29 +331,48 @@ export class SlackChannelBridge {
 
   /**
    * Confirms operator pairing from either verified OAuth (`authed_user.id` + `team.id`)
-   * or a locally verified challenge candidate.
+   * or a locally verified challenge candidate bound to the exact `(code, userId, teamId)`
+   * shown at the operator terminal.
    */
-  async confirmPairing(params:
-    | { mode: "oauth"; userId: string; teamId?: string }
-    | { mode: "challenge" }): Promise<{ slackUserId: string; workspaceTeamId?: string }> {
+  async confirmPairing(
+    params:
+      | { mode: "oauth"; userId: string; teamId?: string }
+      | {
+          mode: "challenge";
+          expectedCode?: string;
+          expectedUserId?: string;
+          expectedTeamId?: string;
+        },
+  ): Promise<{
+    slackUserId: string;
+    workspaceTeamId?: string;
+    previousUserId?: string;
+    recipientChanged: boolean;
+  }> {
     const cfg = this.getConfig();
+    const previousUserId = cfg.slackUserId;
     if (params.mode === "oauth") {
       const userId = params.userId.trim();
       if (!userId) {
         throw new Error("OAuth pairing requires a non-empty Slack userId.");
       }
-      const changed = cfg.slackUserId !== userId;
+      const changed = Boolean(previousUserId && previousUserId !== userId);
+      if (previousUserId !== userId) {
+        cfg.dmChannelId = undefined;
+        cfg.dmChannelUserId = undefined;
+      }
       cfg.slackUserId = userId;
       if (params.teamId?.trim()) {
         cfg.workspaceTeamId = params.teamId.trim();
       }
-      if (changed) {
-        cfg.dmChannelId = undefined;
-        cfg.dmChannelUserId = undefined;
-      }
       cfg.pairingChallenge = undefined;
       await this.saveConfig();
-      return { slackUserId: cfg.slackUserId, workspaceTeamId: cfg.workspaceTeamId };
+      return {
+        slackUserId: cfg.slackUserId,
+        workspaceTeamId: cfg.workspaceTeamId,
+        previousUserId,
+        recipientChanged: changed,
+      };
     }
 
     const challenge = cfg.pairingChallenge;
@@ -339,20 +387,48 @@ export class SlackChannelBridge {
     if (!challenge.candidate?.userId) {
       throw new Error("No operator has DM'd the pairing code yet.");
     }
+    if (
+      params.expectedCode !== undefined &&
+      challenge.code.trim().toUpperCase() !== params.expectedCode.trim().toUpperCase()
+    ) {
+      throw new Error("Pairing challenge code no longer matches the code displayed in your terminal.");
+    }
+    if (
+      params.expectedUserId !== undefined &&
+      challenge.candidate.userId !== params.expectedUserId.trim()
+    ) {
+      throw new Error(
+        `Pairing candidate mismatch: expected user "${params.expectedUserId}", but current candidate is "${challenge.candidate.userId}".`,
+      );
+    }
+    if (
+      params.expectedTeamId !== undefined &&
+      challenge.candidate.teamId !== params.expectedTeamId.trim()
+    ) {
+      throw new Error(
+        `Pairing workspace mismatch: expected workspace "${params.expectedTeamId}", but current candidate is "${challenge.candidate.teamId}".`,
+      );
+    }
+
     const nextUser = challenge.candidate.userId;
     const nextTeam = challenge.candidate.teamId || cfg.workspaceTeamId;
-    const changed = cfg.slackUserId !== nextUser;
+    const changed = Boolean(previousUserId && previousUserId !== nextUser);
+    if (previousUserId !== nextUser) {
+      cfg.dmChannelId = undefined;
+      cfg.dmChannelUserId = undefined;
+    }
     cfg.slackUserId = nextUser;
     if (nextTeam) {
       cfg.workspaceTeamId = nextTeam;
     }
-    if (changed) {
-      cfg.dmChannelId = undefined;
-      cfg.dmChannelUserId = undefined;
-    }
     cfg.pairingChallenge = undefined;
     await this.saveConfig();
-    return { slackUserId: cfg.slackUserId, workspaceTeamId: cfg.workspaceTeamId };
+    return {
+      slackUserId: cfg.slackUserId,
+      workspaceTeamId: cfg.workspaceTeamId,
+      previousUserId,
+      recipientChanged: changed,
+    };
   }
 
   /**
@@ -468,7 +544,12 @@ export class SlackChannelBridge {
 
   /**
    * Processes a single Slack message from a linked team channel (live Socket Mode or catch-up).
-   * Idempotent on `${channelId}:${ts}` and `event:${eventId}`.
+   * - Serializes messages per Slack thread key `${channelId}:${threadTs ?? ts}` so a root and immediate
+   *   reply never split into two Board threads.
+   * - Awaits any already in-flight promise for the same `(channel, ts)` or `eventId` so overlapping
+   *   Socket Mode redeliveries NEVER ACK early while the first Board write is still pending!
+   * - Uses write-ahead `inboundDeliveries` ledger so lost Board responses transition to `"uncertain"`
+   *   and never create duplicate Board roots on redelivery or restart.
    */
   async handleIncomingChannelMessage(params: {
     channelId: string;
@@ -493,7 +574,6 @@ export class SlackChannelBridge {
       return false;
     }
     if (cfg.slackUserId && params.userId !== cfg.slackUserId) {
-      // Allow only paired operator unless explicitly matched
       this.ctx.log(`Ignored Slack channel message from unpaired user ${params.userId}.`);
       return false;
     }
@@ -503,11 +583,106 @@ export class SlackChannelBridge {
     }
 
     const msgKey = `${params.channelId}:${params.ts}`;
-    if (this.hasProcessedSlackEvent(msgKey, params.eventId) || this.inFlightIngressKeys.has(msgKey)) {
+    const evtKey = params.eventId ? `event:${params.eventId}` : undefined;
+
+    // 1. Overlapping redelivery while first Board write is pending -> AWAIT in-flight promise (NO early ACK!)
+    const existingInFlight =
+      this.inFlightInboundEvents.get(msgKey) ??
+      (evtKey ? this.inFlightInboundEvents.get(evtKey) : undefined);
+    if (existingInFlight) {
+      return await existingInFlight;
+    }
+
+    // 2. Durable idempotency check
+    if (this.hasProcessedSlackEvent(msgKey, params.eventId)) {
+      return false;
+    }
+    const existingInbound = cfg.inboundDeliveries?.[msgKey];
+    if (existingInbound) {
+      if (existingInbound.status === "delivered") {
+        return false;
+      }
+      // Reconcile against Board thread if we know the thread ID; otherwise NEVER blindly create a duplicate Board root!
+      if (existingInbound.hq2ThreadId && this.ctx.boardReadThread) {
+        try {
+          const thread = await this.ctx.boardReadThread(existingInbound.hq2ThreadId);
+          const all = thread ? [thread.root, ...(thread.replies ?? [])] : [];
+          const found = all.find((m) => m.labels?.slack_source === msgKey);
+          if (found) {
+            existingInbound.status = "delivered";
+            existingInbound.hq2MessageId = found.id;
+            existingInbound.updatedAt = new Date(this.now()).toISOString();
+            this.markProcessedSlackEvent(msgKey, params.eventId);
+            await this.saveConfig();
+            return false;
+          }
+        } catch {
+          // keep uncertain fail-closed
+        }
+      }
+      if (existingInbound.status === "submitting") {
+        existingInbound.status = "uncertain";
+        existingInbound.updatedAt = new Date(this.now()).toISOString();
+        await this.saveConfig();
+      }
       return false;
     }
 
-    const { agentIdentities, threadBindings } = this.ensureMaps();
+    // 3. Synchronously enqueue onto per-Slack-thread serializer AND register in inFlightInboundEvents BEFORE any await!
+    const rootThreadTs = params.threadTs || params.ts;
+    const slackThreadKey = makeThreadBindingKey(params.channelId, rootThreadTs);
+    const prevThreadTail = this.inFlightSlackThreads.get(slackThreadKey) ?? Promise.resolve();
+
+    const runPromise = prevThreadTail
+      .catch(() => {})
+      .then(() => this.executeIncomingChannelMessage(params, link, msgKey, rootThreadTs));
+    const tailVoid = runPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    this.inFlightInboundEvents.set(msgKey, runPromise);
+    if (evtKey) this.inFlightInboundEvents.set(evtKey, runPromise);
+    this.inFlightSlackThreads.set(slackThreadKey, tailVoid);
+
+    try {
+      return await runPromise;
+    } finally {
+      if (this.inFlightInboundEvents.get(msgKey) === runPromise) {
+        this.inFlightInboundEvents.delete(msgKey);
+      }
+      if (evtKey && this.inFlightInboundEvents.get(evtKey) === runPromise) {
+        this.inFlightInboundEvents.delete(evtKey);
+      }
+      if (this.inFlightSlackThreads.get(slackThreadKey) === tailVoid) {
+        this.inFlightSlackThreads.delete(slackThreadKey);
+      }
+    }
+  }
+
+  private async executeIncomingChannelMessage(
+    params: {
+      channelId: string;
+      ts: string;
+      threadTs?: string;
+      userId: string;
+      teamId?: string;
+      text: string;
+      eventId?: string;
+    },
+    link: SlackTeamLink,
+    msgKey: string,
+    rootThreadTs: string,
+  ): Promise<boolean> {
+    const cfg = this.getConfig();
+    if (this.hasProcessedSlackEvent(msgKey, params.eventId)) {
+      return false;
+    }
+    const { agentIdentities, threadBindings, inboundDeliveries } = this.ensureMaps();
+    if (inboundDeliveries[msgKey]) {
+      return false;
+    }
+
     const translatedText = translateSlackMentionsToBoard({
       text: params.text,
       teamId: link.teamId,
@@ -520,14 +695,27 @@ export class SlackChannelBridge {
       return false;
     }
 
-    const rootThreadTs = params.threadTs || params.ts;
     const bindingKey = makeThreadBindingKey(params.channelId, rootThreadTs);
     const existingBinding = threadBindings[bindingKey];
     const labels = { slack_source: msgKey };
 
-    this.inFlightIngressKeys.add(msgKey);
+    // Write-ahead persist `status: "submitting"` BEFORE calling Board post/reply!
+    const submitIso = new Date(this.now()).toISOString();
+    inboundDeliveries[msgKey] = {
+      slackChannelId: params.channelId,
+      ts: params.ts,
+      ...(params.threadTs ? { threadTs: params.threadTs } : {}),
+      ...(params.eventId ? { eventId: params.eventId } : {}),
+      status: "submitting",
+      ...(existingBinding ? { hq2ThreadId: existingBinding.hq2ThreadId } : {}),
+      updatedAt: submitIso,
+    };
+    cfg.inboundDeliveries = trimBoundedRecord(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+    await this.saveConfig();
+
     try {
       let posted: SlackBoardMessage | null = null;
+      let resolvedThreadId: string;
       if (existingBinding) {
         if (!this.ctx.boardReply) {
           throw new Error("Host context does not provide boardReply().");
@@ -537,6 +725,7 @@ export class SlackChannelBridge {
           text: translatedText,
           labels,
         });
+        resolvedThreadId = existingBinding.hq2ThreadId;
         if (compareSlackTs(params.ts, existingBinding.lastSeenReplyTs) > 0) {
           existingBinding.lastSeenReplyTs = params.ts;
         }
@@ -570,6 +759,7 @@ export class SlackChannelBridge {
         if (!posted?.id) {
           throw new Error("boardPost() did not return a posted BoardMessage ID.");
         }
+        resolvedThreadId = posted.id;
         const nowIso = new Date(this.now()).toISOString();
         threadBindings[bindingKey] = {
           slackChannelId: params.channelId,
@@ -590,18 +780,43 @@ export class SlackChannelBridge {
         }
       }
 
-      // Durably persist dedupe + binding + watermark BEFORE returning (so Socket Mode ACKs only after durable write!)
+      const doneIso = new Date(this.now()).toISOString();
+      const currentInbound = cfg.inboundDeliveries ?? (cfg.inboundDeliveries = {});
+      currentInbound[msgKey] = {
+        ...currentInbound[msgKey]!,
+        status: "delivered",
+        hq2MessageId: posted?.id,
+        hq2ThreadId: resolvedThreadId,
+        updatedAt: doneIso,
+      };
+      // Durably persist dedupe + binding + delivered ledger BEFORE returning (so Socket Mode ACKs only after durable write!)
       this.markProcessedSlackEvent(msgKey, params.eventId);
       await this.saveConfig();
       return true;
-    } finally {
-      this.inFlightIngressKeys.delete(msgKey);
+    } catch (err) {
+      const failIso = new Date(this.now()).toISOString();
+      const currentInbound = cfg.inboundDeliveries ?? (cfg.inboundDeliveries = {});
+      const prev = currentInbound[msgKey];
+      currentInbound[msgKey] = {
+        slackChannelId: prev?.slackChannelId ?? params.channelId,
+        ts: prev?.ts ?? params.ts,
+        ...(prev?.threadTs ? { threadTs: prev.threadTs } : {}),
+        ...(prev?.eventId ? { eventId: prev.eventId } : {}),
+        ...(prev?.hq2ThreadId ? { hq2ThreadId: prev.hq2ThreadId } : {}),
+        status: "uncertain",
+        updatedAt: failIso,
+      };
+      await this.saveConfig();
+      throw err;
     }
   }
 
   /**
-   * Delivers an hq2 Board/local message back to its bound Slack thread with write-ahead durability,
-   * strict `noSync` privacy enforcement, and real per-agent Identity App posting (zero echo loop!).
+   * Delivers an hq2 Board/local message back to Slack with:
+   * - Synchronous single-flight dedupe per `message.id` BEFORE any `await` (concurrent live + replay -> 1 Slack post)
+   * - Per-`hq2ThreadId` serialization so hq2-originated roots create a `threadBinding` before follow-up replies post in-thread
+   * - Strict `noSync` privacy enforcement and write-ahead durability (`submitting` -> `delivered` / `delivery_unavailable` / `uncertain`)
+   * - Real per-agent Identity App posting and zero echo loops.
    */
   async handleOutboundBoardMessage(
     threadId: string,
@@ -615,31 +830,93 @@ export class SlackChannelBridge {
       return false;
     }
 
-    const binding = this.findBindingByHq2ThreadId(threadId);
-    if (!binding) return false;
-
+    // 2. SYNCHRONOUSLY BEFORE ANY AWAIT: join in-flight promise or skip already-recorded delivery!
+    const existingInFlight = this.inFlightOutboundMessages.get(message.id);
+    if (existingInFlight) {
+      return await existingInFlight;
+    }
     const cfg = this.getConfig();
-    const teamLink = cfg.teamLinks?.[binding.teamId];
-    if (teamLink?.transport === "cloud_sync") {
+    if (cfg.outboundDeliveries?.[message.id]) {
       return false;
     }
 
-    const { agentIdentities, outboundDeliveries } = this.ensureMaps();
+    // 3. SYNCHRONOUSLY enqueue onto per-hq2ThreadId serializer & register in inFlightOutboundMessages!
+    const prevThreadTail = this.inFlightOutboundThreads.get(threadId) ?? Promise.resolve();
+    const runPromise = prevThreadTail
+      .catch(() => {})
+      .then(() => this.executeOutboundBoardMessage(threadId, message, options));
+    const tailVoid = runPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inFlightOutboundMessages.set(message.id, runPromise);
+    this.inFlightOutboundThreads.set(threadId, tailVoid);
 
-    // 2. Write-ahead idempotency check: never double-post delivered, skipped_no_sync, submitting, uncertain, or unavailable items
-    if (this.inFlightOutboundIds.has(message.id)) return false;
-    const existing = outboundDeliveries[message.id];
-    if (existing) {
+    try {
+      return await runPromise;
+    } finally {
+      if (this.inFlightOutboundMessages.get(message.id) === runPromise) {
+        this.inFlightOutboundMessages.delete(message.id);
+      }
+      if (this.inFlightOutboundThreads.get(threadId) === tailVoid) {
+        this.inFlightOutboundThreads.delete(threadId);
+      }
+    }
+  }
+
+  private async executeOutboundBoardMessage(
+    threadId: string,
+    message: SlackBoardMessage,
+    options?: { exportable?: boolean },
+  ): Promise<boolean> {
+    const cfg = this.getConfig();
+    const { agentIdentities, threadBindings, outboundDeliveries } = this.ensureMaps();
+
+    if (outboundDeliveries[message.id]) {
       return false;
     }
 
-    // 3. Strict noSync / internal quota privacy rule: durably record skipped_no_sync and NEVER export!
+    const existingBinding = this.findBindingByHq2ThreadId(threadId);
+    let targetTeamLink: SlackTeamLink | undefined;
+    let isNewHq2Root = false;
+
+    if (existingBinding) {
+      targetTeamLink = cfg.teamLinks?.[existingBinding.teamId];
+      if (
+        targetTeamLink?.transport === "cloud_sync" ||
+        targetTeamLink?.pausedAwaitingCloudDisable === true
+      ) {
+        return false;
+      }
+    } else {
+      // hq2-first thread creation in a linked team channel!
+      const candidateLink = this.findTeamLinkByBoardChannel(message.channel);
+      if (
+        !candidateLink ||
+        candidateLink.transport === "cloud_sync" ||
+        candidateLink.pausedAwaitingCloudDisable === true
+      ) {
+        return false;
+      }
+      const isRootMessage = !message.threadId || message.threadId === message.id;
+      if (!isRootMessage) {
+        return false;
+      }
+      targetTeamLink = candidateLink;
+      isNewHq2Root = true;
+    }
+
+    const targetSlackChannelId = existingBinding?.slackChannelId ?? targetTeamLink!.slackChannelId;
+    const targetTeamId = existingBinding?.teamId ?? targetTeamLink!.teamId;
+    const targetRootThreadTs = existingBinding?.rootThreadTs;
+
+    // Strict noSync / internal quota privacy rule: durably record skipped_no_sync and NEVER export!
     if (isMessageNonExportable(message, options?.exportable)) {
       const nowIso = new Date(this.now()).toISOString();
       outboundDeliveries[message.id] = {
         hq2MessageId: message.id,
-        slackChannelId: binding.slackChannelId,
-        rootThreadTs: binding.rootThreadTs,
+        slackChannelId: targetSlackChannelId,
+        rootThreadTs: targetRootThreadTs ?? "",
         status: "skipped_no_sync",
         updatedAt: nowIso,
       };
@@ -653,7 +930,7 @@ export class SlackChannelBridge {
     const matchedIdentity = authorProfile
       ? findAgentIdentityForMessage({
           message,
-          teamId: binding.teamId,
+          teamId: targetTeamId,
           agentIdentities,
         })
       : undefined;
@@ -672,14 +949,13 @@ export class SlackChannelBridge {
         ? message.by.name
         : "hq2 (operator)";
 
-    this.inFlightOutboundIds.add(message.id);
     try {
-      // 4. Write-ahead persist `status: "submitting"` BEFORE calling Slack API
+      // Write-ahead persist `status: "submitting"` BEFORE calling Slack API
       const nowIso = new Date(this.now()).toISOString();
       outboundDeliveries[message.id] = {
         hq2MessageId: message.id,
-        slackChannelId: binding.slackChannelId,
-        rootThreadTs: binding.rootThreadTs,
+        slackChannelId: targetSlackChannelId,
+        rootThreadTs: targetRootThreadTs ?? "",
         agentKey: matchedIdentity?.agentKey,
         status: "submitting",
         updatedAt: nowIso,
@@ -688,24 +964,45 @@ export class SlackChannelBridge {
       await this.saveConfig();
 
       const posted = await this.api.postMessage(senderToken, {
-        channel: binding.slackChannelId,
-        threadTs: binding.rootThreadTs,
+        channel: targetSlackChannelId,
+        ...(targetRootThreadTs ? { threadTs: targetRootThreadTs } : {}),
         text: message.text,
         ...(useCustomizeFallback ? { username: fallbackUsername } : {}),
       });
 
       const doneIso = new Date(this.now()).toISOString();
-      cfg.outboundDeliveries[message.id] = {
-        ...cfg.outboundDeliveries[message.id]!,
+      const effectiveRootTs = targetRootThreadTs ?? posted.ts;
+
+      if (isNewHq2Root && targetTeamLink) {
+        const bindingKey = makeThreadBindingKey(targetSlackChannelId, posted.ts);
+        threadBindings[bindingKey] = {
+          slackChannelId: targetSlackChannelId,
+          rootThreadTs: posted.ts,
+          hq2ThreadId: threadId,
+          teamId: targetTeamLink.teamId,
+          boardChannel: targetTeamLink.boardChannel,
+          lastSeenReplyTs: posted.ts,
+          updatedAt: doneIso,
+        };
+        cfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
+        if (compareSlackTs(posted.ts, targetTeamLink.lastHistoryTs) > 0) {
+          targetTeamLink.lastHistoryTs = posted.ts;
+        }
+      } else if (existingBinding && compareSlackTs(posted.ts, existingBinding.lastSeenReplyTs) > 0) {
+        existingBinding.lastSeenReplyTs = posted.ts;
+        existingBinding.updatedAt = doneIso;
+      }
+
+      const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
+      deliveries[message.id] = {
+        ...deliveries[message.id]!,
+        rootThreadTs: effectiveRootTs,
         status: "delivered",
         slackTs: posted.ts,
         updatedAt: doneIso,
       };
       // Belt-and-suspenders echo suppression on the newly posted Slack message ts
-      this.markProcessedSlackEvent(`${binding.slackChannelId}:${posted.ts}`);
-      if (compareSlackTs(posted.ts, binding.lastSeenReplyTs) > 0) {
-        binding.lastSeenReplyTs = posted.ts;
-      }
+      this.markProcessedSlackEvent(`${targetSlackChannelId}:${posted.ts}`);
       await this.saveConfig();
       return true;
     } catch (err) {
@@ -718,8 +1015,8 @@ export class SlackChannelBridge {
       const prev = deliveries[message.id];
       deliveries[message.id] = {
         hq2MessageId: prev?.hq2MessageId ?? message.id,
-        slackChannelId: prev?.slackChannelId ?? binding.slackChannelId,
-        rootThreadTs: prev?.rootThreadTs ?? binding.rootThreadTs,
+        slackChannelId: prev?.slackChannelId ?? targetSlackChannelId,
+        rootThreadTs: prev?.rootThreadTs ?? targetRootThreadTs ?? "",
         agentKey: prev?.agentKey ?? matchedIdentity?.agentKey,
         status,
         updatedAt: failIso,
@@ -730,8 +1027,6 @@ export class SlackChannelBridge {
         `Slack outbound delivery for ${message.id} transitioned to "${status}": ${redactSecretsInText(msg)}`,
       );
       return false;
-    } finally {
-      this.inFlightOutboundIds.delete(message.id);
     }
   }
 
@@ -766,7 +1061,7 @@ export class SlackChannelBridge {
 
     for (const binding of bindings) {
       const link = cfg.teamLinks?.[binding.teamId];
-      if (link?.transport === "cloud_sync") continue;
+      if (link?.transport === "cloud_sync" || link?.pausedAwaitingCloudDisable === true) continue;
       try {
         const thread = await this.ctx.boardReadThread(binding.hq2ThreadId);
         if (!thread) continue;
@@ -1139,13 +1434,33 @@ export class SlackChannelBridge {
   async setChannelTransport(
     boardChannel: string,
     transport: SlackBridgeTransport,
-  ): Promise<{ boardChannel: string; transport: SlackBridgeTransport }> {
+    options?: { confirmCloudDisabled?: boolean },
+  ): Promise<{
+    boardChannel: string;
+    transport: SlackBridgeTransport;
+    pausedAwaitingCloudDisable: boolean;
+  }> {
     const cfg = this.getConfig();
     const normalized = boardChannel.trim().replace(/^#+/, "").toLowerCase();
+    const hadDeployedCloud = this.hasDeployedCloudMapping(normalized);
     const { teamLinks } = this.ensureMaps();
+    let paused = false;
+
     for (const link of Object.values(teamLinks)) {
       if (link.boardChannel.trim().replace(/^#+/, "").toLowerCase() === normalized) {
         link.transport = transport;
+        if (transport === "local_socket") {
+          if (options?.confirmCloudDisabled === true) {
+            link.pausedAwaitingCloudDisable = false;
+          } else if (hadDeployedCloud || link.pausedAwaitingCloudDisable) {
+            link.pausedAwaitingCloudDisable = true;
+          } else {
+            link.pausedAwaitingCloudDisable = false;
+          }
+          paused = Boolean(link.pausedAwaitingCloudDisable);
+        } else {
+          link.pausedAwaitingCloudDisable = false;
+        }
       }
     }
     for (const mapping of cfg.channelMappings) {
@@ -1154,7 +1469,7 @@ export class SlackChannelBridge {
       }
     }
     await this.saveConfig();
-    return { boardChannel: normalized, transport };
+    return { boardChannel: normalized, transport, pausedAwaitingCloudDisable: paused };
   }
 
   async linkTeam(params: {
@@ -1164,6 +1479,8 @@ export class SlackChannelBridge {
     slackChannelId: string;
     slackChannelName?: string;
     transport?: SlackBridgeTransport;
+    pausedAwaitingCloudDisable?: boolean;
+    confirmCloudDisabled?: boolean;
   }): Promise<SlackTeamLink> {
     const cfg = this.getConfig();
     const { teamLinks } = this.ensureMaps();
@@ -1171,6 +1488,19 @@ export class SlackChannelBridge {
     const existing = teamLinks[params.teamId];
     const transport: SlackBridgeTransport = params.transport ?? existing?.transport ?? "local_socket";
     const cleanBoardChannel = params.boardChannel.trim().replace(/^#+/, "");
+    const hadDeployedCloud = this.hasDeployedCloudMapping(cleanBoardChannel);
+
+    const pausedAwaitingCloudDisable =
+      transport !== "local_socket"
+        ? false
+        : params.confirmCloudDisabled === true
+          ? false
+          : params.pausedAwaitingCloudDisable !== undefined
+            ? params.pausedAwaitingCloudDisable
+            : hadDeployedCloud
+              ? true
+              : Boolean(existing?.pausedAwaitingCloudDisable);
+
     const link: SlackTeamLink = {
       teamId: params.teamId.trim(),
       teamName: params.teamName.trim(),
@@ -1180,6 +1510,7 @@ export class SlackChannelBridge {
       linkedAt: existing?.linkedAt ?? nowIso,
       lastHistoryTs: existing?.lastHistoryTs,
       transport,
+      pausedAwaitingCloudDisable,
       readiness: existing?.readiness,
       pendingAgentNames: existing?.pendingAgentNames,
       lastCoverageGap: existing?.lastCoverageGap,
