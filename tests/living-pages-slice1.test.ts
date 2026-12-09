@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -9,14 +9,17 @@ import WebSocket from "ws";
 import * as Y from "yjs";
 import { runPageCli } from "../src/cli/page.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { ClaudeHarnessAdapter } from "../src/daemon/harnesses/claude.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { buildHq2SkillMarkdown } from "../src/daemon/skill-install.js";
 import {
+  applyYjsTableCellEdit,
   PageAuthorityError,
   PageAuthorityServer,
   PageAuthorityStore,
   type PageActor,
   type PageApplyReceipt,
+  type PageReadResult,
   type TableBlock,
   type ThreadBinding,
 } from "../src/pages/index.js";
@@ -1278,5 +1281,298 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     expect(freshStore.pageRead(MEIR, { pageId }).docGeneration).toBe(2);
     expect(freshStore.readAsset(MEIR, pageId, assetMeta.hash).bytes.equals(pngBytes)).toBe(true);
     expect(freshStore.listRevisions(MEIR, pageId).some((r) => r.name === "Agreed v1")).toBe(true);
+  });
+
+  it("A66@1 regressions: single-writer lockfile + daemon-to-room routing + fresh-home operator auth & team sync", async () => {
+    const hq2Home = makeTempDir("hq2-a66-fresh-");
+    const cwd = makeTempDir("hq2-a66-cwd-");
+    const dataDir = join(hq2Home, "pages");
+
+    // 1. Fresh empty home: create team through supported Hq2Daemon entry point (auto-syncs standing team admission!)
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "alpha",
+      cwd,
+      slots: [{ name: "writer", role: "driver", harness: "claude" }],
+    });
+    const writer = sessions[0]!;
+
+    // 2. Start single-writer PageAuthorityServer on dataDir; a 2nd server on the same dataDir MUST be rejected!
+    const room = new PageAuthorityServer({ store: new PageAuthorityStore({ dataDir }) });
+    const bound = await room.start();
+    cleanups.push(() => room.close());
+
+    const duplicateRoom = new PageAuthorityServer({ store: new PageAuthorityStore({ dataDir }) });
+    await expect(duplicateRoom.start()).rejects.toMatchObject({
+      code: "authority_already_running",
+      statusCode: 409,
+    });
+
+    // 3. Operator signs in through supported `hq2 page auth` CLI entry point (no test-only issueSessionToken!)
+    const authLines: string[] = [];
+    await runPageCli(["auth", "--data-dir", dataDir], {
+      env: { HQ2_HOME: hq2Home },
+      stdout: (line) => authLines.push(line),
+    });
+    const authOut = JSON.parse(authLines.join("\n")) as { ok: boolean; url: string; token: string };
+    expect(authOut.ok).toBe(true);
+    expect(authOut.url).toBe(bound.url);
+
+    // 4. Daemon submits agent proposal on a fresh team thread -> routes through live single-writer room!
+    const threadBinding: ThreadBinding = {
+      workspaceId: "default",
+      source: "board",
+      threadId: "thr-fresh-e2e",
+      teamId: team.id,
+      threadTitle: "Fresh home design",
+    };
+    const receipt = (await daemon.handleRpcRequest("page.apply", {
+      callerSessionId: writer.id,
+      threadBinding,
+      opId: "from-daemon-fresh-1",
+      ops: [{ key: "p1", op: "propose_block", block: { type: "paragraph", text: "Daemon proposal text" } }],
+    })) as PageApplyReceipt;
+    expect(receipt.ok).toBe(true);
+
+    // 5. Authenticated operator IMMEDIATELY sees the daemon proposal from the HTTP room, renames title,
+    //    and after restart BOTH the proposal and the new title survive!
+    const headers = { Authorization: `Bearer ${authOut.token}`, "Content-Type": "application/json" };
+    const roomHead = (await fetch(`${bound.url}/api/pages/${receipt.pageId}`, { headers }).then((r) =>
+      r.json(),
+    )) as PageReadResult;
+    expect(roomHead.proposals).toHaveLength(1);
+    expect(roomHead.proposals![0]!.authorId).toBe(writer.boardProfile);
+
+    const renameResp = await fetch(`${bound.url}/api/pages/${receipt.pageId}/mutate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ title: "Renamed by operator" }),
+    });
+    expect(renameResp.status).toBe(200);
+
+    const reloaded = new PageAuthorityStore({ dataDir }).pageRead(
+      { actorId: "human:operator", kind: "human", handle: "operator" },
+      { pageId: receipt.pageId },
+    );
+    expect(reloaded.title).toBe("Renamed by operator");
+    expect(reloaded.proposals).toHaveLength(1);
+  });
+
+  it("A66@1 regressions: cell-level Yjs offline table edits survive either delivery order, single-value cell conflicts surface, failed disk writes stay uncommitted, and refused first contribution never materializes thread", async () => {
+    const dir = makeTempDir("hq2-a66-store-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    setupStandingTeam(store);
+
+    const binding: ThreadBinding = {
+      workspaceId: "ws-1",
+      source: "board",
+      threadId: "thr-offline-yjs",
+      teamId: "team-core",
+      threadTitle: "Offline Yjs Table",
+    };
+
+    // 1. FIRST_CONTRIBUTION: refused ask_peer on unmaterialized thread leaves materialized: false
+    const badThread: ThreadBinding = { ...binding, threadId: "thr-refused-first" };
+    expect(store.resolveThreadPage(MEIR, badThread).materialized).toBe(false);
+    await expect(
+      store.pageApply(NEON, {
+        threadBinding: badThread,
+        opId: "bad-first-op",
+        ops: [{ key: "ask", op: "ask_peer", recipientIds: ["former-reviewer"], instruction: "Review" }],
+      }),
+    ).rejects.toMatchObject({ code: "recipient_not_admitted" });
+    expect(store.resolveThreadPage(MEIR, badThread).materialized).toBe(false);
+    expect(store.listPages(MEIR)).toHaveLength(0);
+
+    // 2. OFFLINE_ROWS: both cell-level applyYjsTableCellEdit AND whole-block Yjs updates preserve different rows in EITHER order
+    //    AND incompatible edits to the same single-value status cell record conflicts!
+    const created = await store.humanMutateBlocks(MEIR, {
+      threadBinding: binding,
+      addBlocks: [
+        {
+          block: {
+            blockId: "ledger",
+            type: "table",
+            table: {
+              tableId: "cases",
+              title: "Cases",
+              columns: [
+                { colId: "decision", name: "Decision", type: "text" },
+                { colId: "status", name: "Status", type: "status", options: ["open", "approved", "blocked"] },
+              ],
+              rows: {
+                "case-032": {
+                  rowId: "case-032",
+                  cells: {
+                    decision: { value: "open", version: 1, updatedAt: "", updatedBy: MEIR.actorId },
+                    status: { value: "open", version: 1, updatedAt: "", updatedBy: MEIR.actorId },
+                  },
+                  createdAt: "",
+                  createdBy: MEIR.actorId,
+                  updatedAt: "",
+                  updatedBy: MEIR.actorId,
+                },
+                "case-072": {
+                  rowId: "case-072",
+                  cells: {
+                    decision: { value: "open", version: 1, updatedAt: "", updatedBy: MEIR.actorId },
+                    status: { value: "open", version: 1, updatedAt: "", updatedBy: MEIR.actorId },
+                  },
+                  createdAt: "",
+                  createdBy: MEIR.actorId,
+                  updatedAt: "",
+                  updatedBy: MEIR.actorId,
+                },
+              },
+              rowOrder: ["case-032", "case-072"],
+            },
+          },
+        },
+      ],
+    });
+    const pageId = created.pageId;
+    const base = store.getYjsState(MEIR, pageId);
+
+    // Build two offline edits using applyYjsTableCellEdit (delivered in reverse order [second, first]!)
+    const makeCellUpdate = (rowId: string, colId: string, value: string, authorId: string) => {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, base.update);
+      applyYjsTableCellEdit(doc, { tableId: "cases", rowId, colId, value, authorId });
+      return Y.encodeStateAsUpdate(doc, base.stateVector);
+    };
+    const u1 = makeCellUpdate("case-032", "decision", "first editor", MEIR.actorId);
+    const u2 = makeCellUpdate("case-072", "decision", "second editor", DANA.actorId);
+    await store.applyHumanYjsUpdate(DANA, { pageId, baseDocGeneration: base.docGeneration, update: u2 });
+    await store.applyHumanYjsUpdate(MEIR, { pageId, baseDocGeneration: base.docGeneration, update: u1 });
+    const rowsAfter = (store.pageRead(MEIR, { pageId }).blocks[0] as TableBlock).table.rows;
+    expect(rowsAfter["case-032"]!.cells.decision!.value).toBe("first editor");
+    expect(rowsAfter["case-072"]!.cells.decision!.value).toBe("second editor");
+
+    // Simultaneous incompatible offline edits to the SAME single-value `status` cell surface in `cell.conflicts`!
+    const base2 = store.getYjsState(MEIR, pageId);
+    const s1 = (() => {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, base2.update);
+      applyYjsTableCellEdit(doc, { tableId: "cases", rowId: "case-032", colId: "status", value: "approved", authorId: MEIR.actorId });
+      return Y.encodeStateAsUpdate(doc, base2.stateVector);
+    })();
+    const s2 = (() => {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, base2.update);
+      applyYjsTableCellEdit(doc, { tableId: "cases", rowId: "case-032", colId: "status", value: "blocked", authorId: DANA.actorId });
+      return Y.encodeStateAsUpdate(doc, base2.stateVector);
+    })();
+    await store.applyHumanYjsUpdate(MEIR, { pageId, baseDocGeneration: base2.docGeneration, update: s1 });
+    await store.applyHumanYjsUpdate(DANA, { pageId, baseDocGeneration: base2.docGeneration, update: s2 });
+    const conflictCell = (store.pageRead(MEIR, { pageId }).blocks[0] as TableBlock).table.rows["case-032"]!.cells.status!;
+    expect(conflictCell.conflicts).toHaveLength(2);
+    expect(conflictCell.conflicts!.map((c) => `${c.authorHandle}:${c.value}`)).toEqual([
+      "Meir:approved",
+      "Dana:blocked",
+    ]);
+
+    // 3. STORAGE_RETRY: failed disk write leaves zero uncommitted receipts; retry after recovery commits durably
+    const diskReq = {
+      pageId,
+      opId: "disk-fail-retry-1",
+      ops: [{ key: "d", op: "propose_block" as const, block: { type: "paragraph" as const, text: "Durable note" } }],
+    };
+    const storagePath = join(dir, "pages");
+    const preservedPath = join(dir, "pages-preserved");
+    renameSync(storagePath, preservedPath);
+    try {
+      writeFileSync(storagePath, "blocked");
+      await expect(store.pageApply(NEON, diskReq)).rejects.toThrow();
+    } finally {
+      if (existsSync(storagePath)) unlinkSync(storagePath);
+      renameSync(preservedPath, storagePath);
+    }
+    expect(store.pageRead(MEIR, { pageId }).proposals).toHaveLength(0);
+    const retry = await store.pageApply(NEON, diskReq);
+    expect(retry.ok).toBe(true);
+    expect(retry.deduplicated).toBe(false);
+    expect(new PageAuthorityStore({ dataDir: dir }).pageRead(MEIR, { pageId }).proposals).toHaveLength(1);
+  });
+
+  it("Security hardening (A66@1 + Hydrogen _126): Claude MCP never grants blanket wildcard or artifact_publish auto-allow, narrows Bash(hq2 page *), and CLI blocks operator subcommands inside agent sessions", async () => {
+    const claude = new ClaudeHarnessAdapter(makeTempDir("hq2-claude-sec-"));
+    const session = {
+      id: "s-claude-sec",
+      name: "neon",
+      harness: "claude" as const,
+      host: "local",
+      cwd: "/tmp",
+      tmuxSession: "hq2-s-claude-sec",
+      desiredState: "running" as const,
+      status: "completed" as const,
+      attachedClients: 0,
+      restartCount: 0,
+      restartCountWindow: [],
+      queuedWakeups: [],
+      settings: { permissions: "accept-edits" as const },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+
+    // With autoApprove: true -> explicit safe MCP tools ONLY (no wildcard, no artifact_publish), narrowed Bash(hq2 page ...)
+    const builtAuto = claude.buildProtocolCommand({
+      session,
+      prompt: "hi",
+      socketPath: "/tmp/hq2.sock",
+      hq2Mcp: { serverName: "hq2_abcd1234", url: "http://127.0.0.1:9999/mcp", token: "tok", autoApprove: true },
+    });
+    expect(builtAuto.argv).not.toContain("mcp__hq2_abcd1234__*");
+    expect(builtAuto.argv).not.toContain("mcp__hq2_abcd1234__artifact_publish");
+    expect(builtAuto.argv).toContain("mcp__hq2_abcd1234__page_read");
+    expect(builtAuto.argv).toContain("mcp__hq2_abcd1234__page_apply");
+    expect(builtAuto.argv).toContain("mcp__hq2_abcd1234__page_run");
+    expect(builtAuto.argv).not.toContain("Bash(hq2 page *)");
+    expect(builtAuto.argv).toContain("Bash(hq2 page read *)");
+    expect(builtAuto.argv).toContain("Bash(hq2 page apply *)");
+
+    // With autoApprove: false OR plan mode -> ZERO MCP --allowedTools entries
+    const builtNoAuto = claude.buildProtocolCommand({
+      session,
+      prompt: "hi",
+      socketPath: "/tmp/hq2.sock",
+      hq2Mcp: { serverName: "hq2_abcd1234", url: "http://127.0.0.1:9999/mcp", token: "tok", autoApprove: false },
+    });
+    expect(builtNoAuto.argv.some((a) => a.startsWith("mcp__hq2_abcd1234__"))).toBe(false);
+
+    const builtPlan = claude.buildProtocolCommand({
+      session: { ...session, settings: { permissions: "plan" } },
+      prompt: "hi",
+      socketPath: "/tmp/hq2.sock",
+      hq2Mcp: { serverName: "hq2_abcd1234", url: "http://127.0.0.1:9999/mcp", token: "tok", autoApprove: true },
+    });
+    expect(builtPlan.argv.some((a) => a.startsWith("mcp__hq2_abcd1234__"))).toBe(false);
+
+    // CLI operator-only subcommands rejected inside ANY managed agent session (even with --data-dir)
+    const dir = makeTempDir("hq2-cli-sec-");
+    for (const args of [
+      ["serve", "--data-dir", dir],
+      ["backup", join(dir, "b.json"), "--data-dir", dir],
+      ["restore-backup", join(dir, "b.json"), "--data-dir", dir],
+      ["auth", "--data-dir", dir],
+      ["share", "pg_1", "--agent", "a1"],
+      ["invite", "pg_1", "--user", "u1"],
+      ["team-admit", "t1"],
+    ]) {
+      await expect(
+        runPageCli(args, {
+          env: { HQ2_SESSION_ID: "sess-agent-1" },
+          stdout: () => {},
+        }),
+      ).rejects.toThrow(/reserved for the human operator/i);
+    }
   });
 });

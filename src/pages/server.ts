@@ -1,8 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
+import { join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import { runPageCodeMode, type PageCodeModeOptions } from "./codemode.js";
@@ -10,11 +11,138 @@ import { PageAuthorityStore } from "./store.js";
 import {
   type PageActor,
   type PageApplyOp,
+  type PageBackupBundle,
+  type PageReadRequest,
+  type StandingTeamAdmission,
   type ThreadBinding,
   PageAuthorityError,
 } from "./types.js";
 
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024; // 16 MB (allows up to 10 MB base64 assets)
+export const AUTHORITY_LOCK_FILENAME = "authority.lock.json";
+export const OPERATOR_AUTH_FILENAME = "operator-auth.json";
+
+export interface AuthorityLockInfo {
+  pid: number;
+  url: string;
+  wsUrl: string;
+  serviceToken: string;
+  startedAt: string;
+}
+
+const activeServersByDataDir = new Set<string>();
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function writeSecretJsonAtomic(filePath: string, payload: unknown): void {
+  mkdirSync(resolve(filePath, ".."), { recursive: true });
+  const tmp = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {
+    // ignore on platforms without chmod
+  }
+  renameSync(tmp, filePath);
+}
+
+export function readLiveAuthorityLock(dataDir: string): AuthorityLockInfo | null {
+  const lockPath = join(resolve(dataDir), AUTHORITY_LOCK_FILENAME);
+  if (!existsSync(lockPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<AuthorityLockInfo>;
+    if (
+      typeof parsed.pid !== "number" ||
+      typeof parsed.url !== "string" ||
+      !parsed.url ||
+      typeof parsed.serviceToken !== "string" ||
+      !parsed.serviceToken
+    ) {
+      return null;
+    }
+    if (!isPidAlive(parsed.pid)) {
+      return null;
+    }
+    return parsed as AuthorityLockInfo;
+  } catch {
+    return null;
+  }
+}
+
+export function readOrCreateOperatorSecret(dataDir: string): string {
+  const dir = resolve(dataDir);
+  mkdirSync(dir, { recursive: true });
+  const authPath = join(dir, OPERATOR_AUTH_FILENAME);
+  if (existsSync(authPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(authPath, "utf8")) as { operatorSecret?: string };
+      if (typeof parsed.operatorSecret === "string" && parsed.operatorSecret.length >= 32) {
+        return parsed.operatorSecret;
+      }
+    } catch {
+      // recreate below
+    }
+  }
+  const secret = randomBytes(32).toString("hex");
+  writeSecretJsonAtomic(authPath, { operatorSecret: secret, createdAt: new Date().toISOString() });
+  return secret;
+}
+
+/**
+ * If a live single-writer `PageAuthorityServer` holds `authority.lock.json` for `dataDir`,
+ * forwards a daemon/MCP/CLI operation to it over `POST /api/service/rpc` using its `0o600` serviceToken.
+ */
+export async function forwardToLiveAuthority<T>(
+  dataDir: string,
+  method: string,
+  actor: PageActor | null,
+  params: Record<string, unknown>,
+): Promise<{ forwarded: true; result: T } | { forwarded: false }> {
+  const lock = readLiveAuthorityLock(dataDir);
+  if (!lock) return { forwarded: false };
+
+  let resp: Response;
+  try {
+    resp = await fetch(`${lock.url.replace(/\/$/, "")}/api/service/rpc`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${lock.serviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ method, actor, params }),
+    });
+  } catch {
+    // Lock pointed to an unreachable/stale server -> fall back to local store
+    return { forwarded: false };
+  }
+
+  const text = await resp.text();
+  let parsed: unknown;
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = { error: { code: "internal_error", message: text } };
+  }
+  if (!resp.ok) {
+    const errObj = (parsed as { error?: { code?: string; message?: string; details?: Record<string, unknown> } })
+      ?.error;
+    throw new PageAuthorityError(
+      errObj?.code ?? "authority_rpc_error",
+      errObj?.message ?? `Page authority returned HTTP ${resp.status}`,
+      resp.status,
+      errObj?.details,
+    );
+  }
+  return { forwarded: true, result: (parsed as { result: T }).result };
+}
 
 export interface PageAuthorityServerOptions {
   store: PageAuthorityStore;
@@ -76,8 +204,14 @@ function extractToken(req: IncomingMessage, url: URL): string | null {
   return null;
 }
 
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
 function readBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePromise, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
@@ -99,7 +233,7 @@ function readBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<Buffer>
     req.on("end", () => {
       if (settled) return;
       settled = true;
-      resolve(Buffer.concat(chunks));
+      resolvePromise(Buffer.concat(chunks));
     });
     req.on("error", (err) => fail(err));
   });
@@ -140,7 +274,8 @@ function sendJson(
 /**
  * Standalone Living Pages HTTP + WebSocket Authority Server.
  *
- * Exposes ONLY the Page origin (`/p/:pageId`, `/api/pages/*`, `/api/invites/*`, `/api/auth/*`, `/ws/pages/:pageId`).
+ * Exposes ONLY the Page origin (`/p/:pageId`, `/api/pages/*`, `/api/invites/*`, `/api/auth/*`, `/api/service/rpc`, `/ws/pages/:pageId`).
+ * Enforces an exclusive single-writer lock (`authority.lock.json`, mode `0600`) per `dataDir`.
  * Never exposes `hq2d` RPC or `/a/` artifacts.
  */
 export class PageAuthorityServer {
@@ -157,6 +292,10 @@ export class PageAuthorityServer {
   private readonly codeModeOptions?: PageCodeModeOptions;
   private readonly logFn?: PageAuthorityServerOptions["log"];
 
+  private readonly resolvedDataDir: string;
+  private readonly lockPath: string;
+  private serviceToken: string | null = null;
+  private operatorSecret: string | null = null;
   private readonly authSessions = new Map<string, AuthSessionRecord>();
   private readonly roomClients = new Map<string, Set<RoomClient>>();
   private unsubRevoked: (() => void) | null = null;
@@ -164,6 +303,8 @@ export class PageAuthorityServer {
 
   constructor(options: PageAuthorityServerOptions) {
     this.store = options.store;
+    this.resolvedDataDir = resolve(options.store.dataDir);
+    this.lockPath = join(this.resolvedDataDir, AUTHORITY_LOCK_FILENAME);
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 0;
     this.tlsCertPath = options.tlsCertPath;
@@ -237,10 +378,35 @@ export class PageAuthorityServer {
     return matched.actor;
   }
 
+  private isServiceToken(token: string | null): boolean {
+    if (!token || !this.serviceToken) return false;
+    return constantTimeEquals(token, this.serviceToken);
+  }
+
   async start(): Promise<{ port: number; url: string; wsUrl: string }> {
     if (this.server && this.boundPort !== null) {
       return { port: this.boundPort, url: this.getBaseUrl()!, wsUrl: this.getWsBaseUrl()! };
     }
+
+    // Exclusive single-writer check per dataDir (in-process AND cross-process)
+    if (activeServersByDataDir.has(this.resolvedDataDir)) {
+      throw new PageAuthorityError(
+        "authority_already_running",
+        `A PageAuthorityServer is already running on ${this.resolvedDataDir}.`,
+        409,
+      );
+    }
+    const existingLock = readLiveAuthorityLock(this.resolvedDataDir);
+    if (existingLock && existingLock.pid !== process.pid) {
+      throw new PageAuthorityError(
+        "authority_already_running",
+        `Another PageAuthorityServer (pid ${existingLock.pid}) is already running on ${this.resolvedDataDir}.`,
+        409,
+      );
+    }
+
+    activeServersByDataDir.add(this.resolvedDataDir);
+    this.operatorSecret = readOrCreateOperatorSecret(this.resolvedDataDir);
 
     const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
       void this.handleHttp(req, res);
@@ -278,19 +444,38 @@ export class PageAuthorityServer {
       });
     });
 
-    await new Promise<void>((resolve, reject) => {
-      srv.once("error", reject);
-      srv.listen(this.requestedPort, this.host, () => {
-        const addr = srv.address() as AddressInfo | null;
-        if (!addr || typeof addr.port !== "number") {
-          reject(new Error("PageAuthorityServer failed to bind port."));
-          return;
-        }
-        this.server = srv;
-        this.boundPort = addr.port;
-        resolve();
+    try {
+      await new Promise<void>((resolvePromise, reject) => {
+        srv.once("error", reject);
+        srv.listen(this.requestedPort, this.host, () => {
+          const addr = srv.address() as AddressInfo | null;
+          if (!addr || typeof addr.port !== "number") {
+            reject(new Error("PageAuthorityServer failed to bind port."));
+            return;
+          }
+          this.server = srv;
+          this.boundPort = addr.port;
+          resolvePromise();
+        });
       });
-    });
+
+      this.serviceToken = randomBytes(32).toString("hex");
+      const lockInfo: AuthorityLockInfo = {
+        pid: process.pid,
+        url: this.getBaseUrl()!,
+        wsUrl: this.getWsBaseUrl()!,
+        serviceToken: this.serviceToken,
+        startedAt: new Date().toISOString(),
+      };
+      writeSecretJsonAtomic(this.lockPath, lockInfo);
+    } catch (err) {
+      activeServersByDataDir.delete(this.resolvedDataDir);
+      this.unsubRevoked?.();
+      this.unsubRevoked = null;
+      this.unsubEvents?.();
+      this.unsubEvents = null;
+      throw err;
+    }
 
     return { port: this.boundPort!, url: this.getBaseUrl()!, wsUrl: this.getWsBaseUrl()! };
   }
@@ -300,6 +485,20 @@ export class PageAuthorityServer {
     this.unsubRevoked = null;
     this.unsubEvents?.();
     this.unsubEvents = null;
+
+    // Release exclusive single-writer lockfile cleanly
+    if (this.serviceToken && existsSync(this.lockPath)) {
+      try {
+        const cur = JSON.parse(readFileSync(this.lockPath, "utf8")) as Partial<AuthorityLockInfo>;
+        if (cur.serviceToken === this.serviceToken) {
+          unlinkSync(this.lockPath);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    this.serviceToken = null;
+    activeServersByDataDir.delete(this.resolvedDataDir);
 
     for (const clients of this.roomClients.values()) {
       for (const client of clients) {
@@ -313,7 +512,7 @@ export class PageAuthorityServer {
     this.roomClients.clear();
 
     if (this.wss) {
-      await new Promise<void>((resolve) => this.wss!.close(() => resolve()));
+      await new Promise<void>((resolvePromise) => this.wss!.close(() => resolvePromise()));
       this.wss = null;
     }
 
@@ -321,7 +520,7 @@ export class PageAuthorityServer {
     this.server = null;
     this.boundPort = null;
     if (!srv) return;
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await new Promise<void>((resolvePromise) => srv.close(() => resolvePromise()));
   }
 
   private disconnectRevokedMember(pageId: string, actorId: string): void {
@@ -379,7 +578,6 @@ export class PageAuthorityServer {
       return;
     }
 
-    // Live access check on upgrade
     let yjsInit: { update: Uint8Array; docGeneration: number; seq: number };
     try {
       yjsInit = this.store.getYjsState(actor, pageId);
@@ -474,6 +672,99 @@ export class PageAuthorityServer {
     });
   }
 
+  private async handleServiceRpc(body: Record<string, unknown>): Promise<unknown> {
+    const method = String(body.method ?? "");
+    const actor = body.actor as PageActor | null;
+    const p = (body.params && typeof body.params === "object" ? body.params : {}) as Record<string, unknown>;
+
+    switch (method) {
+      case "page.read":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.pageRead(actor, p as unknown as PageReadRequest);
+      case "page.apply":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.pageApply(actor, {
+          ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
+          ...(p.threadBinding && typeof p.threadBinding === "object"
+            ? { threadBinding: p.threadBinding as ThreadBinding }
+            : {}),
+          opId: String(p.opId ?? ""),
+          ops: Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [],
+          ...(typeof p.requesterId === "string" ? { requesterId: p.requesterId } : {}),
+        });
+      case "page.run":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return runPageCodeMode(
+          this.store,
+          actor,
+          {
+            ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
+            ...(p.threadBinding && typeof p.threadBinding === "object"
+              ? { threadBinding: p.threadBinding as ThreadBinding }
+              : {}),
+            opId: String(p.opId ?? ""),
+            code: String(p.code ?? ""),
+            ...(p.input !== undefined ? { input: p.input } : {}),
+            ...(typeof p.timeoutMs === "number" ? { timeoutMs: p.timeoutMs } : {}),
+          },
+          this.codeModeOptions,
+        );
+      case "page.list":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.listPages(actor, {
+          workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : undefined,
+          includeArchived: p.includeArchived === true,
+        });
+      case "page.createPrivate":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.createPrivatePage(actor, {
+          workspaceId: String(p.workspaceId ?? "default"),
+          title: String(p.title ?? "Untitled page"),
+        });
+      case "page.resolveThread":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.resolveThreadPage(actor, p.threadBinding as ThreadBinding);
+      case "page.invite":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.createInvite(actor, String(p.pageId ?? ""), {
+          invitedUserId: String(p.invitedUserId ?? ""),
+          invitedHandle: String(p.invitedHandle ?? ""),
+          role: p.role === "viewer" ? "viewer" : "editor",
+          ttlMs: typeof p.ttlMs === "number" ? p.ttlMs : undefined,
+        });
+      case "page.admitAgent":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.admitAgent(actor, String(p.pageId ?? ""), {
+          actorId: String(p.actorId ?? ""),
+          handle: String(p.handle ?? ""),
+          harness: String(p.harness ?? ""),
+          supportsIsolation: p.supportsIsolation as boolean | undefined,
+          isolatedSessionId: typeof p.isolatedSessionId === "string" ? p.isolatedSessionId : undefined,
+          hasBroaderAudience: p.hasBroaderAudience === true,
+        });
+      case "page.removeMember":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        await this.store.removeMember(actor, String(p.pageId ?? ""), String(p.targetActorId ?? ""));
+        return { ok: true };
+      case "page.decide":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.decideProposal(actor, String(p.pageId ?? ""), {
+          proposalId: String(p.proposalId ?? ""),
+          decision: p.decision === "decline" ? "decline" : "keep",
+          decisionOpId: String(p.decisionOpId ?? ""),
+        });
+      case "page.setStandingAdmission":
+        this.store.setStandingTeamAdmission(p.admission as StandingTeamAdmission);
+        return { ok: true };
+      case "page.backup":
+        return this.store.createBackup();
+      case "page.restoreBackup":
+        return this.store.restoreBackup(p.bundle as PageBackupBundle);
+      default:
+        throw new PageAuthorityError("unknown_method", `Unknown service RPC method "${method}".`, 400);
+    }
+  }
+
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const method = req.method ?? "GET";
@@ -485,13 +776,59 @@ export class PageAuthorityServer {
         !path.startsWith("/p/") &&
         !path.startsWith("/api/pages") &&
         !path.startsWith("/api/invites") &&
-        !path.startsWith("/api/auth")
+        !path.startsWith("/api/auth") &&
+        path !== "/api/service/rpc"
       ) {
         sendJson(res, 404, { error: { code: "not_found", message: "Route not found on Page origin." } });
         return;
       }
 
-      // Auth check helper
+      // Internal single-writer daemon/MCP/CLI service endpoint (strictly serviceToken-authenticated)
+      if (method === "POST" && path === "/api/service/rpc") {
+        const token = extractToken(req, url);
+        if (!this.isServiceToken(token)) {
+          throw new PageAuthorityError("unauthorized", "Valid service token required.", 401);
+        }
+        const body = await readJsonBody(req);
+        const result = await this.handleServiceRpc(body);
+        sendJson(res, 200, { result });
+        return;
+      }
+
+      // Supported operator sign-in entry point: POST /api/auth/operator
+      if (method === "POST" && path === "/api/auth/operator") {
+        const body = await readJsonBody(req);
+        const headerToken = extractToken(req, url);
+        const presentedSecret = typeof body.operatorSecret === "string" ? body.operatorSecret : "";
+        const authorized =
+          this.isServiceToken(headerToken) ||
+          Boolean(this.operatorSecret && presentedSecret && constantTimeEquals(presentedSecret, this.operatorSecret));
+        if (!authorized) {
+          throw new PageAuthorityError("unauthorized", "Invalid operator sign-in credentials.", 401);
+        }
+        const handle =
+          typeof body.handle === "string" && body.handle.trim() ? body.handle.trim() : "operator";
+        const actorId =
+          typeof body.actorId === "string" && body.actorId.trim()
+            ? body.actorId.trim()
+            : `human:${handle}`;
+        const displayName =
+          typeof body.displayName === "string" && body.displayName.trim()
+            ? body.displayName.trim()
+            : handle;
+        const actor: PageActor = { actorId, kind: "human", handle, displayName };
+        const token = this.issueSessionToken(actor);
+        sendJson(
+          res,
+          200,
+          { token, actor },
+          {
+            "Set-Cookie": `hq2_page_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/`,
+          },
+        );
+        return;
+      }
+
       const requireActor = (): PageActor => {
         const token = extractToken(req, url);
         const actor = this.resolveActor(token);
@@ -505,6 +842,26 @@ export class PageAuthorityServer {
       if (method === "GET" && path === "/api/auth/me") {
         const actor = requireActor();
         sendJson(res, 200, { actor });
+        return;
+      }
+
+      // POST /api/pages/standing-admission (supported operator/human entry point)
+      if (method === "POST" && path === "/api/pages/standing-admission") {
+        const actor = requireActor();
+        if (actor.kind !== "human") {
+          throw new PageAuthorityError("forbidden", "Human operator access required.", 403);
+        }
+        const body = await readJsonBody(req);
+        const admission = body.admission as StandingTeamAdmission | undefined;
+        if (!admission?.teamId || !admission.workspaceId || !admission.designatedHumanOwner?.actorId) {
+          throw new PageAuthorityError("invalid_request", "Valid standing team admission required.", 400);
+        }
+        this.store.setStandingTeamAdmission({
+          ...admission,
+          grantedBy: actor.actorId,
+          grantedAt: admission.grantedAt || new Date().toISOString(),
+        });
+        sendJson(res, 200, { ok: true, teamId: admission.teamId });
         return;
       }
 

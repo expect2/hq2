@@ -1,7 +1,24 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Hq2Client } from "../daemon/client.js";
-import { PageAuthorityServer, PageAuthorityStore, type PageBackupBundle } from "../pages/index.js";
+import {
+  PageAuthorityServer,
+  PageAuthorityStore,
+  readLiveAuthorityLock,
+  readOrCreateOperatorSecret,
+  type PageBackupBundle,
+} from "../pages/index.js";
+import { getHq2Paths } from "../shared/paths.js";
+
+const OPERATOR_ONLY_PAGE_SUBCOMMANDS = new Set([
+  "serve",
+  "backup",
+  "restore-backup",
+  "auth",
+  "team-admit",
+  "share",
+  "invite",
+]);
 
 export interface PageCliDeps {
   stdinText?: () => Promise<string>;
@@ -60,6 +77,8 @@ function printPageHelp(out: (line: string) => void): void {
       "",
       "Usage:",
       "  hq2 page serve [--host 127.0.0.1] [--port 0] [--data-dir <dir>] [--tls-cert <p>] [--tls-key <p>] [--public-url <u>]",
+      "  hq2 page auth [--data-dir <dir>] [--url <url>] [--handle <handle>] [--actor-id <id>]",
+      "  hq2 page team-admit <teamId> [--workspace <id>] [--operator-id <id>] [--operator-handle <handle>]",
       "  hq2 page read [<pageId>] [--json-stdin] [--table <id>] [--since-seq <N>]",
       "  hq2 page apply --json-stdin",
       "  hq2 page run --json-stdin",
@@ -123,7 +142,37 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
     throw new Error("Ephemeral work sessions are not permitted to access Living Pages.");
   }
 
+  // Block operator-only subcommands inside ANY managed agent session (even when --data-dir is passed!)
+  if (env.HQ2_SESSION_ID?.trim() && OPERATOR_ONLY_PAGE_SUBCOMMANDS.has(sub)) {
+    throw new Error(`hq2 page ${sub} is reserved for the human operator and blocked inside agent sessions.`);
+  }
+
   const { flags, positionals } = parseSimpleFlags(subArgs);
+
+  // Supported operator sign-in entry point (reads 0600 operator-auth.json and authenticates to live room)
+  if (sub === "auth") {
+    const dataDir = flags.get("data-dir") ?? getHq2Paths(env.HQ2_HOME).pagesDir;
+    const lock = readLiveAuthorityLock(dataDir);
+    const targetUrl = (flags.get("url") ?? env.HQ2_PAGE_URL?.trim() ?? lock?.url ?? "").replace(/\/$/, "");
+    if (!targetUrl) {
+      throw new Error("No running Page Authority server found (pass --url or start `hq2 page serve`).");
+    }
+    const operatorSecret = readOrCreateOperatorSecret(dataDir);
+    const handle = flags.get("handle") ?? env.HQ2_OPERATOR_HANDLE?.trim() ?? "operator";
+    const actorId = flags.get("actor-id") ?? env.HQ2_OPERATOR_ID?.trim() ?? `human:${handle}`;
+    const resp = await fetch(`${targetUrl}/api/auth/operator`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ operatorSecret, handle, actorId }),
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`Operator sign-in failed (HTTP ${resp.status}): ${text}`);
+    }
+    const parsed = JSON.parse(text) as { token: string; actor: unknown };
+    out(JSON.stringify({ ok: true, url: targetUrl, token: parsed.token, actor: parsed.actor }, null, 2));
+    return;
+  }
 
   // Standalone server mode (no hq2d needed)
   if (sub === "serve") {
@@ -347,6 +396,23 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
         return;
       }
       const res = await withDaemonClient((c) => c.call("page.invite", { ...body, ...callerMeta }));
+      out(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    case "team-admit": {
+      const teamId = positionals[0];
+      if (!teamId) throw new Error("Usage: hq2 page team-admit <teamId> [--workspace <id>]");
+      const workspaceId = flags.get("workspace");
+      const opHandle = flags.get("operator-handle") ?? env.HQ2_OPERATOR_HANDLE?.trim() ?? "operator";
+      const opId = flags.get("operator-id") ?? env.HQ2_OPERATOR_ID?.trim() ?? `human:${opHandle}`;
+      const res = await withDaemonClient((c) =>
+        c.call("page.syncTeamAdmission", {
+          teamId,
+          ...(workspaceId ? { workspaceId } : {}),
+          operator: { actorId: opId, handle: opHandle },
+        }),
+      );
       out(JSON.stringify(res, null, 2));
       return;
     }

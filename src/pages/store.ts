@@ -1,11 +1,15 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -37,6 +41,7 @@ import {
   type PageReadResult,
   type PageRevision,
   type PageRole,
+  type PageRunMetrics,
   type PageRunReceipt,
   type PageRunResult,
   type PostCommitDispatchIntent,
@@ -46,7 +51,6 @@ import {
   type TableBlock,
   type TableCell,
   type TableCellProposalItem,
-  type TableColumn,
   type TableColumnType,
   type TableData,
   type TableRow,
@@ -105,7 +109,23 @@ export interface PageAuthorityStoreOptions {
   /** Invoked whenever a member is removed or downgraded so live WS rooms can disconnect immediately. */
   onMemberRevoked?: (pageId: string, actorId: string) => void;
   /** Invoked whenever a page state changes (for live WS broadcast). */
-  onPageEvent?: (pageId: string, event: { type: string; seq: number; docGeneration: number; payload?: unknown }) => void;
+  onPageEvent?: (
+    pageId: string,
+    event: { type: string; seq: number; docGeneration: number; payload?: unknown },
+  ) => void;
+}
+
+export interface PageApplyInternalOptions {
+  /**
+   * Optional Code Mode `page_run` receipt metadata persisted atomically in the EXACT SAME
+   * disk write as proposals, task records, item outcomes, and opReceipt — strictly BEFORE
+   * publishing in-memory state or emitting `page.applied`.
+   */
+  runReceipt?: {
+    requestHash: string;
+    result?: unknown;
+    metrics: PageRunMetrics;
+  };
 }
 
 interface PersistedIndex {
@@ -114,6 +134,18 @@ interface PersistedIndex {
   standingAdmissions: Record<string, StandingTeamAdmission>;
   workspaceFallbackOwners: Record<string, { actorId: string; handle: string; displayName?: string }>;
   pageIds: string[];
+}
+
+interface YjsCellPayload {
+  __hq2TableCell: true;
+  tableId: string;
+  rowId: string;
+  colId: string;
+  value: unknown;
+  version: number;
+  updatedAt: string;
+  updatedBy: string;
+  conflicts?: TableCell["conflicts"];
 }
 
 function stableJsonStringify(value: unknown): string {
@@ -154,11 +186,77 @@ export function deterministicThreadPageId(binding: ThreadBinding): string {
   return `pg_${sha256Hex(threadBindingKey(binding)).slice(0, 16)}`;
 }
 
+export function yjsTableCellKey(tableId: string, rowId: string, colId: string): string {
+  return `${tableId}:${rowId}:${colId}`;
+}
+
+/**
+ * Clean public helper for Slice 2 clients to apply a cell-level table edit directly into a Y.Doc
+ * at `(tableId, rowId, colId)` granularity without rewriting other rows/cells.
+ */
+export function applyYjsTableCellEdit(
+  doc: Y.Doc,
+  params: {
+    tableId: string;
+    rowId: string;
+    colId: string;
+    value: unknown;
+    authorId: string;
+    updatedAt?: string;
+  },
+): { key: string; version: number } {
+  const key = yjsTableCellKey(params.tableId, params.rowId, params.colId);
+  const cellsMap = doc.getMap<string>("tableCells");
+  let prevVersion = 0;
+  const existingRaw = cellsMap.get(key);
+  if (existingRaw) {
+    try {
+      const parsed = JSON.parse(existingRaw) as { version?: number };
+      if (typeof parsed.version === "number") prevVersion = parsed.version;
+    } catch {
+      // ignore malformed cell
+    }
+  }
+  const version = prevVersion + 1;
+  const payload: YjsCellPayload = {
+    __hq2TableCell: true,
+    tableId: params.tableId,
+    rowId: params.rowId,
+    colId: params.colId,
+    value: params.value,
+    version,
+    updatedAt: params.updatedAt ?? new Date().toISOString(),
+    updatedBy: params.authorId,
+  };
+  doc.transact(() => {
+    cellsMap.set(key, stableJsonStringify(payload));
+  }, `cell:${params.authorId}`);
+  return { key, version };
+}
+
 function atomicWriteFile(filePath: string, data: string | Uint8Array): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(tmp, data);
-  renameSync(tmp, filePath);
+  try {
+    writeFileSync(tmp, data);
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function fileSignature(filePath: string): string | null {
+  try {
+    const st = statSync(filePath);
+    return `${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
 }
 
 function extractBlockText(block: PageBlock): string {
@@ -222,11 +320,7 @@ function validateBlockShape(raw: unknown): void {
   }
 }
 
-function normalizeNewBlock(
-  input: PageBlockInput,
-  actorId: string,
-  nowIso: string,
-): PageBlock {
+function normalizeNewBlock(input: PageBlockInput, actorId: string, nowIso: string): PageBlock {
   validateBlockShape(input);
   const cloned = deepClone(input) as Record<string, unknown>;
   const blockId =
@@ -236,10 +330,8 @@ function normalizeNewBlock(
   if (cloned.type === "table") {
     const tbl = cloned.table as TableData;
     if (!tbl.tableId) tbl.tableId = `tbl_${randomUUID().slice(0, 10)}`;
-    const colIds = new Set<string>();
     for (const col of tbl.columns) {
       if (!col.colId) col.colId = `col_${randomUUID().slice(0, 8)}`;
-      colIds.add(col.colId);
     }
     if (!tbl.rows || typeof tbl.rows !== "object") {
       tbl.rows = {};
@@ -298,9 +390,13 @@ function validateCellValueForType(value: unknown, colType: TableColumnType, opti
 }
 
 /**
- * Syncs authoritative blocks into a Y.Doc's content maps (`doc.title`, `doc.blocks`, `doc.blockOrder`).
- * Authoritative metadata (members, proposals, tasks, revisions, audit) is NEVER stored in the Y.Doc
- * so client Yjs updates cannot tamper with access control or review history.
+ * Syncs authoritative blocks into a Y.Doc's content maps:
+ * - `doc.getText("title")`, `doc.getArray("blockOrder")`, `doc.getMap("blocks")`
+ * - `doc.getText("text:<blockId>")` for collaborative prose
+ * - `doc.getMap("tableMeta")` keyed by `tableId` & `doc.getMap("tableCells")` keyed by `tableId:rowId:colId`
+ *   for cell-level CRDT table synchronization!
+ *
+ * Authoritative metadata (members, proposals, tasks, revisions, audit) is NEVER stored in the Y.Doc.
  */
 function writeStateToYDoc(doc: Y.Doc, state: PageDocumentState, origin = "authority"): void {
   doc.transact(() => {
@@ -323,10 +419,16 @@ function writeStateToYDoc(doc: Y.Doc, state: PageDocumentState, origin = "author
     }
 
     const blocksMap = doc.getMap<string>("blocks");
+    const tableMetaMap = doc.getMap<string>("tableMeta");
+    const tableCellsMap = doc.getMap<string>("tableCells");
     const keepIds = new Set(desiredOrder);
+    const keepTableIds = new Set<string>();
+    const keepCellKeys = new Set<string>();
+
     for (const key of Array.from(blocksMap.keys())) {
       if (!keepIds.has(key)) blocksMap.delete(key);
     }
+
     for (const block of state.blocks) {
       const serialized = stableJsonStringify(block);
       if (blocksMap.get(block.blockId) !== serialized) {
@@ -338,9 +440,171 @@ function writeStateToYDoc(doc: Y.Doc, state: PageDocumentState, origin = "author
           yText.delete(0, yText.length);
           yText.insert(0, block.text);
         }
+      } else if (block.type === "table") {
+        const tbl = block.table;
+        keepTableIds.add(tbl.tableId);
+        const metaJson = stableJsonStringify({
+          blockId: block.blockId,
+          tableId: tbl.tableId,
+          title: tbl.title ?? null,
+          columns: tbl.columns,
+          rowOrder: tbl.rowOrder,
+        });
+        if (tableMetaMap.get(tbl.tableId) !== metaJson) {
+          tableMetaMap.set(tbl.tableId, metaJson);
+        }
+        for (const [rowId, row] of Object.entries(tbl.rows)) {
+          for (const [colId, cell] of Object.entries(row.cells)) {
+            const cKey = yjsTableCellKey(tbl.tableId, rowId, colId);
+            keepCellKeys.add(cKey);
+            const cellPayload: YjsCellPayload = {
+              __hq2TableCell: true,
+              tableId: tbl.tableId,
+              rowId,
+              colId,
+              value: cell.value,
+              version: cell.version,
+              updatedAt: cell.updatedAt,
+              updatedBy: cell.updatedBy,
+              ...(cell.conflicts ? { conflicts: cell.conflicts } : {}),
+            };
+            const cellJson = stableJsonStringify(cellPayload);
+            if (tableCellsMap.get(cKey) !== cellJson) {
+              tableCellsMap.set(cKey, cellJson);
+            }
+          }
+        }
       }
     }
+
+    for (const tid of Array.from(tableMetaMap.keys())) {
+      if (!keepTableIds.has(tid)) tableMetaMap.delete(tid);
+    }
+    for (const ck of Array.from(tableCellsMap.keys())) {
+      if (!keepCellKeys.has(ck)) tableCellsMap.delete(ck);
+    }
   }, origin);
+}
+
+/**
+ * Extracts raw TableBlock and cell-level `tableCells` writes directly from an incoming Yjs update
+ * (independent of Yjs clientID tie-breaking so two offline clients editing different rows ALWAYS merge cleanly!).
+ */
+function extractIncomingTablePayloads(update: Uint8Array): {
+  incomingTableBlocks: TableBlock[];
+  incomingCells: YjsCellPayload[];
+} {
+  const incomingTableBlocks: TableBlock[] = [];
+  const incomingCells: YjsCellPayload[] = [];
+  try {
+    const decoded = Y.decodeUpdate(update);
+    for (const struct of decoded.structs) {
+      const content = (struct as { content?: { arr?: unknown[] } }).content;
+      if (!content || !Array.isArray(content.arr)) continue;
+      for (const item of content.arr) {
+        if (typeof item !== "string" || !item.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(item) as Record<string, unknown>;
+          if (parsed.__hq2TableCell === true && typeof parsed.tableId === "string" && typeof parsed.rowId === "string" && typeof parsed.colId === "string") {
+            incomingCells.push(parsed as unknown as YjsCellPayload);
+          } else if (parsed.type === "table" && parsed.table && typeof parsed.table === "object") {
+            incomingTableBlocks.push(parsed as unknown as TableBlock);
+          }
+        } catch {
+          // ignore non-table JSON strings
+        }
+      }
+    }
+  } catch {
+    // ignore decode failure; standard Y.applyUpdate validates syntax right after
+  }
+  return { incomingTableBlocks, incomingCells };
+}
+
+function mergeIncomingTableCell(
+  page: PageDocumentState,
+  liveTableBlock: TableBlock,
+  rowId: string,
+  colId: string,
+  incoming: { value: unknown; version: number },
+  actor: PageActor,
+  nowIso: string,
+): { changed: boolean; conflictRecorded: boolean } {
+  const col = liveTableBlock.table.columns.find((c) => c.colId === colId);
+  const row = liveTableBlock.table.rows[rowId];
+  if (!col || !row) return { changed: false, conflictRecorded: false };
+  if (!validateCellValueForType(incoming.value, col.type, col.options)) {
+    throw new PageAuthorityError("invalid_cell_value", `Invalid value for column type "${col.type}".`, 400);
+  }
+  const liveCell: TableCell = row.cells[colId] ?? {
+    value: "",
+    version: 0,
+    updatedAt: nowIso,
+    updatedBy: actor.actorId,
+  };
+
+  if (deepEqual(liveCell.value, incoming.value)) {
+    return { changed: false, conflictRecorded: false };
+  }
+
+  // Stale untouched cell from an offline client snapshot (older version than live) -> keep live!
+  if (incoming.version < liveCell.version) {
+    return { changed: false, conflictRecorded: false };
+  }
+
+  // Newer cell edit -> apply cleanly!
+  if (incoming.version > liveCell.version) {
+    row.cells[colId] = {
+      value: incoming.value,
+      version: Math.max(incoming.version, liveCell.version + 1),
+      updatedAt: nowIso,
+      updatedBy: actor.actorId,
+    };
+    row.updatedAt = nowIso;
+    row.updatedBy = actor.actorId;
+    return { changed: true, conflictRecorded: false };
+  }
+
+  // incoming.version === liveCell.version AND different values -> simultaneous offline edit to SAME cell!
+  if (col.type === "text") {
+    const merged = `${String(liveCell.value ?? "")}\n${String(incoming.value ?? "")}`.trim();
+    row.cells[colId] = {
+      value: merged,
+      version: liveCell.version + 1,
+      updatedAt: nowIso,
+      updatedBy: actor.actorId,
+    };
+    row.updatedAt = nowIso;
+    row.updatedBy = actor.actorId;
+    return { changed: true, conflictRecorded: false };
+  }
+
+  if (SINGLE_VALUE_COLUMN_TYPES.has(col.type)) {
+    const prevAuthorHandle = page.members[liveCell.updatedBy]?.handle ?? liveCell.updatedBy;
+    const conflicts = liveCell.conflicts ? [...liveCell.conflicts] : [];
+    if (!conflicts.some((c) => deepEqual(c.value, liveCell.value) && c.authorId === liveCell.updatedBy)) {
+      conflicts.push({
+        value: liveCell.value,
+        authorId: liveCell.updatedBy,
+        authorHandle: prevAuthorHandle,
+        recordedAt: liveCell.updatedAt,
+      });
+    }
+    conflicts.push({
+      value: incoming.value,
+      authorId: actor.actorId,
+      authorHandle: actor.handle,
+      recordedAt: nowIso,
+    });
+    liveCell.conflicts = conflicts;
+    liveCell.version += 1;
+    liveCell.updatedAt = nowIso;
+    row.cells[colId] = liveCell;
+    row.updatedAt = nowIso;
+    return { changed: true, conflictRecorded: true };
+  }
+
+  return { changed: false, conflictRecorded: false };
 }
 
 function extractBlocksFromYDoc(
@@ -385,6 +649,10 @@ function extractBlocksFromYDoc(
       parsed.updatedAt = nowIso;
       parsed.updatedBy = actorId;
       changedBlockIds.push(blockId);
+    } else if (prev.type === "table" && parsed.type === "table") {
+      // Preserve live table baseline here; cell-level 3-way merge runs right after!
+      blocks.push(deepClone(prev));
+      continue;
     } else {
       const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "" };
       const nextNorm = { ...parsed, version: 0, updatedAt: "", updatedBy: "" };
@@ -405,14 +673,31 @@ function extractBlocksFromYDoc(
   return { title, blocks, changedBlockIds };
 }
 
+function cloneYDoc(doc: Y.Doc): Y.Doc {
+  const copy = new Y.Doc();
+  const state = Y.encodeStateAsUpdate(doc);
+  if (state.length > 0) Y.applyUpdate(copy, state);
+  return copy;
+}
+
 /**
- * Serialized-per-page durable Living Pages Authority & Room Service store (`A57@10`).
+ * Serialized-per-page durable Living Pages Authority & Room Service store (`A57@10` + `A57@11` + `A66@1`).
+ *
+ * Durability & consistency invariants:
+ * - Fail-closed transactions: every mutation stages on cloned state + cloned Y.Doc, writes atomically
+ *   to disk FIRST, and ONLY after disk commit succeeds publishes in-memory state and emits events.
+ * - Cross-process disk refresh + commit lock: detects on-disk updates from another process before reads
+ *   and mutations so acknowledged writes are never overwritten.
+ * - Cell-level Yjs CRDT table synchronization preserving independent offline row edits in either order.
+ * - Atomic persistence of proposals + tasks + opReceipt + Code Mode PageRunReceipt BEFORE `page.applied`.
+ * - Full validation of first contribution BEFORE materializing a lazy thread page.
  */
 export class PageAuthorityStore {
   readonly dataDir: string;
   private readonly pagesDir: string;
   private readonly assetsDir: string;
   private readonly indexPath: string;
+  private readonly commitLockPath: string;
   private readonly maxAssetBytes: number;
   private readonly nowFn: () => number;
   private readonly logFn?: PageAuthorityStoreOptions["log"];
@@ -432,12 +717,15 @@ export class PageAuthorityStore {
   private readonly pageEventListeners = new Set<
     (pageId: string, event: { type: string; seq: number; docGeneration: number; payload?: unknown }) => void
   >();
+  private indexDiskSig: string | null = null;
+  private readonly pageDiskSigs = new Map<string, string>();
 
   constructor(options?: PageAuthorityStoreOptions) {
     this.dataDir = options?.dataDir ?? getHq2Paths().pagesDir;
     this.pagesDir = join(this.dataDir, "pages");
     this.assetsDir = join(this.dataDir, "assets");
     this.indexPath = join(this.dataDir, "index.json");
+    this.commitLockPath = join(this.dataDir, ".commit.lock");
     this.maxAssetBytes = options?.maxAssetBytes ?? DEFAULT_MAX_ASSET_BYTES;
     this.nowFn = options?.now ?? (() => Date.now());
     this.logFn = options?.log;
@@ -507,7 +795,54 @@ export class PageAuthorityStore {
     });
   }
 
-  /** Serializes all mutations targeting a given pageId (or thread binding key). */
+  /** Acquires a short cross-process lockfile around disk refresh+commit for multi-instance safety. */
+  private withCrossProcessLock<T>(fn: () => T): T {
+    mkdirSync(this.dataDir, { recursive: true });
+    const deadline = Date.now() + 5_000;
+    let fd: number | null = null;
+    while (fd === null) {
+      try {
+        fd = openSync(this.commitLockPath, "wx", 0o600);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST") throw err;
+        // Reclaim stale lock older than 5s
+        try {
+          const st = statSync(this.commitLockPath);
+          if (Date.now() - st.mtimeMs > 5_000) {
+            unlinkSync(this.commitLockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() > deadline) {
+          throw new PageAuthorityError("lock_timeout", "Timed out acquiring page store commit lock.", 503);
+        }
+        // Brief synchronous backoff
+        const spinUntil = Date.now() + 5;
+        while (Date.now() < spinUntil) {
+          // busy wait 5ms
+        }
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(this.commitLockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** Serializes all in-process mutations targeting a given pageId (or thread binding key). */
   private async withPageLock<T>(lockKey: string, fn: () => T | Promise<T>): Promise<T> {
     const prev = this.pageLocks.get(lockKey) ?? Promise.resolve();
     let release!: () => void;
@@ -518,6 +853,7 @@ export class PageAuthorityStore {
     this.pageLocks.set(lockKey, chained);
     await prev;
     try {
+      this.refreshFromDiskIfChanged();
       return await fn();
     } finally {
       release();
@@ -527,10 +863,36 @@ export class PageAuthorityStore {
     }
   }
 
+  private loadPageFromDisk(pageId: string): void {
+    const statePath = join(this.pagesDir, `${pageId}.json`);
+    if (!existsSync(statePath)) return;
+    const sig = fileSignature(statePath);
+    if (sig && this.pageDiskSigs.get(pageId) === sig && this.pages.has(pageId)) {
+      return;
+    }
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as PageDocumentState;
+    this.pages.set(pageId, state);
+    if (sig) this.pageDiskSigs.set(pageId, sig);
+    const ydoc = new Y.Doc();
+    const yjsPath = join(this.pagesDir, `${pageId}.yjs`);
+    if (existsSync(yjsPath)) {
+      const buf = readFileSync(yjsPath);
+      if (buf.length > 0) Y.applyUpdate(ydoc, new Uint8Array(buf));
+    } else {
+      writeStateToYDoc(ydoc, state);
+    }
+    this.ydocs.set(pageId, ydoc);
+  }
+
   private loadFromDisk(): void {
     if (!existsSync(this.indexPath)) return;
     try {
+      const idxSig = fileSignature(this.indexPath);
       const idx = JSON.parse(readFileSync(this.indexPath, "utf8")) as PersistedIndex;
+      this.indexDiskSig = idxSig;
+      this.threadBindings.clear();
+      this.standingAdmissions.clear();
+      this.workspaceFallbackOwners.clear();
       for (const [k, v] of Object.entries(idx.threadBindings ?? {})) {
         this.threadBindings.set(k, v);
       }
@@ -540,44 +902,96 @@ export class PageAuthorityStore {
       for (const [k, v] of Object.entries(idx.workspaceFallbackOwners ?? {})) {
         this.workspaceFallbackOwners.set(k, v);
       }
-      for (const pageId of idx.pageIds ?? []) {
-        const statePath = join(this.pagesDir, `${pageId}.json`);
-        if (!existsSync(statePath)) continue;
-        const state = JSON.parse(readFileSync(statePath, "utf8")) as PageDocumentState;
-        this.pages.set(pageId, state);
-        const ydoc = new Y.Doc();
-        const yjsPath = join(this.pagesDir, `${pageId}.yjs`);
-        if (existsSync(yjsPath)) {
-          const buf = readFileSync(yjsPath);
-          if (buf.length > 0) Y.applyUpdate(ydoc, new Uint8Array(buf));
-        } else {
-          writeStateToYDoc(ydoc, state);
+      const validIds = new Set(idx.pageIds ?? []);
+      for (const existingId of Array.from(this.pages.keys())) {
+        if (!validIds.has(existingId)) {
+          this.pages.delete(existingId);
+          this.ydocs.delete(existingId);
+          this.pageDiskSigs.delete(existingId);
         }
-        this.ydocs.set(pageId, ydoc);
+      }
+      for (const pageId of idx.pageIds ?? []) {
+        this.loadPageFromDisk(pageId);
       }
     } catch {
       // Ignore corrupt index on fresh load; caller can restore from backup
     }
   }
 
-  private persistIndex(): void {
-    const idx: PersistedIndex = {
-      formatVersion: 1,
-      threadBindings: Object.fromEntries(this.threadBindings.entries()),
-      standingAdmissions: Object.fromEntries(this.standingAdmissions.entries()),
-      workspaceFallbackOwners: Object.fromEntries(this.workspaceFallbackOwners.entries()),
-      pageIds: Array.from(this.pages.keys()).sort(),
-    };
-    atomicWriteFile(this.indexPath, JSON.stringify(idx, null, 2));
+  /** Reloads index or changed page files if another process wrote to `dataDir`. */
+  refreshFromDiskIfChanged(pageId?: string): void {
+    const idxSig = fileSignature(this.indexPath);
+    if (idxSig && idxSig !== this.indexDiskSig) {
+      this.loadFromDisk();
+      return;
+    }
+    if (pageId) {
+      const pSig = fileSignature(join(this.pagesDir, `${pageId}.json`));
+      if (pSig && pSig !== this.pageDiskSigs.get(pageId)) {
+        this.loadPageFromDisk(pageId);
+      }
+    }
   }
 
-  private persistPage(pageId: string): void {
-    const state = this.pages.get(pageId);
-    if (!state) return;
-    const ydoc = this.ensureYDoc(pageId, state);
-    atomicWriteFile(join(this.pagesDir, `${pageId}.json`), JSON.stringify(state, null, 2));
-    atomicWriteFile(join(this.pagesDir, `${pageId}.yjs`), Y.encodeStateAsUpdate(ydoc));
-    this.persistIndex();
+  private buildIndexPayload(extra?: { pageId?: string; threadBinding?: ThreadBinding }): PersistedIndex {
+    const threadBindings = Object.fromEntries(this.threadBindings.entries());
+    if (extra?.threadBinding && extra.pageId) {
+      threadBindings[threadBindingKey(extra.threadBinding)] = extra.pageId;
+    }
+    const pageIdSet = new Set(this.pages.keys());
+    if (extra?.pageId) pageIdSet.add(extra.pageId);
+    return {
+      formatVersion: 1,
+      threadBindings,
+      standingAdmissions: Object.fromEntries(this.standingAdmissions.entries()),
+      workspaceFallbackOwners: Object.fromEntries(this.workspaceFallbackOwners.entries()),
+      pageIds: Array.from(pageIdSet).sort(),
+    };
+  }
+
+  private persistIndexOnly(): void {
+    this.withCrossProcessLock(() => {
+      const idx = this.buildIndexPayload();
+      atomicWriteFile(this.indexPath, JSON.stringify(idx, null, 2));
+      this.indexDiskSig = fileSignature(this.indexPath);
+    });
+  }
+
+  /**
+   * Fail-closed atomic disk commit:
+   * Writes `pages/<pageId>.json`, `pages/<pageId>.yjs`, and `index.json` atomically to disk FIRST.
+   * ONLY AFTER ALL disk writes succeed does it publish `draftState`, `draftYDoc`, and any new
+   * `threadBinding` into live in-memory maps!
+   */
+  private commitPageTransaction(
+    draftState: PageDocumentState,
+    draftYDoc: Y.Doc,
+    options?: { newThreadBinding?: ThreadBinding },
+  ): void {
+    this.withCrossProcessLock(() => {
+      const pageId = draftState.pageId;
+      const pageJsonPath = join(this.pagesDir, `${pageId}.json`);
+      const pageYjsPath = join(this.pagesDir, `${pageId}.yjs`);
+      const idxPayload = this.buildIndexPayload({
+        pageId,
+        ...(options?.newThreadBinding ? { threadBinding: options.newThreadBinding } : {}),
+      });
+
+      // Disk writes FIRST — if ANY throws (ENOTDIR, ENOSPC, EACCES), zero in-memory state changes!
+      atomicWriteFile(pageJsonPath, JSON.stringify(draftState, null, 2));
+      atomicWriteFile(pageYjsPath, Y.encodeStateAsUpdate(draftYDoc));
+      atomicWriteFile(this.indexPath, JSON.stringify(idxPayload, null, 2));
+
+      // Publish to live in-memory state ONLY after durable disk writes succeeded
+      this.pages.set(pageId, draftState);
+      this.ydocs.set(pageId, draftYDoc);
+      if (options?.newThreadBinding) {
+        this.threadBindings.set(threadBindingKey(options.newThreadBinding), pageId);
+      }
+      const pSig = fileSignature(pageJsonPath);
+      if (pSig) this.pageDiskSigs.set(pageId, pSig);
+      this.indexDiskSig = fileSignature(this.indexPath);
+    });
   }
 
   private ensureYDoc(pageId: string, state: PageDocumentState): Y.Doc {
@@ -595,12 +1009,21 @@ export class PageAuthorityStore {
   // -------------------------------------------------------------------------
 
   setStandingTeamAdmission(admission: StandingTeamAdmission): void {
+    this.refreshFromDiskIfChanged();
+    const prev = this.standingAdmissions.get(admission.teamId);
     this.standingAdmissions.set(admission.teamId, deepClone(admission));
-    this.persistIndex();
+    try {
+      this.persistIndexOnly();
+    } catch (err) {
+      if (prev) this.standingAdmissions.set(admission.teamId, prev);
+      else this.standingAdmissions.delete(admission.teamId);
+      throw err;
+    }
     this.opLog("standing_admission.set", "ok", { actorId: admission.grantedBy });
   }
 
   getStandingTeamAdmission(teamId: string): StandingTeamAdmission | undefined {
+    this.refreshFromDiskIfChanged();
     const found = this.standingAdmissions.get(teamId);
     return found ? deepClone(found) : undefined;
   }
@@ -609,8 +1032,16 @@ export class PageAuthorityStore {
     workspaceId: string,
     owner: { actorId: string; handle: string; displayName?: string },
   ): void {
+    this.refreshFromDiskIfChanged();
+    const prev = this.workspaceFallbackOwners.get(workspaceId);
     this.workspaceFallbackOwners.set(workspaceId, deepClone(owner));
-    this.persistIndex();
+    try {
+      this.persistIndexOnly();
+    } catch (err) {
+      if (prev) this.workspaceFallbackOwners.set(workspaceId, prev);
+      else this.workspaceFallbackOwners.delete(workspaceId);
+      throw err;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -809,13 +1240,11 @@ export class PageAuthorityStore {
     const found = audience.find((m) => m.actorId === actor.actorId);
     if (found) return found.role;
 
-    // Fallback workspace owner can open thread tabs in their workspace
     const fallback = this.workspaceFallbackOwners.get(binding.workspaceId);
     if (actor.kind === "human" && fallback && fallback.actorId === actor.actorId) {
       return "editor";
     }
 
-    // If no standing team admission was configured for a non-team thread, humans in the thread may edit
     if (actor.kind === "human" && !binding.teamId) {
       return "editor";
     }
@@ -827,13 +1256,9 @@ export class PageAuthorityStore {
     );
   }
 
-  /**
-   * Resolves a thread's 1:1 Page.
-   * Opening an untouched thread returns `{ materialized: false }` WITHOUT creating a Pages list entry,
-   * unread count, or claiming ownership.
-   */
   resolveThreadPage(actor: PageActor, binding: ThreadBinding): ThreadPageResolution {
     this.assertNotWorkHelper(actor);
+    this.refreshFromDiskIfChanged();
     const key = threadBindingKey(binding);
     const existingId = this.threadBindings.get(key) ?? deterministicThreadPageId(binding);
     const existing = this.pages.get(existingId);
@@ -857,7 +1282,6 @@ export class PageAuthorityStore {
       };
     }
 
-    // Verify caller can view/open this unmaterialized thread tab
     const callerRole = this.checkUnmaterializedThreadAccess(actor, binding);
     const audience = this.buildThreadAudiencePreview(binding);
     if (!audience.some((m) => m.actorId === actor.actorId)) {
@@ -890,22 +1314,17 @@ export class PageAuthorityStore {
   }
 
   /**
-   * Atomically materializes a thread page on first saved human edit or admitted agent proposal.
-   * Assigns single human owner once:
-   *  1) First human author owns it
-   *  2) Agent contributing first on behalf of a human editor -> that editor owns it
-   *  3) Agent-first while humans offline -> team's designatedHumanOwner or workspace fallback owner
+   * Builds an initial thread-page draft strictly in memory (NEVER mutates `this.pages`,
+   * `this.threadBindings`, or disk until the full first contribution passes validation
+   * and commits via `commitPageTransaction`).
    */
-  private materializeThreadPageLocked(
+  private buildInitialThreadPageDraft(
     actor: PageActor,
     binding: ThreadBinding,
     options?: { requesterId?: string },
-  ): PageDocumentState {
+  ): { draft: PageDocumentState; draftYDoc: Y.Doc } {
     const key = threadBindingKey(binding);
     const pageId = this.threadBindings.get(key) ?? deterministicThreadPageId(binding);
-    const existing = this.pages.get(pageId);
-    if (existing) return existing;
-
     const callerRole = this.checkUnmaterializedThreadAccess(actor, binding);
     if (callerRole === "viewer") {
       throw new PageAuthorityError("forbidden", "Viewers cannot materialize or write to a page.", 403);
@@ -930,12 +1349,10 @@ export class PageAuthorityStore {
       };
     }
 
-    // Determine the single human owner once
     let ownerId: string | undefined;
     if (actor.kind === "human") {
       ownerId = actor.actorId;
     } else {
-      // Agent-first: check if requested by an authorized human editor
       if (options?.requesterId) {
         const reqMember = members[options.requesterId];
         if (
@@ -946,7 +1363,6 @@ export class PageAuthorityStore {
           ownerId = reqMember.actorId;
         }
       }
-      // Next: team's designated human operator
       if (!ownerId && binding.teamId) {
         const standing = this.standingAdmissions.get(binding.teamId);
         if (standing && standing.workspaceId === binding.workspaceId) {
@@ -966,7 +1382,6 @@ export class PageAuthorityStore {
           }
         }
       }
-      // Next: workspace fallback human owner within authorized audience
       if (!ownerId) {
         const fallback = this.workspaceFallbackOwners.get(binding.workspaceId);
         if (fallback) {
@@ -1011,7 +1426,7 @@ export class PageAuthorityStore {
       createdBy: actor.actorId,
     };
 
-    const state: PageDocumentState = {
+    const draft: PageDocumentState = {
       pageId,
       workspaceId: binding.workspaceId,
       title,
@@ -1050,14 +1465,9 @@ export class PageAuthorityStore {
       runReceipts: {},
     };
 
-    this.threadBindings.set(key, pageId);
-    this.pages.set(pageId, state);
-    const ydoc = new Y.Doc();
-    writeStateToYDoc(ydoc, state);
-    this.ydocs.set(pageId, ydoc);
-    this.persistPage(pageId);
-    this.opLog("page.materialized", "ok", { pageId, actorId: actor.actorId });
-    return state;
+    const draftYDoc = new Y.Doc();
+    writeStateToYDoc(draftYDoc, draft);
+    return { draft, draftYDoc };
   }
 
   /** Creates a standalone private draft visible only to its human creator. */
@@ -1092,7 +1502,7 @@ export class PageAuthorityStore {
         createdAt: now,
         createdBy: creator.actorId,
       };
-      const state: PageDocumentState = {
+      const draft: PageDocumentState = {
         pageId,
         workspaceId: params.workspaceId,
         title,
@@ -1142,13 +1552,11 @@ export class PageAuthorityStore {
         receipts: {},
         runReceipts: {},
       };
-      this.pages.set(pageId, state);
-      const ydoc = new Y.Doc();
-      writeStateToYDoc(ydoc, state);
-      this.ydocs.set(pageId, ydoc);
-      this.persistPage(pageId);
+      const draftYDoc = new Y.Doc();
+      writeStateToYDoc(draftYDoc, draft);
+      this.commitPageTransaction(draft, draftYDoc);
       this.opLog("page.create_private", "ok", { pageId, actorId: creator.actorId });
-      return this.buildReadResult(state, { includeBlocks: true });
+      return this.buildReadResult(draft, { includeBlocks: true });
     });
   }
 
@@ -1169,6 +1577,7 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "owner");
+      const draft = deepClone(page);
       const nowMs = this.nowFn();
       const invite: PageInvite = {
         inviteId: `inv_${randomUUID().slice(0, 12)}`,
@@ -1181,9 +1590,8 @@ export class PageAuthorityStore {
         createdAt: new Date(nowMs).toISOString(),
         expiresAt: new Date(nowMs + (params.ttlMs ?? DEFAULT_INVITE_TTL_MS)).toISOString(),
       };
-      page.invites[invite.inviteId] = invite;
-      this.persistPage(pageId);
-      // NEVER log invite token!
+      draft.invites[invite.inviteId] = invite;
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("invite.created", "ok", { pageId, actorId: actor.actorId });
       return deepClone(invite);
     });
@@ -1193,11 +1601,12 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "owner");
-      const inv = page.invites[inviteId];
+      const draft = deepClone(page);
+      const inv = draft.invites[inviteId];
       if (!inv) throw new PageAuthorityError("invite_not_found", "Invite not found.", 404);
       inv.revokedAt = this.nowIso();
       inv.revokedBy = actor.actorId;
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("invite.revoked", "ok", { pageId, actorId: actor.actorId });
     });
   }
@@ -1210,8 +1619,8 @@ export class PageAuthorityStore {
     if (redeemingHuman.kind !== "human") {
       throw new PageAuthorityError("forbidden", "Only a signed-in human may redeem a page invite.", 403);
     }
+    this.refreshFromDiskIfChanged();
 
-    // Locate page carrying this token
     let foundPageId: string | null = null;
     let foundInviteId: string | null = null;
     for (const [pid, page] of this.pages.entries()) {
@@ -1230,7 +1639,8 @@ export class PageAuthorityStore {
 
     return this.withPageLock(foundPageId, () => {
       const page = this.requirePage(foundPageId!);
-      const inv = page.invites[foundInviteId!];
+      const draft = deepClone(page);
+      const inv = draft.invites[foundInviteId!];
       if (!inv) throw new PageAuthorityError("invalid_invite", "Invitation not found.", 404);
       if (inv.revokedAt) {
         throw new PageAuthorityError("invite_revoked", "This invitation was revoked by the page owner.", 403);
@@ -1241,27 +1651,26 @@ export class PageAuthorityStore {
       if (this.nowFn() > Date.parse(inv.expiresAt)) {
         throw new PageAuthorityError("invite_expired", "This invitation has expired.", 410);
       }
-      // Forwarded invite check: signed-in workspace identity MUST match invited identity
       if (redeemingHuman.actorId !== inv.invitedUserId) {
         this.opLog("invite.forwarded_rejected", "request_access_required", {
-          pageId: page.pageId,
+          pageId: draft.pageId,
           actorId: redeemingHuman.actorId,
         });
         throw new PageAuthorityError(
           "request_access_required",
           "This invite was issued to a different workspace member. Request access from the page owner.",
           403,
-          { pageId: page.pageId },
+          { pageId: draft.pageId },
         );
       }
 
       const now = this.nowIso();
       inv.redeemedAt = now;
       inv.redeemedBy = redeemingHuman.actorId;
-      if (page.revokedActorIds) {
-        page.revokedActorIds = page.revokedActorIds.filter((id) => id !== redeemingHuman.actorId);
+      if (draft.revokedActorIds) {
+        draft.revokedActorIds = draft.revokedActorIds.filter((id) => id !== redeemingHuman.actorId);
       }
-      page.members[redeemingHuman.actorId] = {
+      draft.members[redeemingHuman.actorId] = {
         actorId: redeemingHuman.actorId,
         kind: "human",
         handle: redeemingHuman.handle,
@@ -1270,15 +1679,15 @@ export class PageAuthorityStore {
         addedAt: now,
         addedBy: inv.createdBy,
       };
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "member_changed",
         actorId: redeemingHuman.actorId,
         actorHandle: redeemingHuman.handle,
         summary: `${redeemingHuman.handle} joined as ${inv.role}`,
       });
-      this.persistPage(page.pageId);
-      this.opLog("invite.redeemed", "ok", { pageId: page.pageId, actorId: redeemingHuman.actorId });
-      return { pageId: page.pageId, role: inv.role, inviteId: inv.inviteId };
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(draft.pageId, page)));
+      this.opLog("invite.redeemed", "ok", { pageId: draft.pageId, actorId: redeemingHuman.actorId });
+      return { pageId: draft.pageId, role: inv.role, inviteId: inv.inviteId };
     });
   }
 
@@ -1290,10 +1699,8 @@ export class PageAuthorityStore {
       handle: string;
       displayName?: string;
       harness: string;
-      /** True if the harness supports isolated page-scoped sessions (required for private pages). */
       supportsIsolation?: boolean;
       isolatedSessionId?: string;
-      /** Set true when admitting an agent whose existing transcript/audience includes outsiders. */
       hasBroaderAudience?: boolean;
     },
   ): Promise<PageMember> {
@@ -1317,6 +1724,7 @@ export class PageAuthorityStore {
         );
       }
 
+      const draft = deepClone(page);
       const now = this.nowIso();
       const member: PageMember = {
         actorId: agent.actorId,
@@ -1334,17 +1742,17 @@ export class PageAuthorityStore {
             }
           : {}),
       };
-      page.members[agent.actorId] = member;
-      if (page.revokedActorIds) {
-        page.revokedActorIds = page.revokedActorIds.filter((id) => id !== agent.actorId);
+      draft.members[agent.actorId] = member;
+      if (draft.revokedActorIds) {
+        draft.revokedActorIds = draft.revokedActorIds.filter((id) => id !== agent.actorId);
       }
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "member_changed",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         summary: `Admitted agent ${agent.handle} (${agent.harness})`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("member.admit_agent", "ok", { pageId, actorId: actor.actorId });
       return deepClone(member);
     });
@@ -1358,6 +1766,7 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "owner");
+      const draft = deepClone(page);
       const now = this.nowIso();
       const entry: PageMember = {
         actorId: member.actorId,
@@ -1368,17 +1777,17 @@ export class PageAuthorityStore {
         addedAt: now,
         addedBy: actor.actorId,
       };
-      page.members[member.actorId] = entry;
-      if (page.revokedActorIds) {
-        page.revokedActorIds = page.revokedActorIds.filter((id) => id !== member.actorId);
+      draft.members[member.actorId] = entry;
+      if (draft.revokedActorIds) {
+        draft.revokedActorIds = draft.revokedActorIds.filter((id) => id !== member.actorId);
       }
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "member_changed",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         summary: `Added ${member.handle} as ${member.role}`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(entry);
     });
   }
@@ -1390,12 +1799,12 @@ export class PageAuthorityStore {
       if (targetActorId === page.ownerId) {
         throw new PageAuthorityError("cannot_remove_owner", "Transfer ownership before removing the owner.", 400);
       }
-      const existing = page.members[targetActorId];
-      delete page.members[targetActorId];
-      page.revokedActorIds = Array.from(new Set([...(page.revokedActorIds ?? []), targetActorId]));
-      // Cancel any open Ask tasks assigned to removed agent
+      const draft = deepClone(page);
+      const existing = draft.members[targetActorId];
+      delete draft.members[targetActorId];
+      draft.revokedActorIds = Array.from(new Set([...(draft.revokedActorIds ?? []), targetActorId]));
       const now = this.nowIso();
-      for (const task of Object.values(page.tasks)) {
+      for (const task of Object.values(draft.tasks)) {
         if (
           task.recipientId === targetActorId &&
           (task.status === "waiting_to_deliver" || task.status === "claimed")
@@ -1407,16 +1816,15 @@ export class PageAuthorityStore {
           task.fencedAttemptIds.push(task.attemptId);
         }
       }
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "member_changed",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         summary: `Removed ${existing?.handle ?? targetActorId} from page`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("member.removed", "ok", { pageId, actorId: targetActorId });
     });
-    // Notify live WS rooms outside the page lock
     this.emitMemberRevoked(pageId, targetActorId);
   }
 
@@ -1433,19 +1841,20 @@ export class PageAuthorityStore {
       if (targetActorId === page.ownerId) {
         throw new PageAuthorityError("cannot_demote_owner", "Use transferOwnership to change the owner.", 400);
       }
-      const member = page.members[targetActorId];
+      const draft = deepClone(page);
+      const member = draft.members[targetActorId];
       if (!member || member.kind !== "human") {
         throw new PageAuthorityError("member_not_found", "Human member not found on page.", 404);
       }
       if (member.role === "editor" && newRole === "viewer") downgraded = true;
       member.role = newRole;
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "member_changed",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         summary: `Changed ${member.handle} role to ${newRole}`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(member);
     });
     if (downgraded) {
@@ -1463,20 +1872,21 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "owner");
-      const target = page.members[newOwnerId];
+      const draft = deepClone(page);
+      const target = draft.members[newOwnerId];
       if (!target || target.kind !== "human") {
         throw new PageAuthorityError("invalid_new_owner", "New owner must be an existing human member.", 400);
       }
-      page.members[actor.actorId]!.role = "editor";
+      draft.members[actor.actorId]!.role = "editor";
       target.role = "owner";
-      page.ownerId = newOwnerId;
-      this.appendChange(page, {
+      draft.ownerId = newOwnerId;
+      this.appendChange(draft, {
         kind: "member_changed",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         summary: `Transferred ownership to ${target.handle}`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
     });
   }
 
@@ -1502,6 +1912,7 @@ export class PageAuthorityStore {
     updatedAt: string;
   }> {
     this.assertNotWorkHelper(actor);
+    this.refreshFromDiskIfChanged();
     const out: Array<{
       pageId: string;
       title: string;
@@ -1560,6 +1971,7 @@ export class PageAuthorityStore {
 
   pageRead(actor: PageActor, req: PageReadRequest): PageReadResult {
     this.assertNotWorkHelper(actor);
+    this.refreshFromDiskIfChanged(req.pageId);
     let page: PageDocumentState | undefined;
     if (req.pageId) {
       page = this.pages.get(req.pageId);
@@ -1567,6 +1979,7 @@ export class PageAuthorityStore {
       const boundId =
         this.threadBindings.get(threadBindingKey(req.threadBinding)) ??
         deterministicThreadPageId(req.threadBinding);
+      this.refreshFromDiskIfChanged(boundId);
       page = this.pages.get(boundId);
       if (!page) {
         const preview = this.resolveThreadPage(actor, req.threadBinding);
@@ -1660,13 +2073,14 @@ export class PageAuthorityStore {
   }
 
   // -------------------------------------------------------------------------
-  // Real Yjs CRDT Sync & Human Editing
+  // Real Yjs CRDT Sync & Cell-Level Table Synchronization
   // -------------------------------------------------------------------------
 
   getYjsState(
     actor: PageActor,
     pageId: string,
   ): { update: Uint8Array; stateVector: Uint8Array; docGeneration: number; seq: number } {
+    this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
     const ydoc = this.ensureYDoc(pageId, page);
@@ -1702,22 +2116,32 @@ export class PageAuthorityStore {
     }
 
     return this.withPageLock(lockId, () => {
-      let page = this.pages.get(lockId);
-      if (!page) {
+      const existing = this.pages.get(lockId);
+      let isNewBinding = false;
+      let draft: PageDocumentState;
+      let baseDoc: Y.Doc;
+      if (existing) {
+        draft = deepClone(existing);
+        baseDoc = cloneYDoc(this.ensureYDoc(existing.pageId, existing));
+      } else {
         if (!params.threadBinding) {
           throw new PageAuthorityError("page_not_found", "Page not found.", 404);
         }
-        page = this.materializeThreadPageLocked(actor, params.threadBinding);
+        const built = this.buildInitialThreadPageDraft(actor, params.threadBinding);
+        draft = built.draft;
+        baseDoc = built.draftYDoc;
+        isNewBinding = true;
       }
-      this.assertAccess(actor, page, "human_edit");
-      this.assertNotArchived(page);
+
+      this.assertAccess(actor, draft, "human_edit");
+      this.assertNotArchived(draft);
 
       if (params.opId) {
         const rKey = `${actor.actorId}::${params.opId}`;
-        const existing = page.receipts[rKey];
+        const existingRec = draft.receipts[rKey];
         const pHash = sha256Hex(Buffer.from(params.update));
-        if (existing) {
-          if (existing.payloadHash !== pHash) {
+        if (existingRec) {
+          if (existingRec.payloadHash !== pHash) {
             throw new PageAuthorityError(
               "idempotency_payload_mismatch",
               "opId was already used with a different payload.",
@@ -1725,7 +2149,7 @@ export class PageAuthorityStore {
             );
           }
           return {
-            ...(existing.response as {
+            ...(existingRec.response as {
               pageId: string;
               seq: number;
               docGeneration: number;
@@ -1736,22 +2160,19 @@ export class PageAuthorityStore {
         }
       }
 
-      if (params.baseDocGeneration !== page.docGeneration) {
-        this.opLog("yjs.update", "stale_generation", { pageId: page.pageId, actorId: actor.actorId });
+      if (params.baseDocGeneration !== draft.docGeneration) {
+        this.opLog("yjs.update", "stale_generation", { pageId: draft.pageId, actorId: actor.actorId });
         throw new PageAuthorityError(
           "stale_generation",
-          `Client document generation ${params.baseDocGeneration} is fenced behind current generation ${page.docGeneration}. Recover local draft explicitly.`,
+          `Client document generation ${params.baseDocGeneration} is fenced behind current generation ${draft.docGeneration}. Recover local draft explicitly.`,
           409,
-          { currentDocGeneration: page.docGeneration },
+          { currentDocGeneration: draft.docGeneration },
         );
       }
 
-      // Validate update against an isolated clone first
-      const liveDoc = this.ensureYDoc(page.pageId, page);
-      const candidate = new Y.Doc();
-      Y.applyUpdate(candidate, Y.encodeStateAsUpdate(liveDoc));
+      const candidate = cloneYDoc(baseDoc);
       try {
-        Y.applyUpdate(candidate, params.update);
+        Y.applyUpdate(candidate, params.update, `human:${actor.actorId}`);
       } catch (err) {
         throw new PageAuthorityError(
           "invalid_yjs_update",
@@ -1761,58 +2182,149 @@ export class PageAuthorityStore {
       }
 
       const now = this.nowIso();
-      const extracted = extractBlocksFromYDoc(candidate, page.blocks, actor.actorId, now);
+      const extracted = extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now);
+      const changedBlockIds = new Set(extracted.changedBlockIds);
 
-      // Apply validated update to live Y.Doc
-      Y.applyUpdate(liveDoc, params.update, `human:${actor.actorId}`);
-      this.checkAutoCheckpoints(page, actor, now);
+      // Cell-level 3-way merge for BOTH `tableCells` map edits AND whole-block `blocks` table updates
+      const { incomingTableBlocks, incomingCells } = extractIncomingTablePayloads(params.update);
+      const tableConflicts: Array<{ blockId: string; colName: string; rowId: string }> = [];
 
-      const prevBlockIds = new Set(page.blocks.map((b) => b.blockId));
+      // 1. Merge cell-level `tableCells` updates (from applyYjsTableCellEdit / Slice 2 clients)
+      for (const cellPayload of incomingCells) {
+        const targetTbl = extracted.blocks.find(
+          (b): b is TableBlock => b.type === "table" && b.table.tableId === cellPayload.tableId,
+        );
+        if (!targetTbl) continue;
+        const merged = mergeIncomingTableCell(
+          draft,
+          targetTbl,
+          cellPayload.rowId,
+          cellPayload.colId,
+          { value: cellPayload.value, version: cellPayload.version },
+          actor,
+          now,
+        );
+        if (merged.changed) {
+          targetTbl.version += 1;
+          targetTbl.updatedAt = now;
+          targetTbl.updatedBy = actor.actorId;
+          changedBlockIds.add(targetTbl.blockId);
+          if (merged.conflictRecorded) {
+            const colName = targetTbl.table.columns.find((c) => c.colId === cellPayload.colId)?.name ?? cellPayload.colId;
+            tableConflicts.push({ blockId: targetTbl.blockId, colName, rowId: cellPayload.rowId });
+          }
+        }
+      }
+
+      // 2. Merge whole-block TableBlock JSON updates cell-by-cell against live table
+      for (const incBlock of incomingTableBlocks) {
+        const targetTbl = extracted.blocks.find(
+          (b): b is TableBlock =>
+            b.type === "table" &&
+            (b.blockId === incBlock.blockId || b.table.tableId === incBlock.table.tableId),
+        );
+        if (!targetTbl) continue;
+        let tableChanged = false;
+        for (const [rowId, incRow] of Object.entries(incBlock.table.rows ?? {})) {
+          if (!targetTbl.table.rows[rowId]) {
+            // New row added offline
+            targetTbl.table.rows[rowId] = deepClone(incRow);
+            if (!targetTbl.table.rowOrder.includes(rowId)) targetTbl.table.rowOrder.push(rowId);
+            tableChanged = true;
+            continue;
+          }
+          for (const [colId, incCell] of Object.entries(incRow.cells ?? {})) {
+            const merged = mergeIncomingTableCell(
+              draft,
+              targetTbl,
+              rowId,
+              colId,
+              { value: incCell.value, version: incCell.version },
+              actor,
+              now,
+            );
+            if (merged.changed) {
+              tableChanged = true;
+              if (merged.conflictRecorded) {
+                const colName = targetTbl.table.columns.find((c) => c.colId === colId)?.name ?? colId;
+                tableConflicts.push({ blockId: targetTbl.blockId, colName, rowId });
+              }
+            }
+          }
+        }
+        if (tableChanged) {
+          targetTbl.version += 1;
+          targetTbl.updatedAt = now;
+          targetTbl.updatedBy = actor.actorId;
+          changedBlockIds.add(targetTbl.blockId);
+        }
+      }
+
+      this.checkAutoCheckpoints(draft, actor, now);
+      const prevBlockIds = new Set(draft.blocks.map((b) => b.blockId));
       const nextBlockIds = new Set(extracted.blocks.map((b) => b.blockId));
       for (const oldId of prevBlockIds) {
         if (!nextBlockIds.has(oldId)) {
-          this.markCommentsForDeletedBlock(page, oldId);
+          this.markCommentsForDeletedBlock(draft, oldId);
         }
       }
 
       if (extracted.title.trim()) {
-        page.title = extracted.title;
+        draft.title = extracted.title;
       }
-      page.blocks = extracted.blocks;
-      page.lastHumanEditAt = now;
-      page.updatedAt = now;
+      draft.blocks = extracted.blocks;
+      draft.lastHumanEditAt = now;
+      draft.updatedAt = now;
 
-      this.recheckPendingProposalsAgainstBlocks(page, extracted.changedBlockIds, now);
-      this.appendChange(page, {
-        kind: "human_edit",
-        actorId: actor.actorId,
-        actorHandle: actor.handle,
-        summary: `${actor.handle} edited the page`,
-        ...(extracted.changedBlockIds[0] ? { blockId: extracted.changedBlockIds[0] } : {}),
-      });
+      const changedArr = Array.from(changedBlockIds);
+      this.recheckPendingProposalsAgainstBlocks(draft, changedArr, now);
+      for (const conf of tableConflicts) {
+        this.appendChange(draft, {
+          kind: "table_conflict",
+          actorId: actor.actorId,
+          actorHandle: actor.handle,
+          blockId: conf.blockId,
+          summary: `Conflicting offline edits on ${conf.colName} (${conf.rowId})`,
+        });
+      }
+      if (tableConflicts.length === 0) {
+        this.appendChange(draft, {
+          kind: "human_edit",
+          actorId: actor.actorId,
+          actorHandle: actor.handle,
+          summary: `${actor.handle} edited the page`,
+          ...(changedArr[0] ? { blockId: changedArr[0] } : {}),
+        });
+      }
+
+      // Write converged state back into candidate Y.Doc (syncing both blocks & cell-level tableCells!)
+      writeStateToYDoc(candidate, draft);
 
       const resp = {
-        pageId: page.pageId,
-        seq: page.seq,
-        docGeneration: page.docGeneration,
-        changedBlockIds: extracted.changedBlockIds,
+        pageId: draft.pageId,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        changedBlockIds: changedArr,
       };
       if (params.opId) {
-        page.receipts[`${actor.actorId}::${params.opId}`] = {
+        draft.receipts[`${actor.actorId}::${params.opId}`] = {
           opId: params.opId,
           actorId: actor.actorId,
-          pageId: page.pageId,
+          pageId: draft.pageId,
           payloadHash: sha256Hex(Buffer.from(params.update)),
           response: resp,
           createdAt: now,
         };
       }
-      this.persistPage(page.pageId);
-      this.emitPageEvent(page.pageId, {
+
+      this.commitPageTransaction(draft, candidate, {
+        ...(isNewBinding ? { newThreadBinding: params.threadBinding } : {}),
+      });
+      this.emitPageEvent(draft.pageId, {
         type: "yjs.updated",
-        seq: page.seq,
-        docGeneration: page.docGeneration,
-        payload: { changedBlockIds: extracted.changedBlockIds, actorId: actor.actorId },
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { changedBlockIds: changedArr, actorId: actor.actorId },
       });
       return resp;
     });
@@ -1854,21 +2366,31 @@ export class PageAuthorityStore {
     }
 
     return this.withPageLock(lockId, () => {
-      let page = this.pages.get(lockId);
-      if (!page) {
+      const existing = this.pages.get(lockId);
+      let isNewBinding = false;
+      let draft: PageDocumentState;
+      let draftDoc: Y.Doc;
+      if (existing) {
+        draft = deepClone(existing);
+        draftDoc = cloneYDoc(this.ensureYDoc(existing.pageId, existing));
+      } else {
         if (!params.threadBinding) {
           throw new PageAuthorityError("page_not_found", "Page not found.", 404);
         }
-        page = this.materializeThreadPageLocked(actor, params.threadBinding);
+        const built = this.buildInitialThreadPageDraft(actor, params.threadBinding);
+        draft = built.draft;
+        draftDoc = built.draftYDoc;
+        isNewBinding = true;
       }
-      this.assertAccess(actor, page, "human_edit");
-      this.assertNotArchived(page);
+
+      this.assertAccess(actor, draft, "human_edit");
+      this.assertNotArchived(draft);
 
       const pHash = sha256Hex(stableJsonStringify(params));
       if (params.opId) {
-        const existing = page.receipts[`${actor.actorId}::${params.opId}`];
-        if (existing) {
-          if (existing.payloadHash !== pHash) {
+        const existingRec = draft.receipts[`${actor.actorId}::${params.opId}`];
+        if (existingRec) {
+          if (existingRec.payloadHash !== pHash) {
             throw new PageAuthorityError(
               "idempotency_payload_mismatch",
               "opId was already used with a different payload.",
@@ -1876,7 +2398,7 @@ export class PageAuthorityStore {
             );
           }
           return {
-            ...(existing.response as {
+            ...(existingRec.response as {
               pageId: string;
               seq: number;
               docGeneration: number;
@@ -1888,29 +2410,29 @@ export class PageAuthorityStore {
       }
 
       const now = this.nowIso();
-      this.checkAutoCheckpoints(page, actor, now);
+      this.checkAutoCheckpoints(draft, actor, now);
       const changedBlockIds: string[] = [];
 
       if (typeof params.title === "string" && params.title.trim()) {
-        page.title = params.title.trim();
+        draft.title = params.title.trim();
       }
 
       for (const add of params.addBlocks ?? []) {
         const blk = normalizeNewBlock(add.block, actor.actorId, now);
         if (add.afterBlockId === null) {
-          page.blocks.unshift(blk);
+          draft.blocks.unshift(blk);
         } else if (add.afterBlockId) {
-          const idx = page.blocks.findIndex((b) => b.blockId === add.afterBlockId);
-          if (idx >= 0) page.blocks.splice(idx + 1, 0, blk);
-          else page.blocks.push(blk);
+          const idx = draft.blocks.findIndex((b) => b.blockId === add.afterBlockId);
+          if (idx >= 0) draft.blocks.splice(idx + 1, 0, blk);
+          else draft.blocks.push(blk);
         } else {
-          page.blocks.push(blk);
+          draft.blocks.push(blk);
         }
         changedBlockIds.push(blk.blockId);
       }
 
       for (const upd of params.updateBlocks ?? []) {
-        const blk = page.blocks.find((b) => b.blockId === upd.blockId);
+        const blk = draft.blocks.find((b) => b.blockId === upd.blockId);
         if (!blk) {
           throw new PageAuthorityError("block_not_found", `Block "${upd.blockId}" not found.`, 404);
         }
@@ -1936,32 +2458,32 @@ export class PageAuthorityStore {
       }
 
       if (params.moveBlock) {
-        const idx = page.blocks.findIndex((b) => b.blockId === params.moveBlock!.blockId);
+        const idx = draft.blocks.findIndex((b) => b.blockId === params.moveBlock!.blockId);
         if (idx >= 0) {
-          const [moved] = page.blocks.splice(idx, 1);
+          const [moved] = draft.blocks.splice(idx, 1);
           if (params.moveBlock.afterBlockId === null) {
-            page.blocks.unshift(moved!);
+            draft.blocks.unshift(moved!);
           } else {
-            const targetIdx = page.blocks.findIndex((b) => b.blockId === params.moveBlock!.afterBlockId);
-            if (targetIdx >= 0) page.blocks.splice(targetIdx + 1, 0, moved!);
-            else page.blocks.push(moved!);
+            const targetIdx = draft.blocks.findIndex((b) => b.blockId === params.moveBlock!.afterBlockId);
+            if (targetIdx >= 0) draft.blocks.splice(targetIdx + 1, 0, moved!);
+            else draft.blocks.push(moved!);
           }
         }
       }
 
       for (const delId of params.deleteBlockIds ?? []) {
-        const idx = page.blocks.findIndex((b) => b.blockId === delId);
+        const idx = draft.blocks.findIndex((b) => b.blockId === delId);
         if (idx >= 0) {
-          page.blocks.splice(idx, 1);
-          this.markCommentsForDeletedBlock(page, delId);
+          draft.blocks.splice(idx, 1);
+          this.markCommentsForDeletedBlock(draft, delId);
           changedBlockIds.push(delId);
         }
       }
 
-      page.lastHumanEditAt = now;
-      page.updatedAt = now;
-      this.recheckPendingProposalsAgainstBlocks(page, changedBlockIds, now);
-      this.appendChange(page, {
+      draft.lastHumanEditAt = now;
+      draft.updatedAt = now;
+      this.recheckPendingProposalsAgainstBlocks(draft, changedBlockIds, now);
+      this.appendChange(draft, {
         kind: "human_edit",
         actorId: actor.actorId,
         actorHandle: actor.handle,
@@ -1969,28 +2491,30 @@ export class PageAuthorityStore {
         ...(changedBlockIds[0] ? { blockId: changedBlockIds[0] } : {}),
       });
 
-      writeStateToYDoc(this.ensureYDoc(page.pageId, page), page);
+      writeStateToYDoc(draftDoc, draft);
       const resp = {
-        pageId: page.pageId,
-        seq: page.seq,
-        docGeneration: page.docGeneration,
-        blocks: deepClone(page.blocks),
+        pageId: draft.pageId,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        blocks: deepClone(draft.blocks),
       };
       if (params.opId) {
-        page.receipts[`${actor.actorId}::${params.opId}`] = {
+        draft.receipts[`${actor.actorId}::${params.opId}`] = {
           opId: params.opId,
           actorId: actor.actorId,
-          pageId: page.pageId,
+          pageId: draft.pageId,
           payloadHash: pHash,
           response: resp,
           createdAt: now,
         };
       }
-      this.persistPage(page.pageId);
-      this.emitPageEvent(page.pageId, {
+      this.commitPageTransaction(draft, draftDoc, {
+        ...(isNewBinding ? { newThreadBinding: params.threadBinding } : {}),
+      });
+      this.emitPageEvent(draft.pageId, {
         type: "content.updated",
-        seq: page.seq,
-        docGeneration: page.docGeneration,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
       });
       return resp;
     });
@@ -2009,7 +2533,6 @@ export class PageAuthorityStore {
       colId: string;
       value: unknown;
       expectedVersion?: number;
-      /** For resolving an existing conflict explicitly. */
       resolveConflicts?: boolean;
     },
   ): Promise<{ cell: TableCell; conflictRecorded: boolean; seq: number }> {
@@ -2018,7 +2541,8 @@ export class PageAuthorityStore {
       this.assertAccess(actor, page, "human_edit");
       this.assertNotArchived(page);
 
-      const tableBlock = this.requireTableBlock(page, params.tableId);
+      const draft = deepClone(page);
+      const tableBlock = this.requireTableBlock(draft, params.tableId);
       const col = tableBlock.table.columns.find((c) => c.colId === params.colId);
       if (!col) throw new PageAuthorityError("column_not_found", "Table column not found.", 404);
       const row = tableBlock.table.rows[params.rowId];
@@ -2047,16 +2571,14 @@ export class PageAuthorityStore {
         !deepEqual(existing.value, params.value)
       ) {
         if (col.type === "text") {
-          // Narrative text cells merge concurrent typing
           const merged = `${String(existing.value ?? "")}\n${String(params.value ?? "")}`.trim();
           existing.value = merged;
           existing.version += 1;
           existing.updatedAt = now;
           existing.updatedBy = actor.actorId;
         } else if (SINGLE_VALUE_COLUMN_TYPES.has(col.type)) {
-          // Simultaneous incompatible offline edits to single-value cells preserve BOTH values & authors
           conflictRecorded = true;
-          const prevAuthorHandle = page.members[existing.updatedBy]?.handle ?? existing.updatedBy;
+          const prevAuthorHandle = draft.members[existing.updatedBy]?.handle ?? existing.updatedBy;
           const conflicts = existing.conflicts ? [...existing.conflicts] : [];
           if (!conflicts.some((c) => deepEqual(c.value, existing.value) && c.authorId === existing.updatedBy)) {
             conflicts.push({
@@ -2075,7 +2597,7 @@ export class PageAuthorityStore {
           existing.conflicts = conflicts;
           existing.version += 1;
           existing.updatedAt = now;
-          this.appendChange(page, {
+          this.appendChange(draft, {
             kind: "table_conflict",
             actorId: actor.actorId,
             actorHandle: actor.handle,
@@ -2099,11 +2621,11 @@ export class PageAuthorityStore {
       tableBlock.version += 1;
       tableBlock.updatedAt = now;
       tableBlock.updatedBy = actor.actorId;
-      page.lastHumanEditAt = now;
-      page.updatedAt = now;
+      draft.lastHumanEditAt = now;
+      draft.updatedAt = now;
 
       if (!conflictRecorded) {
-        this.appendChange(page, {
+        this.appendChange(draft, {
           kind: "human_edit",
           actorId: actor.actorId,
           actorHandle: actor.handle,
@@ -2112,9 +2634,10 @@ export class PageAuthorityStore {
         });
       }
 
-      writeStateToYDoc(this.ensureYDoc(pageId, page), page);
-      this.persistPage(pageId);
-      return { cell: deepClone(existing), conflictRecorded, seq: page.seq };
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
+      writeStateToYDoc(draftDoc, draft);
+      this.commitPageTransaction(draft, draftDoc);
+      return { cell: deepClone(existing), conflictRecorded, seq: draft.seq };
     });
   }
 
@@ -2128,7 +2651,8 @@ export class PageAuthorityStore {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "human_edit");
       this.assertNotArchived(page);
-      const tableBlock = this.requireTableBlock(page, tableId);
+      const draft = deepClone(page);
+      const tableBlock = this.requireTableBlock(draft, tableId);
       const existingKeys = new Set(Object.keys(tableBlock.table.rows));
       const nextOrder = rowOrder.filter((id) => existingKeys.has(id));
       for (const id of tableBlock.table.rowOrder) {
@@ -2139,17 +2663,18 @@ export class PageAuthorityStore {
       tableBlock.version += 1;
       tableBlock.updatedAt = now;
       tableBlock.updatedBy = actor.actorId;
-      page.updatedAt = now;
-      this.appendChange(page, {
+      draft.updatedAt = now;
+      this.appendChange(draft, {
         kind: "human_edit",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         blockId: tableBlock.blockId,
         summary: `${actor.handle} reordered table rows`,
       });
-      writeStateToYDoc(this.ensureYDoc(pageId, page), page);
-      this.persistPage(pageId);
-      return { rowOrder: [...nextOrder], seq: page.seq };
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
+      writeStateToYDoc(draftDoc, draft);
+      this.commitPageTransaction(draft, draftDoc);
+      return { rowOrder: [...nextOrder], seq: draft.seq };
     });
   }
 
@@ -2163,7 +2688,8 @@ export class PageAuthorityStore {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "human_edit");
       this.assertNotArchived(page);
-      const tableBlock = this.requireTableBlock(page, tableId);
+      const draft = deepClone(page);
+      const tableBlock = this.requireTableBlock(draft, tableId);
       if (!tableBlock.table.rows[rowId]) {
         throw new PageAuthorityError("row_not_found", "Table row not found.", 404);
       }
@@ -2173,17 +2699,18 @@ export class PageAuthorityStore {
       tableBlock.version += 1;
       tableBlock.updatedAt = now;
       tableBlock.updatedBy = actor.actorId;
-      page.updatedAt = now;
-      this.appendChange(page, {
+      draft.updatedAt = now;
+      this.appendChange(draft, {
         kind: "human_edit",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         blockId: tableBlock.blockId,
         summary: `${actor.handle} deleted a table row`,
       });
-      writeStateToYDoc(this.ensureYDoc(pageId, page), page);
-      this.persistPage(pageId);
-      return { seq: page.seq };
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
+      writeStateToYDoc(draftDoc, draft);
+      this.commitPageTransaction(draft, draftDoc);
+      return { seq: draft.seq };
     });
   }
 
@@ -2203,7 +2730,8 @@ export class PageAuthorityStore {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "human_edit");
       this.assertNotArchived(page);
-      const tableBlock = this.requireTableBlock(page, tableId);
+      const draft = deepClone(page);
+      const tableBlock = this.requireTableBlock(draft, tableId);
       const col = tableBlock.table.columns.find((c) => c.colId === colId);
       if (!col) throw new PageAuthorityError("column_not_found", "Column not found.", 404);
 
@@ -2217,7 +2745,7 @@ export class PageAuthorityStore {
       }
 
       if (options?.dryRun) {
-        return { incompatibleRows, applied: false, seq: page.seq };
+        return { incompatibleRows, applied: false, seq: draft.seq };
       }
 
       col.type = newType;
@@ -2226,25 +2754,30 @@ export class PageAuthorityStore {
       tableBlock.version += 1;
       tableBlock.updatedAt = now;
       tableBlock.updatedBy = actor.actorId;
-      page.updatedAt = now;
-      this.appendChange(page, {
+      draft.updatedAt = now;
+      this.appendChange(draft, {
         kind: "human_edit",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         blockId: tableBlock.blockId,
         summary: `${actor.handle} changed column "${col.name}" to ${newType}`,
       });
-      writeStateToYDoc(this.ensureYDoc(pageId, page), page);
-      this.persistPage(pageId);
-      return { incompatibleRows, applied: true, seq: page.seq };
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
+      writeStateToYDoc(draftDoc, draft);
+      this.commitPageTransaction(draft, draftDoc);
+      return { incompatibleRows, applied: true, seq: draft.seq };
     });
   }
 
   // -------------------------------------------------------------------------
-  // Per-Item Atomic Batch `page_apply` (A57@10)
+  // Per-Item Atomic Batch `page_apply` (A57@10 + A57@11 + A66@1)
   // -------------------------------------------------------------------------
 
-  async pageApply(actor: PageActor, req: PageApplyRequest): Promise<PageApplyReceipt> {
+  async pageApply(
+    actor: PageActor,
+    req: PageApplyRequest,
+    internalOpts?: PageApplyInternalOptions,
+  ): Promise<PageApplyReceipt> {
     this.assertNotWorkHelper(actor);
     if (!req.opId || typeof req.opId !== "string" || !req.opId.trim()) {
       throw new PageAuthorityError("invalid_op_id", "page_apply requires a non-empty opId.", 400);
@@ -2303,33 +2836,43 @@ export class PageAuthorityStore {
     }
 
     return this.withPageLock(lockId, () => {
-      let page = this.pages.get(lockId);
-      if (!page) {
+      const existing = this.pages.get(lockId);
+      let isNewBinding = false;
+      let draft: PageDocumentState;
+      let draftDoc: Y.Doc;
+      if (existing) {
+        draft = deepClone(existing);
+        draftDoc = cloneYDoc(this.ensureYDoc(existing.pageId, existing));
+      } else {
         if (!req.threadBinding) {
           throw new PageAuthorityError("page_not_found", "Page not found.", 404);
         }
-        page = this.materializeThreadPageLocked(actor, req.threadBinding, {
+        // Build strictly in-memory draft! Do NOT materialize or write to disk before full validation!
+        const built = this.buildInitialThreadPageDraft(actor, req.threadBinding, {
           requesterId: req.requesterId,
         });
+        draft = built.draft;
+        draftDoc = built.draftYDoc;
+        isNewBinding = true;
       }
 
       // Live access check (applies even on idempotent replay!)
-      this.assertAccess(actor, page, "agent_write");
-      this.assertNotArchived(page);
+      this.assertAccess(actor, draft, "agent_write");
+      this.assertNotArchived(draft);
 
       // Exact opId idempotency check
       const payloadHash = sha256Hex(
         stableJsonStringify({
-          pageId: page.pageId,
+          pageId: draft.pageId,
           ops: req.ops,
         }),
       );
       const receiptKey = `${actor.actorId}::${req.opId}`;
-      const existingReceipt = page.receipts[receiptKey];
+      const existingReceipt = draft.receipts[receiptKey];
       if (existingReceipt) {
         if (existingReceipt.payloadHash !== payloadHash) {
           this.opLog("page_apply.conflict", "idempotency_payload_mismatch", {
-            pageId: page.pageId,
+            pageId: draft.pageId,
             actorId: actor.actorId,
             opId: req.opId,
           });
@@ -2342,21 +2885,21 @@ export class PageAuthorityStore {
         const saved = deepClone(existingReceipt.response as PageApplyReceipt);
         saved.deduplicated = true;
         this.opLog("page_apply.replay", "deduplicated", {
-          pageId: page.pageId,
+          pageId: draft.pageId,
           actorId: actor.actorId,
           opId: req.opId,
         });
         return saved;
       }
 
-      // Pre-validate per-op permissions (e.g. ask_peer recipients must all be admitted on the page)
+      // Pre-validate ALL per-op permissions BEFORE mutating or materializing anything!
       for (const op of req.ops) {
         if (op.op === "ask_peer") {
           if (!Array.isArray(op.recipientIds) || op.recipientIds.length === 0) {
             throw new PageAuthorityError("invalid_ask", `ask_peer "${op.key}" requires at least one recipient.`, 400);
           }
           for (const rid of op.recipientIds) {
-            const targetMember = this.resolveMemberById(page, rid);
+            const targetMember = this.resolveMemberById(draft, rid);
             if (!targetMember || targetMember.role !== "admitted_agent") {
               throw new PageAuthorityError(
                 "recipient_not_admitted",
@@ -2406,7 +2949,7 @@ export class PageAuthorityStore {
         // 2. Check answerFor attempt fencing before applying contribution
         let answerTask: PageAskTask | undefined;
         if (op.answerFor) {
-          const task = page.tasks[op.answerFor.taskId];
+          const task = draft.tasks[op.answerFor.taskId];
           if (
             !task ||
             task.askId !== op.answerFor.askId ||
@@ -2428,28 +2971,27 @@ export class PageAuthorityStore {
           answerTask = task;
         }
 
-        // 3. Execute op
+        // 3. Execute op on staged `draft`
         let itemResult: PageApplyItemResult;
         switch (op.op) {
           case "propose_edit":
-            itemResult = this.execProposeEditOp(page, actor, op, now);
+            itemResult = this.execProposeEditOp(draft, actor, op, now);
             break;
           case "propose_block":
-            itemResult = this.execProposeBlockOp(page, actor, op, now);
+            itemResult = this.execProposeBlockOp(draft, actor, op, now);
             break;
           case "update_draft":
-            itemResult = this.execUpdateDraftOp(page, actor, op, now);
+            itemResult = this.execUpdateDraftOp(draft, actor, op, now);
             break;
           case "comment":
-            itemResult = this.execCommentOp(page, actor, op, resultsByKey, now);
+            itemResult = this.execCommentOp(draft, actor, op, resultsByKey, now);
             break;
           case "ask_peer":
-            itemResult = this.execAskPeerOp(page, actor, op, resultsByKey, dispatchIntents, now);
+            itemResult = this.execAskPeerOp(draft, actor, op, resultsByKey, dispatchIntents, now);
             break;
         }
 
         // 4. Mark Ask task answered ONLY if contribution succeeded AND was explicitly bound via answerFor
-        //    (Clarifying comments NEVER close an Ask.)
         if (
           answerTask &&
           itemResult.status === "delivered" &&
@@ -2463,7 +3005,7 @@ export class PageAuthorityStore {
           answerTask.answerContributionId = contributionId;
           answerTask.endedWithoutAnswer = false;
           answerTask.disconnected = false;
-          this.appendChange(page, {
+          this.appendChange(draft, {
             kind: "ask_answered",
             actorId: actor.actorId,
             actorHandle: actor.handle,
@@ -2478,39 +3020,68 @@ export class PageAuthorityStore {
         resultsByKey.set(op.key, itemResult);
       }
 
-      page.updatedAt = now;
+      draft.updatedAt = now;
       const receipt: PageApplyReceipt = {
         ok: results.every((r) => r.status === "delivered"),
-        pageId: page.pageId,
+        pageId: draft.pageId,
         opId: req.opId,
         actorId: actor.actorId,
-        seq: page.seq,
-        docGeneration: page.docGeneration,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
         deduplicated: false,
         results,
         dispatchIntents,
       };
 
-      page.receipts[receiptKey] = {
+      draft.receipts[receiptKey] = {
         opId: req.opId,
         actorId: actor.actorId,
-        pageId: page.pageId,
+        pageId: draft.pageId,
         payloadHash,
         response: deepClone(receipt),
         createdAt: now,
       };
 
-      // Single durable commit for all successful items + receipt + saved Ask tasks
-      this.persistPage(page.pageId);
+      // A66@1 RECEIPT: Persist Code Mode PageRunReceipt atomically in the EXACT SAME disk write
+      // BEFORE publishing in-memory state or emitting `page.applied`!
+      if (internalOpts?.runReceipt) {
+        draft.runReceipts = draft.runReceipts ?? {};
+        const runResult: PageRunResult = {
+          ok: true,
+          result: internalOpts.runReceipt.result,
+          applyReceipt: deepClone(receipt),
+          deduplicated: false,
+          metrics: {
+            ...internalOpts.runReceipt.metrics,
+            applyCalls: 1,
+          },
+        };
+        draft.runReceipts[receiptKey] = {
+          opId: req.opId,
+          actorId: actor.actorId,
+          pageId: draft.pageId,
+          requestHash: internalOpts.runReceipt.requestHash,
+          result: runResult,
+          createdAt: now,
+        };
+      }
+
+      // Single fail-closed durable disk commit BEFORE publishing in-memory state or emitting events
+      this.commitPageTransaction(draft, draftDoc, {
+        ...(isNewBinding ? { newThreadBinding: req.threadBinding } : {}),
+      });
+      if (isNewBinding) {
+        this.opLog("page.materialized", "ok", { pageId: draft.pageId, actorId: actor.actorId });
+      }
       this.opLog("page_apply.commit", receipt.ok ? "ok" : "partial", {
-        pageId: page.pageId,
+        pageId: draft.pageId,
         actorId: actor.actorId,
         opId: req.opId,
       });
-      this.emitPageEvent(page.pageId, {
+      this.emitPageEvent(draft.pageId, {
         type: "page.applied",
-        seq: page.seq,
-        docGeneration: page.docGeneration,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
         payload: { opId: req.opId, actorId: actor.actorId },
       });
       return receipt;
@@ -2523,7 +3094,6 @@ export class PageAuthorityStore {
     op: Extract<PageApplyOp, { op: "propose_edit" }>,
     now: string,
   ): PageApplyItemResult {
-    // Table cell batch proposal
     if (op.tableId && Array.isArray(op.cells)) {
       const tableBlock = page.blocks.find(
         (b): b is TableBlock => b.type === "table" && b.table.tableId === op.tableId,
@@ -2691,7 +3261,6 @@ export class PageAuthorityStore {
       };
     }
 
-    // Wording suggestion on a stable blockId
     if (!op.blockId) {
       return { key: op.key, op: op.op, status: "rejected", reason: "propose_edit requires blockId or tableId+cells." };
     }
@@ -2756,7 +3325,6 @@ export class PageAuthorityStore {
     op: Extract<PageApplyOp, { op: "propose_block" }>,
     now: string,
   ): PageApplyItemResult {
-    // Table row proposal
     if (op.tableRow) {
       const tableBlock = page.blocks.find(
         (b): b is TableBlock => b.type === "table" && b.table.tableId === op.tableRow!.tableId,
@@ -2803,7 +3371,6 @@ export class PageAuthorityStore {
       return { key: op.key, op: op.op, status: "delivered", proposalId };
     }
 
-    // Multipart / agent-first draft section
     if (Array.isArray(op.draftBlocks) && op.draftBlocks.length > 0) {
       const normalized = op.draftBlocks.map((b) => normalizeNewBlock(b, actor.actorId, now));
       const missingInsertionPoint =
@@ -2849,7 +3416,6 @@ export class PageAuthorityStore {
       return { key: op.key, op: op.op, status: "delivered", proposalId, draftVersion: 1 };
     }
 
-    // Single block proposal
     if (!op.block) {
       return {
         key: op.key,
@@ -3073,7 +3639,6 @@ export class PageAuthorityStore {
       }
       thread.comments.push(comment);
       thread.updatedAt = now;
-      // If a human replies in an Ask's conversation, reset the 3-turn agent-to-agent counter
       if (actor.kind === "human" && thread.askId && page.asks[thread.askId]) {
         page.asks[thread.askId]!.agentTurnCount = 0;
       }
@@ -3117,7 +3682,6 @@ export class PageAuthorityStore {
       updatedAt: now,
     };
     page.commentThreads[commentThreadId] = thread;
-    // If human comments on an Ask, reset its agent-to-agent follow-up counter
     if (actor.kind === "human" && op.askId && page.asks[op.askId]) {
       page.asks[op.askId]!.agentTurnCount = 0;
     }
@@ -3147,7 +3711,6 @@ export class PageAuthorityStore {
     dispatchIntents: PostCommitDispatchIntent[],
     now: string,
   ): PageApplyItemResult {
-    // Enforce 3-turn agent-to-agent follow-up limit until a human continues
     let nextAgentTurnCount = actor.kind === "agent" ? 1 : 0;
     if (actor.kind === "agent" && op.parentAskId) {
       const parentAsk = page.asks[op.parentAskId];
@@ -3252,11 +3815,8 @@ export class PageAuthorityStore {
       proposalId: string;
       decision: "keep" | "decline";
       decisionOpId: string;
-      /** Optional subset of tableCellItems itemIds to decide independently. */
       itemIds?: string[];
-      /** Required when keeping a draft_section if the editor wants exact-version check. */
       expectedDraftVersion?: number;
-      /** Explicit placement when a block_proposal's original insertion point was deleted. */
       insertAfterBlockId?: string | null;
     },
   ): Promise<PageDecisionResult> {
@@ -3293,14 +3853,15 @@ export class PageAuthorityStore {
         return saved;
       }
 
-      const proposal = page.proposals[params.proposalId];
+      const draft = deepClone(page);
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
+      const proposal = draft.proposals[params.proposalId];
       if (!proposal) {
         throw new PageAuthorityError("proposal_not_found", `Proposal "${params.proposalId}" not found.`, 404);
       }
 
       const now = this.nowIso();
 
-      // Competing editor race: first valid decision wins!
       if (proposal.status === "kept" || proposal.status === "declined") {
         const verb = proposal.status === "kept" ? "kept" : "declined";
         const winner = proposal.decidedByHandle ?? proposal.decidedBy ?? "Someone";
@@ -3314,9 +3875,9 @@ export class PageAuthorityStore {
           decidedBy: proposal.decidedBy,
           decidedByHandle: proposal.decidedByHandle,
           winningOutcome: proposal.status,
-          seq: page.seq,
+          seq: draft.seq,
         };
-        page.receipts[receiptKey] = {
+        draft.receipts[receiptKey] = {
           opId: params.decisionOpId,
           actorId: actor.actorId,
           pageId,
@@ -3324,7 +3885,7 @@ export class PageAuthorityStore {
           response: deepClone(result),
           createdAt: now,
         };
-        this.persistPage(pageId);
+        this.commitPageTransaction(draft, draftDoc);
         return result;
       }
 
@@ -3347,7 +3908,7 @@ export class PageAuthorityStore {
             proposal.decisionOpId = params.decisionOpId;
           }
           proposal.updatedAt = now;
-          this.appendChange(page, {
+          this.appendChange(draft, {
             kind: "proposal_declined",
             actorId: actor.actorId,
             actorHandle: actor.handle,
@@ -3364,10 +3925,10 @@ export class PageAuthorityStore {
             decidedBy: actor.actorId,
             decidedByHandle: actor.handle,
             winningOutcome: "declined",
-            seq: page.seq,
+            seq: draft.seq,
             cellOutcomes: outcomes,
           };
-          page.receipts[receiptKey] = {
+          draft.receipts[receiptKey] = {
             opId: params.decisionOpId,
             actorId: actor.actorId,
             pageId,
@@ -3375,7 +3936,7 @@ export class PageAuthorityStore {
             response: deepClone(res),
             createdAt: now,
           };
-          this.persistPage(pageId);
+          this.commitPageTransaction(draft, draftDoc);
           return res;
         }
 
@@ -3385,7 +3946,7 @@ export class PageAuthorityStore {
         proposal.decidedAt = now;
         proposal.decisionOpId = params.decisionOpId;
         proposal.updatedAt = now;
-        this.appendChange(page, {
+        this.appendChange(draft, {
           kind: "proposal_declined",
           actorId: actor.actorId,
           actorHandle: actor.handle,
@@ -3402,9 +3963,9 @@ export class PageAuthorityStore {
           decidedBy: actor.actorId,
           decidedByHandle: actor.handle,
           winningOutcome: "declined",
-          seq: page.seq,
+          seq: draft.seq,
         };
-        page.receipts[receiptKey] = {
+        draft.receipts[receiptKey] = {
           opId: params.decisionOpId,
           actorId: actor.actorId,
           pageId,
@@ -3412,7 +3973,7 @@ export class PageAuthorityStore {
           response: deepClone(res),
           createdAt: now,
         };
-        this.persistPage(pageId);
+        this.commitPageTransaction(draft, draftDoc);
         return res;
       }
 
@@ -3430,10 +3991,10 @@ export class PageAuthorityStore {
             decisionOpId: params.decisionOpId,
             deduplicated: false,
             message: proposal.staleInfo?.reason ?? "Target text changed since this suggestion was made.",
-            seq: page.seq,
+            seq: draft.seq,
           };
         }
-        const blk = page.blocks.find((b) => b.blockId === proposal.blockId);
+        const blk = draft.blocks.find((b) => b.blockId === proposal.blockId);
         if (!blk) {
           proposal.status = "stale";
           proposal.staleInfo = {
@@ -3441,7 +4002,7 @@ export class PageAuthorityStore {
             originalQuote: proposal.expectedText ?? "",
             markedAt: now,
           };
-          this.persistPage(pageId);
+          this.commitPageTransaction(draft, draftDoc);
           return {
             ok: false,
             status: "missing_target",
@@ -3449,7 +4010,7 @@ export class PageAuthorityStore {
             decisionOpId: params.decisionOpId,
             deduplicated: false,
             message: "Target block no longer exists.",
-            seq: page.seq,
+            seq: draft.seq,
           };
         }
         const liveText = extractBlockText(blk);
@@ -3462,7 +4023,7 @@ export class PageAuthorityStore {
             currentText: liveText,
             markedAt: now,
           };
-          this.persistPage(pageId);
+          this.commitPageTransaction(draft, draftDoc);
           return {
             ok: false,
             status: "stale_target",
@@ -3470,7 +4031,7 @@ export class PageAuthorityStore {
             decisionOpId: params.decisionOpId,
             deduplicated: false,
             message: "Target passage changed before Keep.",
-            seq: page.seq,
+            seq: draft.seq,
           };
         }
         const replaced = liveText.replace(expected, proposal.proposedText ?? "");
@@ -3488,9 +4049,8 @@ export class PageAuthorityStore {
         blk.updatedBy = proposal.authorId;
         appliedAny = true;
 
-        // Recheck competing pending wording suggestions on the same passage/block
         staleProposalIds = this.recheckPendingProposalsAgainstBlocks(
-          page,
+          draft,
           [blk.blockId],
           now,
           proposal.proposalId,
@@ -3501,13 +4061,13 @@ export class PageAuthorityStore {
         const blk = deepClone(proposal.proposedBlock);
         blk.updatedAt = now;
         if (insertAfter === null) {
-          page.blocks.unshift(blk);
+          draft.blocks.unshift(blk);
         } else if (typeof insertAfter === "string") {
-          const idx = page.blocks.findIndex((b) => b.blockId === insertAfter);
-          if (idx >= 0) page.blocks.splice(idx + 1, 0, blk);
-          else page.blocks.push(blk);
+          const idx = draft.blocks.findIndex((b) => b.blockId === insertAfter);
+          if (idx >= 0) draft.blocks.splice(idx + 1, 0, blk);
+          else draft.blocks.push(blk);
         } else {
-          page.blocks.push(blk);
+          draft.blocks.push(blk);
         }
         appliedAny = true;
       } else if (proposal.kind === "draft_section" && proposal.draftBlocks) {
@@ -3522,24 +4082,24 @@ export class PageAuthorityStore {
             decisionOpId: params.decisionOpId,
             deduplicated: false,
             message: `Draft updated to v${proposal.draftVersion}; review the latest draft before keeping.`,
-            seq: page.seq,
+            seq: draft.seq,
           };
         }
         const insertAfter =
           params.insertAfterBlockId !== undefined ? params.insertAfterBlockId : proposal.afterBlockId;
         const clones = deepClone(proposal.draftBlocks);
         if (insertAfter === null) {
-          page.blocks.unshift(...clones);
+          draft.blocks.unshift(...clones);
         } else if (typeof insertAfter === "string") {
-          const idx = page.blocks.findIndex((b) => b.blockId === insertAfter);
-          if (idx >= 0) page.blocks.splice(idx + 1, 0, ...clones);
-          else page.blocks.push(...clones);
+          const idx = draft.blocks.findIndex((b) => b.blockId === insertAfter);
+          if (idx >= 0) draft.blocks.splice(idx + 1, 0, ...clones);
+          else draft.blocks.push(...clones);
         } else {
-          page.blocks.push(...clones);
+          draft.blocks.push(...clones);
         }
         appliedAny = true;
       } else if (proposal.kind === "table_row" && proposal.tableId && proposal.proposedRow) {
-        const tableBlock = page.blocks.find(
+        const tableBlock = draft.blocks.find(
           (b): b is TableBlock => b.type === "table" && b.table.tableId === proposal.tableId,
         );
         if (!tableBlock) {
@@ -3550,7 +4110,7 @@ export class PageAuthorityStore {
             decisionOpId: params.decisionOpId,
             deduplicated: false,
             message: "Target table no longer exists.",
-            seq: page.seq,
+            seq: draft.seq,
           };
         }
         const rid = proposal.proposedRow.rowId;
@@ -3582,7 +4142,7 @@ export class PageAuthorityStore {
         }
         appliedAny = true;
       } else if (proposal.kind === "table_cells" && proposal.tableId && proposal.tableCellItems) {
-        const tableBlock = page.blocks.find(
+        const tableBlock = draft.blocks.find(
           (b): b is TableBlock => b.type === "table" && b.table.tableId === proposal.tableId,
         );
         if (!tableBlock) {
@@ -3593,7 +4153,7 @@ export class PageAuthorityStore {
             decisionOpId: params.decisionOpId,
             deduplicated: false,
             message: "Target table no longer exists.",
-            seq: page.seq,
+            seq: draft.seq,
           };
         }
         const filterSet = params.itemIds && params.itemIds.length > 0 ? new Set(params.itemIds) : null;
@@ -3660,7 +4220,7 @@ export class PageAuthorityStore {
       }
 
       if (!appliedAny) {
-        this.persistPage(pageId);
+        this.commitPageTransaction(draft, draftDoc);
         return {
           ok: false,
           status: "stale_target",
@@ -3668,7 +4228,7 @@ export class PageAuthorityStore {
           decisionOpId: params.decisionOpId,
           deduplicated: false,
           message: "No compatible changes could be applied.",
-          seq: page.seq,
+          seq: draft.seq,
           ...(cellOutcomes ? { cellOutcomes } : {}),
         };
       }
@@ -3685,19 +4245,18 @@ export class PageAuthorityStore {
         proposal.decisionOpId = params.decisionOpId;
       }
       proposal.updatedAt = now;
-      page.updatedAt = now;
+      draft.updatedAt = now;
 
-      writeStateToYDoc(this.ensureYDoc(pageId, page), page);
+      writeStateToYDoc(draftDoc, draft);
 
-      // Commit content update + review decision + acceptance revision checkpoint in ONE transaction
-      const rev = this.appendRevision(page, {
+      const rev = this.appendRevision(draft, {
         kind: "acceptance",
         summary: `${actor.handle} kept ${proposal.authorHandle}'s contribution`,
         authors: [proposal.authorHandle],
         reviewers: [actor.handle],
         createdBy: actor.actorId,
       });
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "proposal_kept",
         actorId: actor.actorId,
         actorHandle: actor.handle,
@@ -3718,12 +4277,12 @@ export class PageAuthorityStore {
         decidedBy: actor.actorId,
         decidedByHandle: actor.handle,
         winningOutcome: "kept",
-        seq: page.seq,
+        seq: draft.seq,
         revisionId: rev.revisionId,
         ...(staleProposalIds.length > 0 ? { staleProposalIds } : {}),
         ...(cellOutcomes ? { cellOutcomes } : {}),
       };
-      page.receipts[receiptKey] = {
+      draft.receipts[receiptKey] = {
         opId: params.decisionOpId,
         actorId: actor.actorId,
         pageId,
@@ -3732,12 +4291,12 @@ export class PageAuthorityStore {
         createdAt: now,
       };
 
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, draftDoc);
       this.opLog("proposal.kept", "ok", { pageId, actorId: actor.actorId, opId: params.decisionOpId });
       this.emitPageEvent(pageId, {
         type: "proposal.decided",
-        seq: page.seq,
-        docGeneration: page.docGeneration,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
         payload: { proposalId: proposal.proposalId, status: result.status, decidedBy: actor.actorId },
       });
       return result;
@@ -3756,14 +4315,15 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "human_edit");
-      const thread = page.commentThreads[commentThreadId];
+      const draft = deepClone(page);
+      const thread = draft.commentThreads[commentThreadId];
       if (!thread) throw new PageAuthorityError("comment_not_found", "Comment thread not found.", 404);
       const now = this.nowIso();
       thread.status = "resolved";
       thread.resolvedBy = actor.actorId;
       thread.resolvedAt = now;
       thread.updatedAt = now;
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "comment_resolved",
         actorId: actor.actorId,
         actorHandle: actor.handle,
@@ -3771,7 +4331,7 @@ export class PageAuthorityStore {
         quotedText: thread.quotedText,
         summary: `${actor.handle} resolved a comment thread`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(thread);
     });
   }
@@ -3784,14 +4344,15 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "human_edit");
-      const thread = page.commentThreads[commentThreadId];
+      const draft = deepClone(page);
+      const thread = draft.commentThreads[commentThreadId];
       if (!thread) throw new PageAuthorityError("comment_not_found", "Comment thread not found.", 404);
       const now = this.nowIso();
       thread.status = "open";
       thread.reopenedBy = actor.actorId;
       thread.reopenedAt = now;
       thread.updatedAt = now;
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "comment_reopened",
         actorId: actor.actorId,
         actorHandle: actor.handle,
@@ -3799,7 +4360,7 @@ export class PageAuthorityStore {
         quotedText: thread.quotedText,
         summary: `${actor.handle} reopened a comment thread`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(thread);
     });
   }
@@ -3811,7 +4372,8 @@ export class PageAuthorityStore {
   async claimTask(pageId: string, taskId: string, attemptId: string): Promise<PageAskTask> {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
-      const task = page.tasks[taskId];
+      const draft = deepClone(page);
+      const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
       if (task.status === "cancelled" || task.attemptId !== attemptId) {
         throw new PageAuthorityError("attempt_fenced", "Task attempt is cancelled or fenced.", 409);
@@ -3823,7 +4385,7 @@ export class PageAuthorityStore {
       task.disconnected = false;
       task.endedWithoutAnswer = false;
       task.updatedAt = now;
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(task);
     });
   }
@@ -3831,7 +4393,8 @@ export class PageAuthorityStore {
   async heartbeatTask(pageId: string, taskId: string, attemptId: string): Promise<PageAskTask> {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
-      const task = page.tasks[taskId];
+      const draft = deepClone(page);
+      const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
       if (task.status !== "claimed" || task.attemptId !== attemptId) {
         throw new PageAuthorityError("attempt_fenced", "Task is not actively claimed under this attempt.", 409);
@@ -3840,7 +4403,7 @@ export class PageAuthorityStore {
       task.heartbeatAt = now;
       task.disconnected = false;
       task.updatedAt = now;
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(task);
     });
   }
@@ -3848,11 +4411,12 @@ export class PageAuthorityStore {
   async recordTaskDisconnected(pageId: string, taskId: string): Promise<PageAskTask> {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
-      const task = page.tasks[taskId];
+      const draft = deepClone(page);
+      const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
       task.disconnected = true;
       task.updatedAt = this.nowIso();
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(task);
     });
   }
@@ -3865,7 +4429,8 @@ export class PageAuthorityStore {
   ): Promise<PageAskTask> {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
-      const task = page.tasks[taskId];
+      const draft = deepClone(page);
+      const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
       if (task.attemptId !== attemptId) {
         throw new PageAuthorityError("attempt_fenced", "Attempt is already fenced.", 409);
@@ -3877,7 +4442,7 @@ export class PageAuthorityStore {
       task.endedWithoutAnswer = true;
       task.failureReason = reason ?? "Ended without an answer";
       task.updatedAt = this.nowIso();
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(task);
     });
   }
@@ -3886,7 +4451,8 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "decide");
-      const task = page.tasks[taskId];
+      const draft = deepClone(page);
+      const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
       if (task.status === "answered") {
         return deepClone(task);
@@ -3897,7 +4463,7 @@ export class PageAuthorityStore {
       task.cancelledBy = actor.actorId;
       task.cancelledAt = now;
       task.updatedAt = now;
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "ask_cancelled",
         actorId: actor.actorId,
         actorHandle: actor.handle,
@@ -3905,7 +4471,7 @@ export class PageAuthorityStore {
         taskId: task.taskId,
         summary: `${actor.handle} cancelled Ask for ${task.recipientHandle}`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(task);
     });
   }
@@ -3918,16 +4484,16 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "decide");
-      const task = page.tasks[taskId];
+      const draft = deepClone(page);
+      const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
       if (task.status === "answered") {
         throw new PageAuthorityError("already_answered", "Task is already answered.", 409);
       }
-      const ask = page.asks[task.askId];
+      const ask = draft.asks[task.askId];
       if (!ask) throw new PageAuthorityError("ask_not_found", "Parent Ask not found.", 404);
 
       const now = this.nowIso();
-      // Fence prior attempt so late results from it cannot land
       task.fencedAttemptIds.push(task.attemptId);
       const freshAttemptId = `att_${randomUUID().slice(0, 12)}`;
       task.attemptId = freshAttemptId;
@@ -3937,7 +4503,7 @@ export class PageAuthorityStore {
       task.endedWithoutAnswer = false;
       task.failureReason = undefined;
       task.updatedAt = now;
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("ask_task.retried", "ok", { pageId, actorId: actor.actorId });
       return {
         task: deepClone(task),
@@ -3979,10 +4545,6 @@ export class PageAuthorityStore {
     return "waiting_to_deliver";
   }
 
-  /**
-   * Unrelated thread run completion NEVER closes or modifies open Page Ask tasks.
-   * Exposed so daemon lifecycle hooks can call it safely.
-   */
   notifyUnrelatedRunEnded(_actorId: string, _unrelatedThreadId: string): { affectedTasks: number } {
     return { affectedTasks: 0 };
   }
@@ -4005,6 +4567,7 @@ export class PageAuthorityStore {
       stalledTasks: Array<PageAskTask & { displayState: string }>;
     };
   } {
+    this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
     const lastSeenSeq = page.readCursors[actor.actorId]?.lastSeenSeq ?? 0;
@@ -4042,15 +4605,16 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "read");
-      const current = page.readCursors[actor.actorId]?.lastSeenSeq ?? 0;
-      const clamped = Math.max(current, Math.min(Math.floor(upToSeq), page.seq));
-      page.readCursors[actor.actorId] = {
+      const draft = deepClone(page);
+      const current = draft.readCursors[actor.actorId]?.lastSeenSeq ?? 0;
+      const clamped = Math.max(current, Math.min(Math.floor(upToSeq), draft.seq));
+      draft.readCursors[actor.actorId] = {
         actorId: actor.actorId,
         lastSeenSeq: clamped,
         updatedAt: this.nowIso(),
       };
-      this.persistPage(pageId);
-      return { lastSeenSeq: clamped, headSeq: page.seq };
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      return { lastSeenSeq: clamped, headSeq: draft.seq };
     });
   }
 
@@ -4062,7 +4626,8 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "human_edit");
-      const rev = this.appendRevision(page, {
+      const draft = deepClone(page);
+      const rev = this.appendRevision(draft, {
         kind: "milestone",
         name: params.name.trim(),
         summary: params.summary?.trim() || `Saved milestone "${params.name.trim()}"`,
@@ -4070,25 +4635,27 @@ export class PageAuthorityStore {
         reviewers: [],
         createdBy: actor.actorId,
       });
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "revision_named",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         revisionId: rev.revisionId,
         summary: `${actor.handle} named revision "${rev.name}"`,
       });
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       return deepClone(rev);
     });
   }
 
   listRevisions(actor: PageActor, pageId: string): PageRevision[] {
+    this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
     return deepClone(page.revisions);
   }
 
   getRevision(actor: PageActor, pageId: string, revisionId: string): PageRevision {
+    this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
     const rev = page.revisions.find((r) => r.revisionId === revisionId);
@@ -4164,7 +4731,6 @@ export class PageAuthorityStore {
         )
         .map((p) => p.proposalId);
 
-      // Head-moved guard: require owner to confirm against exact head
       if (params.expectedHeadSeq !== page.seq) {
         return {
           ok: false,
@@ -4178,9 +4744,11 @@ export class PageAuthorityStore {
         };
       }
 
+      const draft = deepClone(page);
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
       const now = this.nowIso();
-      // 1. Record pre-restore checkpoint
-      const preRestoreRev = this.appendRevision(page, {
+
+      const preRestoreRev = this.appendRevision(draft, {
         kind: "milestone",
         summary: "Pre-restore checkpoint",
         authors: [actor.handle],
@@ -4188,15 +4756,14 @@ export class PageAuthorityStore {
         createdBy: actor.actorId,
       });
 
-      // 2. Apply block-by-block diff keyed by stable blockId (unchanged blocks retain version/identity)
-      const currentById = new Map(page.blocks.map((b) => [b.blockId, b]));
+      const currentById = new Map(draft.blocks.map((b) => [b.blockId, b]));
       const restoredBlocks: PageBlock[] = targetRev.blockSnapshots.map((snap) => {
         const cur = currentById.get(snap.blockId);
         if (cur) {
           const curNorm = { ...cur, version: 0, updatedAt: "", updatedBy: "" };
           const snapNorm = { ...snap, version: 0, updatedAt: "", updatedBy: "" };
           if (deepEqual(curNorm, snapNorm)) {
-            return cur; // Unchanged block preserves exact version/anchors
+            return cur;
           }
           return {
             ...deepClone(snap),
@@ -4214,32 +4781,28 @@ export class PageAuthorityStore {
       });
 
       const restoredIds = new Set(restoredBlocks.map((b) => b.blockId));
-      for (const cur of page.blocks) {
+      for (const cur of draft.blocks) {
         if (!restoredIds.has(cur.blockId)) {
-          this.markCommentsForDeletedBlock(page, cur.blockId);
+          this.markCommentsForDeletedBlock(draft, cur.blockId);
         }
       }
 
-      page.title = targetRev.title;
-      page.blocks = restoredBlocks;
-      // 3. Increment docGeneration to fence older offline Yjs batches
-      page.docGeneration += 1;
-      page.updatedAt = now;
+      draft.title = targetRev.title;
+      draft.blocks = restoredBlocks;
+      draft.docGeneration += 1;
+      draft.updatedAt = now;
 
-      // 4. Recheck pending anchors against restored content (preserving access/comments/decisions/history)
-      this.recheckPendingProposalsAgainstBlocks(page, Array.from(changedIds), now);
+      this.recheckPendingProposalsAgainstBlocks(draft, Array.from(changedIds), now);
+      writeStateToYDoc(draftDoc, draft);
 
-      writeStateToYDoc(this.ensureYDoc(pageId, page), page);
-
-      // 5. Append restore revision
-      const restoreRev = this.appendRevision(page, {
+      const restoreRev = this.appendRevision(draft, {
         kind: "restore",
         summary: `${actor.handle} restored revision ${targetRev.name ?? targetRev.revisionId}`,
         authors: [actor.handle],
         reviewers: [],
         createdBy: actor.actorId,
       });
-      this.appendChange(page, {
+      this.appendChange(draft, {
         kind: "revision_restored",
         actorId: actor.actorId,
         actorHandle: actor.handle,
@@ -4251,15 +4814,15 @@ export class PageAuthorityStore {
         ok: true,
         status: "restored",
         pageId,
-        seq: page.seq,
-        docGeneration: page.docGeneration,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
         preRestoreRevisionId: preRestoreRev.revisionId,
         restoreRevisionId: restoreRev.revisionId,
-        currentHeadSeq: page.seq,
+        currentHeadSeq: draft.seq,
         blockDiff,
         affectedPendingProposals,
       };
-      page.receipts[receiptKey] = {
+      draft.receipts[receiptKey] = {
         opId: params.opId,
         actorId: actor.actorId,
         pageId,
@@ -4267,11 +4830,11 @@ export class PageAuthorityStore {
         response: deepClone(result),
         createdAt: now,
       };
-      this.persistPage(pageId);
+      this.commitPageTransaction(draft, draftDoc);
       this.emitPageEvent(pageId, {
         type: "revision.restored",
-        seq: page.seq,
-        docGeneration: page.docGeneration,
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
         payload: { restoreRevisionId: restoreRev.revisionId, changedBlockIds: Array.from(changedIds) },
       });
       return result;
@@ -4282,12 +4845,13 @@ export class PageAuthorityStore {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "owner");
-      page.archived = archived;
-      page.archivedAt = archived ? this.nowIso() : undefined;
-      page.archivedBy = archived ? actor.actorId : undefined;
-      page.updatedAt = this.nowIso();
-      this.persistPage(pageId);
-      return { archived: page.archived };
+      const draft = deepClone(page);
+      draft.archived = archived;
+      draft.archivedAt = archived ? this.nowIso() : undefined;
+      draft.archivedBy = archived ? actor.actorId : undefined;
+      draft.updatedAt = this.nowIso();
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      return { archived: draft.archived };
     });
   }
 
@@ -4328,6 +4892,7 @@ export class PageAuthorityStore {
       if (!existsSync(assetPath)) {
         atomicWriteFile(assetPath, params.bytes);
       }
+      const draft = deepClone(page);
       const meta: PageAssetMeta = {
         hash,
         mimeType: params.mimeType as AllowedImageMimeType,
@@ -4337,8 +4902,8 @@ export class PageAuthorityStore {
         uploadedBy: actor.actorId,
         uploadedAt: this.nowIso(),
       };
-      page.assets[hash] = meta;
-      this.persistPage(pageId);
+      draft.assets[hash] = meta;
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("asset.stored", "ok", { pageId, actorId: actor.actorId });
       return deepClone(meta);
     });
@@ -4349,6 +4914,7 @@ export class PageAuthorityStore {
     pageId: string,
     hash: string,
   ): { meta: PageAssetMeta; bytes: Buffer } {
+    this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
     const meta = page.assets[hash];
@@ -4370,6 +4936,7 @@ export class PageAuthorityStore {
     actor: PageActor,
     pageId: string,
   ): { markdown: string; assets: PageAssetMeta[]; title: string } {
+    this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
     const lines: string[] = [`# ${page.title}`, ""];
@@ -4442,6 +5009,7 @@ export class PageAuthorityStore {
   }
 
   createBackup(): PageBackupBundle {
+    this.refreshFromDiskIfChanged();
     const pages: PageBackupBundle["pages"] = {};
     for (const [pageId, state] of this.pages.entries()) {
       const ydoc = this.ensureYDoc(pageId, state);
@@ -4478,7 +5046,6 @@ export class PageAuthorityStore {
       throw new PageAuthorityError("unsupported_backup_version", "Unsupported backup formatVersion.", 400);
     }
 
-    // Clear existing disk state cleanly
     if (existsSync(this.pagesDir)) rmSync(this.pagesDir, { recursive: true, force: true });
     if (existsSync(this.assetsDir)) rmSync(this.assetsDir, { recursive: true, force: true });
     mkdirSync(this.pagesDir, { recursive: true });
@@ -4486,6 +5053,7 @@ export class PageAuthorityStore {
 
     this.pages.clear();
     this.ydocs.clear();
+    this.pageDiskSigs.clear();
     this.threadBindings.clear();
     this.standingAdmissions.clear();
     this.workspaceFallbackOwners.clear();
@@ -4502,16 +5070,14 @@ export class PageAuthorityStore {
     for (const [hash, b64] of Object.entries(bundle.assets ?? {})) {
       atomicWriteFile(join(this.assetsDir, hash), Buffer.from(b64, "base64"));
     }
-    for (const [pageId, entry] of Object.entries(bundle.pages ?? {})) {
+    for (const [, entry] of Object.entries(bundle.pages ?? {})) {
       const state = deepClone(entry.state);
       const ydoc = new Y.Doc();
       const raw = Buffer.from(entry.yjsUpdateBase64, "base64");
       if (raw.length > 0) Y.applyUpdate(ydoc, new Uint8Array(raw));
-      this.pages.set(pageId, state);
-      this.ydocs.set(pageId, ydoc);
-      this.persistPage(pageId);
+      this.commitPageTransaction(state, ydoc);
     }
-    this.persistIndex();
+    this.persistIndexOnly();
     this.opLog("backup.restored", "ok");
     return {
       pageCount: Object.keys(bundle.pages ?? {}).length,
@@ -4744,22 +5310,19 @@ export class PageAuthorityStore {
     return diff;
   }
 
-  /** Internal test/server helper to inspect a materialized page's state directly. */
   getPageStateInternal(pageId: string): PageDocumentState | undefined {
+    this.refreshFromDiskIfChanged(pageId);
     const p = this.pages.get(pageId);
     return p ? deepClone(p) : undefined;
   }
 
-  /**
-   * Re-verifies live actor membership/admission on a page (used by Level 2 Code Mode
-   * both before host commit and before releasing any read-only result to the caller).
-   */
   verifyLiveAccess(
     actor: PageActor,
     params: { pageId?: string; threadBinding?: ThreadBinding },
     capability: "read" | "agent_write",
   ): { pageId: string; materialized: boolean } {
     this.assertNotWorkHelper(actor);
+    this.refreshFromDiskIfChanged(params.pageId);
     const pageId =
       params.pageId ??
       (params.threadBinding
@@ -4769,6 +5332,7 @@ export class PageAuthorityStore {
     if (!pageId) {
       throw new PageAuthorityError("invalid_request", "pageId or threadBinding is required.", 400);
     }
+    this.refreshFromDiskIfChanged(pageId);
     const page = this.pages.get(pageId);
     if (!page) {
       if (!params.threadBinding) {
@@ -4787,11 +5351,6 @@ export class PageAuthorityStore {
     return { pageId: page.pageId, materialized: true };
   }
 
-  /**
-   * Looks up a durable `page_run` receipt BEFORE spawning a QuickJS worker.
-   * Checks live access first; returns stored receipt if `(actorId, pageId, opId, requestHash)`
-   * matches, or throws 409 `idempotency_payload_mismatch` if reused with a different request.
-   */
   lookupRunReceipt(
     actor: PageActor,
     params: {
@@ -4831,7 +5390,6 @@ export class PageAuthorityStore {
     return { pageId: page.pageId, materialized: true, receipt: deepClone(existing) };
   }
 
-  /** Persists a durable `page_run` receipt on disk so retries survive daemon/store restarts. */
   async saveRunReceipt(
     actor: PageActor,
     params: {
@@ -4845,9 +5403,10 @@ export class PageAuthorityStore {
       const page = this.pages.get(params.pageId);
       if (!page) return;
       this.assertAccess(actor, page, "read");
-      page.runReceipts = page.runReceipts ?? {};
+      const draft = deepClone(page);
+      draft.runReceipts = draft.runReceipts ?? {};
       const key = `${actor.actorId}::${params.opId}`;
-      const existing = page.runReceipts[key];
+      const existing = draft.runReceipts[key];
       if (existing) {
         if (existing.requestHash !== params.requestHash) {
           throw new PageAuthorityError(
@@ -4858,15 +5417,15 @@ export class PageAuthorityStore {
         }
         return;
       }
-      page.runReceipts[key] = {
+      draft.runReceipts[key] = {
         opId: params.opId,
         actorId: actor.actorId,
-        pageId: page.pageId,
+        pageId: draft.pageId,
         requestHash: params.requestHash,
         result: deepClone(params.result),
         createdAt: this.nowIso(),
       };
-      this.persistPage(page.pageId);
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(draft.pageId, page)));
     });
   }
 }

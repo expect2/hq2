@@ -409,8 +409,19 @@ export async function runPageCodeMode(
         }
       };
 
+      const maxStdoutBuf = Math.max(maxOutputBytes * 2 + 65_536, 196_608);
       child.stdout.on("data", (chunk: Buffer | string) => {
         stdoutBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        if (Buffer.byteLength(stdoutBuf, "utf8") > maxStdoutBuf) {
+          finishGuest({
+            ok: false,
+            stagedOps: null,
+            returnedBytes: 0,
+            error: `Worker stdout buffer exceeded maximum (${maxStdoutBuf} bytes).`,
+            errorCode: "output_limit_exceeded",
+          });
+          return;
+        }
         let nl = stdoutBuf.indexOf("\n");
         while (nl !== -1) {
           const line = stdoutBuf.slice(0, nl).trim();
@@ -505,6 +516,12 @@ export async function runPageCodeMode(
     // 6. Deferred host-only commit OR live-access-checked read-only release
     let applyReceipt: PageApplyReceipt | undefined;
     let applyCalls = 0;
+    const finalMetrics = {
+      durationMs: Date.now() - startedAt,
+      readCalls,
+      applyCalls: guestOutcome.stagedOps !== null ? 1 : 0,
+      returnedBytes: guestOutcome.returnedBytes,
+    };
 
     if (guestOutcome.stagedOps !== null) {
       // Re-verify live write/admission access right at commit time!
@@ -513,12 +530,23 @@ export async function runPageCodeMode(
         { pageId: req.pageId, threadBinding: req.threadBinding },
         "agent_write",
       );
-      applyReceipt = await store.pageApply(actor, {
-        pageId: req.pageId ?? (accessCheck.materialized ? targetPageId : undefined),
-        threadBinding: req.threadBinding,
-        opId: req.opId,
-        ops: guestOutcome.stagedOps,
-      });
+      // Persist proposals, tasks, opReceipt, AND durable PageRunReceipt atomically BEFORE `page.applied`!
+      applyReceipt = await store.pageApply(
+        actor,
+        {
+          pageId: req.pageId ?? (accessCheck.materialized ? targetPageId : undefined),
+          threadBinding: req.threadBinding,
+          opId: req.opId,
+          ops: guestOutcome.stagedOps,
+        },
+        {
+          runReceipt: {
+            requestHash,
+            result: guestOutcome.result,
+            metrics: finalMetrics,
+          },
+        },
+      );
       applyCalls = 1;
     } else {
       // Read-only run: re-verify live read access BEFORE releasing any page data to caller!
@@ -535,18 +563,16 @@ export async function runPageCodeMode(
       ...(applyReceipt ? { applyReceipt } : {}),
       deduplicated: false,
       metrics: {
-        durationMs: Date.now() - startedAt,
-        readCalls,
+        ...finalMetrics,
         applyCalls,
-        returnedBytes: guestOutcome.returnedBytes,
       },
     };
 
-    // 7. Persist durable PageRunReceipt so retries after lost response/restart never re-evaluate the guest
-    const persistedPageId = applyReceipt?.pageId ?? targetPageId;
-    if (applyReceipt || accessCheck.materialized) {
+    // 7. For read-only materialized runs, persist durable PageRunReceipt on disk
+    // (Write runs already persisted PageRunReceipt atomically inside store.pageApply above!)
+    if (!applyReceipt && accessCheck.materialized) {
       await store.saveRunReceipt(actor, {
-        pageId: persistedPageId,
+        pageId: targetPageId,
         opId: req.opId,
         requestHash,
         result: finalResult,

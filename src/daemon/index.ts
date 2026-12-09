@@ -180,14 +180,19 @@ import { GROK_MCP_TOOLS_GUIDANCE, grokUsesPersistentAcp } from "./harnesses/grok
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
+  forwardToLiveAuthority,
   PageAuthorityStore,
   runPageCodeMode,
   type PageActor,
   type PageApplyOp,
+  type PageApplyReceipt,
   type PageApplyRequest,
   type PageBackupBundle,
   type PageReadRequest,
+  type PageReadResult,
   type PageRunRequest,
+  type PageRunResult,
+  type StandingTeamAdmission,
   type ThreadBinding,
 } from "../pages/index.js";
 import {
@@ -662,15 +667,30 @@ export class Hq2Daemon {
       },
       pageRead: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
-        return this.pageStore.pageRead(actor, params);
+        return this.dispatchPageAuthority<PageReadResult>(
+          "page.read",
+          actor,
+          params as unknown as Record<string, unknown>,
+          () => this.pageStore.pageRead(actor, params),
+        );
       },
       pageApply: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
-        return this.pageStore.pageApply(actor, params);
+        return this.dispatchPageAuthority<PageApplyReceipt>(
+          "page.apply",
+          actor,
+          params as unknown as Record<string, unknown>,
+          () => this.pageStore.pageApply(actor, params),
+        );
       },
       pageRun: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
-        return runPageCodeMode(this.pageStore, actor, params);
+        return this.dispatchPageAuthority<PageRunResult>(
+          "page.run",
+          actor,
+          params as unknown as Record<string, unknown>,
+          () => runPageCodeMode(this.pageStore, actor, params),
+        );
       },
       log: (level, msg) => this.log(level, msg),
     });
@@ -1206,6 +1226,77 @@ export class Hq2Daemon {
       kind: "human",
       handle: opHandle,
     };
+  }
+
+  /**
+   * Single-writer Page Authority dispatcher: when a live `PageAuthorityServer` holds
+   * `authority.lock.json` on `this.pageStore.dataDir`, routes daemon/MCP/CLI calls through
+   * that server's authenticated `/api/service/rpc` endpoint so daemon and room ALWAYS share
+   * one writer and the exact same acknowledged head.
+   */
+  private async dispatchPageAuthority<T>(
+    method: string,
+    actor: PageActor | null,
+    params: Record<string, unknown>,
+    localFn: () => T | Promise<T>,
+  ): Promise<T> {
+    const forwarded = await forwardToLiveAuthority<T>(this.pageStore.dataDir, method, actor, params);
+    if (forwarded.forwarded) {
+      return forwarded.result;
+    }
+    return await localFn();
+  }
+
+  /**
+   * Syncs a team's standing Living Pages admission (persistent team agents + workspace operator owner)
+   * into the active Page Authority (forwarding to a live `PageAuthorityServer` if running).
+   */
+  async syncTeamPageAdmission(
+    teamId: string,
+    options?: {
+      workspaceId?: string;
+      operator?: { actorId: string; handle: string; displayName?: string };
+      humanMembers?: Array<{ actorId: string; handle: string; displayName?: string; role: "editor" | "viewer" }>;
+    },
+  ): Promise<StandingTeamAdmission | null> {
+    const team = this.getMergedTeams().find((t) => t.id === teamId || t.name === teamId);
+    if (!team) return null;
+    const workspaceId = options?.workspaceId?.trim() || "default";
+    const op = options?.operator ?? { actorId: "human:operator", handle: "operator" };
+    const existing = this.pageStore.getStandingTeamAdmission(team.id);
+    const persistentAgents = this.getMergedSessions()
+      .filter((s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant")
+      .map((s) => ({
+        actorId: s.boardProfile || s.id,
+        handle: s.boardProfile || s.name,
+        displayName: s.title || s.name,
+        harness: s.harness,
+        supportsIsolation: true,
+      }));
+    const humanMembers =
+      options?.humanMembers ??
+      (existing?.humanMembers?.length
+        ? existing.humanMembers
+        : [{ actorId: op.actorId, handle: op.handle, displayName: op.displayName, role: "editor" as const }]);
+    const admission: StandingTeamAdmission = {
+      teamId: team.id,
+      workspaceId: options?.workspaceId?.trim() || existing?.workspaceId || workspaceId,
+      designatedHumanOwner: options?.operator ?? existing?.designatedHumanOwner ?? op,
+      humanMembers,
+      agents: persistentAgents,
+      grantedBy: op.actorId,
+      grantedAt: new Date().toISOString(),
+    };
+    await this.dispatchPageAuthority(
+      "page.setStandingAdmission",
+      { actorId: op.actorId, kind: "human", handle: op.handle },
+      { admission },
+      () => {
+        this.pageStore.setStandingTeamAdmission(admission);
+        return { ok: true };
+      },
+    );
+    return admission;
   }
 
   /**
@@ -6614,6 +6705,7 @@ export class Hq2Daemon {
 
     this.broadcast({ type: "team.updated", team });
     this.broadcastSnapshot();
+    await this.syncTeamPageAdmission(team.id).catch(() => {});
     return { team, sessions: createdSessions };
   }
 
@@ -6733,6 +6825,7 @@ export class Hq2Daemon {
         .catch(() => {});
     }
 
+    await this.syncTeamPageAdmission(team.id).catch(() => {});
     return session;
   }
 
@@ -17361,11 +17454,13 @@ export class Hq2Daemon {
         );
       case "page.read": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.pageRead(actor, p as unknown as PageReadRequest);
+        return this.dispatchPageAuthority("page.read", actor, p, () =>
+          this.pageStore.pageRead(actor, p as unknown as PageReadRequest),
+        );
       }
       case "page.apply": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.pageApply(actor, {
+        const applyReq = {
           ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
           ...(p.threadBinding && typeof p.threadBinding === "object"
             ? { threadBinding: p.threadBinding as ThreadBinding }
@@ -17373,11 +17468,14 @@ export class Hq2Daemon {
           opId: String(p.opId ?? ""),
           ops: Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [],
           ...(typeof p.requesterId === "string" ? { requesterId: p.requesterId } : {}),
-        });
+        };
+        return this.dispatchPageAuthority("page.apply", actor, applyReq, () =>
+          this.pageStore.pageApply(actor, applyReq),
+        );
       }
       case "page.run": {
         const actor = this.resolvePageActorFromRpc(p);
-        return runPageCodeMode(this.pageStore, actor, {
+        const runReq = {
           ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
           ...(p.threadBinding && typeof p.threadBinding === "object"
             ? { threadBinding: p.threadBinding as ThreadBinding }
@@ -17386,70 +17484,128 @@ export class Hq2Daemon {
           code: String(p.code ?? ""),
           ...(p.input !== undefined ? { input: p.input } : {}),
           ...(typeof p.timeoutMs === "number" ? { timeoutMs: p.timeoutMs } : {}),
-        });
+        };
+        return this.dispatchPageAuthority("page.run", actor, runReq, () =>
+          runPageCodeMode(this.pageStore, actor, runReq),
+        );
       }
       case "page.list": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.listPages(actor, {
+        const listOpts = {
           workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : undefined,
           includeArchived: p.includeArchived === true,
-        });
+        };
+        return this.dispatchPageAuthority("page.list", actor, listOpts, () =>
+          this.pageStore.listPages(actor, listOpts),
+        );
       }
       case "page.createPrivate": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.createPrivatePage(actor, {
+        const createOpts = {
           workspaceId: String(p.workspaceId ?? "default"),
           title: String(p.title ?? "Untitled page"),
-        });
+        };
+        return this.dispatchPageAuthority("page.createPrivate", actor, createOpts, () =>
+          this.pageStore.createPrivatePage(actor, createOpts),
+        );
       }
       case "page.resolveThread": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.resolveThreadPage(actor, p.threadBinding as ThreadBinding);
+        return this.dispatchPageAuthority(
+          "page.resolveThread",
+          actor,
+          { threadBinding: p.threadBinding },
+          () => this.pageStore.resolveThreadPage(actor, p.threadBinding as ThreadBinding),
+        );
       }
       case "page.invite": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.createInvite(actor, String(p.pageId ?? ""), {
+        const inviteParams = {
+          pageId: String(p.pageId ?? ""),
           invitedUserId: String(p.invitedUserId ?? ""),
           invitedHandle: String(p.invitedHandle ?? ""),
-          role: p.role === "viewer" ? "viewer" : "editor",
+          role: p.role === "viewer" ? ("viewer" as const) : ("editor" as const),
           ttlMs: typeof p.ttlMs === "number" ? p.ttlMs : undefined,
-        });
+        };
+        return this.dispatchPageAuthority("page.invite", actor, inviteParams, () =>
+          this.pageStore.createInvite(actor, inviteParams.pageId, inviteParams),
+        );
       }
       case "page.admitAgent": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.admitAgent(actor, String(p.pageId ?? ""), {
+        const admitParams = {
+          pageId: String(p.pageId ?? ""),
           actorId: String(p.actorId ?? ""),
           handle: String(p.handle ?? ""),
           harness: String(p.harness ?? ""),
           supportsIsolation: p.supportsIsolation as boolean | undefined,
           isolatedSessionId: typeof p.isolatedSessionId === "string" ? p.isolatedSessionId : undefined,
           hasBroaderAudience: p.hasBroaderAudience === true,
-        });
+        };
+        return this.dispatchPageAuthority("page.admitAgent", actor, admitParams, () =>
+          this.pageStore.admitAgent(actor, admitParams.pageId, admitParams),
+        );
       }
       case "page.removeMember": {
         const actor = this.resolvePageActorFromRpc(p);
-        await this.pageStore.removeMember(actor, String(p.pageId ?? ""), String(p.targetActorId ?? ""));
-        return { ok: true };
+        const removeParams = {
+          pageId: String(p.pageId ?? ""),
+          targetActorId: String(p.targetActorId ?? ""),
+        };
+        return this.dispatchPageAuthority("page.removeMember", actor, removeParams, async () => {
+          await this.pageStore.removeMember(actor, removeParams.pageId, removeParams.targetActorId);
+          return { ok: true };
+        });
       }
       case "page.decide": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.pageStore.decideProposal(actor, String(p.pageId ?? ""), {
+        const decideParams = {
+          pageId: String(p.pageId ?? ""),
           proposalId: String(p.proposalId ?? ""),
-          decision: p.decision === "decline" ? "decline" : "keep",
+          decision: p.decision === "decline" ? ("decline" as const) : ("keep" as const),
           decisionOpId: String(p.decisionOpId ?? ""),
+        };
+        return this.dispatchPageAuthority("page.decide", actor, decideParams, () =>
+          this.pageStore.decideProposal(actor, decideParams.pageId, decideParams),
+        );
+      }
+      case "page.setStandingAdmission": {
+        if (p.callerSessionId) {
+          throw new Error("page.setStandingAdmission is reserved for the human operator.");
+        }
+        const actor = this.resolvePageActorFromRpc(p);
+        const admission = p.admission as StandingTeamAdmission;
+        return this.dispatchPageAuthority("page.setStandingAdmission", actor, { admission }, () => {
+          this.pageStore.setStandingTeamAdmission(admission);
+          return { ok: true };
         });
+      }
+      case "page.syncTeamAdmission": {
+        if (p.callerSessionId) {
+          throw new Error("page.syncTeamAdmission is reserved for the human operator.");
+        }
+        const admission = await this.syncTeamPageAdmission(String(p.teamId ?? ""), {
+          workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : undefined,
+          operator:
+            p.operator && typeof p.operator === "object"
+              ? (p.operator as { actorId: string; handle: string; displayName?: string })
+              : undefined,
+        });
+        return { ok: Boolean(admission), admission };
       }
       case "page.backup": {
         if (p.callerSessionId) {
           throw new Error("page.backup is reserved for the human operator.");
         }
-        return this.pageStore.createBackup();
+        return this.dispatchPageAuthority("page.backup", null, {}, () => this.pageStore.createBackup());
       }
       case "page.restoreBackup": {
         if (p.callerSessionId) {
           throw new Error("page.restoreBackup is reserved for the human operator.");
         }
-        return this.pageStore.restoreBackup(p.bundle as PageBackupBundle);
+        return this.dispatchPageAuthority("page.restoreBackup", null, { bundle: p.bundle }, () =>
+          this.pageStore.restoreBackup(p.bundle as PageBackupBundle),
+        );
       }
       case "plugin.rpc": {
         const callerSessionId =

@@ -302,7 +302,10 @@ function buildCommonClaudeFlags(
       "Bash(hq2 board *)",
       "Bash(hq2 spawn*)",
       "Bash(hq2 work*)",
-      "Bash(hq2 page *)",
+      "Bash(hq2 page read *)",
+      "Bash(hq2 page apply *)",
+      "Bash(hq2 page run *)",
+      "Bash(hq2 page list *)",
       "Bash(hq2 x *)",
     ];
     for (const rule of safeHq2Rules) {
@@ -564,7 +567,9 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
 
     argv.push(...args);
 
-    // Incremental native hq2 HTTP MCP wiring for persistent Claude sessions (never work helpers)
+    // Incremental native hq2 HTTP MCP wiring for persistent Claude sessions (never work helpers).
+    // Never grant a blanket wildcard across all MCP tools: preserve live permission mode and
+    // exclude `artifact_publish` from launch-time auto-allow so file-backed publishing stays reviewed.
     const attachMcp = session.kind !== "work" && Boolean(ctx.hq2Mcp);
     if (attachMcp && ctx.hq2Mcp) {
       const mcpConfig = {
@@ -579,8 +584,21 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
         },
       };
       argv.push("--mcp-config", JSON.stringify(mcpConfig));
-      if (ctx.hq2Mcp.autoApprove !== false) {
-        argv.push("--allowedTools", `mcp__${ctx.hq2Mcp.serverName}__*`);
+      if (ctx.hq2Mcp.autoApprove === true && session.settings.permissions !== "plan") {
+        const safeAutoMcpTools = [
+          "whoami",
+          "peers",
+          "board_read",
+          "board_reply",
+          "board_post",
+          "send",
+          "page_read",
+          "page_apply",
+          "page_run",
+        ] as const;
+        for (const tool of safeAutoMcpTools) {
+          argv.push("--allowedTools", `mcp__${ctx.hq2Mcp.serverName}__${tool}`);
+        }
       }
     }
 

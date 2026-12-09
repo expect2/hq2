@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -868,5 +869,84 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
         ),
       ).rejects.toMatchObject({ code: "access_denied", statusCode: 403 });
     }
+  });
+
+  it("A66@1 RECEIPT + Hydrogen stdoutBuf cap: child exiting on page.applied preserves durable PageRunReceipt for zero-worker replay, and unbounded newline-free worker stdout is killed cleanly", async () => {
+    const dataDir = makeTempDir("hq2-a66-receipt-");
+    const store = new PageAuthorityStore({ dataDir });
+    const pageId = await createA57v11TwoHundredRowPage(store, "thr-a66-exit");
+
+    const code = `
+      const tbl = await page.readTable("tbl-review");
+      const targets = tbl.table.rowOrder.filter((rid) => {
+        const r = tbl.table.rows[rid];
+        return r.cells.c_severity.value === "high" && r.cells.c_evidence.value === "available";
+      });
+      const cells = targets.map((rid) => ({
+        rowId: rid,
+        colId: "c_decision",
+        expectedValue: tbl.table.rows[rid].cells.c_decision.value,
+        expectedType: "text",
+        expectedVersion: tbl.table.rows[rid].cells.c_decision.version,
+        proposedValue: "ready for review",
+      }));
+      await page.apply([
+        { key: "edits", op: "propose_edit", tableId: "tbl-review", cells },
+        { key: "ask-032", op: "ask_peer", dependsOn: ["edits:case-032"], refOpKey: "edits", recipientIds: ["agent:astra"], tableId: "tbl-review", targetRowIds: ["case-032"], instruction: "Check 032" },
+      ]);
+      return targets.length;
+    `;
+    const req = { pageId, opId: "crash-on-page-applied", code };
+
+    const childScript = `
+      import { readFileSync } from "node:fs";
+      import { PageAuthorityStore, runPageCodeMode } from "./src/pages/index.ts";
+      const { dataDir, actor, req } = JSON.parse(readFileSync(0, "utf8"));
+      const authority = new PageAuthorityStore({ dataDir });
+      authority.onPageEvent((id, ev) => {
+        if (id === req.pageId && ev.type === "page.applied") process.exit(73);
+      });
+      await runPageCodeMode(authority, actor, req);
+    `;
+    const exited = spawnSync(process.execPath, ["-e", childScript], {
+      cwd: resolve(import.meta.dirname, ".."),
+      input: JSON.stringify({ dataDir, actor: NEON, req }),
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(exited.status, exited.stderr).toBe(73);
+
+    const restarted = new PageAuthorityStore({ dataDir });
+    await restarted.humanEditTableCell(MEIR, pageId, {
+      tableId: "tbl-review",
+      rowId: "case-002",
+      colId: "c_decision",
+      value: "mutated after crash",
+    });
+    let spawned = 0;
+    const replay = await runPageCodeMode(restarted, NEON, req, {
+      onWorkerSpawned: () => {
+        spawned += 1;
+      },
+    });
+    expect(spawned).toBe(0);
+    expect(replay).toMatchObject({ ok: true, deduplicated: true, result: 20 });
+    expect(replay.applyReceipt?.ok).toBe(true);
+
+    // Hydrogen _126 stdoutBuf cap: misbehaving worker flooding stdout without newlines is killed cleanly
+    const floodWorkerPath = join(makeTempDir("hq2-flood-"), "flood-worker.mjs");
+    writeFileSync(
+      floodWorkerPath,
+      `process.stdout.write("A".repeat(400_000)); setTimeout(() => {}, 5000);\n`,
+      "utf8",
+    );
+    const floodRes = await runPageCodeMode(
+      restarted,
+      NEON,
+      { pageId, opId: "stdout-flood-test", code: `return 1;` },
+      { workerPath: floodWorkerPath, maxOutputBytes: 1024 },
+    );
+    expect(floodRes.ok).toBe(false);
+    expect(floodRes.errorCode).toBe("output_limit_exceeded");
   });
 });
