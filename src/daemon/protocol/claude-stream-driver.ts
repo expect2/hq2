@@ -4,16 +4,19 @@ import type {
   InteractionQuestion,
   PendingInteraction,
   SlashCommandInfo,
+  UserMessageSource,
 } from "../../shared/protocol.js";
 import {
   estimateModelContextWindow,
   extractPlanFromToolInput,
   extractProposedEditFromToolInput,
   killProcessTree,
+  markPrePromptFailure,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
+  type StartTurnOptions,
 } from "./types.js";
 import {
   detectQuotaSignalFromText,
@@ -159,10 +162,14 @@ export class ClaudeStreamDriver implements ProtocolDriver {
     });
   }
 
-  async startTurn(prompt: string): Promise<void> {
-    this.ensureProcess();
+  async startTurn(prompt: string, opts?: StartTurnOptions): Promise<void> {
+    try {
+      this.ensureProcess();
+    } catch (err) {
+      throw markPrePromptFailure(err);
+    }
     if (!this.child?.stdin || this.child.stdin.destroyed) {
-      throw new Error("Claude stream stdin unavailable");
+      throw markPrePromptFailure(new Error("Claude stream stdin unavailable"));
     }
     this.streamedTextInTurn = false;
     this.renderedToolIds.clear();
@@ -175,6 +182,7 @@ export class ClaudeStreamDriver implements ProtocolDriver {
         content: prompt,
       },
     });
+    opts?.onBeforePromptWrite?.();
     this.child.stdin.write(`${frame}\n`);
   }
 
@@ -183,7 +191,12 @@ export class ClaudeStreamDriver implements ProtocolDriver {
    * without interrupting or resetting active tool tracking (`renderedToolIds`). Claude delivers
    * the correction to the very next model call after any in-flight tool finishes.
    */
-  async steerTurn(prompt: string): Promise<boolean> {
+  async steerTurn(
+    prompt: string,
+    _source?: UserMessageSource,
+    _steerSeq?: number,
+    opts?: StartTurnOptions,
+  ): Promise<boolean | { uncertain: true; error?: string }> {
     if (!this.isAlive() || !this.child?.stdin || this.child.stdin.destroyed) return false;
     if (this.pendingControls.size > 0) return false;
     const frame = JSON.stringify({
@@ -193,10 +206,14 @@ export class ClaudeStreamDriver implements ProtocolDriver {
         content: prompt,
       },
     });
+    opts?.onBeforePromptWrite?.();
     try {
       this.child.stdin.write(`${frame}\n`);
       return true;
-    } catch {
+    } catch (err) {
+      if (opts?.onBeforePromptWrite) {
+        return { uncertain: true, error: err instanceof Error ? err.message : String(err) };
+      }
       return false;
     }
   }

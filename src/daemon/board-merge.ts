@@ -46,7 +46,12 @@ function authorsOf(event: WakeupEvent): string[] {
  * A wakeup is only a pointer to a thread, so repeats bump a count instead of queueing.
  */
 export function coalesceWakeup(list: WakeupEvent[], event: WakeupEvent): void {
-  const existing = list.find((w) => w.threadId === event.threadId);
+  const existing = list.find(
+    (w) =>
+      w.threadId === event.threadId &&
+      Boolean(w.addressedToRole) === Boolean(event.addressedToRole) &&
+      w.roleConversationId === event.roleConversationId,
+  );
   if (!existing) {
     list.push({
       ...event,

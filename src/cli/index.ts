@@ -987,6 +987,28 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         params,
       ),
     updateConfig: (params) => client.call<DaemonSnapshot>("config.update", params),
+    setPluginApprovals: (params) =>
+      client.call<import("../shared/protocol.js").PluginApprovalConfig>(
+        "config.setPluginApprovals",
+        params,
+      ),
+    setPairedHumans: (params) =>
+      client.call<{ actorIds: string[]; handles: string[]; trustedPrincipals: string[] }>(
+        "config.setPairedHumans",
+        params,
+      ),
+    setSlackSyncedChannels: (params) =>
+      client.call<{ channels: string[] }>("config.setSlackSyncedChannels", params),
+    setNotificationsAllowed: (target, allowed) =>
+      client.call<{ updatedSessions: Array<{ id: string; label: string }>; allowed: boolean }>(
+        "session.setNotificationsAllowed",
+        { target, allowed },
+      ),
+    runPluginCli: (subcommand, args) =>
+      client.call<{ exitCode: number; stdout: string; stderr: string }>("plugin.cli", {
+        subcommand,
+        args,
+      }),
     sendAssistantMessage: (text) => client.call<AssistantSendResult>("assistant.send", { text }),
     resetAssistant: () => client.call<AssistantStateSnapshot>("assistant.reset", {}),
     getAssistantTranscript: (maxItems) =>

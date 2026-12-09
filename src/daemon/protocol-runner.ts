@@ -21,6 +21,7 @@ import { CodexAppServerDriver } from "./protocol/codex-app-server-driver.js";
 import { TurnCliDriver } from "./protocol/turn-cli-driver.js";
 import {
   defaultSpawnProcess,
+  isPrePromptFailure,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
@@ -44,6 +45,8 @@ import {
 
 /** Shown in the transcript when a message reached a busy agent and was handed to it mid-task. */
 export const STEERED_NOTICE = "Arrived while busy · read after this step";
+
+export type ProtocolDispatchOutcome = "accepted" | "pre_prompt_failed" | "uncertain";
 
 export type { InteractionResponsePayload, ProtocolDriver, SpawnProcessFn } from "./protocol/types.js";
 
@@ -70,12 +73,20 @@ export interface ProtocolRunnerHooks {
     },
   ): void;
   /**
-   * Pending board thread notes to append to the next merged turn. `commit` is called once
-   * the turn carrying `text` has been dispatched, so the notes are never delivered twice.
+   * Pending board thread notes to append to the next merged turn. `commit` is called once the
+   * turn carrying `text` has either been accepted (`"dispatched"`) or reached an uncertain
+   * post-submission drop (`"uncertain"`), and is NEVER called on definite pre-prompt failure.
+   * `release` (if provided) always runs in `finally` when the drain finishes or aborts so the
+   * host can release its in-flight flush claim.
    */
   takePendingThreadNotes?(
     sessionId: string,
-  ): Promise<{ text: string; commit(): void } | null>;
+  ): Promise<{
+    text: string;
+    beforeWrite?(): void;
+    commit(status?: "dispatched" | "uncertain"): void;
+    release?(): void;
+  } | null>;
   onQuotaSignal?(
     sessionId: string,
     signal: QuotaSignal,
@@ -647,8 +658,14 @@ export class ProtocolSessionManager {
   async tryNativeSteerOutcome(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number; analyticsId?: string },
-  ): Promise<{ status: "steered" | "queue" | "rejected"; error?: string }> {
+    options?: {
+      source?: UserMessageSource;
+      expectedRunSeq?: number;
+      steerSeq?: number;
+      analyticsId?: string;
+      onBeforePromptWrite?: () => void;
+    },
+  ): Promise<{ status: "steered" | "queue" | "rejected" | "uncertain"; error?: string }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { status: "queue" };
     const entry = this.entries.get(session.id);
@@ -661,7 +678,10 @@ export class ProtocolSessionManager {
     if (expectedRunSeq === null) return { status: "queue" };
     const steerSeq = options?.steerSeq ?? ++entry.nextSteerSeq;
 
-    const run = async (): Promise<{ status: "steered" | "queue" | "rejected"; error?: string }> => {
+    const run = async (): Promise<{
+      status: "steered" | "queue" | "rejected" | "uncertain";
+      error?: string;
+    }> => {
       if (
         entry.runSeq !== expectedRunSeq ||
         !entry.busy ||
@@ -672,9 +692,37 @@ export class ProtocolSessionManager {
       ) {
         return { status: "queue" };
       }
-      const res = await entry.driver.steerTurn(trimmed, options?.source, steerSeq);
-      if (typeof res === "object" && res !== null && res.rejected) {
-        return { status: "rejected", error: res.error };
+      let writeTriggered = false;
+      const onBeforePromptWrite = options?.onBeforePromptWrite
+        ? () => {
+            writeTriggered = true;
+            options.onBeforePromptWrite?.();
+          }
+        : undefined;
+      let res: boolean | { rejected: true; error?: string } | { uncertain: true; error?: string };
+      try {
+        res = await entry.driver.steerTurn(
+          trimmed,
+          options?.source,
+          steerSeq,
+          onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+        );
+      } catch (err) {
+        if (writeTriggered) {
+          return {
+            status: "uncertain",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        return { status: "queue" };
+      }
+      if (typeof res === "object" && res !== null) {
+        if ("uncertain" in res && res.uncertain) {
+          return { status: "uncertain", error: res.error };
+        }
+        if ("rejected" in res && res.rejected) {
+          return { status: "rejected", error: res.error };
+        }
       }
       if (!res) return { status: "queue" };
       if (options?.analyticsId) {
@@ -711,8 +759,16 @@ export class ProtocolSessionManager {
       bypassQuotaPause?: boolean;
       steerIfBusy?: boolean;
       analyticsId?: string;
+      onBeforePromptWrite?: () => void;
     },
-  ): Promise<{ queued: boolean; steered: boolean; rejected?: boolean; error?: string }> {
+  ): Promise<{
+    queued: boolean;
+    steered: boolean;
+    accepted?: boolean;
+    dispatchOutcome?: ProtocolDispatchOutcome;
+    rejected?: boolean;
+    error?: string;
+  }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { queued: false, steered: false };
 
@@ -739,9 +795,19 @@ export class ProtocolSessionManager {
         expectedRunSeq,
         steerSeq: attemptedSteerSeq,
         analyticsId: options?.analyticsId,
+        onBeforePromptWrite: options?.onBeforePromptWrite,
       });
       if (outcome.status === "steered") {
         return { queued: false, steered: true };
+      }
+      if (outcome.status === "uncertain") {
+        // Steer frame/RPC was already written before transport dropped: NEVER silently enqueue a duplicate!
+        return {
+          queued: false,
+          steered: false,
+          dispatchOutcome: "uncertain",
+          ...(outcome.error ? { error: outcome.error } : {}),
+        };
       }
       if (outcome.status === "rejected") {
         // Correction was explicitly rejected with a non-overlap error (already surfaced in transcript):
@@ -749,6 +815,7 @@ export class ProtocolSessionManager {
         return {
           queued: false,
           steered: false,
+          accepted: false,
           rejected: true,
           ...(outcome.error ? { error: outcome.error } : {}),
         };
@@ -774,13 +841,29 @@ export class ProtocolSessionManager {
       return { queued: true, steered: false };
     }
 
-    await this.dispatchTurn(
+    const dispatchOutcome = await this.dispatchTurn(
       entry,
       trimmed,
       options?.source,
       options?.analyticsId ? [options.analyticsId] : [],
+      options?.onBeforePromptWrite,
     );
-    return { queued: false, steered: false };
+    if (dispatchOutcome === "accepted") {
+      return { queued: false, steered: false };
+    }
+    if (dispatchOutcome === "pre_prompt_failed") {
+      return {
+        queued: false,
+        steered: false,
+        accepted: false,
+        dispatchOutcome: "pre_prompt_failed",
+      };
+    }
+    return {
+      queued: false,
+      steered: false,
+      dispatchOutcome: "uncertain",
+    };
   }
 
   /**
@@ -1085,7 +1168,8 @@ export class ProtocolSessionManager {
     prompt: string,
     source?: UserMessageSource,
     analyticsIds: string[] = [],
-  ): Promise<void> {
+    onBeforePromptWrite?: () => void,
+  ): Promise<ProtocolDispatchOutcome> {
     const store = this.getStore(entry.sessionId);
     store.push({
       id: store.nextId("u"),
@@ -1117,18 +1201,55 @@ export class ProtocolSessionManager {
 
     // Reuse an already-alive persistent driver!
     if (entry.driver && entry.driver.persistent && entry.driver.isAlive()) {
+      const reusedDriver = entry.driver;
+      const reusedGen = entry.driverGen;
       try {
-        await entry.driver.startTurn(prompt);
-        return;
+        await reusedDriver.startTurn(
+          prompt,
+          onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+        );
+        if (entry.driverGen !== reusedGen || entry.driver !== reusedDriver) {
+          return "uncertain";
+        }
+        return "accepted";
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const isCurrent = entry.driverGen === reusedGen && entry.driver === reusedDriver;
+        if (isCurrent) {
+          entry.driverGen += 1;
+          const prevCleanup = entry.driverCleanup;
+          entry.driverCleanup = undefined;
+          await reusedDriver.stop(true).catch(() => {});
+          entry.driver = null;
+          prevCleanup?.();
+        } else {
+          await reusedDriver.stop(true).catch(() => {});
+        }
+        if (!isPrePromptFailure(err)) {
+          // Prompt was already written to stdin before the transport failed (e.g. Codex dropped
+          // confirmation after `turn/start`). Never respawn and re-submit a second copy!
+          if (!isCurrent) return "uncertain";
+          entry.busy = false;
+          entry.activeAction = undefined;
+          entry.turnStartedAt = undefined;
+          store.push({
+            id: store.nextId("err"),
+            kind: "error",
+            text: `Protocol turn failed: ${msg}`,
+            timestamp: new Date().toISOString(),
+          });
+          const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
+          this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
+          this.hooks.onTurnCompleted?.(entry.sessionId, {
+            succeeded: false,
+            hadError: true,
+            interrupted: true,
+            hadAssistantReply: false,
+            completedAnalyticsIds,
+          });
+          return "uncertain";
+        }
         this.hooks.onLog?.("warn", `Persistent driver write failed (${msg}); respawning driver`);
-        entry.driverGen += 1;
-        const prevCleanup = entry.driverCleanup;
-        entry.driverCleanup = undefined;
-        await entry.driver.stop(true).catch(() => {});
-        entry.driver = null;
-        prevCleanup?.();
       }
     }
 
@@ -1150,7 +1271,7 @@ export class ProtocolSessionManager {
         timestamp: new Date().toISOString(),
       });
       this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-      return;
+      return "pre_prompt_failed";
     }
 
     if (built.preassignedSessionId && !entry.session.harnessSessionId) {
@@ -1176,8 +1297,18 @@ export class ProtocolSessionManager {
     entry.driverCleanup = retireDriver;
 
     try {
-      await driver.startTurn(prompt);
+      await driver.startTurn(
+        prompt,
+        onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+      );
+      if (driverRetired || entry.driverGen !== driverGen || entry.driver !== driver) {
+        return "uncertain";
+      }
+      return "accepted";
     } catch (err) {
+      const outcome: ProtocolDispatchOutcome = isPrePromptFailure(err)
+        ? "pre_prompt_failed"
+        : "uncertain";
       const isCurrent = entry.driverGen === driverGen && entry.driver === driver;
       if (isCurrent) {
         entry.driverGen += 1;
@@ -1186,7 +1317,7 @@ export class ProtocolSessionManager {
       }
       await driver.stop(true).catch(() => {});
       retireDriver();
-      if (!isCurrent) return;
+      if (!isCurrent) return outcome;
       const msg = err instanceof Error ? err.message : String(err);
       entry.busy = false;
       entry.activeAction = undefined;
@@ -1206,6 +1337,7 @@ export class ProtocolSessionManager {
         hadAssistantReply: false,
         completedAnalyticsIds,
       });
+      return outcome;
     }
   }
 
@@ -1928,7 +2060,12 @@ export class ProtocolSessionManager {
     // meantime queues instead of starting a competing turn. `busy` is left alone: no turn
     // is running yet, and attach/steer/status readers must not see one.
     entry.draining = true;
-    let notes: { text: string; commit(): void } | null = null;
+    let notes: {
+      text: string;
+      beforeWrite?(): void;
+      commit(status?: "dispatched" | "uncertain"): void;
+      release?(): void;
+    } | null = null;
     try {
       notes = (await this.hooks.takePendingThreadNotes?.(entry.sessionId)) ?? null;
     } catch (err) {
@@ -1937,33 +2074,64 @@ export class ProtocolSessionManager {
     } finally {
       entry.draining = false;
     }
-    // Uncommitted notes stay pending; whatever is queued drains when that turn ends.
-    if (entry.busy || entry.pendingInteractions.size > 0 ||
-        entry.closingForAttach || entry.closingForStop) return;
 
-    const { turn, rest } = splitQueueForDrain(entry.queue);
-    const messages = turn.filter(isBoardTraffic);
-    if (messages.length === 0 && !notes?.text) {
-      // Nothing mergeable; an operator message may have arrived while collecting.
-      if (entry.queue.length > 0) await this.drainNextQueued(entry);
-      return;
-    }
-    if (messages.length > 0) {
-      entry.queue = rest;
-      this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
-    }
+    try {
+      // Uncommitted notes stay pending; whatever is queued drains when that turn ends.
+      if (
+        entry.busy ||
+        entry.pendingInteractions.size > 0 ||
+        entry.closingForAttach ||
+        entry.closingForStop ||
+        this.hooks.isQuotaPaused?.(entry.sessionId)
+      ) {
+        return;
+      }
 
-    const text = buildMergedTurnText(messages, notes?.text || null);
-    const itemCount = messages.length + (notes?.text ? 1 : 0);
-    const source: UserMessageSource | undefined =
-      itemCount > 1 || messages.length === 0
-        ? { kind: "board", label: "merged" }
-        : messages[0]!.source;
-    const batchAnalyticsIds = messages
-      .map((m) => m.analyticsId)
-      .filter((id): id is string => Boolean(id));
-    const dispatched = this.dispatchTurn(entry, text, source, batchAnalyticsIds);
-    if (notes?.text) notes.commit();
-    await dispatched;
+      const { turn, rest } = splitQueueForDrain(entry.queue);
+      const messages = turn.filter(isBoardTraffic);
+      if (messages.length === 0 && !notes?.text) {
+        // Nothing mergeable; an operator message may have arrived while collecting.
+        notes?.release?.();
+        notes = null;
+        if (entry.queue.length > 0) await this.drainNextQueued(entry);
+        return;
+      }
+      if (messages.length > 0) {
+        entry.queue = rest;
+        this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+      }
+
+      const text = buildMergedTurnText(messages, notes?.text || null);
+      const itemCount = messages.length + (notes?.text ? 1 : 0);
+      const source: UserMessageSource | undefined =
+        itemCount > 1 || messages.length === 0
+          ? { kind: "board", label: "merged" }
+          : messages[0]!.source;
+      const batchAnalyticsIds = messages
+        .map((m) => m.analyticsId)
+        .filter((id): id is string => Boolean(id));
+      const outcome = await this.dispatchTurn(
+        entry,
+        text,
+        source,
+        batchAnalyticsIds,
+        notes?.beforeWrite ? () => notes?.beforeWrite?.() : undefined,
+      );
+      if (outcome === "accepted") {
+        if (notes?.text) notes.commit("dispatched");
+      } else if (outcome === "uncertain") {
+        // Prompt was already submitted before transport dropped: record terminal `"uncertain"`
+        // receipt so the post is NEVER automatically duplicated onto another agent.
+        if (notes?.text) notes.commit("uncertain");
+      } else if (messages.length > 0) {
+        // Definite pre-prompt startup failure (e.g. ACP `session/new` or Codex `thread/start`
+        // rejected): restore dequeued board messages to the front of `entry.queue` without
+        // committing `notes` so both stay retryable.
+        entry.queue.unshift(...messages);
+        this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+      }
+    } finally {
+      notes?.release?.();
+    }
   }
 }

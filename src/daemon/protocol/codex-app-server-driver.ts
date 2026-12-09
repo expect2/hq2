@@ -4,6 +4,7 @@ import type {
   InteractionQuestion,
   PendingInteraction,
   PlanStep,
+  UserMessageSource,
 } from "../../shared/protocol.js";
 import type { CodexAppServerProtocolConfig } from "../harnesses/types.js";
 import {
@@ -13,11 +14,13 @@ import {
 } from "./jsonrpc.js";
 import {
   killProcessTree,
+  markPrePromptFailure,
   parseUnifiedDiffPreview,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
+  type StartTurnOptions,
 } from "./types.js";
 import { detectQuotaSignalFromText, parseCodexRateLimitsUpdate } from "../quota.js";
 
@@ -183,9 +186,18 @@ export class CodexAppServerDriver implements ProtocolDriver {
     if (model) this.opts.callbacks.onModel(model);
   }
 
-  async startTurn(prompt: string): Promise<void> {
-    const threadId = await this.ensureThread();
-    if (!this.rpc) throw new Error("Codex app-server transport closed");
+  async startTurn(prompt: string, opts?: StartTurnOptions): Promise<void> {
+    let threadId: string;
+    try {
+      threadId = await this.ensureThread();
+    } catch (err) {
+      // Handshake/thread setup failed before `turn/start` was written: stop child and mark pre-prompt.
+      await this.stop(true);
+      throw markPrePromptFailure(err);
+    }
+    if (!this.rpc || this.rpc.isClosed || !this.child?.stdin || this.child.stdin.destroyed) {
+      throw markPrePromptFailure(new Error("Codex app-server transport closed"));
+    }
 
     this.turnStartedMs = Date.now();
     this.lastInputTokens = undefined;
@@ -193,6 +205,8 @@ export class CodexAppServerDriver implements ProtocolDriver {
     this.streamedItemIds.clear();
     this.startedToolIds.clear();
     this.opts.callbacks.onActiveAction("Thinking");
+
+    opts?.onBeforePromptWrite?.();
 
     const res = await this.rpc.request<Record<string, unknown>>(
       "turn/start",
@@ -210,9 +224,16 @@ export class CodexAppServerDriver implements ProtocolDriver {
     }
   }
 
-  async steerTurn(prompt: string): Promise<boolean> {
-    if (!this.rpc || !this.threadId || !this.activeTurnId) return false;
+  async steerTurn(
+    prompt: string,
+    _source?: UserMessageSource,
+    _steerSeq?: number,
+    opts?: StartTurnOptions,
+  ): Promise<boolean | { uncertain: true; error?: string }> {
+    if (!this.rpc || this.rpc.isClosed || !this.threadId || !this.activeTurnId) return false;
     if (this.pendingRequests.size > 0) return false;
+    if (!this.child?.stdin || this.child.stdin.destroyed) return false;
+    opts?.onBeforePromptWrite?.();
     try {
       await this.rpc.request(
         "turn/steer",
@@ -224,8 +245,20 @@ export class CodexAppServerDriver implements ProtocolDriver {
         10_000,
       );
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      // Explicit JSON-RPC error response (numeric `.code`) means the server explicitly refused
+      // `turn/steer` (e.g. turn already finished) -> safe to fall back to queueing.
+      // Transport disconnect / timeout AFTER `turn/steer` was written to stdin -> post-write
+      // `"uncertain"` so callers never enqueue a duplicate!
+      const hasRpcCode =
+        Boolean(err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "number");
+      if (hasRpcCode) {
+        return false;
+      }
+      return {
+        uncertain: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 

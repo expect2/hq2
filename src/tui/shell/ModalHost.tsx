@@ -252,14 +252,116 @@ export function ModalHost(props: ModalHostProps) {
           height={Math.max(18, rows - headerRows - 1)}
           harnesses={snapshot.harnesses}
           defaultHarness={snapshot.defaultHarness}
+          callsigns={snapshot.callsigns}
           assistant={snapshot.assistant}
           boardAuth={snapshot.boardAuth}
+          boardPollIntervalMs={snapshot.boardPollIntervalMs}
+          chatterLimit={snapshot.chatterLimit}
           templates={allTemplates}
           plugins={snapshot.plugins}
           hosts={snapshot.hosts}
           analyticsEnabled={snapshot.analyticsEnabled}
           analyticsEnvPinned={snapshot.analyticsEnvPinned}
           agyAutoApproveHq2Tools={snapshot.agyAutoApproveHq2Tools}
+          pointPersonRanking={snapshot.workspace?.pointPersonRanking}
+          pointPersonByConversation={snapshot.workspace?.pointPersonByConversation}
+          groups={snapshot.workspace?.groups}
+          harnessQuotas={snapshot.harnessQuotas}
+          probingQuotaKeys={snapshot.probingQuotaKeys}
+          quotaConfig={snapshot.quotaConfig}
+          notificationsConfig={snapshot.notificationsConfig}
+          pluginApprovalsEnabled={snapshot.pluginApprovalsEnabled}
+          pluginApprovalTeamIds={snapshot.pluginApprovalTeamIds}
+          pairedHumanActorIds={snapshot.pairedHumanActorIds}
+          pairedHumanHandles={snapshot.pairedHumanHandles}
+          trustedSyncPrincipals={snapshot.trustedSyncPrincipals}
+          slackSyncedChannels={snapshot.slackSyncedChannels}
+          previewMode={snapshot.previewMode}
+          onUpdatePointPersonRanking={
+            backend.updatePointPersonRanking
+              ? async (next) => {
+                  markActed();
+                  const saved = await backend.updatePointPersonRanking!(next);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                  setNotice({
+                    level: "info",
+                    text: `Point person ranking updated (${saved.criteriaOrder.join(" → ")}).`,
+                  });
+                }
+              : undefined
+          }
+          onSetPointPerson={
+            backend.setPointPerson
+              ? async (conversationId, sessionId) => {
+                  markActed();
+                  await backend.setPointPerson!(conversationId, sessionId);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                  setNotice({
+                    level: "info",
+                    text: `Updated point person override.`,
+                  });
+                }
+              : undefined
+          }
+          onSetPluginApprovals={
+            backend.setPluginApprovals
+              ? async (params) => {
+                  markActed();
+                  const cfg = await backend.setPluginApprovals!(params);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                  setNotice({
+                    level: "info",
+                    text: `Phone / plugin approvals ${cfg.enabled ? "enabled" : "disabled"}.`,
+                  });
+                  return cfg;
+                }
+              : undefined
+          }
+          onSetPairedHumans={
+            backend.setPairedHumans
+              ? async (params) => {
+                  markActed();
+                  await backend.setPairedHumans!(params);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                }
+              : undefined
+          }
+          onSetSlackSyncedChannels={
+            backend.setSlackSyncedChannels
+              ? async (params) => {
+                  markActed();
+                  await backend.setSlackSyncedChannels!(params);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                }
+              : undefined
+          }
+          onSetNotificationsAllowed={
+            backend.setNotificationsAllowed
+              ? async (target, allowed) => {
+                  markActed();
+                  await backend.setNotificationsAllowed!(target, allowed);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                  setNotice({
+                    level: "info",
+                    text: `Push notifications ${allowed ? "allowed" : "revoked"} for agent.`,
+                  });
+                }
+              : undefined
+          }
+          onRunPluginCli={
+            backend.runPluginCli
+              ? async (subcommand, args) => {
+                  markActed();
+                  return backend.runPluginCli!(subcommand, args);
+                }
+              : undefined
+          }
           onUpdateConfig={async (p) => {
             markActed();
             if (!backend.updateConfig) {

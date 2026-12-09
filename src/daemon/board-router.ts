@@ -9,6 +9,8 @@ import {
   type BoardMessage,
   type BoardThread,
   type BoardThreadSummary,
+  type HarnessQuotaState,
+  type HeldRoleMessage,
   type Team,
   type VercelTeamInfo,
   type WakeupEvent,
@@ -47,10 +49,20 @@ export interface WorkspaceRoutingContext {
   requireAuthorizedHuman?: boolean;
   /** Optional normalized lower-case trusted external sync principals (e.g. hosted Board sync project IDs). */
   trustedSyncPrincipals?: ReadonlySet<string>;
+  /** Shared per-(host, harness[, bucket]) quota states for automatic point-person failover. */
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  /** Quota bucket keys currently undergoing a post-reset recovery probe. */
+  probingQuotaKeys?: ReadonlySet<string> | readonly string[];
+  /** Remote host aliases currently disconnected/offline. */
+  disconnectedHosts?: ReadonlySet<string>;
+  /** True on non-hub remote daemons: defer unaddressed team/group role routing to the hub so split teams have one authority. */
+  deferRoleRoutingToHub?: boolean;
   assistantSession?: AgentSession;
   onAmbiguousMention?: (message: string) => void;
   onGuestReinvited?: (threadId: string, profile: string) => void;
   onDecisionThreadRoot?: (threadId: string, authorProfile: string) => void;
+  /** Called when an unmentioned team/group human message cannot be assigned yet because all running members are unavailable. */
+  onWaitingRoleMessage?: (item: HeldRoleMessage) => void;
 }
 
 const RUNNER_MAX_BUFFER = 16 * 1024 * 1024;
@@ -265,9 +277,9 @@ export class BoardRouter {
   private readonly directHttp: DirectBoardHttpClient;
   private readonly tokenProvider: () => string | undefined;
   private readonly useDirectHttp: boolean;
-  private readonly chatterMaxWakeups: number;
-  private readonly chatterWindowMs: number;
-  private readonly pollIntervalMs: number;
+  private chatterMaxWakeups: number;
+  private chatterWindowMs: number;
+  private pollIntervalMs: number;
   private readonly threadListCacheMs: number;
   private readonly threadListCache = new Map<string, { at: number; result: BoardThreadSummary[] }>();
   private readonly threadListInFlight = new Map<string, Promise<BoardThreadSummary[]>>();
@@ -307,6 +319,9 @@ export class BoardRouter {
     const prevTarget = resolveBoardTarget(this.boardConfig);
     const nextTarget = resolveBoardTarget(boardConfig);
     this.boardConfig = boardConfig;
+    if (boardConfig?.pollIntervalMs !== undefined && Number.isFinite(boardConfig.pollIntervalMs)) {
+      this.setPollIntervalMs(boardConfig.pollIntervalMs);
+    }
     if (cwd) this.cwd = cwd;
     if (
       prevTarget.flagsString !== nextTarget.flagsString ||
@@ -322,6 +337,27 @@ export class BoardRouter {
       this.cursor = undefined;
       this.lastMessageAtMs = 0;
       this.lastFullSyncAtMs = 0;
+    }
+  }
+
+  setPollIntervalMs(ms: number): void {
+    if (!Number.isFinite(ms)) return;
+    const clamped = Math.max(500, Math.round(ms));
+    const changed = clamped !== this.pollIntervalMs;
+    this.pollIntervalMs = clamped;
+    if (changed && this.timer && this.pollGetState && this.pollOnResult) {
+      const getState = this.pollGetState;
+      const onResult = this.pollOnResult;
+      this.startPolling(getState, onResult);
+    }
+  }
+
+  setChatterLimit(maxWakeups?: number, windowMs?: number): void {
+    if (maxWakeups !== undefined && Number.isFinite(maxWakeups)) {
+      this.chatterMaxWakeups = Math.max(1, Math.round(maxWakeups));
+    }
+    if (windowMs !== undefined && Number.isFinite(windowMs)) {
+      this.chatterWindowMs = Math.max(10_000, Math.round(windowMs));
     }
   }
 
@@ -1515,6 +1551,9 @@ export class BoardRouter {
           removedGuestProfiles: removedGuestsInThread,
           threadParticipantProfiles: participants,
           decisionAuthorProfile,
+          harnessQuotas: workspace.harnessQuotas,
+          probingQuotaKeys: workspace.probingQuotaKeys,
+          disconnectedHosts: workspace.disconnectedHosts,
         });
 
         if (resolved.ambiguity) workspace.onAmbiguousMention?.(resolved.ambiguity);
@@ -1522,12 +1561,43 @@ export class BoardRouter {
           workspace.onGuestReinvited?.(threadId, prof);
         }
 
+        if (resolved.mode === "waiting_point_person" && convId) {
+          if (workspace.deferRoleRoutingToHub) {
+            continue;
+          }
+          const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
+          const trimmedText = msg.text.trim();
+          workspace.onWaitingRoleMessage?.({
+            id: randomUUID(),
+            conversationId: convId,
+            channel,
+            threadId,
+            sourceMessageId: msg.id,
+            author,
+            summary: trimmedText.slice(0, 140),
+            text: trimmedText,
+            createdAt: msg.createdAt,
+            receivedAt: new Date(nowMs).toISOString(),
+            isHuman,
+          });
+          continue;
+        }
+
         const reason: WakeupEvent["reason"] =
           resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
+        const isRoleAddressed = resolved.mode === "point_person" && Boolean(convId);
+        if (isRoleAddressed && workspace.deferRoleRoutingToHub) {
+          continue;
+        }
         for (const targetSession of resolved.recipients) {
+          const event = makeEvent(reason);
+          if (isRoleAddressed && convId) {
+            event.addressedToRole = true;
+            event.roleConversationId = convId;
+          }
           decisions.push({
             sessionId: targetSession.id,
-            event: makeEvent(reason),
+            event,
           });
         }
         continue;
@@ -1625,6 +1695,23 @@ export class BoardRouter {
     this.chatterByChannel.set(key, bucket);
   }
 
+  private pollGetState:
+    | (() => {
+        sessions: AgentSession[];
+        teams: Team[];
+        workspace?: WorkspaceRoutingContext;
+      })
+    | null = null;
+  private pollOnResult:
+    | ((result: {
+        messages: BoardMessage[];
+        candidateMessages?: BoardMessage[];
+        wakeups: WakeupDecision[];
+        cursor?: string;
+        lastMessageAt?: string;
+      }) => void)
+    | null = null;
+
   startPolling(
     getState: () => {
       sessions: AgentSession[];
@@ -1640,6 +1727,8 @@ export class BoardRouter {
     }) => void,
   ): void {
     this.stopPolling();
+    this.pollGetState = getState;
+    this.pollOnResult = onResult;
     const tick = async () => {
       try {
         const { sessions, teams, workspace } = getState();
@@ -1661,6 +1750,8 @@ export class BoardRouter {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.pollGetState = null;
+    this.pollOnResult = null;
   }
 
   hasThreadParticipants(threadId: string): boolean {

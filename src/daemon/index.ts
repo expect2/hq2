@@ -59,9 +59,14 @@ import type {
   HarnessProbeResult,
   HarnessQuotaState,
   HarnessSettings,
+  HeldRoleMessage,
   PendingInteractionSnapshotItem,
+  PendingRemoteRoleHandoff,
   PluginApprovalConfig,
   PluginApprovalResponse,
+  RemoteWakeupReceipt,
+  RemoteWakeupReceiptStatus,
+  RoleMessageAssignment,
   SetPairedHumansParams,
   SetPluginApprovalsParams,
   SetSlackSyncedChannelsParams,
@@ -164,6 +169,7 @@ import {
   EFFORT_LEVELS,
   MAX_MAX_HELPERS_PER_AGENT,
   MIN_MAX_HELPERS_PER_AGENT,
+  REMOTE_ROLE_HANDOFF_TTL_MS,
 } from "../shared/protocol.js";
 import {
   AGY_MCP_TOOLS_GUIDANCE,
@@ -188,13 +194,17 @@ import { readOperatorViewerIde2Bin } from "./viewer-pref.js";
 import { WorkspaceStore } from "./workspace-store.js";
 import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
+  collectDisconnectedHosts,
   groupConversationId,
+  isSessionUnavailableForPointPerson,
   parseAgentMentions,
+  resolveConversationPointPersonDetails,
   resolveGroupMemberSessions,
   resolveHumanMessageRecipients,
   standaloneConversationId,
   teamConversationId,
   type PointPersonRankingConfig,
+  type ResolvedPointPerson,
   type SavedPaneSlot,
 } from "../shared/workspace.js";
 import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
@@ -217,7 +227,11 @@ import {
   type MacosNotifyFn,
   type NotifyFetchFn,
 } from "./notifications.js";
-import { ProtocolSessionManager, type SpawnProcessFn } from "./protocol-runner.js";
+import {
+  ProtocolSessionManager,
+  type ProtocolDispatchOutcome,
+  type SpawnProcessFn,
+} from "./protocol-runner.js";
 import {
   detectQuotaSignalFromText,
   doesQuotaStateApplyToSession,
@@ -382,6 +396,30 @@ export class Hq2Daemon {
     string,
     { sessionId: string; prevState: HarnessQuotaState; remainingSessionIds: string[] }
   >();
+  /** Tracks last effective point-person session ID per conversation to emit at most one transition notice per handoff. */
+  private readonly lastEffectivePointPersonByConv = new Map<string, string>();
+  /** Prevents overlapping reconcile passes from double-sending a held role message while delivery is awaiting ack. */
+  private readonly inFlightHeldMessageKeys = new Set<string>();
+  private readonly inFlightQueuedWakeupFlushes = new Set<string>();
+  private readonly inFlightRoleSubmittingKeys = new Set<string>();
+  private readonly inFlightRemoteRoleReconciles = new Set<string>();
+  private readonly inFlightRemoteWakeups = new Map<
+    string,
+    Promise<{
+      outcome: "accepted" | "pre_prompt_failed" | "uncertain";
+      raw: {
+        delivered: boolean;
+        steered?: boolean;
+        queued: boolean;
+        uncertain?: boolean;
+        rejected?: boolean;
+        error?: string;
+        alreadyClaimed?: "delivering" | "delivered" | "queued";
+      };
+    }>
+  >();
+  private roleReconcileInFlight = false;
+  private roleReconcilePending = false;
   private readonly preToolUseSince = new Map<string, number>();
   private readonly attachingSessions = new Set<string>();
   private assistantCodeEditGrant: AssistantCodeEditGrant | null = null;
@@ -859,6 +897,9 @@ export class Hq2Daemon {
           this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(s) });
           if (s.kind === "assistant" || s.kind === "work") {
             this.broadcastSnapshot();
+          }
+          if (s.kind !== "assistant" && s.kind !== "work" && (status === "crashed" || status === "completed")) {
+            void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
           }
         },
         onQueueChanged: (sessionId, queuedCount) => {
@@ -1447,6 +1488,9 @@ export class Hq2Daemon {
     // Re-arm any persisted harness quota reset timers
     this.quotaManager.armTimersOnBoot();
 
+    // Re-evaluate any persisted unassigned role-addressed messages on startup
+    await this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+
     // Start remote SSH host proxies
     for (const host of this.state.hosts) {
       this.ensureRemoteProxy(host);
@@ -1469,8 +1513,8 @@ export class Hq2Daemon {
     if (this.enableBoardPolling) {
       this.boardRouter.startPolling(
         () => ({
-          sessions: this.state.sessions,
-          teams: this.state.teams,
+          sessions: this.getMergedSessions(),
+          teams: this.getMergedTeams(),
           workspace: this.buildWorkspaceRoutingContext(),
         }),
         (res) => {
@@ -1505,7 +1549,7 @@ export class Hq2Daemon {
       pid: process.pid,
       platform: process.platform,
       hostAlias: this.hostAlias,
-      capabilities: ["stdio-socket-bridge", "teleport-v1"],
+      capabilities: ["stdio-socket-bridge", "teleport-v1", "role.reconcileRemoteWakeup"],
     });
     return peer;
   }
@@ -1695,7 +1739,30 @@ export class Hq2Daemon {
       pendingWorkCleanups: this.getMergedPendingWorkCleanups(),
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
-      harnessQuotas: this.quotaManager.getAllStates(),
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      quotaConfig: {
+        enabled: this.quotaManager.isEnabled(),
+        warningThresholdPct: this.quotaManager.getWarningThresholdPct(),
+        resetBufferSeconds: Math.round(this.quotaManager.getResetBufferMs() / 1000),
+        notifyTeamChannel: this.quotaManager.shouldNotifyTeamChannel(),
+        autoResumeOnReset: this.quotaManager.shouldAutoResumeOnReset(),
+      },
+      notificationsConfig: {
+        enabled: this.config.notifications?.enabled !== false,
+        provider: this.config.notifications?.provider,
+        macosBanner: this.config.notifications?.macosBanner !== false,
+        maxPerHour: this.config.notifications?.rateLimit?.maxPerHour ?? 5,
+        ntfyServer: this.config.notifications?.ntfy?.server,
+        ntfyTopic: this.config.notifications?.ntfy?.topic,
+        hasToken: Boolean(this.config.notifications?.ntfy?.token),
+      },
+      boardPollIntervalMs: this.config.board?.pollIntervalMs ?? 2_000,
+      chatterLimit: {
+        maxWakeups: this.config.chatterLimit?.maxWakeups ?? 8,
+        windowMs: this.config.chatterLimit?.windowMs ?? 5 * 60_000,
+      },
+      ...(this.config.callsigns?.length ? { callsigns: [...this.config.callsigns] } : {}),
       workspace: this.workspaceStore.getSnapshotState(),
       artifacts: this.getMergedArtifacts(),
       previewMode: this.previewMode || undefined,
@@ -1814,6 +1881,10 @@ export class Hq2Daemon {
       authorizedHumanIds,
       requireAuthorizedHuman,
       ...(trustedSyncPrincipals.size > 0 ? { trustedSyncPrincipals } : {}),
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
+      deferRoleRoutingToHub: this.hostAlias !== "local",
       assistantSession: this.getAssistantSession(),
       onAmbiguousMention: (text) => this.broadcast({ type: "notice", level: "warn", text }),
       onGuestReinvited: (threadId, profile) => {
@@ -1822,7 +1893,1603 @@ export class Hq2Daemon {
       onDecisionThreadRoot: (threadId, authorProfile) => {
         this.workspaceStore.recordDecisionThreadAuthor(threadId, authorProfile);
       },
+      onWaitingRoleMessage: (item) => {
+        this.enqueueHeldRoleMessage(item);
+      },
     };
+  }
+
+  private getMergedHarnessQuotas(): Record<string, HarnessQuotaState> {
+    const merged: Record<string, HarnessQuotaState> = { ...this.quotaManager.getAllStates() };
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      const proxy = this.remoteProxies.get(alias);
+      if (!proxy || proxy.state.status !== "connected") continue;
+      for (const [, st] of Object.entries(snap.harnessQuotas ?? {})) {
+        if (!st) continue;
+        const effectiveHost = st.host === "local" ? alias : st.host;
+        const key = harnessQuotaKey(effectiveHost, st.harness, st.bucket);
+        merged[key] = { ...st, host: effectiveHost };
+      }
+    }
+    return merged;
+  }
+
+  private getMergedProbingQuotaKeys(): string[] {
+    const keys = new Set<string>(this.postResetProbing.keys());
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      const proxy = this.remoteProxies.get(alias);
+      if (!proxy || proxy.state.status !== "connected") continue;
+      for (const rawKey of snap.probingQuotaKeys ?? []) {
+        if (!rawKey) continue;
+        const remapped = rawKey.startsWith("local:") ? `${alias}:${rawKey.slice(6)}` : rawKey;
+        keys.add(remapped);
+      }
+    }
+    return [...keys];
+  }
+
+  private getDisconnectedHostAliases(): Set<string> {
+    return collectDisconnectedHosts(this.getHostRuntimeStates());
+  }
+
+  private getConversationParticipantsAndOverride(conversationId: string): {
+    participants: AgentSession[];
+    overrideSessionId?: string;
+    channel?: string;
+    team?: Team;
+    group?: import("../shared/workspace.js").GroupChat;
+  } {
+    const ws = this.workspaceStore.getState();
+    const allSessions = this.getMergedSessions();
+    const allTeams = this.getMergedTeams();
+    const asst = this.getAssistantSession();
+
+    if (conversationId.startsWith("team:")) {
+      const teamId = conversationId.slice("team:".length);
+      const team = allTeams.find((t) => t.id === teamId);
+      const participants = allSessions.filter(
+        (s) => s.teamId === teamId && s.kind !== "assistant" && s.kind !== "work",
+      );
+      return {
+        participants,
+        overrideSessionId: ws.pointPersonByConversation[conversationId],
+        channel: team?.boardChannel,
+        team,
+      };
+    }
+
+    if (conversationId.startsWith("group:")) {
+      const groupId = conversationId.slice("group:".length);
+      const group = ws.groups.find((g) => g.id === groupId);
+      const participants = group ? resolveGroupMemberSessions(group, allSessions, asst) : [];
+      return {
+        participants,
+        overrideSessionId: ws.pointPersonByConversation[conversationId] ?? group?.pointPersonId,
+        channel: group?.boardChannel,
+        group,
+      };
+    }
+
+    return { participants: [] };
+  }
+
+  resolvePointPersonForConversation(conversationId: string): ResolvedPointPerson {
+    const ws = this.workspaceStore.getState();
+    const { participants, overrideSessionId } = this.getConversationParticipantsAndOverride(conversationId);
+    return resolveConversationPointPersonDetails({
+      conversationId,
+      participants,
+      overrideSessionId,
+      ranking: ws.pointPersonRanking,
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
+    });
+  }
+
+  private roleAssignmentKey(conversationId: string, sourceMessageId: string): string {
+    return `${conversationId}::${sourceMessageId}`;
+  }
+
+  private isTerminalRoleAssignmentStatus(status?: RoleMessageAssignment["status"]): boolean {
+    return status === "dispatched" || status === "uncertain";
+  }
+
+  private isSubmittingAssignmentLiveInFlight(
+    key: string,
+    assignment: RoleMessageAssignment,
+  ): boolean {
+    return (
+      this.inFlightQueuedWakeupFlushes.has(assignment.sessionId) ||
+      this.inFlightHeldMessageKeys.has(key) ||
+      this.inFlightRoleSubmittingKeys.has(key)
+    );
+  }
+
+  private removeRoleMessageFromAllSessionQueues(sourceMessageId: string): boolean {
+    const cleanId = sourceMessageId.trim();
+    if (!cleanId) return false;
+    let removedAny = false;
+    for (const session of this.state.sessions) {
+      if (session.queuedWakeups.length === 0) continue;
+      const nextQueue: WakeupEvent[] = [];
+      let sessionChanged = false;
+      for (const q of session.queuedWakeups) {
+        if (q.messages && q.messages.length > 0) {
+          const unsent = q.messages.filter((m) => m.id.trim() !== cleanId);
+          if (unsent.length === q.messages.length) {
+            nextQueue.push(q);
+            continue;
+          }
+          sessionChanged = true;
+          if (unsent.length > 0) {
+            const latest = unsent[unsent.length - 1]!;
+            nextQueue.push({
+              ...q,
+              messages: unsent.map((m) => ({ ...m })),
+              count: unsent.length,
+              messageId: latest.id,
+              author: latest.author || q.author,
+              summary: latest.text.replace(/\s+/g, " ").trim().slice(0, 140) || q.summary,
+              receivedAt: latest.createdAt || q.receivedAt,
+            });
+          }
+        } else if (q.messageId?.trim() === cleanId) {
+          sessionChanged = true;
+        } else {
+          nextQueue.push(q);
+        }
+      }
+      if (sessionChanged) {
+        session.queuedWakeups = nextQueue;
+        removedAny = true;
+      }
+    }
+    return removedAny;
+  }
+
+  /**
+   * Promotes any persisted `"submitting"` role-message assignment that is NOT backed by a live
+   * in-flight send/flush in this process (i.e. left behind by an abrupt daemon crash / `SIGKILL`
+   * after the write-ahead `"submitting"` checkpoint ran right before the native wire write) to
+   * terminal `"uncertain"`, retires its queued/held copies, saves `state.json` FIRST, and clears
+   * its `workspace.json` `roleDelivery` marker so restart recovery never duplicates it (A50@11).
+   */
+  private promoteInterruptedSubmittingAssignments(): boolean {
+    const map = this.state.roleMessageAssignments;
+    if (!map) return false;
+    const promoted: Array<{ convId: string; msgId: string }> = [];
+    const nowIso = new Date().toISOString();
+    for (const [key, assignment] of Object.entries(map)) {
+      if (assignment.status !== "submitting") continue;
+      if (this.isSubmittingAssignmentLiveInFlight(key, assignment)) continue;
+      assignment.status = "uncertain";
+      assignment.updatedAt = nowIso;
+      const sep = key.indexOf("::");
+      if (sep > 0) {
+        const convId = key.slice(0, sep);
+        const msgId = key.slice(sep + 2);
+        if (convId && msgId) {
+          this.removeHeldRoleMessageById(convId, msgId);
+          this.removeRoleMessageFromAllSessionQueues(msgId);
+          promoted.push({ convId, msgId });
+        }
+      }
+    }
+    if (promoted.length === 0) return false;
+    this.pruneRoleMessageAssignments();
+    this.saveState();
+    for (const { convId, msgId } of promoted) {
+      this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+    }
+    return true;
+  }
+
+  private markRoleWakeupsSubmitting(
+    sessionId: string,
+    events: readonly WakeupEvent[],
+    remoteHandoffMeta?: Omit<PendingRemoteRoleHandoff, "event">,
+  ): void {
+    const assignments = (this.state.roleMessageAssignments ??= {});
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    for (const event of events) {
+      if (!event.addressedToRole || !event.roleConversationId) continue;
+      const convId = event.roleConversationId;
+      const pendingRemoteHandoff: PendingRemoteRoleHandoff | undefined = remoteHandoffMeta
+        ? {
+            ...remoteHandoffMeta,
+            event: this.cloneWakeupEvent(event),
+          }
+        : undefined;
+      for (const msgId of this.extractRoleWakeupMessageIds(event)) {
+        const key = this.roleAssignmentKey(convId, msgId);
+        const existing = assignments[key];
+        if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
+          continue;
+        }
+        assignments[key] = {
+          sessionId,
+          status: "submitting",
+          updatedAt: nowIso,
+          ...(pendingRemoteHandoff ? { pendingRemoteHandoff } : {}),
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.pruneRoleMessageAssignments();
+      this.saveState();
+    }
+  }
+
+  private remoteWakeupReceiptKey(sessionId: string, messageId: string): string {
+    return `${sessionId}::${messageId}`;
+  }
+
+  private pruneRemoteWakeupReceipts(nowMs = Date.now()): void {
+    const map = this.state.remoteWakeupReceipts;
+    if (!map) return;
+    let watermark = this.state.remoteWakeupReceiptWatermarkMs ?? 0;
+    let changed = false;
+
+    // 1. Evict receipts past their replay expiry window, advancing the monotonic watermark.
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v.expiresAtMs === "number" && nowMs > v.expiresAtMs) {
+        if (typeof v.createdAtMs === "number" && v.createdAtMs > watermark) {
+          watermark = v.createdAtMs;
+        }
+        delete map[k];
+        changed = true;
+      }
+    }
+
+    // 2. Enforce a generous safety ceiling (50,000) so burst traffic within the replay window
+    //    (e.g. 502+ later messages before restart) NEVER evicts unacknowledged receipts; when
+    //    the ceiling is exceeded, evict settled/acked entries first and advance the watermark.
+    const SAFETY_CEILING = 50_000;
+    const entries = Object.entries(map);
+    if (entries.length > SAFETY_CEILING) {
+      entries.sort((a, b) => {
+        const aAck = a[1].acked ? 0 : 1;
+        const bAck = b[1].acked ? 0 : 1;
+        if (aAck !== bAck) return aAck - bAck;
+        return (a[1].createdAtMs ?? 0) - (b[1].createdAtMs ?? 0);
+      });
+      const evictCount = entries.length - SAFETY_CEILING;
+      for (const [evictedKey, evictedVal] of entries.slice(0, evictCount)) {
+        if (typeof evictedVal.createdAtMs === "number" && evictedVal.createdAtMs > watermark) {
+          watermark = evictedVal.createdAtMs;
+        }
+        delete map[evictedKey];
+      }
+      changed = true;
+    }
+
+    if (watermark > (this.state.remoteWakeupReceiptWatermarkMs ?? 0)) {
+      this.state.remoteWakeupReceiptWatermarkMs = watermark;
+      changed = true;
+    }
+    if (changed && Object.keys(map).length === 0) {
+      delete this.state.remoteWakeupReceipts;
+    }
+  }
+
+  private upsertRemoteWakeupReceipts(
+    sessionId: string,
+    event: WakeupEvent,
+    messageIds: readonly string[],
+    status: RemoteWakeupReceiptStatus,
+    meta?: { handoffId?: string; createdAtMs?: number; expiresAtMs?: number },
+  ): void {
+    if (messageIds.length === 0) return;
+    const receipts = (this.state.remoteWakeupReceipts ??= {});
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let changed = false;
+    for (const msgId of messageIds) {
+      const key = this.remoteWakeupReceiptKey(sessionId, msgId);
+      const existing = receipts[key];
+      // Never downgrade a terminal `"accepted"` or `"uncertain"` receipt back to `"submitting"`/`"pre_prompt_failed"`.
+      if (existing?.status === "accepted" && status !== "accepted") continue;
+      if (existing?.status === "uncertain" && status !== "uncertain") continue;
+      const createdAtMs =
+        existing?.createdAtMs ??
+        (typeof meta?.createdAtMs === "number" && meta.createdAtMs > 0 ? meta.createdAtMs : nowMs);
+      const expiresAtMs =
+        existing?.expiresAtMs ??
+        (typeof meta?.expiresAtMs === "number" && meta.expiresAtMs > 0
+          ? meta.expiresAtMs
+          : createdAtMs + REMOTE_ROLE_HANDOFF_TTL_MS);
+      receipts[key] = {
+        sessionId,
+        messageId: msgId,
+        threadId: event.threadId,
+        ...(meta?.handoffId ?? existing?.handoffId
+          ? { handoffId: meta?.handoffId ?? existing?.handoffId }
+          : {}),
+        status,
+        createdAtMs,
+        expiresAtMs,
+        updatedAt: nowIso,
+        ...(existing?.acked ? { acked: true } : {}),
+      };
+      changed = true;
+    }
+    if (changed) {
+      this.pruneRemoteWakeupReceipts(nowMs);
+      this.saveState();
+    }
+  }
+
+  private classifyStoredRemoteReceipt(
+    sessionId: string,
+    event: WakeupEvent,
+    messageIds: readonly string[],
+  ): "accepted" | "uncertain" | "pre_prompt_failed" | "missing" {
+    if (messageIds.length === 0) return "missing";
+    let sawPrePromptFailed = false;
+    let allAccepted = true;
+    let promotedSubmitting = false;
+
+    for (const rawId of messageIds) {
+      const cleanId = rawId.trim();
+      if (!cleanId) continue;
+      const key = this.remoteWakeupReceiptKey(sessionId, cleanId);
+      const receipt = this.state.remoteWakeupReceipts?.[key];
+      if (receipt) {
+        if (receipt.status === "uncertain") return "uncertain";
+        if (receipt.status === "submitting") {
+          if (!this.inFlightRemoteWakeups.has(key)) {
+            receipt.status = "uncertain";
+            receipt.updatedAt = new Date().toISOString();
+            promotedSubmitting = true;
+          }
+          if (promotedSubmitting) this.saveState();
+          return "uncertain";
+        }
+        if (receipt.status === "pre_prompt_failed") {
+          sawPrePromptFailed = true;
+          allAccepted = false;
+          continue;
+        }
+        if (receipt.status === "accepted") {
+          continue;
+        }
+      }
+
+      // Secondary local evidence when no durable `remoteWakeupReceipts` row exists yet:
+      if (event.addressedToRole && event.roleConversationId) {
+        const roleKey = this.roleAssignmentKey(event.roleConversationId, cleanId);
+        const roleStatus = this.state.roleMessageAssignments?.[roleKey]?.status;
+        if (roleStatus === "uncertain" || roleStatus === "submitting") {
+          return "uncertain";
+        }
+        if (roleStatus === "dispatched") {
+          continue;
+        }
+      }
+      if (this.hasQueuedRoleMessageOnSession(sessionId, cleanId)) {
+        continue;
+      }
+      if (this.teleportCoordinator.hasDeliveredId(sessionId, `board:${cleanId}`)) {
+        continue;
+      }
+      allAccepted = false;
+    }
+
+    if (promotedSubmitting) this.saveState();
+    if (allAccepted) return "accepted";
+    if (sawPrePromptFailed) return "pre_prompt_failed";
+    return "missing";
+  }
+
+  private async runGuardedRemoteWakeupAttempt(params: {
+    sessionId: string;
+    event: WakeupEvent;
+    messageIds: readonly string[];
+    customPromptText?: string;
+    mirrorLocalRoot?: {
+      conversationId: string;
+      rootMessage: import("../shared/protocol.js").BoardMessage;
+      messages?: import("../shared/protocol.js").BoardMessage[];
+    };
+    handoffId?: string;
+    createdAtMs?: number;
+    expiresAtMs?: number;
+  }): Promise<{
+    outcome: "accepted" | "pre_prompt_failed" | "uncertain";
+    raw: {
+      delivered: boolean;
+      steered?: boolean;
+      queued: boolean;
+      uncertain?: boolean;
+      rejected?: boolean;
+      error?: string;
+      alreadyClaimed?: "delivering" | "delivered" | "queued";
+    };
+  }> {
+    const {
+      sessionId,
+      event,
+      messageIds,
+      customPromptText,
+      mirrorLocalRoot,
+      handoffId,
+      createdAtMs,
+      expiresAtMs,
+    } = params;
+    const primaryMsgId = messageIds[0]?.trim();
+    const receiptKey = primaryMsgId ? this.remoteWakeupReceiptKey(sessionId, primaryMsgId) : null;
+    const receiptMeta = { handoffId, createdAtMs, expiresAtMs };
+
+    const exec = async () => {
+      let writeStarted = false;
+      try {
+        const res = await this.sendWakeupToSession(
+          sessionId,
+          event,
+          customPromptText,
+          mirrorLocalRoot,
+          {
+            onBeforePromptWrite: () => {
+              writeStarted = true;
+              this.upsertRemoteWakeupReceipts(
+                sessionId,
+                event,
+                messageIds,
+                "submitting",
+                receiptMeta,
+              );
+            },
+          },
+        );
+        if (res.uncertain) {
+          this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "uncertain", receiptMeta);
+          return { outcome: "uncertain" as const, raw: res };
+        }
+        if (
+          res.delivered ||
+          res.steered ||
+          res.queued ||
+          res.rejected ||
+          res.alreadyClaimed
+        ) {
+          this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "accepted", receiptMeta);
+          return { outcome: "accepted" as const, raw: res };
+        }
+        if (writeStarted) {
+          this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "uncertain", receiptMeta);
+          return {
+            outcome: "uncertain" as const,
+            raw: { ...res, uncertain: true },
+          };
+        }
+        this.upsertRemoteWakeupReceipts(
+          sessionId,
+          event,
+          messageIds,
+          "pre_prompt_failed",
+          receiptMeta,
+        );
+        return { outcome: "pre_prompt_failed" as const, raw: res };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (writeStarted) {
+          this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "uncertain", receiptMeta);
+          return {
+            outcome: "uncertain" as const,
+            raw: { delivered: false, queued: false, uncertain: true, error: errMsg },
+          };
+        }
+        this.upsertRemoteWakeupReceipts(
+          sessionId,
+          event,
+          messageIds,
+          "pre_prompt_failed",
+          receiptMeta,
+        );
+        return {
+          outcome: "pre_prompt_failed" as const,
+          raw: { delivered: false, queued: false, error: errMsg },
+        };
+      }
+    };
+
+    if (!receiptKey) {
+      return exec();
+    }
+    const promise = exec();
+    this.inFlightRemoteWakeups.set(receiptKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightRemoteWakeups.get(receiptKey) === promise) {
+        this.inFlightRemoteWakeups.delete(receiptKey);
+      }
+    }
+  }
+
+  /**
+   * Remote `session.wakeup` RPC handler with explicit 4-state durable receipts and in-flight
+   * deduplication (A50@13, A50@14).
+   */
+  private async handleRemoteWakeupRpc(params: {
+    sessionId: string;
+    event: WakeupEvent;
+    customPromptText?: string;
+    mirrorLocalRoot?: {
+      conversationId: string;
+      rootMessage: import("../shared/protocol.js").BoardMessage;
+      messages?: import("../shared/protocol.js").BoardMessage[];
+    };
+    handoffId?: string;
+    createdAtMs?: number;
+    expiresAtMs?: number;
+  }): Promise<{
+    delivered: boolean;
+    steered?: boolean;
+    queued: boolean;
+    uncertain?: boolean;
+    rejected?: boolean;
+    error?: string;
+    alreadyClaimed?: "delivering" | "delivered" | "queued";
+    ok?: boolean;
+    accepted?: boolean;
+    duplicate?: boolean;
+    outcome?: "accepted" | "pre_prompt_failed" | "uncertain";
+  }> {
+    const { sessionId, event, customPromptText, mirrorLocalRoot, handoffId, createdAtMs, expiresAtMs } =
+      params;
+    const messageIds = this.extractRoleWakeupMessageIds(event);
+    const primaryMsgId = messageIds[0]?.trim();
+    const receiptKey = primaryMsgId ? this.remoteWakeupReceiptKey(sessionId, primaryMsgId) : null;
+
+    if (receiptKey && this.inFlightRemoteWakeups.has(receiptKey)) {
+      await this.inFlightRemoteWakeups.get(receiptKey);
+    }
+
+    const stored = this.classifyStoredRemoteReceipt(sessionId, event, messageIds);
+    if (stored === "accepted") {
+      this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "accepted", {
+        handoffId,
+        createdAtMs,
+        expiresAtMs,
+      });
+      return {
+        delivered: false,
+        queued: false,
+        alreadyClaimed: "delivered",
+        ok: true,
+        accepted: true,
+        duplicate: true,
+        outcome: "accepted",
+      };
+    }
+    if (stored === "uncertain") {
+      this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "uncertain", {
+        handoffId,
+        createdAtMs,
+        expiresAtMs,
+      });
+      return {
+        delivered: false,
+        queued: false,
+        uncertain: true,
+        ok: true,
+        outcome: "uncertain",
+      };
+    }
+
+    const { outcome, raw } = await this.runGuardedRemoteWakeupAttempt({
+      sessionId,
+      event,
+      messageIds,
+      customPromptText,
+      mirrorLocalRoot,
+      handoffId,
+      createdAtMs,
+      expiresAtMs,
+    });
+    if (outcome === "accepted") {
+      return {
+        ...raw,
+        ok: true,
+        accepted: true,
+        outcome: "accepted",
+        ...(raw.alreadyClaimed ? { duplicate: true } : {}),
+      };
+    }
+    if (outcome === "uncertain") {
+      return {
+        ...raw,
+        uncertain: true,
+        ok: true,
+        outcome: "uncertain",
+      };
+    }
+    return {
+      ...raw,
+      ok: true,
+      outcome: "pre_prompt_failed",
+    };
+  }
+
+  /**
+   * Dedicated versioned `role.reconcileRemoteWakeup` RPC handler (A50@14):
+   * - Awaits any in-flight attempt for `${sessionId}::${messageId}` before inspecting receipts.
+   * - Returns explicit `{ ok: true, outcome: "accepted" | "pre_prompt_failed" | "uncertain" }`.
+   * - Refuses replay when the receipt was evicted/expired past the watermark or TTL.
+   * - Immediately performs ONE guarded retry when an awaited in-flight attempt ended in `"pre_prompt_failed"`.
+   */
+  private async handleReconcileRemoteWakeupRpc(params: {
+    handoffId?: string;
+    sessionId: string;
+    event: WakeupEvent;
+    customPromptText?: string;
+    mirrorLocalRoot?: {
+      conversationId: string;
+      rootMessage: import("../shared/protocol.js").BoardMessage;
+      messages?: import("../shared/protocol.js").BoardMessage[];
+    };
+    createdAtMs?: number;
+    expiresAtMs?: number;
+  }): Promise<{
+    ok: true;
+    outcome: "accepted" | "pre_prompt_failed" | "uncertain";
+    duplicate?: boolean;
+    reason?: string;
+  }> {
+    const {
+      handoffId,
+      sessionId,
+      event,
+      customPromptText,
+      mirrorLocalRoot,
+      createdAtMs,
+      expiresAtMs,
+    } = params;
+    const messageIds = this.extractRoleWakeupMessageIds(event);
+    const primaryMsgId = messageIds[0]?.trim();
+    const receiptKey = primaryMsgId ? this.remoteWakeupReceiptKey(sessionId, primaryMsgId) : null;
+
+    if (receiptKey && this.inFlightRemoteWakeups.has(receiptKey)) {
+      await this.inFlightRemoteWakeups.get(receiptKey);
+    }
+
+    const stored = this.classifyStoredRemoteReceipt(sessionId, event, messageIds);
+    if (stored === "accepted") {
+      this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "accepted", {
+        handoffId,
+        createdAtMs,
+        expiresAtMs,
+      });
+      return { ok: true, outcome: "accepted", duplicate: true };
+    }
+    if (stored === "uncertain") {
+      this.upsertRemoteWakeupReceipts(sessionId, event, messageIds, "uncertain", {
+        handoffId,
+        createdAtMs,
+        expiresAtMs,
+      });
+      return { ok: true, outcome: "uncertain" };
+    }
+    if (stored === "missing") {
+      const watermark = this.state.remoteWakeupReceiptWatermarkMs ?? 0;
+      const handoffCreatedAtMs = typeof createdAtMs === "number" ? createdAtMs : 0;
+      const handoffExpiresAtMs =
+        typeof expiresAtMs === "number" ? expiresAtMs : Number.POSITIVE_INFINITY;
+      if (
+        (watermark > 0 && handoffCreatedAtMs <= watermark) ||
+        Date.now() > handoffExpiresAtMs
+      ) {
+        return { ok: true, outcome: "uncertain", reason: "receipt_window_expired" };
+      }
+    }
+
+    const { outcome } = await this.runGuardedRemoteWakeupAttempt({
+      sessionId,
+      event,
+      messageIds,
+      customPromptText,
+      mirrorLocalRoot,
+      handoffId,
+      createdAtMs,
+      expiresAtMs,
+    });
+    return { ok: true, outcome };
+  }
+
+  private handleAckRemoteReceiptRpc(params: { key?: string }): { ok: true } {
+    const key = typeof params.key === "string" ? params.key.trim() : "";
+    if (key && this.state.remoteWakeupReceipts?.[key]) {
+      this.state.remoteWakeupReceipts[key]!.acked = true;
+      this.pruneRemoteWakeupReceipts();
+      this.saveState();
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Reconciles hub-side `"uncertain"` remote role handoffs when a remote host reconnects (A50@13, A50@14).
+   * - Positive snapshot evidence (`session.queuedWakeups` contains `msgId` on a connected host)
+   *   immediately settles the assignment to `"dispatched"` (even for older peers).
+   * - Otherwise checks `proxy.hasCapability("role.reconcileRemoteWakeup")` and invokes the dedicated
+   *   versioned `role.reconcileRemoteWakeup` RPC — NEVER falling back to legacy `session.wakeup`.
+   * - Settles to `"dispatched"` ONLY on explicit `outcome === "accepted"`; preserves `"uncertain"`
+   *   on `outcome === "uncertain"`, legacy peers, expired receipt windows, or transport failures.
+   */
+  private async reconcileUncertainRemoteRoleAssignments(
+    alias?: string,
+    proxyOverride?: RemoteHostProxy,
+  ): Promise<boolean> {
+    const map = this.state.roleMessageAssignments;
+    if (!map) return false;
+    const candidates = Object.entries(map).filter(([, a]) => {
+      if (a.status !== "uncertain" || !a.pendingRemoteHandoff) return false;
+      if (alias && a.pendingRemoteHandoff.host !== alias) return false;
+      return true;
+    });
+    if (candidates.length === 0) return false;
+
+    let changed = false;
+    for (const [key] of candidates) {
+      const live = this.state.roleMessageAssignments?.[key];
+      if (!live || live.status !== "uncertain" || !live.pendingRemoteHandoff) continue;
+      if (this.inFlightRemoteRoleReconciles.has(key)) continue;
+
+      const handoff = live.pendingRemoteHandoff;
+      const host = handoff.host;
+      const proxy =
+        alias && host === alias && proxyOverride ? proxyOverride : this.remoteProxies.get(host);
+      if (!proxy || proxy.state.status !== "connected") continue;
+
+      const sep = key.indexOf("::");
+      const convId = sep > 0 ? key.slice(0, sep) : "";
+      const msgId = sep > 0 ? key.slice(sep + 2) : "";
+      if (!convId || !msgId) continue;
+
+      const hasReconcileCap =
+        typeof (proxy as { hasCapability?: unknown }).hasCapability === "function"
+          ? (proxy as { hasCapability: (cap: string) => boolean }).hasCapability(
+              "role.reconcileRemoteWakeup",
+            )
+          : true;
+
+      const settleDispatched = () => {
+        const current = this.state.roleMessageAssignments?.[key];
+        if (!current) return;
+        current.sessionId = handoff.sessionId;
+        current.status = "dispatched";
+        current.updatedAt = new Date().toISOString();
+        delete current.pendingRemoteHandoff;
+        this.removeHeldRoleMessageById(convId, msgId);
+        this.saveState();
+        this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+        changed = true;
+        if (hasReconcileCap) {
+          void proxy
+            .call("role.ackRemoteReceipt", {
+              key: this.remoteWakeupReceiptKey(handoff.sessionId, msgId),
+            })
+            .catch(() => {});
+        }
+      };
+
+      // (a) Positive evidence in the fresh remote snapshot: target session already holds `msgId`
+      //     in `queuedWakeups` (safe to settle even for older peers!).
+      const snap = this.remoteSnapshots.get(host);
+      const remoteSession = snap?.sessions.find((s) => s.id === handoff.sessionId);
+      const hasPositiveSnapshotProof = Boolean(
+        remoteSession?.queuedWakeups.some(
+          (w) =>
+            w.messageId?.trim() === msgId ||
+            Boolean(w.messages?.some((m) => m.id?.trim() === msgId)),
+        ),
+      );
+      if (hasPositiveSnapshotProof) {
+        settleDispatched();
+        continue;
+      }
+
+      // (b) Never replay an uncertain handoff via legacy `session.wakeup`, AND never replay
+      //     via `role.reconcileRemoteWakeup` unless BOTH the peer advertised receipt support when
+      //     the initial wakeup left the hub (`remoteReceiptCapableAtSend === true`) AND the
+      //     current connection still advertises `role.reconcileRemoteWakeup` (A50@14, A50@15).
+      if (handoff.remoteReceiptCapableAtSend !== true || !hasReconcileCap) {
+        continue;
+      }
+
+      this.inFlightRemoteRoleReconciles.add(key);
+      try {
+        const res = await proxy.call<{
+          ok?: boolean;
+          outcome?: "accepted" | "pre_prompt_failed" | "uncertain";
+          duplicate?: boolean;
+          reason?: string;
+        }>("role.reconcileRemoteWakeup", {
+          handoffId: handoff.handoffId,
+          sessionId: handoff.sessionId,
+          event: handoff.event,
+          customPromptText: handoff.customPromptText,
+          mirrorLocalRoot: handoff.mirrorLocalRoot,
+          createdAtMs: handoff.createdAtMs,
+          expiresAtMs: handoff.expiresAtMs,
+        });
+        if (res?.ok === true && res.outcome === "accepted") {
+          settleDispatched();
+        }
+        // For `outcome === "uncertain"` or `"pre_prompt_failed"`: keep `status: "uncertain"` and
+        // retain `pendingRemoteHandoff` (never falsely promote to `"dispatched"`!).
+      } catch {
+        // Unsupported method on legacy peer or transport failure: NEVER fall back to
+        // `session.wakeup`; keep `status: "uncertain"` and retain `pendingRemoteHandoff`.
+      } finally {
+        this.inFlightRemoteRoleReconciles.delete(key);
+      }
+    }
+
+    if (changed) {
+      this.broadcastSnapshot();
+    }
+    return changed;
+  }
+
+  private pruneRoleMessageAssignments(): void {
+    const map = this.state.roleMessageAssignments;
+    if (!map) return;
+    const entries = Object.entries(map);
+    if (entries.length <= 500) return;
+    entries.sort((a, b) => {
+      const aPending = a[1].pendingRemoteHandoff ? 1 : 0;
+      const bPending = b[1].pendingRemoteHandoff ? 1 : 0;
+      if (aPending !== bPending) return aPending - bPending;
+      return a[1].updatedAt.localeCompare(b[1].updatedAt);
+    });
+    const evictCount = entries.length - 500;
+    for (const [evictedKey, evictedVal] of entries.slice(0, evictCount)) {
+      if (this.isTerminalRoleAssignmentStatus(evictedVal.status)) {
+        const sep = evictedKey.indexOf("::");
+        if (sep > 0) {
+          const convId = evictedKey.slice(0, sep);
+          const msgId = evictedKey.slice(sep + 2);
+          if (convId && msgId) {
+            this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+          }
+        }
+      }
+    }
+    const trimmed: Record<string, RoleMessageAssignment> = {};
+    for (const [k, v] of entries.slice(evictCount)) {
+      trimmed[k] = v;
+    }
+    this.state.roleMessageAssignments = trimmed;
+  }
+
+  private isRoleAssigneeCurrentlyEligible(sessionId: string): boolean {
+    const session = this.getMergedSessions().find((s) => s.id === sessionId) ??
+      (this.getAssistantSession()?.id === sessionId ? this.getAssistantSession() : undefined);
+    if (!session || session.desiredState !== "running" || session.status === "stopped") {
+      return false;
+    }
+    const avail = isSessionUnavailableForPointPerson(session, {
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
+    });
+    return !avail.unavailable;
+  }
+
+  private extractRoleWakeupMessageIds(event: WakeupEvent): string[] {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw?: string) => {
+      const clean = raw?.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        ids.push(clean);
+      }
+    };
+    if (event.messages?.length) {
+      for (const m of event.messages) add(m.id);
+    }
+    add(event.messageId);
+    return ids;
+  }
+
+  private reserveRoleWakeup(
+    sessionId: string,
+    event: WakeupEvent,
+  ): { allowed: boolean; event: WakeupEvent; reservedKeys: string[] } {
+    if (!event.addressedToRole || !event.roleConversationId) {
+      return { allowed: true, event, reservedKeys: [] };
+    }
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    if (rawIds.length === 0) {
+      return { allowed: true, event, reservedKeys: [] };
+    }
+
+    const assignments = (this.state.roleMessageAssignments ??= {});
+    const allowedIds = new Set<string>();
+    const reservedKeys: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      const existing = assignments[key];
+      if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
+        continue;
+      }
+      if (existing?.status === "submitting") {
+        if (!this.isSubmittingAssignmentLiveInFlight(key, existing)) {
+          this.promoteInterruptedSubmittingAssignments();
+        }
+        continue;
+      }
+      if (
+        existing?.status === "reserved" &&
+        existing.sessionId !== sessionId &&
+        this.isRoleAssigneeCurrentlyEligible(existing.sessionId)
+      ) {
+        continue;
+      }
+      assignments[key] = {
+        sessionId,
+        status: "reserved",
+        updatedAt: nowIso,
+      };
+      allowedIds.add(msgId);
+      reservedKeys.push(key);
+    }
+
+    if (allowedIds.size === 0) {
+      return { allowed: false, event, reservedKeys: [] };
+    }
+
+    this.pruneRoleMessageAssignments();
+    this.saveState();
+
+    if (allowedIds.size === rawIds.length) {
+      return { allowed: true, event, reservedKeys };
+    }
+
+    const filteredMessages = event.messages?.filter(
+      (m) => !m.id?.trim() || allowedIds.has(m.id.trim()),
+    );
+    const filteredEvent: WakeupEvent = {
+      ...event,
+      messageId:
+        event.messageId?.trim() && allowedIds.has(event.messageId.trim())
+          ? event.messageId
+          : filteredMessages?.[0]?.id,
+      ...(filteredMessages ? { messages: filteredMessages } : {}),
+    };
+    return { allowed: true, event: filteredEvent, reservedKeys };
+  }
+
+  private markRoleWakeupDispatched(
+    sessionId: string,
+    event: WakeupEvent,
+    status: "dispatched" | "uncertain" = "dispatched",
+  ): void {
+    if (!event.addressedToRole || !event.roleConversationId) return;
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    if (rawIds.length === 0) return;
+
+    const assignments = (this.state.roleMessageAssignments ??= {});
+    const nowIso = new Date().toISOString();
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      if (!(assignments[key]?.status === "dispatched" && status === "uncertain")) {
+        const preservedHandoff =
+          status === "uncertain" ? assignments[key]?.pendingRemoteHandoff : undefined;
+        assignments[key] = {
+          sessionId,
+          status,
+          updatedAt: nowIso,
+          ...(preservedHandoff ? { pendingRemoteHandoff: preservedHandoff } : {}),
+        };
+      }
+      this.removeHeldRoleMessageById(convId, msgId);
+    }
+    this.pruneRoleMessageAssignments();
+    // Persist terminal `"dispatched"` / `"uncertain"` receipt (+ held-queue retirement) to
+    // `state.json` FIRST BEFORE clearing the `workspace.json` `roleDelivery` marker so a crash
+    // between the two stores can never replay an already-submitted message (A50@7, A50@10).
+    this.saveState();
+    for (const msgId of rawIds) {
+      this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+    }
+  }
+
+  private releaseRoleReservationIfUnstarted(
+    sessionId: string,
+    event: WakeupEvent,
+    options?: { includeSubmitting?: boolean },
+  ): void {
+    if (!event.addressedToRole || !event.roleConversationId || !this.state.roleMessageAssignments) {
+      return;
+    }
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    let dirty = false;
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      const existing = this.state.roleMessageAssignments[key];
+      if (
+        existing &&
+        existing.sessionId === sessionId &&
+        (existing.status === "reserved" ||
+          (options?.includeSubmitting === true && existing.status === "submitting"))
+      ) {
+        delete this.state.roleMessageAssignments[key];
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.saveState();
+    }
+  }
+
+  private demoteSubmittingBackToReserved(sessionId: string, event: WakeupEvent): void {
+    if (!event.addressedToRole || !event.roleConversationId || !this.state.roleMessageAssignments) {
+      return;
+    }
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    const nowIso = new Date().toISOString();
+    let dirty = false;
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      const existing = this.state.roleMessageAssignments[key];
+      if (existing && existing.sessionId === sessionId && existing.status === "submitting") {
+        existing.status = "reserved";
+        existing.updatedAt = nowIso;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.saveState();
+    }
+  }
+
+  private isRemoteSessionId(sessionId: string): boolean {
+    if (this.state.sessions.some((s) => s.id === sessionId)) return false;
+    if (this.getAssistantSession()?.id === sessionId) return false;
+    return true;
+  }
+
+  private hasQueuedRoleMessageOnSession(sessionId: string, sourceMessageId: string): boolean {
+    const cleanId = sourceMessageId.trim();
+    if (!cleanId) return false;
+    const matchesWakeup = (w: WakeupEvent) =>
+      w.messageId?.trim() === cleanId ||
+      Boolean(w.messages?.some((m) => m.id?.trim() === cleanId));
+
+    const localSession = this.state.sessions.find((s) => s.id === sessionId);
+    if (localSession) {
+      return localSession.queuedWakeups.some(matchesWakeup);
+    }
+    for (const snap of this.remoteSnapshots.values()) {
+      const remoteSession = snap.sessions.find((s) => s.id === sessionId);
+      if (remoteSession) {
+        return remoteSession.queuedWakeups.some(matchesWakeup);
+      }
+    }
+    return false;
+  }
+
+  private buildHeldRoleMessagesForWakeup(event: WakeupEvent): HeldRoleMessage[] {
+    if (!event.addressedToRole || !event.roleConversationId) return [];
+    const convId = event.roleConversationId.trim();
+    if (!convId) return [];
+    const nowIso = new Date().toISOString();
+    const items: HeldRoleMessage[] = [];
+    if (event.messages && event.messages.length > 0) {
+      for (const m of event.messages) {
+        const msgId = m.id?.trim();
+        if (!msgId) continue;
+        items.push({
+          id: randomUUID(),
+          conversationId: convId,
+          channel: event.channel,
+          threadId: event.threadId,
+          sourceMessageId: msgId,
+          author: m.author || event.author || "human",
+          summary: m.text.replace(/\s+/g, " ").trim().slice(0, 220) || event.summary,
+          text: m.text,
+          createdAt: m.createdAt || event.receivedAt || nowIso,
+          receivedAt: event.receivedAt || nowIso,
+          isHuman: event.isHuman ?? true,
+        });
+      }
+    } else if (event.messageId?.trim()) {
+      items.push({
+        id: randomUUID(),
+        conversationId: convId,
+        channel: event.channel,
+        threadId: event.threadId,
+        sourceMessageId: event.messageId.trim(),
+        author: event.author || "human",
+        summary: event.summary,
+        text: event.summary,
+        createdAt: event.receivedAt || nowIso,
+        receivedAt: event.receivedAt || nowIso,
+        isHuman: event.isHuman ?? true,
+      });
+    }
+    return items;
+  }
+
+  private stageHeldRoleMessageInMemory(item: HeldRoleMessage): boolean {
+    const convId = item.conversationId.trim();
+    const sourceId = item.sourceMessageId.trim();
+    if (!convId || !sourceId) return false;
+
+    const key = this.roleAssignmentKey(convId, sourceId);
+    const existingAssignment = this.state.roleMessageAssignments?.[key];
+    if (this.isTerminalRoleAssignmentStatus(existingAssignment?.status)) {
+      return false;
+    }
+    if (existingAssignment?.status === "submitting") {
+      if (!this.isSubmittingAssignmentLiveInFlight(key, existingAssignment)) {
+        this.promoteInterruptedSubmittingAssignments();
+      }
+      return false;
+    }
+    if (
+      existingAssignment?.status === "reserved" &&
+      this.isRoleAssigneeCurrentlyEligible(existingAssignment.sessionId) &&
+      this.hasQueuedRoleMessageOnSession(existingAssignment.sessionId, sourceId)
+    ) {
+      return false;
+    }
+
+    const queues = (this.state.unassignedRoleQueue ??= {});
+    const list = (queues[convId] ??= []);
+    if (list.some((x) => x.sourceMessageId === sourceId)) {
+      return false;
+    }
+    list.push(item);
+    return true;
+  }
+
+  private removeHeldRoleMessageById(convId: string, sourceMessageId: string): boolean {
+    const cleanConv = convId.trim();
+    const cleanId = sourceMessageId.trim();
+    const queues = this.state.unassignedRoleQueue;
+    if (!queues || !cleanConv || !cleanId) return false;
+    const currentList = queues[cleanConv];
+    if (!currentList || currentList.length === 0) {
+      if (currentList) delete queues[cleanConv];
+      if (Object.keys(queues).length === 0) delete this.state.unassignedRoleQueue;
+      return false;
+    }
+    const remaining = currentList.filter((item) => item.sourceMessageId !== cleanId);
+    if (remaining.length === currentList.length) return false;
+    if (remaining.length === 0) {
+      delete queues[cleanConv];
+    } else {
+      queues[cleanConv] = remaining;
+    }
+    if (Object.keys(queues).length === 0) {
+      delete this.state.unassignedRoleQueue;
+    }
+    return true;
+  }
+
+  private retireHeldRoleMessagesForWakeup(event: WakeupEvent): boolean {
+    if (!event.addressedToRole || !event.roleConversationId || !this.state.unassignedRoleQueue) {
+      return false;
+    }
+    const convId = event.roleConversationId.trim();
+    const ids = this.extractRoleWakeupMessageIds(event);
+    if (ids.length === 0) return false;
+    let removedAny = false;
+    for (const id of ids) {
+      if (this.removeHeldRoleMessageById(convId, id)) {
+        removedAny = true;
+      }
+    }
+    if (removedAny) {
+      this.saveState();
+    }
+    return removedAny;
+  }
+
+  /**
+   * Reconstructs write-ahead `HeldRoleMessage` entries from persisted `workspace.json` local
+   * messages carrying `roleDelivery` that have not yet been marked `"dispatched"` (nor already
+   * queued on an eligible session / present in `unassignedRoleQueue`). Covers crashes between
+   * `workspace.json` save and `state.json` save (A50@6).
+   */
+  private hydrateUnassignedLocalRoleMessages(): boolean {
+    let hydrated = this.promoteInterruptedSubmittingAssignments();
+    const localConvs = this.workspaceStore.getState().localConversations;
+    for (const [convId, store] of Object.entries(localConvs)) {
+      if (!convId.startsWith("team:") && !convId.startsWith("group:")) continue;
+      if (this.workspaceStore.isGroupRemoved(convId)) continue;
+      for (const msg of store.messages) {
+        if (!msg.roleDelivery) continue;
+        if (msg.by?.profile) continue;
+        const targetConvId = msg.roleDelivery.conversationId?.trim() || convId;
+        const key = this.roleAssignmentKey(targetConvId, msg.id);
+        if (this.inFlightHeldMessageKeys.has(key)) continue;
+        // If `state.json` already recorded terminal `"dispatched"` or `"uncertain"`, finish
+        // cleaning up the `workspace.json` marker and any lingering held copy without ever
+        // redelivering (A50@7, A50@10).
+        if (this.isTerminalRoleAssignmentStatus(this.state.roleMessageAssignments?.[key]?.status)) {
+          this.workspaceStore.clearLocalMessageRoleDelivery(targetConvId, msg.id);
+          if (this.removeHeldRoleMessageById(targetConvId, msg.id)) {
+            hydrated = true;
+          }
+          continue;
+        }
+        const added = this.stageHeldRoleMessageInMemory({
+          id: randomUUID(),
+          conversationId: targetConvId,
+          channel: msg.roleDelivery.channel || msg.channel,
+          threadId: msg.threadId ?? msg.parentId ?? msg.id,
+          sourceMessageId: msg.id,
+          author: msg.by?.name || "you",
+          summary: msg.text.slice(0, 140),
+          text: msg.text,
+          createdAt: msg.createdAt,
+          receivedAt: msg.createdAt,
+          isHuman: true,
+        });
+        if (added) hydrated = true;
+      }
+    }
+    if (hydrated) {
+      this.saveState();
+    }
+    return hydrated;
+  }
+
+  private retainUnacceptedRoleWakeupInHeldQueue(sessionId: string, event: WakeupEvent): boolean {
+    if (!event.addressedToRole || !event.roleConversationId) return false;
+    // Roll back any unstarted `"reserved"` assignment (never `"dispatched"`) before re-holding.
+    this.releaseRoleReservationIfUnstarted(sessionId, event);
+    const items = this.buildHeldRoleMessagesForWakeup(event);
+    let retained = false;
+    for (const item of items) {
+      if (this.enqueueHeldRoleMessage(item)) {
+        retained = true;
+      }
+    }
+    return retained;
+  }
+
+  enqueueHeldRoleMessage(item: HeldRoleMessage): boolean {
+    if (!this.stageHeldRoleMessageInMemory(item)) return false;
+    this.saveState();
+    this.broadcastSnapshot();
+    return true;
+  }
+
+  getHeldRoleQueue(conversationId: string): HeldRoleMessage[] {
+    return [...(this.state.unassignedRoleQueue?.[conversationId] ?? [])];
+  }
+
+  private extractUnstartedRoleWakeupsToHeldQueue(onlySessionIds?: ReadonlySet<string>): boolean {
+    const quotas = this.getMergedHarnessQuotas();
+    const probingKeys = this.getMergedProbingQuotaKeys();
+    const disconnectedHosts = this.getDisconnectedHostAliases();
+    let changed = this.promoteInterruptedSubmittingAssignments();
+
+    for (const session of this.state.sessions) {
+      if (onlySessionIds && !onlySessionIds.has(session.id)) continue;
+      if (this.inFlightQueuedWakeupFlushes.has(session.id)) continue;
+      if (session.queuedWakeups.length === 0) continue;
+
+      const unavailable =
+        session.desiredState !== "running" ||
+        session.status === "stopped" ||
+        isSessionUnavailableForPointPerson(session, {
+          harnessQuotas: quotas,
+          probingQuotaKeys: probingKeys,
+          disconnectedHosts,
+        }).unavailable;
+      if (!unavailable) continue;
+
+      const keep: WakeupEvent[] = [];
+      for (const w of session.queuedWakeups) {
+        if (!w.addressedToRole || !w.roleConversationId) {
+          keep.push(w);
+          continue;
+        }
+        const convId = w.roleConversationId;
+        const snippets =
+          w.messages && w.messages.length > 0
+            ? w.messages
+            : w.messageId
+              ? [
+                  {
+                    id: w.messageId,
+                    author: w.author ?? "human",
+                    createdAt: w.receivedAt,
+                    text: w.summary,
+                  },
+                ]
+              : [];
+
+        const dispatchedSnippets: typeof snippets = [];
+        const unstartedSnippets: typeof snippets = [];
+        for (const snippet of snippets) {
+          const key = this.roleAssignmentKey(convId, snippet.id);
+          const assignment = this.state.roleMessageAssignments?.[key];
+          if (
+            this.isTerminalRoleAssignmentStatus(assignment?.status) ||
+            assignment?.status === "submitting"
+          ) {
+            dispatchedSnippets.push(snippet);
+          } else {
+            unstartedSnippets.push(snippet);
+            if (assignment && assignment.sessionId === session.id && assignment.status === "reserved") {
+              delete this.state.roleMessageAssignments![key];
+            }
+            this.claimedBoardDeliveries.delete(`${session.id}\0${snippet.id}`);
+          }
+        }
+
+        if (unstartedSnippets.length === 0 && snippets.length > 0) {
+          keep.push(w);
+          continue;
+        }
+
+        if (dispatchedSnippets.length > 0) {
+          keep.push({
+            ...w,
+            messageId: dispatchedSnippets[dispatchedSnippets.length - 1]?.id,
+            messages: dispatchedSnippets,
+            count: dispatchedSnippets.length,
+          });
+        }
+
+        changed = true;
+        const queues = (this.state.unassignedRoleQueue ??= {});
+        const heldList = (queues[convId] ??= []);
+        for (const snippet of unstartedSnippets) {
+          if (heldList.some((h) => h.sourceMessageId === snippet.id)) continue;
+          heldList.push({
+            id: randomUUID(),
+            conversationId: convId,
+            channel: w.channel,
+            threadId: w.threadId,
+            sourceMessageId: snippet.id,
+            author: snippet.author,
+            summary: snippet.text.trim().slice(0, 140),
+            text: snippet.text.trim(),
+            createdAt: snippet.createdAt,
+            receivedAt: w.receivedAt,
+            isHuman: w.isHuman !== false,
+          });
+        }
+      }
+
+      if (keep.length !== session.queuedWakeups.length) {
+        session.queuedWakeups = keep;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.saveState();
+    }
+    return changed;
+  }
+
+  async reconcileRoleAssignmentsAndHeldQueue(): Promise<void> {
+    if (this.shuttingDown) return;
+    if (this.roleReconcileInFlight) {
+      this.roleReconcilePending = true;
+      return;
+    }
+    this.roleReconcileInFlight = true;
+    try {
+      do {
+        this.roleReconcilePending = false;
+        let stateChanged = this.promoteInterruptedSubmittingAssignments();
+        if (await this.reconcileUncertainRemoteRoleAssignments()) {
+          stateChanged = true;
+        }
+        if (this.extractUnstartedRoleWakeupsToHeldQueue()) {
+          stateChanged = true;
+        }
+        if (this.hydrateUnassignedLocalRoleMessages()) {
+          stateChanged = true;
+        }
+
+        // Update tracked effective point person map so future outages detect transitions cleanly
+        for (const team of this.getMergedTeams()) {
+          const cid = teamConversationId(team.id);
+          const det = this.resolvePointPersonForConversation(cid);
+          if (det.effective && !det.isFallback) {
+            this.lastEffectivePointPersonByConv.set(cid, det.effective.id);
+          }
+        }
+
+        const convIds = Object.keys(this.state.unassignedRoleQueue ?? {});
+        if (convIds.length === 0) {
+          if (stateChanged) this.broadcastSnapshot();
+          continue;
+        }
+
+        for (const convId of convIds) {
+          const liveInitial = this.state.unassignedRoleQueue?.[convId];
+          if (!liveInitial || liveInitial.length === 0) {
+            if (this.state.unassignedRoleQueue && convId in this.state.unassignedRoleQueue) {
+              delete this.state.unassignedRoleQueue[convId];
+              stateChanged = true;
+            }
+            continue;
+          }
+
+          if (this.workspaceStore.isGroupRemoved(convId)) {
+            delete this.state.unassignedRoleQueue![convId];
+            stateChanged = true;
+            continue;
+          }
+
+          const details = this.resolvePointPersonForConversation(convId);
+          const target = details.effective;
+          if (!target) continue;
+
+          // Snapshot items to process in this pass and ALWAYS mutate the live queue by ID
+          // (`removeHeldRoleMessageById`), never via a pre-await array alias (A50@6).
+          const snapshot = [...liveInitial];
+          for (const item of snapshot) {
+            const currentQueue = this.state.unassignedRoleQueue?.[convId];
+            if (!currentQueue || !currentQueue.some((h) => h.sourceMessageId === item.sourceMessageId)) {
+              continue;
+            }
+
+            // Re-check target eligibility before each item in case it changed mid-drain
+            const liveDetails = this.resolvePointPersonForConversation(convId);
+            const liveTarget = liveDetails.effective;
+            if (!liveTarget) break;
+
+            const key = this.roleAssignmentKey(convId, item.sourceMessageId);
+            if (this.inFlightHeldMessageKeys.has(key)) {
+              continue;
+            }
+            const existing = this.state.roleMessageAssignments?.[key];
+            if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
+              if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+                stateChanged = true;
+              }
+              continue;
+            }
+            if (existing?.status === "submitting") {
+              if (!this.isSubmittingAssignmentLiveInFlight(key, existing)) {
+                if (this.promoteInterruptedSubmittingAssignments()) {
+                  stateChanged = true;
+                }
+              }
+              continue;
+            }
+            // A `"reserved"` entry is NOT proof of delivery — only prune if another eligible
+            // session ALREADY holds a durable copy in its `queuedWakeups`. Otherwise atomically
+            // reassign the unacknowledged reservation to the newly resolved `liveTarget`.
+            if (
+              existing?.status === "reserved" &&
+              existing.sessionId !== liveTarget.id &&
+              this.isRoleAssigneeCurrentlyEligible(existing.sessionId) &&
+              this.hasQueuedRoleMessageOnSession(existing.sessionId, item.sourceMessageId)
+            ) {
+              if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+                stateChanged = true;
+              }
+              continue;
+            }
+
+            // Keep `item` durable in `unassignedRoleQueue[convId]` on disk alongside the
+            // `"reserved"` assignment until `sendWakeupToSession` acknowledges delivery/queueing!
+            const assignments = (this.state.roleMessageAssignments ??= {});
+            assignments[key] = {
+              sessionId: liveTarget.id,
+              status: "reserved",
+              updatedAt: new Date().toISOString(),
+            };
+            this.pruneRoleMessageAssignments();
+            this.inFlightHeldMessageKeys.add(key);
+            this.saveState();
+
+            const event: WakeupEvent = {
+              id: randomUUID(),
+              threadId: item.threadId,
+              channel: item.channel,
+              reason: "human_reply",
+              summary: item.summary,
+              author: item.author,
+              messageId: item.sourceMessageId,
+              messages: [
+                {
+                  id: item.sourceMessageId,
+                  author: item.author,
+                  createdAt: item.createdAt,
+                  text: item.text,
+                },
+              ],
+              isHuman: item.isHuman,
+              receivedAt: item.receivedAt,
+              addressedToRole: true,
+              roleConversationId: convId,
+            };
+
+            let sendRes:
+              | {
+                  delivered: boolean;
+                  steered?: boolean;
+                  queued: boolean;
+                  uncertain?: boolean;
+                  rejected?: boolean;
+                  alreadyClaimed?: "delivering" | "delivered" | "queued";
+                }
+              | undefined;
+            try {
+              sendRes = await this.sendWakeupToSession(liveTarget.id, event);
+            } catch {
+              sendRes = undefined;
+            } finally {
+              this.inFlightHeldMessageKeys.delete(key);
+            }
+
+            if (sendRes?.uncertain) {
+              // Post-submission uncertain outcome: record terminal `"uncertain"` receipt and retire
+              // from the held queue so the post is never duplicated onto another agent.
+              this.markRoleWakeupDispatched(liveTarget.id, event, "uncertain");
+              if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+                stateChanged = true;
+              }
+              this.saveState();
+              continue;
+            }
+
+            const accepted = Boolean(
+              sendRes &&
+                (sendRes.delivered || sendRes.queued || sendRes.alreadyClaimed || sendRes.rejected),
+            );
+            if (!accepted) {
+              // Target failed before accepting delivery — release reservation and keep item durable in queue
+              this.releaseRoleReservationIfUnstarted(liveTarget.id, event);
+              this.saveState();
+              break;
+            }
+
+            // Delivery/queueing acknowledged: mark dispatched when delivered/rejected OR when a
+            // remote daemon accepted durable queue ownership, then remove ONLY this ID from live queue!
+            if (
+              sendRes?.delivered ||
+              sendRes?.rejected ||
+              sendRes?.alreadyClaimed === "delivered" ||
+              (sendRes?.queued && this.isRemoteSessionId(liveTarget.id))
+            ) {
+              this.markRoleWakeupDispatched(liveTarget.id, event);
+            }
+            if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+              stateChanged = true;
+            }
+            this.saveState();
+          }
+        }
+
+        if (this.state.unassignedRoleQueue && Object.keys(this.state.unassignedRoleQueue).length === 0) {
+          delete this.state.unassignedRoleQueue;
+          stateChanged = true;
+        }
+
+        if (stateChanged) {
+          this.saveState();
+          this.broadcastSnapshot();
+        }
+      } while (this.roleReconcilePending && !this.shuttingDown);
+    } finally {
+      this.roleReconcileInFlight = false;
+    }
   }
 
   // --- Redesign Workspace: Groups, Point Person, Guests, Panes & Artifacts ---
@@ -2031,6 +3698,9 @@ export class Hq2Daemon {
       pointPersonOverrideId,
       pointPersonRanking: this.workspaceStore.getState().pointPersonRanking,
       removedGuestProfiles: removedGuests,
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
     });
 
     if (resolved.ambiguity) throw new Error(resolved.ambiguity);
@@ -2043,13 +3713,19 @@ export class Hq2Daemon {
       if (params.threadId) this.workspaceStore.reinviteThreadGuest(params.threadId, prof);
     }
 
-    // 2. Persist locally ONLY after validation succeeded
+    // 2. Persist locally ONLY after validation succeeded (including atomic `roleDelivery` intent
+    //    for team/group role posts so even a crash between `workspace.json` and `state.json`
+    //    recovers delivery under `msg.id` on restart — A50@6).
+    const isRoleDeliveryPost =
+      (resolved.mode === "point_person" || resolved.mode === "waiting_point_person") &&
+      (conversationKind === "team" || conversationKind === "group");
     const msg = this.workspaceStore.appendLocalMessage(convId, {
       channel,
       threadId: params.threadId,
       parentId: params.threadId,
       text,
       by: { name: "you" },
+      ...(isRoleDeliveryPost ? { roleDelivery: { conversationId: convId, channel } } : {}),
     });
 
     const rootThreadId = params.threadId ?? msg.id;
@@ -2057,14 +3733,63 @@ export class Hq2Daemon {
       params.threadId
         ? (this.workspaceStore.findLocalThread(params.threadId)?.thread.root ?? msg)
         : msg;
+
+    if (resolved.mode === "waiting_point_person") {
+      this.enqueueHeldRoleMessage({
+        id: randomUUID(),
+        conversationId: convId,
+        channel,
+        threadId: rootThreadId,
+        sourceMessageId: msg.id,
+        author: "you",
+        summary: text.slice(0, 140),
+        text,
+        createdAt: msg.createdAt,
+        receivedAt: msg.createdAt,
+        isHuman: true,
+      });
+      this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
+      this.broadcastSnapshot();
+      return {
+        message: msg,
+        deliveredSessionIds: [],
+        steeredSessionIds: [],
+        queuedSessionIds: [],
+        stoppedTargetNames: [],
+      };
+    }
+
     const deliveredSessionIds: string[] = [];
     const steeredSessionIds: string[] = [];
     const queuedSessionIds: string[] = [];
     const rejectedSessionIds: string[] = [];
     const reason: WakeupEvent["reason"] =
       resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
+    const isRoleAddressed =
+      resolved.mode === "point_person" &&
+      (conversationKind === "team" || conversationKind === "group");
 
-    // 3. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
+    // 3. Write-ahead durable role ingress for local point_person posts: persist the HeldRoleMessage
+    //    on disk BEFORE attempting the first asynchronous send, guard with `inFlightHeldMessageKeys`,
+    //    and only retire it after recipient acceptance or permanent rejection (A50@5).
+    const localRoleHeldKey = isRoleAddressed ? this.roleAssignmentKey(convId, msg.id) : null;
+    if (isRoleAddressed) {
+      this.enqueueHeldRoleMessage({
+        id: randomUUID(),
+        conversationId: convId,
+        channel,
+        threadId: rootThreadId,
+        sourceMessageId: msg.id,
+        author: "you",
+        summary: text.slice(0, 140),
+        text,
+        createdAt: msg.createdAt,
+        receivedAt: msg.createdAt,
+        isHuman: true,
+      });
+    }
+
+    // 4. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
     //    strictly from the ACTUAL `{ delivered, steered, queued, rejected }` result (reviews 479 #1, 480 #1)!
     for (const target of resolved.recipients) {
       const event: WakeupEvent = {
@@ -2077,6 +3802,7 @@ export class Hq2Daemon {
         messageId: msg.id,
         isHuman: true,
         receivedAt: msg.createdAt,
+        ...(isRoleAddressed ? { addressedToRole: true, roleConversationId: convId } : {}),
         messages: [
           {
             id: msg.id,
@@ -2087,11 +3813,41 @@ export class Hq2Daemon {
         ],
       };
       const mirrorMessages = params.threadId && rootMsg.id !== msg.id ? [rootMsg, msg] : [msg];
-      const delivery = await this.sendWakeupToSession(target.id, event, undefined, {
-        conversationId: convId,
-        rootMessage: rootMsg,
-        messages: mirrorMessages,
-      });
+      if (localRoleHeldKey) {
+        this.inFlightHeldMessageKeys.add(localRoleHeldKey);
+      }
+      let delivery:
+        | {
+            delivered: boolean;
+            steered?: boolean;
+            queued: boolean;
+            uncertain?: boolean;
+            rejected?: boolean;
+            alreadyClaimed?: "delivering" | "delivered" | "queued";
+          }
+        | undefined;
+      try {
+        delivery = await this.sendWakeupToSession(target.id, event, undefined, {
+          conversationId: convId,
+          rootMessage: rootMsg,
+          messages: mirrorMessages,
+        });
+      } catch (err) {
+        if (isRoleAddressed) {
+          // The local post is already durably saved in `workspace.json` AND durably queued in
+          // `unassignedRoleQueue[convId]` for automatic recovery. Roll back any unstarted
+          // reservation and return an honest receipt (delivered=[], queued=[]) instead of throwing
+          // so the caller never retries into duplicate visible posts/prompts (A50@6).
+          this.releaseRoleReservationIfUnstarted(target.id, event);
+          delivery = { delivered: false, steered: false, queued: false };
+        } else {
+          throw err;
+        }
+      } finally {
+        if (localRoleHeldKey) {
+          this.inFlightHeldMessageKeys.delete(localRoleHeldKey);
+        }
+      }
       if (delivery?.steered) {
         steeredSessionIds.push(target.id);
         deliveredSessionIds.push(target.id);
@@ -2101,6 +3857,34 @@ export class Hq2Daemon {
         queuedSessionIds.push(target.id);
       } else if (delivery?.rejected) {
         rejectedSessionIds.push(target.id);
+      }
+      if (isRoleAddressed) {
+        if (delivery?.uncertain) {
+          this.markRoleWakeupDispatched(target.id, event, "uncertain");
+          this.retireHeldRoleMessagesForWakeup(event);
+        } else {
+          const accepted = Boolean(
+            delivery?.delivered ||
+              delivery?.steered ||
+              delivery?.queued ||
+              delivery?.rejected ||
+              delivery?.alreadyClaimed,
+          );
+          if (accepted) {
+            if (
+              delivery?.delivered ||
+              delivery?.steered ||
+              delivery?.rejected ||
+              delivery?.alreadyClaimed === "delivered" ||
+              (delivery?.queued && this.isRemoteSessionId(target.id))
+            ) {
+              this.markRoleWakeupDispatched(target.id, event);
+            }
+            this.retireHeldRoleMessagesForWakeup(event);
+          } else {
+            this.releaseRoleReservationIfUnstarted(target.id, event);
+          }
+        }
       }
     }
     const postTeamId = convId.startsWith("team:") ? convId.slice("team:".length) : undefined;
@@ -3489,8 +5273,161 @@ export class Hq2Daemon {
       }
     }
 
+    if (params.quota !== undefined) {
+      if (params.quota === null) {
+        delete nextConfig.quota;
+      } else {
+        const mergedQuota = {
+          ...(existingGlobal.quota ?? {}),
+          ...params.quota,
+        };
+        if (mergedQuota.warningThresholdPct !== undefined) {
+          mergedQuota.warningThresholdPct = Math.max(
+            1,
+            Math.min(100, Math.round(Number(mergedQuota.warningThresholdPct))),
+          );
+        }
+        if (mergedQuota.resetBufferSeconds !== undefined) {
+          mergedQuota.resetBufferSeconds = Math.max(
+            0,
+            Math.min(3600, Math.round(Number(mergedQuota.resetBufferSeconds))),
+          );
+        }
+        nextConfig.quota = mergedQuota;
+      }
+    }
+
+    if (params.notifications !== undefined) {
+      if (params.notifications === null) {
+        delete nextConfig.notifications;
+      } else {
+        const prevNotif = existingGlobal.notifications ?? {};
+        let nextNtfy = prevNotif.ntfy ? { ...prevNotif.ntfy } : undefined;
+        if (params.notifications.ntfy) {
+          const patch = params.notifications.ntfy;
+          const server =
+            patch.server !== undefined
+              ? patch.server?.trim()
+                ? normalizeNtfyServer(patch.server)
+                : undefined
+              : nextNtfy?.server;
+          const topic =
+            patch.topic !== undefined
+              ? patch.topic?.trim() || undefined
+              : nextNtfy?.topic;
+          // Write-only token semantics: undefined or "" leaves stored token intact; null clears it; non-empty updates it.
+          const token =
+            patch.token === null
+              ? undefined
+              : typeof patch.token === "string" && patch.token.trim()
+                ? patch.token.trim()
+                : nextNtfy?.token;
+          if (topic) {
+            nextNtfy = {
+              ...(server ? { server } : {}),
+              topic,
+              ...(token ? { token } : {}),
+            };
+          } else if (patch.topic !== undefined) {
+            nextNtfy = undefined;
+          }
+        }
+        const mergedNotif = {
+          ...prevNotif,
+          ...(nextNtfy ? { provider: "ntfy" as const, ntfy: nextNtfy } : {}),
+          ...(params.notifications.enabled !== undefined
+            ? { enabled: Boolean(params.notifications.enabled) }
+            : {}),
+          ...(params.notifications.macosBanner !== undefined
+            ? { macosBanner: Boolean(params.notifications.macosBanner) }
+            : {}),
+          ...(params.notifications.rateLimit
+            ? {
+                rateLimit: {
+                  ...(prevNotif.rateLimit ?? {}),
+                  ...(params.notifications.rateLimit.maxPerHour !== undefined
+                    ? {
+                        maxPerHour: Math.max(
+                          1,
+                          Math.min(100, Math.round(Number(params.notifications.rateLimit.maxPerHour))),
+                        ),
+                      }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+        if (!nextNtfy && params.notifications.ntfy?.topic !== undefined) {
+          delete mergedNotif.ntfy;
+          delete mergedNotif.provider;
+        }
+        nextConfig.notifications = mergedNotif;
+      }
+    }
+
+    if (params.board !== undefined) {
+      if (params.board === null) {
+        if (nextConfig.board) delete nextConfig.board.pollIntervalMs;
+      } else if (params.board.pollIntervalMs !== undefined) {
+        const nextBoard = { ...(existingGlobal.board ?? {}) };
+        if (params.board.pollIntervalMs === null) {
+          delete nextBoard.pollIntervalMs;
+        } else {
+          nextBoard.pollIntervalMs = Math.max(
+            500,
+            Math.min(60_000, Math.round(Number(params.board.pollIntervalMs))),
+          );
+        }
+        nextConfig.board = nextBoard;
+      }
+    }
+
+    if (params.chatterLimit !== undefined) {
+      if (params.chatterLimit === null) {
+        delete nextConfig.chatterLimit;
+      } else {
+        const prevChatter = existingGlobal.chatterLimit ?? { maxWakeups: 8, windowMs: 5 * 60_000 };
+        nextConfig.chatterLimit = {
+          maxWakeups:
+            params.chatterLimit.maxWakeups !== undefined
+              ? Math.max(1, Math.min(100, Math.round(Number(params.chatterLimit.maxWakeups))))
+              : prevChatter.maxWakeups,
+          windowMs:
+            params.chatterLimit.windowMs !== undefined
+              ? Math.max(10_000, Math.min(3_600_000, Math.round(Number(params.chatterLimit.windowMs))))
+              : prevChatter.windowMs,
+        };
+      }
+    }
+
+    if (params.callsigns !== undefined) {
+      if (params.callsigns === null) {
+        delete nextConfig.callsigns;
+      } else {
+        const cleaned = [
+          ...new Set(
+            params.callsigns
+              .map((c) => sanitizeAgentName(String(c)))
+              .filter(Boolean),
+          ),
+        ];
+        if (cleaned.length === 0) {
+          delete nextConfig.callsigns;
+        } else {
+          nextConfig.callsigns = cleaned;
+        }
+      }
+    }
+
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    this.quotaManager.setConfig(this.config.quota);
+    this.boardRouter.setConfig(this.config.board);
+    this.boardRouter.setPollIntervalMs(this.config.board?.pollIntervalMs ?? 2000);
+    this.boardRouter.setChatterLimit(
+      this.config.chatterLimit?.maxWakeups ?? 8,
+      this.config.chatterLimit?.windowMs ?? 5 * 60_000,
+    );
     if (!this.isAnalyticsEnabled()) {
       this.clearPendingAnalyticsState();
     }
@@ -4976,6 +6913,7 @@ export class Hq2Daemon {
       }
       // Deliver any completed helper results that finished while this owner was stopped
       void this.flushUndeliveredWorkResultsForOwner(session);
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return session;
     }
 
@@ -4988,6 +6926,7 @@ export class Hq2Daemon {
     this.saveState();
     this.broadcast({ type: "session.updated", session });
     this.broadcastSnapshot();
+    void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
     return session;
   }
 
@@ -6179,6 +8118,17 @@ export class Hq2Daemon {
       this.state.boardSeenMessageIds = seenIds;
       stateDirty = true;
     }
+    // Write-ahead durable role ingress (A50@5): persist every role-addressed wakeup into
+    // `unassignedRoleQueue[convId]` in the SAME durable `saveState()` step as `boardCursor` /
+    // `boardSeenMessageIds` BEFORE starting any async delivery (`renderThreadNotes` / `sendWakeupToSession`).
+    for (const w of res.wakeups) {
+      if (!w.event.addressedToRole || !w.event.roleConversationId) continue;
+      for (const item of this.buildHeldRoleMessagesForWakeup(w.event)) {
+        if (this.stageHeldRoleMessageInMemory(item)) {
+          stateDirty = true;
+        }
+      }
+    }
     if (stateDirty) {
       this.saveState();
     }
@@ -6206,8 +8156,8 @@ export class Hq2Daemon {
   /** Executes a single deterministic Board poll cycle and dispatches wakeups + helper thread replies. */
   async pollBoardOnce(nowMs = Date.now()) {
     const res = await this.boardRouter.pollOnce(
-      this.state.sessions,
-      this.state.teams,
+      this.getMergedSessions(),
+      this.getMergedTeams(),
       nowMs,
       this.buildWorkspaceRoutingContext(),
     );
@@ -8949,10 +10899,14 @@ export class Hq2Daemon {
       rootMessage: import("../shared/protocol.js").BoardMessage;
       messages?: import("../shared/protocol.js").BoardMessage[];
     },
+    extraOpts?: {
+      onBeforePromptWrite?: () => void;
+    },
   ): Promise<{
     delivered: boolean;
     steered?: boolean;
     queued: boolean;
+    uncertain?: boolean;
     rejected?: boolean;
     error?: string;
     alreadyClaimed?: "delivering" | "delivered" | "queued";
@@ -9004,9 +10958,17 @@ export class Hq2Daemon {
       return { delivered: false, queued: false };
     }
 
+    // Single-assignee role reservation BEFORE claim/queue/dispatch so Board poller, TUI, and
+    // reconnect can never send the same role-addressed message to two agents (A49@1).
+    const roleReservation = this.reserveRoleWakeup(resolved.session.id, event);
+    if (!roleReservation.allowed) {
+      return { delivered: false, queued: false, alreadyClaimed: "delivered" };
+    }
+    const reservedEvent = roleReservation.event;
+
     // Atomically claim `(boardMessageId, recipientSessionId)` BEFORE any `await`, queue write,
     // or turn start so polling and send-receipt paths can never double-deliver (astra 944).
-    const claim = this.claimWakeupEventDelivery(resolved.session.id, event);
+    const claim = this.claimWakeupEventDelivery(resolved.session.id, reservedEvent);
     if (claim.alreadyClaimedStatus) {
       return {
         delivered: false,
@@ -9020,32 +10982,103 @@ export class Hq2Daemon {
       const proxy = this.remoteProxies.get(resolved.remoteHost);
       if (!proxy || proxy.state.status !== "connected") {
         this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
         return { delivered: false, queued: false };
       }
+      const remoteRoleKeys =
+        effectiveEvent.addressedToRole && effectiveEvent.roleConversationId
+          ? this.extractRoleWakeupMessageIds(effectiveEvent).map((id) =>
+              this.roleAssignmentKey(effectiveEvent.roleConversationId!, id),
+            )
+          : [];
+      for (const k of remoteRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+      let remoteSubmitted = false;
       try {
+        const handoffId = randomUUID();
+        const createdAtMs = Date.now();
+        const expiresAtMs = createdAtMs + REMOTE_ROLE_HANDOFF_TTL_MS;
+        const remoteReceiptCapableAtSend =
+          typeof (proxy as { hasCapability?: unknown }).hasCapability === "function"
+            ? (proxy as { hasCapability: (cap: string) => boolean }).hasCapability(
+                "role.reconcileRemoteWakeup",
+              )
+            : true;
+        if (remoteRoleKeys.length > 0) {
+          remoteSubmitted = true;
+          this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent], {
+            handoffId,
+            host: resolved.remoteHost,
+            sessionId: resolved.session.id,
+            ...(customPromptText !== undefined ? { customPromptText } : {}),
+            ...(mirrorLocalRoot ? { mirrorLocalRoot } : {}),
+            createdAtMs,
+            expiresAtMs,
+            remoteReceiptCapableAtSend,
+          });
+        }
         const remoteRes = await proxy.call<{
           delivered: boolean;
           steered?: boolean;
           queued: boolean;
+          uncertain?: boolean;
           rejected?: boolean;
+          alreadyClaimed?: "delivering" | "delivered" | "queued";
+          ok?: boolean;
+          accepted?: boolean;
+          duplicate?: boolean;
+          outcome?: "accepted" | "pre_prompt_failed" | "uncertain";
           error?: string;
         }>("session.wakeup", {
           sessionId: resolved.session.id,
           event: effectiveEvent,
           customPromptText,
           mirrorLocalRoot,
+          handoffId,
+          createdAtMs,
+          expiresAtMs,
         });
-        if (remoteRes.delivered || remoteRes.rejected) {
+        if (remoteRes.uncertain) {
+          this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent, "uncertain");
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
-        } else if (remoteRes.queued) {
+        } else if (
+          remoteRes.delivered ||
+          remoteRes.steered ||
+          remoteRes.rejected ||
+          remoteRes.alreadyClaimed === "delivered"
+        ) {
+          this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent);
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+        } else if (remoteRes.queued || remoteRes.alreadyClaimed === "queued") {
+          // Durable queue acceptance on the remote daemon transfers retry/flush ownership to that
+          // remote owner: persist hub's terminal receipt in `state.json` (and clear local
+          // `roleDelivery`) so the hub never re-hydrates or re-sends to a recovered primary (A50@7).
+          this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent);
           this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         } else {
+          // Explicit remote confirmation that nothing was accepted or queued: release `"submitting"`
+          // cleanly so the post remains retryable.
           this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent, {
+            includeSubmitting: true,
+          });
         }
         return remoteRes;
       } catch {
+        if (remoteSubmitted) {
+          // Lost RPC reply / host disconnect AFTER sending `session.wakeup`: the remote daemon
+          // may already have accepted or queued the post. Mark `"uncertain"` (state.json first,
+          // retire unassignedRoleQueue, clear workspace.json roleDelivery) so the hub NEVER
+          // duplicates it onto a recovered primary (A50@12).
+          this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent, "uncertain");
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          this.saveState();
+          return { delivered: false, steered: false, queued: false, uncertain: true };
+        }
         this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
         return { delivered: false, queued: false };
+      } finally {
+        for (const k of remoteRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
       }
     }
 
@@ -9138,24 +11171,55 @@ export class Hq2Daemon {
               expectedRunSeq !== null &&
               this.canSteerSessionForWakeup(session, effectiveEvent)
             ) {
-              const steerOutcome = await this.protocolManager.tryNativeSteerOutcome(
-                session,
-                steerPrompt,
-                {
-                  source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-                  expectedRunSeq,
-                },
-              );
+              const steerRoleKeys =
+                effectiveEvent.addressedToRole && effectiveEvent.roleConversationId
+                  ? this.extractRoleWakeupMessageIds(effectiveEvent).map((id) =>
+                      this.roleAssignmentKey(effectiveEvent.roleConversationId!, id),
+                    )
+                  : [];
+              for (const k of steerRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+              let steerOutcome;
+              try {
+                steerOutcome = await this.protocolManager.tryNativeSteerOutcome(
+                  session,
+                  steerPrompt,
+                  {
+                    source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+                    expectedRunSeq,
+                    ...(steerRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite
+                      ? {
+                          onBeforePromptWrite: () => {
+                            if (steerRoleKeys.length > 0) {
+                              this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
+                            }
+                            extraOpts?.onBeforePromptWrite?.();
+                          },
+                        }
+                      : {}),
+                  },
+                );
+              } finally {
+                for (const k of steerRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+              }
               if (steerOutcome.status === "steered") {
+                this.markRoleWakeupDispatched(session.id, effectiveEvent);
                 recordBoardWakeupObserved();
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
                 this.saveState();
                 return { delivered: true, steered: true, queued: false };
               }
+              if (steerOutcome.status === "uncertain") {
+                this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
+                recordBoardWakeupObserved();
+                this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+                this.saveState();
+                return { delivered: false, steered: false, queued: false, uncertain: true };
+              }
               if (steerOutcome.status === "rejected") {
                 // The Board post already exists and the harness rejected this correction with a
                 // non-overlap error (already surfaced in the agent's transcript): do NOT queue it
                 // for replay and mark claimed so Board polling does not re-dispatch the same post!
+                this.markRoleWakeupDispatched(session.id, effectiveEvent);
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
                 return {
                   delivered: false,
@@ -9164,9 +11228,12 @@ export class Hq2Daemon {
                   ...(steerOutcome.error ? { error: steerOutcome.error } : {}),
                 };
               }
+              // Explicit `"queue"` refusal (turn already ended or explicit overlap refusal):
+              // restore any `"submitting"` checkpoint back to `"reserved"` before queueing.
+              this.demoteSubmittingBackToReserved(session.id, effectiveEvent);
             }
             coalesceWakeup(session.queuedWakeups, effectiveEvent);
-            recordBoardWakeupObserved();
+            if (!effectiveEvent.addressedToRole) recordBoardWakeupObserved();
             this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
             this.saveState();
             this.broadcast({ type: "session.updated", session });
@@ -9188,7 +11255,7 @@ export class Hq2Daemon {
           }
         }
         coalesceWakeup(session.queuedWakeups, effectiveEvent);
-        recordBoardWakeupObserved();
+        if (!effectiveEvent.addressedToRole) recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         this.saveState();
         this.broadcast({ type: "session.updated", session });
@@ -9201,6 +11268,7 @@ export class Hq2Daemon {
       const promptText = customPromptText ?? (await this.renderThreadNotes(session, [effectiveEvent]));
       if (!promptText) {
         this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
         return { delivered: false, queued: false };
       }
 
@@ -9208,14 +11276,65 @@ export class Hq2Daemon {
       const cleanThreadId = effectiveEvent.threadId.trim() || undefined;
       const activeThreadIds = cleanThreadId ? [cleanThreadId] : undefined;
 
+      const directRoleKeys =
+        effectiveEvent.addressedToRole && effectiveEvent.roleConversationId
+          ? this.extractRoleWakeupMessageIds(effectiveEvent).map((id) =>
+              this.roleAssignmentKey(effectiveEvent.roleConversationId!, id),
+            )
+          : [];
+      const beforePromptWriteOpts =
+        directRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite
+          ? {
+              onBeforePromptWrite: () => {
+                if (directRoleKeys.length > 0) {
+                  this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
+                }
+                extraOpts?.onBeforePromptWrite?.();
+              },
+            }
+          : undefined;
+
       if (inProtocol) {
+        const prevDetail = session.statusDetail;
+        const prevThreadId = session.activeBoardThreadId;
+        const prevThreadIds = session.activeBoardThreadIds;
+        const prevChannel = session.activeBoardChannel;
         session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
         session.activeBoardThreadId = cleanThreadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
-        await this.protocolManager.sendMessage(session, promptText, {
-          source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-        });
+        for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+        let sendRes;
+        try {
+          sendRes = await this.protocolManager.sendMessage(session, promptText, {
+            source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+            ...beforePromptWriteOpts,
+          });
+        } finally {
+          for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+        }
+        if (sendRes?.dispatchOutcome === "uncertain") {
+          this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
+          recordBoardWakeupObserved();
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          this.saveState();
+          return { delivered: false, queued: false, uncertain: true };
+        }
+        if (
+          (sendRes?.dispatchOutcome === "pre_prompt_failed" || sendRes?.accepted === false) &&
+          !sendRes.queued &&
+          !sendRes.steered
+        ) {
+          session.statusDetail = prevDetail;
+          session.activeBoardThreadId = prevThreadId;
+          session.activeBoardThreadIds = prevThreadIds;
+          session.activeBoardChannel = prevChannel;
+          this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+          this.saveState();
+          return { delivered: false, steered: false, queued: false };
+        }
+        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
         this.saveState();
@@ -9231,16 +11350,69 @@ export class Hq2Daemon {
         session.activeBoardChannel = cleanChannel;
         this.saveState();
         this.broadcast({ type: "session.updated", session });
-        await this.protocolManager.sendMessage(session, promptText, {
-          source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-        });
+        for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+        let sendRes;
+        try {
+          sendRes = await this.protocolManager.sendMessage(session, promptText, {
+            source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+            ...beforePromptWriteOpts,
+          });
+        } finally {
+          for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+        }
+        if (sendRes?.dispatchOutcome === "uncertain") {
+          this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
+          recordBoardWakeupObserved();
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          this.saveState();
+          return { delivered: false, queued: false, uncertain: true };
+        }
+        if (
+          (sendRes?.dispatchOutcome === "pre_prompt_failed" || sendRes?.accepted === false) &&
+          !sendRes.queued &&
+          !sendRes.steered
+        ) {
+          this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+          this.saveState();
+          return { delivered: false, steered: false, queued: false };
+        }
+        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
         this.saveState();
         return { delivered: true, queued: false };
       }
 
-      await this.tmux.sendText(session.tmuxSession, promptText, true);
+      if (!(await this.tmux.hasSession(session.tmuxSession))) {
+        this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+        return { delivered: false, queued: false };
+      }
+      for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+      let tmuxWriteStarted = false;
+      try {
+        if (directRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite) {
+          tmuxWriteStarted = true;
+          if (directRoleKeys.length > 0) {
+            this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
+          }
+          extraOpts?.onBeforePromptWrite?.();
+        }
+        await this.tmux.sendText(session.tmuxSession, promptText, true);
+      } catch (err) {
+        if (tmuxWriteStarted) {
+          this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
+          recordBoardWakeupObserved();
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          this.saveState();
+          return { delivered: false, steered: false, queued: false, uncertain: true };
+        }
+        throw err;
+      } finally {
+        for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+      }
+      this.markRoleWakeupDispatched(session.id, effectiveEvent);
       session.status = "working";
       session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
       session.activeBoardThreadId = cleanThreadId;
@@ -9254,6 +11426,7 @@ export class Hq2Daemon {
       return { delivered: true, queued: false };
     } catch (err) {
       this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+      this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
       throw err;
     }
   }
@@ -9307,6 +11480,7 @@ export class Hq2Daemon {
       if (session.queuedWakeups.length > 0 && !this.flushTimers.has(session.id)) {
         this.scheduleWakeupFlush(session.id);
       }
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return true;
     }
 
@@ -9315,6 +11489,7 @@ export class Hq2Daemon {
       session.quotaLimitedUntil = qState.resetsAt;
       session.statusDetail = buildQuotaStatusDetail(qState.resetsAt);
       session.lastActivityAt = new Date().toISOString();
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return true;
     }
 
@@ -9449,6 +11624,8 @@ export class Hq2Daemon {
       }
     }
 
+    await this.reconcileRoleAssignmentsAndHeldQueue();
+
     return {
       cleared,
       host: effectiveHost,
@@ -9511,6 +11688,11 @@ export class Hq2Daemon {
     const key = harnessQuotaKey(session.host, session.harness, bucket);
     const probeInfo = this.postResetProbing.get(key);
     const isPostResetProbe = probeInfo?.sessionId === session.id;
+    const teamConvId = session.teamId ? teamConversationId(session.teamId) : undefined;
+    const prevEffectivePointPersonId = teamConvId
+      ? (this.lastEffectivePointPersonByConv.get(teamConvId) ??
+        this.resolvePointPersonForConversation(teamConvId).effective?.id)
+      : undefined;
 
     const rec = this.quotaManager.recordSignal({
       host: session.host,
@@ -9581,7 +11763,23 @@ export class Hq2Daemon {
     });
 
     this.saveState();
+    await this.reconcileRoleAssignmentsAndHeldQueue();
     this.broadcastSnapshot();
+
+    let pointPersonHandoffLine: string | undefined;
+    if (teamConvId) {
+      const nextDetails = this.resolvePointPersonForConversation(teamConvId);
+      if (
+        nextDetails.isFallback &&
+        nextDetails.effective &&
+        nextDetails.designated &&
+        nextDetails.effective.id !== prevEffectivePointPersonId &&
+        this.lastEffectivePointPersonByConv.get(teamConvId) !== nextDetails.effective.id
+      ) {
+        this.lastEffectivePointPersonByConv.set(teamConvId, nextDetails.effective.id);
+        pointPersonHandoffLine = `Point person temporarily covered by ${nextDetails.effective.name} until ${nextDetails.designated.name} recovers.`;
+      }
+    }
 
     const countdown = formatQuotaCountdown(rec.state.resetsAt);
     const harnessLabel = formatQuotaHarnessLabel(session.harness, rec.state.bucket);
@@ -9608,6 +11806,7 @@ export class Hq2Daemon {
       await this.notifyQuotaExhausted(session, rec.state, rec.dedupeKey, {
         originThreadId,
         taskSummary: summarizePromptForNotice(ctx.activeTurnPrompt),
+        pointPersonHandoffLine,
       });
     }
   }
@@ -9718,7 +11917,7 @@ export class Hq2Daemon {
     session: AgentSession,
     quotaState: HarnessQuotaState,
     dedupeKey: string,
-    opts: { originThreadId?: string; taskSummary?: string },
+    opts: { originThreadId?: string; taskSummary?: string; pointPersonHandoffLine?: string },
   ): Promise<void> {
     this.quotaManager.markNotified(session.host, session.harness, dedupeKey, quotaState.bucket);
 
@@ -9788,7 +11987,7 @@ export class Hq2Daemon {
       : "No specific prompt summary captured — check recent thread/git state.";
     const originLine = opts.originThreadId ? `Origin thread: ${opts.originThreadId}` : "";
 
-    const noticeText = await this.renderSystemPrompt(
+    const renderedNoticeText = await this.renderSystemPrompt(
       "quota-team-notice",
       {
         "agent.name": session.name,
@@ -9805,6 +12004,7 @@ export class Hq2Daemon {
         "handoff.originThreadId": opts.originThreadId ?? "",
         "handoff.originLine": originLine,
         "handoff.taskSummary": taskLine,
+        "handoff.pointPersonLine": opts.pointPersonHandoffLine ?? "",
         "board.flags": boardFlags,
         "board.flagSuffix": flagSuffix,
       },
@@ -9813,6 +12013,7 @@ export class Hq2Daemon {
         fallback: [
           `[quota] ${mentions}`,
           `\`${team.name}/${session.name}\` (${harnessLabel}) hit its usage quota. Resets ${resetHuman}; hq2 will automatically ping it back after reset.`,
+          opts.pointPersonHandoffLine ?? "",
           originLine,
           taskLine,
           routingHint,
@@ -9822,7 +12023,11 @@ export class Hq2Daemon {
       },
     );
 
-    if (!noticeText) return;
+    if (!renderedNoticeText) return;
+    const noticeText =
+      opts.pointPersonHandoffLine && !renderedNoticeText.includes(opts.pointPersonHandoffLine)
+        ? `${renderedNoticeText}\n${opts.pointPersonHandoffLine}`
+        : renderedNoticeText;
 
     let handoffThreadId: string | undefined;
     if (this.boardRouter.getResolvedTarget().configured) {
@@ -9947,27 +12152,31 @@ export class Hq2Daemon {
       return score(db) - score(da);
     });
 
-    this.saveState();
-    this.broadcastSnapshot();
-
     const harnessLabel = formatQuotaHarnessLabel(harness, bucket);
     if (withWork.length === 0) {
+      this.saveState();
+      this.broadcastSnapshot();
       this.log("info", `Quota window elapsed for ${key}; no deferred sessions to wake.`);
       this.broadcast({
         type: "notice",
         level: "info",
         text: `Quota reset for ${harnessLabel} (${host}).`,
       });
+      await this.reconcileRoleAssignmentsAndHeldQueue();
       return;
     }
 
     const [probe, ...rest] = withWork;
     const remainingSessionIds = rest.map((s) => s.id);
+    // Record postResetProbing BEFORE broadcasting snapshot so TUI and routing keep the cover
+    // active until the recovery probe confirms health (A49@1).
     this.postResetProbing.set(key, {
       sessionId: probe!.id,
       prevState,
       remainingSessionIds,
     });
+    this.saveState();
+    this.broadcastSnapshot();
 
     this.log(
       "info",
@@ -10003,6 +12212,8 @@ export class Hq2Daemon {
         this.scheduleStaggeredQuotaResume(probe.remainingSessionIds[i]!, (i + 1) * 4_000);
       }
     }
+    this.broadcastSnapshot();
+    void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
   }
 
   private scheduleStaggeredQuotaResume(sessionId: string, delayMs: number): void {
@@ -11926,8 +14137,8 @@ export class Hq2Daemon {
     }
     const wakeups = this.boardRouter.evaluateWakeups(
       [msg],
-      this.state.sessions,
-      this.state.teams,
+      this.getMergedSessions(),
+      this.getMergedTeams(),
       Date.now(),
       this.buildWorkspaceRoutingContext(),
     );
@@ -11959,12 +14170,55 @@ export class Hq2Daemon {
 
     const jobs = wakeups.map(async (w) => {
       const s = this.state.sessions.find((x) => x.id === w.sessionId);
-      const res = await this.sendWakeupToSession(w.sessionId, w.event).catch(() => ({
-        delivered: false,
-        steered: false,
-        queued: false,
-        rejected: false,
-      }));
+      const isRoleEvent = Boolean(w.event.addressedToRole && w.event.roleConversationId);
+      const roleKeys = isRoleEvent
+        ? this.extractRoleWakeupMessageIds(w.event).map((id) =>
+            this.roleAssignmentKey(w.event.roleConversationId!, id),
+          )
+        : [];
+      // If another caller (e.g. direct send receipt) invoked `dispatchBoardWakeupBatch` without
+      // passing through `processBoardPollResult`, ensure the write-ahead held record is durable first.
+      if (isRoleEvent) {
+        let staged = false;
+        for (const item of this.buildHeldRoleMessagesForWakeup(w.event)) {
+          if (this.stageHeldRoleMessageInMemory(item)) staged = true;
+        }
+        if (staged) this.saveState();
+      }
+      // Guard in-flight first sends so a concurrent `reconcileRoleAssignmentsAndHeldQueue()` cannot
+      // double-send the same role message while this attempt is running.
+      if (roleKeys.length > 0 && roleKeys.every((k) => this.inFlightHeldMessageKeys.has(k))) {
+        return;
+      }
+      const addedInFlightKeys: string[] = [];
+      for (const k of roleKeys) {
+        if (!this.inFlightHeldMessageKeys.has(k)) {
+          this.inFlightHeldMessageKeys.add(k);
+          addedInFlightKeys.push(k);
+        }
+      }
+      let res: {
+        delivered: boolean;
+        steered?: boolean;
+        queued: boolean;
+        uncertain?: boolean;
+        rejected?: boolean;
+        alreadyClaimed?: "delivering" | "delivered" | "queued";
+      };
+      try {
+        res = await this.sendWakeupToSession(w.sessionId, w.event).catch(() => ({
+          delivered: false,
+          steered: false,
+          queued: false,
+          uncertain: false,
+          rejected: false,
+          alreadyClaimed: undefined as "delivering" | "delivered" | "queued" | undefined,
+        }));
+      } finally {
+        for (const k of addedInFlightKeys) {
+          this.inFlightHeldMessageKeys.delete(k);
+        }
+      }
       if (res?.steered) {
         empty.steeredSessionIds.push(w.sessionId);
         empty.deliveredSessionIds.push(w.sessionId);
@@ -11974,6 +14228,33 @@ export class Hq2Daemon {
         empty.queuedSessionIds.push(w.sessionId);
       } else if (res?.rejected) {
         rejectedSessionIds.push(w.sessionId);
+      }
+      if (isRoleEvent) {
+        if (res?.uncertain) {
+          this.markRoleWakeupDispatched(w.sessionId, w.event, "uncertain");
+          this.retireHeldRoleMessagesForWakeup(w.event);
+        } else {
+          const accepted = Boolean(
+            res?.delivered || res?.steered || res?.queued || res?.rejected || res?.alreadyClaimed,
+          );
+          if (accepted) {
+            if (
+              res?.delivered ||
+              res?.steered ||
+              res?.rejected ||
+              res?.alreadyClaimed === "delivered" ||
+              (res?.queued && this.isRemoteSessionId(w.sessionId))
+            ) {
+              this.markRoleWakeupDispatched(w.sessionId, w.event);
+            }
+            this.retireHeldRoleMessagesForWakeup(w.event);
+          } else {
+            // Pre-acceptance transport error or transient refusal after BoardRouter already advanced
+            // its cursor/seenMessageIds: release any unstarted reservation and keep the durable held
+            // record in `unassignedRoleQueue` so `reconcileRoleAssignmentsAndHeldQueue()` delivers once.
+            this.retainUnacceptedRoleWakeupInHeldQueue(w.sessionId, w.event);
+          }
+        }
       }
       if (
         s &&
@@ -12789,145 +15070,408 @@ export class Hq2Daemon {
    * its next merged turn. Nothing is removed until `commit`, and wakeups that arrive in
    * between stay pending.
    */
+  private cloneWakeupEvent(w: WakeupEvent): WakeupEvent {
+    return {
+      ...w,
+      ...(w.messages ? { messages: w.messages.map((m) => ({ ...m })) } : {}),
+    };
+  }
+
+  private cloneWakeupBatch(wakeups: readonly WakeupEvent[]): WakeupEvent[] {
+    return wakeups.map((w) => this.cloneWakeupEvent(w));
+  }
+
+  /**
+   * Retires ONLY the frozen source-message IDs (and wakeup IDs without message arrays) that were
+   * captured before render/send from the live `session.queuedWakeups`, preserving any same-thread
+   * or different-thread replies coalesced into `session.queuedWakeups` while a flush was in flight (A50@8).
+   */
+  private retireFlushedWakeupBatch(session: AgentSession, frozenBatch: readonly WakeupEvent[]): void {
+    const sentWakeupIds = new Set<string>();
+    const sentMessageIds = new Set<string>();
+    for (const w of frozenBatch) {
+      sentWakeupIds.add(w.id);
+      if (w.messageId?.trim()) sentMessageIds.add(w.messageId.trim());
+      for (const m of w.messages ?? []) {
+        if (m.id?.trim()) sentMessageIds.add(m.id.trim());
+      }
+    }
+
+    const nextQueue: WakeupEvent[] = [];
+    for (const q of session.queuedWakeups) {
+      if (q.messages && q.messages.length > 0) {
+        const unsent = q.messages.filter((m) => {
+          const mid = m.id?.trim();
+          return mid ? !sentMessageIds.has(mid) : !sentWakeupIds.has(q.id);
+        });
+        if (unsent.length === 0) continue;
+        if (unsent.length === q.messages.length) {
+          nextQueue.push(q);
+        } else {
+          const last = unsent[unsent.length - 1]!;
+          nextQueue.push({
+            ...q,
+            messages: unsent.map((m) => ({ ...m })),
+            count: unsent.length,
+            messageId: last.id,
+            author: last.author || q.author,
+            summary: last.text.replace(/\s+/g, " ").trim().slice(0, 140) || q.summary,
+            receivedAt: last.createdAt || q.receivedAt,
+          });
+        }
+      } else {
+        const qMsgId = q.messageId?.trim();
+        if (sentWakeupIds.has(q.id) || (qMsgId && sentMessageIds.has(qMsgId))) {
+          continue;
+        }
+        nextQueue.push(q);
+      }
+    }
+    session.queuedWakeups = nextQueue;
+  }
+
   private async takePendingThreadNotes(
     sessionId: string,
-  ): Promise<{ text: string; commit(): void } | null> {
+  ): Promise<{
+    text: string;
+    beforeWrite(): void;
+    commit(status?: "dispatched" | "uncertain"): void;
+    release(): void;
+  } | null> {
+    this.promoteInterruptedSubmittingAssignments();
+    if (this.inFlightQueuedWakeupFlushes.has(sessionId)) return null;
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session || session.desiredState !== "running") return null;
     if (session.runtimeMode !== "protocol" || session.queuedWakeups.length === 0) return null;
+    if (
+      session.status === "quota_limited" ||
+      session.status === "crashed" ||
+      session.status === "stopped" ||
+      this.isSessionQuotaPaused(sessionId)
+    ) {
+      return null;
+    }
 
-    const takenAt = new Date().toISOString();
-    const taken = session.queuedWakeups.map((w) => ({
-      threadId: w.threadId,
-      channel: w.channel,
-      count: w.count ?? 1,
-    }));
-    const lastTaken = taken[taken.length - 1];
-    const text = await this.renderThreadNotes(session, session.queuedWakeups);
-    if (!text) return null;
+    // Claim in-flight flush ownership BEFORE awaiting `renderThreadNotes` so concurrent
+    // `reconcileRoleAssignmentsAndHeldQueue()` / `flushQueuedWakeups()` cannot steal or
+    // double-send this session's `queuedWakeups` while notes are being prepared (A50@9).
+    this.inFlightQueuedWakeupFlushes.add(sessionId);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.inFlightQueuedWakeupFlushes.delete(sessionId);
+    };
+
+    const batch = this.cloneWakeupBatch(session.queuedWakeups);
+    const lastTaken = batch[batch.length - 1];
+    let text: string;
+    try {
+      text = await this.renderThreadNotes(session, batch);
+    } catch (err) {
+      release();
+      throw err;
+    }
+
+    if (!text) {
+      release();
+      return null;
+    }
+
+    // Re-check live session eligibility AFTER `await renderThreadNotes` so if the session hit
+    // quota or crashed mid-render, we discard the stale frozen batch and release ownership
+    // instead of dispatching it to an unavailable cover (A50@9).
+    const liveSession = this.state.sessions.find((s) => s.id === sessionId);
+    const liveUnavailable =
+      !liveSession ||
+      liveSession.desiredState !== "running" ||
+      liveSession.status === "stopped" ||
+      liveSession.status === "quota_limited" ||
+      liveSession.status === "crashed" ||
+      this.isSessionQuotaPaused(sessionId) ||
+      isSessionUnavailableForPointPerson(liveSession, {
+        harnessQuotas: this.getMergedHarnessQuotas(),
+        probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+        disconnectedHosts: this.getDisconnectedHostAliases(),
+      }).unavailable;
+    if (liveUnavailable) {
+      release();
+      return null;
+    }
+
+    // Also ensure every role-addressed item in the frozen batch is still owned/present on this
+    // session (not already dispatched elsewhere).
+    const hasStaleRoleOwnership = batch.some((w) => {
+      if (!w.addressedToRole || !w.roleConversationId) return false;
+      const ids = this.extractRoleWakeupMessageIds(w);
+      return ids.some((msgId) => {
+        const key = this.roleAssignmentKey(w.roleConversationId!, msgId);
+        const existing = this.state.roleMessageAssignments?.[key];
+        if (
+          this.isTerminalRoleAssignmentStatus(existing?.status) ||
+          existing?.status === "submitting"
+        ) {
+          return true;
+        }
+        if (existing?.status === "reserved" && existing.sessionId !== sessionId) return true;
+        return !this.hasQueuedRoleMessageOnSession(sessionId, msgId);
+      });
+    });
+    if (hasStaleRoleOwnership) {
+      release();
+      return null;
+    }
 
     return {
       text,
-      commit: () => {
-        for (const t of taken) {
-          const idx = session.queuedWakeups.findIndex((w) => w.threadId === t.threadId);
-          if (idx < 0) continue;
-          const current = session.queuedWakeups[idx]!;
-          const remaining = (current.count ?? 1) - t.count;
-          if (remaining <= 0) {
-            session.queuedWakeups.splice(idx, 1);
-          } else {
-            current.count = remaining;
-            current.receivedAt = takenAt;
-          }
-        }
-        session.statusDetail = `Wakeup (${taken.length})`;
-        const distinctThreadIds = [
-          ...new Set(taken.map((t) => t.threadId.trim()).filter(Boolean)),
-        ];
-        if (lastTaken) {
-          session.activeBoardThreadId = lastTaken.threadId;
-          session.activeBoardThreadIds =
-            distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
-          session.activeBoardChannel = lastTaken.channel.trim().replace(/^#/, "") || undefined;
-        }
-        this.saveState();
-        this.broadcast({ type: "session.updated", session });
+      beforeWrite: () => {
+        this.markRoleWakeupsSubmitting(session.id, batch);
       },
+      commit: (status: "dispatched" | "uncertain" = "dispatched") => {
+        try {
+          this.retireFlushedWakeupBatch(session, batch);
+          for (const w of batch) {
+            this.markRoleWakeupDispatched(session.id, w, status);
+            if (w.addressedToRole) {
+              const ids: string[] = [wakeupOutboxKey(w)];
+              for (const m of w.messages ?? []) {
+                if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+              }
+              this.teleportCoordinator.recordDeliveredIds(session.id, ids);
+            }
+          }
+          if (status === "dispatched") {
+            session.statusDetail = `Wakeup (${batch.length})`;
+            const distinctThreadIds = [
+              ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
+            ];
+            if (lastTaken) {
+              session.activeBoardThreadId = lastTaken.threadId;
+              session.activeBoardThreadIds =
+                distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
+              session.activeBoardChannel =
+                lastTaken.channel.trim().replace(/^#/, "") || undefined;
+            }
+          }
+          this.saveState();
+          this.broadcast({ type: "session.updated", session });
+        } finally {
+          release();
+        }
+      },
+      release,
     };
   }
 
   async flushQueuedWakeups(sessionId: string): Promise<boolean> {
+    this.promoteInterruptedSubmittingAssignments();
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session) return false;
-    if (this.isSessionTeleportFenced(session)) return false;
-    const inProtocol = session.runtimeMode === "protocol";
-    const hasQueuedWakeups = session.queuedWakeups.length > 0;
-    const hasQueuedInteractiveDms =
-      !inProtocol && this.protocolManager.getQueuedCount(session.id) > 0;
-    if (!hasQueuedWakeups && !hasQueuedInteractiveDms) return false;
-    this.syncClaudeControlModel(session);
-    if (this.isSessionQuotaPaused(session.id)) return false;
-    if (inProtocol) {
-      if (
-        session.status !== "completed" ||
-        this.protocolManager.isBusy(session.id) ||
-        this.protocolManager.isDraining(session.id)
-      ) {
+    if (this.inFlightQueuedWakeupFlushes.has(sessionId)) return false;
+    this.inFlightQueuedWakeupFlushes.add(sessionId);
+    try {
+      if (this.isSessionTeleportFenced(session)) return false;
+      const inProtocol = session.runtimeMode === "protocol";
+      const hasQueuedWakeups = session.queuedWakeups.length > 0;
+      const hasQueuedInteractiveDms =
+        !inProtocol && this.protocolManager.getQueuedCount(session.id) > 0;
+      if (!hasQueuedWakeups && !hasQueuedInteractiveDms) return false;
+      this.syncClaudeControlModel(session);
+      if (this.isSessionQuotaPaused(session.id)) return false;
+      if (inProtocol) {
+        if (
+          session.status !== "completed" ||
+          this.protocolManager.isBusy(session.id) ||
+          this.protocolManager.isDraining(session.id)
+        ) {
+          return false;
+        }
+      } else {
+        if (session.status !== "completed" || session.attachedClients > 0) return false;
+        if (!(await this.tmux.hasSession(session.tmuxSession))) return false;
+        if (hasQueuedInteractiveDms) {
+          if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+            this.protocolManager.syncFromDisk(session, 160);
+            await this.tmux.killSession(session.tmuxSession);
+            session.runtimeMode = "protocol";
+            this.saveState();
+            this.broadcast({ type: "session.updated", session });
+            await this.protocolManager.drainQueue(session.id);
+            return true;
+          }
+          const queuedPrompts = this.protocolManager.takeQueuedPrompts(session.id);
+          if (queuedPrompts.length > 0) {
+            const combined = queuedPrompts.map((q) => q.text).join("\n\n");
+            await this.tmux.sendText(session.tmuxSession, combined, true);
+            session.status = "working";
+            session.lastActivityAt = new Date().toISOString();
+            this.saveState();
+            this.broadcast({ type: "session.updated", session });
+            return true;
+          }
+        }
+      }
+
+      // Deep-clone queued batch WITHOUT splicing or marking `"dispatched"` before native transport
+      // acceptance so (a) pre-acceptance transport errors stay retryable and (b) same-thread or
+      // different-thread replies coalesced into `session.queuedWakeups` while in flight are NEVER
+      // mutated into this batch or prematurely marked `"dispatched"` (A50@7, A50@8).
+      const batch = this.cloneWakeupBatch(session.queuedWakeups);
+      const distinctThreadIds = [
+        ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
+      ];
+      const activeThreadIds = distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
+      const lastBatch = batch[batch.length - 1];
+      const lastChannel = lastBatch?.channel.trim().replace(/^#/, "") || undefined;
+      const promptText = await this.renderThreadNotes(session, batch);
+
+      if (!promptText) {
+        this.retireFlushedWakeupBatch(session, batch);
+        this.saveState();
         return false;
       }
-    } else {
-      if (session.status !== "completed" || session.attachedClients > 0) return false;
-      if (!(await this.tmux.hasSession(session.tmuxSession))) return false;
-      if (hasQueuedInteractiveDms) {
-        if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
-          this.protocolManager.syncFromDisk(session, 160);
-          await this.tmux.killSession(session.tmuxSession);
-          session.runtimeMode = "protocol";
-          this.saveState();
-          this.broadcast({ type: "session.updated", session });
-          await this.protocolManager.drainQueue(session.id);
-          return true;
+
+      const commitFlushedBatch = (status: "dispatched" | "uncertain" = "dispatched") => {
+        // Retire ONLY the frozen sent message IDs from the live queue (preserving any newly arrived
+        // same-thread or different-thread wakeups), then persist `"dispatched"` / `"uncertain"` in
+        // `state.json` BEFORE clearing `workspace.json` `roleDelivery` markers.
+        this.retireFlushedWakeupBatch(session, batch);
+        for (const w of batch) {
+          this.markRoleWakeupDispatched(session.id, w, status);
+          if (w.addressedToRole) {
+            const ids: string[] = [wakeupOutboxKey(w)];
+            for (const m of w.messages ?? []) {
+              if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+            }
+            this.teleportCoordinator.recordDeliveredIds(session.id, ids);
+          }
         }
-        const queuedPrompts = this.protocolManager.takeQueuedPrompts(session.id);
-        if (queuedPrompts.length > 0) {
-          const combined = queuedPrompts.map((q) => q.text).join("\n\n");
-          await this.tmux.sendText(session.tmuxSession, combined, true);
-          session.status = "working";
-          session.lastActivityAt = new Date().toISOString();
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+      };
+
+      const hasRoleWakeups = batch.some((w) => w.addressedToRole && w.roleConversationId);
+      const flushSendOpts = hasRoleWakeups
+        ? { onBeforePromptWrite: () => this.markRoleWakeupsSubmitting(session.id, batch) }
+        : undefined;
+
+      if (inProtocol) {
+        const prevDetail = session.statusDetail;
+        const prevThreadId = session.activeBoardThreadId;
+        const prevThreadIds = session.activeBoardThreadIds;
+        const prevChannel = session.activeBoardChannel;
+        session.statusDetail = `Wakeup (${batch.length})`;
+        session.activeBoardThreadId = lastBatch?.threadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = lastChannel;
+        let sendRes:
+          | {
+              queued: boolean;
+              steered: boolean;
+              accepted?: boolean;
+              dispatchOutcome?: ProtocolDispatchOutcome;
+            }
+          | undefined;
+        try {
+          sendRes = await this.protocolManager.sendMessage(session, promptText, flushSendOpts);
+        } catch (err) {
+          session.statusDetail = prevDetail;
+          session.activeBoardThreadId = prevThreadId;
+          session.activeBoardThreadIds = prevThreadIds;
+          session.activeBoardChannel = prevChannel;
           this.saveState();
-          this.broadcast({ type: "session.updated", session });
-          return true;
+          throw err;
         }
+        if (sendRes?.dispatchOutcome === "uncertain") {
+          commitFlushedBatch("uncertain");
+          return false;
+        }
+        if (sendRes?.dispatchOutcome === "pre_prompt_failed" || sendRes?.accepted === false) {
+          session.statusDetail = prevDetail;
+          session.activeBoardThreadId = prevThreadId;
+          session.activeBoardThreadIds = prevThreadIds;
+          session.activeBoardChannel = prevChannel;
+          this.saveState();
+          return false;
+        }
+        commitFlushedBatch("dispatched");
+        return true;
       }
-    }
 
-    const batch = session.queuedWakeups.splice(0, session.queuedWakeups.length);
-    const distinctThreadIds = [
-      ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
-    ];
-    const activeThreadIds = distinctThreadIds.length > 0 ? distinctThreadIds : undefined;
-    const lastBatch = batch[batch.length - 1];
-    const lastChannel = lastBatch?.channel.trim().replace(/^#/, "") || undefined;
-    const promptText = await this.renderThreadNotes(session, batch);
+      if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+        await this.tmux.killSession(session.tmuxSession);
+        session.runtimeMode = "protocol";
+        session.statusDetail = `Wakeup (${batch.length})`;
+        session.activeBoardThreadId = lastBatch?.threadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = lastChannel;
+        this.saveState();
+        this.broadcast({ type: "session.updated", session });
+        let sendRes:
+          | {
+              queued: boolean;
+              steered: boolean;
+              accepted?: boolean;
+              dispatchOutcome?: ProtocolDispatchOutcome;
+            }
+          | undefined;
+        try {
+          sendRes = await this.protocolManager.sendMessage(session, promptText, flushSendOpts);
+        } catch (err) {
+          this.saveState();
+          throw err;
+        }
+        if (sendRes?.dispatchOutcome === "uncertain") {
+          commitFlushedBatch("uncertain");
+          return false;
+        }
+        if (sendRes?.dispatchOutcome === "pre_prompt_failed" || sendRes?.accepted === false) {
+          this.saveState();
+          return false;
+        }
+        commitFlushedBatch("dispatched");
+        return true;
+      }
 
-    if (!promptText) {
-      this.saveState();
-      return false;
-    }
-
-    if (inProtocol) {
+      if (!(await this.tmux.hasSession(session.tmuxSession))) {
+        return false;
+      }
+      const tmuxRoleKeys = batch.flatMap((w) =>
+        w.addressedToRole && w.roleConversationId
+          ? this.extractRoleWakeupMessageIds(w).map((id) =>
+              this.roleAssignmentKey(w.roleConversationId!, id),
+            )
+          : [],
+      );
+      for (const k of tmuxRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+      let tmuxWriteStarted = false;
+      try {
+        if (hasRoleWakeups) {
+          tmuxWriteStarted = true;
+          this.markRoleWakeupsSubmitting(session.id, batch);
+        }
+        await this.tmux.sendText(session.tmuxSession, promptText, true);
+      } catch (err) {
+        if (tmuxWriteStarted) {
+          commitFlushedBatch("uncertain");
+          return false;
+        }
+        this.saveState();
+        throw err;
+      } finally {
+        for (const k of tmuxRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+      }
+      session.status = "working";
       session.statusDetail = `Wakeup (${batch.length})`;
       session.activeBoardThreadId = lastBatch?.threadId;
       session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = lastChannel;
-      await this.protocolManager.sendMessage(session, promptText);
+      session.lastActivityAt = new Date().toISOString();
+      commitFlushedBatch("dispatched");
       return true;
+    } finally {
+      this.inFlightQueuedWakeupFlushes.delete(sessionId);
     }
-
-    if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
-      await this.tmux.killSession(session.tmuxSession);
-      session.runtimeMode = "protocol";
-      session.statusDetail = `Wakeup (${batch.length})`;
-      session.activeBoardThreadId = lastBatch?.threadId;
-      session.activeBoardThreadIds = activeThreadIds;
-      session.activeBoardChannel = lastChannel;
-      this.saveState();
-      this.broadcast({ type: "session.updated", session });
-      await this.protocolManager.sendMessage(session, promptText);
-      return true;
-    }
-
-    await this.tmux.sendText(session.tmuxSession, promptText, true);
-    session.status = "working";
-    session.statusDetail = `Wakeup (${batch.length})`;
-    session.activeBoardThreadId = lastBatch?.threadId;
-    session.activeBoardThreadIds = activeThreadIds;
-    session.activeBoardChannel = lastChannel;
-    session.lastActivityAt = new Date().toISOString();
-    this.saveState();
-    this.broadcast({ type: "session.updated", session });
-    return true;
   }
 
   private async buildHarnessLaunch(
@@ -13743,7 +16287,7 @@ export class Hq2Daemon {
         pid: process.pid,
         platform: process.platform,
         hostAlias: this.hostAlias,
-        capabilities: ["stdio-socket-bridge", "teleport-v1"],
+        capabilities: ["stdio-socket-bridge", "teleport-v1", "role.reconcileRemoteWakeup"],
         ...(this.previewMode
           ? {
               previewMode: true,
@@ -13912,6 +16456,8 @@ export class Hq2Daemon {
         );
       case "session.setAutoApprove":
         return this.setSessionAutoApprove(String(p.target), Boolean(p.enabled));
+      case "session.setNotificationsAllowed":
+        return this.setNotificationsAllowed(String(p.target ?? ""), Boolean(p.allowed));
       case "session.queueManage":
         return this.manageSessionQueue(
           String(p.target),
@@ -13924,17 +16470,43 @@ export class Hq2Daemon {
           allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),
         });
       case "session.wakeup":
-        return this.sendWakeupToSession(
-          String(p.sessionId ?? ""),
-          p.event as WakeupEvent,
-          typeof p.customPromptText === "string" ? p.customPromptText : undefined,
-          p.mirrorLocalRoot && typeof p.mirrorLocalRoot === "object"
-            ? (p.mirrorLocalRoot as {
-                conversationId: string;
-                rootMessage: import("../shared/protocol.js").BoardMessage;
-              })
-            : undefined,
-        );
+        return this.handleRemoteWakeupRpc({
+          sessionId: String(p.sessionId ?? ""),
+          event: p.event as WakeupEvent,
+          customPromptText: typeof p.customPromptText === "string" ? p.customPromptText : undefined,
+          mirrorLocalRoot:
+            p.mirrorLocalRoot && typeof p.mirrorLocalRoot === "object"
+              ? (p.mirrorLocalRoot as {
+                  conversationId: string;
+                  rootMessage: import("../shared/protocol.js").BoardMessage;
+                  messages?: import("../shared/protocol.js").BoardMessage[];
+                })
+              : undefined,
+          handoffId: typeof p.handoffId === "string" ? p.handoffId : undefined,
+          createdAtMs: typeof p.createdAtMs === "number" ? p.createdAtMs : undefined,
+          expiresAtMs: typeof p.expiresAtMs === "number" ? p.expiresAtMs : undefined,
+        });
+      case "role.reconcileRemoteWakeup":
+        return this.handleReconcileRemoteWakeupRpc({
+          handoffId: typeof p.handoffId === "string" ? p.handoffId : undefined,
+          sessionId: String(p.sessionId ?? ""),
+          event: p.event as WakeupEvent,
+          customPromptText: typeof p.customPromptText === "string" ? p.customPromptText : undefined,
+          mirrorLocalRoot:
+            p.mirrorLocalRoot && typeof p.mirrorLocalRoot === "object"
+              ? (p.mirrorLocalRoot as {
+                  conversationId: string;
+                  rootMessage: import("../shared/protocol.js").BoardMessage;
+                  messages?: import("../shared/protocol.js").BoardMessage[];
+                })
+              : undefined,
+          createdAtMs: typeof p.createdAtMs === "number" ? p.createdAtMs : undefined,
+          expiresAtMs: typeof p.expiresAtMs === "number" ? p.expiresAtMs : undefined,
+        });
+      case "role.ackRemoteReceipt":
+        return this.handleAckRemoteReceiptRpc({
+          key: typeof p.key === "string" ? p.key : undefined,
+        });
       case "session.nextWaiting": {
         const next = this.state.sessions.find((s) => s.status === "waiting_for_input");
         if (next) {
@@ -14278,12 +16850,14 @@ export class Hq2Daemon {
           String(p.conversationId ?? ""),
           typeof p.sessionId === "string" && p.sessionId.trim() ? p.sessionId.trim() : null,
         );
+        await this.reconcileRoleAssignmentsAndHeldQueue();
         this.broadcastSnapshot();
         return { ok: true };
       case "workspace.updatePointPersonRanking": {
         const next = this.workspaceStore.updatePointPersonRanking(
           p as Partial<PointPersonRankingConfig>,
         );
+        await this.reconcileRoleAssignmentsAndHeldQueue();
         this.broadcastSnapshot();
         return next;
       }
@@ -14731,6 +17305,9 @@ export class Hq2Daemon {
         });
       }
     }
+    if (this.started && !this.shuttingDown) {
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+    }
   }
 
   private ensureRemoteProxy(host: HostConfig, autoConnect = true): RemoteHostProxy {
@@ -14746,6 +17323,7 @@ export class Hq2Daemon {
         if (state.status === "connected") {
           void this.reconcileRemoteHost(host.alias, proxy);
         }
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       },
       onRemoteEvent: (alias, evt) => {
         if (evt.type === "snapshot") {
@@ -14810,6 +17388,7 @@ export class Hq2Daemon {
         .then((snap) => {
           this.applyRemoteSnapshot(host.alias, snap);
           void this.reconcileRemoteHost(host.alias, proxy);
+          void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
           this.broadcastSnapshot();
         })
         .catch(() => {});
@@ -14867,6 +17446,8 @@ export class Hq2Daemon {
     // Reconcile any unresolved teleport moves & stranded outboxes on BOTH local and remote host
     await this.teleportCoordinator.reconcilePendingMoves(alias).catch(() => {});
     await this.teleportCoordinator.reconcileRemotePendingMoves(alias, p).catch(() => {});
+    // Reconcile any `"uncertain"` remote role handoffs targeting this reconnected host (A50@13)
+    await this.reconcileUncertainRemoteRoleAssignments(alias, p).catch(() => {});
   }
 
   private requireRemoteProxy(alias: string): RemoteHostProxy {
@@ -15105,7 +17686,36 @@ export class Hq2Daemon {
           parsed.teleportDeliveredIds && typeof parsed.teleportDeliveredIds === "object"
             ? parsed.teleportDeliveredIds
             : undefined,
+        unassignedRoleQueue:
+          parsed.unassignedRoleQueue && typeof parsed.unassignedRoleQueue === "object"
+            ? parsed.unassignedRoleQueue
+            : undefined,
+        roleMessageAssignments:
+          parsed.roleMessageAssignments && typeof parsed.roleMessageAssignments === "object"
+            ? parsed.roleMessageAssignments
+            : undefined,
+        remoteWakeupReceipts:
+          parsed.remoteWakeupReceipts && typeof parsed.remoteWakeupReceipts === "object"
+            ? parsed.remoteWakeupReceipts
+            : undefined,
+        remoteWakeupReceiptWatermarkMs:
+          typeof parsed.remoteWakeupReceiptWatermarkMs === "number" &&
+          Number.isFinite(parsed.remoteWakeupReceiptWatermarkMs)
+            ? parsed.remoteWakeupReceiptWatermarkMs
+            : undefined,
       };
+      // Promote any leftover `"submitting"` remote wakeup receipts from an abruptly terminated
+      // remote daemon to `"uncertain"` on startup so a post-write crash never replays twice (A50@14).
+      if (loaded.remoteWakeupReceipts) {
+        const nowIso = new Date().toISOString();
+        for (const receipt of Object.values(loaded.remoteWakeupReceipts)) {
+          if (receipt && receipt.status === "submitting") {
+            receipt.status = "uncertain";
+            receipt.updatedAt = nowIso;
+            this.dirtyStartupState = true;
+          }
+        }
+      }
       if (this.reconcileLoadedWorkCleanups(loaded)) {
         this.dirtyStartupState = true;
       }

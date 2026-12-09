@@ -97,30 +97,65 @@ export interface ProtocolDriverCallbacks {
   ): void;
 }
 
+export interface StartTurnOptions {
+  /**
+   * Synchronous hook invoked AFTER session/thread/process setup has succeeded and IMMEDIATELY
+   * BEFORE the prompt RPC/frame is written to the child process stdin. Used to persist a
+   * write-ahead `"submitting"` receipt so abrupt daemon termination (`SIGKILL`) after the wire
+   * write never replays the prompt onto another agent.
+   */
+  onBeforePromptWrite?: () => void;
+}
+
 export interface ProtocolDriver {
   readonly transport: ProtocolTransportKind;
   readonly persistent: boolean;
   readonly supportsInterrupt: boolean;
   readonly supportsSteer: boolean;
   isAlive(): boolean;
-  startTurn(prompt: string): Promise<void>;
+  startTurn(prompt: string, opts?: StartTurnOptions): Promise<void>;
   /**
    * Attempts native in-place steering.
    * Returns `true` if accepted, `false` if unavailable/busy (caller should queue),
-   * or `{ rejected: true, error? }` if the driver already rejected the correction with a
-   * non-overlap error (caller must NOT queue and must NOT emit a success notice).
+   * `{ rejected: true, error? }` if the driver already rejected the correction with a
+   * non-overlap error (caller must NOT queue and must NOT emit a success notice), or
+   * `{ uncertain: true, error? }` if the steer frame/RPC was already written to stdin
+   * before the transport dropped/timed out (caller must NOT queue a duplicate).
    */
   steerTurn?(
     prompt: string,
     source?: UserMessageSource,
     steerSeq?: number,
-  ): Promise<boolean | { rejected: true; error?: string }>;
+    opts?: StartTurnOptions,
+  ): Promise<boolean | { rejected: true; error?: string } | { uncertain: true; error?: string }>;
   interruptTurn?(options?: { withdrawBackgroundRequests?: boolean }): Promise<boolean>;
   respondInteraction(
     interactionId: string,
     response: InteractionResponsePayload,
   ): boolean;
   stop(force?: boolean): Promise<void>;
+}
+
+const PRE_PROMPT_FAILURE_SYMBOL = Symbol.for("hq2.protocol.prePromptFailure");
+
+/**
+ * Marks an error as a definite pre-prompt failure thrown BEFORE any prompt frame/RPC
+ * was written to the child process stdin (e.g. handshake/auth/thread creation refusal or
+ * closed transport before writing). Only marked failures are safe for automatic retry;
+ * unmarked failures after prompt submission are treated as `"uncertain"`.
+ */
+export function markPrePromptFailure(err: unknown): Error {
+  const error = err instanceof Error ? err : new Error(String(err));
+  (error as Error & { [PRE_PROMPT_FAILURE_SYMBOL]?: boolean })[PRE_PROMPT_FAILURE_SYMBOL] = true;
+  return error;
+}
+
+export function isPrePromptFailure(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === "object" &&
+      (err as { [PRE_PROMPT_FAILURE_SYMBOL]?: unknown })[PRE_PROMPT_FAILURE_SYMBOL] === true,
+  );
 }
 
 export function defaultSpawnProcess(

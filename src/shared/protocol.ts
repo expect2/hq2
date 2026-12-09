@@ -64,6 +64,69 @@ export interface WakeupEvent {
   count?: number;
   /** Distinct authors across the coalesced events. */
   authors?: string[];
+  /** True when routed via default team/group point-person role (never explicit mention/DM/decision). */
+  addressedToRole?: boolean;
+  /** Owning conversation ID (`team:<id>` or `group:<id>`) when `addressedToRole` is true. */
+  roleConversationId?: string;
+}
+
+export interface HeldRoleMessage {
+  id: string;
+  conversationId: string;
+  channel: string;
+  threadId: string;
+  sourceMessageId: string;
+  author: string;
+  summary: string;
+  text: string;
+  createdAt: string;
+  receivedAt: string;
+  isHuman: boolean;
+}
+
+export const REMOTE_ROLE_HANDOFF_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export interface PendingRemoteRoleHandoff {
+  handoffId: string;
+  host: string;
+  sessionId: string;
+  event: WakeupEvent;
+  customPromptText?: string;
+  mirrorLocalRoot?: {
+    conversationId: string;
+    rootMessage: BoardMessage;
+    messages?: BoardMessage[];
+  };
+  createdAtMs: number;
+  expiresAtMs: number;
+  /** Whether the remote peer advertised `role.reconcileRemoteWakeup` when the initial wakeup left the hub. */
+  remoteReceiptCapableAtSend?: boolean;
+}
+
+export interface RoleMessageAssignment {
+  sessionId: string;
+  status: "reserved" | "submitting" | "dispatched" | "uncertain";
+  updatedAt: string;
+  /** Preserved while a remote `session.wakeup` handoff is `"submitting"` or `"uncertain"` so reconnect can reconcile it idempotently. */
+  pendingRemoteHandoff?: PendingRemoteRoleHandoff;
+}
+
+export type RemoteWakeupReceiptStatus =
+  | "submitting"
+  | "accepted"
+  | "pre_prompt_failed"
+  | "uncertain";
+
+export interface RemoteWakeupReceipt {
+  sessionId: string;
+  messageId: string;
+  threadId: string;
+  handoffId?: string;
+  status: RemoteWakeupReceiptStatus;
+  createdAtMs: number;
+  expiresAtMs: number;
+  updatedAt: string;
+  acked?: boolean;
 }
 
 export interface ImportedSessionProvenance {
@@ -840,6 +903,29 @@ export interface UpdateHq2ConfigParams {
   assistant?: Partial<AssistantConfig> | null;
   analytics?: Partial<AnalyticsConfig> | null;
   agyAutoApproveHq2Tools?: boolean | null;
+  quota?: Partial<QuotaConfig> | null;
+  notifications?: {
+    enabled?: boolean;
+    macosBanner?: boolean;
+    ntfy?: {
+      server?: string | null;
+      topic?: string | null;
+      /** Write-only replacement token: undefined or "" leaves stored token intact; null clears it; non-empty updates it. */
+      token?: string | null;
+    };
+    rateLimit?: {
+      maxPerHour?: number;
+    };
+  } | null;
+  board?: {
+    pollIntervalMs?: number | null;
+  } | null;
+  chatterLimit?: {
+    maxWakeups?: number;
+    windowMs?: number;
+  } | null;
+  /** Custom agent callsign pool (null or empty array resets to the built-in 73-name pool). */
+  callsigns?: string[] | null;
 }
 
 export interface RosterPresetMember {
@@ -981,6 +1067,14 @@ export interface Hq2DaemonState {
   teleportMoves?: Record<string, TeleportMoveRecord>;
   /** Durable per-session delivered outbox & Board message IDs (capped to 500 per session) for cross-host dedupe. */
   teleportDeliveredIds?: Record<string, string[]>;
+  /** Role-addressed messages waiting while all participants of a conversation are unavailable (persisted across restarts). */
+  unassignedRoleQueue?: Record<string, HeldRoleMessage[]>;
+  /** Single-assignee reservation/dispatch ledger keyed by `${conversationId}::${sourceMessageId}` (bounded to 500 entries). */
+  roleMessageAssignments?: Record<string, RoleMessageAssignment>;
+  /** Durable 4-state remote wakeup receipts keyed by `${sessionId}::${messageId}` (retained across the replay window). */
+  remoteWakeupReceipts?: Record<string, RemoteWakeupReceipt>;
+  /** Monotonic epoch-ms watermark of the newest evicted/expired remote wakeup receipt (blocks late replay). */
+  remoteWakeupReceiptWatermarkMs?: number;
 }
 
 export interface PersistedQueuedPrompt {
@@ -1001,6 +1095,29 @@ export interface DaemonSnapshot {
   hosts: HostRuntimeState[];
   harnesses: HarnessProbeResult[];
   harnessQuotas?: Record<string, HarnessQuotaState>;
+  /** Quota bucket keys (`<host>:<harness>[:<bucket>]`) currently running a post-reset recovery probe. */
+  probingQuotaKeys?: string[];
+  /** Effective quota configuration (for Settings UI). */
+  quotaConfig?: QuotaConfig;
+  /** Effective notifications summary (token omitted, `hasToken` indicator provided). */
+  notificationsConfig?: {
+    enabled?: boolean;
+    provider?: "ntfy";
+    macosBanner?: boolean;
+    maxPerHour?: number;
+    ntfyServer?: string;
+    ntfyTopic?: string;
+    hasToken?: boolean;
+  };
+  /** Effective Board polling interval in ms (default 2000). */
+  boardPollIntervalMs?: number;
+  /** Effective Board anti-loop chatter limit (default 8 wakeups per 300000ms). */
+  chatterLimit?: {
+    maxWakeups: number;
+    windowMs: number;
+  };
+  /** Custom callsign pool when configured in config.json. */
+  callsigns?: string[];
   defaultHarness?: HarnessId;
   /** Operator-configured `ide2` binary path from daemon launch settings (`--ide2-bin` or `HQ2_IDE2_BIN`), read-only. */
   ide2Bin?: string;

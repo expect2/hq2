@@ -20,11 +20,13 @@ import {
   extractPlanFromToolInput,
   extractProposedEditFromToolInput,
   killProcessTree,
+  markPrePromptFailure,
   parseUnifiedDiffPreview,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
+  type StartTurnOptions,
 } from "./types.js";
 import { detectQuotaSignalFromText } from "../quota.js";
 import { isAutoApprovableHq2Command } from "./hq2-command-allowlist.js";
@@ -621,16 +623,18 @@ export class AcpProtocolDriver implements ProtocolDriver {
     return effectiveModel;
   }
 
-  async startTurn(prompt: string): Promise<void> {
+  async startTurn(prompt: string, opts?: StartTurnOptions): Promise<void> {
     let sessionId: string;
     try {
       sessionId = await this.ensureSession();
     } catch (err) {
-      // Session startup failed: stop this child rather than leave it running unowned.
+      // Session startup failed before `session/prompt` was written: stop child and mark pre-prompt.
       await this.stop(true);
-      throw err;
+      throw markPrePromptFailure(err);
     }
-    if (!this.rpc) throw new Error("ACP transport closed");
+    if (!this.rpc || this.rpc.isClosed) {
+      throw markPrePromptFailure(new Error("ACP transport closed"));
+    }
 
     this.turnActive = true;
     this.cancellingTurn = false;
@@ -652,6 +656,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
     }
     this.resumePreamblePending = false;
 
+    opts?.onBeforePromptWrite?.();
+
     const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
       sessionId,
       prompt: [{ type: "text", text }],
@@ -672,13 +678,26 @@ export class AcpProtocolDriver implements ProtocolDriver {
     prompt: string,
     source?: UserMessageSource,
     steerSeq?: number,
-  ): Promise<boolean | { rejected: true; error?: string }> {
-    if (!this.rpc || !this.acpSessionId || !this.turnActive) return false;
+    opts?: StartTurnOptions,
+  ): Promise<boolean | { rejected: true; error?: string } | { uncertain: true; error?: string }> {
+    if (!this.rpc || this.rpc.isClosed || !this.acpSessionId || !this.turnActive) return false;
     if (this.pendingPermissions.size > 0) return false;
+    let writeTriggered = false;
     try {
-      let settled: boolean | { rejected: true; error?: string } | null = null;
-      let resolveOutcome!: (outcome: boolean | { rejected: true; error?: string }) => void;
-      const outcome = new Promise<boolean | { rejected: true; error?: string }>((resolve) => {
+      let settled:
+        | boolean
+        | { rejected: true; error?: string }
+        | { uncertain: true; error?: string }
+        | null = null;
+      let resolveOutcome!: (
+        outcome:
+          | boolean
+          | { rejected: true; error?: string }
+          | { uncertain: true; error?: string },
+      ) => void;
+      const outcome = new Promise<
+        boolean | { rejected: true; error?: string } | { uncertain: true; error?: string }
+      >((resolve) => {
         resolveOutcome = resolve;
       });
       const onHandoff = () => {
@@ -689,6 +708,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
       };
       this.handoffWaiters.add(onHandoff);
 
+      writeTriggered = true;
+      opts?.onBeforePromptWrite?.();
       const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
         sessionId: this.acpSessionId,
         prompt: [{ type: "text", text: prompt }],
@@ -704,11 +725,24 @@ export class AcpProtocolDriver implements ProtocolDriver {
         (err) => {
           if (settled === null) {
             // Explicit session-overlap refusal -> return `false` so sendMessage queues & replays once.
-            // Genuine input/provider error -> return `{ rejected: true, error }` so callers neither
+            // Transport drop/close without a JSON-RPC error code -> `{ uncertain: true }` so we never duplicate.
+            // Genuine input/provider JSON-RPC error -> `{ rejected: true, error }` so callers neither
             // queue nor emit a success receipt, while trackPromptRequest records the error once.
             const errMsg = err instanceof Error ? err.message : String(err);
-            const nextOutcome: boolean | { rejected: true; error?: string } =
-              isExplicitAcpOverlapRefusal(err) ? false : { rejected: true, error: errMsg };
+            const hasRpcCode = Boolean(
+              err &&
+                typeof err === "object" &&
+                "code" in err &&
+                typeof (err as { code?: unknown }).code === "number",
+            );
+            const nextOutcome:
+              | boolean
+              | { rejected: true; error?: string }
+              | { uncertain: true; error?: string } = isExplicitAcpOverlapRefusal(err)
+              ? false
+              : !hasRpcCode && /exited before|timed out|transport closed/i.test(errMsg)
+                ? { uncertain: true, error: errMsg }
+                : { rejected: true, error: errMsg };
             settled = nextOutcome;
             resolveOutcome(nextOutcome);
           }
@@ -727,7 +761,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const accepted = await Promise.race([
         outcome,
-        new Promise<boolean | { rejected: true; error?: string }>((resolve) => {
+        new Promise<
+          boolean | { rejected: true; error?: string } | { uncertain: true; error?: string }
+        >((resolve) => {
           timer = setTimeout(() => {
             if (settled === null) {
               settled = true;
@@ -739,7 +775,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
       if (timer) clearTimeout(timer);
       this.handoffWaiters.delete(onHandoff);
       return accepted;
-    } catch {
+    } catch (err) {
+      if (writeTriggered) {
+        return { uncertain: true, error: err instanceof Error ? err.message : String(err) };
+      }
       return false;
     }
   }
