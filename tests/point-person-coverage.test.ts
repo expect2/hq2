@@ -2726,4 +2726,219 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
       );
     },
   );
+
+  it.each(["normal", "request lost", "reply lost", "reply lost after remote flush"] as const)(
+    "Regression A50@13#1: reconciles remote role handoff after reconnect (%s)",
+    async (mode) => {
+      const hubHome = makeTempHome(`hq2-remote-reconn-hub-${mode.replace(/\s+/g, "-")}-`);
+      const remoteHome = makeTempHome(`hq2-remote-reconn-worker-${mode.replace(/\s+/g, "-")}-`);
+      const { team, fable, neon } = makeTrio();
+      const primary: AgentSession = {
+        ...fable,
+        id: "primary",
+        name: "primary",
+        runtimeMode: "protocol",
+        status: "quota_limited",
+      };
+      const cover: AgentSession = {
+        ...neon,
+        id: "cover",
+        name: "cover",
+        runtimeMode: "protocol",
+        status: "working",
+      };
+      seedState(hubHome, {
+        teams: [team],
+        sessions: [primary],
+        hosts: [{ alias: "builder", target: "fixture", addedAt: team.createdAt }],
+      });
+      seedState(remoteHome, { teams: [team], sessions: [cover] });
+
+      const { daemon: hub } = createTestDaemon(hubHome);
+      const { daemon: remote } = createTestDaemon(remoteHome);
+      const hubState = (hub as unknown as { state: Hq2DaemonState }).state;
+      const remoteState = (remote as unknown as { state: Hq2DaemonState }).state;
+      const livePrimary = hubState.sessions.find((s) => s.id === "primary")!;
+      const liveCover = remoteState.sessions.find((s) => s.id === "cover")!;
+
+      const hubDelivered: string[] = [];
+      const remoteDelivered: string[] = [];
+      vi.spyOn(
+        hub as unknown as { renderThreadNotes: () => Promise<string> },
+        "renderThreadNotes",
+      ).mockResolvedValue("Check handoff");
+      vi.spyOn(hub.protocolManager, "sendMessage").mockImplementation(async (s) => {
+        hubDelivered.push(s.id);
+        return { queued: false, steered: false };
+      });
+      vi.spyOn(
+        remote as unknown as { renderThreadNotes: () => Promise<string> },
+        "renderThreadNotes",
+      ).mockResolvedValue("Check handoff");
+      vi.spyOn(remote.protocolManager, "sendMessage").mockImplementation(async (s) => {
+        remoteDelivered.push(s.id);
+        return { queued: false, steered: false };
+      });
+
+      const hubTransport = hub as unknown as {
+        remoteProxies: Map<string, unknown>;
+        applyRemoteSnapshot: (alias: string, snap: DaemonSnapshot) => void;
+      };
+      let dropFirst = mode !== "normal";
+      const proxy = {
+        state: { alias: "builder", target: "fixture", status: "connected", harnesses: [] },
+        dispose() {},
+        call: async (name: string, params: unknown) => {
+          if (name === "session.wakeup" && dropFirst) {
+            dropFirst = false;
+            if (mode === "reply lost" || mode === "reply lost after remote flush") {
+              await remote.handleRpcRequest(name, params);
+            }
+            throw new Error("connection interrupted");
+          }
+          return remote.handleRpcRequest(name, params);
+        },
+      };
+      hubTransport.remoteProxies.set("builder", proxy);
+      hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+
+      const convId = teamConversationId(team.id);
+      hub.workspaceStore.setPointPerson(convId, livePrimary.id);
+
+      const post = await hub.sendLocalConversationPost({
+        conversationId: convId,
+        text: "Can whoever is covering check the handoff?",
+      });
+      const key = `${convId}::${post.message.id}`;
+
+      const queuedBeforeReconnect = liveCover.queuedWakeups.some(
+        (w) => w.messageId === post.message.id,
+      );
+      expect(queuedBeforeReconnect).toBe(mode !== "request lost");
+
+      // While offline, primary recovers — hub must NEVER reassign an uncertain remote handoff.
+      proxy.state.status = "offline";
+      livePrimary.status = "completed";
+      await hub.reconcileRoleAssignmentsAndHeldQueue();
+      expect(hubDelivered).toEqual([]);
+      if (mode !== "normal") {
+        expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+        expect(hubState.roleMessageAssignments?.[key]?.pendingRemoteHandoff?.host).toBe("builder");
+      }
+
+      // If remote already flushed before reconnect, its queuedWakeups will be empty at reconnect time,
+      // testing idempotent deduplication via remoteWakeupReceipts!
+      if (mode === "reply lost after remote flush") {
+        liveCover.status = "completed";
+        await remote.flushQueuedWakeups(liveCover.id);
+      }
+
+      // Remote host reconnects -> hub reconciles uncertain remote receipt!
+      proxy.state.status = "connected";
+      hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+      await hub.reconcileRemoteHost("builder", proxy as never);
+      await hub.reconcileRoleAssignmentsAndHeldQueue();
+
+      if (mode !== "reply lost after remote flush") {
+        liveCover.status = "completed";
+        await remote.flushQueuedWakeups(liveCover.id);
+      }
+
+      hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+      await hub.reconcileRemoteHost("builder", proxy as never);
+      await hub.reconcileRoleAssignmentsAndHeldQueue();
+
+      const recipients = [...hubDelivered, ...remoteDelivered];
+      const receipt = hubState.roleMessageAssignments?.[key];
+      expect(recipients).toEqual(["cover"]);
+      expect(receipt?.status).toBe("dispatched");
+      expect(receipt?.sessionId).toBe("cover");
+      expect(receipt?.pendingRemoteHandoff).toBeUndefined();
+      expect(
+        hub.workspaceStore.getLocalMessages(convId).find((m) => m.id === post.message.id)
+          ?.roleDelivery,
+      ).toBeUndefined();
+    },
+  );
+
+  it("Regression A50@13#2: absent queue row in snapshot while remote is unreachable keeps uncertain and never reassigns to primary", async () => {
+    const hubHome = makeTempHome("hq2-remote-unreachable-hub-");
+    const remoteHome = makeTempHome("hq2-remote-unreachable-worker-");
+    const { team, fable, neon } = makeTrio();
+    const primary: AgentSession = {
+      ...fable,
+      id: "primary",
+      name: "primary",
+      runtimeMode: "protocol",
+      status: "quota_limited",
+    };
+    const cover: AgentSession = {
+      ...neon,
+      id: "cover",
+      name: "cover",
+      runtimeMode: "protocol",
+      status: "working",
+    };
+    seedState(hubHome, {
+      teams: [team],
+      sessions: [primary],
+      hosts: [{ alias: "builder", target: "fixture", addedAt: team.createdAt }],
+    });
+    seedState(remoteHome, { teams: [team], sessions: [cover] });
+
+    const { daemon: hub } = createTestDaemon(hubHome);
+    const { daemon: remote } = createTestDaemon(remoteHome);
+    const hubState = (hub as unknown as { state: Hq2DaemonState }).state;
+    const livePrimary = hubState.sessions.find((s) => s.id === "primary")!;
+
+    const hubDelivered: string[] = [];
+    vi.spyOn(
+      hub as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue("Check handoff");
+    vi.spyOn(hub.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      hubDelivered.push(s.id);
+      return { queued: false, steered: false };
+    });
+
+    const hubTransport = hub as unknown as {
+      remoteProxies: Map<string, unknown>;
+      applyRemoteSnapshot: (alias: string, snap: DaemonSnapshot) => void;
+    };
+    const proxy = {
+      state: { alias: "builder", target: "fixture", status: "connected", harnesses: [] },
+      dispose() {},
+      call: async () => {
+        throw new Error("remote unreachable");
+      },
+    };
+    hubTransport.remoteProxies.set("builder", proxy);
+    hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+
+    const convId = teamConversationId(team.id);
+    hub.workspaceStore.setPointPerson(convId, livePrimary.id);
+
+    const post = await hub.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Check unreachable remote behavior",
+    });
+    const key = `${convId}::${post.message.id}`;
+
+    // Remote snapshot has an empty queue for `cover`, and RPC stays failing/unreachable.
+    livePrimary.status = "completed";
+    hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+    await hub.reconcileRemoteHost("builder", proxy as never);
+    await hub.reconcileRoleAssignmentsAndHeldQueue();
+
+    expect(hubDelivered).toEqual([]);
+    expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+    expect(hubState.roleMessageAssignments?.[key]?.sessionId).toBe("cover");
+    expect(hubState.roleMessageAssignments?.[key]?.pendingRemoteHandoff?.host).toBe("builder");
+
+    // Also offline with empty snapshot: still stays uncertain and does not reassign to primary.
+    proxy.state.status = "offline";
+    await hub.reconcileRoleAssignmentsAndHeldQueue();
+    expect(hubDelivered).toEqual([]);
+    expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+  });
 });

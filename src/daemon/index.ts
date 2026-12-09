@@ -61,8 +61,10 @@ import type {
   HarnessSettings,
   HeldRoleMessage,
   PendingInteractionSnapshotItem,
+  PendingRemoteRoleHandoff,
   PluginApprovalConfig,
   PluginApprovalResponse,
+  RemoteWakeupReceipt,
   RoleMessageAssignment,
   SetPairedHumansParams,
   SetPluginApprovalsParams,
@@ -398,6 +400,7 @@ export class Hq2Daemon {
   private readonly inFlightHeldMessageKeys = new Set<string>();
   private readonly inFlightQueuedWakeupFlushes = new Set<string>();
   private readonly inFlightRoleSubmittingKeys = new Set<string>();
+  private readonly inFlightRemoteRoleReconciles = new Set<string>();
   private roleReconcileInFlight = false;
   private roleReconcilePending = false;
   private readonly preToolUseSince = new Map<string, number>();
@@ -2065,13 +2068,23 @@ export class Hq2Daemon {
     return true;
   }
 
-  private markRoleWakeupsSubmitting(sessionId: string, events: readonly WakeupEvent[]): void {
+  private markRoleWakeupsSubmitting(
+    sessionId: string,
+    events: readonly WakeupEvent[],
+    remoteHandoffMeta?: Omit<PendingRemoteRoleHandoff, "event">,
+  ): void {
     const assignments = (this.state.roleMessageAssignments ??= {});
     const nowIso = new Date().toISOString();
     let changed = false;
     for (const event of events) {
       if (!event.addressedToRole || !event.roleConversationId) continue;
       const convId = event.roleConversationId;
+      const pendingRemoteHandoff: PendingRemoteRoleHandoff | undefined = remoteHandoffMeta
+        ? {
+            ...remoteHandoffMeta,
+            event: this.cloneWakeupEvent(event),
+          }
+        : undefined;
       for (const msgId of this.extractRoleWakeupMessageIds(event)) {
         const key = this.roleAssignmentKey(convId, msgId);
         const existing = assignments[key];
@@ -2082,6 +2095,7 @@ export class Hq2Daemon {
           sessionId,
           status: "submitting",
           updatedAt: nowIso,
+          ...(pendingRemoteHandoff ? { pendingRemoteHandoff } : {}),
         };
         changed = true;
       }
@@ -2092,12 +2106,268 @@ export class Hq2Daemon {
     }
   }
 
+  private remoteWakeupReceiptKey(sessionId: string, messageId: string): string {
+    return `${sessionId}::${messageId}`;
+  }
+
+  private pruneRemoteWakeupReceipts(): void {
+    const map = this.state.remoteWakeupReceipts;
+    if (!map) return;
+    const entries = Object.entries(map);
+    if (entries.length <= 500) return;
+    entries.sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+    const trimmed: Record<string, RemoteWakeupReceipt> = {};
+    for (const [k, v] of entries.slice(entries.length - 500)) {
+      trimmed[k] = v;
+    }
+    this.state.remoteWakeupReceipts = trimmed;
+  }
+
+  private recordRemoteWakeupReceipts(
+    sessionId: string,
+    event: WakeupEvent,
+    messageIds: readonly string[],
+  ): void {
+    if (messageIds.length === 0) return;
+    const receipts = (this.state.remoteWakeupReceipts ??= {});
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    for (const msgId of messageIds) {
+      const key = this.remoteWakeupReceiptKey(sessionId, msgId);
+      if (!receipts[key]) {
+        receipts[key] = {
+          sessionId,
+          messageId: msgId,
+          threadId: event.threadId,
+          status: "accepted",
+          updatedAt: nowIso,
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.pruneRemoteWakeupReceipts();
+      this.saveState();
+    }
+  }
+
+  private hasRemoteWakeupAcceptedLocally(
+    sessionId: string,
+    event: WakeupEvent,
+    messageId: string,
+  ): boolean {
+    const cleanId = messageId.trim();
+    if (!cleanId) return false;
+    if (this.state.remoteWakeupReceipts?.[this.remoteWakeupReceiptKey(sessionId, cleanId)]) {
+      return true;
+    }
+    if (this.hasQueuedRoleMessageOnSession(sessionId, cleanId)) {
+      return true;
+    }
+    if (this.teleportCoordinator.hasDeliveredId(sessionId, `board:${cleanId}`)) {
+      return true;
+    }
+    if (event.addressedToRole && event.roleConversationId) {
+      const roleKey = this.roleAssignmentKey(event.roleConversationId, cleanId);
+      if (this.isTerminalRoleAssignmentStatus(this.state.roleMessageAssignments?.[roleKey]?.status)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Idempotent remote `session.wakeup` RPC handler (A50@13):
+   * - If every source `messageId` was already accepted/queued/delivered on this remote daemon,
+   *   records/ensures its durable `remoteWakeupReceipts` entry and returns `{ ok: true, accepted: true, duplicate: true }`
+   *   without enqueueing or dispatching a second copy.
+   * - Otherwise dispatches via `sendWakeupToSession()` and persists durable acceptance receipts.
+   */
+  private async handleRemoteWakeupRpc(params: {
+    sessionId: string;
+    event: WakeupEvent;
+    customPromptText?: string;
+    mirrorLocalRoot?: {
+      conversationId: string;
+      rootMessage: import("../shared/protocol.js").BoardMessage;
+      messages?: import("../shared/protocol.js").BoardMessage[];
+    };
+    idempotent?: boolean;
+  }): Promise<{
+    delivered: boolean;
+    steered?: boolean;
+    queued: boolean;
+    uncertain?: boolean;
+    rejected?: boolean;
+    error?: string;
+    alreadyClaimed?: "delivering" | "delivered" | "queued";
+    ok?: boolean;
+    accepted?: boolean;
+    duplicate?: boolean;
+  }> {
+    const { sessionId, event, customPromptText, mirrorLocalRoot } = params;
+    const messageIds = this.extractRoleWakeupMessageIds(event);
+    if (
+      messageIds.length > 0 &&
+      messageIds.every((id) => this.hasRemoteWakeupAcceptedLocally(sessionId, event, id))
+    ) {
+      this.recordRemoteWakeupReceipts(sessionId, event, messageIds);
+      return {
+        delivered: false,
+        queued: false,
+        alreadyClaimed: "delivered",
+        ok: true,
+        accepted: true,
+        duplicate: true,
+      };
+    }
+
+    const res = await this.sendWakeupToSession(sessionId, event, customPromptText, mirrorLocalRoot);
+    const accepted = Boolean(
+      res.delivered ||
+        res.steered ||
+        res.queued ||
+        res.uncertain ||
+        res.rejected ||
+        res.alreadyClaimed,
+    );
+    if (accepted) {
+      this.recordRemoteWakeupReceipts(sessionId, event, messageIds);
+      return {
+        ...res,
+        ok: true,
+        accepted: true,
+        ...(res.alreadyClaimed ? { duplicate: true } : {}),
+      };
+    }
+    return res;
+  }
+
+  /**
+   * Reconciles hub-side `"uncertain"` remote role handoffs when a remote host reconnects (A50@13).
+   * - Positive snapshot evidence (`session.queuedWakeups` contains `msgId` on a connected host)
+   *   immediately settles the assignment to `"dispatched"` without extra wakeup RPCs.
+   * - Otherwise sends an idempotent `session.wakeup` RPC to the original remote host using the
+   *   durable `pendingRemoteHandoff` payload.
+   * - An absent queue row while offline or unreachable NEVER settles or reassigns to local primary.
+   */
+  private async reconcileUncertainRemoteRoleAssignments(
+    alias?: string,
+    proxyOverride?: RemoteHostProxy,
+  ): Promise<boolean> {
+    const map = this.state.roleMessageAssignments;
+    if (!map) return false;
+    const candidates = Object.entries(map).filter(([, a]) => {
+      if (a.status !== "uncertain" || !a.pendingRemoteHandoff) return false;
+      if (alias && a.pendingRemoteHandoff.host !== alias) return false;
+      return true;
+    });
+    if (candidates.length === 0) return false;
+
+    let changed = false;
+    for (const [key] of candidates) {
+      const live = this.state.roleMessageAssignments?.[key];
+      if (!live || live.status !== "uncertain" || !live.pendingRemoteHandoff) continue;
+      if (this.inFlightRemoteRoleReconciles.has(key)) continue;
+
+      const handoff = live.pendingRemoteHandoff;
+      const host = handoff.host;
+      const proxy =
+        alias && host === alias && proxyOverride ? proxyOverride : this.remoteProxies.get(host);
+      if (!proxy || proxy.state.status !== "connected") continue;
+
+      const sep = key.indexOf("::");
+      const convId = sep > 0 ? key.slice(0, sep) : "";
+      const msgId = sep > 0 ? key.slice(sep + 2) : "";
+      if (!convId || !msgId) continue;
+
+      const settleDispatched = () => {
+        const current = this.state.roleMessageAssignments?.[key];
+        if (!current) return;
+        current.sessionId = handoff.sessionId;
+        current.status = "dispatched";
+        current.updatedAt = new Date().toISOString();
+        delete current.pendingRemoteHandoff;
+        this.removeHeldRoleMessageById(convId, msgId);
+        this.saveState();
+        this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+        changed = true;
+      };
+
+      // (a) Positive evidence in the fresh remote snapshot: target session already holds `msgId` in queuedWakeups!
+      const snap = this.remoteSnapshots.get(host);
+      const remoteSession = snap?.sessions.find((s) => s.id === handoff.sessionId);
+      const hasPositiveSnapshotProof = Boolean(
+        remoteSession?.queuedWakeups.some(
+          (w) =>
+            w.messageId?.trim() === msgId ||
+            Boolean(w.messages?.some((m) => m.id?.trim() === msgId)),
+        ),
+      );
+      if (hasPositiveSnapshotProof) {
+        settleDispatched();
+        continue;
+      }
+
+      // (b) Connected host without positive snapshot queue evidence (either request was lost before
+      // remote handler ran, or remote already flushed the item before reconnect): reconcile via
+      // idempotent `session.wakeup` RPC against the original remote owner.
+      this.inFlightRemoteRoleReconciles.add(key);
+      try {
+        const res = await proxy.call<{
+          delivered?: boolean;
+          steered?: boolean;
+          queued?: boolean;
+          uncertain?: boolean;
+          rejected?: boolean;
+          alreadyClaimed?: "delivering" | "delivered" | "queued";
+          ok?: boolean;
+          accepted?: boolean;
+          duplicate?: boolean;
+        }>("session.wakeup", {
+          sessionId: handoff.sessionId,
+          event: handoff.event,
+          customPromptText: handoff.customPromptText,
+          mirrorLocalRoot: handoff.mirrorLocalRoot,
+          idempotent: true,
+        });
+        const settled = Boolean(
+          res &&
+            (res.ok === true ||
+              res.accepted === true ||
+              res.delivered ||
+              res.steered ||
+              res.queued ||
+              res.rejected ||
+              res.alreadyClaimed),
+        );
+        if (settled) {
+          settleDispatched();
+        }
+      } catch {
+        // Transport failed again: keep `status: "uncertain"` and retain `pendingRemoteHandoff`.
+      } finally {
+        this.inFlightRemoteRoleReconciles.delete(key);
+      }
+    }
+
+    if (changed) {
+      this.broadcastSnapshot();
+    }
+    return changed;
+  }
+
   private pruneRoleMessageAssignments(): void {
     const map = this.state.roleMessageAssignments;
     if (!map) return;
     const entries = Object.entries(map);
     if (entries.length <= 500) return;
-    entries.sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+    entries.sort((a, b) => {
+      const aPending = a[1].pendingRemoteHandoff ? 1 : 0;
+      const bPending = b[1].pendingRemoteHandoff ? 1 : 0;
+      if (aPending !== bPending) return aPending - bPending;
+      return a[1].updatedAt.localeCompare(b[1].updatedAt);
+    });
     const evictCount = entries.length - 500;
     for (const [evictedKey, evictedVal] of entries.slice(0, evictCount)) {
       if (this.isTerminalRoleAssignmentStatus(evictedVal.status)) {
@@ -2235,10 +2505,13 @@ export class Hq2Daemon {
     for (const msgId of rawIds) {
       const key = this.roleAssignmentKey(convId, msgId);
       if (!(assignments[key]?.status === "dispatched" && status === "uncertain")) {
+        const preservedHandoff =
+          status === "uncertain" ? assignments[key]?.pendingRemoteHandoff : undefined;
         assignments[key] = {
           sessionId,
           status,
           updatedAt: nowIso,
+          ...(preservedHandoff ? { pendingRemoteHandoff: preservedHandoff } : {}),
         };
       }
       this.removeHeldRoleMessageById(convId, msgId);
@@ -2642,6 +2915,9 @@ export class Hq2Daemon {
       do {
         this.roleReconcilePending = false;
         let stateChanged = this.promoteInterruptedSubmittingAssignments();
+        if (await this.reconcileUncertainRemoteRoleAssignments()) {
+          stateChanged = true;
+        }
         if (this.extractUnstartedRoleWakeupsToHeldQueue()) {
           stateChanged = true;
         }
@@ -10339,7 +10615,12 @@ export class Hq2Daemon {
       try {
         if (remoteRoleKeys.length > 0) {
           remoteSubmitted = true;
-          this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent]);
+          this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent], {
+            host: resolved.remoteHost,
+            sessionId: resolved.session.id,
+            ...(customPromptText !== undefined ? { customPromptText } : {}),
+            ...(mirrorLocalRoot ? { mirrorLocalRoot } : {}),
+          });
         }
         const remoteRes = await proxy.call<{
           delivered: boolean;
@@ -10348,6 +10629,9 @@ export class Hq2Daemon {
           uncertain?: boolean;
           rejected?: boolean;
           alreadyClaimed?: "delivering" | "delivered" | "queued";
+          ok?: boolean;
+          accepted?: boolean;
+          duplicate?: boolean;
           error?: string;
         }>("session.wakeup", {
           sessionId: resolved.session.id,
@@ -15777,17 +16061,20 @@ export class Hq2Daemon {
           allowInterrupt: p.allowInterrupt === undefined ? true : Boolean(p.allowInterrupt),
         });
       case "session.wakeup":
-        return this.sendWakeupToSession(
-          String(p.sessionId ?? ""),
-          p.event as WakeupEvent,
-          typeof p.customPromptText === "string" ? p.customPromptText : undefined,
-          p.mirrorLocalRoot && typeof p.mirrorLocalRoot === "object"
-            ? (p.mirrorLocalRoot as {
-                conversationId: string;
-                rootMessage: import("../shared/protocol.js").BoardMessage;
-              })
-            : undefined,
-        );
+        return this.handleRemoteWakeupRpc({
+          sessionId: String(p.sessionId ?? ""),
+          event: p.event as WakeupEvent,
+          customPromptText: typeof p.customPromptText === "string" ? p.customPromptText : undefined,
+          mirrorLocalRoot:
+            p.mirrorLocalRoot && typeof p.mirrorLocalRoot === "object"
+              ? (p.mirrorLocalRoot as {
+                  conversationId: string;
+                  rootMessage: import("../shared/protocol.js").BoardMessage;
+                  messages?: import("../shared/protocol.js").BoardMessage[];
+                })
+              : undefined,
+          idempotent: p.idempotent === true,
+        });
       case "session.nextWaiting": {
         const next = this.state.sessions.find((s) => s.status === "waiting_for_input");
         if (next) {
@@ -16727,6 +17014,8 @@ export class Hq2Daemon {
     // Reconcile any unresolved teleport moves & stranded outboxes on BOTH local and remote host
     await this.teleportCoordinator.reconcilePendingMoves(alias).catch(() => {});
     await this.teleportCoordinator.reconcileRemotePendingMoves(alias, p).catch(() => {});
+    // Reconcile any `"uncertain"` remote role handoffs targeting this reconnected host (A50@13)
+    await this.reconcileUncertainRemoteRoleAssignments(alias, p).catch(() => {});
   }
 
   private requireRemoteProxy(alias: string): RemoteHostProxy {
@@ -16972,6 +17261,10 @@ export class Hq2Daemon {
         roleMessageAssignments:
           parsed.roleMessageAssignments && typeof parsed.roleMessageAssignments === "object"
             ? parsed.roleMessageAssignments
+            : undefined,
+        remoteWakeupReceipts:
+          parsed.remoteWakeupReceipts && typeof parsed.remoteWakeupReceipts === "object"
+            ? parsed.remoteWakeupReceipts
             : undefined,
       };
       if (this.reconcileLoadedWorkCleanups(loaded)) {

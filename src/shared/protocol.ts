@@ -84,9 +84,31 @@ export interface HeldRoleMessage {
   isHuman: boolean;
 }
 
+export interface PendingRemoteRoleHandoff {
+  host: string;
+  sessionId: string;
+  event: WakeupEvent;
+  customPromptText?: string;
+  mirrorLocalRoot?: {
+    conversationId: string;
+    rootMessage: BoardMessage;
+    messages?: BoardMessage[];
+  };
+}
+
 export interface RoleMessageAssignment {
   sessionId: string;
   status: "reserved" | "submitting" | "dispatched" | "uncertain";
+  updatedAt: string;
+  /** Preserved while a remote `session.wakeup` handoff is `"submitting"` or `"uncertain"` so reconnect can reconcile it idempotently. */
+  pendingRemoteHandoff?: PendingRemoteRoleHandoff;
+}
+
+export interface RemoteWakeupReceipt {
+  sessionId: string;
+  messageId: string;
+  threadId: string;
+  status: "accepted";
   updatedAt: string;
 }
 
@@ -1032,6 +1054,8 @@ export interface Hq2DaemonState {
   unassignedRoleQueue?: Record<string, HeldRoleMessage[]>;
   /** Single-assignee reservation/dispatch ledger keyed by `${conversationId}::${sourceMessageId}` (bounded to 500 entries). */
   roleMessageAssignments?: Record<string, RoleMessageAssignment>;
+  /** Durable idempotent receipts on a remote daemon keyed by `${sessionId}::${messageId}` (bounded to 500 entries). */
+  remoteWakeupReceipts?: Record<string, RemoteWakeupReceipt>;
 }
 
 export interface PersistedQueuedPrompt {
