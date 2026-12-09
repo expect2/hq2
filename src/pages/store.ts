@@ -113,8 +113,40 @@ export interface PageAuthorityStoreOptions {
   /** Invoked whenever a page state changes (for live WS broadcast). */
   onPageEvent?: (
     pageId: string,
-    event: { type: string; seq: number; docGeneration: number; payload?: unknown },
+    event: {
+      type: string;
+      seq: number;
+      docGeneration: number;
+      payload?: unknown;
+      yjsUpdateBase64?: string;
+    },
   ) => void;
+  /** Invoked after durable commit whenever Ask tasks produce PostCommitDispatchIntents. */
+  onDispatchIntents?: (intents: PostCommitDispatchIntent[]) => void;
+}
+
+export interface AskDispatchContext {
+  pageId: string;
+  title: string;
+  seq: number;
+  docGeneration: number;
+  ask: PageAsk;
+  targetBlocks: Array<{
+    blockId: string;
+    type: PageBlock["type"];
+    version: number;
+    excerpt: string;
+  }>;
+  targetTable?: {
+    blockId: string;
+    tableId: string;
+    title?: string;
+    columns: Array<{ colId: string; name: string; type: TableColumnType; options?: string[] }>;
+    rows: Array<{
+      rowId: string;
+      cells: Record<string, { value: unknown; version: number }>;
+    }>;
+  };
 }
 
 export interface PageApplyInternalOptions {
@@ -428,7 +460,284 @@ function validateCellValueForType(value: unknown, colType: TableColumnType, opti
  *
  * Authoritative metadata (members, proposals, tasks, revisions, audit) is NEVER stored in the Y.Doc.
  */
-function writeStateToYDoc(doc: Y.Doc, state: PageDocumentState, origin = "authority"): void {
+function isProseBlock(block: PageBlock): boolean {
+  return (
+    block.type === "paragraph" ||
+    block.type === "heading" ||
+    block.type === "list" ||
+    block.type === "code"
+  );
+}
+
+function getXmlTextPlain(t: Y.XmlText): string {
+  let out = "";
+  const delta = t.toDelta() as Array<{ insert?: unknown }>;
+  for (const op of delta) {
+    if (typeof op.insert === "string") {
+      out += op.insert;
+    } else if (op.insert instanceof Y.XmlElement) {
+      if (op.insert.nodeName === "hardBreak") out += "\n";
+      else out += getXmlElementPlainText(op.insert);
+    }
+  }
+  return out;
+}
+
+function getXmlElementPlainText(el: Y.XmlElement): string {
+  let out = "";
+  for (let i = 0; i < el.length; i++) {
+    const child = el.get(i);
+    if (child instanceof Y.XmlText) out += getXmlTextPlain(child);
+    else if (child instanceof Y.XmlElement) {
+      if (child.nodeName === "hardBreak") out += "\n";
+      else out += getXmlElementPlainText(child);
+    }
+  }
+  return out;
+}
+
+function serializeXmlElementDeep(el: Y.XmlElement): string {
+  const parts: string[] = [];
+  for (let i = 0; i < el.length; i++) {
+    const child = el.get(i);
+    if (child instanceof Y.XmlText) {
+      parts.push(JSON.stringify(child.toDelta()));
+    } else if (child instanceof Y.XmlElement) {
+      parts.push(
+        `${child.nodeName}:${JSON.stringify(child.getAttributes())}:${serializeXmlElementDeep(child)}`,
+      );
+    }
+  }
+  return parts.join(",");
+}
+
+function serializeXmlFragmentSignature(frag: Y.XmlFragment): string {
+  const parts: string[] = [];
+  for (let i = 0; i < frag.length; i++) {
+    const child = frag.get(i);
+    if (child instanceof Y.XmlElement) {
+      parts.push(
+        `${child.nodeName}:${JSON.stringify(child.getAttributes())}:${serializeXmlElementDeep(child)}`,
+      );
+    } else if (child instanceof Y.XmlText) {
+      parts.push(JSON.stringify(child.toDelta()));
+    }
+  }
+  return parts.join("|");
+}
+
+function setXmlElementPlainText(el: Y.XmlElement, text: string): void {
+  if (el.length === 1 && el.get(0) instanceof Y.XmlText) {
+    const t = el.get(0) as Y.XmlText;
+    if (t.toString() !== text) {
+      t.delete(0, t.length);
+      if (text) t.insert(0, text);
+    }
+    return;
+  }
+  if (el.length > 0) el.delete(0, el.length);
+  if (text) {
+    const t = new Y.XmlText();
+    t.insert(0, text);
+    el.insert(0, [t]);
+  }
+}
+
+function expectedXmlNodeNameForBlock(block: PageBlock): string {
+  if (block.type === "heading") return "heading";
+  if (block.type === "code") return "codeBlock";
+  if (block.type === "list") return block.ordered ? "orderedList" : "bulletList";
+  if (block.type === "paragraph") return "paragraph";
+  return "hq2StructuredBlock";
+}
+
+function buildXmlElementForBlock(block: PageBlock): Y.XmlElement {
+  const setAttr = (el: Y.XmlElement, key: string, val: unknown) => {
+    (el as unknown as { setAttribute(k: string, v: unknown): void }).setAttribute(key, val);
+  };
+  if (!isProseBlock(block)) {
+    const el = new Y.XmlElement("hq2StructuredBlock");
+    setAttr(el, "blockId", block.blockId);
+    setAttr(el, "blockType", block.type);
+    return el;
+  }
+  if (block.type === "heading") {
+    const el = new Y.XmlElement("heading");
+    setAttr(el, "level", block.level);
+    setAttr(el, "blockId", block.blockId);
+    if (block.text) {
+      const t = new Y.XmlText();
+      t.insert(0, block.text);
+      el.insert(0, [t]);
+    }
+    return el;
+  }
+  if (block.type === "code") {
+    const el = new Y.XmlElement("codeBlock");
+    setAttr(el, "blockId", block.blockId);
+    if (block.language) setAttr(el, "language", block.language);
+    if (block.code) {
+      const t = new Y.XmlText();
+      t.insert(0, block.code);
+      el.insert(0, [t]);
+    }
+    return el;
+  }
+  if (block.type === "list") {
+    const el = new Y.XmlElement(block.ordered ? "orderedList" : "bulletList");
+    setAttr(el, "blockId", block.blockId);
+    const items = block.items.map((itemText) => {
+      const li = new Y.XmlElement("listItem");
+      const p = new Y.XmlElement("paragraph");
+      if (itemText) {
+        const t = new Y.XmlText();
+        t.insert(0, itemText);
+        p.insert(0, [t]);
+      }
+      li.insert(0, [p]);
+      return li;
+    });
+    if (items.length > 0) el.insert(0, items);
+    return el;
+  }
+  // paragraph
+  const el = new Y.XmlElement("paragraph");
+  setAttr(el, "blockId", block.blockId);
+  if (block.type === "paragraph" && block.text) {
+    const t = new Y.XmlText();
+    t.insert(0, block.text);
+    el.insert(0, [t]);
+  }
+  return el;
+}
+
+/**
+ * Surgically synchronizes authoritative `state.blocks` (both prose AND inline structured blocks)
+ * into Tiptap's collaborative `Y.XmlFragment("default")` in exact document order.
+ *
+ * CRITICAL INVARIANT (A68@3 #4): NEVER recreate or mutate an existing prose `Y.XmlElement`
+ * whose `blockId` still exists and whose plain text (and heading level / list items / code)
+ * is unchanged — preserving all rich-text marks (`bold`, `italic`, `code`, links) 100% intact!
+ */
+function syncBlocksToXmlFragment(doc: Y.Doc, blocks: PageBlock[]): void {
+  const frag = doc.getXmlFragment("default");
+  doc.getMap("meta").set("xmlFragmentInitialized", true);
+  const desiredIds = new Set(blocks.map((b) => b.blockId));
+
+  // 1. Remove elements whose blockId was deleted (or non-element / duplicate blockId nodes)
+  const seenIds = new Set<string>();
+  const toDelete: number[] = [];
+  for (let i = 0; i < frag.length; i++) {
+    const child = frag.get(i);
+    if (!(child instanceof Y.XmlElement)) {
+      toDelete.push(i);
+      continue;
+    }
+    const bid = String(child.getAttribute("blockId") ?? "");
+    if (!bid || !desiredIds.has(bid) || seenIds.has(bid)) {
+      toDelete.push(i);
+      continue;
+    }
+    seenIds.add(bid);
+  }
+  for (let k = toDelete.length - 1; k >= 0; k--) {
+    frag.delete(toDelete[k]!, 1);
+  }
+
+  // Helper to locate a blockId's current index in frag
+  const findIndexByBlockId = (blockId: string, fromIdx = 0): number => {
+    for (let j = fromIdx; j < frag.length; j++) {
+      const c = frag.get(j);
+      if (c instanceof Y.XmlElement && String(c.getAttribute("blockId") ?? "") === blockId) {
+        return j;
+      }
+    }
+    return -1;
+  };
+
+  // 2. Walk desired blocks in exact document order, inserting/updating ONLY what changed
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i]!;
+    const expectedName = expectedXmlNodeNameForBlock(blk);
+    const cur = i < frag.length ? frag.get(i) : null;
+
+    if (
+      cur instanceof Y.XmlElement &&
+      String(cur.getAttribute("blockId") ?? "") === blk.blockId
+    ) {
+      // Exact slot match! Check nodeName (allowing taskList for unordered list)
+      const nameCompatible =
+        cur.nodeName === expectedName ||
+        (blk.type === "list" && !blk.ordered && cur.nodeName === "taskList") ||
+        (blk.type === "paragraph" && cur.nodeName === "blockquote");
+
+      if (!nameCompatible) {
+        frag.delete(i, 1);
+        frag.insert(i, [buildXmlElementForBlock(blk)]);
+        continue;
+      }
+
+      if (!isProseBlock(blk)) {
+        if (cur.getAttribute("blockType") !== blk.type) {
+          (cur as unknown as { setAttribute(k: string, v: unknown): void }).setAttribute(
+            "blockType",
+            blk.type,
+          );
+        }
+        continue;
+      }
+
+      if (blk.type === "paragraph") {
+        if (getXmlElementPlainText(cur) !== blk.text) {
+          setXmlElementPlainText(cur, blk.text);
+        }
+      } else if (blk.type === "heading") {
+        if (Number(cur.getAttribute("level")) !== blk.level) {
+          (cur as unknown as { setAttribute(k: string, v: unknown): void }).setAttribute(
+            "level",
+            blk.level,
+          );
+        }
+        if (getXmlElementPlainText(cur) !== blk.text) {
+          setXmlElementPlainText(cur, blk.text);
+        }
+      } else if (blk.type === "code") {
+        if (getXmlElementPlainText(cur) !== blk.code) {
+          setXmlElementPlainText(cur, blk.code);
+        }
+      } else if (blk.type === "list") {
+        const curItems: string[] = [];
+        for (let j = 0; j < cur.length; j++) {
+          const li = cur.get(j);
+          if (li instanceof Y.XmlElement) curItems.push(getXmlElementPlainText(li));
+        }
+        if (!deepEqual(curItems, blk.items)) {
+          frag.delete(i, 1);
+          frag.insert(i, [buildXmlElementForBlock(blk)]);
+        }
+      }
+      continue;
+    }
+
+    // Not at slot i: check if blockId exists further ahead (reorder) or is brand new (insert)
+    const existingIdx = findIndexByBlockId(blk.blockId, i + 1);
+    if (existingIdx === -1) {
+      // Brand new block (e.g. newly added Callout/Table/Paragraph) -> insert surgically without touching siblings!
+      frag.insert(i, [buildXmlElementForBlock(blk)]);
+    } else {
+      // Reordered block -> remove from old slot and insert at slot i
+      frag.delete(existingIdx, 1);
+      frag.insert(i, [buildXmlElementForBlock(blk)]);
+    }
+  }
+}
+
+function writeStateToYDoc(
+  doc: Y.Doc,
+  state: PageDocumentState,
+  origin = "authority",
+  opts?: { syncProseFragment?: boolean },
+): void {
   doc.transact(() => {
     const meta = doc.getMap<unknown>("meta");
     meta.set("pageId", state.pageId);
@@ -512,6 +821,10 @@ function writeStateToYDoc(doc: Y.Doc, state: PageDocumentState, origin = "author
     }
     for (const ck of Array.from(tableCellsMap.keys())) {
       if (!keepCellKeys.has(ck)) tableCellsMap.delete(ck);
+    }
+
+    if (opts?.syncProseFragment !== false) {
+      syncBlocksToXmlFragment(doc, state.blocks);
     }
   }, origin);
 }
@@ -680,6 +993,127 @@ function mergeIncomingTableCell(
   return { changed: false, conflictRecorded: false };
 }
 
+/**
+ * Derives canonical `PageBlock[]` and document order DIRECTLY from `Y.XmlFragment("default")`
+ * as the single CRDT source of truth for collaborative Tiptap prose + inline structured blocks.
+ */
+function extractBlocksFromXmlFragment(
+  doc: Y.Doc,
+  existingBlocks: PageBlock[],
+  actorId: string,
+  nowIso: string,
+): { title: string; blocks: PageBlock[]; changedBlockIds: string[] } {
+  const title = doc.getText("title").toString();
+  const frag = doc.getXmlFragment("default");
+  const blocksMap = doc.getMap<string>("blocks");
+  const existingById = new Map(existingBlocks.map((b) => [b.blockId, b]));
+  const seen = new Set<string>();
+  const blocks: PageBlock[] = [];
+  const changedBlockIds: string[] = [];
+
+  for (let i = 0; i < frag.length; i++) {
+    const child = frag.get(i);
+    if (!(child instanceof Y.XmlElement)) continue;
+
+    let blockId = String(child.getAttribute("blockId") ?? "").trim();
+    if (!blockId || seen.has(blockId)) {
+      blockId = `blk_${randomUUID().slice(0, 12)}`;
+      child.setAttribute("blockId", blockId);
+    }
+    seen.add(blockId);
+
+    const nodeName = child.nodeName;
+    if (nodeName === "hq2StructuredBlock") {
+      const existing = existingById.get(blockId);
+      if (existing) {
+        blocks.push(deepClone(existing));
+      } else {
+        const raw = blocksMap.get(blockId);
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw) as PageBlock;
+            validateBlockShape(parsed);
+            parsed.blockId = blockId;
+            blocks.push(parsed);
+          } catch {
+            // ignore malformed structured block
+          }
+        }
+      }
+      continue;
+    }
+
+    let nextBlock: PageBlock;
+    if (nodeName === "heading") {
+      const rawLevel = Number(child.getAttribute("level"));
+      const level: 1 | 2 | 3 = rawLevel === 1 || rawLevel === 2 || rawLevel === 3 ? rawLevel : 2;
+      nextBlock = {
+        blockId,
+        type: "heading",
+        level,
+        text: getXmlElementPlainText(child),
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    } else if (nodeName === "codeBlock") {
+      const lang = child.getAttribute("language");
+      nextBlock = {
+        blockId,
+        type: "code",
+        ...(typeof lang === "string" && lang ? { language: lang } : {}),
+        code: getXmlElementPlainText(child),
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    } else if (nodeName === "bulletList" || nodeName === "orderedList" || nodeName === "taskList") {
+      const items: string[] = [];
+      for (let j = 0; j < child.length; j++) {
+        const li = child.get(j);
+        if (li instanceof Y.XmlElement) items.push(getXmlElementPlainText(li));
+      }
+      nextBlock = {
+        blockId,
+        type: "list",
+        ordered: nodeName === "orderedList",
+        items,
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    } else {
+      nextBlock = {
+        blockId,
+        type: "paragraph",
+        text: getXmlElementPlainText(child),
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    }
+
+    const prev = existingById.get(blockId);
+    if (!prev) {
+      changedBlockIds.push(blockId);
+    } else {
+      const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "" };
+      const nextNorm = { ...nextBlock, version: 0, updatedAt: "", updatedBy: "" };
+      if (!deepEqual(prevNorm, nextNorm)) {
+        nextBlock.version = prev.version + 1;
+        changedBlockIds.push(blockId);
+      } else {
+        nextBlock.version = prev.version;
+        nextBlock.updatedAt = prev.updatedAt;
+        nextBlock.updatedBy = prev.updatedBy;
+      }
+    }
+    blocks.push(nextBlock);
+  }
+
+  return { title, blocks, changedBlockIds };
+}
+
 function extractBlocksFromYDoc(
   doc: Y.Doc,
   existingBlocks: PageBlock[],
@@ -777,6 +1211,7 @@ export class PageAuthorityStore {
   private readonly logFn?: PageAuthorityStoreOptions["log"];
   private readonly onMemberRevokedCb?: PageAuthorityStoreOptions["onMemberRevoked"];
   private readonly onPageEventCb?: PageAuthorityStoreOptions["onPageEvent"];
+  private readonly onDispatchIntentsCb?: PageAuthorityStoreOptions["onDispatchIntents"];
 
   private readonly threadBindings = new Map<string, string>(); // bindingKey -> pageId
   private readonly standingAdmissions = new Map<string, StandingTeamAdmission>(); // teamId -> admission
@@ -789,8 +1224,18 @@ export class PageAuthorityStore {
   private readonly pageLocks = new Map<string, Promise<unknown>>();
   private readonly revokedMembersListeners = new Set<(pageId: string, actorId: string) => void>();
   private readonly pageEventListeners = new Set<
-    (pageId: string, event: { type: string; seq: number; docGeneration: number; payload?: unknown }) => void
+    (
+      pageId: string,
+      event: {
+        type: string;
+        seq: number;
+        docGeneration: number;
+        payload?: unknown;
+        yjsUpdateBase64?: string;
+      },
+    ) => void
   >();
+  private readonly dispatchIntentListeners = new Set<(intents: PostCommitDispatchIntent[]) => void>();
   private indexDiskSig: string | null = null;
   private readonly pageDiskSigs = new Map<string, string>();
 
@@ -806,6 +1251,7 @@ export class PageAuthorityStore {
     this.logFn = options?.log;
     this.onMemberRevokedCb = options?.onMemberRevoked;
     this.onPageEventCb = options?.onPageEvent;
+    this.onDispatchIntentsCb = options?.onDispatchIntents;
 
     mkdirSync(this.pagesDir, { recursive: true });
     mkdirSync(this.assetsDir, { recursive: true });
@@ -827,11 +1273,39 @@ export class PageAuthorityStore {
   onPageEvent(
     listener: (
       pageId: string,
-      event: { type: string; seq: number; docGeneration: number; payload?: unknown },
+      event: {
+        type: string;
+        seq: number;
+        docGeneration: number;
+        payload?: unknown;
+        yjsUpdateBase64?: string;
+      },
     ) => void,
   ): () => void {
     this.pageEventListeners.add(listener);
     return () => this.pageEventListeners.delete(listener);
+  }
+
+  onDispatchIntents(listener: (intents: PostCommitDispatchIntent[]) => void): () => void {
+    this.dispatchIntentListeners.add(listener);
+    return () => this.dispatchIntentListeners.delete(listener);
+  }
+
+  private emitDispatchIntents(intents: PostCommitDispatchIntent[]): void {
+    if (intents.length === 0) return;
+    const cloned = deepClone(intents);
+    try {
+      this.onDispatchIntentsCb?.(cloned);
+    } catch {
+      // isolate listener errors
+    }
+    for (const cb of this.dispatchIntentListeners) {
+      try {
+        cb(deepClone(intents));
+      } catch {
+        // isolate listener errors
+      }
+    }
   }
 
   private emitMemberRevoked(pageId: string, actorId: string): void {
@@ -847,7 +1321,13 @@ export class PageAuthorityStore {
 
   private emitPageEvent(
     pageId: string,
-    event: { type: string; seq: number; docGeneration: number; payload?: unknown },
+    event: {
+      type: string;
+      seq: number;
+      docGeneration: number;
+      payload?: unknown;
+      yjsUpdateBase64?: string;
+    },
   ): void {
     this.onPageEventCb?.(pageId, event);
     for (const cb of this.pageEventListeners) {
@@ -1131,12 +1611,41 @@ export class PageAuthorityStore {
     });
   }
 
-  private ensureYDoc(pageId: string, state: PageDocumentState): Y.Doc {
+  private ensureYDoc(
+    pageId: string,
+    state: PageDocumentState,
+    options?: { persistIfMigrated?: boolean },
+  ): Y.Doc {
     let doc = this.ydocs.get(pageId);
     if (!doc) {
-      doc = new Y.Doc();
-      writeStateToYDoc(doc, state);
-      this.ydocs.set(pageId, doc);
+      const fresh = new Y.Doc();
+      writeStateToYDoc(fresh, state);
+      const hasPersistedPage = existsSync(join(this.pagesDir, `${pageId}.json`));
+      if (options?.persistIfMigrated && hasPersistedPage) {
+        this.commitPageTransaction(deepClone(state), fresh);
+        return this.ydocs.get(pageId) ?? fresh;
+      }
+      if (!hasPersistedPage) {
+        this.ydocs.set(pageId, fresh);
+      }
+      return fresh;
+    }
+    if (!doc.getMap("meta").get("xmlFragmentInitialized")) {
+      const migrated = cloneYDoc(doc);
+      migrated.transact(() => {
+        if (state.blocks.length > 0 && migrated.getXmlFragment("default").length === 0) {
+          syncBlocksToXmlFragment(migrated, state.blocks);
+        }
+        migrated.getMap("meta").set("xmlFragmentInitialized", true);
+      }, "authority-xml-migrate");
+      if (options?.persistIfMigrated && existsSync(join(this.pagesDir, `${pageId}.json`))) {
+        // Persist migrated XmlFragment + format marker durably BEFORE returning the first snapshot
+        // so a room restart before any user edit reloads the exact same CRDT clientID & clocks.
+        this.commitPageTransaction(deepClone(state), migrated);
+        return this.ydocs.get(pageId) ?? migrated;
+      }
+      // Keep detached until durably committed (e.g. read-only createBackup or in-flight mutator).
+      return migrated;
     }
     return doc;
   }
@@ -1482,7 +1991,12 @@ export class PageAuthorityStore {
           role: m.role,
           ...(m.harness ? { harness: m.harness } : {}),
         })),
-        page: this.buildReadResult(existing, { includeBlocks: true, includeProposals: true }),
+        page: this.buildReadResult(existing, {
+          includeBlocks: true,
+          includeProposals: true,
+          includeComments: true,
+          includeAsks: true,
+        }),
       };
     }
 
@@ -1515,6 +2029,36 @@ export class PageAuthorityStore {
         ...(m.harness ? { harness: m.harness } : {}),
       })),
     };
+  }
+
+  /**
+   * Explicitly materializes a 1:1 thread page on human/editor request (idempotent if already materialized).
+   */
+  async materializeThreadPage(
+    actor: PageActor,
+    binding: ThreadBinding,
+  ): Promise<ThreadPageResolution> {
+    this.assertNotWorkHelper(actor);
+    const key = threadBindingKey(binding);
+    const pageId = this.threadBindings.get(key) ?? deterministicThreadPageId(binding);
+    await this.withPageLock(pageId, () => {
+      this.refreshFromDiskIfChanged();
+      if (this.pages.has(pageId)) {
+        const existing = this.pages.get(pageId)!;
+        this.assertAccess(actor, existing, "read");
+        return;
+      }
+      const { draft, draftYDoc } = this.buildInitialThreadPageDraft(actor, binding);
+      this.commitPageTransaction(draft, draftYDoc, { newThreadBinding: binding });
+      this.opLog("page.materialized", "ok", { pageId: draft.pageId, actorId: actor.actorId });
+      this.emitPageEvent(draft.pageId, {
+        type: "page.materialized",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { actorId: actor.actorId },
+      });
+    });
+    return this.resolveThreadPage(actor, binding);
   }
 
   /**
@@ -1817,6 +2361,18 @@ export class PageAuthorityStore {
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("invite.revoked", "ok", { pageId, actorId: actor.actorId });
     });
+  }
+
+  lookupInviteByToken(token: string): { pageId: string; invite: PageInvite } | null {
+    this.refreshFromDiskIfChanged();
+    for (const [pid, page] of this.pages.entries()) {
+      for (const inv of Object.values(page.invites)) {
+        if (inv.token === token) {
+          return { pageId: pid, invite: deepClone(inv) };
+        }
+      }
+    }
+    return null;
   }
 
   async redeemInvite(
@@ -2306,7 +2862,7 @@ export class PageAuthorityStore {
     this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
-    const ydoc = this.ensureYDoc(pageId, page);
+    const ydoc = this.ensureYDoc(pageId, page, { persistIfMigrated: true });
     return {
       update: Y.encodeStateAsUpdate(ydoc),
       stateVector: Y.encodeStateVector(ydoc),
@@ -2403,6 +2959,7 @@ export class PageAuthorityStore {
       }
 
       const preUpdateSv = Y.encodeStateVector(baseDoc);
+      const fragBefore = serializeXmlFragmentSignature(baseDoc.getXmlFragment("default"));
       const candidate = cloneYDoc(baseDoc);
       try {
         Y.applyUpdate(candidate, params.update, `human:${actor.actorId}`);
@@ -2415,7 +2972,11 @@ export class PageAuthorityStore {
       }
 
       const now = this.nowIso();
-      const extracted = extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now);
+      const fragAfter = serializeXmlFragmentSignature(candidate.getXmlFragment("default"));
+      const fragChanged = fragAfter !== fragBefore;
+      const extracted = fragChanged
+        ? extractBlocksFromXmlFragment(candidate, draft.blocks, actor.actorId, now)
+        : extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now);
       const changedBlockIds = new Set(extracted.changedBlockIds);
 
       // Cell-level 3-way merge for BOTH `tableCells` map edits AND whole-block `blocks` table updates
@@ -2537,7 +3098,9 @@ export class PageAuthorityStore {
       }
 
       // Write converged state back into candidate Y.Doc (syncing both blocks & cell-level tableCells!)
-      writeStateToYDoc(candidate, draft);
+      // Keep the incoming human Y.XmlFragment("default") intact when it already came from Tiptap;
+      // if a programmatic Slice 1 update edited `text:<id>` directly, surgically sync it into `default`.
+      writeStateToYDoc(candidate, draft, "authority", { syncProseFragment: !fragChanged });
       // Capture authoritative committed delta (causally AFTER both incoming client update and prior edits!)
       const committedUpdate = Y.encodeStateAsUpdate(candidate, preUpdateSv);
 
@@ -2739,7 +3302,9 @@ export class PageAuthorityStore {
         ...(changedBlockIds[0] ? { blockId: changedBlockIds[0] } : {}),
       });
 
+      const beforeSv = Y.encodeStateVector(draftDoc);
       writeStateToYDoc(draftDoc, draft);
+      const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
       const resp = {
         pageId: draft.pageId,
         seq: draft.seq,
@@ -2763,6 +3328,7 @@ export class PageAuthorityStore {
         type: "content.updated",
         seq: draft.seq,
         docGeneration: draft.docGeneration,
+        ...(yjsDelta.length > 0 ? { yjsUpdateBase64: Buffer.from(yjsDelta).toString("base64") } : {}),
       });
       return resp;
     });
@@ -2959,6 +3525,248 @@ export class PageAuthorityStore {
       writeStateToYDoc(draftDoc, draft);
       this.commitPageTransaction(draft, draftDoc);
       return { seq: draft.seq };
+    });
+  }
+
+  /**
+   * Atomically applies a rectangular spreadsheet paste or version-safe single-step Undo patch on a table.
+   * Supports inserting rows, updating cell values (optionally guarded by `expectedVersion`),
+   * unconditional row deletion (`deleteRowIds`), and version-guarded row deletion
+   * (`deleteRowsIfUnmodified`, preserving any row whose cells received newer edits).
+   */
+  async humanBatchTablePatch(
+    actor: PageActor,
+    pageId: string,
+    tableId: string,
+    patch: {
+      upsertRows?: Array<{ rowId?: string; cells: Record<string, unknown>; afterRowId?: string | null }>;
+      updateCells?: Array<{
+        rowId: string;
+        colId: string;
+        value: unknown;
+        expectedVersion?: number;
+      }>;
+      deleteRowIds?: string[];
+      deleteRowsIfUnmodified?: Array<{
+        rowId: string;
+        expectedCellVersions: Record<string, number>;
+      }>;
+      summary?: string;
+    },
+  ): Promise<{
+    seq: number;
+    insertedRowIds: string[];
+    updatedCells: number;
+    revertedCount: number;
+    skippedCells: Array<{
+      rowId: string;
+      colId: string;
+      reason: string;
+      currentVersion: number;
+      currentValue: unknown;
+    }>;
+    appliedCellVersions: Array<{ rowId: string; colId: string; version: number }>;
+    table: TableData;
+  }> {
+    return this.withPageLock(pageId, () => {
+      const page = this.requirePage(pageId);
+      this.assertAccess(actor, page, "human_edit");
+      this.assertNotArchived(page);
+      const draft = deepClone(page);
+      const tableBlock = this.requireTableBlock(draft, tableId);
+      const now = this.nowIso();
+      const colById = new Map(tableBlock.table.columns.map((c) => [c.colId, c]));
+      const insertedRowIds: string[] = [];
+      const appliedCellVersions: Array<{ rowId: string; colId: string; version: number }> = [];
+      const skippedCells: Array<{
+        rowId: string;
+        colId: string;
+        reason: string;
+        currentVersion: number;
+        currentValue: unknown;
+      }> = [];
+      let updatedCells = 0;
+      let revertedCount = 0;
+      let anyMutated = false;
+
+      if (patch.deleteRowIds && patch.deleteRowIds.length > 0) {
+        const toDel = new Set(patch.deleteRowIds);
+        for (const rid of toDel) {
+          if (tableBlock.table.rows[rid]) {
+            delete tableBlock.table.rows[rid];
+            revertedCount += 1;
+            anyMutated = true;
+          }
+        }
+        tableBlock.table.rowOrder = tableBlock.table.rowOrder.filter((id) => !toDel.has(id));
+      }
+
+      if (patch.deleteRowsIfUnmodified && patch.deleteRowsIfUnmodified.length > 0) {
+        const toDel = new Set<string>();
+        for (const guard of patch.deleteRowsIfUnmodified) {
+          const row = tableBlock.table.rows[guard.rowId];
+          if (!row) continue;
+          let rowHasNewerEdit = false;
+          for (const [colId, cell] of Object.entries(row.cells)) {
+            const expectedVer = guard.expectedCellVersions[colId];
+            if (expectedVer === undefined || cell.version !== expectedVer) {
+              rowHasNewerEdit = true;
+              skippedCells.push({
+                rowId: guard.rowId,
+                colId,
+                reason: "newer_edit",
+                currentVersion: cell.version,
+                currentValue: cell.value,
+              });
+            }
+          }
+          if (!rowHasNewerEdit) {
+            toDel.add(guard.rowId);
+            delete tableBlock.table.rows[guard.rowId];
+            revertedCount += 1;
+            anyMutated = true;
+          }
+        }
+        if (toDel.size > 0) {
+          tableBlock.table.rowOrder = tableBlock.table.rowOrder.filter((id) => !toDel.has(id));
+        }
+      }
+
+      if (patch.upsertRows && patch.upsertRows.length > 0) {
+        for (const spec of patch.upsertRows) {
+          const rowId = spec.rowId?.trim() || `row_${randomUUID().slice(0, 10)}`;
+          const cells: Record<string, TableCell> = {};
+          for (const col of tableBlock.table.columns) {
+            const rawVal = spec.cells[col.colId];
+            if (rawVal !== undefined) {
+              if (!validateCellValueForType(rawVal, col.type, col.options)) {
+                throw new PageAuthorityError(
+                  "invalid_cell_value",
+                  `Value is incompatible with column "${col.name}" (${col.type}).`,
+                  400,
+                );
+              }
+              cells[col.colId] = {
+                value: rawVal,
+                version: 1,
+                updatedAt: now,
+                updatedBy: actor.actorId,
+              };
+              appliedCellVersions.push({ rowId, colId: col.colId, version: 1 });
+            }
+          }
+          const isNew = !tableBlock.table.rows[rowId];
+          tableBlock.table.rows[rowId] = {
+            rowId,
+            cells,
+            createdAt: now,
+            createdBy: actor.actorId,
+            updatedAt: now,
+            updatedBy: actor.actorId,
+          };
+          anyMutated = true;
+          if (isNew) {
+            insertedRowIds.push(rowId);
+            if (spec.afterRowId !== undefined) {
+              if (spec.afterRowId === null) {
+                tableBlock.table.rowOrder.unshift(rowId);
+              } else {
+                const idx = tableBlock.table.rowOrder.indexOf(spec.afterRowId);
+                if (idx >= 0) tableBlock.table.rowOrder.splice(idx + 1, 0, rowId);
+                else tableBlock.table.rowOrder.push(rowId);
+              }
+            } else {
+              tableBlock.table.rowOrder.push(rowId);
+            }
+          }
+        }
+      }
+
+      if (patch.updateCells && patch.updateCells.length > 0) {
+        for (const edit of patch.updateCells) {
+          const row = tableBlock.table.rows[edit.rowId];
+          const col = colById.get(edit.colId);
+          if (!row || !col) continue;
+          const prev = row.cells[edit.colId];
+          const curVersion = prev?.version ?? 0;
+          if (edit.expectedVersion !== undefined && curVersion !== edit.expectedVersion) {
+            skippedCells.push({
+              rowId: edit.rowId,
+              colId: edit.colId,
+              reason: "newer_edit",
+              currentVersion: curVersion,
+              currentValue: prev?.value,
+            });
+            continue;
+          }
+          if (!validateCellValueForType(edit.value, col.type, col.options)) {
+            throw new PageAuthorityError(
+              "invalid_cell_value",
+              `Value is incompatible with column "${col.name}" (${col.type}).`,
+              400,
+            );
+          }
+          const nextVersion = curVersion + 1;
+          row.cells[edit.colId] = {
+            value: edit.value,
+            version: nextVersion,
+            updatedAt: now,
+            updatedBy: actor.actorId,
+          };
+          row.updatedAt = now;
+          row.updatedBy = actor.actorId;
+          appliedCellVersions.push({ rowId: edit.rowId, colId: edit.colId, version: nextVersion });
+          updatedCells += 1;
+          if (edit.expectedVersion !== undefined) revertedCount += 1;
+          anyMutated = true;
+        }
+      }
+
+      if (!anyMutated) {
+        return {
+          seq: page.seq,
+          insertedRowIds,
+          updatedCells,
+          revertedCount,
+          skippedCells,
+          appliedCellVersions,
+          table: deepClone(tableBlock.table),
+        };
+      }
+
+      tableBlock.version += 1;
+      tableBlock.updatedAt = now;
+      tableBlock.updatedBy = actor.actorId;
+      draft.updatedAt = now;
+      draft.lastHumanEditAt = now;
+      this.appendChange(draft, {
+        kind: "human_edit",
+        actorId: actor.actorId,
+        actorHandle: actor.handle,
+        blockId: tableBlock.blockId,
+        summary: patch.summary ?? `${actor.handle} updated table ${tableBlock.table.title ?? tableId}`,
+      });
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
+      const beforeSv = Y.encodeStateVector(draftDoc);
+      writeStateToYDoc(draftDoc, draft, "authority", { syncProseFragment: false });
+      const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
+      this.commitPageTransaction(draft, draftDoc);
+      this.emitPageEvent(pageId, {
+        type: "table.patched",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { tableId, actorId: actor.actorId },
+        ...(yjsDelta.length > 0 ? { yjsUpdateBase64: Buffer.from(yjsDelta).toString("base64") } : {}),
+      });
+      return {
+        seq: draft.seq,
+        insertedRowIds,
+        updatedCells,
+        revertedCount,
+        skippedCells,
+        appliedCellVersions,
+        table: deepClone(tableBlock.table),
+      };
     });
   }
 
@@ -3332,6 +4140,9 @@ export class PageAuthorityStore {
         docGeneration: draft.docGeneration,
         payload: { opId: req.opId, actorId: actor.actorId },
       });
+      if (receipt.dispatchIntents.length > 0) {
+        this.emitDispatchIntents(receipt.dispatchIntents);
+      }
       return receipt;
     });
   }
@@ -4495,7 +5306,9 @@ export class PageAuthorityStore {
       proposal.updatedAt = now;
       draft.updatedAt = now;
 
+      const beforeSv = Y.encodeStateVector(draftDoc);
       writeStateToYDoc(draftDoc, draft);
+      const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
 
       const rev = this.appendRevision(draft, {
         kind: "acceptance",
@@ -4546,6 +5359,7 @@ export class PageAuthorityStore {
         seq: draft.seq,
         docGeneration: draft.docGeneration,
         payload: { proposalId: proposal.proposalId, status: result.status, decidedBy: actor.actorId },
+        ...(yjsDelta.length > 0 ? { yjsUpdateBase64: Buffer.from(yjsDelta).toString("base64") } : {}),
       });
       return result;
     });
@@ -4580,6 +5394,12 @@ export class PageAuthorityStore {
         summary: `${actor.handle} resolved a comment thread`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "comment.updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { commentThreadId, status: "resolved" },
+      });
       return deepClone(thread);
     });
   }
@@ -4609,6 +5429,12 @@ export class PageAuthorityStore {
         summary: `${actor.handle} reopened a comment thread`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "comment.updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { commentThreadId, status: "open" },
+      });
       return deepClone(thread);
     });
   }
@@ -4623,8 +5449,8 @@ export class PageAuthorityStore {
       const draft = deepClone(page);
       const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
-      if (task.status === "cancelled" || task.attemptId !== attemptId) {
-        throw new PageAuthorityError("attempt_fenced", "Task attempt is cancelled or fenced.", 409);
+      if (task.status !== "waiting_to_deliver" || task.attemptId !== attemptId) {
+        throw new PageAuthorityError("attempt_fenced", "Task is not waiting to deliver under this attempt.", 409);
       }
       const now = this.nowIso();
       task.status = "claimed";
@@ -4634,6 +5460,12 @@ export class PageAuthorityStore {
       task.endedWithoutAnswer = false;
       task.updatedAt = now;
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, status: task.status },
+      });
       return deepClone(task);
     });
   }
@@ -4665,6 +5497,12 @@ export class PageAuthorityStore {
       task.disconnected = true;
       task.updatedAt = this.nowIso();
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, status: task.status, disconnected: true },
+      });
       return deepClone(task);
     });
   }
@@ -4683,7 +5521,7 @@ export class PageAuthorityStore {
       if (task.attemptId !== attemptId) {
         throw new PageAuthorityError("attempt_fenced", "Attempt is already fenced.", 409);
       }
-      if (task.status === "answered" || task.status === "cancelled") {
+      if (task.status === "answered" || task.status === "cancelled" || task.status === "failed") {
         return deepClone(task);
       }
       task.status = "failed";
@@ -4691,6 +5529,17 @@ export class PageAuthorityStore {
       task.failureReason = reason ?? "Ended without an answer";
       task.updatedAt = this.nowIso();
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: {
+          taskId: task.taskId,
+          askId: task.askId,
+          status: task.status,
+          failureReason: task.failureReason,
+        },
+      });
       return deepClone(task);
     });
   }
@@ -4720,6 +5569,12 @@ export class PageAuthorityStore {
         summary: `${actor.handle} cancelled Ask for ${task.recipientHandle}`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, status: task.status },
+      });
       return deepClone(task);
     });
   }
@@ -4753,19 +5608,114 @@ export class PageAuthorityStore {
       task.updatedAt = now;
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("ask_task.retried", "ok", { pageId, actorId: actor.actorId });
+      const dispatchIntent: PostCommitDispatchIntent = {
+        taskId: task.taskId,
+        askId: task.askId,
+        pageId,
+        recipientId: task.recipientId,
+        recipientHandle: task.recipientHandle,
+        attemptId: freshAttemptId,
+        instruction: ask.instruction,
+      };
+      this.emitPageEvent(pageId, {
+        type: "ask.retried",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, attemptId: freshAttemptId },
+      });
+      this.emitDispatchIntents([dispatchIntent]);
       return {
         task: deepClone(task),
-        dispatchIntent: {
-          taskId: task.taskId,
-          askId: task.askId,
-          pageId,
-          recipientId: task.recipientId,
-          recipientHandle: task.recipientHandle,
-          attemptId: freshAttemptId,
-          instruction: ask.instruction,
-        },
+        dispatchIntent,
       };
     });
+  }
+
+  /** Internal service lookup for PageAskBridge (works across all page owners, including private pages). */
+  getTaskState(pageId: string, taskId: string): PageAskTask | null {
+    this.refreshFromDiskIfChanged(pageId);
+    const page = this.pages.get(pageId);
+    if (!page) return null;
+    const task = page.tasks[taskId];
+    return task ? deepClone(task) : null;
+  }
+
+  /**
+   * Builds a self-contained pre-seeded context excerpt for waking an admitted agent on a Page Ask.
+   */
+  getAskDispatchContext(pageId: string, askId: string): AskDispatchContext | null {
+    this.refreshFromDiskIfChanged();
+    const page = this.pages.get(pageId);
+    if (!page) return null;
+    const ask = page.asks[askId];
+    if (!ask) return null;
+
+    const targetBlocks: AskDispatchContext["targetBlocks"] = [];
+    if (ask.blockId) {
+      const blk = page.blocks.find((b) => b.blockId === ask.blockId);
+      if (blk) {
+        targetBlocks.push({
+          blockId: blk.blockId,
+          type: blk.type,
+          version: blk.version,
+          excerpt: extractBlockText(blk).slice(0, 1200),
+        });
+      }
+    } else if (!ask.tableId) {
+      for (const blk of page.blocks.slice(0, 6)) {
+        targetBlocks.push({
+          blockId: blk.blockId,
+          type: blk.type,
+          version: blk.version,
+          excerpt: extractBlockText(blk).slice(0, 400),
+        });
+      }
+    }
+
+    let targetTable: AskDispatchContext["targetTable"];
+    if (ask.tableId) {
+      const tblBlk = page.blocks.find(
+        (b): b is TableBlock => b.type === "table" && b.table.tableId === ask.tableId,
+      );
+      if (tblBlk) {
+        const rowIds =
+          ask.targetRowIds && ask.targetRowIds.length > 0
+            ? ask.targetRowIds
+            : tblBlk.table.rowOrder.slice(0, 20);
+        const rows: NonNullable<AskDispatchContext["targetTable"]>["rows"] = [];
+        for (const rid of rowIds) {
+          const row = tblBlk.table.rows[rid];
+          if (!row) continue;
+          const cells: Record<string, { value: unknown; version: number }> = {};
+          for (const [cid, cell] of Object.entries(row.cells)) {
+            cells[cid] = { value: cell.value, version: cell.version };
+          }
+          rows.push({ rowId: row.rowId, cells });
+        }
+        targetTable = {
+          blockId: tblBlk.blockId,
+          tableId: tblBlk.table.tableId,
+          ...(tblBlk.table.title ? { title: tblBlk.table.title } : {}),
+          columns: tblBlk.table.columns.map((c) => ({
+            colId: c.colId,
+            name: c.name,
+            type: c.type,
+            ...(c.options ? { options: [...c.options] } : {}),
+          })),
+          rows,
+        };
+      }
+    }
+
+    return {
+      pageId: page.pageId,
+      title: page.title,
+      seq: page.seq,
+      docGeneration: page.docGeneration,
+      ask: deepClone(ask),
+      targetBlocks,
+      ...(targetTable ? { targetTable } : {}),
+    };
   }
 
   getAskTaskDisplayState(
@@ -5041,7 +5991,9 @@ export class PageAuthorityStore {
       draft.updatedAt = now;
 
       this.recheckPendingProposalsAgainstBlocks(draft, Array.from(changedIds), now);
+      const beforeSv = Y.encodeStateVector(draftDoc);
       writeStateToYDoc(draftDoc, draft);
+      const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
 
       const restoreRev = this.appendRevision(draft, {
         kind: "restore",
@@ -5084,6 +6036,7 @@ export class PageAuthorityStore {
         seq: draft.seq,
         docGeneration: draft.docGeneration,
         payload: { restoreRevisionId: restoreRev.revisionId, changedBlockIds: Array.from(changedIds) },
+        ...(yjsDelta.length > 0 ? { yjsUpdateBase64: Buffer.from(yjsDelta).toString("base64") } : {}),
       });
       return result;
     });
@@ -5346,6 +6299,14 @@ export class PageAuthorityStore {
             400,
           );
         }
+      }
+      if (!ydoc.getMap("meta").get("xmlFragmentInitialized")) {
+        ydoc.transact(() => {
+          if (state.blocks.length > 0 && ydoc.getXmlFragment("default").length === 0) {
+            syncBlocksToXmlFragment(ydoc, state.blocks);
+          }
+          ydoc.getMap("meta").set("xmlFragmentInitialized", true);
+        }, "authority-xml-migrate");
       }
       const yjsBytes = Y.encodeStateAsUpdate(ydoc);
       state.yjsStateBase64 = Buffer.from(yjsBytes).toString("base64");

@@ -183,17 +183,24 @@ import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } 
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
   forwardToLiveAuthority,
+  PageAskBridge,
+  PageAuthorityServer,
   PageAuthorityStore,
+  readLiveAuthorityLock,
   runPageCodeMode,
+  type AskBridgeSessionInfo,
+  type AskDispatchContext,
   type PageActor,
   type PageApplyOp,
   type PageApplyReceipt,
   type PageApplyRequest,
+  type PageAskTask,
   type PageBackupBundle,
   type PageReadRequest,
   type PageReadResult,
   type PageRunRequest,
   type PageRunResult,
+  type PostCommitDispatchIntent,
   type StandingTeamAdmission,
   type ThreadBinding,
 } from "../pages/index.js";
@@ -352,9 +359,14 @@ export class Hq2Daemon {
   readonly artifactStore: ArtifactStore;
   readonly artifactServer: ArtifactBrowserServer;
   readonly pageStore: PageAuthorityStore;
+  readonly pageAskBridge: PageAskBridge;
   readonly mcpServer: Hq2McpServer;
   readonly ide2Bridge: Ide2BridgeManager;
   readonly teleportCoordinator: TeleportCoordinator;
+
+  private embeddedPageServer: PageAuthorityServer | null = null;
+  private unsubPageDispatchIntents: (() => void) | null = null;
+  private externalPageEventsAbort: AbortController | null = null;
 
   private readonly homeDirOverride?: string;
   private readonly hq2Bin: string;
@@ -632,6 +644,58 @@ export class Hq2Daemon {
           );
         },
       });
+    this.pageAskBridge = new PageAskBridge({
+      findSessionForRecipient: (recipientId, recipientHandle) =>
+        this.findAskBridgeSession(recipientId, recipientHandle),
+      getSessionById: (sessionId) => this.buildAskBridgeSessionInfo(sessionId),
+      getAskDispatchContext: (pageId, askId) =>
+        this.dispatchPageAuthority<AskDispatchContext | null>(
+          "page.getAskDispatchContext",
+          null,
+          { pageId, askId },
+          () => this.pageStore.getAskDispatchContext(pageId, askId),
+        ),
+      getTaskState: (pageId, taskId) =>
+        this.dispatchPageAuthority<PageAskTask | null>(
+          "page.getTaskState",
+          null,
+          { pageId, taskId },
+          () => this.pageStore.getTaskState(pageId, taskId),
+        ),
+      claimTask: (pageId, taskId, attemptId) =>
+        this.dispatchPageAuthority<PageAskTask>(
+          "page.claimTask",
+          null,
+          { pageId, taskId, attemptId },
+          () => this.pageStore.claimTask(pageId, taskId, attemptId),
+        ),
+      recordTaskDisconnected: (pageId, taskId) =>
+        this.dispatchPageAuthority<PageAskTask>(
+          "page.recordTaskDisconnected",
+          null,
+          { pageId, taskId },
+          () => this.pageStore.recordTaskDisconnected(pageId, taskId),
+        ),
+      markTaskEndedWithoutAnswer: (pageId, taskId, attemptId, reason) =>
+        this.dispatchPageAuthority<PageAskTask>(
+          "page.markTaskEndedWithoutAnswer",
+          null,
+          { pageId, taskId, attemptId, ...(reason ? { reason } : {}) },
+          () => this.pageStore.markTaskEndedWithoutAnswer(pageId, taskId, attemptId, reason),
+        ),
+      deliverPromptToSession: async (sessionId, prompt) => {
+        const res = await this.sendInputToSession(sessionId, prompt, {
+          source: { kind: "system", label: "page-ask" },
+        });
+        if (res.rejected || (!res.delivered && !res.queued && !res.steered)) {
+          throw new Error(res.error || "Session rejected Page Ask delivery.");
+        }
+      },
+      log: (level, msg) => this.log(level, msg),
+    });
+    this.unsubPageDispatchIntents = this.pageStore.onDispatchIntents((intents) => {
+      void this.pageAskBridge.handleDispatchIntents(intents).catch(() => {});
+    });
     this.mcpServer = new Hq2McpServer({
       getLocalSession: (sessionId) => this.state.sessions.find((s) => s.id === sessionId),
       isSessionTeleportFenced: (sessionId) => {
@@ -694,21 +758,31 @@ export class Hq2Daemon {
       },
       pageApply: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
-        return this.dispatchPageAuthority<PageApplyReceipt>(
+        const receipt = await this.dispatchPageAuthority<PageApplyReceipt>(
           "page.apply",
           actor,
           params as unknown as Record<string, unknown>,
           () => this.pageStore.pageApply(actor, params),
         );
+        if (receipt.dispatchIntents.length > 0) {
+          void this.pageAskBridge.handleDispatchIntents(receipt.dispatchIntents).catch(() => {});
+        }
+        return receipt;
       },
       pageRun: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
-        return this.dispatchPageAuthority<PageRunResult>(
+        const runRes = await this.dispatchPageAuthority<PageRunResult>(
           "page.run",
           actor,
           params as unknown as Record<string, unknown>,
           () => runPageCodeMode(this.pageStore, actor, params),
         );
+        if (runRes.applyReceipt?.dispatchIntents?.length) {
+          void this.pageAskBridge
+            .handleDispatchIntents(runRes.applyReceipt.dispatchIntents)
+            .catch(() => {});
+        }
+        return runRes;
       },
       log: (level, msg) => this.log(level, msg),
     });
@@ -1052,6 +1126,15 @@ export class Hq2Daemon {
           if (s.kind !== "assistant" && s.kind !== "work" && (status === "crashed" || status === "completed")) {
             void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
           }
+          if (status === "crashed") {
+            void this.pageAskBridge
+              .onSessionUnavailable(sessionId, `Agent session "${s.name}" crashed.`)
+              .catch(() => {});
+          } else if (status === "completed" && s.runtimeMode !== "protocol") {
+            // For protocol sessions, let `onTurnCompleted` settle `onSessionTurnEnded` + flush
+            // inside the same serialized step so `onStatusChange` never races turn settlement.
+            void this.pageAskBridge.flushQueuedForSession(sessionId).catch(() => {});
+          }
         },
         onQueueChanged: (sessionId, queuedCount) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
@@ -1080,6 +1163,7 @@ export class Hq2Daemon {
             info?.completedAnalyticsIds,
             Boolean(info?.hadAssistantReply),
           );
+          void this.pageAskBridge.onSessionTurnEnded(sessionId).catch(() => {});
           // Protocol-mode sessions get their held wakeups from the runner's drain step
           // (`takePendingThreadNotes`), merged with any queued agent messages.
           if (
@@ -1325,6 +1409,124 @@ export class Hq2Daemon {
       kind: "human",
       handle: opHandle,
     };
+  }
+
+  private buildAskBridgeSessionInfo(sessionId: string): AskBridgeSessionInfo | null {
+    const found = this.findSession(sessionId);
+    if (!found) return null;
+    const s = found.session;
+    const disconnectedHosts = this.getDisconnectedHostAliases();
+    const isRemote = Boolean(found.remoteHost);
+    return {
+      id: s.id,
+      name: s.name,
+      boardProfile: s.boardProfile,
+      kind: s.kind,
+      status: s.status,
+      desiredState: s.desiredState,
+      runtimeMode: s.runtimeMode,
+      attachedClients: s.attachedClients,
+      host: found.remoteHost ?? s.host,
+      quotaPaused: !isRemote && this.isSessionQuotaPaused(s.id),
+      busy: !isRemote && this.protocolManager.isBusy(s.id),
+      hasPendingPermission: !isRemote && this.protocolManager.hasPendingPermission(s.id),
+      remoteDisconnected: Boolean(found.remoteHost && disconnectedHosts.has(found.remoteHost)),
+    };
+  }
+
+  private findAskBridgeSession(
+    recipientId: string,
+    recipientHandle: string,
+  ): AskBridgeSessionInfo | null {
+    const strippedId = recipientId.startsWith("agent:") ? recipientId.slice("agent:".length) : recipientId;
+    const allSessions = this.getMergedSessions();
+    const match = allSessions.find(
+      (s) =>
+        s.id === strippedId ||
+        s.id === recipientId ||
+        s.name === recipientHandle ||
+        s.boardProfile === recipientHandle ||
+        `agent:${s.id}` === recipientId,
+    );
+    if (!match) return null;
+    return this.buildAskBridgeSessionInfo(match.id);
+  }
+
+  /**
+   * Starts an embedded loopback PageAuthorityServer on demand when no external server holds
+   * `authority.lock.json`, so TUI "Open in viewer" works seamlessly out of the box.
+   */
+  private async ensureEmbeddedPageServer(): Promise<PageAuthorityServer> {
+    if (this.embeddedPageServer && this.embeddedPageServer.getBaseUrl()) {
+      return this.embeddedPageServer;
+    }
+    const srv = new PageAuthorityServer({
+      store: this.pageStore,
+      host: "127.0.0.1",
+      port: 0,
+      onDispatchIntents: (intents) => {
+        void this.pageAskBridge.handleDispatchIntents(intents).catch(() => {});
+      },
+      log: (entry) => {
+        this.log("info", `page.server.${entry.event} outcome=${entry.outcome}`);
+      },
+    });
+    await srv.start();
+    this.embeddedPageServer = srv;
+    return srv;
+  }
+
+  /**
+   * Subscribes to SSE `dispatch_intents` events from an external standalone `PageAuthorityServer`
+   * if one is running on `this.pageStore.dataDir`.
+   */
+  async connectExternalPageEventStream(): Promise<boolean> {
+    const lock = readLiveAuthorityLock(this.pageStore.dataDir);
+    if (!lock || (this.embeddedPageServer && lock.pid === process.pid)) {
+      return false;
+    }
+    this.externalPageEventsAbort?.abort();
+    const ac = new AbortController();
+    this.externalPageEventsAbort = ac;
+    void (async () => {
+      try {
+        const resp = await fetch(`${lock.url.replace(/\/$/, "")}/api/service/events`, {
+          headers: { Authorization: `Bearer ${lock.serviceToken}` },
+          signal: ac.signal,
+        });
+        if (!resp.ok || !resp.body) return;
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (!ac.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buf.indexOf("\n\n")) !== -1) {
+            const frame = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const dataLine = frame
+              .split("\n")
+              .find((l) => l.startsWith("data:"))
+              ?.slice("data:".length)
+              .trim();
+            if (!dataLine) continue;
+            try {
+              const parsed = JSON.parse(dataLine) as { intents?: PostCommitDispatchIntent[] };
+              if (Array.isArray(parsed.intents) && parsed.intents.length > 0) {
+                void this.pageAskBridge.handleDispatchIntents(parsed.intents).catch(() => {});
+              }
+            } catch {
+              // ignore malformed SSE data
+            }
+          }
+        }
+      } catch {
+        // stream closed or aborted
+      }
+    })();
+    return true;
   }
 
   /**
@@ -1982,6 +2184,15 @@ export class Hq2Daemon {
     await runStep("ide2Bridge.shutdown", () => this.ide2Bridge.shutdown());
     await runStep("artifactServer.close", () => this.artifactServer.close());
     await runStep("mcpServer.close", () => this.mcpServer.close());
+    this.unsubPageDispatchIntents?.();
+    this.unsubPageDispatchIntents = null;
+    this.externalPageEventsAbort?.abort();
+    this.externalPageEventsAbort = null;
+    if (this.embeddedPageServer) {
+      const pageSrv = this.embeddedPageServer;
+      this.embeddedPageServer = null;
+      await runStep("embeddedPageServer.close", () => pageSrv.close());
+    }
 
     // Destroy any client socket that connected while async steps above were finishing.
     const latePeers = [...this.clientPeers];
@@ -7323,6 +7534,9 @@ export class Hq2Daemon {
     this.clearFlushTimer(session.id);
     this.mcpServer.revokeTokenForSession(session.id);
     await this.tmux.killSession(session.tmuxSession);
+    void this.pageAskBridge
+      .onSessionUnavailable(session.id, `Agent session "${session.name}" is stopped.`)
+      .catch(() => {});
     this.saveState();
     this.broadcast({ type: "session.updated", session });
     this.broadcastSnapshot();
@@ -7406,6 +7620,9 @@ export class Hq2Daemon {
     this.clearPrivateWakeupPromptsForSession(session.id);
     await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
+    void this.pageAskBridge
+      .onSessionUnavailable(session.id, `Agent session "${session.name}" was removed.`)
+      .catch(() => {});
 
     if (session.teamId) {
       const team = this.state.teams.find((t) => t.id === session.teamId);
@@ -11183,6 +11400,7 @@ export class Hq2Daemon {
     }
     if (payload.event === "Stop" && session.runtimeMode !== "protocol") {
       this.settleInteractiveDirectAnalyticsOnStop(session.id);
+      void this.pageAskBridge.onSessionTurnEnded(session.id).catch(() => {});
     }
 
     // While a protocol child process is actively running (e.g. Agy waiting on background tasks
@@ -12341,6 +12559,9 @@ export class Hq2Daemon {
         s.status = "quota_limited";
         s.statusDetail = detail;
         s.lastActivityAt = nowIso;
+        void this.pageAskBridge
+          .onSessionUnavailable(s.id, `Agent session "${s.name}" is quota-paused.`)
+          .catch(() => {});
       }
     }
 
@@ -15452,6 +15673,9 @@ export class Hq2Daemon {
             ) {
               this.scheduleWakeupFlush(session.id);
             }
+            if (session.attachedClients === 0) {
+              void this.pageAskBridge.flushQueuedForSession(session.id).catch(() => {});
+            }
           } else if (justDetached && session.status === "waiting_for_input") {
             session.status = "completed";
             session.statusDetail = undefined;
@@ -15464,6 +15688,7 @@ export class Hq2Daemon {
             ) {
               this.scheduleWakeupFlush(session.id);
             }
+            void this.pageAskBridge.flushQueuedForSession(session.id).catch(() => {});
           } else if (
             session.desiredState === "running" &&
             (session.status === "crashed" || session.status === "stopped")
@@ -18086,9 +18311,16 @@ export class Hq2Daemon {
           ops: Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [],
           ...(typeof p.requesterId === "string" ? { requesterId: p.requesterId } : {}),
         };
-        return this.dispatchPageAuthority("page.apply", actor, applyReq, () =>
-          this.pageStore.pageApply(actor, applyReq),
+        const receipt = await this.dispatchPageAuthority<PageApplyReceipt>(
+          "page.apply",
+          actor,
+          applyReq,
+          () => this.pageStore.pageApply(actor, applyReq),
         );
+        if (receipt.dispatchIntents.length > 0) {
+          void this.pageAskBridge.handleDispatchIntents(receipt.dispatchIntents).catch(() => {});
+        }
+        return receipt;
       }
       case "page.run": {
         const actor = this.resolvePageActorFromRpc(p);
@@ -18102,9 +18334,18 @@ export class Hq2Daemon {
           ...(p.input !== undefined ? { input: p.input } : {}),
           ...(typeof p.timeoutMs === "number" ? { timeoutMs: p.timeoutMs } : {}),
         };
-        return this.dispatchPageAuthority("page.run", actor, runReq, () =>
-          runPageCodeMode(this.pageStore, actor, runReq),
+        const runRes = await this.dispatchPageAuthority<PageRunResult>(
+          "page.run",
+          actor,
+          runReq,
+          () => runPageCodeMode(this.pageStore, actor, runReq),
         );
+        if (runRes.applyReceipt?.dispatchIntents?.length) {
+          void this.pageAskBridge
+            .handleDispatchIntents(runRes.applyReceipt.dispatchIntents)
+            .catch(() => {});
+        }
+        return runRes;
       }
       case "page.list": {
         const actor = this.resolvePageActorFromRpc(p);
@@ -18128,11 +18369,62 @@ export class Hq2Daemon {
       }
       case "page.resolveThread": {
         const actor = this.resolvePageActorFromRpc(p);
+        const materialize = p.materialize === true;
         return this.dispatchPageAuthority(
           "page.resolveThread",
           actor,
-          { threadBinding: p.threadBinding },
-          () => this.pageStore.resolveThreadPage(actor, p.threadBinding as ThreadBinding),
+          { threadBinding: p.threadBinding, materialize },
+          () =>
+            materialize
+              ? this.pageStore.materializeThreadPage(actor, p.threadBinding as ThreadBinding)
+              : this.pageStore.resolveThreadPage(actor, p.threadBinding as ThreadBinding),
+        );
+      }
+      case "page.mintBrowserRedeemUrl": {
+        if (p.callerSessionId) {
+          throw new Error("page.mintBrowserRedeemUrl is reserved for the human operator.");
+        }
+        const actor = this.resolvePageActorFromRpc(p);
+        const targetPageId = String(p.pageId ?? "");
+        const ttlMs = typeof p.ttlMs === "number" ? p.ttlMs : undefined;
+        const liveLock = readLiveAuthorityLock(this.pageStore.dataDir);
+        if (liveLock && (!this.embeddedPageServer || liveLock.pid !== process.pid)) {
+          return this.dispatchPageAuthority(
+            "page.mintBrowserRedeemUrl",
+            actor,
+            { pageId: targetPageId, ...(ttlMs !== undefined ? { ttlMs } : {}) },
+            async () => {
+              throw new Error("Live Page Authority unavailable.");
+            },
+          );
+        }
+        const srv = await this.ensureEmbeddedPageServer();
+        this.pageStore.pageRead(actor, { pageId: targetPageId, includeBlocks: false });
+        const redeemUrl = srv.mintBrowserRedeemUrl(actor, targetPageId, ttlMs);
+        if (!redeemUrl) throw new Error("Embedded Page server failed to produce redeem URL.");
+        return { url: redeemUrl, pageId: targetPageId };
+      }
+      case "page.retryTask": {
+        const actor = this.resolvePageActorFromRpc(p);
+        const targetPageId = String(p.pageId ?? "");
+        const taskId = String(p.taskId ?? "");
+        const out = await this.dispatchPageAuthority<{
+          task: PageAskTask;
+          dispatchIntent: PostCommitDispatchIntent;
+        }>("page.retryTask", actor, { pageId: targetPageId, taskId }, () =>
+          this.pageStore.retryTask(actor, targetPageId, taskId),
+        );
+        if (out.dispatchIntent) {
+          void this.pageAskBridge.handleDispatchIntents([out.dispatchIntent]).catch(() => {});
+        }
+        return out;
+      }
+      case "page.cancelTask": {
+        const actor = this.resolvePageActorFromRpc(p);
+        const targetPageId = String(p.pageId ?? "");
+        const taskId = String(p.taskId ?? "");
+        return this.dispatchPageAuthority("page.cancelTask", actor, { pageId: targetPageId, taskId }, () =>
+          this.pageStore.cancelTask(actor, targetPageId, taskId),
         );
       }
       case "page.invite": {
@@ -18481,6 +18773,16 @@ export class Hq2Daemon {
         this.broadcast({ type: "host.updated", host: state });
         if (state.status === "connected") {
           void this.reconcileRemoteHost(host.alias, proxy);
+        } else if (state.status === "offline" || state.status === "error") {
+          for (const s of this.getMergedSessions()) {
+            if (s.host === host.alias) {
+              void this.pageAskBridge
+                .onSessionUnavailable(s.id, `Remote host "${host.alias}" disconnected.`, {
+                  disconnected: true,
+                })
+                .catch(() => {});
+            }
+          }
         }
         void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       },

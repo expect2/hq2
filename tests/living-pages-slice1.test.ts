@@ -1817,7 +1817,9 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     const tokBen = liveServer.issueSessionToken(BEN);
     const openWs = (token: string) =>
       new Promise<{ ws: WebSocket; doc: Y.Doc; initSv: Uint8Array; docGeneration: number }>((resolve, reject) => {
-        const ws = new WebSocket(`${liveBound.wsUrl}/ws/pages/${livePage.pageId}?token=${encodeURIComponent(token)}`);
+        const ws = new WebSocket(`${liveBound.wsUrl}/ws/pages/${livePage.pageId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const doc = new Y.Doc();
         let resolved = false;
         ws.on("message", (raw) => {

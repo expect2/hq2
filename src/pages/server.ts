@@ -15,8 +15,9 @@ import {
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import { runPageCodeMode, type PageCodeModeOptions } from "./codemode.js";
 import { PageAuthorityStore } from "./store.js";
@@ -25,6 +26,7 @@ import {
   type PageApplyOp,
   type PageBackupBundle,
   type PageReadRequest,
+  type PostCommitDispatchIntent,
   type StandingTeamAdmission,
   type ThreadBinding,
   PageAuthorityError,
@@ -430,6 +432,10 @@ export interface PageAuthorityServerOptions {
   tlsKeyPath?: string;
   publicUrl?: string;
   codeModeOptions?: PageCodeModeOptions;
+  /** Optional directory containing built `page-web.js` and `page-web.css` assets. */
+  webAssetsDir?: string;
+  /** Optional hook invoked after durable commit when Ask tasks produce dispatch intents. */
+  onDispatchIntents?: (intents: PostCommitDispatchIntent[]) => void | Promise<void>;
   /** Optional operational log callback (never receives page content, prompts, or tokens). */
   log?: (entry: { event: string; pageId?: string; actorId?: string; outcome: string }) => void;
 }
@@ -441,11 +447,25 @@ interface AuthSessionRecord {
   createdAt: number;
 }
 
+interface RedeemCodeRecord {
+  code: string;
+  codeBuf: Buffer;
+  actor: PageActor;
+  pageId: string;
+  expiresAt: number;
+}
+
 interface RoomClient {
   ws: WebSocket;
   pageId: string;
   actor: PageActor;
 }
+
+type AuthMethod = "bearer" | "cookie" | "none";
+
+const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const PAGE_HTML_CSP =
+  "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'";
 
 function escapeHtml(s: string): string {
   return s
@@ -464,21 +484,47 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     if (eq <= 0) continue;
     const k = part.slice(0, eq).trim();
     const v = part.slice(eq + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
 
-function extractToken(req: IncomingMessage, url: URL): string | null {
+/**
+ * Extracts authentication strictly from `Authorization: Bearer` header or `hq2_page_session` cookie.
+ * Query string `?token=` is intentionally NEVER accepted (prevents Referer/history/log leakage).
+ */
+function extractAuth(req: IncomingMessage): { token: string | null; method: AuthMethod } {
   const auth = req.headers.authorization;
   if (typeof auth === "string" && auth.startsWith("Bearer ")) {
     const t = auth.slice("Bearer ".length).trim();
-    if (t) return t;
+    if (t) return { token: t, method: "bearer" };
   }
   const cookies = parseCookies(req.headers.cookie);
-  if (cookies.hq2_page_session) return cookies.hq2_page_session;
-  const qToken = url.searchParams.get("token");
-  if (qToken && qToken.trim()) return qToken.trim();
+  if (cookies.hq2_page_session) {
+    return { token: cookies.hq2_page_session, method: "cookie" };
+  }
+  return { token: null, method: "none" };
+}
+
+function resolveWebAssetPath(filename: string, customDir?: string): string | null {
+  const candidates: string[] = [];
+  if (customDir) {
+    candidates.push(join(resolve(customDir), filename));
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  candidates.push(
+    resolve(here, filename), // dist/hq2d.mjs -> dist/page-web.*
+    resolve(here, "..", "..", "dist", filename), // src/pages/server.ts -> dist/page-web.*
+    resolve(process.cwd(), "dist", filename),
+  );
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
   return null;
 }
 
@@ -568,6 +614,8 @@ export class PageAuthorityServer {
   private readonly tlsKeyPath?: string;
   private readonly publicUrl?: string;
   private readonly codeModeOptions?: PageCodeModeOptions;
+  private readonly webAssetsDir?: string;
+  private readonly onDispatchIntentsCb?: PageAuthorityServerOptions["onDispatchIntents"];
   private readonly logFn?: PageAuthorityServerOptions["log"];
 
   private readonly resolvedDataDir: string;
@@ -576,9 +624,12 @@ export class PageAuthorityServer {
   private serviceToken: string | null = null;
   private operatorSecret: string | null = null;
   private readonly authSessions = new Map<string, AuthSessionRecord>();
+  private readonly redeemCodes = new Map<string, RedeemCodeRecord>();
   private readonly roomClients = new Map<string, Set<RoomClient>>();
+  private readonly serviceEventClients = new Set<ServerResponse>();
   private unsubRevoked: (() => void) | null = null;
   private unsubEvents: (() => void) | null = null;
+  private unsubDispatchIntents: (() => void) | null = null;
 
   constructor(options: PageAuthorityServerOptions) {
     this.store = options.store;
@@ -591,6 +642,8 @@ export class PageAuthorityServer {
     this.tlsEnabled = Boolean(options.tlsCertPath && options.tlsKeyPath);
     this.publicUrl = options.publicUrl;
     this.codeModeOptions = options.codeModeOptions;
+    this.webAssetsDir = options.webAssetsDir;
+    this.onDispatchIntentsCb = options.onDispatchIntents;
     this.logFn = options.log;
   }
 
@@ -639,6 +692,134 @@ export class PageAuthorityServer {
     for (const [tok, rec] of this.authSessions.entries()) {
       if (rec.actor.actorId === actorId) {
         this.authSessions.delete(tok);
+      }
+    }
+  }
+
+  /** Issues a short-lived single-use browser redeem code exchanged for an HttpOnly session cookie + 302 redirect. */
+  issueRedeemCode(actor: PageActor, pageId: string, ttlMs = 120_000): string {
+    if (actor.sessionKind === "work" || actor.kind !== "human") {
+      throw new PageAuthorityError(
+        "forbidden",
+        "Browser redeem codes may only be issued for human actors.",
+        403,
+      );
+    }
+    const now = Date.now();
+    // Prune expired codes
+    for (const [k, rec] of this.redeemCodes.entries()) {
+      if (rec.expiresAt <= now) this.redeemCodes.delete(k);
+    }
+    const code = randomBytes(24).toString("hex");
+    this.redeemCodes.set(code, {
+      code,
+      codeBuf: Buffer.from(code, "utf8"),
+      actor: structuredClone(actor),
+      pageId,
+      expiresAt: now + Math.max(5_000, ttlMs),
+    });
+    return code;
+  }
+
+  /** Mints a one-time browser redemption URL (`/p/:pageId/redeem?code=...`) so no raw session token sits in URL history. */
+  mintBrowserRedeemUrl(actor: PageActor, pageId: string, ttlMs = 120_000): string | null {
+    const base = this.getBaseUrl();
+    if (!base) return null;
+    const code = this.issueRedeemCode(actor, pageId, ttlMs);
+    return `${base}/p/${encodeURIComponent(pageId)}/redeem?code=${encodeURIComponent(code)}`;
+  }
+
+  private consumeRedeemCode(code: string, expectedPageId?: string): { actor: PageActor; pageId: string } | null {
+    if (!code) return null;
+    const buf = Buffer.from(code, "utf8");
+    let matched: RedeemCodeRecord | null = null;
+    for (const rec of this.redeemCodes.values()) {
+      if (buf.length === rec.codeBuf.length && timingSafeEqual(buf, rec.codeBuf)) {
+        matched = rec;
+      }
+    }
+    if (!matched) return null;
+    if (matched.expiresAt <= Date.now()) {
+      this.redeemCodes.delete(matched.code);
+      return null;
+    }
+    if (expectedPageId && matched.pageId !== expectedPageId) {
+      return null;
+    }
+    this.redeemCodes.delete(matched.code);
+    return { actor: matched.actor, pageId: matched.pageId };
+  }
+
+  private buildSessionCookie(token: string): string {
+    return `hq2_page_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/${this.tlsEnabled ? "; Secure" : ""}`;
+  }
+
+  private getAllowedOrigins(req: IncomingMessage): Set<string> {
+    const allowed = new Set<string>();
+    const scheme = this.tlsEnabled ? "https" : "http";
+    if (typeof req.headers.host === "string" && req.headers.host.trim()) {
+      try {
+        allowed.add(new URL(`${scheme}://${req.headers.host.trim()}`).origin);
+      } catch {
+        // ignore malformed host
+      }
+    }
+    const base = this.getBaseUrl();
+    if (base) {
+      try {
+        allowed.add(new URL(base).origin);
+      } catch {
+        // ignore
+      }
+    }
+    if (this.publicUrl) {
+      try {
+        allowed.add(new URL(this.publicUrl).origin);
+      } catch {
+        // ignore
+      }
+    }
+    return allowed;
+  }
+
+  private isOriginHeaderAllowed(req: IncomingMessage): boolean {
+    const rawOrigin = req.headers.origin;
+    if (typeof rawOrigin !== "string" || !rawOrigin.trim()) return true;
+    let parsedOrigin: string;
+    try {
+      const u = new URL(rawOrigin.trim());
+      if (u.origin === "null") return false;
+      parsedOrigin = u.origin;
+    } catch {
+      return false;
+    }
+    return this.getAllowedOrigins(req).has(parsedOrigin);
+  }
+
+  private assertOriginForMutation(req: IncomingMessage, authMethod: AuthMethod): void {
+    const method = (req.method ?? "GET").toUpperCase();
+    if (!MUTATING_HTTP_METHODS.has(method)) return;
+    const rawOrigin = req.headers.origin;
+    if (typeof rawOrigin === "string" && rawOrigin.trim()) {
+      if (!this.isOriginHeaderAllowed(req)) {
+        throw new PageAuthorityError("origin_not_allowed", "Cross-origin request rejected.", 403);
+      }
+      return;
+    }
+    // Cookie-authenticated mutating HTTP requests without Bearer auth must present a same-origin proof
+    if (authMethod === "cookie") {
+      const secFetchSite =
+        typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].trim() : "";
+      const hq2Header =
+        typeof req.headers["x-hq2-page-request"] === "string"
+          ? req.headers["x-hq2-page-request"].trim()
+          : "";
+      if (secFetchSite !== "same-origin" && hq2Header !== "1") {
+        throw new PageAuthorityError(
+          "origin_not_allowed",
+          "Same-origin Origin, Sec-Fetch-Site, or X-HQ2-Page-Request header required for cookie-authenticated mutations.",
+          403,
+        );
       }
     }
   }
@@ -698,6 +879,16 @@ export class PageAuthorityServer {
     });
 
     this.unsubEvents = this.store.onPageEvent((pageId, event) => {
+      if (event.yjsUpdateBase64) {
+        this.broadcastRoom(pageId, {
+          type: "yjs_broadcast",
+          pageId,
+          updateBase64: event.yjsUpdateBase64,
+          seq: event.seq,
+          docGeneration: event.docGeneration,
+          actorId: "authority",
+        });
+      }
       this.broadcastRoom(pageId, {
         type: "room_event",
         pageId,
@@ -706,6 +897,24 @@ export class PageAuthorityServer {
         docGeneration: event.docGeneration,
         ...(event.payload !== undefined ? { payload: event.payload } : {}),
       });
+    });
+
+    this.unsubDispatchIntents = this.store.onDispatchIntents((intents) => {
+      try {
+        void this.onDispatchIntentsCb?.(intents);
+      } catch {
+        // isolate callback errors
+      }
+      if (this.serviceEventClients.size > 0) {
+        const line = `event: dispatch_intents\ndata: ${JSON.stringify({ intents })}\n\n`;
+        for (const clientRes of Array.from(this.serviceEventClients)) {
+          try {
+            clientRes.write(line);
+          } catch {
+            this.serviceEventClients.delete(clientRes);
+          }
+        }
+      }
     });
 
     try {
@@ -740,6 +949,8 @@ export class PageAuthorityServer {
       this.unsubRevoked = null;
       this.unsubEvents?.();
       this.unsubEvents = null;
+      this.unsubDispatchIntents?.();
+      this.unsubDispatchIntents = null;
       throw err;
     }
 
@@ -751,6 +962,17 @@ export class PageAuthorityServer {
     this.unsubRevoked = null;
     this.unsubEvents?.();
     this.unsubEvents = null;
+    this.unsubDispatchIntents?.();
+    this.unsubDispatchIntents = null;
+
+    for (const sseRes of Array.from(this.serviceEventClients)) {
+      try {
+        sseRes.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.serviceEventClients.clear();
 
     // Release authority.lock.json and exclusive claim ONLY if we still own them
     if (this.serviceToken && existsSync(this.lockPath)) {
@@ -836,8 +1058,20 @@ export class PageAuthorityServer {
       socket.destroy();
       return;
     }
+    // Reject cross-origin WebSocket upgrades (CSWSH defense) BEFORE handshake
+    if (req.headers.origin !== undefined && !this.isOriginHeaderAllowed(req)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    // Explicitly reject ?token= query authentication on WebSocket upgrades
+    if (url.searchParams.has("token")) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     const pageId = decodeURIComponent(m[1]!);
-    const token = extractToken(req, url);
+    const { token } = extractAuth(req);
     const actor = this.resolveActor(token);
     if (!actor) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
@@ -910,13 +1144,27 @@ export class PageAuthorityServer {
           try {
             const updateBase64 = typeof msg.updateBase64 === "string" ? msg.updateBase64 : "";
             const baseDocGeneration =
-              typeof msg.baseDocGeneration === "number" ? msg.baseDocGeneration : 0;
+              typeof msg.baseDocGeneration === "number" ? msg.baseDocGeneration : -1;
+            const currentState = this.store.getYjsState(actor, pageId);
+            if (baseDocGeneration !== currentState.docGeneration) {
+              throw new PageAuthorityError(
+                "doc_generation_mismatch",
+                `Client docGeneration (${baseDocGeneration}) does not match authoritative docGeneration (${currentState.docGeneration}).`,
+                409,
+                {
+                  expectedDocGeneration: currentState.docGeneration,
+                  receivedDocGeneration: baseDocGeneration,
+                },
+              );
+            }
             const opId = typeof msg.opId === "string" ? msg.opId : undefined;
+            const clientUpdateId =
+              typeof msg.clientUpdateId === "string" ? msg.clientUpdateId : undefined;
             const res = await this.store.applyHumanYjsUpdate(actor, {
               pageId,
               update: new Uint8Array(Buffer.from(updateBase64, "base64")),
               baseDocGeneration,
-              opId,
+              opId: opId ?? clientUpdateId,
             });
             // A66@2 LIVE_CONFLICT: Distribute the room's authoritative committed Yjs update
             // (including merged cell.conflicts) to BOTH the sender (yjs_ack) AND all other replicas (yjs_broadcast)!
@@ -928,6 +1176,7 @@ export class PageAuthorityServer {
                 seq: res.seq,
                 docGeneration: res.docGeneration,
                 changedBlockIds: res.changedBlockIds,
+                ...(clientUpdateId ? { clientUpdateId } : {}),
                 ...(res.deduplicated ? { deduplicated: true } : {}),
                 updateBase64: authoritativeUpdateBase64,
               }),
@@ -948,7 +1197,17 @@ export class PageAuthorityServer {
             const code = err instanceof PageAuthorityError ? err.code : "yjs_error";
             const message = err instanceof Error ? err.message : String(err);
             const details = err instanceof PageAuthorityError ? err.details : undefined;
-            ws.send(JSON.stringify({ type: "yjs_rejected", code, message, ...(details ?? {}) }));
+            const clientUpdateId =
+              typeof msg.clientUpdateId === "string" ? msg.clientUpdateId : undefined;
+            ws.send(
+              JSON.stringify({
+                type: "yjs_rejected",
+                code,
+                message,
+                ...(clientUpdateId ? { clientUpdateId } : {}),
+                ...(details ?? {}),
+              }),
+            );
             if (code === "access_denied") {
               ws.close(4403, "access_revoked");
             }
@@ -1015,7 +1274,56 @@ export class PageAuthorityServer {
         });
       case "page.resolveThread":
         if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        if (p.materialize === true) {
+          return this.store.materializeThreadPage(actor, p.threadBinding as ThreadBinding);
+        }
         return this.store.resolveThreadPage(actor, p.threadBinding as ThreadBinding);
+      case "page.mintBrowserRedeemUrl": {
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        const targetPageId = String(p.pageId ?? "");
+        // Ensure caller has read access before minting browser URL
+        this.store.pageRead(actor, { pageId: targetPageId, includeBlocks: false });
+        const redeemUrl = this.mintBrowserRedeemUrl(
+          actor,
+          targetPageId,
+          typeof p.ttlMs === "number" ? p.ttlMs : undefined,
+        );
+        if (!redeemUrl) {
+          throw new PageAuthorityError("server_not_started", "Page server URL is unavailable.", 503);
+        }
+        return { url: redeemUrl, pageId: targetPageId };
+      }
+      case "page.getAskDispatchContext":
+        return this.store.getAskDispatchContext(String(p.pageId ?? ""), String(p.askId ?? ""));
+      case "page.getTaskState":
+        return this.store.getTaskState(String(p.pageId ?? ""), String(p.taskId ?? ""));
+      case "page.claimTask":
+        return this.store.claimTask(
+          String(p.pageId ?? ""),
+          String(p.taskId ?? ""),
+          String(p.attemptId ?? ""),
+        );
+      case "page.heartbeatTask":
+        return this.store.heartbeatTask(
+          String(p.pageId ?? ""),
+          String(p.taskId ?? ""),
+          String(p.attemptId ?? ""),
+        );
+      case "page.recordTaskDisconnected":
+        return this.store.recordTaskDisconnected(String(p.pageId ?? ""), String(p.taskId ?? ""));
+      case "page.markTaskEndedWithoutAnswer":
+        return this.store.markTaskEndedWithoutAnswer(
+          String(p.pageId ?? ""),
+          String(p.taskId ?? ""),
+          String(p.attemptId ?? ""),
+          typeof p.reason === "string" ? p.reason : undefined,
+        );
+      case "page.cancelTask":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.cancelTask(actor, String(p.pageId ?? ""), String(p.taskId ?? ""));
+      case "page.retryTask":
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        return this.store.retryTask(actor, String(p.pageId ?? ""), String(p.taskId ?? ""));
       case "page.invite":
         if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
         return this.store.createInvite(actor, String(p.pageId ?? ""), {
@@ -1069,15 +1377,41 @@ export class PageAuthorityServer {
         !path.startsWith("/api/pages") &&
         !path.startsWith("/api/invites") &&
         !path.startsWith("/api/auth") &&
-        path !== "/api/service/rpc"
+        path !== "/auth/redeem" &&
+        path !== "/api/service/rpc" &&
+        path !== "/api/service/events"
       ) {
         sendJson(res, 404, { error: { code: "not_found", message: "Route not found on Page origin." } });
         return;
       }
 
+      // Static bundled web assets: GET /p/assets/page-web.js | /p/assets/page-web.css
+      if (method === "GET" && (path === "/p/assets/page-web.js" || path === "/p/assets/page-web.css")) {
+        const filename = path.endsWith(".js") ? "page-web.js" : "page-web.css";
+        const contentType = path.endsWith(".js")
+          ? "application/javascript; charset=utf-8"
+          : "text/css; charset=utf-8";
+        const assetPath = resolveWebAssetPath(filename, this.webAssetsDir);
+        if (!assetPath) {
+          sendJson(res, 404, {
+            error: { code: "asset_not_built", message: `Web asset ${filename} not found. Run bun run build.` },
+          });
+          return;
+        }
+        const bytes = readFileSync(assetPath);
+        res.writeHead(200, {
+          "Content-Type": contentType,
+          "Content-Length": bytes.length,
+          "Cache-Control": "no-cache",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(bytes);
+        return;
+      }
+
       // Internal single-writer daemon/MCP/CLI service endpoint (strictly serviceToken-authenticated)
       if (method === "POST" && path === "/api/service/rpc") {
-        const token = extractToken(req, url);
+        const { token } = extractAuth(req);
         if (!this.isServiceToken(token)) {
           throw new PageAuthorityError("unauthorized", "Valid service token required.", 401);
         }
@@ -1087,10 +1421,31 @@ export class PageAuthorityServer {
         return;
       }
 
+      // Internal service SSE event stream for external PageAuthorityServer -> Hq2Daemon Ask dispatch
+      if (method === "GET" && path === "/api/service/events") {
+        const { token } = extractAuth(req);
+        if (!this.isServiceToken(token)) {
+          throw new PageAuthorityError("unauthorized", "Valid service token required.", 401);
+        }
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store",
+          Connection: "keep-alive",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.write(": connected\n\n");
+        this.serviceEventClients.add(res);
+        req.on("close", () => {
+          this.serviceEventClients.delete(res);
+        });
+        return;
+      }
+
       // Supported operator sign-in entry point: POST /api/auth/operator
       if (method === "POST" && path === "/api/auth/operator") {
+        const { token: headerToken, method: authMethod } = extractAuth(req);
+        this.assertOriginForMutation(req, authMethod);
         const body = await readJsonBody(req);
-        const headerToken = extractToken(req, url);
         const presentedSecret = typeof body.operatorSecret === "string" ? body.operatorSecret : "";
         const authorized =
           this.isServiceToken(headerToken) ||
@@ -1115,14 +1470,135 @@ export class PageAuthorityServer {
           200,
           { token, actor },
           {
-            "Set-Cookie": `hq2_page_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/`,
+            "Set-Cookie": this.buildSessionCookie(token),
           },
         );
         return;
       }
 
+      // Browser one-time redeem (GET /p/:pageId/redeem?code=... | ?invite=... and GET /auth/redeem?code=... | ?invite=...)
+      const pageRedeemMatch = /^\/p\/([^/]+)\/redeem$/.exec(path);
+      if (method === "GET" && (pageRedeemMatch || path === "/auth/redeem")) {
+        const expectedPageId = pageRedeemMatch ? decodeURIComponent(pageRedeemMatch[1]!) : undefined;
+        const codeParam = url.searchParams.get("code")?.trim() ?? "";
+        const inviteParam = url.searchParams.get("invite")?.trim() ?? "";
+        if (codeParam) {
+          const redeemed = this.consumeRedeemCode(codeParam, expectedPageId);
+          if (!redeemed) {
+            throw new PageAuthorityError("invalid_redeem_code", "Redeem code is invalid, expired, or already used.", 401);
+          }
+          const sessionToken = this.issueSessionToken(redeemed.actor);
+          res.writeHead(302, {
+            Location: `/p/${encodeURIComponent(redeemed.pageId)}`,
+            "Set-Cookie": this.buildSessionCookie(sessionToken),
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+          });
+          res.end();
+          return;
+        }
+        if (inviteParam) {
+          // Hydrogen #1: NEVER fabricate redeemingActor or mint a session cookie for an unauthenticated invite holder!
+          const existingAuth = extractAuth(req);
+          const existingActor = this.resolveActor(existingAuth.token);
+          if (!existingActor) {
+            throw new PageAuthorityError(
+              "authentication_required",
+              "Sign in as the invited human member before redeeming an invite.",
+              401,
+            );
+          }
+          if (existingActor.kind !== "human") {
+            throw new PageAuthorityError(
+              "forbidden",
+              "Only a signed-in human may redeem a page invite.",
+              403,
+            );
+          }
+          const found = this.store.lookupInviteByToken(inviteParam);
+          if (!found || (expectedPageId && found.pageId !== expectedPageId)) {
+            throw new PageAuthorityError("invalid_invite", "Invitation link is invalid or unknown.", 404);
+          }
+          const redeemed = await this.store.redeemInvite(existingActor, inviteParam);
+          const headers: Record<string, string> = {
+            Location: `/p/${encodeURIComponent(redeemed.pageId)}`,
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+          };
+          if (existingAuth.method === "bearer" && existingAuth.token) {
+            headers["Set-Cookie"] = this.buildSessionCookie(existingAuth.token);
+          }
+          res.writeHead(302, headers);
+          res.end();
+          return;
+        }
+        throw new PageAuthorityError("invalid_request", "Missing code or invite query parameter.", 400);
+      }
+
+      // POST /api/auth/redeem (programmatic/form exchange of one-time code, invite, or operator secret -> HttpOnly cookie)
+      if (method === "POST" && path === "/api/auth/redeem") {
+        const { method: authMethod } = extractAuth(req);
+        this.assertOriginForMutation(req, authMethod);
+        const body = await readJsonBody(req);
+        if (typeof body.code === "string" && body.code.trim()) {
+          const expectedPageId = typeof body.pageId === "string" ? body.pageId : undefined;
+          const redeemed = this.consumeRedeemCode(body.code.trim(), expectedPageId);
+          if (!redeemed) {
+            throw new PageAuthorityError("invalid_redeem_code", "Redeem code is invalid, expired, or already used.", 401);
+          }
+          const sessionToken = this.issueSessionToken(redeemed.actor);
+          sendJson(
+            res,
+            200,
+            { ok: true, pageId: redeemed.pageId, actor: redeemed.actor },
+            { "Set-Cookie": this.buildSessionCookie(sessionToken) },
+          );
+          return;
+        }
+        if (typeof body.inviteToken === "string" && body.inviteToken.trim()) {
+          // Hydrogen #1: Require an already-authenticated human session matching invitedUserId; never mint a session for an unauthenticated invite holder
+          const existingAuth = extractAuth(req);
+          const existingActor = this.resolveActor(existingAuth.token);
+          if (!existingActor) {
+            throw new PageAuthorityError(
+              "authentication_required",
+              "Sign in as the invited human member before redeeming an invite.",
+              401,
+            );
+          }
+          if (existingActor.kind !== "human") {
+            throw new PageAuthorityError(
+              "forbidden",
+              "Only a signed-in human may redeem a page invite.",
+              403,
+            );
+          }
+          const inviteToken = body.inviteToken.trim();
+          const found = this.store.lookupInviteByToken(inviteToken);
+          if (!found) {
+            throw new PageAuthorityError("invalid_invite", "Invitation link is invalid or unknown.", 404);
+          }
+          const redeemed = await this.store.redeemInvite(existingActor, inviteToken);
+          const extraHeaders: Record<string, string> | undefined =
+            existingAuth.method === "bearer" && existingAuth.token
+              ? { "Set-Cookie": this.buildSessionCookie(existingAuth.token) }
+              : undefined;
+          sendJson(
+            res,
+            200,
+            { ok: true, pageId: redeemed.pageId, role: redeemed.role, actor: existingActor },
+            extraHeaders,
+          );
+          return;
+        }
+        throw new PageAuthorityError("invalid_request", "code or inviteToken required.", 400);
+      }
+
       const requireActor = (): PageActor => {
-        const token = extractToken(req, url);
+        const { token, method: authMethod } = extractAuth(req);
+        this.assertOriginForMutation(req, authMethod);
         const actor = this.resolveActor(token);
         if (!actor) {
           throw new PageAuthorityError("unauthorized", "Authentication required.", 401);
@@ -1157,9 +1633,16 @@ export class PageAuthorityServer {
         return;
       }
 
-      // Minimal Slice 1 top-level HTML shell: GET /p/:pageId
+      // Top-level Living Page collaborative web editor shell: GET /p/:pageId
       const htmlMatch = /^\/p\/([^/]+)$/.exec(path);
       if (method === "GET" && htmlMatch) {
+        if (url.searchParams.has("token")) {
+          throw new PageAuthorityError(
+            "query_token_forbidden",
+            "Query parameter token authentication is disabled; redeem a one-time code or invite link for a session cookie.",
+            401,
+          );
+        }
         const pageId = decodeURIComponent(htmlMatch[1]!);
         const actor = requireActor();
         const page = this.store.pageRead(actor, { pageId, includeBlocks: false });
@@ -1168,19 +1651,26 @@ export class PageAuthorityServer {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
   <title>${escapeHtml(page.title)} · hq2 Living Page</title>
+  <link rel="stylesheet" href="/p/assets/page-web.css" />
 </head>
-<body data-page-id="${escapeHtml(page.pageId)}" data-doc-generation="${page.docGeneration}">
-  <main id="living-page-root">
-    <h1>${escapeHtml(page.title)}</h1>
-    <p>Living Page Authority Slice 1 shell · seq ${page.seq}</p>
-  </main>
+<body style="background:#0a0a0c;color:#ededf0;margin:0" data-page-id="${escapeHtml(page.pageId)}" data-doc-generation="${page.docGeneration}">
+  <div id="living-page-root" data-page-id="${escapeHtml(page.pageId)}" data-doc-generation="${page.docGeneration}" data-page-title="${escapeHtml(page.title)}" data-actor-id="${escapeHtml(actor.actorId)}" data-actor-handle="${escapeHtml(actor.handle)}">
+    <main class="lp-boot">
+      <h1>${escapeHtml(page.title)}</h1>
+      <p>Loading Living Page…</p>
+    </main>
+  </div>
+  <script type="module" src="/p/assets/page-web.js"></script>
 </body>
 </html>`;
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Length": Buffer.byteLength(html, "utf8"),
-          "Content-Security-Policy": "default-src 'self'; script-src 'none'; object-src 'none'",
+          "Content-Security-Policy": PAGE_HTML_CSP,
+          "Referrer-Policy": "no-referrer",
+          "X-Content-Type-Options": "nosniff",
           "Cache-Control": "no-store",
         });
         res.end(html);
@@ -1227,7 +1717,10 @@ export class PageAuthorityServer {
         if (!binding?.workspaceId || !binding.source || !binding.threadId) {
           throw new PageAuthorityError("invalid_request", "threadBinding is required.", 400);
         }
-        const resolved = this.store.resolveThreadPage(actor, binding);
+        const resolved =
+          body.materialize === true
+            ? await this.store.materializeThreadPage(actor, binding)
+            : this.store.resolveThreadPage(actor, binding);
         sendJson(res, 200, resolved);
         return;
       }
@@ -1465,6 +1958,150 @@ export class PageAuthorityServer {
             expectedHeadSeq: Number(body.expectedHeadSeq ?? 0),
             opId: String(body.opId ?? ""),
           });
+          sendJson(res, 200, out);
+          return;
+        }
+
+        const revRestoreMatch = /^revisions\/([^/]+)\/restore$/.exec(sub);
+        if (method === "POST" && revRestoreMatch) {
+          const targetRevisionId = decodeURIComponent(revRestoreMatch[1]!);
+          const body = await readJsonBody(req);
+          const pageSnap = this.store.pageRead(actor, { pageId, includeBlocks: false });
+          const out = await this.store.restoreRevision(actor, pageId, {
+            targetRevisionId,
+            expectedHeadSeq:
+              typeof body.expectedHeadSeq === "number" ? body.expectedHeadSeq : pageSnap.seq,
+            opId:
+              typeof body.opId === "string" && body.opId.trim()
+                ? body.opId.trim()
+                : `restore_${randomUUID().slice(0, 12)}`,
+          });
+          sendJson(res, 200, out);
+          return;
+        }
+
+        // POST /api/pages/:pageId/asks — convenience endpoint to create an Ask & trigger PostCommitDispatchIntents
+        if (method === "POST" && sub === "asks") {
+          const body = await readJsonBody(req);
+          const recipientIds = Array.isArray(body.recipientIds)
+            ? (body.recipientIds as string[]).filter((id) => typeof id === "string" && id.trim())
+            : [];
+          const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
+          const opId =
+            typeof body.opId === "string" && body.opId.trim()
+              ? body.opId.trim()
+              : `ask_${randomUUID().slice(0, 12)}`;
+          const receipt = await this.store.pageApply(actor, {
+            pageId,
+            opId,
+            ops: [
+              {
+                op: "ask_peer",
+                key: "ask",
+                recipientIds,
+                instruction,
+                ...(typeof body.blockId === "string" ? { blockId: body.blockId } : {}),
+                ...(typeof body.anchor === "string" ? { anchor: body.anchor } : {}),
+                ...(typeof body.quotedText === "string" ? { quotedText: body.quotedText } : {}),
+                ...(typeof body.expectedVersion === "number"
+                  ? { expectedVersion: body.expectedVersion }
+                  : {}),
+                ...(typeof body.tableId === "string" ? { tableId: body.tableId } : {}),
+                ...(Array.isArray(body.targetRowIds)
+                  ? { targetRowIds: body.targetRowIds as string[] }
+                  : {}),
+                ...(typeof body.proposalId === "string" ? { proposalId: body.proposalId } : {}),
+              },
+            ],
+          });
+          sendJson(res, 201, receipt);
+          return;
+        }
+
+        const retryTaskMatch = /^tasks\/([^/]+)\/retry$/.exec(sub);
+        if (method === "POST" && retryTaskMatch) {
+          const taskId = decodeURIComponent(retryTaskMatch[1]!);
+          const out = await this.store.retryTask(actor, pageId, taskId);
+          sendJson(res, 200, out);
+          return;
+        }
+
+        const cancelTaskMatch = /^tasks\/([^/]+)\/cancel$/.exec(sub);
+        if (method === "POST" && cancelTaskMatch) {
+          const taskId = decodeURIComponent(cancelTaskMatch[1]!);
+          const task = await this.store.cancelTask(actor, pageId, taskId);
+          sendJson(res, 200, { task });
+          return;
+        }
+
+        const resolveCommentMatch = /^comments\/([^/]+)\/resolve$/.exec(sub);
+        if (method === "POST" && resolveCommentMatch) {
+          const commentThreadId = decodeURIComponent(resolveCommentMatch[1]!);
+          const thread = await this.store.resolveCommentThread(actor, pageId, commentThreadId);
+          sendJson(res, 200, { thread });
+          return;
+        }
+
+        const reopenCommentMatch = /^comments\/([^/]+)\/reopen$/.exec(sub);
+        if (method === "POST" && reopenCommentMatch) {
+          const commentThreadId = decodeURIComponent(reopenCommentMatch[1]!);
+          const thread = await this.store.reopenCommentThread(actor, pageId, commentThreadId);
+          sendJson(res, 200, { thread });
+          return;
+        }
+
+        const tableCellMatch = /^tables\/([^/]+)\/cells$/.exec(sub);
+        if (method === "POST" && tableCellMatch) {
+          const tableId = decodeURIComponent(tableCellMatch[1]!);
+          const body = await readJsonBody(req);
+          const out = await this.store.humanEditTableCell(actor, pageId, {
+            tableId,
+            rowId: String(body.rowId ?? ""),
+            colId: String(body.colId ?? ""),
+            value: body.value,
+            expectedVersion: typeof body.expectedVersion === "number" ? body.expectedVersion : undefined,
+            resolveConflicts: body.resolveConflicts === true,
+          });
+          sendJson(res, 200, out);
+          return;
+        }
+
+        const tableReorderMatch = /^tables\/([^/]+)\/reorder$/.exec(sub);
+        if (method === "POST" && tableReorderMatch) {
+          const tableId = decodeURIComponent(tableReorderMatch[1]!);
+          const body = await readJsonBody(req);
+          const out = await this.store.humanReorderTableRows(
+            actor,
+            pageId,
+            tableId,
+            Array.isArray(body.rowOrder) ? (body.rowOrder as string[]) : [],
+          );
+          sendJson(res, 200, out);
+          return;
+        }
+
+        const tableBatchMatch = /^tables\/([^/]+)\/batch$/.exec(sub);
+        if (method === "POST" && tableBatchMatch) {
+          const tableId = decodeURIComponent(tableBatchMatch[1]!);
+          const body = await readJsonBody(req);
+          const out = await this.store.humanBatchTablePatch(actor, pageId, tableId, {
+            upsertRows: Array.isArray(body.upsertRows) ? (body.upsertRows as never[]) : undefined,
+            updateCells: Array.isArray(body.updateCells) ? (body.updateCells as never[]) : undefined,
+            deleteRowIds: Array.isArray(body.deleteRowIds) ? (body.deleteRowIds as string[]) : undefined,
+            deleteRowsIfUnmodified: Array.isArray(body.deleteRowsIfUnmodified)
+              ? (body.deleteRowsIfUnmodified as never[])
+              : undefined,
+            summary: typeof body.summary === "string" ? body.summary : undefined,
+          });
+          sendJson(res, 200, out);
+          return;
+        }
+
+        const tableDeleteRowMatch = /^tables\/([^/]+)\/rows\/([^/]+)$/.exec(sub);
+        if (method === "DELETE" && tableDeleteRowMatch) {
+          const tableId = decodeURIComponent(tableDeleteRowMatch[1]!);
+          const rowId = decodeURIComponent(tableDeleteRowMatch[2]!);
+          const out = await this.store.humanDeleteTableRow(actor, pageId, tableId, rowId);
           sendJson(res, 200, out);
           return;
         }

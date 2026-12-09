@@ -19,5 +19,6 @@
       "@expect2/hq2-plugin/client": ["./src/plugin-sdk/client.tsx"]
     }
   },
-  "include": ["src", "tests", "scripts", "bin"]
+  "include": ["src", "tests", "scripts", "bin"],
+  "exclude": ["src/pages/web"]
 }
