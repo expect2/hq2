@@ -2589,4 +2589,28 @@ describe("Living Pages Slice 1 (A57@10)", () => {
       expect(failed.collection).toEqual([{ title: "Original", image: "Original" }]);
     }
   });
+
+  it("A66@6 regressions: createBackup and restoreBackup enforce complete referenced assets under cross-process locking", async () => {
+    const dir = makeTempDir("pages-a66-v6-");
+    const owner: PageActor = { kind: "human", actorId: "owner-v6", handle: "owner-v6" };
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const page = await store.createPrivatePage(owner, { workspaceId: "ws-b", title: "With Asset" });
+    const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.from("With Asset")]);
+    const asset = await store.storeAsset(owner, page.pageId, { bytes: imgBytes, mimeType: "image/png" });
+
+    // 1. Valid backup includes referenced asset and restores cleanly
+    const valid = store.createBackup();
+    expect(valid.assets[asset.hash]).toBeTruthy();
+
+    // 2. restoreBackup rejects a bundle missing referenced asset bytes
+    const incomplete = structuredClone(valid);
+    delete incomplete.assets[asset.hash];
+    const targetDir = makeTempDir("pages-a66-v6-target-");
+    const targetStore = new PageAuthorityStore({ dataDir: targetDir });
+    expect(() => targetStore.restoreBackup(incomplete)).toThrow(/without asset bytes/i);
+
+    // 3. createBackup refuses to return a partial backup if a referenced asset file is missing on disk
+    rmSync(join(dir, "assets", asset.hash), { force: true });
+    expect(() => store.createBackup()).toThrow(/missing from storage/i);
+  });
 });

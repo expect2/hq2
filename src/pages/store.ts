@@ -5222,36 +5222,51 @@ export class PageAuthorityStore {
   }
 
   createBackup(): PageBackupBundle {
-    this.refreshFromDiskIfChanged();
-    const pages: PageBackupBundle["pages"] = {};
-    for (const [pageId, state] of this.pages.entries()) {
-      const ydoc = this.ensureYDoc(pageId, state);
-      const yjsUpdateBase64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
-      pages[pageId] = {
-        state: deepClone(state),
-        yjsUpdateBase64,
-      };
-    }
-    const assets: Record<string, string> = {};
-    if (existsSync(this.assetsDir)) {
-      for (const file of readdirSync(this.assetsDir)) {
-        if (file.endsWith(".tmp")) continue;
-        assets[file] = readFileSync(join(this.assetsDir, file)).toString("base64");
+    return this.withCrossProcessLock(() => {
+      this.refreshFromDiskIfChanged();
+      const pages: PageBackupBundle["pages"] = {};
+      const referencedAssets = new Set<string>();
+      for (const [pageId, state] of this.pages.entries()) {
+        const ydoc = this.ensureYDoc(pageId, state);
+        const yjsUpdateBase64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+        pages[pageId] = {
+          state: deepClone(state),
+          yjsUpdateBase64,
+        };
+        for (const hash of Object.keys(state.assets ?? {})) {
+          referencedAssets.add(hash);
+        }
       }
-    }
-    return {
-      formatVersion: 1,
-      exportedAt: this.nowIso(),
-      standingAdmissions: Object.fromEntries(
-        Array.from(this.standingAdmissions.entries()).map(([k, v]) => [k, deepClone(v)]),
-      ),
-      workspaceFallbackOwners: Object.fromEntries(
-        Array.from(this.workspaceFallbackOwners.entries()).map(([k, v]) => [k, deepClone(v)]),
-      ),
-      threadBindings: Object.fromEntries(this.threadBindings.entries()),
-      pages,
-      assets,
-    };
+      const assets: Record<string, string> = {};
+      if (existsSync(this.assetsDir)) {
+        for (const file of readdirSync(this.assetsDir)) {
+          if (file.endsWith(".tmp")) continue;
+          assets[file] = readFileSync(join(this.assetsDir, file)).toString("base64");
+        }
+      }
+      for (const hash of referencedAssets) {
+        if (!(hash in assets)) {
+          throw new PageAuthorityError(
+            "backup_incomplete",
+            `Backup cannot complete because referenced asset "${hash}" is missing from storage.`,
+            409,
+          );
+        }
+      }
+      return {
+        formatVersion: 1,
+        exportedAt: this.nowIso(),
+        standingAdmissions: Object.fromEntries(
+          Array.from(this.standingAdmissions.entries()).map(([k, v]) => [k, deepClone(v)]),
+        ),
+        workspaceFallbackOwners: Object.fromEntries(
+          Array.from(this.workspaceFallbackOwners.entries()).map(([k, v]) => [k, deepClone(v)]),
+        ),
+        threadBindings: Object.fromEntries(this.threadBindings.entries()),
+        pages,
+        assets,
+      };
+    });
   }
 
   restoreBackup(bundle: PageBackupBundle): { pageCount: number; assetCount: number } {
@@ -5305,11 +5320,24 @@ export class PageAuthorityStore {
     }
 
     const stagedAssets: Array<{ hash: string; bytes: Buffer }> = [];
+    const stagedAssetHashes = new Set<string>();
     for (const [hash, b64] of Object.entries(bundle.assets ?? {})) {
       if (typeof hash !== "string" || !hash || hash.includes("/") || hash.includes("\\") || hash.includes("..")) {
         throw new PageAuthorityError("invalid_backup", `Invalid asset hash "${hash}" in backup bundle.`, 400);
       }
       stagedAssets.push({ hash, bytes: Buffer.from(b64, "base64") });
+      stagedAssetHashes.add(hash);
+    }
+    for (const entry of stagedPages) {
+      for (const hash of Object.keys(entry.state.assets ?? {})) {
+        if (!stagedAssetHashes.has(hash)) {
+          throw new PageAuthorityError(
+            "invalid_backup",
+            `Backup bundle references asset "${hash}" on page "${entry.pageId}" without asset bytes.`,
+            400,
+          );
+        }
+      }
     }
 
     // 2. Crash-atomic single-generation pointer commit (A66@5):
