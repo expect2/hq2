@@ -7022,6 +7022,31 @@ export class Hq2Daemon {
     }
 
     const session = resolved.session;
+    // Persist private prompt & runner queue cancellations fail-closed BEFORE marking the
+    // session stopped so an I/O failure leaves cancellation retryable rather than falsely
+    // acknowledging Stop while durable queued work remains on disk.
+    const prevPrivatePrompts = new Map(this.privateWakeupPrompts);
+    let clearedDaemonPrivatePrompts = false;
+    try {
+      clearedDaemonPrivatePrompts = this.clearPrivateWakeupPromptsForSession(session.id, {
+        throwOnError: true,
+      });
+      await this.protocolManager.stopSession(session.id, { clearQueue: true });
+    } catch (err) {
+      if (clearedDaemonPrivatePrompts) {
+        this.privateWakeupPrompts.clear();
+        for (const [k, v] of prevPrivatePrompts.entries()) {
+          this.privateWakeupPrompts.set(k, v);
+        }
+        try {
+          this.savePrivateWakeupPromptsToDisk();
+        } catch {
+          // best-effort rollback
+        }
+      }
+      throw err;
+    }
+
     session.desiredState = "stopped";
     session.status = "stopped";
     session.statusDetail = undefined;
@@ -7035,8 +7060,6 @@ export class Hq2Daemon {
     session.lastActivityAt = new Date().toISOString();
     this.clearFlushTimer(session.id);
     this.mcpServer.revokeTokenForSession(session.id);
-    this.clearPrivateWakeupPromptsForSession(session.id);
-    await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
     this.saveState();
     this.broadcast({ type: "session.updated", session });
@@ -11550,9 +11573,17 @@ export class Hq2Daemon {
           },
         );
         if (privRes.dispatchOutcome === "uncertain") {
-          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          // Release in-memory Board claim so retries consult protocolManager's durable
+          // `dispatched-receipts.json` (`state: "uncertain"`) instead of falsely reporting
+          // `alreadyClaimed: "delivered"`, while NEVER issuing a duplicate native dispatch!
+          this.releaseClaimedBoardDeliveries(claim.claimedKeys);
           this.saveState();
-          return { delivered: false, queued: false, uncertain: true };
+          return {
+            delivered: false,
+            queued: false,
+            uncertain: true,
+            error: `Private assignment dispatch outcome is uncertain for "${assignmentId}" (native write may have reached the driver before confirmation).`,
+          };
         }
         if (
           (privRes.dispatchOutcome === "pre_prompt_failed" || privRes.accepted === false) &&
@@ -15330,18 +15361,30 @@ export class Hq2Daemon {
     }
   }
 
-  private clearPrivateWakeupPromptsForSession(sessionId: string): void {
+  private clearPrivateWakeupPromptsForSession(
+    sessionId: string,
+    options?: { throwOnError?: boolean },
+  ): boolean {
     const prefix = `${sessionId}\0`;
-    let changed = false;
-    for (const key of [...this.privateWakeupPrompts.keys()]) {
+    const removed: Array<[string, string]> = [];
+    for (const [key, val] of [...this.privateWakeupPrompts.entries()]) {
       if (key.startsWith(prefix)) {
         this.privateWakeupPrompts.delete(key);
-        changed = true;
+        removed.push([key, val]);
       }
     }
-    if (changed) {
-      this.savePrivateWakeupPromptsToDisk();
+    if (removed.length > 0) {
+      try {
+        this.savePrivateWakeupPromptsToDisk(options);
+      } catch (err) {
+        for (const [key, val] of removed) {
+          this.privateWakeupPrompts.set(key, val);
+        }
+        throw err;
+      }
+      return true;
     }
+    return false;
   }
 
   private savePrivateWakeupPromptsToDisk(options?: { throwOnError?: boolean }): void {

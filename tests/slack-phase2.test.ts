@@ -1,5 +1,14 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -45,6 +54,7 @@ import type {
   SlackBoardMessage,
   SlackDaemonEvent,
   SlackLocalAssignmentSummary,
+  SlackPluginConfig,
   SlackPluginHostContext,
   SlackTeamInfo,
   SlackTokens,
@@ -3170,5 +3180,407 @@ describe("Slack Phase 2 — Pass 2 Hardening (Astra A67@1 + Hydrogen _185)", () 
     expect(
       after.inner.protocolManager.getPrivateAssignmentRuntime("agent", assignmentId).queuedCount,
     ).toBe(0);
+  });
+
+  it("recovers private Slack inbox strictly once across joint daemon+bridge restarts (before-send, after-send, after-receipt) and keeps uncertain native writes visibly uncertain without duplicate dispatch", async () => {
+    const slackEvent = {
+      channelId: "G_REVIEW",
+      userId: "U_OWNER",
+      teamId: "T_FIXTURE",
+      ts: "1700000000.000001",
+      text: "<@U_AGENT> Draft an agenda.",
+    };
+    const eventKey = `${slackEvent.channelId}:${slackEvent.ts}`;
+
+    const openDaemon = (home: string, failAfterWrite = false) => {
+      const children: Array<{ prompts: string[]; killed: boolean }> = [];
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        enablePlugins: false,
+        enableBoardPolling: false,
+        installGlobalHooks: false,
+        tmux: {
+          killSession: async () => {},
+          hasSession: async () => false,
+        } as unknown as TmuxController,
+        spawnProtocolProcess: () => {
+          const stdin = new PassThrough();
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const stream = Object.assign(new EventEmitter(), {
+            stdin,
+            stdout,
+            stderr,
+            killed: false,
+            kill: () => true,
+          });
+          const record = { prompts: [] as string[], killed: false };
+          stream.kill = () => {
+            stream.killed = true;
+            record.killed = true;
+            stream.emit("close", 0, null);
+            return true;
+          };
+          if (failAfterWrite) {
+            const origWrite = stdin.write.bind(stdin);
+            stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+              const text = String(chunk);
+              for (const line of text.trim().split("\n")) {
+                if (!line) continue;
+                try {
+                  const msg = JSON.parse(line);
+                  if (msg.type === "user") record.prompts.push(msg.message.content);
+                } catch {
+                  // ignore non-json
+                }
+              }
+              void origWrite;
+              throw new Error("EPIPE after prompt write");
+            }) as typeof stdin.write;
+          } else {
+            stdin.on("data", (chunk: Buffer) => {
+              for (const line of String(chunk).trim().split("\n")) {
+                if (!line) continue;
+                const msg = JSON.parse(line);
+                if (msg.type === "user") record.prompts.push(msg.message.content);
+              }
+            });
+          }
+          children.push(record);
+          return stream as unknown as ChildProcess;
+        },
+      });
+      const inner = daemon as unknown as {
+        state: { sessions: AgentSession[] };
+        saveState(): void;
+        protocolManager: ProtocolSessionManager;
+        pluginHost: {
+          bridge: {
+            wakeSession(
+              id: string,
+              text: string,
+              options: {
+                assignmentId: string;
+                sourceMessageId: string;
+                isHuman: boolean;
+                threadId: string;
+                channel: string;
+              },
+            ): Promise<void>;
+          };
+        };
+      };
+      cleanups.push(() => inner.protocolManager.stopAll());
+      return { daemon, inner, children };
+    };
+
+    const makeBridge = (
+      config: SlackPluginConfig,
+      saveConfig: () => Promise<void>,
+      wakeSession: ReturnType<typeof openDaemon>["inner"]["pluginHost"]["bridge"]["wakeSession"],
+    ) =>
+      new SlackChannelBridge({
+        ctx: {
+          listSessions: async () => [{ id: "agent", name: "scribe", teamId: "team" }],
+          wakeSession,
+          log: () => {},
+        } as unknown as SlackBridgeDeps["ctx"],
+        api: {
+          addReaction: async () => {},
+          getThreadReplies: async () => ({ messages: [], hasMore: false }),
+        } as unknown as SlackBridgeDeps["api"],
+        secretStore: {
+          load: async () => ({
+            botToken: "fixture",
+            agentTokens: { "team:scribe": { botToken: "fixture" } },
+          }),
+          save: async () => {},
+          clear: async () => {},
+          describeBackend: () => "file",
+        },
+        now: () => 1750000000000,
+        getConfig: () => config,
+        saveConfig,
+      });
+
+    for (const cut of ["before-send", "after-send", "after-receipt"] as const) {
+      const home = makeTempDir();
+      const app = openDaemon(home);
+      const nowIso = new Date().toISOString();
+      app.inner.state.sessions.push({
+        id: "agent",
+        name: "scribe",
+        harness: "claude",
+        host: "local",
+        cwd: home,
+        tmuxSession: "fixture-only",
+        settings: {},
+        runtimeMode: "protocol",
+        desiredState: "running",
+        status: "completed",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      });
+      app.inner.saveState();
+
+      const config: SlackPluginConfig = {
+        slackUserId: "U_OWNER",
+        workspaceTeamId: "T_FIXTURE",
+        hubBotUserId: "U_HUB",
+        activeCards: {},
+        digestEnabled: false,
+        channelMappings: [],
+        agentIdentities: {
+          "team:scribe": {
+            agentKey: "team:scribe",
+            sessionId: "agent",
+            agentName: "scribe",
+            teamId: "team",
+            teamName: "Team",
+            botUserId: "U_AGENT",
+            botId: "B_AGENT",
+            status: "active",
+            createdAt: new Date(0).toISOString(),
+            updatedAt: new Date(0).toISOString(),
+          },
+        },
+      };
+      const disk = join(home, "test-plugin-inbox.json");
+      let cutReached = false;
+      const save = async () => {
+        if (!cutReached) writeFileSync(disk, JSON.stringify(config));
+      };
+      const before = makeBridge(config, save, async (id, text, options) => {
+        if (cut === "before-send") {
+          cutReached = true;
+          throw new Error("simulated exit before host delivery");
+        }
+        await app.inner.pluginHost.bridge.wakeSession(id, text, options);
+        if (cut === "after-send") cutReached = true;
+      });
+
+      await before.handleUnlinkedChannelEvent(slackEvent);
+      const onDisk = JSON.parse(readFileSync(disk, "utf8")) as SlackPluginConfig;
+      const checkpoint = onDisk.inboundDeliveries?.[eventKey]?.status;
+      expect(checkpoint).toBe(cut === "after-receipt" ? "delivered" : "submitting");
+      const firstCount = app.children.flatMap((c) => c.prompts).length;
+      expect(firstCount).toBe(cut === "before-send" ? 0 : 1);
+      if (cut !== "before-send") {
+        const receiptFile = join(home, "streams", "private-assignments", "dispatched-receipts.json");
+        expect(statSync(receiptFile).mode & 0o777).toBe(0o600);
+      }
+      await app.inner.protocolManager.stopAll();
+
+      const restarted = openDaemon(home);
+      const recovered = makeBridge(
+        onDisk,
+        async () => {
+          writeFileSync(disk, JSON.stringify(onDisk));
+        },
+        (...args) => restarted.inner.pluginHost.bridge.wakeSession(...args),
+      );
+      await recovered.drainInboundInbox({ includeUncertain: true });
+      const secondCount = restarted.children.flatMap((c) => c.prompts).length;
+      expect(firstCount + secondCount).toBe(1);
+      expect(onDisk.inboundDeliveries?.[eventKey]?.status).toBe("delivered");
+
+      // Distinct Slack message ts with identical text MUST still execute as a separate instruction!
+      const secondEvent = { ...slackEvent, ts: "1700000000.000099" };
+      await recovered.handleUnlinkedChannelEvent(secondEvent);
+      expect(
+        app.children.flatMap((c) => c.prompts).length +
+          restarted.children.flatMap((c) => c.prompts).length,
+      ).toBe(2);
+    }
+
+    // Uncertain native write (exception after onBeforePromptWrite): MUST stay visibly uncertain
+    // across restart and NEVER issue a duplicate native write!
+    const uncertainHome = makeTempDir();
+    const uncertainApp = openDaemon(uncertainHome, true);
+    const nowIso = new Date().toISOString();
+    uncertainApp.inner.state.sessions.push({
+      id: "agent",
+      name: "scribe",
+      harness: "claude",
+      host: "local",
+      cwd: uncertainHome,
+      tmuxSession: "fixture-only",
+      settings: {},
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    });
+    uncertainApp.inner.saveState();
+    await expect(
+      uncertainApp.inner.pluginHost.bridge.wakeSession("agent", "Draft uncertain memo.", {
+        assignmentId: "priv_uncertain",
+        sourceMessageId: "slack:G:uncertain-1",
+        isHuman: true,
+        channel: "slack-private",
+        threadId: "slack-private:priv_uncertain",
+      }),
+    ).rejects.toThrow(/uncertain/i);
+    expect(uncertainApp.children.flatMap((c) => c.prompts)).toHaveLength(1);
+    await uncertainApp.inner.protocolManager.stopAll();
+
+    // Cold restart with healthy driver: retrying the SAME uncertain sourceMessageId MUST remain
+    // visibly uncertain (reject) AND execute 0 additional native dispatches!
+    const afterUncertain = openDaemon(uncertainHome, false);
+    await expect(
+      afterUncertain.inner.pluginHost.bridge.wakeSession("agent", "Draft uncertain memo.", {
+        assignmentId: "priv_uncertain",
+        sourceMessageId: "slack:G:uncertain-1",
+        isHuman: true,
+        channel: "slack-private",
+        threadId: "slack-private:priv_uncertain",
+      }),
+    ).rejects.toThrow(/uncertain/i);
+    expect(afterUncertain.children.flatMap((c) => c.prompts)).toHaveLength(0);
+  });
+
+  it("fails closed on stopSession when private queue cancellation cannot be persisted, stays retryable, and never replays after successful Stop", async () => {
+    const home = makeTempDir();
+    const assignmentId = "priv_cancel_io";
+    const followup = "Move Friday's meeting to 11.";
+
+    const openDaemon = () => {
+      const children: Array<{ prompts: string[]; killed: boolean }> = [];
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        enablePlugins: false,
+        enableBoardPolling: false,
+        installGlobalHooks: false,
+        tmux: {
+          killSession: async () => {},
+          hasSession: async () => false,
+        } as unknown as TmuxController,
+        spawnProtocolProcess: () => {
+          const stream = Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(),
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            killed: false,
+            kill: () => true,
+          });
+          const record = { prompts: [] as string[], killed: false };
+          stream.kill = () => {
+            stream.killed = true;
+            record.killed = true;
+            stream.emit("close", 0, null);
+            return true;
+          };
+          stream.stdin.on("data", (chunk: Buffer) => {
+            for (const line of String(chunk).trim().split("\n")) {
+              const msg = JSON.parse(line);
+              if (msg.type === "user") record.prompts.push(msg.message.content);
+            }
+          });
+          children.push(record);
+          return stream as unknown as ChildProcess;
+        },
+      });
+      const inner = daemon as unknown as {
+        state: { sessions: AgentSession[] };
+        saveState(): void;
+        protocolManager: ProtocolSessionManager;
+        pluginHost: {
+          bridge: {
+            wakeSession(
+              id: string,
+              text: string,
+              options: {
+                assignmentId: string;
+                sourceMessageId: string;
+                isHuman: boolean;
+                threadId: string;
+                channel: string;
+              },
+            ): Promise<void>;
+          };
+        };
+      };
+      cleanups.push(() => inner.protocolManager.stopAll());
+      const wake = (text: string, sourceMessageId: string) =>
+        inner.pluginHost.bridge.wakeSession("agent", text, {
+          assignmentId,
+          sourceMessageId,
+          isHuman: true,
+          channel: "slack-private",
+          threadId: `slack-private:${assignmentId}`,
+        });
+      return { daemon, inner, wake, children };
+    };
+
+    const app = openDaemon();
+    const nowIso = new Date().toISOString();
+    app.inner.state.sessions.push({
+      id: "agent",
+      name: "scribe",
+      harness: "claude",
+      host: "local",
+      cwd: home,
+      tmuxSession: "fixture-only",
+      settings: {},
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    });
+    app.inner.saveState();
+
+    await app.wake("Draft an agenda.", "slack:G:1");
+    await app.wake(followup, "slack:G:2");
+
+    // Simulate unlink failure on pending-queues.json
+    const queuePath = join(home, "streams", "private-assignments", "pending-queues.json");
+    const durableBackup = `${queuePath}.saved`;
+    renameSync(queuePath, durableBackup);
+    mkdirSync(queuePath);
+
+    let failed = false;
+    try {
+      await app.daemon.stopSession("agent");
+    } catch {
+      failed = true;
+    } finally {
+      rmSync(queuePath, { recursive: true, force: true });
+      renameSync(durableBackup, queuePath);
+    }
+    expect(failed).toBe(true);
+    // Session MUST NOT falsely claim desiredState === "stopped" on failed cancellation!
+    expect(app.inner.state.sessions[0]!.desiredState).toBe("running");
+    expect(
+      app.inner.protocolManager.getPrivateAssignmentRuntime("agent", assignmentId).queuedCount,
+    ).toBe(1);
+
+    // Retry Stop once storage has recovered: MUST succeed and durably cancel the queued follow-up!
+    const stopped = await app.daemon.stopSession("agent");
+    expect(stopped.desiredState).toBe("stopped");
+    expect(app.children[0]?.killed).toBe(true);
+    expect(existsSync(queuePath)).toBe(false);
+
+    // Reopen fresh daemon, Start agent, and Flush: cancelled follow-up MUST NEVER replay!
+    const reopened = openDaemon();
+    expect(
+      reopened.inner.protocolManager.getPrivateAssignmentRuntime("agent", assignmentId).queuedCount,
+    ).toBe(0);
+    await reopened.daemon.startSession("agent");
+    await reopened.daemon.flushQueuedWakeups("agent");
+    const replayed = reopened.children
+      .flatMap((c) => c.prompts)
+      .filter((text) => text === followup);
+    expect(replayed).toHaveLength(0);
   });
 });

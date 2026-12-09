@@ -177,6 +177,7 @@ interface ProtocolRuntimeEntry {
 }
 
 const MAX_MEMORY_ITEMS = 240;
+const MAX_PRIVATE_DISPATCH_RECEIPTS = 2000;
 
 class SessionItemStore {
   private items: ConversationItem[] = [];
@@ -324,6 +325,15 @@ export class ProtocolSessionManager {
       items: Array<QueuedPrompt & { sourceMessageId?: string }>;
     }
   >();
+  /**
+   * Bounded FIFO durable receipt ledger for native-dispatched private Slack instructions,
+   * keyed by `${runtimeKey}\0${sourceMessageId}` and persisted at
+   * `<privateStreamsDir>/dispatched-receipts.json` (`0o600` in `0o700` dir).
+   */
+  private readonly dispatchedPrivateReceipts = new Map<
+    string,
+    { state: "dispatched" | "uncertain"; recordedAt: string }
+  >();
 
   constructor(
     private readonly hooks: ProtocolRunnerHooks,
@@ -340,10 +350,131 @@ export class ProtocolSessionManager {
     this.spawnProcess = options?.spawnProcess ?? defaultSpawnProcess;
     this.diskReader = new DiskTranscriptReader(options?.homeDir);
     this.loadPrivateQueuesFromDisk();
+    this.loadDispatchedPrivateReceiptsFromDisk();
   }
 
   private getPrivateQueuesFilePath(): string {
     return join(this.privateStreamsDir, "pending-queues.json");
+  }
+
+  private getPrivateDispatchReceiptsFilePath(): string {
+    return join(this.privateStreamsDir, "dispatched-receipts.json");
+  }
+
+  private privateReceiptKey(runtimeKey: string, sourceMessageId: string): string {
+    return `${runtimeKey}\0${sourceMessageId}`;
+  }
+
+  private loadDispatchedPrivateReceiptsFromDisk(): void {
+    const filePath = this.getPrivateDispatchReceiptsFilePath();
+    if (!existsSync(filePath)) return;
+    try {
+      const raw = readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        version?: unknown;
+        receipts?: Record<string, { state?: unknown; recordedAt?: unknown }>;
+      };
+      if (parsed?.version !== 1 || !parsed.receipts || typeof parsed.receipts !== "object") return;
+      for (const [key, rec] of Object.entries(parsed.receipts)) {
+        if (rec?.state !== "dispatched" && rec?.state !== "uncertain") continue;
+        const recordedAt =
+          typeof rec.recordedAt === "string" && rec.recordedAt.trim()
+            ? rec.recordedAt
+            : new Date().toISOString();
+        this.dispatchedPrivateReceipts.set(key, { state: rec.state, recordedAt });
+      }
+      while (this.dispatchedPrivateReceipts.size > MAX_PRIVATE_DISPATCH_RECEIPTS) {
+        const oldest = this.dispatchedPrivateReceipts.keys().next().value;
+        if (!oldest) break;
+        this.dispatchedPrivateReceipts.delete(oldest);
+      }
+    } catch {
+      // ignore corrupt receipt sidecar
+    }
+  }
+
+  private saveDispatchedPrivateReceiptsToDisk(options?: { throwOnError?: boolean }): void {
+    const filePath = this.getPrivateDispatchReceiptsFilePath();
+    if (this.dispatchedPrivateReceipts.size === 0) {
+      if (existsSync(filePath)) {
+        try {
+          unlinkSync(filePath);
+        } catch (err) {
+          if (options?.throwOnError) throw err;
+        }
+      }
+      return;
+    }
+    const receipts: Record<string, { state: "dispatched" | "uncertain"; recordedAt: string }> = {};
+    for (const [key, val] of this.dispatchedPrivateReceipts.entries()) {
+      receipts[key] = val;
+    }
+    let tmpPath: string | null = null;
+    try {
+      mkdirSync(this.privateStreamsDir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(this.privateStreamsDir, 0o700);
+      } catch {
+        // non-fatal
+      }
+      tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify({ version: 1, receipts }, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        // non-fatal
+      }
+      renameSync(tmpPath, filePath);
+      tmpPath = null;
+    } catch (err) {
+      if (tmpPath && existsSync(tmpPath)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      if (options?.throwOnError) {
+        throw err;
+      }
+    }
+  }
+
+  private recordPrivateDispatchReceipt(
+    runtimeKey: string,
+    sourceMessageId: string,
+    state: "dispatched" | "uncertain",
+    options?: { throwOnError?: boolean },
+  ): void {
+    const key = this.privateReceiptKey(runtimeKey, sourceMessageId);
+    const snapshot = options?.throwOnError
+      ? [...this.dispatchedPrivateReceipts.entries()]
+      : undefined;
+    // Re-insert so recency order reflects latest update for bounded FIFO eviction
+    this.dispatchedPrivateReceipts.delete(key);
+    this.dispatchedPrivateReceipts.set(key, {
+      state,
+      recordedAt: new Date().toISOString(),
+    });
+    while (this.dispatchedPrivateReceipts.size > MAX_PRIVATE_DISPATCH_RECEIPTS) {
+      const oldest = this.dispatchedPrivateReceipts.keys().next().value;
+      if (!oldest) break;
+      this.dispatchedPrivateReceipts.delete(oldest);
+    }
+    try {
+      this.saveDispatchedPrivateReceiptsToDisk(options);
+    } catch (err) {
+      if (snapshot) {
+        this.dispatchedPrivateReceipts.clear();
+        for (const [k, v] of snapshot) {
+          this.dispatchedPrivateReceipts.set(k, v);
+        }
+      }
+      throw err;
+    }
   }
 
   private loadPrivateQueuesFromDisk(): void {
@@ -676,14 +807,21 @@ export class ProtocolSessionManager {
     entry.closingForStop = false;
     const sourceMessageId = options?.sourceMessageId?.trim() || undefined;
 
-    // Source-ID deduplication across active turn, already-delivered turns, and persisted/in-memory queue
+    // Source-ID deduplication across durable receipt ledger, active turn, and persisted/in-memory queue
     // (distinct sourceMessageIds with identical text remain distinct instructions!).
     if (sourceMessageId && !options?.fromDrain) {
+      const durableReceipt = this.dispatchedPrivateReceipts.get(
+        this.privateReceiptKey(entry.sessionId, sourceMessageId),
+      );
       if (
+        durableReceipt?.state === "dispatched" ||
         entry.activeSourceMessageId === sourceMessageId ||
         entry.deliveredSourceMessageIds.has(sourceMessageId)
       ) {
         return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+      }
+      if (durableReceipt?.state === "uncertain") {
+        return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
       }
       const alreadyQueued = entry.queue.some((q) => q.sourceMessageId === sourceMessageId);
       if (alreadyQueued) {
@@ -724,23 +862,37 @@ export class ProtocolSessionManager {
 
     const prevActiveSourceId = entry.activeSourceMessageId;
     entry.activeSourceMessageId = sourceMessageId;
+    const wrappedBeforeWrite =
+      sourceMessageId || options?.onBeforePromptWrite
+        ? () => {
+            if (sourceMessageId) {
+              this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "uncertain");
+            }
+            options?.onBeforePromptWrite?.();
+          }
+        : undefined;
     const outcome = await this.dispatchTurn(
       entry,
       trimmed,
       { kind: "human", label: `slack-private:${assignmentId}` },
       [],
-      options?.onBeforePromptWrite,
+      wrappedBeforeWrite,
     );
     if (outcome === "accepted") {
-      if (sourceMessageId) entry.deliveredSourceMessageIds.add(sourceMessageId);
+      if (sourceMessageId) {
+        entry.deliveredSourceMessageIds.add(sourceMessageId);
+        this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "dispatched");
+      }
       return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
     }
     if (outcome === "pre_prompt_failed") {
       entry.activeSourceMessageId = prevActiveSourceId;
       return { queued: false, steered: false, accepted: false, dispatchOutcome: "pre_prompt_failed" };
     }
-    if (sourceMessageId) entry.deliveredSourceMessageIds.add(sourceMessageId);
-    return { queued: false, steered: false, dispatchOutcome: "uncertain" };
+    if (sourceMessageId) {
+      this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "uncertain");
+    }
+    return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
   }
 
   /** Operator-local / test diagnostic accessor for an isolated private assignment runtime. */
@@ -1729,17 +1881,57 @@ export class ProtocolSessionManager {
 
     // Always stop any isolated private assignment runtimes owned by this session even when
     // no public runtime entry exists in `this.entries`!
+    // Persist private queue cancellation fail-closed BEFORE acknowledging stop so a storage
+    // error leaves cancellation retryable instead of falsely confirming Stop.
     if (!options?.forAttach) {
-      let persistedPrivateChanged = false;
-      for (const [key, privEntry] of [...this.privateEntries.entries()]) {
-        if (privEntry.ownerSessionId !== sessionId) continue;
+      const ownedPrivateEntries = [...this.privateEntries.entries()].filter(
+        ([, privEntry]) => privEntry.ownerSessionId === sessionId,
+      );
+      if (!options?.preservePersistedPrivateQueues) {
+        const savedQueues = new Map<
+          string,
+          Array<QueuedPrompt & { steerOrder?: number; sourceMessageId?: string }>
+        >();
+        const savedPersisted = new Map(this.persistedPrivateQueues);
+        let persistedPrivateChanged = false;
+
+        for (const [key, privEntry] of ownedPrivateEntries) {
+          savedQueues.set(key, [...privEntry.queue]);
+          if (privEntry.queue.length > 0) {
+            privEntry.queue.length = 0;
+            persistedPrivateChanged = true;
+          }
+        }
+        for (const [key, rec] of [...this.persistedPrivateQueues.entries()]) {
+          if (rec.ownerSessionId === sessionId) {
+            this.persistedPrivateQueues.delete(key);
+            persistedPrivateChanged = true;
+          }
+        }
+        if (persistedPrivateChanged) {
+          try {
+            this.savePrivateQueuesToDisk({ throwOnError: true });
+          } catch (err) {
+            // Roll back in-memory queue & persisted cache so cancellation stays retryable!
+            for (const [key, prevQ] of savedQueues.entries()) {
+              const privEntry = this.privateEntries.get(key);
+              if (privEntry) privEntry.queue = prevQ;
+            }
+            this.persistedPrivateQueues.clear();
+            for (const [k, v] of savedPersisted.entries()) {
+              this.persistedPrivateQueues.set(k, v);
+            }
+            throw err;
+          }
+        }
+      }
+
+      for (const [key, privEntry] of ownedPrivateEntries) {
         privEntry.closingForStop = true;
-        if (options?.clearQueue || !options?.preservePersistedPrivateQueues) {
-          if (privEntry.queue.length > 0) persistedPrivateChanged = true;
+        if (options?.clearQueue) {
           privEntry.queue.length = 0;
         }
         privEntry.activeSourceMessageId = undefined;
-        privEntry.deliveredSourceMessageIds.clear();
         this.withdrawPendingInteractions(privEntry);
         privEntry.busy = false;
         privEntry.driverGen += 1;
@@ -1753,17 +1945,6 @@ export class ProtocolSessionManager {
         privCleanup?.();
         if (options?.clearQueue) {
           this.privateEntries.delete(key);
-        }
-      }
-      if (!options?.preservePersistedPrivateQueues) {
-        for (const [key, rec] of [...this.persistedPrivateQueues.entries()]) {
-          if (rec.ownerSessionId === sessionId) {
-            this.persistedPrivateQueues.delete(key);
-            persistedPrivateChanged = true;
-          }
-        }
-        if (persistedPrivateChanged) {
-          this.savePrivateQueuesToDisk();
         }
       }
     }
@@ -2697,19 +2878,42 @@ export class ProtocolSessionManager {
     if (entry.privateAssignmentId) {
       if (!head) return;
       entry.queue.shift();
+      if (head.sourceMessageId) {
+        const existingReceipt = this.dispatchedPrivateReceipts.get(
+          this.privateReceiptKey(entry.sessionId, head.sourceMessageId),
+        );
+        if (existingReceipt || entry.deliveredSourceMessageIds.has(head.sourceMessageId)) {
+          this.savePrivateQueuesToDisk();
+          if (entry.queue.length > 0) {
+            await this.drainNextQueued(entry);
+          }
+          return;
+        }
+      }
       const prevActiveSourceId = entry.activeSourceMessageId;
       entry.activeSourceMessageId = head.sourceMessageId;
+      const beforeWrite = head.sourceMessageId
+        ? () => {
+            this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId!, "uncertain");
+          }
+        : undefined;
       const outcome = await this.dispatchTurn(
         entry,
         head.text,
         head.source,
         head.analyticsId ? [head.analyticsId] : [],
+        beforeWrite,
       );
       if (outcome === "pre_prompt_failed") {
         entry.activeSourceMessageId = prevActiveSourceId;
         entry.queue.unshift(head);
       } else if (head.sourceMessageId) {
-        entry.deliveredSourceMessageIds.add(head.sourceMessageId);
+        if (outcome === "accepted") {
+          entry.deliveredSourceMessageIds.add(head.sourceMessageId);
+          this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId, "dispatched");
+        } else {
+          this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId, "uncertain");
+        }
       }
       this.savePrivateQueuesToDisk();
       return;
