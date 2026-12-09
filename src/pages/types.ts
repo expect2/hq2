@@ -568,6 +568,8 @@ export interface PageDocumentState {
   assets: Record<string, PageAssetMeta>;
   receipts: Record<string, OperationReceipt>;
   runReceipts?: Record<string, PageRunReceipt>;
+  /** Canonical base64-encoded Yjs document state committed atomically with this page record. */
+  yjsStateBase64?: string;
 }
 
 /** Returned when opening a thread tab that has not been materialized yet. */

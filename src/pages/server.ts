@@ -1,5 +1,17 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -20,14 +32,30 @@ import {
 
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024; // 16 MB (allows up to 10 MB base64 assets)
 export const AUTHORITY_LOCK_FILENAME = "authority.lock.json";
+export const AUTHORITY_CLAIM_FILENAME = "authority.claim.json";
+export const AUTHORITY_RECLAIM_LOCK_FILENAME = "authority.reclaim.lock";
 export const OPERATOR_AUTH_FILENAME = "operator-auth.json";
 
 export interface AuthorityLockInfo {
   pid: number;
+  claimId?: string;
   url: string;
   wsUrl: string;
   serviceToken: string;
   startedAt: string;
+}
+
+interface AuthorityClaimRecord {
+  pid: number;
+  claimId: string;
+  startedAt: string;
+}
+
+export interface ExclusiveAuthorityClaim {
+  claimId: string;
+  claimPath: string;
+  dataDir: string;
+  release: () => void;
 }
 
 const activeServersByDataDir = new Set<string>();
@@ -40,6 +68,208 @@ function isPidAlive(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+/**
+ * Atomically claims exclusive single-writer ownership of `dataDir` using POSIX `O_CREAT | O_EXCL`
+ * (`openSync(..., "wx", 0o600)`), strictly BEFORE binding/listening or running offline restore.
+ *
+ * - Never check-then-write: concurrent processes racing on a fresh directory yield strictly ONE winner.
+ * - If an existing claim belongs to a live PID (or is freshly created mid-write), fails closed with
+ *   `409 authority_already_running`.
+ * - If an existing claim belongs to a genuinely dead PID (ESRCH), reclaims atomically under a
+ *   serialized `O_EXCL` reclaim lock so concurrent recoverers still yield strictly ONE winner.
+ */
+export function acquireExclusiveAuthorityClaim(dataDir: string): ExclusiveAuthorityClaim {
+  const resolvedDir = resolve(dataDir);
+  mkdirSync(resolvedDir, { recursive: true });
+  if (activeServersByDataDir.has(resolvedDir)) {
+    throw new PageAuthorityError(
+      "authority_already_running",
+      `A PageAuthorityServer is already running on ${resolvedDir}.`,
+      409,
+    );
+  }
+
+  const claimPath = join(resolvedDir, AUTHORITY_CLAIM_FILENAME);
+  const reclaimLockPath = join(resolvedDir, AUTHORITY_RECLAIM_LOCK_FILENAME);
+  const lockPath = join(resolvedDir, AUTHORITY_LOCK_FILENAME);
+  const claimId = randomUUID();
+  const payload = JSON.stringify({
+    pid: process.pid,
+    claimId,
+    startedAt: new Date().toISOString(),
+  } satisfies AuthorityClaimRecord);
+
+  const tryCreateClaimExclusive = (): boolean => {
+    let fd: number | null = null;
+    try {
+      fd = openSync(claimPath, "wx", 0o600);
+      writeSync(fd, payload, 0, "utf8");
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        return false;
+      }
+      throw err;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  if (!tryCreateClaimExclusive()) {
+    // Another claim file already exists — inspect whether its owner PID is genuinely dead
+    let existing: Partial<AuthorityClaimRecord> | null = null;
+    let fileAgeMs = 0;
+    try {
+      const st = statSync(claimPath);
+      fileAgeMs = Date.now() - st.mtimeMs;
+      const raw = readFileSync(claimPath, "utf8").trim();
+      if (raw) {
+        existing = JSON.parse(raw) as Partial<AuthorityClaimRecord>;
+      }
+    } catch {
+      // File may have been unlinked or is mid-write by another starter; fail closed!
+      throw new PageAuthorityError(
+        "authority_already_running",
+        `Another PageAuthorityServer is starting or running on ${resolvedDir}.`,
+        409,
+      );
+    }
+
+    // Fresh empty/partial claim (< 5s old) -> another process JUST won O_EXCL and is writing its PID
+    if (!existing || typeof existing.pid !== "number") {
+      if (fileAgeMs < 5_000) {
+        throw new PageAuthorityError(
+          "authority_already_running",
+          `Another PageAuthorityServer is starting on ${resolvedDir}.`,
+          409,
+        );
+      }
+    } else if (isPidAlive(existing.pid)) {
+      throw new PageAuthorityError(
+        "authority_already_running",
+        `Another PageAuthorityServer (pid ${existing.pid}) already owns ${resolvedDir}.`,
+        409,
+      );
+    }
+
+    // Owner PID is genuinely dead (ESRCH) -> serialize stale recovery with O_EXCL reclaim lock
+    let reclaimFd: number | null = null;
+    try {
+      reclaimFd = openSync(reclaimLockPath, "wx", 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        // Reclaim stale reclaim lock only if older than 10s
+        let staleReclaim = false;
+        try {
+          if (Date.now() - statSync(reclaimLockPath).mtimeMs > 10_000) {
+            unlinkSync(reclaimLockPath);
+            staleReclaim = true;
+          }
+        } catch {
+          // ignore
+        }
+        if (staleReclaim) {
+          try {
+            reclaimFd = openSync(reclaimLockPath, "wx", 0o600);
+          } catch {
+            // lost race
+          }
+        }
+        if (reclaimFd === null) {
+          throw new PageAuthorityError(
+            "authority_already_running",
+            `Another process is currently reclaiming ownership of ${resolvedDir}.`,
+            409,
+          );
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    try {
+      // Re-verify inside reclaim lock that claimPath still belongs to a dead PID
+      let current: Partial<AuthorityClaimRecord> | null = null;
+      try {
+        const raw = readFileSync(claimPath, "utf8").trim();
+        if (raw) current = JSON.parse(raw) as Partial<AuthorityClaimRecord>;
+      } catch {
+        current = null;
+      }
+      if (current && typeof current.pid === "number" && isPidAlive(current.pid)) {
+        throw new PageAuthorityError(
+          "authority_already_running",
+          `Another PageAuthorityServer (pid ${current.pid}) owns ${resolvedDir}.`,
+          409,
+        );
+      }
+      try {
+        if (existsSync(claimPath)) unlinkSync(claimPath);
+      } catch {
+        // ignore
+      }
+      // Also clear stale authority.lock.json if its PID is dead
+      try {
+        if (existsSync(lockPath)) {
+          const lockRaw = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<AuthorityLockInfo>;
+          if (typeof lockRaw.pid !== "number" || !isPidAlive(lockRaw.pid)) {
+            unlinkSync(lockPath);
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (!tryCreateClaimExclusive()) {
+        throw new PageAuthorityError(
+          "authority_already_running",
+          `Lost exclusive authority claim race on ${resolvedDir}.`,
+          409,
+        );
+      }
+    } finally {
+      try {
+        closeSync(reclaimFd);
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(reclaimLockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  activeServersByDataDir.add(resolvedDir);
+  let released = false;
+  return {
+    claimId,
+    claimPath,
+    dataDir: resolvedDir,
+    release: () => {
+      if (released) return;
+      released = true;
+      activeServersByDataDir.delete(resolvedDir);
+      try {
+        if (existsSync(claimPath)) {
+          const cur = JSON.parse(readFileSync(claimPath, "utf8")) as Partial<AuthorityClaimRecord>;
+          if (cur.claimId === claimId) {
+            unlinkSync(claimPath);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    },
+  };
 }
 
 function writeSecretJsonAtomic(filePath: string, payload: unknown): void {
@@ -119,8 +349,15 @@ export async function forwardToLiveAuthority<T>(
       },
       body: JSON.stringify({ method, actor, params }),
     });
-  } catch {
-    // Lock pointed to an unreachable/stale server -> fall back to local store
+  } catch (err) {
+    // A66@2 ROOM_DISCONNECT: NEVER fall back to local store while a live room owns authority.lock.json!
+    if (isPidAlive(lock.pid)) {
+      throw new PageAuthorityError(
+        "authority_unreachable",
+        `Live Page Authority (pid ${lock.pid}) is temporarily unreachable: ${err instanceof Error ? err.message : String(err)}`,
+        503,
+      );
+    }
     return { forwarded: false };
   }
 
@@ -294,6 +531,7 @@ export class PageAuthorityServer {
 
   private readonly resolvedDataDir: string;
   private readonly lockPath: string;
+  private claim: ExclusiveAuthorityClaim | null = null;
   private serviceToken: string | null = null;
   private operatorSecret: string | null = null;
   private readonly authSessions = new Map<string, AuthSessionRecord>();
@@ -388,24 +626,9 @@ export class PageAuthorityServer {
       return { port: this.boundPort, url: this.getBaseUrl()!, wsUrl: this.getWsBaseUrl()! };
     }
 
-    // Exclusive single-writer check per dataDir (in-process AND cross-process)
-    if (activeServersByDataDir.has(this.resolvedDataDir)) {
-      throw new PageAuthorityError(
-        "authority_already_running",
-        `A PageAuthorityServer is already running on ${this.resolvedDataDir}.`,
-        409,
-      );
-    }
-    const existingLock = readLiveAuthorityLock(this.resolvedDataDir);
-    if (existingLock && existingLock.pid !== process.pid) {
-      throw new PageAuthorityError(
-        "authority_already_running",
-        `Another PageAuthorityServer (pid ${existingLock.pid}) is already running on ${this.resolvedDataDir}.`,
-        409,
-      );
-    }
-
-    activeServersByDataDir.add(this.resolvedDataDir);
+    // A66@2: Atomically claim exclusive single-writer ownership via POSIX O_CREAT|O_EXCL BEFORE listening!
+    const claim = acquireExclusiveAuthorityClaim(this.resolvedDataDir);
+    this.claim = claim;
     this.operatorSecret = readOrCreateOperatorSecret(this.resolvedDataDir);
 
     const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
@@ -462,6 +685,7 @@ export class PageAuthorityServer {
       this.serviceToken = randomBytes(32).toString("hex");
       const lockInfo: AuthorityLockInfo = {
         pid: process.pid,
+        claimId: claim.claimId,
         url: this.getBaseUrl()!,
         wsUrl: this.getWsBaseUrl()!,
         serviceToken: this.serviceToken,
@@ -469,7 +693,8 @@ export class PageAuthorityServer {
       };
       writeSecretJsonAtomic(this.lockPath, lockInfo);
     } catch (err) {
-      activeServersByDataDir.delete(this.resolvedDataDir);
+      claim.release();
+      this.claim = null;
       this.unsubRevoked?.();
       this.unsubRevoked = null;
       this.unsubEvents?.();
@@ -486,7 +711,7 @@ export class PageAuthorityServer {
     this.unsubEvents?.();
     this.unsubEvents = null;
 
-    // Release exclusive single-writer lockfile cleanly
+    // Release authority.lock.json and exclusive claim ONLY if we still own them
     if (this.serviceToken && existsSync(this.lockPath)) {
       try {
         const cur = JSON.parse(readFileSync(this.lockPath, "utf8")) as Partial<AuthorityLockInfo>;
@@ -498,7 +723,8 @@ export class PageAuthorityServer {
       }
     }
     this.serviceToken = null;
-    activeServersByDataDir.delete(this.resolvedDataDir);
+    this.claim?.release();
+    this.claim = null;
 
     for (const clients of this.roomClients.values()) {
       for (const client of clients) {
@@ -639,13 +865,26 @@ export class PageAuthorityServer {
               baseDocGeneration,
               opId,
             });
-            ws.send(JSON.stringify({ type: "yjs_ack", ...res }));
+            // A66@2 LIVE_CONFLICT: Distribute the room's authoritative committed Yjs update
+            // (including merged cell.conflicts) to BOTH the sender (yjs_ack) AND all other replicas (yjs_broadcast)!
+            const authoritativeUpdateBase64 = Buffer.from(res.committedUpdate).toString("base64");
+            ws.send(
+              JSON.stringify({
+                type: "yjs_ack",
+                pageId: res.pageId,
+                seq: res.seq,
+                docGeneration: res.docGeneration,
+                changedBlockIds: res.changedBlockIds,
+                ...(res.deduplicated ? { deduplicated: true } : {}),
+                updateBase64: authoritativeUpdateBase64,
+              }),
+            );
             this.broadcastRoom(
               pageId,
               {
                 type: "yjs_broadcast",
                 pageId,
-                updateBase64,
+                updateBase64: authoritativeUpdateBase64,
                 seq: res.seq,
                 docGeneration: res.docGeneration,
                 actorId: actor.actorId,

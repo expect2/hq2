@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1574,5 +1574,303 @@ describe("Living Pages Slice 1 (A57@10)", () => {
         }),
       ).rejects.toThrow(/reserved for the human operator/i);
     }
+  });
+
+  it("A66@2 regressions: atomic single-writer claim, offline restore lock, and ROOM_DISCONNECT fail-closed retry", async () => {
+    const hq2Home = makeTempDir("hq2-a66v2-home-");
+    const cwd = makeTempDir("hq2-a66v2-cwd-");
+    const dataDir = join(hq2Home, "pages");
+
+    // 1. Concurrent PageAuthorityServer.start() races on same dataDir -> strictly 1 winner!
+    const racerPairs = Array.from({ length: 5 }, () => {
+      const store = new PageAuthorityStore({ dataDir });
+      return { store, server: new PageAuthorityServer({ store }) };
+    });
+    const settled = await Promise.allSettled(racerPairs.map((p) => p.server.start()));
+    const winnerIdx = settled.findIndex((r) => r.status === "fulfilled");
+    const winners = settled.filter((r) => r.status === "fulfilled");
+    const losers = settled.filter((r) => r.status === "rejected");
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(4);
+    for (const r of losers) {
+      expect((r as PromiseRejectedResult).reason).toMatchObject({
+        code: "authority_already_running",
+        statusCode: 409,
+      });
+    }
+    const winnerPair = racerPairs[winnerIdx]!;
+    cleanups.push(() => winnerPair.server.close());
+
+    // Offline restore-backup MUST refuse while a live room owns the dataDir
+    const backupFile = join(hq2Home, "backup.json");
+    writeFileSync(backupFile, JSON.stringify(winnerPair.store.createBackup()));
+    await expect(
+      runPageCli(["restore-backup", backupFile, "--data-dir", dataDir], {
+        env: { HQ2_HOME: hq2Home },
+        stdout: () => {},
+      }),
+    ).rejects.toMatchObject({ code: "authority_already_running", statusCode: 409 });
+
+    // 2. ROOM_DISCONNECT: daemon MUST fail closed (503 authority_unreachable) instead of falling back to local store
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "alpha",
+      cwd,
+      slots: [{ name: "writer", role: "driver", harness: "claude" }],
+    });
+    const writer = sessions[0]!;
+    const roomEvents: string[] = [];
+    winnerPair.store.onPageEvent((_pageId, ev) => {
+      if (ev.type === "page.applied") {
+        const opId = (ev.payload as { opId?: string } | undefined)?.opId;
+        if (opId) roomEvents.push(opId);
+      }
+    });
+
+    const threadBinding: ThreadBinding = {
+      workspaceId: "default",
+      source: "board",
+      threadId: "thr-disconnect-a66v2",
+      teamId: team.id,
+      threadTitle: "Room Disconnect Test",
+    };
+    const req = {
+      callerSessionId: writer.id,
+      threadBinding,
+      opId: "disconnect-op-1",
+      ops: [{ key: "p1", op: "propose_block", block: { type: "paragraph", text: "Must route through live room" } }],
+    };
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : String((input as { url?: string })?.url ?? "");
+      if (url.includes("/api/service/rpc")) {
+        throw new Error("ECONNREFUSED simulated transient disconnect");
+      }
+      return originalFetch(input as Parameters<typeof fetch>[0], init);
+    });
+    try {
+      await expect(daemon.handleRpcRequest("page.apply", req)).rejects.toMatchObject({
+        code: "authority_unreachable",
+        statusCode: 503,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(roomEvents).toHaveLength(0);
+
+    // Once connectivity recovers, retrying the exact same opId routes cleanly through the live room once
+    const retryReceipt = (await daemon.handleRpcRequest("page.apply", req)) as PageApplyReceipt;
+    expect(retryReceipt.ok).toBe(true);
+    expect(retryReceipt.deduplicated).toBe(false);
+    expect(roomEvents).toEqual(["disconnect-op-1"]);
+  });
+
+  it("A66@2 regressions: PARTIAL_SAVE atomic Yjs+JSON recovery, THREE_EDITORS N-way cell conflicts, and LIVE_CONFLICT WebSocket convergence", async () => {
+    // 1. PARTIAL_SAVE: EISDIR on <pageId>.yjs aborts before writing <pageId>.json or receipt; retry aligns record + Y.Doc titles
+    const partialDir = makeTempDir("hq2-a66v2-partial-");
+    const partialStore = new PageAuthorityStore({ dataDir: partialDir });
+    const created = await partialStore.createPrivatePage(MEIR, { workspaceId: "ws-1", title: "Draft agenda" });
+    const yjsPath = join(partialDir, "pages", `${created.pageId}.yjs`);
+    const savedYjs = join(partialDir, "saved.yjs");
+    renameSync(yjsPath, savedYjs);
+    mkdirSync(yjsPath);
+    try {
+      await expect(
+        partialStore.humanMutateBlocks(MEIR, {
+          pageId: created.pageId,
+          title: "Approved agenda",
+          opId: "rename-agenda-1",
+        }),
+      ).rejects.toThrow();
+    } finally {
+      rmSync(yjsPath, { recursive: true, force: true });
+      renameSync(savedYjs, yjsPath);
+    }
+
+    const reopened = new PageAuthorityStore({ dataDir: partialDir });
+    expect(reopened.pageRead(MEIR, { pageId: created.pageId }).title).toBe("Draft agenda");
+    const retryRename = await reopened.humanMutateBlocks(MEIR, {
+      pageId: created.pageId,
+      title: "Approved agenda",
+      opId: "rename-agenda-1",
+    });
+    expect(Boolean(retryRename.deduplicated)).toBe(false);
+
+    const afterRestart = new PageAuthorityStore({ dataDir: partialDir });
+    const readAfter = afterRestart.pageRead(MEIR, { pageId: created.pageId });
+    const yjsAfter = afterRestart.getYjsState(MEIR, created.pageId);
+    const yDoc = new Y.Doc();
+    Y.applyUpdate(yDoc, yjsAfter.update);
+    expect(readAfter.title).toBe("Approved agenda");
+    expect(yDoc.getText("title").toString()).toBe("Approved agenda");
+
+    // 2. THREE_EDITORS: Ada/green, Ben/yellow, Cam/red all survive restart in cell.conflicts
+    const threeDir = makeTempDir("hq2-a66v2-three-");
+    const threeStore = new PageAuthorityStore({ dataDir: threeDir });
+    const ADA: PageActor = { actorId: "human:ada", kind: "human", handle: "Ada" };
+    const BEN: PageActor = { actorId: "human:ben", kind: "human", handle: "Ben" };
+    const CAM: PageActor = { actorId: "human:cam", kind: "human", handle: "Cam" };
+    const p3 = await threeStore.createPrivatePage(ADA, {
+      workspaceId: "ws-1",
+      title: "Release Go/No-Go",
+      initialBlocks: [
+        {
+          blockId: "blk-tbl",
+          type: "table",
+          table: {
+            tableId: "tbl-status",
+            title: "Status",
+            columns: [{ colId: "status", name: "Status", type: "status", options: ["pending", "green", "yellow", "red"] }],
+            rows: {
+              "row-1": {
+                rowId: "row-1",
+                cells: { status: { value: "pending", version: 1, updatedAt: "", updatedBy: ADA.actorId } },
+                createdAt: "",
+                createdBy: ADA.actorId,
+                updatedAt: "",
+                updatedBy: ADA.actorId,
+              },
+            },
+            rowOrder: ["row-1"],
+          },
+        },
+      ],
+    });
+    const invBen = await threeStore.createInvite(ADA, p3.pageId, { invitedUserId: BEN.actorId, invitedHandle: BEN.handle, role: "editor" });
+    await threeStore.redeemInvite(BEN, invBen.token);
+    const invCam = await threeStore.createInvite(ADA, p3.pageId, { invitedUserId: CAM.actorId, invitedHandle: CAM.handle, role: "editor" });
+    await threeStore.redeemInvite(CAM, invCam.token);
+    const base3 = threeStore.getYjsState(ADA, p3.pageId);
+    const makeStatusUpdate = (actor: PageActor, value: string) => {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, base3.update);
+      applyYjsTableCellEdit(doc, { tableId: "tbl-status", rowId: "row-1", colId: "status", value, authorId: actor.actorId });
+      return Y.encodeStateAsUpdate(doc, base3.stateVector);
+    };
+    const uAda = makeStatusUpdate(ADA, "green");
+    const uBen = makeStatusUpdate(BEN, "yellow");
+    const uCam = makeStatusUpdate(CAM, "red");
+    await threeStore.applyHumanYjsUpdate(ADA, { pageId: p3.pageId, baseDocGeneration: base3.docGeneration, update: uAda });
+    await threeStore.applyHumanYjsUpdate(BEN, { pageId: p3.pageId, baseDocGeneration: base3.docGeneration, update: uBen });
+    await threeStore.applyHumanYjsUpdate(CAM, { pageId: p3.pageId, baseDocGeneration: base3.docGeneration, update: uCam });
+
+    const threeReloaded = new PageAuthorityStore({ dataDir: threeDir });
+    const statusCell = (threeReloaded.pageRead(ADA, { pageId: p3.pageId }).blocks[0] as TableBlock).table.rows["row-1"]!.cells.status!;
+    expect(statusCell.conflicts).toHaveLength(3);
+    expect(statusCell.conflicts!.map((c) => `${c.authorId}:${c.value}`).sort()).toEqual([
+      "human:ada:green",
+      "human:ben:yellow",
+      "human:cam:red",
+    ]);
+
+    // 3. LIVE_CONFLICT: two connected WebSocket clients converge immediately with conflicts.length === 2 without reload
+    const liveDir = makeTempDir("hq2-a66v2-live-");
+    const liveStore = new PageAuthorityStore({ dataDir: liveDir });
+    const livePage = await liveStore.createPrivatePage(ADA, {
+      workspaceId: "ws-1",
+      title: "Live Conflict",
+      initialBlocks: [
+        {
+          blockId: "blk-live",
+          type: "table",
+          table: {
+            tableId: "tbl-live",
+            title: "Live",
+            columns: [{ colId: "status", name: "Status", type: "status", options: ["pending", "green", "red"] }],
+            rows: {
+              "row-1": {
+                rowId: "row-1",
+                cells: { status: { value: "pending", version: 1, updatedAt: "", updatedBy: ADA.actorId } },
+                createdAt: "",
+                createdBy: ADA.actorId,
+                updatedAt: "",
+                updatedBy: ADA.actorId,
+              },
+            },
+            rowOrder: ["row-1"],
+          },
+        },
+      ],
+    });
+    const invLiveBen = await liveStore.createInvite(ADA, livePage.pageId, { invitedUserId: BEN.actorId, invitedHandle: BEN.handle, role: "editor" });
+    await liveStore.redeemInvite(BEN, invLiveBen.token);
+    const liveServer = new PageAuthorityServer({ store: liveStore });
+    const liveBound = await liveServer.start();
+    cleanups.push(() => liveServer.close());
+
+    const tokAda = liveServer.issueSessionToken(ADA);
+    const tokBen = liveServer.issueSessionToken(BEN);
+    const openWs = (token: string) =>
+      new Promise<{ ws: WebSocket; doc: Y.Doc; initSv: Uint8Array; docGeneration: number }>((resolve, reject) => {
+        const ws = new WebSocket(`${liveBound.wsUrl}/ws/pages/${livePage.pageId}?token=${encodeURIComponent(token)}`);
+        const doc = new Y.Doc();
+        let resolved = false;
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(String(raw)) as {
+            type: string;
+            yjsUpdateBase64?: string;
+            updateBase64?: string;
+            docGeneration?: number;
+          };
+          if (msg.type === "sync_init" && msg.yjsUpdateBase64) {
+            Y.applyUpdate(doc, Buffer.from(msg.yjsUpdateBase64, "base64"));
+            if (!resolved) {
+              resolved = true;
+              resolve({ ws, doc, initSv: Y.encodeStateVector(doc), docGeneration: msg.docGeneration ?? 1 });
+            }
+          } else if ((msg.type === "yjs_ack" || msg.type === "yjs_broadcast") && msg.updateBase64) {
+            Y.applyUpdate(doc, Buffer.from(msg.updateBase64, "base64"));
+          }
+        });
+        ws.on("error", reject);
+      });
+
+    const clientAda = await openWs(tokAda);
+    const clientBen = await openWs(tokBen);
+    cleanups.push(() => {
+      clientAda.ws.close();
+      clientBen.ws.close();
+    });
+
+    // Both clients make concurrent edits to the same status cell from their initial open doc
+    applyYjsTableCellEdit(clientAda.doc, { tableId: "tbl-live", rowId: "row-1", colId: "status", value: "green", authorId: ADA.actorId });
+    const adaDelta = Y.encodeStateAsUpdate(clientAda.doc, clientAda.initSv);
+    applyYjsTableCellEdit(clientBen.doc, { tableId: "tbl-live", rowId: "row-1", colId: "status", value: "red", authorId: BEN.actorId });
+    const benDelta = Y.encodeStateAsUpdate(clientBen.doc, clientBen.initSv);
+
+    clientAda.ws.send(
+      JSON.stringify({
+        type: "yjs_update",
+        updateBase64: Buffer.from(adaDelta).toString("base64"),
+        baseDocGeneration: clientAda.docGeneration,
+      }),
+    );
+    clientBen.ws.send(
+      JSON.stringify({
+        type: "yjs_update",
+        updateBase64: Buffer.from(benDelta).toString("base64"),
+        baseDocGeneration: clientBen.docGeneration,
+      }),
+    );
+
+    // Wait briefly for both yjs_ack and yjs_broadcast frames to settle on both clients
+    await new Promise((r) => setTimeout(r, 250));
+    const readClientConflicts = (doc: Y.Doc) => {
+      const raw = doc.getMap<string>("tableCells").get("tbl-live:row-1:status");
+      if (!raw) return [];
+      const cell = JSON.parse(raw) as { conflicts?: Array<{ authorId: string; value: string }> };
+      return cell.conflicts ?? [];
+    };
+    expect(readClientConflicts(clientAda.doc)).toHaveLength(2);
+    expect(readClientConflicts(clientBen.doc)).toHaveLength(2);
   });
 });

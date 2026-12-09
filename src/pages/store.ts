@@ -529,6 +529,7 @@ function mergeIncomingTableCell(
   incoming: { value: unknown; version: number },
   actor: PageActor,
   nowIso: string,
+  isTargetedCellEdit: boolean,
 ): { changed: boolean; conflictRecorded: boolean } {
   const col = liveTableBlock.table.columns.find((c) => c.colId === colId);
   const row = liveTableBlock.table.rows[rowId];
@@ -543,17 +544,11 @@ function mergeIncomingTableCell(
     updatedBy: actor.actorId,
   };
 
-  if (deepEqual(liveCell.value, incoming.value)) {
-    return { changed: false, conflictRecorded: false };
-  }
-
-  // Stale untouched cell from an offline client snapshot (older version than live) -> keep live!
-  if (incoming.version < liveCell.version) {
-    return { changed: false, conflictRecorded: false };
-  }
-
-  // Newer cell edit -> apply cleanly!
+  // Newer cell edit -> apply cleanly (clears any prior conflicts since editor acted on latest version)
   if (incoming.version > liveCell.version) {
+    if (deepEqual(liveCell.value, incoming.value) && !liveCell.conflicts?.length) {
+      return { changed: false, conflictRecorded: false };
+    }
     row.cells[colId] = {
       value: incoming.value,
       version: Math.max(incoming.version, liveCell.version + 1),
@@ -565,8 +560,18 @@ function mergeIncomingTableCell(
     return { changed: true, conflictRecorded: false };
   }
 
-  // incoming.version === liveCell.version AND different values -> simultaneous offline edit to SAME cell!
+  // For whole-block snapshots (NOT targeted cell edits), an untouched cell from an older snapshot
+  // has incoming.version < liveCell.version -> preserve live cell without overwriting!
+  if (!isTargetedCellEdit && incoming.version < liveCell.version) {
+    return { changed: false, conflictRecorded: false };
+  }
+
+  // Targeted cell edit with incoming.version <= liveCell.version (or whole-block equal-version race):
+  // This is an unseen concurrent offline edit from an earlier base (supports 2, 3, ..., N concurrent editors!).
   if (col.type === "text") {
+    if (deepEqual(liveCell.value, incoming.value)) {
+      return { changed: false, conflictRecorded: false };
+    }
     const merged = `${String(liveCell.value ?? "")}\n${String(incoming.value ?? "")}`.trim();
     row.cells[colId] = {
       value: merged,
@@ -580,9 +585,16 @@ function mergeIncomingTableCell(
   }
 
   if (SINGLE_VALUE_COLUMN_TYPES.has(col.type)) {
+    const hasConflicts = Boolean(liveCell.conflicts && liveCell.conflicts.length > 0);
+    if (!hasConflicts && deepEqual(liveCell.value, incoming.value) && liveCell.updatedBy === actor.actorId) {
+      return { changed: false, conflictRecorded: false };
+    }
     const prevAuthorHandle = page.members[liveCell.updatedBy]?.handle ?? liveCell.updatedBy;
     const conflicts = liveCell.conflicts ? [...liveCell.conflicts] : [];
-    if (!conflicts.some((c) => deepEqual(c.value, liveCell.value) && c.authorId === liveCell.updatedBy)) {
+    if (
+      !hasConflicts &&
+      !conflicts.some((c) => deepEqual(c.value, liveCell.value) && c.authorId === liveCell.updatedBy)
+    ) {
       conflicts.push({
         value: liveCell.value,
         authorId: liveCell.updatedBy,
@@ -590,12 +602,19 @@ function mergeIncomingTableCell(
         recordedAt: liveCell.updatedAt,
       });
     }
-    conflicts.push({
-      value: incoming.value,
-      authorId: actor.actorId,
-      authorHandle: actor.handle,
-      recordedAt: nowIso,
-    });
+    if (!conflicts.some((c) => deepEqual(c.value, incoming.value) && c.authorId === actor.actorId)) {
+      conflicts.push({
+        value: incoming.value,
+        authorId: actor.actorId,
+        authorHandle: actor.handle,
+        recordedAt: nowIso,
+      });
+    }
+    // If both editors picked the exact same value without prior conflicts, keep clean single value
+    const distinctValues = new Set(conflicts.map((c) => stableJsonStringify(c.value)));
+    if (distinctValues.size <= 1 && !hasConflicts) {
+      return { changed: false, conflictRecorded: false };
+    }
     liveCell.conflicts = conflicts;
     liveCell.version += 1;
     liveCell.updatedAt = nowIso;
@@ -874,12 +893,17 @@ export class PageAuthorityStore {
     this.pages.set(pageId, state);
     if (sig) this.pageDiskSigs.set(pageId, sig);
     const ydoc = new Y.Doc();
-    const yjsPath = join(this.pagesDir, `${pageId}.yjs`);
-    if (existsSync(yjsPath)) {
-      const buf = readFileSync(yjsPath);
-      if (buf.length > 0) Y.applyUpdate(ydoc, new Uint8Array(buf));
+    if (typeof state.yjsStateBase64 === "string" && state.yjsStateBase64.length > 0) {
+      const embedded = Buffer.from(state.yjsStateBase64, "base64");
+      if (embedded.length > 0) Y.applyUpdate(ydoc, new Uint8Array(embedded));
     } else {
-      writeStateToYDoc(ydoc, state);
+      const yjsPath = join(this.pagesDir, `${pageId}.yjs`);
+      if (existsSync(yjsPath)) {
+        const buf = readFileSync(yjsPath);
+        if (buf.length > 0) Y.applyUpdate(ydoc, new Uint8Array(buf));
+      } else {
+        writeStateToYDoc(ydoc, state);
+      }
     }
     this.ydocs.set(pageId, ydoc);
   }
@@ -958,10 +982,13 @@ export class PageAuthorityStore {
   }
 
   /**
-   * Fail-closed atomic disk commit:
-   * Writes `pages/<pageId>.json`, `pages/<pageId>.yjs`, and `index.json` atomically to disk FIRST.
-   * ONLY AFTER ALL disk writes succeed does it publish `draftState`, `draftYDoc`, and any new
-   * `threadBinding` into live in-memory maps!
+   * Fail-closed atomic disk commit (A66@2 PARTIAL_SAVE):
+   * 1. Encodes canonical Yjs state and embeds `yjsStateBase64` inside `draftState`.
+   * 2. Writes mirrored `pages/<pageId>.yjs` FIRST — if `.yjs` write/rename fails (e.g. EISDIR),
+   *    aborts BEFORE touching `pages/<pageId>.json`, `index.json`, or in-memory state!
+   * 3. Atomically writes `pages/<pageId>.json` (which acts as the single atomic commit point for
+   *    record + Yjs document + receipts) and `index.json`.
+   * 4. ONLY AFTER ALL disk writes succeed does it publish into live in-memory maps.
    */
   private commitPageTransaction(
     draftState: PageDocumentState,
@@ -972,14 +999,17 @@ export class PageAuthorityStore {
       const pageId = draftState.pageId;
       const pageJsonPath = join(this.pagesDir, `${pageId}.json`);
       const pageYjsPath = join(this.pagesDir, `${pageId}.yjs`);
+      const yjsBytes = Y.encodeStateAsUpdate(draftYDoc);
+      draftState.yjsStateBase64 = Buffer.from(yjsBytes).toString("base64");
+
       const idxPayload = this.buildIndexPayload({
         pageId,
         ...(options?.newThreadBinding ? { threadBinding: options.newThreadBinding } : {}),
       });
 
-      // Disk writes FIRST — if ANY throws (ENOTDIR, ENOSPC, EACCES), zero in-memory state changes!
+      // Write mirrored .yjs FIRST so any .yjs failure aborts BEFORE .json (and its receipts) ever commits!
+      atomicWriteFile(pageYjsPath, yjsBytes);
       atomicWriteFile(pageJsonPath, JSON.stringify(draftState, null, 2));
-      atomicWriteFile(pageYjsPath, Y.encodeStateAsUpdate(draftYDoc));
       atomicWriteFile(this.indexPath, JSON.stringify(idxPayload, null, 2));
 
       // Publish to live in-memory state ONLY after durable disk writes succeeded
@@ -2106,6 +2136,7 @@ export class PageAuthorityStore {
     seq: number;
     docGeneration: number;
     changedBlockIds: string[];
+    committedUpdate: Uint8Array;
     deduplicated?: boolean;
   }> {
     const lockId =
@@ -2148,13 +2179,21 @@ export class PageAuthorityStore {
               409,
             );
           }
+          const saved = existingRec.response as {
+            pageId: string;
+            seq: number;
+            docGeneration: number;
+            changedBlockIds: string[];
+            committedUpdateBase64?: string;
+          };
           return {
-            ...(existingRec.response as {
-              pageId: string;
-              seq: number;
-              docGeneration: number;
-              changedBlockIds: string[];
-            }),
+            pageId: saved.pageId,
+            seq: saved.seq,
+            docGeneration: saved.docGeneration,
+            changedBlockIds: saved.changedBlockIds,
+            committedUpdate: saved.committedUpdateBase64
+              ? new Uint8Array(Buffer.from(saved.committedUpdateBase64, "base64"))
+              : Y.encodeStateAsUpdate(baseDoc),
             deduplicated: true,
           };
         }
@@ -2170,6 +2209,7 @@ export class PageAuthorityStore {
         );
       }
 
+      const preUpdateSv = Y.encodeStateVector(baseDoc);
       const candidate = cloneYDoc(baseDoc);
       try {
         Y.applyUpdate(candidate, params.update, `human:${actor.actorId}`);
@@ -2189,7 +2229,7 @@ export class PageAuthorityStore {
       const { incomingTableBlocks, incomingCells } = extractIncomingTablePayloads(params.update);
       const tableConflicts: Array<{ blockId: string; colName: string; rowId: string }> = [];
 
-      // 1. Merge cell-level `tableCells` updates (from applyYjsTableCellEdit / Slice 2 clients)
+      // 1. Merge targeted cell-level `tableCells` updates (from applyYjsTableCellEdit / Slice 2 clients)
       for (const cellPayload of incomingCells) {
         const targetTbl = extracted.blocks.find(
           (b): b is TableBlock => b.type === "table" && b.table.tableId === cellPayload.tableId,
@@ -2203,6 +2243,7 @@ export class PageAuthorityStore {
           { value: cellPayload.value, version: cellPayload.version },
           actor,
           now,
+          true,
         );
         if (merged.changed) {
           targetTbl.version += 1;
@@ -2227,7 +2268,6 @@ export class PageAuthorityStore {
         let tableChanged = false;
         for (const [rowId, incRow] of Object.entries(incBlock.table.rows ?? {})) {
           if (!targetTbl.table.rows[rowId]) {
-            // New row added offline
             targetTbl.table.rows[rowId] = deepClone(incRow);
             if (!targetTbl.table.rowOrder.includes(rowId)) targetTbl.table.rowOrder.push(rowId);
             tableChanged = true;
@@ -2242,6 +2282,7 @@ export class PageAuthorityStore {
               { value: incCell.value, version: incCell.version },
               actor,
               now,
+              false,
             );
             if (merged.changed) {
               tableChanged = true;
@@ -2299,12 +2340,15 @@ export class PageAuthorityStore {
 
       // Write converged state back into candidate Y.Doc (syncing both blocks & cell-level tableCells!)
       writeStateToYDoc(candidate, draft);
+      // Capture authoritative committed delta (causally AFTER both incoming client update and prior edits!)
+      const committedUpdate = Y.encodeStateAsUpdate(candidate, preUpdateSv);
 
       const resp = {
         pageId: draft.pageId,
         seq: draft.seq,
         docGeneration: draft.docGeneration,
         changedBlockIds: changedArr,
+        committedUpdate,
       };
       if (params.opId) {
         draft.receipts[`${actor.actorId}::${params.opId}`] = {
@@ -2312,7 +2356,13 @@ export class PageAuthorityStore {
           actorId: actor.actorId,
           pageId: draft.pageId,
           payloadHash: sha256Hex(Buffer.from(params.update)),
-          response: resp,
+          response: {
+            pageId: draft.pageId,
+            seq: draft.seq,
+            docGeneration: draft.docGeneration,
+            changedBlockIds: changedArr,
+            committedUpdateBase64: Buffer.from(committedUpdate).toString("base64"),
+          },
           createdAt: now,
         };
       }

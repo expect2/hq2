@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Hq2Client } from "../daemon/client.js";
 import {
+  acquireExclusiveAuthorityClaim,
   PageAuthorityServer,
   PageAuthorityStore,
   readLiveAuthorityLock,
@@ -226,10 +227,17 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
   if (sub === "restore-backup" && flags.has("data-dir")) {
     const inFile = positionals[0];
     if (!inFile) throw new Error("Usage: hq2 page restore-backup <inFile> [--data-dir <dir>]");
-    const store = new PageAuthorityStore({ dataDir: flags.get("data-dir") });
-    const bundle = JSON.parse(readFileSync(resolve(inFile), "utf8")) as PageBackupBundle;
-    const res = store.restoreBackup(bundle);
-    out(JSON.stringify({ ok: true, ...res }));
+    const targetDir = flags.get("data-dir")!;
+    // Acquire exclusive single-writer ownership before running direct offline restore
+    const claim = acquireExclusiveAuthorityClaim(targetDir);
+    try {
+      const store = new PageAuthorityStore({ dataDir: targetDir });
+      const bundle = JSON.parse(readFileSync(resolve(inFile), "utf8")) as PageBackupBundle;
+      const res = store.restoreBackup(bundle);
+      out(JSON.stringify({ ok: true, ...res }));
+    } finally {
+      claim.release();
+    }
     return;
   }
 
