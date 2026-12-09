@@ -2132,4 +2132,135 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     });
     expect(received()).toEqual([livePrimary.id]);
   });
+
+  it.each(["refuse", "drop-confirmation", "acknowledge"] as const)(
+    "Regression A50@10: Codex retry boundary across restart with first transport outcome %s",
+    async (mode) => {
+      const home = makeTempHome(`hq2-codex-retry-boundary-${mode}-`);
+      const { team, fable, neon } = makeTrio();
+      const pausedPrimary: AgentSession = {
+        ...fable,
+        id: "primary",
+        name: "primary",
+        harness: "claude",
+        runtimeMode: "protocol",
+        status: "quota_limited",
+        cwd: home,
+      };
+      const busyCover: AgentSession = {
+        ...neon,
+        id: "cover",
+        name: "cover",
+        harness: "codex",
+        runtimeMode: "protocol",
+        status: "working",
+        cwd: home,
+      };
+      seedState(home, { teams: [team], sessions: [pausedPrimary, busyCover] });
+
+      const codexPeerScript = [
+        'const fs = require("node:fs");',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const [auditPath, member, peerMode] = process.argv.slice(2);',
+        'function reply(id, result) { process.stdout.write(JSON.stringify({ id, result }) + "\\n"); }',
+        'rl.on("line", (line) => {',
+        '  const req = JSON.parse(line);',
+        '  if (req.id == null) return;',
+        '  if (req.method === "initialize") return reply(req.id, {});',
+        '  if (req.method === "thread/start" || req.method === "thread/resume") {',
+        '    if (peerMode === "refuse") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, error: { code: -32001, message: "Authentication required" } }) + "\\n");',
+        '      return;',
+        '    }',
+        '    return reply(req.id, { thread: { id: "thread-" + member } });',
+        '  }',
+        '  if (req.method === "turn/start") {',
+        '    fs.appendFileSync(auditPath, JSON.stringify({ member, text: req.params.input[0].text }) + "\\n");',
+        '    if (peerMode === "drop-confirmation") process.exit(23);',
+        '    return reply(req.id, { turn: { id: "turn-" + member } });',
+        '  }',
+        '  reply(req.id, {});',
+        '});',
+      ].join("\n");
+
+      const auditPath = join(home, "actions.jsonl");
+      const peerPath = join(home, "codex-peer.cjs");
+      writeFileSync(auditPath, "");
+      writeFileSync(peerPath, codexPeerScript);
+
+      const attachPeer = (d: Hq2Daemon, behavior: string) => {
+        const hooks = (
+          d.protocolManager as unknown as {
+            hooks: { buildCommand: (s: AgentSession) => Promise<unknown> };
+          }
+        ).hooks;
+        vi.spyOn(hooks, "buildCommand").mockImplementation(async (s: AgentSession) => ({
+          built: {
+            argv: [process.execPath, peerPath, auditPath, s.id, behavior],
+            transport: "persistent-codex-app-server",
+          },
+          env: {},
+        }));
+      };
+
+      const promptText = "Verify Codex pre-prompt refusal vs post-submission uncertain drop";
+      const readDeliveredMembers = () =>
+        readFileSync(auditPath, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { member: string; text: string })
+          .filter((r) => r.text.includes(promptText))
+          .map((r) => r.member);
+
+      const { daemon: first } = createTestDaemon(home);
+      const convId = teamConversationId(team.id);
+      first.workspaceStore.setPointPerson(convId, pausedPrimary.id);
+      const firstState = (first as unknown as { state: Hq2DaemonState }).state;
+      const firstCover = firstState.sessions.find((s) => s.id === "cover")!;
+
+      attachPeer(first, mode);
+      const post = await first.sendLocalConversationPost({
+        conversationId: convId,
+        text: promptText,
+      });
+      expect(post.queuedSessionIds).toEqual(["cover"]);
+
+      firstCover.status = "completed";
+      await first.flushQueuedWakeups(firstCover.id);
+      expect(readDeliveredMembers()).toEqual(mode === "refuse" ? [] : ["cover"]);
+
+      await first.shutdown();
+
+      const { daemon: restarted } = createTestDaemon(home);
+      const restartedState = (restarted as unknown as { state: Hq2DaemonState }).state;
+      const restoredCover = restartedState.sessions.find((s) => s.id === "cover")!;
+      const restoredPrimary = restartedState.sessions.find((s) => s.id === "primary")!;
+      restoredCover.status = "quota_limited";
+      restoredPrimary.status = "completed";
+
+      attachPeer(restarted, "acknowledge");
+      await restarted.reconcileRoleAssignmentsAndHeldQueue();
+      await restarted.flushQueuedWakeups(restoredPrimary.id);
+      await restarted.reconcileRoleAssignmentsAndHeldQueue();
+
+      expect(readDeliveredMembers()).toEqual(mode === "refuse" ? ["primary"] : ["cover"]);
+
+      const receipt = restartedState.roleMessageAssignments?.[`${convId}::${post.message.id}`];
+      if (mode === "refuse") {
+        expect(receipt?.status).toBe("dispatched");
+        expect(receipt?.sessionId).toBe("primary");
+      } else if (mode === "drop-confirmation") {
+        expect(receipt?.status).toBe("uncertain");
+        expect(receipt?.sessionId).toBe("cover");
+      } else {
+        expect(receipt?.status).toBe("dispatched");
+        expect(receipt?.sessionId).toBe("cover");
+      }
+      expect(
+        restarted.workspaceStore
+          .getLocalMessages(convId)
+          .find((m) => m.id === post.message.id)?.roleDelivery,
+      ).toBeUndefined();
+    },
+  );
 });

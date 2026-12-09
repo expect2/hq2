@@ -20,6 +20,7 @@ import {
   extractPlanFromToolInput,
   extractProposedEditFromToolInput,
   killProcessTree,
+  markPrePromptFailure,
   parseUnifiedDiffPreview,
   type InteractionResponsePayload,
   type ProtocolDriver,
@@ -626,11 +627,13 @@ export class AcpProtocolDriver implements ProtocolDriver {
     try {
       sessionId = await this.ensureSession();
     } catch (err) {
-      // Session startup failed: stop this child rather than leave it running unowned.
+      // Session startup failed before `session/prompt` was written: stop child and mark pre-prompt.
       await this.stop(true);
-      throw err;
+      throw markPrePromptFailure(err);
     }
-    if (!this.rpc) throw new Error("ACP transport closed");
+    if (!this.rpc || this.rpc.isClosed) {
+      throw markPrePromptFailure(new Error("ACP transport closed"));
+    }
 
     this.turnActive = true;
     this.cancellingTurn = false;

@@ -10,6 +10,7 @@ import {
   extractPlanFromToolInput,
   extractProposedEditFromToolInput,
   killProcessTree,
+  markPrePromptFailure,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
@@ -160,9 +161,13 @@ export class ClaudeStreamDriver implements ProtocolDriver {
   }
 
   async startTurn(prompt: string): Promise<void> {
-    this.ensureProcess();
+    try {
+      this.ensureProcess();
+    } catch (err) {
+      throw markPrePromptFailure(err);
+    }
     if (!this.child?.stdin || this.child.stdin.destroyed) {
-      throw new Error("Claude stream stdin unavailable");
+      throw markPrePromptFailure(new Error("Claude stream stdin unavailable"));
     }
     this.streamedTextInTurn = false;
     this.renderedToolIds.clear();

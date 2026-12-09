@@ -123,6 +123,28 @@ export interface ProtocolDriver {
   stop(force?: boolean): Promise<void>;
 }
 
+const PRE_PROMPT_FAILURE_SYMBOL = Symbol.for("hq2.protocol.prePromptFailure");
+
+/**
+ * Marks an error as a definite pre-prompt failure thrown BEFORE any prompt frame/RPC
+ * was written to the child process stdin (e.g. handshake/auth/thread creation refusal or
+ * closed transport before writing). Only marked failures are safe for automatic retry;
+ * unmarked failures after prompt submission are treated as `"uncertain"`.
+ */
+export function markPrePromptFailure(err: unknown): Error {
+  const error = err instanceof Error ? err : new Error(String(err));
+  (error as Error & { [PRE_PROMPT_FAILURE_SYMBOL]?: boolean })[PRE_PROMPT_FAILURE_SYMBOL] = true;
+  return error;
+}
+
+export function isPrePromptFailure(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === "object" &&
+      (err as { [PRE_PROMPT_FAILURE_SYMBOL]?: unknown })[PRE_PROMPT_FAILURE_SYMBOL] === true,
+  );
+}
+
 export function defaultSpawnProcess(
   command: string,
   args: string[],

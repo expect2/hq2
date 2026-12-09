@@ -13,6 +13,7 @@ import {
 } from "./jsonrpc.js";
 import {
   killProcessTree,
+  markPrePromptFailure,
   parseUnifiedDiffPreview,
   type InteractionResponsePayload,
   type ProtocolDriver,
@@ -184,8 +185,17 @@ export class CodexAppServerDriver implements ProtocolDriver {
   }
 
   async startTurn(prompt: string): Promise<void> {
-    const threadId = await this.ensureThread();
-    if (!this.rpc) throw new Error("Codex app-server transport closed");
+    let threadId: string;
+    try {
+      threadId = await this.ensureThread();
+    } catch (err) {
+      // Handshake/thread setup failed before `turn/start` was written: stop child and mark pre-prompt.
+      await this.stop(true);
+      throw markPrePromptFailure(err);
+    }
+    if (!this.rpc || this.rpc.isClosed || !this.child?.stdin || this.child.stdin.destroyed) {
+      throw markPrePromptFailure(new Error("Codex app-server transport closed"));
+    }
 
     this.turnStartedMs = Date.now();
     this.lastInputTokens = undefined;
