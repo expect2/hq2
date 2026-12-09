@@ -1017,6 +1017,7 @@ function extractBlocksFromXmlFragment(
     let blockId = String(child.getAttribute("blockId") ?? "").trim();
     if (!blockId || seen.has(blockId)) {
       blockId = `blk_${randomUUID().slice(0, 12)}`;
+      child.setAttribute("blockId", blockId);
     }
     seen.add(blockId);
 
@@ -1107,14 +1108,6 @@ function extractBlocksFromXmlFragment(
       }
     }
     blocks.push(nextBlock);
-  }
-
-  // Preserve any existing structured block not yet referenced in frag
-  for (const prev of existingBlocks) {
-    if (!isProseBlock(prev) && !seen.has(prev.blockId)) {
-      blocks.push(deepClone(prev));
-      seen.add(prev.blockId);
-    }
   }
 
   return { title, blocks, changedBlockIds };
@@ -1488,6 +1481,9 @@ export class PageAuthorityStore {
         writeStateToYDoc(ydoc, state);
       }
     }
+    if (state.blocks.length > 0 && ydoc.getXmlFragment("default").length === 0) {
+      syncBlocksToXmlFragment(ydoc, state.blocks);
+    }
     this.ydocs.set(pageId, ydoc);
   }
 
@@ -1623,6 +1619,8 @@ export class PageAuthorityStore {
       doc = new Y.Doc();
       writeStateToYDoc(doc, state);
       this.ydocs.set(pageId, doc);
+    } else if (state.blocks.length > 0 && doc.getXmlFragment("default").length === 0) {
+      syncBlocksToXmlFragment(doc, state.blocks);
     }
     return doc;
   }
@@ -6276,6 +6274,9 @@ export class PageAuthorityStore {
             400,
           );
         }
+      }
+      if (state.blocks.length > 0 && ydoc.getXmlFragment("default").length === 0) {
+        syncBlocksToXmlFragment(ydoc, state.blocks);
       }
       const yjsBytes = Y.encodeStateAsUpdate(ydoc);
       state.yjsStateBase64 = Buffer.from(yjsBytes).toString("base64");

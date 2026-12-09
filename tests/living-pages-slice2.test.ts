@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import React from "react";
@@ -1357,5 +1357,82 @@ describe("Living Pages Slice 2", () => {
       ) as { text: string }
     ).text;
     expect(finalEnd).toBe("Rollback instructions. Verified.");
+  });
+
+  it("9. A68@4 regressions: authority initializes legacy Y.XmlFragment once on load and preserves structured block deletion", async () => {
+    const dir = makeTempDir("lp-slice2-a68v4-");
+    const store1 = new PageAuthorityStore({ dataDir: dir });
+    const page = await store1.createPrivatePage(ADA, {
+      workspaceId: "ws-v4",
+      title: "Upgrade & Replace",
+      initialBlocks: [
+        { blockId: "intro", type: "paragraph", text: "Pilot on Friday." },
+        { blockId: "callout", type: "callout", title: "Decision", text: "Ship only if QA passes.", tone: "info" },
+        { blockId: "end", type: "paragraph", text: "Rollback instructions." },
+      ],
+    });
+    await store1.addHumanMember(ADA, page.pageId, { actorId: BEN.actorId, handle: BEN.handle, role: "editor" });
+
+    // Simulate a legacy Slice-1 page on disk whose `.yjs` / `yjsStateBase64` has an empty `default` XmlFragment
+    const legacyDoc = new Y.Doc();
+    legacyDoc.getText("title").insert(0, "Upgrade & Replace");
+    const legacyBytes = Y.encodeStateAsUpdate(legacyDoc);
+    const jsonPath = join(dir, "pages", `${page.pageId}.json`);
+    const yjsPath = join(dir, "pages", `${page.pageId}.yjs`);
+    const rawJson = JSON.parse(readFileSync(jsonPath, "utf8")) as Record<string, unknown>;
+    rawJson.yjsStateBase64 = Buffer.from(legacyBytes).toString("base64");
+    writeFileSync(jsonPath, JSON.stringify(rawJson, null, 2), "utf8");
+    writeFileSync(yjsPath, legacyBytes);
+
+    // Reopen with a fresh authority: MUST initialize `default` XmlFragment once before handing out snapshots
+    const store2 = new PageAuthorityStore({ dataDir: dir });
+    const snapA = store2.getYjsState(ADA, page.pageId).update;
+    const snapB = store2.getYjsState(BEN, page.pageId).update;
+    const docA = new Y.Doc();
+    const docB = new Y.Doc();
+    Y.applyUpdate(docA, snapA);
+    Y.applyUpdate(docB, snapB);
+    const idsOf = (d: Y.Doc) => {
+      const f = d.getXmlFragment("default");
+      const out: string[] = [];
+      for (let i = 0; i < f.length; i++) {
+        const el = f.get(i);
+        if (el instanceof Y.XmlElement) out.push(String(el.getAttribute("blockId") ?? ""));
+      }
+      return out;
+    };
+    expect(idsOf(docA)).toEqual(["intro", "callout", "end"]);
+    expect(idsOf(docB)).toEqual(["intro", "callout", "end"]);
+
+    // Select-all replacement removes the Decision callout; adding a new callout must NOT resurrect the deleted one
+    const svBefore = Y.encodeStateVector(docA);
+    docA.transact(() => {
+      const f = docA.getXmlFragment("default");
+      f.delete(0, f.length);
+      const p = new Y.XmlElement("paragraph");
+      const t = new Y.XmlText();
+      t.insert(0, "Replacement plan.");
+      p.insert(0, [t]);
+      f.insert(0, [p]);
+    });
+    await store2.applyHumanYjsUpdate(ADA, {
+      pageId: page.pageId,
+      update: Y.encodeStateAsUpdate(docA, svBefore),
+      baseDocGeneration: 1,
+      opId: "replace-all-v4",
+    });
+
+    const afterReplace = store2.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks;
+    expect(afterReplace.map((b) => b.type)).toEqual(["paragraph"]);
+    expect((afterReplace[0] as { text: string }).text).toBe("Replacement plan.");
+
+    await store2.humanMutateBlocks(ADA, {
+      pageId: page.pageId,
+      addBlocks: [{ block: { blockId: "new-note", type: "callout", title: "Note", text: "Fresh note.", tone: "info" } }],
+    });
+    const afterAdd = store2.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks;
+    const callouts = afterAdd.filter((b) => b.type === "callout") as Array<{ blockId: string; title?: string }>;
+    expect(callouts.map((c) => c.blockId)).toEqual(["new-note"]);
+    expect(callouts.map((c) => c.title)).toEqual(["Note"]);
   });
 });
