@@ -1971,8 +1971,21 @@ export class Hq2Daemon {
     const entries = Object.entries(map);
     if (entries.length <= 500) return;
     entries.sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+    const evictCount = entries.length - 500;
+    for (const [evictedKey, evictedVal] of entries.slice(0, evictCount)) {
+      if (evictedVal.status === "dispatched") {
+        const sep = evictedKey.indexOf("::");
+        if (sep > 0) {
+          const convId = evictedKey.slice(0, sep);
+          const msgId = evictedKey.slice(sep + 2);
+          if (convId && msgId) {
+            this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+          }
+        }
+      }
+    }
     const trimmed: Record<string, RoleMessageAssignment> = {};
-    for (const [k, v] of entries.slice(entries.length - 500)) {
+    for (const [k, v] of entries.slice(evictCount)) {
       trimmed[k] = v;
     }
     this.state.roleMessageAssignments = trimmed;
@@ -2089,10 +2102,16 @@ export class Hq2Daemon {
         status: "dispatched",
         updatedAt: nowIso,
       };
-      this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+      this.removeHeldRoleMessageById(convId, msgId);
     }
     this.pruneRoleMessageAssignments();
+    // Persist terminal `"dispatched"` receipt (+ held-queue retirement) to `state.json` FIRST
+    // BEFORE clearing the `workspace.json` `roleDelivery` marker so a crash between the two
+    // stores can never replay an already-dispatched message (A50@7).
     this.saveState();
+    for (const msgId of rawIds) {
+      this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+    }
   }
 
   private releaseRoleReservationIfUnstarted(sessionId: string, event: WakeupEvent): void {
@@ -2115,16 +2134,30 @@ export class Hq2Daemon {
     }
   }
 
+  private isRemoteSessionId(sessionId: string): boolean {
+    if (this.state.sessions.some((s) => s.id === sessionId)) return false;
+    if (this.getAssistantSession()?.id === sessionId) return false;
+    return true;
+  }
+
   private hasQueuedRoleMessageOnSession(sessionId: string, sourceMessageId: string): boolean {
     const cleanId = sourceMessageId.trim();
     if (!cleanId) return false;
-    const session = this.state.sessions.find((s) => s.id === sessionId);
-    if (!session || session.queuedWakeups.length === 0) return false;
-    return session.queuedWakeups.some(
-      (w) =>
-        w.messageId?.trim() === cleanId ||
-        w.messages?.some((m) => m.id?.trim() === cleanId),
-    );
+    const matchesWakeup = (w: WakeupEvent) =>
+      w.messageId?.trim() === cleanId ||
+      Boolean(w.messages?.some((m) => m.id?.trim() === cleanId));
+
+    const localSession = this.state.sessions.find((s) => s.id === sessionId);
+    if (localSession) {
+      return localSession.queuedWakeups.some(matchesWakeup);
+    }
+    for (const snap of this.remoteSnapshots.values()) {
+      const remoteSession = snap.sessions.find((s) => s.id === sessionId);
+      if (remoteSession) {
+        return remoteSession.queuedWakeups.some(matchesWakeup);
+      }
+    }
+    return false;
   }
 
   private buildHeldRoleMessagesForWakeup(event: WakeupEvent): HeldRoleMessage[] {
@@ -2257,6 +2290,15 @@ export class Hq2Daemon {
         const targetConvId = msg.roleDelivery.conversationId?.trim() || convId;
         const key = this.roleAssignmentKey(targetConvId, msg.id);
         if (this.inFlightHeldMessageKeys.has(key)) continue;
+        // If `state.json` already recorded terminal `"dispatched"`, finish cleaning up the
+        // `workspace.json` marker and any lingering held copy without ever redelivering (A50@7).
+        if (this.state.roleMessageAssignments?.[key]?.status === "dispatched") {
+          this.workspaceStore.clearLocalMessageRoleDelivery(targetConvId, msg.id);
+          if (this.removeHeldRoleMessageById(targetConvId, msg.id)) {
+            hydrated = true;
+          }
+          continue;
+        }
         const added = this.stageHeldRoleMessageInMemory({
           id: randomUUID(),
           conversationId: targetConvId,
@@ -2560,8 +2602,14 @@ export class Hq2Daemon {
               break;
             }
 
-            // Delivery/queueing acknowledged: mark dispatched when delivered/rejected, then remove ONLY this ID from live queue!
-            if (sendRes?.delivered || sendRes?.rejected || sendRes?.alreadyClaimed === "delivered") {
+            // Delivery/queueing acknowledged: mark dispatched when delivered/rejected OR when a
+            // remote daemon accepted durable queue ownership, then remove ONLY this ID from live queue!
+            if (
+              sendRes?.delivered ||
+              sendRes?.rejected ||
+              sendRes?.alreadyClaimed === "delivered" ||
+              (sendRes?.queued && this.isRemoteSessionId(liveTarget.id))
+            ) {
               this.markRoleWakeupDispatched(liveTarget.id, event);
             }
             if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
@@ -2964,7 +3012,8 @@ export class Hq2Daemon {
             delivery?.delivered ||
             delivery?.steered ||
             delivery?.rejected ||
-            delivery?.alreadyClaimed === "delivered"
+            delivery?.alreadyClaimed === "delivered" ||
+            (delivery?.queued && this.isRemoteSessionId(target.id))
           ) {
             this.markRoleWakeupDispatched(target.id, event);
           }
@@ -10085,6 +10134,10 @@ export class Hq2Daemon {
           this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent);
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
         } else if (remoteRes.queued) {
+          // Durable queue acceptance on the remote daemon transfers retry/flush ownership to that
+          // remote owner: persist hub's terminal receipt in `state.json` (and clear local
+          // `roleDelivery`) so the hub never re-hydrates or re-sends to a recovered primary (A50@7).
+          this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent);
           this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         } else {
           this.releaseClaimedBoardDeliveries(claim.claimedKeys);
@@ -13115,6 +13168,15 @@ export class Hq2Daemon {
           res?.delivered || res?.steered || res?.queued || res?.rejected || res?.alreadyClaimed,
         );
         if (accepted) {
+          if (
+            res?.delivered ||
+            res?.steered ||
+            res?.rejected ||
+            res?.alreadyClaimed === "delivered" ||
+            (res?.queued && this.isRemoteSessionId(w.sessionId))
+          ) {
+            this.markRoleWakeupDispatched(w.sessionId, w.event);
+          }
           this.retireHeldRoleMessagesForWakeup(w.event);
         } else {
           // Pre-acceptance transport error or transient refusal after BoardRouter already advanced
@@ -14049,7 +14111,11 @@ export class Hq2Daemon {
       }
     }
 
-    const batch = session.queuedWakeups.splice(0, session.queuedWakeups.length);
+    // Snapshot queued batch WITHOUT splicing or marking `"dispatched"` before native transport
+    // acceptance so pre-acceptance transport errors keep the payload durably retryable across
+    // subsequent flushes and daemon restarts (A50@7).
+    const batch = [...session.queuedWakeups];
+    const batchIds = new Set(batch.map((w) => w.id));
     const distinctThreadIds = [
       ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
     ];
@@ -14059,27 +14125,50 @@ export class Hq2Daemon {
     const promptText = await this.renderThreadNotes(session, batch);
 
     if (!promptText) {
+      session.queuedWakeups = session.queuedWakeups.filter((w) => !batchIds.has(w.id));
       this.saveState();
       return false;
     }
 
-    for (const w of batch) {
-      this.markRoleWakeupDispatched(session.id, w);
-      if (w.addressedToRole) {
-        const ids: string[] = [wakeupOutboxKey(w)];
-        for (const m of w.messages ?? []) {
-          if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+    const commitFlushedBatch = () => {
+      // Remove ONLY the accepted batch items from the live queue (preserving any newly arrived
+      // wakeups appended while awaiting transport acceptance), then persist `"dispatched"` in
+      // `state.json` BEFORE clearing `workspace.json` `roleDelivery` markers.
+      session.queuedWakeups = session.queuedWakeups.filter((w) => !batchIds.has(w.id));
+      for (const w of batch) {
+        this.markRoleWakeupDispatched(session.id, w);
+        if (w.addressedToRole) {
+          const ids: string[] = [wakeupOutboxKey(w)];
+          for (const m of w.messages ?? []) {
+            if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+          }
+          this.teleportCoordinator.recordDeliveredIds(session.id, ids);
         }
-        this.teleportCoordinator.recordDeliveredIds(session.id, ids);
       }
-    }
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+    };
 
     if (inProtocol) {
+      const prevDetail = session.statusDetail;
+      const prevThreadId = session.activeBoardThreadId;
+      const prevThreadIds = session.activeBoardThreadIds;
+      const prevChannel = session.activeBoardChannel;
       session.statusDetail = `Wakeup (${batch.length})`;
       session.activeBoardThreadId = lastBatch?.threadId;
       session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = lastChannel;
-      await this.protocolManager.sendMessage(session, promptText);
+      try {
+        await this.protocolManager.sendMessage(session, promptText);
+      } catch (err) {
+        session.statusDetail = prevDetail;
+        session.activeBoardThreadId = prevThreadId;
+        session.activeBoardThreadIds = prevThreadIds;
+        session.activeBoardChannel = prevChannel;
+        this.saveState();
+        throw err;
+      }
+      commitFlushedBatch();
       return true;
     }
 
@@ -14092,19 +14181,29 @@ export class Hq2Daemon {
       session.activeBoardChannel = lastChannel;
       this.saveState();
       this.broadcast({ type: "session.updated", session });
-      await this.protocolManager.sendMessage(session, promptText);
+      try {
+        await this.protocolManager.sendMessage(session, promptText);
+      } catch (err) {
+        this.saveState();
+        throw err;
+      }
+      commitFlushedBatch();
       return true;
     }
 
-    await this.tmux.sendText(session.tmuxSession, promptText, true);
+    try {
+      await this.tmux.sendText(session.tmuxSession, promptText, true);
+    } catch (err) {
+      this.saveState();
+      throw err;
+    }
     session.status = "working";
     session.statusDetail = `Wakeup (${batch.length})`;
     session.activeBoardThreadId = lastBatch?.threadId;
     session.activeBoardThreadIds = activeThreadIds;
     session.activeBoardChannel = lastChannel;
     session.lastActivityAt = new Date().toISOString();
-    this.saveState();
-    this.broadcast({ type: "session.updated", session });
+    commitFlushedBatch();
     return true;
   }
 

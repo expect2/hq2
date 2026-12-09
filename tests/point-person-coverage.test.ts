@@ -1610,4 +1610,205 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(accepted.filter((t) => t === "Third")).toHaveLength(1);
     expect(daemon.getHeldRoleQueue(convId)).toHaveLength(0);
   });
+
+  it("Regression A50@7#1: restart snapshot captured at clearLocalMessageRoleDelivery already has state.json dispatched and never replays", async () => {
+    const root = makeTempHome("hq2-ack-order-");
+    const liveHome = join(root, "live");
+    const afterAckHome = join(root, "at-ack");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const coverNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "completed" };
+    seedState(liveHome, { teams: [team], sessions: [pausedFable, coverNeon] });
+
+    const convId = teamConversationId(team.id);
+    const question = "Confirm state.json dispatch precedes workspace clear";
+    const { daemon: first } = createTestDaemon(liveHome);
+    first.workspaceStore.setPointPerson(convId, pausedFable.id);
+
+    const acceptedBefore: string[] = [];
+    vi.spyOn(
+      first as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    vi.spyOn(first.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      acceptedBefore.push(s.id);
+      return { queued: false, steered: false };
+    });
+
+    const origClear = first.workspaceStore.clearLocalMessageRoleDelivery.bind(first.workspaceStore);
+    let captured = false;
+    vi.spyOn(first.workspaceStore, "clearLocalMessageRoleDelivery").mockImplementation((c, id) => {
+      const cleared = origClear(c, id);
+      if (cleared && !captured) {
+        captured = true;
+        cpSync(liveHome, afterAckHome, { recursive: true });
+      }
+      return cleared;
+    });
+
+    const { message } = await first.sendLocalConversationPost({ conversationId: convId, text: question });
+    expect(acceptedBefore).toEqual([coverNeon.id]);
+    expect(captured).toBe(true);
+
+    const { daemon: recovered } = createTestDaemon(afterAckHome);
+    const recMsg = recovered.workspaceStore.getLocalMessages(convId).find((m) => m.id === message.id);
+    expect(recMsg?.roleDelivery).toBeUndefined();
+    const recState = (recovered as unknown as { state: Hq2DaemonState }).state;
+    expect(recState.roleMessageAssignments?.[`${convId}::${message.id}`]?.status).toBe("dispatched");
+    expect(recovered.getHeldRoleQueue(convId)).toHaveLength(0);
+
+    const acceptedAfter: string[] = [];
+    vi.spyOn(
+      recovered as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    vi.spyOn(recovered.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      acceptedAfter.push(s.id);
+      return { queued: false, steered: false };
+    });
+    await recovered.reconcileRoleAssignmentsAndHeldQueue();
+    expect(acceptedAfter).toEqual([]);
+  });
+
+  it("Regression A50@7#2: remote cover queueing a local role post preserves single ownership when primary recovers", async () => {
+    const root = makeTempHome("hq2-remote-queue-owner-");
+    const hubHome = join(root, "hub");
+    const remoteHome = join(root, "remote");
+    const { team, fable, neon } = makeTrio();
+    const primary: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const remoteCover: AgentSession = {
+      ...neon,
+      host: "builder",
+      runtimeMode: "protocol",
+      status: "working",
+    };
+    seedState(hubHome, { teams: [team], sessions: [primary] });
+    seedState(remoteHome, { teams: [team], sessions: [remoteCover] });
+
+    const { daemon: hub } = createTestDaemon(hubHome, { hostAlias: "local" });
+    const { daemon: remote } = createTestDaemon(remoteHome, { hostAlias: "builder" });
+    const hubState = (hub as unknown as { state: Hq2DaemonState }).state;
+    hubState.hosts.push({ alias: "builder", target: "fixture", addedAt: team.createdAt });
+
+    const hubInternals = hub as unknown as {
+      remoteSnapshots: Map<string, ReturnType<Hq2Daemon["getSnapshot"]>>;
+      remoteProxies: Map<string, unknown>;
+    };
+    hubInternals.remoteSnapshots.set("builder", remote.getSnapshot());
+    hubInternals.remoteProxies.set("builder", {
+      state: { alias: "builder", target: "fixture", status: "connected", harnesses: [] },
+      dispose: () => {},
+      call: async (
+        method: string,
+        p: {
+          sessionId: string;
+          event: Parameters<Hq2Daemon["sendWakeupToSession"]>[1];
+          customPromptText?: string;
+          mirrorLocalRoot?: Parameters<Hq2Daemon["sendWakeupToSession"]>[3];
+        },
+      ) => {
+        if (method !== "session.wakeup") throw new Error(`unexpected RPC ${method}`);
+        return remote.sendWakeupToSession(p.sessionId, p.event, p.customPromptText, p.mirrorLocalRoot);
+      },
+    });
+
+    const convId = teamConversationId(team.id);
+    hub.workspaceStore.setPointPerson(convId, primary.id);
+
+    const hubAccepted: string[] = [];
+    vi.spyOn(
+      hub as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue("Question 1");
+    vi.spyOn(hub.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      hubAccepted.push(s.id);
+      return { queued: false, steered: false };
+    });
+
+    const firstRes = await hub.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Question 1",
+    });
+    expect(firstRes.queuedSessionIds).toEqual([remoteCover.id]);
+
+    // Primary recovers while remoteCover still holds Question 1 in its queuedWakeups
+    hubInternals.remoteSnapshots.set("builder", remote.getSnapshot());
+    hubState.sessions.find((s) => s.id === primary.id)!.status = "completed";
+    await hub.reconcileRoleAssignmentsAndHeldQueue();
+    expect(hubAccepted).toEqual([]);
+
+    // Remote cover flushes its queued copy -> single delivery across both daemons!
+    const remoteAccepted: string[] = [];
+    vi.spyOn(
+      remote as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue("Question 1");
+    vi.spyOn(remote.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      remoteAccepted.push(s.id);
+      return { queued: false, steered: false };
+    });
+    const remoteState = (remote as unknown as { state: Hq2DaemonState }).state;
+    remoteState.sessions.find((s) => s.id === remoteCover.id)!.status = "completed";
+    await remote.flushQueuedWakeups(remoteCover.id);
+
+    expect([...remoteAccepted, ...hubAccepted]).toEqual([remoteCover.id]);
+
+    // Next NEW post goes immediately to recovered primary!
+    await hub.sendLocalConversationPost({ conversationId: convId, text: "Question 2" });
+    expect(hubAccepted).toEqual([primary.id]);
+  });
+
+  it("Regression A50@7#3: flushQueuedWakeups keeps payload retryable across pre-acceptance transport failure and restart", async () => {
+    const home = makeTempHome("hq2-flush-ack-");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const busyNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "working" };
+    seedState(home, { teams: [team], sessions: [pausedFable, busyNeon] });
+
+    const convId = teamConversationId(team.id);
+    const question = "Must survive flush failure before native acceptance";
+    const { daemon: first } = createTestDaemon(home);
+    first.workspaceStore.setPointPerson(convId, pausedFable.id);
+
+    const post = await first.sendLocalConversationPost({ conversationId: convId, text: question });
+    expect(post.queuedSessionIds).toEqual([busyNeon.id]);
+
+    const firstState = (first as unknown as { state: Hq2DaemonState }).state;
+    firstState.sessions.find((s) => s.id === busyNeon.id)!.status = "completed";
+    vi.spyOn(
+      first as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    const failSpy = vi
+      .spyOn(first.protocolManager, "sendMessage")
+      .mockRejectedValueOnce(new Error("transport unavailable before native acceptance"));
+
+    await first.flushQueuedWakeups(busyNeon.id).catch(() => undefined);
+    expect(failSpy).toHaveBeenCalledTimes(1);
+    expect(firstState.sessions.find((s) => s.id === busyNeon.id)!.queuedWakeups).toHaveLength(1);
+    expect(firstState.roleMessageAssignments?.[`${convId}::${post.message.id}`]?.status).toBe("reserved");
+
+    await first.shutdown();
+
+    // Restart from disk -> reconcile does not duplicate, flush retries and delivers once cleanly!
+    const { daemon: recovered } = createTestDaemon(home);
+    const accepted: string[] = [];
+    vi.spyOn(
+      recovered as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    vi.spyOn(recovered.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      accepted.push(s.id);
+      return { queued: false, steered: false };
+    });
+
+    await recovered.reconcileRoleAssignmentsAndHeldQueue();
+    await recovered.flushQueuedWakeups(busyNeon.id);
+    await recovered.flushQueuedWakeups(busyNeon.id);
+
+    expect(accepted).toEqual([busyNeon.id]);
+    const recState = (recovered as unknown as { state: Hq2DaemonState }).state;
+    expect(recState.roleMessageAssignments?.[`${convId}::${post.message.id}`]?.status).toBe("dispatched");
+    expect(recovered.workspaceStore.getLocalMessages(convId)[0]?.roleDelivery).toBeUndefined();
+  });
 });
