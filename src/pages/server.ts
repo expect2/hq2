@@ -1158,11 +1158,13 @@ export class PageAuthorityServer {
               );
             }
             const opId = typeof msg.opId === "string" ? msg.opId : undefined;
+            const clientUpdateId =
+              typeof msg.clientUpdateId === "string" ? msg.clientUpdateId : undefined;
             const res = await this.store.applyHumanYjsUpdate(actor, {
               pageId,
               update: new Uint8Array(Buffer.from(updateBase64, "base64")),
               baseDocGeneration,
-              opId,
+              opId: opId ?? clientUpdateId,
             });
             // A66@2 LIVE_CONFLICT: Distribute the room's authoritative committed Yjs update
             // (including merged cell.conflicts) to BOTH the sender (yjs_ack) AND all other replicas (yjs_broadcast)!
@@ -1174,6 +1176,7 @@ export class PageAuthorityServer {
                 seq: res.seq,
                 docGeneration: res.docGeneration,
                 changedBlockIds: res.changedBlockIds,
+                ...(clientUpdateId ? { clientUpdateId } : {}),
                 ...(res.deduplicated ? { deduplicated: true } : {}),
                 updateBase64: authoritativeUpdateBase64,
               }),
@@ -1194,7 +1197,17 @@ export class PageAuthorityServer {
             const code = err instanceof PageAuthorityError ? err.code : "yjs_error";
             const message = err instanceof Error ? err.message : String(err);
             const details = err instanceof PageAuthorityError ? err.details : undefined;
-            ws.send(JSON.stringify({ type: "yjs_rejected", code, message, ...(details ?? {}) }));
+            const clientUpdateId =
+              typeof msg.clientUpdateId === "string" ? msg.clientUpdateId : undefined;
+            ws.send(
+              JSON.stringify({
+                type: "yjs_rejected",
+                code,
+                message,
+                ...(clientUpdateId ? { clientUpdateId } : {}),
+                ...(details ?? {}),
+              }),
+            );
             if (code === "access_denied") {
               ws.close(4403, "access_revoked");
             }
@@ -1282,6 +1295,8 @@ export class PageAuthorityServer {
       }
       case "page.getAskDispatchContext":
         return this.store.getAskDispatchContext(String(p.pageId ?? ""), String(p.askId ?? ""));
+      case "page.getTaskState":
+        return this.store.getTaskState(String(p.pageId ?? ""), String(p.taskId ?? ""));
       case "page.claimTask":
         return this.store.claimTask(
           String(p.pageId ?? ""),

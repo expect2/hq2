@@ -1094,12 +1094,15 @@ describe("Living Pages Slice 2", () => {
     });
     cleanups.push(() => wsRef.close());
 
-    // Initial Y.XmlFragment("default") has blockId="intro" and "Pilot on Friday."
+    // Initial Y.XmlFragment("default") has blockId="intro" and inline structured block "tbl-blk" in exact order
     const frag = clientDoc.getXmlFragment("default");
-    expect(frag.length).toBe(1);
+    expect(frag.length).toBe(2);
     const introEl = frag.get(0) as Y.XmlElement;
     expect(introEl.getAttribute("blockId")).toBe("intro");
     expect(introEl.toString()).toContain("Pilot on Friday.");
+    const tblEl = frag.get(1) as Y.XmlElement;
+    expect(tblEl.nodeName).toBe("hq2StructuredBlock");
+    expect(tblEl.getAttribute("blockId")).toBe("tbl-blk");
 
     // Agent proposes wording suggestion -> Ada accepts -> live WS yjs_broadcast updates clientDoc's XmlFragment("default")!
     const propReceipt = await store.pageApply(
@@ -1198,5 +1201,161 @@ describe("Living Pages Slice 2", () => {
       expect(lastRejectedCode).toBe("doc_generation_mismatch");
     });
     expect(store.pageRead(ADA, { pageId: page.pageId, includeBlocks: false }).title).toBe("Pass 2 Parity");
+  });
+
+  it("8. Pass 3 Regressions (A68@3 #1–#4): single CRDT source in Y.XmlFragment('default'), surgical mark-preserving sync, inline structured block order, and clientUpdateId ACK/idempotent replay", async () => {
+    const dir = makeTempDir("hq2-s2-a68v3-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const page = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-1",
+      title: "Multiplayer Convergence",
+      initialBlocks: [
+        { blockId: "intro", type: "paragraph", text: "Pilot on Friday." },
+        {
+          blockId: "callout",
+          type: "callout",
+          title: "Decision",
+          text: "Ship only if QA passes.",
+          tone: "info",
+        },
+        { blockId: "end", type: "paragraph", text: "Rollback instructions." },
+      ],
+    });
+    await store.addHumanMember(ADA, page.pageId, { actorId: BEN.actorId, handle: BEN.handle, role: "editor" });
+    await store.admitAgent(ADA, page.pageId, {
+      actorId: AGENT_NEO.actorId,
+      handle: AGENT_NEO.handle,
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-neo",
+    });
+
+    // 8a. Inline structured block order inside Y.XmlFragment('default') is ['intro', 'callout', 'end']
+    const initYjs = store.getYjsState(ADA, page.pageId);
+    const docAda = new Y.Doc();
+    const docBen = new Y.Doc();
+    Y.applyUpdate(docAda, initYjs.update);
+    Y.applyUpdate(docBen, initYjs.update);
+
+    const fragOrder = (doc: Y.Doc) => {
+      const f = doc.getXmlFragment("default");
+      const out: string[] = [];
+      for (let i = 0; i < f.length; i++) {
+        out.push(String((f.get(i) as Y.XmlElement).getAttribute("blockId") ?? ""));
+      }
+      return out;
+    };
+    expect(fragOrder(docAda)).toEqual(["intro", "callout", "end"]);
+
+    // 8b. Concurrent same-paragraph edits by Ada and Ben directly on Y.XmlFragment('default') converge once (no duplication!)
+    const svAda = Y.encodeStateVector(docAda);
+    const svBen = Y.encodeStateVector(docBen);
+    const adaText = (docAda.getXmlFragment("default").get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    const benText = (docBen.getXmlFragment("default").get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    // Also apply bold formatting to "Pilot" in Ada's edit
+    adaText.format(0, 5, { bold: {} });
+    adaText.insert(adaText.length, " Ada.");
+    benText.insert(benText.length, " Ben.");
+
+    const adaDelta = Y.encodeStateAsUpdate(docAda, svAda);
+    const benDelta = Y.encodeStateAsUpdate(docBen, svBen);
+
+    await store.applyHumanYjsUpdate(ADA, {
+      pageId: page.pageId,
+      update: adaDelta,
+      baseDocGeneration: 1,
+      opId: "conc-ada",
+    });
+    await store.applyHumanYjsUpdate(BEN, {
+      pageId: page.pageId,
+      update: benDelta,
+      baseDocGeneration: 1,
+      opId: "conc-ben",
+    });
+
+    const agentRead = store.pageRead({ ...AGENT_NEO, isolatedPageId: page.pageId }, {
+      pageId: page.pageId,
+      includeBlocks: true,
+    });
+    const storedIntro = (agentRead.blocks.find((b) => b.blockId === "intro") as { text: string }).text;
+    expect(["Pilot on Friday. Ada. Ben.", "Pilot on Friday. Ben. Ada."]).toContain(storedIntro);
+    expect(agentRead.blocks.map((b) => b.blockId)).toEqual(["intro", "callout", "end"]);
+    const mdLine = store
+      .exportMarkdown(ADA, page.pageId)
+      .markdown.split("\n")
+      .find((l) => l.includes("Pilot"));
+    expect(mdLine).toBe(storedIntro);
+
+    // 8c. Surgical Y.XmlFragment sync: adding an unrelated Callout preserves bold mark on "Pilot"!
+    await store.humanMutateBlocks(BEN, {
+      pageId: page.pageId,
+      addBlocks: [{ block: { blockId: "callout-2", type: "callout", title: "Note", text: "Second note" } }],
+    });
+    const postCalloutDoc = new Y.Doc();
+    Y.applyUpdate(postCalloutDoc, store.getYjsState(ADA, page.pageId).update);
+    const introXmlText = (postCalloutDoc.getXmlFragment("default").get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    const deltaOps = introXmlText.toDelta() as Array<{ insert: string; attributes?: Record<string, unknown> }>;
+    expect(deltaOps[0]?.insert).toBe("Pilot");
+    expect(deltaOps[0]?.attributes).toHaveProperty("bold");
+    expect(fragOrder(postCalloutDoc)).toEqual(["intro", "callout", "end", "callout-2"]);
+
+    // 8d. WS clientUpdateId echo in yjs_ack + idempotent duplicate replay
+    const server = new PageAuthorityServer({ store });
+    const bound = await server.start();
+    cleanups.push(() => server.close());
+    const benTok = server.issueSessionToken(BEN);
+
+    const endDoc = new Y.Doc();
+    const acks: Array<{ clientUpdateId?: string; deduplicated?: boolean }> = [];
+    const sendReplay = async (updateB64: string, clientUpdateId: string) =>
+      new Promise<void>((res, rej) => {
+        const ws = new WebSocket(`${bound.wsUrl}/ws/pages/${page.pageId}`, {
+          headers: { Authorization: `Bearer ${benTok}`, Origin: bound.url },
+        });
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(String(raw)) as {
+            type: string;
+            yjsUpdateBase64?: string;
+            clientUpdateId?: string;
+            deduplicated?: boolean;
+          };
+          if (msg.type === "sync_init") {
+            ws.send(
+              JSON.stringify({
+                type: "yjs_update",
+                updateBase64: updateB64,
+                baseDocGeneration: 1,
+                opId: clientUpdateId,
+                clientUpdateId,
+              }),
+            );
+          } else if (msg.type === "yjs_ack") {
+            acks.push({ clientUpdateId: msg.clientUpdateId, deduplicated: msg.deduplicated });
+            ws.close();
+            res();
+          }
+        });
+        ws.on("error", rej);
+      });
+
+    Y.applyUpdate(endDoc, store.getYjsState(BEN, page.pageId).update);
+    const svEnd = Y.encodeStateVector(endDoc);
+    const endEl = endDoc.getXmlFragment("default").get(2) as Y.XmlElement;
+    const endTxt = endEl.get(0) as Y.XmlText;
+    endTxt.insert(endTxt.length, " Verified.");
+    const endDeltaB64 = Buffer.from(Y.encodeStateAsUpdate(endDoc, svEnd)).toString("base64");
+
+    await sendReplay(endDeltaB64, "upd_replay_1");
+    await sendReplay(endDeltaB64, "upd_replay_1");
+    expect(acks).toEqual([
+      { clientUpdateId: "upd_replay_1", deduplicated: undefined },
+      { clientUpdateId: "upd_replay_1", deduplicated: true },
+    ]);
+    const finalEnd = (
+      store.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks.find(
+        (b) => b.blockId === "end",
+      ) as { text: string }
+    ).text;
+    expect(finalEnd).toBe("Rollback instructions. Verified.");
   });
 });

@@ -655,6 +655,13 @@ export class Hq2Daemon {
           { pageId, askId },
           () => this.pageStore.getAskDispatchContext(pageId, askId),
         ),
+      getTaskState: (pageId, taskId) =>
+        this.dispatchPageAuthority<PageAskTask | null>(
+          "page.getTaskState",
+          null,
+          { pageId, taskId },
+          () => this.pageStore.getTaskState(pageId, taskId),
+        ),
       claimTask: (pageId, taskId, attemptId) =>
         this.dispatchPageAuthority<PageAskTask>(
           "page.claimTask",

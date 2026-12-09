@@ -227,8 +227,10 @@ export interface PageRoomCallbacks {
   onQuarantinedDraft?: (draft: QuarantinedDraftSnapshot) => void;
 }
 
-interface BufferedOfflineDelta {
+interface UnackedUpdateRecord {
+  clientUpdateId: string;
   update: Uint8Array;
+  updateBase64: string;
   baseDocGeneration: number;
 }
 
@@ -255,16 +257,21 @@ function captureLocalOfflineDraft(
 }
 
 /**
- * Cookie-authenticated WebSocket Yjs sync client with generation-tagged offline edit buffering,
- * fail-closed quarantine on docGeneration mismatch (e.g. revision restore while offline),
- * and clean 4403 revocation stop.
+ * Cookie-authenticated WebSocket Yjs sync client that retains EVERY local Yjs update
+ * in `unackedUpdates` until the server explicitly ACKs its `clientUpdateId`.
+ *
+ * - Never drops an update on `ws.send()`: if the transport drops frames before delivery,
+ *   reconnect replays all unacked updates idempotently in the same generation and ONLY
+ *   transitions to `synced` (with `__hq2Dirty() === false`) once every update is ACKed.
+ * - Across a revision restore (`docGeneration` mismatch), quarantines immediately without
+ *   sending stale updates, keeping `window.__hq2Dirty() === true` and preserving the restored page.
  */
 export class PageRoomClient {
   readonly ydoc: Y.Doc;
   private ws: WebSocket | null = null;
   private docGeneration = 1;
-  private pendingLocalUpdates = 0;
-  private bufferedDeltas: BufferedOfflineDelta[] = [];
+  private nextUpdateSeq = 0;
+  private unackedUpdates: UnackedUpdateRecord[] = [];
   private closedPermanently = false;
   private reconnectTimer: number | null = null;
   private reconnectAttempt = 0;
@@ -303,18 +310,17 @@ export class PageRoomClient {
       if (msg.type === "sync_init" && typeof msg.yjsUpdateBase64 === "string") {
         const serverGen = typeof msg.docGeneration === "number" ? msg.docGeneration : 1;
 
-        // Astra #3: Check generation of any buffered offline deltas BEFORE rewriting docGeneration!
-        const mismatched = this.bufferedDeltas.find((d) => d.baseDocGeneration !== serverGen);
+        // Astra #3 & A68@3 #2: Check generation of ALL retained unacked updates BEFORE rewriting docGeneration!
+        const mismatched = this.unackedUpdates.find((u) => u.baseDocGeneration !== serverGen);
         if (mismatched) {
           const snapshot = captureLocalOfflineDraft(
             this.ydoc,
             mismatched.baseDocGeneration,
             serverGen,
           );
-          // Do NOT transmit stale-generation offline deltas to the server!
-          this.bufferedDeltas = [];
           this.closedPermanently = true;
           this.callbacks.onQuarantinedDraft?.(snapshot);
+          this.callbacks.onPendingLocalCount(this.unackedUpdates.length);
           this.setState(
             "quarantined",
             `Page was restored (gen ${mismatched.baseDocGeneration} → gen ${serverGen}) while offline. Copy, reapply, or discard your draft.`,
@@ -336,9 +342,13 @@ export class PageRoomClient {
           seq: typeof msg.seq === "number" ? msg.seq : 0,
           docGeneration: this.docGeneration,
         });
-        if (this.bufferedDeltas.length > 0) {
-          this.flushBufferedDeltas();
+
+        if (this.unackedUpdates.length > 0) {
+          // Stay in `reconnecting` until EVERY retained unacked update has been ACKed by the server!
+          this.setState("reconnecting");
+          this.resendAllUnackedUpdates();
         } else {
+          this.callbacks.onPendingLocalCount(0);
           this.setState("synced");
         }
         return;
@@ -349,9 +359,18 @@ export class PageRoomClient {
           this.callbacks.onRemoteYjsApplied();
         }
         if (typeof msg.docGeneration === "number") this.docGeneration = msg.docGeneration;
-        this.pendingLocalUpdates = Math.max(0, this.pendingLocalUpdates - 1);
-        this.callbacks.onPendingLocalCount(this.pendingLocalUpdates);
-        if (this.pendingLocalUpdates === 0 && this.connectionState !== "quarantined") {
+
+        const ackId = typeof msg.clientUpdateId === "string" ? msg.clientUpdateId : undefined;
+        if (ackId) {
+          const idx = this.unackedUpdates.findIndex((u) => u.clientUpdateId === ackId);
+          if (idx >= 0) {
+            this.unackedUpdates.splice(idx, 1);
+          }
+        } else if (this.unackedUpdates.length > 0) {
+          this.unackedUpdates.shift();
+        }
+        this.callbacks.onPendingLocalCount(this.unackedUpdates.length);
+        if (this.unackedUpdates.length === 0 && this.connectionState !== "quarantined") {
           this.setState("synced");
         }
         return;
@@ -377,7 +396,6 @@ export class PageRoomClient {
           this.callbacks.onQuarantinedDraft?.(
             captureLocalOfflineDraft(this.ydoc, this.docGeneration, expectedGen),
           );
-          this.bufferedDeltas = [];
           this.closedPermanently = true;
           this.setState("quarantined", `${code}: ${message}`);
         }
@@ -401,6 +419,7 @@ export class PageRoomClient {
         return;
       }
       if (this.closedPermanently || this.connectionState === "quarantined") return;
+      // Retain ALL unackedUpdates across disconnect!
       this.setState("offline");
       this.scheduleReconnect();
     });
@@ -444,40 +463,39 @@ export class PageRoomClient {
     if (origin === "remote" || origin === "init") return;
     if (this.connectionState === "quarantined" || this.connectionState === "revoked") return;
 
-    const authoredGeneration = this.docGeneration;
-    this.pendingLocalUpdates += 1;
-    this.callbacks.onPendingLocalCount(this.pendingLocalUpdates);
+    const record: UnackedUpdateRecord = {
+      clientUpdateId: `upd_${Date.now().toString(36)}_${++this.nextUpdateSeq}`,
+      update,
+      updateBase64: uint8ToBase64(update),
+      baseDocGeneration: this.docGeneration,
+    };
+    this.unackedUpdates.push(record);
+    this.callbacks.onPendingLocalCount(this.unackedUpdates.length);
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.sendYjsUpdate(update, authoredGeneration);
+      this.transmitUpdateRecord(record);
     } else {
-      this.bufferedDeltas.push({ update, baseDocGeneration: authoredGeneration });
       this.setState("offline");
     }
   };
 
-  private flushBufferedDeltas(): void {
-    if (this.bufferedDeltas.length === 0) return;
-    const baseGen = this.bufferedDeltas[0]!.baseDocGeneration;
-    const merged = Y.mergeUpdates(this.bufferedDeltas.map((d) => d.update));
-    this.bufferedDeltas = [];
-    // Collapse pending count to 1 merged update
-    this.pendingLocalUpdates = 1;
-    this.callbacks.onPendingLocalCount(1);
-    this.sendYjsUpdate(merged, baseGen);
+  private resendAllUnackedUpdates(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    // Snapshot list in case synchronous test mocks inspect send()
+    for (const record of [...this.unackedUpdates]) {
+      this.transmitUpdateRecord(record);
+    }
   }
 
-  private sendYjsUpdate(update: Uint8Array, baseDocGeneration: number): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.bufferedDeltas.push({ update, baseDocGeneration });
-      return;
-    }
+  private transmitUpdateRecord(record: UnackedUpdateRecord): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.ws.send(
       JSON.stringify({
         type: "yjs_update",
-        updateBase64: uint8ToBase64(update),
-        baseDocGeneration,
-        opId: `yjs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        updateBase64: record.updateBase64,
+        baseDocGeneration: record.baseDocGeneration,
+        opId: record.clientUpdateId,
+        clientUpdateId: record.clientUpdateId,
       }),
     );
   }

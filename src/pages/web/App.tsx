@@ -1,14 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PageBlock, PageReadResult, TableBlock } from "../types.js";
+import type { PageBlock, PageReadResult } from "../types.js";
 import {
   pageApi,
   PageRoomClient,
   type QuarantinedDraftSnapshot,
   type RoomEventMessage,
 } from "./api.js";
-import { ProseEditor } from "./ProseEditor.js";
+import { ProseEditor, StructuredBlocksContext } from "./ProseEditor.js";
 import { SideRail, type AskDraftTarget, type RailTab } from "./SideRail.js";
-import { TableBlockView } from "./TableBlockView.js";
 import { computePageDirtyState, type ConnectionState } from "./table-helpers.js";
 
 declare global {
@@ -80,7 +79,9 @@ export function LivingPageApp({
     try {
       const snap = await pageApi.read(pageId);
       setPage(snap);
-      setTitle(snap.title);
+      if (document.activeElement?.getAttribute("data-title-input") !== "1") {
+        setTitle(snap.title);
+      }
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load page.");
@@ -121,7 +122,6 @@ export function LivingPageApp({
             comments: nextComments,
           };
           setPage(snap);
-          // Only sync title if user is not currently focused on the title input
           if (document.activeElement?.getAttribute("data-title-input") !== "1") {
             setTitle(snap.title);
           }
@@ -157,7 +157,6 @@ export function LivingPageApp({
 
   useEffect(() => {
     void refreshPage().then(() => {
-      // Capture baseline counts after initial load
       void pageApi
         .read(pageId)
         .then((snap) => {
@@ -285,15 +284,32 @@ export function LivingPageApp({
     await navigator.clipboard?.writeText(markdown);
   };
 
-  const badge = connectionBadge(connectionState);
-  const structuredBlocks: PageBlock[] = (page?.blocks ?? []).filter(
-    (b) =>
-      b.type === "table" ||
-      b.type === "callout" ||
-      b.type === "diagram" ||
-      b.type === "image" ||
-      b.type === "options",
+  const blocksById = useMemo(() => {
+    const map = new Map<string, PageBlock>();
+    for (const b of page?.blocks ?? []) {
+      map.set(b.blockId, b);
+    }
+    return map;
+  }, [page?.blocks]);
+
+  const structuredContextValue = useMemo(
+    () => ({
+      pageId,
+      blocksById,
+      ydoc: room.ydoc,
+      actorId,
+      canEdit,
+      onAskRows: (tableId: string, rowIds: string[]) => {
+        setAskTarget({ tableId, targetRowIds: rowIds });
+        setRailTab("asks");
+        setDrawerOpen(true);
+      },
+      onRefreshPage: refreshPage,
+    }),
+    [actorId, blocksById, canEdit, pageId, refreshPage, room.ydoc],
   );
+
+  const badge = connectionBadge(connectionState);
 
   return (
     <div className="lp-shell">
@@ -395,89 +411,20 @@ export function LivingPageApp({
             ) : null}
           </div>
 
-          <ProseEditor
-            ydoc={room.ydoc}
-            blocks={page?.blocks ?? []}
-            actorId={actorId}
-            canEdit={canEdit}
-            syncReady={syncReady}
-            onSelectionQuote={(quote) => {
-              setAskTarget({ blockId: quote.blockId, quotedText: quote.quotedText });
-            }}
-            onInsertTable={() => void handleInsertTable()}
-            onInsertCallout={() => void handleInsertCallout()}
-            onUploadImage={(file) => void handleUploadImage(file)}
-          />
-
-          {structuredBlocks.length > 0 ? (
-            <div className="lp-blocks-stack">
-              {structuredBlocks.map((blk) => {
-                if (blk.type === "table") {
-                  return (
-                    <TableBlockView
-                      key={blk.blockId}
-                      pageId={pageId}
-                      block={blk as TableBlock}
-                      ydoc={room.ydoc}
-                      actorId={actorId}
-                      canEdit={canEdit}
-                      onAskRows={(tableId, rowIds) => {
-                        setAskTarget({ tableId, targetRowIds: rowIds });
-                        setRailTab("asks");
-                        setDrawerOpen(true);
-                      }}
-                      onRefreshPage={refreshPage}
-                    />
-                  );
-                }
-                if (blk.type === "callout") {
-                  return (
-                    <section
-                      key={blk.blockId}
-                      className={`lp-block-card lp-callout ${blk.tone ? `lp-callout--${blk.tone}` : ""}`}
-                    >
-                      {blk.title ? <div className="lp-block-title">{blk.title}</div> : null}
-                      <div>{blk.text}</div>
-                    </section>
-                  );
-                }
-                if (blk.type === "image") {
-                  return (
-                    <figure key={blk.blockId} className="lp-block-card" style={{ margin: 0 }}>
-                      <img
-                        className="lp-image-preview"
-                        src={`/api/pages/${encodeURIComponent(pageId)}/assets/${encodeURIComponent(blk.assetHash)}`}
-                        alt={blk.altText}
-                      />
-                      {blk.caption ? <figcaption className="lp-muted">{blk.caption}</figcaption> : null}
-                    </figure>
-                  );
-                }
-                if (blk.type === "diagram") {
-                  return (
-                    <section key={blk.blockId} className="lp-block-card">
-                      <div className="lp-block-title">Diagram ({blk.format})</div>
-                      <pre className="lp-mono">{blk.source}</pre>
-                      {blk.caption ? <div className="lp-muted">{blk.caption}</div> : null}
-                    </section>
-                  );
-                }
-                if (blk.type === "options") {
-                  return (
-                    <section key={blk.blockId} className="lp-block-card">
-                      <div className="lp-block-title">Options</div>
-                      {blk.items.map((opt) => (
-                        <div key={opt.optionId} style={{ marginTop: 6 }}>
-                          <strong>{opt.title}</strong>: {opt.body}
-                        </div>
-                      ))}
-                    </section>
-                  );
-                }
-                return null;
-              })}
-            </div>
-          ) : null}
+          <StructuredBlocksContext.Provider value={structuredContextValue}>
+            <ProseEditor
+              ydoc={room.ydoc}
+              blocks={page?.blocks ?? []}
+              canEdit={canEdit}
+              syncReady={syncReady}
+              onSelectionQuote={(quote) => {
+                setAskTarget({ blockId: quote.blockId, quotedText: quote.quotedText });
+              }}
+              onInsertTable={() => void handleInsertTable()}
+              onInsertCallout={() => void handleInsertCallout()}
+              onUploadImage={(file) => void handleUploadImage(file)}
+            />
+          </StructuredBlocksContext.Provider>
         </main>
 
         {page ? (

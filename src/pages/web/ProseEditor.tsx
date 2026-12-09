@@ -1,14 +1,21 @@
-import React, { useEffect, useRef } from "react";
-import { Extension } from "@tiptap/core";
+import React, { createContext, useContext, useEffect, useRef } from "react";
+import { Extension, Node } from "@tiptap/core";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
-import { EditorContent, useEditor } from "@tiptap/react";
+import {
+  EditorContent,
+  NodeViewWrapper,
+  ReactNodeViewRenderer,
+  useEditor,
+  type NodeViewProps,
+} from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Collaboration from "@tiptap/extension-collaboration";
 import Placeholder from "@tiptap/extension-placeholder";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import type * as Y from "yjs";
-import type { PageBlock } from "../types.js";
+import type { PageBlock, TableBlock } from "../types.js";
+import { TableBlockView } from "./TableBlockView.js";
 
 const PROSE_BLOCK_TYPES = [
   "paragraph",
@@ -20,14 +27,188 @@ const PROSE_BLOCK_TYPES = [
   "blockquote",
 ] as const;
 
-const STRUCTURED_BLOCK_TYPES = new Set(["table", "callout", "diagram", "image", "options"]);
-
 function generateDurableBlockId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `blk_${crypto.randomUUID().slice(0, 12)}`;
   }
   return `blk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
+
+/**
+ * React context bridging live authority structured blocks (`table`, `callout`, `image`, `diagram`, `options`)
+ * into Tiptap's inline `Hq2StructuredBlockNode` ReactNodeViews without recreating the editor.
+ */
+export interface StructuredBlocksContextValue {
+  pageId: string;
+  blocksById: Map<string, PageBlock>;
+  ydoc: Y.Doc;
+  actorId: string;
+  canEdit: boolean;
+  onAskRows: (tableId: string, rowIds: string[]) => void;
+  onRefreshPage: () => Promise<void>;
+}
+
+export const StructuredBlocksContext = createContext<StructuredBlocksContextValue | null>(null);
+
+function StructuredBlockNodeView(props: NodeViewProps): React.ReactElement {
+  const ctx = useContext(StructuredBlocksContext);
+  const blockId = String(props.node.attrs.blockId ?? "");
+  const blockType = String(props.node.attrs.blockType ?? "");
+  const blk = ctx?.blocksById.get(blockId);
+
+  if (!ctx || !blk) {
+    return (
+      <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "10px 0" }}>
+        <div className="lp-block-card lp-muted">Loading {blockType || "block"}…</div>
+      </NodeViewWrapper>
+    );
+  }
+
+  if (blk.type === "table") {
+    return (
+      <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "12px 0" }}>
+        <TableBlockView
+          pageId={ctx.pageId}
+          block={blk as TableBlock}
+          ydoc={ctx.ydoc}
+          actorId={ctx.actorId}
+          canEdit={ctx.canEdit}
+          onAskRows={ctx.onAskRows}
+          onRefreshPage={ctx.onRefreshPage}
+        />
+      </NodeViewWrapper>
+    );
+  }
+
+  if (blk.type === "callout") {
+    return (
+      <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "12px 0" }}>
+        <section
+          className={`lp-block-card ${blk.tone ? `lp-callout--${blk.tone}` : ""}`}
+          style={{
+            borderLeft: `3px solid ${
+              blk.tone === "warn"
+                ? "var(--lp-warn)"
+                : blk.tone === "success"
+                  ? "var(--lp-working)"
+                  : blk.tone === "danger"
+                    ? "var(--lp-danger)"
+                    : "var(--lp-focus)"
+            }`,
+          }}
+        >
+          {blk.title ? <div className="lp-block-title">{blk.title}</div> : null}
+          <div>{blk.text}</div>
+        </section>
+      </NodeViewWrapper>
+    );
+  }
+
+  if (blk.type === "image") {
+    return (
+      <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "12px 0" }}>
+        <figure className="lp-block-card" style={{ margin: 0 }}>
+          <img
+            className="lp-image-preview"
+            src={`/api/pages/${encodeURIComponent(ctx.pageId)}/assets/${encodeURIComponent(blk.assetHash)}`}
+            alt={blk.altText}
+          />
+          {blk.caption ? <figcaption className="lp-muted">{blk.caption}</figcaption> : null}
+        </figure>
+      </NodeViewWrapper>
+    );
+  }
+
+  if (blk.type === "diagram") {
+    return (
+      <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "12px 0" }}>
+        <section className="lp-block-card">
+          <div className="lp-block-title">Diagram ({blk.format})</div>
+          <pre className="lp-mono">{blk.source}</pre>
+          {blk.caption ? <div className="lp-muted">{blk.caption}</div> : null}
+        </section>
+      </NodeViewWrapper>
+    );
+  }
+
+  if (blk.type === "options") {
+    return (
+      <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "12px 0" }}>
+        <section className="lp-block-card">
+          <div className="lp-block-title">Options</div>
+          {blk.items.map((opt) => (
+            <div key={opt.optionId} style={{ marginTop: 6 }}>
+              <strong>{opt.title}</strong>: {opt.body}
+            </div>
+          ))}
+        </section>
+      </NodeViewWrapper>
+    );
+  }
+
+  return <NodeViewWrapper as="div" contentEditable={false} />;
+}
+
+/**
+ * Custom Tiptap atom block node representing inline structured blocks (`callout`, `table`,
+ * `image`, `diagram`, `options`) at their exact document position inside `Y.XmlFragment("default")`.
+ */
+const Hq2StructuredBlockNode = Node.create({
+  name: "hq2StructuredBlock",
+  group: "block",
+  atom: true,
+  selectable: false,
+  draggable: false,
+
+  addAttributes() {
+    return {
+      blockId: {
+        default: "",
+        parseHTML: (el) => el.getAttribute("data-block-id") ?? "",
+        renderHTML: (attrs) =>
+          attrs.blockId ? { "data-block-id": String(attrs.blockId) } : {},
+      },
+      blockType: {
+        default: "callout",
+        parseHTML: (el) => el.getAttribute("data-block-type") ?? "callout",
+        renderHTML: (attrs) =>
+          attrs.blockType ? { "data-block-type": String(attrs.blockType) } : {},
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'div[data-hq2-structured-block="1"]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ["div", { "data-hq2-structured-block": "1", ...HTMLAttributes }];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(StructuredBlockNodeView, {
+      attrs: ({ node }) => {
+        const blockId = String(node.attrs.blockId ?? "");
+        const blockType = String(node.attrs.blockType ?? "");
+        return {
+          "data-block-id": blockId,
+          "data-block-type": blockType,
+          class:
+            blockType === "callout"
+              ? "react-renderer node-hq2StructuredBlock lp-callout"
+              : "react-renderer node-hq2StructuredBlock",
+        };
+      },
+      stopEvent: ({ event }) => {
+        const target = event.target as HTMLElement | null;
+        return Boolean(
+          target &&
+            target.closest("input, select, textarea, button, a, .lp-table, .lp-paste-preview, .lp-row-ask-bar"),
+        );
+      },
+    });
+  },
+});
 
 /**
  * Preserves a durable `blockId` (`data-block-id`) attribute on every top-level prose block node.
@@ -97,7 +278,6 @@ export interface ProseSelectionQuote {
 interface ProseEditorProps {
   ydoc: Y.Doc;
   blocks: PageBlock[];
-  actorId: string;
   canEdit: boolean;
   syncReady: boolean;
   onSelectionQuote?: (quote: ProseSelectionQuote) => void;
@@ -129,188 +309,18 @@ function blocksToInitialHtml(blocks: PageBlock[]): string {
       );
     } else if (blk.type === "code") {
       parts.push(`<pre${idAttr}><code>${escapeHtml(blk.code)}</code></pre>`);
+    } else {
+      parts.push(
+        `<div data-hq2-structured-block="1"${idAttr} data-block-type="${escapeHtml(blk.type)}"></div>`,
+      );
     }
   }
   return parts.join("") || "<p></p>";
 }
 
-function extractNodeText(n: Record<string, unknown>): string {
-  if (typeof n.text === "string") return n.text;
-  if (Array.isArray(n.content)) {
-    return (n.content as Array<Record<string, unknown>>).map(extractNodeText).join("");
-  }
-  return "";
-}
-
-/**
- * Mirrors ProseMirror JSON into `ydoc` (`blocks`, `text:<blockId>`, `blockOrder`) while:
- * 1. Preserving each node's durable `blockId` (never renaming `"intro"` to `"blk_prose_0"`).
- * 2. Preserving the exact interleaved positions of structured blocks (`table`, `callout`,
- *    `diagram`, `image`, `options`) relative to their surrounding prose blocks in `blockOrder`.
- */
-export function mirrorProseJsonToYDocBlocks(
-  ydoc: Y.Doc,
-  json: { content?: Array<Record<string, unknown>> },
-  actorId: string,
-): void {
-  const nodes = json.content ?? [];
-  const blockOrder = ydoc.getArray<string>("blockOrder");
-  const blocksMap = ydoc.getMap<string>("blocks");
-  const now = new Date().toISOString();
-
-  const existingOrder = blockOrder.toArray();
-  const existingProseIds: string[] = [];
-  const structuredAnchoredAfter = new Map<string, string[]>();
-  const allStructuredIds: string[] = [];
-  let lastProseAnchor = "__START__";
-
-  for (const id of existingOrder) {
-    const raw = blocksMap.get(id);
-    if (!raw) continue;
-    try {
-      const parsed = JSON.parse(raw) as { type?: string };
-      if (parsed.type && STRUCTURED_BLOCK_TYPES.has(parsed.type)) {
-        const list = structuredAnchoredAfter.get(lastProseAnchor) ?? [];
-        list.push(id);
-        structuredAnchoredAfter.set(lastProseAnchor, list);
-        allStructuredIds.push(id);
-      } else {
-        existingProseIds.push(id);
-        lastProseAnchor = id;
-      }
-    } catch {
-      // ignore malformed entry
-    }
-  }
-
-  const proseBlocks: Array<{ id: string; block: Record<string, unknown>; text?: string }> = [];
-  const usedIds = new Set<string>();
-  let idx = 0;
-
-  for (const node of nodes) {
-    const nodeType = String(node.type ?? "");
-    const attrs = (node.attrs as Record<string, unknown> | undefined) ?? {};
-    const attrBlockId = typeof attrs.blockId === "string" ? attrs.blockId.trim() : "";
-    let id =
-      attrBlockId && !usedIds.has(attrBlockId)
-        ? attrBlockId
-        : existingProseIds[idx] && !usedIds.has(existingProseIds[idx]!)
-          ? existingProseIds[idx]!
-          : generateDurableBlockId();
-    while (usedIds.has(id)) {
-      id = generateDurableBlockId();
-    }
-    idx += 1;
-
-    if (nodeType === "heading") {
-      const level = attrs.level === 1 || attrs.level === 2 || attrs.level === 3 ? attrs.level : 2;
-      const text = extractNodeText(node);
-      usedIds.add(id);
-      proseBlocks.push({
-        id,
-        text,
-        block: { blockId: id, type: "heading", level, text, version: 1, updatedAt: now, updatedBy: actorId },
-      });
-    } else if (nodeType === "bulletList" || nodeType === "orderedList" || nodeType === "taskList") {
-      const items = Array.isArray(node.content)
-        ? (node.content as Array<Record<string, unknown>>).map((li) => extractNodeText(li))
-        : [];
-      usedIds.add(id);
-      proseBlocks.push({
-        id,
-        block: {
-          blockId: id,
-          type: "list",
-          ordered: nodeType === "orderedList",
-          items,
-          version: 1,
-          updatedAt: now,
-          updatedBy: actorId,
-        },
-      });
-    } else if (nodeType === "codeBlock") {
-      const code = extractNodeText(node);
-      const language = typeof attrs.language === "string" && attrs.language ? attrs.language : undefined;
-      usedIds.add(id);
-      proseBlocks.push({
-        id,
-        block: {
-          blockId: id,
-          type: "code",
-          ...(language ? { language } : {}),
-          code,
-          version: 1,
-          updatedAt: now,
-          updatedBy: actorId,
-        },
-      });
-    } else {
-      const text = extractNodeText(node);
-      if (!text && nodes.length === 1 && existingProseIds.length === 0) continue;
-      usedIds.add(id);
-      proseBlocks.push({
-        id,
-        text,
-        block: { blockId: id, type: "paragraph", text, version: 1, updatedAt: now, updatedBy: actorId },
-      });
-    }
-  }
-
-  // Reconstruct interleaved blockOrder preserving structured blocks right after their anchor prose block
-  const placedStructured = new Set<string>();
-  const nextOrder: string[] = [];
-  for (const sid of structuredAnchoredAfter.get("__START__") ?? []) {
-    nextOrder.push(sid);
-    placedStructured.add(sid);
-  }
-  for (const entry of proseBlocks) {
-    nextOrder.push(entry.id);
-    for (const sid of structuredAnchoredAfter.get(entry.id) ?? []) {
-      if (!placedStructured.has(sid)) {
-        nextOrder.push(sid);
-        placedStructured.add(sid);
-      }
-    }
-  }
-  // Append any structured block whose anchor prose block was deleted
-  for (const sid of allStructuredIds) {
-    if (!placedStructured.has(sid)) {
-      nextOrder.push(sid);
-      placedStructured.add(sid);
-    }
-  }
-
-  const nextSet = new Set(nextOrder);
-
-  ydoc.transact(() => {
-    for (const entry of proseBlocks) {
-      blocksMap.set(entry.id, JSON.stringify(entry.block));
-      if (entry.text !== undefined) {
-        const yText = ydoc.getText(`text:${entry.id}`);
-        if (yText.toString() !== entry.text) {
-          yText.delete(0, yText.length);
-          if (entry.text) yText.insert(0, entry.text);
-        }
-      }
-    }
-    // Remove deleted prose blocks from blocksMap
-    for (const oldId of existingProseIds) {
-      if (!nextSet.has(oldId)) {
-        blocksMap.delete(oldId);
-      }
-    }
-    const curOrder = blockOrder.toArray();
-    if (curOrder.length !== nextOrder.length || curOrder.some((v, i) => v !== nextOrder[i])) {
-      blockOrder.delete(0, blockOrder.length);
-      if (nextOrder.length > 0) blockOrder.insert(0, nextOrder);
-    }
-  }, `prose:${actorId}`);
-}
-
 export function ProseEditor({
   ydoc,
   blocks,
-  actorId,
   canEdit,
   syncReady,
   onSelectionQuote,
@@ -330,12 +340,13 @@ export function ProseEditor({
         undoRedo: false,
       }),
       BlockIdExtension,
+      Hq2StructuredBlockNode,
       Collaboration.configure({
         document: ydoc,
         field: "default",
       }),
       Placeholder.configure({
-        placeholder: "Write notes, specs, decisions, or paste structured tables below…",
+        placeholder: "Write notes, specs, decisions, or insert structured blocks…",
       }),
       TaskList,
       TaskItem.configure({ nested: true }),
@@ -358,16 +369,6 @@ export function ProseEditor({
         onSelectionQuoteRef.current?.({ blockId, quotedText });
       }
     },
-    onUpdate: ({ editor: ed, transaction }) => {
-      if (!canEdit || !transaction.docChanged) return;
-      // Avoid echoing remote Yjs updates back into blockOrder
-      if (transaction.getMeta("y-sync$")) return;
-      mirrorProseJsonToYDocBlocks(
-        ydoc,
-        ed.getJSON() as { content?: Array<Record<string, unknown>> },
-        actorId,
-      );
-    },
   });
 
   useEffect(() => {
@@ -380,14 +381,9 @@ export function ProseEditor({
     if (!editor || !syncReady || seededRef.current) return;
     const frag = ydoc.getXmlFragment("default");
     if (frag.length === 0 && blocks.length > 0) {
-      const hasProse = blocks.some(
-        (b) => b.type === "heading" || b.type === "paragraph" || b.type === "list" || b.type === "code",
-      );
-      if (hasProse) {
-        seededRef.current = true;
-        editor.commands.setContent(blocksToInitialHtml(blocks), { emitUpdate: false });
-        return;
-      }
+      seededRef.current = true;
+      editor.commands.setContent(blocksToInitialHtml(blocks), { emitUpdate: false });
+      return;
     }
     seededRef.current = true;
   }, [blocks, editor, syncReady, ydoc]);

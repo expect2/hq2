@@ -469,14 +469,61 @@ function isProseBlock(block: PageBlock): boolean {
   );
 }
 
+function getXmlTextPlain(t: Y.XmlText): string {
+  let out = "";
+  const delta = t.toDelta() as Array<{ insert?: unknown }>;
+  for (const op of delta) {
+    if (typeof op.insert === "string") {
+      out += op.insert;
+    } else if (op.insert instanceof Y.XmlElement) {
+      if (op.insert.nodeName === "hardBreak") out += "\n";
+      else out += getXmlElementPlainText(op.insert);
+    }
+  }
+  return out;
+}
+
 function getXmlElementPlainText(el: Y.XmlElement): string {
   let out = "";
   for (let i = 0; i < el.length; i++) {
     const child = el.get(i);
-    if (child instanceof Y.XmlText) out += child.toString();
-    else if (child instanceof Y.XmlElement) out += getXmlElementPlainText(child);
+    if (child instanceof Y.XmlText) out += getXmlTextPlain(child);
+    else if (child instanceof Y.XmlElement) {
+      if (child.nodeName === "hardBreak") out += "\n";
+      else out += getXmlElementPlainText(child);
+    }
   }
   return out;
+}
+
+function serializeXmlElementDeep(el: Y.XmlElement): string {
+  const parts: string[] = [];
+  for (let i = 0; i < el.length; i++) {
+    const child = el.get(i);
+    if (child instanceof Y.XmlText) {
+      parts.push(JSON.stringify(child.toDelta()));
+    } else if (child instanceof Y.XmlElement) {
+      parts.push(
+        `${child.nodeName}:${JSON.stringify(child.getAttributes())}:${serializeXmlElementDeep(child)}`,
+      );
+    }
+  }
+  return parts.join(",");
+}
+
+function serializeXmlFragmentSignature(frag: Y.XmlFragment): string {
+  const parts: string[] = [];
+  for (let i = 0; i < frag.length; i++) {
+    const child = frag.get(i);
+    if (child instanceof Y.XmlElement) {
+      parts.push(
+        `${child.nodeName}:${JSON.stringify(child.getAttributes())}:${serializeXmlElementDeep(child)}`,
+      );
+    } else if (child instanceof Y.XmlText) {
+      parts.push(JSON.stringify(child.toDelta()));
+    }
+  }
+  return parts.join("|");
 }
 
 function setXmlElementPlainText(el: Y.XmlElement, text: string): void {
@@ -496,10 +543,24 @@ function setXmlElementPlainText(el: Y.XmlElement, text: string): void {
   }
 }
 
-function buildXmlElementForProseBlock(block: PageBlock): Y.XmlElement {
+function expectedXmlNodeNameForBlock(block: PageBlock): string {
+  if (block.type === "heading") return "heading";
+  if (block.type === "code") return "codeBlock";
+  if (block.type === "list") return block.ordered ? "orderedList" : "bulletList";
+  if (block.type === "paragraph") return "paragraph";
+  return "hq2StructuredBlock";
+}
+
+function buildXmlElementForBlock(block: PageBlock): Y.XmlElement {
   const setAttr = (el: Y.XmlElement, key: string, val: unknown) => {
     (el as unknown as { setAttribute(k: string, v: unknown): void }).setAttribute(key, val);
   };
+  if (!isProseBlock(block)) {
+    const el = new Y.XmlElement("hq2StructuredBlock");
+    setAttr(el, "blockId", block.blockId);
+    setAttr(el, "blockType", block.type);
+    return el;
+  }
   if (block.type === "heading") {
     const el = new Y.XmlElement("heading");
     setAttr(el, "level", block.level);
@@ -551,80 +612,122 @@ function buildXmlElementForProseBlock(block: PageBlock): Y.XmlElement {
 }
 
 /**
- * Synchronizes authoritative prose blocks into Tiptap's collaborative `Y.XmlFragment("default")`,
- * preserving durable `blockId` attributes and mutating matching text nodes in place when possible.
+ * Surgically synchronizes authoritative `state.blocks` (both prose AND inline structured blocks)
+ * into Tiptap's collaborative `Y.XmlFragment("default")` in exact document order.
+ *
+ * CRITICAL INVARIANT (A68@3 #4): NEVER recreate or mutate an existing prose `Y.XmlElement`
+ * whose `blockId` still exists and whose plain text (and heading level / list items / code)
+ * is unchanged — preserving all rich-text marks (`bold`, `italic`, `code`, links) 100% intact!
  */
-function syncProseBlocksToXmlFragment(doc: Y.Doc, blocks: PageBlock[]): void {
-  const proseBlocks = blocks.filter(isProseBlock);
+function syncBlocksToXmlFragment(doc: Y.Doc, blocks: PageBlock[]): void {
   const frag = doc.getXmlFragment("default");
+  const desiredIds = new Set(blocks.map((b) => b.blockId));
 
-  const expectedNodeName = (b: PageBlock): string => {
-    if (b.type === "heading") return "heading";
-    if (b.type === "code") return "codeBlock";
-    if (b.type === "list") return b.ordered ? "orderedList" : "bulletList";
-    return "paragraph";
-  };
-
-  let structuralMatch = frag.length === proseBlocks.length;
-  if (structuralMatch) {
-    for (let i = 0; i < proseBlocks.length; i++) {
-      const child = frag.get(i);
-      const blk = proseBlocks[i]!;
-      if (!(child instanceof Y.XmlElement)) {
-        structuralMatch = false;
-        break;
-      }
-      if (child.nodeName !== expectedNodeName(blk)) {
-        structuralMatch = false;
-        break;
-      }
-      const existingId = child.getAttribute("blockId");
-      if (existingId !== blk.blockId) {
-        structuralMatch = false;
-        break;
-      }
-      if (blk.type === "heading" && Number(child.getAttribute("level")) !== blk.level) {
-        structuralMatch = false;
-        break;
-      }
+  // 1. Remove elements whose blockId was deleted (or non-element / duplicate blockId nodes)
+  const seenIds = new Set<string>();
+  const toDelete: number[] = [];
+  for (let i = 0; i < frag.length; i++) {
+    const child = frag.get(i);
+    if (!(child instanceof Y.XmlElement)) {
+      toDelete.push(i);
+      continue;
     }
+    const bid = String(child.getAttribute("blockId") ?? "");
+    if (!bid || !desiredIds.has(bid) || seenIds.has(bid)) {
+      toDelete.push(i);
+      continue;
+    }
+    seenIds.add(bid);
+  }
+  for (let k = toDelete.length - 1; k >= 0; k--) {
+    frag.delete(toDelete[k]!, 1);
   }
 
-  if (structuralMatch) {
-    for (let i = 0; i < proseBlocks.length; i++) {
-      const child = frag.get(i) as Y.XmlElement;
-      const blk = proseBlocks[i]!;
-      if (blk.type === "paragraph" || blk.type === "heading") {
-        if (getXmlElementPlainText(child) !== blk.text) {
-          setXmlElementPlainText(child, blk.text);
+  // Helper to locate a blockId's current index in frag
+  const findIndexByBlockId = (blockId: string, fromIdx = 0): number => {
+    for (let j = fromIdx; j < frag.length; j++) {
+      const c = frag.get(j);
+      if (c instanceof Y.XmlElement && String(c.getAttribute("blockId") ?? "") === blockId) {
+        return j;
+      }
+    }
+    return -1;
+  };
+
+  // 2. Walk desired blocks in exact document order, inserting/updating ONLY what changed
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i]!;
+    const expectedName = expectedXmlNodeNameForBlock(blk);
+    const cur = i < frag.length ? frag.get(i) : null;
+
+    if (
+      cur instanceof Y.XmlElement &&
+      String(cur.getAttribute("blockId") ?? "") === blk.blockId
+    ) {
+      // Exact slot match! Check nodeName (allowing taskList for unordered list)
+      const nameCompatible =
+        cur.nodeName === expectedName ||
+        (blk.type === "list" && !blk.ordered && cur.nodeName === "taskList") ||
+        (blk.type === "paragraph" && cur.nodeName === "blockquote");
+
+      if (!nameCompatible) {
+        frag.delete(i, 1);
+        frag.insert(i, [buildXmlElementForBlock(blk)]);
+        continue;
+      }
+
+      if (!isProseBlock(blk)) {
+        if (cur.getAttribute("blockType") !== blk.type) {
+          (cur as unknown as { setAttribute(k: string, v: unknown): void }).setAttribute(
+            "blockType",
+            blk.type,
+          );
+        }
+        continue;
+      }
+
+      if (blk.type === "paragraph") {
+        if (getXmlElementPlainText(cur) !== blk.text) {
+          setXmlElementPlainText(cur, blk.text);
+        }
+      } else if (blk.type === "heading") {
+        if (Number(cur.getAttribute("level")) !== blk.level) {
+          (cur as unknown as { setAttribute(k: string, v: unknown): void }).setAttribute(
+            "level",
+            blk.level,
+          );
+        }
+        if (getXmlElementPlainText(cur) !== blk.text) {
+          setXmlElementPlainText(cur, blk.text);
         }
       } else if (blk.type === "code") {
-        if (getXmlElementPlainText(child) !== blk.code) {
-          setXmlElementPlainText(child, blk.code);
+        if (getXmlElementPlainText(cur) !== blk.code) {
+          setXmlElementPlainText(cur, blk.code);
         }
       } else if (blk.type === "list") {
         const curItems: string[] = [];
-        for (let j = 0; j < child.length; j++) {
-          const li = child.get(j);
+        for (let j = 0; j < cur.length; j++) {
+          const li = cur.get(j);
           if (li instanceof Y.XmlElement) curItems.push(getXmlElementPlainText(li));
         }
         if (!deepEqual(curItems, blk.items)) {
           frag.delete(i, 1);
-          frag.insert(i, [buildXmlElementForProseBlock(blk)]);
+          frag.insert(i, [buildXmlElementForBlock(blk)]);
         }
       }
+      continue;
     }
-    return;
-  }
 
-  if (frag.length > 0) {
-    frag.delete(0, frag.length);
-  }
-  if (proseBlocks.length > 0) {
-    frag.insert(
-      0,
-      proseBlocks.map((b) => buildXmlElementForProseBlock(b)),
-    );
+    // Not at slot i: check if blockId exists further ahead (reorder) or is brand new (insert)
+    const existingIdx = findIndexByBlockId(blk.blockId, i + 1);
+    if (existingIdx === -1) {
+      // Brand new block (e.g. newly added Callout/Table/Paragraph) -> insert surgically without touching siblings!
+      frag.insert(i, [buildXmlElementForBlock(blk)]);
+    } else {
+      // Reordered block -> remove from old slot and insert at slot i
+      frag.delete(existingIdx, 1);
+      frag.insert(i, [buildXmlElementForBlock(blk)]);
+    }
   }
 }
 
@@ -720,7 +823,7 @@ function writeStateToYDoc(
     }
 
     if (opts?.syncProseFragment !== false) {
-      syncProseBlocksToXmlFragment(doc, state.blocks);
+      syncBlocksToXmlFragment(doc, state.blocks);
     }
   }, origin);
 }
@@ -887,6 +990,134 @@ function mergeIncomingTableCell(
   }
 
   return { changed: false, conflictRecorded: false };
+}
+
+/**
+ * Derives canonical `PageBlock[]` and document order DIRECTLY from `Y.XmlFragment("default")`
+ * as the single CRDT source of truth for collaborative Tiptap prose + inline structured blocks.
+ */
+function extractBlocksFromXmlFragment(
+  doc: Y.Doc,
+  existingBlocks: PageBlock[],
+  actorId: string,
+  nowIso: string,
+): { title: string; blocks: PageBlock[]; changedBlockIds: string[] } {
+  const title = doc.getText("title").toString();
+  const frag = doc.getXmlFragment("default");
+  const blocksMap = doc.getMap<string>("blocks");
+  const existingById = new Map(existingBlocks.map((b) => [b.blockId, b]));
+  const seen = new Set<string>();
+  const blocks: PageBlock[] = [];
+  const changedBlockIds: string[] = [];
+
+  for (let i = 0; i < frag.length; i++) {
+    const child = frag.get(i);
+    if (!(child instanceof Y.XmlElement)) continue;
+
+    let blockId = String(child.getAttribute("blockId") ?? "").trim();
+    if (!blockId || seen.has(blockId)) {
+      blockId = `blk_${randomUUID().slice(0, 12)}`;
+    }
+    seen.add(blockId);
+
+    const nodeName = child.nodeName;
+    if (nodeName === "hq2StructuredBlock") {
+      const existing = existingById.get(blockId);
+      if (existing) {
+        blocks.push(deepClone(existing));
+      } else {
+        const raw = blocksMap.get(blockId);
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw) as PageBlock;
+            validateBlockShape(parsed);
+            parsed.blockId = blockId;
+            blocks.push(parsed);
+          } catch {
+            // ignore malformed structured block
+          }
+        }
+      }
+      continue;
+    }
+
+    let nextBlock: PageBlock;
+    if (nodeName === "heading") {
+      const rawLevel = Number(child.getAttribute("level"));
+      const level: 1 | 2 | 3 = rawLevel === 1 || rawLevel === 2 || rawLevel === 3 ? rawLevel : 2;
+      nextBlock = {
+        blockId,
+        type: "heading",
+        level,
+        text: getXmlElementPlainText(child),
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    } else if (nodeName === "codeBlock") {
+      const lang = child.getAttribute("language");
+      nextBlock = {
+        blockId,
+        type: "code",
+        ...(typeof lang === "string" && lang ? { language: lang } : {}),
+        code: getXmlElementPlainText(child),
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    } else if (nodeName === "bulletList" || nodeName === "orderedList" || nodeName === "taskList") {
+      const items: string[] = [];
+      for (let j = 0; j < child.length; j++) {
+        const li = child.get(j);
+        if (li instanceof Y.XmlElement) items.push(getXmlElementPlainText(li));
+      }
+      nextBlock = {
+        blockId,
+        type: "list",
+        ordered: nodeName === "orderedList",
+        items,
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    } else {
+      nextBlock = {
+        blockId,
+        type: "paragraph",
+        text: getXmlElementPlainText(child),
+        version: 1,
+        updatedAt: nowIso,
+        updatedBy: actorId,
+      };
+    }
+
+    const prev = existingById.get(blockId);
+    if (!prev) {
+      changedBlockIds.push(blockId);
+    } else {
+      const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "" };
+      const nextNorm = { ...nextBlock, version: 0, updatedAt: "", updatedBy: "" };
+      if (!deepEqual(prevNorm, nextNorm)) {
+        nextBlock.version = prev.version + 1;
+        changedBlockIds.push(blockId);
+      } else {
+        nextBlock.version = prev.version;
+        nextBlock.updatedAt = prev.updatedAt;
+        nextBlock.updatedBy = prev.updatedBy;
+      }
+    }
+    blocks.push(nextBlock);
+  }
+
+  // Preserve any existing structured block not yet referenced in frag
+  for (const prev of existingBlocks) {
+    if (!isProseBlock(prev) && !seen.has(prev.blockId)) {
+      blocks.push(deepClone(prev));
+      seen.add(prev.blockId);
+    }
+  }
+
+  return { title, blocks, changedBlockIds };
 }
 
 function extractBlocksFromYDoc(
@@ -2705,6 +2936,7 @@ export class PageAuthorityStore {
       }
 
       const preUpdateSv = Y.encodeStateVector(baseDoc);
+      const fragBefore = serializeXmlFragmentSignature(baseDoc.getXmlFragment("default"));
       const candidate = cloneYDoc(baseDoc);
       try {
         Y.applyUpdate(candidate, params.update, `human:${actor.actorId}`);
@@ -2717,7 +2949,11 @@ export class PageAuthorityStore {
       }
 
       const now = this.nowIso();
-      const extracted = extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now);
+      const fragAfter = serializeXmlFragmentSignature(candidate.getXmlFragment("default"));
+      const fragChanged = fragAfter !== fragBefore;
+      const extracted = fragChanged
+        ? extractBlocksFromXmlFragment(candidate, draft.blocks, actor.actorId, now)
+        : extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now);
       const changedBlockIds = new Set(extracted.changedBlockIds);
 
       // Cell-level 3-way merge for BOTH `tableCells` map edits AND whole-block `blocks` table updates
@@ -2839,8 +3075,9 @@ export class PageAuthorityStore {
       }
 
       // Write converged state back into candidate Y.Doc (syncing both blocks & cell-level tableCells!)
-      // Keep the incoming human Y.XmlFragment("default") intact so rich formatting is never clobbered.
-      writeStateToYDoc(candidate, draft, "authority", { syncProseFragment: false });
+      // Keep the incoming human Y.XmlFragment("default") intact when it already came from Tiptap;
+      // if a programmatic Slice 1 update edited `text:<id>` directly, surgically sync it into `default`.
+      writeStateToYDoc(candidate, draft, "authority", { syncProseFragment: !fragChanged });
       // Capture authoritative committed delta (causally AFTER both incoming client update and prior edits!)
       const committedUpdate = Y.encodeStateAsUpdate(candidate, preUpdateSv);
 
@@ -5369,6 +5606,15 @@ export class PageAuthorityStore {
         dispatchIntent,
       };
     });
+  }
+
+  /** Internal service lookup for PageAskBridge (works across all page owners, including private pages). */
+  getTaskState(pageId: string, taskId: string): PageAskTask | null {
+    this.refreshFromDiskIfChanged(pageId);
+    const page = this.pages.get(pageId);
+    if (!page) return null;
+    const task = page.tasks[taskId];
+    return task ? deepClone(task) : null;
   }
 
   /**
