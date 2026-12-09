@@ -2114,6 +2114,68 @@ export class Hq2Daemon {
     }
   }
 
+  private hasQueuedRoleMessageOnSession(sessionId: string, sourceMessageId: string): boolean {
+    const cleanId = sourceMessageId.trim();
+    if (!cleanId) return false;
+    const session = this.state.sessions.find((s) => s.id === sessionId);
+    if (!session || session.queuedWakeups.length === 0) return false;
+    return session.queuedWakeups.some(
+      (w) =>
+        w.messageId?.trim() === cleanId ||
+        w.messages?.some((m) => m.id?.trim() === cleanId),
+    );
+  }
+
+  private retainUnacceptedRoleWakeupInHeldQueue(sessionId: string, event: WakeupEvent): boolean {
+    if (!event.addressedToRole || !event.roleConversationId) return false;
+    // Roll back any unstarted `"reserved"` assignment (never `"dispatched"`) before re-holding.
+    this.releaseRoleReservationIfUnstarted(sessionId, event);
+    const convId = event.roleConversationId.trim();
+    if (!convId) return false;
+    const nowIso = new Date().toISOString();
+    const items: HeldRoleMessage[] = [];
+    if (event.messages && event.messages.length > 0) {
+      for (const m of event.messages) {
+        const msgId = m.id?.trim();
+        if (!msgId) continue;
+        items.push({
+          id: randomUUID(),
+          conversationId: convId,
+          channel: event.channel,
+          threadId: event.threadId,
+          sourceMessageId: msgId,
+          author: m.author || event.author || "human",
+          summary: m.text.replace(/\s+/g, " ").trim().slice(0, 220) || event.summary,
+          text: m.text,
+          createdAt: m.createdAt || event.receivedAt || nowIso,
+          receivedAt: event.receivedAt || nowIso,
+          isHuman: event.isHuman ?? true,
+        });
+      }
+    } else if (event.messageId?.trim()) {
+      items.push({
+        id: randomUUID(),
+        conversationId: convId,
+        channel: event.channel,
+        threadId: event.threadId,
+        sourceMessageId: event.messageId.trim(),
+        author: event.author || "human",
+        summary: event.summary,
+        text: event.summary,
+        createdAt: event.receivedAt || nowIso,
+        receivedAt: event.receivedAt || nowIso,
+        isHuman: event.isHuman ?? true,
+      });
+    }
+    let retained = false;
+    for (const item of items) {
+      if (this.enqueueHeldRoleMessage(item)) {
+        retained = true;
+      }
+    }
+    return retained;
+  }
+
   enqueueHeldRoleMessage(item: HeldRoleMessage): boolean {
     const convId = item.conversationId.trim();
     const sourceId = item.sourceMessageId.trim();
@@ -2126,7 +2188,8 @@ export class Hq2Daemon {
     }
     if (
       existingAssignment?.status === "reserved" &&
-      this.isRoleAssigneeCurrentlyEligible(existingAssignment.sessionId)
+      this.isRoleAssigneeCurrentlyEligible(existingAssignment.sessionId) &&
+      this.hasQueuedRoleMessageOnSession(existingAssignment.sessionId, sourceId)
     ) {
       return false;
     }
@@ -2309,11 +2372,19 @@ export class Hq2Daemon {
               continue;
             }
             const existing = this.state.roleMessageAssignments?.[key];
+            if (existing?.status === "dispatched") {
+              heldList.splice(cursor, 1);
+              stateChanged = true;
+              continue;
+            }
+            // A `"reserved"` entry is NOT proof of delivery — only prune if another eligible
+            // session ALREADY holds a durable copy in its `queuedWakeups`. Otherwise atomically
+            // reassign the unacknowledged reservation to the newly resolved `liveTarget`.
             if (
-              existing?.status === "dispatched" ||
-              (existing?.status === "reserved" &&
-                existing.sessionId !== liveTarget.id &&
-                this.isRoleAssigneeCurrentlyEligible(existing.sessionId))
+              existing?.status === "reserved" &&
+              existing.sessionId !== liveTarget.id &&
+              this.isRoleAssigneeCurrentlyEligible(existing.sessionId) &&
+              this.hasQueuedRoleMessageOnSession(existing.sessionId, item.sourceMessageId)
             ) {
               heldList.splice(cursor, 1);
               stateChanged = true;
@@ -4262,6 +4333,7 @@ export class Hq2Daemon {
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
     this.quotaManager.setConfig(this.config.quota);
     this.boardRouter.setConfig(this.config.board);
+    this.boardRouter.setPollIntervalMs(this.config.board?.pollIntervalMs ?? 2000);
     this.boardRouter.setChatterLimit(
       this.config.chatterLimit?.maxWakeups ?? 8,
       this.config.chatterLimit?.windowMs ?? 5 * 60_000,
@@ -12798,6 +12870,7 @@ export class Hq2Daemon {
         steered: false,
         queued: false,
         rejected: false,
+        alreadyClaimed: undefined as "delivering" | "delivered" | "queued" | undefined,
       }));
       if (res?.steered) {
         empty.steeredSessionIds.push(w.sessionId);
@@ -12808,6 +12881,11 @@ export class Hq2Daemon {
         empty.queuedSessionIds.push(w.sessionId);
       } else if (res?.rejected) {
         rejectedSessionIds.push(w.sessionId);
+      } else if (!res?.alreadyClaimed && w.event.addressedToRole && w.event.roleConversationId) {
+        // Pre-acceptance transport error or transient refusal after BoardRouter already advanced
+        // its cursor/seenMessageIds: retain the unaccepted role post in `unassignedRoleQueue` so
+        // `reconcileRoleAssignmentsAndHeldQueue()` retries and delivers it once cleanly.
+        this.retainUnacceptedRoleWakeupInHeldQueue(w.sessionId, w.event);
       }
       if (
         s &&

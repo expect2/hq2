@@ -320,7 +320,7 @@ export class BoardRouter {
     const nextTarget = resolveBoardTarget(boardConfig);
     this.boardConfig = boardConfig;
     if (boardConfig?.pollIntervalMs !== undefined && Number.isFinite(boardConfig.pollIntervalMs)) {
-      this.pollIntervalMs = Math.max(500, Math.round(boardConfig.pollIntervalMs));
+      this.setPollIntervalMs(boardConfig.pollIntervalMs);
     }
     if (cwd) this.cwd = cwd;
     if (
@@ -337,6 +337,18 @@ export class BoardRouter {
       this.cursor = undefined;
       this.lastMessageAtMs = 0;
       this.lastFullSyncAtMs = 0;
+    }
+  }
+
+  setPollIntervalMs(ms: number): void {
+    if (!Number.isFinite(ms)) return;
+    const clamped = Math.max(500, Math.round(ms));
+    const changed = clamped !== this.pollIntervalMs;
+    this.pollIntervalMs = clamped;
+    if (changed && this.timer && this.pollGetState && this.pollOnResult) {
+      const getState = this.pollGetState;
+      const onResult = this.pollOnResult;
+      this.startPolling(getState, onResult);
     }
   }
 
@@ -1683,6 +1695,23 @@ export class BoardRouter {
     this.chatterByChannel.set(key, bucket);
   }
 
+  private pollGetState:
+    | (() => {
+        sessions: AgentSession[];
+        teams: Team[];
+        workspace?: WorkspaceRoutingContext;
+      })
+    | null = null;
+  private pollOnResult:
+    | ((result: {
+        messages: BoardMessage[];
+        candidateMessages?: BoardMessage[];
+        wakeups: WakeupDecision[];
+        cursor?: string;
+        lastMessageAt?: string;
+      }) => void)
+    | null = null;
+
   startPolling(
     getState: () => {
       sessions: AgentSession[];
@@ -1698,6 +1727,8 @@ export class BoardRouter {
     }) => void,
   ): void {
     this.stopPolling();
+    this.pollGetState = getState;
+    this.pollOnResult = onResult;
     const tick = async () => {
       try {
         const { sessions, teams, workspace } = getState();
@@ -1719,6 +1750,8 @@ export class BoardRouter {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.pollGetState = null;
+    this.pollOnResult = null;
   }
 
   hasThreadParticipants(threadId: string): boolean {

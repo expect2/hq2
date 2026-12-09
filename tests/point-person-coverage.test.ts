@@ -1128,4 +1128,168 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(remoteMentionWakeups).toHaveLength(1);
     expect(remoteMentionWakeups[0]!.sessionId).toBe(remoteNeon.id);
   });
+
+  it("Regression A50@4#1: reserved unacknowledged held message is reassigned and delivered once if preferred point person changes during restart", async () => {
+    const home = makeTempHome("hq2-reassign-restart-");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, status: "quota_limited" };
+    const pausedNeon: AgentSession = { ...neon, status: "quota_limited" };
+    seedState(home, { teams: [team], sessions: [pausedFable, pausedNeon] });
+
+    let releaseDrain!: () => void;
+    let enteredDrain!: () => void;
+    const drainGate = new Promise<void>((r) => {
+      releaseDrain = r;
+    });
+    const drainStarted = new Promise<void>((r) => {
+      enteredDrain = r;
+    });
+
+    const { daemon: first } = createTestDaemon(home);
+    await first.start({ listenSocket: false });
+
+    const convId = teamConversationId(team.id);
+    const post = await first.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Check the release after restart",
+    });
+    expect(first.getHeldRoleQueue(convId).map((h) => h.sourceMessageId)).toEqual([post.message.id]);
+
+    // Cover becomes eligible and first daemon reserves it for Neon, then blocks pre-ack
+    const firstState = (first as unknown as { state: Hq2DaemonState }).state;
+    firstState.sessions.find((s) => s.id === neon.id)!.status = "completed";
+    vi.spyOn(first, "sendWakeupToSession").mockImplementation(async () => {
+      enteredDrain();
+      await drainGate;
+      return { delivered: false, queued: false };
+    });
+    const firstDrain = first.reconcileRoleAssignmentsAndHeldQueue();
+    await drainStarted;
+
+    // Simulate hub restart from disk while Neon still holds a `"reserved"` (unacknowledged) entry
+    const { daemon: restarted } = createTestDaemon(home);
+    const restartedState = (restarted as unknown as { state: Hq2DaemonState }).state;
+    expect(restartedState.unassignedRoleQueue?.[convId]?.[0]?.sourceMessageId).toBe(post.message.id);
+    expect(restartedState.roleMessageAssignments?.[`${convId}::${post.message.id}`]?.status).toBe(
+      "reserved",
+    );
+
+    // Primary recovers AND gets pinned before restarted hub reconciles
+    restartedState.sessions.find((s) => s.id === fable.id)!.status = "completed";
+    restarted.workspaceStore.setPointPerson(convId, fable.id);
+
+    const receipts: Array<{ target: string; messageId?: string }> = [];
+    vi.spyOn(restarted, "sendWakeupToSession").mockImplementation(async (target, event) => {
+      receipts.push({ target, messageId: event.messageId });
+      return { delivered: true, queued: false };
+    });
+
+    await restarted.reconcileRoleAssignmentsAndHeldQueue();
+    releaseDrain();
+    await firstDrain;
+
+    expect(receipts).toEqual([{ target: fable.id, messageId: post.message.id }]);
+    expect(restarted.getHeldRoleQueue(convId)).toHaveLength(0);
+    expect(restartedState.roleMessageAssignments?.[`${convId}::${post.message.id}`]).toMatchObject({
+      sessionId: fable.id,
+      status: "dispatched",
+    });
+  });
+
+  it("Regression A50@4#2: ordinary Board poll ingress retains role post in unassignedRoleQueue after pre-acceptance transport failure and delivers once on reconcile", async () => {
+    const home = makeTempHome("hq2-poll-ingress-retry-");
+    const { team, fable } = makeTrio();
+    const protoFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "completed" };
+    seedState(home, { teams: [team], sessions: [protoFable] });
+
+    const post: BoardMessage = {
+      id: "msg_poll_transient_1",
+      channel: team.boardChannel,
+      text: "Can the point person check this build?",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const router = new BoardRouter({
+      runner: async () => ({ stdout: JSON.stringify([post]), stderr: "" }),
+      useDirectHttp: false,
+    });
+    router.setCursor("older");
+    router.seedSeenMessageIds(["older"]);
+
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      tmux: makeFakeTmux(),
+      boardRouter: router,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: false });
+
+    vi.spyOn(daemon as unknown as { renderThreadNotes: () => Promise<string> }, "renderThreadNotes").mockResolvedValue(
+      "Read the current Board question",
+    );
+    const accepted: string[] = [];
+    const sendSpy = vi
+      .spyOn(daemon.protocolManager, "sendMessage")
+      .mockRejectedValueOnce(new Error("transport still starting"))
+      .mockImplementation(async (session) => {
+        accepted.push(session.id);
+        return { queued: false, steered: false };
+      });
+
+    // Ordinary poll advances cursor & seenMessageIds, then transport fails before accepting
+    const pollRes = await daemon.pollBoardOnce();
+    expect(pollRes.messages.map((m) => m.id)).toEqual([post.id]);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(daemon.getHeldRoleQueue(teamConversationId(team.id)).map((m) => m.sourceMessageId)).toEqual([
+      post.id,
+    ]);
+
+    // Reconcile retries from unassignedRoleQueue and delivers exactly once
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    await daemon.pollBoardOnce();
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(accepted).toEqual([protoFable.id]);
+    expect(daemon.getHeldRoleQueue(teamConversationId(team.id))).toHaveLength(0);
+  });
+
+  it("Regression A50@4#3: updating board.pollIntervalMs reschedules the running Board poller live", async () => {
+    vi.useFakeTimers();
+    const home = makeTempHome("hq2-live-poll-interval-");
+    const { team } = makeTrio();
+    const router = new BoardRouter({
+      pollIntervalMs: 2000,
+      runner: async () => ({ stdout: "[]", stderr: "" }),
+      useDirectHttp: false,
+    });
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      tmux: makeFakeTmux(),
+      boardRouter: router,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(async () => {
+      router.stopPolling();
+      vi.useRealTimers();
+      await daemon.shutdown();
+    });
+
+    const pollSpy = vi.spyOn(router, "pollOnce").mockResolvedValue({ messages: [], wakeups: [] });
+    router.startPolling(
+      () => ({ sessions: [], teams: [team] }),
+      () => {},
+    );
+
+    const saved = await daemon.updateConfig({ board: { pollIntervalMs: 500 } });
+    expect(saved.boardPollIntervalMs).toBe(500);
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pollSpy).toHaveBeenCalledTimes(3);
+  });
 });

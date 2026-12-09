@@ -80,7 +80,7 @@ Every preference in hq2 is reachable in `/settings` and maps 1:1 to its CLI comm
 | `ide2` binary path | **Appearance → ide2 binary** | `hq2 config ide2-bin` (`HQ2_IDE2_BIN` / `IDE2_BIN`) | `HQ2_IDE2_BIN` / `IDE2_BIN` env > `~/.config/hq2/viewer.json` (blocked in Preview mode) |
 | Board connection (Vercel login, team scope, board name/URL) | **Board → Connection** | `hq2 board setup` / `hq2 board login` | `<repo>/.hq2/config.json` > `~/.hq2/config.json` |
 | Board polling interval & chatter limit | **Board → Routing & Sync** | `~/.hq2/config.json` (`board.pollIntervalMs`, `chatterLimit.*`) | `~/.hq2/config.json` (global; live-reloaded by `boardRouter`) |
-| Paired external humans (`<principal>::<actor>`) & trusted sync principals | **Board → Routing & Sync** | `hq2 config paired-humans` | `~/.hq2/config.json` (global, operator-only) |
+| Paired external humans (`<principal>::<actor>`) & trusted sync principals | **Board → Routing & Sync** | `hq2 config pair-human` | `~/.hq2/config.json` (global, operator-only) |
 | Slack-synced Board channels | **Board → Routing & Sync** | `hq2 config slack-channels` | `~/.hq2/config.json` (global, operator-only) |
 | Team helpers, effort, per-harness helper models, agy/grok override, manual point person, cooperation mode, team context | **Teams → `<team>`** (`/team-settings`) | `hq2 team settings`, `hq2 team mode`, `hq2 team context`, `workspace.setPointPerson` | `~/.hq2/state.json` + `~/.hq2/workspace.json` |
 | Group chat manual point person | **Teams → `group · <name>`** | `workspace.setPointPerson` | `~/.hq2/workspace.json` |
