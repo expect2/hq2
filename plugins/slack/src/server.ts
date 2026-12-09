@@ -15,6 +15,8 @@ import {
 import {
   MAX_INBOUND_DELIVERIES,
   MAX_OUTBOUND_DELIVERIES,
+  MAX_PENDING_OUTBOUND_VERDICTS,
+  MAX_PRIVATE_ASSIGNMENTS,
   MAX_PROCESSED_SLACK_EVENTS,
   MAX_THREAD_BINDINGS,
   SlackChannelBridge,
@@ -48,12 +50,16 @@ import type {
   SlackBridgeTransport,
   SlackDaemonEvent,
   SlackInboundDelivery,
+  SlackLocalAssignmentSummary,
   SlackOutboundDelivery,
   SlackPairingChallenge,
   SlackPendingInteractionItem,
+  SlackPendingOutboundVerdict,
   SlackPluginApprovalConfig,
   SlackPluginConfig,
   SlackPluginHostContext,
+  SlackPrivateAssignment,
+  SlackPrivateAssignmentStatus,
   SlackTeamLink,
   SlackThreadBinding,
   SlackTokens,
@@ -88,6 +94,24 @@ export interface SlackPluginRuntime {
   handleEvent(event: SlackDaemonEvent): Promise<void>;
   handleInteractive(payload: SlackInteractivePayload): Promise<void>;
   handleEventsApi(payload: SlackEventsApiPayload): Promise<void>;
+  handleAgentDmEventsApi(
+    agentKey: string,
+    payload: SlackEventsApiPayload,
+  ): Promise<{ action: "wake" | "mute" | "ignore"; reason: string; assignmentId?: string }>;
+  deliverPrivateAssignmentVerdict(params: {
+    assignmentId: string;
+    sessionId?: string;
+    text: string;
+    deliveryId?: string;
+  }): Promise<{
+    status: "delivered" | "uncertain_delivery" | "delivery_unavailable";
+    deliveryId: string;
+    assignmentId: string;
+    slackTs?: string;
+    reconciled?: boolean;
+    error?: string;
+  }>;
+  listLocalAssignmentSummaries(): SlackLocalAssignmentSummary[];
   catchUpLinkedChannels(): Promise<void>;
   replayOutboundBoundThreads(): Promise<void>;
   reconcilePendingInteractions(): Promise<void>;
@@ -95,6 +119,7 @@ export interface SlackPluginRuntime {
   handleCli(args: string[]): Promise<SlackCliResult>;
   getConfig(): SlackPluginConfig;
   isSocketConnected(): boolean;
+  isAgentDmSocketConnected(agentKey: string): boolean;
   readonly bridge: SlackChannelBridge;
 }
 
@@ -110,6 +135,8 @@ function defaultConfig(): SlackPluginConfig {
     processedSlackEvents: {},
     inboundDeliveries: {},
     outboundDeliveries: {},
+    privateAssignments: {},
+    pendingOutboundVerdicts: {},
   };
 }
 
@@ -251,6 +278,8 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
           joinedChannelIds: Array.isArray(item.joinedChannelIds)
             ? item.joinedChannelIds.filter((c): c is string => typeof c === "string")
             : [],
+          ...(item.dmEnabled === true ? { dmEnabled: true } : {}),
+          ...(typeof item.dmEnabledAt === "string" ? { dmEnabledAt: item.dmEnabledAt } : {}),
           lastError: typeof item.lastError === "string" ? item.lastError : undefined,
           createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
           updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
@@ -329,6 +358,15 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
           text: typeof item.text === "string" ? item.text : undefined,
           boardChannel: typeof item.boardChannel === "string" ? item.boardChannel : undefined,
           teamIdRef: typeof item.teamIdRef === "string" ? item.teamIdRef : undefined,
+          ...(item.kind === "linked_channel" ||
+          item.kind === "private_assignment" ||
+          item.kind === "dm_assignment"
+            ? { kind: item.kind }
+            : {}),
+          ...(typeof item.assignmentId === "string" ? { assignmentId: item.assignmentId } : {}),
+          ...(typeof item.targetSessionId === "string"
+            ? { targetSessionId: item.targetSessionId }
+            : {}),
           idempotencyKey: typeof item.idempotencyKey === "string" ? item.idempotencyKey : undefined,
           status: item.status as import("./types.js").SlackInboundDeliveryStatus,
           hq2MessageId: typeof item.hq2MessageId === "string" ? item.hq2MessageId : undefined,
@@ -373,6 +411,156 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
     }
   }
   const outboundDeliveries = trimBoundedRecord(rawOutbound, MAX_OUTBOUND_DELIVERIES);
+
+  const validAssignmentStatuses = new Set<SlackPrivateAssignmentStatus>([
+    "active",
+    "muted",
+    "delivery_unavailable",
+    "uncertain_delivery",
+  ]);
+  const rawPrivateAssignments: Record<string, SlackPrivateAssignment> = {};
+  if (
+    obj.privateAssignments &&
+    typeof obj.privateAssignments === "object" &&
+    !Array.isArray(obj.privateAssignments)
+  ) {
+    for (const [k, v] of Object.entries(obj.privateAssignments as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.assignmentId === "string" &&
+        typeof item.targetSessionId === "string" &&
+        typeof item.agentName === "string" &&
+        typeof item.slackChannelId === "string" &&
+        typeof item.rootThreadTs === "string"
+      ) {
+        const status: SlackPrivateAssignmentStatus =
+          typeof item.status === "string" &&
+          validAssignmentStatuses.has(item.status as SlackPrivateAssignmentStatus)
+            ? (item.status as SlackPrivateAssignmentStatus)
+            : "active";
+        const rawReceipt =
+          item.lastDeliveryReceipt &&
+          typeof item.lastDeliveryReceipt === "object" &&
+          !Array.isArray(item.lastDeliveryReceipt)
+            ? (item.lastDeliveryReceipt as Record<string, unknown>)
+            : undefined;
+        const rawUndelivered =
+          item.lastUndeliveredVerdict &&
+          typeof item.lastUndeliveredVerdict === "object" &&
+          !Array.isArray(item.lastUndeliveredVerdict)
+            ? (item.lastUndeliveredVerdict as Record<string, unknown>)
+            : undefined;
+        rawPrivateAssignments[k] = {
+          assignmentId: item.assignmentId,
+          kind: item.kind === "dm" ? "dm" : "channel",
+          targetSessionId: item.targetSessionId,
+          ...(typeof item.agentKey === "string" ? { agentKey: item.agentKey } : {}),
+          agentName: item.agentName,
+          workspaceTeamId: typeof item.workspaceTeamId === "string" ? item.workspaceTeamId : "",
+          slackChannelId: item.slackChannelId,
+          ...(typeof item.slackChannelLabel === "string"
+            ? { slackChannelLabel: item.slackChannelLabel }
+            : {}),
+          rootThreadTs: item.rootThreadTs,
+          status,
+          activeHumanUserIds: Array.isArray(item.activeHumanUserIds)
+            ? item.activeHumanUserIds.filter((u): u is string => typeof u === "string")
+            : [],
+          createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
+          updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
+          ...(typeof item.lastSlackTs === "string" ? { lastSlackTs: item.lastSlackTs } : {}),
+          ...(typeof item.lastTurnId === "string" ? { lastTurnId: item.lastTurnId } : {}),
+          ...(rawReceipt &&
+          typeof rawReceipt.deliveryId === "string" &&
+          typeof rawReceipt.textHash === "string" &&
+          (rawReceipt.status === "submitting" ||
+            rawReceipt.status === "delivered" ||
+            rawReceipt.status === "uncertain_delivery" ||
+            rawReceipt.status === "delivery_unavailable")
+            ? {
+                lastDeliveryReceipt: {
+                  deliveryId: rawReceipt.deliveryId,
+                  status: rawReceipt.status,
+                  ...(typeof rawReceipt.slackTs === "string" ? { slackTs: rawReceipt.slackTs } : {}),
+                  textHash: rawReceipt.textHash,
+                  ...(typeof rawReceipt.lastError === "string"
+                    ? { lastError: rawReceipt.lastError }
+                    : {}),
+                  updatedAt:
+                    typeof rawReceipt.updatedAt === "string"
+                      ? rawReceipt.updatedAt
+                      : new Date().toISOString(),
+                },
+              }
+            : {}),
+          ...(rawUndelivered && typeof rawUndelivered.text === "string"
+            ? {
+                lastUndeliveredVerdict: {
+                  deliveryId:
+                    typeof rawUndelivered.deliveryId === "string" ? rawUndelivered.deliveryId : "",
+                  text: rawUndelivered.text,
+                  createdAt:
+                    typeof rawUndelivered.createdAt === "string"
+                      ? rawUndelivered.createdAt
+                      : new Date().toISOString(),
+                  ...(typeof rawUndelivered.reason === "string"
+                    ? { reason: rawUndelivered.reason }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+      }
+    }
+  }
+  const privateAssignments = trimBoundedRecord(rawPrivateAssignments, MAX_PRIVATE_ASSIGNMENTS);
+
+  const rawPendingVerdicts: Record<string, SlackPendingOutboundVerdict> = {};
+  if (
+    obj.pendingOutboundVerdicts &&
+    typeof obj.pendingOutboundVerdicts === "object" &&
+    !Array.isArray(obj.pendingOutboundVerdicts)
+  ) {
+    for (const [k, v] of Object.entries(obj.pendingOutboundVerdicts as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.deliveryId === "string" &&
+        typeof item.assignmentId === "string" &&
+        typeof item.slackChannelId === "string" &&
+        typeof item.rootThreadTs === "string" &&
+        typeof item.text === "string" &&
+        typeof item.textHash === "string" &&
+        (item.status === "submitting" ||
+          item.status === "delivered" ||
+          item.status === "uncertain_delivery" ||
+          item.status === "delivery_unavailable")
+      ) {
+        rawPendingVerdicts[k] = {
+          deliveryId: item.deliveryId,
+          assignmentId: item.assignmentId,
+          workspaceTeamId: typeof item.workspaceTeamId === "string" ? item.workspaceTeamId : "",
+          slackChannelId: item.slackChannelId,
+          rootThreadTs: item.rootThreadTs,
+          ...(typeof item.agentKey === "string" ? { agentKey: item.agentKey } : {}),
+          ...(typeof item.botUserId === "string" ? { botUserId: item.botUserId } : {}),
+          ...(typeof item.botId === "string" ? { botId: item.botId } : {}),
+          text: item.text,
+          textHash: item.textHash,
+          status: item.status,
+          ...(typeof item.slackTs === "string" ? { slackTs: item.slackTs } : {}),
+          ...(typeof item.lastError === "string" ? { lastError: item.lastError } : {}),
+          createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
+          updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+  }
+  const pendingOutboundVerdicts = trimBoundedRecord(
+    rawPendingVerdicts,
+    MAX_PENDING_OUTBOUND_VERDICTS,
+  );
 
   let pairingChallenge: SlackPairingChallenge | undefined;
   if (obj.pairingChallenge && typeof obj.pairingChallenge === "object" && !Array.isArray(obj.pairingChallenge)) {
@@ -429,6 +617,8 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
     processedSlackEvents,
     inboundDeliveries,
     outboundDeliveries,
+    privateAssignments,
+    pendingOutboundVerdicts,
     ...(pairingChallenge ? { pairingChallenge } : {}),
   };
 }
@@ -614,6 +804,9 @@ export function createSlackPluginRuntime(
     initialReconnectMs: deps?.initialReconnectMs,
     maxReconnectMs: deps?.maxReconnectMs,
   });
+
+  /** Per-agent 1:1 DM Socket Mode clients keyed by `agentKey`. Strictly isolated from Hub approvals! */
+  const agentDmSockets = new Map<string, SlackSocketModeClient>();
 
   async function ensureDmChannel(
     botToken: string,
@@ -1131,6 +1324,16 @@ export function createSlackPluginRuntime(
 
     if (event.type === "team.removed" && event.teamId) {
       await bridge.handleTeamRemoved(event.teamId);
+      return;
+    }
+
+    if (event.type === "assignment.reply") {
+      await bridge.deliverPrivateAssignmentVerdict({
+        assignmentId: event.assignmentId,
+        sessionId: event.sessionId,
+        text: event.text,
+        deliveryId: event.deliveryId,
+      });
     }
   }
 
@@ -1350,7 +1553,8 @@ export function createSlackPluginRuntime(
         tokens.botToken &&
         (config.slackUserId ||
           config.pairingChallenge ||
-          Object.keys(config.teamLinks ?? {}).length > 0),
+          Object.keys(config.teamLinks ?? {}).length > 0 ||
+          Object.keys(config.privateAssignments ?? {}).length > 0),
     );
     if (shouldConnect) {
       if (!socketClient.isRunning()) {
@@ -1358,6 +1562,50 @@ export function createSlackPluginRuntime(
       }
     } else if (socketClient.isRunning()) {
       socketClient.stop();
+    }
+
+    // Reconcile per-agent 1:1 DM Socket Mode clients (strictly isolated from Hub phone approvals!)
+    const desiredDmAgentKeys = new Set<string>();
+    for (const identity of Object.values(config.agentIdentities ?? {})) {
+      if (!identity.dmEnabled || identity.status === "deleting") continue;
+      const agentTok = tokens.agentTokens?.[identity.agentKey];
+      if (!agentTok?.appToken || !agentTok?.botToken || !config.slackUserId) continue;
+      desiredDmAgentKeys.add(identity.agentKey);
+      let dmClient = agentDmSockets.get(identity.agentKey);
+      if (!dmClient) {
+        const boundAgentKey = identity.agentKey;
+        dmClient = new SlackSocketModeClient({
+          api,
+          getAppToken: async () => (await secretStore.load()).agentTokens?.[boundAgentKey]?.appToken,
+          // STRICT APPROVAL ISOLATION: agent DM sockets NEVER process or respond to approval cards!
+          onInteractive: async () => {
+            ctx.log(
+              `Refused interactive approval action on agent DM socket (${boundAgentKey}): phone approvals are exclusively bound to Hub @hq2 DM.`,
+            );
+          },
+          onEvent: async (payload) => {
+            await bridge.handleAgentDmEventsApi(boundAgentKey, payload);
+          },
+          onConnected: async () => {
+            await bridge.drainInboundInbox({ includeUncertain: true });
+            await bridge.reconcileUncertainVerdicts();
+          },
+          onLog: (msg) => ctx.log(`[dm:${boundAgentKey}] ${redactSecretsInText(msg)}`),
+          webSocketFactory: deps?.webSocketFactory,
+          initialReconnectMs: deps?.initialReconnectMs,
+          maxReconnectMs: deps?.maxReconnectMs,
+        });
+        agentDmSockets.set(identity.agentKey, dmClient);
+      }
+      if (!dmClient.isRunning()) {
+        await dmClient.start();
+      }
+    }
+    for (const [key, dmClient] of [...agentDmSockets.entries()]) {
+      if (!desiredDmAgentKeys.has(key)) {
+        dmClient.stop();
+        agentDmSockets.delete(key);
+      }
     }
   }
 
@@ -1641,6 +1889,15 @@ export function createSlackPluginRuntime(
       channelMappings: config.channelMappings,
       teamLinks: Object.values(config.teamLinks ?? {}),
       agentIdentities: Object.values(config.agentIdentities ?? {}),
+      dmEnabledAgents: Object.values(config.agentIdentities ?? {})
+        .filter((a) => a.dmEnabled)
+        .map((a) => ({
+          agentKey: a.agentKey,
+          agentName: a.agentName,
+          appId: a.appId ?? null,
+          socketConnected: agentDmSockets.get(a.agentKey)?.isConnected() ?? false,
+        })),
+      privateAssignments: bridge.listLocalAssignmentSummaries(),
       threadBindings: Object.keys(config.threadBindings ?? {}).length,
       digest: {
         enabled: config.digestEnabled,
@@ -1682,7 +1939,22 @@ export function createSlackPluginRuntime(
         .map((l) => `  Catch-up note: ${l.lastCoverageGap}`),
       `  Teammates:     ${
         summary.agentIdentities.length > 0
-          ? summary.agentIdentities.map((a) => `@${a.agentName} (${a.status})`).join(", ")
+          ? summary.agentIdentities
+              .map(
+                (a) =>
+                  `@${a.agentName} (${a.status}${a.dmEnabled ? ", DM on" : ""})`,
+              )
+              .join(", ")
+          : "none"
+      }`,
+      `  Private tasks: ${
+        summary.privateAssignments.length > 0
+          ? summary.privateAssignments
+              .map(
+                (a) =>
+                  `${a.assignmentId} @${a.agentName} [${a.status}] (${a.slackChannelLabel ?? a.slackChannelId})`,
+              )
+              .join(", ")
           : "none"
       }`,
       `  Approvals:     ${summary.approvals.enabled ? "on" : "off"}${summary.approvals.teamIds ? ` (teams: ${summary.approvals.teamIds.join(", ") || "none"})` : " (all teams)"}`,
@@ -2031,11 +2303,130 @@ export function createSlackPluginRuntime(
 
   async function handleClearTokensCli(): Promise<SlackCliResult> {
     socketClient.stop();
+    for (const dmClient of agentDmSockets.values()) {
+      dmClient.stop();
+    }
+    agentDmSockets.clear();
     await secretStore.clear();
     return {
       exitCode: 0,
       stdout: `Cleared stored Slack tokens (${secretStore.describeBackend()}) and disconnected Socket Mode.\n`,
     };
+  }
+
+  async function handleDmCli(args: string[]): Promise<SlackCliResult> {
+    const action = (args[0] ?? "status").trim().toLowerCase();
+    if (action === "status") {
+      const asJson = args.includes("--json");
+      const targetFilter = args[1] && !args[1].startsWith("-") ? args[1].trim() : undefined;
+      const tokens = await secretStore.load();
+      const identities = Object.values(config.agentIdentities ?? {}).filter((a) => {
+        if (a.status === "deleting") return false;
+        if (!targetFilter) return true;
+        const clean = targetFilter.replace(/^@/, "").toLowerCase();
+        return (
+          a.agentKey.toLowerCase() === clean ||
+          a.agentName.toLowerCase() === clean ||
+          a.sessionId?.toLowerCase() === clean
+        );
+      });
+      const rows = identities.map((a) => ({
+        agentKey: a.agentKey,
+        agentName: a.agentName,
+        teamName: a.teamName,
+        appId: a.appId ?? null,
+        dmEnabled: Boolean(a.dmEnabled),
+        hasAppToken: Boolean(tokens.agentTokens?.[a.agentKey]?.appToken),
+        socketConnected: agentDmSockets.get(a.agentKey)?.isConnected() ?? false,
+      }));
+      if (asJson) {
+        return { exitCode: 0, stdout: `${JSON.stringify(rows, null, 2)}\n` };
+      }
+      if (rows.length === 0) {
+        return { exitCode: 0, stdout: "No agent Slack identities found.\n" };
+      }
+      const lines = rows.map(
+        (r) =>
+          `@${r.agentName} (${r.agentKey})  dm=${r.dmEnabled ? "enabled" : "disabled"}  socket=${r.socketConnected ? "connected" : r.dmEnabled ? "connecting" : "off"}  app=${r.appId ?? "none"}`,
+      );
+      return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+    }
+
+    if (action === "enable") {
+      const agentRef = args[1]?.trim();
+      if (!agentRef) {
+        throw new Error(
+          "Usage: hq2 slack dm enable <agent> --app-token <xapp-...> [--bot-token <xoxb-...>] [--skip-manifest-update]",
+        );
+      }
+      let appToken: string | undefined;
+      let botToken: string | undefined;
+      let skipManifestUpdate = false;
+      for (let i = 2; i < args.length; i++) {
+        const flag = args[i]!;
+        if (flag === "--app-token") {
+          const val = args[++i];
+          if (!val) throw new Error("Missing value for --app-token.");
+          appToken = validateAppToken(val);
+        } else if (flag === "--bot-token") {
+          const val = args[++i];
+          if (!val) throw new Error("Missing value for --bot-token.");
+          botToken = validateBotToken(val);
+        } else if (flag === "--skip-manifest-update") {
+          skipManifestUpdate = true;
+        } else {
+          throw new Error(`Unknown dm enable option "${flag}".`);
+        }
+      }
+      if (!appToken) {
+        throw new Error(
+          "Enabling 1:1 DM inbox non-interactively requires --app-token <xapp-...> (or run `hq2 slack dm enable <agent>` in an interactive terminal).",
+        );
+      }
+      const updated = await bridge.enableAgentDm({
+        agentRef,
+        appToken,
+        botToken,
+        skipManifestUpdate,
+      });
+      await syncSocketConnection();
+      return {
+        exitCode: 0,
+        stdout: `Enabled 1:1 DM inbox for @${updated.agentName} (reused app ${updated.appId ?? "existing"}). Phone approvals remain strictly on @hq2 Hub DM.\n`,
+      };
+    }
+
+    if (action === "disable") {
+      const agentRef = args[1]?.trim();
+      if (!agentRef) {
+        throw new Error("Usage: hq2 slack dm disable <agent> [--no-manifest-update]");
+      }
+      const updateManifest = !args.includes("--no-manifest-update");
+      const updated = await bridge.disableAgentDm(agentRef, { updateManifest });
+      await syncSocketConnection();
+      return {
+        exitCode: 0,
+        stdout: `Disabled 1:1 DM inbox for @${updated.agentName} (channel identity preserved).\n`,
+      };
+    }
+
+    throw new Error("Usage: hq2 slack dm <enable <agent> | disable <agent> | status [<agent>] [--json]>");
+  }
+
+  async function handleAssignmentsCli(args: string[]): Promise<SlackCliResult> {
+    const asJson = args.includes("--json");
+    const summaries = bridge.listLocalAssignmentSummaries();
+    if (asJson) {
+      return { exitCode: 0, stdout: `${JSON.stringify(summaries, null, 2)}\n` };
+    }
+    if (summaries.length === 0) {
+      return { exitCode: 0, stdout: "No private Slack assignments recorded.\n" };
+    }
+    const lines = summaries.map(
+      (a) =>
+        `${a.assignmentId}  @${a.agentName}  [${a.status}]  ${a.kind === "dm" ? "DM" : (a.slackChannelLabel ?? a.slackChannelId)}  thread=${a.rootThreadTs}  ${a.deepLink}${a.lastError ? `  (${a.lastError})` : ""}`,
+    );
+    return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
   }
 
   async function handleThreadCli(args: string[]): Promise<SlackCliResult> {
@@ -2081,6 +2472,10 @@ export function createSlackPluginRuntime(
           return await handleThreadCli(rest);
         case "personas":
           return await handlePersonasCli(rest);
+        case "dm":
+          return await handleDmCli(rest);
+        case "assignments":
+          return await handleAssignmentsCli(rest);
         case "transport":
           return await handleTransportCli(rest);
         case "channels":
@@ -2108,6 +2503,8 @@ export function createSlackPluginRuntime(
               "  unlink <team>          Unlink an hq2 team from Slack",
               "  thread link <chId> <rootTs> <boardId>  Bind a pre-cutover Slack thread to its existing Board root & drain pending replies",
               "  personas [list|sync|delete]  Manage per-agent Slack Identity Apps",
+              "  dm <enable|disable|status>   Manage optional per-agent 1:1 DM inboxes (reuses existing Identity App)",
+              "  assignments [--json]         List private Slack thread/DM assignments locally",
               "  channels <subcommand>  Legacy Vercel Board <-> Slack sync mappings (add, remove, list, scaffold)",
               "  digest [--dry-run]     Preview or send the Needs-You digest DM now",
               "  test                   Verify Slack tokens with auth.test and send a test DM",
@@ -2157,6 +2554,13 @@ export function createSlackPluginRuntime(
         channelMappings: config.channelMappings,
         teamLinks: Object.values(config.teamLinks ?? {}),
         agentIdentities: Object.values(config.agentIdentities ?? {}),
+        privateAssignments: bridge.listLocalAssignmentSummaries(),
+        agentDmSockets: Object.fromEntries(
+          [...agentDmSockets.entries()].map(([k, client]) => [
+            k,
+            { connected: client.isConnected(), running: client.isRunning() },
+          ]),
+        ),
         pairingChallenge: config.pairingChallenge
           ? {
               code: config.pairingChallenge.code,
@@ -2437,6 +2841,71 @@ export function createSlackPluginRuntime(
       await bridge.catchUpLinkedChannels();
       return { ok: true };
     });
+
+    ctx.registerRpc("slack.deliverAssignmentVerdict", async (raw) => {
+      const p = (raw ?? {}) as {
+        assignmentId: string;
+        sessionId?: string;
+        text: string;
+        deliveryId?: string;
+      };
+      return await bridge.deliverPrivateAssignmentVerdict({
+        assignmentId: String(p.assignmentId ?? ""),
+        sessionId: typeof p.sessionId === "string" ? p.sessionId : undefined,
+        text: String(p.text ?? ""),
+        deliveryId: typeof p.deliveryId === "string" ? p.deliveryId : undefined,
+      });
+    });
+
+    ctx.registerRpc("slack.listAssignments", async () => {
+      return bridge.listLocalAssignmentSummaries();
+    });
+
+    ctx.registerRpc("slack.retryAssignmentVerdict", async (raw) => {
+      const p = (raw ?? {}) as { deliveryId: string };
+      return await bridge.reconcilePendingVerdict(String(p?.deliveryId ?? ""), {
+        allowRetryIfAbsent: true,
+        forceRetry: true,
+      });
+    });
+
+    ctx.registerRpc("slack.verifyAgentDmGrants", async (raw) => {
+      const p = (raw ?? {}) as { agentKey?: string; agentRef?: string; botToken?: string };
+      return await bridge.verifyAgentDmGrants(
+        String(p?.agentKey ?? p?.agentRef ?? ""),
+        typeof p?.botToken === "string" ? p.botToken : undefined,
+      );
+    });
+
+    ctx.registerRpc("slack.enableAgentDm", async (raw) => {
+      const p = (raw ?? {}) as {
+        agentRef: string;
+        appToken: string;
+        botToken?: string;
+        redirectUrls?: string[];
+        skipManifestUpdate?: boolean;
+        verifiedDmScopes?: boolean;
+      };
+      const updated = await bridge.enableAgentDm({
+        agentRef: String(p.agentRef ?? ""),
+        appToken: String(p.appToken ?? ""),
+        botToken: typeof p.botToken === "string" ? p.botToken : undefined,
+        redirectUrls: Array.isArray(p.redirectUrls) ? p.redirectUrls : undefined,
+        skipManifestUpdate: Boolean(p.skipManifestUpdate),
+        verifiedDmScopes: Boolean(p.verifiedDmScopes),
+      });
+      await syncSocketConnection();
+      return updated;
+    });
+
+    ctx.registerRpc("slack.disableAgentDm", async (raw) => {
+      const p = (raw ?? {}) as { agentRef: string; updateManifest?: boolean };
+      const updated = await bridge.disableAgentDm(String(p.agentRef ?? ""), {
+        updateManifest: p.updateManifest !== false,
+      });
+      await syncSocketConnection();
+      return updated;
+    });
   }
 
   async function activate(): Promise<void> {
@@ -2449,6 +2918,7 @@ export function createSlackPluginRuntime(
     ctx.handleCli("slack", async (args) => await handleCli(args));
     registerPluginRpcs();
 
+    await bridge.syncLocalAssignmentsToHost();
     await syncSocketConnection();
 
     await reconcilePendingInteractions();
@@ -2460,6 +2930,9 @@ export function createSlackPluginRuntime(
       }
       if (Object.keys(config.threadBindings ?? {}).length > 0) {
         await bridge.replayOutboundBoundThreads();
+      }
+      if (Object.keys(config.pendingOutboundVerdicts ?? {}).length > 0) {
+        await bridge.reconcileUncertainVerdicts();
       }
     }
 
@@ -2485,6 +2958,10 @@ export function createSlackPluginRuntime(
       unsubscribeEvents = null;
     }
     socketClient.stop();
+    for (const dmClient of agentDmSockets.values()) {
+      dmClient.stop();
+    }
+    agentDmSockets.clear();
   }
 
   return {
@@ -2493,6 +2970,9 @@ export function createSlackPluginRuntime(
     handleEvent,
     handleInteractive,
     handleEventsApi: (payload) => bridge.handleEventsApi(payload),
+    handleAgentDmEventsApi: (agentKey, payload) => bridge.handleAgentDmEventsApi(agentKey, payload),
+    deliverPrivateAssignmentVerdict: (params) => bridge.deliverPrivateAssignmentVerdict(params),
+    listLocalAssignmentSummaries: () => bridge.listLocalAssignmentSummaries(),
     catchUpLinkedChannels: () => bridge.catchUpLinkedChannels(),
     replayOutboundBoundThreads: () => bridge.replayOutboundBoundThreads(),
     reconcilePendingInteractions,
@@ -2500,6 +2980,8 @@ export function createSlackPluginRuntime(
     handleCli,
     getConfig: () => config,
     isSocketConnected: () => socketClient.isConnected(),
+    isAgentDmSocketConnected: (agentKey: string) =>
+      agentDmSockets.get(agentKey)?.isConnected() ?? false,
     bridge,
   };
 }

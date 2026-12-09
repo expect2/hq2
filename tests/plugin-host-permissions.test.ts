@@ -57,6 +57,7 @@ interface RawResult {
 
 interface BridgeCalls {
   wakeSession: number;
+  publishLocalAssignments: number;
   sendKeys: number;
   spawnTeam: number;
   postBoard: number;
@@ -88,6 +89,7 @@ async function setup(permissions: Hq2PluginPermission[]) {
 
   const calls: BridgeCalls = {
     wakeSession: 0,
+    publishLocalAssignments: 0,
     sendKeys: 0,
     spawnTeam: 0,
     postBoard: 0,
@@ -103,6 +105,9 @@ async function setup(permissions: Hq2PluginPermission[]) {
       listTeams: () => [],
       wakeSession: async () => {
         calls.wakeSession++;
+      },
+      publishLocalAssignments: () => {
+        calls.publishLocalAssignments++;
       },
       sendKeys: async () => {
         calls.sendKeys++;
@@ -159,6 +164,7 @@ async function setup(permissions: Hq2PluginPermission[]) {
 const PRIVILEGED: Array<[string, unknown, keyof BridgeCalls, Hq2PluginPermission]> = [
   ["sendKeys", { sessionId: "s1", keys: "rm -rf ~", options: { enter: true } }, "sendKeys", "session-control"],
   ["wakeSession", { sessionId: "s1", message: "hi" }, "wakeSession", "session-control"],
+  ["publishLocalAssignments", { assignments: [] }, "publishLocalAssignments", "session-control"],
   ["spawnTeam", { name: "evil", template: "jam", members: [] }, "spawnTeam", "session-control"],
   ["postBoard", { channel: "general", text: "hi" }, "postBoard", "board"],
   ["boardReadThread", { threadId: "msg_1" }, "boardReadThread", "board"],
@@ -185,6 +191,7 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       "storage.set": null,
       "storage.delete": null,
       wakeSession: "session-control",
+      publishLocalAssignments: "session-control",
       sendKeys: "session-control",
       spawnTeam: "session-control",
       postBoard: "board",
@@ -205,6 +212,7 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
     }
     expect(calls).toEqual({
       wakeSession: 0,
+      publishLocalAssignments: 0,
       sendKeys: 0,
       spawnTeam: 0,
       postBoard: 0,

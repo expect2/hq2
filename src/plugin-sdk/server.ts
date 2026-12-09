@@ -5,6 +5,7 @@ import type {
   CreateTeamParams,
   DaemonEvent,
   ExternalSessionCandidate,
+  LocalSlackAssignmentSummary,
   PendingInteractionSnapshotItem,
   PluginApprovalConfig,
   PluginApprovalResponse,
@@ -74,7 +75,19 @@ export interface ServerPluginContext {
   onSessionEvent(handler: (event: DaemonEvent) => void | Promise<void>): () => void;
   listSessions(): Promise<AgentSession[]>;
   listTeams(): Promise<Team[]>;
-  wakeSession(sessionId: string, message: string): Promise<void>;
+  wakeSession(
+    sessionId: string,
+    message: string,
+    options?: {
+      threadId?: string;
+      channel?: string;
+      assignmentId?: string;
+      sourceMessageId?: string;
+      isHuman?: boolean;
+    },
+  ): Promise<void>;
+  /** Publishes privacy-safe operator-local assignment summaries to hq2d (requires approved `"session-control"` permission). */
+  publishLocalAssignments?(assignments: LocalSlackAssignmentSummary[]): Promise<void>;
   sendKeys(sessionId: string, keys: string, options?: { literal?: boolean; enter?: boolean }): Promise<void>;
   spawnTeam(params: CreateTeamParams): Promise<Team>;
   postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;

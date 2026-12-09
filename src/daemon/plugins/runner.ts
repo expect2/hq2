@@ -113,9 +113,14 @@ const ctx: ServerPluginContext = {
     return callHost("listTeams");
   },
 
-  wakeSession(sessionId, message) {
+  wakeSession(sessionId, message, options) {
     assertPermission("session-control", "wakeSession");
-    return callHost("wakeSession", { sessionId, message });
+    return callHost("wakeSession", { sessionId, message, options });
+  },
+
+  publishLocalAssignments(assignments) {
+    assertPermission("session-control", "publishLocalAssignments");
+    return callHost("publishLocalAssignments", { assignments });
   },
 
   sendKeys(sessionId, keys, options) {

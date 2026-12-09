@@ -128,9 +128,86 @@ export interface SlackAgentIdentity {
   botId?: string;
   status: SlackAgentIdentityStatus;
   joinedChannelIds?: string[];
+  dmEnabled?: boolean;
+  dmEnabledAt?: string;
   lastError?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type SlackPrivateAssignmentStatus =
+  | "active"
+  | "muted"
+  | "delivery_unavailable"
+  | "uncertain_delivery";
+
+export interface SlackPrivateAssignmentDeliveryReceipt {
+  deliveryId: string;
+  status: "submitting" | "delivered" | "uncertain_delivery" | "delivery_unavailable";
+  slackTs?: string;
+  textHash: string;
+  lastError?: string;
+  updatedAt: string;
+}
+
+export interface SlackPrivateAssignment {
+  assignmentId: string;
+  kind: "channel" | "dm";
+  targetSessionId: string;
+  agentKey?: string;
+  agentName: string;
+  workspaceTeamId: string;
+  slackChannelId: string;
+  slackChannelLabel?: string;
+  rootThreadTs: string;
+  status: SlackPrivateAssignmentStatus;
+  activeHumanUserIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastSlackTs?: string;
+  lastTurnId?: string;
+  lastDeliveryReceipt?: SlackPrivateAssignmentDeliveryReceipt;
+  /** Operator-local copy retained on uncertain/unavailable delivery (never leaked to Board/other channels). */
+  lastUndeliveredVerdict?: {
+    deliveryId: string;
+    text: string;
+    createdAt: string;
+    reason?: string;
+  };
+}
+
+export interface SlackPendingOutboundVerdict {
+  deliveryId: string;
+  assignmentId: string;
+  workspaceTeamId: string;
+  slackChannelId: string;
+  rootThreadTs: string;
+  agentKey?: string;
+  botUserId?: string;
+  botId?: string;
+  text: string;
+  textHash: string;
+  status: "submitting" | "delivered" | "uncertain_delivery" | "delivery_unavailable";
+  slackTs?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SlackLocalAssignmentSummary {
+  assignmentId: string;
+  kind: "channel" | "dm";
+  workspaceTeamId: string;
+  slackChannelId: string;
+  slackChannelLabel?: string;
+  rootThreadTs: string;
+  targetSessionId: string;
+  agentKey?: string;
+  agentName: string;
+  status: SlackPrivateAssignmentStatus;
+  deepLink: string;
+  updatedAt: string;
+  lastError?: string;
 }
 
 export interface SlackThreadBinding {
@@ -160,6 +237,9 @@ export interface SlackInboundDelivery {
   text?: string;
   boardChannel?: string;
   teamIdRef?: string;
+  kind?: "linked_channel" | "private_assignment" | "dm_assignment";
+  assignmentId?: string;
+  targetSessionId?: string;
   idempotencyKey?: string;
   status: SlackInboundDeliveryStatus;
   hq2MessageId?: string;
@@ -251,6 +331,10 @@ export interface SlackPluginConfig {
   inboundDeliveries?: Record<string, SlackInboundDelivery>;
   /** Write-ahead outbound delivery ledger keyed by `hq2MessageId`. */
   outboundDeliveries?: Record<string, SlackOutboundDelivery>;
+  /** Durable unlinked private channel / 1:1 DM assignments keyed by `assignmentId` (`priv_<hash>`). */
+  privateAssignments?: Record<string, SlackPrivateAssignment>;
+  /** Write-ahead outbound verdict reconciliation ledger keyed by `deliveryId`. */
+  pendingOutboundVerdicts?: Record<string, SlackPendingOutboundVerdict>;
   /** Short-lived operator pairing challenge. */
   pairingChallenge?: SlackPairingChallenge;
 }
@@ -365,6 +449,15 @@ export type SlackDaemonEvent =
       teamId?: string;
     }
   | {
+      type: "assignment.reply";
+      pluginId?: string;
+      assignmentId: string;
+      sessionId: string;
+      text: string;
+      deliveryId?: string;
+      createdAt?: string;
+    }
+  | {
       type: "snapshot" | "host.updated" | "board.activity" | "notice";
     };
 
@@ -387,6 +480,18 @@ export interface SlackPluginHostContext {
   listPendingInteractions(): Promise<SlackPendingInteractionItem[]>;
   listSessions?(): Promise<SlackAgentSessionInfo[]>;
   listTeams?(): Promise<SlackTeamInfo[]>;
+  wakeSession?(
+    sessionId: string,
+    message: string,
+    options?: {
+      threadId?: string;
+      channel?: string;
+      assignmentId?: string;
+      sourceMessageId?: string;
+      isHuman?: boolean;
+    },
+  ): Promise<void>;
+  publishLocalAssignments?(assignments: SlackLocalAssignmentSummary[]): Promise<void>;
   boardReadThread?(
     threadId: string,
     options?: { tail?: number; after?: string },

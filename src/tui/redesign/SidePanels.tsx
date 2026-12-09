@@ -1,7 +1,14 @@
 import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRenderable } from "@opentui/core";
 import { useRenderer } from "@opentui/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
-import type { AgentSession, BoardMessage, BoardThread, PendingWorkCleanupRequest } from "../../shared/protocol.js";
+import type {
+  AgentSession,
+  BoardMessage,
+  BoardThread,
+  LocalSlackAssignmentSummary,
+  PendingWorkCleanupRequest,
+  SlackPrivateAssignmentStatus,
+} from "../../shared/protocol.js";
 import type { ThreadPageResolution } from "../../pages/types.js";
 import type { ResolvedPointPerson } from "../../shared/workspace.js";
 import type { ArtifactCardAction, ArtifactSummary } from "../../shared/artifacts.js";
@@ -1173,6 +1180,9 @@ export interface AgentsDrawerProps {
   /** Live pending worktree cleanup decisions for helpers in this drawer. */
   pendingWorkCleanups?: readonly PendingWorkCleanupRequest[];
   onReviewWorkCleanup?: (request: PendingWorkCleanupRequest) => void;
+  /** Operator-local privacy-safe private Slack assignments (channel label/ID, agent, status, deep link — zero message text). */
+  slackAssignments?: readonly LocalSlackAssignmentSummary[];
+  onOpenSlackLink?: (url: string) => void;
   pointPersonId?: string;
   pointPersonDetails?: ResolvedPointPerson;
   selectedIndex: number;
@@ -1186,6 +1196,84 @@ export interface AgentsDrawerProps {
   onClose: () => void;
 }
 
+export function formatSlackAssignmentStatus(status: SlackPrivateAssignmentStatus): {
+  label: string;
+  color: string;
+} {
+  switch (status) {
+    case "active":
+      return { label: "active", color: T.working };
+    case "muted":
+      return { label: "muted", color: T.muted };
+    case "uncertain_delivery":
+      return { label: "uncertain delivery", color: T.warn };
+    case "delivery_unavailable":
+      return { label: "delivery unavailable", color: T.danger };
+  }
+}
+
+export const SlackAssignmentRow = memo(function SlackAssignmentRow(props: {
+  assignment: LocalSlackAssignmentSummary;
+  width: number;
+  selected?: boolean;
+  onOpenLink?: (url: string) => void;
+}) {
+  const { assignment, width, selected = false, onOpenLink } = props;
+  const innerW = Math.max(16, width - 4);
+  const badge = formatSlackAssignmentStatus(assignment.status);
+  const where =
+    assignment.kind === "dm"
+      ? `DM @${assignment.agentName}`
+      : assignment.slackChannelLabel
+        ? `#${assignment.slackChannelLabel.replace(/^#/, "")}`
+        : assignment.slackChannelId;
+  const headerText = `${where} · @${assignment.agentName}`;
+  const linkLabel = "Open in Slack ↗";
+  const detailText = assignment.lastError
+    ? assignment.lastError
+    : `${assignment.assignmentId} · ${assignment.slackChannelId}`;
+
+  return (
+    <box
+      flexDirection="column"
+      width={Math.max(16, width - 2)}
+      marginLeft={1}
+      marginBottom={1}
+      paddingLeft={1}
+      paddingRight={1}
+      backgroundColor={selected ? T.selection : T.elevated}
+      onMouseDown={() => onOpenLink?.(assignment.deepLink)}
+    >
+      <box height={1} flexDirection="row" justifyContent="space-between">
+        <text wrapMode="none">
+          <span fg={selected ? T.focus : badge.color}>● </span>
+          <span fg={T.ink}>
+            <b>{truncateToWidth(headerText, Math.max(8, innerW - displayWidth(badge.label) - 4))}</b>
+          </span>
+        </text>
+        <text fg={badge.color} wrapMode="none">
+          {badge.label}
+        </text>
+      </box>
+      <box height={1} paddingLeft={2} flexDirection="row" justifyContent="space-between">
+        <text fg={T.dim} wrapMode="none">
+          {truncateToWidth(detailText, Math.max(8, innerW - displayWidth(linkLabel) - 4))}
+        </text>
+        <text
+          fg={T.focus}
+          wrapMode="none"
+          onMouseDown={(event) => {
+            event.stopPropagation();
+            onOpenLink?.(assignment.deepLink);
+          }}
+        >
+          {linkLabel}
+        </text>
+      </box>
+    </box>
+  );
+});
+
 export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps) {
   const {
     width,
@@ -1194,6 +1282,7 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
     channelTitle,
     members,
     helpers = [],
+    slackAssignments = [],
     pointPersonId,
     pointPersonDetails,
     selectedIndex,
@@ -1202,6 +1291,11 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
   } = props;
   const innerW = Math.max(20, width - 4);
   const visibleHelpers = helpers.filter((h) => h.kind === "work" && Boolean(h.work));
+  const memberIds = new Set(members.map((m) => m.id));
+  const visibleSlackAssignments =
+    memberIds.size > 0
+      ? slackAssignments.filter((a) => memberIds.has(a.targetSessionId))
+      : slackAssignments;
 
   return (
     <box flexDirection="column" width={width} height={height} backgroundColor={T.pane}>
@@ -1469,6 +1563,28 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
                     </text>
                   </box>
                 </box>
+              );
+            })}
+          </box>
+        ) : null}
+        {visibleSlackAssignments.length > 0 ? (
+          <box flexDirection="column" marginTop={1}>
+            <box height={1} paddingLeft={2} marginBottom={1}>
+              <text fg={T.muted} wrapMode="none">
+                PRIVATE SLACK ASSIGNMENTS ({visibleSlackAssignments.length})
+              </text>
+            </box>
+            {visibleSlackAssignments.map((assignment, sIdx) => {
+              const rowIdx = 1 + members.length + visibleHelpers.length + sIdx;
+              const isSel = focused && selectedIndex === rowIdx;
+              return (
+                <SlackAssignmentRow
+                  key={assignment.assignmentId}
+                  assignment={assignment}
+                  width={width}
+                  selected={isSel}
+                  onOpenLink={props.onOpenSlackLink}
+                />
               );
             })}
           </box>

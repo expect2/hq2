@@ -146,7 +146,11 @@ import {
 import { createFileReadStateStore } from "../tui/redesign/read-state.js";
 import { WatchAgentView } from "./watch.js";
 import { runPageCli } from "./page.js";
-import { runSlackPersonasSyncWizard, runSlackSetupWizard } from "./slack-wizard.js";
+import {
+  runSlackAgentDmEnableWizard,
+  runSlackPersonasSyncWizard,
+  runSlackSetupWizard,
+} from "./slack-wizard.js";
 import { mount } from "../tui/session.js";
 
 export async function runCli(argv: string[]): Promise<void> {
@@ -847,6 +851,41 @@ export async function runCli(argv: string[]): Promise<void> {
         break;
       }
 
+      case "assignment": {
+        const sub = (rest[0] ?? "").trim().toLowerCase();
+        if (sub !== "reply") {
+          throw new Error("Usage: hq2 assignment reply <assignmentId> <message...>");
+        }
+        const assignmentId = rest[1]?.trim() ?? "";
+        const msgParts: string[] = [];
+        let deliveryId: string | undefined;
+        for (let i = 2; i < rest.length; i++) {
+          const arg = rest[i]!;
+          if (arg === "--delivery-id") {
+            deliveryId = rest[++i]?.trim();
+            if (!deliveryId) throw new Error("Missing value for --delivery-id.");
+          } else {
+            msgParts.push(arg);
+          }
+        }
+        const text = msgParts.join(" ").trim();
+        if (!assignmentId || !text) {
+          throw new Error("Usage: hq2 assignment reply <assignmentId> <message...>");
+        }
+        const callerSessionId = process.env.HQ2_SESSION_ID?.trim() ?? "";
+        if (!callerSessionId) {
+          throw new Error("hq2 assignment reply must be run from an active hq2 agent session (HQ2_SESSION_ID required).");
+        }
+        const res = await client.call<Record<string, unknown>>("assignment.reply", {
+          assignmentId,
+          callerSessionId,
+          text,
+          ...(deliveryId ? { deliveryId } : {}),
+        });
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        break;
+      }
+
       case "slack": {
         const callerSessionId =
           process.env.HQ2_SESSION_ID?.trim() ||
@@ -889,6 +928,22 @@ export async function runCli(argv: string[]): Promise<void> {
         if (sub === "personas" && subArgs[0]?.trim().toLowerCase() === "sync" && process.stdin.isTTY) {
           await runSlackPersonasSyncWizard({
             client,
+            openUrl: openUrlInDefaultBrowser,
+          });
+          break;
+        }
+        if (
+          sub === "dm" &&
+          subArgs[0]?.trim().toLowerCase() === "enable" &&
+          subArgs[1]?.trim() &&
+          !subArgs.includes("--app-token") &&
+          !subArgs.includes("--help") &&
+          !subArgs.includes("-h") &&
+          process.stdin.isTTY
+        ) {
+          await runSlackAgentDmEnableWizard({
+            client,
+            agentRef: subArgs[1]!.trim(),
             openUrl: openUrlInDefaultBrowser,
           });
           break;
