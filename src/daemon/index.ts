@@ -2089,6 +2089,7 @@ export class Hq2Daemon {
         status: "dispatched",
         updatedAt: nowIso,
       };
+      this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
     }
     this.pruneRoleMessageAssignments();
     this.saveState();

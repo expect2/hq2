@@ -342,6 +342,21 @@ export class WorkspaceStore {
     return full;
   }
 
+  /**
+   * Clears the write-ahead `roleDelivery` flag on a local message once delivery has been
+   * acknowledged/dispatched so old messages are never re-hydrated after `roleMessageAssignments`
+   * prunes past its bounded cap.
+   */
+  clearLocalMessageRoleDelivery(conversationId: string, messageId: string): boolean {
+    const store = this.state.localConversations[conversationId];
+    if (!store) return false;
+    const msg = store.messages.find((m) => m.id === messageId);
+    if (!msg || !msg.roleDelivery) return false;
+    delete msg.roleDelivery;
+    this.save();
+    return true;
+  }
+
   /** Look up a local thread (`local_...`) across all local conversations. */
   findLocalThread(threadId: string): {
     conversationId: string;
