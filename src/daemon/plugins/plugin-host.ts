@@ -6,6 +6,8 @@ import type { PromptTransformContext } from "../../plugin-sdk/server.js";
 import { getHq2Paths } from "../../shared/paths.js";
 import type {
   AgentSession,
+  BoardMessage,
+  BoardThread,
   CreateTeamParams,
   DaemonEvent,
   ExternalSessionCandidate,
@@ -54,6 +56,24 @@ export interface PluginHostBridge {
   ): Promise<void>;
   spawnTeam(params: CreateTeamParams): Promise<Team>;
   postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;
+  boardReadThread?: (
+    threadId: string,
+    options?: { tail?: number; after?: string },
+  ) => Promise<BoardThread | null>;
+  boardPost?: (params: {
+    channel: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+    idempotencyKey?: string;
+  }) => Promise<BoardMessage | null>;
+  boardReply?: (params: {
+    threadId: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+    idempotencyKey?: string;
+  }) => Promise<BoardMessage | null>;
   respondApprovalOnce?: (params: {
     sessionId: string;
     interactionId: string;
@@ -90,6 +110,9 @@ export const WORKER_CALL_PERMISSIONS: Readonly<Record<string, Hq2PluginPermissio
     sendKeys: "session-control",
     spawnTeam: "session-control",
     postBoard: "board",
+    boardReadThread: "board",
+    boardPost: "board",
+    boardReply: "board",
     respondApprovalOnce: "approval-control",
   });
 
@@ -384,10 +407,25 @@ export class PluginHost {
     throw new Error(`No active plugin handles "hq2 x ${subcommand}".`);
   }
 
-  async invokePluginRpc(pluginId: string, method: string, params: unknown): Promise<unknown> {
+  async invokePluginRpc(
+    pluginId: string,
+    method: string,
+    params: unknown,
+    options?: { callerSessionId?: string },
+  ): Promise<unknown> {
+    const callerSessionId = options?.callerSessionId?.trim();
+    if (callerSessionId && pluginId.trim().toLowerCase() === "slack") {
+      throw new Error(OPERATOR_ONLY_PLUGIN_CLI_ERROR);
+    }
     const rec = this.records.get(pluginId);
     if (!rec || rec.state !== "active" || !rec.worker) {
       throw new Error(`Plugin "${pluginId}" is not active on daemon.`);
+    }
+    const hasApprovalControl =
+      rec.entry.approvedPermissions.includes("approval-control") ||
+      rec.manifest.permissions.includes("approval-control");
+    if (callerSessionId && hasApprovalControl) {
+      throw new Error(OPERATOR_ONLY_PLUGIN_CLI_ERROR);
     }
     return this.callWorker(rec, "rpc", { method, params });
   }
@@ -737,6 +775,51 @@ export class PluginHost {
         const p = params as { channel: string; text: string; labels?: Record<string, string> };
         await this.bridge.postBoard(p.channel, p.text, p.labels);
         return { ok: true };
+      }
+      case "boardReadThread": {
+        if (!this.bridge.boardReadThread) {
+          return null;
+        }
+        const p = params as { threadId: string; options?: { tail?: number; after?: string } };
+        return await this.bridge.boardReadThread(String(p?.threadId ?? ""), p?.options);
+      }
+      case "boardPost": {
+        if (!this.bridge.boardPost) {
+          throw new Error("boardPost host bridge is unavailable on this daemon.");
+        }
+        const p = params as {
+          channel: string;
+          text: string;
+          labels?: Record<string, string>;
+          asProfile?: string;
+          idempotencyKey?: string;
+        };
+        return await this.bridge.boardPost({
+          channel: String(p?.channel ?? ""),
+          text: String(p?.text ?? ""),
+          labels: p?.labels,
+          asProfile: p?.asProfile,
+          idempotencyKey: p?.idempotencyKey,
+        });
+      }
+      case "boardReply": {
+        if (!this.bridge.boardReply) {
+          throw new Error("boardReply host bridge is unavailable on this daemon.");
+        }
+        const p = params as {
+          threadId: string;
+          text: string;
+          labels?: Record<string, string>;
+          asProfile?: string;
+          idempotencyKey?: string;
+        };
+        return await this.bridge.boardReply({
+          threadId: String(p?.threadId ?? ""),
+          text: String(p?.text ?? ""),
+          labels: p?.labels,
+          asProfile: p?.asProfile,
+          idempotencyKey: p?.idempotencyKey,
+        });
       }
       case "respondApprovalOnce": {
         if (!this.bridge.respondApprovalOnce) {

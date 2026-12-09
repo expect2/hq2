@@ -320,7 +320,7 @@ export class DirectBoardHttpClient {
   private async requestJson(
     url: string,
     token: string,
-    init?: { method?: string; body?: unknown; asProfile?: string },
+    init?: { method?: string; body?: unknown; asProfile?: string; idempotencyKey?: string },
   ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> {
     const headers: Record<string, string> = {
       authorization: `Bearer ${token}`,
@@ -330,6 +330,9 @@ export class DirectBoardHttpClient {
     }
     if (init?.asProfile?.trim()) {
       headers["x-board-profile"] = init.asProfile.trim();
+    }
+    if (init?.idempotencyKey?.trim()) {
+      headers["idempotency-key"] = init.idempotencyKey.trim();
     }
 
     const res = await this.fetchImpl(url, {
@@ -554,17 +557,22 @@ export class DirectBoardHttpClient {
       text: string;
       asProfile?: string;
       labels?: Record<string, string>;
+      idempotencyKey?: string;
     },
   ): Promise<BoardMessage | null> {
     const api = parseVercelBoardApiUrl(boardUrl);
     if (!api) return null;
 
     const channel = normalizeChannelName(params.channel);
+    const idempotencyKey = params.idempotencyKey?.trim();
     const body: Record<string, unknown> = {
-      operationId: randomUUID(),
+      operationId: idempotencyKey || randomUUID(),
       channel,
       text: params.text.trim(),
     };
+    if (idempotencyKey) {
+      body.idempotencyKey = idempotencyKey;
+    }
     if (params.labels && Object.keys(params.labels).length > 0) {
       body.labels = params.labels;
     }
@@ -573,16 +581,34 @@ export class DirectBoardHttpClient {
       method: "POST",
       body,
       asProfile: params.asProfile,
+      idempotencyKey,
     });
-    if (!res.ok || !res.data) return null;
+    if (!res.ok || !res.data) {
+      if (idempotencyKey) {
+        throw new Error(
+          `Direct Board HTTP post failed with ambiguous status ${res.status || "unknown"}`,
+        );
+      }
+      return null;
+    }
 
     const rawMsg =
       (res.data.message && typeof res.data.message === "object" ? res.data.message : null) ??
       (typeof res.data.id === "string" ? res.data : null);
-    if (!rawMsg) return null;
+    if (!rawMsg) {
+      if (idempotencyKey) {
+        throw new Error("Direct Board HTTP post returned an unreadable receipt body.");
+      }
+      return null;
+    }
 
     const msg = normalizeHttpMessage(rawMsg, { channel });
-    if (!msg) return null;
+    if (!msg) {
+      if (idempotencyKey) {
+        throw new Error("Direct Board HTTP post returned an unnormalizable receipt body.");
+      }
+      return null;
+    }
     if (params.asProfile && !msg.by?.profile) {
       msg.by = { ...(msg.by ?? {}), profile: params.asProfile };
     }
@@ -637,6 +663,7 @@ export class DirectBoardHttpClient {
         method: "POST",
         body,
         asProfile: params.asProfile,
+        idempotencyKey,
       },
     );
 

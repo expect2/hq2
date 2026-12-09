@@ -145,6 +145,7 @@ import {
 } from "../tui/redesign/WorkspaceApp.js";
 import { createFileReadStateStore } from "../tui/redesign/read-state.js";
 import { WatchAgentView } from "./watch.js";
+import { runSlackPersonasSyncWizard, runSlackSetupWizard } from "./slack-wizard.js";
 import { mount } from "../tui/session.js";
 
 export async function runCli(argv: string[]): Promise<void> {
@@ -837,6 +838,70 @@ export async function runCli(argv: string[]): Promise<void> {
           );
         }
         await handleBoard(client, rest);
+        break;
+      }
+
+      case "slack": {
+        const callerSessionId =
+          process.env.HQ2_SESSION_ID?.trim() ||
+          process.env.HQ2_BOARD_PROFILE?.trim() ||
+          (process.env.HQ2_SESSION_KIND?.trim()
+            ? `kind:${process.env.HQ2_SESSION_KIND.trim().toLowerCase()}`
+            : undefined);
+        if (callerSessionId && !isReadOnlyApprovalPluginCliArgs(rest)) {
+          throw new Error(OPERATOR_ONLY_PLUGIN_CLI_ERROR);
+        }
+        const sub = (rest[0] ?? "help").trim().toLowerCase();
+        const subArgs = rest.slice(1);
+        const nonInteractiveSetupFlags = new Set([
+          "--user",
+          "--bot-token",
+          "--app-token",
+          "--tokens-stdin",
+          "--tokens-file",
+          "--delete-tokens-file",
+          "--connector",
+          "--board-name",
+          "--board-scope",
+          "--map",
+          "--scaffold-dir",
+          "--digest",
+          "--app-name",
+          "--help",
+          "-h",
+        ]);
+        const hasFlagSetupArgs = subArgs.some((a) => nonInteractiveSetupFlags.has(a));
+        if (sub === "setup" && !hasFlagSetupArgs) {
+          const autoApproveInstall = subArgs.includes("--yes") || subArgs.includes("-y");
+          await runSlackSetupWizard({
+            client,
+            openUrl: openUrlInDefaultBrowser,
+            autoApproveInstall,
+          });
+          break;
+        }
+        if (sub === "personas" && subArgs[0]?.trim().toLowerCase() === "sync" && process.stdin.isTTY) {
+          await runSlackPersonasSyncWizard({
+            client,
+            openUrl: openUrlInDefaultBrowser,
+          });
+          break;
+        }
+        const forwardedArgs =
+          sub === "channels" && subArgs[0]?.trim().toLowerCase() === "scaffold"
+            ? rest.filter((a) => a !== "--cloud-sync")
+            : rest;
+        const res = await client.call<{ exitCode: number; stdout: string; stderr: string }>(
+          "plugin.cli",
+          {
+            subcommand: "slack",
+            args: forwardedArgs,
+            ...(callerSessionId ? { callerSessionId } : {}),
+          },
+        );
+        if (res.stdout) process.stdout.write(`${res.stdout}${res.stdout.endsWith("\n") ? "" : "\n"}`);
+        if (res.stderr) process.stderr.write(`${res.stderr}${res.stderr.endsWith("\n") ? "" : "\n"}`);
+        if (res.exitCode !== 0) process.exitCode = res.exitCode;
         break;
       }
 
@@ -3941,6 +4006,7 @@ Usage:
   hq2 template ls | edit | init | reset <name>         Manage team templates & system prompts
   hq2 plugin install <spec> [--link] [--yes]           Install GitHub/local plugin (40-char SHA)
   hq2 plugin init | list | update | disable | remove   Manage plugins
+  hq2 slack setup | status | link | personas | test    Connect Slack channels, teammate identities & phone approvals
   hq2 x <subcommand> [args...]                         Run plugin-contributed agent CLI command
   hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
   hq2 daemon [--stdio] [--ide2-bin <path>]             Run the hq2d supervisor daemon

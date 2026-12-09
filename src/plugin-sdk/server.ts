@@ -1,5 +1,7 @@
 import type {
   AgentSession,
+  BoardMessage,
+  BoardThread,
   CreateTeamParams,
   DaemonEvent,
   ExternalSessionCandidate,
@@ -76,6 +78,27 @@ export interface ServerPluginContext {
   sendKeys(sessionId: string, keys: string, options?: { literal?: boolean; enter?: boolean }): Promise<void>;
   spawnTeam(params: CreateTeamParams): Promise<Team>;
   postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;
+  /** Reads a Board or local thread by ID (requires approved `"board"` permission). */
+  boardReadThread(
+    threadId: string,
+    options?: { tail?: number; after?: string },
+  ): Promise<BoardThread | null>;
+  /** Posts a new root Board or local conversation message and returns the posted message (requires approved `"board"` permission). */
+  boardPost(params: {
+    channel: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+    idempotencyKey?: string;
+  }): Promise<BoardMessage | null>;
+  /** Replies inside an existing Board or local thread and returns the posted message (requires approved `"board"` permission). */
+  boardReply(params: {
+    threadId: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+    idempotencyKey?: string;
+  }): Promise<BoardMessage | null>;
   /**
    * Answers a live single-action permission interaction strictly by `interactionId`
    * (requires approved `"approval-control"` permission and fails closed on broad scope, off-switch, or team allowlist).

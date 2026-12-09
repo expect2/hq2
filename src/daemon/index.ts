@@ -699,6 +699,18 @@ export class Hq2Daemon {
         postBoard: async (channel, text, labels) => {
           await this.boardRouter.postMessage({ channel, text, asProfile: "hq2", labels });
         },
+        boardReadThread: (threadId, opts) => this.readBoardThread(threadId, opts),
+        boardPost: (params) =>
+          this.postBoardMessage(params.channel, params.text, params.labels, {
+            asProfile: params.asProfile,
+            idempotencyKey: params.idempotencyKey,
+          }),
+        boardReply: (params) =>
+          this.replyBoardThread(params.threadId, params.text, {
+            asProfile: params.asProfile,
+            labels: params.labels,
+            idempotencyKey: params.idempotencyKey,
+          }),
         respondApprovalOnce: (params) => this.respondApprovalOnceFromPlugin(params),
         getPluginApprovalConfig: () => this.getPluginApprovalConfig(),
         listPendingInteractions: () => this.listPendingInteractions(),
@@ -3580,6 +3592,7 @@ export class Hq2Daemon {
     conversationId: string;
     text: string;
     threadId?: string;
+    labels?: Record<string, string>;
   }): Promise<{
     message: import("../shared/workspace.js").LocalConversationMessage;
     deliveredSessionIds: string[];
@@ -3620,10 +3633,18 @@ export class Hq2Daemon {
         threadId: rootThreadId,
         parentId: rootThreadId,
         text,
+        labels: params.labels,
         by: { name: "you" },
       });
       this.broadcast({ type: "local.reply", conversationId: convId, message: msg });
       this.broadcast({ type: "board.activity", channel: helperChannel, threadId: rootThreadId });
+      this.broadcast({
+        type: "board.message_posted",
+        channel: helperChannel,
+        threadId: rootThreadId,
+        message: msg,
+        exportable: this.isBoardMessageExportable(msg),
+      });
       await this.handleSingleHelperThreadMessage(msg);
       this.broadcastSnapshot();
       const activeWork = this.state.sessions.find(
@@ -3724,6 +3745,7 @@ export class Hq2Daemon {
       threadId: params.threadId,
       parentId: params.threadId,
       text,
+      labels: params.labels,
       by: { name: "you" },
       ...(isRoleDeliveryPost ? { roleDelivery: { conversationId: convId, channel } } : {}),
     });
@@ -3900,6 +3922,13 @@ export class Hq2Daemon {
     );
 
     this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
+    this.broadcast({
+      type: "board.message_posted",
+      channel,
+      threadId: rootThreadId,
+      message: msg,
+      exportable: this.isBoardMessageExportable(msg),
+    });
     this.broadcastSnapshot();
     const hq2Delivery = {
       deliveredSessionIds,
@@ -8146,6 +8175,13 @@ export class Hq2Daemon {
         channel: msg.channel,
         threadId: tid,
       });
+      this.broadcast({
+        type: "board.message_posted",
+        channel: msg.channel,
+        threadId: tid,
+        message: msg,
+        exportable: this.isBoardMessageExportable(msg),
+      });
     }
     if (res.candidateMessages?.length) {
       await this.handleHelperThreadMessages(res.candidateMessages).catch(() => {});
@@ -11837,9 +11873,22 @@ export class Hq2Daemon {
           text,
           asProfile: "hq2",
           noSync: true,
+          labels: { hq2_no_sync: "true" },
         });
         if (posted) {
+          const stamped: BoardMessage = {
+            ...posted,
+            noSync: true,
+            labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+          };
           this.broadcast({ type: "board.activity", channel: team.boardChannel, threadId: targetThread });
+          this.broadcast({
+            type: "board.message_posted",
+            channel: team.boardChannel,
+            threadId: targetThread,
+            message: stamped,
+            exportable: false,
+          });
         }
       } else {
         const posted = await this.boardRouter.postMessage({
@@ -11847,9 +11896,22 @@ export class Hq2Daemon {
           text,
           asProfile: "hq2",
           noSync: true,
+          labels: { hq2_no_sync: "true" },
         });
         if (posted) {
+          const stamped: BoardMessage = {
+            ...posted,
+            noSync: true,
+            labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+          };
           this.broadcast({ type: "board.activity", channel: team.boardChannel, threadId: posted.id });
+          this.broadcast({
+            type: "board.message_posted",
+            channel: team.boardChannel,
+            threadId: posted.id,
+            message: stamped,
+            exportable: false,
+          });
         }
       }
     } catch {
@@ -11943,8 +12005,20 @@ export class Hq2Daemon {
         try {
           const targetThread = this.resolveTeamThreadForNotice(team, opts.originThreadId);
           const posted = targetThread
-            ? await this.boardRouter.replyToThread({ threadId: targetThread, text, asProfile: "hq2", noSync: true })
-            : await this.boardRouter.postMessage({ channel: team.boardChannel, text, asProfile: "hq2", noSync: true });
+            ? await this.boardRouter.replyToThread({
+                threadId: targetThread,
+                text,
+                asProfile: "hq2",
+                noSync: true,
+                labels: { hq2_no_sync: "true" },
+              })
+            : await this.boardRouter.postMessage({
+                channel: team.boardChannel,
+                text,
+                asProfile: "hq2",
+                noSync: true,
+                labels: { hq2_no_sync: "true" },
+              });
           const threadId = targetThread ?? posted?.id;
           if (threadId) {
             this.quotaManager.saveDeferred(session.id, {
@@ -11954,6 +12028,19 @@ export class Hq2Daemon {
               handoffThreadId: threadId,
             });
             this.broadcast({ type: "board.activity", channel: team.boardChannel, threadId });
+            if (posted) {
+              this.broadcast({
+                type: "board.message_posted",
+                channel: team.boardChannel,
+                threadId,
+                message: {
+                  ...posted,
+                  noSync: true,
+                  labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+                },
+                exportable: false,
+              });
+            }
           }
         } catch {
           // Non-fatal
@@ -12039,12 +12126,14 @@ export class Hq2Daemon {
               text: noticeText,
               asProfile: "hq2",
               noSync: true,
+              labels: { hq2_no_sync: "true" },
             })
           : await this.boardRouter.postMessage({
               channel: team.boardChannel,
               text: noticeText,
               asProfile: "hq2",
               noSync: true,
+              labels: { hq2_no_sync: "true" },
             });
         handoffThreadId = targetThread ?? posted?.id;
         if (handoffThreadId) {
@@ -12059,6 +12148,19 @@ export class Hq2Daemon {
             channel: team.boardChannel,
             threadId: handoffThreadId,
           });
+          if (posted) {
+            this.broadcast({
+              type: "board.message_posted",
+              channel: team.boardChannel,
+              threadId: handoffThreadId,
+              message: {
+                ...posted,
+                noSync: true,
+                labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+              },
+              exportable: false,
+            });
+          }
         }
       } catch (err) {
         this.log(
@@ -12838,6 +12940,13 @@ export class Hq2Daemon {
         message: localReply,
       });
       this.broadcast({ type: "board.activity", channel: resolvedChannel, threadId });
+      this.broadcast({
+        type: "board.message_posted",
+        channel: resolvedChannel,
+        threadId,
+        message: localReply,
+        exportable: this.isBoardMessageExportable(localReply),
+      });
       this.broadcastSnapshot();
     } else {
       // Configured Board write: always reply inside the resolved thread (never create a new root post or fall back to a hidden DM).
@@ -12866,6 +12975,13 @@ export class Hq2Daemon {
           : cachedChannel || fallbackChannel || posted.channel || "general",
       );
       this.broadcast({ type: "board.activity", channel: resolvedChannel, threadId });
+      this.broadcast({
+        type: "board.message_posted",
+        channel: resolvedChannel,
+        threadId,
+        message: posted,
+        exportable: this.isBoardMessageExportable(posted),
+      });
     }
 
     // Resolve exact recipients through the shared BoardRouter mention rules so every peer
@@ -13948,6 +14064,16 @@ export class Hq2Daemon {
     });
   }
 
+  private isBoardMessageExportable(msg: BoardMessage, explicitNoSync?: boolean): boolean {
+    if (explicitNoSync === true || msg.noSync === true) return false;
+    if (msg.labels?.no_sync === "true" || msg.labels?.hq2_no_sync === "true") return false;
+    const profile = msg.by?.profile?.trim().toLowerCase();
+    if (profile === "hq2" && /^\[quota(?:\s+warning)?\]/i.test(msg.text.trim())) {
+      return false;
+    }
+    return true;
+  }
+
   readBoardThread(
     threadId: string,
     options?: { tail?: number; after?: string },
@@ -13971,7 +14097,12 @@ export class Hq2Daemon {
   async replyBoardThread(
     threadId: string,
     text: string,
-    options?: { asProfile?: string; after?: string },
+    options?: {
+      asProfile?: string;
+      after?: string;
+      labels?: Record<string, string>;
+      idempotencyKey?: string;
+    },
   ) {
     // Local threads (`local_...`) stay local forever even if hosted Board is connected later (review 463)!
     if (threadId.startsWith("local_")) {
@@ -13993,6 +14124,7 @@ export class Hq2Daemon {
         threadId,
         parentId: threadId,
         text,
+        labels: options?.labels,
         by: cleanProfile
           ? { profile: cleanProfile, name: authorSession?.name ?? cleanProfile }
           : { name: "you" },
@@ -14007,6 +14139,13 @@ export class Hq2Daemon {
       });
       this.broadcast({ type: "local.reply", conversationId: found.conversationId, message: msg });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
+      this.broadcast({
+        type: "board.message_posted",
+        channel: msg.channel,
+        threadId,
+        message: msg,
+        exportable: this.isBoardMessageExportable(msg),
+      });
       this.broadcastSnapshot();
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }
@@ -14019,6 +14158,8 @@ export class Hq2Daemon {
       text,
       asProfile: options?.asProfile,
       after: options?.after,
+      labels: options?.labels,
+      idempotencyKey: options?.idempotencyKey,
     });
     if (msg) {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
@@ -14035,6 +14176,13 @@ export class Hq2Daemon {
         createdAt: msg.createdAt,
       });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId });
+      this.broadcast({
+        type: "board.message_posted",
+        channel: msg.channel,
+        threadId,
+        message: msg,
+        exportable: this.isBoardMessageExportable(msg),
+      });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     } else {
       this.broadcast({ type: "board.activity", channel: "", threadId });
@@ -14046,7 +14194,7 @@ export class Hq2Daemon {
     channel: string,
     text: string,
     labels?: Record<string, string>,
-    options?: { asProfile?: string },
+    options?: { asProfile?: string; idempotencyKey?: string },
   ) {
     if (this.workspaceStore.isGroupRemoved(channel)) {
       throw new Error("Group removed — cannot post to a removed group conversation.");
@@ -14058,7 +14206,7 @@ export class Hq2Daemon {
     ) {
       const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
       if (!cleanProfile) {
-        const res = await this.sendLocalConversationPost({ conversationId: channel, text });
+        const res = await this.sendLocalConversationPost({ conversationId: channel, text, labels });
         return res.message;
       }
       const authorSession = this.getMergedSessions().find(
@@ -14078,6 +14226,13 @@ export class Hq2Daemon {
         createdAt: msg.createdAt,
       });
       this.broadcast({ type: "board.activity", channel, threadId: msg.id });
+      this.broadcast({
+        type: "board.message_posted",
+        channel,
+        threadId: msg.id,
+        message: msg,
+        exportable: this.isBoardMessageExportable(msg),
+      });
       this.broadcastSnapshot();
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }
@@ -14087,6 +14242,7 @@ export class Hq2Daemon {
       text,
       labels,
       asProfile: options?.asProfile,
+      idempotencyKey: options?.idempotencyKey,
     });
     if (msg) {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
@@ -14102,6 +14258,13 @@ export class Hq2Daemon {
         createdAt: msg.createdAt,
       });
       this.broadcast({ type: "board.activity", channel: msg.channel, threadId: msg.id });
+      this.broadcast({
+        type: "board.message_posted",
+        channel: msg.channel,
+        threadId: msg.id,
+        message: msg,
+        exportable: this.isBoardMessageExportable(msg),
+      });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }
     return msg;
@@ -17086,8 +17249,15 @@ export class Hq2Daemon {
           Number(p.revision ?? 1),
           String(p.relPath ?? ""),
         );
-      case "plugin.rpc":
-        return this.pluginHost.invokePluginRpc(String(p.pluginId), String(p.method), p.params);
+      case "plugin.rpc": {
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined;
+        return this.pluginHost.invokePluginRpc(String(p.pluginId), String(p.method), p.params, {
+          callerSessionId,
+        });
+      }
       case "daemon.down":
         this.log("info", "Received daemon.down request");
         setTimeout(() => void this.shutdown({ stopSessions: true }), 50);
