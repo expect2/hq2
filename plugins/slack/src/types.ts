@@ -66,14 +66,79 @@ export interface SlackPluginApprovalResponse {
   reason?: string;
 }
 
+export interface SlackAgentTokens {
+  botToken: string;
+  appToken?: string;
+}
+
 export interface SlackTokens {
   botToken?: string;
   appToken?: string;
+  configAccessToken?: string;
+  configRefreshToken?: string;
+  configTokenExpiresAt?: number;
+  agentTokens?: Record<string, SlackAgentTokens>;
 }
 
 export interface SlackChannelMapping {
   slackChannel: string;
   boardChannel: string;
+}
+
+export interface SlackTeamLink {
+  teamId: string;
+  teamName: string;
+  boardChannel: string;
+  slackChannelId: string;
+  slackChannelName?: string;
+  linkedAt: string;
+  lastHistoryTs?: string;
+}
+
+export interface SlackAgentIdentity {
+  agentKey: string;
+  sessionId?: string;
+  teamId: string;
+  teamName: string;
+  agentName: string;
+  boardProfile?: string;
+  appId?: string;
+  clientId?: string;
+  botUserId?: string;
+  botId?: string;
+  status: "pending_oauth" | "active" | "deleting";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SlackThreadBinding {
+  slackChannelId: string;
+  rootThreadTs: string;
+  hq2ThreadId: string;
+  teamId: string;
+  boardChannel: string;
+  lastSeenReplyTs?: string;
+  updatedAt: string;
+}
+
+export interface SlackOutboundDelivery {
+  hq2MessageId: string;
+  slackChannelId: string;
+  rootThreadTs: string;
+  agentKey?: string;
+  status: "submitting" | "delivered" | "delivery_unavailable" | "uncertain";
+  slackTs?: string;
+  updatedAt: string;
+}
+
+export interface SlackPairingChallenge {
+  code: string;
+  expiresAt: number;
+  candidate?: {
+    userId: string;
+    teamId: string;
+    userName?: string;
+  };
 }
 
 export interface ApprovalCardSummary {
@@ -110,6 +175,10 @@ export interface ActiveApprovalCard {
 
 export interface SlackPluginConfig {
   slackUserId?: string;
+  workspaceTeamId?: string;
+  hubAppId?: string;
+  hubBotUserId?: string;
+  hubBotId?: string;
   dmChannelId?: string;
   /** Slack user ID that `dmChannelId` was opened for, preventing stale cache writes across re-pairing. */
   dmChannelUserId?: string;
@@ -123,6 +192,66 @@ export interface SlackPluginConfig {
   activeCards: Record<string, ActiveApprovalCard>;
   /** Bounded `${channel}:${ts} -> statusLine` map so duplicate/stale button taps settle cleanly without dispatching approvals. */
   recentSettledCards?: Record<string, string>;
+  /** Team <-> Slack channel bridge links keyed by `teamId`. */
+  teamLinks?: Record<string, SlackTeamLink>;
+  /** Per-agent Slack Identity Apps keyed by `agentKey` (`${teamId}:${agentName}`). */
+  agentIdentities?: Record<string, SlackAgentIdentity>;
+  /** Bidirectional Slack root thread <-> hq2 thread bindings keyed by `${slackChannelId}:${rootThreadTs}`. */
+  threadBindings?: Record<string, SlackThreadBinding>;
+  /** Bounded dedupe map of processed Slack event keys (`${channel}:${ts}` and `event:${eventId}`) -> ISO timestamp. */
+  processedSlackEvents?: Record<string, string>;
+  /** Write-ahead outbound delivery ledger keyed by `hq2MessageId`. */
+  outboundDeliveries?: Record<string, SlackOutboundDelivery>;
+  /** Short-lived operator pairing challenge. */
+  pairingChallenge?: SlackPairingChallenge;
+}
+
+export interface SlackBoardActor {
+  id?: string;
+  actor?: string;
+  principal?: string;
+  platform?: string;
+  external?: boolean;
+  handle?: string;
+  name?: string;
+  profile?: string;
+  email?: string;
+}
+
+export interface SlackBoardMessage {
+  id: string;
+  channel: string;
+  threadId?: string;
+  parentId?: string;
+  text: string;
+  createdAt: string;
+  by?: SlackBoardActor;
+  labels?: Record<string, string>;
+  replyCount?: number;
+}
+
+export interface SlackBoardThread {
+  root: SlackBoardMessage;
+  replies: SlackBoardMessage[];
+  totalReplies?: number;
+  truncated?: boolean;
+}
+
+export interface SlackAgentSessionInfo {
+  id: string;
+  name: string;
+  kind?: "agent" | "assistant" | "work";
+  teamId?: string;
+  boardProfile?: string;
+  host?: string;
+  harness?: string;
+  status?: string;
+}
+
+export interface SlackTeamInfo {
+  id: string;
+  name: string;
+  boardChannel: string;
 }
 
 export type SlackDaemonEvent =
@@ -158,16 +287,34 @@ export type SlackDaemonEvent =
       teamIds?: string[];
     }
   | {
-      type:
-        | "snapshot"
-        | "session.updated"
-        | "session.removed"
-        | "team.updated"
-        | "team.removed"
-        | "host.updated"
-        | "board.activity"
-        | "local.reply"
-        | "notice";
+      type: "board.message_posted";
+      channel: string;
+      threadId: string;
+      message: SlackBoardMessage;
+    }
+  | {
+      type: "local.reply";
+      conversationId: string;
+      message: SlackBoardMessage;
+    }
+  | {
+      type: "session.updated";
+      session?: SlackAgentSessionInfo;
+    }
+  | {
+      type: "session.removed";
+      sessionId?: string;
+    }
+  | {
+      type: "team.updated";
+      team?: SlackTeamInfo;
+    }
+  | {
+      type: "team.removed";
+      teamId?: string;
+    }
+  | {
+      type: "snapshot" | "host.updated" | "board.activity" | "notice";
     };
 
 export interface SlackPluginStorage {
@@ -187,6 +334,25 @@ export interface SlackPluginHostContext {
   }): Promise<SlackPluginApprovalResponse>;
   getPluginApprovalConfig(): Promise<SlackPluginApprovalConfig>;
   listPendingInteractions(): Promise<SlackPendingInteractionItem[]>;
+  listSessions?(): Promise<SlackAgentSessionInfo[]>;
+  listTeams?(): Promise<SlackTeamInfo[]>;
+  boardReadThread?(
+    threadId: string,
+    options?: { tail?: number; after?: string },
+  ): Promise<SlackBoardThread | null>;
+  boardPost?(params: {
+    channel: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+  }): Promise<SlackBoardMessage | null>;
+  boardReply?(params: {
+    threadId: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+  }): Promise<SlackBoardMessage | null>;
+  registerRpc?(method: string, handler: (params: unknown) => Promise<unknown> | unknown): void;
   handleCli(
     subcommand: string,
     handler: (

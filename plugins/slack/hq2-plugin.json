@@ -2,15 +2,15 @@
   "id": "slack",
   "name": "hq2 Slack Bridge & Phone Approvals",
   "version": "0.1.0",
-  "description": "Guided 2-click Slack App manifest setup, Vercel Board <-> Slack sync scaffold, Socket Mode single-action phone approvals, and daily Needs-You digest.",
+  "description": "Minimal-setup Slack bridge (linked team channels, native @-autocomplete teammate identities, single-action phone approvals, and daily Needs-You digest).",
   "host": "daemon",
-  "permissions": ["network", "approval-control", "exec"],
+  "permissions": ["network", "approval-control", "exec", "board", "session-control"],
   "server": "./src/server.ts",
   "contributes": {
     "cli": [
       {
         "subcommand": "slack",
-        "description": "Configure Slack sync & phone approvals (setup, status, channels, digest, test, manifest, clear-tokens)"
+        "description": "Configure Slack bridge & phone approvals (setup, status, link, unlink, personas, channels, digest, test, manifest, clear-tokens)"
       }
     ]
   }

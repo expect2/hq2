@@ -1628,6 +1628,7 @@ export type DaemonEvent =
   | { type: "team.removed"; teamId: string }
   | { type: "host.updated"; host: HostRuntimeState }
   | { type: "board.activity"; channel: string; threadId: string }
+  | { type: "board.message_posted"; channel: string; threadId: string; message: BoardMessage }
   | { type: "local.reply"; conversationId: string; message: BoardMessage }
   | {
       type: "interaction.requested";

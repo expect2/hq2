@@ -354,7 +354,13 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       const manifest = validatePluginManifest(rawManifest);
       expect(manifest.id).toBe("slack");
       expect(manifest.host).toBe("daemon");
-      expect(manifest.permissions).toEqual(["network", "approval-control", "exec"]);
+      expect(manifest.permissions).toEqual([
+        "network",
+        "approval-control",
+        "exec",
+        "board",
+        "session-control",
+      ]);
       expect(manifest.contributes?.cli?.[0]?.subcommand).toBe("slack");
 
       // Install into an isolated temp hq2Home (copy mode, so repo plugins/slack stays untouched!)

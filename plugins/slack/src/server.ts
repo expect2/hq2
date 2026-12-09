@@ -12,6 +12,13 @@ import {
   extractApprovalCardSummary,
   type SlackCardPayload,
 } from "./cards.js";
+import {
+  MAX_OUTBOUND_DELIVERIES,
+  MAX_PROCESSED_SLACK_EVENTS,
+  MAX_THREAD_BINDINGS,
+  SlackChannelBridge,
+  trimBoundedRecord,
+} from "./bridge.js";
 import { buildSlackAppManifest, buildSlackManifestInstallUrl } from "./manifest.js";
 import {
   createSlackSecretStore,
@@ -24,6 +31,7 @@ import {
 import {
   SlackApiClient,
   SlackSocketModeClient,
+  type SlackEventsApiPayload,
   type SlackInteractivePayload,
   type WebSocketFactory,
 } from "./socket-mode.js";
@@ -33,11 +41,16 @@ import {
 } from "./sync-scaffold.js";
 import type {
   ActiveApprovalCard,
+  SlackAgentIdentity,
   SlackDaemonEvent,
+  SlackOutboundDelivery,
+  SlackPairingChallenge,
   SlackPendingInteractionItem,
   SlackPluginApprovalConfig,
   SlackPluginConfig,
   SlackPluginHostContext,
+  SlackTeamLink,
+  SlackThreadBinding,
   SlackTokens,
 } from "./types.js";
 
@@ -68,11 +81,14 @@ export interface SlackPluginRuntime {
   dispose(): Promise<void>;
   handleEvent(event: SlackDaemonEvent): Promise<void>;
   handleInteractive(payload: SlackInteractivePayload): Promise<void>;
+  handleEventsApi(payload: SlackEventsApiPayload): Promise<void>;
+  catchUpLinkedChannels(): Promise<void>;
   reconcilePendingInteractions(): Promise<void>;
   checkAndSendDailyDigest(): Promise<boolean>;
   handleCli(args: string[]): Promise<SlackCliResult>;
   getConfig(): SlackPluginConfig;
   isSocketConnected(): boolean;
+  readonly bridge: SlackChannelBridge;
 }
 
 function defaultConfig(): SlackPluginConfig {
@@ -81,6 +97,11 @@ function defaultConfig(): SlackPluginConfig {
     digestEnabled: false,
     activeCards: {},
     recentSettledCards: {},
+    teamLinks: {},
+    agentIdentities: {},
+    threadBindings: {},
+    processedSlackEvents: {},
+    outboundDeliveries: {},
   };
 }
 
@@ -145,8 +166,172 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
     Boolean(rawDmChannelId) &&
     (rawDmChannelUserId ? Boolean(slackUserId) && rawDmChannelUserId === slackUserId : true);
 
+  const teamLinks: Record<string, SlackTeamLink> = {};
+  if (obj.teamLinks && typeof obj.teamLinks === "object" && !Array.isArray(obj.teamLinks)) {
+    for (const [k, v] of Object.entries(obj.teamLinks as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.teamId === "string" &&
+        typeof item.teamName === "string" &&
+        typeof item.boardChannel === "string" &&
+        typeof item.slackChannelId === "string"
+      ) {
+        teamLinks[k] = {
+          teamId: item.teamId,
+          teamName: item.teamName,
+          boardChannel: item.boardChannel,
+          slackChannelId: item.slackChannelId,
+          slackChannelName: typeof item.slackChannelName === "string" ? item.slackChannelName : undefined,
+          linkedAt: typeof item.linkedAt === "string" ? item.linkedAt : new Date().toISOString(),
+          lastHistoryTs: typeof item.lastHistoryTs === "string" ? item.lastHistoryTs : undefined,
+        };
+      }
+    }
+  }
+
+  const agentIdentities: Record<string, SlackAgentIdentity> = {};
+  if (obj.agentIdentities && typeof obj.agentIdentities === "object" && !Array.isArray(obj.agentIdentities)) {
+    for (const [k, v] of Object.entries(obj.agentIdentities as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.agentKey === "string" &&
+        typeof item.teamId === "string" &&
+        typeof item.teamName === "string" &&
+        typeof item.agentName === "string"
+      ) {
+        const status =
+          item.status === "active" || item.status === "deleting" || item.status === "pending_oauth"
+            ? item.status
+            : "pending_oauth";
+        agentIdentities[k] = {
+          agentKey: item.agentKey,
+          sessionId: typeof item.sessionId === "string" ? item.sessionId : undefined,
+          teamId: item.teamId,
+          teamName: item.teamName,
+          agentName: item.agentName,
+          boardProfile: typeof item.boardProfile === "string" ? item.boardProfile : undefined,
+          appId: typeof item.appId === "string" ? item.appId : undefined,
+          clientId: typeof item.clientId === "string" ? item.clientId : undefined,
+          botUserId: typeof item.botUserId === "string" ? item.botUserId : undefined,
+          botId: typeof item.botId === "string" ? item.botId : undefined,
+          status,
+          createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
+          updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+  }
+
+  const rawThreadBindings: Record<string, SlackThreadBinding> = {};
+  if (obj.threadBindings && typeof obj.threadBindings === "object" && !Array.isArray(obj.threadBindings)) {
+    for (const [k, v] of Object.entries(obj.threadBindings as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.slackChannelId === "string" &&
+        typeof item.rootThreadTs === "string" &&
+        typeof item.hq2ThreadId === "string" &&
+        typeof item.teamId === "string" &&
+        typeof item.boardChannel === "string"
+      ) {
+        rawThreadBindings[k] = {
+          slackChannelId: item.slackChannelId,
+          rootThreadTs: item.rootThreadTs,
+          hq2ThreadId: item.hq2ThreadId,
+          teamId: item.teamId,
+          boardChannel: item.boardChannel,
+          lastSeenReplyTs: typeof item.lastSeenReplyTs === "string" ? item.lastSeenReplyTs : undefined,
+          updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+  }
+  const threadBindings = trimBoundedRecord(rawThreadBindings, MAX_THREAD_BINDINGS);
+
+  const rawProcessed: Record<string, string> = {};
+  if (
+    obj.processedSlackEvents &&
+    typeof obj.processedSlackEvents === "object" &&
+    !Array.isArray(obj.processedSlackEvents)
+  ) {
+    for (const [k, v] of Object.entries(obj.processedSlackEvents as Record<string, unknown>)) {
+      if (typeof v === "string") rawProcessed[k] = v;
+    }
+  }
+  const processedSlackEvents = trimBoundedRecord(rawProcessed, MAX_PROCESSED_SLACK_EVENTS);
+
+  const rawOutbound: Record<string, SlackOutboundDelivery> = {};
+  if (
+    obj.outboundDeliveries &&
+    typeof obj.outboundDeliveries === "object" &&
+    !Array.isArray(obj.outboundDeliveries)
+  ) {
+    for (const [k, v] of Object.entries(obj.outboundDeliveries as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.hq2MessageId === "string" &&
+        typeof item.slackChannelId === "string" &&
+        typeof item.rootThreadTs === "string" &&
+        (item.status === "submitting" ||
+          item.status === "delivered" ||
+          item.status === "delivery_unavailable" ||
+          item.status === "uncertain")
+      ) {
+        rawOutbound[k] = {
+          hq2MessageId: item.hq2MessageId,
+          slackChannelId: item.slackChannelId,
+          rootThreadTs: item.rootThreadTs,
+          agentKey: typeof item.agentKey === "string" ? item.agentKey : undefined,
+          status: item.status,
+          slackTs: typeof item.slackTs === "string" ? item.slackTs : undefined,
+          updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+  }
+  const outboundDeliveries = trimBoundedRecord(rawOutbound, MAX_OUTBOUND_DELIVERIES);
+
+  let pairingChallenge: SlackPairingChallenge | undefined;
+  if (obj.pairingChallenge && typeof obj.pairingChallenge === "object" && !Array.isArray(obj.pairingChallenge)) {
+    const ch = obj.pairingChallenge as Record<string, unknown>;
+    if (typeof ch.code === "string" && typeof ch.expiresAt === "number" && Number.isFinite(ch.expiresAt)) {
+      const cand =
+        ch.candidate && typeof ch.candidate === "object" && !Array.isArray(ch.candidate)
+          ? (ch.candidate as Record<string, unknown>)
+          : undefined;
+      pairingChallenge = {
+        code: ch.code,
+        expiresAt: ch.expiresAt,
+        ...(cand && typeof cand.userId === "string"
+          ? {
+              candidate: {
+                userId: cand.userId,
+                teamId: typeof cand.teamId === "string" ? cand.teamId : "",
+                userName: typeof cand.userName === "string" ? cand.userName : undefined,
+              },
+            }
+          : {}),
+      };
+    }
+  }
+
   return {
     slackUserId,
+    workspaceTeamId:
+      typeof obj.workspaceTeamId === "string" && obj.workspaceTeamId.trim()
+        ? obj.workspaceTeamId.trim()
+        : undefined,
+    hubAppId:
+      typeof obj.hubAppId === "string" && obj.hubAppId.trim() ? obj.hubAppId.trim() : undefined,
+    hubBotUserId:
+      typeof obj.hubBotUserId === "string" && obj.hubBotUserId.trim()
+        ? obj.hubBotUserId.trim()
+        : undefined,
+    hubBotId:
+      typeof obj.hubBotId === "string" && obj.hubBotId.trim() ? obj.hubBotId.trim() : undefined,
     dmChannelId: dmMatchesUser ? rawDmChannelId : undefined,
     dmChannelUserId: dmMatchesUser ? rawDmChannelUserId ?? slackUserId : undefined,
     connector: typeof obj.connector === "string" && obj.connector.trim() ? obj.connector.trim() : undefined,
@@ -158,6 +343,12 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
     lastDigestDate: typeof obj.lastDigestDate === "string" ? obj.lastDigestDate : undefined,
     activeCards,
     recentSettledCards,
+    teamLinks,
+    agentIdentities,
+    threadBindings,
+    processedSlackEvents,
+    outboundDeliveries,
+    ...(pairingChallenge ? { pairingChallenge } : {}),
   };
 }
 
@@ -311,21 +502,36 @@ export function createSlackPluginRuntime(
   const inFlightEntries = new Map<string, InFlightPostEntry>();
   const settledBySlackKeys = new Set<string>();
 
+  async function saveConfig(): Promise<void> {
+    await ctx.storage.set(CONFIG_STORAGE_KEY, config);
+  }
+
+  const bridge = new SlackChannelBridge({
+    ctx,
+    api,
+    secretStore,
+    now,
+    getConfig: () => config,
+    saveConfig,
+  });
+
   const socketClient = new SlackSocketModeClient({
     api,
     getAppToken: async () => (await secretStore.load()).appToken,
     onInteractive: async (payload) => {
       await handleInteractive(payload);
     },
+    onEvent: async (payload) => {
+      await bridge.handleEventsApi(payload);
+    },
+    onConnected: async () => {
+      await bridge.catchUpLinkedChannels();
+    },
     onLog: (msg) => ctx.log(redactSecretsInText(msg)),
     webSocketFactory: deps?.webSocketFactory,
     initialReconnectMs: deps?.initialReconnectMs,
     maxReconnectMs: deps?.maxReconnectMs,
   });
-
-  async function saveConfig(): Promise<void> {
-    await ctx.storage.set(CONFIG_STORAGE_KEY, config);
-  }
 
   async function ensureDmChannel(
     botToken: string,
@@ -816,6 +1022,37 @@ export function createSlackPluginRuntime(
         }
         await reconcilePendingInteractions();
       }
+      return;
+    }
+
+    if (event.type === "board.message_posted") {
+      await bridge.handleOutboundBoardMessage(event.threadId, event.message);
+      return;
+    }
+
+    if (event.type === "local.reply") {
+      const tid = event.message.threadId ?? event.message.parentId ?? event.message.id;
+      await bridge.handleOutboundBoardMessage(tid, event.message);
+      return;
+    }
+
+    if (event.type === "session.updated" && event.session) {
+      await bridge.handleSessionUpdated(event.session);
+      return;
+    }
+
+    if (event.type === "session.removed" && event.sessionId) {
+      await bridge.handleSessionRemoved(event.sessionId);
+      return;
+    }
+
+    if (event.type === "team.updated" && event.team) {
+      await bridge.handleTeamUpdated(event.team);
+      return;
+    }
+
+    if (event.type === "team.removed" && event.teamId) {
+      await bridge.handleTeamRemoved(event.teamId);
     }
   }
 
@@ -1030,7 +1267,14 @@ export function createSlackPluginRuntime(
 
   async function syncSocketConnection(): Promise<void> {
     const tokens = await secretStore.load();
-    if (config.slackUserId && tokens.appToken && tokens.botToken) {
+    const shouldConnect = Boolean(
+      tokens.appToken &&
+        tokens.botToken &&
+        (config.slackUserId ||
+          config.pairingChallenge ||
+          Object.keys(config.teamLinks ?? {}).length > 0),
+    );
+    if (shouldConnect) {
       if (!socketClient.isRunning()) {
         await socketClient.start();
       }
@@ -1303,16 +1547,23 @@ export function createSlackPluginRuntime(
     const summary = {
       configured: Boolean(config.slackUserId && tokens.botToken && tokens.appToken),
       slackUserId: config.slackUserId ?? null,
+      workspaceTeamId: config.workspaceTeamId ?? null,
+      hubAppId: config.hubAppId ?? null,
+      hubBotUserId: config.hubBotUserId ?? null,
       dmChannelId: config.dmChannelId ?? null,
       socketConnected: socketClient.isConnected(),
       socketRunning: socketClient.isRunning(),
       secretBackend: backend,
       botToken: tokens.botToken ? `present (${backend})` : "not set",
       appToken: tokens.appToken ? `present (${backend})` : "not set",
+      configToken: tokens.configRefreshToken || tokens.configAccessToken ? `present (${backend})` : "not set",
       connector: config.connector ?? null,
       boardName: config.boardName ?? null,
       boardScope: config.boardScope ?? null,
       channelMappings: config.channelMappings,
+      teamLinks: Object.values(config.teamLinks ?? {}),
+      agentIdentities: Object.values(config.agentIdentities ?? {}),
+      threadBindings: Object.keys(config.threadBindings ?? {}).length,
       digest: {
         enabled: config.digestEnabled,
         time: config.digestTime ?? null,
@@ -1332,10 +1583,24 @@ export function createSlackPluginRuntime(
     const lines = [
       "hq2 Slack Status",
       `  Paired user:   ${summary.slackUserId ?? "not set"}`,
+      `  Workspace:     ${summary.workspaceTeamId ?? "not set"}`,
       `  DM channel:    ${summary.dmChannelId ?? "auto-open on first DM"}`,
       `  Bot token:     ${summary.botToken}`,
       `  App token:     ${summary.appToken}`,
+      `  Config token:  ${summary.configToken}`,
       `  Socket Mode:   ${summary.socketConnected ? "connected" : summary.socketRunning ? "connecting" : "stopped"}`,
+      `  Linked teams:  ${
+        summary.teamLinks.length > 0
+          ? summary.teamLinks
+              .map((l) => `${l.teamName} <-> ${l.slackChannelName ? `#${l.slackChannelName.replace(/^#/, "")}` : l.slackChannelId}`)
+              .join(", ")
+          : "none"
+      }`,
+      `  Teammates:     ${
+        summary.agentIdentities.length > 0
+          ? summary.agentIdentities.map((a) => `@${a.agentName} (${a.status})`).join(", ")
+          : "none"
+      }`,
       `  Approvals:     ${summary.approvals.enabled ? "on" : "off"}${summary.approvals.teamIds ? ` (teams: ${summary.approvals.teamIds.join(", ") || "none"})` : " (all teams)"}`,
       `  Active cards:  ${summary.activeCards}`,
       `  Digest:        ${summary.digest.enabled && summary.digest.time ? `daily at ${summary.digest.time}` : "off"}${summary.digest.lastDigestDate ? ` (last sent ${summary.digest.lastDigestDate})` : ""}`,
@@ -1533,6 +1798,115 @@ export function createSlackPluginRuntime(
     };
   }
 
+  async function handleLinkCli(args: string[]): Promise<SlackCliResult> {
+    const teamTarget = args[0]?.trim();
+    const slackChannelId = args[1]?.trim();
+    if (!teamTarget || !slackChannelId) {
+      throw new Error("Usage: hq2 slack link <team-id-or-name> <slack-channel-id> [--name <#channel>]");
+    }
+    let slackChannelName: string | undefined;
+    for (let i = 2; i < args.length; i++) {
+      if (args[i] === "--name") slackChannelName = args[++i];
+      else throw new Error(`Unknown link option "${args[i]}".`);
+    }
+    const teams = ctx.listTeams ? await ctx.listTeams() : [];
+    const team = teams.find(
+      (t) => t.id === teamTarget || t.name.toLowerCase() === teamTarget.toLowerCase(),
+    );
+    if (!team) {
+      throw new Error(`Team "${teamTarget}" not found.`);
+    }
+    const link = await bridge.linkTeam({
+      teamId: team.id,
+      teamName: team.name,
+      boardChannel: team.boardChannel,
+      slackChannelId,
+      slackChannelName,
+    });
+    await syncSocketConnection();
+    return {
+      exitCode: 0,
+      stdout: `Linked team "${link.teamName}" (${link.boardChannel}) <-> Slack ${link.slackChannelName ? `#${link.slackChannelName.replace(/^#/, "")}` : link.slackChannelId} (${link.slackChannelId}).\n`,
+    };
+  }
+
+  async function handleUnlinkCli(args: string[]): Promise<SlackCliResult> {
+    const teamTarget = args[0]?.trim();
+    if (!teamTarget) {
+      throw new Error("Usage: hq2 slack unlink <team-id-or-name> [--delete-apps]");
+    }
+    const deleteApps = args.includes("--delete-apps");
+    const links = Object.values(config.teamLinks ?? {});
+    const found = links.find(
+      (l) => l.teamId === teamTarget || l.teamName.toLowerCase() === teamTarget.toLowerCase(),
+    );
+    if (!found) {
+      return { exitCode: 0, stdout: `Team "${teamTarget}" is not linked to Slack.\n` };
+    }
+    await bridge.unlinkTeam(found.teamId, { deleteIdentityApps: deleteApps });
+    return {
+      exitCode: 0,
+      stdout: `Unlinked team "${found.teamName}" from Slack channel ${found.slackChannelId}.\n`,
+    };
+  }
+
+  async function handlePersonasCli(args: string[]): Promise<SlackCliResult> {
+    const action = (args[0] ?? "list").trim().toLowerCase();
+    if (action === "list") {
+      const list = Object.values(config.agentIdentities ?? {});
+      if (args.includes("--json")) {
+        return { exitCode: 0, stdout: `${JSON.stringify(list, null, 2)}\n` };
+      }
+      if (list.length === 0) {
+        return { exitCode: 0, stdout: "No Slack teammate identities registered.\n" };
+      }
+      const lines = list.map(
+        (a) =>
+          `${a.agentKey}  @${a.agentName}  team=${a.teamName}  status=${a.status}${a.botUserId ? `  user=${a.botUserId}` : ""}${a.appId ? `  app=${a.appId}` : ""}`,
+      );
+      return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+    }
+    if (action === "delete") {
+      const target = args[1]?.trim();
+      if (!target) {
+        throw new Error("Usage: hq2 slack personas delete <agentKey>");
+      }
+      const deleted = await bridge.deleteAgentIdentity(target);
+      return {
+        exitCode: 0,
+        stdout: deleted
+          ? `Deleted Slack teammate identity "${target}".\n`
+          : `No Slack teammate identity found for "${target}".\n`,
+      };
+    }
+    if (action === "sync") {
+      const teams = ctx.listTeams ? await ctx.listTeams() : [];
+      for (const link of Object.values(config.teamLinks ?? {})) {
+        const team = teams.find((t) => t.id === link.teamId) ?? {
+          id: link.teamId,
+          name: link.teamName,
+          boardChannel: link.boardChannel,
+        };
+        await bridge.handleTeamUpdated(team);
+      }
+      const pending = Object.values(config.agentIdentities ?? {}).filter(
+        (a) => a.status === "pending_oauth",
+      );
+      if (pending.length === 0) {
+        return { exitCode: 0, stdout: "All linked teammates have active Slack identities.\n" };
+      }
+      return {
+        exitCode: 0,
+        stdout: [
+          `Pending teammate Slack identities (${pending.length}):`,
+          ...pending.map((a) => `  - ${a.agentName} (team ${a.teamName}, key ${a.agentKey})`),
+          "Run `hq2 slack setup` or `hq2 slack personas sync` in an interactive terminal to authorize them with 1 click.",
+        ].join("\n") + "\n",
+      };
+    }
+    throw new Error("Usage: hq2 slack personas <list [--json] | sync | delete <agentKey>>");
+  }
+
   async function handleClearTokensCli(): Promise<SlackCliResult> {
     socketClient.stop();
     await secretStore.clear();
@@ -1551,6 +1925,12 @@ export function createSlackPluginRuntime(
           return await handleSetupCli(rest);
         case "status":
           return await handleStatusCli(rest);
+        case "link":
+          return await handleLinkCli(rest);
+        case "unlink":
+          return await handleUnlinkCli(rest);
+        case "personas":
+          return await handlePersonasCli(rest);
         case "channels":
           return await handleChannelsCli(rest);
         case "digest":
@@ -1567,12 +1947,15 @@ export function createSlackPluginRuntime(
           return {
             exitCode: 0,
             stdout: [
-              "Usage: hq2 x slack <subcommand>",
+              "Usage: hq2 slack <subcommand>  (or hq2 x slack <subcommand>)",
               "",
               "Subcommands:",
-              "  setup [flags]          Guided 3-step setup (or configure --user, --tokens-file, --delete-tokens-file, --map, --scaffold-dir, --digest)",
-              "  status [--json]        Show Slack pairing, token, Socket Mode, digest, and approval status",
-              "  channels <subcommand>  Manage Slack <-> Board mappings (add, remove, list, scaffold)",
+              "  setup [flags]          Interactive minimal-setup wizard (or flag-based setup)",
+              "  status [--json]        Show Slack pairing, linked teams, teammates, Socket Mode, digest & approval status",
+              "  link <team> <chId>     Link an hq2 team to a Slack channel",
+              "  unlink <team>          Unlink an hq2 team from Slack",
+              "  personas [list|sync|delete]  Manage per-agent Slack Identity Apps",
+              "  channels <subcommand>  Legacy Vercel Board <-> Slack sync mappings (add, remove, list, scaffold)",
               "  digest [--dry-run]     Preview or send the Needs-You digest DM now",
               "  test                   Verify Slack tokens with auth.test and send a test DM",
               "  manifest [--url-only]  Print the 2-click Slack App Manifest URL and JSON",
@@ -1582,7 +1965,7 @@ export function createSlackPluginRuntime(
         default:
           return {
             exitCode: 1,
-            stderr: `Unknown slack subcommand "${sub}". Run \`hq2 x slack help\` for usage.\n`,
+            stderr: `Unknown slack subcommand "${sub}". Run \`hq2 slack help\` for usage.\n`,
           };
       }
     } catch (err) {
@@ -1594,6 +1977,200 @@ export function createSlackPluginRuntime(
     }
   }
 
+  function registerPluginRpcs(): void {
+    if (!ctx.registerRpc) return;
+
+    ctx.registerRpc("slack.getState", async () => {
+      const [tokens, approvalCfg] = await Promise.all([
+        secretStore.load(),
+        ctx.getPluginApprovalConfig(),
+      ]);
+      return {
+        configured: Boolean(config.slackUserId && tokens.botToken && tokens.appToken),
+        slackUserId: config.slackUserId ?? null,
+        workspaceTeamId: config.workspaceTeamId ?? null,
+        hubAppId: config.hubAppId ?? null,
+        hubBotUserId: config.hubBotUserId ?? null,
+        hubBotId: config.hubBotId ?? null,
+        dmChannelId: config.dmChannelId ?? null,
+        socketConnected: socketClient.isConnected(),
+        socketRunning: socketClient.isRunning(),
+        secretBackend: secretStore.describeBackend(),
+        hasBotToken: Boolean(tokens.botToken),
+        hasAppToken: Boolean(tokens.appToken),
+        hasConfigToken: Boolean(tokens.configRefreshToken || tokens.configAccessToken),
+        configTokenExpiresAt: tokens.configTokenExpiresAt ?? null,
+        teamLinks: Object.values(config.teamLinks ?? {}),
+        agentIdentities: Object.values(config.agentIdentities ?? {}),
+        pairingChallenge: config.pairingChallenge
+          ? {
+              code: config.pairingChallenge.code,
+              expiresAt: config.pairingChallenge.expiresAt,
+              candidate: config.pairingChallenge.candidate ?? null,
+            }
+          : null,
+        approvals: approvalCfg,
+      };
+    });
+
+    ctx.registerRpc("slack.saveHubSetup", async (raw) => {
+      const p = (raw ?? {}) as {
+        botToken?: string;
+        appToken?: string;
+        configAccessToken?: string;
+        configRefreshToken?: string;
+        configTokenExpiresAt?: number;
+        workspaceTeamId?: string;
+        hubAppId?: string;
+        hubBotUserId?: string;
+        hubBotId?: string;
+        slackUserId?: string;
+        dmChannelId?: string;
+      };
+      const tokensPatch: SlackTokens = {};
+      if (p.botToken) tokensPatch.botToken = p.botToken;
+      if (p.appToken) tokensPatch.appToken = p.appToken;
+      if (p.configAccessToken) tokensPatch.configAccessToken = p.configAccessToken;
+      if (p.configRefreshToken) tokensPatch.configRefreshToken = p.configRefreshToken;
+      if (typeof p.configTokenExpiresAt === "number") {
+        tokensPatch.configTokenExpiresAt = p.configTokenExpiresAt;
+      }
+      await bridge.saveHubSecretsAndMetadata({
+        tokens: Object.keys(tokensPatch).length > 0 ? tokensPatch : undefined,
+        workspaceTeamId: p.workspaceTeamId,
+        hubAppId: p.hubAppId,
+        hubBotUserId: p.hubBotUserId,
+        hubBotId: p.hubBotId,
+        slackUserId: p.slackUserId,
+        dmChannelId: p.dmChannelId,
+      });
+      await syncSocketConnection();
+      return { ok: true, secretBackend: secretStore.describeBackend() };
+    });
+
+    ctx.registerRpc("slack.startPairingChallenge", async () => {
+      const challenge = await bridge.startPairingChallenge();
+      await syncSocketConnection();
+      return challenge;
+    });
+
+    ctx.registerRpc("slack.getPairingChallenge", async () => {
+      const ch = config.pairingChallenge;
+      if (!ch) return null;
+      return {
+        code: ch.code,
+        expiresAt: ch.expiresAt,
+        expired: now() > ch.expiresAt,
+        candidate: ch.candidate ?? null,
+      };
+    });
+
+    ctx.registerRpc("slack.confirmPairing", async (raw) => {
+      const p = (raw ?? {}) as
+        | { mode: "oauth"; userId: string; teamId?: string }
+        | { mode: "challenge" };
+      const prevUser = config.slackUserId;
+      const result = await bridge.confirmPairing(p);
+      if (prevUser !== result.slackUserId) {
+        recipientGeneration++;
+      }
+      await syncSocketConnection();
+      return result;
+    });
+
+    ctx.registerRpc("slack.linkTeam", async (raw) => {
+      const p = raw as {
+        teamId: string;
+        teamName: string;
+        boardChannel: string;
+        slackChannelId: string;
+        slackChannelName?: string;
+      };
+      const link = await bridge.linkTeam(p);
+      await syncSocketConnection();
+      return link;
+    });
+
+    ctx.registerRpc("slack.unlinkTeam", async (raw) => {
+      const p = raw as { teamId: string; deleteIdentityApps?: boolean };
+      const removed = await bridge.unlinkTeam(p.teamId, {
+        deleteIdentityApps: Boolean(p.deleteIdentityApps),
+      });
+      return { ok: removed };
+    });
+
+    ctx.registerRpc("slack.registerAgentIdentity", async (raw) => {
+      const p = raw as {
+        agentKey?: string;
+        sessionId?: string;
+        teamId: string;
+        teamName: string;
+        agentName: string;
+        boardProfile?: string;
+        appId?: string;
+        clientId?: string;
+        botUserId?: string;
+        botId?: string;
+        botToken: string;
+        appToken?: string;
+      };
+      return await bridge.registerActiveAgentIdentity(p);
+    });
+
+    ctx.registerRpc("slack.deleteAgentIdentity", async (raw) => {
+      const p = raw as { agentKey: string };
+      const deleted = await bridge.deleteAgentIdentity(String(p?.agentKey ?? ""));
+      return { ok: deleted };
+    });
+
+    ctx.registerRpc("slack.listChannels", async () => {
+      const tokens = await secretStore.load();
+      if (!tokens.botToken) {
+        throw new Error("Slack bot token is not configured.");
+      }
+      return await api.listChannels(tokens.botToken);
+    });
+
+    ctx.registerRpc("slack.createChannel", async (raw) => {
+      const p = raw as { name: string; isPrivate?: boolean };
+      const tokens = await secretStore.load();
+      if (!tokens.botToken) {
+        throw new Error("Slack bot token is not configured.");
+      }
+      return await api.createChannel(tokens.botToken, {
+        name: String(p?.name ?? ""),
+        isPrivate: p?.isPrivate !== false,
+      });
+    });
+
+    ctx.registerRpc("slack.inviteUsers", async (raw) => {
+      const p = raw as { channelId: string; userIds: string[] };
+      const tokens = await secretStore.load();
+      if (!tokens.botToken) {
+        throw new Error("Slack bot token is not configured.");
+      }
+      return await api.inviteUsers(tokens.botToken, String(p?.channelId ?? ""), p?.userIds ?? []);
+    });
+
+    ctx.registerRpc("slack.createIdentityApp", async (raw) => {
+      const p = raw as { manifest: import("./manifest.js").SlackAppManifest };
+      const configToken = await bridge.getValidConfigAccessToken();
+      if (!configToken) {
+        throw new Error("Slack App Configuration token is not stored.");
+      }
+      return await api.createAppFromManifest(configToken, p.manifest);
+    });
+
+    ctx.registerRpc("slack.sendTestDm", async () => {
+      return await handleTestCli();
+    });
+
+    ctx.registerRpc("slack.catchUp", async () => {
+      await bridge.catchUpLinkedChannels();
+      return { ok: true };
+    });
+  }
+
   async function activate(): Promise<void> {
     config = normalizeConfig(await ctx.storage.get(CONFIG_STORAGE_KEY));
 
@@ -1602,13 +2179,14 @@ export function createSlackPluginRuntime(
     });
 
     ctx.handleCli("slack", async (args) => await handleCli(args));
+    registerPluginRpcs();
 
-    const tokens = await secretStore.load().catch(() => ({} as SlackTokens));
-    if (config.slackUserId && tokens.botToken && tokens.appToken) {
-      await socketClient.start();
-    }
+    await syncSocketConnection();
 
     await reconcilePendingInteractions();
+    if (config.slackUserId && Object.keys(config.teamLinks ?? {}).length > 0) {
+      await bridge.catchUpLinkedChannels();
+    }
 
     const intervalMs = Math.max(50, deps?.digestCheckIntervalMs ?? 60_000);
     digestTimer = setInterval(() => {
@@ -1639,11 +2217,14 @@ export function createSlackPluginRuntime(
     dispose,
     handleEvent,
     handleInteractive,
+    handleEventsApi: (payload) => bridge.handleEventsApi(payload),
+    catchUpLinkedChannels: () => bridge.catchUpLinkedChannels(),
     reconcilePendingInteractions,
     checkAndSendDailyDigest,
     handleCli,
     getConfig: () => config,
     isSocketConnected: () => socketClient.isConnected(),
+    bridge,
   };
 }
 
