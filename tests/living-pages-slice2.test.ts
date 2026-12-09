@@ -1384,13 +1384,19 @@ describe("Living Pages Slice 2", () => {
     writeFileSync(jsonPath, JSON.stringify(rawJson, null, 2), "utf8");
     writeFileSync(yjsPath, legacyBytes);
 
-    // Reopen with a fresh authority: MUST initialize `default` XmlFragment once before handing out snapshots
+    // Reopen with a fresh authority (Store 2): MUST initialize & durably persist `default` XmlFragment + marker
+    // BEFORE serving the first snapshot so a room restart prior to any edit reloads the exact same CRDT ops!
     const store2 = new PageAuthorityStore({ dataDir: dir });
-    const snapA = store2.getYjsState(ADA, page.pageId).update;
-    const snapB = store2.getYjsState(BEN, page.pageId).update;
+    const snapA1 = store2.getYjsState(ADA, page.pageId).update;
     const docA = new Y.Doc();
+    Y.applyUpdate(docA, snapA1);
+
+    // Restart room (Store 3) BEFORE anyone types, then reconnect Editor A and open Editor B
+    const store3 = new PageAuthorityStore({ dataDir: dir });
+    const snapA2 = store3.getYjsState(ADA, page.pageId).update;
+    const snapB = store3.getYjsState(BEN, page.pageId).update;
+    Y.applyUpdate(docA, snapA2);
     const docB = new Y.Doc();
-    Y.applyUpdate(docA, snapA);
     Y.applyUpdate(docB, snapB);
     const idsOf = (d: Y.Doc) => {
       const f = d.getXmlFragment("default");
@@ -1403,6 +1409,7 @@ describe("Living Pages Slice 2", () => {
     };
     expect(idsOf(docA)).toEqual(["intro", "callout", "end"]);
     expect(idsOf(docB)).toEqual(["intro", "callout", "end"]);
+    expect(docA.getMap("meta").get("xmlFragmentInitialized")).toBe(true);
 
     // Select-all replacement removes the Decision callout; adding a new callout must NOT resurrect the deleted one
     const svBefore = Y.encodeStateVector(docA);
@@ -1415,24 +1422,44 @@ describe("Living Pages Slice 2", () => {
       p.insert(0, [t]);
       f.insert(0, [p]);
     });
-    await store2.applyHumanYjsUpdate(ADA, {
+    await store3.applyHumanYjsUpdate(ADA, {
       pageId: page.pageId,
       update: Y.encodeStateAsUpdate(docA, svBefore),
       baseDocGeneration: 1,
       opId: "replace-all-v4",
     });
 
-    const afterReplace = store2.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks;
+    const afterReplace = store3.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks;
     expect(afterReplace.map((b) => b.type)).toEqual(["paragraph"]);
     expect((afterReplace[0] as { text: string }).text).toBe("Replacement plan.");
 
-    await store2.humanMutateBlocks(ADA, {
+    await store3.humanMutateBlocks(ADA, {
       pageId: page.pageId,
       addBlocks: [{ block: { blockId: "new-note", type: "callout", title: "Note", text: "Fresh note.", tone: "info" } }],
     });
-    const afterAdd = store2.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks;
+    const afterAdd = store3.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks;
     const callouts = afterAdd.filter((b) => b.type === "callout") as Array<{ blockId: string; title?: string }>;
     expect(callouts.map((c) => c.blockId)).toEqual(["new-note"]);
     expect(callouts.map((c) => c.title)).toEqual(["Note"]);
+
+    // Deliberately clearing the entire page and restarting keeps it empty (never re-seeds!)
+    const docClear = new Y.Doc();
+    Y.applyUpdate(docClear, store3.getYjsState(ADA, page.pageId).update);
+    const svClear = Y.encodeStateVector(docClear);
+    docClear.transact(() => {
+      const f = docClear.getXmlFragment("default");
+      f.delete(0, f.length);
+    });
+    await store3.applyHumanYjsUpdate(ADA, {
+      pageId: page.pageId,
+      update: Y.encodeStateAsUpdate(docClear, svClear),
+      baseDocGeneration: 1,
+      opId: "clear-all-v4",
+    });
+    const store4 = new PageAuthorityStore({ dataDir: dir });
+    const reopenedEmpty = new Y.Doc();
+    Y.applyUpdate(reopenedEmpty, store4.getYjsState(ADA, page.pageId).update);
+    expect(reopenedEmpty.getXmlFragment("default").length).toBe(0);
+    expect(store4.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks).toEqual([]);
   });
 });

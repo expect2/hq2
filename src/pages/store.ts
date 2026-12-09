@@ -621,6 +621,7 @@ function buildXmlElementForBlock(block: PageBlock): Y.XmlElement {
  */
 function syncBlocksToXmlFragment(doc: Y.Doc, blocks: PageBlock[]): void {
   const frag = doc.getXmlFragment("default");
+  doc.getMap("meta").set("xmlFragmentInitialized", true);
   const desiredIds = new Set(blocks.map((b) => b.blockId));
 
   // 1. Remove elements whose blockId was deleted (or non-element / duplicate blockId nodes)
@@ -1481,9 +1482,6 @@ export class PageAuthorityStore {
         writeStateToYDoc(ydoc, state);
       }
     }
-    if (state.blocks.length > 0 && ydoc.getXmlFragment("default").length === 0) {
-      syncBlocksToXmlFragment(ydoc, state.blocks);
-    }
     this.ydocs.set(pageId, ydoc);
   }
 
@@ -1613,14 +1611,38 @@ export class PageAuthorityStore {
     });
   }
 
-  private ensureYDoc(pageId: string, state: PageDocumentState): Y.Doc {
+  private ensureYDoc(
+    pageId: string,
+    state: PageDocumentState,
+    options?: { persistIfMigrated?: boolean },
+  ): Y.Doc {
     let doc = this.ydocs.get(pageId);
     if (!doc) {
-      doc = new Y.Doc();
-      writeStateToYDoc(doc, state);
-      this.ydocs.set(pageId, doc);
-    } else if (state.blocks.length > 0 && doc.getXmlFragment("default").length === 0) {
-      syncBlocksToXmlFragment(doc, state.blocks);
+      const fresh = new Y.Doc();
+      writeStateToYDoc(fresh, state);
+      if (options?.persistIfMigrated && existsSync(join(this.pagesDir, `${pageId}.json`))) {
+        this.commitPageTransaction(deepClone(state), fresh);
+        return this.ydocs.get(pageId) ?? fresh;
+      }
+      this.ydocs.set(pageId, fresh);
+      return fresh;
+    }
+    if (!doc.getMap("meta").get("xmlFragmentInitialized")) {
+      const migrated = cloneYDoc(doc);
+      migrated.transact(() => {
+        if (state.blocks.length > 0 && migrated.getXmlFragment("default").length === 0) {
+          syncBlocksToXmlFragment(migrated, state.blocks);
+        }
+        migrated.getMap("meta").set("xmlFragmentInitialized", true);
+      }, "authority-xml-migrate");
+      if (options?.persistIfMigrated && existsSync(join(this.pagesDir, `${pageId}.json`))) {
+        // Persist migrated XmlFragment + format marker durably BEFORE returning the first snapshot
+        // so a room restart before any user edit reloads the exact same CRDT clientID & clocks.
+        this.commitPageTransaction(deepClone(state), migrated);
+        return this.ydocs.get(pageId) ?? migrated;
+      }
+      this.ydocs.set(pageId, migrated);
+      return migrated;
     }
     return doc;
   }
@@ -2837,7 +2859,7 @@ export class PageAuthorityStore {
     this.refreshFromDiskIfChanged(pageId);
     const page = this.requirePage(pageId);
     this.assertAccess(actor, page, "read");
-    const ydoc = this.ensureYDoc(pageId, page);
+    const ydoc = this.ensureYDoc(pageId, page, { persistIfMigrated: true });
     return {
       update: Y.encodeStateAsUpdate(ydoc),
       stateVector: Y.encodeStateVector(ydoc),
@@ -6275,8 +6297,13 @@ export class PageAuthorityStore {
           );
         }
       }
-      if (state.blocks.length > 0 && ydoc.getXmlFragment("default").length === 0) {
-        syncBlocksToXmlFragment(ydoc, state.blocks);
+      if (!ydoc.getMap("meta").get("xmlFragmentInitialized")) {
+        ydoc.transact(() => {
+          if (state.blocks.length > 0 && ydoc.getXmlFragment("default").length === 0) {
+            syncBlocksToXmlFragment(ydoc, state.blocks);
+          }
+          ydoc.getMap("meta").set("xmlFragmentInitialized", true);
+        }, "authority-xml-migrate");
       }
       const yjsBytes = Y.encodeStateAsUpdate(ydoc);
       state.yjsStateBase64 = Buffer.from(yjsBytes).toString("base64");
