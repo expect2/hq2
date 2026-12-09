@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
@@ -931,9 +931,14 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     });
 
     const slowTmux = makeFakeTmux();
-    slowTmux.sendText = async () => {
-      sendStarted();
-      await sendGate;
+    let gateNextCheck = false;
+    slowTmux.hasSession = async () => {
+      if (gateNextCheck) {
+        gateNextCheck = false;
+        sendStarted();
+        await sendGate;
+      }
+      return true;
     };
 
     const { daemon: daemon1 } = createTestDaemon(home, { tmux: slowTmux });
@@ -973,15 +978,19 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     );
     expect(daemon1.getHeldRoleQueue(convId).map((m) => m.sourceMessageId)).toEqual(["msg_crash_mid_drain"]);
 
-    // Recover Astra; drain starts and blocks inside tmux.sendText before acknowledgment.
+    // Recover Astra; drain starts and blocks inside tmux.hasSession BEFORE wire write / submitting.
+    gateNextCheck = true;
     const clearPromise = daemon1.clearHarnessQuota("codex", "local", { resume: false });
     await startedPromise;
 
-    // Inspect disk state while delivery is still unacknowledged: held message MUST still be durable!
+    // Inspect disk state while delivery is still pre-write: held message MUST still be durable and reserved!
     const midCrashDisk = JSON.parse(readFileSync(join(home, "state.json"), "utf8")) as Hq2DaemonState;
     expect(midCrashDisk.unassignedRoleQueue?.[convId]?.map((m) => m.sourceMessageId)).toEqual([
       "msg_crash_mid_drain",
     ]);
+    expect(midCrashDisk.roleMessageAssignments?.[`${convId}::msg_crash_mid_drain`]?.status).toBe(
+      "reserved",
+    );
 
     // Copy disk state into a fresh home simulating an abrupt crash right before ack
     const crashedHome = makeTempHome("hq2-crash-copy-");
@@ -2409,5 +2418,312 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
       ).toBeUndefined();
     },
     12_000,
+  );
+
+  it.each(["direct", "merged", "steering", "tmux"] as const)(
+    "Regression A50@12#1: records exactly one recipient after SIGKILL during %s delivery",
+    async (path) => {
+      const home = makeTempHome(`hq2-sigkill-path-${path}-`);
+      const { team, fable, neon } = makeTrio();
+      const pausedPrimary: AgentSession = {
+        ...fable,
+        id: "primary",
+        name: "primary",
+        harness: "claude",
+        runtimeMode: "protocol",
+        status: "quota_limited",
+        cwd: home,
+      };
+      const busyCover: AgentSession = {
+        ...neon,
+        id: "cover",
+        name: "cover",
+        harness: "codex",
+        runtimeMode: "protocol",
+        status: "working",
+        cwd: home,
+      };
+      seedState(home, { teams: [team], sessions: [pausedPrimary, busyCover] });
+
+      const targetText = "Please verify the opening receipt.";
+      const peerScript = [
+        'const fs = require("node:fs");',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const [dir, member, pauseAt] = process.argv.slice(2);',
+        'rl.on("line", (line) => {',
+        '  const req = JSON.parse(line);',
+        '  if (req.id == null) return;',
+        '  let result = {};',
+        '  if (req.method === "thread/start" || req.method === "thread/resume") result = { thread: { id: "thread-" + member } };',
+        '  if (req.method === "turn/start" || req.method === "turn/steer") {',
+        '    fs.appendFileSync(dir + "/actions.jsonl", JSON.stringify({ member, method: req.method, text: req.params.input[0].text }) + "\\n");',
+        '    if (pauseAt === "after-write" && req.params.input[0].text.includes("Please verify the opening receipt.")) {',
+        '      fs.writeFileSync(dir + "/paused", "received " + req.method);',
+        '      return;',
+        '    }',
+        '    result = { turn: { id: "turn-" + member } };',
+        '  }',
+        '  process.stdout.write(JSON.stringify({ id: req.id, result }) + "\\n");',
+        '});',
+      ].join("\n");
+
+      const workerScript = [
+        'const [dir, pauseAt, daemonModule, mode, rootId, target] = process.argv.slice(2);',
+        'const { Hq2Daemon } = await import(daemonModule);',
+        'const d = new Hq2Daemon({ hq2Home: dir, enableBoardPolling: false, enablePlugins: false, installGlobalHooks: false });',
+        'const cover = d.state.sessions.find((s) => s.id === "cover");',
+        'cover.status = "completed";',
+        'd.protocolManager.hooks.buildCommand = async (s) => ({',
+        '  built: { argv: [process.execPath, dir + "/peer.cjs", dir, s.id, pauseAt], transport: "persistent-codex-app-server" },',
+        '  env: {},',
+        '});',
+        'if (mode === "merged") {',
+        '  d.protocolManager.enqueueMessage(cover, "Peer update", { source: { kind: "board", label: "fixture" } });',
+        '  await d.protocolManager.drainQueue(cover.id);',
+        '} else if (mode === "steering") {',
+        '  await d.flushQueuedWakeups(cover.id);',
+        `  await d.sendLocalConversationPost({ conversationId: "${teamConversationId(team.id)}", threadId: rootId, text: target });`,
+        '} else {',
+        '  if (mode === "tmux") {',
+        '    cover.runtimeMode = "interactive";',
+        '    const origSend = d.tmux.sendText.bind(d.tmux);',
+        '    d.tmux.sendText = async (...args) => { await origSend(...args); await new Promise(() => {}); };',
+        '  }',
+        `  await d.sendLocalConversationPost({ conversationId: "${teamConversationId(team.id)}", text: target });`,
+        '}',
+        'setInterval(() => {}, 5_000);',
+      ].join("\n");
+
+      const peerPath = join(home, "peer.cjs");
+      const workerPath = join(home, "worker.ts");
+      const auditPath = join(home, "actions.jsonl");
+      writeFileSync(peerPath, peerScript);
+      writeFileSync(workerPath, workerScript);
+      writeFileSync(auditPath, "");
+
+      const convId = teamConversationId(team.id);
+      const { daemon } = createTestDaemon(home);
+      daemon.workspaceStore.setPointPerson(convId, pausedPrimary.id);
+      const rootText = path === "merged" ? targetText : "Open this work thread.";
+      const { message, queuedSessionIds } = await daemon.sendLocalConversationPost({
+        conversationId: convId,
+        text: rootText,
+      });
+      expect(queuedSessionIds).toEqual(["cover"]);
+      await daemon.shutdown();
+
+      const socket = `hq2-test-${basename(home)}`;
+      let ownTmux = false;
+      if (path === "tmux") {
+        const termPath = join(home, "terminal.cjs");
+        writeFileSync(
+          termPath,
+          [
+            'const fs = require("node:fs");',
+            'const dir = process.argv[2];',
+            'const rl = require("node:readline").createInterface({ input: process.stdin });',
+            'rl.on("line", (text) => {',
+            '  if (!text.includes("Please verify the opening receipt.")) return;',
+            '  fs.appendFileSync(dir + "/actions.jsonl", JSON.stringify({ member: "cover", method: "tmux", text }) + "\\n");',
+            '  fs.writeFileSync(dir + "/paused", "terminal received line");',
+            '});',
+          ].join("\n"),
+        );
+        execFileSync("tmux", [
+          "-L",
+          socket,
+          "-f",
+          "/dev/null",
+          "new-session",
+          "-d",
+          "-s",
+          busyCover.tmuxSession,
+          process.execPath,
+          termPath,
+          home,
+        ]);
+        ownTmux = true;
+      }
+
+      const modulePath = join(process.cwd(), "src", "daemon", "index.ts");
+      const worker = spawn(
+        "bun",
+        [workerPath, home, "after-write", modulePath, path, message.id, targetText],
+        { stdio: "ignore", env: { ...process.env, HQ2_TMUX_SOCKET: socket } },
+      );
+      const stopped = new Promise<void>((resolve, reject) => {
+        worker.once("close", () => resolve());
+        worker.once("error", reject);
+      });
+      try {
+        await vi.waitFor(
+          () => expect(readFileSync(join(home, "paused"), "utf8")).toBeTruthy(),
+          { timeout: 5_000 },
+        );
+        worker.kill("SIGKILL");
+        await stopped;
+      } finally {
+        if (worker.exitCode === null && worker.signalCode === null) {
+          worker.kill("SIGKILL");
+          await stopped;
+        }
+        if (ownTmux) {
+          try {
+            execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+
+      const disk = JSON.parse(readFileSync(join(home, "state.json"), "utf8")) as Hq2DaemonState;
+      const { daemon: recovered } = createTestDaemon(home);
+      const targetMsg = recovered.workspaceStore
+        .getLocalMessages(convId)
+        .find((m) => m.text === targetText)!;
+      const key = `${convId}::${targetMsg.id}`;
+      expect(disk.roleMessageAssignments?.[key]?.status).toBe("submitting");
+
+      const recState = (recovered as unknown as { state: Hq2DaemonState }).state;
+      recState.sessions.find((s) => s.id === "cover")!.status = "quota_limited";
+      recState.sessions.find((s) => s.id === "primary")!.status = "completed";
+      const hooks = (
+        recovered.protocolManager as unknown as {
+          hooks: { buildCommand: (s: AgentSession) => Promise<unknown> };
+        }
+      ).hooks;
+      vi.spyOn(hooks, "buildCommand").mockImplementation(async (s: AgentSession) => ({
+        built: {
+          argv: [process.execPath, peerPath, home, s.id, "respond"],
+          transport: "persistent-codex-app-server",
+        },
+        env: {},
+      }));
+
+      await recovered.reconcileRoleAssignmentsAndHeldQueue();
+      await recovered.flushQueuedWakeups("primary");
+      await recovered.reconcileRoleAssignmentsAndHeldQueue();
+
+      const recipients = readFileSync(auditPath, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { member: string; text: string })
+        .filter((r) => r.text.includes(targetText))
+        .map((r) => r.member);
+
+      expect(recipients).toEqual(["cover"]);
+      expect(recState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+      expect(
+        recovered.workspaceStore.getLocalMessages(convId).find((m) => m.id === targetMsg.id)
+          ?.roleDelivery,
+      ).toBeUndefined();
+    },
+    12_000,
+  );
+
+  it.each(["confirmed", "lost"] as const)(
+    "Regression A50@12#2: keeps one recipient across remote cover queue handoff when RPC reply is %s",
+    async (ack) => {
+      const hubHome = makeTempHome(`hq2-remote-ack-hub-${ack}-`);
+      const remoteHome = makeTempHome(`hq2-remote-ack-worker-${ack}-`);
+      const { team, fable, neon } = makeTrio();
+      const primary: AgentSession = {
+        ...fable,
+        id: "primary",
+        name: "primary",
+        runtimeMode: "protocol",
+        status: "quota_limited",
+      };
+      const cover: AgentSession = {
+        ...neon,
+        id: "cover",
+        name: "cover",
+        runtimeMode: "protocol",
+        status: "working",
+      };
+      seedState(hubHome, {
+        teams: [team],
+        sessions: [primary],
+        hosts: [{ alias: "builder", target: "fixture", addedAt: team.createdAt }],
+      });
+      seedState(remoteHome, { teams: [team], sessions: [cover] });
+
+      const { daemon: hub } = createTestDaemon(hubHome);
+      const { daemon: remote } = createTestDaemon(remoteHome);
+      const hubState = (hub as unknown as { state: Hq2DaemonState }).state;
+      const remoteState = (remote as unknown as { state: Hq2DaemonState }).state;
+      const livePrimary = hubState.sessions.find((s) => s.id === "primary")!;
+      const liveCover = remoteState.sessions.find((s) => s.id === "cover")!;
+
+      const hubShim = hub as unknown as {
+        remoteSnapshots: Map<string, DaemonSnapshot>;
+        remoteProxies: Map<string, unknown>;
+      };
+      hubShim.remoteSnapshots.set("builder", remote.getSnapshot());
+      type WakeArgs = {
+        sessionId: string;
+        event: Parameters<Hq2Daemon["sendWakeupToSession"]>[1];
+        customPromptText?: string;
+        mirrorLocalRoot?: Parameters<Hq2Daemon["sendWakeupToSession"]>[3];
+      };
+      const proxyState = { alias: "builder", target: "fixture", status: "connected", harnesses: [] };
+      hubShim.remoteProxies.set("builder", {
+        state: proxyState,
+        dispose: () => {},
+        call: async (method: string, params: WakeArgs) => {
+          if (method !== "session.wakeup") throw new Error(`unexpected RPC ${method}`);
+          const res = await remote.sendWakeupToSession(
+            params.sessionId,
+            params.event,
+            params.customPromptText,
+            params.mirrorLocalRoot,
+          );
+          if (ack === "lost") {
+            throw new Error("disconnected after remote queue write");
+          }
+          return res;
+        },
+      });
+
+      const convId = teamConversationId(team.id);
+      hub.workspaceStore.setPointPerson(convId, livePrimary.id);
+
+      const hubDelivered: string[] = [];
+      const remoteDelivered: string[] = [];
+      vi.spyOn(hub as unknown as { renderThreadNotes: () => Promise<string> }, "renderThreadNotes").mockResolvedValue("Check handoff");
+      vi.spyOn(hub.protocolManager, "sendMessage").mockImplementation(async (s) => {
+        hubDelivered.push(s.id);
+        return { queued: false, steered: false };
+      });
+      vi.spyOn(remote as unknown as { renderThreadNotes: () => Promise<string> }, "renderThreadNotes").mockResolvedValue("Check handoff");
+      vi.spyOn(remote.protocolManager, "sendMessage").mockImplementation(async (s) => {
+        remoteDelivered.push(s.id);
+        return { queued: false, steered: false };
+      });
+
+      const post = await hub.sendLocalConversationPost({
+        conversationId: convId,
+        text: "Can whoever is covering check the handoff?",
+      });
+      if (ack === "confirmed") {
+        expect(post.queuedSessionIds).toEqual(["cover"]);
+        hubShim.remoteSnapshots.set("builder", remote.getSnapshot());
+      } else {
+        proxyState.status = "disconnected";
+      }
+      expect(liveCover.queuedWakeups.map((w) => w.messageId)).toContain(post.message.id);
+
+      livePrimary.status = "completed";
+      await hub.reconcileRoleAssignmentsAndHeldQueue();
+
+      liveCover.status = "completed";
+      await remote.flushQueuedWakeups(liveCover.id);
+
+      expect([...remoteDelivered, ...hubDelivered]).toEqual(["cover"]);
+      const key = `${convId}::${post.message.id}`;
+      expect(hubState.roleMessageAssignments?.[key]?.status).toBe(
+        ack === "lost" ? "uncertain" : "dispatched",
+      );
+    },
   );
 });

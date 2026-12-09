@@ -2253,7 +2253,11 @@ export class Hq2Daemon {
     }
   }
 
-  private releaseRoleReservationIfUnstarted(sessionId: string, event: WakeupEvent): void {
+  private releaseRoleReservationIfUnstarted(
+    sessionId: string,
+    event: WakeupEvent,
+    options?: { includeSubmitting?: boolean },
+  ): void {
     if (!event.addressedToRole || !event.roleConversationId || !this.state.roleMessageAssignments) {
       return;
     }
@@ -2263,8 +2267,35 @@ export class Hq2Daemon {
     for (const msgId of rawIds) {
       const key = this.roleAssignmentKey(convId, msgId);
       const existing = this.state.roleMessageAssignments[key];
-      if (existing && existing.sessionId === sessionId && existing.status === "reserved") {
+      if (
+        existing &&
+        existing.sessionId === sessionId &&
+        (existing.status === "reserved" ||
+          (options?.includeSubmitting === true && existing.status === "submitting"))
+      ) {
         delete this.state.roleMessageAssignments[key];
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.saveState();
+    }
+  }
+
+  private demoteSubmittingBackToReserved(sessionId: string, event: WakeupEvent): void {
+    if (!event.addressedToRole || !event.roleConversationId || !this.state.roleMessageAssignments) {
+      return;
+    }
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    const nowIso = new Date().toISOString();
+    let dirty = false;
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      const existing = this.state.roleMessageAssignments[key];
+      if (existing && existing.sessionId === sessionId && existing.status === "submitting") {
+        existing.status = "reserved";
+        existing.updatedAt = nowIso;
         dirty = true;
       }
     }
@@ -10297,13 +10328,26 @@ export class Hq2Daemon {
         this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
         return { delivered: false, queued: false };
       }
+      const remoteRoleKeys =
+        effectiveEvent.addressedToRole && effectiveEvent.roleConversationId
+          ? this.extractRoleWakeupMessageIds(effectiveEvent).map((id) =>
+              this.roleAssignmentKey(effectiveEvent.roleConversationId!, id),
+            )
+          : [];
+      for (const k of remoteRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+      let remoteSubmitted = false;
       try {
+        if (remoteRoleKeys.length > 0) {
+          remoteSubmitted = true;
+          this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent]);
+        }
         const remoteRes = await proxy.call<{
           delivered: boolean;
           steered?: boolean;
           queued: boolean;
           uncertain?: boolean;
           rejected?: boolean;
+          alreadyClaimed?: "delivering" | "delivered" | "queued";
           error?: string;
         }>("session.wakeup", {
           sessionId: resolved.session.id,
@@ -10314,24 +10358,45 @@ export class Hq2Daemon {
         if (remoteRes.uncertain) {
           this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent, "uncertain");
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
-        } else if (remoteRes.delivered || remoteRes.rejected) {
+        } else if (
+          remoteRes.delivered ||
+          remoteRes.steered ||
+          remoteRes.rejected ||
+          remoteRes.alreadyClaimed === "delivered"
+        ) {
           this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent);
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
-        } else if (remoteRes.queued) {
+        } else if (remoteRes.queued || remoteRes.alreadyClaimed === "queued") {
           // Durable queue acceptance on the remote daemon transfers retry/flush ownership to that
           // remote owner: persist hub's terminal receipt in `state.json` (and clear local
           // `roleDelivery`) so the hub never re-hydrates or re-sends to a recovered primary (A50@7).
           this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent);
           this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         } else {
+          // Explicit remote confirmation that nothing was accepted or queued: release `"submitting"`
+          // cleanly so the post remains retryable.
           this.releaseClaimedBoardDeliveries(claim.claimedKeys);
-          this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
+          this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent, {
+            includeSubmitting: true,
+          });
         }
         return remoteRes;
       } catch {
+        if (remoteSubmitted) {
+          // Lost RPC reply / host disconnect AFTER sending `session.wakeup`: the remote daemon
+          // may already have accepted or queued the post. Mark `"uncertain"` (state.json first,
+          // retire unassignedRoleQueue, clear workspace.json roleDelivery) so the hub NEVER
+          // duplicates it onto a recovered primary (A50@12).
+          this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent, "uncertain");
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          this.saveState();
+          return { delivered: false, steered: false, queued: false, uncertain: true };
+        }
         this.releaseClaimedBoardDeliveries(claim.claimedKeys);
         this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
         return { delivered: false, queued: false };
+      } finally {
+        for (const k of remoteRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
       }
     }
 
@@ -10424,20 +10489,45 @@ export class Hq2Daemon {
               expectedRunSeq !== null &&
               this.canSteerSessionForWakeup(session, effectiveEvent)
             ) {
-              const steerOutcome = await this.protocolManager.tryNativeSteerOutcome(
-                session,
-                steerPrompt,
-                {
-                  source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-                  expectedRunSeq,
-                },
-              );
+              const steerRoleKeys =
+                effectiveEvent.addressedToRole && effectiveEvent.roleConversationId
+                  ? this.extractRoleWakeupMessageIds(effectiveEvent).map((id) =>
+                      this.roleAssignmentKey(effectiveEvent.roleConversationId!, id),
+                    )
+                  : [];
+              for (const k of steerRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+              let steerOutcome;
+              try {
+                steerOutcome = await this.protocolManager.tryNativeSteerOutcome(
+                  session,
+                  steerPrompt,
+                  {
+                    source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+                    expectedRunSeq,
+                    ...(steerRoleKeys.length > 0
+                      ? {
+                          onBeforePromptWrite: () =>
+                            this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]),
+                        }
+                      : {}),
+                  },
+                );
+              } finally {
+                for (const k of steerRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+              }
               if (steerOutcome.status === "steered") {
                 this.markRoleWakeupDispatched(session.id, effectiveEvent);
                 recordBoardWakeupObserved();
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
                 this.saveState();
                 return { delivered: true, steered: true, queued: false };
+              }
+              if (steerOutcome.status === "uncertain") {
+                this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
+                recordBoardWakeupObserved();
+                this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+                this.saveState();
+                return { delivered: false, steered: false, queued: false, uncertain: true };
               }
               if (steerOutcome.status === "rejected") {
                 // The Board post already exists and the harness rejected this correction with a
@@ -10452,6 +10542,9 @@ export class Hq2Daemon {
                   ...(steerOutcome.error ? { error: steerOutcome.error } : {}),
                 };
               }
+              // Explicit `"queue"` refusal (turn already ended or explicit overlap refusal):
+              // restore any `"submitting"` checkpoint back to `"reserved"` before queueing.
+              this.demoteSubmittingBackToReserved(session.id, effectiveEvent);
             }
             coalesceWakeup(session.queuedWakeups, effectiveEvent);
             if (!effectiveEvent.addressedToRole) recordBoardWakeupObserved();
@@ -10601,7 +10694,31 @@ export class Hq2Daemon {
         return { delivered: true, queued: false };
       }
 
-      await this.tmux.sendText(session.tmuxSession, promptText, true);
+      if (!(await this.tmux.hasSession(session.tmuxSession))) {
+        this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+        return { delivered: false, queued: false };
+      }
+      for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+      let tmuxWriteStarted = false;
+      try {
+        if (directRoleKeys.length > 0) {
+          tmuxWriteStarted = true;
+          this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
+        }
+        await this.tmux.sendText(session.tmuxSession, promptText, true);
+      } catch (err) {
+        if (tmuxWriteStarted) {
+          this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
+          recordBoardWakeupObserved();
+          this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          this.saveState();
+          return { delivered: false, steered: false, queued: false, uncertain: true };
+        }
+        throw err;
+      } finally {
+        for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+      }
       this.markRoleWakeupDispatched(session.id, effectiveEvent);
       session.status = "working";
       session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
@@ -14623,11 +14740,33 @@ export class Hq2Daemon {
         return true;
       }
 
+      if (!(await this.tmux.hasSession(session.tmuxSession))) {
+        return false;
+      }
+      const tmuxRoleKeys = batch.flatMap((w) =>
+        w.addressedToRole && w.roleConversationId
+          ? this.extractRoleWakeupMessageIds(w).map((id) =>
+              this.roleAssignmentKey(w.roleConversationId!, id),
+            )
+          : [],
+      );
+      for (const k of tmuxRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+      let tmuxWriteStarted = false;
       try {
+        if (hasRoleWakeups) {
+          tmuxWriteStarted = true;
+          this.markRoleWakeupsSubmitting(session.id, batch);
+        }
         await this.tmux.sendText(session.tmuxSession, promptText, true);
       } catch (err) {
+        if (tmuxWriteStarted) {
+          commitFlushedBatch("uncertain");
+          return false;
+        }
         this.saveState();
         throw err;
+      } finally {
+        for (const k of tmuxRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
       }
       session.status = "working";
       session.statusDetail = `Wakeup (${batch.length})`;
@@ -14635,7 +14774,7 @@ export class Hq2Daemon {
       session.activeBoardThreadIds = activeThreadIds;
       session.activeBoardChannel = lastChannel;
       session.lastActivityAt = new Date().toISOString();
-      commitFlushedBatch();
+      commitFlushedBatch("dispatched");
       return true;
     } finally {
       this.inFlightQueuedWakeupFlushes.delete(sessionId);

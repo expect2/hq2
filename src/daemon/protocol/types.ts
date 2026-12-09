@@ -117,14 +117,17 @@ export interface ProtocolDriver {
   /**
    * Attempts native in-place steering.
    * Returns `true` if accepted, `false` if unavailable/busy (caller should queue),
-   * or `{ rejected: true, error? }` if the driver already rejected the correction with a
-   * non-overlap error (caller must NOT queue and must NOT emit a success notice).
+   * `{ rejected: true, error? }` if the driver already rejected the correction with a
+   * non-overlap error (caller must NOT queue and must NOT emit a success notice), or
+   * `{ uncertain: true, error? }` if the steer frame/RPC was already written to stdin
+   * before the transport dropped/timed out (caller must NOT queue a duplicate).
    */
   steerTurn?(
     prompt: string,
     source?: UserMessageSource,
     steerSeq?: number,
-  ): Promise<boolean | { rejected: true; error?: string }>;
+    opts?: StartTurnOptions,
+  ): Promise<boolean | { rejected: true; error?: string } | { uncertain: true; error?: string }>;
   interruptTurn?(options?: { withdrawBackgroundRequests?: boolean }): Promise<boolean>;
   respondInteraction(
     interactionId: string,

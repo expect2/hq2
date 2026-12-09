@@ -658,8 +658,14 @@ export class ProtocolSessionManager {
   async tryNativeSteerOutcome(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; expectedRunSeq?: number; steerSeq?: number; analyticsId?: string },
-  ): Promise<{ status: "steered" | "queue" | "rejected"; error?: string }> {
+    options?: {
+      source?: UserMessageSource;
+      expectedRunSeq?: number;
+      steerSeq?: number;
+      analyticsId?: string;
+      onBeforePromptWrite?: () => void;
+    },
+  ): Promise<{ status: "steered" | "queue" | "rejected" | "uncertain"; error?: string }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { status: "queue" };
     const entry = this.entries.get(session.id);
@@ -672,7 +678,10 @@ export class ProtocolSessionManager {
     if (expectedRunSeq === null) return { status: "queue" };
     const steerSeq = options?.steerSeq ?? ++entry.nextSteerSeq;
 
-    const run = async (): Promise<{ status: "steered" | "queue" | "rejected"; error?: string }> => {
+    const run = async (): Promise<{
+      status: "steered" | "queue" | "rejected" | "uncertain";
+      error?: string;
+    }> => {
       if (
         entry.runSeq !== expectedRunSeq ||
         !entry.busy ||
@@ -683,9 +692,37 @@ export class ProtocolSessionManager {
       ) {
         return { status: "queue" };
       }
-      const res = await entry.driver.steerTurn(trimmed, options?.source, steerSeq);
-      if (typeof res === "object" && res !== null && res.rejected) {
-        return { status: "rejected", error: res.error };
+      let writeTriggered = false;
+      const onBeforePromptWrite = options?.onBeforePromptWrite
+        ? () => {
+            writeTriggered = true;
+            options.onBeforePromptWrite?.();
+          }
+        : undefined;
+      let res: boolean | { rejected: true; error?: string } | { uncertain: true; error?: string };
+      try {
+        res = await entry.driver.steerTurn(
+          trimmed,
+          options?.source,
+          steerSeq,
+          onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+        );
+      } catch (err) {
+        if (writeTriggered) {
+          return {
+            status: "uncertain",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        return { status: "queue" };
+      }
+      if (typeof res === "object" && res !== null) {
+        if ("uncertain" in res && res.uncertain) {
+          return { status: "uncertain", error: res.error };
+        }
+        if ("rejected" in res && res.rejected) {
+          return { status: "rejected", error: res.error };
+        }
       }
       if (!res) return { status: "queue" };
       if (options?.analyticsId) {
@@ -758,9 +795,19 @@ export class ProtocolSessionManager {
         expectedRunSeq,
         steerSeq: attemptedSteerSeq,
         analyticsId: options?.analyticsId,
+        onBeforePromptWrite: options?.onBeforePromptWrite,
       });
       if (outcome.status === "steered") {
         return { queued: false, steered: true };
+      }
+      if (outcome.status === "uncertain") {
+        // Steer frame/RPC was already written before transport dropped: NEVER silently enqueue a duplicate!
+        return {
+          queued: false,
+          steered: false,
+          dispatchOutcome: "uncertain",
+          ...(outcome.error ? { error: outcome.error } : {}),
+        };
       }
       if (outcome.status === "rejected") {
         // Correction was explicitly rejected with a non-overlap error (already surfaced in transcript):
