@@ -5189,8 +5189,8 @@ export class PageAuthorityStore {
       const draft = deepClone(page);
       const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
-      if (task.status === "cancelled" || task.attemptId !== attemptId) {
-        throw new PageAuthorityError("attempt_fenced", "Task attempt is cancelled or fenced.", 409);
+      if (task.status !== "waiting_to_deliver" || task.attemptId !== attemptId) {
+        throw new PageAuthorityError("attempt_fenced", "Task is not waiting to deliver under this attempt.", 409);
       }
       const now = this.nowIso();
       task.status = "claimed";
@@ -5261,7 +5261,7 @@ export class PageAuthorityStore {
       if (task.attemptId !== attemptId) {
         throw new PageAuthorityError("attempt_fenced", "Attempt is already fenced.", 409);
       }
-      if (task.status === "answered" || task.status === "cancelled") {
+      if (task.status === "answered" || task.status === "cancelled" || task.status === "failed") {
         return deepClone(task);
       }
       task.status = "failed";

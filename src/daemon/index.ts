@@ -655,19 +655,6 @@ export class Hq2Daemon {
           { pageId, askId },
           () => this.pageStore.getAskDispatchContext(pageId, askId),
         ),
-      getTaskState: async (pageId, taskId) => {
-        const res = await this.dispatchPageAuthority<PageReadResult>(
-          "page.read",
-          { actorId: "human:operator", kind: "human", handle: "operator" },
-          { pageId, includeBlocks: false, includeAsks: true },
-          () =>
-            this.pageStore.pageRead(
-              { actorId: "human:operator", kind: "human", handle: "operator" },
-              { pageId, includeBlocks: false, includeAsks: true },
-            ),
-        );
-        return res.tasks?.find((t) => t.taskId === taskId) ?? null;
-      },
       claimTask: (pageId, taskId, attemptId) =>
         this.dispatchPageAuthority<PageAskTask>(
           "page.claimTask",

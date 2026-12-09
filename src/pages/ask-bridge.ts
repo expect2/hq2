@@ -21,7 +21,7 @@ export interface PageAskBridgeDeps {
   findSessionForRecipient: (recipientId: string, recipientHandle: string) => AskBridgeSessionInfo | null;
   getSessionById: (sessionId: string) => AskBridgeSessionInfo | null;
   getAskDispatchContext: (pageId: string, askId: string) => Promise<AskDispatchContext | null>;
-  getTaskState: (pageId: string, taskId: string) => Promise<PageAskTask | null>;
+  getTaskState?: (pageId: string, taskId: string) => Promise<PageAskTask | null>;
   claimTask: (pageId: string, taskId: string, attemptId: string) => Promise<PageAskTask>;
   recordTaskDisconnected: (pageId: string, taskId: string) => Promise<PageAskTask>;
   markTaskEndedWithoutAnswer: (
@@ -221,22 +221,9 @@ export class PageAskBridge {
     session: AskBridgeSessionInfo,
     intent: PostCommitDispatchIntent,
   ): Promise<void> {
-    // Re-check task state before claiming (may have been cancelled while queued)
-    const currentTask = await this.deps.getTaskState(intent.pageId, intent.taskId).catch(() => null);
-    if (
-      currentTask &&
-      (currentTask.status === "cancelled" ||
-        currentTask.status === "answered" ||
-        currentTask.attemptId !== intent.attemptId)
-    ) {
-      return;
-    }
-
-    const ctx = await this.deps
-      .getAskDispatchContext(intent.pageId, intent.askId)
-      .catch(() => null);
-    const prompt = buildPageAskWakePrompt(intent, ctx);
-
+    // Claim strictly under the authority page lock (`waiting_to_deliver` + matching `attemptId`);
+    // this works on any private page without operator membership and prevents delayed dispatches
+    // from reopening a cancelled, answered, or failed Ask.
     try {
       await this.deps.claimTask(intent.pageId, intent.taskId, intent.attemptId);
     } catch (err) {
@@ -246,6 +233,11 @@ export class PageAskBridge {
       );
       return;
     }
+
+    const ctx = await this.deps
+      .getAskDispatchContext(intent.pageId, intent.askId)
+      .catch(() => null);
+    const prompt = buildPageAskWakePrompt(intent, ctx);
 
     const activeList = this.activeBySession.get(session.id) ?? [];
     activeList.push({
@@ -281,16 +273,8 @@ export class PageAskBridge {
       if (active && active.length > 0) {
         this.activeBySession.delete(sessionId);
         for (const item of active) {
-          const latest = await this.deps.getTaskState(item.pageId, item.taskId).catch(() => null);
-          if (!latest) continue;
-          if (latest.attemptId !== item.attemptId) continue;
-          if (
-            latest.status === "answered" ||
-            latest.status === "cancelled" ||
-            latest.status === "failed"
-          ) {
-            continue;
-          }
+          // Settle directly via authority-scoped (pageId, taskId, attemptId); answered, cancelled,
+          // and already-failed tasks are atomic no-ops under the page lock.
           await this.safeMarkFailed(
             item.pageId,
             item.taskId,
