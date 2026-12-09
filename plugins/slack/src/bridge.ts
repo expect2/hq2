@@ -563,8 +563,8 @@ export class SlackChannelBridge {
     const cfg = this.getConfig();
     const link = this.findTeamLinkBySlackChannel(params.channelId);
     if (!link) return false;
-    if (link.transport === "cloud_sync") {
-      // Cloud sync owns this channel; local Socket Mode stays mutually exclusive
+    if (link.transport === "cloud_sync" || link.pausedAwaitingCloudDisable === true) {
+      // Cloud sync owns this channel or local bridge is paused awaiting cloud-sync disable
       return false;
     }
 
@@ -697,7 +697,22 @@ export class SlackChannelBridge {
 
     const bindingKey = makeThreadBindingKey(params.channelId, rootThreadTs);
     const existingBinding = threadBindings[bindingKey];
+    const isThreadedReply = Boolean(params.threadTs && params.threadTs !== params.ts);
+
+    // Hold threaded replies while their root's Board binding is still unresolved (submitting/uncertain)
+    // so we NEVER create a second Board root for a follow-up reply!
+    if (isThreadedReply && !existingBinding) {
+      const rootKey = `${params.channelId}:${params.threadTs}`;
+      const rootInbound = inboundDeliveries[rootKey];
+      if (rootInbound && (rootInbound.status === "submitting" || rootInbound.status === "uncertain")) {
+        throw new Error(
+          `Holding Slack reply ${msgKey} while root message ${rootKey} is ${rootInbound.status}.`,
+        );
+      }
+    }
+
     const labels = { slack_source: msgKey };
+    const idempotencyKey = `slack:${msgKey}`;
 
     // Write-ahead persist `status: "submitting"` BEFORE calling Board post/reply!
     const submitIso = new Date(this.now()).toISOString();
@@ -724,7 +739,11 @@ export class SlackChannelBridge {
           threadId: existingBinding.hq2ThreadId,
           text: translatedText,
           labels,
+          idempotencyKey,
         });
+        if (!posted || typeof posted.id !== "string" || posted.id.trim().length === 0) {
+          throw new Error("boardReply() did not return a positive BoardMessage receipt with an ID.");
+        }
         resolvedThreadId = existingBinding.hq2ThreadId;
         if (compareSlackTs(params.ts, existingBinding.lastSeenReplyTs) > 0) {
           existingBinding.lastSeenReplyTs = params.ts;
@@ -739,6 +758,7 @@ export class SlackChannelBridge {
             channel: link.boardChannel,
             text: translatedText,
             labels,
+            idempotencyKey,
           });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -751,13 +771,14 @@ export class SlackChannelBridge {
               channel: `team:${link.teamId}`,
               text: translatedText,
               labels,
+              idempotencyKey,
             });
           } else {
             throw err;
           }
         }
-        if (!posted?.id) {
-          throw new Error("boardPost() did not return a posted BoardMessage ID.");
+        if (!posted || typeof posted.id !== "string" || posted.id.trim().length === 0) {
+          throw new Error("boardPost() did not return a positive BoardMessage receipt with an ID.");
         }
         resolvedThreadId = posted.id;
         const nowIso = new Date(this.now()).toISOString();
@@ -785,7 +806,7 @@ export class SlackChannelBridge {
       currentInbound[msgKey] = {
         ...currentInbound[msgKey]!,
         status: "delivered",
-        hq2MessageId: posted?.id,
+        hq2MessageId: posted.id,
         hq2ThreadId: resolvedThreadId,
         updatedAt: doneIso,
       };
@@ -825,8 +846,88 @@ export class SlackChannelBridge {
   ): Promise<boolean> {
     if (!message?.id || !message.text?.trim()) return false;
 
-    // 1. Echo suppression: never mirror messages that originated from Slack!
-    if (message.labels?.slack_source) {
+    // 1. Echo suppression + lost-root recovery:
+    // If a Board event carries `slack_source`, reconcile/restore its threadBinding and inboundDelivery
+    // BEFORE returning false so a previously lost Board root response recovers cleanly!
+    const slackSource = message.labels?.slack_source?.trim();
+    if (slackSource) {
+      const colonIdx = slackSource.indexOf(":");
+      if (colonIdx > 0 && colonIdx < slackSource.length - 1) {
+        const srcChannel = slackSource.slice(0, colonIdx);
+        const srcTs = slackSource.slice(colonIdx + 1);
+        const srcLink = this.findTeamLinkBySlackChannel(srcChannel);
+        if (
+          srcLink &&
+          srcLink.transport !== "cloud_sync" &&
+          srcLink.pausedAwaitingCloudDisable !== true
+        ) {
+          const isRootMessage = !message.threadId || message.threadId === message.id;
+          const cfg = this.getConfig();
+          const { threadBindings, inboundDeliveries } = this.ensureMaps();
+          const nowIso = new Date(this.now()).toISOString();
+          let dirty = false;
+
+          if (isRootMessage) {
+            const bindingKey = makeThreadBindingKey(srcChannel, srcTs);
+            const existing = threadBindings[bindingKey];
+            if (!existing || existing.hq2ThreadId !== message.id) {
+              threadBindings[bindingKey] = {
+                slackChannelId: srcChannel,
+                rootThreadTs: srcTs,
+                hq2ThreadId: message.id,
+                teamId: srcLink.teamId,
+                boardChannel: message.channel || srcLink.boardChannel,
+                lastSeenReplyTs: existing?.lastSeenReplyTs ?? srcTs,
+                updatedAt: nowIso,
+              };
+              cfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
+              dirty = true;
+            }
+            if (compareSlackTs(srcTs, srcLink.lastHistoryTs) > 0) {
+              srcLink.lastHistoryTs = srcTs;
+              dirty = true;
+            }
+            const prevInbound = inboundDeliveries[slackSource];
+            if (
+              !prevInbound ||
+              prevInbound.status !== "delivered" ||
+              prevInbound.hq2MessageId !== message.id
+            ) {
+              inboundDeliveries[slackSource] = {
+                slackChannelId: prevInbound?.slackChannelId ?? srcChannel,
+                ts: prevInbound?.ts ?? srcTs,
+                ...(prevInbound?.threadTs ? { threadTs: prevInbound.threadTs } : {}),
+                ...(prevInbound?.eventId ? { eventId: prevInbound.eventId } : {}),
+                status: "delivered",
+                hq2MessageId: message.id,
+                hq2ThreadId: message.id,
+                updatedAt: nowIso,
+              };
+              cfg.inboundDeliveries = trimBoundedRecord(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+              this.markProcessedSlackEvent(slackSource, prevInbound?.eventId);
+              dirty = true;
+            }
+          } else {
+            const prevInbound = inboundDeliveries[slackSource];
+            if (prevInbound && prevInbound.status !== "delivered") {
+              inboundDeliveries[slackSource] = {
+                ...prevInbound,
+                status: "delivered",
+                hq2MessageId: message.id,
+                hq2ThreadId: message.threadId || threadId,
+                updatedAt: nowIso,
+              };
+              cfg.inboundDeliveries = trimBoundedRecord(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+              this.markProcessedSlackEvent(slackSource, prevInbound.eventId);
+              dirty = true;
+            }
+          }
+
+          if (dirty) {
+            await this.saveConfig();
+          }
+        }
+      }
       return false;
     }
 
@@ -1087,7 +1188,7 @@ export class SlackChannelBridge {
     if (!tokens.botToken) return;
 
     for (const link of links) {
-      if (link.transport === "cloud_sync") continue;
+      if (link.transport === "cloud_sync" || link.pausedAwaitingCloudDisable === true) continue;
       try {
         const threadRootsToCheck = new Set<string>();
 
@@ -1431,6 +1532,46 @@ export class SlackChannelBridge {
     return { readiness, readyAgents, pendingAgents };
   }
 
+  private async advanceCutoverHistoryCursor(link: SlackTeamLink): Promise<void> {
+    let cutoverTs: string | undefined;
+    try {
+      const tokens = await this.secretStore.load();
+      if (tokens.botToken) {
+        const latest = await this.api.getChannelHistory(tokens.botToken, link.slackChannelId, {
+          limit: 1,
+        });
+        const newestTs = latest.messages
+          .map((m) => m.ts)
+          .filter((ts): ts is string => typeof ts === "string" && ts.trim().length > 0)
+          .sort(compareSlackTs)
+          .at(-1);
+        if (newestTs) {
+          cutoverTs = newestTs;
+        }
+      }
+    } catch {
+      // Fall back to current epoch timestamp below
+    }
+    if (!cutoverTs) {
+      cutoverTs = `${Math.floor(this.now() / 1000)}.000000`;
+    }
+    if (compareSlackTs(cutoverTs, link.lastHistoryTs) > 0) {
+      link.lastHistoryTs = cutoverTs;
+    }
+  }
+
+  async setTeamLinkTransport(
+    boardChannel: string,
+    transport: SlackBridgeTransport,
+    options?: { confirmCloudDisabled?: boolean },
+  ): Promise<{
+    boardChannel: string;
+    transport: SlackBridgeTransport;
+    pausedAwaitingCloudDisable: boolean;
+  }> {
+    return this.setChannelTransport(boardChannel, transport, options);
+  }
+
   async setChannelTransport(
     boardChannel: string,
     transport: SlackBridgeTransport,
@@ -1448,10 +1589,14 @@ export class SlackChannelBridge {
 
     for (const link of Object.values(teamLinks)) {
       if (link.boardChannel.trim().replace(/^#+/, "").toLowerCase() === normalized) {
+        const wasPaused = link.pausedAwaitingCloudDisable === true;
         link.transport = transport;
         if (transport === "local_socket") {
           if (options?.confirmCloudDisabled === true) {
             link.pausedAwaitingCloudDisable = false;
+            if (wasPaused) {
+              await this.advanceCutoverHistoryCursor(link);
+            }
           } else if (hadDeployedCloud || link.pausedAwaitingCloudDisable) {
             link.pausedAwaitingCloudDisable = true;
           } else {
@@ -1515,6 +1660,9 @@ export class SlackChannelBridge {
       pendingAgentNames: existing?.pendingAgentNames,
       lastCoverageGap: existing?.lastCoverageGap,
     };
+    if (existing?.pausedAwaitingCloudDisable === true && !pausedAwaitingCloudDisable && transport === "local_socket") {
+      await this.advanceCutoverHistoryCursor(link);
+    }
     teamLinks[link.teamId] = link;
 
     // Mutual exclusion: if local_socket takes ownership of this boardChannel, disable cloud_sync on matching legacy mappings
@@ -1559,6 +1707,70 @@ export class SlackChannelBridge {
     }
     await this.saveConfig();
     return true;
+  }
+
+  /**
+   * Persists a newly created Identity App (`appId`, `clientId`, and secret `clientSecret` in
+   * secretStore) IMMEDIATELY after `apps.manifest.create` and BEFORE OAuth completes, so retries
+   * after OAuth cancel/timeout/admin-approval reuse the app via `apps.manifest.update` without
+   * burning another Slack Free-tier app slot!
+   */
+  async savePendingAgentApp(params: {
+    agentKey?: string;
+    sessionId?: string;
+    teamId: string;
+    teamName: string;
+    agentName: string;
+    boardProfile?: string;
+    appId: string;
+    clientId: string;
+    clientSecret?: string;
+  }): Promise<SlackAgentIdentity> {
+    const { agentIdentities } = this.ensureMaps();
+    const agentKey = params.agentKey?.trim() || makeAgentIdentityKey(params.teamId, params.agentName);
+    const nowIso = new Date(this.now()).toISOString();
+    const existing = agentIdentities[agentKey];
+
+    if (params.clientSecret?.trim()) {
+      const currentTokens = await this.secretStore.load().catch(() => ({} as SlackTokens));
+      const existingEntry = currentTokens.agentTokens?.[agentKey];
+      await this.secretStore.save({
+        agentTokens: {
+          [agentKey]: {
+            ...(existingEntry?.botToken ? { botToken: existingEntry.botToken } : {}),
+            ...(existingEntry?.appToken ? { appToken: existingEntry.appToken } : {}),
+            clientSecret: params.clientSecret.trim(),
+          },
+        },
+      });
+    }
+
+    const record: SlackAgentIdentity = {
+      agentKey,
+      sessionId: params.sessionId ?? existing?.sessionId,
+      teamId: params.teamId.trim(),
+      teamName: params.teamName.trim(),
+      agentName: params.agentName.trim(),
+      boardProfile: params.boardProfile?.trim() ?? existing?.boardProfile,
+      appId: params.appId.trim(),
+      clientId: params.clientId.trim(),
+      botUserId: existing?.botUserId,
+      botId: existing?.botId,
+      status: "pending_oauth",
+      joinedChannelIds: existing?.joinedChannelIds ?? [],
+      lastError: undefined,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    agentIdentities[agentKey] = record;
+    this.computeTeamReadiness(record.teamId);
+    await this.saveConfig();
+    return record;
+  }
+
+  async getPendingAgentClientSecret(agentKey: string): Promise<string | undefined> {
+    const tokens = await this.secretStore.load().catch(() => ({} as SlackTokens));
+    return tokens.agentTokens?.[agentKey]?.clientSecret;
   }
 
   async registerActiveAgentIdentity(params: {

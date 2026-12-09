@@ -717,7 +717,18 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
         });
         out(`Linked team "${selectedTeam.name}" <-> #${chosenChannel.name}.`);
 
-        // Invite operator into private channel first (non-fatal if already member)
+        // Ensure @hq2 Hub bot joins existing public channels before inviting operator or teammates!
+        if (!chosenChannel.isPrivate && chosenChannel.isMember === false) {
+          await deps.client.call("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.joinChannel",
+            params: { channelId: chosenChannel.id },
+          });
+          chosenChannel = { ...chosenChannel, isMember: true };
+          out(`Joined public channel #${chosenChannel.name} (${chosenChannel.id}).`);
+        }
+
+        // Invite operator into channel first (non-fatal if already member)
         if (pairedUserId) {
           try {
             await deps.client.call("plugin.rpc", {
@@ -814,35 +825,69 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
             continue;
           }
 
-          // 4. Create lightweight Identity App (socket_mode_enabled: false)
+          // 4. Reuse existing pending appId (updating redirect URL) OR create lightweight Identity App
           const idManifest = buildIdentityAppManifest({
             agentName: member.name,
             teamName: selectedTeam.name,
             redirectUrls: [oauthServer.redirectUri],
             enableDmSocketMode: false,
           });
-          let createdId: { appId: string; credentials: { clientId: string; clientSecret: string } };
-          try {
-            if (configAccessToken) {
-              createdId = await api.createAppFromManifest(configAccessToken, idManifest);
-            } else {
-              createdId = await deps.client.call<{
-                appId: string;
-                credentials: { clientId: string; clientSecret: string };
-              }>("plugin.rpc", {
+          let createdId: { appId: string; credentials: { clientId: string; clientSecret: string } } | null = null;
+          if (existing?.appId && existing?.clientId) {
+            const secretRes = await deps.client
+              .call<{ clientSecret: string | null }>("plugin.rpc", {
                 pluginId: "slack",
-                method: "slack.createIdentityApp",
-                params: { manifest: idManifest },
-              });
+                method: "slack.getPendingAgentClientSecret",
+                params: { agentKey },
+              })
+              .catch(() => ({ clientSecret: null }));
+            if (secretRes?.clientSecret) {
+              try {
+                if (configAccessToken) {
+                  await api.updateAppManifest(configAccessToken, existing.appId, idManifest);
+                } else {
+                  await deps.client.call("plugin.rpc", {
+                    pluginId: "slack",
+                    method: "slack.updateIdentityApp",
+                    params: { appId: existing.appId, manifest: idManifest },
+                  });
+                }
+                createdId = {
+                  appId: existing.appId,
+                  credentials: {
+                    clientId: existing.clientId,
+                    clientSecret: secretRes.clientSecret,
+                  },
+                };
+                out(`Reusing existing Slack app ${existing.appId} for @${member.name} (updated redirect URL).`);
+              } catch (updateErr) {
+                const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
+                out(
+                  `Could not update existing Slack app ${existing.appId} for @${member.name} (${redactSecretsInText(msg)}).`,
+                );
+                continue;
+              }
             }
-          } catch (createErr) {
-            const blocked = classifySlackProvisioningError(createErr);
-            const msg = createErr instanceof Error ? createErr.message : String(createErr);
-            if (blocked) {
-              if (blocked === "app_limit_reached") appLimitReached = true;
+          }
+
+          if (!createdId) {
+            try {
+              if (configAccessToken) {
+                createdId = await api.createAppFromManifest(configAccessToken, idManifest);
+              } else {
+                createdId = await deps.client.call<{
+                  appId: string;
+                  credentials: { clientId: string; clientSecret: string };
+                }>("plugin.rpc", {
+                  pluginId: "slack",
+                  method: "slack.createIdentityApp",
+                  params: { manifest: idManifest },
+                });
+              }
+              // Persist appId + clientId + clientSecret IMMEDIATELY before OAuth so retries reuse this app!
               await deps.client.call("plugin.rpc", {
                 pluginId: "slack",
-                method: "slack.markAgentBlocked",
+                method: "slack.savePendingAgentApp",
                 params: {
                   agentKey,
                   sessionId: member.id,
@@ -850,17 +895,38 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
                   teamName: selectedTeam.name,
                   agentName: member.name,
                   boardProfile: member.boardProfile,
-                  status: blocked,
-                  error: msg,
+                  appId: createdId.appId,
+                  clientId: createdId.credentials.clientId,
+                  clientSecret: createdId.credentials.clientSecret,
                 },
               });
-              out(
-                `@${member.name} blocked (${blocked}: ${redactSecretsInText(msg)}). All prior installs retained.`,
-              );
+            } catch (createErr) {
+              const blocked = classifySlackProvisioningError(createErr);
+              const msg = createErr instanceof Error ? createErr.message : String(createErr);
+              if (blocked) {
+                if (blocked === "app_limit_reached") appLimitReached = true;
+                await deps.client.call("plugin.rpc", {
+                  pluginId: "slack",
+                  method: "slack.markAgentBlocked",
+                  params: {
+                    agentKey,
+                    sessionId: member.id,
+                    teamId: selectedTeam.id,
+                    teamName: selectedTeam.name,
+                    agentName: member.name,
+                    boardProfile: member.boardProfile,
+                    status: blocked,
+                    error: msg,
+                  },
+                });
+                out(
+                  `@${member.name} blocked (${blocked}: ${redactSecretsInText(msg)}). All prior installs retained.`,
+                );
+                continue;
+              }
+              out(`Skipped @${member.name} app creation (${redactSecretsInText(msg)}).`);
               continue;
             }
-            out(`Skipped @${member.name} app creation (${redactSecretsInText(msg)}).`);
-            continue;
           }
 
           // 5. 1-click localhost OAuth with strict workspace binding
@@ -1151,24 +1217,45 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
         enableDmSocketMode: false,
       });
 
-      let created: { appId: string; credentials: { clientId: string; clientSecret: string } };
-      try {
-        created = await deps.client.call<{
-          appId: string;
-          credentials: { clientId: string; clientSecret: string };
-        }>("plugin.rpc", {
-          pluginId: "slack",
-          method: "slack.createIdentityApp",
-          params: { manifest: idManifest },
-        });
-      } catch (createErr) {
-        const blocked = classifySlackProvisioningError(createErr);
-        const msg = createErr instanceof Error ? createErr.message : String(createErr);
-        if (blocked) {
-          if (blocked === "app_limit_reached") appLimitReached = true;
+      let created: { appId: string; credentials: { clientId: string; clientSecret: string } } | null = null;
+      if (identity.appId && identity.clientId) {
+        const secretRes = await deps.client
+          .call<{ clientSecret: string | null }>("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.getPendingAgentClientSecret",
+            params: { agentKey: identity.agentKey },
+          })
+          .catch(() => ({ clientSecret: null }));
+        if (secretRes?.clientSecret) {
           await deps.client.call("plugin.rpc", {
             pluginId: "slack",
-            method: "slack.markAgentBlocked",
+            method: "slack.updateIdentityApp",
+            params: { appId: identity.appId, manifest: idManifest },
+          });
+          created = {
+            appId: identity.appId,
+            credentials: {
+              clientId: identity.clientId,
+              clientSecret: secretRes.clientSecret,
+            },
+          };
+          out(`Reusing existing Slack app ${identity.appId} for @${identity.agentName} (updated redirect URL).`);
+        }
+      }
+
+      if (!created) {
+        try {
+          created = await deps.client.call<{
+            appId: string;
+            credentials: { clientId: string; clientSecret: string };
+          }>("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.createIdentityApp",
+            params: { manifest: idManifest },
+          });
+          await deps.client.call("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.savePendingAgentApp",
             params: {
               agentKey: identity.agentKey,
               sessionId: identity.sessionId,
@@ -1176,14 +1263,35 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
               teamName: identity.teamName,
               agentName: identity.agentName,
               boardProfile: identity.boardProfile,
-              status: blocked,
-              error: msg,
+              appId: created.appId,
+              clientId: created.credentials.clientId,
+              clientSecret: created.credentials.clientSecret,
             },
           });
-          out(`@${identity.agentName} blocked (${blocked}: ${redactSecretsInText(msg)}).`);
-          continue;
+        } catch (createErr) {
+          const blocked = classifySlackProvisioningError(createErr);
+          const msg = createErr instanceof Error ? createErr.message : String(createErr);
+          if (blocked) {
+            if (blocked === "app_limit_reached") appLimitReached = true;
+            await deps.client.call("plugin.rpc", {
+              pluginId: "slack",
+              method: "slack.markAgentBlocked",
+              params: {
+                agentKey: identity.agentKey,
+                sessionId: identity.sessionId,
+                teamId: identity.teamId,
+                teamName: identity.teamName,
+                agentName: identity.agentName,
+                boardProfile: identity.boardProfile,
+                status: blocked,
+                error: msg,
+              },
+            });
+            out(`@${identity.agentName} blocked (${blocked}: ${redactSecretsInText(msg)}).`);
+            continue;
+          }
+          throw createErr;
         }
-        throw createErr;
       }
 
       const flow = oauthServer.createFlow({

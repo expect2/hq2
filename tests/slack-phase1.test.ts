@@ -178,6 +178,14 @@ interface FakeHostOptions {
     text: string;
     labels?: Record<string, string>;
     asProfile?: string;
+    idempotencyKey?: string;
+  }) => Promise<SlackBoardMessage | null> | SlackBoardMessage | null;
+  onBoardReply?: (params: {
+    threadId: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+    idempotencyKey?: string;
   }) => Promise<SlackBoardMessage | null> | SlackBoardMessage | null;
   pendingInteractions?: import("../plugins/slack/src/types.js").SlackPendingInteractionItem[];
   threadsById?: Record<string, { root: SlackBoardMessage; replies: SlackBoardMessage[] }>;
@@ -187,8 +195,20 @@ function createFakeHost(options?: FakeHostOptions) {
   const storageMap = new Map<string, unknown>(Object.entries(options?.initialStorage ?? {}));
   const eventHandlers = new Set<(e: SlackDaemonEvent) => void | Promise<void>>();
   const rpcHandlers = new Map<string, (params: unknown) => Promise<unknown> | unknown>();
-  const boardPosts: Array<{ channel: string; text: string; labels?: Record<string, string>; asProfile?: string }> = [];
-  const boardReplies: Array<{ threadId: string; text: string; labels?: Record<string, string>; asProfile?: string }> = [];
+  const boardPosts: Array<{
+    channel: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+    idempotencyKey?: string;
+  }> = [];
+  const boardReplies: Array<{
+    threadId: string;
+    text: string;
+    labels?: Record<string, string>;
+    asProfile?: string;
+    idempotencyKey?: string;
+  }> = [];
   const logs: string[] = [];
   let msgSeq = 1;
 
@@ -233,6 +253,9 @@ function createFakeHost(options?: FakeHostOptions) {
     },
     async boardReply(params) {
       boardReplies.push(params);
+      if (options?.onBoardReply) {
+        return await options.onBoardReply(params);
+      }
       const id = `msg_reply_${msgSeq++}`;
       return {
         id,
@@ -3567,6 +3590,769 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
         channel: "C_DEPLOYED",
         text: "Cloud disabled — local bridge active now!",
       });
+    });
+  });
+
+  describe("Pass 4 — A61@3 recovery & Hydrogen #134 pre-pilot regressions", () => {
+    it("1. A61@3 #1: paused migration blocks live inbound + catch-up history, and advances cutover cursor on --confirm-cloud-disabled", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-p4-1",
+        appToken: "xapp-1-hub-p4-1",
+      });
+
+      const historyMessages: SlackHistoryMessage[] = [
+        { ts: "1700010001.000001", user: "U_OP", text: "Pre-cutover message handled by cloud sync" },
+        { ts: "1700010002.000001", user: "U_OP", text: "Second pre-cutover message handled by cloud sync" },
+      ];
+      let historyCalls = 0;
+
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "conversations.history") {
+            historyCalls++;
+            const oldest = typeof body.oldest === "string" ? Number.parseFloat(body.oldest) : -1;
+            const limit = typeof body.limit === "number" ? body.limit : 100;
+            const filtered = historyMessages.filter((m) => Number.parseFloat(m.ts) > oldest);
+            // Slack returns newest-first
+            const newestFirst = [...filtered].reverse().slice(0, limit);
+            return new Response(JSON.stringify({ ok: true, messages: newestFirst }), { status: 200 });
+          }
+          if (method === "conversations.replies") {
+            return new Response(JSON.stringify({ ok: true, messages: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/p4-1" }), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_MIG4",
+            connector: "slack/acme",
+            channelMappings: [
+              { slackChannel: "#mig", boardChannel: "hq/mig", transport: "cloud_sync" },
+            ],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-mig": {
+                teamId: "t-mig",
+                teamName: "mig",
+                boardChannel: "hq/mig",
+                slackChannelId: "C_MIG",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                pausedAwaitingCloudDisable: true,
+              },
+            },
+          },
+        },
+      });
+
+      let ws: FakeWebSocket | null = null;
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 1700010005_000,
+        webSocketFactory: (url) => {
+          ws = new FakeWebSocket(url);
+          return ws;
+        },
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+      await flush();
+
+      // Startup catch-up skipped paused channel completely!
+      expect(historyCalls).toBe(0);
+      expect(host.boardPosts).toHaveLength(0);
+
+      // Live inbound Socket Mode message while paused MUST be ignored (no Board post, no binding, no cursor advance)
+      ws!.receiveFrame({
+        envelope_id: "env-paused-live",
+        type: "events_api",
+        payload: {
+          event_id: "EvPausedLive",
+          team_id: "T_MIG4",
+          event: {
+            type: "message",
+            channel: "C_MIG",
+            channel_type: "channel",
+            user: "U_OP",
+            ts: "1700010002.000001",
+            text: "Live message while cloud sync still owns channel",
+          },
+        },
+      });
+      await flush();
+
+      expect(host.boardPosts).toHaveLength(0);
+      expect(Object.keys(runtime.getConfig().threadBindings ?? {})).toHaveLength(0);
+      expect(runtime.getConfig().teamLinks?.["t-mig"]?.lastHistoryTs).toBeUndefined();
+
+      // Explicit catchUp while still paused MUST still skip it
+      await runtime.bridge.catchUpLinkedChannels();
+      expect(historyCalls).toBe(0);
+      expect(host.boardPosts).toHaveLength(0);
+
+      // Operator disables cloud sync & confirms cutover -> unpauses AND advances cutover cursor to latest ts!
+      const unpause = await runtime.handleCli(["transport", "hq/mig", "local", "--confirm-cloud-disabled"]);
+      expect(unpause.exitCode).toBe(0);
+      expect(runtime.getConfig().teamLinks?.["t-mig"]?.pausedAwaitingCloudDisable).toBe(false);
+      expect(runtime.getConfig().teamLinks?.["t-mig"]?.lastHistoryTs).toBe("1700010002.000001");
+
+      // Catch-up right after cutover MUST NOT re-import pre-cutover cloud-synced messages!
+      await runtime.bridge.catchUpLinkedChannels();
+      expect(host.boardPosts).toHaveLength(0);
+
+      // New post-cutover message IS imported cleanly!
+      historyMessages.push({
+        ts: "1700010010.000001",
+        user: "U_OP",
+        text: "First post-cutover local message",
+      });
+      await runtime.bridge.catchUpLinkedChannels();
+      expect(host.boardPosts).toHaveLength(1);
+      expect(host.boardPosts[0]?.text).toBe("First post-cutover local message");
+    });
+
+    it("2. A61@3 #3: recovers lost root binding from Board event carrying slack_source & holds follow-up reply until recovered", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-p4-3",
+        appToken: "xapp-1-hub-p4-3",
+      });
+
+      const postedToSlack: string[] = [];
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          if (method === "chat.postMessage") {
+            const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            postedToSlack.push(String(body.text ?? ""));
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/p4-3", messages: [] }), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_REC3",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-rec3": {
+                teamId: "t-rec3",
+                teamName: "rec3",
+                boardChannel: "hq/rec3",
+                slackChannelId: "C_REC3",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+              },
+            },
+          },
+        },
+        onBoardPost: async () => {
+          // Simulate Board accepting root but response lost on wire
+          throw new Error("socket hang up after Board accepted root");
+        },
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      // 1. Root Slack message arrives -> Board write throws after commit -> status becomes "uncertain", no threadBinding yet
+      await expect(
+        runtime.bridge.handleIncomingChannelMessage({
+          channelId: "C_REC3",
+          ts: "1700020001.000001",
+          userId: "U_OP",
+          teamId: "T_REC3",
+          text: "Root request whose ack was dropped",
+          eventId: "EvRootDrop",
+        }),
+      ).rejects.toThrow(/socket hang up/i);
+
+      expect(runtime.getConfig().inboundDeliveries?.["C_REC3:1700020001.000001"]?.status).toBe("uncertain");
+      expect(runtime.getConfig().threadBindings?.["C_REC3:1700020001.000001"]).toBeUndefined();
+      expect(host.boardPosts).toHaveLength(1);
+
+      // 2. Follow-up Slack reply arrives while root is STILL unresolved -> MUST be held (NEVER creates a second Board root!)
+      await expect(
+        runtime.bridge.handleIncomingChannelMessage({
+          channelId: "C_REC3",
+          ts: "1700020002.000001",
+          threadTs: "1700020001.000001",
+          userId: "U_OP",
+          teamId: "T_REC3",
+          text: "Follow-up reply while root unresolved",
+          eventId: "EvReplyHeld",
+        }),
+      ).rejects.toThrow(/Holding Slack reply/i);
+
+      expect(host.boardPosts).toHaveLength(1); // Still only 1 boardPost attempt!
+      expect(host.boardReplies).toHaveLength(0);
+      expect(runtime.getConfig().inboundDeliveries?.["C_REC3:1700020002.000001"]).toBeUndefined();
+
+      // 3. Board event arrives carrying matching `slack_source` -> restores threadBinding, promotes root to "delivered", suppresses Slack echo!
+      await runtime.handleEvent({
+        type: "board.message_posted",
+        channel: "hq/rec3",
+        threadId: "msg_recovered_root_1",
+        message: {
+          id: "msg_recovered_root_1",
+          channel: "hq/rec3",
+          text: "Root request whose ack was dropped",
+          createdAt: "2026-12-09T10:00:00.000Z",
+          by: { name: "you" },
+          labels: { slack_source: "C_REC3:1700020001.000001" },
+        },
+      });
+
+      expect(postedToSlack).toHaveLength(0); // Echo suppressed!
+      expect(runtime.getConfig().threadBindings?.["C_REC3:1700020001.000001"]?.hq2ThreadId).toBe(
+        "msg_recovered_root_1",
+      );
+      expect(runtime.getConfig().inboundDeliveries?.["C_REC3:1700020001.000001"]?.status).toBe("delivered");
+
+      // 4. Now the held follow-up reply retries -> attaches cleanly to recovered root via boardReply!
+      const ok = await runtime.bridge.handleIncomingChannelMessage({
+        channelId: "C_REC3",
+        ts: "1700020002.000001",
+        threadTs: "1700020001.000001",
+        userId: "U_OP",
+        teamId: "T_REC3",
+        text: "Follow-up reply while root unresolved",
+        eventId: "EvReplyHeld",
+      });
+      expect(ok).toBe(true);
+      expect(host.boardPosts).toHaveLength(1);
+      expect(host.boardReplies).toHaveLength(1);
+      expect(host.boardReplies[0]).toMatchObject({
+        threadId: "msg_recovered_root_1",
+        text: "Follow-up reply while root unresolved",
+        idempotencyKey: "slack:C_REC3:1700020002.000001",
+      });
+    });
+
+    it("3. A61@3 #4: null or empty-id Board reply receipt stays uncertain (never delivered, never advances cursor, never ACKs)", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-p4-4",
+        appToken: "xapp-1-hub-p4-4",
+      });
+
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/p4-4", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_NULL",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-null": {
+                teamId: "t-null",
+                teamName: "nullcheck",
+                boardChannel: "hq/nullcheck",
+                slackChannelId: "C_NULL",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+              },
+            },
+            threadBindings: {
+              "C_NULL:1700030000.000001": {
+                slackChannelId: "C_NULL",
+                rootThreadTs: "1700030000.000001",
+                hq2ThreadId: "msg_existing_root",
+                teamId: "t-null",
+                boardChannel: "hq/nullcheck",
+                lastSeenReplyTs: "1700030000.000001",
+                updatedAt: "2026-12-09T09:00:00.000Z",
+              },
+            },
+          },
+        },
+        onBoardReply: async () => null,
+      });
+
+      let ws: FakeWebSocket | null = null;
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => {
+          ws = new FakeWebSocket(url);
+          return ws;
+        },
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+      await flush();
+
+      ws!.receiveFrame({
+        envelope_id: "env-null-reply",
+        type: "events_api",
+        payload: {
+          event_id: "EvNullReply",
+          team_id: "T_NULL",
+          event: {
+            type: "message",
+            channel: "C_NULL",
+            channel_type: "channel",
+            user: "U_OP",
+            ts: "1700030005.000001",
+            thread_ts: "1700030000.000001",
+            text: "Reply whose Board receipt is null",
+          },
+        },
+      });
+      await flush();
+
+      // Must NOT ACK envelope on failed receipt!
+      expect(ws!.sent.some((f) => JSON.parse(f).envelope_id === "env-null-reply")).toBe(false);
+      // Must persist status "uncertain", NOT "delivered"
+      expect(runtime.getConfig().inboundDeliveries?.["C_NULL:1700030005.000001"]?.status).toBe("uncertain");
+      // Must NOT mark processedSlackEvents or advance lastSeenReplyTs!
+      expect(runtime.getConfig().processedSlackEvents?.["C_NULL:1700030005.000001"]).toBeUndefined();
+      expect(runtime.getConfig().threadBindings?.["C_NULL:1700030000.000001"]?.lastSeenReplyTs).toBe(
+        "1700030000.000001",
+      );
+    });
+
+    it("4. A61@3 #2: BoardRouter carries idempotencyKey through directHttp + CLI fallback for postMessage & replyToThread, keeping identical-text Slack messages distinct", async () => {
+      const boardUrl = "https://api.vercel.com/v1/messageboard/boards/brd_p4?teamId=team_p4";
+      const threadId = "msg_22222222-2222-2222-2222-222222222222_1";
+
+      // Simulated Board server dedupe store by idempotencyKey
+      const committedRoots = new Map<string, BoardMessage>();
+      const committedReplies = new Map<string, BoardMessage>();
+      const httpIdempotencyHeaders: string[] = [];
+      const httpBodyKeys: string[] = [];
+      const cliArgsLog: string[][] = [];
+      let rootSeq = 1;
+      let replySeq = 2;
+
+      const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (method === "POST" && url.includes("/threads") && !url.includes("/messages")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          const key = String(body.idempotencyKey ?? "");
+          httpIdempotencyHeaders.push(headers["idempotency-key"] ?? "");
+          httpBodyKeys.push(key);
+          // Server commits root, then drops HTTP response (502)!
+          if (!committedRoots.has(key)) {
+            committedRoots.set(key, {
+              id: `msg_root_srv_${rootSeq++}`,
+              channel: String(body.channel ?? "hq/test"),
+              text: String(body.text ?? ""),
+              createdAt: "2026-12-09T10:00:00.000Z",
+              labels: body.labels as Record<string, string> | undefined,
+            });
+          }
+          return new Response(JSON.stringify({ error: { message: "Bad Gateway" } }), { status: 502 });
+        }
+        if (method === "POST" && url.includes("/threads/thr_22222222-2222-2222-2222-222222222222/messages")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          const key = String(body.idempotencyKey ?? "");
+          httpIdempotencyHeaders.push(headers["idempotency-key"] ?? "");
+          httpBodyKeys.push(key);
+          if (!committedReplies.has(key)) {
+            committedReplies.set(key, {
+              id: `msg_22222222-2222-2222-2222-222222222222_${replySeq++}`,
+              channel: "hq/test",
+              threadId,
+              parentId: threadId,
+              text: String(body.text ?? ""),
+              createdAt: "2026-12-09T10:01:00.000Z",
+              labels: body.labels as Record<string, string> | undefined,
+            });
+          }
+          return new Response(JSON.stringify({ error: { message: "Bad Gateway" } }), { status: 502 });
+        }
+        if (method === "GET" && url.includes("/threads/thr_22222222-2222-2222-2222-222222222222/messages")) {
+          // Return previously committed replies so we can test strict slack_source matching (not text matching!)
+          const messages = [
+            {
+              id: threadId,
+              seq: 1,
+              text: "Root",
+              createdAt: "2026-12-09T10:00:00.000Z",
+              by: { handle: "op" },
+            },
+            ...[...committedReplies.values()].map((m, idx) => ({
+              id: m.id,
+              seq: idx + 2,
+              text: m.text,
+              createdAt: m.createdAt,
+              labels: m.labels,
+            })),
+          ];
+          return new Response(JSON.stringify({ messages }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ thread: { messageCount: 1 + committedReplies.size } }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const router = new BoardRouter({
+        boardConfig: { url: boardUrl },
+        useDirectHttp: true,
+        tokenProvider: () => "tok_p4",
+        fetchImpl,
+        runner: async (_cmd, args) => {
+          cliArgsLog.push([...args]);
+          const idemIdx = args.indexOf("--idempotency-key");
+          const idemKey = idemIdx >= 0 ? args[idemIdx + 1] : undefined;
+          if (args[0] === "board" && args[1] === "post") {
+            const msg = idemKey && committedRoots.get(idemKey);
+            if (!msg) throw new Error("Expected CLI post fallback to carry matching --idempotency-key");
+            return { stdout: JSON.stringify(msg), stderr: "" };
+          }
+          if (args[0] === "board" && args[1] === "reply") {
+            const msg = idemKey && committedReplies.get(idemKey);
+            if (!msg) throw new Error("Expected CLI reply fallback to carry matching --idempotency-key");
+            return { stdout: JSON.stringify(msg), stderr: "" };
+          }
+          return { stdout: "[]", stderr: "" };
+        },
+      });
+
+      // A. postMessage with directHttp 502 -> CLI fallback carries `--idempotency-key` -> server deduplicates to 1 root!
+      const rootMsg = await router.postMessage({
+        channel: "hq/test",
+        text: "bump",
+        labels: { slack_source: "C_P4:1700040001.000001" },
+        idempotencyKey: "slack:C_P4:1700040001.000001",
+      });
+      expect(rootMsg?.id).toBe("msg_root_srv_1");
+      expect(committedRoots.size).toBe(1);
+      expect(httpIdempotencyHeaders[0]).toBe("slack:C_P4:1700040001.000001");
+      expect(httpBodyKeys[0]).toBe("slack:C_P4:1700040001.000001");
+      expect(cliArgsLog[0]).toContain("--idempotency-key");
+      expect(cliArgsLog[0]).toContain("slack:C_P4:1700040001.000001");
+
+      // B. replyToThread #1 ("bump", ts1) commits on directHttp then 502 -> reconciles by slack_source to reply #1!
+      const rep1 = await router.replyToThread({
+        threadId,
+        text: "bump",
+        labels: { slack_source: "C_P4:1700040002.000001" },
+        idempotencyKey: "slack:C_P4:1700040002.000001",
+      });
+      expect(rep1?.id).toBe("msg_22222222-2222-2222-2222-222222222222_2");
+      expect(committedReplies.size).toBe(1);
+
+      // C. replyToThread #2 (IDENTICAL text "bump", DIFFERENT Slack ts2!) -> MUST stay distinct, NOT match rep1 by text!
+      const rep2 = await router.replyToThread({
+        threadId,
+        text: "bump",
+        labels: { slack_source: "C_P4:1700040003.000001" },
+        idempotencyKey: "slack:C_P4:1700040003.000001",
+      });
+      expect(rep2?.id).toBe("msg_22222222-2222-2222-2222-222222222222_3");
+      expect(committedReplies.size).toBe(2);
+      expect(rep2?.id).not.toBe(rep1?.id);
+    });
+
+    it("5. Hydrogen #134: wizard calls conversations.join before conversations.invite when picking an unjoined public channel", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-join",
+        appToken: "xapp-1-hub-join",
+        configAccessToken: "xoxe.xoxp-join-cfg",
+        configRefreshToken: "xoxe-1-join-ref",
+        configTokenExpiresAt: Date.now() + 3600_000,
+      });
+
+      const apiCallOrder: string[] = [];
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "conversations.list") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channels: [
+                  { id: "C_PUB_UNJOINED", name: "general-team", is_private: false, is_member: false },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "conversations.join") {
+            apiCallOrder.push(`join:${body.channel}`);
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          if (method === "conversations.invite") {
+            apiCallOrder.push(`invite:${body.channel}:${body.users}`);
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          if (method === "conversations.open") {
+            return new Response(JSON.stringify({ ok: true, channel: { id: "D_OP_JOIN" } }), { status: 200 });
+          }
+          if (method === "chat.postMessage") {
+            return new Response(JSON.stringify({ ok: true, channel: body.channel, ts: "1700050000.000001" }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/join", messages: [] }), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP_JOIN",
+            workspaceTeamId: "T_JOIN",
+            hubAppId: "A_HUB_JOIN",
+            hubBotUserId: "U_HUB_JOIN",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+          },
+        },
+      });
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      const daemonClient: SlackWizardDaemonClient = {
+        snapshot: async () =>
+          ({
+            teams: [{ id: "t-pub", name: "pubteam", boardChannel: "hq/pubteam" }],
+            sessions: [],
+            plugins: [
+              {
+                id: "slack",
+                enabled: true,
+                state: "active",
+                permissions: ["network", "approval-control", "exec", "board", "session-control"],
+              },
+            ],
+          }) as unknown as DaemonSnapshot,
+        call: async (method, params) => {
+          if (method === "plugin.rpc") {
+            const p = params as { method: string; params?: unknown };
+            return (await host.rpcHandlers.get(p.method)?.(p.params)) as never;
+          }
+          return { ok: true } as never;
+        },
+      };
+
+      const lines = ["1", "1"]; // Pick team 1, pick existing public channel #1 (C_PUB_UNJOINED)
+      await runSlackSetupWizard({
+        client: daemonClient,
+        api,
+        out: () => {},
+        promptConfirm: async () => true, // Reuse existing Hub
+        promptLine: async () => lines.shift() ?? "",
+      });
+
+      // conversations.join MUST happen BEFORE conversations.invite!
+      expect(apiCallOrder[0]).toBe("join:C_PUB_UNJOINED");
+      expect(apiCallOrder[1]).toBe("invite:C_PUB_UNJOINED:U_OP_JOIN");
+    });
+
+    it("6. Hydrogen #134: persists appId/clientId before OAuth and reuses app via apps.manifest.update on retry (zero duplicate app created)", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-reuse",
+        appToken: "xapp-1-hub-reuse",
+        configAccessToken: "xoxe.xoxp-reuse-cfg",
+        configRefreshToken: "xoxe-1-reuse-ref",
+        configTokenExpiresAt: Date.now() + 3600_000,
+      });
+
+      const createdApps: string[] = [];
+      const updatedApps: Array<{ appId: string; redirectUrls: string[] }> = [];
+      let exchangedClientSecret = "";
+
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          if (method === "oauth.v2.access") {
+            const params = new URLSearchParams(String(init?.body ?? ""));
+            exchangedClientSecret = params.get("client_secret") ?? "";
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                access_token: "xoxb-neon-reused",
+                bot_user_id: "U_NEON_REUSED",
+                team: { id: "T_REUSE", name: "Reuse WS" },
+              }),
+              { status: 200 },
+            );
+          }
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "apps.manifest.create") {
+            createdApps.push("A_NEON_ONCE");
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                app_id: "A_NEON_ONCE",
+                credentials: {
+                  client_id: "cid-neon-once",
+                  client_secret: "csec-neon-secret-123",
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "apps.manifest.update") {
+            const manifest = body.manifest as { oauth_config?: { redirect_urls?: string[] } };
+            updatedApps.push({
+              appId: String(body.app_id ?? ""),
+              redirectUrls: manifest.oauth_config?.redirect_urls ?? [],
+            });
+            return new Response(JSON.stringify({ ok: true, app_id: body.app_id }), { status: 200 });
+          }
+          if (method === "auth.test") {
+            return new Response(
+              JSON.stringify({ ok: true, user_id: "U_NEON_REUSED", team_id: "T_REUSE", bot_id: "B_NEON_R" }),
+              { status: 200 },
+            );
+          }
+          if (method === "conversations.invite" || method === "conversations.open") {
+            return new Response(
+              JSON.stringify({ ok: true, channel: { id: "D_OP_REUSE" } }),
+              { status: 200 },
+            );
+          }
+          if (method === "chat.postMessage") {
+            return new Response(JSON.stringify({ ok: true, channel: body.channel, ts: "1700060000.000001" }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/reuse", messages: [] }), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP_REUSE",
+            workspaceTeamId: "T_REUSE",
+            hubAppId: "A_HUB_REUSE",
+            hubBotUserId: "U_HUB_REUSE",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-reuse": {
+                teamId: "t-reuse",
+                teamName: "reuseteam",
+                boardChannel: "hq/reuseteam",
+                slackChannelId: "C_REUSE",
+                slackChannelName: "reuseteam",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+              },
+            },
+          },
+        },
+      });
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      const daemonClient: SlackWizardDaemonClient = {
+        snapshot: async () =>
+          ({
+            teams: [{ id: "t-reuse", name: "reuseteam", boardChannel: "hq/reuseteam" }],
+            sessions: [
+              { id: "s-neon", name: "neon", teamId: "t-reuse", boardProfile: "reuseteam-neon", kind: "agent" },
+            ],
+            plugins: [
+              {
+                id: "slack",
+                enabled: true,
+                state: "active",
+                permissions: ["network", "approval-control", "exec", "board", "session-control"],
+              },
+            ],
+          }) as unknown as DaemonSnapshot,
+        call: async (method, params) => {
+          if (method === "plugin.rpc") {
+            const p = params as { method: string; params?: unknown };
+            return (await host.rpcHandlers.get(p.method)?.(p.params)) as never;
+          }
+          return { ok: true } as never;
+        },
+      };
+
+      // Pass 1: OAuth times out / user cancels AFTER apps.manifest.create succeeds!
+      let server1: Awaited<ReturnType<typeof startLocalSlackOAuthServer>> | null = null;
+      await runSlackSetupWizard({
+        client: daemonClient,
+        api,
+        out: () => {},
+        startOAuthServer: async () => {
+          server1 = await startLocalSlackOAuthServer();
+          return server1;
+        },
+        promptConfirm: async () => true,
+        promptLine: async () => "1",
+        openUrl: async () => true, // Never completes OAuth -> times out cleanly!
+        oauthTimeoutMs: 60,
+      });
+
+      // App created ONCE and persisted BEFORE OAuth finished; clientSecret lives ONLY in secretStore (never config JSON!)
+      expect(createdApps).toEqual(["A_NEON_ONCE"]);
+      expect(runtime.getConfig().agentIdentities?.["t-reuse:neon"]?.appId).toBe("A_NEON_ONCE");
+      expect(runtime.getConfig().agentIdentities?.["t-reuse:neon"]?.clientId).toBe("cid-neon-once");
+      expect(runtime.getConfig().agentIdentities?.["t-reuse:neon"]?.status).toBe("pending_oauth");
+      expect(JSON.stringify(runtime.getConfig())).not.toContain("csec-neon-secret-123");
+      expect((await secretStore.load()).agentTokens?.["t-reuse:neon"]?.clientSecret).toBe(
+        "csec-neon-secret-123",
+      );
+
+      // Pass 2: Retry via `runSlackPersonasSyncWizard` -> MUST reuse A_NEON_ONCE via apps.manifest.update (ZERO second create!)
+      let server2: Awaited<ReturnType<typeof startLocalSlackOAuthServer>> | null = null;
+      const synced = await runSlackPersonasSyncWizard({
+        client: daemonClient,
+        api,
+        out: () => {},
+        startOAuthServer: async () => {
+          server2 = await startLocalSlackOAuthServer();
+          return server2;
+        },
+        openUrl: async (url) => {
+          const u = new URL(url);
+          queueMicrotask(() => {
+            server2?.dispatchCallback(
+              `${u.searchParams.get("redirect_uri")!}?code=c_reused_ok&state=${u.searchParams.get("state")!}`,
+            );
+          });
+          return true;
+        },
+        oauthTimeoutMs: 5_000,
+      });
+
+      expect(createdApps).toEqual(["A_NEON_ONCE"]); // STILL only 1 create call ever!
+      expect(updatedApps).toHaveLength(1);
+      expect(updatedApps[0]?.appId).toBe("A_NEON_ONCE");
+      expect(updatedApps[0]?.redirectUrls).toEqual([server2!.redirectUri]);
+      expect(exchangedClientSecret).toBe("csec-neon-secret-123");
+      expect(synced).toEqual(["neon"]);
+      expect(runtime.getConfig().agentIdentities?.["t-reuse:neon"]?.status).toBe("active");
     });
   });
 });

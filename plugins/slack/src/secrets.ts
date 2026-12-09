@@ -141,12 +141,27 @@ function validateAgentKey(key: string): string {
   return clean;
 }
 
+function validateClientSecret(raw: string): string {
+  const secret = raw.trim();
+  if (!secret || /[\r\n\0]/.test(secret)) {
+    throw new Error("Invalid Slack client secret.");
+  }
+  return secret;
+}
+
 function validateAgentTokensEntry(entry: SlackAgentTokens): SlackAgentTokens {
-  const out: SlackAgentTokens = {
-    botToken: validateBotToken(entry.botToken),
-  };
+  const out: SlackAgentTokens = {};
+  if (entry.botToken !== undefined && entry.botToken.trim()) {
+    out.botToken = validateBotToken(entry.botToken);
+  }
   if (entry.appToken !== undefined && entry.appToken.trim()) {
     out.appToken = validateAppToken(entry.appToken);
+  }
+  if (entry.clientSecret !== undefined && entry.clientSecret.trim()) {
+    out.clientSecret = validateClientSecret(entry.clientSecret);
+  }
+  if (!out.botToken && !out.clientSecret) {
+    throw new Error("Slack agent token entry must include botToken or clientSecret.");
   }
   return out;
 }
@@ -157,11 +172,17 @@ function parseAgentTokensMap(raw: unknown): Record<string, SlackAgentTokens> | u
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (!key.trim() || !val || typeof val !== "object" || Array.isArray(val)) continue;
     const rec = val as Record<string, unknown>;
+    const entry: SlackAgentTokens = {};
     if (typeof rec.botToken === "string" && rec.botToken.trim()) {
-      const entry: SlackAgentTokens = { botToken: rec.botToken.trim() };
-      if (typeof rec.appToken === "string" && rec.appToken.trim()) {
-        entry.appToken = rec.appToken.trim();
-      }
+      entry.botToken = rec.botToken.trim();
+    }
+    if (typeof rec.appToken === "string" && rec.appToken.trim()) {
+      entry.appToken = rec.appToken.trim();
+    }
+    if (typeof rec.clientSecret === "string" && rec.clientSecret.trim()) {
+      entry.clientSecret = rec.clientSecret.trim();
+    }
+    if (entry.botToken || entry.clientSecret) {
       out[key.trim()] = entry;
     }
   }

@@ -1095,12 +1095,6 @@ export function createSlackPluginRuntime(
       return;
     }
 
-    if (event.type === "local.reply") {
-      const tid = event.message.threadId ?? event.message.parentId ?? event.message.id;
-      await bridge.handleOutboundBoardMessage(tid, event.message);
-      return;
-    }
-
     if (event.type === "session.updated" && event.session) {
       await bridge.handleSessionUpdated(event.session);
       return;
@@ -2333,6 +2327,15 @@ export function createSlackPluginRuntime(
       });
     });
 
+    ctx.registerRpc("slack.joinChannel", async (raw) => {
+      const p = raw as { channelId: string };
+      const tokens = await secretStore.load();
+      if (!tokens.botToken) {
+        throw new Error("Slack bot token is not configured.");
+      }
+      return await api.joinChannel(tokens.botToken, String(p?.channelId ?? ""));
+    });
+
     ctx.registerRpc("slack.inviteUsers", async (raw) => {
       const p = raw as { channelId: string; userIds: string[] };
       const tokens = await secretStore.load();
@@ -2342,6 +2345,17 @@ export function createSlackPluginRuntime(
       return await api.inviteUsers(tokens.botToken, String(p?.channelId ?? ""), p?.userIds ?? []);
     });
 
+    ctx.registerRpc("slack.savePendingAgentApp", async (raw) => {
+      const p = raw as Parameters<typeof bridge.savePendingAgentApp>[0];
+      return await bridge.savePendingAgentApp(p);
+    });
+
+    ctx.registerRpc("slack.getPendingAgentClientSecret", async (raw) => {
+      const p = raw as { agentKey: string };
+      const clientSecret = await bridge.getPendingAgentClientSecret(String(p?.agentKey ?? ""));
+      return { clientSecret: clientSecret ?? null };
+    });
+
     ctx.registerRpc("slack.createIdentityApp", async (raw) => {
       const p = raw as { manifest: import("./manifest.js").SlackAppManifest };
       const configToken = await bridge.getValidConfigAccessToken();
@@ -2349,6 +2363,15 @@ export function createSlackPluginRuntime(
         throw new Error("Slack App Configuration token is not stored.");
       }
       return await api.createAppFromManifest(configToken, p.manifest);
+    });
+
+    ctx.registerRpc("slack.updateIdentityApp", async (raw) => {
+      const p = raw as { appId: string; manifest: import("./manifest.js").SlackAppManifest };
+      const configToken = await bridge.getValidConfigAccessToken();
+      if (!configToken) {
+        throw new Error("Slack App Configuration token is not stored.");
+      }
+      return await api.updateAppManifest(configToken, String(p?.appId ?? ""), p.manifest);
     });
 
     ctx.registerRpc("slack.sendTestDm", async () => {

@@ -65,12 +65,14 @@ export interface PluginHostBridge {
     text: string;
     labels?: Record<string, string>;
     asProfile?: string;
+    idempotencyKey?: string;
   }) => Promise<BoardMessage | null>;
   boardReply?: (params: {
     threadId: string;
     text: string;
     labels?: Record<string, string>;
     asProfile?: string;
+    idempotencyKey?: string;
   }) => Promise<BoardMessage | null>;
   respondApprovalOnce?: (params: {
     sessionId: string;
@@ -790,12 +792,14 @@ export class PluginHost {
           text: string;
           labels?: Record<string, string>;
           asProfile?: string;
+          idempotencyKey?: string;
         };
         return await this.bridge.boardPost({
           channel: String(p?.channel ?? ""),
           text: String(p?.text ?? ""),
           labels: p?.labels,
           asProfile: p?.asProfile,
+          idempotencyKey: p?.idempotencyKey,
         });
       }
       case "boardReply": {
@@ -807,12 +811,14 @@ export class PluginHost {
           text: string;
           labels?: Record<string, string>;
           asProfile?: string;
+          idempotencyKey?: string;
         };
         return await this.bridge.boardReply({
           threadId: String(p?.threadId ?? ""),
           text: String(p?.text ?? ""),
           labels: p?.labels,
           asProfile: p?.asProfile,
+          idempotencyKey: p?.idempotencyKey,
         });
       }
       case "respondApprovalOnce": {

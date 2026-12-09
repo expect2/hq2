@@ -475,6 +475,24 @@ export class SlackApiClient {
     };
   }
 
+  async joinChannel(botToken: string, channel: string): Promise<{ ok: true }> {
+    const cleanChannel = channel.trim();
+    if (!cleanChannel) {
+      throw new Error("Slack channel ID is required for conversations.join.");
+    }
+    try {
+      await this.postApi("conversations.join", botToken, {
+        channel: cleanChannel,
+      });
+    } catch (err) {
+      if (err instanceof SlackApiError && err.slackError === "already_in_channel") {
+        return { ok: true };
+      }
+      throw err;
+    }
+    return { ok: true };
+  }
+
   async inviteUsers(botToken: string, channel: string, users: string[]): Promise<{ ok: true }> {
     const cleanChannel = channel.trim();
     const cleanUsers = [...new Set(users.map((u) => u.trim()).filter(Boolean))];

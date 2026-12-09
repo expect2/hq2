@@ -89,6 +89,7 @@ export interface ServerPluginContext {
     text: string;
     labels?: Record<string, string>;
     asProfile?: string;
+    idempotencyKey?: string;
   }): Promise<BoardMessage | null>;
   /** Replies inside an existing Board or local thread and returns the posted message (requires approved `"board"` permission). */
   boardReply(params: {
@@ -96,6 +97,7 @@ export interface ServerPluginContext {
     text: string;
     labels?: Record<string, string>;
     asProfile?: string;
+    idempotencyKey?: string;
   }): Promise<BoardMessage | null>;
   /**
    * Answers a live single-action permission interaction strictly by `interactionId`

@@ -67,8 +67,9 @@ export interface SlackPluginApprovalResponse {
 }
 
 export interface SlackAgentTokens {
-  botToken: string;
+  botToken?: string;
   appToken?: string;
+  clientSecret?: string;
 }
 
 export interface SlackTokens {
@@ -379,12 +380,14 @@ export interface SlackPluginHostContext {
     text: string;
     labels?: Record<string, string>;
     asProfile?: string;
+    idempotencyKey?: string;
   }): Promise<SlackBoardMessage | null>;
   boardReply?(params: {
     threadId: string;
     text: string;
     labels?: Record<string, string>;
     asProfile?: string;
+    idempotencyKey?: string;
   }): Promise<SlackBoardMessage | null>;
   registerRpc?(method: string, handler: (params: unknown) => Promise<unknown> | unknown): void;
   handleCli(

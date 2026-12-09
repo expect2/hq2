@@ -867,6 +867,7 @@ export class BoardRouter {
     text: string;
     asProfile?: string;
     labels?: Record<string, string>;
+    idempotencyKey?: string;
     noSync?: boolean;
     attachFiles?: string[];
   }): Promise<BoardMessage | null> {
@@ -874,6 +875,10 @@ export class BoardRouter {
     const text = params.text.trim();
     if (!channel) throw new Error("Channel name is required.");
     if (!text) throw new Error("Message text cannot be empty.");
+
+    const effectiveIdempotencyKey =
+      params.idempotencyKey?.trim() ||
+      (params.labels?.slack_source ? `slack:${params.labels.slack_source}` : undefined);
 
     const existingAttachFiles = (params.attachFiles ?? [])
       .map((f) => f.trim())
@@ -890,6 +895,7 @@ export class BoardRouter {
           text,
           asProfile: params.asProfile,
           labels: params.labels,
+          idempotencyKey: effectiveIdempotencyKey,
         });
         if (direct) {
           this.seenMessageIds.add(direct.id);
@@ -897,7 +903,7 @@ export class BoardRouter {
           return direct;
         }
       } catch {
-        // Fall through to Vercel CLI
+        // Fall through to Vercel CLI (carrying --idempotency-key when set so server deduplicates cleanly)
       }
     }
 
@@ -911,6 +917,9 @@ export class BoardRouter {
     }
     for (const file of existingAttachFiles) {
       args.push("--attach", file);
+    }
+    if (effectiveIdempotencyKey) {
+      args.push("--idempotency-key", effectiveIdempotencyKey);
     }
     const effectiveLabels = params.noSync
       ? { ...(params.labels ?? {}), hq2_no_sync: "true" }
@@ -970,6 +979,10 @@ export class BoardRouter {
     if (!threadId) throw new Error("Thread ID is required.");
     if (!text) throw new Error("Reply text cannot be empty.");
 
+    const effectiveIdempotencyKey =
+      params.idempotencyKey?.trim() ||
+      (params.labels?.slack_source ? `slack:${params.labels.slack_source}` : undefined);
+
     const existingAttachFiles = (params.attachFiles ?? [])
       .map((f) => f.trim())
       .filter((f) => Boolean(f) && existsSync(f));
@@ -991,7 +1004,7 @@ export class BoardRouter {
           asProfile: params.asProfile,
           after: params.after,
           cachedChannel,
-          idempotencyKey: params.idempotencyKey,
+          idempotencyKey: effectiveIdempotencyKey,
           labels: params.labels,
         });
         if (direct) {
@@ -1005,26 +1018,37 @@ export class BoardRouter {
         }
         // When an idempotent direct HTTP write fails ambiguously (e.g., dropped ack after commit),
         // reconcile against the authoritative thread BEFORE falling back to CLI!
-        if (params.idempotencyKey?.trim()) {
+        if (effectiveIdempotencyKey) {
           const live = await this.readThread(threadId, { authoritative: true });
+          const slackSource = params.labels?.slack_source;
+          const isSlackIdempotent = Boolean(slackSource || effectiveIdempotencyKey.startsWith("slack:"));
           if (!live) {
-            throw err instanceof Error
-              ? err
-              : new Error("Direct Board reply failed with ambiguous outcome and thread reconciliation failed.");
-          }
-          const expectedProfile = params.asProfile?.trim().toLowerCase();
-          const deliveryLabel = params.labels?.work_delivery;
-          const existing = live.replies.find((r) => {
-            const replyProfile = r.by?.profile?.trim().toLowerCase();
-            if (expectedProfile && replyProfile !== expectedProfile) return false;
-            if (!expectedProfile && replyProfile) return false;
-            if (deliveryLabel && r.labels?.work_delivery === deliveryLabel) return true;
-            return r.text.trim() === text;
-          });
-          if (existing) {
-            this.seenMessageIds.add(existing.id);
-            this.mergeCachedMessages([existing]);
-            return existing;
+            if (!isSlackIdempotent) {
+              throw err instanceof Error
+                ? err
+                : new Error("Direct Board reply failed with ambiguous outcome and thread reconciliation failed.");
+            }
+            // For Slack idempotent writes, fall through to CLI fallback carrying `--idempotency-key`
+            // so the Board server / CLI deduplicates cleanly to 1 committed message.
+          } else {
+            const expectedProfile = params.asProfile?.trim().toLowerCase();
+            const deliveryLabel = params.labels?.work_delivery;
+            const existing = live.replies.find((r) => {
+              const replyProfile = r.by?.profile?.trim().toLowerCase();
+              if (expectedProfile && replyProfile !== expectedProfile) return false;
+              if (!expectedProfile && replyProfile) return false;
+              if (slackSource) {
+                // Match strictly by slack_source so two intentional Slack messages with identical text stay distinct.
+                return r.labels?.slack_source === slackSource;
+              }
+              if (deliveryLabel && r.labels?.work_delivery === deliveryLabel) return true;
+              return r.text.trim() === text;
+            });
+            if (existing) {
+              this.seenMessageIds.add(existing.id);
+              this.mergeCachedMessages([existing]);
+              return existing;
+            }
           }
         }
         // Fall through to Vercel CLI
@@ -1045,8 +1069,8 @@ export class BoardRouter {
     if (params.after) {
       args.push("--after", params.after);
     }
-    if (params.idempotencyKey?.trim()) {
-      args.push("--idempotency-key", params.idempotencyKey.trim());
+    if (effectiveIdempotencyKey) {
+      args.push("--idempotency-key", effectiveIdempotencyKey);
     }
     const effectiveLabels = params.noSync
       ? { ...(params.labels ?? {}), hq2_no_sync: "true" }

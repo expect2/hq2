@@ -665,11 +665,13 @@ export class Hq2Daemon {
         boardPost: (params) =>
           this.postBoardMessage(params.channel, params.text, params.labels, {
             asProfile: params.asProfile,
+            idempotencyKey: params.idempotencyKey,
           }),
         boardReply: (params) =>
           this.replyBoardThread(params.threadId, params.text, {
             asProfile: params.asProfile,
             labels: params.labels,
+            idempotencyKey: params.idempotencyKey,
           }),
         respondApprovalOnce: (params) => this.respondApprovalOnceFromPlugin(params),
         getPluginApprovalConfig: () => this.getPluginApprovalConfig(),
@@ -11884,7 +11886,12 @@ export class Hq2Daemon {
   async replyBoardThread(
     threadId: string,
     text: string,
-    options?: { asProfile?: string; after?: string; labels?: Record<string, string> },
+    options?: {
+      asProfile?: string;
+      after?: string;
+      labels?: Record<string, string>;
+      idempotencyKey?: string;
+    },
   ) {
     // Local threads (`local_...`) stay local forever even if hosted Board is connected later (review 463)!
     if (threadId.startsWith("local_")) {
@@ -11941,6 +11948,7 @@ export class Hq2Daemon {
       asProfile: options?.asProfile,
       after: options?.after,
       labels: options?.labels,
+      idempotencyKey: options?.idempotencyKey,
     });
     if (msg) {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
@@ -11975,7 +11983,7 @@ export class Hq2Daemon {
     channel: string,
     text: string,
     labels?: Record<string, string>,
-    options?: { asProfile?: string },
+    options?: { asProfile?: string; idempotencyKey?: string },
   ) {
     if (this.workspaceStore.isGroupRemoved(channel)) {
       throw new Error("Group removed — cannot post to a removed group conversation.");
@@ -12023,6 +12031,7 @@ export class Hq2Daemon {
       text,
       labels,
       asProfile: options?.asProfile,
+      idempotencyKey: options?.idempotencyKey,
     });
     if (msg) {
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
