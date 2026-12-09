@@ -7,6 +7,7 @@ import {
   PageAuthorityStore,
   runPageCodeMode,
   type PageActor,
+  type PageReadResult,
   type TableBlock,
   type TableRow,
 } from "../src/pages/index.js";
@@ -27,6 +28,7 @@ function makeTempDir(prefix: string): string {
 }
 
 const MEIR: PageActor = { actorId: "human:meir", kind: "human", handle: "Meir" };
+const DANA: PageActor = { actorId: "human:dana", kind: "human", handle: "Dana" };
 const NEON: PageActor = {
   actorId: "agent:neon",
   kind: "agent",
@@ -35,17 +37,35 @@ const NEON: PageActor = {
   teamId: "team-core",
   audienceScope: "team",
 };
+const ASTRA: PageActor = {
+  actorId: "agent:astra",
+  kind: "agent",
+  handle: "astra",
+  harness: "codex",
+  teamId: "team-core",
+  audienceScope: "team",
+};
 
-async function createTwentyRowTablePage(store: PageAuthorityStore): Promise<string> {
+function setupTeam(store: PageAuthorityStore): void {
   store.setStandingTeamAdmission({
     teamId: "team-core",
     workspaceId: "ws-cm",
     designatedHumanOwner: { actorId: MEIR.actorId, handle: MEIR.handle },
-    humanMembers: [{ actorId: MEIR.actorId, handle: MEIR.handle, role: "editor" }],
-    agents: [{ actorId: NEON.actorId, handle: NEON.handle, harness: "claude", supportsIsolation: true }],
+    humanMembers: [
+      { actorId: MEIR.actorId, handle: MEIR.handle, role: "editor" },
+      { actorId: DANA.actorId, handle: DANA.handle, role: "editor" },
+    ],
+    agents: [
+      { actorId: NEON.actorId, handle: NEON.handle, harness: "claude", supportsIsolation: true },
+      { actorId: ASTRA.actorId, handle: ASTRA.handle, harness: "codex", supportsIsolation: true },
+    ],
     grantedBy: MEIR.actorId,
     grantedAt: new Date().toISOString(),
   });
+}
+
+async function createTwentyRowTablePage(store: PageAuthorityStore): Promise<string> {
+  setupTeam(store);
 
   const rows: Record<string, TableRow> = {};
   const rowOrder: string[] = [];
@@ -90,6 +110,70 @@ async function createTwentyRowTablePage(store: PageAuthorityStore): Promise<stri
               { colId: "c_case", name: "Case", type: "text" },
               { colId: "c_status", name: "Status", type: "status", options: ["unresolved", "resolved", "verified"] },
               { colId: "c_evidence", name: "Evidence", type: "text" },
+            ],
+            rows,
+            rowOrder,
+          },
+        },
+      },
+    ],
+  });
+  return created.pageId;
+}
+
+/**
+ * Builds the exact 200-row shuffled fixture from A57@11 (`code-mode-review-case.json`):
+ * - Rows `case-001`..`case-200` in shuffled order `((k * 73 + 18) % 200) + 1` (gcd(73, 200) = 1).
+ * - High-severity + available evidence rows are `case-002`, `case-012`, ..., `case-192` (20 rows).
+ * - High-severity + waiting evidence rows are `case-007`, `case-017`, ..., `case-197` (20 rows).
+ */
+async function createA57v11TwoHundredRowPage(
+  store: PageAuthorityStore,
+  threadId = "thr-a57v11-200",
+): Promise<string> {
+  setupTeam(store);
+  const rows: Record<string, TableRow> = {};
+  const rowOrder: string[] = [];
+
+  for (let k = 0; k < 200; k++) {
+    const num = ((k * 73 + 18) % 200) + 1;
+    const rid = `case-${String(num).padStart(3, "0")}`;
+    const isHigh = num % 5 === 2; // 2, 7, 12, 17, ...
+    const isAvailable = num % 2 === 0; // even numbers have available evidence
+    rowOrder.push(rid);
+    rows[rid] = {
+      rowId: rid,
+      cells: {
+        c_severity: { value: isHigh ? "high" : "normal", version: 1, updatedAt: "", updatedBy: MEIR.actorId },
+        c_evidence: { value: isAvailable ? "available" : "waiting", version: 1, updatedAt: "", updatedBy: MEIR.actorId },
+        c_decision: { value: "open", version: 1, updatedAt: "", updatedBy: MEIR.actorId },
+      },
+      createdAt: "",
+      createdBy: MEIR.actorId,
+      updatedAt: "",
+      updatedBy: MEIR.actorId,
+    };
+  }
+
+  const created = await store.humanMutateBlocks(MEIR, {
+    threadBinding: {
+      workspaceId: "ws-cm",
+      source: "board",
+      threadId,
+      teamId: "team-core",
+      threadTitle: "A57@11 200-row Code Mode reliability",
+    },
+    addBlocks: [
+      {
+        block: {
+          type: "table",
+          table: {
+            tableId: "tbl-review",
+            title: "Case Review Table",
+            columns: [
+              { colId: "c_severity", name: "Severity", type: "text" },
+              { colId: "c_evidence", name: "Evidence", type: "text" },
+              { colId: "c_decision", name: "Decision", type: "text" },
             ],
             rows,
             rowOrder,
@@ -147,7 +231,7 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
       hasDeno: false,
       hasFs: false,
       hasGlobalProcess: false,
-      pageKeys: ["apply", "changes", "read", "readTable"],
+      pageKeys: ["apply", "changes", "read", "readTable", "stageApply"],
       isFrozen: true,
       importBlocked: true,
     });
@@ -189,7 +273,7 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
     expect(oomRes.errorCode).toBe("memory_limit_exceeded");
   });
 
-  it("enforces single atomic page.apply() commit limit and leaves zero mutations when script throws before apply", async () => {
+  it("enforces deferred host-only single commit: second page.apply() fails AND leaves zero mutations on error", async () => {
     const store = new PageAuthorityStore({ dataDir: makeTempDir("hq2-cm-atomic-") });
     const pageId = await createTwentyRowTablePage(store);
 
@@ -207,24 +291,25 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
     });
     expect(failBefore.ok).toBe(false);
     expect(failBefore.applyReceipt).toBeUndefined();
+    expect(failBefore.metrics.applyCalls).toBe(0);
     expect(store.pageRead(MEIR, { pageId }).commentThreads).toHaveLength(0);
 
-    // Calling page.apply() twice throws single_commit_limit_exceeded on the 2nd call
+    // Calling page.apply() twice rejects with single_commit_limit_exceeded AND because commit is deferred until guest exit,
+    // ZERO comments are committed!
     const doubleApply = await runPageCodeMode(store, NEON, {
       pageId,
       opId: "cm-double-apply",
       code: `
-        const first = await page.apply([{ key: "c1", op: "comment", text: "First commit" }]);
+        const first = await page.apply([{ key: "c1", op: "comment", text: "First staged commit" }]);
         await page.apply([{ key: "c2", op: "comment", text: "Second forbidden commit" }]);
         return first;
       `,
     });
     expect(doubleApply.ok).toBe(false);
     expect(doubleApply.errorCode).toBe("single_commit_limit_exceeded");
-    expect(doubleApply.applyReceipt?.ok).toBe(true);
-    // Only the single first comment exists!
-    expect(store.pageRead(MEIR, { pageId }).commentThreads).toHaveLength(1);
-    expect(store.pageRead(MEIR, { pageId }).commentThreads![0]!.comments[0]!.text).toBe("First commit");
+    expect(doubleApply.applyReceipt).toBeUndefined();
+    expect(doubleApply.metrics.applyCalls).toBe(0);
+    expect(store.pageRead(MEIR, { pageId }).commentThreads).toHaveLength(0);
   });
 
   it("executes 20-row table filter+transform in 1 page_run call, preserves concurrent human edit as stale_target, and matches direct page_apply bit-for-bit (also works on built dist worker)", async () => {
@@ -247,7 +332,7 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
       value: "Human verified row 10 manually",
     });
 
-    // Level 2 Code Mode: 1 model-facing page_run call reads table, filters 10 unresolved rows, and submits 1 batch
+    // Level 2 Code Mode: 1 model-facing page_run call reads table, filters 10 unresolved rows, and stages 1 batch
     const builtWorker = resolve(import.meta.dirname, "..", "dist", "page-codemode-worker.mjs");
     const runRes = await runPageCodeMode(
       storeCodeMode,
@@ -268,7 +353,6 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
               {
                 rowId: rid,
                 colId: "c_evidence",
-                // Assume agent expects empty evidence (row-10 was edited by human -> stale_target!)
                 expectedValue: "",
                 expectedType: "text",
                 proposedValue: "Auto-verified " + rid,
@@ -276,12 +360,10 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
               },
             ],
           }));
-          const receipt = await page.apply(ops);
+          await page.apply(ops);
           return {
             scannedRows: tbl.table.rowOrder.length,
             targetedRows: unresolved.length,
-            deliveredCount: receipt.results.filter((r) => r.status === "delivered").length,
-            staleKeys: receipt.results.filter((r) => r.status === "stale_target").map((r) => r.key),
           };
         `,
       },
@@ -294,9 +376,11 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
     expect(runRes.result).toEqual({
       scannedRows: 20,
       targetedRows: 10,
-      deliveredCount: 9,
-      staleKeys: ["upd-row-10"],
     });
+    expect(runRes.applyReceipt!.results.filter((r) => r.status === "delivered")).toHaveLength(9);
+    expect(runRes.applyReceipt!.results.filter((r) => r.status === "stale_target").map((r) => r.key)).toEqual([
+      "upd-row-10",
+    ]);
 
     // Compare against direct page_apply on identical page -> exact same per-key statuses & cell outcomes!
     const directRead = storeDirect.pageRead(NEON, { pageId: pageIdB, tableId: "tbl-20" });
@@ -397,11 +481,392 @@ describe("Living Pages Level 2 Code Mode (page_run — Disposable QuickJS WASM S
       {
         pageId,
         opId: "cm-max-out",
-        code: `return "a".repeat(2048);`,
+        code: `
+          await page.stageApply([{ key: "c1", op: "comment", text: "must NOT commit when output exceeds cap" }]);
+          return "a".repeat(2048);
+        `,
       },
       { maxOutputBytes: 256 },
     );
     expect(maxOutRes.ok).toBe(false);
     expect(maxOutRes.errorCode).toBe("output_limit_exceeded");
+    expect(maxOutRes.applyReceipt).toBeUndefined();
+    expect(store.pageRead(MEIR, { pageId }).commentThreads).toHaveLength(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // A57@11 Code Mode Reliability Gate (200-row fixture + restart replay + failures)
+  // -------------------------------------------------------------------------
+
+  it("A57@11 200-row reliability: concurrent human edit + reorder between read and commit, 19 pending + 1 stale, 1 peer Ask (case-032) + 1 skipped (case-072), restart replay without re-running guest, in-flight dedup, and 409 on payload change", async () => {
+    const dataDir = makeTempDir("hq2-a57v11-200-");
+    const store = new PageAuthorityStore({ dataDir });
+    const pageId = await createA57v11TwoHundredRowPage(store);
+
+    const server = new PageAuthorityServer({ store });
+    const bound = await server.start();
+    cleanups.push(() => server.close());
+    const danaToken = server.issueSessionToken(DANA);
+
+    const reviewProgram = `
+      const tbl = await page.readTable("tbl-review");
+      const targets = tbl.table.rowOrder.filter((rid) => {
+        const r = tbl.table.rows[rid];
+        return r.cells.c_severity.value === "high" && r.cells.c_evidence.value === "available";
+      });
+      const cells = targets.map((rid) => ({
+        rowId: rid,
+        colId: "c_decision",
+        expectedValue: tbl.table.rows[rid].cells.c_decision.value,
+        expectedType: "text",
+        expectedVersion: tbl.table.rows[rid].cells.c_decision.version,
+        proposedValue: "ready for review",
+        rationale: "High-severity case with available evidence",
+      }));
+      await page.stageApply([
+        {
+          key: "decisions",
+          op: "propose_edit",
+          tableId: "tbl-review",
+          cells,
+          rationale: "Mark all 20 high-severity available-evidence cases ready for review",
+        },
+        {
+          key: "ask-case-032",
+          op: "ask_peer",
+          dependsOn: ["decisions:case-032"],
+          refOpKey: "decisions",
+          recipientIds: [page.input.peerId],
+          tableId: "tbl-review",
+          targetRowIds: ["case-032"],
+          instruction: "Check case-032 proposal",
+        },
+        {
+          key: "ask-case-072",
+          op: "ask_peer",
+          dependsOn: ["decisions:case-072"],
+          refOpKey: "decisions",
+          recipientIds: [page.input.peerId],
+          tableId: "tbl-review",
+          targetRowIds: ["case-072"],
+          instruction: "Check case-072 proposal",
+        },
+      ]);
+      return { matchedCount: targets.length };
+    `;
+
+    let workerSpawns = 0;
+    const req = {
+      pageId,
+      opId: "op-a57v11-review-200",
+      code: reviewProgram,
+      input: { peerId: ASTRA.actorId },
+    };
+
+    // Pause deterministically between read and host commit while two humans edit & reorder!
+    const firstRun = await runPageCodeMode(store, NEON, req, {
+      onWorkerSpawned: () => {
+        workerSpawns += 1;
+      },
+      onAfterRead: async () => {
+        // Human 1 changes case-072 decision to "wait for site report"
+        await store.humanEditTableCell(MEIR, pageId, {
+          tableId: "tbl-review",
+          rowId: "case-072",
+          colId: "c_decision",
+          value: "wait for site report",
+        });
+        // Human 2 reverses the visible row order
+        const liveTbl = store.pageRead(DANA, { pageId, tableId: "tbl-review" }).blocks[0] as TableBlock;
+        await store.humanReorderTableRows(DANA, pageId, "tbl-review", [...liveTbl.table.rowOrder].reverse());
+      },
+    });
+
+    expect(workerSpawns).toBe(1);
+    expect(firstRun.ok).toBe(true);
+    expect(firstRun.deduplicated).toBe(false);
+    expect(firstRun.result).toEqual({ matchedCount: 20 });
+    expect(firstRun.metrics.applyCalls).toBe(1);
+
+    // Verify from a SECOND authenticated client (Dana via HTTP GET /api/pages/:pageId)
+    const danaResp = await fetch(`${bound.url}/api/pages/${pageId}`, {
+      headers: { Authorization: `Bearer ${danaToken}` },
+    });
+    expect(danaResp.status).toBe(200);
+    const danaView = (await danaResp.json()) as PageReadResult;
+
+    // 1 pending proposal group with exact 19 pending rows + 1 stale row (case-072)
+    expect(danaView.proposals).toHaveLength(1);
+    const proposalGroup = danaView.proposals![0]!;
+    expect(proposalGroup.kind).toBe("table_cells");
+    const pendingRows = proposalGroup.tableCellItems!
+      .filter((i) => i.status === "pending")
+      .map((i) => i.rowId)
+      .sort();
+    const staleRows = proposalGroup.tableCellItems!
+      .filter((i) => i.status === "stale")
+      .map((i) => i.rowId)
+      .sort();
+
+    expect(pendingRows).toEqual([
+      "case-002",
+      "case-012",
+      "case-022",
+      "case-032",
+      "case-042",
+      "case-052",
+      "case-062",
+      "case-082",
+      "case-092",
+      "case-102",
+      "case-112",
+      "case-122",
+      "case-132",
+      "case-142",
+      "case-152",
+      "case-162",
+      "case-172",
+      "case-182",
+      "case-192",
+    ]);
+    expect(staleRows).toEqual(["case-072"]);
+
+    // Human edit on case-072 is preserved; ZERO accepted edits by agent on any cell
+    const liveTbl = danaView.blocks[0] as TableBlock;
+    expect(liveTbl.table.rows["case-072"]!.cells.c_decision!.value).toBe("wait for site report");
+    for (const rid of pendingRows) {
+      expect(liveTbl.table.rows[rid]!.cells.c_decision!.value).toBe("open");
+    }
+
+    // Exact 1 peer Ask created for case-032, 0 for case-072 (skipped_dependency)
+    expect(danaView.asks).toHaveLength(1);
+    expect(danaView.asks![0]!.targetRowIds).toEqual(["case-032"]);
+    expect(danaView.tasks).toHaveLength(1);
+    expect(firstRun.applyReceipt!.results.find((r) => r.key === "ask-case-032")!.status).toBe("delivered");
+    expect(firstRun.applyReceipt!.results.find((r) => r.key === "ask-case-072")!.status).toBe("skipped_dependency");
+
+    // Simulate dropped response after commit: mutate the table AGAIN, restart PageAuthorityStore from disk,
+    // and retry page_run with the same opId -> returns exact stored receipt WITHOUT spawning/re-evaluating guest!
+    await store.humanEditTableCell(MEIR, pageId, {
+      tableId: "tbl-review",
+      rowId: "case-002",
+      colId: "c_decision",
+      value: "escalated by human after commit",
+    });
+
+    const reloadedStore = new PageAuthorityStore({ dataDir });
+    let retrySpawns = 0;
+    const retried = await runPageCodeMode(reloadedStore, NEON, req, {
+      onWorkerSpawned: () => {
+        retrySpawns += 1;
+      },
+    });
+    expect(retrySpawns).toBe(0); // NEVER spawned or re-evaluated against the newer table!
+    expect(retried.ok).toBe(true);
+    expect(retried.deduplicated).toBe(true);
+    expect(retried.applyReceipt).toEqual(firstRun.applyReceipt);
+    const afterRetryView = reloadedStore.pageRead(DANA, { pageId });
+    expect(afterRetryView.proposals).toHaveLength(1);
+    expect(afterRetryView.tasks).toHaveLength(1);
+
+    // Reusing same opId with changed code or changed input rejects with 409 idempotency_payload_mismatch
+    await expect(
+      runPageCodeMode(reloadedStore, NEON, {
+        ...req,
+        code: `${reviewProgram}\n// modified`,
+      }),
+    ).rejects.toMatchObject({ code: "idempotency_payload_mismatch", statusCode: 409 });
+
+    await expect(
+      runPageCodeMode(reloadedStore, NEON, {
+        ...req,
+        input: { peerId: "agent:someone-else" },
+      }),
+    ).rejects.toMatchObject({ code: "idempotency_payload_mismatch", statusCode: 409 });
+
+    // Concurrent in-flight deduplication: overlapping duplicates share one worker & one outcome,
+    // while mismatched in-flight payload rejects with 409
+    let releaseRead!: () => void;
+    const readPaused = new Promise<void>((r) => {
+      releaseRead = r;
+    });
+    let readEntered!: () => void;
+    const waitForRead = new Promise<void>((r) => {
+      readEntered = r;
+    });
+    let inFlightSpawns = 0;
+    const inFlightReq = {
+      pageId,
+      opId: "op-inflight-dedup-1",
+      code: `const c = await page.changes(0); return { seq: c.seq };`,
+    };
+    const p1 = runPageCodeMode(reloadedStore, NEON, inFlightReq, {
+      onWorkerSpawned: () => {
+        inFlightSpawns += 1;
+      },
+      onAfterRead: async () => {
+        readEntered();
+        await readPaused;
+      },
+    });
+    await waitForRead;
+    const p2 = runPageCodeMode(reloadedStore, NEON, inFlightReq, {
+      onWorkerSpawned: () => {
+        inFlightSpawns += 1;
+      },
+    });
+    const pMismatch = runPageCodeMode(reloadedStore, NEON, {
+      ...inFlightReq,
+      code: `return { different: true };`,
+    });
+    await expect(pMismatch).rejects.toMatchObject({
+      code: "idempotency_payload_mismatch",
+      statusCode: 409,
+    });
+    releaseRead();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(inFlightSpawns).toBe(1);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r2.deduplicated).toBe(true);
+    expect(r2.result).toEqual(r1.result);
+  });
+
+  it("A57@11 fresh-run failure cases: (a) throw after staging batch, (b) timeout after staging batch, (c) admission revoked after read and before commit (plus read-only revocation) all leave ZERO effects", async () => {
+    // (a) Program stages batch via page.apply(ops) then throws -> 0 proposals, 0 tasks, 0 accepted edits
+    {
+      const store = new PageAuthorityStore({ dataDir: makeTempDir("hq2-a57v11-fail-a-") });
+      const pageId = await createA57v11TwoHundredRowPage(store, "thr-fail-a");
+      const res = await runPageCodeMode(store, NEON, {
+        pageId,
+        opId: "op-fail-throw-after-stage",
+        code: `
+          await page.readTable("tbl-review");
+          await page.apply([
+            {
+              key: "d",
+              op: "propose_edit",
+              tableId: "tbl-review",
+              cells: [{ rowId: "case-032", colId: "c_decision", expectedValue: "open", expectedType: "text", proposedValue: "ready for review" }],
+            },
+            {
+              key: "ask",
+              op: "ask_peer",
+              dependsOn: ["d:case-032"],
+              recipientIds: ["agent:astra"],
+              instruction: "Check case-032",
+            },
+          ]);
+          throw new Error("Simulated crash after staging batch!");
+        `,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.applyReceipt).toBeUndefined();
+      expect(res.metrics.applyCalls).toBe(0);
+      const state = store.pageRead(MEIR, { pageId });
+      expect(state.proposals).toHaveLength(0);
+      expect(state.tasks).toHaveLength(0);
+      expect((state.blocks[0] as TableBlock).table.rows["case-032"]!.cells.c_decision!.value).toBe("open");
+    }
+
+    // (b) Deadline/timeout after staging batch -> 0 proposals, 0 tasks, 0 accepted edits
+    {
+      const store = new PageAuthorityStore({ dataDir: makeTempDir("hq2-a57v11-fail-b-") });
+      const pageId = await createA57v11TwoHundredRowPage(store, "thr-fail-b");
+      const res = await runPageCodeMode(store, NEON, {
+        pageId,
+        opId: "op-fail-timeout-after-stage",
+        timeoutMs: 300,
+        code: `
+          await page.readTable("tbl-review");
+          await page.stageApply([
+            {
+              key: "d",
+              op: "propose_edit",
+              tableId: "tbl-review",
+              cells: [{ rowId: "case-032", colId: "c_decision", expectedValue: "open", expectedType: "text", proposedValue: "ready for review" }],
+            },
+          ]);
+          while (true) {}
+        `,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe("timeout_exceeded");
+      expect(res.applyReceipt).toBeUndefined();
+      const state = store.pageRead(MEIR, { pageId });
+      expect(state.proposals).toHaveLength(0);
+      expect(state.tasks).toHaveLength(0);
+      expect((state.blocks[0] as TableBlock).table.rows["case-032"]!.cells.c_decision!.value).toBe("open");
+    }
+
+    // (c) Agent admission revoked after read and before commit -> 403, 0 proposals, 0 tasks, 0 accepted edits
+    {
+      const store = new PageAuthorityStore({ dataDir: makeTempDir("hq2-a57v11-fail-c-") });
+      const pageId = await createA57v11TwoHundredRowPage(store, "thr-fail-c");
+      await expect(
+        runPageCodeMode(
+          store,
+          NEON,
+          {
+            pageId,
+            opId: "op-fail-revoked-before-commit",
+            code: `
+              await page.readTable("tbl-review");
+              await page.stageApply([
+                {
+                  key: "d",
+                  op: "propose_edit",
+                  tableId: "tbl-review",
+                  cells: [{ rowId: "case-032", colId: "c_decision", expectedValue: "open", expectedType: "text", proposedValue: "ready for review" }],
+                },
+                {
+                  key: "ask",
+                  op: "ask_peer",
+                  dependsOn: ["d:case-032"],
+                  recipientIds: ["agent:astra"],
+                  instruction: "Check case-032",
+                },
+              ]);
+              return { ok: true };
+            `,
+          },
+          {
+            onBeforeCommit: async () => {
+              await store.removeMember(MEIR, pageId, NEON.actorId);
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: "access_denied", statusCode: 403 });
+
+      const state = store.pageRead(MEIR, { pageId });
+      expect(state.proposals).toHaveLength(0);
+      expect(state.tasks).toHaveLength(0);
+      expect((state.blocks[0] as TableBlock).table.rows["case-032"]!.cells.c_decision!.value).toBe("open");
+    }
+
+    // (d) Read-only run revoked mid-run before releasing result -> 403, ZERO page data released
+    {
+      const store = new PageAuthorityStore({ dataDir: makeTempDir("hq2-a57v11-fail-d-") });
+      const pageId = await createA57v11TwoHundredRowPage(store, "thr-fail-d");
+      await expect(
+        runPageCodeMode(
+          store,
+          NEON,
+          {
+            pageId,
+            opId: "op-fail-revoked-readonly",
+            code: `
+              const tbl = await page.readTable("tbl-review");
+              return { secretRowCount: tbl.table.rowOrder.length };
+            `,
+          },
+          {
+            onBeforeCommit: async () => {
+              await store.removeMember(MEIR, pageId, NEON.actorId);
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: "access_denied", statusCode: 403 });
+    }
   });
 });

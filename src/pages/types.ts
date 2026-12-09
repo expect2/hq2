@@ -522,6 +522,15 @@ export interface OperationReceipt {
   createdAt: string;
 }
 
+export interface PageRunReceipt {
+  opId: string;
+  actorId: string;
+  pageId: string;
+  requestHash: string;
+  result: PageRunResult;
+  createdAt: string;
+}
+
 // ---------------------------------------------------------------------------
 // Top-level Page State
 // ---------------------------------------------------------------------------
@@ -558,6 +567,7 @@ export interface PageDocumentState {
   readCursors: Record<string, PersonalReadCursor>;
   assets: Record<string, PageAssetMeta>;
   receipts: Record<string, OperationReceipt>;
+  runReceipts?: Record<string, PageRunReceipt>;
 }
 
 /** Returned when opening a thread tab that has not been materialized yet. */
@@ -798,6 +808,8 @@ export interface PageRunRequest {
   threadBinding?: ThreadBinding;
   opId: string;
   code: string;
+  /** Optional structured input exposed inside the sandbox as `input` / `page.input`. */
+  input?: unknown;
   timeoutMs?: number;
 }
 
@@ -814,6 +826,7 @@ export interface PageRunResult {
   error?: string;
   errorCode?: string;
   applyReceipt?: PageApplyReceipt;
+  deduplicated?: boolean;
   metrics: PageRunMetrics;
 }
 

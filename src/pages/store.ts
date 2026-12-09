@@ -37,6 +37,8 @@ import {
   type PageReadResult,
   type PageRevision,
   type PageRole,
+  type PageRunReceipt,
+  type PageRunResult,
   type PostCommitDispatchIntent,
   type RestoreRevisionResult,
   type RevisionKind,
@@ -1045,6 +1047,7 @@ export class PageAuthorityStore {
       readCursors: {},
       assets: {},
       receipts: {},
+      runReceipts: {},
     };
 
     this.threadBindings.set(key, pageId);
@@ -1137,6 +1140,7 @@ export class PageAuthorityStore {
         },
         assets: {},
         receipts: {},
+        runReceipts: {},
       };
       this.pages.set(pageId, state);
       const ydoc = new Y.Doc();
@@ -2273,7 +2277,8 @@ export class PageAuthorityStore {
       }
       if (op.dependsOn) {
         for (const dep of op.dependsOn) {
-          if (!seenKeys.has(dep)) {
+          const [depKey] = dep.split(":");
+          if (!depKey || !seenKeys.has(depKey)) {
             throw new PageAuthorityError(
               "invalid_dependency",
               `Op "${op.key}" depends on unknown or later key "${dep}".`,
@@ -2369,15 +2374,28 @@ export class PageAuthorityStore {
       const dispatchIntents: PostCommitDispatchIntent[] = [];
 
       for (const op of req.ops) {
-        // 1. Check dependsOn prerequisites
+        // 1. Check dependsOn prerequisites (supports both "opKey" and cell-scoped "opKey:rowId")
         if (op.dependsOn && op.dependsOn.length > 0) {
-          const failedDep = op.dependsOn.find((dep) => resultsByKey.get(dep)?.status !== "delivered");
+          const failedDep = op.dependsOn.find((dep) => {
+            const sep = dep.indexOf(":");
+            if (sep > 0) {
+              const depKey = dep.slice(0, sep);
+              const depRowId = dep.slice(sep + 1);
+              const depRes = resultsByKey.get(depKey);
+              if (!depRes || !depRes.cellOutcomes) return true;
+              return !depRes.cellOutcomes.some(
+                (c) => c.rowId === depRowId && c.status === "delivered",
+              );
+            }
+            return resultsByKey.get(dep)?.status !== "delivered";
+          });
           if (failedDep) {
+            const depKey = failedDep.includes(":") ? failedDep.split(":")[0]! : failedDep;
             const skipped: PageApplyItemResult = {
               key: op.key,
               op: op.op,
               status: "skipped_dependency",
-              reason: `Skipped because prerequisite "${failedDep}" did not succeed (${resultsByKey.get(failedDep)?.status}).`,
+              reason: `Skipped because prerequisite "${failedDep}" did not succeed (${resultsByKey.get(depKey)?.status ?? "missing"}).`,
             };
             results.push(skipped);
             resultsByKey.set(op.key, skipped);
@@ -4730,5 +4748,125 @@ export class PageAuthorityStore {
   getPageStateInternal(pageId: string): PageDocumentState | undefined {
     const p = this.pages.get(pageId);
     return p ? deepClone(p) : undefined;
+  }
+
+  /**
+   * Re-verifies live actor membership/admission on a page (used by Level 2 Code Mode
+   * both before host commit and before releasing any read-only result to the caller).
+   */
+  verifyLiveAccess(
+    actor: PageActor,
+    params: { pageId?: string; threadBinding?: ThreadBinding },
+    capability: "read" | "agent_write",
+  ): { pageId: string; materialized: boolean } {
+    this.assertNotWorkHelper(actor);
+    const pageId =
+      params.pageId ??
+      (params.threadBinding
+        ? (this.threadBindings.get(threadBindingKey(params.threadBinding)) ??
+          deterministicThreadPageId(params.threadBinding))
+        : "");
+    if (!pageId) {
+      throw new PageAuthorityError("invalid_request", "pageId or threadBinding is required.", 400);
+    }
+    const page = this.pages.get(pageId);
+    if (!page) {
+      if (!params.threadBinding) {
+        throw new PageAuthorityError("page_not_found", "Page not found.", 404);
+      }
+      const role = this.checkUnmaterializedThreadAccess(actor, params.threadBinding);
+      if (capability === "agent_write" && role === "viewer") {
+        throw new PageAuthorityError("forbidden", "Viewers cannot modify or propose on this page.", 403);
+      }
+      return { pageId, materialized: false };
+    }
+    this.assertAccess(actor, page, capability);
+    if (capability === "agent_write") {
+      this.assertNotArchived(page);
+    }
+    return { pageId: page.pageId, materialized: true };
+  }
+
+  /**
+   * Looks up a durable `page_run` receipt BEFORE spawning a QuickJS worker.
+   * Checks live access first; returns stored receipt if `(actorId, pageId, opId, requestHash)`
+   * matches, or throws 409 `idempotency_payload_mismatch` if reused with a different request.
+   */
+  lookupRunReceipt(
+    actor: PageActor,
+    params: {
+      pageId?: string;
+      threadBinding?: ThreadBinding;
+      opId: string;
+      requestHash: string;
+    },
+  ): { pageId: string; materialized: boolean; receipt: PageRunReceipt | null } {
+    const checked = this.verifyLiveAccess(actor, params, "read");
+    if (!checked.materialized) {
+      return { pageId: checked.pageId, materialized: false, receipt: null };
+    }
+    const page = this.pages.get(checked.pageId)!;
+    const key = `${actor.actorId}::${params.opId}`;
+    const existing = page.runReceipts?.[key];
+    if (!existing) {
+      return { pageId: page.pageId, materialized: true, receipt: null };
+    }
+    if (existing.requestHash !== params.requestHash) {
+      this.opLog("page_run.conflict", "idempotency_payload_mismatch", {
+        pageId: page.pageId,
+        actorId: actor.actorId,
+        opId: params.opId,
+      });
+      throw new PageAuthorityError(
+        "idempotency_payload_mismatch",
+        `opId "${params.opId}" was already used with a different page_run program or input.`,
+        409,
+      );
+    }
+    this.opLog("page_run.replay", "deduplicated", {
+      pageId: page.pageId,
+      actorId: actor.actorId,
+      opId: params.opId,
+    });
+    return { pageId: page.pageId, materialized: true, receipt: deepClone(existing) };
+  }
+
+  /** Persists a durable `page_run` receipt on disk so retries survive daemon/store restarts. */
+  async saveRunReceipt(
+    actor: PageActor,
+    params: {
+      pageId: string;
+      opId: string;
+      requestHash: string;
+      result: PageRunResult;
+    },
+  ): Promise<void> {
+    await this.withPageLock(params.pageId, () => {
+      const page = this.pages.get(params.pageId);
+      if (!page) return;
+      this.assertAccess(actor, page, "read");
+      page.runReceipts = page.runReceipts ?? {};
+      const key = `${actor.actorId}::${params.opId}`;
+      const existing = page.runReceipts[key];
+      if (existing) {
+        if (existing.requestHash !== params.requestHash) {
+          throw new PageAuthorityError(
+            "idempotency_payload_mismatch",
+            `opId "${params.opId}" was already used with a different page_run program or input.`,
+            409,
+          );
+        }
+        return;
+      }
+      page.runReceipts[key] = {
+        opId: params.opId,
+        actorId: actor.actorId,
+        pageId: page.pageId,
+        requestHash: params.requestHash,
+        result: deepClone(params.result),
+        createdAt: this.nowIso(),
+      };
+      this.persistPage(page.pageId);
+    });
   }
 }

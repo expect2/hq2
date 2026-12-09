@@ -4,6 +4,7 @@ import { getQuickJS, type QuickJSContext, type QuickJSHandle } from "quickjs-ems
 interface WorkerInitMessage {
   type: "exec";
   code: string;
+  input?: unknown;
   timeoutMs: number;
   memoryLimitBytes: number;
   maxHostCalls: number;
@@ -42,10 +43,16 @@ function jsToQuickJs(vm: QuickJSContext, value: unknown): QuickJSHandle {
   return res.value;
 }
 
-async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
-  resolve: (val: unknown) => void;
-  reject: (err: Error & { code?: string }) => void;
-}>): Promise<void> {
+async function runSandbox(
+  init: WorkerInitMessage,
+  pendingRpc: Map<
+    number,
+    {
+      resolve: (val: unknown) => void;
+      reject: (err: Error & { code?: string }) => void;
+    }
+  >,
+): Promise<void> {
   const qjs = await getQuickJS();
   const runtime = qjs.newRuntime();
   runtime.setMemoryLimit(init.memoryLimitBytes);
@@ -80,7 +87,8 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
 
   let nextRpcId = 1;
   let hostCalls = 0;
-  let applyCalls = 0;
+  // A57@11 deferred host-only commit: guest stages at most ONE batch locally and NEVER commits mid-script.
+  let stagedOps: unknown[] | null = null;
   let disposed = false;
 
   const rejectHandle = (message: string): QuickJSHandle => {
@@ -91,21 +99,21 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
     return deferred.handle;
   };
 
-  const callHost = (method: string, args: unknown): QuickJSHandle => {
+  const resolveHandle = (value: unknown): QuickJSHandle => {
+    const deferred = vm.newPromise();
+    const valHandle = jsToQuickJs(vm, value);
+    deferred.resolve(valHandle);
+    valHandle.dispose();
+    return deferred.handle;
+  };
+
+  const callHostRead = (method: "read" | "readTable" | "changes", args: unknown): QuickJSHandle => {
     if (Date.now() > deadline) {
       timedOut = true;
       return rejectHandle("timeout_exceeded: Execution timeout exceeded.");
     }
     if (hostCalls >= init.maxHostCalls) {
       return rejectHandle(`max_calls_exceeded: Max host RPC calls (${init.maxHostCalls}) exceeded.`);
-    }
-    if (method === "apply") {
-      if (applyCalls >= 1) {
-        return rejectHandle(
-          "single_commit_limit_exceeded: page.apply() may only be called once per page_run.",
-        );
-      }
-      applyCalls += 1;
     }
     hostCalls += 1;
 
@@ -140,12 +148,31 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
     return deferred.handle;
   };
 
+  const stageBatch = (opsHandle: QuickJSHandle | undefined): QuickJSHandle => {
+    if (Date.now() > deadline) {
+      timedOut = true;
+      return rejectHandle("timeout_exceeded: Execution timeout exceeded.");
+    }
+    if (stagedOps !== null) {
+      return rejectHandle(
+        "single_commit_limit_exceeded: page.apply() / page.stageApply() may only be called once per page_run.",
+      );
+    }
+    const rawOps = opsHandle ? vm.dump(opsHandle) : [];
+    if (!Array.isArray(rawOps) || rawOps.length === 0) {
+      return rejectHandle("invalid_ops: page.apply() requires a non-empty array of operations.");
+    }
+    // Deep-clone via JSON so later guest mutations to arrays/objects cannot alter the staged batch
+    stagedOps = JSON.parse(JSON.stringify(rawOps)) as unknown[];
+    return resolveHandle({ staged: true, opCount: stagedOps.length });
+  };
+
   // Expose ONLY the minimal frozen `page` API inside QuickJS (zero fs/net/env/process/require)
   const pageObj = vm.newObject();
 
   const readFn = vm.newFunction("read", (optsHandle) => {
     const opts = optsHandle ? vm.dump(optsHandle) : {};
-    return callHost("read", opts);
+    return callHostRead("read", opts);
   });
   vm.setProp(pageObj, "read", readFn);
   readFn.dispose();
@@ -153,30 +180,36 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
   const readTableFn = vm.newFunction("readTable", (tableIdHandle, optsHandle) => {
     const tableId = tableIdHandle ? vm.dump(tableIdHandle) : "";
     const opts = optsHandle ? vm.dump(optsHandle) : {};
-    return callHost("readTable", { tableId, ...(opts && typeof opts === "object" ? opts : {}) });
+    return callHostRead("readTable", { tableId, ...(opts && typeof opts === "object" ? opts : {}) });
   });
   vm.setProp(pageObj, "readTable", readTableFn);
   readTableFn.dispose();
 
   const changesFn = vm.newFunction("changes", (sinceSeqHandle) => {
     const sinceSeq = sinceSeqHandle ? vm.dump(sinceSeqHandle) : undefined;
-    return callHost("changes", { sinceSeq });
+    return callHostRead("changes", { sinceSeq });
   });
   vm.setProp(pageObj, "changes", changesFn);
   changesFn.dispose();
 
-  const applyFn = vm.newFunction("apply", (opsHandle) => {
-    const ops = opsHandle ? vm.dump(opsHandle) : [];
-    return callHost("apply", { ops });
-  });
+  const applyFn = vm.newFunction("apply", (opsHandle) => stageBatch(opsHandle));
   vm.setProp(pageObj, "apply", applyFn);
   applyFn.dispose();
+
+  const stageApplyFn = vm.newFunction("stageApply", (opsHandle) => stageBatch(opsHandle));
+  vm.setProp(pageObj, "stageApply", stageApplyFn);
+  stageApplyFn.dispose();
+
+  if (init.input !== undefined) {
+    const inputHandle = jsToQuickJs(vm, init.input);
+    vm.setProp(pageObj, "input", inputHandle);
+    vm.setProp(vm.global, "input", inputHandle);
+    inputHandle.dispose();
+  }
 
   vm.setProp(vm.global, "page", pageObj);
   pageObj.dispose();
 
-  // Freeze `page` and neutralize eval/Function constructor escapes if needed?
-  // QuickJS has no host capabilities at all, and freezing `page` prevents accidental overwrite.
   const freezeRes = vm.evalCode("Object.freeze(page);");
   if (freezeRes.error) freezeRes.error.dispose();
   else freezeRes.value.dispose();
@@ -200,6 +233,7 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
             : /single_commit_limit_exceeded/.test(message)
               ? "single_commit_limit_exceeded"
               : "sandbox_error";
+      // Never emit stagedOps on error!
       sendToParent({
         type: "done",
         ok: false,
@@ -233,6 +267,7 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
               : /Max host RPC calls/.test(message)
                 ? "max_calls_exceeded"
                 : "script_error";
+      // Never emit stagedOps on thrown error!
       sendToParent({
         type: "done",
         ok: false,
@@ -247,6 +282,7 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
     const serialized = JSON.stringify(resultValue === undefined ? null : resultValue);
     const returnedBytes = Buffer.byteLength(serialized, "utf8");
     if (returnedBytes > init.maxOutputBytes) {
+      // Output limit violation before host commit -> ZERO stagedOps emitted!
       sendToParent({
         type: "done",
         ok: false,
@@ -255,7 +291,15 @@ async function runSandbox(init: WorkerInitMessage, pendingRpc: Map<number, {
       });
       return;
     }
-    sendToParent({ type: "done", ok: true, result: resultValue, returnedBytes });
+
+    // Program completed cleanly within all resource bounds: hand stagedOps to host for commit.
+    sendToParent({
+      type: "done",
+      ok: true,
+      result: resultValue,
+      stagedOps,
+      returnedBytes,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const errorCode = oomExceeded

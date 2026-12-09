@@ -310,6 +310,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         },
         opId: { type: "string", description: "Caller-chosen idempotency key for the single page.apply commit." },
         code: { type: "string", description: "JavaScript code body executed in QuickJS WASM." },
+        input: { description: "Optional structured input exposed as `input` / `page.input` inside the sandbox." },
         timeoutMs: { type: "number", description: "Optional wall-clock timeout in ms (default 5000)." },
       },
       required: ["opId", "code"],
@@ -994,6 +995,7 @@ export class Hq2McpServer {
             : {}),
           opId,
           code,
+          ...(args.input !== undefined ? { input: args.input } : {}),
           ...(typeof args.timeoutMs === "number" ? { timeoutMs: args.timeoutMs } : {}),
         });
         return { text: JSON.stringify(res, null, 2), ...(res.ok ? {} : { isError: true }) };

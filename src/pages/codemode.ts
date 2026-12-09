@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +28,62 @@ export interface PageCodeModeOptions {
   maxOutputBytes?: number;
   maxCodeBytes?: number;
   workerPath?: string;
+  /** Optional lifecycle hook invoked after the guest completes a host read RPC (for deterministic tests). */
+  onAfterRead?: (info: { pageId: string; method: string; readCalls: number }) => Promise<void> | void;
+  /** Optional lifecycle hook invoked after the guest exits cleanly and BEFORE the host commits or releases results. */
+  onBeforeCommit?: (info: { pageId: string; stagedOps: PageApplyOp[] | null }) => Promise<void> | void;
+  /** Optional hook notified only when a fresh QuickJS worker process is actually spawned (useful to prove replay skipped execution). */
+  onWorkerSpawned?: () => void;
+}
+
+interface InFlightRunEntry {
+  requestHash: string;
+  promise: Promise<PageRunResult>;
+}
+
+const inFlightByStore = new WeakMap<PageAuthorityStore, Map<string, InFlightRunEntry>>();
+
+function getInFlightMap(store: PageAuthorityStore): Map<string, InFlightRunEntry> {
+  let map = inFlightByStore.get(store);
+  if (!map) {
+    map = new Map();
+    inFlightByStore.set(store, map);
+  }
+  return map;
+}
+
+function stableJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => stableJsonStringify(v)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const entries: string[] = [];
+  for (const k of keys) {
+    const v = obj[k];
+    if (v === undefined) continue;
+    entries.push(`${JSON.stringify(k)}:${stableJsonStringify(v)}`);
+  }
+  return `{${entries.join(",")}}`;
+}
+
+export function computePageRunRequestHash(params: {
+  pageId: string;
+  code: string;
+  input?: unknown;
+}): string {
+  return createHash("sha256")
+    .update(
+      stableJsonStringify({
+        pageId: params.pageId,
+        code: params.code,
+        input: params.input === undefined ? null : params.input,
+      }),
+    )
+    .digest("hex");
 }
 
 export function resolveCodemodeWorkerPath(): string {
@@ -50,7 +107,7 @@ export function resolveCodemodeWorkerPath(): string {
 interface WorkerRpcCall {
   type: "rpc_call";
   id: number;
-  method: "read" | "readTable" | "changes" | "apply";
+  method: "read" | "readTable" | "changes";
   args?: Record<string, unknown>;
 }
 
@@ -58,6 +115,7 @@ interface WorkerDoneMessage {
   type: "done";
   ok: boolean;
   result?: unknown;
+  stagedOps?: PageApplyOp[] | null;
   returnedBytes?: number;
   error?: string;
   errorCode?: string;
@@ -66,16 +124,19 @@ interface WorkerDoneMessage {
 type WorkerToParentMessage = WorkerRpcCall | WorkerDoneMessage;
 
 /**
- * Executes agent-submitted JavaScript in a disposable OS subprocess running QuickJS WASM.
+ * Executes agent-submitted JavaScript in a disposable OS subprocess running QuickJS WASM,
+ * strictly enforcing A57@11 ("When a run takes effect"):
  *
- * Security invariants:
- * - NEVER uses `node:vm`.
- * - Subprocess runs with stripped `env: {}` (zero host secrets/env).
- * - QuickJS has zero fs, net, process, fetch, require, import, Deno, or Bun globals.
- * - Strict wall-clock timeout (QuickJS interrupt handler + hard SIGKILL).
- * - Strict 32 MB WASM memory cap, 32 max host RPC calls, 64 KB output cap, 32 KB code cap.
- * - Single atomic commit: `page.apply(ops)` may execute at most once under the caller's `opId`.
- * - Every host call executes through `PageAuthorityStore` with live actor access checks.
+ * - Deferred host-only commit: inside QuickJS, `page.apply(ops)` / `page.stageApply(ops)` ONLY stages
+ *   at most one batch locally in the guest; ONLY the host submits it via `store.pageApply(...)` AFTER
+ *   the guest finishes cleanly without throwing, timing out, or exceeding limits.
+ * - Durable `opId` idempotency BEFORE evaluating the guest: bound to `(actorId, pageId, requestHash)`.
+ *   Replaying a committed run returns the exact stored durable receipt without re-evaluating the guest,
+ *   even if the page mutated or the store restarted. Reusing `opId` with a changed program/input throws 409.
+ * - Concurrent in-flight deduplication: overlapping duplicate runs share the in-flight outcome; mismatched
+ *   in-flight payloads throw 409.
+ * - Mid-run revocation enforcement: re-checks live actor access at commit AND before releasing any
+ *   read-only result; revocation after read leaves zero proposals, zero peer tasks, and zero edits.
  */
 export async function runPageCodeMode(
   store: PageAuthorityStore,
@@ -114,283 +175,393 @@ export async function runPageCodeMode(
     );
   }
 
-  // Up-front live read/access verification before spawning worker
-  const initialCheck = store.pageRead(actor, {
-    ...(req.pageId ? { pageId: req.pageId } : {}),
-    ...(req.threadBinding ? { threadBinding: req.threadBinding } : {}),
-    includeBlocks: false,
-    includeProposals: false,
-    includeComments: false,
-    includeAsks: false,
-  });
-  const targetPageId = initialCheck.pageId;
-
-  const workerPath = options?.workerPath ?? resolveCodemodeWorkerPath();
-  const child = spawn(process.execPath, [workerPath], {
-    env: {}, // Strictly stripped environment: zero secrets, zero credentials, zero host env vars
-    stdio: ["pipe", "pipe", "pipe"],
+  // 1. Live access check + resolve target pageId
+  const accessCheck = store.verifyLiveAccess(
+    actor,
+    { pageId: req.pageId, threadBinding: req.threadBinding },
+    "read",
+  );
+  const targetPageId = accessCheck.pageId;
+  const requestHash = computePageRunRequestHash({
+    pageId: targetPageId,
+    code: req.code,
+    input: req.input,
   });
 
-  let readCalls = 0;
-  let applyCalls = 0;
-  let totalHostCalls = 0;
-  let applyReceipt: PageApplyReceipt | undefined;
-  let settled = false;
-  let stdoutBuf = "";
-  let stderrBuf = "";
+  // 2. Durable PageRunReceipt check BEFORE spawning/evaluating the guest
+  const lookedUp = store.lookupRunReceipt(actor, {
+    pageId: req.pageId,
+    threadBinding: req.threadBinding,
+    opId: req.opId,
+    requestHash,
+  });
+  if (lookedUp.receipt) {
+    return {
+      ...structuredClone(lookedUp.receipt.result),
+      deduplicated: true,
+    };
+  }
 
-  const killChild = () => {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // already exited
+  // 3. In-flight deduplication for overlapping duplicate runs
+  const inFlightMap = getInFlightMap(store);
+  const inFlightKey = `${actor.actorId}::${targetPageId}::${req.opId}`;
+  const existingInFlight = inFlightMap.get(inFlightKey);
+  if (existingInFlight) {
+    if (existingInFlight.requestHash !== requestHash) {
+      throw new PageAuthorityError(
+        "idempotency_payload_mismatch",
+        `opId "${req.opId}" is already in-flight with a different page_run program or input.`,
+        409,
+      );
     }
-  };
+    const shared = await existingInFlight.promise;
+    // Re-check live access before releasing shared outcome to this caller
+    store.verifyLiveAccess(actor, { pageId: req.pageId, threadBinding: req.threadBinding }, "read");
+    return {
+      ...structuredClone(shared),
+      deduplicated: true,
+    };
+  }
 
-  return await new Promise<PageRunResult>((resolvePromise) => {
-    const finish = (res: PageRunResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(hardTimer);
-      killChild();
-      resolvePromise(res);
+  const runPromise = (async (): Promise<PageRunResult> => {
+    // 4. Execute guest in disposable QuickJS WASM subprocess (read-only RPCs only)
+    const workerPath = options?.workerPath ?? resolveCodemodeWorkerPath();
+    options?.onWorkerSpawned?.();
+    const child = spawn(process.execPath, [workerPath], {
+      env: {}, // Strictly stripped environment: zero secrets, zero credentials, zero host env vars
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let readCalls = 0;
+    let totalHostCalls = 0;
+    let settled = false;
+    let stdoutBuf = "";
+    let stderrBuf = "";
+
+    const killChild = () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
     };
 
-    const hardTimer = setTimeout(() => {
-      finish({
-        ok: false,
-        error: `page_run timed out after ${timeoutMs}ms and was terminated.`,
-        errorCode: "timeout_exceeded",
-        ...(applyReceipt ? { applyReceipt } : {}),
-        metrics: {
-          durationMs: Date.now() - startedAt,
-          readCalls,
-          applyCalls,
-          returnedBytes: 0,
-        },
-      });
-    }, timeoutMs + 250);
-
-    const handleHostRpc = async (msg: WorkerRpcCall) => {
-      totalHostCalls += 1;
-      const sendReply = (reply: { ok: boolean; value?: unknown; error?: string; errorCode?: string }) => {
-        if (settled || !child.stdin.writable) return;
-        try {
-          child.stdin.write(`${JSON.stringify({ type: "rpc_result", id: msg.id, ...reply })}\n`);
-        } catch {
-          // worker already exited
-        }
+    const guestOutcome = await new Promise<{
+      ok: boolean;
+      result?: unknown;
+      stagedOps: PageApplyOp[] | null;
+      returnedBytes: number;
+      error?: string;
+      errorCode?: string;
+    }>((resolveGuest) => {
+      const finishGuest = (out: {
+        ok: boolean;
+        result?: unknown;
+        stagedOps: PageApplyOp[] | null;
+        returnedBytes: number;
+        error?: string;
+        errorCode?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        killChild();
+        resolveGuest(out);
       };
 
-      if (totalHostCalls > maxHostCalls) {
-        sendReply({
+      const hardTimer = setTimeout(() => {
+        finishGuest({
           ok: false,
-          errorCode: "max_calls_exceeded",
-          error: `Max host RPC calls (${maxHostCalls}) exceeded.`,
+          stagedOps: null,
+          returnedBytes: 0,
+          error: `page_run timed out after ${timeoutMs}ms and was terminated.`,
+          errorCode: "timeout_exceeded",
         });
-        return;
-      }
+      }, timeoutMs + 250);
 
-      try {
-        switch (msg.method) {
-          case "read": {
-            readCalls += 1;
-            const args = msg.args ?? {};
-            const data = store.pageRead(actor, {
-              pageId: req.pageId,
-              threadBinding: req.threadBinding,
-              blockIds: Array.isArray(args.blockIds) ? (args.blockIds as string[]) : undefined,
-              tableId: typeof args.tableId === "string" ? args.tableId : undefined,
-              rowIds: Array.isArray(args.rowIds) ? (args.rowIds as string[]) : undefined,
-              includeBlocks: args.includeBlocks !== false,
-              includeProposals: args.includeProposals !== false,
-              includeComments: args.includeComments !== false,
-              includeAsks: args.includeAsks !== false,
-              sinceSeq: typeof args.sinceSeq === "number" ? args.sinceSeq : undefined,
-            });
-            sendReply({ ok: true, value: data });
-            return;
+      const handleHostRpc = async (msg: WorkerRpcCall) => {
+        totalHostCalls += 1;
+        const sendReply = (reply: { ok: boolean; value?: unknown; error?: string; errorCode?: string }) => {
+          if (settled || !child.stdin.writable) return;
+          try {
+            child.stdin.write(`${JSON.stringify({ type: "rpc_result", id: msg.id, ...reply })}\n`);
+          } catch {
+            // worker already exited
           }
+        };
 
-          case "readTable": {
-            readCalls += 1;
-            const args = msg.args ?? {};
-            const tableId = typeof args.tableId === "string" ? args.tableId : "";
-            if (!tableId) {
-              throw new PageAuthorityError("invalid_request", "readTable requires a tableId.", 400);
+        if (totalHostCalls > maxHostCalls) {
+          sendReply({
+            ok: false,
+            errorCode: "max_calls_exceeded",
+            error: `Max host RPC calls (${maxHostCalls}) exceeded.`,
+          });
+          return;
+        }
+
+        try {
+          switch (msg.method) {
+            case "read": {
+              readCalls += 1;
+              const args = msg.args ?? {};
+              const data = store.pageRead(actor, {
+                pageId: req.pageId,
+                threadBinding: req.threadBinding,
+                blockIds: Array.isArray(args.blockIds) ? (args.blockIds as string[]) : undefined,
+                tableId: typeof args.tableId === "string" ? args.tableId : undefined,
+                rowIds: Array.isArray(args.rowIds) ? (args.rowIds as string[]) : undefined,
+                includeBlocks: args.includeBlocks !== false,
+                includeProposals: args.includeProposals !== false,
+                includeComments: args.includeComments !== false,
+                includeAsks: args.includeAsks !== false,
+                sinceSeq: typeof args.sinceSeq === "number" ? args.sinceSeq : undefined,
+              });
+              if (options?.onAfterRead) {
+                await options.onAfterRead({ pageId: targetPageId, method: "read", readCalls });
+              }
+              sendReply({ ok: true, value: data });
+              return;
             }
-            const data = store.pageRead(actor, {
-              pageId: req.pageId,
-              threadBinding: req.threadBinding,
-              tableId,
-              rowIds: Array.isArray(args.rowIds) ? (args.rowIds as string[]) : undefined,
-              includeProposals: false,
-              includeComments: false,
-              includeAsks: false,
-            });
-            const tableBlock = data.blocks.find(
-              (b): b is TableBlock => b.type === "table" && b.table.tableId === tableId,
-            );
-            if (!tableBlock) {
-              throw new PageAuthorityError("table_not_found", `Table "${tableId}" not found.`, 404);
-            }
-            sendReply({
-              ok: true,
-              value: {
-                pageId: data.pageId,
-                seq: data.seq,
-                blockId: tableBlock.blockId,
-                version: tableBlock.version,
-                table: tableBlock.table,
-              },
-            });
-            return;
-          }
 
-          case "changes": {
-            readCalls += 1;
-            const args = msg.args ?? {};
-            const sinceSeq = typeof args.sinceSeq === "number" ? args.sinceSeq : 0;
-            const data = store.pageRead(actor, {
-              pageId: req.pageId,
-              threadBinding: req.threadBinding,
-              includeBlocks: false,
-              includeProposals: true,
-              includeComments: true,
-              includeAsks: true,
-              sinceSeq,
-            });
-            sendReply({
-              ok: true,
-              value: {
-                pageId: data.pageId,
-                seq: data.seq,
-                changes: data.changesSince ?? [],
-                proposals: data.proposals ?? [],
-              },
-            });
-            return;
-          }
-
-          case "apply": {
-            if (applyCalls >= 1) {
+            case "readTable": {
+              readCalls += 1;
+              const args = msg.args ?? {};
+              const tableId = typeof args.tableId === "string" ? args.tableId : "";
+              if (!tableId) {
+                throw new PageAuthorityError("invalid_request", "readTable requires a tableId.", 400);
+              }
+              const data = store.pageRead(actor, {
+                pageId: req.pageId,
+                threadBinding: req.threadBinding,
+                tableId,
+                rowIds: Array.isArray(args.rowIds) ? (args.rowIds as string[]) : undefined,
+                includeProposals: false,
+                includeComments: false,
+                includeAsks: false,
+              });
+              const tableBlock = data.blocks.find(
+                (b): b is TableBlock => b.type === "table" && b.table.tableId === tableId,
+              );
+              if (!tableBlock) {
+                throw new PageAuthorityError("table_not_found", `Table "${tableId}" not found.`, 404);
+              }
+              if (options?.onAfterRead) {
+                await options.onAfterRead({ pageId: targetPageId, method: "readTable", readCalls });
+              }
               sendReply({
-                ok: false,
-                errorCode: "single_commit_limit_exceeded",
-                error: "page.apply() may only be called once per page_run.",
+                ok: true,
+                value: {
+                  pageId: data.pageId,
+                  seq: data.seq,
+                  blockId: tableBlock.blockId,
+                  version: tableBlock.version,
+                  table: tableBlock.table,
+                },
               });
               return;
             }
-            applyCalls += 1;
-            const ops = Array.isArray(msg.args?.ops) ? (msg.args!.ops as PageApplyOp[]) : [];
-            const receipt = await store.pageApply(actor, {
-              pageId: req.pageId ?? (initialCheck.materialized ? targetPageId : undefined),
-              threadBinding: req.threadBinding,
-              opId: req.opId,
-              ops,
-            });
-            applyReceipt = receipt;
-            sendReply({ ok: true, value: receipt });
-            return;
-          }
 
-          default:
-            sendReply({
-              ok: false,
-              errorCode: "unknown_method",
-              error: `Unknown sandbox host method "${String(msg.method)}".`,
-            });
-        }
-      } catch (err) {
-        if (err instanceof PageAuthorityError) {
-          sendReply({ ok: false, errorCode: err.code, error: err.message });
-        } else {
-          sendReply({
-            ok: false,
-            errorCode: "host_error",
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    };
-
-    child.stdout.on("data", (chunk: Buffer | string) => {
-      stdoutBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      let nl = stdoutBuf.indexOf("\n");
-      while (nl !== -1) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line) {
-          try {
-            const msg = JSON.parse(line) as WorkerToParentMessage;
-            if (msg.type === "rpc_call") {
-              void handleHostRpc(msg);
-            } else if (msg.type === "done") {
-              finish({
-                ok: msg.ok,
-                ...(msg.ok ? { result: msg.result } : { error: msg.error, errorCode: msg.errorCode }),
-                ...(applyReceipt ? { applyReceipt } : {}),
-                metrics: {
-                  durationMs: Date.now() - startedAt,
-                  readCalls,
-                  applyCalls,
-                  returnedBytes: msg.returnedBytes ?? 0,
+            case "changes": {
+              readCalls += 1;
+              const args = msg.args ?? {};
+              const sinceSeq = typeof args.sinceSeq === "number" ? args.sinceSeq : 0;
+              const data = store.pageRead(actor, {
+                pageId: req.pageId,
+                threadBinding: req.threadBinding,
+                includeBlocks: false,
+                includeProposals: true,
+                includeComments: true,
+                includeAsks: true,
+                sinceSeq,
+              });
+              if (options?.onAfterRead) {
+                await options.onAfterRead({ pageId: targetPageId, method: "changes", readCalls });
+              }
+              sendReply({
+                ok: true,
+                value: {
+                  pageId: data.pageId,
+                  seq: data.seq,
+                  changes: data.changesSince ?? [],
+                  proposals: data.proposals ?? [],
                 },
               });
+              return;
             }
-          } catch {
-            // ignore non-JSON noise
+
+            default:
+              sendReply({
+                ok: false,
+                errorCode: "unknown_method",
+                error: `Unknown or disallowed sandbox host method "${String(msg.method)}".`,
+              });
+          }
+        } catch (err) {
+          if (err instanceof PageAuthorityError) {
+            sendReply({ ok: false, errorCode: err.code, error: err.message });
+          } else {
+            sendReply({
+              ok: false,
+              errorCode: "host_error",
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
         }
-        nl = stdoutBuf.indexOf("\n");
-      }
+      };
+
+      child.stdout.on("data", (chunk: Buffer | string) => {
+        stdoutBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        let nl = stdoutBuf.indexOf("\n");
+        while (nl !== -1) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (line) {
+            try {
+              const msg = JSON.parse(line) as WorkerToParentMessage;
+              if (msg.type === "rpc_call") {
+                void handleHostRpc(msg);
+              } else if (msg.type === "done") {
+                finishGuest({
+                  ok: msg.ok,
+                  result: msg.result,
+                  stagedOps: msg.ok && Array.isArray(msg.stagedOps) ? msg.stagedOps : null,
+                  returnedBytes: msg.returnedBytes ?? 0,
+                  error: msg.error,
+                  errorCode: msg.errorCode,
+                });
+              }
+            } catch {
+              // ignore non-JSON noise
+            }
+          }
+          nl = stdoutBuf.indexOf("\n");
+        }
+      });
+
+      child.stderr.on("data", (chunk: Buffer | string) => {
+        stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        if (stderrBuf.length > 4096) stderrBuf = stderrBuf.slice(-4096);
+      });
+
+      child.on("error", (err) => {
+        finishGuest({
+          ok: false,
+          stagedOps: null,
+          returnedBytes: 0,
+          error: `Failed to spawn sandbox worker: ${err.message}`,
+          errorCode: "worker_spawn_failed",
+        });
+      });
+
+      child.on("close", (code, signal) => {
+        if (!settled) {
+          finishGuest({
+            ok: false,
+            stagedOps: null,
+            returnedBytes: 0,
+            error: `Sandbox worker exited unexpectedly (code=${code}, signal=${signal})${stderrBuf ? `: ${stderrBuf.trim()}` : ""}`,
+            errorCode: signal === "SIGKILL" ? "timeout_exceeded" : "worker_crashed",
+          });
+        }
+      });
+
+      child.stdin.write(
+        `${JSON.stringify({
+          type: "exec",
+          code: req.code,
+          ...(req.input !== undefined ? { input: req.input } : {}),
+          timeoutMs,
+          memoryLimitBytes,
+          maxHostCalls,
+          maxOutputBytes,
+        })}\n`,
+      );
     });
 
-    child.stderr.on("data", (chunk: Buffer | string) => {
-      stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      if (stderrBuf.length > 4096) stderrBuf = stderrBuf.slice(-4096);
-    });
-
-    child.on("error", (err) => {
-      finish({
+    // 5. Guest failed (threw after staging, timed out, OOM, output exceeded): ZERO host mutations!
+    if (!guestOutcome.ok) {
+      return {
         ok: false,
-        error: `Failed to spawn sandbox worker: ${err.message}`,
-        errorCode: "worker_spawn_failed",
+        error: guestOutcome.error,
+        errorCode: guestOutcome.errorCode,
+        deduplicated: false,
         metrics: {
           durationMs: Date.now() - startedAt,
           readCalls,
-          applyCalls,
+          applyCalls: 0,
           returnedBytes: 0,
         },
+      };
+    }
+
+    // Optional deterministic test hook right between guest completion and host commit/release
+    if (options?.onBeforeCommit) {
+      await options.onBeforeCommit({
+        pageId: targetPageId,
+        stagedOps: guestOutcome.stagedOps,
       });
-    });
+    }
 
-    child.on("close", (code, signal) => {
-      if (!settled) {
-        finish({
-          ok: false,
-          error: `Sandbox worker exited unexpectedly (code=${code}, signal=${signal})${stderrBuf ? `: ${stderrBuf.trim()}` : ""}`,
-          errorCode: signal === "SIGKILL" ? "timeout_exceeded" : "worker_crashed",
-          ...(applyReceipt ? { applyReceipt } : {}),
-          metrics: {
-            durationMs: Date.now() - startedAt,
-            readCalls,
-            applyCalls,
-            returnedBytes: 0,
-          },
-        });
-      }
-    });
+    // 6. Deferred host-only commit OR live-access-checked read-only release
+    let applyReceipt: PageApplyReceipt | undefined;
+    let applyCalls = 0;
 
-    child.stdin.write(
-      `${JSON.stringify({
-        type: "exec",
-        code: req.code,
-        timeoutMs,
-        memoryLimitBytes,
-        maxHostCalls,
-        maxOutputBytes,
-      })}\n`,
-    );
-  });
+    if (guestOutcome.stagedOps !== null) {
+      // Re-verify live write/admission access right at commit time!
+      store.verifyLiveAccess(
+        actor,
+        { pageId: req.pageId, threadBinding: req.threadBinding },
+        "agent_write",
+      );
+      applyReceipt = await store.pageApply(actor, {
+        pageId: req.pageId ?? (accessCheck.materialized ? targetPageId : undefined),
+        threadBinding: req.threadBinding,
+        opId: req.opId,
+        ops: guestOutcome.stagedOps,
+      });
+      applyCalls = 1;
+    } else {
+      // Read-only run: re-verify live read access BEFORE releasing any page data to caller!
+      store.verifyLiveAccess(
+        actor,
+        { pageId: req.pageId, threadBinding: req.threadBinding },
+        "read",
+      );
+    }
+
+    const finalResult: PageRunResult = {
+      ok: true,
+      result: guestOutcome.result,
+      ...(applyReceipt ? { applyReceipt } : {}),
+      deduplicated: false,
+      metrics: {
+        durationMs: Date.now() - startedAt,
+        readCalls,
+        applyCalls,
+        returnedBytes: guestOutcome.returnedBytes,
+      },
+    };
+
+    // 7. Persist durable PageRunReceipt so retries after lost response/restart never re-evaluate the guest
+    const persistedPageId = applyReceipt?.pageId ?? targetPageId;
+    if (applyReceipt || accessCheck.materialized) {
+      await store.saveRunReceipt(actor, {
+        pageId: persistedPageId,
+        opId: req.opId,
+        requestHash,
+        result: finalResult,
+      });
+    }
+
+    return finalResult;
+  })();
+
+  inFlightMap.set(inFlightKey, { requestHash, promise: runPromise });
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightMap.get(inFlightKey)?.promise === runPromise) {
+      inFlightMap.delete(inFlightKey);
+    }
+  }
 }
