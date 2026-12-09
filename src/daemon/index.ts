@@ -1329,6 +1329,32 @@ export class Hq2Daemon {
   }
 
   /**
+   * Runs `syncTeamPageAdmission` and retries briefly on transient 503 (`authority_unreachable` / `authority_busy`)
+   * errors so an interrupted roster reconciliation recovers without breaking the caller.
+   */
+  private async syncTeamPageAdmissionWithRetry(teamId: string): Promise<void> {
+    const delays = [0, 50, 150];
+    for (let i = 0; i < delays.length; i++) {
+      if (delays[i]! > 0) {
+        await new Promise((r) => setTimeout(r, delays[i]!));
+      }
+      try {
+        await this.syncTeamPageAdmission(teamId);
+        return;
+      } catch (err) {
+        const statusCode = (err as { statusCode?: number } | undefined)?.statusCode;
+        if (statusCode !== 503 || i === delays.length - 1) {
+          this.log(
+            "warn",
+            `Team page admission sync for ${teamId} deferred: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+      }
+    }
+  }
+
+  /**
    * The "post & message without asking" switch for Antigravity and Grok (team override, else
    * global). The config key keeps its original `agy` name so saved settings still apply.
    */
@@ -7275,12 +7301,19 @@ export class Hq2Daemon {
     const resolved = this.findSession(params.target);
     if (!resolved) throw new Error(`Session "${params.target}" not found.`);
     if (resolved.remoteHost) {
+      const previousRemoteTeamId = resolved.session.teamId;
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
       const updated = await proxy.call<AgentSession>("session.move", {
         ...params,
         target: resolved.session.id,
       });
       await this.refreshRemoteSnapshot(resolved.remoteHost);
+      if (updated.kind !== "work" && updated.kind !== "assistant") {
+        if (previousRemoteTeamId) await this.syncTeamPageAdmissionWithRetry(previousRemoteTeamId);
+        if (updated.teamId && updated.teamId !== previousRemoteTeamId) {
+          await this.syncTeamPageAdmissionWithRetry(updated.teamId);
+        }
+      }
       return updated;
     }
 
@@ -7293,8 +7326,9 @@ export class Hq2Daemon {
       throw new Error(`Team "${rawTargetTeam}" not found.`);
     }
 
-    const oldTeam = session.teamId
-      ? this.state.teams.find((t) => t.id === session.teamId)
+    const previousTeamId = session.teamId;
+    const oldTeam = previousTeamId
+      ? this.state.teams.find((t) => t.id === previousTeamId)
       : undefined;
 
     if ((oldTeam?.id ?? undefined) === (targetTeam?.id ?? undefined)) {
@@ -7440,6 +7474,17 @@ export class Hq2Daemon {
     const shouldRestart = params.restart ?? Boolean(targetTeam);
 
     this.saveState();
+
+    // A66@4 MOVED_TEAM: Reconcile BOTH source and destination teams' StandingTeamAdmission
+    // so the old team's Page drops the old profile and the destination team's Page gains the new one.
+    if (session.kind !== "work" && session.kind !== "assistant") {
+      if (previousTeamId) {
+        await this.syncTeamPageAdmissionWithRetry(previousTeamId);
+      }
+      if (targetTeam?.id && targetTeam.id !== previousTeamId) {
+        await this.syncTeamPageAdmissionWithRetry(targetTeam.id);
+      }
+    }
 
     if (wasRunning) {
       if (shouldRestart) {

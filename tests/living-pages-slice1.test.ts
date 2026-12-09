@@ -14,6 +14,7 @@ import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
 import { buildHq2SkillMarkdown } from "../src/daemon/skill-install.js";
 import {
+  acquireExclusiveAuthorityClaim,
   applyYjsTableCellEdit,
   PageAuthorityError,
   PageAuthorityServer,
@@ -1524,18 +1525,16 @@ describe("Living Pages Slice 1 (A57@10)", () => {
       lastActivityAt: new Date().toISOString(),
     };
 
-    // With autoApprove: true -> explicit safe MCP tools ONLY (no wildcard, no artifact_publish), narrowed Bash(hq2 page ...)
+    // A66@4 + Hydrogen _143: NEVER pass static `--allowedTools mcp__<srv>__*` flags at launch so ALL
+    // hq2 MCP tool calls flow through native `can_use_tool` where live policy is evaluated per call!
     const builtAuto = claude.buildProtocolCommand({
       session,
       prompt: "hi",
       socketPath: "/tmp/hq2.sock",
       hq2Mcp: { serverName: "hq2_abcd1234", url: "http://127.0.0.1:9999/mcp", token: "tok", autoApprove: true },
     });
-    expect(builtAuto.argv).not.toContain("mcp__hq2_abcd1234__*");
-    expect(builtAuto.argv).not.toContain("mcp__hq2_abcd1234__artifact_publish");
-    expect(builtAuto.argv).toContain("mcp__hq2_abcd1234__page_read");
-    expect(builtAuto.argv).toContain("mcp__hq2_abcd1234__page_apply");
-    expect(builtAuto.argv).toContain("mcp__hq2_abcd1234__page_run");
+    expect(builtAuto.argv).toContain("--mcp-config");
+    expect(builtAuto.argv.some((a) => a.startsWith("mcp__hq2_abcd1234__"))).toBe(false);
     expect(builtAuto.argv).not.toContain("Bash(hq2 page *)");
     expect(builtAuto.argv).toContain("Bash(hq2 page read *)");
     expect(builtAuto.argv).toContain("Bash(hq2 page apply *)");
@@ -2183,5 +2182,291 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     emitCanUseTool("req-page-off", "mcp__hq2_deadbeef__page_apply", { pageId: "pg_1", ops: [] });
     await new Promise((r) => setTimeout(r, 30));
     expect(surfacedIds).toContain("req-page-off");
+  });
+
+  it("A66@4 regressions: OFFLINE_REVISIONS (both orders), RESTORE_OWNER active claim refusal, FAILED_RESTORE staged index rollback, MOVED_TEAM dual-team sync, and native Claude ON -> OFF live toggle", async () => {
+    const ADA: PageActor = { actorId: "Ada", kind: "human", handle: "Ada" };
+    const BEN: PageActor = { actorId: "Ben", kind: "human", handle: "Ben" };
+
+    // 1. OFFLINE_REVISIONS: Ada chooses green; Ben revises yellow -> red offline -> BOTH arrival orders preserve [["Ada","green"],["Ben","red"]]
+    for (const order of ["Ada first", "Ben first"] as const) {
+      const revDir = makeTempDir(`hq2-a66v4-rev-${order === "Ada first" ? "ab" : "ba"}-`);
+      const revStore = new PageAuthorityStore({ dataDir: revDir });
+      revStore.setStandingTeamAdmission({
+        workspaceId: "ws-rev",
+        teamId: "team-rev",
+        designatedHumanOwner: ADA,
+        humanMembers: [
+          { ...ADA, role: "editor" },
+          { ...BEN, role: "editor" },
+        ],
+        agents: [],
+        grantedBy: ADA.actorId,
+        grantedAt: new Date(0).toISOString(),
+      });
+      const created = await revStore.humanMutateBlocks(ADA, {
+        threadBinding: { workspaceId: "ws-rev", teamId: "team-rev", source: "board", threadId: "thr-rev", threadTitle: "Rev" },
+        addBlocks: [
+          {
+            block: {
+              blockId: "agenda",
+              type: "table",
+              table: {
+                tableId: "t",
+                columns: [{ colId: "status", name: "Status", type: "status", options: ["open", "green", "yellow", "red"] }],
+                rowOrder: ["r"],
+                rows: {
+                  r: {
+                    rowId: "r",
+                    createdAt: "",
+                    updatedAt: "",
+                    createdBy: "Ada",
+                    updatedBy: "Ada",
+                    cells: { status: { value: "open", version: 1, updatedAt: "", updatedBy: "Ada" } },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      });
+      const base = revStore.getYjsState(ADA, created.pageId);
+      const steps =
+        order === "Ada first"
+          ? [
+              { actor: ADA, values: ["green"] },
+              { actor: BEN, values: ["yellow", "red"] },
+            ]
+          : [
+              { actor: BEN, values: ["yellow", "red"] },
+              { actor: ADA, values: ["green"] },
+            ];
+      for (const step of steps) {
+        const replica = new Y.Doc();
+        Y.applyUpdate(replica, base.update);
+        for (const v of step.values) {
+          applyYjsTableCellEdit(replica, { tableId: "t", rowId: "r", colId: "status", value: v, authorId: step.actor.actorId });
+        }
+        await revStore.applyHumanYjsUpdate(step.actor, {
+          pageId: created.pageId,
+          baseDocGeneration: base.docGeneration,
+          opId: "offline-rev",
+          update: Y.encodeStateAsUpdate(replica, base.stateVector),
+        });
+      }
+      const reopened = new PageAuthorityStore({ dataDir: revDir });
+      const cell = (reopened.pageRead(ADA, { pageId: created.pageId }).blocks[0] as TableBlock).table.rows.r!.cells.status!;
+      expect((cell.conflicts ?? []).map((c) => [c.authorId, c.value]).sort()).toEqual([
+        ["Ada", "green"],
+        ["Ben", "red"],
+      ]);
+    }
+
+    // 2. RESTORE_OWNER: daemon rejects with 503 authority_busy while an active authority.claim.json exists without a live room
+    const roDir = makeTempDir("hq2-a66v4-ro-");
+    const roStore = new PageAuthorityStore({ dataDir: roDir });
+    const roPage = await roStore.createPrivatePage(ADA, { workspaceId: "ws-ro", title: "Original" });
+    const backup = roStore.createBackup();
+    const roDaemonHome = makeTempDir("hq2-a66v4-ro-daemon-");
+    const roDaemon = new Hq2Daemon({
+      hq2Home: roDaemonHome,
+      pageStore: new PageAuthorityStore({ dataDir: roDir }),
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => roDaemon.shutdown({ stopSessions: true }));
+
+    const claim = acquireExclusiveAuthorityClaim(roDir);
+    try {
+      await expect(
+        roDaemon.handleRpcRequest("page.apply", {
+          operatorId: ADA.actorId,
+          operatorHandle: ADA.handle,
+          pageId: roPage.pageId,
+          opId: "during-restore-1",
+          ops: [{ key: "n", op: "propose_block", block: { type: "paragraph", text: "Wait for restore" } }],
+        }),
+      ).rejects.toMatchObject({ code: "authority_busy", statusCode: 503 });
+      roStore.restoreBackup(backup);
+    } finally {
+      claim.release();
+    }
+    // Retry once claim is released succeeds cleanly!
+    const postRestoreAck = (await roDaemon.handleRpcRequest("page.apply", {
+      operatorId: ADA.actorId,
+      operatorHandle: ADA.handle,
+      pageId: roPage.pageId,
+      opId: "during-restore-1",
+      ops: [{ key: "n", op: "propose_block", block: { type: "paragraph", text: "Wait for restore" } }],
+    })) as PageApplyReceipt;
+    expect(postRestoreAck.ok).toBe(true);
+    expect(new PageAuthorityStore({ dataDir: roDir }).pageRead(ADA, { pageId: roPage.pageId }).proposals).toHaveLength(1);
+
+    // 3. FAILED_RESTORE: EISDIR at index.json leaves original pages & assets 100% intact and readable
+    const incomingDir = makeTempDir("hq2-a66v4-incoming-");
+    const incomingStore = new PageAuthorityStore({ dataDir: incomingDir });
+    await incomingStore.createPrivatePage(ADA, { workspaceId: "ws-in", title: "Incoming" });
+    const incomingBundle = incomingStore.createBackup();
+    const idxPath = join(roDir, "index.json");
+    const savedIdx = join(roDir, "index.json.saved");
+    renameSync(idxPath, savedIdx);
+    mkdirSync(idxPath);
+    try {
+      expect(() => roStore.restoreBackup(incomingBundle)).toThrow();
+    } finally {
+      rmSync(idxPath, { recursive: true, force: true });
+      renameSync(savedIdx, idxPath);
+    }
+    const afterFailedRestore = new PageAuthorityStore({ dataDir: roDir });
+    expect(afterFailedRestore.listPages(ADA).map((p) => p.pageId)).toContain(roPage.pageId);
+    expect(afterFailedRestore.pageRead(ADA, { pageId: roPage.pageId }).title).toBe("Original");
+
+    // 4. MOVED_TEAM: moveSession reconciles BOTH source and destination teams' StandingTeamAdmission
+    const mvHome = makeTempDir("hq2-a66v4-move-");
+    const mvCwd = makeTempDir("hq2-a66v4-move-cwd-");
+    const mvDataDir = join(mvHome, "pages");
+    const mvStore = new PageAuthorityStore({ dataDir: mvDataDir });
+    const mvDaemon = new Hq2Daemon({
+      hq2Home: mvHome,
+      pageStore: mvStore,
+      registry: makeFakeRegistry(),
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => mvDaemon.shutdown({ stopSessions: true }));
+
+    const { team: alphaTeam, sessions: alphaSessions } = await mvDaemon.createTeam({
+      name: "alpha",
+      cwd: mvCwd,
+      slots: [{ name: "scribe", role: "driver", harness: "claude" }],
+    });
+    const { team: betaTeam } = await mvDaemon.createTeam({
+      name: "beta",
+      cwd: mvCwd,
+      slots: [],
+    });
+    const opActor: PageActor = { actorId: "human:operator", kind: "human", handle: "operator" };
+    const alphaPage = await mvStore.humanMutateBlocks(opActor, {
+      threadBinding: { workspaceId: "default", teamId: alphaTeam.id, source: "board", threadId: "t-a", threadTitle: "Alpha" },
+      title: "Alpha Meeting",
+    });
+    const betaPage = await mvStore.humanMutateBlocks(opActor, {
+      threadBinding: { workspaceId: "default", teamId: betaTeam.id, source: "board", threadId: "t-b", threadTitle: "Beta" },
+      title: "Beta Meeting",
+    });
+    const moved = await mvDaemon.moveSession({
+      target: alphaSessions[0]!.id,
+      intoTeamId: betaTeam.id,
+      restart: false,
+    });
+    expect(moved.teamId).toBe(betaTeam.id);
+    const mvReloaded = new PageAuthorityStore({ dataDir: mvDataDir });
+    const alphaAgents = mvReloaded.pageRead(opActor, { pageId: alphaPage.pageId }).members?.filter((m) => m.kind === "agent").map((m) => m.handle) ?? [];
+    const betaAgents = mvReloaded.pageRead(opActor, { pageId: betaPage.pageId }).members?.filter((m) => m.kind === "agent").map((m) => m.handle) ?? [];
+    expect(alphaAgents).toEqual([]);
+    expect(betaAgents).toEqual(["beta-scribe"]);
+
+    // 5. Native Claude live ON -> OFF auto-approval switch through REAL Hq2Daemon + real ClaudeHarnessAdapter.buildProtocolCommand
+    const clHome = makeTempDir("hq2-a66v4-claude-live-");
+    const clCwd = makeTempDir("hq2-a66v4-claude-cwd-");
+    let capturedArgv: string[] = [];
+    const clStdin = new PassThrough();
+    const clStdout = new PassThrough();
+    const clStderr = new PassThrough();
+    const clSent: Array<Record<string, unknown>> = [];
+    clStdin.on("data", (chunk) => {
+      for (const line of String(chunk).split("\n")) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          clSent.push(JSON.parse(t) as Record<string, unknown>);
+        } catch {
+          // ignore
+        }
+      }
+    });
+    const clChildObj = Object.assign(new EventEmitter(), {
+      stdin: clStdin,
+      stdout: clStdout,
+      stderr: clStderr,
+      pid: 99998,
+      killed: false,
+      kill: () => {
+        clChildObj.killed = true;
+        return true;
+      },
+    });
+    const clDaemon = new Hq2Daemon({
+      hq2Home: clHome,
+      registry: makeFakeRegistry(),
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: (_cmd, args) => {
+        capturedArgv = [...args];
+        return clChildObj as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => clDaemon.shutdown({ stopSessions: true }));
+
+    // Launch with agyAutoApproveHq2Tools: true (default ON)
+    await clDaemon.handleRpcRequest("config.update", { agyAutoApproveHq2Tools: true });
+    const clSession = await clDaemon.createSession({
+      name: "liveclaude",
+      cwd: clCwd,
+      harness: "claude",
+      prompt: "hello",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Verify real Claude launch argv has --mcp-config and ZERO static mcp__<srv>__* --allowedTools!
+    const mcpIdx = capturedArgv.indexOf("--mcp-config");
+    expect(mcpIdx).toBeGreaterThan(-1);
+    const mcpCfg = JSON.parse(capturedArgv[mcpIdx + 1]!) as {
+      mcpServers: Record<string, { url: string; headers: { Authorization: string } }>;
+    };
+    const [srvName, srvDef] = Object.entries(mcpCfg.mcpServers)[0]!;
+    expect(capturedArgv.some((a) => a.startsWith(`mcp__${srvName}__`))).toBe(false);
+
+    // Complete real MCP HTTP initialize handshake against Hq2Daemon's live Hq2McpServer
+    const initResp = await fetch(srvDef.url, {
+      method: "POST",
+      headers: {
+        Authorization: srvDef.headers.Authorization,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "claude", version: "1.0" } } }),
+    });
+    expect(initResp.status).toBe(200);
+
+    const sendCanUseTool = (requestId: string, toolName: string, input: Record<string, unknown>) => {
+      clStdout.write(
+        `${JSON.stringify({
+          type: "control_request",
+          request_id: requestId,
+          request: { subtype: "can_use_tool", tool_name: toolName, input },
+        })}\n`,
+      );
+    };
+
+    // While switch is ON at launch -> page_apply auto-approves ONE-SHOT (no updatedPermissions, no pending interaction)
+    sendCanUseTool("live-req-1", `mcp__${srvName}__page_apply`, { pageId: "pg_1", ops: [] });
+    await new Promise((r) => setTimeout(r, 50));
+    const r1 = clSent.find((x) => (x.response as { request_id?: string } | undefined)?.request_id === "live-req-1") as {
+      response?: { response?: { behavior?: string; updatedPermissions?: unknown } };
+    };
+    expect(r1?.response?.response?.behavior).toBe("allow");
+    expect(r1?.response?.response?.updatedPermissions).toBeUndefined();
+    expect(clDaemon.getSnapshot().sessions.find((s) => s.id === clSession.id)?.pendingInteraction).toBeUndefined();
+
+    // Switch agyAutoApproveHq2Tools OFF mid-session on the ALREADY-RUNNING Claude session!
+    await clDaemon.handleRpcRequest("config.update", { agyAutoApproveHq2Tools: false });
+    sendCanUseTool("live-req-2", `mcp__${srvName}__page_apply`, { pageId: "pg_1", ops: [] });
+    await new Promise((r) => setTimeout(r, 50));
+    const r2 = clSent.find((x) => (x.response as { request_id?: string } | undefined)?.request_id === "live-req-2");
+    expect(r2).toBeUndefined();
+    expect(clDaemon.getSnapshot().sessions.find((s) => s.id === clSession.id)?.pendingInteraction?.id).toBe("live-req-2");
   });
 });

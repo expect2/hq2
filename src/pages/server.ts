@@ -284,6 +284,35 @@ function writeSecretJsonAtomic(filePath: string, payload: unknown): void {
   renameSync(tmp, filePath);
 }
 
+export function readActiveAuthorityClaim(dataDir: string): AuthorityClaimRecord | null {
+  const claimPath = join(resolve(dataDir), AUTHORITY_CLAIM_FILENAME);
+  if (!existsSync(claimPath)) return null;
+  try {
+    const st = statSync(claimPath);
+    const ageMs = Date.now() - st.mtimeMs;
+    const raw = readFileSync(claimPath, "utf8").trim();
+    if (!raw) {
+      return ageMs < 5_000
+        ? { pid: -1, claimId: "starting", startedAt: new Date(st.mtimeMs).toISOString() }
+        : null;
+    }
+    const parsed = JSON.parse(raw) as Partial<AuthorityClaimRecord>;
+    if (typeof parsed.pid === "number" && isPidAlive(parsed.pid)) {
+      return {
+        pid: parsed.pid,
+        claimId: typeof parsed.claimId === "string" ? parsed.claimId : "unknown",
+        startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : new Date(st.mtimeMs).toISOString(),
+      };
+    }
+    if (ageMs < 5_000 && typeof parsed.pid !== "number") {
+      return { pid: -1, claimId: "starting", startedAt: new Date(st.mtimeMs).toISOString() };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function readLiveAuthorityLock(dataDir: string): AuthorityLockInfo | null {
   const lockPath = join(resolve(dataDir), AUTHORITY_LOCK_FILENAME);
   if (!existsSync(lockPath)) return null;
@@ -337,7 +366,19 @@ export async function forwardToLiveAuthority<T>(
   params: Record<string, unknown>,
 ): Promise<{ forwarded: true; result: T } | { forwarded: false }> {
   const lock = readLiveAuthorityLock(dataDir);
-  if (!lock) return { forwarded: false };
+  if (!lock) {
+    // A66@4 RESTORE_OWNER: Honor an active exclusive authority.claim.json (e.g. offline restore-backup
+    // or starting room) even when no HTTP endpoint is published in authority.lock.json!
+    const claim = readActiveAuthorityClaim(dataDir);
+    if (claim) {
+      throw new PageAuthorityError(
+        "authority_busy",
+        `Page Authority directory is currently owned by an exclusive operation (pid ${claim.pid}); retry once it finishes.`,
+        503,
+      );
+    }
+    return { forwarded: false };
+  }
 
   let resp: Response;
   try {

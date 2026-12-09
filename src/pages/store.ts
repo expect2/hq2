@@ -143,6 +143,13 @@ interface YjsCellPayload {
   colId: string;
   value: unknown;
   version: number;
+  /**
+   * Causal base version/author of the authoritative committed cell this offline edit series
+   * started from. Kept constant across repeated offline revisions by the same author, and
+   * cleared when the authority writes the committed cell back into the Y.Doc.
+   */
+  baseVersion?: number;
+  baseUpdatedBy?: string;
   updatedAt: string;
   updatedBy: string;
   conflicts?: TableCell["conflicts"];
@@ -208,11 +215,26 @@ export function applyYjsTableCellEdit(
   const key = yjsTableCellKey(params.tableId, params.rowId, params.colId);
   const cellsMap = doc.getMap<string>("tableCells");
   let prevVersion = 0;
+  let baseVersion = 0;
+  let baseUpdatedBy: string | undefined;
   const existingRaw = cellsMap.get(key);
   if (existingRaw) {
     try {
-      const parsed = JSON.parse(existingRaw) as { version?: number };
+      const parsed = JSON.parse(existingRaw) as {
+        version?: number;
+        updatedBy?: string;
+        baseVersion?: number;
+        baseUpdatedBy?: string;
+      };
       if (typeof parsed.version === "number") prevVersion = parsed.version;
+      // Preserve the original causal base across repeated offline revisions by the same author!
+      if (typeof parsed.baseVersion === "number" && parsed.updatedBy === params.authorId) {
+        baseVersion = parsed.baseVersion;
+        baseUpdatedBy = parsed.baseUpdatedBy;
+      } else {
+        baseVersion = prevVersion;
+        baseUpdatedBy = parsed.updatedBy;
+      }
     } catch {
       // ignore malformed cell
     }
@@ -225,6 +247,8 @@ export function applyYjsTableCellEdit(
     colId: params.colId,
     value: params.value,
     version,
+    baseVersion,
+    ...(baseUpdatedBy !== undefined ? { baseUpdatedBy } : {}),
     updatedAt: params.updatedAt ?? new Date().toISOString(),
     updatedBy: params.authorId,
   };
@@ -495,7 +519,9 @@ function extractIncomingTablePayloads(update: Uint8Array): {
   incomingCells: YjsCellPayload[];
 } {
   const incomingTableBlocks: TableBlock[] = [];
-  const incomingCells: YjsCellPayload[] = [];
+  // Keep only the FINAL (highest version / latest) write per (tableId, rowId, colId) within
+  // an offline batch so discarded intermediate offline revisions never pollute conflict choices.
+  const finalCellsByKey = new Map<string, YjsCellPayload>();
   try {
     const decoded = Y.decodeUpdate(update);
     for (const struct of decoded.structs) {
@@ -505,8 +531,18 @@ function extractIncomingTablePayloads(update: Uint8Array): {
         if (typeof item !== "string" || !item.startsWith("{")) continue;
         try {
           const parsed = JSON.parse(item) as Record<string, unknown>;
-          if (parsed.__hq2TableCell === true && typeof parsed.tableId === "string" && typeof parsed.rowId === "string" && typeof parsed.colId === "string") {
-            incomingCells.push(parsed as unknown as YjsCellPayload);
+          if (
+            parsed.__hq2TableCell === true &&
+            typeof parsed.tableId === "string" &&
+            typeof parsed.rowId === "string" &&
+            typeof parsed.colId === "string"
+          ) {
+            const cell = parsed as unknown as YjsCellPayload;
+            const cKey = yjsTableCellKey(cell.tableId, cell.rowId, cell.colId);
+            const prev = finalCellsByKey.get(cKey);
+            if (!prev || cell.version >= prev.version) {
+              finalCellsByKey.set(cKey, cell);
+            }
           } else if (parsed.type === "table" && parsed.table && typeof parsed.table === "object") {
             incomingTableBlocks.push(parsed as unknown as TableBlock);
           }
@@ -518,7 +554,7 @@ function extractIncomingTablePayloads(update: Uint8Array): {
   } catch {
     // ignore decode failure; standard Y.applyUpdate validates syntax right after
   }
-  return { incomingTableBlocks, incomingCells };
+  return { incomingTableBlocks, incomingCells: Array.from(finalCellsByKey.values()) };
 }
 
 function mergeIncomingTableCell(
@@ -526,7 +562,7 @@ function mergeIncomingTableCell(
   liveTableBlock: TableBlock,
   rowId: string,
   colId: string,
-  incoming: { value: unknown; version: number },
+  incoming: { value: unknown; version: number; baseVersion?: number; baseUpdatedBy?: string },
   actor: PageActor,
   nowIso: string,
   isTargetedCellEdit: boolean,
@@ -544,8 +580,26 @@ function mergeIncomingTableCell(
     updatedBy: actor.actorId,
   };
 
-  // Newer cell edit -> apply cleanly (clears any prior conflicts since editor acted on latest version)
-  if (incoming.version > liveCell.version) {
+  // For whole-block snapshots (NOT targeted cell edits), an untouched cell from an older snapshot
+  // has incoming.version < liveCell.version -> preserve live cell without overwriting!
+  if (!isTargetedCellEdit && incoming.version < liveCell.version) {
+    return { changed: false, conflictRecorded: false };
+  }
+
+  // Causal concurrency check (A66@4 OFFLINE_REVISIONS):
+  // An offline editor who revised twice increments local version from 1 -> 2 -> 3, but its causal
+  // `baseVersion` remains 1 (< liveCell.version 2). That edit NEVER observed the live commit!
+  const effectiveBaseVersion =
+    typeof incoming.baseVersion === "number" ? incoming.baseVersion : incoming.version - 1;
+  const isConcurrent =
+    effectiveBaseVersion < liveCell.version ||
+    (effectiveBaseVersion === liveCell.version &&
+      incoming.baseUpdatedBy !== undefined &&
+      incoming.baseUpdatedBy !== liveCell.updatedBy &&
+      liveCell.updatedBy !== actor.actorId);
+
+  // Non-concurrent causal successor -> apply cleanly (clears any prior conflicts since editor acted on latest version)
+  if (!isConcurrent && incoming.version > liveCell.version) {
     if (deepEqual(liveCell.value, incoming.value) && !liveCell.conflicts?.length) {
       return { changed: false, conflictRecorded: false };
     }
@@ -558,12 +612,6 @@ function mergeIncomingTableCell(
     row.updatedAt = nowIso;
     row.updatedBy = actor.actorId;
     return { changed: true, conflictRecorded: false };
-  }
-
-  // For whole-block snapshots (NOT targeted cell edits), an untouched cell from an older snapshot
-  // has incoming.version < liveCell.version -> preserve live cell without overwriting!
-  if (!isTargetedCellEdit && incoming.version < liveCell.version) {
-    return { changed: false, conflictRecorded: false };
   }
 
   // Targeted cell edit with incoming.version <= liveCell.version (or whole-block equal-version race):
@@ -2326,7 +2374,12 @@ export class PageAuthorityStore {
           targetTbl,
           cellPayload.rowId,
           cellPayload.colId,
-          { value: cellPayload.value, version: cellPayload.version },
+          {
+            value: cellPayload.value,
+            version: cellPayload.version,
+            ...(typeof cellPayload.baseVersion === "number" ? { baseVersion: cellPayload.baseVersion } : {}),
+            ...(cellPayload.baseUpdatedBy !== undefined ? { baseUpdatedBy: cellPayload.baseUpdatedBy } : {}),
+          },
           actor,
           now,
           true,
@@ -5178,47 +5231,189 @@ export class PageAuthorityStore {
   }
 
   restoreBackup(bundle: PageBackupBundle): { pageCount: number; assetCount: number } {
-    if (bundle.formatVersion !== 1) {
+    if (!bundle || typeof bundle !== "object" || bundle.formatVersion !== 1) {
       throw new PageAuthorityError("unsupported_backup_version", "Unsupported backup formatVersion.", 400);
     }
 
-    if (existsSync(this.pagesDir)) rmSync(this.pagesDir, { recursive: true, force: true });
-    if (existsSync(this.assetsDir)) rmSync(this.assetsDir, { recursive: true, force: true });
-    mkdirSync(this.pagesDir, { recursive: true });
-    mkdirSync(this.assetsDir, { recursive: true });
-
-    this.pages.clear();
-    this.ydocs.clear();
-    this.pageDiskSigs.clear();
-    this.threadBindings.clear();
-    this.standingAdmissions.clear();
-    this.workspaceFallbackOwners.clear();
-
+    // 1. Validate and materialize the entire incoming collection strictly in memory FIRST
+    const nextStandingAdmissions = new Map<string, StandingTeamAdmission>();
     for (const [k, v] of Object.entries(bundle.standingAdmissions ?? {})) {
-      this.standingAdmissions.set(k, deepClone(v));
+      nextStandingAdmissions.set(k, deepClone(v));
     }
+    const nextWorkspaceFallbackOwners = new Map<
+      string,
+      { actorId: string; handle: string; displayName?: string }
+    >();
     for (const [k, v] of Object.entries(bundle.workspaceFallbackOwners ?? {})) {
-      this.workspaceFallbackOwners.set(k, deepClone(v));
+      nextWorkspaceFallbackOwners.set(k, deepClone(v));
     }
+    const nextThreadBindings = new Map<string, string>();
     for (const [k, v] of Object.entries(bundle.threadBindings ?? {})) {
-      this.threadBindings.set(k, v);
+      nextThreadBindings.set(k, v);
     }
-    for (const [hash, b64] of Object.entries(bundle.assets ?? {})) {
-      atomicWriteFile(join(this.assetsDir, hash), Buffer.from(b64, "base64"));
-    }
-    for (const [, entry] of Object.entries(bundle.pages ?? {})) {
+
+    const nextPages = new Map<string, PageDocumentState>();
+    const nextYDocs = new Map<string, Y.Doc>();
+    const stagedPages: Array<{ pageId: string; state: PageDocumentState; yjsBytes: Uint8Array }> = [];
+    for (const [keyPageId, entry] of Object.entries(bundle.pages ?? {})) {
+      if (!entry || typeof entry !== "object" || !entry.state || typeof entry.state.pageId !== "string") {
+        throw new PageAuthorityError("invalid_backup", `Invalid page entry "${keyPageId}" in backup bundle.`, 400);
+      }
       const state = deepClone(entry.state);
       const ydoc = new Y.Doc();
-      const raw = Buffer.from(entry.yjsUpdateBase64, "base64");
-      if (raw.length > 0) Y.applyUpdate(ydoc, new Uint8Array(raw));
-      this.commitPageTransaction(state, ydoc);
+      const raw = Buffer.from(entry.yjsUpdateBase64 ?? "", "base64");
+      if (raw.length > 0) {
+        try {
+          Y.applyUpdate(ydoc, new Uint8Array(raw));
+        } catch (err) {
+          throw new PageAuthorityError(
+            "invalid_backup",
+            `Corrupt Yjs payload for page "${state.pageId}": ${err instanceof Error ? err.message : String(err)}`,
+            400,
+          );
+        }
+      }
+      const yjsBytes = Y.encodeStateAsUpdate(ydoc);
+      state.yjsStateBase64 = Buffer.from(yjsBytes).toString("base64");
+      nextPages.set(state.pageId, state);
+      nextYDocs.set(state.pageId, ydoc);
+      stagedPages.push({ pageId: state.pageId, state, yjsBytes });
     }
-    this.persistIndexOnly();
-    this.opLog("backup.restored", "ok");
-    return {
-      pageCount: Object.keys(bundle.pages ?? {}).length,
-      assetCount: Object.keys(bundle.assets ?? {}).length,
+
+    const stagedAssets: Array<{ hash: string; bytes: Buffer }> = [];
+    for (const [hash, b64] of Object.entries(bundle.assets ?? {})) {
+      if (typeof hash !== "string" || !hash || hash.includes("/") || hash.includes("\\") || hash.includes("..")) {
+        throw new PageAuthorityError("invalid_backup", `Invalid asset hash "${hash}" in backup bundle.`, 400);
+      }
+      stagedAssets.push({ hash, bytes: Buffer.from(b64, "base64") });
+    }
+
+    const nextIndex: PersistedIndex = {
+      formatVersion: 1,
+      threadBindings: Object.fromEntries(nextThreadBindings.entries()),
+      standingAdmissions: Object.fromEntries(nextStandingAdmissions.entries()),
+      workspaceFallbackOwners: Object.fromEntries(nextWorkspaceFallbackOwners.entries()),
+      pageIds: Array.from(nextPages.keys()).sort(),
     };
+    const nextIndexJson = JSON.stringify(nextIndex, null, 2);
+
+    // 2. Stage incoming files into an isolated temporary directory without modifying live pages/, assets/, or index.json.
+    //    Publish index.json BEFORE swapping directories so any I/O failure at index.json leaves the original
+    //    collection 100% intact on disk and in memory!
+    return this.withCrossProcessLock(() => {
+      const suffix = randomBytes(6).toString("hex");
+      const stageDir = join(this.dataDir, `.restore-stage-${suffix}`);
+      const stagePagesDir = join(stageDir, "pages");
+      const stageAssetsDir = join(stageDir, "assets");
+      const prevPagesDir = join(this.dataDir, `.pages-prev-${suffix}`);
+      const prevAssetsDir = join(this.dataDir, `.assets-prev-${suffix}`);
+      let prevIndexBytes: Buffer | null = null;
+      let indexPublished = false;
+      let pagesSwapped = false;
+      let assetsSwapped = false;
+
+      try {
+        try {
+          if (existsSync(this.indexPath) && statSync(this.indexPath).isFile()) {
+            prevIndexBytes = readFileSync(this.indexPath);
+          }
+        } catch {
+          prevIndexBytes = null;
+        }
+
+        mkdirSync(stagePagesDir, { recursive: true });
+        mkdirSync(stageAssetsDir, { recursive: true });
+        for (const { hash, bytes } of stagedAssets) {
+          atomicWriteFile(join(stageAssetsDir, hash), bytes);
+        }
+        for (const { pageId, state, yjsBytes } of stagedPages) {
+          atomicWriteFile(join(stagePagesDir, `${pageId}.yjs`), yjsBytes);
+          atomicWriteFile(join(stagePagesDir, `${pageId}.json`), JSON.stringify(state, null, 2));
+        }
+
+        // Publish index.json FIRST; if this throws (e.g. EISDIR), live pages/assets/memory are completely untouched!
+        atomicWriteFile(this.indexPath, nextIndexJson);
+        indexPublished = true;
+
+        // Atomically swap live pages/ and assets/ with staged directories
+        if (existsSync(this.pagesDir)) {
+          renameSync(this.pagesDir, prevPagesDir);
+        }
+        renameSync(stagePagesDir, this.pagesDir);
+        pagesSwapped = true;
+
+        if (existsSync(this.assetsDir)) {
+          renameSync(this.assetsDir, prevAssetsDir);
+        }
+        renameSync(stageAssetsDir, this.assetsDir);
+        assetsSwapped = true;
+      } catch (err) {
+        // Roll back any partial directory swaps and restore original index.json if needed
+        if (assetsSwapped) {
+          try {
+            rmSync(this.assetsDir, { recursive: true, force: true });
+            if (existsSync(prevAssetsDir)) renameSync(prevAssetsDir, this.assetsDir);
+          } catch {
+            // ignore rollback error
+          }
+        }
+        if (pagesSwapped) {
+          try {
+            rmSync(this.pagesDir, { recursive: true, force: true });
+            if (existsSync(prevPagesDir)) renameSync(prevPagesDir, this.pagesDir);
+          } catch {
+            // ignore rollback error
+          }
+        }
+        if (indexPublished && prevIndexBytes !== null) {
+          try {
+            atomicWriteFile(this.indexPath, prevIndexBytes);
+          } catch {
+            // ignore rollback error
+          }
+        }
+        try {
+          rmSync(stageDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup error
+        }
+        throw err;
+      }
+
+      // Clean up superseded backups & empty stage dir
+      try {
+        rmSync(prevPagesDir, { recursive: true, force: true });
+        rmSync(prevAssetsDir, { recursive: true, force: true });
+        rmSync(stageDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+
+      // 3. Swap live in-memory state ONLY after full durable commit succeeded
+      this.pages.clear();
+      this.ydocs.clear();
+      this.pageDiskSigs.clear();
+      this.threadBindings.clear();
+      this.standingAdmissions.clear();
+      this.workspaceFallbackOwners.clear();
+
+      for (const [k, v] of nextStandingAdmissions.entries()) this.standingAdmissions.set(k, v);
+      for (const [k, v] of nextWorkspaceFallbackOwners.entries()) this.workspaceFallbackOwners.set(k, v);
+      for (const [k, v] of nextThreadBindings.entries()) this.threadBindings.set(k, v);
+      for (const [pid, st] of nextPages.entries()) {
+        this.pages.set(pid, st);
+        this.ydocs.set(pid, nextYDocs.get(pid)!);
+        const sig = fileSignature(join(this.pagesDir, `${pid}.json`));
+        if (sig) this.pageDiskSigs.set(pid, sig);
+      }
+      this.indexDiskSig = fileSignature(this.indexPath);
+
+      this.opLog("backup.restored", "ok");
+      return {
+        pageCount: stagedPages.length,
+        assetCount: stagedAssets.length,
+      };
+    });
   }
 
   // -------------------------------------------------------------------------
