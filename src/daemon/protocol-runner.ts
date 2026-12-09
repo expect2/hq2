@@ -22,6 +22,7 @@ import { TurnCliDriver } from "./protocol/turn-cli-driver.js";
 import {
   defaultSpawnProcess,
   isPrePromptFailure,
+  markPrePromptFailure,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
@@ -866,7 +867,13 @@ export class ProtocolSessionManager {
       sourceMessageId || options?.onBeforePromptWrite
         ? () => {
             if (sourceMessageId) {
-              this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "uncertain");
+              try {
+                this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "uncertain", {
+                  throwOnError: true,
+                });
+              } catch (err) {
+                throw markPrePromptFailure(err);
+              }
             }
             options?.onBeforePromptWrite?.();
           }
@@ -2894,7 +2901,13 @@ export class ProtocolSessionManager {
       entry.activeSourceMessageId = head.sourceMessageId;
       const beforeWrite = head.sourceMessageId
         ? () => {
-            this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId!, "uncertain");
+            try {
+              this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId!, "uncertain", {
+                throwOnError: true,
+              });
+            } catch (err) {
+              throw markPrePromptFailure(err);
+            }
           }
         : undefined;
       const outcome = await this.dispatchTurn(
