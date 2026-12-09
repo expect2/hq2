@@ -323,6 +323,7 @@ export class WorkspaceStore {
       by: msg.by,
       labels: msg.labels,
       sessionId: msg.sessionId,
+      ...(msg.roleDelivery ? { roleDelivery: msg.roleDelivery } : {}),
       localOnly: true,
     };
     const store = this.state.localConversations[conversationId] ?? {

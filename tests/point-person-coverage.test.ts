@@ -1429,4 +1429,185 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(accepted).toEqual([coverNeon.id]);
     expect(recovered.getHeldRoleQueue(convId)).toHaveLength(0);
   });
+
+  it("Regression A50@6#1: crash snapshot immediately after appendLocalMessage recovers local role delivery via workspace.json roleDelivery intent", async () => {
+    const root = makeTempHome("hq2-local-crash-gap-");
+    const firstHome = join(root, "first");
+    const crashCopy = join(root, "crash-copy");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const coverNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "completed" };
+    seedState(firstHome, { teams: [team], sessions: [pausedFable, coverNeon] });
+
+    const convId = teamConversationId(team.id);
+    const question = "Recover me across the workspace.json -> state.json crash gap";
+
+    const { daemon: first } = createTestDaemon(firstHome);
+    first.workspaceStore.setPointPerson(convId, pausedFable.id);
+    (first as unknown as { saveState(): void }).saveState();
+
+    // Capture crash snapshot immediately after workspaceStore.appendLocalMessage writes workspace.json
+    // and BEFORE state.json writes unassignedRoleQueue!
+    const origAppend = first.workspaceStore.appendLocalMessage.bind(first.workspaceStore);
+    let snapshotted = false;
+    vi.spyOn(first.workspaceStore, "appendLocalMessage").mockImplementation((conversation, post) => {
+      const saved = origAppend(conversation, post);
+      if (!snapshotted) {
+        cpSync(firstHome, crashCopy, { recursive: true });
+        snapshotted = true;
+      }
+      return saved;
+    });
+    vi.spyOn(
+      first as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    vi.spyOn(first.protocolManager, "sendMessage").mockResolvedValue({ queued: false, steered: false });
+
+    await first.sendLocalConversationPost({ conversationId: convId, text: question });
+
+    // Boot recovered daemon from the pre-state.json crash copy
+    const { daemon: recovered } = createTestDaemon(crashCopy);
+    expect(recovered.workspaceStore.getLocalMessages(convId)).toHaveLength(1);
+    expect(recovered.getHeldRoleQueue(convId)).toHaveLength(0); // wasn't written to state.json yet!
+
+    const accepted: string[] = [];
+    vi.spyOn(
+      recovered as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    vi.spyOn(recovered.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      accepted.push(s.id);
+      return { queued: false, steered: false };
+    });
+
+    await recovered.reconcileRoleAssignmentsAndHeldQueue();
+    await recovered.reconcileRoleAssignmentsAndHeldQueue();
+
+    expect(accepted).toEqual([coverNeon.id]);
+    expect(recovered.getHeldRoleQueue(convId)).toHaveLength(0);
+  });
+
+  it("Regression A50@6#2: sendLocalConversationPost returns an honest receipt instead of throwing on transient pre-acceptance transport failure", async () => {
+    const home = makeTempHome("hq2-local-honest-receipt-");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const coverNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "completed" };
+    seedState(home, { teams: [team], sessions: [pausedFable, coverNeon] });
+
+    const convId = teamConversationId(team.id);
+    const question = "Do not make the caller retry into duplicate visible posts";
+
+    const { daemon } = createTestDaemon(home);
+    daemon.workspaceStore.setPointPerson(convId, pausedFable.id);
+    vi.spyOn(
+      daemon as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    const accepted: string[] = [];
+    vi.spyOn(daemon.protocolManager, "sendMessage")
+      .mockRejectedValueOnce(new Error("transport starting"))
+      .mockImplementation(async (s) => {
+        accepted.push(s.id);
+        return { queued: false, steered: false };
+      });
+
+    let threw = false;
+    let receipt: Awaited<ReturnType<Hq2Daemon["sendLocalConversationPost"]>> | undefined;
+    try {
+      receipt = await daemon.sendLocalConversationPost({ conversationId: convId, text: question });
+    } catch {
+      threw = true;
+    }
+
+    expect(threw).toBe(false);
+    expect(receipt?.deliveredSessionIds).toEqual([]);
+    expect(receipt?.queuedSessionIds).toEqual([]);
+    expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(1);
+    expect(daemon.getHeldRoleQueue(convId).map((h) => h.sourceMessageId)).toEqual([receipt!.message.id]);
+
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    expect(accepted).toEqual([coverNeon.id]);
+    expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(1);
+    expect(daemon.getHeldRoleQueue(convId)).toHaveLength(0);
+  });
+
+  it("Regression A50@6#3: overlapping drain of post A + immediate post B + failing post C never wipes out C via stale heldList alias", async () => {
+    const home = makeTempHome("hq2-overlap-held-");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const pausedNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "quota_limited" };
+    seedState(home, { teams: [team], sessions: [pausedFable, pausedNeon] });
+
+    const convId = teamConversationId(team.id);
+    const { daemon } = createTestDaemon(home);
+    daemon.workspaceStore.setPointPerson(convId, pausedFable.id);
+
+    // Post A held while cover is paused
+    await daemon.sendLocalConversationPost({ conversationId: convId, text: "First" });
+    const liveState = (daemon as unknown as { state: Hq2DaemonState }).state;
+    liveState.sessions.find((s) => s.id === neon.id)!.status = "completed";
+
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const firstReached = new Promise<void>((r) => {
+      firstStarted = r;
+    });
+
+    const accepted: string[] = [];
+    let allowThird = false;
+    vi.spyOn(
+      daemon as unknown as {
+        renderThreadNotes: (
+          s: AgentSession,
+          events: Array<{ messages?: Array<{ text: string }> }>,
+        ) => Promise<string>;
+      },
+      "renderThreadNotes",
+    ).mockImplementation(async (_s, events) => {
+      const text = events[0]!.messages![0]!.text;
+      if (text === "First") {
+        firstStarted();
+        await firstGate;
+      }
+      return text;
+    });
+    vi.spyOn(daemon.protocolManager, "sendMessage").mockImplementation(async (_s, text) => {
+      if (text === "Third" && !allowThird) {
+        throw new Error("transport starting");
+      }
+      accepted.push(text);
+      return { queued: false, steered: false };
+    });
+
+    // Start draining First (parks in renderThreadNotes)
+    const drain = daemon.reconcileRoleAssignmentsAndHeldQueue();
+    await firstReached;
+
+    // While First is paused, Second succeeds immediately (retiring Second -> replacing array),
+    // and Third fails transiently (queued in the new array).
+    await daemon.sendLocalConversationPost({ conversationId: convId, text: "Second" });
+    await daemon.sendLocalConversationPost({ conversationId: convId, text: "Third" });
+    expect(daemon.getHeldRoleQueue(convId).some((h) => h.text === "Third")).toBe(true);
+
+    // Release First -> MUST NOT delete unassignedRoleQueue[convId] and wipe Third!
+    releaseFirst();
+    await drain;
+
+    expect(daemon.getHeldRoleQueue(convId).some((h) => h.text === "Third")).toBe(true);
+
+    // Now transport recovers -> Third is delivered exactly once!
+    allowThird = true;
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+
+    expect(accepted.filter((t) => t === "First")).toHaveLength(1);
+    expect(accepted.filter((t) => t === "Second")).toHaveLength(1);
+    expect(accepted.filter((t) => t === "Third")).toHaveLength(1);
+    expect(daemon.getHeldRoleQueue(convId)).toHaveLength(0);
+  });
 });

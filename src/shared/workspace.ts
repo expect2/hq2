@@ -70,6 +70,15 @@ export interface LocalConversationMessage extends BoardMessage {
   localOnly: true;
   /** Optional explicit author session id. */
   sessionId?: string;
+  /**
+   * Write-ahead role-delivery intent persisted atomically inside `workspace.json` alongside the
+   * local message so a crash between `workspace.json` and `state.json` still recovers delivery
+   * under the exact `msg.id` (A50@6).
+   */
+  roleDelivery?: {
+    conversationId: string;
+    channel: string;
+  };
 }
 
 export interface LocalConversationStore {

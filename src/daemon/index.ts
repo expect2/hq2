@@ -2195,28 +2195,87 @@ export class Hq2Daemon {
     return true;
   }
 
+  private removeHeldRoleMessageById(convId: string, sourceMessageId: string): boolean {
+    const cleanConv = convId.trim();
+    const cleanId = sourceMessageId.trim();
+    const queues = this.state.unassignedRoleQueue;
+    if (!queues || !cleanConv || !cleanId) return false;
+    const currentList = queues[cleanConv];
+    if (!currentList || currentList.length === 0) {
+      if (currentList) delete queues[cleanConv];
+      if (Object.keys(queues).length === 0) delete this.state.unassignedRoleQueue;
+      return false;
+    }
+    const remaining = currentList.filter((item) => item.sourceMessageId !== cleanId);
+    if (remaining.length === currentList.length) return false;
+    if (remaining.length === 0) {
+      delete queues[cleanConv];
+    } else {
+      queues[cleanConv] = remaining;
+    }
+    if (Object.keys(queues).length === 0) {
+      delete this.state.unassignedRoleQueue;
+    }
+    return true;
+  }
+
   private retireHeldRoleMessagesForWakeup(event: WakeupEvent): boolean {
     if (!event.addressedToRole || !event.roleConversationId || !this.state.unassignedRoleQueue) {
       return false;
     }
     const convId = event.roleConversationId.trim();
-    const heldList = this.state.unassignedRoleQueue[convId];
-    if (!heldList || heldList.length === 0) return false;
-    const ids = new Set(this.extractRoleWakeupMessageIds(event));
-    if (ids.size === 0) return false;
-    const before = heldList.length;
-    const remaining = heldList.filter((item) => !ids.has(item.sourceMessageId));
-    if (remaining.length === before) return false;
-    if (remaining.length === 0) {
-      delete this.state.unassignedRoleQueue[convId];
-    } else {
-      this.state.unassignedRoleQueue[convId] = remaining;
+    const ids = this.extractRoleWakeupMessageIds(event);
+    if (ids.length === 0) return false;
+    let removedAny = false;
+    for (const id of ids) {
+      if (this.removeHeldRoleMessageById(convId, id)) {
+        removedAny = true;
+      }
     }
-    if (Object.keys(this.state.unassignedRoleQueue).length === 0) {
-      delete this.state.unassignedRoleQueue;
+    if (removedAny) {
+      this.saveState();
     }
-    this.saveState();
-    return true;
+    return removedAny;
+  }
+
+  /**
+   * Reconstructs write-ahead `HeldRoleMessage` entries from persisted `workspace.json` local
+   * messages carrying `roleDelivery` that have not yet been marked `"dispatched"` (nor already
+   * queued on an eligible session / present in `unassignedRoleQueue`). Covers crashes between
+   * `workspace.json` save and `state.json` save (A50@6).
+   */
+  private hydrateUnassignedLocalRoleMessages(): boolean {
+    const localConvs = this.workspaceStore.getState().localConversations;
+    let hydrated = false;
+    for (const [convId, store] of Object.entries(localConvs)) {
+      if (!convId.startsWith("team:") && !convId.startsWith("group:")) continue;
+      if (this.workspaceStore.isGroupRemoved(convId)) continue;
+      for (const msg of store.messages) {
+        if (!msg.roleDelivery) continue;
+        if (msg.by?.profile) continue;
+        const targetConvId = msg.roleDelivery.conversationId?.trim() || convId;
+        const key = this.roleAssignmentKey(targetConvId, msg.id);
+        if (this.inFlightHeldMessageKeys.has(key)) continue;
+        const added = this.stageHeldRoleMessageInMemory({
+          id: randomUUID(),
+          conversationId: targetConvId,
+          channel: msg.roleDelivery.channel || msg.channel,
+          threadId: msg.threadId ?? msg.parentId ?? msg.id,
+          sourceMessageId: msg.id,
+          author: msg.by?.name || "you",
+          summary: msg.text.slice(0, 140),
+          text: msg.text,
+          createdAt: msg.createdAt,
+          receivedAt: msg.createdAt,
+          isHuman: true,
+        });
+        if (added) hydrated = true;
+      }
+    }
+    if (hydrated) {
+      this.saveState();
+    }
+    return hydrated;
   }
 
   private retainUnacceptedRoleWakeupInHeldQueue(sessionId: string, event: WakeupEvent): boolean {
@@ -2359,6 +2418,9 @@ export class Hq2Daemon {
       do {
         this.roleReconcilePending = false;
         let stateChanged = this.extractUnstartedRoleWakeupsToHeldQueue();
+        if (this.hydrateUnassignedLocalRoleMessages()) {
+          stateChanged = true;
+        }
 
         // Update tracked effective point person map so future outages detect transitions cleanly
         for (const team of this.getMergedTeams()) {
@@ -2369,22 +2431,24 @@ export class Hq2Daemon {
           }
         }
 
-        const queues = this.state.unassignedRoleQueue;
-        if (!queues) {
+        const convIds = Object.keys(this.state.unassignedRoleQueue ?? {});
+        if (convIds.length === 0) {
           if (stateChanged) this.broadcastSnapshot();
           continue;
         }
 
-        for (const convId of Object.keys(queues)) {
-          const heldList = queues[convId];
-          if (!heldList || heldList.length === 0) {
-            delete queues[convId];
-            stateChanged = true;
+        for (const convId of convIds) {
+          const liveInitial = this.state.unassignedRoleQueue?.[convId];
+          if (!liveInitial || liveInitial.length === 0) {
+            if (this.state.unassignedRoleQueue && convId in this.state.unassignedRoleQueue) {
+              delete this.state.unassignedRoleQueue[convId];
+              stateChanged = true;
+            }
             continue;
           }
 
           if (this.workspaceStore.isGroupRemoved(convId)) {
-            delete queues[convId];
+            delete this.state.unassignedRoleQueue![convId];
             stateChanged = true;
             continue;
           }
@@ -2393,23 +2457,29 @@ export class Hq2Daemon {
           const target = details.effective;
           if (!target) continue;
 
-          let cursor = 0;
-          while (cursor < heldList.length) {
+          // Snapshot items to process in this pass and ALWAYS mutate the live queue by ID
+          // (`removeHeldRoleMessageById`), never via a pre-await array alias (A50@6).
+          const snapshot = [...liveInitial];
+          for (const item of snapshot) {
+            const currentQueue = this.state.unassignedRoleQueue?.[convId];
+            if (!currentQueue || !currentQueue.some((h) => h.sourceMessageId === item.sourceMessageId)) {
+              continue;
+            }
+
             // Re-check target eligibility before each item in case it changed mid-drain
             const liveDetails = this.resolvePointPersonForConversation(convId);
             const liveTarget = liveDetails.effective;
             if (!liveTarget) break;
 
-            const item = heldList[cursor]!;
             const key = this.roleAssignmentKey(convId, item.sourceMessageId);
             if (this.inFlightHeldMessageKeys.has(key)) {
-              cursor += 1;
               continue;
             }
             const existing = this.state.roleMessageAssignments?.[key];
             if (existing?.status === "dispatched") {
-              heldList.splice(cursor, 1);
-              stateChanged = true;
+              if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+                stateChanged = true;
+              }
               continue;
             }
             // A `"reserved"` entry is NOT proof of delivery — only prune if another eligible
@@ -2421,8 +2491,9 @@ export class Hq2Daemon {
               this.isRoleAssigneeCurrentlyEligible(existing.sessionId) &&
               this.hasQueuedRoleMessageOnSession(existing.sessionId, item.sourceMessageId)
             ) {
-              heldList.splice(cursor, 1);
-              stateChanged = true;
+              if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+                stateChanged = true;
+              }
               continue;
             }
 
@@ -2488,21 +2559,14 @@ export class Hq2Daemon {
               break;
             }
 
-            // Delivery/queueing acknowledged: mark dispatched when delivered/rejected, then remove from held queue!
+            // Delivery/queueing acknowledged: mark dispatched when delivered/rejected, then remove ONLY this ID from live queue!
             if (sendRes?.delivered || sendRes?.rejected || sendRes?.alreadyClaimed === "delivered") {
               this.markRoleWakeupDispatched(liveTarget.id, event);
             }
-            const idxToRemove = heldList.findIndex((h) => h.sourceMessageId === item.sourceMessageId);
-            if (idxToRemove >= 0) {
-              heldList.splice(idxToRemove, 1);
+            if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+              stateChanged = true;
             }
-            stateChanged = true;
             this.saveState();
-          }
-
-          if (heldList.length === 0) {
-            delete queues[convId];
-            stateChanged = true;
           }
         }
 
@@ -2742,13 +2806,19 @@ export class Hq2Daemon {
       if (params.threadId) this.workspaceStore.reinviteThreadGuest(params.threadId, prof);
     }
 
-    // 2. Persist locally ONLY after validation succeeded
+    // 2. Persist locally ONLY after validation succeeded (including atomic `roleDelivery` intent
+    //    for team/group role posts so even a crash between `workspace.json` and `state.json`
+    //    recovers delivery under `msg.id` on restart — A50@6).
+    const isRoleDeliveryPost =
+      (resolved.mode === "point_person" || resolved.mode === "waiting_point_person") &&
+      (conversationKind === "team" || conversationKind === "group");
     const msg = this.workspaceStore.appendLocalMessage(convId, {
       channel,
       threadId: params.threadId,
       parentId: params.threadId,
       text,
       by: { name: "you" },
+      ...(isRoleDeliveryPost ? { roleDelivery: { conversationId: convId, channel } } : {}),
     });
 
     const rootThreadId = params.threadId ?? msg.id;
@@ -2856,9 +2926,15 @@ export class Hq2Daemon {
         });
       } catch (err) {
         if (isRoleAddressed) {
+          // The local post is already durably saved in `workspace.json` AND durably queued in
+          // `unassignedRoleQueue[convId]` for automatic recovery. Roll back any unstarted
+          // reservation and return an honest receipt (delivered=[], queued=[]) instead of throwing
+          // so the caller never retries into duplicate visible posts/prompts (A50@6).
           this.releaseRoleReservationIfUnstarted(target.id, event);
+          delivery = { delivered: false, steered: false, queued: false };
+        } else {
+          throw err;
         }
-        throw err;
       } finally {
         if (localRoleHeldKey) {
           this.inFlightHeldMessageKeys.delete(localRoleHeldKey);
@@ -2883,6 +2959,14 @@ export class Hq2Daemon {
             delivery?.alreadyClaimed,
         );
         if (accepted) {
+          if (
+            delivery?.delivered ||
+            delivery?.steered ||
+            delivery?.rejected ||
+            delivery?.alreadyClaimed === "delivered"
+          ) {
+            this.markRoleWakeupDispatched(target.id, event);
+          }
           this.retireHeldRoleMessagesForWakeup(event);
         } else {
           this.releaseRoleReservationIfUnstarted(target.id, event);
