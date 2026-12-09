@@ -2,6 +2,14 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import type {
+  PageApplyReceipt,
+  PageApplyRequest,
+  PageReadRequest,
+  PageReadResult,
+  PageRunRequest,
+  PageRunResult,
+} from "../pages/types.js";
+import type {
   AgentSendResult,
   AgentSession,
   BoardMessage,
@@ -20,6 +28,9 @@ export const HQ2_MCP_COORDINATION_TOOLS = [
   "board_post",
   "send",
   "artifact_publish",
+  "page_read",
+  "page_apply",
+  "page_run",
 ] as const;
 
 export type Hq2McpToolName = (typeof HQ2_MCP_COORDINATION_TOOLS)[number];
@@ -96,6 +107,12 @@ export interface Hq2McpServerHost {
     session: AgentSession,
     params: Hq2McpPublishArtifactParams,
   ): Promise<Hq2McpPublishArtifactResult>;
+  /** Reads a Living Page strictly as the token-bound persistent session. */
+  pageRead?(session: AgentSession, params: PageReadRequest): Promise<PageReadResult>;
+  /** Applies a bounded atomic batch of Living Page ops strictly as the token-bound persistent session. */
+  pageApply?(session: AgentSession, params: PageApplyRequest): Promise<PageApplyReceipt>;
+  /** Runs Level 2 Code Mode JS in a disposable QuickJS WASM sandbox scoped to a Living Page. */
+  pageRun?(session: AgentSession, params: PageRunRequest): Promise<PageRunResult>;
   /** Optional daemon logger (never pass tokens to this). */
   log?(level: "info" | "warn" | "error", msg: string): void;
 }
@@ -213,6 +230,89 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         filename: { type: "string", description: "Filename for inline `content` (defaults to `note.md`)." },
       },
       required: ["threadId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "page_read",
+    description: "Read a Living Page (blocks, tables, durable IDs, versions, proposals, comments, asks, or changes).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: { type: "string", description: "Target Living Page ID." },
+        threadBinding: {
+          type: "object",
+          properties: {
+            workspaceId: { type: "string" },
+            source: { type: "string" },
+            threadId: { type: "string" },
+            teamId: { type: "string" },
+            threadTitle: { type: "string" },
+          },
+          required: ["workspaceId", "source", "threadId"],
+          description: "Resolve a thread's 1:1 Living Page without requiring pageId.",
+        },
+        blockIds: { type: "array", items: { type: "string" } },
+        tableId: { type: "string" },
+        rowIds: { type: "array", items: { type: "string" } },
+        includeBlocks: { type: "boolean" },
+        includeProposals: { type: "boolean" },
+        includeComments: { type: "boolean" },
+        includeAsks: { type: "boolean" },
+        sinceSeq: { type: "number" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "page_apply",
+    description: "Submit a bounded atomic batch of Living Page ops (propose_edit, propose_block, update_draft, comment, ask_peer) under one opId.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: { type: "string", description: "Target Living Page ID." },
+        threadBinding: {
+          type: "object",
+          properties: {
+            workspaceId: { type: "string" },
+            source: { type: "string" },
+            threadId: { type: "string" },
+            teamId: { type: "string" },
+            threadTitle: { type: "string" },
+          },
+          required: ["workspaceId", "source", "threadId"],
+        },
+        opId: { type: "string", description: "Caller-chosen idempotency key for this batch." },
+        ops: { type: "array", items: { type: "object" }, description: "Ordered list of typed write ops." },
+        requesterId: { type: "string", description: "Optional human requester actorId." },
+      },
+      required: ["opId", "ops"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "page_run",
+    description: "Run JS against a Living Page in a sandboxed QuickJS WASM isolate (page.read/readTable/changes + at most one page.apply).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: { type: "string", description: "Target Living Page ID." },
+        threadBinding: {
+          type: "object",
+          properties: {
+            workspaceId: { type: "string" },
+            source: { type: "string" },
+            threadId: { type: "string" },
+            teamId: { type: "string" },
+            threadTitle: { type: "string" },
+          },
+          required: ["workspaceId", "source", "threadId"],
+        },
+        opId: { type: "string", description: "Caller-chosen idempotency key for the single page.apply commit." },
+        code: { type: "string", description: "JavaScript code body executed in QuickJS WASM." },
+        timeoutMs: { type: "number", description: "Optional wall-clock timeout in ms (default 5000)." },
+      },
+      required: ["opId", "code"],
       additionalProperties: false,
     },
   },
@@ -846,6 +946,57 @@ export class Hq2McpServer {
           ...(texts ? { texts } : {}),
         });
         return { text: JSON.stringify(published, null, 2) };
+      }
+
+      case "page_read": {
+        if (!this.host.pageRead) {
+          throw new Error("Living Pages service is not configured on this daemon.");
+        }
+        const res = await this.host.pageRead(session, args as unknown as PageReadRequest);
+        return { text: JSON.stringify(res, null, 2) };
+      }
+
+      case "page_apply": {
+        if (!this.host.pageApply) {
+          throw new Error("Living Pages service is not configured on this daemon.");
+        }
+        const opId = typeof args.opId === "string" ? args.opId.trim() : "";
+        if (!opId) throw new Error("page_apply requires a non-empty `opId`.");
+        if (!Array.isArray(args.ops) || args.ops.length === 0) {
+          throw new Error("page_apply requires a non-empty `ops` array.");
+        }
+        const res = await this.host.pageApply(session, {
+          ...(typeof args.pageId === "string" && args.pageId.trim() ? { pageId: args.pageId.trim() } : {}),
+          ...(args.threadBinding && typeof args.threadBinding === "object"
+            ? { threadBinding: args.threadBinding as PageApplyRequest["threadBinding"] }
+            : {}),
+          opId,
+          ops: args.ops as PageApplyRequest["ops"],
+          ...(typeof args.requesterId === "string" && args.requesterId.trim()
+            ? { requesterId: args.requesterId.trim() }
+            : {}),
+        });
+        return { text: JSON.stringify(res, null, 2) };
+      }
+
+      case "page_run": {
+        if (!this.host.pageRun) {
+          throw new Error("Living Pages service is not configured on this daemon.");
+        }
+        const opId = typeof args.opId === "string" ? args.opId.trim() : "";
+        const code = typeof args.code === "string" ? args.code : "";
+        if (!opId) throw new Error("page_run requires a non-empty `opId`.");
+        if (!code.trim()) throw new Error("page_run requires non-empty `code`.");
+        const res = await this.host.pageRun(session, {
+          ...(typeof args.pageId === "string" && args.pageId.trim() ? { pageId: args.pageId.trim() } : {}),
+          ...(args.threadBinding && typeof args.threadBinding === "object"
+            ? { threadBinding: args.threadBinding as PageRunRequest["threadBinding"] }
+            : {}),
+          opId,
+          code,
+          ...(typeof args.timeoutMs === "number" ? { timeoutMs: args.timeoutMs } : {}),
+        });
+        return { text: JSON.stringify(res, null, 2), ...(res.ok ? {} : { isError: true }) };
       }
     }
   }

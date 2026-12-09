@@ -180,6 +180,17 @@ import { GROK_MCP_TOOLS_GUIDANCE, grokUsesPersistentAcp } from "./harnesses/grok
 import { ArtifactStore, type AnnotateArtifactInput, type PublishArtifactInput } from "./artifacts.js";
 import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-server.js";
 import {
+  PageAuthorityStore,
+  runPageCodeMode,
+  type PageActor,
+  type PageApplyOp,
+  type PageApplyRequest,
+  type PageBackupBundle,
+  type PageReadRequest,
+  type PageRunRequest,
+  type ThreadBinding,
+} from "../pages/index.js";
+import {
   buildAcpHttpMcpServerEntry,
   HQ2_MCP_COORDINATION_TOOLS,
   Hq2McpServer,
@@ -311,6 +322,8 @@ export interface Hq2DaemonOptions {
   openBrowser?: (url: string) => boolean;
   notifyFetch?: NotifyFetchFn;
   macosNotify?: MacosNotifyFn;
+  /** Optional injected Living Pages authority store (defaults to `<hq2Home>/pages`). */
+  pageStore?: PageAuthorityStore;
 }
 
 /**
@@ -331,6 +344,7 @@ export class Hq2Daemon {
   readonly workspaceStore: WorkspaceStore;
   readonly artifactStore: ArtifactStore;
   readonly artifactServer: ArtifactBrowserServer;
+  readonly pageStore: PageAuthorityStore;
   readonly mcpServer: Hq2McpServer;
   readonly ide2Bridge: Ide2BridgeManager;
   readonly teleportCoordinator: TeleportCoordinator;
@@ -591,6 +605,17 @@ export class Hq2Daemon {
         }
       },
     });
+    this.pageStore =
+      options?.pageStore ??
+      new PageAuthorityStore({
+        dataDir: join(this.hq2Home, "pages"),
+        log: (entry) => {
+          this.log(
+            "info",
+            `page.${entry.event} outcome=${entry.outcome}${entry.pageId ? ` page=${entry.pageId}` : ""}${entry.actorId ? ` actor=${entry.actorId}` : ""}${entry.opId ? ` op=${entry.opId}` : ""}`,
+          );
+        },
+      });
     this.mcpServer = new Hq2McpServer({
       getLocalSession: (sessionId) => this.state.sessions.find((s) => s.id === sessionId),
       isSessionTeleportFenced: (sessionId) => {
@@ -634,6 +659,18 @@ export class Hq2Daemon {
           url: res.url,
           deduplicated: res.deduplicated,
         };
+      },
+      pageRead: async (session, params) => {
+        const actor = this.buildPageActorForSession(session);
+        return this.pageStore.pageRead(actor, params);
+      },
+      pageApply: async (session, params) => {
+        const actor = this.buildPageActorForSession(session);
+        return this.pageStore.pageApply(actor, params);
+      },
+      pageRun: async (session, params) => {
+        const actor = this.buildPageActorForSession(session);
+        return runPageCodeMode(this.pageStore, actor, params);
       },
       log: (level, msg) => this.log(level, msg),
     });
@@ -745,55 +782,75 @@ export class Hq2Daemon {
                 isHq2AutoApproveEnabled: () => boolean;
               }
             | undefined;
+          let hq2Mcp:
+            | {
+                serverName: string;
+                url: string;
+                token: string;
+                autoApprove?: boolean;
+                onDriverRetired?: () => void;
+              }
+            | undefined;
           let issuedMcpGrantGeneration: number | undefined;
-          // Antigravity and Grok on persistent ACP get the built-in hq2 MCP server (never helpers).
+          // Persistent agy/grok (ACP) and claude/codex (native HTTP MCP) get hq2's loopback MCP server (never work helpers).
           if (this.sessionGetsHq2McpTools(session)) {
             await this.mcpServer.ensureStarted();
             const grant = this.mcpServer.issueTokenForSession(session.id);
             issuedMcpGrantGeneration = grant.generation;
-            const isHq2AutoApproveEnabled = (): boolean => {
-              const liveSession = this.state.sessions.find((s) => s.id === session.id);
-              if (!liveSession || liveSession.kind === "work") return false;
-              if (this.isSessionTeleportFenced(liveSession)) return false;
-              // Grok in plan mode asks for everything, as with its shell allowlist.
-              if (liveSession.harness === "grok" && liveSession.settings.permissions === "plan") {
-                return false;
-              }
-              return this.isAgyAutoApproveHq2ToolsEnabled(liveSession);
+            const onDriverRetired = () => {
+              this.mcpServer.revokeTokenForSession(session.id, grant.generation);
             };
-            acpMcp = {
-              isHq2AutoApproveEnabled,
-              mcpServers: [buildAcpHttpMcpServerEntry(grant)],
-              hq2McpServerName: grant.serverName,
-              autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
-              shouldAutoApproveMcpTool: ({ serverName, toolName, arguments: rawArgs }) => {
-                if (serverName !== grant.serverName) return false;
-                if (!(HQ2_MCP_COORDINATION_TOOLS as readonly string[]).includes(toolName)) {
+            if (session.harness === "claude" || session.harness === "codex") {
+              hq2Mcp = {
+                serverName: grant.serverName,
+                url: grant.url,
+                token: grant.token,
+                autoApprove: this.isAgyAutoApproveHq2ToolsEnabled(session),
+                onDriverRetired,
+              };
+            } else {
+              const isHq2AutoApproveEnabled = (): boolean => {
+                const liveSession = this.state.sessions.find((s) => s.id === session.id);
+                if (!liveSession || liveSession.kind === "work") return false;
+                if (this.isSessionTeleportFenced(liveSession)) return false;
+                // Grok in plan mode asks for everything, as with its shell allowlist.
+                if (liveSession.harness === "grok" && liveSession.settings.permissions === "plan") {
                   return false;
                 }
-                // File-backed artifact_publish reads caller-selected files on the daemon;
-                // route file-backed publishing to Activity while keeping inline publishing automatic.
-                if (toolName === "artifact_publish") {
-                  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+                return this.isAgyAutoApproveHq2ToolsEnabled(liveSession);
+              };
+              acpMcp = {
+                isHq2AutoApproveEnabled,
+                mcpServers: [buildAcpHttpMcpServerEntry(grant)],
+                hq2McpServerName: grant.serverName,
+                autoApproveMcpTools: HQ2_MCP_COORDINATION_TOOLS,
+                shouldAutoApproveMcpTool: ({ serverName, toolName, arguments: rawArgs }) => {
+                  if (serverName !== grant.serverName) return false;
+                  if (!(HQ2_MCP_COORDINATION_TOOLS as readonly string[]).includes(toolName)) {
                     return false;
                   }
-                  const argRec = rawArgs as Record<string, unknown>;
-                  if (argRec.files !== undefined) {
-                    if (!Array.isArray(argRec.files) || argRec.files.length > 0) {
+                  // File-backed artifact_publish reads caller-selected files on the daemon;
+                  // route file-backed publishing to Activity while keeping inline publishing automatic.
+                  if (toolName === "artifact_publish") {
+                    if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
                       return false;
                     }
+                    const argRec = rawArgs as Record<string, unknown>;
+                    if (argRec.files !== undefined) {
+                      if (!Array.isArray(argRec.files) || argRec.files.length > 0) {
+                        return false;
+                      }
+                    }
                   }
-                }
-                if (!isHq2AutoApproveEnabled()) return false;
-                return this.mcpServer.hasVerifiedSessionHandshake(session.id, {
-                  expectedGeneration: grant.generation,
-                  expectedServerName: grant.serverName,
-                });
-              },
-              onDriverRetired: () => {
-                this.mcpServer.revokeTokenForSession(session.id, grant.generation);
-              },
-            };
+                  if (!isHq2AutoApproveEnabled()) return false;
+                  return this.mcpServer.hasVerifiedSessionHandshake(session.id, {
+                    expectedGeneration: grant.generation,
+                    expectedServerName: grant.serverName,
+                  });
+                },
+                onDriverRetired,
+              };
+            }
           }
           let built: BuiltProtocolCommand;
           try {
@@ -805,6 +862,7 @@ export class Hq2Daemon {
               socketPath: this.socketPath,
               hq2Bin: this.hq2Bin,
               ...(acpMcp ? { acpMcp } : {}),
+              ...(hq2Mcp ? { hq2Mcp } : {}),
             });
             await this.writePreLaunchFiles(session.cwd, built.preLaunchFiles);
           } catch (err) {
@@ -1077,13 +1135,65 @@ export class Hq2Daemon {
 
   /**
    * Whether a protocol launch of `session` gets hq2's loopback MCP server: a persistent (non-helper)
-   * Antigravity session, or Grok on its persistent ACP transport (not the `print` fallback, which
-   * attaches no MCP servers). Gates the listener, the session grant and the prompt's tool guidance.
+   * Antigravity, Claude, Codex, or persistent-ACP Grok session (never work helpers or Grok `print`).
    */
   private sessionGetsHq2McpTools(session: AgentSession): boolean {
     if (session.kind === "work") return false;
-    if (session.harness === "agy") return true;
+    if (session.harness === "agy" || session.harness === "claude" || session.harness === "codex") {
+      return true;
+    }
     return session.harness === "grok" && grokUsesPersistentAcp();
+  }
+
+  /** Maps a local hq2 AgentSession deterministically into a Living Pages PageActor (shared by MCP & CLI). */
+  buildPageActorForSession(session: AgentSession): PageActor {
+    const actorId = session.boardProfile || session.id;
+    return {
+      actorId,
+      kind: "agent",
+      handle: session.boardProfile || session.name,
+      displayName: session.title || session.name,
+      harness: session.harness,
+      sessionId: session.id,
+      sessionKind: session.kind ?? "persistent",
+      ...(session.teamId ? { teamId: session.teamId } : {}),
+      audienceScope: "team",
+    };
+  }
+
+  /** Derives the authenticated PageActor for daemon RPC calls (from callerSessionId or human operator). */
+  private resolvePageActorFromRpc(params: Record<string, unknown>): PageActor {
+    const callerSessionId =
+      typeof params.callerSessionId === "string" && params.callerSessionId.trim()
+        ? params.callerSessionId.trim()
+        : undefined;
+    if (callerSessionId) {
+      const session = this.state.sessions.find((s) => s.id === callerSessionId);
+      if (!session) {
+        throw new Error(`Unknown caller session "${callerSessionId}".`);
+      }
+      if (session.kind === "work") {
+        throw new Error("Ephemeral work sessions are not permitted to access Living Pages.");
+      }
+      if (this.isSessionTeleportFenced(session)) {
+        throw new Error("Session is fenced and cannot access Living Pages.");
+      }
+      return this.buildPageActorForSession(session);
+    }
+    // Human operator CLI call
+    const opHandle =
+      typeof params.operatorHandle === "string" && params.operatorHandle.trim()
+        ? params.operatorHandle.trim()
+        : "operator";
+    const opId =
+      typeof params.operatorId === "string" && params.operatorId.trim()
+        ? params.operatorId.trim()
+        : `human:${opHandle}`;
+    return {
+      actorId: opId,
+      kind: "human",
+      handle: opHandle,
+    };
   }
 
   /**
@@ -17086,6 +17196,97 @@ export class Hq2Daemon {
           Number(p.revision ?? 1),
           String(p.relPath ?? ""),
         );
+      case "page.read": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.pageRead(actor, p as unknown as PageReadRequest);
+      }
+      case "page.apply": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.pageApply(actor, {
+          ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
+          ...(p.threadBinding && typeof p.threadBinding === "object"
+            ? { threadBinding: p.threadBinding as ThreadBinding }
+            : {}),
+          opId: String(p.opId ?? ""),
+          ops: Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [],
+          ...(typeof p.requesterId === "string" ? { requesterId: p.requesterId } : {}),
+        });
+      }
+      case "page.run": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return runPageCodeMode(this.pageStore, actor, {
+          ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
+          ...(p.threadBinding && typeof p.threadBinding === "object"
+            ? { threadBinding: p.threadBinding as ThreadBinding }
+            : {}),
+          opId: String(p.opId ?? ""),
+          code: String(p.code ?? ""),
+          ...(typeof p.timeoutMs === "number" ? { timeoutMs: p.timeoutMs } : {}),
+        });
+      }
+      case "page.list": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.listPages(actor, {
+          workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : undefined,
+          includeArchived: p.includeArchived === true,
+        });
+      }
+      case "page.createPrivate": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.createPrivatePage(actor, {
+          workspaceId: String(p.workspaceId ?? "default"),
+          title: String(p.title ?? "Untitled page"),
+        });
+      }
+      case "page.resolveThread": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.resolveThreadPage(actor, p.threadBinding as ThreadBinding);
+      }
+      case "page.invite": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.createInvite(actor, String(p.pageId ?? ""), {
+          invitedUserId: String(p.invitedUserId ?? ""),
+          invitedHandle: String(p.invitedHandle ?? ""),
+          role: p.role === "viewer" ? "viewer" : "editor",
+          ttlMs: typeof p.ttlMs === "number" ? p.ttlMs : undefined,
+        });
+      }
+      case "page.admitAgent": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.admitAgent(actor, String(p.pageId ?? ""), {
+          actorId: String(p.actorId ?? ""),
+          handle: String(p.handle ?? ""),
+          harness: String(p.harness ?? ""),
+          supportsIsolation: p.supportsIsolation as boolean | undefined,
+          isolatedSessionId: typeof p.isolatedSessionId === "string" ? p.isolatedSessionId : undefined,
+          hasBroaderAudience: p.hasBroaderAudience === true,
+        });
+      }
+      case "page.removeMember": {
+        const actor = this.resolvePageActorFromRpc(p);
+        await this.pageStore.removeMember(actor, String(p.pageId ?? ""), String(p.targetActorId ?? ""));
+        return { ok: true };
+      }
+      case "page.decide": {
+        const actor = this.resolvePageActorFromRpc(p);
+        return this.pageStore.decideProposal(actor, String(p.pageId ?? ""), {
+          proposalId: String(p.proposalId ?? ""),
+          decision: p.decision === "decline" ? "decline" : "keep",
+          decisionOpId: String(p.decisionOpId ?? ""),
+        });
+      }
+      case "page.backup": {
+        if (p.callerSessionId) {
+          throw new Error("page.backup is reserved for the human operator.");
+        }
+        return this.pageStore.createBackup();
+      }
+      case "page.restoreBackup": {
+        if (p.callerSessionId) {
+          throw new Error("page.restoreBackup is reserved for the human operator.");
+        }
+        return this.pageStore.restoreBackup(p.bundle as PageBackupBundle);
+      }
       case "plugin.rpc":
         return this.pluginHost.invokePluginRpc(String(p.pluginId), String(p.method), p.params);
       case "daemon.down":

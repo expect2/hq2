@@ -126,6 +126,8 @@ export interface BuiltProtocolCommand {
   preLaunchFiles?: Array<{ relativePath: string; content: string; gitExclude?: boolean }>;
   acpConfig?: AcpProtocolConfig;
   codexAppServerConfig?: CodexAppServerProtocolConfig;
+  /** Invoked when this specific protocol driver generation retires (exit, stop, /control attach, or failed startup). */
+  onDriverRetired?: () => void;
 }
 
 export interface HarnessProtocolContext {
@@ -151,6 +153,14 @@ export interface HarnessProtocolContext {
     onDriverRetired?: () => void;
     /** Live "post & message without asking" switch, for harnesses with a shell-command fallback. */
     isHq2AutoApproveEnabled?: () => boolean;
+  };
+  /** Optional native hq2 HTTP MCP grant attached by hq2d for persistent Claude & Codex sessions (never work helpers). */
+  hq2Mcp?: {
+    serverName: string;
+    url: string;
+    token: string;
+    autoApprove?: boolean;
+    onDriverRetired?: () => void;
   };
 }
 

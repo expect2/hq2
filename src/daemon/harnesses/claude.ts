@@ -285,6 +285,7 @@ function buildCommonClaudeFlags(
       "Bash(hq2 send*)",
       "Bash(hq2 broadcast*)",
       "Bash(hq2 decision*)",
+      "Bash(hq2 page*)",
       "Bash(vercel board*)",
     ];
     for (const rule of disallowedForWork) {
@@ -301,6 +302,7 @@ function buildCommonClaudeFlags(
       "Bash(hq2 board *)",
       "Bash(hq2 spawn*)",
       "Bash(hq2 work*)",
+      "Bash(hq2 page *)",
       "Bash(hq2 x *)",
     ];
     for (const rule of safeHq2Rules) {
@@ -562,6 +564,26 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
 
     argv.push(...args);
 
+    // Incremental native hq2 HTTP MCP wiring for persistent Claude sessions (never work helpers)
+    const attachMcp = session.kind !== "work" && Boolean(ctx.hq2Mcp);
+    if (attachMcp && ctx.hq2Mcp) {
+      const mcpConfig = {
+        mcpServers: {
+          [ctx.hq2Mcp.serverName]: {
+            type: "http",
+            url: ctx.hq2Mcp.url,
+            headers: {
+              Authorization: `Bearer ${ctx.hq2Mcp.token}`,
+            },
+          },
+        },
+      };
+      argv.push("--mcp-config", JSON.stringify(mcpConfig));
+      if (ctx.hq2Mcp.autoApprove !== false) {
+        argv.push("--allowedTools", `mcp__${ctx.hq2Mcp.serverName}__*`);
+      }
+    }
+
     return {
       transport: "persistent-claude-stream-json",
       argv,
@@ -571,6 +593,9 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
         HQ2_SOCKET: ctx.socketPath,
       },
       preassignedSessionId,
+      ...(attachMcp && ctx.hq2Mcp?.onDriverRetired
+        ? { onDriverRetired: ctx.hq2Mcp.onDriverRetired }
+        : {}),
     };
   }
 

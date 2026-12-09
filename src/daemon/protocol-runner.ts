@@ -1291,6 +1291,7 @@ export class ProtocolSessionManager {
       if (driverRetired) return;
       driverRetired = true;
       built.acpConfig?.onDriverRetired?.();
+      built.onDriverRetired?.();
     };
     const driver = this.createDriver(entry, built, mergedEnv, retireDriver, driverGen);
     entry.driver = driver;

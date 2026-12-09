@@ -145,6 +145,7 @@ import {
 } from "../tui/redesign/WorkspaceApp.js";
 import { createFileReadStateStore } from "../tui/redesign/read-state.js";
 import { WatchAgentView } from "./watch.js";
+import { runPageCli } from "./page.js";
 import { mount } from "../tui/session.js";
 
 export async function runCli(argv: string[]): Promise<void> {
@@ -246,6 +247,11 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (cmd === "analytics") {
     await handleAnalytics(rest);
+    return;
+  }
+
+  if (cmd === "page") {
+    await runPageCli(rest);
     return;
   }
 
